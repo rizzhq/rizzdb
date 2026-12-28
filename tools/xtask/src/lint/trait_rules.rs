@@ -650,7 +650,7 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
             "crates/rizzdb-store/src/lsm/tests.rs",
         ],
         enrolled: &[
-            ("crates/rizzdb-store/src/lsm/read.rs", "LsmAuthority"),
+            ("crates/rizzdb-store/src/lsm/read/mod.rs", "LsmAuthority"),
             ("crates/rizzdb-store/src/reference.rs", "RefAuthority"),
             ("crates/rizzdb-txn/src/table.rs", "EphemeralTable"),
             ("crates/rizzdb-txn/src/testing.rs", "FaultyTable"),

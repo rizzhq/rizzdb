@@ -183,6 +183,8 @@ pub struct BudgetedBlobReader {
     inner: alloc::sync::Arc<dyn BlobReader>,
     res: crate::ctx::SharedResources,
     reserved: core::sync::atomic::AtomicUsize,
+    soft_cap: Option<usize>,
+    reads_ok: core::sync::atomic::AtomicUsize,
 }
 
 impl BudgetedBlobReader {
@@ -194,6 +196,27 @@ impl BudgetedBlobReader {
             inner,
             res,
             reserved: core::sync::atomic::AtomicUsize::new(0),
+            soft_cap: None,
+            reads_ok: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Like [`Self::new`], also refusing reads that would take cumulative reserved bytes past
+    /// `soft_cap` (before charging `res` or performing VFS I/O). Callers pairing this with a
+    /// [`crate::ctx::SpeculativeGuard`] can shrink multi-row chunk sizes without latching
+    /// statement failure.
+    #[must_use]
+    pub fn with_soft_cap(
+        inner: alloc::sync::Arc<dyn BlobReader>,
+        res: crate::ctx::SharedResources,
+        soft_cap: usize,
+    ) -> Self {
+        Self {
+            inner,
+            res,
+            reserved: core::sync::atomic::AtomicUsize::new(0),
+            soft_cap: Some(soft_cap),
+            reads_ok: core::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -201,6 +224,18 @@ impl BudgetedBlobReader {
     #[must_use]
     pub fn resources(&self) -> &crate::ctx::SharedResources {
         &self.res
+    }
+
+    /// Returns the cumulative bytes currently reserved by this wrapper.
+    #[must_use]
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the number of blob reads that succeeded through this wrapper so far.
+    #[must_use]
+    pub fn reads_ok(&self) -> usize {
+        self.reads_ok.load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// Releases all bytes currently reserved by this wrapper back to `res`.
@@ -223,19 +258,52 @@ impl BlobReader for BudgetedBlobReader {
         self.res.check_cancel()?;
         let bytes = core::mem::size_of::<Value>()
             .saturating_add(usize::try_from(bref.len).unwrap_or(usize::MAX));
+        if let Some(cap) = self.soft_cap {
+            let cur = self.reserved.load(core::sync::atomic::Ordering::Acquire);
+            let next = cur.saturating_add(bytes);
+            if next > cap {
+                return Err(crate::Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: cap,
+                });
+            }
+        }
         let charged = self.res.is_some() && bytes > 0;
         if charged {
             self.res.get().reserve(bytes)?;
-            self.reserved
+        }
+        if bytes > 0 {
+            let prev = self
+                .reserved
                 .fetch_add(bytes, core::sync::atomic::Ordering::AcqRel);
+            let next = prev.saturating_add(bytes);
+            if let Some(cap) = self.soft_cap
+                && next > cap
+            {
+                self.reserved
+                    .fetch_sub(bytes, core::sync::atomic::Ordering::AcqRel);
+                if charged {
+                    self.res.get().release(bytes);
+                }
+                return Err(crate::Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: cap,
+                });
+            }
         }
         match self.inner.read_blob(kind, bref) {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                self.reads_ok
+                    .fetch_add(1, core::sync::atomic::Ordering::Release);
+                Ok(v)
+            }
             Err(e) => {
-                if charged {
+                if bytes > 0 {
                     self.reserved
                         .fetch_sub(bytes, core::sync::atomic::Ordering::AcqRel);
-                    self.res.get().release(bytes);
+                    if charged {
+                        self.res.get().release(bytes);
+                    }
                 }
                 Err(e)
             }
@@ -366,5 +434,38 @@ mod tests {
             Err(crate::Error::QueryCancelled { .. })
         ));
         assert_eq!(inner.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn budgeted_blob_reader_soft_cap_stops_before_io_and_tracks_reads_ok() {
+        let inner = Arc::new(CountingReader {
+            calls: AtomicUsize::new(0),
+        });
+        let res = Arc::new(TestRes {
+            limit: 10_000,
+            used: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+        });
+        let shared = crate::ctx::SharedResources::new(res.clone());
+        let each = core::mem::size_of::<Value>() + 200;
+        let reader = BudgetedBlobReader::with_soft_cap(inner.clone(), shared, each * 2);
+        let bref = BlobRef {
+            file_id: 1,
+            offset: 0,
+            len: 200,
+            crc: 0,
+        };
+        assert!(reader.read_blob(BlobKind::Text, bref).is_ok());
+        assert!(reader.read_blob(BlobKind::Text, bref).is_ok());
+        assert_eq!(reader.reads_ok(), 2);
+        assert_eq!(reader.reserved_bytes(), each * 2);
+        assert!(matches!(
+            reader.read_blob(BlobKind::Text, bref),
+            Err(crate::Error::MemoryBudgetExceeded { budget, .. }) if budget == each * 2
+        ));
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(reader.reads_ok(), 2);
+        drop(reader);
+        assert_eq!(res.used.load(Ordering::Relaxed), 0);
     }
 }

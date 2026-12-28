@@ -1551,3 +1551,206 @@ fn cumulative_txn_multi_row_blob_reads_enforce_budget() {
         e.close().unwrap();
     }
 }
+
+#[test]
+fn index_range_chunk_columns_caps_blob_chunks_to_remaining_headroom() {
+    use rizzdb_core::ctx::{Resources, SharedResources};
+    struct CapRes {
+        limit: usize,
+        used: AtomicUsize,
+        speculative: AtomicUsize,
+        latched: std::sync::atomic::AtomicBool,
+    }
+    impl Resources for CapRes {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            Ok(())
+        }
+
+        fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+            if self.latched.load(Ordering::SeqCst) {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: self.used.load(Ordering::SeqCst).saturating_add(bytes),
+                    budget: self.limit,
+                });
+            }
+            let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
+            if prev.saturating_add(bytes) > self.limit {
+                self.used.fetch_sub(bytes, Ordering::SeqCst);
+                if self.speculative.load(Ordering::SeqCst) == 0 {
+                    self.latched.store(true, Ordering::SeqCst);
+                }
+                return Err(Error::MemoryBudgetExceeded {
+                    used: prev.saturating_add(bytes),
+                    budget: self.limit,
+                });
+            }
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::SeqCst);
+        }
+
+        fn remaining_bytes(&self) -> Option<usize> {
+            Some(self.limit.saturating_sub(self.used.load(Ordering::SeqCst)))
+        }
+
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+
+        fn enter_speculative_raw(&self) {
+            self.speculative.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn exit_speculative_raw(&self) {
+            self.speculative.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    for (label, storage) in [("row", RowStorage::Lsm), ("column", RowStorage::Column)] {
+        let vfs = Arc::new(SimVfs::new(
+            0x50B0_9201 + u64::from(storage == RowStorage::Column),
+        ));
+        let e = Engine::create(vfs, cfg_for(storage, 64)).unwrap();
+        let (tid, _) = e.create_table(wide_table("idx_blob_headroom")).unwrap();
+        let def = e.begin_read_only().table_def(tid).unwrap().clone();
+        let pk_idx = def.primary_key_index.unwrap();
+
+        let expected: Vec<(i64, String)> = (0..8i64)
+            .map(|i| (i, format!("idx-row-{i}-{}", "b".repeat(800))))
+            .collect();
+        {
+            let mut tx = e.begin();
+            for (i, body) in &expected {
+                tx.insert(
+                    tid,
+                    Row::new(vec![
+                        Value::Int64(*i),
+                        Value::Int64(*i),
+                        Value::text(body),
+                        Value::Null,
+                        Value::Null,
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        for _ in 0..16 {
+            let _ = e.maintain();
+            let _ = e.maintain_storage();
+        }
+
+        // Budget of 2400 B fits 1–2 rows (~800 B blobs) but rejects all 8 (~6400 B) in one chunk.
+        let run_stream = |tag: &str, ro: &rizzdb_txn::Txn| {
+            let cap = Arc::new(CapRes {
+                limit: 2400,
+                used: AtomicUsize::new(0),
+                speculative: AtomicUsize::new(0),
+                latched: std::sync::atomic::AtomicBool::new(false),
+            });
+            let _guard = ro.enter_statement(SharedResources::new(cap.clone()));
+            let mut range = KeyRange::all();
+            let mut got: Vec<(i64, String)> = Vec::new();
+            let mut chunks = 0usize;
+            loop {
+                let (batch, resume) = ro
+                    .index_range_chunk_columns(
+                        pk_idx,
+                        &range,
+                        &[ColumnId::new(0), ColumnId::new(2)],
+                        64,
+                    )
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "[{label}/{tag}] chunk {chunks} failed under tight headroom: {err:?}"
+                        )
+                    });
+                chunks += 1;
+                for row_i in 0..batch.row_ids.len() {
+                    let Value::Int64(id) = batch.columns[0].get(row_i) else {
+                        panic!("expected Int64 id");
+                    };
+                    let Value::Text(body) = batch.columns[1].get(row_i) else {
+                        panic!("expected Text body");
+                    };
+                    got.push((id, body.to_string()));
+                }
+                assert_eq!(cap.used.load(Ordering::SeqCst), 0);
+                let Some(next_key) = resume else {
+                    break;
+                };
+                range.lower = std::ops::Bound::Excluded(next_key);
+            }
+            assert_eq!(got, expected, "[{label}/{tag}] streamed rows must match");
+            assert!(
+                chunks >= 4,
+                "[{label}/{tag}] expected multiple headroom-capped chunks, got {chunks}"
+            );
+            assert!(
+                !cap.latched.load(Ordering::SeqCst),
+                "[{label}/{tag}] speculative shrink must not latch statement OOM"
+            );
+        };
+
+        // Cold path (direct row_tree / columnar gather).
+        let ro = e.begin_read_only();
+        run_stream("cold", &ro);
+
+        // Warm RowCache via primary-key point reads and exercise the mixed cache path.
+        for (i, _) in &expected {
+            assert!(ro.get_by_pk(tid, &[Value::Int64(*i)]).unwrap().is_some());
+        }
+        run_stream("warm-row-cache", &ro);
+        drop(ro);
+
+        // A single row whose blob genuinely exceeds the statement limit must still return OOM.
+        {
+            let mut tx = e.begin();
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(99),
+                    Value::Int64(99),
+                    Value::text(&"z".repeat(4000)),
+                    Value::Null,
+                    Value::Null,
+                ]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let ro2 = e.begin_read_only();
+        let cap_oom = Arc::new(CapRes {
+            limit: 2400,
+            used: AtomicUsize::new(0),
+            speculative: AtomicUsize::new(0),
+            latched: std::sync::atomic::AtomicBool::new(false),
+        });
+        let _guard2 = ro2.enter_statement(SharedResources::new(cap_oom.clone()));
+        let key99 = rizzdb_core::Key::encode(&def, &[Value::Int64(99)]).unwrap();
+        let single_range = KeyRange {
+            lower: std::ops::Bound::Included(key99),
+            upper: std::ops::Bound::Unbounded,
+        };
+        assert!(
+            matches!(
+                ro2.index_range_chunk_columns(
+                    pk_idx,
+                    &single_range,
+                    &[ColumnId::new(0), ColumnId::new(2)],
+                    64,
+                ),
+                Err(Error::MemoryBudgetExceeded { .. })
+            ),
+            "[{label}] genuinely oversized single-row blob must still return MemoryBudgetExceeded"
+        );
+        assert!(cap_oom.latched.load(Ordering::SeqCst));
+        assert_eq!(cap_oom.used.load(Ordering::SeqCst), 0);
+        drop(_guard2);
+        drop(ro2);
+
+        e.close().unwrap();
+    }
+}

@@ -56,6 +56,7 @@ pub(crate) trait ChunkSource: Send + Sync {
     ///
     /// A storage read error; `UnknownIndex`; an LSM owner without a row (`SnapshotTooOld`,
     /// `StorageCorrupted`).
+    #[allow(clippy::too_many_arguments)]
     fn index_chunk(
         &self,
         ts: Timestamp,
@@ -64,6 +65,7 @@ pub(crate) trait ChunkSource: Send + Sync {
         after: Option<&Key>,
         max: usize,
         slots: Option<&[usize]>,
+        res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<KeysChunk>;
 
     /// [`ChunkSource::index_chunk`] for a column projection, as a batch of `columns` in index
@@ -112,6 +114,34 @@ pub(crate) trait ChunkSource: Send + Sync {
 /// the caller charges the query's memory pool (ADR-0067).
 pub const CHUNK_BYTES: usize = 4 << 20;
 
+/// Byte cap for a single index/row read chunk given optional statement resource headroom:
+/// caps at `CHUNK_BYTES.min(remaining / 2)` so downstream operators retain headroom while
+/// callers always guarantee at least one row of forward progress per non-empty chunk.
+pub(crate) fn chunk_byte_cap(res: Option<&rizzdb_core::ctx::SharedResources>) -> usize {
+    match res
+        .filter(|r| r.is_some())
+        .and_then(|r| r.get().remaining_bytes())
+    {
+        Some(rem) => CHUNK_BYTES.min(rem / 2),
+        None => CHUNK_BYTES,
+    }
+}
+
+/// Estimated materialized bytes of `row` including out-of-row blobs in `slots` (or all blobs
+/// when `slots` is `None`).
+pub(crate) fn row_projected_bytes(row: &rizzdb_core::Row, slots: Option<&[usize]>) -> usize {
+    let blob_bytes: usize = row
+        .blobs()
+        .iter()
+        .filter(|&&(slot, _, _)| match slots {
+            Some(wanted) => wanted.contains(&usize::from(slot)),
+            None => true,
+        })
+        .map(|&(_, _, b)| usize::try_from(b.len).unwrap_or(usize::MAX))
+        .fold(0usize, usize::saturating_add);
+    rizzdb_core::query_memory::row_entry_bytes(row).saturating_add(blob_bytes)
+}
+
 /// The byte bound of one chunk read ([`CHUNK_BYTES`]); the chunk's reader polls the
 /// statement's cancellation between chunks.
 #[derive(Default)]
@@ -122,15 +152,7 @@ pub struct ChunkBytes {
 impl ChunkBytes {
     /// Counts `row`; `true` once the chunk holds [`CHUNK_BYTES`].
     pub fn add(&mut self, row: &rizzdb_core::Row) -> bool {
-        let blob_bytes: usize = row
-            .blobs()
-            .iter()
-            .map(|(_, _, b)| usize::try_from(b.len).unwrap_or(usize::MAX))
-            .fold(0usize, usize::saturating_add);
-        self.held = self
-            .held
-            .saturating_add(rizzdb_core::query_memory::row_entry_bytes(row))
-            .saturating_add(blob_bytes);
+        self.held = self.held.saturating_add(row_projected_bytes(row, None));
         self.held >= CHUNK_BYTES
     }
 }
@@ -530,6 +552,7 @@ pub(crate) fn index_range<'a, S: ChunkSource + ?Sized>(
         slots,
         res: res.cloned(),
         after: None,
+        adaptive_max: None,
         done: false,
     }))
 }
@@ -544,7 +567,28 @@ struct KeyCursor<'a, S: ?Sized> {
     slots: Option<Vec<usize>>,
     res: Option<rizzdb_core::ctx::SharedResources>,
     after: Option<Key>,
+    /// Adaptive row-count cap learned when wide rows or out-of-row blobs truncate a chunk to stay
+    /// within [`chunk_byte_cap`], avoiding repeated speculative retries on subsequent chunks.
+    adaptive_max: Option<usize>,
     done: bool,
+}
+
+impl<S: ChunkSource + ?Sized> KeyCursor<'_, S> {
+    fn update_adaptive_max(&mut self, max: usize, eff_max: usize, rows: usize, bytes: usize) {
+        if self.done {
+            return;
+        }
+        let cap = chunk_byte_cap(self.res.as_ref());
+        if rows > 0 && rows < eff_max && bytes >= cap / 2 {
+            self.adaptive_max = Some(rows);
+        } else if let Some(a) = self.adaptive_max
+            && rows == eff_max
+            && bytes < cap / 4
+        {
+            let next = a.saturating_mul(2);
+            self.adaptive_max = (next < max).then_some(next);
+        }
+    }
 }
 
 impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
@@ -558,13 +602,14 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
                 more: false,
             });
         }
+        let eff_max = self.adaptive_max.map_or(max, |a| a.min(max).max(1));
         if let Projection::Columns { def, columns } = self.projection
             && let Some((batch, resume)) = self.src.index_chunk_columns(
                 self.ts,
                 self.index,
                 self.range,
                 self.after.as_ref(),
-                max,
+                eff_max,
                 def,
                 columns,
                 self.res.as_ref(),
@@ -572,6 +617,8 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
         {
             self.done = resume.is_none();
             self.after = resume;
+            let bytes = rizzdb_core::query_memory::batch_bytes(&batch);
+            self.update_adaptive_max(max, eff_max, batch.row_ids.len(), bytes);
             return Ok(ReadChunk {
                 fetched: Fetched::Columns(batch),
                 examined_through: None,
@@ -584,11 +631,18 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
             self.index,
             self.range,
             self.after.as_ref(),
-            max,
+            eff_max,
             self.slots.as_deref(),
+            self.res.as_ref(),
         )?;
         self.done = chunk.resume.is_none();
         self.after = chunk.resume;
+        let chunk_bytes_est: usize = chunk
+            .rows
+            .iter()
+            .map(|(_, _, r)| row_projected_bytes(r, self.slots.as_deref()))
+            .fold(0usize, usize::saturating_add);
+        self.update_adaptive_max(max, eff_max, chunk.rows.len(), chunk_bytes_est);
         Ok(ReadChunk {
             fetched: shape_with_blobs(
                 chunk.rows,

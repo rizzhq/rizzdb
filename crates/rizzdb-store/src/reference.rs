@@ -905,7 +905,8 @@ impl ChunkSource for RefAuthority {
         range: &KeyRange,
         after: Option<&Key>,
         max: usize,
-        _slots: Option<&[usize]>,
+        slots: Option<&[usize]>,
+        res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<KeysChunk> {
         assert_outside_commit_section();
         chunked::check_chunk_max(max)?;
@@ -919,14 +920,15 @@ impl ChunkSource for RefAuthority {
             Some(key) => Bound::Excluded(key),
             None => range.lower.as_ref(),
         };
-        let (mut walked, mut last) = (0, None);
+        let byte_cap = chunked::chunk_byte_cap(res);
+        let (mut walked, mut held_bytes, mut truncated, mut last) = (0, 0usize, false, None);
         for entry in idx.entries.range::<Key, _>((lower, range.upper.as_ref())) {
             if walked == max {
                 break;
             }
-            walked += 1;
-            last = Some(entry);
             if !range.contains(entry) {
+                walked += 1;
+                last = Some(entry);
                 continue;
             }
             let bytes = entry.as_bytes();
@@ -941,10 +943,20 @@ impl ChunkSource for RefAuthority {
                     .as_bytes()
                     == entry.index_prefix()
             {
+                let row_bytes = chunked::row_projected_bytes(row, slots);
+                if !chunk.rows.is_empty() && held_bytes.saturating_add(row_bytes) > byte_cap {
+                    truncated = true;
+                    break;
+                }
+                held_bytes = held_bytes.saturating_add(row_bytes);
                 chunk.rows.push((id, version.commit_ts, row.clone()));
             }
+            walked += 1;
+            last = Some(entry);
         }
-        chunk.resume = (walked == max).then(|| last.cloned()).flatten();
+        chunk.resume = (walked == max || truncated)
+            .then(|| last.cloned())
+            .flatten();
         v.work(walked);
         Ok(chunk)
     }
@@ -1574,7 +1586,7 @@ mod tests {
         max: usize,
     ) -> (Vec<(RowId, Row)>, Option<Key>) {
         let index_range = range.to_index_range();
-        let chunk = ChunkSource::index_chunk(a, ts, PK_INDEX, &index_range, after, max, None)
+        let chunk = ChunkSource::index_chunk(a, ts, PK_INDEX, &index_range, after, max, None, None)
             .expect("the reference table never fails a read");
         let rows = chunk
             .rows
