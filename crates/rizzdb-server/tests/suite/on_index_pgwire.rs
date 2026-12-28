@@ -592,6 +592,23 @@ fn blind_audit_exec_p1_fixes_over_pgwire() {
     );
     assert_transient_zero(&mgr, "LIMIT/window/volatile-ON over pgwire");
 
+    // 3. WithSubqueries outer scan (`LIKE`) + spilled recursive UNION CTE over live pgwire.
+    send_simple_query(
+        &mut s,
+        "SELECT id FROM p1_pg \
+         WHERE CAST(id AS TEXT) LIKE '%2%' AND id > (SELECT MIN(id) - 1 FROM p1_pg); \
+         WITH RECURSIVE r(id, pad) AS ( \
+             SELECT 1, repeat('x', 8192) \
+             UNION \
+             SELECT id + 1, repeat('y', 8192) FROM r WHERE id < 20 \
+         ) SELECT COUNT(*) FROM r;",
+    );
+    assert!(
+        read_until_ready(&mut s).0.is_empty(),
+        "WithSubqueries LIKE / spilled recursive UNION failed over pgwire"
+    );
+    assert_transient_zero(&mgr, "WithSubqueries/recursive-CTE over pgwire");
+
     drop(s);
     handle.shutdown().unwrap();
 }

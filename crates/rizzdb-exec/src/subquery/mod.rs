@@ -603,7 +603,8 @@ impl Statement {
     pub(crate) fn number_scans(&mut self, next: &mut usize) {
         match self {
             Self::Plan(p) => p.number_scans(next),
-            Self::WithSubqueries { subs, .. } => {
+            Self::WithSubqueries { subs, probe, .. } => {
+                probe.number_scans(next);
                 for s in subs {
                     s.plan.number_scans(next);
                 }
@@ -690,7 +691,7 @@ impl Statement {
                 ..
             } => {
                 let (stmt, _sub_held) = eval_with_subqueries(select, columns, subs, env, storage)?;
-                stmt.for_each(env, storage, emit)
+                for_each_with_fresh_scans(stmt, env, storage, emit)
             }
             _ => {
                 for b in self.run(env, storage)? {
@@ -803,7 +804,7 @@ impl Statement {
             } => {
                 let (stmt, _sub_held) = eval_with_subqueries(select, columns, subs, env, storage)?;
                 let mut builder = CteSpoolBuilder::new(env.rc, storage);
-                stmt.for_each(env, storage, &mut |b| {
+                for_each_with_fresh_scans(stmt, env, storage, &mut |b| {
                     env.rc.check_cancel()?;
                     builder.push(&b)?;
                     Ok(true)
@@ -812,6 +813,24 @@ impl Statement {
             }
         }
     }
+}
+
+/// Numbers scans on a dynamically planned `Statement` and runs it with matching fresh per-scan
+/// filter cells so parameter range pushdown and `TextFilter` cancellation (`ADR-0080`) stay wired.
+fn for_each_with_fresh_scans(
+    mut stmt: Statement,
+    env: Env<'_>,
+    storage: &dyn Storage,
+    emit: &mut dyn FnMut(ResultBatch) -> Result<bool>,
+) -> Result<()> {
+    let mut n_scans = 0;
+    stmt.number_scans(&mut n_scans);
+    let scans = crate::scan_cells(n_scans);
+    let fresh_env = Env {
+        scans: &scans,
+        ..env
+    };
+    stmt.for_each(fresh_env, storage, emit)
 }
 
 fn keep_pure_conjuncts(expr: TypedExpr) -> Option<TypedExpr> {
@@ -896,7 +915,7 @@ fn probe_is_empty(
     };
     let stmt = Statement::Plan(Box::new(plan));
     let mut any = false;
-    stmt.for_each(env, storage, &mut |b| {
+    for_each_with_fresh_scans(stmt, env, storage, &mut |b| {
         if !b.is_empty() {
             any = true;
             return Ok(false);

@@ -267,7 +267,7 @@ impl PreparedWrite {
 }
 
 /// One empty filter cell per numbered scan.
-fn scan_cells(n: usize) -> Box<[std::cell::OnceCell<storage::ScanFilters>]> {
+pub(crate) fn scan_cells(n: usize) -> Box<[std::cell::OnceCell<storage::ScanFilters>]> {
     (0..n).map(|_| std::cell::OnceCell::new()).collect()
 }
 

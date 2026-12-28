@@ -4538,3 +4538,149 @@ fn volatile_join_pushdown_and_recursive_seen_spill_row() {
 fn volatile_join_pushdown_and_recursive_seen_spill_column() {
     run_volatile_join_pushdown_and_recursive_seen_spill(rizzdb_txn::RowStorage::Column);
 }
+
+fn run_recursive_merge_cancel_and_with_subqueries_scan_numbering(storage: rizzdb_txn::RowStorage) {
+    let vfs = Arc::new(SimVfs::new(0x5F31_0001u64.wrapping_add(storage as u64)));
+    let mut cfg = EngineConfig {
+        row_storage: storage,
+        ..Default::default()
+    };
+    cfg.lsm.memory_budget = 8 * 1024 * 1024;
+    let engine = Engine::create(vfs.clone(), cfg).expect("create");
+
+    // 1. Spilled recursive UNION CTE with >300 seen rows in sorted `seen_spill` must poll
+    //    cooperative cancellation inside `merge_spilled_recursive_step`'s `seen_it` advance loop.
+    let rec_pool = QueryMemoryPool::new(64 * 1024);
+    let rec_sql = "WITH RECURSIVE r(id, pad) AS ( \
+                       SELECT 1, repeat('a', 512) \
+                       UNION \
+                       SELECT id + 1, repeat('b', 512) FROM r WHERE id < 320 \
+                   ) SELECT count(*) FROM r";
+    let prep_rec = prepare_sql(rec_sql).expect("prep rec");
+    let st_probe = Arc::new(
+        Statement::new()
+            .metered(Some(&rec_pool))
+            .without_free_allowance()
+            .with_cancel_on_index(u64::MAX),
+    );
+    let ro = engine.begin_read_only();
+    let mut got_rec: Vec<Vec<Value>> = Vec::new();
+    st_probe
+        .run(&ro, || {
+            prep_rec.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    for i in 0..b.len() {
+                        got_rec.push(b.columns().iter().map(|c| c.get(i)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("baseline recursive CTE must succeed");
+    let total_checks = st_probe.cancel_failpoint_seen();
+    drop(ro);
+    assert_eq!(got_rec, vec![vec![Value::Int64(320)]]);
+    assert!(
+        total_checks > 320,
+        "expected merge_spilled_recursive_step seen-set advance loop to poll check_cancel (got {total_checks})"
+    );
+    assert_eq!(rec_pool.used(), 0);
+
+    // Firing cancel mid-way through the spilled merge must return QueryCancelled with 0 leaks.
+    let st_cancel = Arc::new(
+        Statement::new()
+            .metered(Some(&rec_pool))
+            .without_free_allowance()
+            .with_cancel_on_index(total_checks / 2),
+    );
+    let ro = engine.begin_read_only();
+    let err = st_cancel
+        .run(&ro, || prep_rec.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("mid-merge cancel must fail");
+    drop(ro);
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {err:?}"
+    );
+    assert_eq!(rec_pool.used(), 0);
+    assert_no_query_spill_files(&vfs, "recursive_merge_cancel");
+
+    // 2. `WithSubqueries` must number outer `probe` scans (EXPLAIN + dynamic execution) so both
+    //    parameterized range pushdown (`$1`) and `TextFilter::statement` cancellation stay wired.
+    execute_sql(
+        &engine,
+        "CREATE TABLE ws_t (id BIGINT PRIMARY KEY, txt TEXT NOT NULL)",
+    )
+    .expect("ws_t");
+    let long_a = "a".repeat(2000);
+    let vals: Vec<String> = (1..=40)
+        .map(|i| format!("({i}, '{long_a}{i:03}')"))
+        .collect();
+    execute_sql(
+        &engine,
+        &format!("INSERT INTO ws_t VALUES {}", vals.join(", ")),
+    )
+    .expect("ins");
+
+    let prep_explain = prepare_sql(
+        "EXPLAIN SELECT id FROM ws_t WHERE id = $1 AND id > (SELECT MIN(id) - 1 FROM ws_t)",
+    )
+    .expect("prep explain");
+    let rizzdb_query::SqlResult::Explain(explain) = prep_explain
+        .execute(&engine, &[Value::Int64(17)])
+        .expect("explain WithSubqueries")
+    else {
+        panic!("expected EXPLAIN result");
+    };
+    assert!(
+        explain.contains("Index")
+            || explain.contains("Point")
+            || explain.contains("Range")
+            || explain.contains("pk"),
+        "expected parameterized PK pushdown in WithSubqueries EXPLAIN, got:\n{explain}"
+    );
+    let ro = engine.begin_read_only();
+    let prep_param =
+        prepare_sql("SELECT id FROM ws_t WHERE id = $1 AND id > (SELECT MIN(id) - 1 FROM ws_t)")
+            .expect("prep param");
+    let mut got_param: Vec<Vec<Value>> = Vec::new();
+    prep_param
+        .stream_query(&ro, &[Value::Int64(17)], |item| {
+            if let StreamItem::Batch(b) = item {
+                for i in 0..b.len() {
+                    got_param.push(b.columns().iter().map(|c| c.get(i)).collect());
+                }
+            }
+            Ok(())
+        })
+        .expect("run param");
+    drop(ro);
+    assert_eq!(got_param, vec![vec![Value::Int64(17)]]);
+
+    // Outer `LIKE` predicate on `WithSubqueries` must cancel inside `TextFilter` via `statement`.
+    let prep_like = prepare_sql(
+        "SELECT id FROM ws_t WHERE txt LIKE '%a%a%a%a%a%z' AND id > (SELECT MIN(id) - 1 FROM ws_t)",
+    )
+    .expect("prep like");
+    let st_like_probe = Arc::new(Statement::new().with_cancel_on_index(u64::MAX));
+    let ro = engine.begin_read_only();
+    st_like_probe
+        .run(&ro, || prep_like.stream_query(&ro, &[], |_| Ok(())))
+        .expect("like baseline");
+    let like_checks = st_like_probe.cancel_failpoint_seen();
+    drop(ro);
+    assert!(
+        like_checks > 100,
+        "expected TextFilter cancellation checks on outer WithSubqueries probe scan (got {like_checks})"
+    );
+}
+
+#[test]
+fn recursive_merge_cancel_and_with_subqueries_scan_numbering_row() {
+    run_recursive_merge_cancel_and_with_subqueries_scan_numbering(rizzdb_txn::RowStorage::Lsm);
+}
+
+#[test]
+fn recursive_merge_cancel_and_with_subqueries_scan_numbering_column() {
+    run_recursive_merge_cancel_and_with_subqueries_scan_numbering(rizzdb_txn::RowStorage::Column);
+}

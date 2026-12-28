@@ -143,6 +143,15 @@ fn on_index_oom_and_cancel_sweep_spill_pre_agg_join_and_window() {
              FROM facts ORDER BY id ASC LIMIT 40",
             true,
         ),
+        (
+            "recursive_cte_spilled",
+            "WITH RECURSIVE r(id, pad) AS ( \
+                SELECT 1, repeat('a', 4096) \
+                UNION \
+                SELECT id + 1, repeat('b', 4096) FROM r WHERE id < 28 \
+             ) SELECT COUNT(*) FROM r",
+            true,
+        ),
     ];
 
     for &(label, sql, use_spill_pool) in cases {

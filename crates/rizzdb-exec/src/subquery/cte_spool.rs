@@ -831,7 +831,12 @@ fn merge_spilled_recursive_step<'a>(
         if prev_cand.as_ref().is_some_and(|p| rows_sql_eq(p, &cand)) {
             continue;
         }
+        let mut seen_steps = 0usize;
         while let Some(ref s) = next_seen {
+            if seen_steps.is_multiple_of(256) {
+                rc.check_cancel()?;
+            }
+            seen_steps += 1;
             let ord = crate::spill::cmp_rows(s, &cand, &sort_spec);
             if ord == std::cmp::Ordering::Less {
                 new_seen.append_row(s)?;
