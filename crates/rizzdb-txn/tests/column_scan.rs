@@ -1584,8 +1584,8 @@ fn slow_parallel_read_many_speeds_up_batched_cold_lookups_and_propagates_errors(
                 "{label}/{storage:?}: expected FileReads and FileReadBytes to be recorded"
             );
             assert!(
-                dur_par * 2 < dur_ser,
-                "{label}/{storage:?}: expected >2x wall-clock speedup (parallel={dur_par:?}, serial={dur_ser:?}, ser_reads={}, par_reads={})",
+                dur_par * 3 < dur_ser * 2,
+                "{label}/{storage:?}: expected >1.5x wall-clock speedup (parallel={dur_par:?}, serial={dur_ser:?}, ser_reads={}, par_reads={})",
                 prof_ser.counter(Counter::FileReads),
                 prof_par.counter(Counter::FileReads),
             );

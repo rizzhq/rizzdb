@@ -499,15 +499,5 @@ jobs:
           if [ ! -x "${HOME}/.kani/kani-${KANI_VERSION}/toolchain/bin/rustc" ]; then
             cargo kani setup
           fi
-      - name: Run Kani proofs (rizzdb-wire)
-        run: cargo kani -p rizzdb-wire --target-dir target/kani --output-format terse
-      - name: Run Kani proofs (rizzdb-core)
-        run: cargo kani -p rizzdb-core --no-default-features --target-dir target/kani-core --output-format terse
-      - name: Run Kani proofs (rizzdb-log)
-        run: cargo kani -p rizzdb-log --target-dir target/kani --output-format terse
-      - name: Run Kani proofs (rizzdb-exec)
-        run: cargo kani -p rizzdb-exec --target-dir target/kani --output-format terse
-      - name: Run Kani proofs (rizzdb-index)
-        run: cargo kani -p rizzdb-index --target-dir target/kani --output-format terse
-      - name: Run Kani proofs (rizzdb-query)
-        run: cargo kani -p rizzdb-query --target-dir target/kani --output-format terse
+      - name: Run Kani proofs (all 6 crates via scripts/check-kani.py)
+        run: python3 scripts/check-kani.py --timeout 300

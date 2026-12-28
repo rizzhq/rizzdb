@@ -755,6 +755,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.callgrind:
             measured = measure_callgrind(sides, args.scale, only)
         else:
+            if hasattr(os, "getloadavg"):
+                load1 = os.getloadavg()[0]
+                cpus = os.cpu_count() or 1
+                if load1 >= 0.75 * cpus:
+                    print(
+                        f"bench-smoke: WARNING: host 1m load average is {load1:.2f} on {cpus} CPU(s); "
+                        "wall-clock A/B timings (especially <150 us queries) may show spurious jitter — "
+                        "run in isolation or use --callgrind for SQL",
+                        file=sys.stderr,
+                    )
             measured = measure(sides, suites, args.scale, args.rounds)
     except RuntimeError as e:
         print(f"bench-smoke: {e}", file=sys.stderr)

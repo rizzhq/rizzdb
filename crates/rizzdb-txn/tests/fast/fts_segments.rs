@@ -1003,3 +1003,55 @@ fn parallel_wave_fts_bitmap_json_and_ordered_arena_backfill_parity_and_reopen() 
     verify(&e2);
     e2.close().unwrap();
 }
+
+#[test]
+fn fts_close_flush_manifest_io_error_disarms_staged_segment_drop_bomb() {
+    let vfs = SimVfs::new(0xD00B);
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            maintenance: Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "docs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    e.create_fulltext_index("ix_docs_fts", t, vec![ColumnId::new(1)])
+        .unwrap();
+    let mut tx = e.begin();
+    tx.insert(
+        t,
+        Row::new(vec![Value::Int64(1), Value::text("hello world")]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    // Inject an I/O error right when `flush_all_for_close` installs its manifest edit after
+    // staging `.seg` files; `StagedSegmentCheckpoint`'s `DropBomb` must disarm cleanly instead of
+    // panicking during unwind/drop.
+    vfs.fail_syncs_matching("MANIFEST-");
+    let err = e
+        .close()
+        .expect_err("close with manifest creation failure must return Io error");
+    assert!(
+        matches!(err, rizzdb_core::Error::Io { .. }),
+        "expected Error::Io, got {err:?}"
+    );
+}
