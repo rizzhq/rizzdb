@@ -157,6 +157,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "nextest (slow tier)",
                 "nextest (rizzdb-query::fast column)",
                 "nextest (lsm-tiny smoke)",
+                "nextest (spill_oracle smoke)",
             ],
         )
         for _, cmd, _ in plan:
@@ -175,6 +176,9 @@ class CheckCloseoutTests(unittest.TestCase):
             "rizzdb-server::alloc_telemetry",
         ):
             self.assertIn(target, mod.PRE_NIGHTLY_LSM_TINY_FILTER)
+        spill_cmd, spill_env = plan[3][1], plan[3][2]
+        self.assertEqual(spill_env, {"RIZZDB_SEED_CAP": "1"})
+        self.assertEqual(spill_cmd[spill_cmd.index("-E") + 1], mod.PRE_NIGHTLY_SPILL_ORACLE_FILTER)
 
         dev_plan = mod.steps(pre_nightly=True, cargo_profile="dev")
         for _, cmd, _ in dev_plan:
@@ -274,6 +278,7 @@ class CheckCloseoutTests(unittest.TestCase):
         pn_build = mod.steps(pre_nightly=True, build_only=True)
         self.assertEqual(len(pn_build), 1)
         self.assertEqual(pn_build[0][0], "nextest (build pre-nightly archive)")
+        expected_targets = [a for t in mod.PRE_NIGHTLY_TARGETS for a in ("--test", t)]
         self.assertEqual(
             pn_build[0][1],
             [
@@ -281,6 +286,8 @@ class CheckCloseoutTests(unittest.TestCase):
                 "nextest",
                 "archive",
                 "--workspace",
+                "--lib",
+                *expected_targets,
                 "--cargo-profile",
                 "release-checked",
                 "--archive-file",
@@ -289,7 +296,7 @@ class CheckCloseoutTests(unittest.TestCase):
         )
 
         pn_run = mod.steps(pre_nightly=True, no_build=True)
-        self.assertEqual(len(pn_run), 3)
+        self.assertEqual(len(pn_run), 4)
         for _label, cmd, _env in pn_run:
             self.assertIn("--archive-file", cmd)
             self.assertEqual(cmd[cmd.index("--archive-file") + 1], mod.PRE_NIGHTLY_ARCHIVE)
@@ -298,6 +305,10 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(pn_run[2][2], {"RIZZDB_LSM_TINY": "1"})
         self.assertEqual(
             pn_run[2][1][pn_run[2][1].index("-E") + 1], mod.PRE_NIGHTLY_LSM_TINY_FILTER
+        )
+        self.assertEqual(pn_run[3][2], {"RIZZDB_SEED_CAP": "1"})
+        self.assertEqual(
+            pn_run[3][1][pn_run[3][1].index("-E") + 1], mod.PRE_NIGHTLY_SPILL_ORACLE_FILTER
         )
 
         err = io.StringIO()

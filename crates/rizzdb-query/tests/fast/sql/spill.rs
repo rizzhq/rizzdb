@@ -20,8 +20,30 @@ fn stream_under_pool(
     pool: &Arc<QueryMemoryPool>,
     sql: &str,
 ) -> (Vec<Vec<Value>>, u64, u64) {
+    stream_under_pool_mode(engine, pool, sql, true)
+}
+
+fn stream_under_pool_strict(
+    engine: &Engine,
+    pool: &Arc<QueryMemoryPool>,
+    sql: &str,
+) -> (Vec<Vec<Value>>, u64, u64) {
+    stream_under_pool_mode(engine, pool, sql, false)
+}
+
+fn stream_under_pool_mode(
+    engine: &Engine,
+    pool: &Arc<QueryMemoryPool>,
+    sql: &str,
+    use_free_allowance: bool,
+) -> (Vec<Vec<Value>>, u64, u64) {
     let prep = prepare_sql(sql).unwrap_or_else(|e| panic!("prepare failed for {sql}: {e}"));
-    let st = Arc::new(Statement::new().metered(Some(pool)));
+    let stmt = Statement::new().metered(Some(pool));
+    let st = Arc::new(if use_free_allowance {
+        stmt
+    } else {
+        stmt.without_free_allowance()
+    });
     let ro = engine.begin_read_only();
     let mut rows = Vec::new();
     let (res, prof) = capture(|| {
@@ -148,22 +170,22 @@ fn setup_join_tables(seed: u64, with_m: bool) -> (Arc<SimVfs>, Engine) {
         .expect("create join table");
     }
     let pad = "j".repeat(64);
-    let l_vals: Vec<String> = (0..4500_i64)
+    let l_vals: Vec<String> = (0..1600_i64)
         .map(|i| {
             let k = if i % 25 == 0 {
                 "NULL".to_owned()
             } else {
-                (i % 2500).to_string()
+                (i % 900).to_string()
             };
             format!("({i}, {k}, {}, 'L-{i:04}-{pad}')", i % 10)
         })
         .collect();
-    let r_vals: Vec<String> = (0..4500_i64)
+    let r_vals: Vec<String> = (0..1600_i64)
         .map(|i| {
             let k = if i % 29 == 0 {
                 "NULL".to_owned()
             } else {
-                ((i + 40) % 2600).to_string()
+                ((i + 40) % 950).to_string()
             };
             format!("({i}, {k}, {}, 'R-{i:04}-{pad}')", i % 10)
         })
@@ -171,8 +193,8 @@ fn setup_join_tables(seed: u64, with_m: bool) -> (Arc<SimVfs>, Engine) {
     insert_chunked(&engine, "l", &l_vals);
     insert_chunked(&engine, "r", &r_vals);
     if with_m {
-        let m_vals: Vec<String> = (0..4500_i64)
-            .map(|i| format!("({i}, {}, {}, 'M-{i:04}-{pad}')", i % 2400, i % 10))
+        let m_vals: Vec<String> = (0..1600_i64)
+            .map(|i| format!("({i}, {}, {}, 'M-{i:04}-{pad}')", i % 850, i % 10))
             .collect();
         insert_chunked(&engine, "m", &m_vals);
     }
@@ -445,7 +467,7 @@ fn aggregate_spills_skewed_single_group_sorted_fallback() {
 #[test]
 fn hash_join_spills_inner_and_left() {
     let (vfs, engine) = setup_join_tables(4907, false);
-    let pool = QueryMemoryPool::new(256 * 1024);
+    let pool = QueryMemoryPool::new(128 * 1024);
     for sql in [
         "SELECT l.id, r.id, l.pad, r.pad FROM l INNER JOIN r ON l.k = r.k AND l.score <= r.score",
         "SELECT l.id, r.id, r.pad FROM l LEFT JOIN r ON l.k = r.k AND l.score = r.score",
@@ -454,7 +476,7 @@ fn hash_join_spills_inner_and_left() {
         "SELECT l.id, r.id, r.pad FROM l INNER JOIN r ON l.k = r.k + 1",
     ] {
         let mut expected = query_rows(&engine, sql);
-        let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+        let (mut got, spill_bytes, spill_files) = stream_under_pool_strict(&engine, &pool, sql);
         sort_rows_canonical(&mut expected);
         sort_rows_canonical(&mut got);
         assert_eq!(got, expected, "mismatch on {sql}");
@@ -469,14 +491,14 @@ fn hash_join_spills_inner_and_left() {
 #[test]
 fn hash_join_spills_semi_anti_and_three_way() {
     let (vfs, engine) = setup_join_tables(4908, true);
-    let pool = QueryMemoryPool::new(256 * 1024);
+    let pool = QueryMemoryPool::new(128 * 1024);
     for sql in [
         "SELECT l.id, l.pad FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND r.score >= l.score)",
         "SELECT l.id, l.pad FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k AND r.score = l.score)",
         "SELECT l.id, r.id, m.id FROM l JOIN r ON l.k = r.k JOIN m ON r.k = m.k WHERE l.score = 3",
     ] {
         let mut expected = query_rows(&engine, sql);
-        let (mut got, spill_bytes, spill_files) = stream_under_pool(&engine, &pool, sql);
+        let (mut got, spill_bytes, spill_files) = stream_under_pool_strict(&engine, &pool, sql);
         sort_rows_canonical(&mut expected);
         sort_rows_canonical(&mut got);
         assert_eq!(got, expected, "mismatch on {sql}");
@@ -500,7 +522,7 @@ fn hash_join_spills_skewed_single_key_bnl() {
         .unwrap();
     }
     let pad = "j".repeat(64);
-    let sk_l_vals: Vec<String> = (0..4500_i64)
+    let sk_l_vals: Vec<String> = (0..1600_i64)
         .map(|i| {
             let k = if i < 25 {
                 "42".to_owned()
@@ -514,13 +536,13 @@ fn hash_join_spills_skewed_single_key_bnl() {
             format!("({i}, {k}, {}, 'SL-{i:04}-{pad}')", i % 5)
         })
         .collect();
-    let sk_r_vals: Vec<String> = (0..4500_i64)
+    let sk_r_vals: Vec<String> = (0..1600_i64)
         .map(|i| format!("({i}, 42, {}, 'SR-{i:04}-{pad}')", i % 7))
         .collect();
     insert_chunked(&engine, "sk_l", &sk_l_vals);
     insert_chunked(&engine, "sk_r", &sk_r_vals);
 
-    let pool = QueryMemoryPool::new(256 * 1024);
+    let pool = QueryMemoryPool::new(128 * 1024);
     for sql in [
         "SELECT sk_l.id, sk_r.id, sk_l.pad, sk_r.pad FROM sk_l INNER JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v WHERE sk_l.id < 40",
         "SELECT sk_l.id, sk_r.id, sk_r.pad FROM sk_l LEFT JOIN sk_r ON sk_l.k = sk_r.k AND sk_l.v = sk_r.v WHERE sk_l.id < 40",
@@ -530,7 +552,7 @@ fn hash_join_spills_skewed_single_key_bnl() {
         "SELECT sk_l.id, sk_l.pad FROM sk_l WHERE sk_l.id < 40 AND NOT EXISTS (SELECT 1 FROM sk_r WHERE sk_r.k = sk_l.k AND sk_r.v = sk_l.v AND LENGTH(sk_r.pad) = LENGTH(sk_l.pad))",
     ] {
         let mut expected = query_rows(&engine, sql);
-        let (mut got, spill_bytes, _) = stream_under_pool(&engine, &pool, sql);
+        let (mut got, spill_bytes, _) = stream_under_pool_strict(&engine, &pool, sql);
         sort_rows_canonical(&mut expected);
         sort_rows_canonical(&mut got);
         assert_eq!(got, expected, "skewed join mismatch on {sql}");

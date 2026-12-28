@@ -195,6 +195,69 @@ class Campaign(unittest.TestCase):
         self.assertEqual(summary[4], "BUILD FAILED: cargo build stub (exit 101)")
         self.assertEqual(list(self.out.glob("run-*.txt")), [])
 
+    def test_build_only_and_no_build_split(self):
+        stub(self.target / "release-checked" / "rizzdb-experiment", "echo ran\n")
+        env = {
+            "CRASH_CAMPAIGN_SEEDS": "1",
+            "CRASH_CAMPAIGN_TIMEOUT": "30",
+            "CARGO_TARGET_DIR": str(self.target),
+        }
+        out, err = io.StringIO(), io.StringIO()
+        build_calls = []
+        with (
+            mock.patch.object(cc, "build", lambda target: (build_calls.append(target) or 0, "ok")),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = cc.main(["--build-only", "7", str(self.out)], env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(build_calls), 1)
+        self.assertEqual(list(self.out.glob("run-*.txt")), [])
+
+        out2, err2 = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                cc,
+                "build",
+                lambda target: (_ for _ in ()).throw(AssertionError("should not build")),
+            ),
+            redirect_stdout(out2),
+            redirect_stderr(err2),
+        ):
+            rc2 = cc.main(["--no-build", "--jobs", "3", "7", str(self.out)], env)
+        self.assertEqual(rc2, 0, err2.getvalue())
+        self.assertEqual(len(list(self.out.glob("run-*.txt"))), 6)
+
+        # Mutually exclusive flags fail with exit 2.
+        out3, err3 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out3), redirect_stderr(err3):
+            rc3 = cc.main(["--build-only", "--no-build", "7", str(self.out)], env)
+        self.assertEqual(rc3, 2)
+        self.assertIn("mutually exclusive", err3.getvalue())
+
+    def test_detect_fast_linker_env(self):
+        added, name = cc.detect_fast_linker_env(
+            {},
+            sys_platform="linux",
+            machine="x86_64",
+            which=lambda x: "/usr/bin/mold" if x == "mold" else None,
+        )
+        self.assertEqual(name, "mold")
+        self.assertEqual(
+            added,
+            {cc.LINUX_X86_RUSTFLAGS_VAR: "-C link-arg=-fuse-ld=mold"},
+        )
+        # Respect caller RUSTFLAGS / target rustflags.
+        self.assertEqual(
+            cc.detect_fast_linker_env(
+                {"RUSTFLAGS": "-C target-cpu=native"},
+                sys_platform="linux",
+                machine="x86_64",
+                which=lambda x: "/usr/bin/mold",
+            ),
+            ({}, None),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

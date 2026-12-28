@@ -44,6 +44,11 @@ XTASK_BIN = "target/debug/xtask.exe" if os.name == "nt" else "target/debug/xtask
 
 Step = tuple[str, list[str], dict[str, str]]
 
+
+def _cmd(text: str) -> list[str]:
+    return text.split()
+
+
 # Crates depending (directly or transitively, dev-dependencies included) on `rizzdb-store`, the
 # sole reader of `RIZZDB_STORAGE` and `RIZZDB_LSM_TINY`; nextest derives the set from the graph.
 STORAGE_FILTER = "rdeps(rizzdb-store)"
@@ -54,13 +59,16 @@ PRE_NIGHTLY_LSM_TINY_FILTER = (
     " | binary_id(rizzdb-bench::drift_oracle)"
     " | binary_id(rizzdb-server::alloc_telemetry)"
 )
+PRE_NIGHTLY_SPILL_ORACLE_FILTER = (
+    "binary_id(rizzdb-query::diff)"
+    " & test(=spill_oracle::spill_equivalence_matches_in_memory_and_leaks_zero_resources)"
+)
+PRE_NIGHTLY_TARGETS = tuple(
+    _cmd("slow fast suite block_charge column_scan drift_oracle alloc_telemetry diff")
+)
 DIFFERENTIAL_CRATES = ("rizzdb-bench", "rizzdb-lsm", "rizzdb-query", "rizzdb-store", "rizzdb-txn")
 DIFFERENTIALS_ARCHIVE = "target/differentials-tests.tar.zst"
 PRE_NIGHTLY_ARCHIVE = "target/pre-nightly-tests.tar.zst"
-
-
-def _cmd(text: str) -> list[str]:
-    return text.split()
 
 
 LOOM_CRATES = tuple(_cmd("rizzdb-core rizzdb-log rizzdb-store rizzdb-txn rizzdb-lsm rizzdb-index"))
@@ -236,29 +244,26 @@ def pre_nightly_steps(
     profile = cargo_profile or STORAGE_PROFILE
     archive = archive_file or PRE_NIGHTLY_ARCHIVE
     if build_only:
-        cmd = [
-            *["cargo", "nextest", "archive", "--workspace", "--cargo-profile"],
-            profile,
-            "--archive-file",
-            archive,
-        ]
+        targets = [a for t in PRE_NIGHTLY_TARGETS for a in ("--test", t)]
+        cmd = [*_cmd("cargo nextest archive --workspace --lib"), *targets]
+        cmd += ["--cargo-profile", profile, "--archive-file", archive]
         return [("nextest (build pre-nightly archive)", cmd, {})]
     if no_build or archive_file:
-        base = [
-            *["cargo", "nextest", "run", "--archive-file"],
-            archive,
-            *["--workspace-remap", ".", "--no-fail-fast"],
-        ]
+        base = [*_cmd("cargo nextest run --archive-file"), archive]
+        base += _cmd("--workspace-remap . --no-fail-fast")
         suffix = ", no-build"
-        slow_cmd, col_cmd, tiny_cmd = (
+        slow_cmd, col_cmd = (
             [*base, "-E", PRE_NIGHTLY_SLOW_FILTER],
             [*base, "-E", "binary_id(rizzdb-query::fast)"],
+        )
+        tiny_cmd, spill_cmd = (
             [*base, "-E", PRE_NIGHTLY_LSM_TINY_FILTER],
+            [*base, "-E", PRE_NIGHTLY_SPILL_ORACLE_FILTER],
         )
     else:
-        # All three passes select `--workspace` so Cargo keeps one unified `release-checked` graph.
+        # All passes select `--workspace` so Cargo keeps one unified `release-checked` graph.
         base = [
-            *["cargo", "nextest", "run", "--cargo-profile"],
+            *_cmd("cargo nextest run --cargo-profile"),
             profile,
             "--no-fail-fast",
             "--workspace",
@@ -266,15 +271,14 @@ def pre_nightly_steps(
         suffix = ""
         slow_cmd = [*base, "-E", PRE_NIGHTLY_SLOW_FILTER]
         col_cmd = [*base, "--test", "fast", "-E", "binary_id(rizzdb-query::fast)"]
-        tiny_cmd = [
-            *base,
-            *["--test", "fast", "--test", "drift_oracle", "--test", "alloc_telemetry", "-E"],
-            PRE_NIGHTLY_LSM_TINY_FILTER,
-        ]
+        tiny_flags = _cmd("--test fast --test drift_oracle --test alloc_telemetry -E")
+        tiny_cmd = [*base, *tiny_flags, PRE_NIGHTLY_LSM_TINY_FILTER]
+        spill_cmd = [*base, "--test", "diff", "-E", PRE_NIGHTLY_SPILL_ORACLE_FILTER]
     return [
         (f"nextest (slow tier{suffix})", slow_cmd, {}),
         (f"nextest (rizzdb-query::fast column{suffix})", col_cmd, {"RIZZDB_STORAGE": "column"}),
         (f"nextest (lsm-tiny smoke{suffix})", tiny_cmd, {"RIZZDB_LSM_TINY": "1"}),
+        (f"nextest (spill_oracle smoke{suffix})", spill_cmd, {"RIZZDB_SEED_CAP": "1"}),
     ]
 
 
@@ -692,16 +696,11 @@ def main(argv: list[str] | None = None) -> int:
     ):
         mode.add_argument(flag, action="store_true", help=help_text)
     build_split = parser.add_mutually_exclusive_group()
-    build_split.add_argument(
-        "--build-only",
-        action="store_true",
-        help="with --pre-push, --differentials, or --pre-nightly: build/lint without running tests",
-    )
-    build_split.add_argument(
-        "--no-build",
-        action="store_true",
-        help="with --pre-push, --differentials, or --pre-nightly: run tests reusing prebuilt outputs",
-    )
+    for flag, help_text in (
+        ("--build-only", "build/lint only (with --pre-push/--differentials/--pre-nightly)"),
+        ("--no-build", "run prebuilt tests (with --pre-push/--differentials/--pre-nightly)"),
+    ):
+        build_split.add_argument(flag, action="store_true", help=help_text)
     parser.add_argument(
         "--cargo-profile",
         metavar="PROFILE",

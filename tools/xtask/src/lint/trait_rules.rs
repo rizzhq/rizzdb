@@ -169,7 +169,10 @@ pub(super) const DISALLOWED_ALLOW_FILES: &[(&str, &str)] = &[
         "crates/rizzdb-log/src/vfs.rs",
         "StdVfs OS filesystem and entropy seam",
     ),
-    ("crates/rizzdb-log/src/sim.rs", "measurement-only timing"),
+    (
+        "crates/rizzdb-log/src/sim/mod.rs",
+        "measurement-only timing",
+    ),
     (
         "crates/rizzdb-log/src/wal/writer.rs",
         "WAL sync timing measurement",
@@ -467,7 +470,7 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
         ],
         enrolled: &[
             ("crates/rizzdb-log/src/vfs.rs", "StdVfs"),
-            ("crates/rizzdb-log/src/sim.rs", "SimVfs"),
+            ("crates/rizzdb-log/src/sim/mod.rs", "SimVfs"),
             ("crates/rizzdb-log/src/vfs.rs", "ReadOnlyOverlayVfs"),
             ("crates/rizzdb-store/src/checked_vfs.rs", "CheckedVfs"),
             ("crates/rizzdb-log/src/testing/mem_vfs.rs", "LoomVfs"),

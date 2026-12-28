@@ -37,19 +37,21 @@ pub struct SpillScale {
     pub blob_bytes: usize,
     pub tight_pool_bytes: usize,
     pub query_count: usize,
+    pub use_free_allowance: bool,
 }
 
 #[allow(dead_code)]
 impl SpillScale {
-    /// Fast deterministic CI smoke (`< 2 s` debug per storage) that still spills every operator
-    /// family.
+    /// Fast deterministic CI smoke (`< 2 s` debug per storage) that disables the 256 KiB free
+    /// allowance so smaller datasets still spill every operator family with zero coverage loss.
     pub const SMOKE: Self = Self {
-        main_rows: 480,
-        right_rows: 280,
-        third_rows: 80,
-        blob_bytes: 640,
-        tight_pool_bytes: 256 * 1024,
+        main_rows: 220,
+        right_rows: 130,
+        third_rows: 48,
+        blob_bytes: 512,
+        tight_pool_bytes: 128 * 1024,
         query_count: 15,
+        use_free_allowance: false,
     };
 
     /// Deeper differential sweep for `tests/diff/` and `[profile.differentials]`.
@@ -60,6 +62,7 @@ impl SpillScale {
         blob_bytes: 320,
         tight_pool_bytes: 448 * 1024,
         query_count: 26,
+        use_free_allowance: true,
     };
 }
 
@@ -125,9 +128,24 @@ fn assert_no_leaks(
 }
 
 fn stream_query(engine: &Engine, pool: &Arc<QueryMemoryPool>, sql: &str, seed: u64) -> ExecOutcome {
+    stream_query_mode(engine, pool, sql, seed, true)
+}
+
+fn stream_query_mode(
+    engine: &Engine,
+    pool: &Arc<QueryMemoryPool>,
+    sql: &str,
+    seed: u64,
+    use_free_allowance: bool,
+) -> ExecOutcome {
     let prep =
         prepare_sql(sql).unwrap_or_else(|e| panic!("seed={seed}: prepare failed for `{sql}`: {e}"));
-    let st = Arc::new(Statement::new().metered(Some(pool)));
+    let stmt = Statement::new().metered(Some(pool));
+    let st = Arc::new(if use_free_allowance {
+        stmt
+    } else {
+        stmt.without_free_allowance()
+    });
     let ro = engine.begin_read_only();
     let mut rows = Vec::new();
     let (res, prof) = capture(|| {
@@ -761,14 +779,19 @@ fn verify_cancel_and_error_cleanup(
     generous_pool: &Arc<QueryMemoryPool>,
     tight_pool: &Arc<QueryMemoryPool>,
     seed: u64,
+    use_free_allowance: bool,
 ) {
+    let make_stmt = |pool: &Arc<QueryMemoryPool>| {
+        let s = Statement::new().metered(Some(pool));
+        if use_free_allowance {
+            s
+        } else {
+            s.without_free_allowance()
+        }
+    };
     // 1. Mid-stream cancellation of a spilling sort releases all MemoryManager bytes and spill files.
     let cancel = Arc::new(AtomicBool::new(false));
-    let st = Arc::new(
-        Statement::new()
-            .metered(Some(tight_pool))
-            .with_cancel_flag(cancel.clone()),
-    );
+    let st = Arc::new(make_stmt(tight_pool).with_cancel_flag(cancel.clone()));
     let prep = prepare_sql("SELECT id, body, raw FROM t_main ORDER BY body DESC, id ASC").unwrap();
     let ro = engine.begin_read_only();
     let err = st
@@ -789,7 +812,7 @@ fn verify_cancel_and_error_cleanup(
     assert_no_leaks(vfs, engine, tight_pool, seed, "cancelled spilling sort");
 
     // 2. Runtime error (division by zero) during a spilling ORDER BY / JOIN cleans up cleanly.
-    let st_err = Arc::new(Statement::new().metered(Some(tight_pool)));
+    let st_err = Arc::new(make_stmt(tight_pool));
     let err_prep = prepare_sql(
         "SELECT l.id, 1 / (l.id - l.id), l.body, r.payload FROM t_main l INNER JOIN t_right r ON l.grp = r.k ORDER BY l.body DESC",
     )
@@ -806,7 +829,7 @@ fn verify_cancel_and_error_cleanup(
     // 3. Live Reservation retention: while consuming an in-memory window stream, `generous_pool.used()`
     //    must remain > 0 across batches (proving `PartitionOut::InMem` retains its `Reservation`
     //    until the iterator finishes) and drop to 0 once the stream completes.
-    let st_live = Arc::new(Statement::new().metered(Some(generous_pool)));
+    let st_live = Arc::new(make_stmt(generous_pool));
     let win_prep = prepare_sql(
         "SELECT id, body, SUM(amt) OVER (ORDER BY body DESC NULLS LAST, id ASC) FROM t_main",
     )
@@ -848,7 +871,13 @@ pub fn run_spill_equivalence_seed(seed: u64, storage: RowStorage, scale: SpillSc
     let mut spilled_families = std::collections::BTreeSet::new();
 
     for q in &queries {
-        let mut gen_out = stream_query(&engine, &generous_pool, &q.sql, seed);
+        let mut gen_out = stream_query_mode(
+            &engine,
+            &generous_pool,
+            &q.sql,
+            seed,
+            scale.use_free_allowance,
+        );
         assert_eq!(
             gen_out.spill_bytes, 0,
             "seed={seed} ({storage:?}): generous 256 MiB pool unexpectedly spilled on `{}`",
@@ -856,7 +885,8 @@ pub fn run_spill_equivalence_seed(seed: u64, storage: RowStorage, scale: SpillSc
         );
         assert_no_leaks(&vfs, &engine, &generous_pool, seed, &q.sql);
 
-        let mut tight_out = stream_query(&engine, &tight_pool, &q.sql, seed);
+        let mut tight_out =
+            stream_query_mode(&engine, &tight_pool, &q.sql, seed, scale.use_free_allowance);
         assert_no_leaks(&vfs, &engine, &tight_pool, seed, &q.sql);
 
         assert_results_equal(
@@ -891,7 +921,14 @@ pub fn run_spill_equivalence_seed(seed: u64, storage: RowStorage, scale: SpillSc
         );
     }
 
-    verify_cancel_and_error_cleanup(&vfs, &engine, &generous_pool, &tight_pool, seed);
+    verify_cancel_and_error_cleanup(
+        &vfs,
+        &engine,
+        &generous_pool,
+        &tight_pool,
+        seed,
+        scale.use_free_allowance,
+    );
 }
 
 /// Verifies `PreAggJoin` soft-reserve fallback (both `should_use` upfront rejection and `try_run`
