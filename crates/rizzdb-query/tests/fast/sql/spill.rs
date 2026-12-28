@@ -3941,3 +3941,195 @@ fn auxiliary_collection_metering_zero_drift_and_tight_budget() {
         "sh_pool leaked after shadowed index scan"
     );
 }
+
+fn run_volatile_join_spill_and_srf_dedup(mode: rizzdb_txn::RowStorage) {
+    let vfs = Arc::new(SimVfs::new(0x3917));
+    let engine = Engine::create(
+        vfs.clone(),
+        EngineConfig {
+            row_storage: mode,
+            ..Default::default()
+        },
+    )
+    .expect("create engine");
+
+    execute_sql(
+        &engine,
+        "CREATE TABLE vj_a (id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)",
+    )
+    .expect("create vj_a");
+    execute_sql(
+        &engine,
+        "CREATE TABLE vj_b (id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)",
+    )
+    .expect("create vj_b");
+    let pad = "v".repeat(600);
+    let a_vals: Vec<String> = (1..=300)
+        .map(|i| format!("({i}, {}, 'a{i:03}-{pad}')", i % 75))
+        .collect();
+    let b_vals: Vec<String> = (1..=300)
+        .map(|i| format!("({i}, {}, 'b{i:03}-{pad}')", i % 75))
+        .collect();
+    insert_chunked(&engine, "vj_a", &a_vals);
+    insert_chunked(&engine, "vj_b", &b_vals);
+    execute_sql(&engine, "CREATE SEQUENCE vj_seq_b").expect("seq b");
+    execute_sql(&engine, "CREATE SEQUENCE vj_seq_a").expect("seq a");
+    execute_sql(&engine, "CREATE SEQUENCE vj_seq_srf").expect("seq srf");
+
+    let stream_strict = |pool: &Arc<QueryMemoryPool>, sql: &str| -> (Vec<Vec<Value>>, u64) {
+        let prep = prepare_sql(sql).expect("prepare");
+        let st = Arc::new(
+            Statement::new()
+                .metered(Some(pool))
+                .without_free_allowance(),
+        );
+        let ro = engine.begin_read_only();
+        let mut rows = Vec::new();
+        let (res, prof) = capture(|| {
+            st.run(&ro, || {
+                prep.stream_query(&ro, &[], |item| {
+                    if let StreamItem::Batch(b) = item {
+                        for i in 0..b.len() {
+                            rows.push(b.columns().iter().map(|c| c.get(i)).collect());
+                        }
+                    }
+                    Ok(())
+                })
+            })
+        });
+        drop(ro);
+        res.unwrap_or_else(|e| panic!("stream failed for {sql}: {e}"));
+        assert_eq!(pool.used(), 0, "pool leaked bytes on {sql}");
+        (rows, prof.counter(Counter::SpillBytes))
+    };
+
+    // 1. Volatile build leaf: exact `nextval` count (300) and exact row parity across
+    //    unlimited memory, generous 256 MiB pool (must stay in-memory with 0 spill), and
+    //    tight 160 KiB pool (must hybrid-spill in a single pass with zero re-execution).
+    let build_vol_sql = "SELECT a.id, b.seq_val \
+                         FROM vj_a a \
+                         JOIN (SELECT id, k, pad, nextval('vj_seq_b') AS seq_val FROM vj_b) b \
+                           ON a.k = b.k \
+                         ORDER BY a.id, b.seq_val";
+    execute_sql(&engine, "SELECT setval('vj_seq_b', 1, false)").expect("reset seq b");
+    let expected_build = query_rows(&engine, build_vol_sql);
+    let next_after_unlim = query_rows(&engine, "SELECT nextval('vj_seq_b')");
+    assert_eq!(
+        next_after_unlim,
+        vec![vec![Value::Int64(301)]],
+        "unlimited volatile build leaf must advance sequence strictly 300 times"
+    );
+
+    let generous = QueryMemoryPool::new(256 * 1024 * 1024);
+    execute_sql(&engine, "SELECT setval('vj_seq_b', 1, false)").expect("reset seq b");
+    let (gen_rows, gen_spill) = stream_strict(&generous, build_vol_sql);
+    assert_eq!(
+        gen_spill, 0,
+        "generous pool must stay in-memory with 0 spill"
+    );
+    assert_eq!(gen_rows, expected_build);
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('vj_seq_b')"),
+        vec![vec![Value::Int64(301)]],
+        "generous volatile build leaf must advance sequence strictly 300 times"
+    );
+
+    let tight = QueryMemoryPool::new(160 * 1024);
+    execute_sql(&engine, "SELECT setval('vj_seq_b', 1, false)").expect("reset seq b");
+    let (spilled_rows, spill_bytes) = stream_strict(&tight, build_vol_sql);
+    assert!(
+        spill_bytes > 0,
+        "tight 160 KiB pool must force hybrid Grace hash spill"
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('vj_seq_b')"),
+        vec![vec![Value::Int64(301)]],
+        "spilled volatile build leaf must advance sequence strictly once (300), never 2x/3x"
+    );
+    assert_eq!(spilled_rows, expected_build);
+
+    // 2. Volatile probe leaf: exact `nextval` count (300) and row parity under forced spill.
+    let probe_vol_sql = "SELECT a.seq_val, b.id \
+                         FROM (SELECT id, k, pad, nextval('vj_seq_a') AS seq_val FROM vj_a) a \
+                         JOIN vj_b b ON a.k = b.k \
+                         ORDER BY a.seq_val, b.id";
+    execute_sql(&engine, "SELECT setval('vj_seq_a', 1, false)").expect("reset seq a");
+    let expected_probe = query_rows(&engine, probe_vol_sql);
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('vj_seq_a')"),
+        vec![vec![Value::Int64(301)]]
+    );
+
+    execute_sql(&engine, "SELECT setval('vj_seq_a', 1, false)").expect("reset seq a");
+    let (spilled_probe, probe_spill_bytes) = stream_strict(&tight, probe_vol_sql);
+    assert!(
+        probe_spill_bytes > 0,
+        "tight 160 KiB pool must spill volatile-probe join"
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('vj_seq_a')"),
+        vec![vec![Value::Int64(301)]],
+        "spilled volatile probe leaf must advance sequence strictly once (300)"
+    );
+    assert_eq!(spilled_probe, expected_probe);
+
+    // 3. Identical-looking SRFs with volatile arguments must not be deduplicated in ProjectSet.
+    execute_sql(&engine, "SELECT setval('vj_seq_srf', 1, false)").expect("reset srf seq");
+    let srf_rows = query_rows(
+        &engine,
+        "SELECT generate_series(1, nextval('vj_seq_srf')), \
+                generate_series(1, nextval('vj_seq_srf'))",
+    );
+    assert_eq!(
+        srf_rows,
+        vec![
+            vec![Value::Int64(1), Value::Int64(1)],
+            vec![Value::Null, Value::Int64(2)],
+        ],
+        "volatile SRF arguments must evaluate independently instead of being deduplicated"
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT nextval('vj_seq_srf')"),
+        vec![vec![Value::Int64(3)]]
+    );
+
+    // 4. Unified `rizzdb_sql::VOLATILE_FUNC_NAMES` / `is_volatile_func` covers all volatile
+    //    functions (including `clock_timestamp` and `timeofday`), and `random()`/`gen_random_uuid()`
+    //    execute cleanly across aggregate spill and `ORDER BY ... LIMIT` paths.
+    for name in [
+        "nextval",
+        "setval",
+        "currval",
+        "lastval",
+        "random",
+        "gen_random_uuid",
+        "clock_timestamp",
+        "timeofday",
+    ] {
+        assert!(
+            rizzdb_sql::is_volatile_func(name),
+            "expected {name} to be classified volatile"
+        );
+    }
+    let (agg_ct, _) = stream_strict(
+        &tight,
+        "SELECT k, COUNT(gen_random_uuid()) FROM vj_a GROUP BY k",
+    );
+    assert_eq!(agg_ct.len(), 75);
+    let topn_uuid = query_rows(
+        &engine,
+        "SELECT id, gen_random_uuid() FROM vj_a ORDER BY id LIMIT 5",
+    );
+    assert_eq!(topn_uuid.len(), 5);
+    assert_no_query_spill_files(&vfs, "volatile_join_spill_and_srf_dedup");
+}
+
+#[test]
+fn volatile_join_spill_and_srf_dedup_evaluate_strictly_once_row() {
+    run_volatile_join_spill_and_srf_dedup(rizzdb_txn::RowStorage::Lsm);
+}
+
+#[test]
+fn volatile_join_spill_and_srf_dedup_evaluate_strictly_once_column() {
+    run_volatile_join_spill_and_srf_dedup(rizzdb_txn::RowStorage::Column);
+}

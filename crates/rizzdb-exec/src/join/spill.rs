@@ -517,6 +517,168 @@ pub(super) fn bit_set(bits: &mut [u8], idx: usize) {
     bits[idx >> 3] |= 1u8 << (idx & 7);
 }
 
+enum BuildAttempt<'a> {
+    InMemory(Box<Hashed>),
+    Spill {
+        buffered: Vec<ResultBatch>,
+        remaining: Box<crate::select::Rows<'a>>,
+    },
+    /// Non-volatile complex build child hit `MemoryBudgetExceeded` while buffered batches held RAM;
+    /// caller drops all reservations and opens a fresh direct-to-spill scan.
+    RestartSpill,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_build_in_memory_or_handoff<'a>(
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+    build_leaf_ref: &'a Leaf,
+    build_types: &[DataType],
+    build_key_pos: &[JoinKey],
+    kind: JoinKind,
+    build_volatile: bool,
+    held: &mut Reservation<'a>,
+) -> Result<BuildAttempt<'a>> {
+    let initial_rem = env.rc.remaining_bytes();
+    let mut rows = build_leaf_ref.plan().rows(env, storage)?;
+    let mut buffered: Vec<ResultBatch> = Vec::new();
+    let mut max_batch_bytes = 0usize;
+    let mut need_spill = false;
+    {
+        let _spec = rizzdb_core::ctx::SpeculativeGuard::new(env.rc);
+        loop {
+            let next = match rows.next() {
+                Some(Ok(rb)) => rb,
+                Some(Err(Error::MemoryBudgetExceeded { .. })) if !build_volatile => {
+                    return Ok(BuildAttempt::RestartSpill);
+                }
+                Some(Err(e)) => return Err(e),
+                None => break,
+            };
+            if next.is_empty() {
+                continue;
+            }
+            let bytes = columns_bytes(next.columns(), next.len());
+            max_batch_bytes = max_batch_bytes.max(bytes);
+            if !held.try_grow(bytes)? {
+                buffered.push(next);
+                need_spill = true;
+                break;
+            }
+            buffered.push(next);
+            let headroom = if build_volatile {
+                max_batch_bytes
+                    .saturating_mul(2)
+                    .max(env.rc.scan_batch_headroom().saturating_mul(2))
+                    .saturating_add(16 * 1024)
+            } else {
+                max_batch_bytes
+                    .max(env.rc.scan_batch_headroom())
+                    .saturating_add(8192)
+            };
+            let volatile_half_cap =
+                build_volatile && initial_rem.is_some_and(|init| held.bytes() > init / 2);
+            if volatile_half_cap || env.rc.remaining_bytes().is_some_and(|rem| rem < headroom) {
+                need_spill = true;
+                break;
+            }
+        }
+    }
+    if need_spill {
+        return Ok(BuildAttempt::Spill {
+            buffered,
+            remaining: Box::new(rows),
+        });
+    }
+    let (cols, len) = concat(buffered, build_types);
+    let build = match Build::try_new_or_cols(&env, cols, len, build_key_pos, held)? {
+        std::result::Result::Ok(b) => b,
+        std::result::Result::Err(cols) => {
+            let buffered = if len > 0 {
+                vec![ResultBatch::new(cols)]
+            } else {
+                Vec::new()
+            };
+            return Ok(BuildAttempt::Spill {
+                buffered,
+                remaining: Box::new(rows),
+            });
+        }
+    };
+    if build.len == 0 && matches!(kind, JoinKind::Inner | JoinKind::Semi) {
+        let hashed = Hashed::new(build, false, kind, held)?;
+        return Ok(BuildAttempt::InMemory(Box::new(hashed)));
+    }
+    let hashed = match Hashed::try_new_or_build(build, false, kind, held)? {
+        std::result::Result::Ok(h) => h,
+        std::result::Result::Err(b) => {
+            let buffered = if b.len > 0 {
+                vec![ResultBatch::new(b.cols)]
+            } else {
+                Vec::new()
+            };
+            return Ok(BuildAttempt::Spill {
+                buffered,
+                remaining: Box::new(rows),
+            });
+        }
+    };
+    if has_probe_headroom(env.rc, crate::spill::ProbeSource::UpstreamScan) {
+        return Ok(BuildAttempt::InMemory(Box::new(hashed)));
+    }
+    let len = hashed.build.len;
+    let buffered = if len > 0 {
+        vec![ResultBatch::new(hashed.build.cols)]
+    } else {
+        Vec::new()
+    };
+    Ok(BuildAttempt::Spill {
+        buffered,
+        remaining: Box::new(rows),
+    })
+}
+
+fn append_batch_to_single_spill(
+    sf: &mut rizzdb_txn::SpillFile,
+    batch: &ResultBatch,
+    rc: &dyn rizzdb_core::ctx::Resources,
+) -> Result<()> {
+    rc.check_cancel()?;
+    for i in 0..batch.len() {
+        let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
+        sf.append_row(&row)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn partition_build_batch(
+    batch: &ResultBatch,
+    build_key_pos: &[JoinKey],
+    env: &Env<'_>,
+    keep_right: bool,
+    null_build: &mut rizzdb_txn::SpillFile,
+    build_parts: &mut [rizzdb_txn::SpillFile],
+    key_buf: &mut Vec<Value>,
+) -> Result<()> {
+    env.rc.check_cancel()?;
+    let pcount = build_parts.len();
+    let key_cols = eval_join_keys(build_key_pos, batch, env)?;
+    let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
+    for i in 0..batch.len() {
+        let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
+        if !extract_batch_key_non_null(&key_refs, i, key_buf) {
+            if keep_right {
+                null_build.append_row(&row)?;
+            }
+            continue;
+        }
+        let p = crate::spill::partition_of(key_buf, 0, pcount);
+        build_parts[p].append_row(&row)?;
+    }
+    Ok(())
+}
+
 impl<'a> GraceJoinStep<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -529,60 +691,53 @@ impl<'a> GraceJoinStep<'a> {
         build_key_pos: Vec<JoinKey>,
         step: Step,
     ) -> Result<Self> {
-        // First try keeping this step's build side in memory (e.g. a small dimension table
-        // joined after an earlier large spilled join).
+        let build_volatile = build_leaf_ref.plan().calls(rizzdb_sql::VOLATILE_FUNC_NAMES);
+        // Single-pass hybrid build (ADR-0080): try keeping this step's build side in memory using
+        // one iterator; if memory or probe headroom runs out, flush the already-read batches to
+        // spill partitions, free the reservation, and drain the exact same iterator without ever
+        // re-executing volatile build leaves.
         let mut held = Reservation::new(env.rc);
-        let in_mem_build: Result<Option<Hashed>> = {
-            let _spec = rizzdb_core::ctx::SpeculativeGuard::new(env.rc);
-            (|| -> Result<Option<Hashed>> {
-                let Some(build) = try_build_leaf(
-                    env,
-                    storage,
-                    build_leaf_ref,
-                    &build_key_pos,
-                    None,
-                    &mut held,
-                )?
-                else {
-                    return Ok(None);
-                };
-                if build.len == 0 && matches!(step.kind, JoinKind::Inner | JoinKind::Semi) {
-                    let hashed = Hashed::new(build, false, step.kind, &mut held)?;
-                    return Ok(Some(hashed));
+        let (buffered_build, remaining_build): (Vec<ResultBatch>, Option<crate::select::Rows<'a>>) =
+            match try_build_in_memory_or_handoff(
+                env,
+                storage,
+                build_leaf_ref,
+                &build_types,
+                &build_key_pos,
+                step.kind,
+                build_volatile,
+                &mut held,
+            )? {
+                BuildAttempt::InMemory(hashed) => {
+                    let hashed = *hashed;
+                    let empty_inner = hashed.build.len == 0
+                        && matches!(step.kind, JoinKind::Inner | JoinKind::Semi);
+                    return Ok(Self::InMemory(Box::new(InMemoryJoinStep {
+                        env,
+                        step,
+                        probe_types,
+                        hashed,
+                        _held: held,
+                        probe: if empty_inner {
+                            Box::new(std::iter::empty())
+                        } else {
+                            probe_iter
+                        },
+                        cur_batch: None,
+                        probe_done: empty_inner,
+                        unmatched_cursor: 0,
+                    })));
                 }
-                let Some(hashed) = Hashed::try_new(build, false, step.kind, &mut held)? else {
-                    return Ok(None);
-                };
-                Ok(
-                    has_probe_headroom(env.rc, crate::spill::ProbeSource::UpstreamScan)
-                        .then_some(hashed),
-                )
-            })()
-        };
-        match in_mem_build {
-            Ok(Some(hashed)) => {
-                let empty_inner =
-                    hashed.build.len == 0 && matches!(step.kind, JoinKind::Inner | JoinKind::Semi);
-                return Ok(Self::InMemory(Box::new(InMemoryJoinStep {
-                    env,
-                    step,
-                    probe_types,
-                    hashed,
-                    _held: held,
-                    probe: if empty_inner {
-                        Box::new(std::iter::empty())
-                    } else {
-                        probe_iter
-                    },
-                    cur_batch: None,
-                    probe_done: empty_inner,
-                    unmatched_cursor: 0,
-                })));
-            }
-            Ok(None) | Err(Error::MemoryBudgetExceeded { .. }) => {}
-            Err(e) => return Err(e),
-        }
-        drop(held);
+                BuildAttempt::Spill {
+                    buffered,
+                    remaining,
+                } => (buffered, Some(*remaining)),
+                BuildAttempt::RestartSpill => {
+                    drop(held);
+                    held = Reservation::new(env.rc);
+                    (Vec::new(), None)
+                }
+            };
 
         let keep_left = matches!(step.kind, JoinKind::Left | JoinKind::Full | JoinKind::Anti);
         let keep_right = matches!(step.kind, JoinKind::Right | JoinKind::Full);
@@ -594,13 +749,18 @@ impl<'a> GraceJoinStep<'a> {
             let mut bsf = storage
                 .create_spill_file()
                 .expect("spill support checked by caller");
-            for batch in build_leaf_ref.plan().rows(env, storage)? {
-                env.rc.check_cancel()?;
+            for batch in buffered_build {
+                append_batch_to_single_spill(&mut bsf, &batch, env.rc)?;
+            }
+            // Free in-memory build reservation before draining remaining build batches.
+            drop(held);
+            let remaining = match remaining_build {
+                Some(r) => r,
+                None => build_leaf_ref.plan().rows(env, storage)?,
+            };
+            for batch in remaining {
                 let batch = batch?;
-                for i in 0..batch.len() {
-                    let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
-                    bsf.append_row(&row)?;
-                }
+                append_batch_to_single_spill(&mut bsf, &batch, env.rc)?;
             }
             bsf.finish_write()?;
 
@@ -608,12 +768,8 @@ impl<'a> GraceJoinStep<'a> {
                 .create_spill_file()
                 .expect("spill support checked by caller");
             for batch in &mut probe_iter {
-                env.rc.check_cancel()?;
                 let batch = batch?;
-                for i in 0..batch.len() {
-                    let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
-                    psf.append_row(&row)?;
-                }
+                append_batch_to_single_spill(&mut psf, &batch, env.rc)?;
             }
             psf.finish_write()?;
             if !psf.is_empty() && !bsf.is_empty() {
@@ -641,23 +797,35 @@ impl<'a> GraceJoinStep<'a> {
                 .with_buffer_limit(crate::spill::PARTITION_WRITE_BUF);
             let mut key_buf = Vec::with_capacity(build_key_pos.len());
 
-            // 1. Partition build side (NULL-key build rows emit unmatched for RIGHT/FULL only).
-            for batch in build_leaf_ref.plan().rows(env, storage)? {
-                env.rc.check_cancel()?;
+            // 1. Flush already-read build batches, release memory reservation, then drain the
+            //    remaining single-pass build iterator into partitions.
+            for batch in buffered_build {
+                partition_build_batch(
+                    &batch,
+                    &build_key_pos,
+                    &env,
+                    keep_right,
+                    &mut null_build,
+                    &mut build_parts,
+                    &mut key_buf,
+                )?;
+            }
+            drop(held);
+            let remaining = match remaining_build {
+                Some(r) => r,
+                None => build_leaf_ref.plan().rows(env, storage)?,
+            };
+            for batch in remaining {
                 let batch = batch?;
-                let key_cols = eval_join_keys(&build_key_pos, &batch, &env)?;
-                let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
-                for i in 0..batch.len() {
-                    let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
-                    if !extract_batch_key_non_null(&key_refs, i, &mut key_buf) {
-                        if keep_right {
-                            null_build.append_row(&row)?;
-                        }
-                        continue;
-                    }
-                    let p = crate::spill::partition_of(&key_buf, 0, pcount);
-                    build_parts[p].append_row(&row)?;
-                }
+                partition_build_batch(
+                    &batch,
+                    &build_key_pos,
+                    &env,
+                    keep_right,
+                    &mut null_build,
+                    &mut build_parts,
+                    &mut key_buf,
+                )?;
             }
             null_build.finish_write()?;
             for bsf in &mut build_parts {

@@ -146,22 +146,28 @@ pub struct BoundCte {
     pub recursive_term: Option<BoundSelect>,
 }
 
+/// Canonical uppercase names of PostgreSQL-compatible volatile functions whose value may change
+/// across evaluations within the same query. Single source of truth shared by `rizzdb-sql` and
+/// `rizzdb-exec`.
+pub const VOLATILE_FUNC_NAMES: &[&str] = &[
+    "NEXTVAL",
+    "SETVAL",
+    "CURRVAL",
+    "LASTVAL",
+    "RANDOM",
+    "GEN_RANDOM_UUID",
+    "CLOCK_TIMESTAMP",
+    "TIMEOFDAY",
+];
+
 /// Returns `true` if `name` (case-insensitive) is a PostgreSQL-compatible volatile function whose
 /// value may change across evaluations within the same query (`NEXTVAL`, `SETVAL`, `CURRVAL`,
 /// `LASTVAL`, `RANDOM`, `GEN_RANDOM_UUID`, `CLOCK_TIMESTAMP`, `TIMEOFDAY`).
 #[must_use]
 pub fn is_volatile_func(name: &str) -> bool {
-    matches!(
-        name.to_ascii_uppercase().as_str(),
-        "NEXTVAL"
-            | "SETVAL"
-            | "CURRVAL"
-            | "LASTVAL"
-            | "RANDOM"
-            | "GEN_RANDOM_UUID"
-            | "CLOCK_TIMESTAMP"
-            | "TIMEOFDAY"
-    )
+    VOLATILE_FUNC_NAMES
+        .iter()
+        .any(|v| name.eq_ignore_ascii_case(v))
 }
 
 impl WindowFrameBound {

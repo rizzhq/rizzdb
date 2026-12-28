@@ -49,9 +49,9 @@ pub use ir::{
     BindMode, BindScope, BoundCte, BoundFrom, BoundJoin, BoundOrderItem, BoundOrderTarget,
     BoundProjection, BoundRowLock, BoundSelect, BoundUnionBranch, BoundWindowOrder,
     BoundWindowSpec, ColumnBinding, CteMaterialized, ExprType, JoinKind, JoinedItem, ScopeEntry,
-    ScopeId, SetOp, SlotId, SqlBinder, TypedExpr, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowFunc, contains_srf, contains_window, is_srf_func, is_volatile_func, resolve_flat,
-    resolve_named,
+    ScopeId, SetOp, SlotId, SqlBinder, TypedExpr, VOLATILE_FUNC_NAMES, WindowFrame,
+    WindowFrameBound, WindowFrameUnits, WindowFunc, contains_srf, contains_window, is_srf_func,
+    is_volatile_func, resolve_flat, resolve_named,
 };
 pub use limits::Limit;
 /// The arithmetic operator of [`TypedExpr::BinOp`].

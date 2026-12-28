@@ -444,15 +444,7 @@ impl Aggregate {
         storage: &'a dyn Storage,
         keys: Option<(usize, Vec<Value>)>,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        const VOLATILE_FUNCS: &[&str] = &[
-            "NEXTVAL",
-            "SETVAL",
-            "CURRVAL",
-            "LASTVAL",
-            "RANDOM",
-            "GEN_RANDOM_UUID",
-        ];
-        let volatile = self.input.calls(VOLATILE_FUNCS);
+        let volatile = self.input.calls(rizzdb_sql::VOLATILE_FUNC_NAMES);
         let can_spill = storage.create_spill_file().is_some();
         if volatile {
             // Volatile inputs (e.g. `nextval()`) must be scanned exactly once: never risk a

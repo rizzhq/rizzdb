@@ -113,11 +113,17 @@ fn extract_srfs(
             args: args.clone(),
             out_type,
         };
-        let idx = match calls.iter().position(|c| c == &call) {
-            Some(i) => i,
-            None => {
-                calls.push(call);
-                calls.len() - 1
+        let is_volatile = call.args.iter().any(TypedExpr::is_volatile);
+        let idx = if is_volatile {
+            calls.push(call);
+            calls.len() - 1
+        } else {
+            match calls.iter().position(|c| c == &call) {
+                Some(i) => i,
+                None => {
+                    calls.push(call);
+                    calls.len() - 1
+                }
             }
         };
         *expr = TypedExpr::Column(ColumnBinding {

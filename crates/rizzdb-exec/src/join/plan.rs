@@ -501,7 +501,12 @@ impl JoinPlan {
             spilled_stream: None,
         };
         let can_spill = storage.create_spill_file().is_some();
-        if let Some((order, want)) = &self.window
+        let any_leaf_volatile = self
+            .leaves
+            .iter()
+            .any(|l| l.plan().calls(rizzdb_sql::VOLATILE_FUNC_NAMES));
+        if !any_leaf_volatile
+            && let Some((order, want)) = &self.window
             && self.window_keys(&steps)
         {
             joined.window = Some((order.as_slice(), *want));
@@ -530,13 +535,17 @@ impl JoinPlan {
             cur_probe_types.extend(leaves[j + 1].carried_types());
         }
         let orig_probe_keys0 = steps[0].probe_keys.clone();
-        let mut spill_needed = false;
+        // Volatile leaves (e.g. `nextval()`, `random()`, `clock_timestamp()`) must never be
+        // executed speculatively and retried on spill fallback: route spill-capable volatile joins
+        // directly to the single-pass hybrid `GraceJoinStep` pipeline (stays in memory when it
+        // fits, flushes already-read batches to spill partitions without re-scanning when tight).
+        let mut spill_needed = any_leaf_volatile && can_spill;
         let mut hashed = Vec::with_capacity(steps.len());
         let mut source = SourceRows::Empty;
         let empty = |kind: JoinKind, b: &Build| {
             b.len == 0 && matches!(kind, JoinKind::Inner | JoinKind::Semi)
         };
-        {
+        if !spill_needed {
             let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
             let in_mem: Result<()> = (|| {
                 let first_res =

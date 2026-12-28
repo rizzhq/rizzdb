@@ -877,6 +877,8 @@ pub(super) struct Build {
     pub(super) table: KeyTable,
 }
 
+type TableOrCols = std::result::Result<(Vec<Column>, KeyTable), Vec<Column>>;
+
 impl Build {
     pub(super) fn build_table(
         env: &Env<'_>,
@@ -885,6 +887,20 @@ impl Build {
         keys: &[JoinKey],
         held: &mut Reservation<'_>,
     ) -> Result<(Vec<Column>, KeyTable)> {
+        match Self::try_build_table_or_cols(env, cols, len, keys, held, false)? {
+            std::result::Result::Ok(v) => Ok(v),
+            std::result::Result::Err(_) => unreachable!("soft=false propagates OOM"),
+        }
+    }
+
+    fn try_build_table_or_cols(
+        env: &Env<'_>,
+        cols: Vec<Column>,
+        len: usize,
+        keys: &[JoinKey],
+        held: &mut Reservation<'_>,
+        soft: bool,
+    ) -> Result<TableOrCols> {
         if keys.iter().all(|k| matches!(k, JoinKey::Slot(_))) {
             let key_cols: Vec<&Column> = keys
                 .iter()
@@ -893,15 +909,33 @@ impl Build {
                     JoinKey::Expr(_) => unreachable!(),
                 })
                 .collect();
-            let table = KeyTable::new(env, &key_cols, len, held)?;
-            return Ok((cols, table));
+            return match KeyTable::new(env, &key_cols, len, held) {
+                Ok(table) => Ok(std::result::Result::Ok((cols, table))),
+                Err(rizzdb_core::Error::MemoryBudgetExceeded { .. }) if soft => {
+                    Ok(std::result::Result::Err(cols))
+                }
+                Err(err) => Err(err),
+            };
         }
         let rb = ResultBatch::new(cols);
-        let key_cols = eval_join_keys(keys, &rb, env)?;
+        let key_cols = match eval_join_keys(keys, &rb, env) {
+            Ok(kc) => kc,
+            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. }) if soft => {
+                return Ok(std::result::Result::Err(rb.into_columns()));
+            }
+            Err(err) => return Err(err),
+        };
         let key_refs: Vec<&Column> = key_cols.iter().map(KeyCol::as_ref).collect();
-        let table = KeyTable::new(env, &key_refs, len, held)?;
+        let table = match KeyTable::new(env, &key_refs, len, held) {
+            Ok(t) => t,
+            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. }) if soft => {
+                drop(key_cols);
+                return Ok(std::result::Result::Err(rb.into_columns()));
+            }
+            Err(err) => return Err(err),
+        };
         drop(key_cols);
-        Ok((rb.into_columns(), table))
+        Ok(std::result::Result::Ok((rb.into_columns(), table)))
     }
 
     pub(super) fn new(
@@ -924,19 +958,31 @@ impl Build {
         keys: &[JoinKey],
         held: &mut Reservation<'_>,
     ) -> Result<Option<Self>> {
+        Ok(Self::try_new_or_cols(env, cols, len, keys, held)?.ok())
+    }
+
+    /// Like [`Self::try_new`], returning the original `cols` on `MemoryBudgetExceeded` so a
+    /// single-pass hybrid join can spill the already-materialized build side without re-scanning.
+    pub(super) fn try_new_or_cols(
+        env: &Env<'_>,
+        cols: Vec<Column>,
+        len: usize,
+        keys: &[JoinKey],
+        held: &mut Reservation<'_>,
+    ) -> Result<std::result::Result<Self, Vec<Column>>> {
         let _t = profile::timer(Phase::JoinBuild);
         profile::count(Counter::JoinBuildRows, len as u64);
         let _spec = rizzdb_core::ctx::SpeculativeGuard::new(env.rc);
         let before = held.bytes();
-        let (cols, table) = match Self::build_table(env, cols, len, keys, held) {
-            Ok(v) => v,
-            Err(rizzdb_core::Error::MemoryBudgetExceeded { .. }) => {
-                held.shrink(held.bytes().saturating_sub(before));
-                return Ok(None);
+        match Self::try_build_table_or_cols(env, cols, len, keys, held, true)? {
+            std::result::Result::Ok((cols, table)) => {
+                Ok(std::result::Result::Ok(Self { cols, len, table }))
             }
-            Err(err) => return Err(err),
-        };
-        Ok(Some(Self { cols, len, table }))
+            std::result::Result::Err(cols) => {
+                held.shrink(held.bytes().saturating_sub(before));
+                Ok(std::result::Result::Err(cols))
+            }
+        }
     }
 }
 
@@ -993,16 +1039,27 @@ impl Hashed {
         kind: JoinKind,
         held: &mut Reservation<'_>,
     ) -> Result<Option<Self>> {
+        Ok(Self::try_new_or_build(build, swapped, kind, held)?.ok())
+    }
+
+    /// Like [`Self::try_new`], returning `Err(build)` on budget refusal so the caller can flush
+    /// `build.cols` to spill partitions without re-executing the build leaf.
+    pub(super) fn try_new_or_build(
+        build: Build,
+        swapped: bool,
+        kind: JoinKind,
+        held: &mut Reservation<'_>,
+    ) -> Result<std::result::Result<Self, Build>> {
         let matched = if matches!(kind, JoinKind::Right | JoinKind::Full) {
             let bytes = build.len.div_ceil(8);
             if !held.try_grow(bytes)? {
-                return Ok(None);
+                return Ok(std::result::Result::Err(build));
             }
             vec![0u8; bytes]
         } else {
             Vec::new()
         };
-        Ok(Some(Self {
+        Ok(std::result::Result::Ok(Self {
             build,
             swapped,
             matched,

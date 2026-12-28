@@ -146,14 +146,6 @@ impl SelectPlan {
             }
         };
         let single_scalar_slot = |pred: &TypedExpr| -> Option<(ColumnId, usize)> {
-            const VOLATILE_OR_FTS: &[&str] = &[
-                "NEXTVAL",
-                "SETVAL",
-                "CURRVAL",
-                "LASTVAL",
-                "RANDOM",
-                "GEN_RANDOM_UUID",
-            ];
             let mut bad = false;
             let mut slot_found: Option<usize> = None;
             walk(pred, |n| match n {
@@ -163,8 +155,7 @@ impl SelectPlan {
                 | TypedExpr::InSubquery { .. }
                 | TypedExpr::Window { .. } => bad = true,
                 TypedExpr::Func { name, .. }
-                    if crate::fts::is_fts(name)
-                        || VOLATILE_OR_FTS.iter().any(|v| name.eq_ignore_ascii_case(v)) =>
+                    if crate::fts::is_fts(name) || rizzdb_sql::is_volatile_func(name) =>
                 {
                     bad = true;
                 }
@@ -576,14 +567,6 @@ impl SelectPlan {
     ) -> Result<Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>> {
         const LATE_TOP_N_MAX_KEEP: usize = 4_096;
         const LATE_MIN_ROWS: usize = 256;
-        const VOLATILE: &[&str] = &[
-            "NEXTVAL",
-            "SETVAL",
-            "CURRVAL",
-            "LASTVAL",
-            "RANDOM",
-            "GEN_RANDOM_UUID",
-        ];
         let Source::Table(t) = &self.source else {
             return Ok(None);
         };
@@ -598,9 +581,7 @@ impl SelectPlan {
                 | TypedExpr::Exists { .. }
                 | TypedExpr::InSubquery { .. }
                 | TypedExpr::Window { .. } => bad = true,
-                TypedExpr::Func { name, .. }
-                    if VOLATILE.iter().any(|v| name.eq_ignore_ascii_case(v)) =>
-                {
+                TypedExpr::Func { name, .. } if rizzdb_sql::is_volatile_func(name) => {
                     bad = true;
                 }
                 _ => {}

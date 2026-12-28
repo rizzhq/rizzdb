@@ -392,3 +392,107 @@ fn wide_correlated_apply_metered_over_pgwire() {
     drop(s);
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn volatile_join_spill_strictly_once_over_pgwire() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(
+        dir.path(),
+        DatabaseConfig {
+            workers: 0,
+            memory_budget: Some(16 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mgr = db.engine_arc().memory_manager();
+
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(160 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut s = connect_pg(handle.local_addr());
+
+    send_simple_query(
+        &mut s,
+        "CREATE TABLE vj_pg_a (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, pad TEXT NOT NULL); \
+         CREATE TABLE vj_pg_b (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, pad TEXT NOT NULL); \
+         CREATE SEQUENCE vj_pg_seq;",
+    );
+    assert!(read_until_ready(&mut s).0.is_empty());
+    let pad = "q".repeat(1200);
+    for start in (1..=350).step_by(50) {
+        let end = (start + 49).min(350);
+        let a_vals: Vec<String> = (start..=end)
+            .map(|i| format!("({i}, {}, 'a{i:03}-{pad}')", i % 70))
+            .collect();
+        let b_vals: Vec<String> = (start..=end)
+            .map(|i| format!("({i}, {}, 'b{i:03}-{pad}')", i % 70))
+            .collect();
+        send_simple_query(
+            &mut s,
+            &format!("INSERT INTO vj_pg_a VALUES {}", a_vals.join(", ")),
+        );
+        let errs = read_until_ready(&mut s).0;
+        assert!(errs.is_empty(), "insert vj_pg_a failed: {errs:?}");
+        send_simple_query(
+            &mut s,
+            &format!("INSERT INTO vj_pg_b VALUES {}", b_vals.join(", ")),
+        );
+        let errs = read_until_ready(&mut s).0;
+        assert!(errs.is_empty(), "insert vj_pg_b failed: {errs:?}");
+    }
+
+    // Execute a join whose build leaf (~430 KiB > 160 KiB query_memory_limit + 256 KiB free)
+    // calls `nextval('vj_pg_seq')` once per row; single-pass hybrid spill must advance the
+    // sequence strictly 350 times (nextval() afterwards == 351).
+    send_simple_query(
+        &mut s,
+        "SELECT COUNT(*) FROM vj_pg_a a \
+         JOIN (SELECT id, k, pad, nextval('vj_pg_seq') AS seq_v FROM vj_pg_b) b \
+           ON a.k = b.k",
+    );
+    assert!(
+        read_until_ready(&mut s).0.is_empty(),
+        "volatile join spill failed over pgwire"
+    );
+    assert_transient_zero(&mgr, "volatile join spill over pgwire");
+
+    send_simple_query(&mut s, "SELECT nextval('vj_pg_seq')");
+    let mut next_val_text = None;
+    let mut errs = Vec::new();
+    while let Some((tag, body)) = read_frame(&mut s) {
+        match tag {
+            b'D' => {
+                // DataRow: i16 num_cols + i32 col_len + ascii bytes.
+                if body.len() >= 6 {
+                    let col_len = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                    next_val_text =
+                        Some(String::from_utf8_lossy(&body[6..6 + col_len]).into_owned());
+                }
+            }
+            b'E' => {
+                if let Some(code) = extract_sqlstate(&body) {
+                    errs.push(code);
+                }
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    assert!(errs.is_empty(), "nextval check failed: {errs:?}");
+    assert_eq!(
+        next_val_text.as_deref(),
+        Some("351"),
+        "volatile build leaf over pgwire must advance sequence strictly 350 times"
+    );
+    assert_transient_zero(&mgr, "post-check volatile join spill over pgwire");
+
+    drop(s);
+    handle.shutdown().unwrap();
+}

@@ -594,14 +594,6 @@ fn collect_depth0_slots(e: &TypedExpr, out: &mut Vec<usize>) {
 }
 
 fn has_subquery_or_volatile_or_fts(e: &TypedExpr) -> bool {
-    const VOLATILE: &[&str] = &[
-        "NEXTVAL",
-        "SETVAL",
-        "CURRVAL",
-        "LASTVAL",
-        "RANDOM",
-        "GEN_RANDOM_UUID",
-    ];
     let mut bad = false;
     walk(e, |n| match n {
         TypedExpr::ScalarSubquery { .. }
@@ -610,8 +602,7 @@ fn has_subquery_or_volatile_or_fts(e: &TypedExpr) -> bool {
         | TypedExpr::InSubquery { .. }
         | TypedExpr::Window { .. } => bad = true,
         TypedExpr::Func { name, .. }
-            if crate::fts::is_fts(name)
-                || VOLATILE.iter().any(|v| v.eq_ignore_ascii_case(name)) =>
+            if crate::fts::is_fts(name) || rizzdb_sql::is_volatile_func(name) =>
         {
             bad = true;
         }

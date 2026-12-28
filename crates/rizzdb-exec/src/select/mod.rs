@@ -722,7 +722,7 @@ pub(crate) fn calls_expr(e: &TypedExpr, names: &[&str]) -> bool {
     let mut found = false;
     walk(e, |n| {
         if let TypedExpr::Func { name, .. } = n
-            && names.contains(&name.as_str())
+            && names.iter().any(|cand| name.eq_ignore_ascii_case(cand))
         {
             found = true;
         }
