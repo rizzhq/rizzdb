@@ -941,12 +941,10 @@ impl Resources for QueryMemoryPool {
     }
 
     fn try_reclaim_for(&self, bytes: usize) -> bool {
-        if self.manager.soft_limit_exceeded(bytes as u64) {
-            self.manager.reclaim_for_soft_limit(bytes as u64);
-            true
-        } else {
-            false
-        }
+        self.used.load(Ordering::Relaxed).saturating_add(bytes) <= self.limit
+            && self
+                .manager
+                .try_reclaim_for_class(rizzdb_core::MemoryClass::Query, bytes as u64)
     }
 
     fn metered(&self) -> bool {
@@ -1038,8 +1036,11 @@ impl QueryMemoryPool {
         match self.try_add_used_no_reclaim(bytes) {
             Ok(()) => Ok(()),
             Err(err) => {
-                if self.manager.soft_limit_exceeded(bytes as u64) {
-                    self.manager.reclaim_for_soft_limit(bytes as u64);
+                if self.used.load(Ordering::Relaxed).saturating_add(bytes) <= self.limit
+                    && self
+                        .manager
+                        .try_reclaim_for_class(rizzdb_core::MemoryClass::Query, bytes as u64)
+                {
                     return self.try_add_used_no_reclaim(bytes);
                 }
                 Err(err)

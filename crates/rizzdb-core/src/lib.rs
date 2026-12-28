@@ -179,15 +179,16 @@ pub use key::{IndexColumn, IndexDelta, Key, MAX_ENCODED_KEY_BYTES, check_encoded
 pub use like::{LikePattern, LikeToken, TextFilter};
 pub use lock::{LockMode, LockOutcome, LockWait};
 pub use memory::{
-    AccountingAlloc, AccountingBuf, AccountingVec, ConsumerGuard, MemoryClass, MemoryGuard,
-    MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, TrackedArc, TrackedBuf,
-    TrackedHashMap, TrackedHashMapIntoIter, TrackedHashSet, TrackedHashSetIntoIter, TrackedString,
-    TrackedVec,
+    AccountingAlloc, AccountingBuf, AccountingVec, ArbitratorAccounting, ArbitratorSnapshot,
+    ConsumerGuard, DEFAULT_RELEASE_DELAY_NANOS, DEFAULT_SLAB_BYTES, HysteresisState, MemoryClass,
+    MemoryGuard, MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, OutOfMemory, Slab,
+    SlabOwner, SlabSlice, TrackedArc, TrackedBuf, TrackedHashMap, TrackedHashSet, TrackedString,
+    TrackedVec, default_cache_ceiling, default_work_reserve,
 };
 #[cfg(feature = "std")]
 pub use memory::{
-    CountingAlloc, ProcessAllocatedHook, QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot,
-    QueryAllocStats,
+    CountingAlloc, MemoryArbitrator, MonotonicNanosHook, PressureGuard, ProcessAllocatedHook,
+    QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, WorkSlab,
 };
 pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};

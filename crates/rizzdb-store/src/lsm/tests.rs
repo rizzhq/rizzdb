@@ -1517,7 +1517,10 @@ fn the_configuration_derives_its_sizes() {
     let c = LsmConfig::standard();
     assert_eq!(c.write_buffer_bytes(), 48 << 20);
     assert_eq!(c.memtable_bytes(), 12 << 20);
-    assert_eq!(c.cache_bytes(), 96 << 20);
+    assert_eq!(
+        c.cache_bytes(),
+        rizzdb_core::default_cache_ceiling(256 << 20)
+    );
     let small = LsmConfig {
         memory_budget: 64 << 20,
         ..LsmConfig::standard()

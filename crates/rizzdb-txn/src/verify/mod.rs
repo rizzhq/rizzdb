@@ -483,12 +483,8 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
     }
 
     fn try_reclaim_for(&self, bytes: usize) -> bool {
-        if self.memory.soft_limit_exceeded(bytes as u64) {
-            self.memory.reclaim_for_soft_limit(bytes as u64);
-            true
-        } else {
-            false
-        }
+        self.memory
+            .try_reclaim_for_class(rizzdb_core::MemoryClass::MaintenanceRecovery, bytes as u64)
     }
 
     fn remaining_bytes(&self) -> Option<usize> {

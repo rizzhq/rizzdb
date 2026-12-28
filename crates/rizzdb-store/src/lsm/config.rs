@@ -130,10 +130,10 @@ pub struct LsmConfig {
     /// ADR-0036 decision 3: a manifest file rolls to a new snapshot once its edits
     /// reach `max(manifest_roll_min, snapshot bytes)` (1 MiB; tiny 4 KiB).
     pub manifest_roll_min: u64,
-    /// Engine-wide MVCC-safe primary-key row cache budget in bytes, carved out of the
-    /// `memory_budget / 2` cache share and capped at `memory_budget / 4` (`32 MiB` default;
+    /// Engine-wide MVCC-safe primary-key row cache budget in bytes, carved out of
+    /// [`Self::cache_bytes`] and capped at half of [`Self::cache_bytes`] (`32 MiB` default;
     /// `0` disables the cache, as in [`LsmConfig::tiny`] or when `block_cache` is disabled;
-    /// `ADR-0014`).
+    /// `ADR-0014`, `ADR-0121`).
     pub row_cache_bytes: u64,
     /// ADR-0043: the most run files open at once across every LSM table of
     /// the engine (512; tiny 8); a run the bound closed is reopened by name when read again.
@@ -334,18 +334,19 @@ impl LsmConfig {
         true
     }
 
-    /// Total cache share of `memory_budget` (`ADR-0088`, split between `BlockCache` and
-    /// the shared engine-wide primary-key `RowCache`; `0` when the block cache is disabled).
+    /// Dynamic idle cache ceiling of `memory_budget` (`ADR-0121`, `90%` when non-cache classes
+    /// are idle, split between `BlockCache` and the shared engine-wide primary-key `RowCache`;
+    /// `0` when the block cache is disabled).
     pub fn cache_bytes(&self) -> u64 {
         if !self.block_cache_enabled() {
             return 0;
         }
-        rizzdb_core::MemoryShares::from_budget(self.memory_budget).cache
+        rizzdb_core::default_cache_ceiling(self.memory_budget)
     }
 
     /// Engine-wide primary-key row cache capacity carved out of [`Self::cache_bytes`], capped at
-    /// half the cache share (`memory_budget / 4`) so small `memory_budget` settings remain
-    /// bounded even when `row_cache_bytes` stays at its default (`ADR-0014`).
+    /// half of [`Self::cache_bytes`] so small `memory_budget` settings remain bounded even when
+    /// `row_cache_bytes` stays at its default (`ADR-0014`, `ADR-0121`).
     pub fn effective_row_cache_bytes(&self) -> u64 {
         if !self.block_cache_enabled() {
             return 0;

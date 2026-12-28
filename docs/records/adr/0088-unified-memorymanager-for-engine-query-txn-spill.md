@@ -3,7 +3,7 @@ id: ADR-0088
 title: "Unified MemoryManager for engine, query, txn-spill, and recovery budgets"
 status: accepted
 created: 2026-12-17
-issues: [IS-yerh, IS-gb38, IS-6tzv]
+issues: [IS-yerh, IS-gb38, IS-6tzv, IS-k0fa]
 ---
 
 # ADR-0088 — Unified MemoryManager for engine, query, txn-spill, and recovery budgets
@@ -102,3 +102,14 @@ Hardened `MemoryManager` accounting against concurrent drift and global over-com
 - **Blob & overlay metering:** `VfsBlobReader` (`read_blob_metered`) meters out-of-row blob decode
   buffers (and honors simulated OOM via `fail_allocations`), and `ReadOnlyOverlayVfs` meters
   copy-on-write overlay file buffers via a `MemorySlot`.
+
+### 2026-12-28, IS-k0fa
+
+Adopted dynamic physical slab cache arbitration (`ADR-0121`): `MemoryManager` embeds a lock-free
+128 KiB `MemoryArbitrator` so evictable caches (`MemoryClass::Cache`) opportunistically expand up
+to `90%` (`total_budget - total_budget / 10`) when non-cache classes are idle and yield memory
+immediately when non-cache pressure rises, governed by `3/4` hysteresis and a monotonic release
+delay (`Clock` / `SimClock`). Non-cache classes (`WriteBuffer`, `IndexDelta`, `Query`,
+`ResidentMeta`, `TxnSpill`, `MaintenanceRecovery`) retain their `MemoryShares` backpressure caps
+and `total_budget` enforcement; bounded reservations now reclaim expanded cache capacity before
+rejecting on `total_budget`.

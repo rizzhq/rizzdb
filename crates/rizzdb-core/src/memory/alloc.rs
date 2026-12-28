@@ -729,17 +729,7 @@ impl BoundedAlloc {
     fn try_reclaim_for(&self, requested: usize) -> bool {
         match &self.backing {
             BoundedBacking::Manager { manager, class } => {
-                let bytes = requested as u64;
-                let soft_exceeded = manager.soft_limit_exceeded(bytes);
-                if soft_exceeded || *class == MemoryClass::Cache {
-                    if soft_exceeded {
-                        manager.reclaim_for_soft_limit(bytes);
-                    } else {
-                        manager.reclaim();
-                    }
-                    return true;
-                }
-                false
+                manager.try_reclaim_for_class(*class, requested as u64)
             }
             BoundedBacking::Query(res) => {
                 res.is_some()

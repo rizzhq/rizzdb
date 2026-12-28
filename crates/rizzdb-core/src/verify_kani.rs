@@ -583,3 +583,193 @@ fn kani_speculative_guard_drop_and_non_latching_balance() {
         assert!(!res.try_claim_budget(0));
     }
 }
+
+/// Unbounded mathematical induction over the production [`crate::memory::ArbitratorAccounting`]
+/// kernel (`ADR-0121`): proves base case (`new()`) and inductive step across all reachable `u64`
+/// states and all 14 arbitrator operations (claims, returns, gap-free slab transfers across all
+/// owner pairs, and `3/4` hysteresis + monotonic release-delay updates) preserve exact byte
+/// conservation, `total_used <= total_budget`, and zero overflow/underflow for all trace lengths.
+#[kani::proof]
+fn kani_arbitrator_accounting_conservation() {
+    use crate::memory::{ArbitratorAccounting, SlabOwner};
+
+    let total_budget: u64 = kani::any();
+    let slab_shift: u32 = kani::any();
+    kani::assume((12..=24).contains(&slab_shift));
+    let slab_bytes: u64 = 1u64 << slab_shift;
+    let work_reserve: u64 = kani::any();
+    let release_delay: u64 = kani::any();
+
+    // Base case: fresh arbitrator satisfies every invariant.
+    let base = ArbitratorAccounting::new(total_budget, slab_bytes, work_reserve, release_delay);
+    assert!(base.invariants_hold());
+    assert!(base.total_used_bytes == 0);
+    assert!(base.work_reserve_bytes <= total_budget / 2);
+
+    // Inductive step: start from ANY reachable `u64` state satisfying `invariants_hold()`.
+    let cache_slab: u64 = kani::any();
+    let cache_meta: u64 = kani::any();
+    let cache_large: u64 = kani::any();
+    let work_slab: u64 = kani::any();
+    let write_buffer: u64 = kani::any();
+    let high_water: u64 = kani::any();
+    let last_inc: u64 = kani::any();
+
+    let Some(s1) = cache_slab.checked_add(cache_meta) else {
+        return;
+    };
+    let Some(s2) = s1.checked_add(cache_large) else {
+        return;
+    };
+    let Some(s3) = s2.checked_add(work_slab) else {
+        return;
+    };
+    let Some(total_used) = s3.checked_add(write_buffer) else {
+        return;
+    };
+    kani::assume(total_used <= total_budget);
+    kani::assume(high_water <= total_budget);
+
+    let mut st = ArbitratorAccounting {
+        total_budget_bytes: total_budget,
+        slab_bytes,
+        work_reserve_bytes: base.work_reserve_bytes,
+        release_delay_nanos: release_delay,
+        total_used_bytes: total_used,
+        cache_slab_bytes: cache_slab,
+        cache_meta_bytes: cache_meta,
+        cache_large_bytes: cache_large,
+        work_slab_bytes: work_slab,
+        write_buffer_bytes: write_buffer,
+        non_cache_high_water: high_water,
+        last_increase_nanos: last_inc,
+    };
+    assert!(st.invariants_hold());
+
+    let op: u8 = kani::any();
+    let arg: u64 = kani::any();
+    let pressure: u64 = kani::any();
+    let now: u64 = kani::any();
+    let before_total = st.total_used_bytes;
+
+    match op % 16 {
+        0 => {
+            if st.try_claim_cache_slab(pressure).is_ok() {
+                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+                assert!(st.total_used_bytes == before_total + slab_bytes);
+            } else {
+                assert!(st.total_used_bytes == before_total);
+            }
+        }
+        1 => {
+            if st.cache_slab_bytes >= slab_bytes {
+                st.return_cache_slab();
+                assert!(st.total_used_bytes == before_total - slab_bytes);
+            }
+        }
+        2 => {
+            if st.try_charge_cache_meta(arg).is_ok() {
+                assert!(st.total_used_bytes == before_total + arg);
+            } else {
+                assert!(st.total_used_bytes == before_total);
+            }
+        }
+        3 => {
+            if arg <= st.cache_meta_bytes {
+                st.release_cache_meta(arg);
+                assert!(st.total_used_bytes == before_total - arg);
+            }
+        }
+        4 => {
+            if st.try_claim_cache_large(arg, pressure).is_ok() {
+                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+                assert!(st.total_used_bytes == before_total + arg);
+            } else {
+                assert!(st.total_used_bytes == before_total);
+            }
+        }
+        5 => {
+            if arg <= st.cache_large_bytes {
+                st.release_cache_large(arg);
+                assert!(st.total_used_bytes == before_total - arg);
+            }
+        }
+        6 => {
+            if st.try_claim_work_slab(SlabOwner::QueryWork, now).is_ok() {
+                assert!(st.total_used_bytes == before_total + slab_bytes);
+            } else {
+                assert!(st.total_used_bytes == before_total);
+            }
+        }
+        7 => {
+            if st.work_slab_bytes >= slab_bytes {
+                st.return_work_slab(SlabOwner::QueryWork, now);
+                assert!(st.total_used_bytes == before_total - slab_bytes);
+            }
+        }
+        8 => {
+            if st.try_claim_work_slab(SlabOwner::WriteBuffer, now).is_ok() {
+                assert!(st.total_used_bytes == before_total + slab_bytes);
+            } else {
+                assert!(st.total_used_bytes == before_total);
+            }
+        }
+        9 => {
+            if st.write_buffer_bytes >= slab_bytes {
+                st.return_work_slab(SlabOwner::WriteBuffer, now);
+                assert!(st.total_used_bytes == before_total - slab_bytes);
+            }
+        }
+        10 => {
+            // Gap-free QueryWork -> WriteBuffer transfer preserves `total_used_bytes`.
+            let _ = st.transfer_slab(SlabOwner::QueryWork, SlabOwner::WriteBuffer, pressure, now);
+            assert!(st.total_used_bytes == before_total);
+        }
+        11 => {
+            let _ = st.transfer_slab(SlabOwner::WriteBuffer, SlabOwner::QueryWork, pressure, now);
+            assert!(st.total_used_bytes == before_total);
+        }
+        12 => {
+            // Gap-free CacheSlab <-> QueryWork transfers preserve `total_used_bytes` and target.
+            if arg & 1 == 0 {
+                let _ = st.transfer_slab(SlabOwner::CacheSlab, SlabOwner::QueryWork, pressure, now);
+            } else if st
+                .transfer_slab(SlabOwner::QueryWork, SlabOwner::CacheSlab, pressure, now)
+                .is_ok()
+            {
+                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+            }
+            assert!(st.total_used_bytes == before_total);
+        }
+        13 => {
+            // Gap-free CacheSlab <-> WriteBuffer transfers preserve `total_used_bytes` and target.
+            if arg & 1 == 0 {
+                let _ =
+                    st.transfer_slab(SlabOwner::CacheSlab, SlabOwner::WriteBuffer, pressure, now);
+            } else if st
+                .transfer_slab(SlabOwner::WriteBuffer, SlabOwner::CacheSlab, pressure, now)
+                .is_ok()
+            {
+                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+            }
+            assert!(st.total_used_bytes == before_total);
+        }
+        14 => {
+            // Failed transfer into CacheSlab must not mutate `non_cache_high_water`.
+            let hw_before = st.non_cache_high_water;
+            let res = st.transfer_slab(SlabOwner::QueryWork, SlabOwner::CacheSlab, pressure, now);
+            if res.is_err() {
+                assert!(st.non_cache_high_water == hw_before);
+            } else {
+                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+            }
+            assert!(st.total_used_bytes == before_total);
+        }
+        _ => {
+            st.observe_non_cache(arg, now);
+            assert!(st.total_used_bytes == before_total);
+        }
+    }
+
+    assert!(st.invariants_hold());
+}

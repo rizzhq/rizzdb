@@ -116,8 +116,23 @@ impl LsmEnv {
             .memory_shares
             .unwrap_or_else(|| config.lsm.memory_shares());
         let memory = rizzdb_core::MemoryManager::with_shares(config.lsm.memory_budget, shares);
+        let clock_for_mem = std::sync::Arc::clone(&config.clock);
+        let clock_origin = clock_for_mem.now();
+        memory.set_clock_nanos_hook(std::sync::Arc::new(move || {
+            u64::try_from(
+                clock_for_mem
+                    .now()
+                    .saturating_since(clock_origin)
+                    .as_nanos(),
+            )
+            .unwrap_or(u64::MAX)
+        }));
         counters.attach_memory(&memory);
-        let max_cache_bytes = config.lsm.cache_bytes().min(shares.cache);
+        let max_cache_bytes = if config.lsm.block_cache_enabled() && shares.cache > 0 {
+            config.lsm.cache_bytes().min(memory.dynamic_cache_ceiling())
+        } else {
+            0
+        };
         let max_row_cache_bytes = config
             .lsm
             .effective_row_cache_bytes()

@@ -30,14 +30,51 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering
 use loom::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
+#[cfg(all(feature = "std", not(loom)))]
+type HysteresisMutex = std::sync::Mutex<HysteresisState>;
+#[cfg(all(feature = "std", loom))]
+type HysteresisMutex = loom::sync::Mutex<HysteresisState>;
+#[cfg(all(feature = "std", not(loom)))]
+type ReclaimThreadId = std::thread::ThreadId;
+#[cfg(all(feature = "std", loom))]
+type ReclaimThreadId = loom::thread::ThreadId;
+#[cfg(all(feature = "std", not(loom)))]
+type ReclaimOwnerMutex = std::sync::Mutex<Option<ReclaimThreadId>>;
+#[cfg(all(feature = "std", loom))]
+type ReclaimOwnerMutex = loom::sync::Mutex<Option<ReclaimThreadId>>;
+#[cfg(all(feature = "std", not(loom)))]
+type ReclaimCondvar = std::sync::Condvar;
+#[cfg(all(feature = "std", loom))]
+type ReclaimCondvar = loom::sync::Condvar;
+
+#[cfg(feature = "std")]
+#[inline]
+fn current_reclaim_thread_id() -> ReclaimThreadId {
+    #[cfg(not(loom))]
+    {
+        std::thread::current().id()
+    }
+    #[cfg(loom)]
+    {
+        loom::thread::current().id()
+    }
+}
 
 pub mod alloc;
+pub mod arbitrator;
 pub mod collections;
 pub use alloc::{AccountingAlloc, AccountingBuf, AccountingVec, TrackedBuf, TrackedVec};
 #[cfg(feature = "std")]
 pub use alloc::{
     CountingAlloc, QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats,
 };
+pub use arbitrator::{
+    ArbitratorAccounting, ArbitratorSnapshot, DEFAULT_RELEASE_DELAY_NANOS, DEFAULT_SLAB_BYTES,
+    HysteresisState, OutOfMemory, Slab, SlabOwner, SlabSlice, can_release_hysteresis,
+    default_cache_ceiling, default_work_reserve,
+};
+#[cfg(feature = "std")]
+pub use arbitrator::{MemoryArbitrator, MonotonicNanosHook, PressureGuard, WorkSlab};
 
 /// Pure capacity-doubling and byte-delta calculation for [`TrackedVec`] growth (`ADR-0113`).
 ///
@@ -432,6 +469,11 @@ pub type ProcessAllocatedHook = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub struct MemoryManager {
     total_budget: u64,
     shares: MemoryShares,
+    #[cfg(feature = "std")]
+    arbitrator: Arc<MemoryArbitrator>,
+    #[cfg(feature = "std")]
+    // lock: leaf mutex (O(1) hysteresis update for MemoryManager non_cache_used domain; never allocates or calls out)
+    hysteresis: HysteresisMutex,
     used: [AtomicI64; MemoryClass::COUNT],
     total_used: AtomicI64,
     peak: [AtomicU64; MemoryClass::COUNT],
@@ -443,11 +485,15 @@ pub struct MemoryManager {
     #[cfg(feature = "std")]
     process_allocated_hook: OnceLock<ProcessAllocatedHook>,
     soft_process_limit: AtomicU64,
-    /// Transient extra headroom requested during a soft-limit reclaim pass so
-    /// [`Self::cache_target`] shrinks evictable caches enough to admit the pending reservation.
+    /// Sum of transient headroom pressure advertised by active/waiting reclaim passes so
+    /// [`Self::cache_target`] shrinks evictable caches enough for concurrent bursts without
+    /// latching `hysteresis.high_water` (`ADR-0113`, `ADR-0121`).
     soft_reclaim_pressure: AtomicU64,
     #[cfg(feature = "std")]
-    reclaiming: AtomicBool,
+    // lock: leaf mutex (tracks active reclaimer ThreadId for same-thread non-reentrancy and cross-thread serialization; released before calling reclaim_hook)
+    reclaim_owner: ReclaimOwnerMutex,
+    #[cfg(feature = "std")]
+    reclaim_cv: ReclaimCondvar,
     fail_allocations: AtomicBool,
     #[cfg(feature = "testing")]
     oom_failpoint: crate::ctx::OnIndexFailpoint,
@@ -462,16 +508,58 @@ impl core::fmt::Debug for MemoryManager {
 }
 
 #[cfg(feature = "std")]
-struct ReclaimReset<'a> {
-    reclaiming: &'a AtomicBool,
+struct PressureAddGuard<'a> {
     pressure: &'a AtomicU64,
+    added: u64,
 }
 
 #[cfg(feature = "std")]
-impl Drop for ReclaimReset<'_> {
+impl<'a> PressureAddGuard<'a> {
+    fn new(pressure: &'a AtomicU64, bytes: u64) -> Self {
+        if bytes == 0 {
+            return Self { pressure, added: 0 };
+        }
+        let mut cur = pressure.load(Ordering::Acquire);
+        let added = loop {
+            let add = bytes.min(u64::MAX - cur);
+            if add == 0 {
+                break 0;
+            }
+            match pressure.compare_exchange_weak(
+                cur,
+                cur + add,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break add,
+                Err(actual) => cur = actual,
+            }
+        };
+        Self { pressure, added }
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for PressureAddGuard<'_> {
     fn drop(&mut self) {
-        self.pressure.store(0, Ordering::Release);
-        self.reclaiming.store(false, Ordering::Release);
+        if self.added > 0 {
+            self.pressure.fetch_sub(self.added, Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+struct ReclaimOwnerGuard<'a> {
+    owner: &'a ReclaimOwnerMutex,
+    cv: &'a ReclaimCondvar,
+}
+
+#[cfg(feature = "std")]
+impl Drop for ReclaimOwnerGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        self.cv.notify_all();
     }
 }
 
@@ -481,18 +569,44 @@ fn clamp_non_neg(v: i64) -> u64 {
 }
 
 impl MemoryManager {
-    /// Creates a new manager deriving default fixed [`MemoryShares`] from `total_budget`.
+    /// Creates a new manager deriving default [`MemoryShares`] and a dynamic physical slab
+    /// [`MemoryArbitrator`] from `total_budget` (`ADR-0088`, `ADR-0121`).
     #[must_use]
     pub fn new(total_budget: u64) -> Arc<Self> {
         Self::with_shares(total_budget, MemoryShares::from_budget(total_budget))
     }
 
-    /// Creates a new manager with explicit fixed per-class [`MemoryShares`].
+    /// Creates a new manager with explicit per-class [`MemoryShares`] and an embedded physical
+    /// slab [`MemoryArbitrator`] (`ADR-0088`, `ADR-0121`).
     #[must_use]
     pub fn with_shares(total_budget: u64, shares: MemoryShares) -> Arc<Self> {
+        #[cfg(feature = "std")]
+        let arbitrator = MemoryArbitrator::new(
+            total_budget,
+            DEFAULT_SLAB_BYTES,
+            default_work_reserve(total_budget),
+        );
+        #[cfg(all(feature = "std", not(loom)))]
+        // lock: leaf mutex (O(1) hysteresis update for MemoryManager non_cache_used domain)
+        let hysteresis = std::sync::Mutex::new(HysteresisState::default());
+        #[cfg(all(feature = "std", loom))]
+        let hysteresis = loom::sync::Mutex::new(HysteresisState::default());
+        #[cfg(all(feature = "std", not(loom)))]
+        // lock: leaf mutex (tracks active reclaimer ThreadId; released before calling reclaim_hook)
+        let reclaim_owner = std::sync::Mutex::new(None);
+        #[cfg(all(feature = "std", loom))]
+        let reclaim_owner = loom::sync::Mutex::new(None);
+        #[cfg(all(feature = "std", not(loom)))]
+        let reclaim_cv = std::sync::Condvar::new();
+        #[cfg(all(feature = "std", loom))]
+        let reclaim_cv = loom::sync::Condvar::new();
         Arc::new(Self {
             total_budget,
             shares,
+            #[cfg(feature = "std")]
+            arbitrator,
+            #[cfg(feature = "std")]
+            hysteresis,
             used: core::array::from_fn(|_| AtomicI64::new(0)),
             total_used: AtomicI64::new(0),
             peak: core::array::from_fn(|_| AtomicU64::new(0)),
@@ -506,7 +620,9 @@ impl MemoryManager {
             soft_process_limit: AtomicU64::new(0),
             soft_reclaim_pressure: AtomicU64::new(0),
             #[cfg(feature = "std")]
-            reclaiming: AtomicBool::new(false),
+            reclaim_owner,
+            #[cfg(feature = "std")]
+            reclaim_cv,
             fail_allocations: AtomicBool::new(false),
             #[cfg(feature = "testing")]
             oom_failpoint: crate::ctx::OnIndexFailpoint::new(),
@@ -520,6 +636,22 @@ impl MemoryManager {
         Self::with_shares(u64::MAX, MemoryShares::unlimited())
     }
 
+    /// Embedded physical slab [`MemoryArbitrator`] (`ADR-0121`).
+    #[cfg(feature = "std")]
+    #[inline]
+    #[must_use]
+    pub fn arbitrator(&self) -> &Arc<MemoryArbitrator> {
+        &self.arbitrator
+    }
+
+    /// Registers an optional monotonic clock hook (wired to `Clock` / `SimClock` by the engine)
+    /// driving hysteresis release delay on [`Self::arbitrator`] and [`Self::cache_target`]
+    /// (`ADR-0121`).
+    #[cfg(feature = "std")]
+    pub fn set_clock_nanos_hook(&self, hook: MonotonicNanosHook) {
+        self.arbitrator.set_clock_hook(hook);
+    }
+
     /// Configured total memory budget in bytes.
     #[inline]
     #[must_use]
@@ -527,28 +659,69 @@ impl MemoryManager {
         self.total_budget
     }
 
-    /// Fixed per-class byte shares enforced by this manager.
+    /// Per-class baseline byte shares configured on this manager.
     #[inline]
     #[must_use]
     pub fn shares(&self) -> MemoryShares {
         self.shares
     }
 
-    /// Fixed byte share cap for `class`.
+    /// Baseline byte share cap for `class`.
     #[inline]
     #[must_use]
     pub fn share(&self, class: MemoryClass) -> u64 {
         self.shares.for_class(class)
     }
 
-    /// Remaining headroom in `class`'s fixed share (`0` if at or above cap, or capped by the
-    /// global `total_budget` and optional [`Self::soft_process_limit`]).
+    /// Maximum dynamic idle capacity allowed for [`MemoryClass::Cache`] (`ADR-0121`): `0` if
+    /// `shares.cache == 0`, `shares.cache` when unlimited, or `90%` (`total_budget - work_reserve`,
+    /// at least `shares.cache` clamped to `total_budget`) for bounded budgets.
+    #[inline]
+    #[must_use]
+    pub fn dynamic_cache_ceiling(&self) -> u64 {
+        if self.shares.cache == 0 {
+            return 0;
+        }
+        if self.total_budget == u64::MAX {
+            return self.shares.cache;
+        }
+        default_cache_ceiling(self.total_budget)
+            .max(self.shares.cache)
+            .min(self.total_budget)
+    }
+
+    #[inline]
+    fn has_reclaim_hook(&self) -> bool {
+        #[cfg(feature = "std")]
+        {
+            self.reclaim_hook.get().is_some()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            false
+        }
+    }
+
+    /// Remaining headroom in `class` (`0` if at or above cap, or capped by global `total_budget`
+    /// and optional [`Self::soft_process_limit`]). When a cache reclaim hook is attached,
+    /// non-cache classes treat evictable cache bytes above non-cache usage as reclaimable headroom
+    /// (`ADR-0121`).
     #[inline]
     #[must_use]
     pub fn remaining(&self, class: MemoryClass) -> u64 {
-        let mut rem = self.share(class).saturating_sub(self.used(class));
+        let class_cap = if class == MemoryClass::Cache {
+            self.dynamic_cache_ceiling()
+        } else {
+            self.share(class)
+        };
+        let mut rem = class_cap.saturating_sub(self.used(class));
         if self.total_budget != u64::MAX {
-            rem = rem.min(self.total_budget.saturating_sub(self.total_used()));
+            let global_rem = if class != MemoryClass::Cache && self.has_reclaim_hook() {
+                self.total_budget.saturating_sub(self.non_cache_used())
+            } else {
+                self.total_budget.saturating_sub(self.total_used())
+            };
+            rem = rem.min(global_rem);
         }
         let soft_limit = self.soft_process_limit.load(Ordering::Acquire);
         if soft_limit > 0
@@ -559,15 +732,20 @@ impl MemoryManager {
         rem
     }
 
-    /// Whether `class` currently exceeds its fixed share cap.
+    /// Whether `class` currently exceeds its baseline share cap (or dynamic ceiling for `Cache`).
     #[inline]
     #[must_use]
     pub fn is_over_share(&self, class: MemoryClass) -> bool {
-        self.used(class) > self.share(class)
+        let cap = if class == MemoryClass::Cache {
+            self.dynamic_cache_ceiling()
+        } else {
+            self.share(class)
+        };
+        self.used(class) > cap
     }
 
-    /// Registers the cache-reclamation hook invoked when the cache exceeds its own fixed share
-    /// or when the optional soft process limit is reached. Subsequent calls are ignored.
+    /// Registers the cache-reclamation hook invoked when evictable caches must yield to dynamic
+    /// non-cache pressure or the optional soft process limit. Subsequent calls are ignored.
     #[cfg(feature = "std")]
     pub fn set_reclaim_hook(&self, hook: ReclaimHook) {
         let _ = self.reclaim_hook.set(hook);
@@ -693,22 +871,58 @@ impl MemoryManager {
 
     /// Target combined capacity for evictable caches (`BlockCache + RowCache`).
     ///
-    /// Under fixed shares (`ADR-0088`), evictable caches keep their fixed share
-    /// (`max_cache_cap.min(self.shares.cache)`) and are never shrunk by other components' usage.
-    /// When an optional [`Self::soft_process_limit`] is active and live process-wide allocated
-    /// bytes (plus any pending soft-limit reclaim pressure) exceed it, the cache target shrinks by
-    /// the excess so `reclaim()` genuinely evicts cached blocks/rows (`ADR-0113`).
+    /// Under dynamic physical slab arbitration (`ADR-0121`), idle caches expand up to
+    /// `max_cache_cap.min(dynamic_cache_ceiling)` (default `90%` of `total_budget`) and shrink
+    /// immediately as non-cache usage or transient reclaim pressure rises, relaxing back upward
+    /// only after `3/4` hysteresis and the monotonic release delay. When an optional
+    /// [`Self::soft_process_limit`] is active and live process-wide allocated bytes (plus any
+    /// pending reclaim pressure) exceed it, the cache target also shrinks by the excess
+    /// (`ADR-0113`).
     #[must_use]
     pub fn cache_target(&self, max_cache_cap: u64, _write_buffer_share: u64) -> u64 {
-        if max_cache_cap == 0 {
+        if max_cache_cap == 0 || self.shares.cache == 0 {
             return 0;
         }
-        let mut target = max_cache_cap.min(self.shares.cache);
+        let pressure = self.soft_reclaim_pressure.load(Ordering::Acquire);
+        let dynamic = if self.total_budget == u64::MAX {
+            max_cache_cap.min(self.shares.cache)
+        } else {
+            let actual_non_cache = self.non_cache_used();
+            let high_water = {
+                #[cfg(feature = "std")]
+                {
+                    let now = self.arbitrator.now_nanos();
+                    let delay = if self.arbitrator.has_clock_hook() {
+                        DEFAULT_RELEASE_DELAY_NANOS
+                    } else {
+                        0
+                    };
+                    let mut h = self.hysteresis.lock().unwrap_or_else(|e| e.into_inner());
+                    h.observe(
+                        actual_non_cache,
+                        self.total_budget,
+                        DEFAULT_SLAB_BYTES as u64,
+                        delay,
+                        now,
+                    )
+                }
+                #[cfg(not(feature = "std"))]
+                {
+                    actual_non_cache.min(self.total_budget)
+                }
+            };
+            let work_reserve = self
+                .total_budget
+                .saturating_sub(self.dynamic_cache_ceiling());
+            let projected_non_cache = actual_non_cache.saturating_add(pressure);
+            let reserved = high_water.max(projected_non_cache).max(work_reserve);
+            self.total_budget.saturating_sub(reserved)
+        };
+        let mut target = max_cache_cap.min(dynamic);
         let soft_limit = self.soft_process_limit.load(Ordering::Acquire);
         if soft_limit > 0
             && let Some(actual) = self.process_allocated_bytes()
         {
-            let pressure = self.soft_reclaim_pressure.load(Ordering::Acquire);
             let projected = actual.saturating_add(pressure);
             if projected > soft_limit {
                 let excess = projected - soft_limit;
@@ -721,9 +935,9 @@ impl MemoryManager {
 
     /// Effective LSM write-buffer threshold.
     ///
-    /// Under fixed shares (`ADR-0088`), write buffers keep their fixed share
-    /// (`write_buffer_share.min(self.shares.write_buffer)`, floored at `floor.min(write_buffer_share)`
-    /// so stalls stay clearable) and are never shrunk by other components' usage.
+    /// Write buffers retain their baseline share (`write_buffer_share.min(self.shares.write_buffer)`,
+    /// floored at `floor.min(write_buffer_share)` so stalls stay clearable) while dynamic cache
+    /// arbitration yields evictable cache capacity on demand (`ADR-0088`, `ADR-0121`).
     #[must_use]
     pub fn effective_write_buffer(
         &self,
@@ -753,17 +967,68 @@ impl MemoryManager {
         configured_cap.min(share.max(floor))
     }
 
-    /// Invokes the registered cache-reclaim hook if present and not already running on another
-    /// frame or thread. Safe to call from any thread; re-entrant calls are no-ops.
+    /// Invokes the registered cache-reclaim hook if present. Concurrent callers from different
+    /// threads serialize behind the active reclaim pass; re-entrant calls on the same thread are
+    /// no-ops.
     pub fn reclaim(&self) {
         self.reclaim_with_pressure(0);
     }
 
-    /// Invokes the registered cache-reclaim hook while advertising `needed_bytes` of soft-limit
-    /// headroom pressure so [`Self::cache_target`] shrinks evictable caches enough to admit the
-    /// pending allocation (`ADR-0113`).
+    /// Invokes the registered cache-reclaim hook while advertising `needed_bytes` of additive
+    /// headroom pressure so [`Self::cache_target`] shrinks evictable caches enough to admit
+    /// concurrent pending allocations without latching `hysteresis.high_water` (`ADR-0113`,
+    /// `ADR-0121`).
     pub fn reclaim_for_soft_limit(&self, needed_bytes: u64) {
         self.reclaim_with_pressure(needed_bytes);
+    }
+
+    /// Attempts to reclaim evictable cache memory (and free-list slabs under soft-limit pressure)
+    /// to satisfy a pending `bytes` reservation in `class` (`ADR-0121`).
+    ///
+    /// Returns `false` without evicting caches if `bytes` cannot fit within `class`'s own share
+    /// (preventing over-share rejected requests from wiping warm caches). Returns `true` if a
+    /// reclamation pass or free-list trim ran (signaling the caller to retry admission once).
+    pub fn try_reclaim_for_class(&self, class: MemoryClass, bytes: u64) -> bool {
+        if self.fail_allocations.load(Ordering::Acquire) {
+            return false;
+        }
+        let within_class_cap = if class == MemoryClass::Cache {
+            bytes <= self.dynamic_cache_ceiling()
+        } else {
+            let cap = self.share(class);
+            cap == u64::MAX || self.used(class).saturating_add(bytes) <= cap
+        };
+        if !within_class_cap {
+            return false;
+        }
+        let soft_exceeded = self.soft_limit_exceeded(bytes);
+        let cache_reclaimable = self.total_budget != u64::MAX
+            && self.used(MemoryClass::Cache) > 0
+            && self.total_used().saturating_add(bytes) > self.total_budget;
+        if soft_exceeded || class == MemoryClass::Cache || cache_reclaimable {
+            let trimmed = {
+                #[cfg(feature = "std")]
+                if soft_exceeded {
+                    self.arbitrator.trim_free_list()
+                } else {
+                    0
+                }
+                #[cfg(not(feature = "std"))]
+                {
+                    0usize
+                }
+            };
+            let had_hook = self.has_reclaim_hook();
+            if had_hook {
+                self.reclaim_with_pressure(if soft_exceeded || cache_reclaimable {
+                    bytes
+                } else {
+                    0
+                });
+            }
+            return had_hook || trimmed > 0;
+        }
+        false
     }
 
     fn reclaim_with_pressure(&self, needed_bytes: u64) {
@@ -774,32 +1039,39 @@ impl MemoryManager {
             let Some(hook) = self.reclaim_hook.get() else {
                 return;
             };
-            if self
-                .reclaiming
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
+            let _pressure_guard = PressureAddGuard::new(&self.soft_reclaim_pressure, needed_bytes);
+            let me = current_reclaim_thread_id();
             {
-                return;
+                let mut owner = self.reclaim_owner.lock().unwrap_or_else(|e| e.into_inner());
+                if *owner == Some(me) {
+                    return;
+                }
+                while owner.is_some() {
+                    owner = self
+                        .reclaim_cv
+                        .wait(owner)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                *owner = Some(me);
             }
-            self.soft_reclaim_pressure
-                .store(needed_bytes, Ordering::Release);
-            let _reset = ReclaimReset {
-                reclaiming: &self.reclaiming,
-                pressure: &self.soft_reclaim_pressure,
+            let _owner_guard = ReclaimOwnerGuard {
+                owner: &self.reclaim_owner,
+                cv: &self.reclaim_cv,
             };
             self.reclaims.fetch_add(1, Ordering::Relaxed);
             hook();
         }
     }
 
-    /// Triggers [`Self::reclaim`] only when evictable caches themselves exceed their own fixed
-    /// [`MemoryShares::cache`] cap. Usage in other classes never evicts the cache.
+    /// Triggers [`Self::reclaim`] when evictable caches exceed their current dynamic target
+    /// (`ADR-0121`).
     #[inline]
     pub fn reclaim_if_pressured(&self) {
-        if self.shares.cache == u64::MAX {
+        let ceiling = self.dynamic_cache_ceiling();
+        if ceiling == u64::MAX {
             return;
         }
-        if self.used(MemoryClass::Cache) > self.shares.cache {
+        if self.used(MemoryClass::Cache) > self.cache_target(ceiling, 0) {
             self.reclaim();
         }
     }
@@ -881,8 +1153,8 @@ impl MemoryManager {
     }
 
     /// Builds a [`Error::MemoryBudgetExceeded`] diagnostic for a rejected `requested` byte
-    /// reservation in `class`, reporting whichever cap (soft process ceiling, class share, or
-    /// global `total_budget`) was hit.
+    /// reservation in `class`, reporting whichever cap (soft process ceiling, class share or
+    /// dynamic cache ceiling, or global `total_budget`) was hit.
     #[must_use]
     pub fn budget_exceeded_error(&self, class: MemoryClass, requested: u64) -> Error {
         let soft_limit = self.soft_process_limit.load(Ordering::Acquire);
@@ -898,7 +1170,11 @@ impl MemoryManager {
             }
         }
         let class_used = self.used(class).saturating_add(requested);
-        let class_cap = self.share(class);
+        let class_cap = if class == MemoryClass::Cache {
+            self.dynamic_cache_ceiling()
+        } else {
+            self.share(class)
+        };
         if class_cap != u64::MAX && class_used > class_cap {
             return Error::MemoryBudgetExceeded {
                 used: usize::try_from(class_used).unwrap_or(usize::MAX),
@@ -1010,8 +1286,13 @@ impl MemoryManager {
         if bytes > 0 && self.fail_allocations.load(Ordering::Acquire) {
             return None;
         }
+        let class_cap = if class == MemoryClass::Cache {
+            self.dynamic_cache_ceiling()
+        } else {
+            self.share(class)
+        };
         if bytes == 0
-            || (self.share(class) == u64::MAX
+            || (class_cap == u64::MAX
                 && self.total_budget == u64::MAX
                 && self.soft_process_limit.load(Ordering::Acquire) == 0
                 && !self.oom_failpoint_armed())
@@ -1025,25 +1306,17 @@ impl MemoryManager {
                 bytes,
             });
         }
-        let soft_exceeded = self.soft_limit_exceeded(bytes);
-        if soft_exceeded || class == MemoryClass::Cache {
-            if soft_exceeded {
-                self.reclaim_for_soft_limit(bytes);
-            } else {
-                self.reclaim();
-            }
-            if self.try_claim_bounded(class, bytes) {
-                return Some(MemoryGuard {
-                    manager: Arc::clone(self),
-                    class,
-                    bytes,
-                });
-            }
+        if self.try_reclaim_for_class(class, bytes) && self.try_claim_bounded(class, bytes) {
+            return Some(MemoryGuard {
+                manager: Arc::clone(self),
+                class,
+                bytes,
+            });
         }
         None
     }
 
-    /// Reserves `bytes` in `class` against `class`'s fixed share, `total_budget`, and any
+    /// Reserves `bytes` in `class` against `class`'s cap, `total_budget`, and any
     /// configured [`Self::soft_process_limit`], failing with [`Error::MemoryBudgetExceeded`] if
     /// any cap would be exceeded.
     ///
@@ -1059,12 +1332,12 @@ impl MemoryManager {
     }
 
     /// Atomically and lock-freely claims `bytes` in `class` iff
-    /// `used(class) + bytes <= share(class)`, `total_used + bytes <= total_budget`, and (when
+    /// `used(class) + bytes <= cap(class)`, `total_used + bytes <= total_budget`, and (when
     /// configured) `process_allocated_bytes + bytes <= soft_process_limit`.
     ///
     /// Never acquires locks or invokes reclaim hooks so it is safe inside `Allocator::allocate`
     /// (`ADR-0113`); higher-level fallible boundaries (`try_reserve`, `MemoryGuard::try_grow`,
-    /// `QueryMemoryPool`) invoke [`Self::reclaim_for_soft_limit`] outside allocator boundaries.
+    /// `QueryMemoryPool`) invoke [`Self::try_reclaim_for_class`] outside allocator boundaries.
     pub fn try_claim_bounded(&self, class: MemoryClass, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -1082,7 +1355,11 @@ impl MemoryManager {
         let Ok(delta) = i64::try_from(bytes) else {
             return false;
         };
-        let cap = self.share(class);
+        let cap = if class == MemoryClass::Cache {
+            self.dynamic_cache_ceiling()
+        } else {
+            self.share(class)
+        };
         let total_cap = self.total_budget;
         if cap == u64::MAX && total_cap == u64::MAX {
             self.add_bytes(class, bytes);
@@ -1242,9 +1519,9 @@ impl MemoryGuard {
         self.manager.budget_exceeded_error(self.class, delta)
     }
 
-    /// Attempts to grow this reservation by `delta` bytes within both the class share and global
-    /// `total_budget` (`ADR-0113`). Returns `false` without changing `self.bytes` if either cap
-    /// would be exceeded or simulated allocation failure is active.
+    /// Attempts to grow this reservation by `delta` bytes within both the class cap and global
+    /// `total_budget` (`ADR-0113`, `ADR-0121`). Returns `false` without changing `self.bytes` if
+    /// either cap would be exceeded or simulated allocation failure is active.
     #[must_use]
     pub fn try_grow(&mut self, delta: u64) -> bool {
         if delta == 0 {
@@ -1260,17 +1537,11 @@ impl MemoryGuard {
             self.bytes = next;
             return true;
         }
-        let soft_exceeded = self.manager.soft_limit_exceeded(delta);
-        if soft_exceeded || self.class == MemoryClass::Cache {
-            if soft_exceeded {
-                self.manager.reclaim_for_soft_limit(delta);
-            } else {
-                self.manager.reclaim();
-            }
-            if self.manager.try_claim_bounded(self.class, delta) {
-                self.bytes = next;
-                return true;
-            }
+        if self.manager.try_reclaim_for_class(self.class, delta)
+            && self.manager.try_claim_bounded(self.class, delta)
+        {
+            self.bytes = next;
+            return true;
         }
         false
     }
@@ -1577,7 +1848,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_shares_never_shrink_cache_or_write_buffer() {
+    fn dynamic_arbitration_expands_idle_cache_and_yields_on_pressure() {
         let mgr = MemoryManager::new(1024);
         assert_eq!(mgr.share(MemoryClass::Cache), 384);
         assert_eq!(mgr.share(MemoryClass::WriteBuffer), 192);
@@ -1586,30 +1857,44 @@ mod tests {
         assert_eq!(mgr.share(MemoryClass::ResidentMeta), 64);
         assert_eq!(mgr.share(MemoryClass::TxnSpill), 64);
         assert_eq!(mgr.share(MemoryClass::MaintenanceRecovery), 64);
+        // Idle cache expands dynamically up to 90% of total_budget (`ADR-0121`).
+        let idle_cap = mgr.dynamic_cache_ceiling();
+        assert_eq!(idle_cap, default_cache_ceiling(1024));
+        assert_eq!(mgr.cache_target(idle_cap, 192), idle_cap);
 
         let cache = mgr.slot(MemoryClass::Cache);
-        cache.set(384);
+        cache.set(idle_cap);
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_hook = Arc::clone(&calls);
+        let mgr_hook = Arc::clone(&mgr);
+        let cache_evicted = Arc::new(AtomicU64::new(0));
+        let evicted_hook = Arc::clone(&cache_evicted);
         mgr.set_reclaim_hook(Arc::new(move || {
             calls_hook.fetch_add(1, Ordering::Relaxed);
+            let target = mgr_hook.cache_target(idle_cap, 192);
+            let cur = mgr_hook.used(MemoryClass::Cache);
+            if cur > target {
+                let delta = cur - target;
+                mgr_hook.sub_bytes(MemoryClass::Cache, delta);
+                evicted_hook.fetch_add(delta, Ordering::Relaxed);
+            }
         }));
 
-        // Heavy pressure in MaintenanceRecovery, ResidentMeta, and IndexDelta must NOT shrink
-        // Cache or WriteBuffer and must NOT trigger cache reclamation.
-        let _g1 = mgr.reserve_mandatory(MemoryClass::MaintenanceRecovery, 400);
-        let _g2 = mgr.reserve_mandatory(MemoryClass::ResidentMeta, 800);
-        let _g3 = mgr.reserve_mandatory(MemoryClass::IndexDelta, 200);
-        assert_eq!(mgr.cache_target(384, 192), 384);
-        assert_eq!(mgr.effective_write_buffer(384, 192, 64), 192);
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-        assert!(mgr.is_over_share(MemoryClass::ResidentMeta));
-        assert!(mgr.is_over_share(MemoryClass::IndexDelta));
-        assert!(!mgr.is_over_share(MemoryClass::Cache));
-
-        // Cache exceeding its own share still triggers reclamation.
-        let _g4 = mgr.reserve_mandatory(MemoryClass::Cache, 64);
+        // Bounded Query reservation triggers cache reclaim when cache expanded into idle headroom.
+        let q = mgr
+            .reserve_hard(MemoryClass::Query, 128)
+            .expect("cache yields to Query burst");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(cache_evicted.load(Ordering::Relaxed) >= 26);
+        assert!(mgr.total_used() <= 1024);
+        assert_eq!(mgr.effective_write_buffer(idle_cap, 192, 64), 192);
+        drop(q);
+
+        // Restore cache accounting to match `cache` slot before drop.
+        let evicted = cache_evicted.load(Ordering::Relaxed);
+        mgr.add_bytes(MemoryClass::Cache, evicted);
+        drop(cache);
+        assert_eq!(mgr.total_used(), 0);
     }
 
     #[test]
@@ -1799,6 +2084,96 @@ mod tests {
         ));
         assert_eq!(reclaim_calls.load(Ordering::Relaxed), 2);
         drop(g1);
+    }
+
+    #[test]
+    fn over_share_request_does_not_evict_cache_or_latch_hysteresis() {
+        let shares = MemoryShares::from_budget(1024).with_query(128);
+        let mgr = MemoryManager::with_shares(1024, shares);
+        let idle_cap = mgr.dynamic_cache_ceiling();
+        let cache = mgr.slot(MemoryClass::Cache);
+        cache.set(idle_cap);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let mgr_hook = Arc::clone(&mgr);
+        mgr.set_reclaim_hook(Arc::new(move || {
+            calls_hook.fetch_add(1, Ordering::Relaxed);
+            let target = mgr_hook.cache_target(idle_cap, 0);
+            let cur = mgr_hook.used(MemoryClass::Cache);
+            if cur > target {
+                mgr_hook.sub_bytes(MemoryClass::Cache, cur - target);
+            }
+        }));
+
+        // Requesting 512 B exceeds Query's 128 B share: must fail without touching warm cache or
+        // latching hysteresis high_water.
+        let err = mgr.reserve_hard(MemoryClass::Query, 512).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::MemoryBudgetExceeded {
+                used: 512,
+                budget: 128
+            }
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(mgr.used(MemoryClass::Cache), idle_cap);
+        assert_eq!(mgr.cache_target(idle_cap, 0), idle_cap);
+        drop(cache);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // multi-threaded burst serialization test in leaf crate
+    fn concurrent_bursts_serialize_reclaim_and_both_succeed_without_spurious_oom() {
+        let shares = MemoryShares::from_budget(1024)
+            .with_query(256)
+            .with_txn_spill(256);
+        let mgr = MemoryManager::with_shares(1024, shares);
+        let idle_cap = mgr.dynamic_cache_ceiling();
+        mgr.add_bytes(MemoryClass::Cache, idle_cap);
+
+        let in_hook = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let mgr_hook = Arc::clone(&mgr);
+        let in_hook_c = Arc::clone(&in_hook);
+        mgr.set_reclaim_hook(Arc::new(move || {
+            assert!(
+                !in_hook_c.swap(true, Ordering::AcqRel),
+                "reclaim hook executed concurrently"
+            );
+            let target = mgr_hook.cache_target(idle_cap, 0);
+            let cur = mgr_hook.used(MemoryClass::Cache);
+            if cur > target {
+                mgr_hook.sub_bytes(MemoryClass::Cache, cur - target);
+            }
+            in_hook_c.store(false, Ordering::Release);
+        }));
+
+        std::thread::scope(|s| {
+            let m1 = Arc::clone(&mgr);
+            let b1 = Arc::clone(&entered);
+            let t1 = s.spawn(move || {
+                b1.wait();
+                m1.reserve_hard(MemoryClass::Query, 200)
+                    .expect("Query burst must succeed after serialized reclaim")
+            });
+            let m2 = Arc::clone(&mgr);
+            let b2 = Arc::clone(&entered);
+            let t2 = s.spawn(move || {
+                b2.wait();
+                m2.reserve_hard(MemoryClass::TxnSpill, 200)
+                    .expect("TxnSpill burst must succeed after serialized reclaim")
+            });
+            let g1 = t1.join().unwrap();
+            let g2 = t2.join().unwrap();
+            assert!(mgr.total_used() <= 1024);
+            drop(g1);
+            drop(g2);
+        });
+        assert_eq!(mgr.soft_reclaim_pressure.load(Ordering::Acquire), 0);
+        let rem_cache = mgr.used(MemoryClass::Cache);
+        mgr.sub_bytes(MemoryClass::Cache, rem_cache);
+        assert_eq!(mgr.total_used(), 0);
     }
 }
 
@@ -2018,7 +2393,7 @@ mod loom_tests {
             t2.join().unwrap();
 
             assert!(!in_hook.load(Ordering::Acquire));
-            assert!(!mgr.reclaiming.load(Ordering::Acquire));
+            assert!(mgr.reclaim_owner.lock().unwrap().is_none());
             assert_eq!(mgr.soft_reclaim_pressure.load(Ordering::Acquire), 0);
             assert_eq!(mgr.used(MemoryClass::Query), 0);
             assert_eq!(mgr.total_used(), mgr.used(MemoryClass::Cache));

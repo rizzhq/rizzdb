@@ -231,3 +231,189 @@ fn tracked_collections_exact_counting_alloc_and_determinism() {
     );
     assert_eq!(tiny.used(MemoryClass::Query), 0);
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // leaf rizzdb-core test measuring latency and OS temp spill file without Vfs
+fn arbitrator_three_way_handover_and_2x_ram_spill_under_hard_counting_alloc_cap() {
+    use rizzdb_core::{DEFAULT_SLAB_BYTES, MemoryArbitrator, WorkSlab, default_work_reserve};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    struct CapReset;
+    impl Drop for CapReset {
+        fn drop(&mut self) {
+            ALLOC.set_cap(None);
+        }
+    }
+
+    // 4 MiB physical slab budget; workload sorts 8 MiB (2x total RAM) alongside 1 MiB WriteBuffer.
+    let budget: u64 = 4 << 20;
+    let arb = MemoryArbitrator::with_release_delay(
+        budget,
+        DEFAULT_SLAB_BYTES,
+        default_work_reserve(budget),
+        0,
+    );
+
+    let _ = measure_thread_alloc(|| {});
+    let baseline_live = ALLOC.live();
+    // Hard process-wide ceiling strictly below the 8 MiB input dataset size.
+    ALLOC.set_cap(Some(baseline_live + (budget as usize) + (2 << 20)));
+    let _reset = CapReset;
+
+    let (sorted_ok, snap) = measure_thread_alloc(|| {
+        // 1. Idle cache fills >= 85% of budget (90% target = 28 x 128 KiB slabs = 3.5 MiB).
+        let mut cache_slabs = Vec::with_capacity(32);
+        while let Ok(s) = arb.try_claim_cache_slab() {
+            cache_slabs.push(s);
+        }
+        assert!(
+            arb.cache_used_bytes() * 100 >= budget * 85,
+            "idle cache utilization {} / {} < 85%",
+            arb.cache_used_bytes(),
+            budget
+        );
+
+        // 2. Concurrent WriteBuffer burst (1 MiB = 8 slabs) forces immediate cache yield < 5 ms.
+        let t0 = std::time::Instant::now();
+        let _p_wb = arb.reserve_pressure(1 << 20);
+        while arb.cache_used_bytes() > arb.cache_target_bytes() {
+            let s = cache_slabs.pop().expect("cache slab to yield");
+            arb.return_cache_slab(s);
+        }
+        drop(_p_wb);
+        let mut wb_slabs: Vec<WorkSlab> = Vec::with_capacity(8);
+        for _ in 0..8 {
+            wb_slabs.push(arb.try_claim_write_buffer_slab().expect("wb slab"));
+        }
+        let handover = t0.elapsed();
+        let max_handover = if cfg!(debug_assertions) {
+            std::time::Duration::from_millis(500)
+        } else {
+            std::time::Duration::from_millis(5)
+        };
+        assert!(
+            handover < max_handover,
+            "WriteBuffer handover took {handover:?} (>= {max_handover:?})"
+        );
+
+        // 3. Query burst: sort 524,288 x 16 B rows = 8 MiB (2x budget) using <= 16 WorkSlabs (2 MiB)
+        //    spilled across 4 sorted temp runs on disk, reusing yielded physical slabs.
+        let _p_q = arb.reserve_pressure(2 << 20);
+        while arb.cache_used_bytes() > arb.cache_target_bytes() {
+            let s = cache_slabs.pop().expect("cache slab to yield for query");
+            arb.return_cache_slab(s);
+        }
+        drop(_p_q);
+
+        const ROW_BYTES: usize = 16;
+        const ROWS_PER_SLAB: usize = DEFAULT_SLAB_BYTES / ROW_BYTES;
+        const RUN_SLABS: usize = 16; // 2 MiB per sorted run
+        const RUN_COUNT: usize = 4; // 8 MiB total = 2x total RAM
+        const TOTAL_ROWS: usize = RUN_SLABS * ROWS_PER_SLAB * RUN_COUNT;
+
+        let mut run_files: Vec<std::fs::File> = Vec::with_capacity(RUN_COUNT);
+        let mut work_slabs: Vec<WorkSlab> = Vec::with_capacity(RUN_SLABS);
+        for _ in 0..RUN_SLABS {
+            work_slabs.push(arb.try_claim_work_slab().expect("query work slab"));
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rizzdb-arb-spill-{}-{}",
+            std::process::id(),
+            ALLOC.live()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp spill dir");
+
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut expected_xor: u64 = 0;
+        for run_idx in 0..RUN_COUNT {
+            // Fill slabs with pseudo-random (key, val) rows, sort each slab in place, write run.
+            let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(ROWS_PER_SLAB);
+            let path = tmp_dir.join(format!("run-{run_idx}.bin"));
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("open spill run");
+            for slab in &mut work_slabs {
+                pairs.clear();
+                for _ in 0..ROWS_PER_SLAB {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let k = seed;
+                    let v = k.wrapping_mul(31) ^ 0xA5A5;
+                    expected_xor ^= k ^ v;
+                    pairs.push((k, v));
+                }
+                pairs.sort_unstable_by_key(|&(k, _)| k);
+                let buf = slab.as_mut_slice();
+                for (i, &(k, v)) in pairs.iter().enumerate() {
+                    let off = i * ROW_BYTES;
+                    buf[off..off + 8].copy_from_slice(&k.to_le_bytes());
+                    buf[off + 8..off + 16].copy_from_slice(&v.to_le_bytes());
+                }
+                file.write_all(buf).expect("write spill slab");
+            }
+            file.seek(SeekFrom::Start(0)).expect("rewind spill run");
+            run_files.push(file);
+        }
+
+        // Release 15 of 16 work slabs, keeping 1 WorkSlab as streaming read buffer to verify
+        // every spilled slab's sort order and checksum without exceeding the hard cap.
+        work_slabs.truncate(1);
+        let io_buf = work_slabs[0].as_mut_slice();
+        let mut read_rows = 0usize;
+        let mut actual_xor: u64 = 0;
+        for file in &mut run_files {
+            for _ in 0..RUN_SLABS {
+                file.read_exact(io_buf).expect("read spill slab");
+                let mut prev_k = 0u64;
+                for i in 0..ROWS_PER_SLAB {
+                    let off = i * ROW_BYTES;
+                    let k = u64::from_le_bytes(io_buf[off..off + 8].try_into().unwrap());
+                    let v = u64::from_le_bytes(io_buf[off + 8..off + 16].try_into().unwrap());
+                    assert!(i == 0 || k >= prev_k, "spilled slab not sorted");
+                    prev_k = k;
+                    actual_xor ^= k ^ v;
+                    read_rows += 1;
+                }
+            }
+        }
+        assert_eq!(read_rows, TOTAL_ROWS);
+        assert_eq!(actual_xor, expected_xor);
+
+        drop(run_files);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        drop(work_slabs);
+        drop(wb_slabs);
+        for s in cache_slabs {
+            arb.return_cache_slab(s);
+        }
+        arb.trim_free_list();
+        true
+    });
+
+    assert!(sorted_ok);
+    assert!(
+        snap.peak_live_bytes <= budget + (512 << 10),
+        "thread peak heap {} exceeded 4 MiB + 512 KiB during 8 MiB (2x RAM) spill",
+        snap.peak_live_bytes
+    );
+    let final_snap = arb.snapshot();
+    assert_eq!(final_snap.total_used_bytes, 0);
+    assert_eq!(final_snap.free_list_slabs, 0);
+    assert!(
+        final_snap.slabs_allocated_from_os <= budget / (DEFAULT_SLAB_BYTES as u64),
+        "total OS slabs {} exceeded budget/slab_bytes ({})",
+        final_snap.slabs_allocated_from_os,
+        budget / (DEFAULT_SLAB_BYTES as u64)
+    );
+    assert!(
+        final_snap.slabs_reused_from_freelist >= 20,
+        "expected >= 20 slab reuses from free-list, got {}",
+        final_snap.slabs_reused_from_freelist
+    );
+}

@@ -1006,19 +1006,20 @@ fn shared_row_cache_bounds_memory_across_many_tables() {
     let mut cfg = EngineConfig {
         row_storage: RowStorage::Lsm,
         lsm: LsmConfig {
-            memory_budget: 2 << 20, // 2 MiB -> cache_bytes = 1 MiB, max row_cache = 512 KiB
-            row_cache_bytes: 32 << 20, // default 32 MiB must clamp to memory_budget / 4
+            memory_budget: 2 << 20, // 2 MiB -> dynamic cache_bytes = 90%, max row_cache = cache_bytes / 2
+            row_cache_bytes: 32 << 20, // default 32 MiB must clamp to cache_bytes / 2
             ..LsmConfig::standard()
         },
         maintenance: rizzdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     cfg.lsm.block_bytes = 4 << 10;
+    let expected_max_cap = cfg.lsm.effective_row_cache_bytes();
     let e = Engine::create(Arc::new(SimVfs::new(6104)), cfg).unwrap();
     let cap = e.row_cache_effective_capacity();
     assert!(
-        cap > 0 && cap <= 512 * 1024,
-        "unexpected row cache cap {cap}"
+        cap > 0 && cap <= expected_max_cap,
+        "unexpected row cache cap {cap} (expected <= {expected_max_cap})"
     );
 
     let payload = "p".repeat(2048);
@@ -1042,7 +1043,7 @@ fn shared_row_cache_bounds_memory_across_many_tables() {
         };
         let (tid, _) = e.create_table(def).unwrap();
         let mut tx = e.begin();
-        for k in 0..40i64 {
+        for k in 0..60i64 {
             tx.insert(
                 tid,
                 Row::new(vec![Value::Int64(k), Value::Text(payload.clone().into())]),
@@ -1053,10 +1054,10 @@ fn shared_row_cache_bounds_memory_across_many_tables() {
         tables.push(tid);
     }
 
-    // Warm point reads across all 10 tables (~800 KiB of rows > 512 KiB shared cap).
+    // Warm point reads across all 10 tables (~1.2 MiB of rows > shared cap).
     let ro = e.begin_read_only();
     for &tid in &tables {
-        for k in 0..40i64 {
+        for k in 0..60i64 {
             let got = ro.get_by_pk(tid, &[Value::Int64(k)]).unwrap().unwrap();
             assert_eq!(got.1.values()[0], Value::Int64(k));
         }
