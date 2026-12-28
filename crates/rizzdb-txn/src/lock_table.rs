@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use rizzdb_core::ctx::SharedResources;
 use rizzdb_core::{Error, LockMode, LockWait, Result, RowId, TableId, TxnId};
+use rizzdb_sync::locks::{KeyedRankedMutex, RankedMutex, rank};
 use rizzdb_sync::sync::{Arc, AtomicBool, Condvar, Mutex, Ordering, lock};
 
 use crate::Clock;
@@ -278,7 +279,7 @@ impl<M: LockModeOps> LockEntry<M> {
     /// This predicate is the exact dual of the wait-for edges collected by
     /// [`LockEntry::collect_waiter_blockers`], guaranteeing zero stranded waiters and exact
     /// deadlock detection.
-    fn grant_ready(&mut self, wait_graph: &Mutex<WaitGraph>) {
+    fn grant_ready(&mut self, wait_graph: &RankedMutex<WaitGraph, { rank::WAIT_GRAPH }>) {
         // Pass 1: upgrade waiters (never blocked by non-upgrade waiters).
         let mut i = 0;
         while i < self.waiters.len() {
@@ -294,7 +295,7 @@ impl<M: LockModeOps> LockEntry<M> {
                     .or_insert(w.mode);
                 w.node.mark_granted();
                 if w.node.in_wait_graph.swap(false, Ordering::AcqRel) {
-                    lock(wait_graph).edges.remove(&w.txn);
+                    wait_graph.lock().edges.remove(&w.txn);
                 }
             } else {
                 i += 1;
@@ -323,7 +324,7 @@ impl<M: LockModeOps> LockEntry<M> {
                     .or_insert(w.mode);
                 w.node.mark_granted();
                 if w.node.in_wait_graph.swap(false, Ordering::AcqRel) {
-                    lock(wait_graph).edges.remove(&w.txn);
+                    wait_graph.lock().edges.remove(&w.txn);
                 }
             } else {
                 i += 1;
@@ -342,7 +343,7 @@ impl<M: LockModeOps> LockEntry<M> {
             }
         }
         if !refreshed.is_empty() {
-            let mut wg = lock(wait_graph);
+            let mut wg = wait_graph.lock();
             for (txn, blockers) in refreshed {
                 wg.edges.insert(txn, blockers);
             }
@@ -398,10 +399,10 @@ impl<M: LockModeOps> LockEntry<M> {
         txn: TxnId,
         node: &Arc<WaiterNode>,
         prev_mode: Option<M>,
-        wait_graph: &Mutex<WaitGraph>,
+        wait_graph: &RankedMutex<WaitGraph, { rank::WAIT_GRAPH }>,
     ) {
         if node.in_wait_graph.swap(false, Ordering::AcqRel) {
-            lock(wait_graph).edges.remove(&txn);
+            wait_graph.lock().edges.remove(&txn);
         }
         if let Some(pos) = self.waiters.iter().position(|w| Arc::ptr_eq(&w.node, node)) {
             self.waiters.remove(pos);
@@ -452,12 +453,13 @@ type RowShardMap = FxMap<(TableId, RowId), LockEntry<LockMode>>;
 /// Engine-wide sharded multi-granularity lock table (`ADR-0082`).
 #[derive(Debug)]
 pub(crate) struct RowLockTable {
-    /// Sharded table-level locks (`IS`, `IX`, `S`, `X`).
-    table_shards: Box<[Mutex<TableShardMap>]>,
-    /// Sharded row-level locks (`Shared`, `Exclusive`) keyed by `(TableId, RowId)`.
-    row_shards: Box<[Mutex<RowShardMap>]>,
-    /// Lazy-registered wait-for graph for single-shard deadlock detection.
-    wait_graph: Mutex<WaitGraph>,
+    /// Sharded table-level locks (`IS`, `IX`, `S`, `X`), ranked by ascending shard index (`ADR-0019`).
+    table_shards: Box<[KeyedRankedMutex<TableShardMap, { rank::TABLE_LOCK_SHARD }>]>,
+    /// Sharded row-level locks (`Shared`, `Exclusive`) keyed by `(TableId, RowId)`, ranked by
+    /// ascending shard index (`ADR-0019`).
+    row_shards: Box<[KeyedRankedMutex<RowShardMap, { rank::ROW_LOCK_SHARD }>]>,
+    /// Lazy-registered wait-for graph for single-shard deadlock detection (`rank::WAIT_GRAPH`).
+    wait_graph: RankedMutex<WaitGraph, { rank::WAIT_GRAPH }>,
     /// Delay before a blocked waiter registers in `wait_graph` and runs cycle detection.
     deadlock_timeout: Duration,
     /// Set on engine close to wake all blocked waiters with `Error::Closed`.
@@ -490,17 +492,17 @@ impl RowLockTable {
     ) -> Self {
         debug_assert!(table_shard_count > 0 && row_shard_count > 0);
         let mut table_shards = Vec::with_capacity(table_shard_count.min(1024));
-        for _ in 0..table_shard_count {
-            table_shards.push(Mutex::new(FxMap::new()));
+        for idx in 0..table_shard_count {
+            table_shards.push(KeyedRankedMutex::new(idx as u64, FxMap::new()));
         }
         let mut row_shards = Vec::with_capacity(row_shard_count.min(1024));
-        for _ in 0..row_shard_count {
-            row_shards.push(Mutex::new(FxMap::new()));
+        for idx in 0..row_shard_count {
+            row_shards.push(KeyedRankedMutex::new(idx as u64, FxMap::new()));
         }
         Self {
             table_shards: table_shards.into_boxed_slice(),
             row_shards: row_shards.into_boxed_slice(),
-            wait_graph: Mutex::new(WaitGraph::default()),
+            wait_graph: RankedMutex::new(WaitGraph::default()),
             deadlock_timeout,
             closed: AtomicBool::new(false),
         }
@@ -509,9 +511,13 @@ impl RowLockTable {
     /// Returns `true` when no table or row locks/waiters or wait-graph edges remain (for models/tests).
     #[cfg(all(test, any(loom, shuttle)))]
     pub(crate) fn is_empty(&self) -> bool {
-        let table_guards: Vec<_> = self.table_shards.iter().map(lock).collect();
-        let row_guards: Vec<_> = self.row_shards.iter().map(lock).collect();
-        let wg_empty = lock(&self.wait_graph).edges.is_empty();
+        let table_guards: Vec<_> = self
+            .table_shards
+            .iter()
+            .map(KeyedRankedMutex::lock)
+            .collect();
+        let row_guards: Vec<_> = self.row_shards.iter().map(KeyedRankedMutex::lock).collect();
+        let wg_empty = self.wait_graph.lock().edges.is_empty();
         table_guards.iter().all(|g| g.is_empty())
             && row_guards.iter().all(|g| g.is_empty())
             && wg_empty
@@ -521,7 +527,7 @@ impl RowLockTable {
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         for shard in self.table_shards.iter() {
-            let map = lock(shard);
+            let map = shard.lock();
             let mut keys: Vec<TableId> = map.keys().copied().collect();
             keys.sort_unstable();
             for k in keys {
@@ -533,7 +539,7 @@ impl RowLockTable {
             }
         }
         for shard in self.row_shards.iter() {
-            let map = lock(shard);
+            let map = shard.lock();
             let mut keys: Vec<(TableId, RowId)> = map.keys().copied().collect();
             keys.sort_unstable();
             for k in keys {
@@ -580,7 +586,7 @@ impl RowLockTable {
 
         let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
         let (node, prev_mode): (Arc<WaiterNode>, Option<TableLockMode>) = {
-            let mut map = lock(shard);
+            let mut map = shard.lock();
             let entry = map.entry(table).or_default();
             let existing = entry.holders.get(&txn).copied();
             if let Some(held) = existing
@@ -718,7 +724,7 @@ impl RowLockTable {
 
         let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
         let (node, prev_mode): (Arc<WaiterNode>, Option<LockMode>) = {
-            let mut map = lock(shard);
+            let mut map = shard.lock();
             let entry = map.entry((table, row)).or_default();
             let existing = entry.holders.get(&txn).copied();
             if let Some(held) = existing
@@ -787,7 +793,7 @@ impl RowLockTable {
         mode: Option<TableLockMode>,
     ) {
         let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
-        let mut map = lock(shard);
+        let mut map = shard.lock();
         if let Some(entry) = map.get_mut(&table) {
             match mode {
                 Some(m) => {
@@ -808,7 +814,7 @@ impl RowLockTable {
     /// after acquiring a lock or on reservation failure).
     pub(crate) fn release_row(&self, txn: TxnId, table: TableId, row: RowId) {
         let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
-        let mut map = lock(shard);
+        let mut map = shard.lock();
         if let Some(entry) = map.get_mut(&(table, row)) {
             entry.holders.remove(&txn);
             entry.grant_ready(&self.wait_graph);
@@ -823,7 +829,7 @@ impl RowLockTable {
     pub(crate) fn release_rows(&self, txn: TxnId, table: TableId, rows: &[RowId]) {
         for &row in rows {
             let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
-            let mut map = lock(shard);
+            let mut map = shard.lock();
             if let Some(entry) = map.get_mut(&(table, row)) {
                 entry.holders.remove(&txn);
                 entry.grant_ready(&self.wait_graph);
@@ -842,7 +848,7 @@ impl RowLockTable {
     pub(crate) fn release_all(&self, txn: TxnId, rows: &[(TableId, RowId)], tables: &[TableId]) {
         for &(table, row) in rows {
             let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
-            let mut map = lock(shard);
+            let mut map = shard.lock();
             if let Some(entry) = map.get_mut(&(table, row)) {
                 entry.holders.remove(&txn);
                 entry.grant_ready(&self.wait_graph);
@@ -857,7 +863,7 @@ impl RowLockTable {
 
         for &table in tables {
             let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
-            let mut map = lock(shard);
+            let mut map = shard.lock();
             if let Some(entry) = map.get_mut(&table) {
                 entry.holders.remove(&txn);
                 entry.grant_ready(&self.wait_graph);
@@ -886,7 +892,7 @@ impl RowLockTable {
         match target {
             EntryTarget::Table(t) => {
                 let shard = &self.table_shards[table_shard_index(t, self.table_shards.len())];
-                let mut map = lock(shard);
+                let mut map = shard.lock();
                 let Some(entry) = map.get_mut(&t) else {
                     return Ok(());
                 };
@@ -899,7 +905,7 @@ impl RowLockTable {
             }
             EntryTarget::Row(t, r) => {
                 let shard = &self.row_shards[row_shard_index(t, r, self.row_shards.len())];
-                let mut map = lock(shard);
+                let mut map = shard.lock();
                 let Some(entry) = map.get_mut(&(t, r)) else {
                     return Ok(());
                 };
@@ -926,7 +932,7 @@ impl RowLockTable {
             return false;
         };
         let is_cycle = {
-            let mut wg = lock(&self.wait_graph);
+            let mut wg = self.wait_graph.lock();
             wg.edges.insert(txn, blockers);
             node.in_wait_graph.store(true, Ordering::Release);
             if has_cycle_to(&wg.edges, txn) {
@@ -960,7 +966,7 @@ impl RowLockTable {
         prev_mode: Option<LockMode>,
     ) {
         let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
-        let mut map = lock(shard);
+        let mut map = shard.lock();
         if let Some(entry) = map.get_mut(&(table, row)) {
             entry.cancel_waiter(txn, node, prev_mode, &self.wait_graph);
             if entry.is_empty() {
@@ -977,7 +983,7 @@ impl RowLockTable {
         prev_mode: Option<TableLockMode>,
     ) {
         let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
-        let mut map = lock(shard);
+        let mut map = shard.lock();
         if let Some(entry) = map.get_mut(&table) {
             entry.cancel_waiter(txn, node, prev_mode, &self.wait_graph);
             if entry.is_empty() {
@@ -1336,3 +1342,201 @@ impl TxnLocks {
 #[cfg(all(test, loom))]
 #[path = "lock_table_loom.rs"]
 mod loom_tests;
+
+#[cfg(all(test, not(loom)))]
+mod lock_mode_ops_contract {
+    use super::*;
+
+    /// Parameterized algebraic contract for every [`LockModeOps`] lattice (`ADR-0082`, `ADR-0119`).
+    fn verify_lock_mode_ops<M: LockModeOps>(all: &[M]) {
+        assert!(!all.is_empty(), "mode set must be non-empty");
+        for &a in all {
+            // Reflexivity of `covers` and idempotence of `join`.
+            assert!(a.covers(a), "{a:?} must cover itself");
+            assert_eq!(a.join(a), a, "{a:?}.join({a:?}) must be idempotent");
+
+            for &b in all {
+                // Symmetry of `compatible`.
+                assert_eq!(
+                    a.compatible(b),
+                    b.compatible(a),
+                    "compatible must be symmetric for ({a:?}, {b:?})"
+                );
+
+                // Antisymmetry of `covers`.
+                if a.covers(b) && b.covers(a) {
+                    assert_eq!(a, b, "covers must be antisymmetric for ({a:?}, {b:?})");
+                }
+
+                // Commutativity of `join` and upper-bound property.
+                let j = a.join(b);
+                assert_eq!(j, b.join(a), "join must be commutative for ({a:?}, {b:?})");
+                assert!(j.covers(a), "join({a:?}, {b:?}) = {j:?} must cover {a:?}");
+                assert!(j.covers(b), "join({a:?}, {b:?}) = {j:?} must cover {b:?}");
+
+                // Order-join coherence: `a.covers(b) <=> a.join(b) == a`.
+                assert_eq!(
+                    a.covers(b),
+                    j == a,
+                    "covers/join mismatch for ({a:?}, {b:?}): join = {j:?}"
+                );
+
+                for &c in all {
+                    // Transitivity of `covers`.
+                    if a.covers(b) && b.covers(c) {
+                        assert!(
+                            a.covers(c),
+                            "covers must be transitive: {a:?} >= {b:?} >= {c:?}"
+                        );
+                    }
+
+                    // Associativity of `join`.
+                    assert_eq!(
+                        a.join(b).join(c),
+                        a.join(b.join(c)),
+                        "join must be associative for ({a:?}, {b:?}, {c:?})"
+                    );
+
+                    // Minimality (least upper bound): any common upper bound `c` covers `a.join(b)`.
+                    if c.covers(a) && c.covers(b) {
+                        assert!(
+                            c.covers(j),
+                            "join({a:?}, {b:?}) = {j:?} must be <= common upper bound {c:?}"
+                        );
+                    }
+
+                    // Anti-monotonicity of compatibility: stronger lock cannot be more compatible.
+                    if a.covers(b) && a.compatible(c) {
+                        assert!(
+                            b.compatible(c),
+                            "compatibility must be anti-monotone: {a:?} covers {b:?} and is compatible with {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Unique top (exclusive) element covering all modes and self-incompatible.
+        let tops: Vec<M> = all
+            .iter()
+            .copied()
+            .filter(|&top| all.iter().all(|&m| top.covers(m)))
+            .collect();
+        assert_eq!(tops.len(), 1, "expected unique top lock mode, got {tops:?}");
+        assert!(
+            !tops[0].compatible(tops[0]),
+            "top lock mode {:?} must be self-incompatible",
+            tops[0]
+        );
+    }
+
+    #[test]
+    fn row_lock_mode_satisfies_contract() {
+        let all = [LockMode::Shared, LockMode::Exclusive];
+        for m in all {
+            match m {
+                LockMode::Shared | LockMode::Exclusive => {}
+            }
+        }
+        verify_lock_mode_ops(&all);
+    }
+
+    #[test]
+    fn table_lock_mode_satisfies_contract() {
+        let all = [
+            TableLockMode::IntentShared,
+            TableLockMode::IntentExclusive,
+            TableLockMode::Shared,
+            TableLockMode::Exclusive,
+        ];
+        for m in all {
+            match m {
+                TableLockMode::IntentShared
+                | TableLockMode::IntentExclusive
+                | TableLockMode::Shared
+                | TableLockMode::Exclusive => {}
+            }
+        }
+        verify_lock_mode_ops(&all);
+
+        // Multi-granularity coherence between table escalation locks and row locks (`ADR-0082`).
+        let row_modes = [LockMode::Shared, LockMode::Exclusive];
+        for &tm in &all {
+            for &rm in &row_modes {
+                if tm.covers_row(rm) {
+                    assert!(
+                        tm.is_escalated(),
+                        "only escalated table locks may cover row locks: {tm:?}"
+                    );
+                    for &stronger in &all {
+                        if stronger.covers(tm) {
+                            assert!(
+                                stronger.covers_row(rm),
+                                "{stronger:?} covers {tm:?} so must also cover row {rm:?}"
+                            );
+                        }
+                    }
+                    for &other_rm in &row_modes {
+                        let intent = match other_rm {
+                            LockMode::Shared => TableLockMode::IntentShared,
+                            LockMode::Exclusive => TableLockMode::IntentExclusive,
+                        };
+                        if tm.compatible(intent) {
+                            assert!(
+                                rm.compatible(other_rm),
+                                "table {tm:?} compatible with {intent:?} must imply covered row {rm:?} compatible with {other_rm:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            if tm.is_escalated() {
+                let equiv_row = match tm {
+                    TableLockMode::Shared => LockMode::Shared,
+                    TableLockMode::Exclusive => LockMode::Exclusive,
+                    _ => unreachable!(),
+                };
+                for &other_rm in &row_modes {
+                    let intent = match other_rm {
+                        LockMode::Shared => TableLockMode::IntentShared,
+                        LockMode::Exclusive => TableLockMode::IntentExclusive,
+                    };
+                    assert_eq!(
+                        tm.compatible(intent),
+                        equiv_row.compatible(other_rm),
+                        "escalated {tm:?} vs intent {intent:?} must match {equiv_row:?} vs {other_rm:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_lock_table_ascending_shard_and_wait_graph_order_succeeds() {
+        let lt = RowLockTable::with_shards(4, 4);
+        let t0 = lt.table_shards[0].lock();
+        let t2 = lt.table_shards[2].lock();
+        let r1 = lt.row_shards[1].lock();
+        let r3 = lt.row_shards[3].lock();
+        let wg = lt.wait_graph.lock();
+        drop((wg, r3, r1, t2, t0));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "taken while holding rank")]
+    fn row_lock_table_wait_graph_before_shard_panics() {
+        let lt = RowLockTable::with_shards(2, 2);
+        let _wg = lt.wait_graph.lock();
+        let _r0 = lt.row_shards[0].lock();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "taken out of order")]
+    fn row_lock_table_descending_shard_order_panics() {
+        let lt = RowLockTable::with_shards(2, 2);
+        let _r1 = lt.row_shards[1].lock();
+        let _r0 = lt.row_shards[0].lock();
+    }
+}

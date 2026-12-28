@@ -11,7 +11,7 @@ use rizzdb_lsm::memtable::DeltaWriter;
 use rizzdb_lsm::{FlushOutput, KeyLogWriter, LEVELS, Levels, Tree, Version};
 
 use crate::authority::{
-    CheckpointTicket, ComponentEdit, ComponentFiles, TableComponent, lock_manifest,
+    CheckpointTicket, ComponentEdit, ComponentFiles, ManifestMutex, TableComponent, lock_manifest,
 };
 use crate::table::DurableComponent;
 use rizzdb_sync::locks::{LockClass, LockStats, WORK_BOUND, rank};
@@ -139,8 +139,7 @@ impl LsmAuthority {
                 component,
                 ..Durability::default()
             }),
-            // lock: rank::STORAGE_MAINT (LSM flush serializer)
-            flush: rizzdb_sync::sync::EngineMutex::new(FlushState::new(retire)),
+            flush: rizzdb_sync::locks::RankedEngineMutex::new(FlushState::new(retire)),
             // lock: leaf (per-tree compaction mutex map)
             compaction: rizzdb_sync::sync::EngineMutex::default(),
             next_token: AtomicU64::new(1),
@@ -244,10 +243,8 @@ impl LsmAuthority {
         schema.changed_at.get() <= self.durable_through.load(Ordering::Acquire)
     }
 
-    pub(super) fn allocate(
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-    ) -> Result<FileId> {
-        let (mut m, _rank) = lock_manifest(manifest);
+    pub(super) fn allocate(manifest: &ManifestMutex) -> Result<FileId> {
+        let mut m = lock_manifest(manifest);
         m.allocate()
     }
 
@@ -261,7 +258,7 @@ impl LsmAuthority {
     /// are retired (their handles' drop, or explicitly before they were opened).
     pub(super) fn install_flush(
         &self,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         f: &Frozen,
         mut out: FlushOutput,
         files: &[FileId],
@@ -295,7 +292,7 @@ impl LsmAuthority {
                 }
             }
         }
-        let (mut m, _rank) = lock_manifest(manifest);
+        let mut m = lock_manifest(manifest);
         let root = self.load();
         if root.frozen.last().map(|o| o.token) != Some(f.token) {
             debug_assert!(
@@ -673,8 +670,7 @@ impl DurableComponent for LsmAuthority {
         files.before_read();
         let manifest = files.manifest();
         let c = ticket.ts;
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
-        let mut state = std_lock(&self.flush);
+        let mut state = self.flush.lock();
         // Frozen memtables at or below `C`, oldest first, each with its own install.
         loop {
             let oldest = self.load().frozen.last().map(|f| f.freeze_ts);
@@ -685,7 +681,7 @@ impl DurableComponent for LsmAuthority {
                 _ => break,
             }
         }
-        let (_m, _mrank) = lock_manifest(manifest);
+        let _m = lock_manifest(manifest);
         // The attached index trees, read under the manifest
         // mutex. An index attached at or below `C` was attached before the capture; one
         // attached later may be listed too (its tree is empty at `C`).
@@ -869,7 +865,7 @@ impl LsmAuthority {
         def: &TableDef,
         load_ts: Timestamp,
         rows: impl IntoIterator<Item = Result<rizzdb_core::Row>>,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         retire_queue: &rizzdb_log::checkpoint::RetireQueue,
         executor: Option<&dyn BulkEncoderPool>,
         max_key_buf_bytes: Option<usize>,
@@ -1482,7 +1478,7 @@ struct BulkKeySorter<'a> {
     keys_opts: rizzdb_lsm::RunOptions,
     target_run_bytes: u64,
     key_buf_cap: usize,
-    manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
+    manifest: &'a ManifestMutex,
     retire_queue: &'a rizzdb_log::checkpoint::RetireQueue,
     spill_files: &'a mut Vec<FileId>,
     cancel: Option<&'a dyn Fn() -> Result<()>>,
@@ -1509,7 +1505,7 @@ impl<'a> BulkKeySorter<'a> {
         keys_opts: rizzdb_lsm::RunOptions,
         target_run_bytes: u64,
         key_buf_cap: usize,
-        manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &'a ManifestMutex,
         retire_queue: &'a rizzdb_log::checkpoint::RetireQueue,
         spill_files: &'a mut Vec<FileId>,
         cancel: Option<&'a dyn Fn() -> Result<()>>,

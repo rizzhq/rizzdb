@@ -3,11 +3,10 @@
 use rizzdb_core::{CatalogVersion, Error, Result, TableId, Timestamp};
 use rizzdb_log::components::write_system_file;
 use rizzdb_log::manifest::{EditOp, ManifestEdit, TableComponent};
-use rizzdb_sync::locks::ranked;
 use rizzdb_sync::sync::Ordering;
 
+use crate::EngineInner;
 use crate::authority::{ComponentEdit, lock_manifest};
-use crate::{EngineInner, locks};
 
 /// Retires files created by an aborted direct-run bulk load when dropped without installation.
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
@@ -122,9 +121,7 @@ impl EngineInner {
         if !can_bulk {
             return false;
         }
-        !lock_manifest(&self.checkpoint.manifest)
-            .0
-            .has_active_holds()
+        !lock_manifest(&self.checkpoint.manifest).has_active_holds()
     }
 
     /// Bulk-loads `rows` into `table` under `mode`, returning both the loaded row count and the
@@ -235,10 +232,7 @@ impl EngineInner {
             };
         };
         // Avoid an unnecessary flushing checkpoint when a backup hold is already active.
-        if lock_manifest(&self.checkpoint.manifest)
-            .0
-            .has_active_holds()
-        {
+        if lock_manifest(&self.checkpoint.manifest).has_active_holds() {
             drop(gate);
             return match mode {
                 BulkLoadMode::DirectOnly => Err(Error::WriteConflict {
@@ -342,7 +336,7 @@ impl EngineInner {
                 });
         }
 
-        let retire_queue = lock_manifest(&self.checkpoint.manifest).0.retire_queue();
+        let retire_queue = lock_manifest(&self.checkpoint.manifest).retire_queue();
         let file_pool = std::sync::Arc::clone(self.lsm_env.files.pool());
         let mut guard = BulkFileGuard {
             queue: retire_queue.clone(),
@@ -404,7 +398,7 @@ impl EngineInner {
         // only when needed before acquiring `checkpoint_run` for installation.
         if self.commit.assigned_ts.load(Ordering::Acquire) == t0.get() {
             let needs_checkpoint = {
-                let (m, _mrank) = lock_manifest(&self.checkpoint.manifest);
+                let m = lock_manifest(&self.checkpoint.manifest);
                 let cur = m.current();
                 cur.checkpoint_ts != t0
                     || !cur.derived.is_empty()
@@ -419,12 +413,7 @@ impl EngineInner {
             }
         }
 
-        let _rank = ranked(locks::rank::CHECKPOINT_RUN);
-        let _run = self
-            .checkpoint
-            .checkpoint_run
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _run = self.checkpoint.checkpoint_run.lock();
 
         let (history, next_txn_id, still_ok, has_index, table_dropped, cur_def_matches, can_bulk) = {
             let Some(section) = self.commit_section() else {
@@ -443,7 +432,6 @@ impl EngineInner {
             }) {
                 drop(section);
                 drop(_run);
-                drop(_rank);
                 drop(guard);
                 drop(gate);
                 return Err(Error::SchemaChanged { table });
@@ -466,10 +454,10 @@ impl EngineInner {
                 .collect();
             let history = section.history.clone();
             let next_txn_id = meta.next_txn_id;
-            // Release `COMMIT` (rank 5) before acquiring `MANIFEST` (rank 6).
+            // Release `COMMIT` (rank 5) before acquiring `MANIFEST` (rank 8).
             drop(section);
             let manifest_ok = if ts_unchanged {
-                let (m, _mrank) = lock_manifest(&self.checkpoint.manifest);
+                let m = lock_manifest(&self.checkpoint.manifest);
                 let cur = m.current();
                 cur.checkpoint_ts == t0
                     && cur.derived.is_empty()
@@ -505,7 +493,6 @@ impl EngineInner {
         };
         if !still_ok {
             drop(_run);
-            drop(_rank);
             if table_dropped {
                 drop(guard);
                 drop(gate);
@@ -567,7 +554,7 @@ impl EngineInner {
         let sys_next_txn_id =
             next_txn_id.max(rizzdb_core::TxnId::new(bulk_txn_id.get().saturating_add(1)));
 
-        let sys_id = lock_manifest(&self.checkpoint.manifest).0.allocate()?;
+        let sys_id = lock_manifest(&self.checkpoint.manifest).allocate()?;
         guard
             .files
             .push((sys_id, rizzdb_log::files::FileKind::System));
@@ -581,7 +568,7 @@ impl EngineInner {
         self.vfs.sync_dir()?;
         let (entry, version) = lsm.open_bulk_runs(load_ts, &built)?;
 
-        // Hold `bulk_gate` exclusively (rank 4) across manifest install (rank 6) and commit
+        // Hold `bulk_gate` exclusively (rank 4) across manifest install (rank 8) and commit
         // watermark advancement (rank 5) via `CommitFence` so no commit or new subscription can
         // interleave at `load_ts` or `load_ts + 1`, while never holding `COMMIT` across
         // `MANIFEST`.
@@ -598,7 +585,6 @@ impl EngineInner {
                 drop(version);
                 drop(guard);
                 drop(_run);
-                drop(_rank);
                 drop(gate);
                 return Err(Error::SchemaChanged { table });
             }
@@ -818,7 +804,6 @@ impl EngineInner {
         // release the checkpoint lock, stream the staged runs into normal MVCC batches, then
         // retire the unused temporary files on drop of `guard`.
         drop(_run);
-        drop(_rank);
         if mode == BulkLoadMode::DirectOnly {
             drop(installed_entry);
             drop(guard);

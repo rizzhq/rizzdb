@@ -78,8 +78,8 @@ fn leftover_seg_id(name: &str) -> Option<u64> {
 /// Files no longer used in memory, deleted by [`Checkpointer::cleanup`] once the current
 /// manifest (and no [`FileHold`]) references them. Each is queued with its kind, so cleanup
 /// names it without listing the directory (ADR-0036 decision 6). Cloned into
-/// components that drop files later (LSM runs). A leaf lock (rank 10): every hold is O(1) or
-/// O(ids pushed), and nothing is locked under it.
+/// components that drop files later (LSM runs). A leaf lock (`rank::LEAF`, rank 17): every hold is
+/// O(1) or O(ids pushed), and nothing is locked under it.
 #[derive(Clone, Debug)]
 pub struct RetireQueue(Arc<Mutex<Vec<(FileId, FileKind)>>>);
 
@@ -328,8 +328,8 @@ impl Drop for FileHold {
 
 /// The checkpointer (format 8): ADR-0012's single writer of manifests and the only component
 /// that deletes durable files (ADR-0036). In the
-/// engine it sits behind the manifest mutex (rank 6); nothing may hold a store or authority
-/// lock while calling [`Checkpointer::allocate`] or [`Checkpointer::install_edit`].
+/// engine it sits behind the manifest mutex (`rank::MANIFEST`, rank 8); nothing may hold a store or
+/// authority lock while calling [`Checkpointer::allocate`] or [`Checkpointer::install_edit`].
 ///
 /// Invariants (README invariants 3 and 6):
 /// - every id it hands out is below the `next_file_id` of a durable manifest (the id lease,

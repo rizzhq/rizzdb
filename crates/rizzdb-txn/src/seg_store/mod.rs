@@ -24,14 +24,15 @@ use rizzdb_core::{
 use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::{SegmentDelta, SegmentReader};
 use rizzdb_log::Vfs;
-use rizzdb_log::checkpoint::{Checkpointer, RetireQueue};
+use rizzdb_log::checkpoint::RetireQueue;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
-use rizzdb_sync::sync::{
-    EngineCondvar, EngineMutex, EngineMutexGuard, RwLock, engine_lock, read, write,
+use rizzdb_sync::locks::{
+    KeyedRankedEngineMutex, RankedEngineMutex, RankedEngineMutexGuard, RankedRwLock, rank,
 };
+use rizzdb_sync::sync::{EngineCondvar, EngineMutex, RwLock, engine_lock, read, write};
 
-use crate::authority::lock_manifest;
+use crate::authority::{ManifestMutex, lock_manifest};
 use crate::clock::MonoTime;
 use crate::table::{LsmStorage, Projection, TableReader};
 use crate::txn::WriteOp;
@@ -135,8 +136,8 @@ pub(crate) fn uncached_segment_cache(
 }
 
 /// Allocates one manifest-leased `FileId` for a new `.seg` file.
-pub(crate) fn alloc_segment_file_id(manifest: &EngineMutex<Checkpointer>) -> Result<FileId> {
-    let (mut c, _rank) = lock_manifest(manifest);
+pub(crate) fn alloc_segment_file_id(manifest: &ManifestMutex) -> Result<FileId> {
+    let mut c = lock_manifest(manifest);
     c.allocate()
 }
 
@@ -405,12 +406,13 @@ pub(crate) struct LiveSegmentIndex<F: SegmentFamily> {
     pub(crate) def: IndexDef,
     pub(crate) spec: F::Spec,
     /// Shared published snapshot for concurrent readers (`None` while building or dropped).
-    published: RwLock<Option<Arc<F::Snapshot>>>,
+    published: RankedRwLock<Option<Arc<F::Snapshot>>, { rank::SEG_PUBLISHED }>,
     /// Serializes background flush, merge, checkpoint, and build install for this index.
-    /// Lock order: `io_lock` (ascending `IndexId`) -> `manifest` -> `state`. Never takes `COMMIT`.
-    io_lock: EngineMutex<()>,
+    /// Lock order: `io_lock` (ascending `IndexId`, `rank::SEG_IO`) -> `manifest` -> `state`.
+    /// Never takes `COMMIT`.
+    io_lock: KeyedRankedEngineMutex<(), { rank::SEG_IO }>,
     /// Leaf state mutex (in-memory only, never held across VFS I/O or manifest locks).
-    pub(crate) state: Arc<EngineMutex<SegmentIndexState<F>>>,
+    pub(crate) state: Arc<RankedEngineMutex<SegmentIndexState<F>, { rank::SEG_STATE }>>,
     /// Notified when `build_state` transitions to `Live` or `dropped` to `true`.
     pub(crate) ready_cv: Arc<EngineCondvar>,
     /// Family-specific atomic counters (e.g., bitmap `dirty_inserts` / `unchanged_skips`).
@@ -425,36 +427,33 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
             Some(Arc::new(state.snapshot(&def, &spec)))
         };
         let metrics = F::new_metrics(&spec);
+        let key = u64::from(def.id.get());
         Self {
             def,
             spec,
-            published: RwLock::new(initial_pub),
-            io_lock: EngineMutex::new(()),
-            state: Arc::new(EngineMutex::new(state)),
+            published: RankedRwLock::new(initial_pub),
+            io_lock: KeyedRankedEngineMutex::new(key, ()),
+            state: Arc::new(RankedEngineMutex::new(state)),
             ready_cv: Arc::new(EngineCondvar::new()),
             metrics,
         }
     }
 
-    /// Acquires this index's I/O serialization mutex (must be taken in ascending `IndexId` order
-    /// when locking multiple indexes, and never while holding `CommitSection`).
-    pub(crate) fn lock_io(&self) -> EngineMutexGuard<'_, ()> {
-        engine_lock(&self.io_lock)
+    /// Acquires this index's I/O serialization mutex (enforces ascending `IndexId` order via
+    /// `rank::SEG_IO` when locking multiple indexes, and never taken while holding `CommitSection`).
+    pub(crate) fn lock_io(&self) -> RankedEngineMutexGuard<'_, (), { rank::SEG_IO }> {
+        self.io_lock.lock()
     }
 
     /// Non-blocking `io_lock` acquisition for background maintenance.
-    pub(crate) fn try_lock_io(&self) -> Option<EngineMutexGuard<'_, ()>> {
-        match self.io_lock.try_lock() {
-            Ok(g) => Some(g),
-            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
+    pub(crate) fn try_lock_io(&self) -> Option<RankedEngineMutexGuard<'_, (), { rank::SEG_IO }>> {
+        self.io_lock.try_lock()
     }
 
     /// O(1) concurrent load of the latest published snapshot.
     #[inline]
     pub(crate) fn load_snapshot(&self) -> Option<Arc<F::Snapshot>> {
-        read(&self.published).clone()
+        self.published.read().clone()
     }
 
     /// Alias for [`Self::load_snapshot`] used by FTS query callers.
@@ -472,7 +471,7 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
         let state = Arc::clone(&self.state);
         let cv = Arc::clone(&self.ready_cv);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _guard = engine_lock(&state);
+            let _guard = state.lock();
             cv.notify_all();
         });
         clock.on_advance(Arc::downgrade(&wake));
@@ -492,7 +491,7 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
         let _wake = self.register_clock_wake(clock);
         loop {
             {
-                let st = engine_lock(&self.state);
+                let st = self.state.lock();
                 if !st.build_state.is_active_scan() || st.dropped || closed() {
                     break;
                 }
@@ -507,14 +506,11 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
                 std::thread::yield_now();
                 break;
             }
-            let st = engine_lock(&self.state);
+            let st = self.state.lock();
             if !st.build_state.is_active_scan() || st.dropped || closed() {
                 break;
             }
-            let (guard, _) = self
-                .ready_cv
-                .wait_timeout(st, slice)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (guard, _) = st.wait_timeout(&self.ready_cv, slice);
             drop(guard);
         }
         self.load_snapshot()
@@ -538,7 +534,7 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
                 return Some(snap);
             }
             let now = {
-                let st = engine_lock(&self.state);
+                let st = self.state.lock();
                 if !st.build_state.is_active_scan() || st.dropped || closed() {
                     break;
                 }
@@ -557,17 +553,14 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
                 }
                 continue;
             }
-            let st = engine_lock(&self.state);
+            let st = self.state.lock();
             if !st.build_state.is_active_scan() || st.dropped || closed() {
                 break;
             }
             if clock.now() >= deadline {
                 break;
             }
-            let (guard, _) = self
-                .ready_cv
-                .wait_timeout(st, slice)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (guard, _) = st.wait_timeout(&self.ready_cv, slice);
             drop(guard);
         }
         self.load_snapshot()
@@ -586,7 +579,7 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
         bool,
         bool,
     ) {
-        let st = engine_lock(&self.state);
+        let st = self.state.lock();
         (
             st.lower,
             st.upper,
@@ -606,7 +599,7 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
         } else {
             Some(Arc::new(st.snapshot(&self.def, &self.spec)))
         };
-        std::mem::replace(&mut *write(&self.published), next)
+        std::mem::replace(&mut *self.published.write(), next)
     }
 }
 
@@ -710,7 +703,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     pub(crate) fn segment_metadata_bytes(&self) -> u64 {
         let mut total = 0u64;
         for live in self.all_indexes() {
-            let st = engine_lock(&live.state);
+            let st = live.state.lock();
             if let Some(b) = &st.base {
                 total = total.saturating_add(b.metadata_bytes());
             }
@@ -746,7 +739,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             if skip_locked_io && live.try_lock_io().is_none() {
                 continue;
             }
-            let st = engine_lock(&live.state);
+            let st = live.state.lock();
             if st.dropped || st.is_building() {
                 continue;
             }
@@ -763,7 +756,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             return false;
         };
         let old = {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped || st.is_building() || !st.frozen.is_empty() || st.active.is_empty() {
                 return false;
             }
@@ -820,7 +813,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     pub(crate) fn note_replay_from_raised(&self, index: IndexId, replay_from: Timestamp) {
         if let Some(live) = self.get(index) {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if !st.dropped {
                 st.replay_from = st.replay_from.max(replay_from);
             }
@@ -931,7 +924,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         let live = Arc::new(LiveSegmentIndex::new(def.clone(), spec, st));
         let mut reg = write(&self.registry);
         if let Some(old) = reg.by_id.insert(def.id, Arc::clone(&live)) {
-            let old_st = engine_lock(&old.state);
+            let old_st = old.state.lock();
             self.adjust_bytes(old_st.accounted_bytes, 0);
         }
         let entry = reg.by_table.entry(def.table).or_default();
@@ -949,7 +942,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             return;
         };
         let old = {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped {
                 return;
             }
@@ -977,7 +970,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             self.track_reader(d);
         }
         let old = {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped {
                 return;
             }
@@ -1005,7 +998,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         next_retry: Option<MonoTime>,
     ) {
         let (staged, old_snap) = {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped {
                 return;
             }
@@ -1057,7 +1050,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             live
         };
         let (staged, old) = {
-            let mut st = engine_lock(&removed.state);
+            let mut st = removed.state.lock();
             st.dropped = true;
             let prev_state = std::mem::replace(&mut st.build_state, BuildState::Live);
             let staged = match prev_state {
@@ -1218,7 +1211,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             if changes.is_empty() {
                 continue;
             }
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped || st.build_state.is_pending_retry() {
                 continue;
             }
@@ -1248,7 +1241,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             if delta.is_empty() {
                 continue;
             }
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped || st.build_state.is_pending_retry() {
                 continue;
             }
@@ -1290,7 +1283,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         let mut capped = horizon;
         let mut needs_flush = false;
         for live in indexes {
-            let st = engine_lock(&live.state);
+            let st = live.state.lock();
             if st.dropped || st.is_building() {
                 continue;
             }
@@ -1309,7 +1302,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     pub(crate) fn prune_horizon(&self, version_horizon: Timestamp) {
         for live in self.all_indexes() {
             let old = {
-                let mut st = engine_lock(&live.state);
+                let mut st = live.state.lock();
                 if st.dropped || st.is_building() {
                     continue;
                 }
@@ -1386,7 +1379,7 @@ pub(crate) trait DerivedIndexStore: Send + Sync {
         &self,
         close_ts: Timestamp,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         version_horizon: Timestamp,
     ) -> Result<()>;
 }
@@ -1453,7 +1446,7 @@ impl<F: SegmentFamily> DerivedIndexStore for SegmentedIndexStore<F> {
         let Some(live) = self.get(id) else {
             return Ok(false);
         };
-        if engine_lock(&live.state).build_state.is_pending_retry() {
+        if live.state.lock().build_state.is_pending_retry() {
             return engine.retry_pending_seg_build(self, &live);
         }
         self.maintain_one(
@@ -1468,7 +1461,7 @@ impl<F: SegmentFamily> DerivedIndexStore for SegmentedIndexStore<F> {
     fn maintain_step_all(&self, engine: &EngineInner, version_horizon: Timestamp) -> Result<bool> {
         let mut did_work = false;
         for live in self.all_indexes() {
-            if engine_lock(&live.state).build_state.is_pending_retry() {
+            if live.state.lock().build_state.is_pending_retry() {
                 if engine.retry_pending_seg_build(self, &live)? {
                     did_work = true;
                 }
@@ -1491,7 +1484,7 @@ impl<F: SegmentFamily> DerivedIndexStore for SegmentedIndexStore<F> {
         &self,
         close_ts: Timestamp,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         version_horizon: Timestamp,
     ) -> Result<()> {
         SegmentedIndexStore::flush_all_for_close(self, close_ts, vfs, manifest, version_horizon)
@@ -1553,10 +1546,10 @@ mod wait_ready_tests {
         let live_bg = Arc::clone(&live);
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
-            let mut st = engine_lock(&live_bg.state);
+            let mut st = live_bg.state.lock();
             st.build_state = BuildState::Live;
             let snap = Arc::new(st.snapshot(&live_bg.def, &live_bg.spec));
-            *write(&live_bg.published) = Some(snap);
+            *live_bg.published.write() = Some(snap);
             drop(st);
             live_bg.ready_cv.notify_all();
         });

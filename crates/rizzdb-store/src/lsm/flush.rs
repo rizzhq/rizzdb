@@ -3,11 +3,11 @@
 use rizzdb_core::FxSet;
 
 use rizzdb_core::{Result, Timestamp};
-use rizzdb_log::Checkpointer;
 use rizzdb_log::manifest::RunRef;
 use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::{FlushJob, KeyLogRoot, Origin, RunOptions, Tree, TreeActivity};
 
+use crate::authority::ManifestMutex;
 use rizzdb_sync::clock::MonoTime;
 use rizzdb_sync::locks::rank;
 use rizzdb_sync::sync::Ordering;
@@ -188,12 +188,8 @@ impl LsmAuthority {
     ///
     /// The flush's I/O errors and install errors; the outputs are retired and the memtable
     /// stays frozen (step 5).
-    pub fn flush_oldest(
-        &self,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-    ) -> Result<bool> {
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
-        let mut state = std_lock(&self.flush);
+    pub fn flush_oldest(&self, manifest: &ManifestMutex) -> Result<bool> {
+        let mut state = self.flush.lock();
         self.flush_locked(&mut state, manifest)
     }
 
@@ -207,20 +203,14 @@ impl LsmAuthority {
     /// # Errors
     ///
     /// The flush's I/O and install errors (outputs retired, memtable still frozen).
-    pub fn flush_step(
-        &self,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-        task: bool,
-    ) -> Result<FlushStep> {
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
+    pub fn flush_step(&self, manifest: &ManifestMutex, task: bool) -> Result<FlushStep> {
         let mut state = if task {
-            match self.flush.try_lock() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(FlushStep::Busy),
-            }
+            let Some(g) = self.flush.try_lock() else {
+                return Ok(FlushStep::Busy);
+            };
+            g
         } else {
-            std_lock(&self.flush)
+            self.flush.lock()
         };
         if task && state.failures > 0 && self.env.clock.now() < state.retry_at {
             return Ok(FlushStep::Nothing);
@@ -230,31 +220,21 @@ impl LsmAuthority {
 
     /// When the failed flush may be retried (clock seam), or `None` after a success.
     pub fn flush_retry_at(&self) -> Option<MonoTime> {
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
-        let state = std_lock(&self.flush);
+        let state = self.flush.lock();
         (state.failures > 0).then_some(state.retry_at)
     }
 
     /// Non-blocking read of [`Self::flush_retry_at`] for writer slowdown admission: returns `None`
     /// when a flush is actively holding `self.flush` (not parked in error backoff).
     pub fn try_flush_retry_at(&self) -> Option<MonoTime> {
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
-        let state = match self.flush.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
+        let state = self.flush.try_lock()?;
         (state.failures > 0).then_some(state.retry_at)
     }
 
     /// Replay spill: spills every frozen memtable to runs installed in memory
     /// (named by the re-persist), if `allowed` (the pre-replay lease has ids left); else the
     /// memtables stay frozen and the skip is counted.
-    pub fn spill(
-        &self,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-        allowed: &dyn Fn() -> bool,
-    ) -> Result<()> {
+    pub fn spill(&self, manifest: &ManifestMutex, allowed: &dyn Fn() -> bool) -> Result<()> {
         // The lease is checked before every flush (review of 13b item 5): a spill never
         // extends the lease mid-replay.
         while !self.load().frozen.is_empty() {
@@ -271,7 +251,7 @@ impl LsmAuthority {
     pub(super) fn flush_locked(
         &self,
         state: &mut FlushState,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
     ) -> Result<bool> {
         self.flush_locked_with(state, manifest, false)
     }
@@ -282,7 +262,7 @@ impl LsmAuthority {
     pub(super) fn flush_locked_mandatory(
         &self,
         state: &mut FlushState,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
     ) -> Result<bool> {
         self.flush_locked_with(state, manifest, true)
     }
@@ -290,7 +270,7 @@ impl LsmAuthority {
     fn flush_locked_with(
         &self,
         state: &mut FlushState,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         mandatory_progress: bool,
     ) -> Result<bool> {
         loop {
@@ -317,7 +297,7 @@ impl LsmAuthority {
     fn flush_step_locked(
         &self,
         state: &mut FlushState,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         task: bool,
         mandatory_progress: bool,
     ) -> Result<FlushStep> {
@@ -445,7 +425,7 @@ impl LsmAuthority {
             {
                 let mut active = state.job.take().expect("in progress");
                 self.retire(active.job.take_files());
-                crate::authority::lock_manifest(manifest).0.cleanup();
+                crate::authority::lock_manifest(manifest).cleanup();
                 self.flush_failed(state);
                 return Err(e);
             }

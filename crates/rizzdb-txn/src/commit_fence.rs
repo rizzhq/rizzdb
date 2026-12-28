@@ -9,8 +9,8 @@ use rizzdb_core::{CatalogVersion, Error, Result, TableId, Timestamp, TxnId};
 use rizzdb_log::checkpoint::{Checkpointer, InstallOutcome};
 use rizzdb_log::manifest::ManifestEdit;
 use rizzdb_log::{CatalogRecord, CommitRecord, Record};
-use rizzdb_sync::locks::{RankGuard, ranked};
-use rizzdb_sync::sync::{Ordering, RwLockWriteGuard, write};
+use rizzdb_sync::locks::RankedRwLockWriteGuard;
+use rizzdb_sync::sync::Ordering;
 
 use crate::authority::lock_manifest;
 use crate::{CommitGuard, EngineInner, anatomy, locks};
@@ -111,8 +111,7 @@ impl CommitFence {
         engine: &EngineInner,
     ) -> Result<(ExclusiveCommitFence<'_>, ExclusiveFenceSnapshot)> {
         loop {
-            let bulk_rank = ranked(locks::rank::BULK_GATE);
-            let bulk_write = write(&engine.commit.bulk_gate);
+            let bulk_write = engine.commit.bulk_gate.write();
             match engine.try_commit_section_under_bulk_gate() {
                 crate::BulkDrain::Drained(mut section) => {
                     if engine.close.is_poisoned() || section.durable.poisoned() {
@@ -129,20 +128,17 @@ impl CommitFence {
                         ExclusiveCommitFence {
                             engine,
                             _bulk_write: bulk_write,
-                            _bulk_rank: bulk_rank,
                         },
                         snapshot,
                     ));
                 }
                 crate::BulkDrain::PublishChunked(pending, has_consumers) => {
                     drop(bulk_write);
-                    drop(bulk_rank);
                     rizzdb_log::probe::code_probe("commit_fence.bulk_gate_yield_publish_chunked");
                     engine.publish_chunked_unlocked(*pending, has_consumers);
                 }
                 crate::BulkDrain::WaitChunked => {
                     drop(bulk_write);
-                    drop(bulk_rank);
                     rizzdb_log::probe::code_probe("commit_fence.bulk_gate_yield_wait_chunked");
                     engine.wait_chunked_publish_done();
                 }
@@ -160,15 +156,14 @@ pub(crate) struct ExclusiveFenceSnapshot {
 }
 
 /// Exclusive manifest-install fence holding `bulk_gate` (rank 4) while allowing callers to acquire
-/// `MANIFEST` (rank 6) and then `CommitSection` (rank 5) in strict lock-rank order.
+/// `MANIFEST` (rank 8) and then `CommitSection` (rank 5) in strict lock-rank order.
 pub(crate) struct ExclusiveCommitFence<'a> {
     engine: &'a EngineInner,
-    _bulk_write: RwLockWriteGuard<'a, ()>,
-    _bulk_rank: RankGuard,
+    _bulk_write: RankedRwLockWriteGuard<'a, (), { locks::rank::BULK_GATE }>,
 }
 
 impl<'a> ExclusiveCommitFence<'a> {
-    /// Installs a direct-commit manifest edit under `MANIFEST` (rank 6).
+    /// Installs a direct-commit manifest edit under `MANIFEST` (rank 8).
     ///
     /// `build_edit` runs with the manifest lock held and returns `Some(edit)` if all install
     /// invariants still hold, or `None` to abort cleanly without modifying the manifest.
@@ -182,7 +177,7 @@ impl<'a> ExclusiveCommitFence<'a> {
         build_edit: impl FnOnce(&Checkpointer) -> Option<ManifestEdit>,
         on_installed: impl FnOnce(&mut Checkpointer, InstallOutcome) -> T,
     ) -> Result<Option<T>> {
-        let (mut manifest, _mrank) = lock_manifest(&self.engine.checkpoint.manifest);
+        let mut manifest = lock_manifest(&self.engine.checkpoint.manifest);
         let Some(edit) = build_edit(&manifest) else {
             return Ok(None);
         };
@@ -191,7 +186,6 @@ impl<'a> ExclusiveCommitFence<'a> {
             Err(e) => {
                 let ambiguous = manifest.deletions_suspended();
                 drop(manifest);
-                drop(_mrank);
                 self.engine.poison();
                 if ambiguous {
                     return Err(Error::CommitOutcomeUnknown);

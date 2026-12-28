@@ -29,12 +29,11 @@ use rizzdb_core::{Error, IndexDef, IndexId, Result, TableDef, TableId, Timestamp
 use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::RunRef;
 
+use crate::EngineInner;
 use crate::clock::MonoTime;
 use crate::executor::Step;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotPin, SnapshotRegistry};
-use crate::{EngineInner, locks};
 use rizzdb_index::ordered::OrderedIx;
-use rizzdb_sync::locks::ranked;
 use rizzdb_sync::sync::Ordering;
 
 /// Entry bytes counted per buffered entry beyond its key (the owner and the `Box`).
@@ -233,10 +232,7 @@ pub struct IndexBuildState {
 impl EngineInner {
     /// Registers the build of index `def` (created at `t0` over `table`) and spawns its task.
     pub(crate) fn register_build(&self, def: &IndexDef, table: &TableDef, t0: Timestamp) {
-        // lock: rank::MAINTENANCE (per-index online build job)
-        let job = Arc::new(rizzdb_sync::sync::EngineMutex::new(BuildJob::new(
-            def, table, t0,
-        )));
+        let job = Arc::new(crate::BuildJobMutex::new(BuildJob::new(def, table, t0)));
         self.builds.insert_active(def.id, job);
         self.spawn_build_task(def.id);
     }
@@ -246,7 +242,7 @@ impl EngineInner {
         self.builds.active_ids()
     }
 
-    fn build_job(&self, i: IndexId) -> Option<Arc<rizzdb_sync::sync::EngineMutex<BuildJob>>> {
+    fn build_job(&self, i: IndexId) -> Option<Arc<crate::BuildJobMutex>> {
         self.builds.active_job(i)
     }
 
@@ -255,11 +251,9 @@ impl EngineInner {
     }
 
     /// Resets a detached build job and retires any temporary spill files it owned.
-    pub(crate) fn retire_build_job(&self, job: Arc<rizzdb_sync::sync::EngineMutex<BuildJob>>) {
+    pub(crate) fn retire_build_job(&self, job: Arc<crate::BuildJobMutex>) {
         let (table, files) = {
-            let mut job = job
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut job = job.lock();
             job.phase = Phase::Start;
             (job.table, std::mem::take(&mut job.files))
         };
@@ -326,9 +320,7 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn index_build_state(&self, i: IndexId) -> Option<IndexBuildState> {
         let job = self.build_job(i)?;
-        let job = job
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let job = job.lock();
         let (phase, pin_ts) = match &job.phase {
             Phase::Start => (0, None),
             Phase::Scan { pin, .. } => (1, Some(pin.ts())),
@@ -408,13 +400,8 @@ impl EngineInner {
         let Some(job) = self.build_job(i) else {
             return BuildStepAction::Done(Step::Done, None);
         };
-        let _rank = ranked(locks::rank::MAINTENANCE);
-        let mut job = match job.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return BuildStepAction::Done(Step::Idle, None);
-            }
+        let Some(mut job) = job.try_lock() else {
+            return BuildStepAction::Done(Step::Idle, None);
         };
         if self.poisoned() {
             return BuildStepAction::Done(Step::Done, None);
@@ -454,13 +441,11 @@ impl EngineInner {
                 // `build_failures` atomically inside `publish_ddl`, outside the job's mutex,
                 // the maintenance rank, and `CloseState::gate`.
                 drop(job);
-                drop(_rank);
                 BuildStepAction::DropWithFailure(e)
             }
             Ok(Advance::NeedsCheckpoint) => {
                 // Outside the job's mutex, the maintenance rank, and `CloseState::gate`.
                 drop(job);
-                drop(_rank);
                 BuildStepAction::NeedsCheckpoint
             }
             Err(Error::Poisoned | Error::Closed) => BuildStepAction::Done(Step::Done, None),
@@ -475,7 +460,6 @@ impl EngineInner {
                     lsm.retire_files(&files);
                 }
                 drop(job);
-                drop(_rank);
                 if matches!(e, Error::UnknownIndex { .. } | Error::UnknownTable { .. }) {
                     self.end_build(i);
                     return BuildStepAction::Done(Step::Done, None);
@@ -936,7 +920,7 @@ impl EngineInner {
     /// another caller steps the job).
     pub(crate) fn build_retry_at(&self, i: IndexId) -> Option<crate::clock::MonoTime> {
         let job = self.build_job(i)?;
-        let job = job.try_lock().ok()?;
+        let job = job.try_lock()?;
         (job.failures > 0).then_some(job.retry_at)
     }
 

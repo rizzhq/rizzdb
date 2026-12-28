@@ -550,6 +550,15 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
         ],
         exempt: &[],
     },
+    TraitConformanceSpec {
+        trait_name: "LockModeOps",
+        suite_files: &["crates/rizzdb-txn/src/lock_table.rs"],
+        enrolled: &[
+            ("crates/rizzdb-txn/src/lock_table.rs", "LockMode"),
+            ("crates/rizzdb-txn/src/lock_table.rs", "TableLockMode"),
+        ],
+        exempt: &[],
+    },
 ];
 
 /// Delegating wrappers required to explicitly forward every method of their wrapped trait

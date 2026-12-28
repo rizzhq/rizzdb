@@ -9,7 +9,7 @@ use rizzdb_log::manifest::{IndexTreeState, RunRef};
 use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::{LEVELS, MergeCursor, Origin, RunValue, Tree};
 
-use crate::authority::{ComponentEdit, TableComponent, lock_manifest};
+use crate::authority::{ComponentEdit, ManifestMutex, TableComponent, lock_manifest};
 
 use super::{LsmAuthority, std_lock};
 
@@ -47,7 +47,7 @@ impl LsmAuthority {
         t0: Timestamp,
         entries: &mut dyn Iterator<Item = Result<(Box<[u8]>, u64)>>,
         split: bool,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         files: &mut Vec<FileId>,
     ) -> Result<Vec<RunRef>> {
         let tree = Tree::Index(index);
@@ -99,7 +99,7 @@ impl LsmAuthority {
         bytes: &[u8],
         entries: &[(u32, u32, u64)],
         split: bool,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         files: &mut Vec<FileId>,
     ) -> Result<Vec<RunRef>> {
         let tree = Tree::Index(index);
@@ -198,7 +198,7 @@ impl LsmAuthority {
         index: rizzdb_core::IndexId,
         t0: Timestamp,
         runs: &[RunRef],
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
     ) -> Result<bool> {
         let tree = Tree::Index(index);
         let ready = |m: &Checkpointer| {
@@ -210,7 +210,7 @@ impl LsmAuthority {
         // Checked before the runs are opened: a dropped handle of an uninstalled run retires
         // (deletes) its file. Once true it stays true (`replay_from` only rises, and the
         // entry lists the tree from then on).
-        if !ready(&lock_manifest(manifest).0) {
+        if !ready(&lock_manifest(manifest)) {
             return Ok(false);
         }
         // On an error every run is retired here, once: an opened one by its handle's drop, the
@@ -233,7 +233,7 @@ impl LsmAuthority {
                 }
             }
         }
-        let (mut m, _rank) = lock_manifest(manifest);
+        let mut m = lock_manifest(manifest);
         // Review of 8, 7b, 9 (M1): an index dropped since the build began installs nothing;
         // the runs' handles drop here and retire them. Check before `debug_assert!(ready(&m))`
         // because a concurrent `DROP INDEX` + flush removes the tree from the manifest entry.

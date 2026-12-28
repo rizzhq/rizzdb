@@ -112,8 +112,9 @@ pub(crate) struct CommitGuard<'a> {
     pub(crate) anatomy: Option<(anatomy::Recorder, &'a anatomy::AnatomyStats)>,
     /// Shared read lock held while in the commit section so direct-run bulk loads can install
     /// a manifest edit atomically without racing commits (dropped after the commit mutex).
-    pub(crate) _bulk: Option<rizzdb_sync::sync::RwLockReadGuard<'a, ()>>,
-    pub(crate) _bulk_rank: Option<rizzdb_sync::locks::RankGuard>,
+    pub(crate) _bulk: Option<
+        rizzdb_sync::locks::RankedRwLockReadGuard<'a, (), { crate::locks::rank::BULK_GATE }>,
+    >,
     /// Retired derived-index snapshots deferred until after `CommitSection` is released so
     /// closing segment file handles / evicting cache entries never runs inside the commit section.
     pub(crate) retired_snaps: Vec<Box<dyn std::any::Any + Send>>,
@@ -183,7 +184,6 @@ impl Drop for CommitGuard<'_> {
         drop(self.timed.take());
         drop(self.flag.take());
         drop(self._bulk.take());
-        drop(self._bulk_rank.take());
         if let Some((anatomy, stats)) = anatomy {
             stats.record(&anatomy);
         }

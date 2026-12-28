@@ -3,11 +3,10 @@
 use rizzdb_core::FxSet;
 
 use rizzdb_core::{Error, Result, Timestamp};
-use rizzdb_log::Checkpointer;
 use rizzdb_log::files::FileId;
 use rizzdb_lsm::{Compaction, CompactionConfig, CompactionKind, LEVELS, Origin, Picker, Tree};
 
-use crate::authority::{ComponentEdit, TableComponent, lock_manifest};
+use crate::authority::{ComponentEdit, ManifestMutex, TableComponent, lock_manifest};
 use rizzdb_sync::clock::MonoTime;
 use rizzdb_sync::locks::rank;
 use rizzdb_sync::sync::Ordering;
@@ -217,14 +216,15 @@ impl LsmAuthority {
     pub(super) fn compaction_state(
         &self,
         tree: Tree,
-    ) -> std::sync::Arc<rizzdb_sync::sync::EngineMutex<CompactionState>> {
+    ) -> std::sync::Arc<
+        rizzdb_sync::locks::RankedEngineMutex<CompactionState, { rank::STORAGE_MAINT }>,
+    > {
         std_lock(&self.compaction)
             .entry(tree)
             .or_insert_with(|| {
-                // lock: rank::STORAGE_MAINT (per-tree compaction state, ADR-0019)
-                std::sync::Arc::new(rizzdb_sync::sync::EngineMutex::new(CompactionState::new(
-                    self.env.retire.clone(),
-                )))
+                std::sync::Arc::new(rizzdb_sync::locks::RankedEngineMutex::new(
+                    CompactionState::new(self.env.retire.clone()),
+                ))
             })
             .clone()
     }
@@ -239,30 +239,23 @@ impl LsmAuthority {
 
     /// When `tree`'s failed compaction may be retried (clock seam), or `None` after a success.
     pub fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         let slot = self.compaction_state(tree);
-        let state = std_lock(&slot);
+        let state = slot.lock();
         (state.failures > 0).then_some(state.retry_at)
     }
 
     /// Non-blocking read of [`Self::compaction_retry_at`] for writer slowdown admission: returns
     /// `None` when a compaction is actively holding `tree`'s mutex.
     pub fn try_compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         let slot = self.compaction_state(tree);
-        let state = match slot.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
+        let state = slot.try_lock()?;
         (state.failures > 0).then_some(state.retry_at)
     }
 
     /// Whether `tree` has a compaction job in memory (picked, not yet installed or retired).
     pub fn compaction_in_progress(&self, tree: Tree) -> bool {
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         let slot = self.compaction_state(tree);
-        std_lock(&slot).job.is_some()
+        slot.lock().job.is_some()
     }
 
     /// Runs `tree`'s compaction job in memory, if any, to its
@@ -271,11 +264,7 @@ impl LsmAuthority {
     /// # Errors
     ///
     /// The job's errors (its outputs are retired, as in [`Self::compact_step`]).
-    pub fn finish_compaction_job(
-        &self,
-        tree: Tree,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-    ) -> Result<()> {
+    pub fn finish_compaction_job(&self, tree: Tree, manifest: &ManifestMutex) -> Result<()> {
         while self.compaction_in_progress(tree) {
             match self.compact_step(tree, manifest, false)? {
                 CompactStep::Stepped => {}
@@ -293,11 +282,7 @@ impl LsmAuthority {
     ///
     /// A read error of an input (`StorageCorrupted`, `Io`), an output's I/O or the install's
     /// errors; the outputs are retired.
-    pub fn compact(
-        &self,
-        tree: Tree,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-    ) -> Result<bool> {
+    pub fn compact(&self, tree: Tree, manifest: &ManifestMutex) -> Result<bool> {
         loop {
             match self.compact_step(tree, manifest, false)? {
                 CompactStep::Nothing | CompactStep::Busy => return Ok(false),
@@ -316,10 +301,7 @@ impl LsmAuthority {
     ///
     /// `Unsupported` for a table with uninstalled runs or no entry, or a level whose rewrite
     /// stayed stale 16 times; a compaction's error.
-    pub fn compact_all(
-        &self,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-    ) -> Result<()> {
+    pub fn compact_all(&self, manifest: &ManifestMutex) -> Result<()> {
         use std::collections::BTreeSet;
         let tree = Tree::Rows;
         let ids = |level: usize| -> BTreeSet<FileId> {
@@ -351,9 +333,8 @@ impl LsmAuthority {
                     });
                 }
                 {
-                    let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
                     let slot = self.compaction_state(tree);
-                    let mut state = std_lock(&slot);
+                    let mut state = slot.lock();
                     // A job in progress (a storage task's) runs to its install first: never
                     // overwrite it; the level is planned again after it.
                     if state.job.is_none() {
@@ -378,7 +359,7 @@ impl LsmAuthority {
                 self.compact(tree, manifest)?;
                 // A corrupt tree compacts nothing: report it, and drop the planned job.
                 if let Some(e) = self.corruption() {
-                    if let Some(mut active) = std_lock(&self.compaction_state(tree)).job.take() {
+                    if let Some(mut active) = self.compaction_state(tree).lock().job.take() {
                         self.retire(active.job.take_files());
                     }
                     return Err(e);
@@ -403,20 +384,15 @@ impl LsmAuthority {
     /// As [`Self::compact`]; `Unsupported` if the table has no entry or uninstalled runs (no
     /// compaction may run then) while level 0 holds runs, or if level 0 is not empty after 64
     /// rounds.
-    pub fn compact_level0(
-        &self,
-        tree: Tree,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-    ) -> Result<bool> {
+    pub fn compact_level0(&self, tree: Tree, manifest: &ManifestMutex) -> Result<bool> {
         let mut installed = false;
         for _ in 0..64 {
             {
-                let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
                 if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
                     return Ok(installed);
                 }
                 let slot = self.compaction_state(tree);
-                let mut state = std_lock(&slot);
+                let mut state = slot.lock();
                 if state.job.is_none() {
                     let root = self.load();
                     let h = Timestamp::new(self.lower.load(Ordering::Acquire));
@@ -461,22 +437,20 @@ impl LsmAuthority {
     pub fn compact_step(
         &self,
         tree: Tree,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         task: bool,
     ) -> Result<CompactStep> {
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
         if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
             return Ok(CompactStep::Nothing);
         }
         let slot = self.compaction_state(tree);
         let mut state = if task {
-            match slot.try_lock() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(CompactStep::Busy),
-            }
+            let Some(g) = slot.try_lock() else {
+                return Ok(CompactStep::Busy);
+            };
+            g
         } else {
-            std_lock(&slot)
+            slot.lock()
         };
         if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
             if let Some(mut active) = state.job.take() {
@@ -600,7 +574,7 @@ impl LsmAuthority {
     fn install_compaction(
         &self,
         tree: Tree,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         job: Compaction,
     ) -> Result<bool> {
         rizzdb_sync::locks::assert_held(rank::STORAGE_MAINT, "LsmAuthority::install_compaction");
@@ -629,7 +603,7 @@ impl LsmAuthority {
                 }
             }
         }
-        let (mut m, _rank) = lock_manifest(manifest);
+        let mut m = lock_manifest(manifest);
         let current = match m.current().tables.get(&id) {
             Some(TableComponent::Lsm(e)) => e.clone(),
             _ => return Ok(false),

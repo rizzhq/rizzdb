@@ -29,11 +29,13 @@ pub use std::sync::{
 #[doc(hidden)]
 pub use shuttle::sync::{
     Condvar as EngineCondvar, Mutex as EngineMutex, MutexGuard as EngineMutexGuard,
+    WaitTimeoutResult,
 };
 #[cfg(not(all(shuttle, not(loom))))]
 #[doc(hidden)]
 pub use std::sync::{
     Condvar as EngineCondvar, Mutex as EngineMutex, MutexGuard as EngineMutexGuard,
+    WaitTimeoutResult,
 };
 
 /// Locks a mutex, ignoring std poisoning (the protected data stays consistent; see the spec's

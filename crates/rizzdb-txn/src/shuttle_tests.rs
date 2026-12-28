@@ -716,7 +716,7 @@ fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
         // Checkpoint and reopen must preserve exact segmented parity.
         engine.checkpoint().unwrap();
         let live_seg_files: std::collections::BTreeSet<String> = {
-            let (cp, _rank) = crate::authority::lock_manifest(&engine.checkpoint.manifest);
+            let cp = crate::authority::lock_manifest(&engine.checkpoint.manifest);
             let m = cp.current();
             assert!(
                 !m.index_segments.contains_key(&drop_fts_id),

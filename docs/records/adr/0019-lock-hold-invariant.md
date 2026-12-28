@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-02
 amended-by: [ADR-0034, ADR-0035, ADR-0041]
 note: "(Phase 10); (Phase 29c: the lock classes and the commit-section flag in `rizzdb-base`)"
-issues: [IS-qxqz, IS-9s41]
+issues: [IS-qxqz, IS-9s41, IS-r041]
 ---
 
 # ADR-0019 — Lock-hold invariant
@@ -175,3 +175,26 @@ and drain queued chunked commits via `publish_chunked_unlocked`, which finishes 
 under the LSM flush serializer (`STORAGE_MAINT` (6) -> `MANIFEST` (7)). Storage serializers never
 acquire `MAINTENANCE`, `BULK_GATE`, or `COMMIT` and assert `!in_commit_section()`, making the
 entire lock graph strictly acyclic.
+
+### 2026-12-28, IS-r041
+
+Replaced manual `locks::ranked(...)` conventions with type-enforced ranked lock wrappers in
+`rizzdb-sync` (`RankedMutex<T, RANK>`, `RankedEngineMutex<T, RANK>`, `RankedRwLock<T, RANK>`,
+`KeyedRankedMutex<T, RANK>`, and `KeyedRankedEngineMutex<T, RANK>`):
+
+1. Every ranked lock embeds its compile-time rank `RANK` in its type and drops the underlying lock
+   guard before popping the thread-local rank stack. Blocking acquisitions (`lock`, `read`, `write`)
+   assert rank order before acquiring the underlying primitive; non-blocking acquisitions
+   (`try_lock`, `try_read`, `try_write`) call the underlying `try_*` first and assert rank order
+   only when the lock is acquired, so legitimate self-contention probes return `None` without false
+   panics while acquired out-of-order locks still fail fast. Rank checks run in both debug builds
+   and `--cfg shuttle` builds (including release `shuttle` runs) and compile to a zero-sized no-op
+   in plain release and `loom` builds.
+2. Expanded the rank hierarchy (`0..=17`) to cover segmented derived indexes (`SEG_IO` keyed by
+   ascending `IndexId` < `MANIFEST` < `AUTHORITY` < `LSM` < `ROOT` < `SEG_STATE` < `SEG_PUBLISHED`)
+   and the multi-granularity lock table (`TABLE_LOCK_SHARD` keyed by ascending shard index <
+   `ROW_LOCK_SHARD` keyed by ascending shard index < `WAIT_GRAPH` < `LEAF`).
+3. Removed `rank::LEAF` from the equal-rank nesting exemption in `locks::ranked`: equal-rank
+   nesting is now allowed only at `rank::GATE`, `rank::AUTHORITY`, and keyed locks acquired in
+   strictly ascending key order (`prev_key < key`).
+

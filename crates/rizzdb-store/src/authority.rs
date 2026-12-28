@@ -143,13 +143,20 @@ pub struct CheckpointTicket {
     pub keeps_wal: bool,
 }
 
+/// Ranked mutex guarding the single manifest writer (`Checkpointer`, rank `MANIFEST`, `ADR-0019`).
+pub type ManifestMutex = rizzdb_sync::locks::RankedEngineMutex<Checkpointer, { rank::MANIFEST }>;
+
+/// Guard for [`ManifestMutex`].
+pub type ManifestGuard<'a> =
+    rizzdb_sync::locks::RankedEngineMutexGuard<'a, Checkpointer, { rank::MANIFEST }>;
+
 /// Id allocation through the manifest mutex for a component writer, and the record of the
 /// files it created (retired by the engine if the checkpoint fails). Also runs the test-only
 /// checkpoint hook before every chunk read.
 #[must_use = "ComponentFiles must be disarmed or consumed after installing or retiring created files"]
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct ComponentFiles<'a> {
-    manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
+    manifest: &'a ManifestMutex,
     vfs: &'a dyn Vfs,
     created: Vec<(FileId, FileKind)>,
     max_buffered: usize,
@@ -166,41 +173,25 @@ impl std::fmt::Debug for ComponentFiles<'_> {
     }
 }
 
-/// Locks the manifest mutex (rank 6). Debug builds assert that no commit, store or authority
+/// Locks the manifest mutex (`rank::MANIFEST`). Debug builds assert that no commit or authority
 /// lock is held (an `allocate` may write a lease-extension manifest).
-pub fn lock_manifest(
-    manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-) -> (
-    rizzdb_sync::sync::EngineMutexGuard<'_, Checkpointer>,
-    rizzdb_sync::locks::RankGuard,
-) {
+pub fn lock_manifest(manifest: &ManifestMutex) -> ManifestGuard<'_> {
     rizzdb_sync::locks::assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "manifest mutex taken");
-    let rank = rizzdb_sync::locks::ranked(rank::MANIFEST);
-    let guard = manifest
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    (guard, rank)
+    manifest.lock()
 }
 
-/// Attempts to lock the manifest mutex (rank 6) without blocking if another thread holds it
-/// across VFS I/O (for best-effort background work such as blob GC).
-pub fn try_lock_manifest(
-    manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-) -> Option<(
-    rizzdb_sync::sync::EngineMutexGuard<'_, Checkpointer>,
-    rizzdb_sync::locks::RankGuard,
-)> {
+/// Attempts to lock the manifest mutex (`rank::MANIFEST`) without blocking if another thread holds
+/// it across VFS I/O (for best-effort background work such as blob GC).
+pub fn try_lock_manifest(manifest: &ManifestMutex) -> Option<ManifestGuard<'_>> {
     rizzdb_sync::locks::assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "manifest mutex taken");
-    let rank = rizzdb_sync::locks::ranked(rank::MANIFEST);
-    let guard = manifest.try_lock().ok()?;
-    Some((guard, rank))
+    manifest.try_lock()
 }
 
 impl<'a> ComponentFiles<'a> {
     /// Files of one checkpoint, allocated from `manifest`'s checkpointer, written to `vfs`;
     /// `before_read` runs before every chunk read.
     pub fn new(
-        manifest: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &'a ManifestMutex,
         vfs: &'a dyn Vfs,
         before_read: Option<&'a (dyn Fn() + 'a)>,
     ) -> Self {
@@ -221,7 +212,7 @@ impl<'a> ComponentFiles<'a> {
     ///
     /// The lease extension's error.
     pub fn allocate(&mut self, kind: FileKind) -> Result<FileId> {
-        let (mut checkpointer, _rank) = lock_manifest(self.manifest);
+        let mut checkpointer = lock_manifest(self.manifest);
         let id = checkpointer.allocate()?;
         self.created.push((id, kind));
         self.bomb.arm();
@@ -229,7 +220,7 @@ impl<'a> ComponentFiles<'a> {
     }
 
     /// The manifest mutex, for an LSM authority's flushes inside `write_checkpoint`.
-    pub fn manifest(&self) -> &'a rizzdb_sync::sync::EngineMutex<Checkpointer> {
+    pub fn manifest(&self) -> &'a ManifestMutex {
         self.manifest
     }
 
@@ -277,7 +268,7 @@ impl<'a> ComponentFiles<'a> {
 #[cfg(feature = "testing")]
 #[derive(Debug, Default)]
 pub struct FullStateDurability {
-    component: rizzdb_sync::sync::EngineMutex<Option<TableComponent>>,
+    component: rizzdb_sync::locks::RankedEngineMutex<Option<TableComponent>, { rank::AUTHORITY }>,
     /// `commit_ts` of the last `apply` with a non-empty slice (0: none since open).
     last_mutation_ts: std::sync::atomic::AtomicU64,
 }
@@ -287,24 +278,16 @@ impl FullStateDurability {
     /// The state of an authority whose last installed component is `component`.
     pub fn new(component: Option<TableComponent>) -> Self {
         Self {
-            // lock: rank::AUTHORITY (component cell)
-            component: rizzdb_sync::sync::EngineMutex::new(component),
+            component: rizzdb_sync::locks::RankedEngineMutex::new(component),
             last_mutation_ts: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     fn cell(
         &self,
-    ) -> (
-        rizzdb_sync::sync::EngineMutexGuard<'_, Option<TableComponent>>,
-        rizzdb_sync::locks::RankGuard,
-    ) {
-        let rank = rizzdb_sync::locks::ranked(rank::AUTHORITY);
-        let guard = self
-            .component
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (guard, rank)
+    ) -> rizzdb_sync::locks::RankedEngineMutexGuard<'_, Option<TableComponent>, { rank::AUTHORITY }>
+    {
+        self.component.lock()
     }
 
     /// Called by `apply` with a non-empty slice (inside the commit section).
@@ -315,12 +298,12 @@ impl FullStateDurability {
 
     /// The last installed component, if any.
     pub fn component(&self) -> Option<TableComponent> {
-        self.cell().0.clone()
+        self.cell().clone()
     }
 
     /// No entry, or a full-state entry without a file.
     pub fn needs_write(&self) -> bool {
-        Self::entry_needs_write(self.cell().0.as_ref())
+        Self::entry_needs_write(self.cell().as_ref())
     }
 
     fn entry_needs_write(entry: Option<&TableComponent>) -> bool {
@@ -334,7 +317,7 @@ impl FullStateDurability {
     /// replay_from`. Exact for `ts`: `apply` runs only in the commit section, which the
     /// caller holds.
     pub fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
-        let (cell, _rank) = self.cell();
+        let cell = self.cell();
         let last = self
             .last_mutation_ts
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -351,7 +334,7 @@ impl FullStateDurability {
 
     /// Records `entry` as the authority's last installed component.
     pub fn installed(&self, entry: &TableComponent) {
-        *self.cell().0 = Some(entry.clone());
+        *self.cell() = Some(entry.clone());
     }
 }
 

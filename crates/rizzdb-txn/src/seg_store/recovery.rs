@@ -14,7 +14,6 @@ use rizzdb_core::{
 };
 use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::{SegmentDelta, SegmentReader};
-use rizzdb_log::checkpoint::Checkpointer;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 use rizzdb_log::manifest::{
     EditOp, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry, ManifestV2,
@@ -22,9 +21,8 @@ use rizzdb_log::manifest::{
 };
 use rizzdb_log::recovery::OwnedPrev;
 use rizzdb_log::{CommitRecord, MutationOp, Vfs};
-use rizzdb_sync::sync::EngineMutex;
 
-use crate::authority::lock_manifest;
+use crate::authority::{ManifestMutex, lock_manifest};
 use crate::table::{LsmStorage, Projection, TableReader};
 use rizzdb_core::BlobReader;
 
@@ -291,7 +289,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         &mut self,
         ts: Timestamp,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         cache: &Arc<dyn SegmentCache>,
     ) -> Result<bool> {
         let mut blocked = false;
@@ -322,7 +320,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         table_info: FTable,
         blob_reader: &dyn BlobReader,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         cache: &Arc<dyn SegmentCache>,
         replay_spill_bytes: u64,
         derived_spill_blocked: bool,
@@ -474,7 +472,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         load_reps: bool,
         plan_manifest: &ManifestV2,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         cache: &Arc<dyn SegmentCache>,
         max_delta_bytes: u64,
         work_batch: usize,
@@ -784,15 +782,15 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
     }
 }
 
-fn lease_has_room(manifest: &EngineMutex<Checkpointer>) -> bool {
-    let (c, _rank) = lock_manifest(manifest);
+fn lease_has_room(manifest: &ManifestMutex) -> bool {
+    let c = lock_manifest(manifest);
     c.next_id().get() < c.current().next_file_id.get()
 }
 
 fn try_spill_recovered_seg<F: SegmentFamily>(
     seg: &mut RecoveredSeg<F>,
     vfs: &dyn Vfs,
-    manifest: &EngineMutex<Checkpointer>,
+    manifest: &ManifestMutex,
     cache: &Arc<dyn SegmentCache>,
     allow_as_base: bool,
 ) -> Result<bool> {

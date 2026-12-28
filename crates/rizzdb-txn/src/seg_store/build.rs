@@ -8,12 +8,10 @@ use rizzdb_core::{Error, IndexDef, Result, TableDef, Timestamp};
 use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::{SegmentDelta, SegmentReader};
 use rizzdb_log::Vfs;
-use rizzdb_log::checkpoint::Checkpointer;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 use rizzdb_log::manifest::IndexSegmentRef;
-use rizzdb_sync::sync::{EngineMutex, engine_lock};
 
-use crate::authority::lock_manifest;
+use crate::authority::{ManifestMutex, lock_manifest};
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
 use crate::{EngineInner, RepId};
 
@@ -29,7 +27,7 @@ pub(crate) const SPILL_MERGE_FANIN: usize = 8;
 /// Shared context passed into [`SegmentFamily::build_base_segment`].
 pub(crate) struct BuildContext<'a> {
     pub(crate) vfs: &'a dyn Vfs,
-    pub(crate) manifest: &'a EngineMutex<Checkpointer>,
+    pub(crate) manifest: &'a ManifestMutex,
     pub(crate) cache: &'a Arc<dyn SegmentCache>,
     pub(crate) max_delta_bytes: u64,
     pub(crate) work_batch: usize,
@@ -40,7 +38,7 @@ pub(crate) struct BuildContext<'a> {
 impl<'a> BuildContext<'a> {
     pub(crate) fn new(
         vfs: &'a dyn Vfs,
-        manifest: &'a EngineMutex<Checkpointer>,
+        manifest: &'a ManifestMutex,
         cache: &'a Arc<dyn SegmentCache>,
         max_delta_bytes: u64,
         work_batch: usize,
@@ -236,7 +234,7 @@ where
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct TempSegSpill<'a, F: SegmentFamily> {
     vfs: &'a dyn Vfs,
-    manifest: &'a EngineMutex<Checkpointer>,
+    manifest: &'a ManifestMutex,
     def: &'a IndexDef,
     spec: &'a F::Spec,
     at_ts: Timestamp,
@@ -247,7 +245,7 @@ pub(crate) struct TempSegSpill<'a, F: SegmentFamily> {
 impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
     pub(crate) fn new(
         vfs: &'a dyn Vfs,
-        manifest: &'a EngineMutex<Checkpointer>,
+        manifest: &'a ManifestMutex,
         def: &'a IndexDef,
         spec: &'a F::Spec,
         at_ts: Timestamp,
@@ -595,11 +593,11 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         &self,
         live: &LiveSegmentIndex<F>,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
     ) -> Result<()> {
         loop {
             let (delta, scan_ts) = {
-                let st = engine_lock(&live.state);
+                let st = live.state.lock();
                 if st.dropped {
                     return Err(Error::Closed);
                 }
@@ -641,7 +639,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                     return Err(e);
                 }
             };
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped || !st.build_state.is_active_scan() {
                 drop(st);
                 drop(reader);
@@ -666,7 +664,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         &self,
         live: &LiveSegmentIndex<F>,
     ) -> Vec<(IndexSegmentRef, Arc<F::Reader>)> {
-        let mut st = engine_lock(&live.state);
+        let mut st = live.state.lock();
         if let BuildState::ActiveScan { staged_deltas, .. } = &mut st.build_state {
             std::mem::take(staged_deltas)
         } else {
@@ -863,7 +861,7 @@ impl EngineInner {
     ) -> Result<bool> {
         let now = self.clock().now();
         {
-            let st = engine_lock(&live.state);
+            let st = live.state.lock();
             if st.dropped {
                 return Ok(false);
             }
@@ -910,7 +908,7 @@ impl EngineInner {
             }
         };
         {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped || !st.build_state.is_pending_retry() {
                 drop(st);
                 drop(section);
@@ -984,7 +982,7 @@ impl EngineInner {
         let closed_flag = self.close.closed_flag();
         let live_for_close = Arc::clone(live);
         let check_closing: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-            closed_flag.load(Ordering::Acquire) || engine_lock(&live_for_close.state).dropped
+            closed_flag.load(Ordering::Acquire) || live_for_close.state.lock().dropped
         });
         let spill_live =
             || store.spill_frozen_during_scan(live, self.vfs.as_ref(), &self.checkpoint.manifest);
@@ -1079,7 +1077,7 @@ impl EngineInner {
                     fids.push((sr.file.id, FileKind::IndexSegment));
                 }
                 if !fids.is_empty() {
-                    let (mut c, _rank) = lock_manifest(&self.checkpoint.manifest);
+                    let mut c = lock_manifest(&self.checkpoint.manifest);
                     c.retire_queue().retire_all(fids);
                     c.cleanup();
                 }

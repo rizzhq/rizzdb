@@ -3,8 +3,10 @@
 //! commit section on top of the durable layer, snapshot pins and version GC.
 //!
 //! Lock order: storage gate (rank 0) → checkpoint-run mutex → GC mutex → maintenance mutexes →
-//! bulk gate → commit mutex → manifest mutex → authority lock → root cells → leaves (registry,
-//! subscription queues, index builds, row locks), as ranks checked in debug builds
+//! bulk gate → commit mutex → storage maintenance → segment I/O (keyed by ascending `IndexId`) →
+//! manifest mutex → authority lock → LSM → root cells → segment state → segment published →
+//! table/row lock shards (keyed by ascending shard index) → wait graph → leaves (registry,
+//! subscription queues, index builds), as ranks checked in debug and `shuttle` builds
 //! ([`locks::rank`]); the manifest mutex is never taken with a commit, store or authority lock
 //! held. An authority lock is never held together with an index lock; the pin keeps `read_ts`
 //! readable.
@@ -29,7 +31,7 @@
 //! 6. **Derived index segment stores (`BitmapSegmentStore`, `JsonBitmapStore`, `FtsStore`):**
 //!    Manifest-registered base + delta `.seg` files and bounded signed deltas (`ADR-0083`).
 //! 8. **LSM table memtable & flush (`crate::lsm::memtable`, `crate::lsm::flush`):**
-//!    `Active -> Frozen -> Flushing -> Installed` coordinated with `Manifest` (rank 6) and
+//!    `Active -> Frozen -> Flushing -> Installed` coordinated with `Manifest` (rank 8) and
 //!    `SnapshotRegistry` horizons.
 //! 9. **Row lock table (`crate::lock_table::RowLockTable`):**
 //!    Sharded multi-granularity lock table (`IS`/`IX`/`S`/`X` table locks and `Shared`/`Exclusive`
@@ -177,8 +179,8 @@ pub use txn::{
 pub use verify::{ScrubReport, VerifyFinding, VerifyFindingKind, VerifyOptions, VerifyReport};
 
 use rizzdb_core::{Result, TableId, Timestamp};
-use rizzdb_log::{Checkpointer, RecoveryReport, Vfs};
 pub use rizzdb_log::{InvalidRecordPolicy, Truncation};
+use rizzdb_log::{RecoveryReport, Vfs};
 
 /// Whether this build has the `testing` feature: test hooks, probes, oracles and the columnar
 /// test authority are compiled in, and the environment switches [`STORAGE_VAR`] and
@@ -270,7 +272,7 @@ struct CommitPipeline {
     ),
     /// Shared by commit sections; held exclusively only while a direct-run bulk load installs its
     /// manifest edit and advances the commit watermarks atomically (rank `BULK_GATE`, ADR-0051).
-    pub(crate) bulk_gate: rizzdb_sync::sync::RwLock<()>,
+    pub(crate) bulk_gate: rizzdb_sync::locks::RankedRwLock<(), { locks::rank::BULK_GATE }>,
     /// The commit section; a plain std mutex normally, shuttle mutex under `--cfg shuttle`.
     pub(crate) section: rizzdb_sync::sync::EngineMutex<CommitSection>,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
@@ -309,7 +311,10 @@ struct Representations {
     /// `maintain()` never maintain the same representation at once; the only structural
     /// setter of index bits holds it.
     maintenance: std::sync::Mutex<
-        std::collections::BTreeMap<RepId, std::sync::Arc<rizzdb_sync::sync::EngineMutex<()>>>,
+        std::collections::BTreeMap<
+            RepId,
+            std::sync::Arc<rizzdb_sync::locks::RankedEngineMutex<(), { locks::rank::MAINTENANCE }>>,
+        >,
     >,
     /// Run-wide index counters.
     pub(crate) index_stats: std::sync::Arc<IndexStats>,
@@ -328,7 +333,7 @@ struct Snapshots {
     pub(crate) registry: Arc<SnapshotRegistry>,
     /// Serializes `gc()` (lock order: GC mutex, then one registry, authority or
     /// index lock at a time).
-    gc: rizzdb_sync::sync::EngineMutex<()>,
+    gc: rizzdb_sync::locks::RankedEngineMutex<(), { locks::rank::GC }>,
     retention: RetentionCounters,
     next_txn_id: AtomicU64,
 }
@@ -338,11 +343,11 @@ struct Checkpoints {
     /// The checkpoint-run mutex (rank 1): serializes `checkpoint()` calls for their whole
     /// duration; taken by nothing else. Checkpoints read rows from a maintenance pin outside
     /// the commit section.
-    checkpoint_run: rizzdb_sync::sync::EngineMutex<()>,
-    /// The manifest mutex (rank 6; ADR-0012's single writer of manifests): held for id
+    checkpoint_run: rizzdb_sync::locks::RankedEngineMutex<(), { locks::rank::CHECKPOINT_RUN }>,
+    /// The manifest mutex (rank 8; ADR-0012's single writer of manifests): held for id
     /// allocation, an install and cleanup, never while a commit, store or authority lock is
     /// held; the commit section never takes it.
-    manifest: rizzdb_sync::sync::EngineMutex<Checkpointer>,
+    manifest: crate::authority::ManifestMutex,
     /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
     pub(crate) checkpoint_wal_mark: std::sync::atomic::AtomicU64,
     /// Steps of the last checkpoint capture (tables + representations; work-bound test).
@@ -389,10 +394,14 @@ struct Tasks {
     settle: settle::SettleState,
 }
 
+/// Ranked mutex guarding one online index build job (`rank::MAINTENANCE`, `ADR-0019`).
+pub(crate) type BuildJobMutex =
+    rizzdb_sync::locks::RankedEngineMutex<build::BuildJob, { locks::rank::MAINTENANCE }>;
+
 /// State of an ordered-index online build (`crate::build`): either actively building or failed
 /// with the terminal error `wait_index_ready` returns.
 enum IndexBuildEntry {
-    Active(std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>),
+    Active(std::sync::Arc<BuildJobMutex>),
     Failed {
         err: rizzdb_core::Error,
         /// For auto-drop failures recorded before `swap_for_ddl`, `wait_index_ready` waits until
@@ -423,7 +432,7 @@ impl IndexBuilds {
     pub(crate) fn insert_active(
         &self,
         id: rizzdb_core::IndexId,
-        job: std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>,
+        job: std::sync::Arc<BuildJobMutex>,
     ) {
         self.lock_entries().insert(id, IndexBuildEntry::Active(job));
     }
@@ -438,7 +447,7 @@ impl IndexBuilds {
     pub(crate) fn active_job(
         &self,
         id: rizzdb_core::IndexId,
-    ) -> Option<std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>> {
+    ) -> Option<std::sync::Arc<BuildJobMutex>> {
         match self.lock_entries().get(&id) {
             Some(IndexBuildEntry::Active(job)) => Some(job.clone()),
             Some(IndexBuildEntry::Failed { .. }) | None => None,
@@ -489,7 +498,7 @@ impl IndexBuilds {
         dropped: impl IntoIterator<Item = rizzdb_core::IndexId>,
         drop_failure: Option<&(rizzdb_core::IndexId, rizzdb_core::Error)>,
         visible_ts: rizzdb_core::Timestamp,
-    ) -> Vec<std::sync::Arc<rizzdb_sync::sync::EngineMutex<build::BuildJob>>> {
+    ) -> Vec<std::sync::Arc<BuildJobMutex>> {
         let mut entries = self.lock_entries();
         let mut retired_jobs = Vec::new();
         for id in dropped {
@@ -653,13 +662,7 @@ impl EngineInner {
     }
 
     fn lock_section_mode(&self, take_bulk_read: bool) -> Option<CommitGuard<'_>> {
-        let (_bulk_rank, _bulk) = if take_bulk_read {
-            let r = rizzdb_sync::locks::ranked(locks::rank::BULK_GATE);
-            let g = rizzdb_sync::sync::read(&self.commit.bulk_gate);
-            (Some(r), Some(g))
-        } else {
-            (None, None)
-        };
+        let _bulk = take_bulk_read.then(|| self.commit.bulk_gate.read());
         let flag = rizzdb_sync::locks::enter_commit_section();
         let timed = self
             .locks
@@ -674,7 +677,6 @@ impl EngineInner {
             maintenance: None,
             anatomy,
             _bulk,
-            _bulk_rank,
             retired_snaps: Vec::new(),
         })
     }

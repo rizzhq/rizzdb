@@ -5,19 +5,20 @@
 use rizzdb_core::{Error, Result, TableId, Timestamp};
 #[cfg(feature = "testing")]
 use rizzdb_log::DurableMeta;
+use rizzdb_log::Vfs;
 use rizzdb_log::checkpoint::{CheckpointStats, manifest_name};
 use rizzdb_log::components::write_system_file;
 use rizzdb_log::files::corrupted;
 use rizzdb_log::manifest::{
     DerivedState, EditOp, ManifestEdit, ManifestV2, RepKey, TableComponent,
 };
-use rizzdb_log::{Checkpointer, Vfs};
 
-use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
+use crate::authority::{
+    CheckpointTicket, ComponentEdit, ComponentFiles, ManifestMutex, lock_manifest,
+};
 use crate::{EngineInner, MaintenancePurpose, PinKind, SnapshotRegistry, anatomy, locks};
 #[cfg(feature = "testing")]
 use crate::{SnapshotPin, Subscription};
-use rizzdb_sync::locks::ranked;
 
 /// Which checkpoint a capture belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,19 +72,13 @@ impl EngineInner {
     /// [`Self::checkpoint`]; `flushing` forces a write of every changed attached
     /// representation ([`Self::checkpoint_flushing`]).
     fn checkpoint_run_with(&self, flushing: bool) -> Result<()> {
-        let _rank = ranked(locks::rank::CHECKPOINT_RUN);
-        let _run = self
-            .checkpoint
-            .checkpoint_run
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _run = self.checkpoint.checkpoint_run.lock();
         let (result, recovered) = self.checkpoint_holding_run(if flushing {
             CheckpointKind::Flushing
         } else {
             CheckpointKind::Plain
         });
         drop(_run);
-        drop(_rank);
         if let Some(event) = recovered {
             self.send_event(&event);
         }
@@ -178,16 +173,9 @@ impl EngineInner {
     /// storage progress instead), possibly on this very thread (a checkpoint hook's commit),
     /// so the helper never waits for it.
     pub(crate) fn try_checkpoint(&self, still_needed: impl FnOnce() -> bool) -> Option<Result<()>> {
-        let run = match self.checkpoint.checkpoint_run.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        // Ranked once held: a thread holding the mutex already never gets here.
-        let rank = ranked(locks::rank::CHECKPOINT_RUN);
+        let run = self.checkpoint.checkpoint_run.try_lock()?;
         let outcome = still_needed().then(|| self.checkpoint_holding_run(CheckpointKind::Help));
         drop(run);
-        drop(rank);
         outcome.map(|(result, recovered)| {
             if let Some(event) = recovered {
                 self.send_event(&event);
@@ -235,7 +223,7 @@ impl EngineInner {
     fn checkpoint_run_held(&self, kind: CheckpointKind) -> Result<()> {
         let capture = self.capture_checkpoint(kind)?;
         {
-            let (mut manifest, _rank) = lock_manifest(&self.checkpoint.manifest);
+            let mut manifest = lock_manifest(&self.checkpoint.manifest);
             let current = manifest.current();
             let bitmaps_unchanged = current
                 .index_segments
@@ -456,7 +444,7 @@ impl EngineInner {
     /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
     /// `max_buffered`). Takes the manifest mutex.
     pub fn checkpoint_stats(&self) -> CheckpointStats {
-        *lock_manifest(&self.checkpoint.manifest).0.stats()
+        *lock_manifest(&self.checkpoint.manifest).stats()
     }
 
     /// **Test only:** the current manifest (the last one installed or chosen at recovery).
@@ -464,7 +452,7 @@ impl EngineInner {
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn current_manifest(&self) -> ManifestV2 {
-        lock_manifest(&self.checkpoint.manifest).0.current().clone()
+        lock_manifest(&self.checkpoint.manifest).current().clone()
     }
 
     /// **Test only:** closes the manifest's edit log, so the next install rolls to a new
@@ -472,7 +460,7 @@ impl EngineInner {
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn close_manifest_log(&self) {
-        lock_manifest(&self.checkpoint.manifest).0.close_log();
+        lock_manifest(&self.checkpoint.manifest).close_log();
     }
 
     /// Under the commit section (O(catalog), no rows): the durable meta state as a checkpoint
@@ -589,7 +577,7 @@ pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 /// the newly created files are retired and the previous manifest stays in force.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_and_install_with_bitmaps(
-    manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+    manifest: &ManifestMutex,
     vfs: &std::sync::Arc<dyn Vfs>,
     capture: &CheckpointCapture,
     before_read: Option<&dyn Fn()>,
@@ -601,7 +589,7 @@ pub(crate) fn write_and_install_with_bitmaps(
     version_horizon: Timestamp,
     extra_ops: Vec<EditOp>,
 ) -> Result<()> {
-    let queue = lock_manifest(manifest).0.retire_queue();
+    let queue = lock_manifest(manifest).retire_queue();
     let mut attempt = Attempt {
         queue,
         files: ComponentFiles::new(manifest, vfs.as_ref(), before_read),
@@ -647,7 +635,7 @@ impl Drop for Attempt<'_> {
 /// is installed.
 #[allow(clippy::too_many_arguments)]
 fn install_capture(
-    manifest_mutex: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+    manifest_mutex: &ManifestMutex,
     vfs: &std::sync::Arc<dyn Vfs>,
     capture: &CheckpointCapture,
     files: &mut ComponentFiles<'_>,
@@ -711,95 +699,189 @@ fn install_capture(
 
     // Stage segmented bitmap, JSON bitmap, and FTS deltas (`ADR-0083`) before syncing the directory.
     let mut staged_guard = StagedSegmentsGuard {
-        queue: lock_manifest(manifest_mutex).0.retire_queue(),
+        queue: lock_manifest(manifest_mutex).retire_queue(),
         bitmaps: Vec::new(),
         json_bitmaps: Vec::new(),
         fts: Vec::new(),
         committed: false,
     };
-    // Acquire per-index `io_lock`s in ascending `IndexId` order across staging, manifest install,
-    // and in-memory commit so background `flush_oldest_frozen` / `merge_if_needed` / `CREATE INDEX`
-    // cannot interleave with this checkpoint's manifest edits (lock order: `io_lock` -> `manifest`
-    // -> `state`; `CommitSection` is already released). Background `maintain_one` uses
-    // `try_lock_io()` so test hooks calling `e.maintain()` never self-deadlock on `io_lock`.
-    let _bitmap_io_guards: Vec<_> = if bitmap_store.is_some() {
-        capture.bitmaps.iter().map(|b| b.live.lock_io()).collect()
-    } else {
-        Vec::new()
-    };
-    let _jbm_io_guards: Vec<_> = if jbm_store.is_some() {
-        capture
-            .json_bitmaps
-            .iter()
-            .map(|b| b.live.lock_io())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let _fts_io_guards: Vec<_> = if fts_store.is_some() {
-        capture.fts.iter().map(|b| b.live.lock_io()).collect()
-    } else {
-        Vec::new()
-    };
+    // Stage each segmented index under its own short `rank::SEG_IO` hold so `files.before_read()`
+    // runs with only `GATE` and `CHECKPOINT_RUN` held (`ADR-0019`), then acquire all `SEG_IO`
+    // guards in globally ascending `IndexId` order across families and refresh any index modified
+    // concurrently before `vfs.sync_dir()` and manifest installation.
+    enum SegIoTarget {
+        Bitmap(usize),
+        JsonBitmap(usize),
+        Fts(usize),
+    }
+    let mut io_order: Vec<(rizzdb_core::IndexId, SegIoTarget)> = Vec::new();
+    if bitmap_store.is_some() {
+        for (i, b) in capture.bitmaps.iter().enumerate() {
+            io_order.push((b.live.def.id, SegIoTarget::Bitmap(i)));
+        }
+    }
+    if jbm_store.is_some() {
+        for (i, b) in capture.json_bitmaps.iter().enumerate() {
+            io_order.push((b.live.def.id, SegIoTarget::JsonBitmap(i)));
+        }
+    }
+    if fts_store.is_some() {
+        for (i, b) in capture.fts.iter().enumerate() {
+            io_order.push((b.live.def.id, SegIoTarget::Fts(i)));
+        }
+    }
+    io_order.sort_unstable_by_key(|(id, _)| *id);
+    let bm_cache = bitmap_store.map(crate::bitmap_segments::BitmapSegmentStore::cache);
+    let jbm_cache = jbm_store.map(crate::json_bitmap::JsonBitmapStore::cache);
+    let fts_cache = fts_store.map(crate::fts::FtsStore::cache);
+    let mut staged_bm_slots: Vec<usize> = Vec::new();
+    let mut staged_jbm_slots: Vec<usize> = Vec::new();
+    let mut staged_fts_slots: Vec<usize> = Vec::new();
+    for (_, which) in &io_order {
+        files.before_read();
+        match *which {
+            SegIoTarget::Bitmap(i) => {
+                let b = &capture.bitmaps[i];
+                let _io = b.live.lock_io();
+                let s = b.stage_for_checkpoint(
+                    c,
+                    is_help,
+                    vfs.as_ref(),
+                    manifest_mutex,
+                    bm_cache.as_ref().expect("bitmap_store present"),
+                    version_horizon,
+                )?;
+                for (_, seg_ref, _) in &s.flushed_frozen {
+                    files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
+                }
+                staged_bm_slots.push(i);
+                staged_guard.bitmaps.push(s);
+            }
+            SegIoTarget::JsonBitmap(i) => {
+                let b = &capture.json_bitmaps[i];
+                let _io = b.live.lock_io();
+                let s = b.stage_for_checkpoint(
+                    c,
+                    is_help,
+                    vfs.as_ref(),
+                    manifest_mutex,
+                    jbm_cache.as_ref().expect("jbm_store present"),
+                    version_horizon,
+                )?;
+                for (_, seg_ref, _) in &s.flushed_frozen {
+                    files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
+                }
+                staged_jbm_slots.push(i);
+                staged_guard.json_bitmaps.push(s);
+            }
+            SegIoTarget::Fts(i) => {
+                let b = &capture.fts[i];
+                let _io = b.live.lock_io();
+                let s = b.stage_for_checkpoint(
+                    c,
+                    is_help,
+                    vfs.as_ref(),
+                    manifest_mutex,
+                    fts_cache.as_ref().expect("fts_store present"),
+                    version_horizon,
+                )?;
+                for (_, seg_ref, _) in &s.flushed_frozen {
+                    files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
+                }
+                staged_fts_slots.push(i);
+                staged_guard.fts.push(s);
+            }
+        }
+    }
 
-    if let Some(store) = bitmap_store {
-        let cache = store.cache();
-        for b in &capture.bitmaps {
-            files.before_read();
-            let s = b.stage_for_checkpoint(
+    let _seg_io_guards: Vec<_> = io_order
+        .iter()
+        .map(|(_, which)| match *which {
+            SegIoTarget::Bitmap(i) => capture.bitmaps[i].live.lock_io(),
+            SegIoTarget::JsonBitmap(i) => capture.json_bitmaps[i].live.lock_io(),
+            SegIoTarget::Fts(i) => capture.fts[i].live.lock_io(),
+        })
+        .collect();
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_stale<F: crate::seg_store::SegmentFamily>(
+        captured: &[crate::seg_store::CapturedSegmentIndex<F>],
+        slots: &[usize],
+        staged: &mut [crate::seg_store::StagedSegmentCheckpoint<F>],
+        cache: Option<&std::sync::Arc<dyn rizzdb_index::segment::cache::SegmentCache>>,
+        queue: &rizzdb_log::checkpoint::RetireQueue,
+        c: Timestamp,
+        is_help: bool,
+        vfs: &dyn Vfs,
+        manifest_mutex: &ManifestMutex,
+        version_horizon: Timestamp,
+    ) -> Result<()> {
+        let stale: Vec<usize> = {
+            let m = lock_manifest(manifest_mutex);
+            let cur = m.current();
+            staged
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, s)| (!s.is_fresh(cur)).then_some(pos))
+                .collect()
+        };
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let cache = cache.expect("store present for staged entries");
+        for pos in stale {
+            let fresh = captured[slots[pos]].stage_for_checkpoint(
                 c,
                 is_help,
-                vfs.as_ref(),
+                vfs,
                 manifest_mutex,
-                &cache,
+                cache,
                 version_horizon,
             )?;
-            for (_, seg_ref, _) in &s.flushed_frozen {
-                files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
-            }
-            staged_guard.bitmaps.push(s);
+            let old = std::mem::replace(&mut staged[pos], fresh);
+            queue.retire_all(old.take_file_ids());
         }
+        Ok(())
     }
-    if let Some(store) = jbm_store {
-        let cache = store.cache();
-        for b in &capture.json_bitmaps {
-            files.before_read();
-            let s = b.stage_for_checkpoint(
-                c,
-                is_help,
-                vfs.as_ref(),
-                manifest_mutex,
-                &cache,
-                version_horizon,
-            )?;
-            for (_, seg_ref, _) in &s.flushed_frozen {
-                files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
-            }
-            staged_guard.json_bitmaps.push(s);
-        }
-    }
-    if let Some(store) = fts_store {
-        let cache = store.cache();
-        for b in &capture.fts {
-            files.before_read();
-            let s = b.stage_for_checkpoint(
-                c,
-                is_help,
-                vfs.as_ref(),
-                manifest_mutex,
-                &cache,
-                version_horizon,
-            )?;
-            for (_, seg_ref, _) in &s.flushed_frozen {
-                files.note_buffered(usize::try_from(seg_ref.file.len).unwrap_or(usize::MAX));
-            }
-            staged_guard.fts.push(s);
-        }
-    }
+    refresh_stale(
+        &capture.bitmaps,
+        &staged_bm_slots,
+        &mut staged_guard.bitmaps,
+        bm_cache.as_ref(),
+        &staged_guard.queue,
+        c,
+        is_help,
+        vfs.as_ref(),
+        manifest_mutex,
+        version_horizon,
+    )?;
+    refresh_stale(
+        &capture.json_bitmaps,
+        &staged_jbm_slots,
+        &mut staged_guard.json_bitmaps,
+        jbm_cache.as_ref(),
+        &staged_guard.queue,
+        c,
+        is_help,
+        vfs.as_ref(),
+        manifest_mutex,
+        version_horizon,
+    )?;
+    refresh_stale(
+        &capture.fts,
+        &staged_fts_slots,
+        &mut staged_guard.fts,
+        fts_cache.as_ref(),
+        &staged_guard.queue,
+        c,
+        is_help,
+        vfs.as_ref(),
+        manifest_mutex,
+        version_horizon,
+    )?;
 
     vfs.sync_dir()?;
 
-    let (mut manifest, _rank) = lock_manifest(manifest_mutex);
+    let mut manifest = lock_manifest(manifest_mutex);
     manifest.note_buffered(files.max_buffered());
     let created: std::collections::BTreeSet<_> =
         files.created().iter().map(|(id, _)| *id).collect();
@@ -950,7 +1032,6 @@ fn install_capture(
     }
     manifest.cleanup();
     drop(manifest);
-    drop(_rank);
     let had_staged_segments = !staged_guard.bitmaps.is_empty()
         || !staged_guard.json_bitmaps.is_empty()
         || !staged_guard.fts.is_empty();
@@ -969,11 +1050,9 @@ fn install_capture(
             s.commit_in_memory(store, c);
         }
     }
-    drop(_fts_io_guards);
-    drop(_jbm_io_guards);
-    drop(_bitmap_io_guards);
+    drop(_seg_io_guards);
     if had_staged_segments {
-        lock_manifest(manifest_mutex).0.cleanup();
+        lock_manifest(manifest_mutex).cleanup();
     }
     Ok(())
 }

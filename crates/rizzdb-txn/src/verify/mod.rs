@@ -643,7 +643,7 @@ impl EngineInner {
 
         let _blob_gc_hold = self.blobs.acquire_gc_hold();
         let (hold, transient_ids) = {
-            let (mut cp, _rank) = lock_manifest(&self.checkpoint.manifest);
+            let mut cp = lock_manifest(&self.checkpoint.manifest);
             let transient = cp.transient_file_ids();
             let hold = cp.hold();
             (hold, transient)
@@ -852,7 +852,7 @@ impl EngineInner {
         }
 
         let _blob_gc_hold = self.blobs.acquire_gc_hold();
-        let hold = lock_manifest(&self.checkpoint.manifest).0.hold();
+        let hold = lock_manifest(&self.checkpoint.manifest).hold();
         let max_files = self.config.scrub.max_files_per_step.max(1);
         let all_targets = self.build_scrub_queue(&hold);
 
@@ -1201,7 +1201,7 @@ impl EngineInner {
         // AFTER `vfs.list()` so concurrent background flushes/compactions allocated before or
         // during the directory listing are never falsely flagged as orphans (`ADR-0018`, `ADR-0092`).
         let (session_first_id, allocated_next_id, latest_transient, latest_known) = {
-            let (cp, _rank) = lock_manifest(&self.checkpoint.manifest);
+            let cp = lock_manifest(&self.checkpoint.manifest);
             let latest_known: FxSet<FileId> = cp.current().files().map(|(_, f)| f.id).collect();
             (
                 cp.session_first_id(),

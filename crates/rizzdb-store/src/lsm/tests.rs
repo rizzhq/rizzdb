@@ -98,7 +98,7 @@ struct Fixture {
     vfs: Arc<dyn Vfs>,
     /// `vfs` as the simulated file system (corruption tests overwrite run files).
     sim: SimVfs,
-    manifest: rizzdb_sync::sync::EngineMutex<Checkpointer>,
+    manifest: crate::authority::ManifestMutex,
     lsm: LsmAuthority,
     env: Arc<LsmEnv>,
     locks: Arc<LockStats>,
@@ -124,7 +124,7 @@ impl Fixture {
         Self {
             vfs,
             sim,
-            manifest: rizzdb_sync::sync::EngineMutex::new(checkpointer),
+            manifest: crate::authority::ManifestMutex::new(checkpointer),
             lsm,
             env,
             locks,
@@ -162,7 +162,7 @@ impl Fixture {
 
     fn install(&self, edit: &ComponentEdit) {
         let id = self.lsm.def.id;
-        let (mut m, _rank) = lock_manifest(&self.manifest);
+        let mut m = lock_manifest(&self.manifest);
         let mut next = m.current().clone();
         let entry = edit.apply(id, next.tables.get(&id)).unwrap();
         next.tables.insert(id, entry);
@@ -172,7 +172,6 @@ impl Fixture {
 
     fn entry(&self) -> Option<LsmEntry> {
         match lock_manifest(&self.manifest)
-            .0
             .current()
             .tables
             .get(&self.lsm.def.id)
@@ -1314,7 +1313,7 @@ fn held_tickets_keep_newer_flush_installs_and_measure_from_replay_from() {
         next_sequence: 0,
     });
     {
-        let (m, _rank) = lock_manifest(&f.manifest);
+        let m = lock_manifest(&f.manifest);
         f.lsm.installed(&m.current().tables[&f.lsm.def.id]);
     }
     assert_eq!(
@@ -1563,7 +1562,7 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
         }
         assert!(f.lsm.freeze());
         // A task step reports `Busy` when another holder runs the flush.
-        let held = std_lock(&f.lsm.flush);
+        let held = f.lsm.flush.lock();
         assert_eq!(
             f.lsm.flush_step(&f.manifest, true).unwrap(),
             FlushStep::Busy
@@ -1588,7 +1587,7 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
         CompactStep::Stepped
     );
     let slot = f.lsm.compaction_state(Tree::Rows);
-    let held = std_lock(&slot);
+    let held = slot.lock();
     assert_eq!(
         f.lsm.compact_step(Tree::Rows, &f.manifest, true).unwrap(),
         CompactStep::Busy,

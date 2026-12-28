@@ -23,8 +23,8 @@ use std::cell::RefCell;
 use rizzdb_core::{Error, Result};
 
 use crate::locks;
-use rizzdb_sync::locks::{RankGuard, ranked};
-use rizzdb_sync::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, write};
+use rizzdb_sync::locks::{RankedRwLock, RankedRwLockReadGuard};
+use rizzdb_sync::sync::{AtomicBool, Ordering};
 
 /// Per engine whose gate this thread holds (its `CloseState`'s address), how many of its entry
 /// points the thread is inside; an engine with none has no entry. Short: a thread is inside at
@@ -89,7 +89,7 @@ pub(crate) struct CloseState {
     /// Set once by `Engine::drop` (Release), before the barrier; read with Acquire.
     closed: std::sync::Arc<AtomicBool>,
     /// The storage gate: shared by entry points, exclusive only for the close's barrier.
-    gate: RwLock<()>,
+    gate: RankedRwLock<(), { locks::rank::GATE }>,
     /// **Test only:** outermost acquisitions of the shared side.
     #[cfg(test)]
     outermost: std::sync::atomic::AtomicU64,
@@ -101,9 +101,8 @@ pub(crate) struct CloseState {
 pub(crate) struct GateGuard<'a> {
     /// The engine's key (its `CloseState`'s address).
     key: usize,
-    /// `Some` at the outermost entry point; dropped before the rank.
-    _read: Option<RwLockReadGuard<'a, ()>>,
-    _rank: Option<RankGuard>,
+    /// `Some` at the outermost entry point (guard unlocks gate before rank pops).
+    _read: Option<RankedRwLockReadGuard<'a, (), { locks::rank::GATE }>>,
 }
 
 impl Drop for GateGuard<'_> {
@@ -117,7 +116,7 @@ impl Default for CloseState {
         Self {
             poisoned: AtomicBool::new(false),
             closed: std::sync::Arc::new(AtomicBool::new(false)),
-            gate: RwLock::new(()),
+            gate: RankedRwLock::new(()),
             #[cfg(test)]
             outermost: std::sync::atomic::AtomicU64::new(0),
         }
@@ -193,18 +192,12 @@ impl CloseState {
         let key = self.key();
         if depth(key) > 0 {
             push(key);
-            return Ok(GateGuard {
-                key,
-                _read: None,
-                _rank: None,
-            });
+            return Ok(GateGuard { key, _read: None });
         }
-        let rank = ranked(locks::rank::GATE);
-        let shared = read(&self.gate);
+        let shared = self.gate.read();
         if self.is_closed() {
             // The close's barrier may be waiting for this read lock: leave at once.
             drop(shared);
-            drop(rank);
             return Err(Error::Closed);
         }
         push(key);
@@ -214,7 +207,6 @@ impl CloseState {
         Ok(GateGuard {
             key,
             _read: Some(shared),
-            _rank: Some(rank),
         })
     }
 
@@ -258,7 +250,7 @@ impl CloseState {
             "engine bug: the engine is closed from inside one of its own entry points"
         );
         self.closed.store(true, Ordering::Release);
-        drop(write(&self.gate));
+        drop(self.gate.write());
     }
 }
 

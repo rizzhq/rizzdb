@@ -2,10 +2,7 @@
 //! retained bytes, the retention metrics and their counters.
 
 use crate::clock::MonoTime;
-use crate::{
-    EngineInner, GcStats, Horizons, PinAges, Revocation, Step, StorageTask, TaskName, locks,
-};
-use rizzdb_sync::locks::ranked;
+use crate::{EngineInner, GcStats, Horizons, PinAges, Revocation, Step, StorageTask, TaskName};
 
 /// Retention metrics (ADR-0017; the engine has no logger, so over-budget is a flag and a
 /// counter).
@@ -171,8 +168,7 @@ impl EngineInner {
         }
         // Best-effort: skip if a checkpoint or compaction currently holds the manifest mutex
         // across VFS I/O (`ADR-0089`); the next `gc()` or maintenance tick will reclaim.
-        let Some((mut manifest, _rank)) =
-            crate::authority::try_lock_manifest(&self.checkpoint.manifest)
+        let Some(mut manifest) = crate::authority::try_lock_manifest(&self.checkpoint.manifest)
         else {
             return;
         };
@@ -217,12 +213,7 @@ impl EngineInner {
 
     fn gc_inner(&self) -> GcStats {
         // Serialized: concurrent callers wait.
-        let _rank = ranked(locks::rank::GC);
-        let _gc = self
-            .snapshots
-            .gc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gc = self.snapshots.gc.lock();
         let policy = self.config.pin_policy;
         // 1. Compute current horizons (excluding expired read-write pins).
         let now = self.clock().now();

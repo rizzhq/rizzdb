@@ -7,10 +7,10 @@ use std::sync::Arc;
 use rizzdb_core::{
     BlobKind, BlobReader, BlobRef, ColumnId, Result, Row, TableDef, TableId, Timestamp, Value,
 };
+use rizzdb_log::Vfs;
 use rizzdb_log::blob::BlobFileWriter;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 use rizzdb_log::manifest::BlobEntry;
-use rizzdb_log::{Checkpointer, Vfs};
 
 pub(crate) use rizzdb_store::blobs::{
     BLOB_FILE_TARGET_BYTES, BlobCatalog, blob_payload, check_row_value_sizes, check_value_size,
@@ -18,7 +18,7 @@ pub(crate) use rizzdb_store::blobs::{
     resolve_row_slots_budgeted, resolve_slot_cow, resolve_slot_cow_budgeted,
 };
 
-use crate::authority::lock_manifest;
+use crate::authority::{ManifestMutex, lock_manifest};
 
 /// Resolves `cols_for_table(t)` on any `WriteOp` in `writes` carrying blobs on those slots.
 /// Returns `Ok(None)` without cloning when no write has blobs on the indexed columns.
@@ -179,7 +179,7 @@ impl StagedBlobs {
         def: &TableDef,
         row: Row,
         threshold: usize,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
     ) -> Result<(Row, Vec<u16>)> {
         check_row_value_sizes(&row)?;
         if !Self::row_will_externalize(def, &row, threshold) {
@@ -212,7 +212,7 @@ impl StagedBlobs {
         table: TableId,
         kind: BlobKind,
         bytes: &[u8],
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
     ) -> Result<BlobRef> {
         let needs_roll = self.active.get(&table).is_some_and(|w| {
             w.bytes_written() >= BLOB_FILE_TARGET_BYTES
@@ -238,7 +238,7 @@ impl StagedBlobs {
         let mut writer = match self.active.remove(&table) {
             Some(w) => w,
             None => {
-                let id = lock_manifest(manifest).0.allocate()?;
+                let id = lock_manifest(manifest).allocate()?;
                 self.all_files.push(id);
                 BlobFileWriter::create(self.vfs.as_ref(), id)?
             }

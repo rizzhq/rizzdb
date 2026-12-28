@@ -21,7 +21,7 @@ use crate::{
     CommitSection, EngineConfig, EngineInner, RetentionCounters, SnapshotRegistry, Table, anatomy,
     conflict, locks, lsm,
 };
-use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, RwLock};
+use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64};
 
 /// A manifest component that does not match the catalog's storage of its table.
 pub(crate) fn component_mismatch(def: &TableDef, kind: &str) -> Error {
@@ -408,7 +408,7 @@ impl EngineInner {
                     rizzdb_sync::sync::EngineMutex::new(false),
                     rizzdb_sync::sync::EngineCondvar::new(),
                 ),
-                bulk_gate: RwLock::new(()),
+                bulk_gate: rizzdb_sync::locks::RankedRwLock::new(()),
                 // lock: rank::COMMIT (CommitSection)
                 section: rizzdb_sync::sync::EngineMutex::new(CommitSection {
                     durable,
@@ -431,10 +431,8 @@ impl EngineInner {
                 wal_holds,
             },
             checkpoint: crate::Checkpoints {
-                // lock: rank::CHECKPOINT_RUN
-                checkpoint_run: rizzdb_sync::sync::EngineMutex::new(()),
-                // lock: rank::MANIFEST
-                manifest: rizzdb_sync::sync::EngineMutex::new(checkpointer),
+                checkpoint_run: rizzdb_sync::locks::RankedEngineMutex::new(()),
+                manifest: crate::authority::ManifestMutex::new(checkpointer),
                 checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "testing")]
                 capture_steps: std::sync::atomic::AtomicU64::new(0),
@@ -455,8 +453,7 @@ impl EngineInner {
                 conflict_horizon: AtomicU64::new(0),
                 version_horizon: AtomicU64::new(0),
                 registry: SnapshotRegistry::with_locks(locks.clone()),
-                // lock: rank::GC
-                gc: rizzdb_sync::sync::EngineMutex::new(()),
+                gc: rizzdb_sync::locks::RankedEngineMutex::new(()),
                 retention: RetentionCounters::default(),
                 next_txn_id: AtomicU64::new(next_txn),
             },

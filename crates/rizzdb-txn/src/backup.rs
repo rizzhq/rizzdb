@@ -178,7 +178,7 @@ impl EngineInner {
         // 2. The holds, before the seal: pin both manifest files and committed `.blb` files so
         // blob GC cannot retire any `.blb` file referenced by WAL commits up to `backup_ts`.
         let _blob_gc_hold = self.blobs.acquire_gc_hold();
-        let hold = lock_manifest(&self.checkpoint.manifest).0.hold();
+        let hold = lock_manifest(&self.checkpoint.manifest).hold();
         #[cfg(feature = "testing")]
         at(BackupPoint::Held);
         check_cancel()?;
@@ -316,7 +316,7 @@ impl EngineInner {
         report.copied_bytes += bytes.len() as u64;
         // What the hold kept that the source no longer references.
         let current: FxSet<FileId> = {
-            let (manifest, _rank) = lock_manifest(&self.checkpoint.manifest);
+            let manifest = lock_manifest(&self.checkpoint.manifest);
             manifest.current().files().map(|(_, f)| f.id).collect()
         };
         report.held_retired_bytes = held

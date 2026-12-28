@@ -15,17 +15,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use rizzdb_core::{Error, IndexId, Result, Timestamp};
 use rizzdb_log::Vfs;
-use rizzdb_log::checkpoint::Checkpointer;
 use rizzdb_log::files::{FileId, FileKind};
 use rizzdb_log::manifest::{EditOp, ManifestEdit, RunRef, TableComponent};
 use rizzdb_lsm::colblock::BlockFormat;
 use rizzdb_lsm::key::row_key;
 use rizzdb_lsm::{LEVELS, Levels, Origin, RunOptions, RunValue, RunWriter, Tree, Version};
-use rizzdb_sync::locks::{LockClass, rank};
+use rizzdb_sync::locks::LockClass;
 
 use super::flush::Uninstalled;
 use super::{Handle, LsmAuthority, std_lock};
-use crate::authority::{Applied, ComponentEdit, lock_manifest};
+use crate::authority::{Applied, ComponentEdit, ManifestMutex, lock_manifest};
 
 /// Target uncompressed block size for temporary index-sorter spill files (64 KiB).
 const INDEX_SPILL_BLOCK_BYTES: usize = 64 * 1024;
@@ -353,7 +352,7 @@ impl ChunkedIndexSorter {
         slot_count: u32,
         opts: &RunOptions,
         target_bytes: u64,
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         files: &mut Vec<FileId>,
     ) -> Result<Vec<RunRef>> {
         if self.entries.is_empty() && self.spills.is_empty() {
@@ -607,11 +606,7 @@ impl ChunkedL0Builder {
     /// # Errors
     ///
     /// VFS or file-id allocation errors.
-    pub fn push(
-        &mut self,
-        applied: &[Applied<'_>],
-        manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>,
-    ) -> Result<()> {
+    pub fn push(&mut self, applied: &[Applied<'_>], manifest: &ManifestMutex) -> Result<()> {
         for a in applied {
             let m = a.mutation;
             debug_assert_eq!(m.table, self.lsm.def.id, "mutation of another table");
@@ -678,7 +673,7 @@ impl ChunkedL0Builder {
     /// # Errors
     ///
     /// VFS, manifest, or run-shape errors (all un-installed files are retired on error).
-    pub fn finish(mut self, manifest: &rizzdb_sync::sync::EngineMutex<Checkpointer>) -> Result<()> {
+    pub fn finish(mut self, manifest: &ManifestMutex) -> Result<()> {
         if !self.had_mutations {
             self.installed = true;
             return Ok(());
@@ -717,8 +712,7 @@ impl ChunkedL0Builder {
         // Acquire the table's flush serializer (`rank::STORAGE_MAINT`) so no background flush can
         // race while we drain pre-commit memtables and install our chunked L0 runs.
         crate::assert_outside_commit_section();
-        let _rank = rizzdb_sync::locks::ranked(rank::STORAGE_MAINT);
-        let mut flush_state = std_lock(&self.lsm.flush);
+        let mut flush_state = self.lsm.flush.lock();
 
         // 1. Freeze and flush any pre-commit memtable (`< commit_ts`) BEFORE installing our
         //    `[commit_ts, commit_ts]` runs so L0 timestamp order stays strictly monotonic.
@@ -778,7 +772,7 @@ impl ChunkedL0Builder {
         // 3. Apply live-byte / sequence / row-cache updates under `write_gen` Dekker bracket and
         //    install the runs under `MANIFEST`.
         let wal_now = self.lsm.env.wal_position();
-        let (mut m, _mrank) = lock_manifest(manifest);
+        let mut m = lock_manifest(manifest);
         let mut d = std_lock(&self.lsm.durability);
         let can_install_durable = !self.stage_only
             && d.component.is_some()

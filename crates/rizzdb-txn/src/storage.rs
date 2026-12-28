@@ -31,12 +31,11 @@ use rizzdb_lsm::Tree;
 pub use rizzdb_store::stats::LsmStats;
 pub(crate) use rizzdb_store::stats::StorageCounters;
 
+use crate::EngineInner;
 use crate::clock::MonoTime;
 use crate::executor::Step;
 use crate::lsm::{CompactStep, FlushStep, StorageView, retry_after};
 use crate::table::{LsmStorage, Table};
-use crate::{EngineInner, locks};
-use rizzdb_sync::locks::ranked;
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
 
@@ -501,28 +500,18 @@ impl EngineInner {
         // (`checkpoint_holding_run`), under the checkpoint-run mutex, so a checkpoint that ran
         // before this step took it is never undone by the restore (the rank `checkpoint()`
         // takes it at, inside the close gate as before).
-        let (_rank, _run) = if blocking {
-            let rank = ranked(locks::rank::CHECKPOINT_RUN);
-            let run = self
-                .checkpoint
-                .checkpoint_run
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (rank, run)
+        let _run = if blocking {
+            self.checkpoint.checkpoint_run.lock()
         } else {
-            let run = match self.checkpoint.checkpoint_run.try_lock() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if requested {
-                        counters
-                            .checkpoint_requested
-                            .store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    return Step::Idle;
+            let Some(g) = self.checkpoint.checkpoint_run.try_lock() else {
+                if requested {
+                    counters
+                        .checkpoint_requested
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
+                return Step::Idle;
             };
-            (ranked(locks::rank::CHECKPOINT_RUN), run)
+            g
         };
         // A checkpoint that ran before this step took the mutex moved the WAL mark; the volume
         // rule is evaluated again under it.
@@ -566,7 +555,6 @@ impl EngineInner {
             }
         };
         drop(_run);
-        drop(_rank);
         if ok {
             self.reconcile_memory_budget();
         }

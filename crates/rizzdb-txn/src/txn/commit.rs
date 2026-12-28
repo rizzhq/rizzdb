@@ -1188,8 +1188,7 @@ impl<'e> Txn<'e> {
         // `bulk_load` holding `bulk_gate` exclusively either observes this hold (and falls back
         // to WAL-logged load) or finishes rolling the WAL before chunk 0 is written (`ADR-0051`).
         let wal_hold = {
-            let _bulk_rank = rizzdb_sync::locks::ranked(rizzdb_sync::locks::rank::BULK_GATE);
-            let _bulk_read = rizzdb_sync::sync::read(&engine.commit.bulk_gate);
+            let _bulk_read = engine.commit.bulk_gate.read();
             let wal_pin_ts = engine
                 .commit
                 .wal_segments

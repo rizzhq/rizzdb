@@ -20,9 +20,9 @@ pub mod stats;
 pub mod table;
 
 pub use authority::{
-    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateEntry, IndexDelta, Prev,
-    RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section, lock_manifest,
-    put_row, retained_cost,
+    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateEntry, IndexDelta,
+    ManifestGuard, ManifestMutex, Prev, RetainedBatch, RetainedValues, TableComponent,
+    assert_outside_commit_section, lock_manifest, put_row, retained_cost,
 };
 #[cfg(feature = "testing")]
 pub use authority::{FullStateDurability, write_full_state};

@@ -8,14 +8,12 @@ use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::merge::{MergePlan, plan_merge};
 use rizzdb_index::segment::{SegmentDelta, SegmentReader};
 use rizzdb_log::Vfs;
-use rizzdb_log::checkpoint::Checkpointer;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 use rizzdb_log::manifest::{
     EditOp, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry, ManifestEdit,
 };
-use rizzdb_sync::sync::{EngineMutex, engine_lock};
 
-use crate::authority::lock_manifest;
+use crate::authority::{ManifestMutex, lock_manifest};
 use crate::lsm::LsmEnv;
 
 use super::{
@@ -40,12 +38,33 @@ pub(crate) type FlushedFrozen<F> = (
 
 /// Result of writing checkpoint `.seg` files for one captured segmented index (before manifest
 /// install).
+/// Snapshot of one index's manifest segment entry used to detect concurrent maintenance between
+/// per-index checkpoint staging and final manifest installation.
+pub(crate) type ManifestIndexStamp = Option<(Timestamp, Option<FileId>, Vec<FileId>)>;
+
+pub(crate) fn manifest_index_stamp(
+    manifest: &rizzdb_log::manifest::ManifestV2,
+    id: rizzdb_core::IndexId,
+) -> ManifestIndexStamp {
+    manifest.index_segments.get(&id).map(|e| {
+        (
+            e.replay_from,
+            e.base.map(|b| b.file.id),
+            e.deltas.iter().map(|d| d.file.id).collect(),
+        )
+    })
+}
+
+/// Staged checkpoint flush for one segmented derived index (files written to VFS, not yet
+/// installed into the manifest or memory).
 #[must_use = "StagedSegmentCheckpoint must call commit_in_memory or abort_files"]
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct StagedSegmentCheckpoint<F: SegmentFamily> {
     pub(crate) live: Arc<LiveSegmentIndex<F>>,
     pub(crate) flushed_frozen: Vec<FlushedFrozen<F>>,
     pub(crate) ops: Vec<EditOp>,
+    base_stamp: ManifestIndexStamp,
+    was_dropped: bool,
     bomb: rizzdb_core::DropBomb,
 }
 
@@ -57,7 +76,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         &self,
         live: &LiveSegmentIndex<F>,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         file_id: FileId,
         seg_ref: &IndexSegmentRef,
         edit: &ManifestEdit,
@@ -80,8 +99,8 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             }
         };
         let installed = {
-            let (mut c, _rank) = lock_manifest(manifest);
-            if engine_lock(&live.state).dropped {
+            let mut c = lock_manifest(manifest);
+            if live.state.lock().dropped {
                 drop(reader);
                 remove_seg_file(vfs, file_id);
                 return Ok(None);
@@ -111,7 +130,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         &self,
         live: &LiveSegmentIndex<F>,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
@@ -119,7 +138,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             return Ok(false);
         };
         let (delta, as_base, prev_lower) = {
-            let st = engine_lock(&live.state);
+            let st = live.state.lock();
             if st.dropped || st.is_building() {
                 return Ok(false);
             }
@@ -168,7 +187,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         let seg_lower = reader.lower_ts();
 
         let old_snap = {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped {
                 return Ok(false);
             }
@@ -198,7 +217,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         &self,
         live: &LiveSegmentIndex<F>,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         _lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
@@ -206,7 +225,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             return Ok(false);
         };
         let (plan, base_reader, delta_readers) = {
-            let st = engine_lock(&live.state);
+            let st = live.state.lock();
             if st.dropped || st.is_building() {
                 return Ok(false);
             }
@@ -263,7 +282,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             return Ok(false);
         };
         let old_snap = {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped {
                 return Ok(false);
             }
@@ -281,7 +300,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         drop(base_reader);
         drop(delta_readers);
         drop(old_snap);
-        lock_manifest(manifest).0.cleanup();
+        lock_manifest(manifest).cleanup();
         Ok(true)
     }
 
@@ -291,7 +310,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     fn unblock_gc_horizon(
         &self,
         live: &LiveSegmentIndex<F>,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
@@ -299,7 +318,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             return Ok(false);
         };
         let target = {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if st.dropped || st.is_building() || st.replay_from >= version_horizon {
                 None
             } else if !st.active.is_empty() {
@@ -324,8 +343,8 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
         lsm_env.make_durable(target)?;
         let raised = {
-            let (mut c, _rank) = lock_manifest(manifest);
-            let st = engine_lock(&live.state);
+            let mut c = lock_manifest(manifest);
+            let st = live.state.lock();
             if st.dropped
                 || st.is_building()
                 || !st.frozen.is_empty()
@@ -336,7 +355,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             } else if let Some(entry) = c.current().index_segments.get(&live.def.id) {
                 if entry.replay_from >= target {
                     drop(st);
-                    let mut st = engine_lock(&live.state);
+                    let mut st = live.state.lock();
                     if !st.dropped {
                         st.replay_from = st.replay_from.max(entry.replay_from);
                     }
@@ -359,7 +378,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             }
         };
         if raised {
-            let mut st = engine_lock(&live.state);
+            let mut st = live.state.lock();
             if !st.dropped {
                 st.replay_from = st.replay_from.max(target);
             }
@@ -373,7 +392,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         &self,
         live: &LiveSegmentIndex<F>,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         lsm_env: &LsmEnv,
         version_horizon: Timestamp,
     ) -> Result<bool> {
@@ -401,7 +420,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         staged_deltas: Vec<IndexSegmentRef>,
         at_ts: Timestamp,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         lsm_env: &LsmEnv,
     ) -> Result<bool> {
         let replay_from = staged_deltas
@@ -422,8 +441,8 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             index: live.def.id,
             edit: IndexSegmentsEdit::Set(entry),
         }]);
-        let (mut c, _rank) = lock_manifest(manifest);
-        if engine_lock(&live.state).dropped {
+        let mut c = lock_manifest(manifest);
+        if live.state.lock().dropped {
             if let Some(b) = base {
                 remove_seg_file(vfs, b.file.id);
             }
@@ -450,7 +469,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         let mut retired = Vec::new();
         for live in all {
             let entry = {
-                let mut st = engine_lock(&live.state);
+                let mut st = live.state.lock();
                 if st.dropped || st.is_building() {
                     continue;
                 }
@@ -477,6 +496,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             out.push(entry);
         }
         drop(retired);
+        out.sort_unstable_by_key(|c| c.live.def.id);
         out
     }
 
@@ -486,7 +506,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         &self,
         close_ts: Timestamp,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         version_horizon: Timestamp,
     ) -> Result<()> {
         let captured = self.freeze_for_checkpoint(close_ts, true);
@@ -535,7 +555,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         }
         let mut staged = staged;
         let installed = {
-            let (mut c, _rank) = lock_manifest(manifest);
+            let mut c = lock_manifest(manifest);
             match c.install_edit(&ManifestEdit::new(ops)) {
                 Ok(outcome) => {
                     self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
@@ -574,19 +594,26 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
         checkpoint_ts: Timestamp,
         _is_help: bool,
         vfs: &dyn Vfs,
-        manifest: &EngineMutex<Checkpointer>,
+        manifest: &ManifestMutex,
         cache: &Arc<dyn SegmentCache>,
         version_horizon: Timestamp,
     ) -> Result<StagedSegmentCheckpoint<F>> {
-        let (in_manifest, manifest_rf, manifest_has_base, manifest_has_deltas) = {
-            let (c, _rank) = lock_manifest(manifest);
+        let (base_stamp, in_manifest, manifest_rf, manifest_has_base, manifest_has_deltas) = {
+            let c = lock_manifest(manifest);
+            let stamp = manifest_index_stamp(c.current(), self.live.def.id);
             match c.current().index_segments.get(&self.live.def.id) {
-                Some(e) => (true, e.replay_from, e.base.is_some(), !e.deltas.is_empty()),
-                None => (false, Timestamp::ZERO, false, false),
+                Some(e) => (
+                    stamp,
+                    true,
+                    e.replay_from,
+                    e.base.is_some(),
+                    !e.deltas.is_empty(),
+                ),
+                None => (stamp, false, Timestamp::ZERO, false, false),
             }
         };
         let (live_frozen, live_has_base, live_lower, dropped) = {
-            let st = engine_lock(&self.live.state);
+            let st = self.live.state.lock();
             (
                 st.frozen
                     .iter()
@@ -603,6 +630,8 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
                 live: Arc::clone(&self.live),
                 flushed_frozen: Vec::new(),
                 ops: Vec::new(),
+                base_stamp,
+                was_dropped: true,
                 bomb: rizzdb_core::DropBomb::disarmed("StagedSegmentCheckpoint"),
             });
         }
@@ -642,6 +671,8 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
                 live: Arc::clone(&self.live),
                 flushed_frozen,
                 ops,
+                base_stamp,
+                was_dropped: false,
                 bomb: rizzdb_core::DropBomb::disarmed("StagedSegmentCheckpoint"),
             });
         }
@@ -722,12 +753,19 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
             live: Arc::clone(&self.live),
             flushed_frozen,
             ops,
+            base_stamp,
+            was_dropped: false,
             bomb,
         })
     }
 }
 
 impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
+    /// Returns whether the index's manifest entry and dropped flag are unchanged since staging.
+    pub(crate) fn is_fresh(&self, manifest: &rizzdb_log::manifest::ManifestV2) -> bool {
+        self.base_stamp == manifest_index_stamp(manifest, self.live.def.id)
+            && self.was_dropped == self.live.state.lock().dropped
+    }
     /// Commits staged checkpoint segment readers into memory after the manifest install succeeds.
     pub(crate) fn commit_in_memory(
         mut self,
@@ -739,7 +777,7 @@ impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
             store.track_reader(reader);
         }
         let old_snap = {
-            let mut st = engine_lock(&self.live.state);
+            let mut st = self.live.state.lock();
             if st.dropped {
                 return;
             }

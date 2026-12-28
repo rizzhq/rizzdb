@@ -38,11 +38,11 @@ use rizzdb_core::{ColumnId, Result, Row, RowId, Timestamp, Value};
 use rizzdb_core::{Error, TableDef};
 #[cfg(all(test, not(loom)))]
 use rizzdb_log::MutationOp;
+#[cfg(all(test, not(loom)))]
+use rizzdb_log::Vfs;
 use rizzdb_log::manifest::IndexTreeState;
 #[cfg(all(test, not(loom)))]
 use rizzdb_log::manifest::{LsmEntry, LsmTree};
-#[cfg(all(test, not(loom)))]
-use rizzdb_log::{Checkpointer, Vfs};
 use rizzdb_lsm::{RunHandle, Tree, Version};
 
 #[cfg(all(test, not(loom)))]
@@ -128,13 +128,21 @@ pub struct LsmAuthority {
     writer: Mutex<MemWriter>,
     retained: Mutex<RetainedLog>,
     durability: rizzdb_sync::sync::EngineMutex<Durability>,
-    flush: rizzdb_sync::sync::EngineMutex<FlushState>,
+    flush: rizzdb_sync::locks::RankedEngineMutex<
+        FlushState,
+        { rizzdb_sync::locks::rank::STORAGE_MAINT },
+    >,
     /// Per tree, its compaction state (created at the tree's first compaction step; the
     /// registry mutex is held O(trees) to find or add one).
     compaction: rizzdb_sync::sync::EngineMutex<
         std::collections::BTreeMap<
             Tree,
-            std::sync::Arc<rizzdb_sync::sync::EngineMutex<CompactionState>>,
+            std::sync::Arc<
+                rizzdb_sync::locks::RankedEngineMutex<
+                    CompactionState,
+                    { rizzdb_sync::locks::rank::STORAGE_MAINT },
+                >,
+            >,
         >,
     >,
     next_token: AtomicU64,

@@ -4,7 +4,6 @@
 use rizzdb_core::{IndexId, TableId, Timestamp};
 
 use crate::{EngineInner, RepId, Step, StorageTask, TaskName, locks};
-use rizzdb_sync::locks::ranked;
 
 impl EngineInner {
     /// One maintenance round without an executor: advances every index, each under
@@ -63,12 +62,8 @@ impl EngineInner {
             return Ok(Step::Idle);
         }
         let (res, event, retry_at) = {
-            let _rank = ranked(locks::rank::MAINTENANCE);
-            let _guard = match mutex.try_lock() {
-                Ok(guard) => guard,
-                // A panicked step leaves every state consistent under its own lock; keep going.
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(Step::Idle),
+            let Some(_guard) = mutex.try_lock() else {
+                return Ok(Step::Idle);
             };
             self.maintain_locked(rep)
         };
@@ -91,10 +86,7 @@ impl EngineInner {
             return Step::Done;
         };
         let (res, event, retry_at) = {
-            let _rank = ranked(locks::rank::MAINTENANCE);
-            let _guard = mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = mutex.lock();
             self.maintain_locked(rep)
         };
         if let Some(ev) = event {
@@ -154,7 +146,9 @@ impl EngineInner {
     pub(crate) fn rep_mutex(
         &self,
         rep: RepId,
-    ) -> Option<std::sync::Arc<rizzdb_sync::sync::EngineMutex<()>>> {
+    ) -> Option<
+        std::sync::Arc<rizzdb_sync::locks::RankedEngineMutex<(), { locks::rank::MAINTENANCE }>>,
+    > {
         self.reps
             .maintenance
             .lock()

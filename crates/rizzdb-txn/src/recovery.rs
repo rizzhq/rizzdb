@@ -40,9 +40,9 @@ use rizzdb_log::recovery::{
     self, OwnedPrev, RecoveryPlan, ReplayTarget, ResolvedRows, RowLookup,
     extend_lease_before_replay, validate_commit_rows,
 };
-use rizzdb_log::{Checkpointer, CommitRecord, Durable, Vfs};
+use rizzdb_log::{CommitRecord, Durable, Vfs};
 
-use crate::authority::{Applied, Prev, lock_manifest};
+use crate::authority::{Applied, ManifestMutex, Prev, lock_manifest};
 use crate::lsm::LsmEnv;
 use crate::seg_store::{BlockCacheAdapter, DEFAULT_MAX_DELTA_BYTES, RecoveredSegMap};
 use crate::{
@@ -119,7 +119,7 @@ pub(crate) struct EngineReplay<'a> {
     /// so recovery avoids fragmenting disk space with many tiny unmerged `.seg` files).
     replay_spill_bytes: u64,
     /// The recovery's checkpointer: spill ids come from the pre-replay lease.
-    checkpointer: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
+    checkpointer: &'a ManifestMutex,
     tables: BTreeMap<TableId, RecoveredTable>,
     /// Per table, the last replayed commit that mutated it (the engine's last-mutation
     /// timestamps start here; 0 for a table without one).
@@ -156,7 +156,7 @@ impl<'a> EngineReplay<'a> {
         config: &'a EngineConfig,
         locks: &'a Arc<LockStats>,
         env: &'a Arc<LsmEnv>,
-        checkpointer: &'a rizzdb_sync::sync::EngineMutex<Checkpointer>,
+        checkpointer: &'a ManifestMutex,
         vfs: &'a dyn Vfs,
     ) -> Result<Self> {
         for entry in plan.manifest.blobs.values() {
@@ -877,7 +877,7 @@ impl ReplayTarget for EngineReplay<'_> {
                 if let Some(lsm) = t.table.storage() {
                     let needed = 1u64.saturating_add(lsm.index_tree_count() as u64);
                     let allowed = || {
-                        let (c, _rank) = lock_manifest(self.checkpointer);
+                        let c = lock_manifest(self.checkpointer);
                         c.next_id().get().saturating_add(needed) <= c.current().next_file_id.get()
                     };
                     lsm.spill(self.checkpointer, &allowed)?;
@@ -971,8 +971,7 @@ pub(crate) fn open(
     }
     let checkpointer = plan.checkpointer(vfs.clone());
     let env = crate::open::lsm_env(vfs.clone(), checkpointer.retire_queue(), &config, counters);
-    // lock: rank::MANIFEST (recovery checkpointer)
-    let manifest = rizzdb_sync::sync::EngineMutex::new(checkpointer);
+    let manifest = ManifestMutex::new(checkpointer);
     let mut target = EngineReplay::open(&mut plan, &config, &locks, &env, &manifest, vfs.as_ref())?;
     // With LSM tables replay spills; the lease counts a quarter memtable of WAL bytes per
     // spill unit (4 ids each: two runs, with slack for memtables whose heap exceeds their WAL
@@ -990,7 +989,7 @@ pub(crate) fn open(
     let spill_unit = spilling.then(|| (config.lsm.memtable_bytes() as u64 / 4).max(1));
     let mut pre_replay_orphans = Vec::new();
     let leased = {
-        let (mut c, _rank) = lock_manifest(&manifest);
+        let mut c = lock_manifest(&manifest);
         let leased = extend_lease_before_replay(&plan, &mut c, spill_unit)?;
         if leased && !plan.newer_manifest_exists {
             // `extend_lease_before_replay` durably installed a new manifest (`ADR-0018`), so dead
@@ -1051,7 +1050,7 @@ pub(crate) fn open(
     // sweeps orphans.
     let mut recovered_blobs: Vec<rizzdb_log::manifest::BlobEntry> = Vec::new();
     {
-        let (c, _rank) = lock_manifest(&manifest);
+        let c = lock_manifest(&manifest);
         let current_blobs = &c.current().blobs;
         let mut discovered = std::mem::take(&mut target.wal_blobs);
         for (&table_id, recovered) in &target.tables {
@@ -1163,7 +1162,7 @@ pub(crate) fn open(
             for &(first_seg_ts, commit_ts) in &replayed.chunk_segment_pins {
                 seg_list.pin_chunk_span(first_seg_ts, commit_ts);
             }
-            let (mut c, _rank) = lock_manifest(&manifest);
+            let mut c = lock_manifest(&manifest);
             c.set_segments(seg_list);
             c.cleanup();
         }
@@ -1344,7 +1343,7 @@ pub(crate) fn open(
             drop(recovered_fts);
             drop(recovered_json_bitmaps);
             drop(recovered_bitmaps);
-            let (mut c, _rank) = lock_manifest(&manifest);
+            let mut c = lock_manifest(&manifest);
             c.retire_queue().retire_all(
                 acc.staged_seg_files
                     .iter()
@@ -1366,7 +1365,7 @@ pub(crate) fn open(
             return Err(e);
         }
         let install_res = {
-            let (mut c, _rank) = lock_manifest(&manifest);
+            let mut c = lock_manifest(&manifest);
             match c.install_edit(&ManifestEdit::new(acc.extra_ops)) {
                 Ok(outcome) => {
                     c.retire_queue().retire_all(outcome.unreferenced);
@@ -1380,7 +1379,7 @@ pub(crate) fn open(
             drop(recovered_fts);
             drop(recovered_json_bitmaps);
             drop(recovered_bitmaps);
-            let (mut c, _rank) = lock_manifest(&manifest);
+            let mut c = lock_manifest(&manifest);
             c.retire_queue().retire_all(
                 acc.staged_seg_files
                     .iter()
@@ -1434,9 +1433,7 @@ pub(crate) fn open(
     report.load_nanos = 0;
     report.settle_nanos = 0;
 
-    let mut checkpointer = manifest
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut checkpointer = manifest.into_inner();
     #[cfg(feature = "testing")]
     checkpointer.set_probe(probe.clone());
     let initial_names = plan.names().to_vec();

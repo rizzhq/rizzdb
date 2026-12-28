@@ -404,8 +404,8 @@ fn dirty_tracking_follows_mutations_and_installs() {
 }
 
 /// Lock ranks: an acquisition below the highest held rank panics in debug builds, an equal
-/// one only at the authority and leaf ranks is allowed; the manifest mutex is never taken with
-/// the commit mutex held.
+/// one only at the gate and authority ranks is allowed (leaf nesting is rejected); the manifest
+/// mutex is never taken with the commit mutex held.
 #[test]
 #[cfg(debug_assertions)]
 fn lock_ranks_are_checked_in_debug_builds() {
@@ -422,12 +422,12 @@ fn lock_ranks_are_checked_in_debug_builds() {
         let _manifest = ranked(rank::MANIFEST);
         let _commit = ranked(rank::COMMIT);
     });
-    assert!(below.is_err(), "rank 4 after rank 6");
+    assert!(below.is_err(), "COMMIT (5) after MANIFEST (8)");
     let equal = std::panic::catch_unwind(|| {
         let _a = ranked(rank::COMMIT);
         let _b = ranked(rank::COMMIT);
     });
-    assert!(equal.is_err(), "equal rank 4");
+    assert!(equal.is_err(), "equal COMMIT (5)");
     let manifest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _commit = ranked(rank::COMMIT);
         let _ = crate::authority::lock_manifest(&e.checkpoint.manifest);
