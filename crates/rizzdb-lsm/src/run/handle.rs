@@ -752,7 +752,7 @@ impl RunHandle {
     /// Loads this run's format-2 group directory from pinned metadata, [`BlockCache`], or disk
     /// (verifying length and per-section CRC32C on miss). Returns [`GroupDir::empty`] with zero
     /// I/O for non-grouped runs.
-    pub(super) fn load_dir_as(&self, fill_cache: bool) -> Result<Arc<GroupDir>> {
+    pub(crate) fn load_dir_as(&self, fill_cache: bool) -> Result<Arc<GroupDir>> {
         self.load_dir_with_index(fill_cache, None)
     }
 

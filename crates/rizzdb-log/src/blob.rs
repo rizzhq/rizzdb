@@ -956,4 +956,148 @@ mod tests {
             "expected CheckpointCorrupted on short read, got {err:?}"
         );
     }
+
+    #[allow(clippy::unwrap_used, clippy::too_many_arguments)]
+    fn verify_blob_reader_contract(
+        label: &str,
+        reader: &dyn BlobReader,
+        text_ref: BlobRef,
+        expected_text: &str,
+        json_ref: BlobRef,
+        expected_json: &rizzdb_core::Json,
+        bytes_ref: BlobRef,
+        expected_bytes: &[u8],
+        missing_file_ref: BlobRef,
+        oob_ref: BlobRef,
+        corrupt_ref: BlobRef,
+    ) {
+        assert_eq!(
+            reader.read_blob(BlobKind::Text, text_ref).unwrap(),
+            Value::text(expected_text),
+            "{label}: text blob mismatch"
+        );
+        assert_eq!(
+            reader.read_blob(BlobKind::Json, json_ref).unwrap(),
+            Value::Json(expected_json.clone()),
+            "{label}: json blob mismatch"
+        );
+        assert_eq!(
+            reader.read_blob(BlobKind::Bytes, bytes_ref).unwrap(),
+            Value::bytes(expected_bytes.to_vec()),
+            "{label}: bytes blob mismatch"
+        );
+        // Kind mismatch against stored frame must fail cleanly.
+        assert!(
+            matches!(
+                reader.read_blob(BlobKind::Bytes, text_ref),
+                Err(Error::CheckpointCorrupted { .. })
+            ),
+            "{label}: kind mismatch must return CheckpointCorrupted"
+        );
+        // Missing referenced blob file returns CheckpointCorrupted.
+        assert!(
+            matches!(
+                reader.read_blob(BlobKind::Text, missing_file_ref),
+                Err(Error::CheckpointCorrupted { .. })
+            ),
+            "{label}: missing referenced blob file must return CheckpointCorrupted"
+        );
+        // Out-of-bounds offset/length returns CheckpointCorrupted.
+        assert!(
+            matches!(
+                reader.read_blob(BlobKind::Text, oob_ref),
+                Err(Error::CheckpointCorrupted { .. })
+            ),
+            "{label}: OOB ref must return CheckpointCorrupted"
+        );
+        // Bit-flipped payload returns CheckpointCorrupted.
+        assert!(
+            matches!(
+                reader.read_blob(BlobKind::Text, corrupt_ref),
+                Err(Error::CheckpointCorrupted { .. })
+            ),
+            "{label}: corrupt payload must return CheckpointCorrupted"
+        );
+    }
+
+    #[test]
+    fn blob_reader_conformance_vfs_and_budgeted() {
+        let vfs = Arc::new(SimVfs::new(8904));
+        let good_id = FileId(201);
+        let mut w = BlobFileWriter::create(vfs.as_ref(), good_id).unwrap();
+        let text_payload = "contract-text-".repeat(200);
+        let json_val = rizzdb_core::Json::parse(r#"{"suite":"blob","items":[1,2,3]}"#).unwrap();
+        let bytes_payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let text_ref = w
+            .append_blob(BlobKind::Text, text_payload.as_bytes())
+            .unwrap();
+        let json_ref = w
+            .append_blob(BlobKind::Json, json_val.as_str().as_bytes())
+            .unwrap();
+        let bytes_ref = w.append_blob(BlobKind::Bytes, &bytes_payload).unwrap();
+        let _ = w.finish().unwrap();
+
+        let corrupt_id = FileId(202);
+        let mut cw = BlobFileWriter::create(vfs.as_ref(), corrupt_id).unwrap();
+        let corrupt_ref = cw
+            .append_blob(BlobKind::Text, "corrupt-me-".repeat(64).as_bytes())
+            .unwrap();
+        let _ = cw.finish().unwrap();
+        vfs.sync_dir().unwrap();
+        assert!(vfs.corrupt_synced_bit(
+            &file_name(corrupt_id, FileKind::Blob),
+            (corrupt_ref.offset + 32) as usize,
+            0
+        ));
+
+        let missing_file_ref = BlobRef {
+            file_id: 9999,
+            offset: 16,
+            len: 32,
+            crc: 0,
+        };
+        let oob_ref = BlobRef {
+            file_id: good_id.0,
+            offset: u64::MAX / 2,
+            len: 32,
+            crc: text_ref.crc,
+        };
+
+        let vfs_reader = Arc::new(VfsBlobReader::new(
+            vfs,
+            rizzdb_core::MemoryManager::unlimited(),
+        ));
+        verify_blob_reader_contract(
+            "VfsBlobReader",
+            vfs_reader.as_ref(),
+            text_ref,
+            &text_payload,
+            json_ref,
+            &json_val,
+            bytes_ref,
+            &bytes_payload,
+            missing_file_ref,
+            oob_ref,
+            corrupt_ref,
+        );
+
+        let budgeted = rizzdb_core::BudgetedBlobReader::new(
+            Arc::clone(&vfs_reader) as Arc<dyn BlobReader>,
+            rizzdb_core::ctx::SharedResources::default(),
+        );
+        verify_blob_reader_contract(
+            "BudgetedBlobReader",
+            &budgeted,
+            text_ref,
+            &text_payload,
+            json_ref,
+            &json_val,
+            bytes_ref,
+            &bytes_payload,
+            missing_file_ref,
+            oob_ref,
+            corrupt_ref,
+        );
+        budgeted.release_all();
+    }
 }

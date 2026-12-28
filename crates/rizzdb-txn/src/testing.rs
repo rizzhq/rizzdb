@@ -695,6 +695,20 @@ mod faulty {
             self.faults.check_op(ReadOp::MultiGet)?;
             self.reader.multi_get(ts, ids, projection, cache, res)
         }
+        fn multi_get_columns_with_json(
+            &self,
+            ts: Timestamp,
+            ids: &[RowId],
+            def: &rizzdb_core::TableDef,
+            columns: &[ColumnId],
+            json_projs: &[rizzdb_core::JsonPathProj],
+            cache: ReadCache,
+            res: Option<&rizzdb_core::ctx::SharedResources>,
+        ) -> Result<rizzdb_core::Batch> {
+            self.faults.check_op(ReadOp::MultiGet)?;
+            self.reader
+                .multi_get_columns_with_json(ts, ids, def, columns, json_projs, cache, res)
+        }
         /// The inner table's cursor, with the read fault checked at the start and before
         /// every chunk.
         fn scan<'a>(
@@ -852,6 +866,9 @@ mod faulty {
         }
         fn index_backfilled(&self, index: IndexId) {
             self.sink.index_backfilled(index);
+        }
+        fn backfill_index(&self, index: IndexId) -> Result<()> {
+            self.sink.backfill_index(index)
         }
         fn index_is_backfilled(&self, index: IndexId) -> bool {
             self.sink.index_is_backfilled(index)
@@ -1414,5 +1431,378 @@ mod tests {
             reader.index_probe(ts, i, &prefix).unwrap_err(),
             ReadFaults::read_error("t")
         );
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::unwrap_used)]
+    fn verify_table_traits_universal(
+        label: &str,
+        reader: &dyn crate::TableReader,
+        sink: &dyn crate::ApplySink,
+        gc: &dyn crate::Gc,
+        def: &rizzdb_core::TableDef,
+        ts: rizzdb_core::Timestamp,
+    ) {
+        use crate::table::{Fetched, Projection, ReadCache, RowIdRange, ScanDir, ScanRequest};
+        use rizzdb_core::{Error, IndexId, KeyRange, RowId, ValueRange};
+        use std::ops::Bound;
+
+        // 1. Sequence allocation monotonicity & advance_sequence.
+        let s0 = sink.allocate_sequence();
+        assert!(sink.sequence_allocated(), "{label}: sequence_allocated");
+        let s1 = sink.allocate_sequence();
+        assert_eq!(s1, s0 + 1, "{label}: sequential allocation");
+        sink.advance_sequence(s1 + 10);
+        let s2 = sink.allocate_sequence();
+        assert!(s2 >= s1 + 10, "{label}: advance_sequence must raise floor");
+        assert!(reader.lower() <= ts, "{label}: lower <= read ts");
+
+        // 2. Absent point & multi_get reads.
+        assert_eq!(
+            reader.get(ts, RowId::new(99_999)).unwrap(),
+            None,
+            "{label}: absent get"
+        );
+        let cols = [ColumnId::ZERO, ColumnId::new(1)];
+        let json_projs = [rizzdb_core::JsonPathProj {
+            column: ColumnId::new(2),
+            path: "k".to_owned(),
+            target_type: DataType::Int64,
+        }];
+        match reader
+            .multi_get(ts, &[], Projection::Rows, ReadCache::NoFill, None)
+            .unwrap()
+        {
+            Fetched::Rows(r) => assert!(r.is_empty(), "{label}: empty multi_get rows"),
+            Fetched::Columns(_) => panic!("{label}: expected Fetched::Rows"),
+        }
+        match reader
+            .multi_get(
+                ts,
+                &[],
+                Projection::Columns {
+                    def,
+                    columns: &cols,
+                },
+                ReadCache::NoFill,
+                None,
+            )
+            .unwrap()
+        {
+            Fetched::Columns(b) => {
+                assert!(b.is_empty(), "{label}: empty multi_get cols");
+                assert_eq!(b.columns.len(), cols.len(), "{label}: col count");
+            }
+            Fetched::Rows(_) => panic!("{label}: expected Fetched::Columns"),
+        }
+        let jb = reader
+            .multi_get_columns_with_json(ts, &[], def, &cols, &json_projs, ReadCache::NoFill, None)
+            .unwrap();
+        assert!(jb.is_empty(), "{label}: empty multi_get_columns_with_json");
+        assert_eq!(
+            jb.columns.len(),
+            cols.len() + json_projs.len(),
+            "{label}: json batch col count"
+        );
+
+        // 3. Projection & filter validation errors.
+        let bad_cols = [ColumnId::new(99)];
+        assert!(
+            matches!(
+                reader.scan(
+                    ts,
+                    ScanRequest {
+                        projection: Projection::Columns {
+                            def,
+                            columns: &bad_cols,
+                        },
+                        ..ScanRequest::rows(RowIdRange::all())
+                    }
+                ),
+                Err(Error::UnknownColumnName { .. })
+            ),
+            "{label}: scan unknown column"
+        );
+        let filter = [ValueRange {
+            column: ColumnId::ZERO,
+            lower: Bound::Included(Value::Int64(0)),
+            upper: Bound::Unbounded,
+        }];
+        assert!(
+            matches!(
+                reader.scan(
+                    ts,
+                    ScanRequest {
+                        projection: Projection::Rows,
+                        filter: &filter,
+                        ..ScanRequest::rows(RowIdRange::all())
+                    }
+                ),
+                Err(Error::Unsupported { .. })
+            ),
+            "{label}: Projection::Rows with filter must return Unsupported"
+        );
+
+        // 4. UnknownIndex eagerness on both empty and full ranges, and projection-before-index.
+        let missing_ix = IndexId::new(99);
+        let empty_range = KeyRange {
+            lower: Bound::Included(Key::from_bytes(&[0x02])),
+            upper: Bound::Included(Key::from_bytes(&[0x01])),
+        };
+        let full_range = KeyRange::all();
+        assert!(
+            matches!(
+                reader.index_range(
+                    ts,
+                    missing_ix,
+                    &full_range,
+                    Projection::Columns {
+                        def,
+                        columns: &bad_cols,
+                    },
+                    None
+                ),
+                Err(Error::UnknownColumnName { .. })
+            ),
+            "{label}: index_range must check projection before UnknownIndex"
+        );
+        for range in [&empty_range, &full_range] {
+            assert!(
+                matches!(
+                    reader.index_entries(ts, missing_ix, range, None, ScanDir::Forward, 8),
+                    Err(Error::UnknownIndex { index }) if index == missing_ix
+                ),
+                "{label}: index_entries UnknownIndex"
+            );
+            assert!(
+                matches!(
+                    reader.index_entries_count(
+                        ts,
+                        missing_ix,
+                        range,
+                        None,
+                        &rizzdb_core::ctx::Unmetered { micros: 0 }
+                    ),
+                    Err(Error::UnknownIndex { index }) if index == missing_ix
+                ),
+                "{label}: index_entries_count UnknownIndex"
+            );
+            assert!(
+                matches!(
+                    reader.index_range(ts, missing_ix, range, Projection::Rows, None),
+                    Err(Error::UnknownIndex { index }) if index == missing_ix
+                ),
+                "{label}: index_range UnknownIndex"
+            );
+        }
+        let dummy_key = Key::from_bytes(&[0x01]);
+        assert!(
+            matches!(
+                reader.index_get(ts, missing_ix, &dummy_key, None),
+                Err(Error::UnknownIndex { index }) if index == missing_ix
+            ),
+            "{label}: index_get UnknownIndex"
+        );
+        let mut out = [None];
+        assert!(
+            matches!(
+                reader.index_probes(ts, missing_ix, std::slice::from_ref(&dummy_key), &mut out),
+                Err(Error::UnknownIndex { index }) if index == missing_ix
+            ),
+            "{label}: index_probes UnknownIndex"
+        );
+        assert!(
+            matches!(
+                reader.index_probes(ts, missing_ix, &[], &mut []),
+                Err(Error::UnknownIndex { index }) if index == missing_ix
+            ),
+            "{label}: empty index_probes UnknownIndex"
+        );
+
+        // 5. Gc contract surface invariants on an empty table.
+        let step = gc.prune(ts, 16);
+        assert!(!step.more, "{label}: empty prune must not report more");
+        assert_eq!(
+            gc.retained_bytes(ts, ts),
+            0,
+            "{label}: empty retained_bytes"
+        );
+        assert_eq!(gc.live_bytes(), 0, "{label}: empty live_bytes");
+        let rv = gc
+            .retained_values(ts, ColumnId::ZERO, &Value::Null, &[], 16)
+            .unwrap();
+        assert!(rv.rows.is_empty(), "{label}: empty retained_values");
+        let mut blobs = rizzdb_core::FxSet::default();
+        gc.collect_live_blob_ids(&mut blobs);
+        assert!(blobs.is_empty(), "{label}: empty live_blob_ids");
+    }
+
+    #[test]
+    fn table_reader_apply_sink_gc_conformance_all_four_impls() {
+        use rizzdb_core::{IndexId, KeyRange, RowId, TableDef, TableId, TableStorage, Timestamp};
+        use rizzdb_store::LsmAuthority;
+        use rizzdb_store::reference::RefAuthority;
+
+        let pk_ix = IndexId::ZERO;
+        let def = TableDef {
+            id: TableId::new(1),
+            name: "contract_t".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "v".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "doc".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(pk_ix),
+            storage: TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+
+        let vfs: std::sync::Arc<dyn rizzdb_log::Vfs> =
+            std::sync::Arc::new(rizzdb_log::SimVfs::new(404));
+        let cp = rizzdb_log::checkpoint::bootstrap(vfs.clone()).unwrap();
+        let ecfg = EngineConfig::default();
+        let counters = std::sync::Arc::new(crate::storage::StorageCounters::default());
+        let env = crate::open::lsm_env(vfs, cp.retire_queue(), &ecfg, counters);
+        let locks = std::sync::Arc::new(rizzdb_sync::locks::LockStats::new(false));
+        let lsm = std::sync::Arc::new(LsmAuthority::new(
+            def.clone(),
+            Timestamp::ZERO,
+            0,
+            &ecfg.lsm,
+            env,
+            locks.clone(),
+        ));
+        let ref_auth =
+            std::sync::Arc::new(RefAuthority::new(def.clone(), Timestamp::ZERO, 0, locks));
+        let ephemeral = crate::table::EphemeralTable::new(&def, Timestamp::ZERO);
+        let faults = ReadFaults::new("contract_t");
+        let faulty = super::FaultyTable {
+            reader: lsm.clone(),
+            sink: lsm.clone(),
+            durable: lsm.clone(),
+            gc: lsm.clone(),
+            faults: faults.clone(),
+        };
+
+        verify_table_traits_universal(
+            "LsmAuthority",
+            lsm.as_ref(),
+            lsm.as_ref(),
+            lsm.as_ref(),
+            &def,
+            Timestamp::new(1),
+        );
+        verify_table_traits_universal(
+            "RefAuthority",
+            ref_auth.as_ref(),
+            ref_auth.as_ref(),
+            ref_auth.as_ref(),
+            &def,
+            Timestamp::new(1),
+        );
+        verify_table_traits_universal(
+            "EphemeralTable",
+            &ephemeral,
+            &ephemeral,
+            &ephemeral,
+            &def,
+            Timestamp::new(1),
+        );
+        verify_table_traits_universal(
+            "FaultyTable",
+            &faulty,
+            &faulty,
+            &faulty,
+            &def,
+            Timestamp::new(1),
+        );
+
+        // Verify FaultyTable forwards backfill_index to the underlying authority (wrapping
+        // RefAuthority, where index_added starts unbackfilled and backfill_index flips it to true).
+        let sec_ix = IndexId::new(1);
+        let sec_def = rizzdb_core::IndexDef {
+            id: sec_ix,
+            name: "contract_v_ix".to_owned(),
+            table: def.id,
+            kind: rizzdb_core::IndexKind::Ordered {
+                columns: vec![ColumnId::new(1)],
+                desc: vec![false],
+                unique: false,
+            },
+        };
+        let faulty_ref = super::FaultyTable {
+            reader: ref_auth.clone(),
+            sink: ref_auth.clone(),
+            durable: ref_auth.clone(),
+            gc: ref_auth.clone(),
+            faults: ReadFaults::new("contract_ref"),
+        };
+        crate::ApplySink::index_added(&faulty_ref, &sec_def, &def, Timestamp::new(1)).unwrap();
+        crate::ApplySink::backfill_index(&faulty_ref, sec_ix).unwrap();
+        assert!(crate::ApplySink::index_is_backfilled(&faulty_ref, sec_ix));
+        crate::ApplySink::index_added(&faulty, &sec_def, &def, Timestamp::new(1)).unwrap();
+        crate::ApplySink::set_index_complete_at(&faulty, sec_ix, Timestamp::new(2));
+        assert_eq!(
+            crate::ApplySink::index_complete_since(&faulty, sec_ix),
+            Some(Timestamp::new(2))
+        );
+
+        // Verify FaultyTable intercepts newly forwarded multi_get_columns_with_json & admit_write.
+        faults.fail_reads(true);
+        let cols = [ColumnId::ZERO];
+        let json_projs = [rizzdb_core::JsonPathProj {
+            column: ColumnId::new(2),
+            path: "k".to_owned(),
+            target_type: DataType::Int64,
+        }];
+        assert_eq!(
+            crate::TableReader::multi_get_columns_with_json(
+                &faulty,
+                Timestamp::new(1),
+                &[RowId::new(0)],
+                &def,
+                &cols,
+                &json_projs,
+                crate::table::ReadCache::NoFill,
+                None,
+            )
+            .unwrap_err(),
+            ReadFaults::read_error("contract_t")
+        );
+        assert_eq!(
+            crate::TableReader::index_range(
+                &faulty,
+                Timestamp::new(1),
+                pk_ix,
+                &KeyRange::all(),
+                crate::table::Projection::Rows,
+                None,
+            )
+            .err()
+            .unwrap(),
+            ReadFaults::read_error("contract_t")
+        );
+        faults.fail_reads(false);
+        faults.fail_admit(true);
+        assert!(matches!(
+            crate::ApplySink::admit_write(&faulty),
+            Err(rizzdb_core::Error::Io {
+                op: "admit_write",
+                ..
+            })
+        ));
     }
 }

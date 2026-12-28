@@ -291,6 +291,26 @@ impl LsmAuthority {
         })
     }
 
+    /// Like [`Self::row_in`], also returning the visible version's commit timestamp (used when
+    /// populating `RowCache` so `index_chunk` hits return the true version `commit_ts`).
+    fn row_in_versioned(
+        root: &LsmRoot,
+        seq: u64,
+        ts: Timestamp,
+    ) -> Result<Option<(Timestamp, Row)>> {
+        let rk = row_key(seq);
+        let found = if root.frozen.is_empty() {
+            let mem = [rizzdb_lsm::Mem::Rows(&root.mem.rows)];
+            rizzdb_lsm::point_read(&mem, root.version.rows(), &rk, ts)?
+        } else {
+            rizzdb_lsm::point_read(&root.row_mems(), root.version.rows(), &rk, ts)?
+        };
+        Ok(match found {
+            Some((commit_ts, Some(RunValue::Row(row)))) => Some((commit_ts, row)),
+            _ => None,
+        })
+    }
+
     fn row_in_projected(
         root: &LsmRoot,
         seq: u64,
@@ -413,7 +433,7 @@ impl LsmAuthority {
         def: &TableDef,
         columns: &[ColumnId],
         seqs: &[u64],
-        cached: &[Option<(RowId, Row)>],
+        cached: &[Option<(RowId, Timestamp, Row)>],
         res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<rizzdb_core::Batch> {
         let mut misses: Vec<u64> = seqs
@@ -434,6 +454,7 @@ impl LsmAuthority {
                 ts,
                 def,
                 columns,
+                true,
                 self.env.files.blob_reader(),
                 res,
             )?
@@ -452,7 +473,7 @@ impl LsmAuthority {
         let blob_reader = self.env.files.blob_reader();
         let mut budget = rizzdb_core::ReadBudget::new(res.cloned().unwrap_or_default());
         for (seq, hit) in seqs.iter().zip(cached) {
-            if let Some((id, row)) = hit {
+            if let Some((id, _commit_ts, row)) = hit {
                 row_ids.push(*id);
                 for (col, c) in out.iter_mut().zip(columns) {
                     let v = crate::blobs::resolve_slot_cow_budgeted(
@@ -544,21 +565,33 @@ impl LsmAuthority {
     /// gathered typed per touched group (`multi_point_read_columns`), every other row read per
     /// key and its slots pushed as `Row::slot` reads them (a short row's default); a slot
     /// `def` drops reads NULL. No `Row` is built for a gathered row.
+    #[allow(clippy::too_many_arguments)]
     fn columns_in(
         root: &LsmRoot,
         ids: &[RowId],
         ts: Timestamp,
         def: &TableDef,
         columns: &[ColumnId],
+        fill_cache: bool,
         blob_reader: std::sync::Arc<dyn rizzdb_core::BlobReader>,
         res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Fetched> {
-        Self::columns_in_with_json(root, ids, ts, def, columns, &[], blob_reader, res)
-            .map(Fetched::Columns)
+        Self::columns_in_with_json(
+            root,
+            ids,
+            ts,
+            def,
+            columns,
+            &[],
+            fill_cache,
+            blob_reader,
+            res,
+        )
+        .map(Fetched::Columns)
     }
 
     /// Like [`Self::columns_in`], also pushing typed JSON path projections (`json_projs`) down to
-    /// [`rizzdb_lsm::multi_point_read_columns_with_json_blobs`] so dense column groups gather
+    /// [`rizzdb_lsm::multi_point_read_columns_with_json_blobs_cache`] so dense column groups gather
     /// shredded subcolumns directly without reconstructing full JSON documents.
     #[allow(clippy::too_many_arguments)]
     fn columns_in_with_json(
@@ -568,6 +601,7 @@ impl LsmAuthority {
         def: &TableDef,
         columns: &[ColumnId],
         json_projs: &[rizzdb_core::JsonPathProj],
+        fill_cache: bool,
         blob_reader: std::sync::Arc<dyn rizzdb_core::BlobReader>,
         res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<rizzdb_core::Batch> {
@@ -588,7 +622,7 @@ impl LsmAuthority {
         let budgeted_blobs = res.map(|r| {
             rizzdb_core::BudgetedBlobReader::new(std::sync::Arc::clone(&blob_reader), r.clone())
         });
-        let fetch = rizzdb_lsm::multi_point_read_columns_with_json_blobs(
+        let fetch = rizzdb_lsm::multi_point_read_columns_with_json_blobs_cache(
             &root.row_mems(),
             root.version.rows(),
             &seqs,
@@ -596,6 +630,7 @@ impl LsmAuthority {
             &stored,
             &types,
             &stored_projs,
+            fill_cache,
             budgeted_blobs
                 .as_ref()
                 .map(|b| b as &dyn rizzdb_core::BlobReader),
@@ -839,27 +874,40 @@ impl TableReader for LsmAuthority {
             return Ok(None);
         };
         match slots {
-            None => match Self::row_in(&root, seq, ts)? {
-                Some(row) => {
-                    let rid = row_id(seq);
-                    if is_pk && self.row_cache.enabled() && (wgen & 1) == 0 {
-                        let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
-                        if ts >= applied {
-                            let _pause = rizzdb_core::QueryAllocScope::pause();
-                            self.row_cache.insert_if_clean(
-                                key_bytes,
-                                applied,
-                                rid,
-                                row.clone(),
-                                &self.write_gen,
-                                wgen,
-                            );
+            None => {
+                let will_cache = is_pk && self.row_cache.enabled() && (wgen & 1) == 0;
+                let applied = if will_cache {
+                    Timestamp::new(self.applied.load(Ordering::Acquire))
+                } else {
+                    Timestamp::ZERO
+                };
+                if will_cache && ts >= applied {
+                    match Self::row_in_versioned(&root, seq, ts)? {
+                        Some((commit_ts, row)) => {
+                            let rid = row_id(seq);
+                            {
+                                let _pause = rizzdb_core::QueryAllocScope::pause();
+                                self.row_cache.insert_if_clean(
+                                    key_bytes,
+                                    applied,
+                                    commit_ts,
+                                    rid,
+                                    row.clone(),
+                                    &self.write_gen,
+                                    wgen,
+                                );
+                            }
+                            Ok(Some((rid, row)))
                         }
+                        None => Err(self.missing_row(ts, prefix, seq)),
                     }
-                    Ok(Some((rid, row)))
+                } else {
+                    match Self::row_in(&root, seq, ts)? {
+                        Some(row) => Ok(Some((row_id(seq), row))),
+                        None => Err(self.missing_row(ts, prefix, seq)),
+                    }
                 }
-                None => Err(self.missing_row(ts, prefix, seq)),
-            },
+            }
             Some(slots) => {
                 // When RowCache is enabled and this is a current-snapshot read on a row-primary
                 // table (or a full-row read on a column-primary table), load the full row once so
@@ -875,14 +923,15 @@ impl TableReader for LsmAuthority {
                 if fills_row_cache && self.row_cache.enabled() && (wgen & 1) == 0 {
                     let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
                     if ts >= applied {
-                        return match Self::row_in(&root, seq, ts)? {
-                            Some(row) => {
+                        return match Self::row_in_versioned(&root, seq, ts)? {
+                            Some((commit_ts, row)) => {
                                 let rid = row_id(seq);
                                 {
                                     let _pause = rizzdb_core::QueryAllocScope::pause();
                                     self.row_cache.insert_if_clean(
                                         key_bytes,
                                         applied,
+                                        commit_ts,
                                         rid,
                                         row.clone(),
                                         &self.write_gen,
@@ -914,6 +963,10 @@ impl TableReader for LsmAuthority {
         debug_assert_eq!(out.len(), prefixes.len());
         let is_pk = self.def.primary_key_index == Some(index);
         if prefixes.is_empty() {
+            let root = self.load();
+            if root.version.get(Tree::Index(index)).is_none() {
+                return Err(Error::UnknownIndex { index });
+            }
             return Ok(());
         }
         if prefixes.len() == 1 {
@@ -1130,6 +1183,7 @@ impl TableReader for LsmAuthority {
         );
         let slots = crate::chunked::projected_slots(projection)?;
         let root = self.load();
+        let fill_cache = cache == crate::table::ReadCache::Fill;
         if let Projection::Columns { def, columns } = projection {
             return Self::columns_in(
                 &root,
@@ -1137,11 +1191,11 @@ impl TableReader for LsmAuthority {
                 ts,
                 def,
                 columns,
+                fill_cache,
                 self.env.files.blob_reader(),
                 res,
             );
         }
-        let fill_cache = cache == crate::table::ReadCache::Fill;
         let rows = Self::rows_in_with_cache(&root, ids, ts, slots.as_deref(), fill_cache)?;
         Ok(crate::chunked::shape(rows, projection, &[]))
     }
@@ -1153,7 +1207,7 @@ impl TableReader for LsmAuthority {
         def: &TableDef,
         columns: &[ColumnId],
         json_projs: &[rizzdb_core::JsonPathProj],
-        _cache: crate::table::ReadCache,
+        cache: crate::table::ReadCache,
         res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<rizzdb_core::Batch> {
         assert_outside_commit_section();
@@ -1177,6 +1231,7 @@ impl TableReader for LsmAuthority {
             def,
             columns,
             json_projs,
+            cache == crate::table::ReadCache::Fill,
             self.env.files.blob_reader(),
             res,
         )
@@ -1369,7 +1424,11 @@ impl TableReader for LsmAuthority {
         projection: Projection<'a>,
         res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        crate::chunked::index_range(self, ts, index, range, projection, res)
+        let cursor = crate::chunked::index_range(self, ts, index, range, projection, res)?;
+        if self.load().version.get(Tree::Index(index)).is_none() {
+            return Err(Error::UnknownIndex { index });
+        }
+        Ok(cursor)
     }
 }
 
@@ -1445,15 +1504,11 @@ impl<'a> LsmFilteredRowScan<'a> {
         filter: &'a [ValueRange],
         res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        crate::chunked::check_read(Projection::FilteredRows { def }, filter)?;
         let mut slots = Vec::new();
         let mut checks = Vec::with_capacity(filter.len());
         let mut empty = false;
         for range in filter {
-            if range.column.index() >= def.columns.len() {
-                return Err(Error::UnknownColumnName {
-                    name: format!("column {}", range.column.index()),
-                });
-            }
             if def.is_dropped(range.column) {
                 empty = true;
                 break;
@@ -1776,15 +1831,15 @@ impl crate::chunked::ChunkSource for LsmAuthority {
                 }
             }
         } else if !key_specs.is_empty() {
-            let mut cache_out: Vec<Option<(RowId, Row)>> = vec![None; key_specs.len()];
+            let mut cache_out: Vec<Option<(RowId, Timestamp, Row)>> = vec![None; key_specs.len()];
             let hits = self
                 .row_cache
                 .get_batch(&keys_arena, &key_specs, ts, &mut cache_out);
             if hits == key_specs.len() {
                 // 100% RowCache hit path: zero row_tree lookups.
                 chunk.rows.reserve(key_specs.len());
-                for (rid, row) in cache_out.into_iter().flatten() {
-                    chunk.rows.push((rid, ts, row));
+                for hit in cache_out.into_iter().flatten() {
+                    chunk.rows.push(hit);
                 }
             } else {
                 for (i, &(_, _, seq)) in key_specs.iter().enumerate() {
@@ -1820,8 +1875,8 @@ impl crate::chunked::ChunkSource for LsmAuthority {
                 chunk.rows.reserve(key_specs.len());
                 let mut asc_cursor = 0;
                 for (i, hit) in cache_out.into_iter().enumerate() {
-                    if let Some((rid, row)) = hit {
-                        chunk.rows.push((rid, ts, row));
+                    if let Some(row) = hit {
+                        chunk.rows.push(row);
                     } else {
                         let seq = key_specs[i].2;
                         let idx = if ascending {
@@ -1879,7 +1934,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             };
             return Ok(Some((batch, self.resume_index_key(index, last_key)?)));
         }
-        let mut cached: Vec<Option<(RowId, Row)>> = vec![None; key_specs.len()];
+        let mut cached: Vec<Option<(RowId, Timestamp, Row)>> = vec![None; key_specs.len()];
         // Mostly hits: cached rows skip the row tree. Mostly misses: one columnar fetch of all
         // is cheaper than pushing the misses value by value among the hits. A cache holding
         // fewer rows than half the keys cannot make the hits, so it is not asked.
@@ -1911,6 +1966,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             ts,
             def,
             columns,
+            true,
             self.env.files.blob_reader(),
             res,
         )?

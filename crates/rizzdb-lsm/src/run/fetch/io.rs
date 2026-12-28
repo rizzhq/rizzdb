@@ -209,7 +209,12 @@ impl RunHandle {
                 return Ok(chunk);
             }
         }
-        let chunk = Arc::new(self.read_chunk_with(g, c, ChunkMode::Cached, index, dir)?);
+        let mode = if fill_cache {
+            ChunkMode::Cached
+        } else {
+            ChunkMode::NoFill
+        };
+        let chunk = Arc::new(self.read_chunk_with(g, c, mode, index, dir)?);
         if fill_cache && let Some(cache) = &self.cache {
             cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
         }
@@ -672,14 +677,33 @@ impl RunHandle {
     ///
     /// As [`RunHandle::chunk`].
     pub fn chunks(&self, g: usize, cs: &[ChunkId]) -> Result<Vec<Arc<CheckedChunk>>> {
-        let index = self.load_index()?;
-        let dir = self.load_dir_as(true)?;
+        self.chunks_with_cache(g, cs, true)
+    }
+
+    /// Like [`Self::chunks`], peeking the cache and skipping cache insertion on misses when
+    /// `fill_cache` is `false`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::chunk`].
+    pub(crate) fn chunks_with_cache(
+        &self,
+        g: usize,
+        cs: &[ChunkId],
+        fill_cache: bool,
+    ) -> Result<Vec<Arc<CheckedChunk>>> {
+        let index = self.load_index_as(fill_cache)?;
+        let dir = self.load_dir_as(fill_cache)?;
         let offset = index.entry(g).offset;
         let mut out: Vec<Option<Arc<CheckedChunk>>> = Vec::with_capacity(cs.len());
         for &c in cs {
             let hit = self.cache.as_ref().and_then(|cache| {
                 cache.count_chunk_read();
-                cache.get_chunk(self.id(), offset, part_of(c))
+                if fill_cache {
+                    cache.get_chunk(self.id(), offset, part_of(c))
+                } else {
+                    cache.peek_chunk(self.id(), offset, part_of(c))
+                }
             });
             out.push(hit);
         }
@@ -690,11 +714,15 @@ impl RunHandle {
                 .map(|c| c.expect("every chunk hit"))
                 .collect());
         }
+        let mode = if fill_cache {
+            ChunkMode::Cached
+        } else {
+            ChunkMode::NoFill
+        };
         let Some(m) = dir.get(g) else {
             for &i in &missed {
-                let chunk =
-                    Arc::new(self.read_chunk_with(g, cs[i], ChunkMode::Cached, &index, &dir)?);
-                if let Some(cache) = &self.cache {
+                let chunk = Arc::new(self.read_chunk_with(g, cs[i], mode, &index, &dir)?);
+                if fill_cache && let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
                 }
                 out[i] = Some(chunk);
@@ -708,9 +736,8 @@ impl RunHandle {
         for &i in &missed {
             let r = m.chunk_range(cs[i]);
             if r.is_empty() {
-                let chunk =
-                    Arc::new(self.read_chunk_with(g, cs[i], ChunkMode::Cached, &index, &dir)?);
-                if let Some(cache) = &self.cache {
+                let chunk = Arc::new(self.read_chunk_with(g, cs[i], mode, &index, &dir)?);
+                if fill_cache && let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
                 }
                 out[i] = Some(chunk);
@@ -736,12 +763,12 @@ impl RunHandle {
                     let chunk = Arc::new(self.check_chunk_with(
                         g,
                         cs[i],
-                        ChunkMode::Cached,
+                        mode,
                         bytes.into(),
                         &index,
                         &dir,
                     )?);
-                    if let Some(cache) = &self.cache {
+                    if fill_cache && let Some(cache) = &self.cache {
                         cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
                     }
                     out[i] = Some(chunk);
@@ -750,15 +777,9 @@ impl RunHandle {
                         let own: Arc<[u8]> = bytes
                             [(r.start - span.start) as usize..(r.end - span.start) as usize]
                             .into();
-                        let chunk = Arc::new(self.check_chunk_with(
-                            g,
-                            cs[i],
-                            ChunkMode::Cached,
-                            own,
-                            &index,
-                            &dir,
-                        )?);
-                        if let Some(cache) = &self.cache {
+                        let chunk =
+                            Arc::new(self.check_chunk_with(g, cs[i], mode, own, &index, &dir)?);
+                        if fill_cache && let Some(cache) = &self.cache {
                             cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
                         }
                         out[i] = Some(chunk);
@@ -775,17 +796,24 @@ impl RunHandle {
     /// Prefetches distinct `(group, chunk)` pairs of this column run in one greedily coalesced
     /// [`RunHandle::file_read_many`] batch. Each distinct `(g, c)` is probed in the cache once
     /// (counted in `CacheStats::chunks_read`), validated with [`RunHandle::check_chunk_with`],
-    /// inserted on a miss, and returned in a map for immediate use without a second cache lookup.
+    /// inserted on a miss when `fill_cache` is true, and returned in a map for immediate use
+    /// without a second cache lookup.
     ///
     /// # Errors
     ///
     /// As [`RunHandle::chunk`].
-    pub(crate) fn prefetch_group_chunks(
+    pub(crate) fn prefetch_group_chunks_with_cache(
         &self,
         items: &[(usize, ChunkId)],
+        fill_cache: bool,
     ) -> Result<FxMap<(usize, ChunkId), Arc<CheckedChunk>>> {
-        let index = self.load_index()?;
-        let dir = self.load_dir_as(true)?;
+        let mode = if fill_cache {
+            ChunkMode::Cached
+        } else {
+            ChunkMode::NoFill
+        };
+        let index = self.load_index_as(fill_cache)?;
+        let dir = self.load_dir_as(fill_cache)?;
         let mut seen = FxSet::with_capacity(items.len());
         let mut out = FxMap::with_capacity(items.len());
         let mut to_read: Vec<((usize, ChunkId), std::ops::Range<u64>)> = Vec::new();
@@ -796,15 +824,19 @@ impl RunHandle {
             let offset = index.entry(g).offset;
             if let Some(cache) = &self.cache {
                 cache.count_chunk_read();
-                if let Some(chunk) = cache.get_chunk(self.id(), offset, part_of(c)) {
+                let hit = if fill_cache {
+                    cache.get_chunk(self.id(), offset, part_of(c))
+                } else {
+                    cache.peek_chunk(self.id(), offset, part_of(c))
+                };
+                if let Some(chunk) = hit {
                     out.insert((g, c), chunk);
                     continue;
                 }
             }
             let Some(m) = dir.get(g) else {
-                let chunk =
-                    Arc::new(self.read_chunk_with(g, c, ChunkMode::Cached, &index, &dir)?);
-                if let Some(cache) = &self.cache {
+                let chunk = Arc::new(self.read_chunk_with(g, c, mode, &index, &dir)?);
+                if fill_cache && let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
                 }
                 out.insert((g, c), chunk);
@@ -812,9 +844,8 @@ impl RunHandle {
             };
             let r = m.chunk_range(c);
             if r.is_empty() {
-                let chunk =
-                    Arc::new(self.read_chunk_with(g, c, ChunkMode::Cached, &index, &dir)?);
-                if let Some(cache) = &self.cache {
+                let chunk = Arc::new(self.read_chunk_with(g, c, mode, &index, &dir)?);
+                if fill_cache && let Some(cache) = &self.cache {
                     cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
                 }
                 out.insert((g, c), chunk);
@@ -831,21 +862,28 @@ impl RunHandle {
                 .collect();
             let buffers = self.file_read_many(&reqs)?;
             for (span, bytes) in spans.into_iter().zip(buffers) {
-                self.finish_coalesced_chunk_span(span, bytes, &index, &dir, &mut out)?;
+                self.finish_coalesced_chunk_span(span, bytes, &index, &dir, fill_cache, &mut out)?;
             }
         }
         Ok(out)
     }
 
-    /// Validates, caches, and inserts every `(group, chunk)` of a coalesced span read into `out`.
+    /// Validates, caches (when `fill_cache` is true), and inserts every `(group, chunk)` of a
+    /// coalesced span read into `out`.
     fn finish_coalesced_chunk_span(
         &self,
         span: CoalescedSpan<(usize, ChunkId)>,
         bytes: Vec<u8>,
         index: &Index,
         dir: &GroupDir,
+        fill_cache: bool,
         out: &mut FxMap<(usize, ChunkId), Arc<CheckedChunk>>,
     ) -> Result<()> {
+        let mode = if fill_cache {
+            ChunkMode::Cached
+        } else {
+            ChunkMode::NoFill
+        };
         let want = (span.end - span.start) as usize;
         if bytes.len() != want {
             let g = span.items[0].0.0;
@@ -853,15 +891,8 @@ impl RunHandle {
         }
         if span.items.len() == 1 {
             let ((g, c), _) = span.items[0];
-            let chunk = Arc::new(self.check_chunk_with(
-                g,
-                c,
-                ChunkMode::Cached,
-                bytes.into(),
-                index,
-                dir,
-            )?);
-            if let Some(cache) = &self.cache {
+            let chunk = Arc::new(self.check_chunk_with(g, c, mode, bytes.into(), index, dir)?);
+            if fill_cache && let Some(cache) = &self.cache {
                 let offset = index.entry(g).offset;
                 cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
             }
@@ -870,9 +901,8 @@ impl RunHandle {
             for ((g, c), r) in span.items {
                 let own: Arc<[u8]> =
                     bytes[(r.start - span.start) as usize..(r.end - span.start) as usize].into();
-                let chunk =
-                    Arc::new(self.check_chunk_with(g, c, ChunkMode::Cached, own, index, dir)?);
-                if let Some(cache) = &self.cache {
+                let chunk = Arc::new(self.check_chunk_with(g, c, mode, own, index, dir)?);
+                if fill_cache && let Some(cache) = &self.cache {
                     let offset = index.entry(g).offset;
                     cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
                 }
@@ -889,8 +919,9 @@ impl RunHandle {
     ///
     /// As [`RunHandle::chunk`].
     #[allow(clippy::type_complexity)]
-    pub(crate) fn prefetch_runs_group_chunks(
+    pub(crate) fn prefetch_runs_group_chunks_with_cache(
         per_run: &[(&Arc<RunHandle>, Vec<(usize, ChunkId)>)],
+        fill_cache: bool,
     ) -> Result<
         Vec<(
             rizzdb_log::files::FileId,
@@ -899,8 +930,16 @@ impl RunHandle {
     > {
         if per_run.len() == 1 {
             let (run, items) = &per_run[0];
-            return Ok(vec![(run.id(), run.prefetch_group_chunks(items)?)]);
+            return Ok(vec![(
+                run.id(),
+                run.prefetch_group_chunks_with_cache(items, fill_cache)?,
+            )]);
         }
+        let mode = if fill_cache {
+            ChunkMode::Cached
+        } else {
+            ChunkMode::NoFill
+        };
         let mut maps: Vec<FxMap<(usize, ChunkId), Arc<CheckedChunk>>> = per_run
             .iter()
             .map(|(_, items)| FxMap::with_capacity(items.len()))
@@ -909,8 +948,8 @@ impl RunHandle {
         let mut reqs: Vec<(Arc<dyn rizzdb_log::VfsReadFile>, u64, usize)> = Vec::new();
         let mut pending: Vec<(usize, CoalescedSpan<(usize, ChunkId)>)> = Vec::new();
         for (run_idx, (run, items)) in per_run.iter().enumerate() {
-            let index = run.load_index()?;
-            let dir = run.load_dir_as(true)?;
+            let index = run.load_index_as(fill_cache)?;
+            let dir = run.load_dir_as(fill_cache)?;
             let out = &mut maps[run_idx];
             let mut seen = FxSet::with_capacity(items.len());
             let mut to_read: Vec<((usize, ChunkId), std::ops::Range<u64>)> = Vec::new();
@@ -921,15 +960,19 @@ impl RunHandle {
                 let offset = index.entry(g).offset;
                 if let Some(cache) = &run.cache {
                     cache.count_chunk_read();
-                    if let Some(chunk) = cache.get_chunk(run.id(), offset, part_of(c)) {
+                    let hit = if fill_cache {
+                        cache.get_chunk(run.id(), offset, part_of(c))
+                    } else {
+                        cache.peek_chunk(run.id(), offset, part_of(c))
+                    };
+                    if let Some(chunk) = hit {
                         out.insert((g, c), chunk);
                         continue;
                     }
                 }
                 let Some(m) = dir.get(g) else {
-                    let chunk =
-                        Arc::new(run.read_chunk_with(g, c, ChunkMode::Cached, &index, &dir)?);
-                    if let Some(cache) = &run.cache {
+                    let chunk = Arc::new(run.read_chunk_with(g, c, mode, &index, &dir)?);
+                    if fill_cache && let Some(cache) = &run.cache {
                         cache.insert_chunk(run.id(), offset, part_of(c), chunk.clone());
                     }
                     out.insert((g, c), chunk);
@@ -937,9 +980,8 @@ impl RunHandle {
                 };
                 let r = m.chunk_range(c);
                 if r.is_empty() {
-                    let chunk =
-                        Arc::new(run.read_chunk_with(g, c, ChunkMode::Cached, &index, &dir)?);
-                    if let Some(cache) = &run.cache {
+                    let chunk = Arc::new(run.read_chunk_with(g, c, mode, &index, &dir)?);
+                    if fill_cache && let Some(cache) = &run.cache {
                         cache.insert_chunk(run.id(), offset, part_of(c), chunk.clone());
                     }
                     out.insert((g, c), chunk);
@@ -970,6 +1012,7 @@ impl RunHandle {
                     bytes,
                     index,
                     dir,
+                    fill_cache,
                     &mut maps[run_idx],
                 )?;
             }
@@ -1023,6 +1066,14 @@ impl RunHandle {
                         ChunkMode::Cached => {
                             self.chunk_as_with(g, ChunkId::Sequences, false, index, dir)?
                         }
+                        ChunkMode::NoFill => self.chunk_as_with_cache(
+                            g,
+                            ChunkId::Sequences,
+                            false,
+                            false,
+                            index,
+                            dir,
+                        )?,
                         ChunkMode::Scan => {
                             self.chunk_for_scan_read_with(g, ChunkId::Sequences, false, index, dir)?
                                 .0

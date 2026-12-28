@@ -18,6 +18,8 @@ pub use search::{rows_materialized, set_fetch_search};
 enum ChunkMode {
     /// Fully checked, for the cache.
     Cached,
+    /// Fully checked, not inserted into the cache (`ReadCache::NoFill`).
+    NoFill,
     /// Structurally checked, not inserted (scans).
     Scan,
     /// Fully checked, outside the cache and the counters (verification and debug checks).

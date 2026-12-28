@@ -2428,10 +2428,6 @@ pub trait HistoryTarget {
     ) -> Result<Vec<(RowId, Row)>, Error>;
     /// The rows whose key starts with the values `prefix`, in key order. Default:
     /// [`HistoryTarget::scan_range`] of `KeyRange::prefix` (the engine's encoded range).
-    ///
-    /// # Panics
-    ///
-    /// The default: the target has no table definitions.
     fn scan_prefix(
         &self,
         txn: &Self::Txn,
@@ -2440,17 +2436,13 @@ pub trait HistoryTarget {
     ) -> Result<Vec<(RowId, Row)>, Error> {
         let def = self
             .table_def(txn, table)
-            .expect("a target with definitions");
+            .ok_or(Error::UnknownTable { table })?;
         self.scan_range(txn, table, &KeyRange::prefix(&def, prefix)?)
     }
     /// The rows whose key lies between bounds on key prefixes (an included lower prefix admits
     /// the keys starting with it, an excluded one only those above all of them; likewise for the
     /// upper bound), in key order. Default: [`HistoryTarget::scan_range`] of
     /// `KeyRange::from_values`.
-    ///
-    /// # Panics
-    ///
-    /// The default: the target has no table definitions.
     fn scan_key_bounds(
         &self,
         txn: &Self::Txn,
@@ -2460,7 +2452,7 @@ pub trait HistoryTarget {
     ) -> Result<Vec<(RowId, Row)>, Error> {
         let def = self
             .table_def(txn, table)
-            .expect("a target with definitions");
+            .ok_or(Error::UnknownTable { table })?;
         self.scan_range(txn, table, &KeyRange::from_values(&def, lower, upper)?)
     }
     /// The visible rows among `ids` (ascending), in `RowId` order. Default: the target's scan,
@@ -2495,23 +2487,15 @@ pub trait HistoryTarget {
             })
             .collect())
     }
-    /// The definition of `table` the transaction reads and writes with (`None`: the target has
-    /// no schema changes; rows have the creation's slots).
-    fn table_def(&self, _txn: &Self::Txn, _table: TableId) -> Option<rizzdb_core::TableDef> {
-        None
-    }
+    /// The definition of `table` the transaction reads and writes with (`None` if unknown or
+    /// dropped in `txn`'s snapshot).
+    fn table_def(&self, txn: &Self::Txn, table: TableId) -> Option<rizzdb_core::TableDef>;
     /// `ADD`, `RENAME` or `DROP COLUMN` (auto-commit DDL).
-    ///
-    /// # Panics
-    ///
-    /// The default: the target has no DDL (histories with `ddl_ratio` 0 never call it).
     fn alter_table(
         &mut self,
-        _table: TableId,
-        _change: &rizzdb_core::SchemaChange,
-    ) -> Result<Timestamp, Error> {
-        panic!("this history target has no schema changes")
-    }
+        table: TableId,
+        change: &rizzdb_core::SchemaChange,
+    ) -> Result<Timestamp, Error>;
     /// Creates the index on `items.category` (DDL).
     fn create_items_index(&mut self);
     /// Rows whose category is `category`, in `RowId` order.
@@ -2536,58 +2520,37 @@ pub trait HistoryTarget {
     /// Garbage-collects old versions; must not change any result.
     fn gc(&mut self);
     /// Creates `slot`'s ordered index (`columns` of `table`) and waits until it is ready.
-    /// Default: panics (histories without `ordered_ratio`).
     fn create_ordered(
         &mut self,
         slot: u8,
         table: TableId,
         columns: Vec<ColumnId>,
         unique: bool,
-    ) -> Result<(), Error> {
-        let _ = (slot, table, columns, unique);
-        panic!("this history target has no ordered indexes")
-    }
+    ) -> Result<(), Error>;
     /// Drops `slot`'s ordered index.
-    fn drop_ordered(&mut self, slot: u8) -> Result<(), Error> {
-        let _ = slot;
-        panic!("this history target has no ordered indexes")
-    }
+    fn drop_ordered(&mut self, slot: u8) -> Result<(), Error>;
     /// Creates the `lines` facet index ([`FacetTable::LinesFacet`]: `sku`, and `qty`, `price`,
-    /// `day`, `placed` banded at [`facet_bounds`]) and waits until it is ready. Default: panics.
+    /// `day`, `placed` banded at [`facet_bounds`]) and waits until it is ready.
     ///
     /// # Errors
     ///
     /// The DDL's errors.
-    fn create_facet(&mut self, lines: TableId) -> Result<(), Error> {
-        let _ = lines;
-        panic!("this history target has no facet index")
-    }
-    /// Drops the latest `lines` facet index. Default: panics.
+    fn create_facet(&mut self, lines: TableId) -> Result<(), Error>;
+    /// Drops the latest `lines` facet index.
     ///
     /// # Errors
     ///
     /// The DDL's errors.
-    fn drop_facet(&mut self) -> Result<(), Error> {
-        panic!("this history target has no facet index")
-    }
-    /// Creates the bitmap index `items_id` on `items(id)` (DDL). Default: panics (histories
-    /// without [`HistoryConfig::id_index`]).
+    fn drop_facet(&mut self) -> Result<(), Error>;
+    /// Creates the bitmap index `items_id` on `items(id)` (DDL).
     ///
     /// # Errors
     ///
     /// The DDL's errors.
-    fn create_id_index(&mut self, items: TableId) -> Result<(), Error> {
-        let _ = items;
-        panic!("this history target has no id index")
-    }
+    fn create_id_index(&mut self, items: TableId) -> Result<(), Error>;
     /// Creates the bitmap indexes on `lines(sku)` and `lines(day)` (DDL, in this order).
-    /// Default: panics (histories without `facet_ratio`).
-    fn create_lines_indexes(&mut self, lines: TableId) {
-        let _ = lines;
-        panic!("this history target has no lines indexes")
-    }
-    /// The filtered facet counts of [`Op::FacetCounts`] on `table` (`facet`'s table). Default:
-    /// panics.
+    fn create_lines_indexes(&mut self, lines: TableId);
+    /// The filtered facet counts of [`Op::FacetCounts`] on `table` (`facet`'s table).
     ///
     /// # Errors
     ///
@@ -2600,11 +2563,8 @@ pub trait HistoryTarget {
         filters: &[FacetCond],
         selections: &[FacetCond],
         counts: &[u8],
-    ) -> Result<FacetAnswer, Error> {
-        let _ = (txn, table, facet, filters, selections, counts);
-        panic!("this history target has no facet counts")
-    }
-    /// The rows of [`Op::BitmapQuery`] on `table`, in `RowId` order. Default: panics.
+    ) -> Result<FacetAnswer, Error>;
+    /// The rows of [`Op::BitmapQuery`] on `table`, in `RowId` order.
     ///
     /// # Errors
     ///
@@ -2615,10 +2575,7 @@ pub trait HistoryTarget {
         table: TableId,
         facet: FacetTable,
         conds: &[FacetCond],
-    ) -> Result<Vec<(RowId, Row)>, Error> {
-        let _ = (txn, table, facet, conds);
-        panic!("this history target has no bitmap scans")
-    }
+    ) -> Result<Vec<(RowId, Row)>, Error>;
     /// The rows of `slot`'s index within `bounds`, in index order, at most `limit`.
     fn index_range(
         &self,
@@ -2626,10 +2583,7 @@ pub trait HistoryTarget {
         slot: u8,
         bounds: &IndexBounds<'_>,
         limit: Option<usize>,
-    ) -> Result<Vec<(RowId, Row)>, Error> {
-        let _ = (txn, slot, bounds, limit);
-        panic!("this history target has no ordered indexes")
-    }
+    ) -> Result<Vec<(RowId, Row)>, Error>;
     /// The entries (tuple, `RowId`) of `slot`'s index within `bounds`.
     fn index_entries(
         &self,
@@ -2637,54 +2591,28 @@ pub trait HistoryTarget {
         slot: u8,
         bounds: &IndexBounds<'_>,
         limit: Option<usize>,
-    ) -> Result<Vec<(Vec<Value>, RowId)>, Error> {
-        let _ = (txn, slot, bounds, limit);
-        panic!("this history target has no ordered indexes")
-    }
+    ) -> Result<Vec<(Vec<Value>, RowId)>, Error>;
     /// The row of unique `slot`'s index holding `tuple`.
     fn get_by_unique(
         &self,
         txn: &Self::Txn,
         slot: u8,
         tuple: &[Value],
-    ) -> Result<Option<(RowId, Row)>, Error> {
-        let _ = (txn, slot, tuple);
-        panic!("this history target has no ordered indexes")
-    }
+    ) -> Result<Option<(RowId, Row)>, Error>;
     /// Resolves `name` to a `TableId` in `txn`'s snapshot catalog.
-    fn resolve_table(&self, txn: &Self::Txn, name: &str) -> Result<TableId, Error> {
-        let _ = (txn, name);
-        panic!("this history target does not resolve dynamic table names")
-    }
+    fn resolve_table(&self, txn: &Self::Txn, name: &str) -> Result<TableId, Error>;
     /// Drops `table` (auto-commit DDL).
-    fn drop_table(&mut self, table: TableId) -> Result<Timestamp, Error> {
-        let _ = table;
-        panic!("this history target has no drop_table")
-    }
+    fn drop_table(&mut self, table: TableId) -> Result<Timestamp, Error>;
     /// Truncates `table` (auto-commit DDL), returning `(new_table_id, commit_ts)`.
-    fn truncate_table(&mut self, table: TableId) -> Result<(TableId, Timestamp), Error> {
-        let _ = table;
-        panic!("this history target has no truncate_table")
-    }
+    fn truncate_table(&mut self, table: TableId) -> Result<(TableId, Timestamp), Error>;
     /// Bulk-loads `rows` into `table` (`ADR-0051`).
-    fn bulk_load(&mut self, table: TableId, rows: Vec<Row>) -> Result<usize, Error> {
-        let _ = (table, rows);
-        panic!("this history target has no bulk_load")
-    }
-    /// Latest catalog definition of `table` outside any transaction (`None` if unsupported or
-    /// dropped).
-    fn latest_table_def(&self, _table: TableId) -> Option<TableDef> {
-        None
-    }
+    fn bulk_load(&mut self, table: TableId, rows: Vec<Row>) -> Result<usize, Error>;
+    /// Latest catalog definition of `table` outside any transaction (`None` if dropped).
+    fn latest_table_def(&self, table: TableId) -> Option<TableDef>;
     /// Creates the [`ITEMS_FTS`] full-text index on `items(category, payload)` (`ADR-0046`).
-    fn create_fts(&mut self, items: TableId) -> Result<(), Error> {
-        let _ = items;
-        panic!("this history target has no FTS index")
-    }
+    fn create_fts(&mut self, items: TableId) -> Result<(), Error>;
     /// Drops the latest [`ITEMS_FTS`] full-text index.
-    fn drop_fts(&mut self) -> Result<(), Error> {
-        panic!("this history target has no FTS index")
-    }
+    fn drop_fts(&mut self) -> Result<(), Error>;
     /// Searches [`ITEMS_FTS`] at `txn`'s snapshot, returning sorted matching `RowId`s.
     fn fts_search(
         &mut self,
@@ -2692,19 +2620,11 @@ pub trait HistoryTarget {
         items: TableId,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<RowId>, Error> {
-        let _ = (txn, items, query, limit);
-        panic!("this history target has no FTS index")
-    }
+    ) -> Result<Vec<RowId>, Error>;
     /// Creates the [`ITEMS_JBM`] JSON bitmap index on `items(payload)` (`ADR-0049`).
-    fn create_json_bitmap(&mut self, items: TableId) -> Result<(), Error> {
-        let _ = items;
-        panic!("this history target has no JSON bitmap index")
-    }
+    fn create_json_bitmap(&mut self, items: TableId) -> Result<(), Error>;
     /// Drops the latest [`ITEMS_JBM`] JSON bitmap index.
-    fn drop_json_bitmap(&mut self) -> Result<(), Error> {
-        panic!("this history target has no JSON bitmap index")
-    }
+    fn drop_json_bitmap(&mut self) -> Result<(), Error>;
     /// Evaluates `(path, values)` on [`ITEMS_JBM`] at `txn`'s snapshot, returning matching rows in
     /// `RowId` order.
     fn json_bitmap_query(
@@ -2713,10 +2633,7 @@ pub trait HistoryTarget {
         items: TableId,
         path: &str,
         values: &[Value],
-    ) -> Result<Vec<(RowId, Row)>, Error> {
-        let _ = (txn, items, path, values);
-        panic!("this history target has no JSON bitmap index")
-    }
+    ) -> Result<Vec<(RowId, Row)>, Error>;
 }
 
 impl HistoryTarget for Model {

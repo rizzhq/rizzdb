@@ -1477,3 +1477,309 @@ pub(crate) fn open(
         initial_names,
     ))
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use rizzdb_core::{
+        CatalogVersion, ColumnDef, DataType, IndexKind, Row, TableStorage, TxnId, Value,
+    };
+    use rizzdb_log::recovery::{ChunkPkState, FullStateTarget};
+    use rizzdb_log::{MutationOp, RowMutation, SimVfs};
+
+    #[allow(clippy::unwrap_used)]
+    fn verify_replay_target_contract<T: ReplayTarget>(
+        label: &str,
+        target: &mut T,
+        storage: TableStorage,
+    ) {
+        let tid = TableId::new(1);
+        let pk_ix = IndexId::new(0);
+        let sec_ix = IndexId::new(1);
+        let mut def = TableDef {
+            id: tid,
+            name: "rt_items".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "v".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(pk_ix),
+            storage,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+
+        // 1. Before CreateTable: replay_from is None; AlterTable for unknown table errors.
+        assert_eq!(
+            target.replay_from(tid),
+            None,
+            "{label}: unknown table replay_from"
+        );
+        assert!(
+            matches!(
+                target.alter_table(&def, Timestamp::new(1)),
+                Err(Error::CheckpointCorrupted { .. })
+            ),
+            "{label}: alter_table on unknown table must fail CheckpointCorrupted"
+        );
+
+        // 2. CreateTable + PK CreateIndex registers component at ts(1) (CreateTableWithIndexes).
+        target.create_table(&def, Timestamp::new(1)).unwrap();
+        let pk_def = IndexDef {
+            id: pk_ix,
+            name: "rt_items_pkey".to_owned(),
+            table: tid,
+            kind: IndexKind::Ordered {
+                columns: vec![ColumnId::ZERO],
+                desc: vec![false],
+                unique: true,
+            },
+        };
+        target.create_index(&pk_def, Timestamp::new(1)).unwrap();
+        assert_eq!(
+            target.replay_from(tid),
+            Some(Timestamp::new(1)),
+            "{label}: replay_from after create_table"
+        );
+
+        // 3. Valid insert commit at ts(2): validate succeeds with prev = None, apply succeeds.
+        let r1 = Row::new(vec![Value::Int64(10), Value::Int64(1)]);
+        let insert_rec = CommitRecord {
+            txn_id: TxnId::new(1),
+            commit_ts: Timestamp::new(2),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: tid,
+                row_id: RowId::new(0),
+                op: MutationOp::Put(r1),
+            }],
+        };
+        let resolved = target
+            .validate(Timestamp::new(2), &insert_rec)
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{label}: insert validate failed: {e}"));
+        assert_eq!(resolved.prevs.len(), 1);
+        assert!(resolved.prevs[0].is_none(), "{label}: insert prev is None");
+        target.apply(&insert_rec, &resolved).unwrap();
+
+        // 4. Duplicate PK insert at ts(3) is rejected as a row-level rule error (Ok(Err(_))).
+        let dup_rec = CommitRecord {
+            txn_id: TxnId::new(2),
+            commit_ts: Timestamp::new(3),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: tid,
+                row_id: RowId::new(1),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(10), Value::Int64(2)])),
+            }],
+        };
+        let dup_res = target.validate(Timestamp::new(3), &dup_rec).unwrap();
+        assert!(
+            dup_res.is_err(),
+            "{label}: duplicate PK insert must return Ok(Err(rule))"
+        );
+
+        // 5. Same-record delete + re-insert of freed PK at ts(3) succeeds (self-context rule).
+        let replace_rec = CommitRecord {
+            txn_id: TxnId::new(3),
+            commit_ts: Timestamp::new(3),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![
+                RowMutation {
+                    table: tid,
+                    row_id: RowId::new(0),
+                    op: MutationOp::Delete,
+                },
+                RowMutation {
+                    table: tid,
+                    row_id: RowId::new(1),
+                    op: MutationOp::Put(Row::new(vec![Value::Int64(10), Value::Int64(99)])),
+                },
+            ],
+        };
+        let rep_resolved = target
+            .validate(Timestamp::new(3), &replace_rec)
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{label}: delete+reinsert failed: {e}"));
+        assert!(rep_resolved.prevs[0].is_some());
+        assert!(rep_resolved.prevs[1].is_none());
+        target.apply(&replace_rec, &rep_resolved).unwrap();
+
+        // 5b. Deleting an absent RowId is rejected as a row-level rule error; Patch resolves image.
+        let absent_del = CommitRecord {
+            txn_id: TxnId::new(30),
+            commit_ts: Timestamp::new(4),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: tid,
+                row_id: RowId::new(999),
+                op: MutationOp::Delete,
+            }],
+        };
+        assert!(
+            target
+                .validate(Timestamp::new(4), &absent_del)
+                .unwrap()
+                .is_err(),
+            "{label}: deleting absent row must return Ok(Err(rule))"
+        );
+        let patch_rec = CommitRecord {
+            txn_id: TxnId::new(31),
+            commit_ts: Timestamp::new(4),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: tid,
+                row_id: RowId::new(1),
+                op: MutationOp::Patch {
+                    base_ts: Timestamp::new(3),
+                    slots: vec![(ColumnId::new(1), Value::Int64(123))],
+                },
+            }],
+        };
+        let patch_res = target
+            .validate(Timestamp::new(4), &patch_rec)
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{label}: patch validate failed: {e}"));
+        assert_eq!(
+            patch_res.images[0],
+            Some(Row::new(vec![Value::Int64(10), Value::Int64(123)])),
+            "{label}: patch resolved after-image"
+        );
+        target.apply(&patch_rec, &patch_res).unwrap();
+
+        // 6. Chunked commit validation across slices detects cross-slice duplicate PK.
+        let mut pk_state = ChunkPkState::default();
+        let slice1 = CommitRecord {
+            txn_id: TxnId::new(4),
+            commit_ts: Timestamp::new(5),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: tid,
+                row_id: RowId::new(2),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(20), Value::Int64(1)])),
+            }],
+        };
+        let s1_res = target
+            .validate_chunk(Timestamp::new(5), &slice1, &mut pk_state)
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{label}: chunk slice 1 failed: {e}"));
+
+        let bad_slice2 = CommitRecord {
+            txn_id: TxnId::new(4),
+            commit_ts: Timestamp::new(5),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: tid,
+                row_id: RowId::new(3),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(20), Value::Int64(2)])),
+            }],
+        };
+        assert!(
+            target
+                .validate_chunk(Timestamp::new(5), &bad_slice2, &mut pk_state)
+                .unwrap()
+                .is_err(),
+            "{label}: cross-chunk duplicate PK must be rejected"
+        );
+
+        let ok_slice2 = CommitRecord {
+            txn_id: TxnId::new(4),
+            commit_ts: Timestamp::new(5),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: tid,
+                row_id: RowId::new(3),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(30), Value::Int64(3)])),
+            }],
+        };
+        let s2_res = target
+            .validate_chunk(Timestamp::new(5), &ok_slice2, &mut pk_state)
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{label}: chunk slice 2 failed: {e}"));
+        target.begin_chunked_commit(Timestamp::new(5)).unwrap();
+        target.apply(&slice1, &s1_res).unwrap();
+        target.apply(&ok_slice2, &s2_res).unwrap();
+        target.finish_chunked_commit(Timestamp::new(5)).unwrap();
+
+        // 7. AlterTable + CreateIndex + DropIndex + DropTable lifecycle.
+        def.columns.push(ColumnDef {
+            name: "extra".to_owned(),
+            data_type: DataType::Int64,
+            nullable: true,
+        });
+        target.alter_table(&def, Timestamp::new(6)).unwrap();
+        let ix_def = IndexDef {
+            id: sec_ix,
+            name: "rt_v".to_owned(),
+            table: tid,
+            kind: IndexKind::Ordered {
+                columns: vec![ColumnId::new(1)],
+                desc: vec![false],
+                unique: false,
+            },
+        };
+        target.create_index(&ix_def, Timestamp::new(7)).unwrap();
+        target.drop_index(sec_ix, Timestamp::new(8));
+        target.drop_table(tid, Timestamp::new(9));
+    }
+
+    #[test]
+    fn replay_target_conformance_full_state_and_engine_replay() {
+        for (storage, row_storage) in [
+            (TableStorage::Lsm, crate::RowStorage::Lsm),
+            (TableStorage::Column, crate::RowStorage::Column),
+        ] {
+            // 1. FullStateTarget
+            {
+                let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(601));
+                let _cp = rizzdb_log::checkpoint::bootstrap(vfs.clone()).unwrap();
+                let mut plan = recovery::plan(&vfs).unwrap();
+                let mut full = FullStateTarget::open(&mut plan, vfs.as_ref()).unwrap();
+                verify_replay_target_contract(
+                    &format!("FullStateTarget({storage:?})"),
+                    &mut full,
+                    storage,
+                );
+            }
+
+            // 2. EngineReplay
+            {
+                let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(602));
+                let cp = rizzdb_log::checkpoint::bootstrap(vfs.clone()).unwrap();
+                let mut plan = recovery::plan(&vfs).unwrap();
+                let config = EngineConfig {
+                    maintenance: crate::Maintenance::Manual,
+                    row_storage,
+                    ..EngineConfig::default()
+                };
+                let locks = Arc::new(LockStats::new(false));
+                let counters = Arc::new(crate::storage::StorageCounters::default());
+                let env = crate::open::lsm_env(vfs.clone(), cp.retire_queue(), &config, counters);
+                let checkpointer = ManifestMutex::new(cp);
+                let mut engine_replay = EngineReplay::open(
+                    &mut plan,
+                    &config,
+                    &locks,
+                    &env,
+                    &checkpointer,
+                    vfs.as_ref(),
+                )
+                .unwrap();
+                verify_replay_target_contract(
+                    &format!("EngineReplay({storage:?})"),
+                    &mut engine_replay,
+                    storage,
+                );
+            }
+        }
+    }
+}

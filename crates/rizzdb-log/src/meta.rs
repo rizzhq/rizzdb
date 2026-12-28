@@ -575,6 +575,9 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                 let (def, _) = view
                     .table(m.table)
                     .ok_or_else(|| format!("table {}, {:?}: unknown table", m.table, m.row_id))?;
+                if view.lifecycle().table_dropped.contains_key(&m.table) {
+                    return Err(format!("table {}, {:?}: dropped table", m.table, m.row_id));
+                }
                 match &m.op {
                     MutationOp::Put(row) => def
                         .check_row(row)

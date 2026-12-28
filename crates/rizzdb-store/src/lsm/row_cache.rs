@@ -8,7 +8,7 @@
 //!   entries.
 //! - Each `LsmAuthority` holds a [`TableRowCache`] view carrying its own atomic `entries` counter
 //!   so cold tables still skip shard locking via the Dekker handshake (`has_entries_for_writer`).
-//! - Entries store `(valid_from, RowId, Row)` for the latest committed live version of a key.
+//! - Entries store `(valid_from, commit_ts, RowId, Row)` for the latest committed live version of a key.
 //! - `get(key, read_ts)` returns a hit only when `read_ts >= valid_from`; historical snapshots
 //!   fall through to the LSM trees.
 //! - `LsmAuthority::apply` wraps mutations in an even/odd `write_gen` bracket and updates or
@@ -87,6 +87,7 @@ struct Node {
     key: Box<[u8]>,
     owner_entries: Arc<AtomicUsize>,
     valid_from: Timestamp,
+    commit_ts: Timestamp,
     row_id: RowId,
     row: Row,
     charge: u64,
@@ -170,20 +171,20 @@ impl Shard {
     }
 
     /// Scan-resistant read-only lookup: verifies `read_ts >= valid_from` and matching `seq`
-    /// without mutating LRU order.
+    /// without mutating LRU order, returning `(row_id, commit_ts, row)`.
     #[inline]
     fn get_no_lru(
         &self,
         key: &[u8],
         read_ts: Timestamp,
         expected_seq: u64,
-    ) -> Option<(RowId, Row)> {
+    ) -> Option<(RowId, Timestamp, Row)> {
         let &idx = self.map.get(key)?;
         let node = self.nodes[idx].as_ref().expect("mapped node exists");
         if read_ts < node.valid_from || node.row_id.sequence != expected_seq {
             return None;
         }
-        Some((node.row_id, node.row.clone()))
+        Some((node.row_id, node.commit_ts, node.row.clone()))
     }
 
     /// Inserts or updates `key` and returns `true` if a new node was created (which takes
@@ -194,6 +195,7 @@ impl Shard {
         &mut self,
         key: &[u8],
         valid_from: Timestamp,
+        commit_ts: Timestamp,
         row_id: RowId,
         row: Row,
         charge: u64,
@@ -209,6 +211,7 @@ impl Shard {
             if valid_from >= node.valid_from {
                 self.bytes = self.bytes - node.charge + charge;
                 node.valid_from = valid_from;
+                node.commit_ts = commit_ts;
                 node.row_id = row_id;
                 node.row = row;
                 node.charge = charge;
@@ -224,6 +227,7 @@ impl Shard {
                 key: boxed.clone(),
                 owner_entries: Arc::clone(owner_entries),
                 valid_from,
+                commit_ts,
                 row_id,
                 row,
                 charge,
@@ -267,6 +271,7 @@ impl Shard {
                 let node = self.nodes[idx].as_mut().expect("mapped node exists");
                 self.bytes = self.bytes - node.charge + charge;
                 node.valid_from = commit_ts;
+                node.commit_ts = commit_ts;
                 node.row_id = row_id;
                 node.row = row;
                 node.charge = charge;
@@ -500,13 +505,14 @@ impl TableRowCache {
 
     /// Shard-batched, scan-resistant lookup for range scans: groups `specs`
     /// `(key_start, key_len, expected_seq)` in `arena` by shard, locks each touched shard at most
-    /// once, and populates `out[i]` without mutating LRU order. Returns the number of cache hits.
+    /// once, and populates `out[i]` with `(row_id, commit_ts, row)` without mutating LRU order.
+    /// Returns the number of cache hits.
     pub(crate) fn get_batch(
         &self,
         arena: &[u8],
         specs: &[(usize, usize, u64)],
         read_ts: Timestamp,
-        out: &mut [Option<(RowId, Row)>],
+        out: &mut [Option<(RowId, Timestamp, Row)>],
     ) -> usize {
         debug_assert_eq!(specs.len(), out.len());
         let n = specs.len();
@@ -573,10 +579,12 @@ impl TableRowCache {
     /// Announces the pending fill with `entries.fetch_add(1, Relaxed)` -> `fence(SeqCst)` *before*
     /// reading `write_gen.load(Acquire)` while holding the shard lock, closing both the
     /// unlock-to-count scheduling window and StoreLoad reordering against `LsmAuthority::apply`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_if_clean(
         &self,
         key: &[u8],
         valid_from: Timestamp,
+        commit_ts: Timestamp,
         row_id: RowId,
         row: Row,
         write_gen: &AtomicU64,
@@ -610,6 +618,7 @@ impl TableRowCache {
             let inserted_new = s.put(
                 tk,
                 valid_from,
+                commit_ts,
                 row_id,
                 row,
                 charge,
@@ -683,14 +692,30 @@ mod tests {
         let r1 = Row::new(vec![Value::Int64(1), Value::Int64(100)]);
         let r2 = Row::new(vec![Value::Int64(1), Value::Int64(200)]);
 
-        cache.insert_if_clean(k, Timestamp::new(5), RowId::new(1), r1.clone(), &wgen, 0);
+        cache.insert_if_clean(
+            k,
+            Timestamp::new(5),
+            Timestamp::new(3),
+            RowId::new(1),
+            r1.clone(),
+            &wgen,
+            0,
+        );
         // Older snapshot misses; snapshot >= 5 hits.
         assert!(cache.get(k, Timestamp::new(4)).is_none());
         assert_eq!(cache.get(k, Timestamp::new(5)), Some((RowId::new(1), r1)));
 
         // Concurrent write_gen mismatch blocks stale insert.
         wgen.store(2, Ordering::Release);
-        cache.insert_if_clean(k, Timestamp::new(6), RowId::new(1), r2.clone(), &wgen, 0);
+        cache.insert_if_clean(
+            k,
+            Timestamp::new(6),
+            Timestamp::new(6),
+            RowId::new(1),
+            r2.clone(),
+            &wgen,
+            0,
+        );
         assert_eq!(
             cache.get(k, Timestamp::new(6)).unwrap().1.values()[1],
             Value::Int64(100)
@@ -722,6 +747,7 @@ mod tests {
                 cache.insert_if_clean(
                     &key,
                     Timestamp::new(10 + i),
+                    Timestamp::new(1 + i),
                     RowId::new(i + 1),
                     row,
                     &wgen,
@@ -742,8 +768,9 @@ mod tests {
             let i_u64 = i as u64;
             let expect_hit = i_u64.is_multiple_of(2) && i_u64 != 4 && 10 + i_u64 <= 25;
             assert_eq!(slot.is_some(), expect_hit, "key {i}");
-            if let Some((rid, row)) = slot {
+            if let Some((rid, commit_ts, row)) = slot {
                 assert_eq!(*rid, RowId::new(i_u64 + 1));
+                assert_eq!(*commit_ts, Timestamp::new(1 + i_u64));
                 assert_eq!(row.values()[0], Value::Int64(i_u64 as i64));
             }
         }
@@ -768,8 +795,24 @@ mod tests {
                 Value::Int64((i + 1000) as i64),
                 Value::Text(payload.clone().into()),
             ]);
-            t1.insert_if_clean(&k, Timestamp::new(1), RowId::new(i), r1, &wgen, 0);
-            t2.insert_if_clean(&k, Timestamp::new(1), RowId::new(i + 1000), r2, &wgen, 0);
+            t1.insert_if_clean(
+                &k,
+                Timestamp::new(1),
+                Timestamp::new(1),
+                RowId::new(i),
+                r1,
+                &wgen,
+                0,
+            );
+            t2.insert_if_clean(
+                &k,
+                Timestamp::new(1),
+                Timestamp::new(1),
+                RowId::new(i + 1000),
+                r2,
+                &wgen,
+                0,
+            );
         }
         assert!(
             shared.used_bytes() <= cap,
@@ -798,6 +841,7 @@ mod tests {
         t1.insert_if_clean(
             b"restored",
             Timestamp::new(1),
+            Timestamp::new(1),
             RowId::new(1),
             Row::new(vec![Value::Int64(42)]),
             &wgen,
@@ -823,7 +867,15 @@ mod tests {
             let r_new = new_row.clone();
 
             let reader = std::thread::spawn(move || {
-                c_reader.insert_if_clean(k, Timestamp::new(1), RowId::new(1), r_old, &w_reader, 0);
+                c_reader.insert_if_clean(
+                    k,
+                    Timestamp::new(1),
+                    Timestamp::new(1),
+                    RowId::new(1),
+                    r_old,
+                    &w_reader,
+                    0,
+                );
             });
             wgen.fetch_add(1, Ordering::SeqCst);
             if cache.has_entries_for_writer() {
@@ -858,12 +910,28 @@ mod tests {
         let wgen = AtomicU64::new(0);
         let k = b"k";
         let r = Row::new(vec![Value::Int64(1)]);
-        cache.insert_if_clean(k, Timestamp::new(1), RowId::new(1), r.clone(), &wgen, 0);
+        cache.insert_if_clean(
+            k,
+            Timestamp::new(1),
+            Timestamp::new(1),
+            RowId::new(1),
+            r.clone(),
+            &wgen,
+            0,
+        );
         assert!(!cache.is_empty());
 
         // Bumped write_gen causes insert_if_clean to roll back its reservation cleanly.
         wgen.fetch_add(1, Ordering::SeqCst);
-        cache.insert_if_clean(b"k2", Timestamp::new(1), RowId::new(2), r, &wgen, 0);
+        cache.insert_if_clean(
+            b"k2",
+            Timestamp::new(1),
+            Timestamp::new(1),
+            RowId::new(2),
+            r,
+            &wgen,
+            0,
+        );
         cache.clear();
         wgen.fetch_add(1, Ordering::SeqCst);
         assert!(cache.is_empty());
@@ -899,6 +967,7 @@ mod loom_tests {
                     let old_row = Row::new(vec![Value::Int64(1), Value::Int64(10)]);
                     c_reader.insert_if_clean(
                         b"pk",
+                        Timestamp::new(1),
                         Timestamp::new(1),
                         RowId::new(1),
                         old_row,
@@ -956,6 +1025,7 @@ mod loom_tests {
                 let old_row = Row::new(vec![Value::Int64(1)]);
                 c_reader.insert_if_clean(
                     b"pk",
+                    Timestamp::new(1),
                     Timestamp::new(1),
                     RowId::new(1),
                     old_row,

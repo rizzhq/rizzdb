@@ -731,6 +731,13 @@ impl TableReader for RefAuthority {
     ) -> Result<()> {
         assert_outside_commit_section();
         debug_assert_eq!(out.len(), prefixes.len());
+        if prefixes.is_empty() {
+            let v = self.locks.read(&self.versions, LockClass::Authority);
+            if !v.indexes.contains_key(&index) {
+                return Err(Error::UnknownIndex { index });
+            }
+            return Ok(());
+        }
         let chunk_len = self.batch.max(1);
         for (out_chunk, prefix_chunk) in out.chunks_mut(chunk_len).zip(prefixes.chunks(chunk_len)) {
             let mut v = self.locks.read(&self.versions, LockClass::Authority);
@@ -759,11 +766,11 @@ impl TableReader for RefAuthority {
     ) -> Result<crate::table::IndexChunk> {
         assert_outside_commit_section();
         let mut chunk = crate::table::IndexChunk::default();
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
         if range.is_empty() {
             return Ok(chunk);
         }
-        let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
         let blobs = self.blob_reader.0.as_deref();
         let mut walked = 0;
         let limit = max.max(1);
@@ -850,7 +857,16 @@ impl TableReader for RefAuthority {
         projection: Projection<'a>,
         res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        chunked::index_range(self, ts, index, range, projection, res)
+        let cursor = chunked::index_range(self, ts, index, range, projection, res)?;
+        if !self
+            .locks
+            .read(&self.versions, LockClass::Authority)
+            .indexes
+            .contains_key(&index)
+        {
+            return Err(Error::UnknownIndex { index });
+        }
+        Ok(cursor)
     }
 }
 
@@ -894,11 +910,11 @@ impl ChunkSource for RefAuthority {
         assert_outside_commit_section();
         chunked::check_chunk_max(max)?;
         let mut chunk = KeysChunk::default();
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
         if range.is_empty() {
             return Ok(chunk);
         }
-        let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
         let lower = match after {
             Some(key) => Bound::Excluded(key),
             None => range.lower.as_ref(),
@@ -1127,7 +1143,7 @@ impl ApplySink for RefAuthority {
         self.applies
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
-        debug_assert!(commit_ts > v.applied_through, "commits apply in order");
+        debug_assert!(commit_ts >= v.applied_through, "commits apply in order");
         v.applied_through = commit_ts;
         self.durable.note_mutation(commit_ts);
         for applied in mutations {

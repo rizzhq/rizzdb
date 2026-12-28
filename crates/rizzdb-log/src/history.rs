@@ -697,4 +697,173 @@ mod tests {
                 .contains("after the state")
         );
     }
+
+    #[allow(clippy::unwrap_used)]
+    fn verify_catalog_view_contract<V: CatalogView>(
+        label: &str,
+        view: &V,
+        live_table: TableId,
+        dropped_table: TableId,
+        expected_ts: Timestamp,
+        expected_cv: CatalogVersion,
+        expected_idx: IndexId,
+    ) {
+        assert_eq!(view.visible_ts(), expected_ts, "{label}: visible_ts");
+        assert_eq!(
+            view.catalog_version(),
+            expected_cv,
+            "{label}: catalog_version"
+        );
+        assert_eq!(view.table_count(), 2, "{label}: table_count");
+        assert!(view.table(live_table).is_some(), "{label}: live_table");
+        assert!(
+            view.table(dropped_table).is_some(),
+            "{label}: dropped_table retained in history"
+        );
+        assert!(view.has_table_named("live_t"), "{label}: live name in use");
+        assert!(
+            !view.has_table_named("drop_t"),
+            "{label}: dropped name must be reusable"
+        );
+        assert!(
+            view.indexes().contains_key(&expected_idx),
+            "{label}: index present"
+        );
+        assert!(
+            view.lifecycle().table_dropped.contains_key(&dropped_table),
+            "{label}: dropped table tracked in lifecycle"
+        );
+        let snap = view.snapshot_meta();
+        assert_eq!(
+            snap.visible_ts, expected_ts,
+            "{label}: snapshot_meta visible_ts"
+        );
+        assert_eq!(
+            snap.catalog_version, expected_cv,
+            "{label}: snapshot_meta catalog_version"
+        );
+
+        // validate_meta must reject commits targeting a dropped table across every CatalogView.
+        let bad_commit = Record::Commit(crate::record::CommitRecord {
+            txn_id: rizzdb_core::TxnId::new(99),
+            commit_ts: expected_ts.next(),
+            catalog_version: expected_cv,
+            mutations: vec![crate::record::RowMutation {
+                table: dropped_table,
+                row_id: rizzdb_core::RowId::new(1),
+                op: crate::record::MutationOp::Delete,
+            }],
+        });
+        let err = validate_meta(view, &bad_commit).unwrap_err();
+        assert!(
+            err.contains("dropped table"),
+            "{label}: expected dropped-table commit rejection, got: {err}"
+        );
+
+        // Commits targeting the live table at expected_ts.next() must validate cleanly.
+        let ok_commit = Record::Commit(crate::record::CommitRecord {
+            txn_id: rizzdb_core::TxnId::new(100),
+            commit_ts: expected_ts.next(),
+            catalog_version: expected_cv,
+            mutations: vec![crate::record::RowMutation {
+                table: live_table,
+                row_id: rizzdb_core::RowId::new(1),
+                op: crate::record::MutationOp::Delete,
+            }],
+        });
+        validate_meta(view, &ok_commit)
+            .unwrap_or_else(|e| panic!("{label}: live-table commit failed validation: {e}"));
+    }
+
+    #[test]
+    fn catalog_view_conformance_all_impls_and_dropped_table_commit_rejection() {
+        let t_live = TableId::new(0);
+        let t_drop = TableId::new(1);
+        let idx_id = IndexId::new(0);
+        let make_tdef = |id: TableId, name: &str| TableDef {
+            id,
+            name: name.to_owned(),
+            columns: vec![rizzdb_core::ColumnDef {
+                name: "k".to_owned(),
+                data_type: rizzdb_core::DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: vec![],
+            primary_key_index: None,
+            storage: rizzdb_core::TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+        let recs = [
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(1),
+                catalog_version: CatalogVersion::new(1),
+                change: CatalogChange::CreateTable(make_tdef(t_live, "live_t")),
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(2),
+                catalog_version: CatalogVersion::new(2),
+                change: CatalogChange::CreateTable(make_tdef(t_drop, "drop_t")),
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(3),
+                catalog_version: CatalogVersion::new(3),
+                change: CatalogChange::CreateIndex(IndexDef {
+                    id: idx_id,
+                    name: "i_live".to_owned(),
+                    table: t_live,
+                    kind: rizzdb_core::IndexKind::Bitmap {
+                        columns: vec![rizzdb_core::BitmapColumn::plain(ColumnId::new(0))],
+                    },
+                }),
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(4),
+                catalog_version: CatalogVersion::new(4),
+                change: CatalogChange::DropTable { table: t_drop },
+            }),
+        ];
+
+        let mut meta = DurableMeta::default();
+        let mut state = crate::state::DurableState::default();
+        for r in &recs {
+            meta.validate(r).unwrap();
+            meta.apply(r);
+            state.validate(r).unwrap();
+            state.apply(r);
+        }
+        // Exercise `At` with a commit-gap timestamp strictly above `meta.visible_ts` (4).
+        let at = At {
+            meta: &meta,
+            visible_ts: Timestamp::new(10),
+        };
+
+        verify_catalog_view_contract(
+            "DurableMeta",
+            &meta,
+            t_live,
+            t_drop,
+            Timestamp::new(4),
+            CatalogVersion::new(4),
+            idx_id,
+        );
+        verify_catalog_view_contract(
+            "DurableState",
+            &state,
+            t_live,
+            t_drop,
+            Timestamp::new(4),
+            CatalogVersion::new(4),
+            idx_id,
+        );
+        verify_catalog_view_contract(
+            "At",
+            &at,
+            t_live,
+            t_drop,
+            Timestamp::new(10),
+            CatalogVersion::new(4),
+            idx_id,
+        );
+    }
 }

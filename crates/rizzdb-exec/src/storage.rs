@@ -103,8 +103,8 @@ pub trait Storage {
     /// Whether [`Storage::scan`] of `t` keeps only the rows that pass its filters.
     fn scan_filters_rows(&self, t: TableId) -> bool;
 
-    /// The rows of `t` whose single-column primary key is one of `keys`, in `keys` order,
-    /// absent keys skipped.
+    /// The distinct visible rows of `t` whose single-column primary key is one of `keys`, in
+    /// `RowId` order, absent keys skipped.
     ///
     /// # Errors
     ///
@@ -127,7 +127,9 @@ pub trait Storage {
     }
 
     /// The rows of the table of ordered index `i` whose entries fall in `ranges` that `keep`
-    /// keeps (counted per range), in `RowId` order.
+    /// keeps (counted per range). Full primary-key range scans (`IndexKeep::All` with non-empty
+    /// `columns`) may stream in index order while other reads stream in `RowId` order; callers
+    /// requiring a specific output order sort explicitly.
     ///
     /// # Errors
     ///

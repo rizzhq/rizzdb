@@ -415,9 +415,6 @@ pub trait TableReader: Send + Sync {
         shadowed: Option<&rizzdb_core::FxSet<RowId>>,
         res: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<u64> {
-        if range.is_empty() {
-            return Ok(0);
-        }
         let mut count = 0u64;
         let mut after: Option<Key> = None;
         loop {

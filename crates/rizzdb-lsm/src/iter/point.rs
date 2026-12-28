@@ -163,6 +163,7 @@ fn probe(
     s: u64,
     at: Timestamp,
     slots: &[usize],
+    fill_cache: bool,
 ) -> Result<Probe> {
     if !run.is_grouped() {
         // A run without groups (entries-format): use the per-key path.
@@ -174,7 +175,7 @@ fn probe(
     }
     let groups = match dir_slot {
         Some(dir) => dir,
-        None => dir_slot.insert(run.groups()?),
+        None => dir_slot.insert(run.load_dir_as(fill_cache)?),
     };
     while *g < groups.len() && groups[*g].last_seq < s {
         *g += 1;
@@ -264,6 +265,25 @@ pub fn multi_point_read_columns_with_json_blobs(
     json_projs: &[(usize, &rizzdb_core::JsonPathProj)],
     blobs: Option<&dyn rizzdb_core::BlobReader>,
 ) -> Result<ColumnFetch> {
+    multi_point_read_columns_with_json_blobs_cache(
+        mems, levels, seqs, at, slots, types, json_projs, true, blobs,
+    )
+}
+
+/// Like [`multi_point_read_columns_with_json_blobs`], skipping `BlockCache` insertion on misses
+/// when `fill_cache` is `false` (still reading warm cached blocks/chunks).
+#[allow(clippy::too_many_arguments)]
+pub fn multi_point_read_columns_with_json_blobs_cache(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    seqs: &[u64],
+    at: Timestamp,
+    slots: &[usize],
+    types: &[rizzdb_core::DataType],
+    json_projs: &[(usize, &rizzdb_core::JsonPathProj)],
+    fill_cache: bool,
+    blobs: Option<&dyn rizzdb_core::BlobReader>,
+) -> Result<ColumnFetch> {
     use crate::group::ChunkId;
     assert!(
         seqs.windows(2).all(|w| w[0] < w[1]),
@@ -311,7 +331,7 @@ pub fn multi_point_read_columns_with_json_blobs(
                 &refs,
                 at,
                 Some(&unique_slots),
-                true,
+                fill_cache,
                 blobs,
                 &mut found,
             )?;
@@ -365,6 +385,7 @@ pub fn multi_point_read_columns_with_json_blobs(
                 at,
                 slots,
                 &wanted,
+                fill_cache,
                 &mut resolved,
                 &mut is_gathered,
                 &mut gathered_keys,
@@ -438,6 +459,7 @@ pub fn multi_point_read_columns_with_json_blobs(
                 s,
                 at,
                 &unique_slots,
+                fill_cache,
             )? {
                 Probe::Absent => {}
                 other => {
@@ -464,7 +486,7 @@ pub fn multi_point_read_columns_with_json_blobs(
                 if cmp_row_key(&run.props().min_key, s).is_gt() {
                     continue;
                 }
-                match probe(run, &mut deep_dirs[l], gi, s, at, &unique_slots)? {
+                match probe(run, &mut deep_dirs[l], gi, s, at, &unique_slots, fill_cache)? {
                     Probe::Absent => {}
                     other => {
                         decided = Some((run, other, l, Some(*ri)));
@@ -514,7 +536,7 @@ pub fn multi_point_read_columns_with_json_blobs(
             &refs,
             at,
             Some(&unique_slots),
-            true,
+            fill_cache,
             blobs,
             &mut found,
         )?;
@@ -603,7 +625,8 @@ pub fn multi_point_read_columns_with_json_blobs(
                     entry.push((*g, c));
                 }
             }
-            let prefetched = RunHandle::prefetch_runs_group_chunks(&per_run)?;
+            let prefetched =
+                RunHandle::prefetch_runs_group_chunks_with_cache(&per_run, fill_cache)?;
             for (run, g, positions) in window {
                 #[cfg(debug_assertions)]
                 run.read_chunk_unaccounted(*g, ChunkId::Sequences)?;
@@ -627,7 +650,7 @@ pub fn multi_point_read_columns_with_json_blobs(
                         |ci| map[&(*g, ids[ci])].slot(),
                     )?;
                 } else {
-                    let chunks = run.chunks(*g, &ids)?;
+                    let chunks = run.chunks_with_cache(*g, &ids, fill_cache)?;
                     gather_group(
                         run,
                         *g,
@@ -671,7 +694,7 @@ pub fn multi_point_read_columns_with_json_blobs(
                 new_columns(positions.len())
             };
             let outs = if in_order { &mut columns } else { &mut part };
-            let chunks = run.chunks(*g, &ids)?;
+            let chunks = run.chunks_with_cache(*g, &ids, fill_cache)?;
             gather_group(
                 run,
                 *g,

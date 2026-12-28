@@ -888,6 +888,7 @@ impl RunHandle {
         at: Timestamp,
         slots: &[usize],
         wanted: &[(usize, usize)],
+        fill_cache: bool,
         resolved: &mut [bool],
         gathered: &mut [bool],
         gathered_keys: &mut Vec<usize>,
@@ -897,12 +898,12 @@ impl RunHandle {
     ) -> Result<()> {
         debug_assert!(!self.grouped(), "entries runs only");
         let (Some(index), hit_keys, blocks) =
-            self.plan_entry_blocks(keys, hashes, pending, at, true)?
+            self.plan_entry_blocks(keys, hashes, pending, at, fill_cache)?
         else {
             return Ok(());
         };
         let mut missing = Vec::new();
-        self.for_each_entry_block(&index, &blocks, true, |b, start, end, block| {
+        self.for_each_entry_block(&index, &blocks, fill_cache, |b, start, end, block| {
             self.decode_entry_block_columns(
                 &index,
                 b,
@@ -933,6 +934,7 @@ impl RunHandle {
         at: Timestamp,
         slots: &[usize],
         wanted: &[(usize, usize)],
+        fill_cache: bool,
         resolved: &mut [bool],
         gathered: &mut [bool],
         gathered_keys: &mut Vec<usize>,
@@ -944,33 +946,37 @@ impl RunHandle {
         for (run, group) in run_groups {
             debug_assert!(!run.grouped(), "entries runs only");
             if let (Some(index), hit_keys, blocks) =
-                run.plan_entry_blocks(keys, hashes, group, at, true)?
+                run.plan_entry_blocks(keys, hashes, group, at, fill_cache)?
                 && !blocks.is_empty()
             {
                 entry_plans.push((*run, index, hit_keys, blocks));
             }
         }
         let mut missing = Vec::new();
-        Self::for_each_multi_run_entry_block(&entry_plans, true, |run_idx, b, start, end, block| {
-            let (run, ref index, ref hit_keys, _) = entry_plans[run_idx];
-            run.decode_entry_block_columns(
-                index,
-                b,
-                block,
-                &hit_keys[start..end],
-                keys,
-                at,
-                slots,
-                wanted,
-                &mut missing,
-                resolved,
-                gathered,
-                gathered_keys,
-                cols,
-                read,
-                blobs,
-            )
-        })
+        Self::for_each_multi_run_entry_block(
+            &entry_plans,
+            fill_cache,
+            |run_idx, b, start, end, block| {
+                let (run, ref index, ref hit_keys, _) = entry_plans[run_idx];
+                run.decode_entry_block_columns(
+                    index,
+                    b,
+                    block,
+                    &hit_keys[start..end],
+                    keys,
+                    at,
+                    slots,
+                    wanted,
+                    &mut missing,
+                    resolved,
+                    gathered,
+                    gathered_keys,
+                    cols,
+                    read,
+                    blobs,
+                )
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]

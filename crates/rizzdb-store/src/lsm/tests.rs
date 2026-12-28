@@ -1829,3 +1829,520 @@ mod diff {
     #[path = "colscan_tests.rs"]
     mod colscan_tests;
 }
+
+#[test]
+fn lsm_index_chunk_row_cache_hit_preserves_commit_ts() {
+    for storage in [TableStorage::Lsm, TableStorage::Column] {
+        let mut d = def();
+        d.storage = storage;
+        let mut cfg = roomy();
+        cfg.row_cache_bytes = 64 << 10;
+        let f = Fixture::with_def(cfg, d.clone());
+        let reference = RefAuthority::new(d.clone(), ts(0), 0, f.locks.clone());
+
+        let s1 = reference.allocate_sequence();
+        assert_eq!(f.lsm.allocate_sequence(), s1);
+        commit(
+            &[&f.lsm, &reference],
+            &reference,
+            ts(2),
+            &[put(s1, row(10, 1))],
+        );
+
+        let s2 = reference.allocate_sequence();
+        assert_eq!(f.lsm.allocate_sequence(), s2);
+        commit(
+            &[&f.lsm, &reference],
+            &reference,
+            ts(5),
+            &[put(s2, row(20, 2))],
+        );
+
+        // Flush so rows live in runs (and are eligible for RowCache population).
+        f.lsm.freeze();
+        f.lsm.flush_oldest(&f.manifest).unwrap();
+
+        // Warm RowCache for BOTH rows: row 10 via unprojected index_get, row 20 via projected
+        // index_get(..., Some(&[0, 1])) — verifying both fill paths and the 100%-hit fast path.
+        let k10 = d.key_of(&row(10, 1)).unwrap();
+        let k20 = d.key_of(&row(20, 2)).unwrap();
+        assert_eq!(
+            f.lsm.index_get(ts(5), PK, &k10, None).unwrap(),
+            reference.index_get(ts(5), PK, &k10, None).unwrap()
+        );
+        assert_eq!(
+            f.lsm.index_get(ts(5), PK, &k20, Some(&[0, 1])).unwrap(),
+            reference.index_get(ts(5), PK, &k20, Some(&[0, 1])).unwrap()
+        );
+
+        // index_range with Projection::Rows at ts(5) must preserve commit_ts = ts(2) & ts(5).
+        let read_all = |auth: &dyn TableReader, at: Timestamp| {
+            let full = KeyRange::all();
+            let mut cur = auth
+                .index_range(at, PK, &full, Projection::Rows, None)
+                .unwrap();
+            let mut out = Vec::new();
+            loop {
+                let ch = cur.next_chunk(16).unwrap();
+                if let crate::table::Fetched::Rows(c) = ch.fetched {
+                    out.extend(c);
+                }
+                if !ch.more {
+                    break;
+                }
+            }
+            out
+        };
+        let lsm_rows = read_all(&f.lsm, ts(5));
+        let ref_rows = read_all(&reference, ts(5));
+        assert_eq!(lsm_rows, ref_rows, "storage={storage:?}");
+        assert_eq!(lsm_rows[0].1, ts(2), "row 10 must keep commit_ts=2");
+        assert_eq!(lsm_rows[1].1, ts(5), "row 20 must keep commit_ts=5");
+
+        // Update cached row 10 at ts(6): RowCache update_if_present must advance commit_ts.
+        commit(
+            &[&f.lsm, &reference],
+            &reference,
+            ts(6),
+            &[put(s1, row(10, 9))],
+        );
+        let lsm_after = read_all(&f.lsm, ts(6));
+        let ref_after = read_all(&reference, ts(6));
+        assert_eq!(lsm_after, ref_after, "storage={storage:?} after update");
+        assert_eq!(lsm_after[0].1, ts(6), "row 10 commit_ts must update to 6");
+        assert_eq!(lsm_after[1].1, ts(5), "row 20 commit_ts must remain 5");
+    }
+}
+
+#[test]
+fn filtered_row_scan_type_mismatch_and_dropped_column_parity() {
+    use rizzdb_core::ValueRange;
+    use std::ops::Bound;
+
+    for storage in [TableStorage::Lsm, TableStorage::Column] {
+        let mut d = TableDef {
+            id: TableId::new(3),
+            name: "t".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "drop_me".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "score".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(PK),
+            storage,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+        d.evolution.dropped.insert(ColumnId::new(1), ts(1));
+
+        let f = Fixture::with_def(roomy(), d.clone());
+        let reference = RefAuthority::new(d.clone(), ts(0), 0, f.locks.clone());
+        let s1 = reference.allocate_sequence();
+        assert_eq!(f.lsm.allocate_sequence(), s1);
+        let r1 = Row::new(vec![Value::Int64(1), Value::Null, Value::Int64(42)]);
+        commit(&[&f.lsm, &reference], &reference, ts(1), &[put(s1, r1)]);
+
+        // 1. Direct TypeMismatch on live Int64 column.
+        let bad_live = [ValueRange {
+            column: ColumnId::new(2),
+            lower: Bound::Included(Value::text("not_an_int")),
+            upper: Bound::Unbounded,
+        }];
+        for (label, auth) in [
+            ("lsm", &f.lsm as &dyn TableReader),
+            ("ref", &reference as &dyn TableReader),
+        ] {
+            let err = auth
+                .scan(
+                    ts(1),
+                    ScanRequest {
+                        projection: Projection::FilteredRows { def: &d },
+                        filter: &bad_live,
+                        ..ScanRequest::rows(crate::RowIdRange::all())
+                    },
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{label} ({storage:?}): expected TypeMismatch"));
+            assert!(
+                matches!(err, rizzdb_core::Error::TypeMismatch { .. }),
+                "{label} ({storage:?}): got {err:?}"
+            );
+        }
+
+        // 2. Dropped-column filter first, followed by TypeMismatch on live column:
+        // must validate all filters before short-circuiting on the dropped column.
+        let dropped_then_bad = [
+            ValueRange {
+                column: ColumnId::new(1),
+                lower: Bound::Included(Value::Int64(0)),
+                upper: Bound::Included(Value::Int64(10)),
+            },
+            ValueRange {
+                column: ColumnId::new(2),
+                lower: Bound::Included(Value::text("wrong")),
+                upper: Bound::Unbounded,
+            },
+        ];
+        for (label, auth) in [
+            ("lsm", &f.lsm as &dyn TableReader),
+            ("ref", &reference as &dyn TableReader),
+        ] {
+            let err = auth
+                .scan(
+                    ts(1),
+                    ScanRequest {
+                        projection: Projection::FilteredRows { def: &d },
+                        filter: &dropped_then_bad,
+                        ..ScanRequest::rows(crate::RowIdRange::all())
+                    },
+                )
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("{label} ({storage:?}): expected TypeMismatch after dropped filter")
+                });
+            assert!(
+                matches!(err, rizzdb_core::Error::TypeMismatch { .. }),
+                "{label} ({storage:?}): got {err:?}"
+            );
+        }
+
+        // 3. Valid dropped-column filter (non-null range excludes NULL default -> empty).
+        let dropped_only = [ValueRange {
+            column: ColumnId::new(1),
+            lower: Bound::Included(Value::Int64(0)),
+            upper: Bound::Included(Value::Int64(10)),
+        }];
+        for (label, auth) in [
+            ("lsm", &f.lsm as &dyn TableReader),
+            ("ref", &reference as &dyn TableReader),
+        ] {
+            let mut cur = auth
+                .scan(
+                    ts(1),
+                    ScanRequest {
+                        projection: Projection::FilteredRows { def: &d },
+                        filter: &dropped_only,
+                        ..ScanRequest::rows(crate::RowIdRange::all())
+                    },
+                )
+                .unwrap();
+            let chunk = cur.next_chunk(16).unwrap();
+            let crate::table::Fetched::Rows(rows) = chunk.fetched else {
+                panic!("{label}: expected Fetched::Rows");
+            };
+            assert!(
+                rows.is_empty(),
+                "{label} ({storage:?}): dropped column NULL must not match [0, 10]"
+            );
+        }
+    }
+}
+
+#[test]
+fn ref_authority_apply_allows_same_ts_multi_batch_replay() {
+    let d = def();
+    let f = Fixture::with_def(roomy(), d.clone());
+    let reference = RefAuthority::new(d.clone(), ts(0), 0, f.locks.clone());
+
+    let s1 = reference.allocate_sequence();
+    assert_eq!(f.lsm.allocate_sequence(), s1);
+    let s2 = reference.allocate_sequence();
+    assert_eq!(f.lsm.allocate_sequence(), s2);
+
+    let r1 = row(1, 1);
+    let r2 = row(2, 2);
+
+    // Apply two chunks at the same commit_ts (chunked WAL replay contract).
+    commit(
+        &[&f.lsm, &reference],
+        &reference,
+        ts(7),
+        &[put(s1, r1.clone())],
+    );
+    commit(
+        &[&f.lsm, &reference],
+        &reference,
+        ts(7),
+        &[put(s2, r2.clone())],
+    );
+    assert_eq!(f.lsm.applied_through(), ts(7));
+    assert_eq!(reference.applied_through(), ts(7));
+    assert_eq!(f.lsm.get(ts(7), RowId::new(s1)).unwrap(), Some(r1.clone()));
+    assert_eq!(
+        reference.get(ts(7), RowId::new(s1)).unwrap(),
+        Some(r1.clone())
+    );
+    assert_eq!(f.lsm.get(ts(7), RowId::new(s2)).unwrap(), Some(r2.clone()));
+    assert_eq!(
+        reference.get(ts(7), RowId::new(s2)).unwrap(),
+        Some(r2.clone())
+    );
+}
+
+#[test]
+fn table_reader_index_range_unknown_index_and_empty_range_parity() {
+    let missing_ix = IndexId::new(99);
+    let empty_range = KeyRange {
+        lower: std::ops::Bound::Included(Key::from_bytes(&[0x02])),
+        upper: std::ops::Bound::Included(Key::from_bytes(&[0x01])),
+    };
+    assert!(empty_range.is_empty());
+    let full_range = KeyRange::all();
+    let bad_cols = [ColumnId::new(42)];
+
+    for storage in [TableStorage::Lsm, TableStorage::Column] {
+        let mut d = def();
+        d.storage = storage;
+        let f = Fixture::with_def(roomy(), d.clone());
+        let reference = RefAuthority::new(d.clone(), ts(0), 0, f.locks.clone());
+
+        for (label, auth) in [
+            ("lsm", &f.lsm as &dyn TableReader),
+            ("ref", &reference as &dyn TableReader),
+        ] {
+            // UnknownIndex must fire eagerly on both empty and non-empty ranges.
+            for (rlabel, range) in [("empty", &empty_range), ("full", &full_range)] {
+                assert!(
+                    matches!(
+                        auth.index_entries(
+                            ts(0),
+                            missing_ix,
+                            range,
+                            None,
+                            crate::ScanDir::Forward,
+                            8
+                        ),
+                        Err(rizzdb_core::Error::UnknownIndex { index }) if index == missing_ix
+                    ),
+                    "{label} ({storage:?}) index_entries {rlabel}"
+                );
+                assert!(
+                    matches!(
+                        auth.index_entries_count(
+                            ts(0),
+                            missing_ix,
+                            range,
+                            None,
+                            &rizzdb_core::ctx::Unmetered { micros: 0 }
+                        ),
+                        Err(rizzdb_core::Error::UnknownIndex { index }) if index == missing_ix
+                    ),
+                    "{label} ({storage:?}) index_entries_count {rlabel}"
+                );
+                assert!(
+                    matches!(
+                        auth.index_range(ts(0), missing_ix, range, Projection::Rows, None),
+                        Err(rizzdb_core::Error::UnknownIndex { index }) if index == missing_ix
+                    ),
+                    "{label} ({storage:?}) index_range {rlabel}"
+                );
+            }
+            // Invalid projection must be rejected before UnknownIndex.
+            assert!(
+                matches!(
+                    auth.index_range(
+                        ts(0),
+                        missing_ix,
+                        &full_range,
+                        Projection::Columns {
+                            def: &d,
+                            columns: &bad_cols,
+                        },
+                        None,
+                    ),
+                    Err(rizzdb_core::Error::UnknownColumnName { .. })
+                ),
+                "{label} ({storage:?}) projection check precedes UnknownIndex"
+            );
+        }
+    }
+}
+
+#[test]
+fn lsm_multi_get_read_cache_no_fill_parity_row_column_and_json() {
+    fn assert_fetched_eq(a: &crate::table::Fetched, b: &crate::table::Fetched, msg: &str) {
+        match (a, b) {
+            (crate::table::Fetched::Rows(ra), crate::table::Fetched::Rows(rb)) => {
+                assert_eq!(ra, rb, "{msg}");
+            }
+            (crate::table::Fetched::Columns(ba), crate::table::Fetched::Columns(bb)) => {
+                assert_eq!(ba, bb, "{msg}");
+            }
+            _ => panic!("{msg}: Fetched variant mismatch"),
+        }
+    }
+
+    for storage in [TableStorage::Lsm, TableStorage::Column] {
+        let d = TableDef {
+            id: TableId::new(3),
+            name: "t_json".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "doc".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(PK),
+            storage,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+        let f = Fixture::with_def(roomy(), d.clone());
+        let reference = RefAuthority::new(d.clone(), ts(0), 0, f.locks.clone());
+
+        let mut ids = Vec::new();
+        for i in 1..=8i64 {
+            let s = reference.allocate_sequence();
+            assert_eq!(f.lsm.allocate_sequence(), s);
+            let doc = rizzdb_core::Json::parse(&format!(r#"{{"n":{i},"tag":"v{i}"}}"#)).unwrap();
+            let r = Row::new(vec![Value::Int64(i), Value::Json(doc)]);
+            commit(
+                &[&f.lsm, &reference],
+                &reference,
+                ts(i as u64),
+                &[put(s, r)],
+            );
+            ids.push(RowId::new(s));
+        }
+        // Add a second version for row 0 before flushing so the flushed column group is
+        // non-dense (`m.distinct < m.entries`), exercising `ChunkMode::NoFill` Sequences verification.
+        let doc_upd = rizzdb_core::Json::parse(r#"{"n":101,"tag":"updated"}"#).unwrap();
+        commit(
+            &[&f.lsm, &reference],
+            &reference,
+            ts(9),
+            &[put(
+                ids[0].sequence,
+                Row::new(vec![Value::Int64(1), Value::Json(doc_upd)]),
+            )],
+        );
+        // Flush memtable to on-disk runs so multi_get reads from runs via BlockCache.
+        f.lsm.freeze();
+        f.lsm.flush_oldest(&f.manifest).unwrap();
+
+        let cols = [ColumnId::ZERO, ColumnId::new(1)];
+        let json_projs = [rizzdb_core::JsonPathProj {
+            column: ColumnId::new(1),
+            path: "n".to_owned(),
+            target_type: DataType::Int64,
+        }];
+
+        // 1. NoFill must NOT insert blocks or mutate hit/miss stats, and must match RefAuthority.
+        let stats_before = f.env.cache.stats();
+        let got_rows_nf = f
+            .lsm
+            .multi_get(ts(9), &ids, Projection::Rows, ReadCache::NoFill, None)
+            .unwrap();
+        let got_cols_nf = f
+            .lsm
+            .multi_get(
+                ts(9),
+                &ids,
+                Projection::Columns {
+                    def: &d,
+                    columns: &cols,
+                },
+                ReadCache::NoFill,
+                None,
+            )
+            .unwrap();
+        let got_json_nf = f
+            .lsm
+            .multi_get_columns_with_json(
+                ts(9),
+                &ids,
+                &d,
+                &cols,
+                &json_projs,
+                ReadCache::NoFill,
+                None,
+            )
+            .unwrap();
+        let stats_after_nf = f.env.cache.stats();
+        assert_eq!(
+            stats_after_nf.inserts, stats_before.inserts,
+            "storage={storage:?}: ReadCache::NoFill must insert zero blocks into BlockCache"
+        );
+        assert_eq!(
+            stats_after_nf.blocks, stats_before.blocks,
+            "storage={storage:?}: ReadCache::NoFill must keep resident BlockCache blocks unchanged"
+        );
+
+        // 2. Fill must return identical data AND populate BlockCache.
+        let got_rows_fill = f
+            .lsm
+            .multi_get(ts(9), &ids, Projection::Rows, ReadCache::Fill, None)
+            .unwrap();
+        let got_cols_fill = f
+            .lsm
+            .multi_get(
+                ts(9),
+                &ids,
+                Projection::Columns {
+                    def: &d,
+                    columns: &cols,
+                },
+                ReadCache::Fill,
+                None,
+            )
+            .unwrap();
+        let got_json_fill = f
+            .lsm
+            .multi_get_columns_with_json(ts(9), &ids, &d, &cols, &json_projs, ReadCache::Fill, None)
+            .unwrap();
+        let stats_after_fill = f.env.cache.stats();
+        assert!(
+            stats_after_fill.inserts > stats_before.inserts,
+            "storage={storage:?}: ReadCache::Fill must populate BlockCache"
+        );
+
+        let ref_rows = reference
+            .multi_get(ts(9), &ids, Projection::Rows, ReadCache::Fill, None)
+            .unwrap();
+        let ref_cols = reference
+            .multi_get(
+                ts(9),
+                &ids,
+                Projection::Columns {
+                    def: &d,
+                    columns: &cols,
+                },
+                ReadCache::Fill,
+                None,
+            )
+            .unwrap();
+        let ref_json = reference
+            .multi_get_columns_with_json(ts(9), &ids, &d, &cols, &json_projs, ReadCache::Fill, None)
+            .unwrap();
+
+        assert_fetched_eq(&got_rows_nf, &ref_rows, &format!("{storage:?} rows nf"));
+        assert_fetched_eq(&got_rows_fill, &ref_rows, &format!("{storage:?} rows fill"));
+        assert_fetched_eq(&got_cols_nf, &ref_cols, &format!("{storage:?} cols nf"));
+        assert_fetched_eq(&got_cols_fill, &ref_cols, &format!("{storage:?} cols fill"));
+        assert_eq!(got_json_nf, ref_json, "storage={storage:?} json nf vs ref");
+        assert_eq!(
+            got_json_fill, ref_json,
+            "storage={storage:?} json fill vs ref"
+        );
+    }
+}

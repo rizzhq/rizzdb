@@ -14,6 +14,7 @@ mod drops;
 mod engine_close;
 mod fts_segments;
 mod fuzz_corpus;
+mod history_target_contract;
 mod horizons;
 mod hostile_env;
 mod index;

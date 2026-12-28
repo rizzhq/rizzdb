@@ -782,10 +782,10 @@ impl TableReader for EphemeralTable {
         projection: Projection<'a>,
         _res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        rizzdb_store::chunked::check_read(projection, &[])?;
         if !self.has_index(index) {
             return Err(Error::UnknownIndex { index });
         }
-        rizzdb_store::chunked::check_read(projection, &[])?;
         Ok(Box::new(empty_read_for(projection, &[])))
     }
 
@@ -801,6 +801,12 @@ impl ApplySink for EphemeralTable {
     fn allocate_sequence(&self) -> u64 {
         self.next_sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "testing")]
+    fn advance_sequence(&self, min_next: u64) {
+        self.next_sequence
+            .fetch_max(min_next, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn apply(&self, _commit_ts: Timestamp, _mutations: &[Applied<'_>]) {}
@@ -916,42 +922,6 @@ pub(crate) struct ReaderSource(
 );
 
 impl rizzdb_index::source::RowSource for ReaderSource {
-    type Chunks<'a>
-        = ReaderRows<'a>
-    where
-        Self: 'a;
-
-    type BatchChunks<'a>
-        = ReaderBatches<'a>
-    where
-        Self: 'a;
-
-    fn row(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
-        self.0.get(ts, id)
-    }
-
-    fn rows(&self, ts: Timestamp) -> Result<ReaderRows<'_>> {
-        Ok(ReaderRows(self.0.scan(
-            ts,
-            ScanRequest::rows(RowIdRange::all()).with_resources(self.1.clone()),
-        )?))
-    }
-
-    fn rows_projected<'a>(
-        &'a self,
-        ts: Timestamp,
-        def: &'a TableDef,
-        columns: &'a [ColumnId],
-    ) -> Result<ReaderBatches<'a>> {
-        Ok(ReaderBatches(
-            self.0.scan(
-                ts,
-                ScanRequest::columns(RowIdRange::all(), def, columns, &[])
-                    .with_resources(self.1.clone()),
-            )?,
-        ))
-    }
-
     fn columns(
         &self,
         ts: Timestamp,
@@ -970,34 +940,5 @@ impl rizzdb_index::source::RowSource for ReaderSource {
             )?
             .into_batch()
             .expect("a projected read"))
-    }
-}
-
-/// The reader's full row scan as [`rizzdb_index::source::RowChunks`].
-pub struct ReaderRows<'a>(Box<dyn ChunkedRead + 'a>);
-
-impl rizzdb_index::source::RowChunks for ReaderRows<'_> {
-    fn next_rows(&mut self, max: usize) -> Result<rizzdb_index::source::RowChunk> {
-        let chunk = self.0.next_chunk(max)?;
-        Ok(rizzdb_index::source::RowChunk {
-            rows: chunk.fetched.into_rows(),
-            more: chunk.more,
-        })
-    }
-}
-
-/// The reader's projected column scan as [`rizzdb_index::source::BatchChunks`].
-pub struct ReaderBatches<'a>(Box<dyn ChunkedRead + 'a>);
-
-impl rizzdb_index::source::BatchChunks for ReaderBatches<'_> {
-    fn next_batch(&mut self, max: usize) -> Result<rizzdb_index::source::BatchChunk> {
-        let chunk = self.0.next_chunk(max)?;
-        Ok(rizzdb_index::source::BatchChunk {
-            batch: chunk
-                .fetched
-                .into_batch()
-                .expect("a projected read gives a batch"),
-            more: chunk.more,
-        })
     }
 }

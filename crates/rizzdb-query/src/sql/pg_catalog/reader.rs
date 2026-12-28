@@ -661,6 +661,14 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         self.inner.try_facet_matched_rows(r)
     }
 
+    fn facet_candidate_ids(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+        wait: bool,
+    ) -> Result<Option<Vec<RowId>>> {
+        self.inner.facet_candidate_ids(r, wait)
+    }
+
     fn index_entries_within(
         &self,
         i: IndexId,

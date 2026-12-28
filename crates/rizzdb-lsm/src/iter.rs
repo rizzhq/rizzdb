@@ -1204,8 +1204,9 @@ pub fn multi_prefix_probe(
 mod point;
 pub use point::{
     ColumnFetch, multi_point_read, multi_point_read_columns, multi_point_read_columns_with_json,
-    multi_point_read_columns_with_json_blobs, multi_point_read_projected,
-    multi_point_read_projected_with_cache, multi_point_read_projected_with_cache_blobs,
+    multi_point_read_columns_with_json_blobs, multi_point_read_columns_with_json_blobs_cache,
+    multi_point_read_projected, multi_point_read_projected_with_cache,
+    multi_point_read_projected_with_cache_blobs,
 };
 
 /// Every entry of `key` over `mems` (newest first) and `levels`, newest first

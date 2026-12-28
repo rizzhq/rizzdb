@@ -1386,11 +1386,14 @@ impl Lint<'_> {
             ));
         }
 
-        // Scan all production & shared test-infra files under `crates/*/src/` and `tests/model/src/`.
+        // Scan all production & shared test-infra files under `crates/*/src/`, `tests/model/src/`,
+        // and `crates/rizzdb-txn/tests/common/`.
         let mut dirs = crate_srcs(self.root)?;
-        let model_src = self.root.join("tests/model/src");
-        if model_src.is_dir() {
-            dirs.push(model_src);
+        for extra in ["tests/model/src", "crates/rizzdb-txn/tests/common"] {
+            let dir = self.root.join(extra);
+            if dir.is_dir() {
+                dirs.push(dir);
+            }
         }
         let paths = self.non_empty("trait-conformance", files(&dirs, &is_production_name)?)?;
         let mut sources = Vec::with_capacity(paths.len());

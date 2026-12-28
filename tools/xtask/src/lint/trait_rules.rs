@@ -640,6 +640,100 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
         ],
         exempt: &[],
     },
+    TraitConformanceSpec {
+        trait_name: "TableReader",
+        suite_files: &[
+            "crates/rizzdb-txn/src/testing.rs",
+            "crates/rizzdb-store/src/lsm/tests.rs",
+        ],
+        enrolled: &[
+            ("crates/rizzdb-store/src/lsm/read.rs", "LsmAuthority"),
+            ("crates/rizzdb-store/src/reference.rs", "RefAuthority"),
+            ("crates/rizzdb-txn/src/table.rs", "EphemeralTable"),
+            ("crates/rizzdb-txn/src/testing.rs", "FaultyTable"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "ApplySink",
+        suite_files: &[
+            "crates/rizzdb-txn/src/testing.rs",
+            "crates/rizzdb-store/src/lsm/tests.rs",
+        ],
+        enrolled: &[
+            ("crates/rizzdb-store/src/lsm/apply.rs", "LsmAuthority"),
+            ("crates/rizzdb-store/src/reference.rs", "RefAuthority"),
+            ("crates/rizzdb-txn/src/table.rs", "EphemeralTable"),
+            ("crates/rizzdb-txn/src/testing.rs", "FaultyTable"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "Gc",
+        suite_files: &[
+            "crates/rizzdb-txn/src/testing.rs",
+            "crates/rizzdb-store/src/lsm/tests.rs",
+        ],
+        enrolled: &[
+            ("crates/rizzdb-store/src/lsm/retained.rs", "LsmAuthority"),
+            ("crates/rizzdb-store/src/reference.rs", "RefAuthority"),
+            ("crates/rizzdb-txn/src/table.rs", "EphemeralTable"),
+            ("crates/rizzdb-txn/src/testing.rs", "FaultyTable"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "ReplayTarget",
+        suite_files: &["crates/rizzdb-txn/src/recovery.rs"],
+        enrolled: &[
+            ("crates/rizzdb-log/src/recovery.rs", "FullStateTarget"),
+            ("crates/rizzdb-txn/src/recovery.rs", "EngineReplay"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "CatalogView",
+        suite_files: &["crates/rizzdb-log/src/history.rs"],
+        enrolled: &[
+            ("crates/rizzdb-log/src/meta.rs", "DurableMeta"),
+            ("crates/rizzdb-log/src/state.rs", "DurableState"),
+            ("crates/rizzdb-log/src/history.rs", "At"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "Storage",
+        suite_files: &["crates/rizzdb-query/src/sql/catalog_storage.rs"],
+        enrolled: &[
+            ("crates/rizzdb-exec/src/storage.rs", "Txn"),
+            (
+                "crates/rizzdb-query/src/sql/catalog_storage.rs",
+                "CatalogStorage",
+            ),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "Reader",
+        suite_files: &["crates/rizzdb-query/src/sql/catalog_storage.rs"],
+        enrolled: &[
+            ("crates/rizzdb-query/src/reader.rs", "Txn"),
+            (
+                "crates/rizzdb-query/src/sql/pg_catalog/reader.rs",
+                "CatalogReader",
+            ),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "HistoryTarget",
+        suite_files: &["crates/rizzdb-txn/tests/fast/history_target_contract.rs"],
+        enrolled: &[
+            ("tests/model/src/history.rs", "Model"),
+            ("crates/rizzdb-txn/tests/common/mod.rs", "EngineTarget"),
+        ],
+        exempt: &[],
+    },
 ];
 
 /// Delegating wrappers required to explicitly forward every method of their wrapped trait
@@ -688,6 +782,43 @@ pub(super) const FORWARDING_WRAPPERS: &[WrapperForwardingSpec] = &[
         wrapper_file: "crates/rizzdb-core/src/ctx.rs",
         wrapper_type: "OnIndexCancelResources",
         allowed_omissions: &[],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-store/src/table.rs",
+        trait_name: "TableReader",
+        wrapper_file: "crates/rizzdb-txn/src/testing.rs",
+        wrapper_type: "FaultyTable",
+        allowed_omissions: &[],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-store/src/table.rs",
+        trait_name: "ApplySink",
+        wrapper_file: "crates/rizzdb-txn/src/testing.rs",
+        wrapper_type: "FaultyTable",
+        // Pure derived defaults calling `set_index_complete_at` / `index_complete_since`.
+        allowed_omissions: &["set_index_complete", "index_complete"],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-store/src/table.rs",
+        trait_name: "Gc",
+        wrapper_file: "crates/rizzdb-txn/src/testing.rs",
+        wrapper_type: "FaultyTable",
+        allowed_omissions: &[],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-exec/src/storage.rs",
+        trait_name: "Storage",
+        wrapper_file: "crates/rizzdb-query/src/sql/catalog_storage.rs",
+        wrapper_type: "CatalogStorage",
+        allowed_omissions: &[],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-query/src/reader.rs",
+        trait_name: "Reader",
+        wrapper_file: "crates/rizzdb-query/src/sql/pg_catalog/reader.rs",
+        wrapper_type: "CatalogReader",
+        // Pure derived defaults calling `self.as_txn()`.
+        allowed_omissions: &["statement", "sequence_accessor"],
     },
 ];
 

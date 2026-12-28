@@ -109,7 +109,7 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
     }
 
     fn scan_filters_rows(&self, t: TableId) -> bool {
-        CatalogView::from_table_id(t).is_none()
+        CatalogView::from_table_id(t).is_none() && self.txn.scan_filters_rows(t)
     }
 
     fn pk_points(&self, t: TableId, keys: &[Value], columns: &[ColumnId]) -> Result<Batch> {
@@ -257,6 +257,11 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         mode: rizzdb_core::LockMode,
         wait: rizzdb_core::LockWait,
     ) -> Result<rizzdb_core::LockOutcome> {
+        if CatalogView::is_view(t) {
+            return Err(rizzdb_core::Error::Unsupported {
+                message: "cannot lock rows in system catalog view".to_owned(),
+            });
+        }
         self.txn.lock_row(t, id, mode, wait)
     }
 
@@ -266,5 +271,452 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
 
     fn create_spill_file(&self) -> Option<rizzdb_txn::SpillFile> {
         self.txn.create_spill_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::{
+        ColumnDef, DataType, Error, Json, JsonPathProj, LockMode, LockOutcome, LockWait, Row,
+        TableDefInput,
+    };
+    use rizzdb_exec::storage::ScanFilters;
+    use rizzdb_txn::{Engine, EngineConfig, Txn};
+
+    #[allow(clippy::too_many_arguments, clippy::unwrap_used)]
+    fn verify_storage_contract(
+        label: &str,
+        storage: &dyn Storage,
+        table: TableId,
+        pk_index: IndexId,
+        row_ids: &[RowId],
+        read_only: bool,
+    ) {
+        let def = storage.table_def(table).unwrap();
+        assert_eq!(def.id, table, "{label}: table_def id");
+        let indexes = storage.indexes_of(table);
+        assert!(
+            indexes.iter().any(|ix| ix.id == pk_index),
+            "{label}: indexes_of must include PK"
+        );
+        assert!(storage.index_readable(pk_index), "{label}: pk readable");
+        assert!(
+            storage.plan_catalog_version().is_some(),
+            "{label}: plan_catalog_version"
+        );
+        assert!(
+            storage.scan_filters_rows(table),
+            "{label}: user table scan_filters_rows"
+        );
+        assert_eq!(
+            storage.is_read_only(),
+            read_only,
+            "{label}: is_read_only mismatch"
+        );
+
+        let cols = [ColumnId::ZERO, ColumnId::new(1)];
+        let filters = ScanFilters::default();
+        let scanned: Vec<Batch> = storage
+            .scan(table, &cols, &filters)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let total_rows: usize = scanned.iter().map(Batch::len).sum();
+        assert_eq!(total_rows, 3, "{label}: scan row count");
+
+        // pk_points contract: reversed + duplicate + absent keys return distinct visible rows
+        // in ascending RowId order.
+        let keys = [
+            Value::Int64(30),
+            Value::Int64(999),
+            Value::Int64(10),
+            Value::Int64(30),
+        ];
+        let pts = storage.pk_points(table, &keys, &cols).unwrap();
+        assert_eq!(pts.len(), 2, "{label}: pk_points distinct count");
+        assert!(
+            pts.row_ids.windows(2).all(|w| w[0] < w[1]),
+            "{label}: pk_points must return ascending RowId order"
+        );
+        assert_eq!(pts.row_ids, vec![row_ids[0], row_ids[2]]);
+
+        let hit = storage
+            .pk_point(table, &Value::Int64(20), &cols)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit, vec![Value::Int64(20), Value::text("b")]);
+        assert_eq!(
+            storage.pk_point(table, &Value::Int64(999), &cols).unwrap(),
+            None
+        );
+
+        let full = [KeyRange::all()];
+        let idx_batches: Vec<Batch> = storage
+            .index_ranges(pk_index, &full, &IndexKeep::All, &cols)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            idx_batches.iter().map(Batch::len).sum::<usize>(),
+            3,
+            "{label}: index_ranges row count"
+        );
+        assert_eq!(
+            storage
+                .index_range_count(pk_index, &KeyRange::all())
+                .unwrap(),
+            3,
+            "{label}: index_range_count"
+        );
+
+        let by_id = storage
+            .rows_by_id(table, &[row_ids[0], row_ids[2]], &cols)
+            .unwrap();
+        assert_eq!(by_id.row_ids, vec![row_ids[0], row_ids[2]]);
+
+        let jprojs = [JsonPathProj {
+            column: ColumnId::new(2),
+            path: "n".to_owned(),
+            target_type: DataType::Int64,
+        }];
+        let by_id_json = storage
+            .rows_by_id_with_json(table, &[row_ids[0]], &cols, &jprojs)
+            .unwrap();
+        assert_eq!(by_id_json.len(), 1);
+        assert_eq!(by_id_json.columns.len(), cols.len() + 1);
+        assert_eq!(by_id_json.columns[2].get(0), Value::Int64(100));
+
+        if storage.reads_extremes(table) {
+            assert_eq!(
+                storage
+                    .index_extreme(pk_index, &KeyRange::all(), false)
+                    .unwrap(),
+                Some(vec![Value::Int64(10)])
+            );
+            assert_eq!(
+                storage
+                    .index_extreme(pk_index, &KeyRange::all(), true)
+                    .unwrap(),
+                Some(vec![Value::Int64(30)])
+            );
+        }
+        if let Some(cnt) = storage.table_row_count(table).unwrap() {
+            assert_eq!(cnt, 3, "{label}: table_row_count");
+        }
+        let _ = storage.table_rows_estimate(table);
+
+        if read_only {
+            assert!(
+                matches!(
+                    storage.lock_row(table, row_ids[0], LockMode::Exclusive, LockWait::NoWait),
+                    Err(Error::ReadOnlyTransaction)
+                ),
+                "{label}: read_only lock_row must fail ReadOnlyTransaction"
+            );
+        } else {
+            let outcome = storage
+                .lock_row(table, row_ids[0], LockMode::Exclusive, LockWait::NoWait)
+                .unwrap();
+            assert_eq!(outcome, LockOutcome::Acquired, "{label}: lock_row user row");
+        }
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn verify_reader_contract(
+        label: &str,
+        reader: &dyn Reader,
+        table: TableId,
+        pk_index: IndexId,
+        row_ids: &[RowId],
+    ) {
+        assert_eq!(
+            reader.table_id("items").unwrap(),
+            table,
+            "{label}: table_id"
+        );
+        assert_eq!(
+            reader.table_def(table).unwrap().id,
+            table,
+            "{label}: table_def"
+        );
+        assert!(
+            reader.live_tables().iter().any(|t| t.id == table),
+            "{label}: live_tables"
+        );
+        assert!(
+            reader.indexes_of(table).iter().any(|ix| ix.id == pk_index),
+            "{label}: indexes_of"
+        );
+        assert!(reader.schema_exists("public"), "{label}: schema_exists");
+        assert!(
+            matches!(
+                reader.resolve_relation("items").unwrap(),
+                rizzdb_sql::ResolvedRelation::Table { id, .. } if id == table
+            ),
+            "{label}: resolve_relation"
+        );
+
+        let all = reader.scan(table).unwrap();
+        assert_eq!(all.len(), 3, "{label}: scan len");
+        let (got_id, got_row) = reader
+            .get_by_pk(table, &[Value::Int64(20)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_id, row_ids[1]);
+        assert_eq!(got_row.values()[1], Value::text("b"));
+
+        let cols = [ColumnId::ZERO, ColumnId::new(1)];
+        let proj = reader
+            .get_by_pk_projected(table, &[Value::Int64(10)], &cols)
+            .unwrap()
+            .unwrap();
+        assert_eq!(proj.0, row_ids[0]);
+        assert_eq!(proj.1, vec![Value::Int64(10), Value::text("a")]);
+
+        let many = reader
+            .get_many_by_pk_projected(table, &[Value::Int64(30), Value::Int64(999)], &cols)
+            .unwrap();
+        assert_eq!(many.len(), 2);
+        assert!(many[0].is_some());
+        assert!(many[1].is_none());
+
+        let batch = reader
+            .get_many_by_pk_batch(table, &[Value::Int64(30), Value::Int64(10)], &cols)
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+
+        let range_rows = reader.scan_range(table, &KeyRange::all()).unwrap();
+        assert_eq!(range_rows.len(), 3, "{label}: scan_range");
+        assert_eq!(
+            reader
+                .index_range_count(pk_index, &KeyRange::all())
+                .unwrap(),
+            3,
+            "{label}: index_range_count"
+        );
+        if reader.supports_index_extremes(table) {
+            assert_eq!(
+                reader
+                    .index_extreme(pk_index, &KeyRange::all(), false)
+                    .unwrap(),
+                Some(vec![Value::Int64(10)])
+            );
+        }
+        let fetched = reader
+            .fetch_rows_columns(table, &[row_ids[0], row_ids[1]], &cols)
+            .unwrap();
+        assert_eq!(fetched.len(), 2, "{label}: fetch_rows_columns");
+        let streamed: usize = reader
+            .rows(table, &cols)
+            .unwrap()
+            .map(|b| b.unwrap().len())
+            .sum();
+        assert_eq!(streamed, 3, "{label}: rows stream");
+        let tc_streamed: usize = reader
+            .table_columns(table, &cols, &[])
+            .unwrap()
+            .map(|b| b.unwrap().len())
+            .sum();
+        assert_eq!(tc_streamed, 3, "{label}: table_columns stream");
+    }
+
+    #[test]
+    fn storage_and_reader_conformance_txn_and_catalog_wrappers() {
+        for storage in [rizzdb_txn::RowStorage::Lsm, rizzdb_txn::RowStorage::Column] {
+            let vfs = Arc::new(rizzdb_log::SimVfs::new(505));
+            let engine = Engine::create(
+                vfs,
+                EngineConfig {
+                    maintenance: rizzdb_txn::Maintenance::Manual,
+                    row_storage: storage,
+                    ..EngineConfig::default()
+                },
+            )
+            .unwrap();
+            let (table, _) = engine
+                .create_table(TableDefInput {
+                    name: "items".to_owned(),
+                    columns: vec![
+                        ColumnDef {
+                            name: "id".to_owned(),
+                            data_type: DataType::Int64,
+                            nullable: false,
+                        },
+                        ColumnDef {
+                            name: "name".to_owned(),
+                            data_type: DataType::Text,
+                            nullable: false,
+                        },
+                        ColumnDef {
+                            name: "doc".to_owned(),
+                            data_type: DataType::Json,
+                            nullable: true,
+                        },
+                    ],
+                    primary_key: vec![ColumnId::ZERO],
+                })
+                .unwrap();
+            let pk_index = engine
+                .begin_read_only()
+                .table_def(table)
+                .unwrap()
+                .primary_key_index
+                .unwrap();
+
+            let mut wtx = engine.begin();
+            let r1 = wtx
+                .insert(
+                    table,
+                    Row::new(vec![
+                        Value::Int64(10),
+                        Value::text("a"),
+                        Value::Json(Json::parse(r#"{"n":100}"#).unwrap()),
+                    ]),
+                )
+                .unwrap();
+            let r2 = wtx
+                .insert(
+                    table,
+                    Row::new(vec![
+                        Value::Int64(20),
+                        Value::text("b"),
+                        Value::Json(Json::parse(r#"{"n":200}"#).unwrap()),
+                    ]),
+                )
+                .unwrap();
+            let r3 = wtx
+                .insert(
+                    table,
+                    Row::new(vec![
+                        Value::Int64(30),
+                        Value::text("c"),
+                        Value::Json(Json::parse(r#"{"n":300}"#).unwrap()),
+                    ]),
+                )
+                .unwrap();
+            wtx.commit().unwrap();
+            let row_ids = [r1, r2, r3];
+
+            // 1. Storage conformance on Txn and CatalogStorage (read-write + read-only).
+            {
+                let tx: Txn<'_> = engine.begin();
+                verify_storage_contract(
+                    &format!("Txn({storage:?})"),
+                    &tx,
+                    table,
+                    pk_index,
+                    &row_ids,
+                    false,
+                );
+                let cat = CatalogStorage::new(&tx, &tx);
+                verify_storage_contract(
+                    &format!("CatalogStorage({storage:?})"),
+                    &cat,
+                    table,
+                    pk_index,
+                    &row_ids,
+                    false,
+                );
+
+                // Virtual pg_catalog view checks: lock_row must fail Unsupported without acquiring
+                // a phantom lock.
+                let pg_class = cat.views.table_id("pg_catalog.pg_class").unwrap();
+                assert!(CatalogView::is_view(pg_class));
+                assert!(cat.indexes_of(pg_class).is_empty());
+                assert!(!cat.scan_filters_rows(pg_class));
+                assert!(!cat.reads_extremes(pg_class));
+                assert_eq!(cat.table_row_count(pg_class).unwrap(), None);
+                assert!(matches!(
+                    cat.lock_row(
+                        pg_class,
+                        RowId::new(0),
+                        LockMode::Exclusive,
+                        LockWait::NoWait
+                    ),
+                    Err(Error::Unsupported { .. })
+                ));
+                let pg_scan: Vec<Batch> = cat
+                    .scan(pg_class, &[ColumnId::new(1)], &ScanFilters::default())
+                    .unwrap()
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap();
+                assert!(
+                    pg_scan.iter().map(Batch::len).sum::<usize>() > 0,
+                    "pg_class scan must return system/user relations"
+                );
+                tx.abort();
+            }
+            {
+                let ro = engine.begin_read_only();
+                verify_storage_contract("Txn(ro)", &ro, table, pk_index, &row_ids, true);
+                let cat_ro = CatalogStorage::new(&ro, &ro);
+                verify_storage_contract(
+                    "CatalogStorage(ro)",
+                    &cat_ro,
+                    table,
+                    pk_index,
+                    &row_ids,
+                    true,
+                );
+                ro.abort();
+            }
+
+            // 2. Reader conformance on Txn and CatalogReader (including facet_candidate_ids forwarding).
+            let (bm_ix, _) = engine
+                .create_bitmap_index(
+                    "items_name_bm",
+                    table,
+                    &[rizzdb_core::BitmapColumn::plain(ColumnId::new(1))],
+                )
+                .unwrap();
+            for _ in 0..16 {
+                engine.maintain();
+            }
+            {
+                let ro = engine.begin_read_only();
+                verify_reader_contract(
+                    &format!("Txn({storage:?})"),
+                    &ro,
+                    table,
+                    pk_index,
+                    &row_ids,
+                );
+                let cat_reader = CatalogReader::new(&ro);
+                verify_reader_contract(
+                    &format!("CatalogReader({storage:?})"),
+                    &cat_reader,
+                    table,
+                    pk_index,
+                    &row_ids,
+                );
+                let req = rizzdb_txn::FacetRequest {
+                    table,
+                    rows: None,
+                    rows_not: None,
+                    filters: vec![rizzdb_txn::FacetSelect::new(
+                        bm_ix,
+                        0,
+                        vec![Value::text("b")],
+                    )],
+                    selections: Vec::new(),
+                    counts: Vec::new(),
+                };
+                let txn_ids = Reader::facet_candidate_ids(&ro, &req, true).unwrap();
+                let cat_ids = Reader::facet_candidate_ids(&cat_reader, &req, true).unwrap();
+                assert_eq!(txn_ids, Some(vec![row_ids[1]]));
+                assert_eq!(
+                    cat_ids, txn_ids,
+                    "CatalogReader must forward facet_candidate_ids"
+                );
+
+                let pg_class = cat_reader.table_id("pg_catalog.pg_class").unwrap();
+                assert!(matches!(
+                    cat_reader.resolve_relation("pg_catalog.pg_class").unwrap(),
+                    rizzdb_sql::ResolvedRelation::Table { id, .. } if id == pg_class
+                ));
+                ro.abort();
+            }
+        }
     }
 }
