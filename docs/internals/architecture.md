@@ -45,9 +45,13 @@ flowchart TB
     exec --> sql
     exec --> txn
     sql --> core["rizzdb-core (types, values, schema, Batch, MemoryManager)"]
+    txn --> seg["rizzdb-seg (SegmentedIndexStore, SegmentFamily, build/lifecycle/recovery)"]
     txn --> store["rizzdb-store (LsmAuthority, TableReader, BlobCatalog)"]
     txn --> index["rizzdb-index (ordered, bitmap, JSON bitmap, FTS .seg)"]
     txn --> sync["rizzdb-sync (loom/shuttle, lock ranks, Clock)"]
+    seg --> store
+    seg --> index
+    seg --> sync
     store --> lsm["rizzdb-lsm (row/column runs, encodings, compaction)"]
     store --> sync
     index --> sync
@@ -68,7 +72,8 @@ flowchart TB
 | `rizzdb-lsm` | Immutable row/key/ordered-index/columnar `.run` formats, typed encodings (RLE, LZ4, FSST, delta), Bloom filters, `BlockCache`, bounded `FilePool`, flush & leveled compaction. |
 | `rizzdb-store` | `LsmAuthority`, narrow `TableReader`/write/GC/durability traits, out-of-row `BlobCatalog` (`.blb` up to 1 GiB), and test-only `RefAuthority` oracle. |
 | `rizzdb-index` | Ordered-index keys and manifest-registered `.seg` segment formats, bounded signed deltas, merges, and evaluators for roaring-bitmap facets, JSON path bitmaps, and 64-bit BM25 FTS. |
-| `rizzdb-txn` | `Engine`, `Txn`, `ReadTxn`, `SnapshotRegistry`, `ConflictTable`, `RowLockTable`, group commit, unified `WriteOverlay`, staged transactional DDL, `SegmentedIndexStore<F>`, maintenance `Executor`, online backup, and bulk load. |
+| `rizzdb-seg` | Derived-segment orchestration (`SegmentedIndexStore<F>`, `SegmentFamily`, `DerivedIndexStore`, `BlockCacheAdapter`), parallel/spilling base segment builds, background flush/merge/GC lifecycle, checkpoint staging, and crash-recovery replay (`RecoveredSegMap`). |
+| `rizzdb-txn` | `Engine`, `Txn`, `ReadTxn`, `SnapshotRegistry`, `ConflictTable`, `RowLockTable`, group commit, unified `WriteOverlay`, staged transactional DDL, maintenance `Executor`, online backup, and bulk load. |
 | `rizzdb-sql` | Tier-2 `#![no_std]` + `alloc` pure SQL frontend (bounded parser, `SqlBinder`, `TypeCoercer`, `BindScope`, `SlotId` IR). AST stays private to this crate; types are final after binding. |
 | `rizzdb-exec` | Unified relational algebra, staged optimizer, cost-based access-path selection, vectorized push/pull operators, spilling sort/agg/Grace hash join, windows, set ops, `WITH RECURSIVE`, DML, and `EXPLAIN`. |
 | `rizzdb-query` | Public SQL entry (`execute_sql*`, `PreparedSql`), `SqlSession` & 4-state `GucStack`, DDL/sequence execution, `COPY`, and virtual `pg_catalog`/`information_schema`. |
@@ -115,7 +120,7 @@ own workspace and excluded from production builds (see
   and flush immutable `.run` files (row-oriented or compressed columnar with zone maps and
   shredded JSON subcolumns). Non-key values above `inline_value_threshold` (default 4 KiB, up to
   1 GiB) are stored in chunked CRC-32C `.blb` blob files.
-- **Derived indexes (`rizzdb-index`, `SegmentedIndexStore<F>`):**
+- **Derived indexes (`rizzdb-index`, `rizzdb-seg`):**
   - *Ordered indexes:* LSM key runs supporting prefix/range scans and `ORDER BY ... LIMIT` pushdown.
   - *Bitmap / facet, JSON path bitmap, and BM25 FTS:* Manifest-registered immutable `.seg` segments
     with bounded in-memory signed deltas, Block-Max WAND posting evaluation, and exact MVCC rechecks

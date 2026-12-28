@@ -60,6 +60,17 @@ impl WriteOp {
     fn rewrites(&self) -> bool {
         !matches!(self, WriteOp::Insert(_) | WriteOp::Cancelled)
     }
+
+    /// Borrowed view for `rizzdb-seg` derived-index preparation.
+    pub(crate) fn as_seg_op(&self) -> rizzdb_seg::SegWriteOp<'_> {
+        match self {
+            WriteOp::Insert(row) => rizzdb_seg::SegWriteOp::Insert(row),
+            WriteOp::Update(row, _) => rizzdb_seg::SegWriteOp::Update(row),
+            WriteOp::Patch(row, changed, ..) => rizzdb_seg::SegWriteOp::Patch(row, changed),
+            WriteOp::Delete(..) => rizzdb_seg::SegWriteOp::Delete,
+            WriteOp::Cancelled => rizzdb_seg::SegWriteOp::Cancelled,
+        }
+    }
 }
 
 /// What [`Txn::overlaid_with_prev`] reads: the row as the transaction sees it, the encoded

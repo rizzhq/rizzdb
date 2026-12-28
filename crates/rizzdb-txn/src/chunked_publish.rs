@@ -295,8 +295,11 @@ impl EngineInner {
                     },
                     self.blob_reader.as_ref(),
                 )?;
+                let eff_batch = resolved.as_ref().unwrap_or(batch);
                 let prep = self.bitmap_segments.prepare_for_writes(
-                    resolved.as_ref().unwrap_or(batch),
+                    eff_batch
+                        .iter()
+                        .map(|(&(t, id), op)| (t, id, op.as_seg_op())),
                     prev_ts,
                     |tid| {
                         ch.defs
@@ -444,8 +447,11 @@ impl EngineInner {
                     },
                     self.blob_reader.as_ref(),
                 )?;
+                let eff_batch = resolved.as_ref().unwrap_or(batch);
                 let prep = self.json_bitmaps.prepare_for_writes(
-                    resolved.as_ref().unwrap_or(batch),
+                    eff_batch
+                        .iter()
+                        .map(|(&(t, id), op)| (t, id, op.as_seg_op())),
                     prev_ts,
                     |tid| {
                         ch.defs
@@ -560,8 +566,11 @@ impl EngineInner {
                     },
                     self.blob_reader.as_ref(),
                 )?;
+                let eff_batch = resolved.as_ref().unwrap_or(batch);
                 let prep = self.fts.prepare_for_writes(
-                    resolved.as_ref().unwrap_or(batch),
+                    eff_batch
+                        .iter()
+                        .map(|(&(t, id), op)| (t, id, op.as_seg_op())),
                     prev_ts,
                     |tid| {
                         ch.defs

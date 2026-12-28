@@ -147,12 +147,13 @@ pub(crate) fn limit_uses(src: &Source) -> BTreeSet<usize> {
 /// The `Txn` / `Reader` reads that return a whole key range, index range or id list in one
 /// `Vec` or `Batch` (ADR-0067).
 /// The execution and storage crates the thread-locals check covers (ADR-0080).
-pub(super) const THREAD_LOCAL_CRATES: [&str; 9] = [
+pub(super) const THREAD_LOCAL_CRATES: [&str; 10] = [
     "rizzdb-core",
     "rizzdb-sql",
     "rizzdb-exec",
     "rizzdb-query",
     "rizzdb-txn",
+    "rizzdb-seg",
     "rizzdb-store",
     "rizzdb-lsm",
     "rizzdb-index",

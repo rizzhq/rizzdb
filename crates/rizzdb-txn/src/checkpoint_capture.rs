@@ -92,7 +92,7 @@ impl EngineInner {
                     .load(std::sync::atomic::Ordering::Acquire),
             );
             for store in self.derived_stores() {
-                let _ = store.maintain_step_all(self, horizon);
+                let _ = self.maintain_derived_store_all(store, horizon);
             }
         }
         self.reconcile_memory_budget();

@@ -25,6 +25,7 @@ const CORE_CRATES: &[&str] = &[
     "rizzdb-lsm",
     "rizzdb-store",
     "rizzdb-index",
+    "rizzdb-seg",
     "rizzdb-core",
     "rizzdb-txn",
     "rizzdb-sql",
@@ -36,10 +37,8 @@ const CORE_CRATES: &[&str] = &[
 
 const SEG_ORCH_FILES: &[&str] = &[
     "crates/rizzdb-txn/src/seg_store/mod.rs",
-    "crates/rizzdb-txn/src/seg_store/lifecycle.rs",
     "crates/rizzdb-txn/src/seg_store/build.rs",
     "crates/rizzdb-txn/src/seg_store/query.rs",
-    "crates/rizzdb-txn/src/seg_store/recovery.rs",
     "crates/rizzdb-txn/src/bitmap_segments.rs",
     "crates/rizzdb-txn/src/json_bitmap.rs",
     "crates/rizzdb-txn/src/fts.rs",
@@ -347,6 +346,7 @@ fn classify_subsystem(rel: &str) -> Option<&'static str> {
         "rizzdb-log" => "log",
         "rizzdb-wire" | "rizzdb-lsm" | "rizzdb-store" => "storage",
         "rizzdb-index" => "index-fmt",
+        "rizzdb-seg" => "seg-orch",
         "rizzdb-core" => "core",
         "rizzdb-txn" => {
             if SEG_ORCH_FILES.contains(&rel) {

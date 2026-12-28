@@ -18,6 +18,7 @@ const INTERNAL_CRATES: &[&str] = &[
     "rizzdb-lsm",
     "rizzdb-store",
     "rizzdb-index",
+    "rizzdb-seg",
     "rizzdb-txn",
     "rizzdb-sql",
     "rizzdb-exec",

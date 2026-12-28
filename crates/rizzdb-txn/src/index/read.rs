@@ -244,12 +244,13 @@ impl Txn<'_> {
         if snap.lower <= ts {
             Ok(snap)
         } else {
+            let upper = self.engine.visible_ts().max(snap.upper);
             Err(Error::NotCovered {
                 table: def.table,
                 requested: ts,
-                coverage: Some(rizzdb_core::SnapshotInterval {
+                coverage: (snap.lower <= upper).then_some(rizzdb_core::SnapshotInterval {
                     lower: snap.lower,
-                    upper: self.engine.visible_ts(),
+                    upper,
                 }),
             })
         }

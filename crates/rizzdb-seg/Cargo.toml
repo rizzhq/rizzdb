@@ -1,0 +1,37 @@
+[package]
+name = "rizzdb-seg"
+version.workspace = true
+description = "Derived-segment index orchestration for RizzDB: family-agnostic store, lifecycle, tiered base builds, and recovery."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rizzdb-core.workspace = true
+rizzdb-index.workspace = true
+rizzdb-log.workspace = true
+rizzdb-lsm.workspace = true
+rizzdb-store.workspace = true
+rizzdb-sync.workspace = true
+
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+[target.'cfg(shuttle)'.dependencies]
+shuttle.workspace = true
+
+[features]
+testing = [
+    "rizzdb-index/testing",
+    "rizzdb-log/testing",
+    "rizzdb-lsm/testing",
+    "rizzdb-store/testing",
+]
+
+[dev-dependencies]
+rizzdb-seg = { path = ".", features = ["testing"] }
+
+[lints]
+workspace = true

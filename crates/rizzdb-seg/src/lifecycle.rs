@@ -3,18 +3,17 @@
 
 use std::sync::Arc;
 
-use rizzdb_core::{Result, Timestamp};
+use rizzdb_core::{IndexId, Result, Timestamp};
 use rizzdb_index::segment::cache::SegmentCache;
 use rizzdb_index::segment::merge::{MergePlan, plan_merge};
 use rizzdb_index::segment::{SegmentDelta, SegmentReader};
 use rizzdb_log::Vfs;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 use rizzdb_log::manifest::{
-    EditOp, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry, ManifestEdit,
+    EditOp, IndexSegmentRef, IndexSegmentsEdit, IndexSegmentsEntry, ManifestEdit, ManifestV2,
 };
-
-use crate::authority::{ManifestMutex, lock_manifest};
-use crate::lsm::LsmEnv;
+use rizzdb_store::authority::{ManifestMutex, lock_manifest};
+use rizzdb_store::lsm::LsmEnv;
 
 use super::{
     LiveSegmentIndex, SegmentFamily, SegmentedIndexStore, alloc_segment_file_id, remove_seg_file,
@@ -22,30 +21,30 @@ use super::{
 
 /// Snapshot of one segmented index captured inside `capture_checkpoint` (`O(1)`).
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
-pub(crate) struct CapturedSegmentIndex<F: SegmentFamily> {
-    pub(crate) live: Arc<LiveSegmentIndex<F>>,
-    pub(crate) frozen_up_to: Vec<Arc<F::Delta>>,
-    pub(crate) has_base: bool,
-    pub(crate) lower: Timestamp,
+pub struct CapturedSegmentIndex<F: SegmentFamily> {
+    /// Live index handle.
+    pub live: Arc<LiveSegmentIndex<F>>,
+    /// Frozen deltas captured with `max_ts <= checkpoint_ts`.
+    pub frozen_up_to: Vec<Arc<F::Delta>>,
+    /// Whether the index already had a base segment at capture time.
+    pub has_base: bool,
+    /// Lower coverage bound observed at capture time.
+    pub lower: Timestamp,
 }
 
 /// One flushed frozen delta awaiting manifest commit.
-pub(crate) type FlushedFrozen<F> = (
+pub type FlushedFrozen<F> = (
     Arc<<F as SegmentFamily>::Delta>,
     IndexSegmentRef,
     Arc<<F as SegmentFamily>::Reader>,
 );
 
-/// Result of writing checkpoint `.seg` files for one captured segmented index (before manifest
-/// install).
 /// Snapshot of one index's manifest segment entry used to detect concurrent maintenance between
 /// per-index checkpoint staging and final manifest installation.
-pub(crate) type ManifestIndexStamp = Option<(Timestamp, Option<FileId>, Vec<FileId>)>;
+pub type ManifestIndexStamp = Option<(Timestamp, Option<FileId>, Vec<FileId>)>;
 
-pub(crate) fn manifest_index_stamp(
-    manifest: &rizzdb_log::manifest::ManifestV2,
-    id: rizzdb_core::IndexId,
-) -> ManifestIndexStamp {
+/// Extracts the manifest concurrency stamp for `id`.
+pub fn manifest_index_stamp(manifest: &ManifestV2, id: IndexId) -> ManifestIndexStamp {
     manifest.index_segments.get(&id).map(|e| {
         (
             e.replay_from,
@@ -59,10 +58,13 @@ pub(crate) fn manifest_index_stamp(
 /// installed into the manifest or memory).
 #[must_use = "StagedSegmentCheckpoint must call commit_in_memory or abort_files"]
 // mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
-pub(crate) struct StagedSegmentCheckpoint<F: SegmentFamily> {
-    pub(crate) live: Arc<LiveSegmentIndex<F>>,
-    pub(crate) flushed_frozen: Vec<FlushedFrozen<F>>,
-    pub(crate) ops: Vec<EditOp>,
+pub struct StagedSegmentCheckpoint<F: SegmentFamily> {
+    /// Live index handle.
+    pub live: Arc<LiveSegmentIndex<F>>,
+    /// Newly written segment files and opened readers for frozen deltas.
+    pub flushed_frozen: Vec<FlushedFrozen<F>>,
+    /// Manifest edit operations to install for this index.
+    pub ops: Vec<EditOp>,
     base_stamp: ManifestIndexStamp,
     was_dropped: bool,
     bomb: rizzdb_core::DropBomb,
@@ -126,7 +128,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     /// Flushes the oldest frozen delta of `live` to a `.seg` file and installs it in the manifest.
     /// Returns `Ok(true)` if a frozen delta was flushed.
-    pub(crate) fn flush_oldest_frozen(
+    pub fn flush_oldest_frozen(
         &self,
         live: &LiveSegmentIndex<F>,
         vfs: &dyn Vfs,
@@ -200,7 +202,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 st.deltas.push(reader);
             }
             st.replay_from = st.replay_from.max(seg_ref.max_ts);
-            st.lower = st.lower.max(seg_lower);
+            st.lower = st.lower.max(seg_lower).min(st.upper);
             let new_bytes = st.current_delta_bytes();
             let old_bytes = st.accounted_bytes;
             st.accounted_bytes = new_bytes;
@@ -213,7 +215,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     /// Runs one `ADR-0083` merge step for `live` when `plan_merge` requests a delta or base merge.
     /// Returns `Ok(true)` if a merge was installed.
-    pub(crate) fn merge_if_needed(
+    pub fn merge_if_needed(
         &self,
         live: &LiveSegmentIndex<F>,
         vfs: &dyn Vfs,
@@ -294,7 +296,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 st.deltas.push(reader);
                 st.deltas.sort_by_key(|d| d.min_ts());
             }
-            st.lower = st.lower.max(new_lower);
+            st.lower = st.lower.max(new_lower).min(st.upper);
             live.publish_locked(&st)
         };
         drop(base_reader);
@@ -388,7 +390,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     /// Runs one maintenance pass for a single live index: unblocks GC horizons, flushes frozen
     /// deltas, and merges segments when `plan_merge` triggers.
-    pub(crate) fn maintain_one(
+    pub fn maintain_one(
         &self,
         live: &LiveSegmentIndex<F>,
         vfs: &dyn Vfs,
@@ -413,7 +415,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     /// derived index, including any staged delta segments spilled during `ActiveScan` (`ADR-0107`).
     /// Returns `Ok(true)` if installed, `Ok(false)` if the index was already dropped.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn install_created_manifest(
+    pub fn install_created_manifest(
         &self,
         live: &LiveSegmentIndex<F>,
         base: Option<IndexSegmentRef>,
@@ -459,7 +461,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     /// Freezes active non-empty deltas of all live non-building indexes inside `capture_checkpoint`
     /// (`O(indexes)`, zero I/O, exact at `checkpoint_ts`).
-    pub(crate) fn freeze_for_checkpoint(
+    pub fn freeze_for_checkpoint(
         &self,
         checkpoint_ts: Timestamp,
         freeze_deltas: bool,
@@ -502,7 +504,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     /// Clean-shutdown flush: freezes and flushes any non-empty deltas into `.seg` files and
     /// installs one manifest edit advancing `replay_from` to `close_ts`.
-    pub(crate) fn flush_all_for_close(
+    pub fn flush_all_for_close(
         &self,
         close_ts: Timestamp,
         vfs: &dyn Vfs,
@@ -588,8 +590,9 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
     /// manifest edit ops (`Flush`, `RaiseReplayFrom`, or `Set`), without installing yet.
     ///
     /// **Precondition:** caller MUST hold `self.live.lock_io()` until after manifest install and
-    /// `commit_in_memory` complete.
-    pub(crate) fn stage_for_checkpoint(
+    /// `commit_in_memory` complete (or re-validate via [`StagedSegmentCheckpoint::is_fresh`] under
+    /// `self.live.lock_io()` before installing).
+    pub fn stage_for_checkpoint(
         &self,
         checkpoint_ts: Timestamp,
         _is_help: bool,
@@ -762,16 +765,13 @@ impl<F: SegmentFamily> CapturedSegmentIndex<F> {
 
 impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
     /// Returns whether the index's manifest entry and dropped flag are unchanged since staging.
-    pub(crate) fn is_fresh(&self, manifest: &rizzdb_log::manifest::ManifestV2) -> bool {
+    pub fn is_fresh(&self, manifest: &ManifestV2) -> bool {
         self.base_stamp == manifest_index_stamp(manifest, self.live.def.id)
             && self.was_dropped == self.live.state.lock().dropped
     }
+
     /// Commits staged checkpoint segment readers into memory after the manifest install succeeds.
-    pub(crate) fn commit_in_memory(
-        mut self,
-        store: &SegmentedIndexStore<F>,
-        checkpoint_ts: Timestamp,
-    ) {
+    pub fn commit_in_memory(mut self, store: &SegmentedIndexStore<F>, checkpoint_ts: Timestamp) {
         self.bomb.disarm();
         for (_, _, reader) in &self.flushed_frozen {
             store.track_reader(reader);
@@ -791,7 +791,7 @@ impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
                 } else {
                     st.deltas.push(reader);
                 }
-                st.lower = st.lower.max(seg_lower);
+                st.lower = st.lower.max(seg_lower).min(st.upper);
             }
             st.replay_from = st.replay_from.max(checkpoint_ts);
             let new_bytes = st.current_delta_bytes();
@@ -804,7 +804,7 @@ impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
     }
 
     /// Cleans up newly written `.seg` files if the checkpoint manifest install failed.
-    pub(crate) fn abort_files(mut self, vfs: &dyn Vfs) {
+    pub fn abort_files(mut self, vfs: &dyn Vfs) {
         self.bomb.disarm();
         for (_, seg_ref, reader) in self.flushed_frozen {
             drop(reader);
@@ -813,7 +813,7 @@ impl<F: SegmentFamily> StagedSegmentCheckpoint<F> {
     }
 
     /// Disarms the obligation guard and returns the staged `.seg` file IDs for deferred retirement.
-    pub(crate) fn take_file_ids(mut self) -> Vec<(FileId, FileKind)> {
+    pub fn take_file_ids(mut self) -> Vec<(FileId, FileKind)> {
         self.bomb.disarm();
         self.flushed_frozen
             .into_iter()

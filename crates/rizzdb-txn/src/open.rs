@@ -466,7 +466,7 @@ impl EngineInner {
             },
             builds: crate::IndexBuilds::default(),
             bitmap_segments: {
-                let store = crate::bitmap_segments::BitmapSegmentStore::new_with_block_cache(
+                let store = crate::bitmap_segments::new_bitmap_store(
                     lsm_env.cache.clone(),
                     lsm_env.files.pool().clone(),
                     lsm_env.memory.clone(),

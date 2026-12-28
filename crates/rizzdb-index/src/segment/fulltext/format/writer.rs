@@ -459,7 +459,13 @@ pub fn flush_fts_delta_to_segment(
     lower_ts: Timestamp,
     version_horizon: Timestamp,
 ) -> Result<IndexSegmentRef> {
-    let eff_lower = lower_ts.max(version_horizon).min(delta.max_ts);
+    let max_ts = delta.max_ts;
+    let min_ts = if as_base {
+        Timestamp::ZERO
+    } else {
+        delta.min_ts.min(max_ts)
+    };
+    let eff_lower = lower_ts.max(version_horizon).min(max_ts);
     let mut writer = FtsSegmentWriter::create(
         vfs,
         file_id,
@@ -467,8 +473,8 @@ pub fn flush_fts_delta_to_segment(
         table,
         columns.to_vec(),
         as_base,
-        delta.min_ts,
-        delta.max_ts,
+        min_ts,
+        max_ts,
         eff_lower,
     )?;
 

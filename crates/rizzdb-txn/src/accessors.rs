@@ -79,9 +79,10 @@ impl EngineInner {
         let visible = self.visible_ts();
         let live = self.bitmap_segments.get(i)?;
         let snap = live.load_snapshot()?;
-        Some(rizzdb_core::SnapshotInterval {
+        let upper = visible.max(snap.upper);
+        (snap.lower <= upper).then_some(rizzdb_core::SnapshotInterval {
             lower: snap.lower,
-            upper: visible.max(snap.upper),
+            upper,
         })
     }
 

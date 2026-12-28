@@ -136,7 +136,7 @@ impl EngineInner {
         );
         for store in self.derived_stores() {
             if store.contains(i) {
-                return finish(store.maintain_one_by_id(i, self, version_horizon));
+                return finish(self.maintain_derived_one(store, i, version_horizon));
             }
         }
         (Ok(Step::Idle), None, None)

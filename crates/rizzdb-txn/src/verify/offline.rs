@@ -47,11 +47,32 @@ impl Engine {
     /// missing-file issues are returned inside [`VerifyReport::findings`].
     pub fn verify_offline(
         ro_vfs: Arc<dyn Vfs>,
-        mut config: EngineConfig,
+        config: EngineConfig,
         options: VerifyOptions,
     ) -> Result<VerifyReport> {
+        Self::verify_offline_cancellable(ro_vfs, config, options, None)
+    }
+
+    /// Cooperative-cancel variant of [`Self::verify_offline`]: setting `cancel` to `true` aborts
+    /// verification at phase, file, block, WAL, and cross-structure boundaries with
+    /// [`Error::QueryCancelled`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::verify_offline`], plus [`Error::QueryCancelled`] when `cancel` is tripped.
+    pub fn verify_offline_cancellable(
+        ro_vfs: Arc<dyn Vfs>,
+        mut config: EngineConfig,
+        options: VerifyOptions,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<VerifyReport> {
+        let ctx = VerifyCtx::offline_cancellable(cancel.as_deref());
+        let check_cancel = || ctx.check();
+        check_cancel()?;
+
         // Probe directory readability up front so a missing/unreadable path returns `Err(Io)`.
         let _ = ro_vfs.list()?;
+        check_cancel()?;
 
         let mut report = VerifyReport::default();
 
@@ -61,6 +82,7 @@ impl Engine {
             Err(e) => match classify_verify_err(e) {
                 VerifyErrorClass::Abort(abort) => return Err(abort),
                 VerifyErrorClass::Io(err) | VerifyErrorClass::Corruption(err) => {
+                    check_cancel()?;
                     report.findings.push(finding_from_recovery_error(&err));
                     return Ok(report);
                 }
@@ -69,103 +91,19 @@ impl Engine {
 
         let held = &plan.manifest;
         report.manifest_n = held.n;
+        check_cancel()?;
         verify_manifest_on_vfs(ro_vfs.as_ref(), held, &mut report)?;
 
         let plan_meta = plan.history.meta_at(plan.history.last_ts());
-        let mut known_ids: FxSet<FileId> = FxSet::new();
-        let mut verified_blobs: FxMap<FileId, VerifiedBlob> = FxMap::new();
-        let mut deferred_lsm_runs: Vec<(TableId, Vec<rizzdb_log::manifest::RunRef>)> = Vec::new();
-        let mut deferred_index_segs: Vec<(
-            IndexId,
-            IndexSegmentFamily,
-            rizzdb_log::manifest::IndexSegmentRef,
-        )> = Vec::new();
-
-        if let Some(fref) = held.system.file {
-            known_ids.insert(fref.id);
-            verify_small_file_on_vfs(ro_vfs.as_ref(), FileKind::System, fref, &mut report)?;
-        }
-
-        for (&tid, comp) in &held.tables {
-            match comp {
-                TableComponent::FullState(fs) => {
-                    if let Some(fref) = fs.file {
-                        known_ids.insert(fref.id);
-                        verify_small_file_on_vfs(
-                            ro_vfs.as_ref(),
-                            FileKind::Table,
-                            fref,
-                            &mut report,
-                        )?;
-                    }
-                }
-                TableComponent::Lsm(lsm) => {
-                    let runs: Vec<_> = lsm.rows.levels.iter().flatten().cloned().collect();
-                    for run in &runs {
-                        known_ids.insert(run.file.id);
-                    }
-                    if !runs.is_empty() {
-                        deferred_lsm_runs.push((tid, runs));
-                    }
-                    for ix_entry in &lsm.indexes {
-                        for run in ix_entry.tree.levels.iter().flatten() {
-                            known_ids.insert(run.file.id);
-                            verify_run_file_on_vfs(
-                                ro_vfs.as_ref(),
-                                tid,
-                                Tree::Index(ix_entry.index),
-                                run,
-                                &BlockFormat::Entries,
-                                &|| Ok(()),
-                                &mut report,
-                            )?;
-                        }
-                    }
-                }
-            }
-        }
-
-        for (_, d) in held.persisted_derived() {
-            known_ids.insert(d.file.id);
-            verify_small_file_on_vfs(ro_vfs.as_ref(), FileKind::Index, d.file, &mut report)?;
-        }
-
         let overlay_memory = rizzdb_core::MemoryManager::new(config.lsm.memory_budget);
-
-        for (&idx_id, entry) in &held.index_segments {
-            let idx_def = plan_meta.indexes.get(&idx_id).map(|(d, _)| d);
-            let tdef = idx_def.and_then(|d| plan_meta.tables.get(&d.table).map(|m| &m.def));
-            for seg in entry.segments() {
-                known_ids.insert(seg.file.id);
-                if idx_def.is_some() {
-                    verify_index_segment_on_vfs(
-                        ro_vfs.as_ref(),
-                        entry.family,
-                        seg,
-                        idx_def,
-                        tdef,
-                        &overlay_memory,
-                        None,
-                        &|| Ok(()),
-                        &mut report,
-                    )?;
-                } else {
-                    deferred_index_segs.push((idx_id, entry.family, *seg));
-                }
-            }
-        }
-
-        for (&fid, entry) in &held.blobs {
-            known_ids.insert(fid);
-            verify_blob_file_on_vfs(
-                ro_vfs.as_ref(),
-                fid,
-                entry.file,
-                &|| Ok(()),
-                &mut verified_blobs,
-                &mut report,
-            )?;
-        }
+        let mut scan_state = verify_manifest_files_on_vfs(
+            ro_vfs.as_ref(),
+            held,
+            &plan_meta,
+            &overlay_memory,
+            &check_cancel,
+            &mut report,
+        )?;
 
         // Offline WAL check enforces strict clean-tail on every on-disk segment so torn/damaged
         // tails are always detected before overlay replay (`ADR-0101`).
@@ -175,9 +113,10 @@ impl Engine {
             held.min_replay_from(),
             true,
             true,
-            VerifyCtx::offline(),
+            ctx,
             &mut report,
         )?;
+        check_cancel()?;
 
         // Step B: Open temporary `Engine` on an in-memory `ReadOnlyOverlayVfs` wrapping `ro_vfs`.
         config.maintenance = Maintenance::Manual;
@@ -189,176 +128,338 @@ impl Engine {
         ));
         match Engine::open(overlay_vfs, config) {
             Ok(overlay) => {
-                let rec = overlay.recovery_report().clone();
-                let cat_snap = overlay.inner.catalog_snapshot();
-
-                // Complete verification of LSM row runs (including post-`.sys` `ADD COLUMN` and
-                // `DROP TABLE` history) and any index segments created after `.sys`.
-                for (tid, runs) in deferred_lsm_runs {
-                    let row_format = latest_table_def(&cat_snap.catalog, tid)
-                        .or_else(|| plan_meta.tables.get(&tid).map(|m| &m.def))
-                        .map(crate::lsm::block_format)
-                        .unwrap_or(BlockFormat::Entries);
-                    for run in &runs {
-                        verify_run_file_on_vfs(
-                            ro_vfs.as_ref(),
-                            tid,
-                            Tree::Rows,
-                            run,
-                            &row_format,
-                            &|| Ok(()),
-                            &mut report,
-                        )?;
-                    }
-                }
-                for (idx_id, family, seg) in deferred_index_segs {
-                    let idx_def = latest_index_def(&cat_snap.catalog, idx_id).cloned();
-                    let tdef = idx_def
-                        .as_ref()
-                        .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
-                        .cloned();
-                    verify_index_segment_on_vfs(
-                        ro_vfs.as_ref(),
-                        family,
-                        &seg,
-                        idx_def.as_ref(),
-                        tdef.as_ref(),
-                        &overlay_memory,
-                        Some(overlay.inner.lsm_env.files.pool()),
-                        &|| Ok(()),
-                        &mut report,
-                    )?;
-                }
-
-                // Verify committed uncheckpointed `.blb` files discovered by WAL replay on disk.
-                for e in overlay.inner.blobs.all_entries() {
-                    let fid = e.file.id;
-                    if known_ids.insert(fid) {
-                        verify_blob_file_on_vfs(
-                            ro_vfs.as_ref(),
-                            fid,
-                            e.file,
-                            &|| Ok(()),
-                            &mut verified_blobs,
-                            &mut report,
-                        )?;
-                    }
-                }
-
-                // Surface any error-triggered derived rebuild not already reported above using
-                // typed `DerivedRebuildKind` rather than parsing diagnostic strings (`ADR-0101`).
-                for (rep_key, kind) in &rec.derived_rebuild_kinds {
-                    let target = format!("{rep_key:?}");
-                    let reason = rec
-                        .derived_rebuilt
-                        .iter()
-                        .find(|(k, _)| k == rep_key)
-                        .map_or("derived rebuild", |(_, r)| r.as_str());
-                    match kind {
-                        rizzdb_log::recovery::DerivedRebuildKind::Normal => {}
-                        rizzdb_log::recovery::DerivedRebuildKind::IoError => {
-                            if !report.findings.iter().any(|f| {
-                                f.kind == VerifyFindingKind::IoError
-                                    && (f.target == target || f.target.ends_with(".seg"))
-                            }) {
-                                report.findings.push(VerifyFinding {
-                                    kind: VerifyFindingKind::IoError,
-                                    target,
-                                    detail: format!(
-                                        "derived index segment read failed with I/O error during replay: {reason}"
-                                    ),
-                                });
-                            }
-                        }
-                        rizzdb_log::recovery::DerivedRebuildKind::Corrupted => {
-                            if !report.findings.iter().any(|f| {
-                                matches!(
-                                    f.kind,
-                                    VerifyFindingKind::FileCorrupted
-                                        | VerifyFindingKind::FileMissing
-                                ) && (f.target == target || f.target.ends_with(".seg"))
-                            }) {
-                                report.findings.push(VerifyFinding {
-                                    kind: VerifyFindingKind::FileCorrupted,
-                                    target,
-                                    detail: format!(
-                                        "derived index required rebuild during replay: {reason}"
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
-
-                if options.check_orphans {
-                    verify_no_orphans_on_vfs(ro_vfs.as_ref(), &known_ids, &mut report);
-                }
-
-                if options.check_cross_structures {
-                    let ro = overlay.inner.begin_read_only();
-                    let _ro_stmt_guard = enter_verify_statement(&ro, &overlay_memory, None, None);
-                    overlay.inner.verify_cross_structures_with_vfs(
-                        &ro,
-                        ro_vfs.as_ref(),
-                        &verified_blobs,
-                        VerifyCtx::offline(),
-                        &mut report,
-                    )?;
-                }
-
-                report.recovery = Some(rec);
+                verify_overlay_after_open(
+                    &overlay,
+                    ro_vfs.as_ref(),
+                    &plan_meta,
+                    &overlay_memory,
+                    options,
+                    cancel.clone(),
+                    ctx,
+                    &mut scan_state,
+                    &mut report,
+                )?;
                 // Drop `overlay` without `close()` (all writes stay strictly in memory anyway).
             }
-            Err(e) => match classify_verify_err(e) {
-                VerifyErrorClass::Abort(abort) => return Err(abort),
-                VerifyErrorClass::Io(err) | VerifyErrorClass::Corruption(err) => {
-                    // Verify deferred runs/segments with fallback envelope check so findings are
-                    // complete.
-                    for (tid, runs) in deferred_lsm_runs {
-                        let row_format = plan_meta
-                            .tables
-                            .get(&tid)
-                            .map(|m| crate::lsm::block_format(&m.def))
-                            .unwrap_or(BlockFormat::Entries);
-                        for run in &runs {
-                            verify_run_file_on_vfs(
-                                ro_vfs.as_ref(),
-                                tid,
-                                Tree::Rows,
-                                run,
-                                &row_format,
-                                &|| Ok(()),
-                                &mut report,
-                            )?;
-                        }
-                    }
-                    for (_, family, seg) in deferred_index_segs {
-                        verify_index_segment_on_vfs(
-                            ro_vfs.as_ref(),
-                            family,
-                            &seg,
-                            None,
-                            None,
-                            &overlay_memory,
-                            None,
-                            &|| Ok(()),
-                            &mut report,
-                        )?;
-                    }
-                    let f = finding_from_recovery_error(&err);
-                    if !report
-                        .findings
-                        .iter()
-                        .any(|existing| existing.kind == f.kind && existing.target == f.target)
-                    {
-                        report.findings.push(f);
-                    }
-                }
-            },
+            Err(e) => {
+                verify_deferred_on_open_err(
+                    e,
+                    ro_vfs.as_ref(),
+                    &plan_meta,
+                    &overlay_memory,
+                    &check_cancel,
+                    &mut scan_state,
+                    &mut report,
+                )?;
+            }
         }
 
         Ok(report)
     }
+}
+
+type DeferredLsmRuns = Vec<(TableId, Vec<rizzdb_log::manifest::RunRef>)>;
+type DeferredIndexSegs = Vec<(
+    IndexId,
+    IndexSegmentFamily,
+    rizzdb_log::manifest::IndexSegmentRef,
+)>;
+type OfflineManifestScan = (
+    FxSet<FileId>,
+    FxMap<FileId, VerifiedBlob>,
+    DeferredLsmRuns,
+    DeferredIndexSegs,
+);
+
+fn verify_manifest_files_on_vfs(
+    vfs: &dyn Vfs,
+    held: &ManifestV2,
+    plan_meta: &rizzdb_log::meta::DurableMeta,
+    overlay_memory: &Arc<rizzdb_core::MemoryManager>,
+    check_cancel: &dyn Fn() -> Result<()>,
+    report: &mut VerifyReport,
+) -> Result<OfflineManifestScan> {
+    let mut known_ids = FxSet::new();
+    let mut verified_blobs = FxMap::new();
+    let mut deferred_lsm_runs = Vec::new();
+    let mut deferred_index_segs = Vec::new();
+
+    if let Some(fref) = held.system.file {
+        check_cancel()?;
+        known_ids.insert(fref.id);
+        verify_small_file_on_vfs(vfs, FileKind::System, fref, report)?;
+    }
+
+    for (&tid, comp) in &held.tables {
+        check_cancel()?;
+        match comp {
+            TableComponent::FullState(fs) => {
+                if let Some(fref) = fs.file {
+                    known_ids.insert(fref.id);
+                    verify_small_file_on_vfs(vfs, FileKind::Table, fref, report)?;
+                }
+            }
+            TableComponent::Lsm(lsm) => {
+                let runs: Vec<_> = lsm.rows.levels.iter().flatten().cloned().collect();
+                for run in &runs {
+                    known_ids.insert(run.file.id);
+                }
+                if !runs.is_empty() {
+                    deferred_lsm_runs.push((tid, runs));
+                }
+                for ix_entry in &lsm.indexes {
+                    for run in ix_entry.tree.levels.iter().flatten() {
+                        known_ids.insert(run.file.id);
+                        verify_run_file_on_vfs(
+                            vfs,
+                            tid,
+                            Tree::Index(ix_entry.index),
+                            run,
+                            &BlockFormat::Entries,
+                            check_cancel,
+                            report,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    for (_, d) in held.persisted_derived() {
+        check_cancel()?;
+        known_ids.insert(d.file.id);
+        verify_small_file_on_vfs(vfs, FileKind::Index, d.file, report)?;
+    }
+
+    for (&idx_id, entry) in &held.index_segments {
+        let idx_def = plan_meta.indexes.get(&idx_id).map(|(d, _)| d);
+        let tdef = idx_def.and_then(|d| plan_meta.tables.get(&d.table).map(|m| &m.def));
+        for seg in entry.segments() {
+            known_ids.insert(seg.file.id);
+            if idx_def.is_some() {
+                verify_index_segment_on_vfs(
+                    vfs,
+                    entry.family,
+                    seg,
+                    idx_def,
+                    tdef,
+                    overlay_memory,
+                    None,
+                    check_cancel,
+                    report,
+                )?;
+            } else {
+                deferred_index_segs.push((idx_id, entry.family, *seg));
+            }
+        }
+    }
+
+    for (&fid, entry) in &held.blobs {
+        known_ids.insert(fid);
+        verify_blob_file_on_vfs(
+            vfs,
+            fid,
+            entry.file,
+            check_cancel,
+            &mut verified_blobs,
+            report,
+        )?;
+    }
+
+    Ok((
+        known_ids,
+        verified_blobs,
+        deferred_lsm_runs,
+        deferred_index_segs,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_overlay_after_open(
+    overlay: &Engine,
+    ro_vfs: &dyn Vfs,
+    plan_meta: &rizzdb_log::meta::DurableMeta,
+    overlay_memory: &Arc<rizzdb_core::MemoryManager>,
+    options: VerifyOptions,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ctx: VerifyCtx<'_>,
+    scan: &mut OfflineManifestScan,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    let check_cancel = || ctx.check();
+    check_cancel()?;
+    let rec = overlay.recovery_report().clone();
+    let cat_snap = overlay.inner.catalog_snapshot();
+
+    let (known_ids, verified_blobs, deferred_lsm_runs, deferred_index_segs) = scan;
+
+    // Complete verification of LSM row runs (including post-`.sys` `ADD COLUMN` and
+    // `DROP TABLE` history) and any index segments created after `.sys`.
+    for (tid, runs) in std::mem::take(deferred_lsm_runs) {
+        let row_format = latest_table_def(&cat_snap.catalog, tid)
+            .or_else(|| plan_meta.tables.get(&tid).map(|m| &m.def))
+            .map(crate::lsm::block_format)
+            .unwrap_or(BlockFormat::Entries);
+        for run in &runs {
+            verify_run_file_on_vfs(
+                ro_vfs,
+                tid,
+                Tree::Rows,
+                run,
+                &row_format,
+                &check_cancel,
+                report,
+            )?;
+        }
+    }
+    for (idx_id, family, seg) in std::mem::take(deferred_index_segs) {
+        let idx_def = latest_index_def(&cat_snap.catalog, idx_id).cloned();
+        let tdef = idx_def
+            .as_ref()
+            .and_then(|d| latest_table_def(&cat_snap.catalog, d.table))
+            .cloned();
+        verify_index_segment_on_vfs(
+            ro_vfs,
+            family,
+            &seg,
+            idx_def.as_ref(),
+            tdef.as_ref(),
+            overlay_memory,
+            Some(overlay.inner.lsm_env.files.pool()),
+            &check_cancel,
+            report,
+        )?;
+    }
+
+    // Verify committed uncheckpointed `.blb` files discovered by WAL replay on disk.
+    for e in overlay.inner.blobs.all_entries() {
+        let fid = e.file.id;
+        if known_ids.insert(fid) {
+            verify_blob_file_on_vfs(ro_vfs, fid, e.file, &check_cancel, verified_blobs, report)?;
+        }
+    }
+
+    record_derived_rebuild_findings(&rec, report);
+
+    if options.check_orphans {
+        check_cancel()?;
+        verify_no_orphans_on_vfs(ro_vfs, known_ids, report);
+    }
+
+    if options.check_cross_structures {
+        check_cancel()?;
+        let ro = overlay.inner.begin_read_only();
+        let _ro_stmt_guard = enter_verify_statement(&ro, overlay_memory, cancel, None);
+        overlay
+            .inner
+            .verify_cross_structures_with_vfs(&ro, ro_vfs, verified_blobs, ctx, report)?;
+    }
+
+    report.recovery = Some(rec);
+    Ok(())
+}
+
+/// Surfaces any error-triggered derived rebuild not already reported above using typed
+/// `DerivedRebuildKind` rather than parsing diagnostic strings (`ADR-0101`).
+fn record_derived_rebuild_findings(rec: &rizzdb_log::RecoveryReport, report: &mut VerifyReport) {
+    for (rep_key, kind) in &rec.derived_rebuild_kinds {
+        let target = format!("{rep_key:?}");
+        let reason = rec
+            .derived_rebuilt
+            .iter()
+            .find(|(k, _)| k == rep_key)
+            .map_or("derived rebuild", |(_, r)| r.as_str());
+        match kind {
+            rizzdb_log::recovery::DerivedRebuildKind::Normal => {}
+            rizzdb_log::recovery::DerivedRebuildKind::IoError => {
+                if !report.findings.iter().any(|f| {
+                    f.kind == VerifyFindingKind::IoError
+                        && (f.target == target || f.target.ends_with(".seg"))
+                }) {
+                    report.findings.push(VerifyFinding {
+                        kind: VerifyFindingKind::IoError,
+                        target,
+                        detail: format!(
+                            "derived index segment read failed with I/O error during replay: {reason}"
+                        ),
+                    });
+                }
+            }
+            rizzdb_log::recovery::DerivedRebuildKind::Corrupted => {
+                if !report.findings.iter().any(|f| {
+                    matches!(
+                        f.kind,
+                        VerifyFindingKind::FileCorrupted | VerifyFindingKind::FileMissing
+                    ) && (f.target == target || f.target.ends_with(".seg"))
+                }) {
+                    report.findings.push(VerifyFinding {
+                        kind: VerifyFindingKind::FileCorrupted,
+                        target,
+                        detail: format!("derived index required rebuild during replay: {reason}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn verify_deferred_on_open_err(
+    err: Error,
+    ro_vfs: &dyn Vfs,
+    plan_meta: &rizzdb_log::meta::DurableMeta,
+    overlay_memory: &Arc<rizzdb_core::MemoryManager>,
+    check_cancel: &dyn Fn() -> Result<()>,
+    scan: &mut OfflineManifestScan,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    match classify_verify_err(err) {
+        VerifyErrorClass::Abort(abort) => return Err(abort),
+        VerifyErrorClass::Io(err) | VerifyErrorClass::Corruption(err) => {
+            check_cancel()?;
+            let (_, _, deferred_lsm_runs, deferred_index_segs) = scan;
+            // Verify deferred runs/segments with fallback envelope check so findings are complete.
+            for (tid, runs) in std::mem::take(deferred_lsm_runs) {
+                let row_format = plan_meta
+                    .tables
+                    .get(&tid)
+                    .map(|m| crate::lsm::block_format(&m.def))
+                    .unwrap_or(BlockFormat::Entries);
+                for run in &runs {
+                    verify_run_file_on_vfs(
+                        ro_vfs,
+                        tid,
+                        Tree::Rows,
+                        run,
+                        &row_format,
+                        check_cancel,
+                        report,
+                    )?;
+                }
+            }
+            for (_, family, seg) in std::mem::take(deferred_index_segs) {
+                verify_index_segment_on_vfs(
+                    ro_vfs,
+                    family,
+                    &seg,
+                    None,
+                    None,
+                    overlay_memory,
+                    None,
+                    check_cancel,
+                    report,
+                )?;
+            }
+            let f = finding_from_recovery_error(&err);
+            if !report
+                .findings
+                .iter()
+                .any(|existing| existing.kind == f.kind && existing.target == f.target)
+            {
+                report.findings.push(f);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn finding_from_recovery_error(err: &Error) -> VerifyFinding {

@@ -67,7 +67,7 @@ LOOM_CRATES = tuple(_cmd("rizzdb-core rizzdb-log rizzdb-store rizzdb-txn rizzdb-
 NO_STD_CRATES = tuple(_cmd("rizzdb-wire rizzdb-core rizzdb-sql"))
 PER_CRATE_CHECKS = tuple(
     _cmd(
-        "rizzdb-sync rizzdb-index rizzdb-log rizzdb-lsm rizzdb-store rizzdb-txn "
+        "rizzdb-sync rizzdb-index rizzdb-log rizzdb-lsm rizzdb-store rizzdb-seg rizzdb-txn "
         "rizzdb-exec rizzdb-query rizzdb-model rizzdb-demo-shop"
     )
 )

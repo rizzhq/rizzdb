@@ -425,17 +425,22 @@ pub fn merge_fts_segments_with_sync(
     }
 
     let mask_above = compute_mask_above(&inputs, disjoint);
-    let min_ts = inputs
-        .iter()
-        .map(|r| r.meta.min_ts)
-        .filter(|&t| t != Timestamp::ZERO)
-        .min()
-        .unwrap_or(Timestamp::ZERO);
     let max_ts = inputs
         .iter()
         .map(|r| r.meta.max_ts)
         .max()
         .unwrap_or(Timestamp::ZERO);
+    let min_ts = if into_base {
+        Timestamp::ZERO
+    } else {
+        inputs
+            .iter()
+            .map(|r| r.meta.min_ts)
+            .filter(|&t| t != Timestamp::ZERO)
+            .min()
+            .unwrap_or(Timestamp::ZERO)
+            .min(max_ts)
+    };
     let max_lower = inputs
         .iter()
         .map(|r| r.meta.lower_ts)

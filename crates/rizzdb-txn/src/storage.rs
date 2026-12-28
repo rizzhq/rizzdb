@@ -465,8 +465,8 @@ impl EngineInner {
             );
             let mut any_seg = false;
             for store in self.derived_stores() {
-                if store
-                    .maintain_step_all(self, version_horizon)
+                if self
+                    .maintain_derived_store_all(store, version_horizon)
                     .unwrap_or(false)
                 {
                     any_seg = true;
@@ -589,7 +589,7 @@ impl EngineInner {
                         .load(std::sync::atomic::Ordering::Acquire),
                 );
                 for store in self.derived_stores() {
-                    if let Ok(true) = store.maintain_step_all(self, version_horizon) {
+                    if let Ok(true) = self.maintain_derived_store_all(store, version_horizon) {
                         progress = true;
                     }
                 }

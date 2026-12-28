@@ -722,6 +722,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizzdb-seg"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "rizzdb-core",
+ "rizzdb-index",
+ "rizzdb-log",
+ "rizzdb-lsm",
+ "rizzdb-seg",
+ "rizzdb-store",
+ "rizzdb-sync",
+ "shuttle",
+]
+
+[[package]]
 name = "rizzdb-server"
 version = "0.1.0"
 dependencies = [
@@ -787,6 +802,7 @@ dependencies = [
  "rizzdb-lsm",
  "rizzdb-model",
  "rizzdb-seed",
+ "rizzdb-seg",
  "rizzdb-store",
  "rizzdb-sync",
  "rizzdb-txn",

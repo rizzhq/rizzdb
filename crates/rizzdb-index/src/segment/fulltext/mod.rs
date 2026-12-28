@@ -735,10 +735,13 @@ impl FtsDelta {
     }
 
     fn apply_row_change_no_dirty(&mut self, change: &FtsRowChange) -> bool {
+        if change.old_doc_len.is_none() && change.new_doc.is_none() {
+            return false;
+        }
         let row_id = change.row_id;
         let local_prev = self.remove_local_doc(row_id);
         match (change.old_doc_len, &change.new_doc) {
-            (None, None) => return false,
+            (None, None) => unreachable!("checked above"),
             (None, Some(new_doc)) => {
                 // Pure insert (or re-insert after local delete).
                 self.insert_local_doc(row_id, new_doc);
@@ -789,10 +792,13 @@ impl FtsDelta {
         if strictly_unique {
             let mut term_adds: FxMap<TermKey, Vec<BatchTermPosting>> = FxMap::new();
             for ch in changes {
+                if ch.old_doc_len.is_none() && ch.new_doc.is_none() {
+                    continue;
+                }
                 let row_id = ch.row_id;
                 let local_prev = self.remove_local_doc(row_id);
                 match (ch.old_doc_len, &ch.new_doc) {
-                    (None, None) => continue,
+                    (None, None) => unreachable!("checked above"),
                     (None, Some(new_doc)) => {
                         self.doc_count_delta += 1;
                         self.total_doc_len_delta += i64::from(new_doc.doc_len);

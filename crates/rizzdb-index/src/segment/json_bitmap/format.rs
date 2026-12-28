@@ -590,12 +590,12 @@ pub fn flush_json_delta_to_segment(
     prev_lower_ts: Timestamp,
     version_horizon: Timestamp,
 ) -> Result<IndexSegmentRef> {
+    let max_ts = delta.max_ts;
     let min_ts = if as_base {
         Timestamp::ZERO
     } else {
-        delta.min_ts
+        delta.min_ts.min(max_ts)
     };
-    let max_ts = delta.max_ts;
     let lower_ts = prev_lower_ts.max(version_horizon).min(max_ts);
 
     let mut w = JsonBitmapSegmentWriter::create(
@@ -744,12 +744,22 @@ pub fn merge_json_bitmap_segments(
     }
     debug_assert!(!sources.is_empty(), "merge requires at least one source");
 
+    let max_ts = sources
+        .iter()
+        .map(|s| s.meta().max_ts)
+        .max()
+        .unwrap_or(Timestamp::ZERO);
     let min_ts = if into_base {
         Timestamp::ZERO
     } else {
-        sources[0].meta().min_ts
+        sources
+            .iter()
+            .map(|s| s.meta().min_ts)
+            .filter(|&t| t != Timestamp::ZERO)
+            .min()
+            .unwrap_or(Timestamp::ZERO)
+            .min(max_ts)
     };
-    let max_ts = sources.last().expect("non-empty").meta().max_ts;
     let prev_lower = sources
         .iter()
         .map(|s| s.meta().lower_ts)

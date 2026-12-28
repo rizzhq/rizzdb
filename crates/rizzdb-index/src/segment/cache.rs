@@ -1,7 +1,7 @@
 //! Object-safe cache bridge for decoded derived-index segment blocks (`ADR-0083`).
 //!
 //! `rizzdb-index` cannot depend on `rizzdb-lsm` (`cargo xtask check-disallowed`). Instead,
-//! `rizzdb-txn` implements [`SegmentCache`] over the engine's shared `BlockCache` (governed
+//! `rizzdb-seg` implements [`SegmentCache`] over the engine's shared `BlockCache` (governed
 //! by `MemoryManager`, `ADR-0088`), while background merge/compaction readers pass
 //! [`NoopSegmentCache`] so sequential merges never pollute the cache.
 
@@ -34,9 +34,7 @@ pub trait SegmentCache: Send + Sync + fmt::Debug {
 
     /// Evicts every cached entry belonging to `file` (used by segment readers with variable
     /// posting/position offsets such as FTS).
-    fn evict_all_of_file(&self, file: FileId) {
-        let _ = file;
-    }
+    fn evict_all_of_file(&self, file: FileId);
 
     /// Engine [`MemoryManager`] governing metered Roaring bitmap deserialization (`ADR-0113`).
     fn memory(&self) -> Arc<MemoryManager>;
@@ -241,6 +239,8 @@ impl SegmentCache for NoopSegmentCache {
     }
 
     fn evict_file(&self, _file: FileId, _keys: &[(u64, u32)]) {}
+
+    fn evict_all_of_file(&self, _file: FileId) {}
 
     fn memory(&self) -> Arc<MemoryManager> {
         Arc::clone(&self.memory)

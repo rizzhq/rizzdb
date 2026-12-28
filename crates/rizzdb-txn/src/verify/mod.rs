@@ -308,9 +308,16 @@ impl<'a> VerifyCtx<'a> {
         self
     }
 
+    #[cfg(test)]
     pub(super) const fn offline() -> Self {
+        Self::offline_cancellable(None)
+    }
+
+    pub(super) const fn offline_cancellable(
+        cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
-            cancel: None,
+            cancel,
             cancel_mirror: None,
             close: None,
             #[cfg(feature = "testing")]

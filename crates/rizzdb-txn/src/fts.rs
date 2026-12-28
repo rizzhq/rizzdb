@@ -25,9 +25,9 @@ use crate::seg_store::{
     finish_base_segment_reader, for_each_clean_group, run_clean_run_waves,
     scan_table_columns_bounded, write_single_base_segment,
 };
-use crate::table::{LsmStorage, Projection, TableReader};
+use crate::table::{Projection, TableReader};
 use crate::txn::WriteOp;
-use crate::{Engine, EngineInner, Executor};
+use crate::{Engine, EngineInner};
 
 pub(crate) use crate::seg_store::derived_max_delta_bytes as fts_max_delta_bytes;
 
@@ -171,84 +171,81 @@ fn dedup_fts_columns(columns: &[ColumnId]) -> (Vec<ColumnId>, Vec<usize>) {
     (unique_cols, pos_to_col)
 }
 
-impl FtsStore {
-    /// Prepares full-text deltas for one ready FTS index using `snap.doc_lens_at_upper_sorted`
-    /// instead of reading old text columns from LSM storage and re-tokenizing them.
-    pub(crate) fn prepare_index_with_snapshot(
-        &self,
-        ix: &LiveFts,
-        snap: &FtsSnapshot,
-        ops: &[(RowId, &WriteOp)],
-        def: &TableDef,
-        prepared: &mut PreparedFtsCommit,
-    ) -> Result<()> {
-        prepared.prepared_indexes.insert(ix.def.id);
-        let mut need_old_ids: Vec<u64> = Vec::new();
-        for &(rid, op) in ops {
-            match op {
-                WriteOp::Update(..) | WriteOp::Delete(..) => need_old_ids.push(rid.sequence),
-                WriteOp::Patch(_, patch_cols, _, _) => {
-                    if patch_cols.iter().any(|c| ix.spec.contains(c)) {
-                        need_old_ids.push(rid.sequence);
-                    }
+/// Prepares full-text deltas for one ready FTS index using `snap.doc_lens_at_upper_sorted`
+/// instead of reading old text columns from LSM storage and re-tokenizing them.
+pub(crate) fn prepare_index_with_snapshot(
+    ix: &LiveFts,
+    snap: &FtsSnapshot,
+    ops: &[(RowId, &WriteOp)],
+    def: &TableDef,
+    prepared: &mut PreparedFtsCommit,
+) -> Result<()> {
+    prepared.prepared_indexes.insert(ix.def.id);
+    let mut need_old_ids: Vec<u64> = Vec::new();
+    for &(rid, op) in ops {
+        match op {
+            WriteOp::Update(..) | WriteOp::Delete(..) => need_old_ids.push(rid.sequence),
+            WriteOp::Patch(_, patch_cols, _, _) => {
+                if patch_cols.iter().any(|c| ix.spec.contains(c)) {
+                    need_old_ids.push(rid.sequence);
                 }
-                WriteOp::Insert(_) | WriteOp::Cancelled => {}
             }
+            WriteOp::Insert(_) | WriteOp::Cancelled => {}
         }
-        let old_dls = snap.doc_lens_at_upper_sorted(&need_old_ids)?;
-        let mut old_cursor = 0usize;
-        let mut new_title = String::new();
-        let mut new_body = String::new();
-        let mut scratch = FtsInsertScratch::default();
-        let mut changes = Vec::with_capacity(ops.len());
-
-        for &(rid, op) in ops {
-            match op {
-                WriteOp::Insert(row) => {
-                    extract_title_body_into(row, def, &ix.spec, &mut new_title, &mut new_body);
-                    let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
-                    changes.push(FtsRowChange {
-                        row_id: rid.sequence,
-                        old_doc_len: None,
-                        new_doc: Some(doc),
-                    });
-                }
-                WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    if let WriteOp::Patch(_, patch_cols, ..) = op
-                        && !patch_cols.iter().any(|c| ix.spec.contains(c))
-                    {
-                        continue;
-                    }
-                    let old_dl = old_dls[old_cursor];
-                    old_cursor += 1;
-                    extract_title_body_into(row, def, &ix.spec, &mut new_title, &mut new_body);
-                    let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
-                    changes.push(FtsRowChange {
-                        row_id: rid.sequence,
-                        old_doc_len: old_dl,
-                        new_doc: Some(doc),
-                    });
-                }
-                WriteOp::Delete(..) => {
-                    let old_dl = old_dls[old_cursor];
-                    old_cursor += 1;
-                    if let Some(dl) = old_dl {
-                        changes.push(FtsRowChange {
-                            row_id: rid.sequence,
-                            old_doc_len: Some(dl),
-                            new_doc: None,
-                        });
-                    }
-                }
-                WriteOp::Cancelled => {}
-            }
-        }
-        debug_assert_eq!(old_cursor, old_dls.len());
-        if !changes.is_empty() {
-            prepared.by_index.push((ix.def.id, changes, ()));
-        }
-        Ok(())
     }
+    let old_dls = snap.doc_lens_at_upper_sorted(&need_old_ids)?;
+    let mut old_cursor = 0usize;
+    let mut new_title = String::new();
+    let mut new_body = String::new();
+    let mut scratch = FtsInsertScratch::default();
+    let mut changes = Vec::with_capacity(ops.len());
+
+    for &(rid, op) in ops {
+        match op {
+            WriteOp::Insert(row) => {
+                extract_title_body_into(row, def, &ix.spec, &mut new_title, &mut new_body);
+                let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                changes.push(FtsRowChange {
+                    row_id: rid.sequence,
+                    old_doc_len: None,
+                    new_doc: Some(doc),
+                });
+            }
+            WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                if let WriteOp::Patch(_, patch_cols, ..) = op
+                    && !patch_cols.iter().any(|c| ix.spec.contains(c))
+                {
+                    continue;
+                }
+                let old_dl = old_dls[old_cursor];
+                old_cursor += 1;
+                extract_title_body_into(row, def, &ix.spec, &mut new_title, &mut new_body);
+                let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
+                changes.push(FtsRowChange {
+                    row_id: rid.sequence,
+                    old_doc_len: old_dl,
+                    new_doc: Some(doc),
+                });
+            }
+            WriteOp::Delete(..) => {
+                let old_dl = old_dls[old_cursor];
+                old_cursor += 1;
+                if let Some(dl) = old_dl {
+                    changes.push(FtsRowChange {
+                        row_id: rid.sequence,
+                        old_doc_len: Some(dl),
+                        new_doc: None,
+                    });
+                }
+            }
+            WriteOp::Cancelled => {}
+        }
+    }
+    debug_assert_eq!(old_cursor, old_dls.len());
+    if !changes.is_empty() {
+        prepared.by_index.push((ix.def.id, changes, ()));
+    }
+    Ok(())
 }
 
 impl SegmentFamily for FtsFamily {
@@ -362,7 +359,7 @@ impl SegmentFamily for FtsFamily {
         _def: &IndexDef,
         columns: &Self::Spec,
         table_def: &TableDef,
-        ops: &[(RowId, &WriteOp)],
+        ops: &[(RowId, crate::seg_store::SegWriteOp<'_>)],
         proj_cols: &[ColumnId],
         old_by_row: &BTreeMap<RowId, Vec<Value>>,
     ) -> (Vec<Self::RowChange>, Self::ChangeMeta) {
@@ -379,7 +376,7 @@ impl SegmentFamily for FtsFamily {
 
         for &(rid, op) in ops {
             match op {
-                WriteOp::Insert(row) => {
+                crate::seg_store::SegWriteOp::Insert(row) => {
                     extract_title_body_into(row, table_def, columns, &mut new_title, &mut new_body);
                     let doc = PreparedFtsDoc::from_text(&new_title, &new_body, &mut scratch);
                     changes.push(FtsRowChange {
@@ -388,8 +385,9 @@ impl SegmentFamily for FtsFamily {
                         new_doc: Some(doc),
                     });
                 }
-                WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    if let WriteOp::Patch(_, patch_cols, ..) = op
+                crate::seg_store::SegWriteOp::Update(row)
+                | crate::seg_store::SegWriteOp::Patch(row, _) => {
+                    if let crate::seg_store::SegWriteOp::Patch(_, patch_cols) = op
                         && !patch_cols.iter().any(|c| columns.contains(c))
                     {
                         continue;
@@ -418,7 +416,7 @@ impl SegmentFamily for FtsFamily {
                         });
                     }
                 }
-                WriteOp::Delete(..) => {
+                crate::seg_store::SegWriteOp::Delete => {
                     let Some(vals) = old_by_row.get(&rid) else {
                         continue;
                     };
@@ -432,7 +430,7 @@ impl SegmentFamily for FtsFamily {
                         new_doc: None,
                     });
                 }
-                WriteOp::Cancelled => {}
+                crate::seg_store::SegWriteOp::Cancelled => {}
             }
         }
         (changes, ())
@@ -443,8 +441,8 @@ impl SegmentFamily for FtsFamily {
         columns: &Self::Spec,
         table_def: &TableDef,
         reader: &dyn TableReader,
-        lsm_storage: Option<&LsmStorage>,
-        executor: Option<&dyn Executor>,
+        lsm_storage: Option<&rizzdb_store::LsmAuthority>,
+        executor: Option<&dyn crate::seg_store::BuildExecutor>,
         at_ts: Timestamp,
         ctx: &BuildContext<'_>,
     ) -> Result<Option<Arc<Self::Reader>>> {
@@ -988,7 +986,7 @@ impl crate::Txn<'_> {
             false,
             |s, ts| s.covers(ts),
             |s| {
-                Some(rizzdb_core::SnapshotInterval {
+                (s.lower <= s.upper).then_some(rizzdb_core::SnapshotInterval {
                     lower: s.lower,
                     upper: s.upper,
                 })

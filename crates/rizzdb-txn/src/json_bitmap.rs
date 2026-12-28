@@ -24,9 +24,9 @@ use crate::seg_store::{
     finish_base_segment_reader, for_each_clean_group, run_clean_run_waves,
     scan_table_columns_bounded, write_single_base_segment,
 };
-use crate::table::{LsmStorage, TableReader};
+use crate::table::TableReader;
 use crate::txn::WriteOp;
-use crate::{Engine, EngineInner, Executor};
+use crate::{Engine, EngineInner};
 
 pub(crate) use crate::seg_store::derived_max_delta_bytes as json_max_delta_bytes;
 
@@ -161,15 +161,16 @@ impl SegmentFamily for JsonBitmapFamily {
         _def: &IndexDef,
         &col: &Self::Spec,
         table_def: &TableDef,
-        ops: &[(RowId, &WriteOp)],
+        ops: &[(RowId, crate::seg_store::SegWriteOp<'_>)],
         proj_cols: &[ColumnId],
         old_by_row: &BTreeMap<RowId, Vec<Value>>,
     ) -> (Vec<Self::RowChange>, Self::ChangeMeta) {
+        use crate::seg_store::SegWriteOp;
         let col_idx = proj_cols.binary_search(&col).ok();
         let mut changes = Vec::with_capacity(ops.len());
         for &(rid, op) in ops {
             match op {
-                WriteOp::Insert(row) => {
+                SegWriteOp::Insert(row) => {
                     let new_ks = PreparedJsonKeySet::from_value(row.slot(table_def, col));
                     changes.push(JsonRowChange {
                         row_id: rid.sequence,
@@ -177,8 +178,8 @@ impl SegmentFamily for JsonBitmapFamily {
                         new: Some(new_ks),
                     });
                 }
-                WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
-                    if let WriteOp::Patch(_, patch_cols, ..) = op
+                SegWriteOp::Update(row) | SegWriteOp::Patch(row, _) => {
+                    if let SegWriteOp::Patch(_, patch_cols) = op
                         && !patch_cols.contains(&col)
                     {
                         continue;
@@ -198,14 +199,14 @@ impl SegmentFamily for JsonBitmapFamily {
                         new: Some(PreparedJsonKeySet::from_value(new_val)),
                     });
                 }
-                WriteOp::Delete(..) => {
+                SegWriteOp::Delete => {
                     changes.push(JsonRowChange {
                         row_id: rid.sequence,
                         old: Some(PreparedJsonKeySet::default()),
                         new: None,
                     });
                 }
-                WriteOp::Cancelled => {}
+                SegWriteOp::Cancelled => {}
             }
         }
         (changes, ())
@@ -216,8 +217,8 @@ impl SegmentFamily for JsonBitmapFamily {
         &column: &Self::Spec,
         table_def: &TableDef,
         reader: &dyn TableReader,
-        lsm_storage: Option<&LsmStorage>,
-        executor: Option<&dyn Executor>,
+        lsm_storage: Option<&rizzdb_store::LsmAuthority>,
+        executor: Option<&dyn crate::seg_store::BuildExecutor>,
         at_ts: Timestamp,
         ctx: &BuildContext<'_>,
     ) -> Result<Option<Arc<Self::Reader>>> {
@@ -331,8 +332,8 @@ impl SegmentFamily for JsonBitmapFamily {
 fn build_json_from_shredded_runs(
     index_id: IndexId,
     column: ColumnId,
-    lsm_storage: Option<&LsmStorage>,
-    executor: Option<&dyn Executor>,
+    lsm_storage: Option<&rizzdb_store::LsmAuthority>,
+    executor: Option<&dyn crate::seg_store::BuildExecutor>,
     at_ts: Timestamp,
     spill_cap: u64,
     ctx: &BuildContext<'_>,

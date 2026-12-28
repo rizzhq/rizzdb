@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n, IS-8z82, IS-c47c]
+issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n, IS-8z82, IS-c47c, IS-ga3a]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -346,3 +346,16 @@ pure MVCC version-retention kernels (`ADR-0117`). Allowed `rizzdb-wire` as a nor
 `rizzdb-log`, `rizzdb-lsm`, and `rizzdb-index` (updating `WORKSPACE_DAG` and `INDEX_OUT` in
 `tools/xtask/src/lint/deps_rules.rs` and assigning `rizzdb-wire` to `storage` in
 `tools/xtask/src/health.rs`).
+
+### 2026-12-28, IS-ga3a
+
+Extracted the derived-segment orchestration layer (`SegmentedIndexStore<F>`, `LiveSegmentIndex`,
+`SegmentFamily`, `DerivedIndexStore`, `BlockCacheAdapter`, parallel/spilling base builds,
+flush/merge/GC lifecycle, checkpoint staging, and `RecoveredSegMap` crash recovery) from
+`crates/rizzdb-txn/src/seg_store/` into a dedicated workspace crate `crates/rizzdb-seg` sitting
+directly below `rizzdb-txn`: `rizzdb-seg` depends on `rizzdb-sync`, `rizzdb-core`, `rizzdb-index`,
+`rizzdb-log`, `rizzdb-lsm`, and `rizzdb-store` (dev: `rizzdb-seed`), and only `rizzdb-txn` depends
+on `rizzdb-seg`. `rizzdb-txn/src/seg_store/` now retains only thin `EngineInner`/`Txn` glue
+(`ExecutorBuildAdapter`, `BuildExecutor` dispatch, and `Txn` snapshot/overlay query helpers).
+Updated `WORKSPACE_DAG`, lint crate scopes, `docs/internals/architecture.md`, and mapped
+`rizzdb-seg` to the `seg-orch` subsystem in `tools/xtask/src/health.rs`.

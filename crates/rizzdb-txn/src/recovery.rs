@@ -648,9 +648,10 @@ impl ReplayTarget for EngineReplay<'_> {
     /// so recovery re-persist omits it and `open` never keeps memtables or spawns storage tasks
     /// for it.
     fn drop_table(&mut self, table: TableId, _ts: Timestamp) {
-        self.bitmap_segs.on_drop_table(table, self.vfs);
-        self.json_bitmap_segs.on_drop_table(table, self.vfs);
-        self.fts_segs.on_drop_table(table, self.vfs);
+        self.bitmap_segs.on_drop_or_truncate_table(table, self.vfs);
+        self.json_bitmap_segs
+            .on_drop_or_truncate_table(table, self.vfs);
+        self.fts_segs.on_drop_or_truncate_table(table, self.vfs);
         self.tables.remove(&table);
     }
 
@@ -1231,9 +1232,12 @@ pub(crate) fn open(
         .collect();
 
     let table_lookup = |tid: TableId| {
-        tables
-            .get(&tid)
-            .map(|t| (t.reader.clone(), t.storage().cloned()))
+        tables.get(&tid).map(|t| {
+            (
+                t.reader.clone(),
+                t.storage().map(|s| Arc::clone(s.authority())),
+            )
+        })
     };
     let work_batch = config.test_work_batch().max(1);
     let load_reps = config.test_load_representations();

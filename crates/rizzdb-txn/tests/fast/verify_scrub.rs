@@ -2906,3 +2906,145 @@ fn verify_and_scrub_isolate_seg_handles_from_file_pool_and_wire_cancel_arc() {
 
     engine.close().expect("close");
 }
+
+#[test]
+fn verify_offline_respects_cooperative_cancel_flag() {
+    use rizzdb_core::Error;
+    use std::sync::atomic::AtomicBool;
+
+    let vfs = SimVfs::new(0x50B0_7011);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+    let (tid, _) = engine.create_table(docs_table()).unwrap();
+    let _ = engine
+        .create_index("docs_cat_bmp", tid, ColumnId::new(1))
+        .unwrap();
+    let _ = engine
+        .create_json_bitmap_index("docs_meta_json", tid, ColumnId::new(3))
+        .unwrap();
+    let _ = engine
+        .create_fulltext_index("docs_ft", tid, vec![ColumnId::new(2)])
+        .unwrap();
+    {
+        let mut tx = engine.begin();
+        for id in 1..=20i64 {
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(if id % 2 == 0 { "even" } else { "odd" }),
+                    Value::text(&format!("offline cancel doc {id}")),
+                    Value::Json(Json::parse(r#"{"k":1}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    engine.checkpoint_flushing().unwrap();
+    engine.close().unwrap();
+
+    // 1. Pre-tripped cancel flag aborts immediately with `Error::QueryCancelled`.
+    let pre_cancel = Arc::new(AtomicBool::new(true));
+    let err = Engine::verify_offline_cancellable(
+        Arc::new(vfs.clone()),
+        cfg.clone(),
+        VerifyOptions::default(),
+        Some(pre_cancel),
+    )
+    .expect_err("pre-tripped cancel must abort verify_offline_cancellable");
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {err:?}"
+    );
+
+    // 2. Mid-run cancellation (triggered on the 3rd `open_read`) aborts cleanly with
+    //    `Error::QueryCancelled` without mutating the underlying VFS.
+    #[derive(Debug)]
+    struct TripAfterReadsVfs {
+        inner: SimVfs,
+        reads: std::sync::atomic::AtomicUsize,
+        trip_at: usize,
+        cancel: Arc<AtomicBool>,
+    }
+    impl Vfs for TripAfterReadsVfs {
+        fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+            self.inner.open(name)
+        }
+        fn open_read(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsReadFile>> {
+            let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            if n >= self.trip_at {
+                self.cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.inner.open_read(name)
+        }
+        fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+            self.inner.remove(name)
+        }
+        fn sync_dir(&self) -> rizzdb_core::Result<()> {
+            self.inner.sync_dir()
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn lock(&self) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsLock>> {
+            self.inner.lock()
+        }
+        fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn export(
+            &self,
+            name: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            to: &str,
+        ) -> rizzdb_core::Result<u64> {
+            self.inner.export(name, len, dest, to)
+        }
+    }
+
+    let mid_cancel = Arc::new(AtomicBool::new(false));
+    let wrapped = Arc::new(TripAfterReadsVfs {
+        inner: vfs.clone(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        trip_at: 3,
+        cancel: Arc::clone(&mid_cancel),
+    });
+    let err = Engine::verify_offline_cancellable(
+        wrapped,
+        cfg.clone(),
+        VerifyOptions::default(),
+        Some(mid_cancel),
+    )
+    .expect_err("mid-run cancel must abort verify_offline_cancellable");
+    assert!(
+        matches!(err, Error::QueryCancelled { .. }),
+        "expected QueryCancelled on mid-run cancel, got {err:?}"
+    );
+
+    // 3. Uncancelled run completes cleanly.
+    let uncancelled = Arc::new(AtomicBool::new(false));
+    let ok = Engine::verify_offline_cancellable(
+        Arc::new(vfs),
+        cfg,
+        VerifyOptions::default(),
+        Some(uncancelled),
+    )
+    .expect("uncancelled verify_offline_cancellable");
+    assert!(ok.is_ok(), "unexpected findings: {:?}", ok.findings);
+}

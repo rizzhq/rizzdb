@@ -559,6 +559,87 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
         ],
         exempt: &[],
     },
+    TraitConformanceSpec {
+        trait_name: "SegmentDelta",
+        suite_files: &["crates/rizzdb-index/src/segment/tests.rs"],
+        enrolled: &[
+            ("crates/rizzdb-index/src/segment/delta.rs", "BitmapDelta"),
+            (
+                "crates/rizzdb-index/src/segment/json_bitmap/mod.rs",
+                "JsonBitmapDelta",
+            ),
+            (
+                "crates/rizzdb-index/src/segment/fulltext/mod.rs",
+                "FtsDelta",
+            ),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "SegmentReader",
+        suite_files: &["crates/rizzdb-index/src/segment/tests.rs"],
+        enrolled: &[
+            (
+                "crates/rizzdb-index/src/segment/bitmap.rs",
+                "BitmapSegmentReader",
+            ),
+            (
+                "crates/rizzdb-index/src/segment/json_bitmap/format.rs",
+                "JsonBitmapSegmentReader",
+            ),
+            (
+                "crates/rizzdb-index/src/segment/fulltext/format/reader.rs",
+                "FtsSegmentReader",
+            ),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "SegmentCache",
+        suite_files: &[
+            "crates/rizzdb-index/src/segment/tests.rs",
+            "crates/rizzdb-txn/src/seg_store/contract_tests.rs",
+        ],
+        enrolled: &[
+            (
+                "crates/rizzdb-index/src/segment/cache.rs",
+                "NoopSegmentCache",
+            ),
+            ("crates/rizzdb-seg/src/lib.rs", "BlockCacheAdapter"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "SegmentFamily",
+        suite_files: &["crates/rizzdb-txn/src/seg_store/contract_tests.rs"],
+        enrolled: &[
+            ("crates/rizzdb-txn/src/bitmap_segments.rs", "BitmapFamily"),
+            ("crates/rizzdb-txn/src/json_bitmap.rs", "JsonBitmapFamily"),
+            ("crates/rizzdb-txn/src/fts.rs", "FtsFamily"),
+        ],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "DerivedIndexStore",
+        suite_files: &["crates/rizzdb-txn/src/seg_store/contract_tests.rs"],
+        enrolled: &[("crates/rizzdb-seg/src/lib.rs", "SegmentedIndexStore")],
+        exempt: &[],
+    },
+    TraitConformanceSpec {
+        trait_name: "DocLenVisitor",
+        suite_files: &["crates/rizzdb-index/src/segment/fulltext/eval/tests.rs"],
+        enrolled: &[
+            (
+                "crates/rizzdb-index/src/segment/fulltext/eval/wand.rs",
+                "MonotoneVisitor",
+            ),
+            (
+                "crates/rizzdb-index/src/segment/fulltext/eval/score.rs",
+                "MultiTermVisitor",
+            ),
+        ],
+        exempt: &[],
+    },
 ];
 
 /// Delegating wrappers required to explicitly forward every method of their wrapped trait

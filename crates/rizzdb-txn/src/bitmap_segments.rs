@@ -19,15 +19,13 @@ use rizzdb_log::Vfs;
 use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
 
-use crate::Executor;
 use crate::seg_store::{
     BuildContext, CapturedSegmentIndex, LiveSegmentIndex, PreparedSegCommit, RecoveredSegLive,
     SegmentFamily, SegmentedIndexStore, StagedSegmentCheckpoint, TempSegSpill,
     collect_clean_run_groups, decode_run_chunk, finish_base_segment_reader, for_each_clean_group,
     run_clean_run_waves, scan_table_columns_bounded, write_single_base_segment,
 };
-use crate::table::{LsmStorage, TableReader};
-use crate::txn::WriteOp;
+use crate::table::TableReader;
 
 pub(crate) use crate::seg_store::{
     BlockCacheAdapter, DEFAULT_MAX_DELTA_BYTES, MIN_MAX_DELTA_BYTES,
@@ -54,23 +52,20 @@ pub(crate) type CapturedBitmapIndex = CapturedSegmentIndex<BitmapFamily>;
 pub(crate) type StagedBitmapCheckpoint = StagedSegmentCheckpoint<BitmapFamily>;
 pub(crate) type RecoveredBitmapLive = RecoveredSegLive<BitmapFamily>;
 
-impl BitmapSegmentStore {
-    /// Creates an empty bitmap store backed by `BlockCache` + shared `FilePool` (`ADR-0106`).
-    pub(crate) fn new_with_block_cache(
-        cache: Arc<rizzdb_lsm::BlockCache>,
-        file_pool: Arc<rizzdb_log::FilePool>,
-        memory: Arc<rizzdb_core::MemoryManager>,
-        memtable_bytes: u64,
-        memory_slot: rizzdb_core::MemorySlot,
-    ) -> Self {
-        let max_delta_bytes =
-            (memtable_bytes / 2).clamp(MIN_MAX_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES);
-        SegmentedIndexStore::new(
-            Arc::new(BlockCacheAdapter::new(cache, file_pool, memory)),
-            max_delta_bytes,
-            memory_slot,
-        )
-    }
+/// Creates an empty bitmap store backed by `BlockCache` + shared `FilePool` (`ADR-0106`).
+pub(crate) fn new_bitmap_store(
+    cache: Arc<rizzdb_lsm::BlockCache>,
+    file_pool: Arc<rizzdb_log::FilePool>,
+    memory: Arc<rizzdb_core::MemoryManager>,
+    memtable_bytes: u64,
+    memory_slot: rizzdb_core::MemorySlot,
+) -> BitmapSegmentStore {
+    let max_delta_bytes = (memtable_bytes / 2).clamp(MIN_MAX_DELTA_BYTES, DEFAULT_MAX_DELTA_BYTES);
+    SegmentedIndexStore::new(
+        Arc::new(BlockCacheAdapter::new(cache, file_pool, memory)),
+        max_delta_bytes,
+        memory_slot,
+    )
 }
 
 /// Extracts bitmap position codes for every position of `def` from `row`.
@@ -218,10 +213,11 @@ impl SegmentFamily for BitmapFamily {
         def: &IndexDef,
         _spec: &Self::Spec,
         table_def: &TableDef,
-        ops: &[(RowId, &WriteOp)],
+        ops: &[(RowId, crate::seg_store::SegWriteOp<'_>)],
         proj_cols: &[ColumnId],
         old_by_row: &BTreeMap<RowId, Vec<Value>>,
     ) -> (Vec<Self::RowChange>, Self::ChangeMeta) {
+        use crate::seg_store::SegWriteOp;
         let positions = def.bitmap_positions();
         let pos_proj_idx: Vec<Option<usize>> = positions
             .iter()
@@ -230,21 +226,21 @@ impl SegmentFamily for BitmapFamily {
         let mut changes = Vec::with_capacity(ops.len());
         let mut skips = vec![0u64; positions.len()];
         for &(id, op) in ops {
-            if let WriteOp::Patch(_, changed, ..) = op
+            if let SegWriteOp::Patch(_, changed) = op
                 && !positions.iter().any(|p| changed.contains(&p.column))
             {
                 continue;
             }
             let old_codes = match op {
-                WriteOp::Insert(_) | WriteOp::Cancelled => None,
-                WriteOp::Update(..) | WriteOp::Delete(..) => old_by_row.get(&id).map(|vals| {
+                SegWriteOp::Insert(_) | SegWriteOp::Cancelled => None,
+                SegWriteOp::Update(_) | SegWriteOp::Delete => old_by_row.get(&id).map(|vals| {
                     positions
                         .iter()
                         .zip(&pos_proj_idx)
                         .map(|(p, pi)| p.code_of(&vals[pi.expect("bitmap column in projection")]))
                         .collect::<Vec<Value>>()
                 }),
-                WriteOp::Patch(row, changed, ..) => old_by_row.get(&id).map(|vals| {
+                SegWriteOp::Patch(row, changed) => old_by_row.get(&id).map(|vals| {
                     positions
                         .iter()
                         .zip(&pos_proj_idx)
@@ -259,10 +255,10 @@ impl SegmentFamily for BitmapFamily {
                 }),
             };
             let new_codes = match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                SegWriteOp::Insert(row) | SegWriteOp::Update(row) | SegWriteOp::Patch(row, _) => {
                     Some(extract_bitmap_codes(def, table_def, row))
                 }
-                WriteOp::Delete(..) | WriteOp::Cancelled => None,
+                SegWriteOp::Delete | SegWriteOp::Cancelled => None,
             };
             if let (Some(o), Some(n)) = (&old_codes, &new_codes) {
                 for (p_idx, (ov, nv)) in o.iter().zip(n.iter()).enumerate() {
@@ -292,8 +288,8 @@ impl SegmentFamily for BitmapFamily {
         spec: &Self::Spec,
         table_def: &TableDef,
         reader: &dyn TableReader,
-        lsm_storage: Option<&LsmStorage>,
-        executor: Option<&dyn Executor>,
+        lsm_storage: Option<&rizzdb_store::LsmAuthority>,
+        executor: Option<&dyn crate::seg_store::BuildExecutor>,
         at_ts: Timestamp,
         ctx: &BuildContext<'_>,
     ) -> Result<Option<Arc<Self::Reader>>> {

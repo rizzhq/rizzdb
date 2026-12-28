@@ -23,6 +23,7 @@ rizzdb-query = { path = "crates/rizzdb-query" }
 rizzdb-exec = { path = "crates/rizzdb-exec" }
 rizzdb-lsm = { path = "crates/rizzdb-lsm" }
 rizzdb-store = { path = "crates/rizzdb-store" }
+rizzdb-seg = { path = "crates/rizzdb-seg" }
 rizzdb = { path = "crates/rizzdb" }
 rizzdb-server = { path = "crates/rizzdb-server" }
 rizzdb-model = { path = "tests/model" }

@@ -102,6 +102,16 @@ impl SegmentCache for CountingCache {
         }
     }
 
+    fn evict_all_of_file(&self, file: FileId) {
+        let mut m = self.map.lock().expect("lock");
+        let before = m.len();
+        m.retain(|&(f, _, _), _| f != file);
+        let removed = before - m.len();
+        if removed > 0 {
+            *self.evictions.lock().expect("lock") += removed as u64;
+        }
+    }
+
     fn memory(&self) -> Arc<rizzdb_core::MemoryManager> {
         rizzdb_core::MemoryManager::unlimited()
     }
@@ -1200,5 +1210,685 @@ fn seg_envelope_rejects_footer_flags_and_meta_header_mismatches() {
             cache.as_ref(),
         )
         .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Parameterized conformance suites for SegmentDelta, SegmentReader, SegmentCache
+// ---------------------------------------------------------------------------
+
+struct DeltaFixture<D: super::SegmentDelta> {
+    name: &'static str,
+    empty: fn() -> D,
+    insert_row: fn(u64) -> D::RowChange,
+    update_row: fn(u64) -> D::RowChange,
+    delete_row: fn(u64) -> D::RowChange,
+    noop_row: fn(u64) -> D::RowChange,
+    recomputed_bytes: fn(&D) -> u64,
+    assert_row1_alive: fn(&D),
+    assert_equivalent: fn(&D, &D),
+}
+
+fn verify_segment_delta_contract<D: super::SegmentDelta>(fx: &DeltaFixture<D>) {
+    // 1. Fresh empty delta invariants.
+    let mut d = (fx.empty)();
+    assert!(d.is_empty(), "{}: fresh delta must be empty", fx.name);
+    assert_eq!(d.min_ts(), None, "{}: fresh min_ts must be None", fx.name);
+    assert_eq!(
+        d.max_ts(),
+        Timestamp::ZERO,
+        "{}: fresh max_ts must be 0",
+        fx.name
+    );
+    assert!(
+        d.can_flush_as_base(),
+        "{}: fresh delta must allow base flush",
+        fx.name
+    );
+    assert_eq!(
+        d.approx_bytes(),
+        0,
+        "{}: fresh approx_bytes must be 0",
+        fx.name
+    );
+    assert!(
+        !d.prune_horizon(Timestamp::new(10)),
+        "{}: pruning empty delta must return false",
+        fx.name
+    );
+
+    // 2. Pure (None, None) no-op on empty delta must leave it untouched.
+    d.apply_row_changes(Timestamp::new(5), &[(fx.noop_row)(1)]);
+    assert!(
+        d.is_empty(),
+        "{}: (None, None) on empty delta must remain empty",
+        fx.name
+    );
+    assert_eq!(d.min_ts(), None);
+    assert_eq!(d.max_ts(), Timestamp::ZERO);
+
+    // 3. Insert rows 1, 2, 3 then apply (None, None) targeting EXISTING local row 1
+    //    (both single-element and strictly-sorted multi-element batch): must NEVER corrupt
+    //    or delete row 1!
+    let inserts = vec![(fx.insert_row)(1), (fx.insert_row)(2), (fx.insert_row)(3)];
+    d.apply_row_changes(Timestamp::new(10), &inserts);
+    assert!(!d.is_empty());
+    assert_eq!(d.min_ts(), Some(Timestamp::new(10)));
+    assert_eq!(d.max_ts(), Timestamp::new(10));
+    assert!(d.can_flush_as_base());
+    let bytes_before_noop = d.approx_bytes();
+    assert!(bytes_before_noop > 0);
+    (fx.assert_row1_alive)(&d);
+
+    // Single-change no-op on existing local row 1.
+    d.apply_row_changes(Timestamp::new(11), &[(fx.noop_row)(1)]);
+    (fx.assert_row1_alive)(&d);
+    assert_eq!(d.approx_bytes(), bytes_before_noop);
+    assert_eq!(d.max_ts(), Timestamp::new(10));
+
+    // Strictly-sorted multi-change batch containing no-op on existing local row 1 and row 2.
+    d.apply_row_changes(Timestamp::new(12), &[(fx.noop_row)(1), (fx.noop_row)(2)]);
+    (fx.assert_row1_alive)(&d);
+    assert_eq!(d.approx_bytes(), bytes_before_noop);
+    assert_eq!(d.max_ts(), Timestamp::new(10));
+
+    // 4. Single-by-single vs batch parity (sorted unique + mixed updates/deletes, including both
+    //    local-insert cancellation on row 30 and pre-existing tombstone on row 99).
+    let ops_t1 = vec![
+        (fx.insert_row)(10),
+        (fx.insert_row)(20),
+        (fx.insert_row)(30),
+    ];
+    let ops_t2 = vec![
+        (fx.update_row)(10),
+        (fx.noop_row)(20),
+        (fx.delete_row)(30),
+        (fx.delete_row)(99),
+    ];
+    let mut one_by_one = (fx.empty)();
+    for ch in &ops_t1 {
+        one_by_one.apply_row_changes(Timestamp::new(20), std::slice::from_ref(ch));
+    }
+    for ch in &ops_t2 {
+        one_by_one.apply_row_changes(Timestamp::new(25), std::slice::from_ref(ch));
+    }
+    let mut batched = (fx.empty)();
+    batched.apply_row_changes(Timestamp::new(20), &ops_t1);
+    batched.apply_row_changes(Timestamp::new(25), &ops_t2);
+
+    assert_eq!(one_by_one.is_empty(), batched.is_empty());
+    assert_eq!(one_by_one.min_ts(), batched.min_ts());
+    assert_eq!(one_by_one.max_ts(), batched.max_ts());
+    assert_eq!(one_by_one.can_flush_as_base(), batched.can_flush_as_base());
+    (fx.assert_equivalent)(&one_by_one, &batched);
+    assert!(
+        !batched.can_flush_as_base(),
+        "{}: delta with delete must not allow base flush",
+        fx.name
+    );
+    assert_eq!(batched.min_ts(), Some(Timestamp::new(20)));
+    assert_eq!(batched.max_ts(), Timestamp::new(25));
+
+    // 5. `approx_bytes` vs recompute stays in tight agreement (no drift or zeroing).
+    let inc = batched.approx_bytes();
+    let rec = (fx.recomputed_bytes)(&batched);
+    assert!(
+        inc > 0 && rec > 0,
+        "{}: non-empty delta bytes must be > 0",
+        fx.name
+    );
+    let hi = inc.max(rec);
+    let lo = inc.min(rec);
+    assert!(
+        hi <= lo.saturating_mul(2).saturating_add(256),
+        "{}: approx_bytes ({inc}) diverged from recompute ({rec})",
+        fx.name
+    );
+
+    // 6. `prune_horizon` removes settled dirty entries and is idempotent.
+    assert!(batched.prune_horizon(Timestamp::new(20)));
+    assert!(!batched.prune_horizon(Timestamp::new(20)));
+    assert!(batched.prune_horizon(Timestamp::new(25)));
+    assert!(!batched.prune_horizon(Timestamp::new(25)));
+}
+
+#[test]
+fn segment_delta_conformance_all_families() {
+    use super::fulltext::{FtsDelta, FtsRowChange};
+    use super::json_bitmap::{JsonBitmapDelta, JsonKey, JsonRowChange, PreparedJsonKeySet};
+    use crate::fts::{FtsInsertScratch, PreparedFtsDoc};
+
+    // BitmapDelta
+    verify_segment_delta_contract(&DeltaFixture::<BitmapDelta> {
+        name: "BitmapDelta",
+        empty: || BitmapDelta::empty(1),
+        insert_row: |r| BitmapRowChange {
+            row_seq: r,
+            old_codes: None,
+            new_codes: Some(vec![Value::Int64(r as i64)]),
+        },
+        update_row: |r| BitmapRowChange {
+            row_seq: r,
+            old_codes: Some(vec![Value::Int64(r as i64)]),
+            new_codes: Some(vec![Value::Int64((r + 100) as i64)]),
+        },
+        delete_row: |r| BitmapRowChange {
+            row_seq: r,
+            old_codes: Some(vec![Value::Int64(r as i64)]),
+            new_codes: None,
+        },
+        noop_row: |r| BitmapRowChange {
+            row_seq: r,
+            old_codes: None,
+            new_codes: None,
+        },
+        recomputed_bytes: |d| d.recompute_approx_bytes(),
+        assert_row1_alive: |d| {
+            assert!(d.live_ins.contains(1), "BitmapDelta row 1 must stay live");
+        },
+        assert_equivalent: |a, b| {
+            assert_eq!(
+                Candidates::from_pbitmap(&a.live_ins),
+                Candidates::from_pbitmap(&b.live_ins)
+            );
+            assert_eq!(
+                Candidates::from_pbitmap(&a.live_del),
+                Candidates::from_pbitmap(&b.live_del)
+            );
+            assert_eq!(a.positions.len(), b.positions.len());
+            for (pa, pb) in a.positions.iter().zip(b.positions.iter()) {
+                let add_a: Vec<_> = pa
+                    .add
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Candidates::from_pbitmap(v)))
+                    .collect();
+                let add_b: Vec<_> = pb
+                    .add
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Candidates::from_pbitmap(v)))
+                    .collect();
+                assert_eq!(add_a, add_b);
+                let del_a: Vec<_> = pa
+                    .del
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Candidates::from_pbitmap(v)))
+                    .collect();
+                let del_b: Vec<_> = pb
+                    .del
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Candidates::from_pbitmap(v)))
+                    .collect();
+                assert_eq!(del_a, del_b);
+            }
+        },
+    });
+
+    // JsonBitmapDelta
+    fn json_set(tag: &str) -> PreparedJsonKeySet {
+        let mut s = PreparedJsonKeySet::default();
+        s.keys.push(JsonKey::scalar("k", Value::text(tag)));
+        s
+    }
+    verify_segment_delta_contract(&DeltaFixture::<JsonBitmapDelta> {
+        name: "JsonBitmapDelta",
+        empty: JsonBitmapDelta::empty,
+        insert_row: |r| JsonRowChange {
+            row_id: r,
+            old: None,
+            new: Some(json_set(&format!("v{r}"))),
+        },
+        update_row: |r| JsonRowChange {
+            row_id: r,
+            old: Some(json_set(&format!("v{r}"))),
+            new: Some(json_set(&format!("u{r}"))),
+        },
+        delete_row: |r| JsonRowChange {
+            row_id: r,
+            old: Some(json_set(&format!("v{r}"))),
+            new: None,
+        },
+        noop_row: |r| JsonRowChange {
+            row_id: r,
+            old: None,
+            new: None,
+        },
+        recomputed_bytes: |d| {
+            let mut copy = d.clone();
+            copy.recompute_approx_bytes();
+            copy.approx_bytes()
+        },
+        assert_row1_alive: |d| {
+            assert!(
+                d.live_ins.contains(1),
+                "JsonBitmapDelta row 1 must stay live"
+            );
+        },
+        assert_equivalent: |a, b| {
+            assert_eq!(
+                Candidates::from_pbitmap(&a.live_ins),
+                Candidates::from_pbitmap(&b.live_ins)
+            );
+            assert_eq!(
+                Candidates::from_pbitmap(&a.live_del),
+                Candidates::from_pbitmap(&b.live_del)
+            );
+            let add_a: Vec<_> = a
+                .add
+                .iter()
+                .map(|(k, v)| (k.clone(), Candidates::from_pbitmap(v)))
+                .collect();
+            let add_b: Vec<_> = b
+                .add
+                .iter()
+                .map(|(k, v)| (k.clone(), Candidates::from_pbitmap(v)))
+                .collect();
+            assert_eq!(add_a, add_b);
+            let del_a: Vec<_> = a
+                .del
+                .iter()
+                .map(|(k, v)| (k.clone(), Candidates::from_pbitmap(v)))
+                .collect();
+            let del_b: Vec<_> = b
+                .del
+                .iter()
+                .map(|(k, v)| (k.clone(), Candidates::from_pbitmap(v)))
+                .collect();
+            assert_eq!(del_a, del_b);
+        },
+    });
+
+    // FtsDelta
+    fn fts_doc(text: &str) -> PreparedFtsDoc {
+        let mut s = FtsInsertScratch::default();
+        PreparedFtsDoc::from_text("title", text, &mut s)
+    }
+    verify_segment_delta_contract(&DeltaFixture::<FtsDelta> {
+        name: "FtsDelta",
+        empty: FtsDelta::empty,
+        insert_row: |r| FtsRowChange {
+            row_id: r,
+            old_doc_len: None,
+            new_doc: Some(fts_doc(&format!("alpha beta doc{r}"))),
+        },
+        update_row: |r| {
+            let old_dl = fts_doc(&format!("alpha beta doc{r}")).doc_len;
+            FtsRowChange {
+                row_id: r,
+                old_doc_len: Some(old_dl),
+                new_doc: Some(fts_doc(&format!("gamma delta doc{r}"))),
+            }
+        },
+        delete_row: |r| {
+            let old_dl = fts_doc(&format!("alpha beta doc{r}")).doc_len;
+            FtsRowChange {
+                row_id: r,
+                old_doc_len: Some(old_dl),
+                new_doc: None,
+            }
+        },
+        noop_row: |r| FtsRowChange {
+            row_id: r,
+            old_doc_len: None,
+            new_doc: None,
+        },
+        recomputed_bytes: |d| {
+            let mut copy = d.clone();
+            copy.recompute_approx_bytes();
+            copy.approx_bytes()
+        },
+        assert_row1_alive: |d| {
+            assert!(
+                d.doc_lengths.contains_key(&1),
+                "FtsDelta row 1 must remain in local doc_lengths after (None, None) no-op"
+            );
+            assert_eq!(
+                d.doc_count_delta, 3,
+                "FtsDelta doc_count_delta must not drift"
+            );
+        },
+        assert_equivalent: |a, b| {
+            assert_eq!(a.doc_count_delta, b.doc_count_delta);
+            assert_eq!(a.total_doc_len_delta, b.total_doc_len_delta);
+            assert_eq!(
+                Candidates::from_pbitmap(&a.deleted),
+                Candidates::from_pbitmap(&b.deleted)
+            );
+            let dl_a: Vec<_> = a.doc_lengths.iter().map(|(&k, &v)| (k, v)).collect();
+            let dl_b: Vec<_> = b.doc_lengths.iter().map(|(&k, &v)| (k, v)).collect();
+            assert_eq!(dl_a, dl_b);
+            let terms_a: Vec<_> = a
+                .terms
+                .iter()
+                .map(|(k, td)| (k.clone(), td.to_all_posting().bm))
+                .collect();
+            let terms_b: Vec<_> = b
+                .terms
+                .iter()
+                .map(|(k, td)| (k.clone(), td.to_all_posting().bm))
+                .collect();
+            assert_eq!(terms_a, terms_b);
+        },
+    });
+}
+
+#[allow(clippy::unwrap_used)]
+fn verify_segment_reader_contract<R: super::SegmentReader>(
+    name: &str,
+    vfs: &SimVfs,
+    seg_ref: rizzdb_log::manifest::IndexSegmentRef,
+    family: rizzdb_log::manifest::IndexSegmentFamily,
+    open_ok: impl Fn(&SimVfs, &rizzdb_log::manifest::IndexSegmentRef) -> rizzdb_core::Result<R>,
+    open_wrong_index: impl Fn(&SimVfs, &rizzdb_log::manifest::IndexSegmentRef) -> rizzdb_core::Result<R>,
+) {
+    let reader = Arc::new(open_ok(vfs, &seg_ref).unwrap_or_else(|e| {
+        panic!("{name}: valid open failed: {e}");
+    }));
+    let info = reader.reader_info();
+    assert_eq!(info.seg_ref, seg_ref, "{name}: seg_ref mismatch");
+    assert_eq!(
+        reader.file_id(),
+        seg_ref.file.id,
+        "{name}: file_id mismatch"
+    );
+    assert!(
+        info.lower_ts <= seg_ref.max_ts,
+        "{name}: lower_ts ({}) > max_ts ({})",
+        info.lower_ts.get(),
+        seg_ref.max_ts.get()
+    );
+    assert!(
+        info.min_ts <= seg_ref.max_ts,
+        "{name}: min_ts ({}) > max_ts ({})",
+        info.min_ts.get(),
+        seg_ref.max_ts.get()
+    );
+    assert!(
+        reader.metadata_bytes() > 0,
+        "{name}: metadata_bytes must be > 0"
+    );
+
+    // Deferred file retirement fires on final drop only.
+    let queue = rizzdb_log::checkpoint::RetireQueue::default();
+    reader.defer_retire(queue.clone());
+    let clone = Arc::clone(&reader);
+    drop(reader);
+    assert!(
+        queue.queued().is_empty(),
+        "{name}: must not retire while Arc clone is live"
+    );
+    drop(clone);
+    let retired = queue.queued();
+    assert_eq!(
+        retired,
+        vec![(seg_ref.file.id, FileKind::IndexSegment)],
+        "{name}: defer_retire must enqueue segment file on final drop"
+    );
+
+    // Mismatched expected IndexId rejected.
+    assert!(
+        open_wrong_index(vfs, &seg_ref).is_err(),
+        "{name}: wrong expected IndexId must fail open"
+    );
+
+    // Mismatched FileRef length / footer_crc rejected.
+    let mut bad_len = seg_ref;
+    bad_len.file.len = bad_len.file.len.saturating_sub(1);
+    assert!(
+        open_ok(vfs, &bad_len).is_err(),
+        "{name}: mismatched FileRef.len must fail open"
+    );
+    let mut bad_crc = seg_ref;
+    bad_crc.file.footer_crc ^= 0xDEAD_BEEF;
+    assert!(
+        open_ok(vfs, &bad_crc).is_err(),
+        "{name}: mismatched FileRef.footer_crc must fail open"
+    );
+
+    // Corrupted on-disk magic header rejected.
+    let fname = file_name(seg_ref.file.id, FileKind::IndexSegment);
+    let orig = vfs.open_read(&fname).unwrap().read_all().unwrap();
+    let mut bad_hdr = orig.clone();
+    bad_hdr[0] ^= 0xFF;
+    vfs.remove(&fname).unwrap();
+    vfs.create(&fname).unwrap().append(&bad_hdr).unwrap();
+    assert!(
+        open_ok(vfs, &seg_ref).is_err(),
+        "{name}: corrupted header magic must fail open"
+    );
+
+    // Corrupted footer byte rejected by both reader open and envelope verifier.
+    let mut bad_ftr = orig.clone();
+    let flen = bad_ftr.len();
+    bad_ftr[flen - 5] ^= 0x80;
+    vfs.remove(&fname).unwrap();
+    vfs.create(&fname).unwrap().append(&bad_ftr).unwrap();
+    assert!(
+        open_ok(vfs, &seg_ref).is_err(),
+        "{name}: corrupted footer must fail open"
+    );
+    let cache = NoopSegmentCache::unlimited();
+    assert!(
+        super::verify_segment_envelope(vfs, &seg_ref, family, &cache).is_err(),
+        "{name}: corrupted footer must fail envelope verification"
+    );
+
+    // Restore original clean bytes.
+    vfs.remove(&fname).unwrap();
+    vfs.create(&fname).unwrap().append(&orig).unwrap();
+}
+
+#[test]
+fn segment_reader_conformance_all_families() {
+    use super::SegmentDelta as _;
+    use super::fulltext::{
+        FtsDelta, FtsRowChange, FtsSegmentExpect, FtsSegmentReader, flush_fts_delta_to_segment,
+    };
+    use super::json_bitmap::{
+        JsonBitmapDelta, JsonBitmapSegmentReader, JsonKey, JsonRowChange, JsonSegmentExpect,
+        PreparedJsonKeySet, flush_json_delta_to_segment,
+    };
+    use crate::fts::{FtsInsertScratch, PreparedFtsDoc};
+    use rizzdb_log::manifest::IndexSegmentFamily;
+
+    let vfs = SimVfs::new(0x5E6_C0DE);
+    let cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::unlimited());
+
+    // Test BOTH base (`as_base = true`) and delta (`as_base = false`, with tombstones & non-zero
+    // `min_ts`) segments across every family.
+    for (idx_base, as_base) in [(0u64, true), (10u64, false)] {
+        // 1. BitmapSegmentReader
+        let (bm_def, bm_pos) = test_index_def();
+        let mut bm_delta = BitmapDelta::empty(bm_pos.len());
+        bm_delta.apply_row_changes(
+            Timestamp::new(10),
+            &[BitmapRowChange {
+                row_seq: 1,
+                old_codes: None,
+                new_codes: Some(vec![Value::Int64(10), Value::text("a")]),
+            }],
+        );
+        if !as_base {
+            bm_delta.apply_row_changes(
+                Timestamp::new(15),
+                &[BitmapRowChange {
+                    row_seq: 99,
+                    old_codes: Some(vec![Value::Int64(99), Value::text("old")]),
+                    new_codes: None,
+                }],
+            );
+        }
+        let bm_ref = flush_delta_to_segment(
+            &vfs,
+            FileId(101 + idx_base),
+            bm_def.id,
+            bm_def.table,
+            bm_pos.clone(),
+            &bm_delta,
+            as_base,
+            Timestamp::new(5),
+            Timestamp::new(50),
+        )
+        .unwrap();
+        let bm_expect = BitmapSegmentExpect {
+            def: bm_def.clone(),
+            positions: bm_pos.clone(),
+        };
+        let mut bm_wrong_def = bm_def;
+        bm_wrong_def.id = IndexId::new(999);
+        let bm_wrong_expect = BitmapSegmentExpect {
+            def: bm_wrong_def,
+            positions: bm_pos,
+        };
+        verify_segment_reader_contract(
+            "BitmapSegmentReader",
+            &vfs,
+            bm_ref,
+            IndexSegmentFamily::Bitmap,
+            |v, r| BitmapSegmentReader::open(v, r, &bm_expect, Arc::clone(&cache)),
+            |v, r| BitmapSegmentReader::open(v, r, &bm_wrong_expect, Arc::clone(&cache)),
+        );
+
+        // 2. JsonBitmapSegmentReader
+        let mut jbm_delta = JsonBitmapDelta::empty();
+        let mut ks = PreparedJsonKeySet::default();
+        ks.keys.push(JsonKey::scalar("env", Value::text("prod")));
+        jbm_delta.apply_row_change(
+            Timestamp::new(12),
+            &JsonRowChange {
+                row_id: 1,
+                old: None,
+                new: Some(ks.clone()),
+            },
+        );
+        if !as_base {
+            jbm_delta.apply_row_change(
+                Timestamp::new(16),
+                &JsonRowChange {
+                    row_id: 99,
+                    old: Some(ks),
+                    new: None,
+                },
+            );
+        }
+        let jbm_ref = flush_json_delta_to_segment(
+            &vfs,
+            FileId(102 + idx_base),
+            IndexId::new(2),
+            TableId::new(1),
+            ColumnId::new(3),
+            &jbm_delta,
+            as_base,
+            Timestamp::new(5),
+            Timestamp::new(50),
+        )
+        .unwrap();
+        let jbm_expect = JsonSegmentExpect {
+            index: IndexId::new(2),
+            table: TableId::new(1),
+            column: ColumnId::new(3),
+            is_base: as_base,
+        };
+        let jbm_wrong = JsonSegmentExpect {
+            index: IndexId::new(999),
+            ..jbm_expect
+        };
+        verify_segment_reader_contract(
+            "JsonBitmapSegmentReader",
+            &vfs,
+            jbm_ref,
+            IndexSegmentFamily::JsonBitmap,
+            |v, r| JsonBitmapSegmentReader::open(v, r, &jbm_expect, Arc::clone(&cache)),
+            |v, r| JsonBitmapSegmentReader::open(v, r, &jbm_wrong, Arc::clone(&cache)),
+        );
+
+        // 3. FtsSegmentReader
+        let mut fts_delta = FtsDelta::empty();
+        let mut scratch = FtsInsertScratch::default();
+        fts_delta.apply_row_change(
+            Timestamp::new(14),
+            &FtsRowChange {
+                row_id: 1,
+                old_doc_len: None,
+                new_doc: Some(PreparedFtsDoc::from_text(
+                    "hello",
+                    "world rust",
+                    &mut scratch,
+                )),
+            },
+        );
+        if !as_base {
+            fts_delta.apply_row_change(
+                Timestamp::new(18),
+                &FtsRowChange {
+                    row_id: 99,
+                    old_doc_len: Some(3),
+                    new_doc: None,
+                },
+            );
+        }
+        let fts_cols = vec![ColumnId::new(1), ColumnId::new(2)];
+        let fts_ref = flush_fts_delta_to_segment(
+            &vfs,
+            FileId(103 + idx_base),
+            IndexId::new(3),
+            TableId::new(1),
+            &fts_cols,
+            &fts_delta,
+            as_base,
+            Timestamp::new(5),
+            Timestamp::new(50),
+        )
+        .unwrap();
+        let fts_expect = FtsSegmentExpect {
+            index: IndexId::new(3),
+            table: TableId::new(1),
+            columns: fts_cols.clone(),
+            is_base: as_base,
+        };
+        let fts_wrong = FtsSegmentExpect {
+            index: IndexId::new(999),
+            table: TableId::new(1),
+            columns: fts_cols,
+            is_base: as_base,
+        };
+        verify_segment_reader_contract(
+            "FtsSegmentReader",
+            &vfs,
+            fts_ref,
+            IndexSegmentFamily::Fulltext,
+            |v, r| FtsSegmentReader::open(v, r, &fts_expect, Arc::clone(&cache)),
+            |v, r| FtsSegmentReader::open(v, r, &fts_wrong, Arc::clone(&cache)),
+        );
+    }
+}
+
+#[test]
+fn segment_cache_contract_noop_and_counting() {
+    // 1. NoopSegmentCache never caches, accepts all eviction calls safely, and exposes memory.
+    let noop = NoopSegmentCache::unlimited();
+    let val: Arc<dyn Any + Send + Sync> = Arc::new(42u64);
+    noop.insert_any(FileId(1), 0, 0, Arc::clone(&val), 64);
+    assert!(noop.get_any(FileId(1), 0, 0).is_none());
+    noop.evict_file(FileId(1), &[(0, 0)]);
+    noop.evict_all_of_file(FileId(1));
+    assert!(noop.file_pool().is_none());
+    let _ = noop.memory();
+
+    // 2. CountingCache honors targeted `evict_file` and whole-file `evict_all_of_file` without
+    //    disturbing other files.
+    let c = CountingCache::default();
+    c.insert_any(FileId(10), 0, 1, Arc::new(1u64), 32);
+    c.insert_any(FileId(10), 64, 2, Arc::new(2u64), 32);
+    c.insert_any(FileId(20), 0, 1, Arc::new(3u64), 32);
+    assert!(c.get_any(FileId(10), 0, 1).is_some());
+    assert!(c.get_any(FileId(10), 64, 2).is_some());
+    assert!(c.get_any(FileId(20), 0, 1).is_some());
+
+    c.evict_all_of_file(FileId(10));
+    assert!(c.get_any(FileId(10), 0, 1).is_none());
+    assert!(c.get_any(FileId(10), 64, 2).is_none());
+    assert!(
+        c.get_any(FileId(20), 0, 1).is_some(),
+        "evict_all_of_file(10) must preserve FileId(20) entries"
     );
 }

@@ -199,6 +199,11 @@ impl BulkEncoderPool for ExecutorBulkPool<'_> {
 pub(crate) struct LsmStorage(Arc<LsmAuthority>);
 
 impl LsmStorage {
+    /// Underlying [`LsmAuthority`] handle for `rizzdb-seg` clean-run direct scans.
+    pub(crate) fn authority(&self) -> &Arc<LsmAuthority> {
+        &self.0
+    }
+
     /// The table.
     pub fn table(&self) -> TableId {
         self.0.table()
@@ -451,16 +456,6 @@ impl LsmStorage {
     /// Whether this table can accept direct-run bulk ingestion.
     pub(crate) fn can_bulk_load(&self) -> bool {
         self.0.can_bulk_load()
-    }
-
-    /// Returns clean non-overlapping format-2 runs covering `slots` at `ts` when eligible for
-    /// direct shredded/dictionary bulk index builds (`ADR-0049`).
-    pub(crate) fn clean_column_runs_at(
-        &self,
-        ts: Timestamp,
-        slots: &[usize],
-    ) -> Option<Vec<std::sync::Arc<rizzdb_lsm::RunHandle>>> {
-        self.0.clean_column_runs_at(ts, slots)
     }
 
     /// Streams `rows` into sorted deep-level `Tree::Rows` and primary-key `Tree::Index` runs at `load_ts`.

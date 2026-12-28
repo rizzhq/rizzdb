@@ -90,12 +90,12 @@ pub fn flush_delta_to_segment(
 ) -> Result<IndexSegmentRef> {
     let mut writer =
         BitmapSegmentWriter::create(vfs, file_id, positions)?.with_level_trees(as_base);
+    let max_ts = delta.max_ts;
     let min_ts = if as_base {
         Timestamp::ZERO
     } else {
-        delta.min_ts.unwrap_or(delta.max_ts)
+        delta.min_ts.unwrap_or(max_ts).min(max_ts)
     };
-    let max_ts = delta.max_ts;
     let lower_ts = prev_lower_ts.max(version_horizon).min(max_ts);
 
     for (p, pos) in delta.positions.iter().enumerate() {
@@ -175,17 +175,23 @@ pub fn merge_bitmap_segments(
     let mut writer =
         BitmapSegmentWriter::create(vfs, file_id, positions)?.with_level_trees(as_base);
 
-    // Compute output timestamps, lower bound, and live_ins / live_del.
+    let max_ts = deltas
+        .iter()
+        .map(|d| d.meta().max_ts)
+        .chain(base.map(|b| b.meta().max_ts))
+        .max()
+        .unwrap_or(Timestamp::ZERO);
     let min_ts = if as_base {
         Timestamp::ZERO
     } else {
-        deltas.first().map_or(Timestamp::ZERO, |d| d.meta().min_ts)
+        deltas
+            .iter()
+            .map(|d| d.meta().min_ts)
+            .filter(|&t| t != Timestamp::ZERO)
+            .min()
+            .unwrap_or(Timestamp::ZERO)
+            .min(max_ts)
     };
-    let max_ts = deltas
-        .last()
-        .map(|d| d.meta().max_ts)
-        .or_else(|| base.map(|b| b.meta().max_ts))
-        .unwrap_or(Timestamp::ZERO);
     let mut lower_ts = version_horizon;
     if let Some(b) = base {
         lower_ts = lower_ts.max(b.meta().lower_ts);

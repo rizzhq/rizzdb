@@ -15,6 +15,7 @@ rizzdb-index.workspace = true
 rizzdb-log.workspace = true
 rizzdb-lsm.workspace = true
 rizzdb-store.workspace = true
+rizzdb-seg.workspace = true
 roaring.workspace = true
 
 # Phase 29a (criterion 4): the loom models drive the loom switch (`rizzdb_sync::sync`), and the
@@ -34,6 +35,7 @@ testing = [
     "rizzdb-log/testing",
     "rizzdb-lsm/testing",
     "rizzdb-store/testing",
+    "rizzdb-seg/testing",
     "rizzdb-core/type-oracle",
 ]
 

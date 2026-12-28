@@ -723,10 +723,15 @@ impl<'e> Txn<'e> {
                 ops
             };
 
+            let seg_ops: Vec<(RowId, crate::seg_store::SegWriteOp<'_>)> = effective_ops
+                .iter()
+                .map(|&(rid, op)| (rid, op.as_seg_op()))
+                .collect();
+
             if !bm_ixs.is_empty() {
                 self.engine.bitmap_segments.prepare_table_with_preimages(
                     &bm_ixs,
-                    &effective_ops,
+                    &seg_ops,
                     &def,
                     &proj_cols,
                     &old_by_row,
@@ -734,7 +739,7 @@ impl<'e> Txn<'e> {
                 );
             }
             for (ix, snap) in &ready_fts {
-                self.engine.fts.prepare_index_with_snapshot(
+                crate::fts::prepare_index_with_snapshot(
                     ix,
                     snap,
                     &effective_ops,
@@ -745,7 +750,7 @@ impl<'e> Txn<'e> {
             if !fallback_fts.is_empty() {
                 self.engine.fts.prepare_table_with_preimages(
                     &fallback_fts,
-                    &effective_ops,
+                    &seg_ops,
                     &def,
                     &proj_cols,
                     &old_by_row,
@@ -755,7 +760,7 @@ impl<'e> Txn<'e> {
             if !jbm_ixs.is_empty() {
                 self.engine.json_bitmaps.prepare_table_with_preimages(
                     &jbm_ixs,
-                    &effective_ops,
+                    &seg_ops,
                     &def,
                     &proj_cols,
                     &old_by_row,
