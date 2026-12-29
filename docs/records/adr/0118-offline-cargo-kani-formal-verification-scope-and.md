@@ -3,7 +3,7 @@ id: ADR-0118
 title: "Offline cargo-kani formal verification scope and nightly CI gate"
 status: accepted
 created: 2026-12-27
-issues: [IS-52y6]
+issues: [IS-52y6, IS-9ara]
 ---
 
 # ADR-0118 — Offline cargo-kani formal verification scope and nightly CI gate
@@ -74,3 +74,29 @@ under `#[cfg(kani)]` across production RizzDB crates and enforced in `.github/wo
   `experimental/rizzlang/slab-cache/src/verify_kani.rs`
 - `refs/tigerbeetle/src/vsr/message_header.zig`
 - `refs/postgres/src/backend/access/heap/heapam_visibility.c`
+
+## Amendments
+
+### 2026-12-29, IS-9ara
+
+Expanded offline CBMC formal verification coverage and wired `rizzdb-lsm` and `rizzdb-server`
+into `scripts/check-kani.py` (enforced by `.github/workflows/nightly.yml` and `kani.yml`):
+
+- **`rizzdb-core` (`verify_kani.rs`):** Added proofs for order-preserving float/signed-integer key
+  codecs (`float32_bits`/`unfloat32_bits`, `float_bits`/`unfloat_bits`, ASC & DESC), NUL-escaped
+  prefix-free `Text` key encoding (`encode_text_bytes_into`), `Key::succ` (`succ_bytes_into`),
+  `KeyRange::{intersect, is_empty, contains, to_index_range}`, Gregorian calendar & `Date ->
+  TimestampMicros` bijection, and PostgreSQL OID / lossless-cast invariants.
+- **`rizzdb-lsm` (`verify_kani.rs`):** Added proofs for column bit-packing (`width_of`,
+  `packed_len`, `pack`, `unpack_one` across widths `0..=64`), `Zone::may_match` zero-false-negatives
+  for `Int64`, `F64`, and truncated/rounded `Text` zone maps, `ForHdr` parse/get overflow-freedom
+  & `put_for_u64` roundtrip, `Delta2`/`FloatXor` `zigzag` bijection & panic-free block decoding,
+  and safe-Rust LZ4 block decompression (`lz4::decompress_block_into`). Replaced heap-allocated
+  `String` errors on these low-level decode boundaries with zero-allocation `Copy` error enums
+  (`Lz4DecodeError`, `ForDecodeError`, `TsDecodeError`) so both production decoders and CBMC avoid
+  `core::fmt::num` formatting overhead.
+- **`rizzdb-server` (`verify_kani.rs`):** Added proofs for pre-auth PostgreSQL v3.0 startup
+  control classification (`classify_startup_control`), big-endian frame readers (`read_i16_opt`,
+  `read_i32_opt`), constant-time SCRAM proof comparison (`constant_time_eq`), strict Base64
+  decoding (`base64_decode_bytes`), and X.509 DER `signatureAlgorithm` OID parsing
+  (`x509_signature_algorithm_oid`).

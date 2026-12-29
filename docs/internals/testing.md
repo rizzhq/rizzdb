@@ -52,10 +52,13 @@ oracles alongside ordinary unit tests.
   multi-threaded `EngineInner` transactions over `SimVfs` to catch races, livelocks, and deadlocks.
 - **`cargo-kani` (`#[cfg(kani)]`, CBMC):** Bit-precise bounded model checking directly over
   production kernels (`rizzdb-wire` binary/filter/Roaring decoders & MVCC retention, `rizzdb-core`
-  `Value`/`ArrayVal` `Eq`/`Ord`/`Hash` axioms, `TrackedVec` reclaim & `SpeculativeGuard`,
+  `Value`/`ArrayVal` `Eq`/`Ord`/`Hash` axioms, order-preserving key codecs / `Key::succ` /
+  `KeyRange` / temporal / PG OID invariants, `TrackedVec` reclaim & `SpeculativeGuard`,
   unbounded `ArbitratorAccounting` conservation induction & `SlabSlotBitmap` pin/slot invariants,
-  `rizzdb-index` FTS WAND `u64::MAX`/BM25 monotonicity, `rizzdb-exec` window/LAG/LEAD/PreAggJoin
-  boundary math, `rizzdb-query` 4-state `GucStack`, and `rizzdb-log` manifest edit/format gates;
+  `rizzdb-lsm` column bit-packing, `Zone::may_match`, `ForHdr`, `Delta2`/`FloatXor`, and safe-Rust
+  LZ4 decompression, `rizzdb-index` FTS WAND `u64::MAX`/BM25 monotonicity, `rizzdb-exec`
+  window/LAG/LEAD/PreAggJoin boundary math, `rizzdb-query` 4-state `GucStack`, `rizzdb-log`
+  manifest edit/format gates, and `rizzdb-server` PG v3.0 wire readers & SCRAM/DER OID parsers;
   `ADR-0118`, `ADR-0121`, `ADR-0122`).
 - **`ASan` / `LSan` / `TSan` & `Miri`:** Nightly sanitizers for bounds/leak/race detection, plus
   `Miri` abstract-machine UB/aliasing checks over low-level allocator code (`memory/alloc.rs`).
@@ -138,12 +141,8 @@ scripts/check-scripts.py                      # required when scripts/ changes
 gh workflow run nightly.yml                   # hosted full Linux verification matrix
 
 # Offline CBMC formal verification (install once: `cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup`)
-cargo kani --target-dir target/kani -p rizzdb-wire
-cargo kani --target-dir target/kani-core -p rizzdb-core --no-default-features
-cargo kani --target-dir target/kani -p rizzdb-index
-cargo kani --target-dir target/kani -p rizzdb-exec
-cargo kani --target-dir target/kani -p rizzdb-query
-cargo kani --target-dir target/kani -p rizzdb-log
+scripts/check-kani.py --timeout 300             # all Kani crates with process-group cleanup
+scripts/check-kani.py --crates rizzdb-core,rizzdb-lsm,rizzdb-server
 
 # Reproducing failures (exact seed, storage/flush mode, memory, concurrency)
 RIZZDB_SEED=<seed> cargo nextest run <test_name>

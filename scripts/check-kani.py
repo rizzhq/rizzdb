@@ -27,9 +27,14 @@ SUITES: list[tuple[str, list[str]]] = [
         ["-p", "rizzdb-core", "--no-default-features", "--target-dir", "target/kani-core"],
     ),
     ("rizzdb-log", ["-p", "rizzdb-log", "--target-dir", "target/kani"]),
+    ("rizzdb-lsm", ["-p", "rizzdb-lsm", "--target-dir", "target/kani"]),
     ("rizzdb-exec", ["-p", "rizzdb-exec", "--target-dir", "target/kani"]),
     ("rizzdb-index", ["-p", "rizzdb-index", "--target-dir", "target/kani"]),
     ("rizzdb-query", ["-p", "rizzdb-query", "--target-dir", "target/kani"]),
+    (
+        "rizzdb-server",
+        ["-p", "rizzdb-server", "--no-default-features", "--target-dir", "target/kani-server"],
+    ),
 ]
 
 

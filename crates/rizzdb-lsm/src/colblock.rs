@@ -56,6 +56,14 @@ pub fn packed_len(count: usize, width: u8) -> usize {
 
 /// Appends `values` packed LSB-first at `width` bits each (padding bits 0).
 pub fn pack(values: impl IntoIterator<Item = u64>, width: u8, out: &mut Vec<u8>) {
+    pack_with(values, width, |b| out.push(b));
+}
+
+pub(crate) fn pack_with(
+    values: impl IntoIterator<Item = u64>,
+    width: u8,
+    mut emit: impl FnMut(u8),
+) {
     if width == 0 {
         return;
     }
@@ -70,13 +78,13 @@ pub fn pack(values: impl IntoIterator<Item = u64>, width: u8, out: &mut Vec<u8>)
         acc |= u128::from(v) << bits;
         bits += w;
         while bits >= 8 {
-            out.push((acc & 0xFF) as u8);
+            emit((acc & 0xFF) as u8);
             acc >>= 8;
             bits -= 8;
         }
     }
     if bits > 0 {
-        out.push((acc & 0xFF) as u8);
+        emit((acc & 0xFF) as u8);
     }
 }
 
@@ -557,10 +565,6 @@ impl Zone {
     /// Whether some non-NULL value of the slot could lie in `range` (no false negatives).
     pub fn may_match(&self, range: &ValueRange) -> bool {
         use std::cmp::Ordering;
-        use std::ops::Bound;
-        let Some(min) = &self.min else {
-            return false; // only NULLs: NULL never matches
-        };
         // The range has the column's type (`ValueRange::validate`), so physical values
         // compare as logical ones.
         let cmp = |z: &ZoneValue, v: &Value| -> Option<Ordering> {
@@ -579,14 +583,68 @@ impl Zone {
                 _ => None,
             }
         };
+        self.may_match_cmp(range.lower.as_ref(), range.upper.as_ref(), cmp)
+    }
+
+    /// `Int64` equivalent of [`Self::may_match`] (shared bound logic, zero `Value` drop glue).
+    #[cfg(kani)]
+    pub(crate) fn may_match_i64(
+        &self,
+        lower: std::ops::Bound<&i64>,
+        upper: std::ops::Bound<&i64>,
+    ) -> bool {
+        self.may_match_cmp(lower, upper, |z, v| match z {
+            ZoneValue::Int(a) => Some(a.cmp(v)),
+            _ => None,
+        })
+    }
+
+    /// `F64` equivalent of [`Self::may_match`] (shared bound logic, zero `Value` drop glue).
+    #[cfg(kani)]
+    pub(crate) fn may_match_f64(
+        &self,
+        lower: std::ops::Bound<&F64>,
+        upper: std::ops::Bound<&F64>,
+    ) -> bool {
+        self.may_match_cmp(lower, upper, |z, v| match z {
+            ZoneValue::Float(a) => Some(a.cmp(v)),
+            _ => None,
+        })
+    }
+
+    /// Byte-slice equivalent of [`Self::may_match`] for `Text` zones (shared bound logic, zero
+    /// `Value`/`Arc<str>` allocation).
+    #[cfg(kani)]
+    pub(crate) fn may_match_text_bytes(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+    ) -> bool {
+        self.may_match_cmp(lower, upper, |z, b| match z {
+            ZoneValue::Bytes(a) => Some((**a).cmp(b)),
+            _ => None,
+        })
+    }
+
+    fn may_match_cmp<T: ?Sized>(
+        &self,
+        lower: std::ops::Bound<&T>,
+        upper: std::ops::Bound<&T>,
+        cmp: impl Fn(&ZoneValue, &T) -> Option<std::cmp::Ordering>,
+    ) -> bool {
+        use std::cmp::Ordering;
+        use std::ops::Bound;
+        let Some(min) = &self.min else {
+            return false; // only NULLs: NULL never matches
+        };
         // Below the upper bound: min ≤ u (or < u).
-        let above = match &range.upper {
+        let above = match upper {
             Bound::Unbounded => true,
             Bound::Included(u) => cmp(min, u).is_none_or(|o| o != Ordering::Greater),
             Bound::Excluded(u) => cmp(min, u).is_none_or(|o| o == Ordering::Less),
         };
         // Above the lower bound: max ≥ l (or > l); an unbounded max always is.
-        let below = match (&range.lower, &self.max) {
+        let below = match (lower, &self.max) {
             (Bound::Unbounded, _) | (_, None) => true,
             (Bound::Included(l), Some(max)) => cmp(max, l).is_none_or(|o| o != Ordering::Less),
             (Bound::Excluded(l), Some(max)) => cmp(max, l).is_none_or(|o| o == Ordering::Greater),

@@ -17,6 +17,8 @@ mod datatype;
 mod decimal;
 mod pg_wire;
 mod temporal;
+#[cfg(kani)]
+pub(crate) use temporal::{civil_from_days, days_from_civil, days_in_month, is_leap};
 #[cfg(test)]
 mod tests;
 mod value_wire;

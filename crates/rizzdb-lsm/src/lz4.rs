@@ -163,17 +163,83 @@ fn emit_last_literals(lits: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(lits);
 }
 
+/// Typed zero-allocation decode error returned by [`decompress_block`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lz4DecodeError {
+    /// Expected uncompressed length exceeds `MAX_DECOMPRESSED_BYTES`.
+    UncompressedLenExceedsCap {
+        /// Requested uncompressed byte count.
+        len: usize,
+    },
+    /// Non-empty compressed input when `uncompressed_len == 0`.
+    TrailingBytesOnEmptyOutput,
+    /// Multi-byte length extension ended before a `< 255` terminator byte.
+    TruncatedLength,
+    /// Multi-byte length extension overflowed `usize`.
+    LengthOverflow,
+    /// Literal range end overflowed `usize`.
+    LiteralOverflow,
+    /// Input ended before all literal bytes could be read.
+    LiteralTruncated,
+    /// Literal bytes exceed `uncompressed_len`.
+    LiteralExceedsOutput,
+    /// Input ended before the 2-byte match offset.
+    OffsetTruncated,
+    /// Match offset is 0 or exceeds bytes already produced.
+    InvalidOffset {
+        /// Decoded backward offset.
+        offset: usize,
+        /// Bytes produced so far.
+        produced: usize,
+    },
+    /// Match copy would exceed `uncompressed_len`.
+    MatchExceedsOutput,
+    /// Decompressed byte count did not match `uncompressed_len`.
+    OutputLengthMismatch {
+        /// Bytes produced.
+        produced: usize,
+        /// Expected byte count.
+        expected: usize,
+    },
+}
+
+impl std::fmt::Display for Lz4DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::UncompressedLenExceedsCap { len } => {
+                write!(f, "lz4 uncompressed len {len} exceeds cap")
+            }
+            Self::TrailingBytesOnEmptyOutput => f.write_str("lz4 trailing bytes on empty output"),
+            Self::TruncatedLength => f.write_str("lz4 truncated length"),
+            Self::LengthOverflow => f.write_str("lz4 length overflow"),
+            Self::LiteralOverflow => f.write_str("lz4 literal overflow"),
+            Self::LiteralTruncated => f.write_str("lz4 literal truncated"),
+            Self::LiteralExceedsOutput => f.write_str("lz4 literal exceeds uncompressed length"),
+            Self::OffsetTruncated => f.write_str("lz4 offset truncated"),
+            Self::InvalidOffset { offset, produced } => {
+                write!(f, "lz4 invalid offset {offset} at out {produced}")
+            }
+            Self::MatchExceedsOutput => f.write_str("lz4 match exceeds uncompressed length"),
+            Self::OutputLengthMismatch { produced, expected } => {
+                write!(f, "lz4 produced {produced} bytes, expected {expected}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Lz4DecodeError {}
+
 #[inline]
-fn read_extra_len(src: &[u8], pos: &mut usize, base: usize) -> Result<usize, String> {
+fn read_extra_len(src: &[u8], pos: &mut usize, base: usize) -> Result<usize, Lz4DecodeError> {
     let mut total = base;
     loop {
         let Some(&b) = src.get(*pos) else {
-            return Err("lz4 truncated length".to_owned());
+            return Err(Lz4DecodeError::TruncatedLength);
         };
         *pos += 1;
         total = total
             .checked_add(usize::from(b))
-            .ok_or_else(|| "lz4 length overflow".to_owned())?;
+            .ok_or(Lz4DecodeError::LengthOverflow)?;
         if b != 255 {
             return Ok(total);
         }
@@ -185,94 +251,194 @@ fn read_extra_len(src: &[u8], pos: &mut usize, base: usize) -> Result<usize, Str
 ///
 /// # Errors
 ///
-/// Returns an error string if the input is truncated, contains invalid offsets, overflows
+/// Returns [`Lz4DecodeError`] if the input is truncated, contains invalid offsets, overflows
 /// `uncompressed_len`, or does not produce exactly `uncompressed_len` bytes.
 pub fn decompress_block(
     src: &[u8],
     uncompressed_len: usize,
     out: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), Lz4DecodeError> {
     if uncompressed_len > MAX_DECOMPRESSED_BYTES {
-        return Err(format!(
-            "lz4 uncompressed len {uncompressed_len} exceeds cap"
-        ));
+        return Err(Lz4DecodeError::UncompressedLenExceedsCap {
+            len: uncompressed_len,
+        });
     }
     out.clear();
     if uncompressed_len == 0 {
         return if src.is_empty() {
             Ok(())
         } else {
-            Err("lz4 trailing bytes on empty output".to_owned())
+            Err(Lz4DecodeError::TrailingBytesOnEmptyOutput)
         };
     }
-    if out.capacity() < uncompressed_len {
-        out.reserve((uncompressed_len - out.len()).min(MAX_DECOMPRESSED_BYTES));
+    out.resize(uncompressed_len.min(MAX_DECOMPRESSED_BYTES), 0);
+    if let Err(err) = decompress_block_into(src, out) {
+        out.clear();
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Zero-allocation core of [`decompress_block`]: decompresses `src` into fixed output slice `out`
+/// (`out.len()` is the exact expected uncompressed length). Total on arbitrary corrupted bytes.
+pub(crate) fn decompress_block_into(src: &[u8], out: &mut [u8]) -> Result<(), Lz4DecodeError> {
+    let uncompressed_len = out.len();
+    if uncompressed_len == 0 {
+        return if src.is_empty() {
+            Ok(())
+        } else {
+            Err(Lz4DecodeError::TrailingBytesOnEmptyOutput)
+        };
     }
     let mut pos = 0usize;
+    let mut dst = 0usize;
     let n = src.len();
     while pos < n {
-        let token = src[pos];
-        pos += 1;
-
-        let mut lit_len = usize::from(token >> 4);
-        if lit_len == 15 {
-            lit_len = read_extra_len(src, &mut pos, 15)?;
-        }
-        let lit_end = pos
-            .checked_add(lit_len)
-            .ok_or_else(|| "lz4 literal overflow".to_owned())?;
-        if lit_end > n {
-            return Err("lz4 literal truncated".to_owned());
-        }
-        if out.len() + lit_len > uncompressed_len {
-            return Err("lz4 literal exceeds uncompressed length".to_owned());
-        }
-        out.extend_from_slice(&src[pos..lit_end]);
-        pos = lit_end;
-
-        if pos == n {
+        if !decompress_one_sequence(src, &mut pos, out, &mut dst)? {
             break;
         }
-        if pos + 2 > n {
-            return Err("lz4 offset truncated".to_owned());
-        }
-        let offset = usize::from(u16::from_le_bytes([src[pos], src[pos + 1]]));
-        pos += 2;
-        if offset == 0 || offset > out.len() {
-            return Err(format!("lz4 invalid offset {offset} at out {}", out.len()));
-        }
+    }
+    if dst != uncompressed_len {
+        return Err(Lz4DecodeError::OutputLengthMismatch {
+            produced: dst,
+            expected: uncompressed_len,
+        });
+    }
+    Ok(())
+}
 
-        let mut match_len = usize::from(token & 0x0F) + MIN_MATCH;
-        if (token & 0x0F) == 15 {
-            match_len = read_extra_len(src, &mut pos, match_len)?;
-        }
-        if out.len() + match_len > uncompressed_len {
-            return Err("lz4 match exceeds uncompressed length".to_owned());
-        }
+/// Decodes one LZ4 sequence (token, literals, optional match) from `src[*pos..]` into
+/// `out[*dst..]`. Returns `Ok(false)` when input ended cleanly after literals, `Ok(true)` if more
+/// sequences may follow.
+pub(crate) fn decompress_one_sequence(
+    src: &[u8],
+    pos: &mut usize,
+    out: &mut [u8],
+    dst: &mut usize,
+) -> Result<bool, Lz4DecodeError> {
+    let n = src.len();
+    let uncompressed_len = out.len();
+    let token = src[*pos];
+    *pos += 1;
 
-        let match_start = out.len() - offset;
+    let mut lit_len = usize::from(token >> 4);
+    if lit_len == 15 {
+        lit_len = read_extra_len(src, pos, 15)?;
+    }
+    let lit_end = pos
+        .checked_add(lit_len)
+        .ok_or(Lz4DecodeError::LiteralOverflow)?;
+    if lit_end > n {
+        return Err(Lz4DecodeError::LiteralTruncated);
+    }
+    if lit_len > uncompressed_len - *dst {
+        return Err(Lz4DecodeError::LiteralExceedsOutput);
+    }
+    copy_slice(&mut out[*dst..*dst + lit_len], &src[*pos..lit_end]);
+    *dst += lit_len;
+    *pos = lit_end;
+
+    if *pos == n {
+        return Ok(false);
+    }
+    if *pos + 2 > n {
+        return Err(Lz4DecodeError::OffsetTruncated);
+    }
+    let offset = usize::from(u16::from_le_bytes([src[*pos], src[*pos + 1]]));
+    *pos += 2;
+    if offset == 0 || offset > *dst {
+        return Err(Lz4DecodeError::InvalidOffset {
+            offset,
+            produced: *dst,
+        });
+    }
+
+    let mut match_len = usize::from(token & 0x0F) + MIN_MATCH;
+    if (token & 0x0F) == 15 {
+        match_len = read_extra_len(src, pos, match_len)?;
+    }
+    if match_len > uncompressed_len - *dst {
+        return Err(Lz4DecodeError::MatchExceedsOutput);
+    }
+
+    #[cfg(kani)]
+    {
+        assert!(match_len <= 8);
+        let d = *dst;
+        if match_len > 0 {
+            out[d] = out[d - offset];
+        }
+        if match_len > 1 {
+            out[d + 1] = out[d + 1 - offset];
+        }
+        if match_len > 2 {
+            out[d + 2] = out[d + 2 - offset];
+        }
+        if match_len > 3 {
+            out[d + 3] = out[d + 3 - offset];
+        }
+        if match_len > 4 {
+            out[d + 4] = out[d + 4 - offset];
+        }
+        if match_len > 5 {
+            out[d + 5] = out[d + 5 - offset];
+        }
+        if match_len > 6 {
+            out[d + 6] = out[d + 6 - offset];
+        }
+        if match_len > 7 {
+            out[d + 7] = out[d + 7 - offset];
+        }
+        *dst = d + match_len;
+    }
+    #[cfg(not(kani))]
+    {
+        let match_start = *dst - offset;
         if offset >= match_len {
-            out.extend_from_within(match_start..match_start + match_len);
+            out.copy_within(match_start..match_start + match_len, *dst);
+            *dst += match_len;
         } else {
             // Overlapping RLE-style copy (e.g. offset == 1 repeating one byte).
             let mut rem = match_len;
             let mut cur_offset = offset;
             while rem > 0 {
                 let take = rem.min(cur_offset);
-                let start = out.len() - cur_offset;
-                out.extend_from_within(start..start + take);
+                let start = *dst - cur_offset;
+                out.copy_within(start..start + take, *dst);
+                *dst += take;
                 rem -= take;
                 cur_offset += take;
             }
         }
     }
-    if out.len() != uncompressed_len {
-        return Err(format!(
-            "lz4 produced {} bytes, expected {uncompressed_len}",
-            out.len()
-        ));
+    Ok(true)
+}
+
+#[inline]
+fn copy_slice(dst: &mut [u8], src: &[u8]) {
+    #[cfg(kani)]
+    {
+        assert!(src.len() <= 5);
+        if !src.is_empty() {
+            dst[0] = src[0];
+        }
+        if src.len() > 1 {
+            dst[1] = src[1];
+        }
+        if src.len() > 2 {
+            dst[2] = src[2];
+        }
+        if src.len() > 3 {
+            dst[3] = src[3];
+        }
+        if src.len() > 4 {
+            dst[4] = src[4];
+        }
     }
-    Ok(())
+    #[cfg(not(kani))]
+    {
+        dst.copy_from_slice(src);
+    }
 }
 
 #[cfg(test)]

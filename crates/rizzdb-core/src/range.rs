@@ -356,57 +356,15 @@ impl KeyRange {
     /// The intersection of `self` and `other`. If the two ranges do not overlap, the returned
     /// range satisfies [`Self::is_empty`].
     pub fn intersect(&self, other: &Self) -> Self {
-        let lower = match (&self.lower, &other.lower) {
-            (Bound::Unbounded, b) | (b, Bound::Unbounded) => b.clone(),
-            (Bound::Included(a), Bound::Included(b)) => Bound::Included(a.max(b).clone()),
-            (Bound::Excluded(a), Bound::Excluded(b)) => Bound::Excluded(a.max(b).clone()),
-            (Bound::Included(a), Bound::Excluded(b)) => {
-                if a > b {
-                    Bound::Included(a.clone())
-                } else {
-                    Bound::Excluded(b.clone())
-                }
-            }
-            (Bound::Excluded(a), Bound::Included(b)) => {
-                if b > a {
-                    Bound::Included(b.clone())
-                } else {
-                    Bound::Excluded(a.clone())
-                }
-            }
-        };
-        let upper = match (&self.upper, &other.upper) {
-            (Bound::Unbounded, b) | (b, Bound::Unbounded) => b.clone(),
-            (Bound::Included(a), Bound::Included(b)) => Bound::Included(a.min(b).clone()),
-            (Bound::Excluded(a), Bound::Excluded(b)) => Bound::Excluded(a.min(b).clone()),
-            (Bound::Included(a), Bound::Excluded(b)) => {
-                if a < b {
-                    Bound::Included(a.clone())
-                } else {
-                    Bound::Excluded(b.clone())
-                }
-            }
-            (Bound::Excluded(a), Bound::Included(b)) => {
-                if b < a {
-                    Bound::Included(b.clone())
-                } else {
-                    Bound::Excluded(a.clone())
-                }
-            }
-        };
+        let (lower, upper) =
+            intersect_bounds((&self.lower, &self.upper), (&other.lower, &other.upper));
         Self { lower, upper }
     }
 
     /// Whether no key can be in the range: lower above upper, or equal bounds with an excluded
     /// side. Checked before any `BTreeMap::range` call, which panics on such bounds.
     pub fn is_empty(&self) -> bool {
-        match (&self.lower, &self.upper) {
-            (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
-            (Bound::Included(l), Bound::Included(u)) => l > u,
-            (Bound::Included(l) | Bound::Excluded(l), Bound::Included(u) | Bound::Excluded(u)) => {
-                l >= u
-            }
-        }
+        is_empty_bounds(&self.lower, &self.upper)
     }
 
     /// Translates a primary-key [`KeyRange`] (over prefix-free encoded PKs) into the equivalent
@@ -418,44 +376,112 @@ impl KeyRange {
     /// - `Lower::Included(k)` and `Upper::Excluded(k)` remain unchanged.
     #[must_use]
     pub fn to_index_range(&self) -> Self {
-        if self.is_empty() {
-            return self.clone();
-        }
-        let lower = match &self.lower {
-            Bound::Unbounded => Bound::Unbounded,
-            Bound::Included(k) => Bound::Included(k.clone()),
-            Bound::Excluded(k) => match k.succ() {
-                Some(s) => Bound::Included(s),
-                None => return Self::empty(k.clone()),
-            },
-        };
-        let upper = match &self.upper {
-            Bound::Unbounded => Bound::Unbounded,
-            Bound::Excluded(k) => Bound::Excluded(k.clone()),
-            Bound::Included(k) => k.succ().map_or(Bound::Unbounded, Bound::Excluded),
-        };
+        let (lower, upper) = to_index_bounds(&self.lower, &self.upper, Key::succ);
         Self { lower, upper }
     }
 
     /// Whether `key` is in the range.
     pub fn contains(&self, key: &Key) -> bool {
-        let above = match &self.lower {
-            Bound::Unbounded => true,
-            Bound::Included(l) => key >= l,
-            Bound::Excluded(l) => key > l,
-        };
-        let below = match &self.upper {
-            Bound::Unbounded => true,
-            Bound::Included(u) => key <= u,
-            Bound::Excluded(u) => key < u,
-        };
-        above && below
+        contains_bounds(&self.lower, &self.upper, key)
     }
 
     /// The bounds as a `BTreeMap::range` argument. Only valid for a non-empty range.
     pub fn bounds(&self) -> (Bound<&Key>, Bound<&Key>) {
         (self.lower.as_ref(), self.upper.as_ref())
     }
+}
+
+pub(crate) fn intersect_bounds<T: Ord + Clone>(
+    a: (&Bound<T>, &Bound<T>),
+    b: (&Bound<T>, &Bound<T>),
+) -> (Bound<T>, Bound<T>) {
+    let lower = match (a.0, b.0) {
+        (Bound::Unbounded, x) | (x, Bound::Unbounded) => x.clone(),
+        (Bound::Included(x), Bound::Included(y)) => Bound::Included(x.max(y).clone()),
+        (Bound::Excluded(x), Bound::Excluded(y)) => Bound::Excluded(x.max(y).clone()),
+        (Bound::Included(x), Bound::Excluded(y)) => {
+            if x > y {
+                Bound::Included(x.clone())
+            } else {
+                Bound::Excluded(y.clone())
+            }
+        }
+        (Bound::Excluded(x), Bound::Included(y)) => {
+            if y > x {
+                Bound::Included(y.clone())
+            } else {
+                Bound::Excluded(x.clone())
+            }
+        }
+    };
+    let upper = match (a.1, b.1) {
+        (Bound::Unbounded, x) | (x, Bound::Unbounded) => x.clone(),
+        (Bound::Included(x), Bound::Included(y)) => Bound::Included(x.min(y).clone()),
+        (Bound::Excluded(x), Bound::Excluded(y)) => Bound::Excluded(x.min(y).clone()),
+        (Bound::Included(x), Bound::Excluded(y)) => {
+            if x < y {
+                Bound::Included(x.clone())
+            } else {
+                Bound::Excluded(y.clone())
+            }
+        }
+        (Bound::Excluded(x), Bound::Included(y)) => {
+            if y < x {
+                Bound::Included(y.clone())
+            } else {
+                Bound::Excluded(x.clone())
+            }
+        }
+    };
+    (lower, upper)
+}
+
+pub(crate) fn is_empty_bounds<T: Ord>(lower: &Bound<T>, upper: &Bound<T>) -> bool {
+    match (lower, upper) {
+        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
+        (Bound::Included(l), Bound::Included(u)) => l > u,
+        (Bound::Included(l) | Bound::Excluded(l), Bound::Included(u) | Bound::Excluded(u)) => {
+            l >= u
+        }
+    }
+}
+
+pub(crate) fn to_index_bounds<T: Ord + Clone>(
+    lower: &Bound<T>,
+    upper: &Bound<T>,
+    succ: impl Fn(&T) -> Option<T>,
+) -> (Bound<T>, Bound<T>) {
+    if is_empty_bounds(lower, upper) {
+        return (lower.clone(), upper.clone());
+    }
+    let out_lower = match lower {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(k) => Bound::Included(k.clone()),
+        Bound::Excluded(k) => match succ(k) {
+            Some(s) => Bound::Included(s),
+            None => return (Bound::Excluded(k.clone()), Bound::Excluded(k.clone())),
+        },
+    };
+    let out_upper = match upper {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Excluded(k) => Bound::Excluded(k.clone()),
+        Bound::Included(k) => succ(k).map_or(Bound::Unbounded, Bound::Excluded),
+    };
+    (out_lower, out_upper)
+}
+
+pub(crate) fn contains_bounds<T: Ord>(lower: &Bound<T>, upper: &Bound<T>, key: &T) -> bool {
+    let above = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(l) => key >= l,
+        Bound::Excluded(l) => key > l,
+    };
+    let below = match upper {
+        Bound::Unbounded => true,
+        Bound::Included(u) => key <= u,
+        Bound::Excluded(u) => key < u,
+    };
+    above && below
 }
 
 /// A range of ordered-index entries (ADR-0029): a [`KeyRange`] of entry bytes, built by

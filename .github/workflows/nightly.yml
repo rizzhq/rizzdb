@@ -499,5 +499,5 @@ jobs:
           if [ ! -x "${HOME}/.kani/kani-${KANI_VERSION}/toolchain/bin/rustc" ]; then
             cargo kani setup
           fi
-      - name: Run Kani proofs (all 6 crates via scripts/check-kani.py)
+      - name: Run Kani proofs (scripts/check-kani.py)
         run: python3 scripts/check-kani.py --timeout 300

@@ -28,6 +28,8 @@ pub mod run;
 pub mod scan_stats;
 pub mod slab_cache;
 mod sum;
+#[cfg(kani)]
+mod verify_kani;
 pub mod version;
 
 pub use bloom::{BloomFilter, key_hash};

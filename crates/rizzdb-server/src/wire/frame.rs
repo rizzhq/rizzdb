@@ -64,32 +64,45 @@ pub(crate) mod decode {
     }
     const _: () = assert!(size_of::<PgBinaryIntervalWire>() == 16);
 
-    /// Parses the body (everything after the 4-byte length prefix) of a startup/SSL/GSS/Cancel
-    /// packet. Shared between the non-blocking pre-auth reactor and blocking/TLS post-upgrade reads
-    /// (`ADR-0110`).
-    pub(crate) fn parse_startup_packet_body(rest: &[u8]) -> StartupPacket {
-        let Ok((code_raw, after_code)) = BeI32::ref_from_prefix(rest) else {
-            return StartupPacket::Closed;
+    /// Classifies fixed-format PostgreSQL pre-auth control frames (`SSLRequest`, `GSSENCRequest`,
+    /// `CancelRequest`, truncated `<4B`, or unsupported protocol code). Returns `None` when `rest`
+    /// begins with `PG_PROTOCOL_V3` and should proceed to parameter parsing.
+    pub(crate) fn classify_startup_control(rest: &[u8]) -> Option<StartupPacket> {
+        let Ok((code_raw, _)) = BeI32::ref_from_prefix(rest) else {
+            return Some(StartupPacket::Closed);
         };
         let code = code_raw.get();
         if code == PG_SSL_REQUEST {
-            return StartupPacket::SslRequest;
+            return Some(StartupPacket::SslRequest);
         }
         if code == PG_GSSENC_REQUEST {
-            return StartupPacket::GssEncRequest;
+            return Some(StartupPacket::GssEncRequest);
         }
         if code == PG_CANCEL_REQUEST {
-            return match PgCancelBodyWire::ref_from_prefix(rest) {
+            return Some(match PgCancelBodyWire::ref_from_prefix(rest) {
                 Ok((cancel, _)) => StartupPacket::CancelRequest {
                     pid: cancel.pid.get(),
                     secret_key: cancel.secret_key.get(),
                 },
                 Err(_) => StartupPacket::Closed,
-            };
+            });
         }
         if code != PG_PROTOCOL_V3 {
-            return StartupPacket::Closed;
+            return Some(StartupPacket::Closed);
         }
+        None
+    }
+
+    /// Parses the body (everything after the 4-byte length prefix) of a startup/SSL/GSS/Cancel
+    /// packet. Shared between the non-blocking pre-auth reactor and blocking/TLS post-upgrade reads
+    /// (`ADR-0110`).
+    pub(crate) fn parse_startup_packet_body(rest: &[u8]) -> StartupPacket {
+        if let Some(pkt) = classify_startup_control(rest) {
+            return pkt;
+        }
+        let Ok((_, after_code)) = BeI32::ref_from_prefix(rest) else {
+            return StartupPacket::Closed;
+        };
         let mut params = Vec::new();
         let mut cursor = after_code;
         while let Some(&first) = cursor.first() {
@@ -163,34 +176,36 @@ pub(crate) mod decode {
         Ok(s)
     }
 
+    /// Reads a big-endian `i16` starting at `offset` without panicking or allocating.
+    pub(crate) fn read_i16_opt(buf: &[u8], offset: &mut usize) -> Option<i16> {
+        let end = offset.checked_add(2)?;
+        let slice = buf.get(*offset..end)?;
+        let val = BeI16::ref_from_bytes(slice).ok()?;
+        *offset = end;
+        Some(val.get())
+    }
+
     /// Reads a big-endian `i16` starting at `offset` without panicking.
     pub(crate) fn read_i16(buf: &[u8], offset: &mut usize) -> Result<i16> {
-        let end = offset.checked_add(2).ok_or_else(|| Error::InvalidQuery {
+        read_i16_opt(buf, offset).ok_or_else(|| Error::InvalidQuery {
             message: "truncated wire i16".to_owned(),
-        })?;
-        let slice = buf.get(*offset..end).ok_or_else(|| Error::InvalidQuery {
-            message: "truncated wire i16".to_owned(),
-        })?;
-        let val = BeI16::ref_from_bytes(slice).map_err(|_| Error::InvalidQuery {
-            message: "truncated wire i16".to_owned(),
-        })?;
+        })
+    }
+
+    /// Reads a big-endian `i32` starting at `offset` without panicking or allocating.
+    pub(crate) fn read_i32_opt(buf: &[u8], offset: &mut usize) -> Option<i32> {
+        let end = offset.checked_add(4)?;
+        let slice = buf.get(*offset..end)?;
+        let val = BeI32::ref_from_bytes(slice).ok()?;
         *offset = end;
-        Ok(val.get())
+        Some(val.get())
     }
 
     /// Reads a big-endian `i32` starting at `offset` without panicking.
     pub(crate) fn read_i32(buf: &[u8], offset: &mut usize) -> Result<i32> {
-        let end = offset.checked_add(4).ok_or_else(|| Error::InvalidQuery {
+        read_i32_opt(buf, offset).ok_or_else(|| Error::InvalidQuery {
             message: "truncated wire i32".to_owned(),
-        })?;
-        let slice = buf.get(*offset..end).ok_or_else(|| Error::InvalidQuery {
-            message: "truncated wire i32".to_owned(),
-        })?;
-        let val = BeI32::ref_from_bytes(slice).map_err(|_| Error::InvalidQuery {
-            message: "truncated wire i32".to_owned(),
-        })?;
-        *offset = end;
-        Ok(val.get())
+        })
     }
 
     /// Decodes a bound parameter from PostgreSQL text (`format == 0`) or binary (`format == 1`)
@@ -294,6 +309,8 @@ pub(crate) mod decode {
     }
 }
 
+#[cfg(kani)]
+pub(crate) use decode::{classify_startup_control, read_i16_opt, read_i32_opt};
 pub(crate) use decode::{decode_param, parse_startup_packet_body, read_cstr, read_i16, read_i32};
 
 /// Reads the next startup packet, waiting via `poll_readable` and capping pre-auth payload

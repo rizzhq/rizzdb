@@ -179,16 +179,23 @@ mod ts_codecs;
 #[cfg(test)]
 pub use analyze::candidate_lengths;
 pub use analyze::{encode_slot, encode_slot_blob_mixed};
+#[cfg(not(kani))]
+use for_pack::ForHdr;
+#[cfg(kani)]
+pub(crate) use for_pack::{ForHdr, put_for_u64_with};
 pub use for_pack::{PackedU64, put_for_u64};
 pub use fused::FusedCheck;
+use ts_codecs::block_slice;
+use ts_codecs::{DELTA2_BLOCK, FLOAT_XOR_BLOCK, decode_delta2_block, decode_float_xor_block};
+#[cfg(kani)]
+pub(crate) use ts_codecs::{
+    decode_delta2_block_typed, decode_float_xor_block_typed, zigzag_decode, zigzag_encode,
+};
 
-use for_pack::{ForHdr, bias, bit, body_of, unbias, unpack_block};
+use for_pack::{bias, bit, body_of, unbias, unpack_block};
 use fused::{
     FOR_BLOCK, check_bitmap_padding, check_text_bytes, for_each_offset, i64_ok, i64_value,
     plain_ends, rle_run_of, slice_at, slice_lt, text_value,
-};
-use ts_codecs::{
-    DELTA2_BLOCK, FLOAT_XOR_BLOCK, block_slice, decode_delta2_block, decode_float_xor_block,
 };
 
 /// Wrapper around `Arc<dyn BlobReader>` implementing `Debug` so `ValueChunk` keeps `#[derive(Debug)]`.

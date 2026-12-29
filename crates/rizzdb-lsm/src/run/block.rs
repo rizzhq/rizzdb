@@ -1280,7 +1280,8 @@ fn unpack_v3_payload<'a>(
             return Err("compressed block truncated".to_owned());
         }
         let raw_len = u32_at(bytes, body - 8) as usize;
-        crate::lz4::decompress_block(&bytes[..body - 8], raw_len, lz4_buf)?;
+        crate::lz4::decompress_block(&bytes[..body - 8], raw_len, lz4_buf)
+            .map_err(|e| e.to_string())?;
         Ok((lz4_buf.as_slice(), count))
     } else {
         Ok((&bytes[..body - 4], count))

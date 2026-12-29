@@ -519,6 +519,14 @@ impl Key {
     pub fn succ(&self) -> Option<Key> {
         let b = self.bytes();
         let keep = b.iter().rposition(|&b| b != 0xFF)?;
+        if keep < Self::INLINE {
+            let mut inline = [0u8; Self::INLINE];
+            let len = succ_bytes_into(b, &mut inline)?;
+            return Some(Key(Repr::Inline {
+                len: u8::try_from(len).expect("an inline length"),
+                bytes: inline,
+            }));
+        }
         let mut out = b[..=keep].to_vec();
         out[keep] += 1;
         Some(Key::new(&out))
@@ -655,6 +663,66 @@ const SIGN16: u16 = 1 << 15;
 /// The sign-bit flip of the `I32` / `F32` encoding.
 const SIGN32: u32 = 1 << 31;
 
+/// Writes the shortest byte successor of `b` into `out` (`out.len() >= b.len()`) and returns its
+/// length, or `None` if `b` is empty or all `0xFF`.
+pub(crate) fn succ_bytes_into(b: &[u8], out: &mut [u8]) -> Option<usize> {
+    let keep = b.iter().rposition(|&x| x != 0xFF)?;
+    out[..=keep].copy_from_slice(&b[..=keep]);
+    out[keep] += 1;
+    Some(keep + 1)
+}
+
+/// Appends the prefix-free, order-preserving NUL-escaped encoding of raw `bytes` (each `0x00`
+/// becomes `0x00 0xFF`, terminated by `0x00 0x00`; `ADR-0025`) into `out` (`out.len() >= 2*bytes.len() + 2`),
+/// returning the written byte count.
+#[cfg(kani)]
+pub(crate) fn encode_text_bytes_into(bytes: &[u8], out: &mut [u8]) -> usize {
+    let mut len = 0usize;
+    push_text_bytes_with(bytes, |chunk| {
+        let mut i = 0;
+        while i < chunk.len() {
+            out[len] = chunk[i];
+            len += 1;
+            i += 1;
+        }
+    });
+    len
+}
+
+#[inline]
+fn find_nul(bytes: &[u8]) -> Option<usize> {
+    #[cfg(kani)]
+    {
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    #[cfg(not(kani))]
+    {
+        bytes.iter().position(|&b| b == 0)
+    }
+}
+
+fn push_text_bytes_with(mut rest: &[u8], mut push_slice: impl FnMut(&[u8])) {
+    // Runs between NULs whole, each NUL followed by its escape.
+    while let Some(at) = find_nul(rest) {
+        push_slice(&rest[..=at]);
+        push_slice(&[ESCAPE]);
+        rest = &rest[at + 1..];
+    }
+    push_slice(rest);
+    push_slice(&[0, TERMINATOR]);
+}
+
+fn push_text_bytes(out: &mut KeyBuf, rest: &[u8]) {
+    push_text_bytes_with(rest, |chunk| out.extend_from_slice(chunk));
+}
+
 /// Appends the encoding of one key component of type `t`.
 ///
 /// # Panics
@@ -675,17 +743,7 @@ fn push_component(out: &mut KeyBuf, t: DataType, v: &Value) {
             out.extend_from_slice(&(u128::from_ne_bytes(n.to_ne_bytes()) ^ SIGN128).to_be_bytes());
         }
         Physical::Bool(b) => out.push(u8::from(b)),
-        Physical::Text(s) => {
-            // Runs between NULs whole, each NUL followed by its escape.
-            let mut rest = s.as_bytes();
-            while let Some(at) = rest.iter().position(|&b| b == 0) {
-                out.extend_from_slice(&rest[..=at]);
-                out.push(ESCAPE);
-                rest = &rest[at + 1..];
-            }
-            out.extend_from_slice(rest);
-            out.extend_from_slice(&[0, TERMINATOR]);
-        }
+        Physical::Text(s) => push_text_bytes(out, s.as_bytes()),
         Physical::Null
         | Physical::F32(_)
         | Physical::F64(_)
@@ -737,7 +795,7 @@ fn push_index_tuple(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) -> 
 
 /// The order-preserving bits of a canonical `f32`: the sign bit flipped for a non-negative
 /// value, every bit flipped for a negative one.
-fn float32_bits(f: f32) -> u32 {
+pub(crate) fn float32_bits(f: f32) -> u32 {
     let bits = f.to_bits();
     if bits & SIGN32 == 0 {
         bits ^ SIGN32
@@ -746,11 +804,30 @@ fn float32_bits(f: f32) -> u32 {
     }
 }
 
+/// Inverse of [`float32_bits`], rejecting non-canonical encodings (`-0.0`, non-canonical NaN).
+pub(crate) fn unfloat32_bits(enc: u32) -> Option<crate::value::F32> {
+    let bits = if enc & SIGN32 == 0 {
+        !enc
+    } else {
+        enc ^ SIGN32
+    };
+    let f = crate::value::F32::new(f32::from_bits(bits));
+    (f.get().to_bits() == bits).then_some(f)
+}
+
 /// The order-preserving bits of a canonical float: the sign bit flipped for a non-negative
 /// value, every bit flipped for a negative one.
-fn float_bits(f: f64) -> u64 {
+pub(crate) fn float_bits(f: f64) -> u64 {
     let bits = f.to_bits();
     if bits & SIGN == 0 { bits ^ SIGN } else { !bits }
+}
+
+/// Inverse of [`float_bits`], rejecting non-canonical encodings (`-0.0`, non-canonical NaN).
+pub(crate) fn unfloat_bits(enc: u64) -> Option<crate::value::F64> {
+    let bits = if enc & SIGN == 0 { !enc } else { enc ^ SIGN };
+    let f = crate::value::F64::new(f64::from_bits(bits));
+    // Canonical only (one NaN, no -0.0): a round trip must give the same bytes.
+    (f.get().to_bits() == bits).then_some(f)
 }
 
 /// Decodes one component of ordered-index column `c` from the front of `bytes`.
@@ -770,27 +847,14 @@ fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])
         let (head, rest) = bytes.split_first_chunk::<4>()?;
         let raw_enc = u32::from_be_bytes(*head);
         let enc = if c.desc { !raw_enc } else { raw_enc };
-        let bits = if enc & SIGN32 == 0 {
-            !enc
-        } else {
-            enc ^ SIGN32
-        };
-        let f = crate::value::F32::new(f32::from_bits(bits));
-        if f.get().to_bits() != bits {
-            return None;
-        }
+        let f = unfloat32_bits(enc)?;
         return Some((Value::from_physical(c.data_type, Physical::F32(f)), rest));
     }
     if c.data_type.physical() == PhysicalType::F64 {
         let (head, rest) = bytes.split_first_chunk::<8>()?;
         let raw_enc = u64::from_be_bytes(*head);
         let enc = if c.desc { !raw_enc } else { raw_enc };
-        let bits = if enc & SIGN == 0 { !enc } else { enc ^ SIGN };
-        let f = crate::value::F64::new(f64::from_bits(bits));
-        // Canonical only (one NaN, no -0.0): a round trip must give the same bytes.
-        if f.get().to_bits() != bits {
-            return None;
-        }
+        let f = unfloat_bits(enc)?;
         return Some((Value::from_physical(c.data_type, Physical::F64(f)), rest));
     }
     if let DataType::Array(elem) = c.data_type {

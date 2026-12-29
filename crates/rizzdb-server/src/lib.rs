@@ -14,6 +14,8 @@ mod reactor;
 mod scram;
 mod session_pool;
 mod system;
+#[cfg(kani)]
+mod verify_kani;
 mod wire;
 
 pub use pressure::{

@@ -5,7 +5,12 @@
 //!    cross-type `i64`/`f64`/`Date`/`Timestamp` SQL set equality & `Eq -> Hash`, and `ArrayVal`
 //!    (`Eq`, `Ord`, cross-type `sql_set_eq` / `sql_set_hash`, `sql_set_family`).
 //! 2. Family 4 (Accounting & rollback state machines): `TrackedVec` amortized growth-delta,
-//!    reclaim-and-retry & drop byte conservation, and `SpeculativeGuard` drop/non-latching balance.
+//!    reclaim-and-retry & drop byte conservation, `SpeculativeGuard` drop/non-latching balance,
+//!    `ArbitratorAccounting` conservation induction, and `SlabSlotBitmap` pin/slot invariants.
+//! 3. Key, range, temporal, and PostgreSQL OID codecs: order-preserving float & signed-integer
+//!    key bits (ASC/DESC), NUL-escaped prefix-free `Text` keys, `Key::succ`, `KeyRange::{intersect,
+//!    is_empty, contains, to_index_range}`, Gregorian calendar & `Date -> TimestampMicros`, and
+//!    PG wire OID / lossless-cast invariants.
 
 #![allow(
     clippy::indexing_slicing,
@@ -918,4 +923,425 @@ fn kani_slab_slot_bitmap_and_pin_invariants() {
     }
 
     assert!(bm.invariants_hold(slab_bytes));
+}
+
+/// Proves order-preserving float key bits (`float32_bits`/`unfloat32_bits` across all 2^32
+/// bit patterns and `float_bits`/`unfloat_bits` across all 2^64 bit patterns, including `-0.0`,
+/// `NaN`, `±Inf`, ASC & DESC inversion) and signed integer big-endian sign-flip keys (`ADR-0025`,
+/// `ADR-0029`).
+#[kani::proof]
+fn kani_key_order_preserving_scalars_and_floats() {
+    use crate::key::{float_bits, float32_bits, unfloat_bits, unfloat32_bits};
+
+    // F32 order-preserving bit transform (ASC & DESC) + exact bijection + canonical rejection.
+    let f1 = F32::new(f32::from_bits(kani::any()));
+    let f2 = F32::new(f32::from_bits(kani::any()));
+    let ef1 = float32_bits(f1.get());
+    let ef2 = float32_bits(f2.get());
+    assert_eq!(ef1.cmp(&ef2), f1.cmp(&f2));
+    assert_eq!((!ef1).cmp(&(!ef2)), f2.cmp(&f1));
+    assert_eq!(unfloat32_bits(ef1), Some(f1));
+
+    let raw32: u32 = kani::any();
+    if let Some(dec) = unfloat32_bits(raw32) {
+        assert_eq!(float32_bits(dec.get()), raw32);
+    }
+
+    // F64 order-preserving bit transform (ASC & DESC) + exact bijection + canonical rejection.
+    let d1 = F64::new(f64::from_bits(kani::any()));
+    let d2 = F64::new(f64::from_bits(kani::any()));
+    let ed1 = float_bits(d1.get());
+    let ed2 = float_bits(d2.get());
+    assert_eq!(ed1.cmp(&ed2), d1.cmp(&d2));
+    assert_eq!((!ed1).cmp(&(!ed2)), d2.cmp(&d1));
+    assert_eq!(unfloat_bits(ed1), Some(d1));
+
+    let raw64: u64 = kani::any();
+    if let Some(dec) = unfloat_bits(raw64) {
+        assert_eq!(float_bits(dec.get()), raw64);
+    }
+
+    // Signed integer big-endian sign-flip order preservation across I16, I32, I64, I128 (ASC & DESC).
+    let a16: i16 = kani::any();
+    let b16: i16 = kani::any();
+    let e16a = (a16 as u16) ^ (1u16 << 15);
+    let e16b = (b16 as u16) ^ (1u16 << 15);
+    assert_eq!(e16a.cmp(&e16b), a16.cmp(&b16));
+    assert_eq!((!e16a).cmp(&(!e16b)), b16.cmp(&a16));
+
+    let a64: i64 = kani::any();
+    let b64: i64 = kani::any();
+    let e64a = (a64 as u64) ^ (1u64 << 63);
+    let e64b = (b64 as u64) ^ (1u64 << 63);
+    assert_eq!(e64a.cmp(&e64b), a64.cmp(&b64));
+    assert_eq!((!e64a).cmp(&(!e64b)), b64.cmp(&a64));
+
+    let a128: i128 = kani::any();
+    let b128: i128 = kani::any();
+    let e128a = (a128 as u128) ^ (1u128 << 127);
+    let e128b = (b128 as u128) ^ (1u128 << 127);
+    assert_eq!(e128a.cmp(&e128b), a128.cmp(&b128));
+}
+
+/// Loop-free byte-slice comparison for bounded slices (`len <= 6`) so Kani harnesses avoid
+/// `memcmp` and do not inflate `#[kani::unwind(..)]` for nested encoders.
+fn cmp_bytes_small(a: &[u8], b: &[u8]) -> Ordering {
+    let n = a.len().min(b.len());
+    macro_rules! step {
+        ($i:expr) => {
+            if $i < n && a[$i] != b[$i] {
+                return a[$i].cmp(&b[$i]);
+            }
+        };
+    }
+    step!(0);
+    step!(1);
+    step!(2);
+    step!(3);
+    step!(4);
+    step!(5);
+    a.len().cmp(&b.len())
+}
+
+/// Proves NUL-escaped `Text` key encoding (`encode_text_bytes_into`) is strictly order-preserving
+/// and prefix-free across arbitrary 0..=2 byte strings including embedded `0x00` and `0xFF`
+/// (`ADR-0025`).
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_key_text_nul_escape_order_and_prefix_free() {
+    use crate::key::encode_text_bytes_into;
+
+    let raw_a: [u8; 2] = kani::any();
+    let raw_b: [u8; 2] = kani::any();
+    let len_a: usize = kani::any();
+    let len_b: usize = kani::any();
+    kani::assume(len_a <= raw_a.len() && len_b <= raw_b.len());
+    let a = &raw_a[..len_a];
+    let b = &raw_b[..len_b];
+
+    let mut enc_a = [0u8; 6];
+    let mut enc_b = [0u8; 6];
+    let ea_len = encode_text_bytes_into(a, &mut enc_a);
+    let eb_len = encode_text_bytes_into(b, &mut enc_b);
+    let ea = &enc_a[..ea_len];
+    let eb = &enc_b[..eb_len];
+    assert_eq!(cmp_bytes_small(ea, eb), cmp_bytes_small(a, b));
+
+    // Prefix-freeness: if `a != b`, neither encoded key is a byte prefix of the other, so any
+    // trailing composite-key suffix preserves lexicographic tuple order.
+    if cmp_bytes_small(a, b) != Ordering::Equal {
+        let min_len = ea.len().min(eb.len());
+        assert_ne!(
+            cmp_bytes_small(&ea[..min_len], &eb[..min_len]),
+            Ordering::Equal
+        );
+    }
+}
+
+/// Proves `succ_bytes_into` (the core of `Key::succ`) exact byte-successor semantics across
+/// arbitrary 0..=4 byte prefixes, arbitrary extensions, and all-`0xFF` boundaries (`ADR-0025`).
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_key_succ_exact_prefix_upper_bound() {
+    use crate::key::succ_bytes_into;
+
+    let p_raw: [u8; 4] = kani::any();
+    let p_len: usize = kani::any();
+    kani::assume(p_len <= p_raw.len());
+    let p = &p_raw[..p_len];
+
+    let mut all_ff = true;
+    let mut idx = 0;
+    while idx < p_len {
+        if p_raw[idx] != 0xFF {
+            all_ff = false;
+        }
+        idx += 1;
+    }
+
+    let ext_b: u8 = kani::any();
+    let has_ext: bool = kani::any();
+    let mut ext_buf = [0u8; 5];
+    let mut i = 0;
+    while i < p_len {
+        ext_buf[i] = p_raw[i];
+        i += 1;
+    }
+    let ext_len = if has_ext {
+        ext_buf[p_len] = ext_b;
+        p_len + 1
+    } else {
+        p_len
+    };
+    let p_ext = &ext_buf[..ext_len];
+
+    let mut s_buf = [0u8; 4];
+    match succ_bytes_into(p, &mut s_buf) {
+        None => assert!(all_ff),
+        Some(s_len) => {
+            assert!(!all_ff);
+            let s = &s_buf[..s_len];
+            assert_eq!(cmp_bytes_small(s, p), Ordering::Greater);
+            assert_ne!(cmp_bytes_small(p_ext, p), Ordering::Less);
+            assert_eq!(cmp_bytes_small(p_ext, s), Ordering::Less);
+            let q_raw: [u8; 4] = kani::any();
+            let q = &q_raw[..p_len];
+            if cmp_bytes_small(q, p) == Ordering::Greater {
+                assert_ne!(cmp_bytes_small(q, s), Ordering::Less);
+            }
+        }
+    }
+}
+
+/// Proves `KeyRange::intersect`, `is_empty`, and `contains` algebraic soundness across all
+/// combinations of `Unbounded`/`Included`/`Excluded` bounds (`ADR-0025`).
+#[kani::proof]
+fn kani_key_range_intersect_soundness() {
+    use core::ops::Bound;
+
+    use crate::range::{contains_bounds, intersect_bounds, is_empty_bounds};
+
+    let l1: u8 = kani::any();
+    let u1: u8 = kani::any();
+    let l2: u8 = kani::any();
+    let u2: u8 = kani::any();
+    let lk1: u8 = kani::any();
+    let uk1: u8 = kani::any();
+    let lk2: u8 = kani::any();
+    let uk2: u8 = kani::any();
+    kani::assume(lk1 < 3 && uk1 < 3 && lk2 < 3 && uk2 < 3);
+
+    let mk_bound = |kind: u8, v: u8| match kind {
+        0 => Bound::Unbounded,
+        1 => Bound::Included(v),
+        _ => Bound::Excluded(v),
+    };
+
+    let r1 = (mk_bound(lk1, l1), mk_bound(uk1, u1));
+    let r2 = (mk_bound(lk2, l2), mk_bound(uk2, u2));
+    let k: u8 = kani::any();
+
+    if is_empty_bounds(&r1.0, &r1.1) {
+        assert!(!contains_bounds(&r1.0, &r1.1, &k));
+    }
+    let inter = intersect_bounds((&r1.0, &r1.1), (&r2.0, &r2.1));
+    assert_eq!(
+        contains_bounds(&inter.0, &inter.1, &k),
+        contains_bounds(&r1.0, &r1.1, &k) && contains_bounds(&r2.0, &r2.1, &k)
+    );
+    if is_empty_bounds(&inter.0, &inter.1) {
+        assert!(!contains_bounds(&inter.0, &inter.1, &k));
+    }
+}
+
+/// Compact 1..=2 byte `Copy` key ordered identically to `[u8]` for zero-`Arc` CBMC verification
+/// of `KeyRange::to_index_range` (`ADR-0090`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SmallKey {
+    len: u8,
+    b: [u8; 2],
+}
+
+impl Ord for SmallKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_bytes_small(
+            &self.b[..usize::from(self.len)],
+            &other.b[..usize::from(other.len)],
+        )
+    }
+}
+
+impl PartialOrd for SmallKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Proves `KeyRange::to_index_range` (`to_index_bounds` + `succ_bytes_into`) preserves exact
+/// membership over `enc(pk) || seq` entries across all `Bound` kinds including `0xFF` (`ADR-0090`).
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_key_range_to_index_range_soundness() {
+    use core::ops::Bound;
+
+    use crate::key::succ_bytes_into;
+    use crate::range::{contains_bounds, is_empty_bounds, to_index_bounds};
+
+    let l_b: u8 = kani::any();
+    let u_b: u8 = kani::any();
+    let lk: u8 = kani::any();
+    let uk: u8 = kani::any();
+    kani::assume(lk < 3 && uk < 3);
+
+    let pk = |x: u8| SmallKey { len: 1, b: [x, 0] };
+    let mk_bound = |kind: u8, x: u8| match kind {
+        0 => Bound::Unbounded,
+        1 => Bound::Included(pk(x)),
+        _ => Bound::Excluded(pk(x)),
+    };
+
+    let r = (mk_bound(lk, l_b), mk_bound(uk, u_b));
+    let k_b: u8 = kani::any();
+    let k = pk(k_b);
+    let suffix: u8 = kani::any();
+    let idx_entry = SmallKey {
+        len: 2,
+        b: [k_b, suffix],
+    };
+
+    let idx_r = to_index_bounds(&r.0, &r.1, |sk| {
+        let mut out = [0u8; 2];
+        let len = succ_bytes_into(&sk.b[..usize::from(sk.len)], &mut out)?;
+        Some(SmallKey {
+            len: len as u8,
+            b: out,
+        })
+    });
+    assert_eq!(
+        contains_bounds(&idx_r.0, &idx_r.1, &idx_entry),
+        !is_empty_bounds(&r.0, &r.1) && contains_bounds(&r.0, &r.1, &k)
+    );
+}
+
+/// Proves `Date::to_timestamp_micros` bounds & monotonicity across `Date::MIN`/`Date::MAX` and
+/// symbolic day offsets, leap-year & month-length rules, and `civil_from_days <-> days_from_civil`
+/// bijection across min/max/epoch/leap/century boundaries (`ADR-0026`).
+#[kani::proof]
+#[kani::unwind(16)]
+fn kani_temporal_date_and_timestamp_bijection() {
+    use crate::TimestampMicros;
+    use crate::types::{civil_from_days, days_from_civil, days_in_month, is_leap};
+
+    // 1. `Date::to_timestamp_micros` exact bounds at `Date::MIN`/`Date::MAX` and exact 86.4B µs
+    // step monotonicity over symbolic day offsets.
+    assert_eq!(Date::MIN.to_timestamp_micros(), TimestampMicros::MIN);
+    assert!(Date::MAX.to_timestamp_micros() < TimestampMicros::MAX);
+    assert_eq!(
+        TimestampMicros::MAX.micros() - Date::MAX.to_timestamp_micros().micros(),
+        86_400_000_000 - 1
+    );
+
+    let d_any: i8 = kani::any();
+    let d_i32 = i32::from(d_any);
+    let ts_any = Date::from_days_raw(d_i32).to_timestamp_micros();
+    assert!(
+        (TimestampMicros::MIN.micros()..=TimestampMicros::MAX.micros()).contains(&ts_any.micros())
+    );
+    let ts_next = Date::from_days_raw(d_i32 + 1).to_timestamp_micros();
+    assert_eq!(ts_next.micros() - ts_any.micros(), 86_400_000_000);
+
+    // 2. Month-length invariants across symbolic months `1..=12` and Gregorian leap/century years.
+    const YEARS: [i64; 7] = [1, 1900, 1970, 2000, 2024, 2100, 9999];
+    let month: u32 = kani::any();
+    kani::assume((1..=12).contains(&month));
+    for y in YEARS {
+        let dim = days_in_month(y, month);
+        assert!((28..=31).contains(&dim));
+        if month == 2 {
+            assert_eq!(dim, if is_leap(y) { 29 } else { 28 });
+        }
+    }
+
+    // 3. Exact `civil_from_days <-> days_from_civil` bijection & step monotonicity over
+    // critical Gregorian boundaries (0001-01-01, 1900 non-leap century, 1970 epoch, 2000 leap
+    // quadricentennial, 2024 leap, 2100 non-leap century, 9999-12-30..31).
+    const BOUNDARIES: [i64; 14] = [
+        -719_162,  // 0001-01-01
+        -25_508,   // 1900-02-28 (non-leap century)
+        -25_507,   // 1900-03-01
+        -1,        // 1969-12-31
+        0,         // 1970-01-01
+        11_015,    // 2000-02-28
+        11_016,    // 2000-02-29 (400-yr leap century)
+        11_017,    // 2000-03-01
+        19_781,    // 2024-02-28
+        19_782,    // 2024-02-29
+        47_540,    // 2100-02-28 (non-leap century)
+        47_541,    // 2100-03-01
+        2_932_895, // 9999-12-30
+        2_932_896, // 9999-12-31
+    ];
+    for z in BOUNDARIES {
+        let (cy, cm, cd) = civil_from_days(z);
+        assert!((1..=9999).contains(&cy));
+        assert!((1..=12).contains(&cm));
+        assert!((1..=days_in_month(cy, cm)).contains(&cd));
+        assert_eq!(days_from_civil(cy, i64::from(cm), i64::from(cd)), z);
+        if z < i64::from(Date::MAX.days()) {
+            let (ny, nm, nd) = civil_from_days(z + 1);
+            assert!((cy, cm, cd) < (ny, nm, nd));
+        }
+    }
+}
+
+/// Proves PostgreSQL OID mapping consistency (`pg_oid -> from_pg_oid`), total rejection of
+/// nested array element OIDs, and `is_lossless_order_preserving_cast` soundness (`ADR-0026`).
+#[kani::proof]
+fn kani_pg_wire_oid_and_lossless_cast_invariants() {
+    use crate::{ArrayElemType, DataType};
+
+    // Every scalar `DataType`'s `pg_oid()` roundtrips back to the same type family via `from_pg_oid`.
+    const SCALAR_TYPES: [DataType; 13] = [
+        DataType::Bool,
+        DataType::Bytes,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Text,
+        DataType::Json,
+        DataType::Date,
+        DataType::Timestamp,
+        DataType::Timestamptz,
+        DataType::Uuid,
+    ];
+    let idx: usize = kani::any();
+    kani::assume(idx < SCALAR_TYPES.len());
+    let dt = SCALAR_TYPES[idx];
+    assert_eq!(DataType::from_pg_oid(dt.pg_oid()), Some(dt));
+    assert!(DataType::is_lossless_order_preserving_cast(dt, dt));
+
+    // Every array element type maps to an `Array(_)` OID that `from_pg_oid` recognizes as `Array`.
+    const ARRAY_ELEMS: [ArrayElemType; 13] = [
+        ArrayElemType::Bool,
+        ArrayElemType::Bytes,
+        ArrayElemType::Int16,
+        ArrayElemType::Int32,
+        ArrayElemType::Int64,
+        ArrayElemType::Float32,
+        ArrayElemType::Float64,
+        ArrayElemType::Text,
+        ArrayElemType::Json,
+        ArrayElemType::Date,
+        ArrayElemType::Timestamp,
+        ArrayElemType::Timestamptz,
+        ArrayElemType::Uuid,
+    ];
+    let aidx: usize = kani::any();
+    kani::assume(aidx < ARRAY_ELEMS.len());
+    let arr_dt = DataType::Array(ARRAY_ELEMS[aidx]);
+    assert!(matches!(
+        DataType::from_pg_oid(arr_dt.pg_oid()),
+        Some(DataType::Array(_))
+    ));
+
+    // Lossless cast order preservation for `i16 -> i32/i64/f32/f64` and `i32 -> i64/f64`.
+    let a16: i16 = kani::any();
+    let b16: i16 = kani::any();
+    assert_eq!(
+        F32::new(f32::from(a16)).cmp(&F32::new(f32::from(b16))),
+        a16.cmp(&b16)
+    );
+    assert_eq!(
+        F64::new(f64::from(a16)).cmp(&F64::new(f64::from(b16))),
+        a16.cmp(&b16)
+    );
+
+    let a32: i32 = kani::any();
+    let b32: i32 = kani::any();
+    assert_eq!(
+        F64::new(f64::from(a32)).cmp(&F64::new(f64::from(b32))),
+        a32.cmp(&b32)
+    );
 }

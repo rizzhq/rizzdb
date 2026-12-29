@@ -326,7 +326,11 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
 
 /// Strict RFC 4648 Base64 decoder.
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
+    base64_decode_bytes(input.as_bytes())
+}
+
+/// Strict RFC 4648 Base64 decoder over raw ASCII bytes.
+pub(crate) fn base64_decode_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
@@ -444,7 +448,7 @@ fn der_read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// Extracts the `signatureAlgorithm` OID bytes from an X.509 DER `Certificate`.
-fn x509_signature_algorithm_oid(cert_der: &[u8]) -> Option<&[u8]> {
+pub(crate) fn x509_signature_algorithm_oid(cert_der: &[u8]) -> Option<&[u8]> {
     let (cert_tag, cert_body, _) = der_read_tlv(cert_der)?;
     if cert_tag != 0x30 {
         return None;

@@ -9,39 +9,71 @@ use super::{BIAS, Encoding, FOR_BLOCK};
 // ---------------------------------------------------------------------------------------------
 // FOR arrays
 
+/// Zero-allocation structural decode errors for [`ForHdr`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForDecodeError {
+    HeaderTruncated,
+    InvalidWidth(u8),
+    ValuesTruncated,
+    BaseDeltaOverflow,
+}
+
+impl ForDecodeError {
+    fn format(self, what: &str) -> String {
+        match self {
+            Self::HeaderTruncated => format!("G7: {what}: FOR header truncated"),
+            Self::InvalidWidth(w) => format!("G7: {what}: width {w}"),
+            Self::ValuesTruncated => format!("G7: {what}: packed values truncated"),
+            Self::BaseDeltaOverflow => format!("G7: {what}: base + delta overflows"),
+        }
+    }
+}
+
 /// A FOR array's header and the range of its packed bytes in a chunk.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ForHdr {
+pub(crate) struct ForHdr {
     pub(super) base: u64,
-    pub(super) width: u8,
+    pub(crate) width: u8,
     /// Byte offset of the packed values.
     pub(super) at: usize,
     pub(super) n: usize,
 }
 
 impl ForHdr {
-    /// Parses `FOR_u64(n)` at `*at` of `b` (G7, structural: width ≤ 64, the packed length).
-    pub(super) fn parse(b: &[u8], at: &mut usize, n: usize, what: &str) -> Result<Self, String> {
+    /// Parses `FOR_u64(n)` at `*at` of `b` without heap allocation (G7, structural: width ≤ 64,
+    /// packed length in bounds).
+    pub(crate) fn parse_typed(b: &[u8], at: &mut usize, n: usize) -> Result<Self, ForDecodeError> {
+        let Some(end_head) = at.checked_add(9) else {
+            return Err(ForDecodeError::HeaderTruncated);
+        };
         let head = b
-            .get(*at..*at + 9)
-            .ok_or_else(|| format!("G7: {what}: FOR header truncated"))?;
+            .get(*at..end_head)
+            .ok_or(ForDecodeError::HeaderTruncated)?;
         let base = u64::from_le_bytes(head[..8].try_into().expect("8"));
         let width = head[8];
         if width > 64 {
-            return Err(format!("G7: {what}: width {width}"));
+            return Err(ForDecodeError::InvalidWidth(width));
         }
-        let start = *at + 9;
+        let start = end_head;
         let len = packed_len(n, width);
-        if b.len() < start + len {
-            return Err(format!("G7: {what}: packed values truncated"));
+        let Some(end) = start.checked_add(len) else {
+            return Err(ForDecodeError::ValuesTruncated);
+        };
+        if b.len() < end {
+            return Err(ForDecodeError::ValuesTruncated);
         }
-        *at = start + len;
+        *at = end;
         Ok(ForHdr {
             base,
             width,
             at: start,
             n,
         })
+    }
+
+    /// Parses `FOR_u64(n)` at `*at` of `b` (G7, structural: width ≤ 64, the packed length).
+    pub(crate) fn parse(b: &[u8], at: &mut usize, n: usize, what: &str) -> Result<Self, String> {
+        Self::parse_typed(b, at, n).map_err(|e| e.format(what))
     }
 
     pub(super) fn packed<'a>(&self, b: &'a [u8]) -> &'a [u8] {
@@ -52,11 +84,16 @@ impl ForHdr {
         unpack_one(self.packed(b), self.width, i)
     }
 
-    /// Value `i` with checked addition (G16).
-    pub(super) fn get(&self, b: &[u8], i: usize, what: &str) -> Result<u64, String> {
+    /// Value `i` with checked addition (G16), zero heap allocation.
+    pub(crate) fn get_typed(&self, b: &[u8], i: usize) -> Result<u64, ForDecodeError> {
         self.base
             .checked_add(self.delta(b, i))
-            .ok_or_else(|| format!("G7: {what}: base + delta overflows"))
+            .ok_or(ForDecodeError::BaseDeltaOverflow)
+    }
+
+    /// Value `i` with checked addition (G16).
+    pub(crate) fn get(&self, b: &[u8], i: usize, what: &str) -> Result<u64, String> {
+        self.get_typed(b, i).map_err(|e| e.format(what))
     }
 
     /// G7's full part over the whole array: base the minimum, width minimal, padding 0, no
@@ -119,12 +156,24 @@ pub(super) fn check_for_extremes(h: &ForHdr, min: u64, max: u64, what: &str) -> 
 
 /// Appends `FOR_u64` of `values`: the minimum as the base, the minimal width.
 pub fn put_for_u64(values: &[u64], out: &mut Vec<u8>) {
+    put_for_u64_with(values, |b| out.push(b));
+}
+
+pub(crate) fn put_for_u64_with(values: &[u64], mut emit: impl FnMut(u8)) {
     let base = values.iter().copied().min().unwrap_or(0);
     let max = values.iter().copied().max().unwrap_or(0);
     let width = width_of(max - base);
-    out.extend_from_slice(&base.to_le_bytes());
-    out.push(width);
-    pack(values.iter().map(|v| v - base), width, out);
+    let bb = base.to_le_bytes();
+    emit(bb[0]);
+    emit(bb[1]);
+    emit(bb[2]);
+    emit(bb[3]);
+    emit(bb[4]);
+    emit(bb[5]);
+    emit(bb[6]);
+    emit(bb[7]);
+    emit(width);
+    crate::colblock::pack_with(values.iter().map(|v| v - base), width, emit);
 }
 
 pub(super) fn for_u64_len(values: &[u64]) -> usize {

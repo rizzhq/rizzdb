@@ -14,24 +14,27 @@ use rizzdb_core::F64;
 
 use crate::colblock::{pack, packed_len, width_of};
 
-use super::for_pack::{ForHdr, put_for_u64, unpack_block};
+#[cfg(not(kani))]
+use super::for_pack::unpack_block;
+use super::for_pack::{ForHdr, put_for_u64};
+#[cfg(not(kani))]
 use super::fused::FOR_BLOCK;
 
 /// Number of non-NULL values per [`Encoding::Delta2`](super::Encoding::Delta2) block.
-pub(super) const DELTA2_BLOCK: usize = 128;
+pub(crate) const DELTA2_BLOCK: usize = 128;
 
 /// Number of non-NULL values per [`Encoding::FloatXor`](super::Encoding::FloatXor) block.
-pub(super) const FLOAT_XOR_BLOCK: usize = 128;
+pub(crate) const FLOAT_XOR_BLOCK: usize = 128;
 
 /// Bijective ZigZag encoding mapping signed `i64` deltas onto small unsigned `u64`s.
 #[inline]
-pub(super) const fn zigzag_encode(x: i64) -> u64 {
+pub(crate) const fn zigzag_encode(x: i64) -> u64 {
     ((x << 1) ^ (x >> 63)) as u64
 }
 
 /// Inverse of [`zigzag_encode`].
 #[inline]
-pub(super) const fn zigzag_decode(u: u64) -> i64 {
+pub(crate) const fn zigzag_decode(u: u64) -> i64 {
     ((u >> 1) as i64) ^ -((u & 1) as i64)
 }
 
@@ -114,25 +117,93 @@ pub(super) fn encode_delta2(vals: &[i64]) -> Vec<u8> {
     out
 }
 
+/// Zero-allocation decode errors for [`Encoding::Delta2`](super::Encoding::Delta2) and
+/// [`Encoding::FloatXor`](super::Encoding::FloatXor) blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TsDecodeError {
+    Delta2LenMismatch { actual: usize, expected: usize },
+    Delta2HeaderTruncated,
+    Delta2WidthInvalid(u8),
+    Delta2PaddingBits,
+    Delta2WidthNotMinimal { actual: u8, needed: u8 },
+    FloatXorTruncated,
+    FloatXorSingleLenMismatch(usize),
+    FloatXorNotCanonical,
+    FloatXorUnsetWindow,
+    FloatXorWindowOverflow { lead: u8, sig_len: u8 },
+    FloatXorLenMismatch { actual: usize, expected: usize },
+    FloatXorPaddingBits,
+}
+
+impl std::fmt::Display for TsDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Delta2LenMismatch { actual, expected } => {
+                write!(f, "G7: Delta2 block len {actual} != {expected}")
+            }
+            Self::Delta2HeaderTruncated => f.write_str("G7: Delta2 block header truncated"),
+            Self::Delta2WidthInvalid(width) => write!(f, "G7: Delta2 block width {width} > 64"),
+            Self::Delta2PaddingBits => f.write_str("G7: Delta2 padding bits"),
+            Self::Delta2WidthNotMinimal { actual, needed } => {
+                write!(
+                    f,
+                    "G7: Delta2 block width {actual} not minimal (need {needed})"
+                )
+            }
+            Self::FloatXorTruncated => f.write_str("G7: FloatXor block truncated"),
+            Self::FloatXorSingleLenMismatch(actual) => {
+                write!(f, "G7: FloatXor 1-value block len {actual} != 8")
+            }
+            Self::FloatXorNotCanonical => f.write_str("G12: float not canonical"),
+            Self::FloatXorUnsetWindow => f.write_str("G7: FloatXor reused unset window"),
+            Self::FloatXorWindowOverflow { lead, sig_len } => {
+                write!(
+                    f,
+                    "G7: FloatXor window overflow lead={lead} sig_len={sig_len}"
+                )
+            }
+            Self::FloatXorLenMismatch { actual, expected } => {
+                write!(f, "G7: FloatXor block len {actual} != expected {expected}")
+            }
+            Self::FloatXorPaddingBits => f.write_str("G7: FloatXor padding bits"),
+        }
+    }
+}
+
 /// Decodes one [`Encoding::Delta2`](super::Encoding::Delta2) block of `m` (`1..=128`) values
 /// from `block_bytes` into `out[..m]`, verifying exact block length, canonical `width` (G7),
 /// and zero packed padding bits (G7).
-pub(super) fn decode_delta2_block(
+pub(crate) fn decode_delta2_block(
     block_bytes: &[u8],
     m: usize,
     out: &mut [i64; DELTA2_BLOCK],
 ) -> Result<(), String> {
-    debug_assert!((1..=DELTA2_BLOCK).contains(&m));
+    decode_delta2_block_typed(block_bytes, m, out).map_err(|e| e.to_string())
+}
+
+/// Zero-allocation core of [`decode_delta2_block`] writing into `out[..m]` (`out.len() >= m`).
+pub(crate) fn decode_delta2_block_typed(
+    block_bytes: &[u8],
+    m: usize,
+    out: &mut [i64],
+) -> Result<(), TsDecodeError> {
+    debug_assert!((1..=DELTA2_BLOCK).contains(&m) && out.len() >= m);
     if m == 1 {
         if block_bytes.len() != 8 {
-            return Err(format!("G7: Delta2 block len {} != 8", block_bytes.len()));
+            return Err(TsDecodeError::Delta2LenMismatch {
+                actual: block_bytes.len(),
+                expected: 8,
+            });
         }
         out[0] = i64::from_le_bytes(block_bytes[0..8].try_into().expect("8"));
         return Ok(());
     }
     if m == 2 {
         if block_bytes.len() != 16 {
-            return Err(format!("G7: Delta2 block len {} != 16", block_bytes.len()));
+            return Err(TsDecodeError::Delta2LenMismatch {
+                actual: block_bytes.len(),
+                expected: 16,
+            });
         }
         let v0 = i64::from_le_bytes(block_bytes[0..8].try_into().expect("8"));
         let d0 = i64::from_le_bytes(block_bytes[8..16].try_into().expect("8"));
@@ -141,29 +212,28 @@ pub(super) fn decode_delta2_block(
         return Ok(());
     }
     if block_bytes.len() < 17 {
-        return Err("G7: Delta2 block header truncated".to_owned());
+        return Err(TsDecodeError::Delta2HeaderTruncated);
     }
     let v0 = i64::from_le_bytes(block_bytes[0..8].try_into().expect("8"));
     let mut d1 = i64::from_le_bytes(block_bytes[8..16].try_into().expect("8"));
     let width = block_bytes[16];
     if width > 64 {
-        return Err(format!("G7: Delta2 block width {width} > 64"));
+        return Err(TsDecodeError::Delta2WidthInvalid(width));
     }
     let count = m - 2;
     let payload_len = packed_len(count, width);
     if block_bytes.len() != 17 + payload_len {
-        return Err(format!(
-            "G7: Delta2 block len {} != {}",
-            block_bytes.len(),
-            17 + payload_len
-        ));
+        return Err(TsDecodeError::Delta2LenMismatch {
+            actual: block_bytes.len(),
+            expected: 17 + payload_len,
+        });
     }
     let payload = &block_bytes[17..];
     // G7: check unused high bits of the final packed byte are 0.
     let used_bits = count * usize::from(width);
     let rem = used_bits % 8;
     if rem != 0 && payload[payload_len - 1] >> rem != 0 {
-        return Err("G7: Delta2 padding bits".to_owned());
+        return Err(TsDecodeError::Delta2PaddingBits);
     }
 
     out[0] = v0;
@@ -177,23 +247,26 @@ pub(super) fn decode_delta2_block(
             *slot = cur;
         }
     } else {
-        let w = usize::from(width);
         let mut done = 0usize;
-        if (1..=56).contains(&w) && payload.len() >= 8 {
-            let wide = (payload.len() - 8) * 8 / w + 1;
-            let mut zz_chunk = [0u64; FOR_BLOCK];
-            while done + FOR_BLOCK <= count && done + FOR_BLOCK <= wide {
-                unpack_block(&payload[done * w / 8..], w, &mut zz_chunk);
-                for (j, &zz) in zz_chunk.iter().enumerate() {
-                    if zz > max_zz {
-                        max_zz = zz;
+        #[cfg(not(kani))]
+        {
+            let w = usize::from(width);
+            if count >= FOR_BLOCK && (1..=56).contains(&w) && payload.len() >= 8 {
+                let wide = (payload.len() - 8) * 8 / w + 1;
+                let mut zz_chunk = [0u64; FOR_BLOCK];
+                while done + FOR_BLOCK <= count && done + FOR_BLOCK <= wide {
+                    unpack_block(&payload[done * w / 8..], w, &mut zz_chunk);
+                    for (j, &zz) in zz_chunk.iter().enumerate() {
+                        if zz > max_zz {
+                            max_zz = zz;
+                        }
+                        let d2 = zigzag_decode(zz);
+                        d1 = d1.wrapping_add(d2);
+                        cur = cur.wrapping_add(d1);
+                        out[2 + done + j] = cur;
                     }
-                    let d2 = zigzag_decode(zz);
-                    d1 = d1.wrapping_add(d2);
-                    cur = cur.wrapping_add(d1);
-                    out[2 + done + j] = cur;
+                    done += FOR_BLOCK;
                 }
-                done += FOR_BLOCK;
             }
         }
         while done < count {
@@ -209,10 +282,10 @@ pub(super) fn decode_delta2_block(
         }
     }
     if width_of(max_zz) != width {
-        return Err(format!(
-            "G7: Delta2 block width {width} not minimal (need {})",
-            width_of(max_zz)
-        ));
+        return Err(TsDecodeError::Delta2WidthNotMinimal {
+            actual: width,
+            needed: width_of(max_zz),
+        });
     }
     Ok(())
 }
@@ -299,10 +372,10 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
-    fn read_bit(&mut self) -> Result<bool, String> {
+    fn read_bit(&mut self) -> Result<bool, TsDecodeError> {
         let byte_idx = self.bit_pos / 8;
         let Some(&b) = self.src.get(byte_idx) else {
-            return Err("G7: FloatXor bitstream truncated".to_owned());
+            return Err(TsDecodeError::FloatXorTruncated);
         };
         let shift = 7 - (self.bit_pos % 8);
         self.bit_pos += 1;
@@ -311,10 +384,10 @@ impl<'a> BitReader<'a> {
 
     /// Reads `n` (`1..=64`) bits MSB first.
     #[inline]
-    fn read_bits(&mut self, mut n: u8) -> Result<u64, String> {
+    fn read_bits(&mut self, mut n: u8) -> Result<u64, TsDecodeError> {
         debug_assert!((1..=64).contains(&n));
         if self.bit_pos + usize::from(n) > self.src.len() * 8 {
-            return Err("G7: FloatXor bitstream truncated".to_owned());
+            return Err(TsDecodeError::FloatXorTruncated);
         }
         let mut acc = 0u64;
         while n > 0 {
@@ -334,19 +407,19 @@ impl<'a> BitReader<'a> {
 
     /// Verifies that every byte of `src` was consumed and trailing padding bits are 0 (G7).
     #[inline]
-    fn finish(self) -> Result<(), String> {
+    fn finish(self) -> Result<(), TsDecodeError> {
         let expected_bytes = self.bit_pos.div_ceil(8);
         if expected_bytes != self.src.len() {
-            return Err(format!(
-                "G7: FloatXor block len {} != expected {expected_bytes}",
-                self.src.len()
-            ));
+            return Err(TsDecodeError::FloatXorLenMismatch {
+                actual: self.src.len(),
+                expected: expected_bytes,
+            });
         }
         let rem = self.bit_pos % 8;
         if rem != 0 {
             let pad_mask = (1u8 << (8 - rem)) - 1;
             if self.src[expected_bytes - 1] & pad_mask != 0 {
-                return Err("G7: FloatXor padding bits".to_owned());
+                return Err(TsDecodeError::FloatXorPaddingBits);
             }
         }
         Ok(())
@@ -446,27 +519,33 @@ pub(super) fn encode_float_xor(vals: &[F64]) -> Vec<u8> {
 /// Decodes one [`Encoding::FloatXor`](super::Encoding::FloatXor) block of `m` (`1..=128`) values
 /// from `block_bytes` into `out[..m]`, checking every float is canonical (G12) and verifying
 /// exact block byte consumption + zero trailing padding bits (G7).
-pub(super) fn decode_float_xor_block(
+pub(crate) fn decode_float_xor_block(
     block_bytes: &[u8],
     m: usize,
     out: &mut [F64; FLOAT_XOR_BLOCK],
 ) -> Result<(), String> {
-    debug_assert!((1..=FLOAT_XOR_BLOCK).contains(&m));
+    decode_float_xor_block_typed(block_bytes, m, out).map_err(|e| e.to_string())
+}
+
+/// Zero-allocation core of [`decode_float_xor_block`] writing into `out[..m]` (`out.len() >= m`).
+pub(crate) fn decode_float_xor_block_typed(
+    block_bytes: &[u8],
+    m: usize,
+    out: &mut [F64],
+) -> Result<(), TsDecodeError> {
+    debug_assert!((1..=FLOAT_XOR_BLOCK).contains(&m) && out.len() >= m);
     if block_bytes.len() < 8 {
-        return Err("G7: FloatXor block truncated".to_owned());
+        return Err(TsDecodeError::FloatXorTruncated);
     }
     let v0_bits = u64::from_le_bytes(block_bytes[0..8].try_into().expect("8"));
     let v0 = F64::new(f64::from_bits(v0_bits));
     if v0.get().to_bits() != v0_bits {
-        return Err("G12: float not canonical".to_owned());
+        return Err(TsDecodeError::FloatXorNotCanonical);
     }
     out[0] = v0;
     if m == 1 {
         if block_bytes.len() != 8 {
-            return Err(format!(
-                "G7: FloatXor 1-value block len {} != 8",
-                block_bytes.len()
-            ));
+            return Err(TsDecodeError::FloatXorSingleLenMismatch(block_bytes.len()));
         }
         return Ok(());
     }
@@ -481,7 +560,7 @@ pub(super) fn decode_float_xor_block(
             prev
         } else if !br.read_bit()? {
             if prev_lead == 64 {
-                return Err("G7: FloatXor reused unset window".to_owned());
+                return Err(TsDecodeError::FloatXorUnsetWindow);
             }
             let sig_len = 64 - prev_lead - prev_trail;
             let sig = br.read_bits(sig_len)?;
@@ -490,9 +569,7 @@ pub(super) fn decode_float_xor_block(
             let lead = br.read_bits(5)? as u8;
             let sig_len = (br.read_bits(6)? as u8) + 1;
             if lead + sig_len > 64 {
-                return Err(format!(
-                    "G7: FloatXor window overflow lead={lead} sig_len={sig_len}"
-                ));
+                return Err(TsDecodeError::FloatXorWindowOverflow { lead, sig_len });
             }
             let trail = 64 - lead - sig_len;
             let sig = br.read_bits(sig_len)?;
@@ -502,7 +579,7 @@ pub(super) fn decode_float_xor_block(
         };
         let f = F64::new(f64::from_bits(cur));
         if f.get().to_bits() != cur {
-            return Err("G12: float not canonical".to_owned());
+            return Err(TsDecodeError::FloatXorNotCanonical);
         }
         *slot = f;
         prev = cur;
