@@ -190,18 +190,24 @@ pub mod rank {
     /// Root cells of the representations, and the LSM root cells (timed as `LockClass::Lsm`,
     /// ranked here because they are taken under `install`).
     pub const ROOT: u8 = 11;
+    /// Segmented derived-index store registry (`SegmentedIndexStore::registry`): taken under
+    /// `COMMIT` / `MANIFEST` / `SEG_IO`, and may acquire `SEG_STATE` and `LEAF` (`bytes_mu`).
+    pub const SEG_REGISTRY: u8 = 12;
     /// Segmented derived-index in-memory state (`LiveSegmentIndex::state`).
-    pub const SEG_STATE: u8 = 12;
+    pub const SEG_STATE: u8 = 13;
     /// Segmented derived-index published snapshot cell (`LiveSegmentIndex::published`).
-    pub const SEG_PUBLISHED: u8 = 13;
+    pub const SEG_PUBLISHED: u8 = 14;
     /// Table-level lock shard (`RowLockTable::table_shards`, keyed by ascending shard index).
-    pub const TABLE_LOCK_SHARD: u8 = 14;
+    pub const TABLE_LOCK_SHARD: u8 = 15;
     /// Row-level lock shard (`RowLockTable::row_shards`, keyed by ascending shard index).
-    pub const ROW_LOCK_SHARD: u8 = 15;
+    pub const ROW_LOCK_SHARD: u8 = 16;
     /// Deadlock wait-for graph (`RowLockTable::wait_graph`, acquired under a single shard lock).
-    pub const WAIT_GRAPH: u8 = 16;
+    pub const WAIT_GRAPH: u8 = 17;
+    /// LSM attached index-tree state table (`LsmAuthority::index_states`): taken under
+    /// `COMMIT` / `MANIFEST` / `LSM` / `ROOT`, and may acquire `LsmAuthority::complete` (`LEAF`).
+    pub const LSM_INDEX_STATES: u8 = 18;
     /// Leaves: registry, subscription queues, durability leader. Never nested with another leaf.
-    pub const LEAF: u8 = 17;
+    pub const LEAF: u8 = 19;
 }
 
 impl LockClass {
@@ -447,6 +453,31 @@ impl<'a, T, const RANK: u8> RankedGuard<crate::sync::EngineMutexGuard<'a, T>, RA
         cv: &crate::sync::EngineCondvar,
         dur: Duration,
     ) -> (Self, crate::sync::WaitTimeoutResult) {
+        let Self { guard, _rank } = self;
+        let (guard, res) = unwrap_poison(cv.wait_timeout(guard, dur));
+        (Self { guard, _rank }, res)
+    }
+}
+
+#[cfg(loom)]
+impl<'a, T, const RANK: u8> RankedGuard<MutexGuard<'a, T>, RANK> {
+    /// Blocks on `cv` until notified, preserving the held rank across the condition-variable wait.
+    #[inline]
+    pub fn wait(self, cv: &crate::sync::Condvar) -> Self {
+        let Self { guard, _rank } = self;
+        Self {
+            guard: unwrap_poison(cv.wait(guard)),
+            _rank,
+        }
+    }
+
+    /// Blocks on `cv` for up to `dur`, preserving the held rank across the wait.
+    #[inline]
+    pub fn wait_timeout(
+        self,
+        cv: &crate::sync::Condvar,
+        dur: Duration,
+    ) -> (Self, loom::sync::WaitTimeoutResult) {
         let Self { guard, _rank } = self;
         let (guard, res) = unwrap_poison(cv.wait_timeout(guard, dur));
         (Self { guard, _rank }, res)
@@ -1282,7 +1313,7 @@ mod tests {
     /// Equal-rank `rank::LEAF` nesting is rejected (`ADR-0019`).
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "lock of rank 17 taken while holding rank 17")]
+    #[should_panic(expected = "lock of rank 19 taken while holding rank 19")]
     fn equal_rank_leaf_nesting_panics() {
         let _a = ranked(rank::LEAF);
         let _b = ranked(rank::LEAF);

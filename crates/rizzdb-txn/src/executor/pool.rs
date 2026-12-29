@@ -30,7 +30,8 @@ use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::time::Duration;
 
 use rizzdb_sync::clock::{Clock, MonoTime, SystemClock};
-use rizzdb_sync::sync::{Condvar, Mutex, MutexGuard, lock};
+use rizzdb_sync::locks::{RankedMutex, RankedMutexGuard, rank};
+use rizzdb_sync::sync::Condvar;
 
 use super::{Executor, Step, TaskHandle, TaskName, panic_message};
 
@@ -100,7 +101,7 @@ struct State {
 
 /// What the workers and the handles share.
 pub(super) struct Shared {
-    state: Mutex<State>,
+    state: RankedMutex<State, { rank::LEAF }>,
     /// Workers wait here for ready work, a timer, the tick or a clock move.
     work: Condvar,
     /// Stoppers and idle waiters wait here for a step to end or a task to leave.
@@ -113,7 +114,7 @@ pub(super) struct Shared {
 impl Shared {
     pub(super) fn new(clock: std::sync::Arc<dyn Clock>, tick: Option<Duration>) -> Self {
         Self {
-            state: Mutex::new(State {
+            state: RankedMutex::new(State {
                 tasks: BTreeMap::new(),
                 ready: VecDeque::new(),
                 timers: BinaryHeap::new(),
@@ -136,12 +137,12 @@ impl Shared {
     /// **Loom must-fail twin only:** drops every wake of a running task from now on.
     #[cfg(all(test, loom))]
     pub(super) fn lose_wakes_while_running(&self) {
-        lock(&self.state).lose_wakes_while_running = true;
+        self.state.lock().lose_wakes_while_running = true;
     }
 
     /// Adds a ready task; `None` after the shutdown (the task is dropped, with no lock held).
     pub(super) fn add(&self, _name: TaskName, task: Task) -> Option<TaskId> {
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         if state.shutdown {
             drop(state);
             drop(task);
@@ -166,7 +167,7 @@ impl Shared {
 
     /// Wakes task `id` now (`None`) or at `at`.
     pub(super) fn wake(&self, id: TaskId, at: Option<MonoTime>) {
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         if state.shutdown {
             return;
         }
@@ -195,7 +196,7 @@ impl Shared {
     /// unless it is the caller's own (the task stops itself, or a step stops it on its thread).
     pub(super) fn stop(&self, id: TaskId) {
         let me = current_thread();
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         let Some(e) = state.tasks.get_mut(&id) else {
             return;
         };
@@ -205,10 +206,7 @@ impl Shared {
             Status::Running(_) => {
                 state.done_waiters += 1;
                 while state.tasks.contains_key(&id) {
-                    state = self
-                        .done
-                        .wait(state)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = state.wait(&self.done);
                 }
                 state.done_waiters -= 1;
             }
@@ -223,7 +221,7 @@ impl Shared {
     /// The worker loop: runs steps until the shutdown.
     pub(super) fn run_worker(&self) {
         let me = current_thread();
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         loop {
             if state.shutdown {
                 return;
@@ -246,7 +244,7 @@ impl Shared {
             };
             drop(state);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut task));
-            state = lock(&self.state);
+            state = self.state.lock();
             state.steps += 1;
             let dropped = self.finish_step(&mut state, id, task, result);
             if state.done_waiters > 0 {
@@ -256,7 +254,7 @@ impl Shared {
                 // A finished task's step (and what it captured) drops with no lock held.
                 drop(state);
                 drop(dropped);
-                state = lock(&self.state);
+                state = self.state.lock();
             }
         }
     }
@@ -337,32 +335,31 @@ impl Shared {
     }
 
     /// Waits until the earliest of the next timer and the next tick, or a notification.
-    fn wait_for_work<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    fn wait_for_work<'a>(
+        &self,
+        state: RankedMutexGuard<'a, State, { rank::LEAF }>,
+    ) -> RankedMutexGuard<'a, State, { rank::LEAF }> {
         let timer = state.timers.peek().map(|r| r.0.0);
         let deadline = match (timer, state.next_tick) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         let Some(deadline) = deadline else {
-            return self
-                .work
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return state.wait(&self.work);
         };
         let now = self.clock.now();
         if deadline <= now {
             return state;
         }
-        self.work
-            .wait_timeout(state, deadline.saturating_since(now))
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        state
+            .wait_timeout(&self.work, deadline.saturating_since(now))
             .0
     }
 
     /// Stops the workers (they finish their step) and takes every task that is not running,
     /// for the caller to drop with no lock held.
     pub(super) fn shutdown(&self) -> Vec<Task> {
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         state.shutdown = true;
         self.work.notify_all();
         let ids: Vec<TaskId> = state
@@ -383,12 +380,12 @@ impl Shared {
 
     /// Clock moves (a test clock): every worker re-reads the clock.
     fn clock_moved(&self) {
-        let _state = lock(&self.state);
+        let _state = self.state.lock();
         self.work.notify_all();
     }
 
     fn stats(&self) -> PoolStats {
-        let state = lock(&self.state);
+        let state = self.state.lock();
         let count = |f: fn(&Status) -> bool| state.tasks.values().filter(|e| f(&e.status)).count();
         PoolStats {
             tasks: state.tasks.len(),
@@ -418,7 +415,7 @@ impl Shared {
     fn wait_idle(&self, timeout: Duration) -> bool {
         #[allow(clippy::disallowed_methods)] // a real-time bound of a test wait
         let deadline = std::time::Instant::now() + timeout;
-        let mut state = lock(&self.state);
+        let mut state = self.state.lock();
         state.done_waiters += 1;
         let idle = loop {
             // What a worker would fire now, so the wait cannot pass before the workers looked.
@@ -435,11 +432,7 @@ impl Shared {
                 break self.idle(&state);
             }
             let slice = (deadline - now).min(Duration::from_millis(10));
-            state = self
-                .done
-                .wait_timeout(state, slice)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+            state = state.wait_timeout(&self.done, slice).0;
         };
         state.done_waiters -= 1;
         idle
@@ -593,7 +586,7 @@ impl WorkerPool {
 
     /// Panic messages of tasks that panicked (each such task was removed).
     pub fn panics(&self) -> Vec<String> {
-        lock(&self.shared.state).panics.clone()
+        self.shared.state.lock().panics.clone()
     }
 
     /// What the pool holds now, and the steps run so far.

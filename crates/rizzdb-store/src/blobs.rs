@@ -212,8 +212,8 @@ struct BlobCatalogInner {
 /// Lock rank: leaf (never calls into another engine lock or performs I/O while held).
 #[derive(Default)]
 pub struct BlobCatalog {
-    // lock: leaf (committed blob metadata)
-    inner: rizzdb_sync::sync::EngineMutex<BlobCatalogInner>,
+    inner:
+        rizzdb_sync::locks::RankedEngineMutex<BlobCatalogInner, { rizzdb_sync::locks::rank::LEAF }>,
 }
 
 /// RAII guard preventing blob GC while an online backup is capturing and exporting files.
@@ -223,11 +223,7 @@ pub struct BlobGcHold<'a> {
 
 impl Drop for BlobGcHold<'_> {
     fn drop(&mut self) {
-        let mut inner = self
-            .catalog
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.catalog.inner.lock();
         inner.gc_holds = inner.gc_holds.saturating_sub(1);
     }
 }
@@ -235,10 +231,7 @@ impl Drop for BlobGcHold<'_> {
 impl BlobCatalog {
     /// Records `.blb` files committed by a WAL transaction (not yet installed in `MANIFEST`).
     pub fn record_committed(&self, entries: impl IntoIterator<Item = BlobEntry>) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.inner.lock();
         for e in entries {
             inner.observed_dead.remove(&e.file.id);
             inner.pending_add.insert(e.file.id, e);
@@ -248,10 +241,7 @@ impl BlobCatalog {
 
     /// Records `.blb` files that are already installed in `MANIFEST` (e.g., `bulk_load` or open).
     pub fn record_manifested(&self, entries: impl IntoIterator<Item = BlobEntry>) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.inner.lock();
         for e in entries {
             inner.observed_dead.remove(&e.file.id);
             inner.pending_add.remove(&e.file.id);
@@ -261,19 +251,13 @@ impl BlobCatalog {
 
     /// Returns a snapshot of committed blobs not yet confirmed in `MANIFEST`.
     pub fn pending_add_entries(&self) -> Vec<BlobEntry> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = self.inner.lock();
         inner.pending_add.values().copied().collect()
     }
 
     /// Returns a snapshot of all committed `.blb` entries known to this catalog.
     pub fn all_entries(&self) -> Vec<BlobEntry> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = self.inner.lock();
         inner.entries.values().copied().collect()
     }
 
@@ -282,10 +266,7 @@ impl BlobCatalog {
         if ids.is_empty() {
             return Vec::new();
         }
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = self.inner.lock();
         let mut out: Vec<BlobEntry> = ids
             .iter()
             .filter_map(|id| inner.entries.get(id).copied())
@@ -296,10 +277,7 @@ impl BlobCatalog {
 
     /// Returns `true` if any `.blb` file is tracked, pending manifest registration, or awaiting GC.
     pub fn has_tracked_blobs(&self) -> bool {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = self.inner.lock();
         !inner.entries.is_empty()
             || !inner.pending_add.is_empty()
             || !inner.observed_dead.is_empty()
@@ -310,10 +288,7 @@ impl BlobCatalog {
         if ids.is_empty() {
             return;
         }
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.inner.lock();
         for id in ids {
             inner.pending_add.remove(id);
         }
@@ -321,20 +296,14 @@ impl BlobCatalog {
 
     /// Acquires a GC hold for the duration of an online backup.
     pub fn acquire_gc_hold(&self) -> BlobGcHold<'_> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.inner.lock();
         inner.gc_holds = inner.gc_holds.saturating_add(1);
         BlobGcHold { catalog: self }
     }
 
     /// Returns all committed blobs with `created_ts <= ts` (used by online backup).
     pub fn entries_up_to(&self, ts: Timestamp) -> Vec<BlobEntry> {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = self.inner.lock();
         inner
             .entries
             .values()
@@ -352,10 +321,7 @@ impl BlobCatalog {
         safe_ts: Timestamp,
         manifested: &BTreeMap<FileId, BlobEntry>,
     ) -> Vec<FileId> {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.inner.lock();
         if inner.gc_holds > 0 {
             return Vec::new();
         }
@@ -381,10 +347,7 @@ impl BlobCatalog {
         if ids.is_empty() {
             return;
         }
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self.inner.lock();
         for id in ids {
             inner.entries.remove(id);
             inner.pending_add.remove(id);

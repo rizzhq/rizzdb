@@ -15,7 +15,7 @@ use std::time::Duration;
 use rizzdb_core::ctx::SharedResources;
 use rizzdb_core::{Error, LockMode, LockWait, Result, RowId, TableId, TxnId};
 use rizzdb_sync::locks::{KeyedRankedMutex, RankedMutex, rank};
-use rizzdb_sync::sync::{Arc, AtomicBool, Condvar, Mutex, Ordering, lock};
+use rizzdb_sync::sync::{Arc, AtomicBool, Condvar, Ordering};
 
 use crate::Clock;
 
@@ -175,7 +175,7 @@ struct WaiterState {
 
 #[derive(Debug)]
 struct WaiterNode {
-    state: Mutex<WaiterState>,
+    state: RankedMutex<WaiterState, { rank::LEAF }>,
     cv: Condvar,
     /// 1-bit flag indicating this waiter currently has edges registered in `WaitGraph`.
     /// Fast-path uncontended/short waits never touch the global `WaitGraph` mutex.
@@ -185,7 +185,7 @@ struct WaiterNode {
 impl WaiterNode {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(WaiterState {
+            state: RankedMutex::new(WaiterState {
                 granted: false,
                 closed: false,
             }),
@@ -195,19 +195,19 @@ impl WaiterNode {
     }
 
     fn mark_granted(&self) {
-        let mut s = lock(&self.state);
+        let mut s = self.state.lock();
         s.granted = true;
         self.cv.notify_one();
     }
 
     fn mark_closed(&self) {
-        let mut s = lock(&self.state);
+        let mut s = self.state.lock();
         s.closed = true;
         self.cv.notify_one();
     }
 
     fn notify(&self) {
-        let _g = lock(&self.state);
+        let _g = self.state.lock();
         self.cv.notify_one();
     }
 }
@@ -404,7 +404,7 @@ impl<M: LockModeOps> LockEntry<M> {
         }
         if let Some(pos) = self.waiters.iter().position(|w| Arc::ptr_eq(&w.node, node)) {
             self.waiters.remove(pos);
-        } else if lock(&node.state).granted {
+        } else if node.state.lock().granted {
             match prev_mode {
                 Some(old) => {
                     self.holders.insert(txn, old);
@@ -1014,7 +1014,7 @@ impl RowLockTable {
         #[cfg(loom)]
         let mut checked_once = false;
 
-        let mut guard = lock(&node.state);
+        let mut guard = node.state.lock();
         loop {
             if guard.granted {
                 return Ok(());
@@ -1046,7 +1046,7 @@ impl RowLockTable {
                 deadlock_check_at = clock
                     .now()
                     .saturating_add(self.deadlock_timeout.max(WAIT_POLL_SLICE));
-                guard = lock(&node.state);
+                guard = node.state.lock();
                 continue;
             }
 
@@ -1063,7 +1063,7 @@ impl RowLockTable {
             // (`WaiterNode::notify`), which locks `node.state`; release `guard` across the call.
             drop(guard);
             let wait_slice = clock.before_wait(slice);
-            guard = lock(&node.state);
+            guard = node.state.lock();
             if wait_slice.is_zero()
                 || guard.granted
                 || guard.closed
@@ -1076,17 +1076,11 @@ impl RowLockTable {
             {
                 // Under Loom, block cleanly on `wait` (woken by `mark_granted`, `mark_closed`,
                 // or `clock_wake`) instead of polling `wait_timeout`.
-                guard = node
-                    .cv
-                    .wait(guard)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = guard.wait(&node.cv);
             }
             #[cfg(not(loom))]
             {
-                let (next_guard, _) = node
-                    .cv
-                    .wait_timeout(guard, wait_slice)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (next_guard, _) = guard.wait_timeout(&node.cv, wait_slice);
                 guard = next_guard;
             }
         }

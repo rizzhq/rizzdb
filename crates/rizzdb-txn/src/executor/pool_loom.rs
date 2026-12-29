@@ -62,14 +62,14 @@ fn park_wake_tick_free(lose_wakes_while_running: bool) {
         *lock(&work) = 1;
         shared.wake(id, None);
         // Until the task has left the pool (it finished).
-        let mut state = lock(&shared.state);
+        let mut state = shared.state.lock();
         state.done_waiters += 1;
         while let Some(e) = state.tasks.get(&id) {
             assert!(
                 !(e.status == Status::Parked && *lock(&work) > 0),
                 "lost wake: the task is parked with its work pending"
             );
-            state = shared.done.wait(state).unwrap();
+            state = state.wait(&shared.done);
         }
         state.done_waiters -= 1;
         drop(state);

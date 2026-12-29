@@ -13,7 +13,7 @@ use crate::table::Fetched;
 use crate::table::Projection;
 use rizzdb_sync::sync::Ordering;
 
-use super::{LsmAuthority, LsmRoot, SchemaSnapshot, StorageView, bound_key, row_id, std_lock};
+use super::{LsmAuthority, LsmRoot, SchemaSnapshot, StorageView, bound_key, row_id};
 
 impl LsmAuthority {
     /// Keys walked per root load in `scan_key_range` (tests lower it).
@@ -24,13 +24,13 @@ impl LsmAuthority {
 
     /// The current schema snapshot.
     pub(crate) fn schema(&self) -> std::sync::Arc<SchemaSnapshot> {
-        std_lock(&self.schema).clone()
+        self.schema.lock().clone()
     }
 
     /// What the storage rules read from the published root (one root load).
     pub fn storage_view(&self) -> StorageView {
         let root = self.load();
-        let has_entry = std_lock(&self.durability).component.is_some();
+        let has_entry = self.durability.lock().component.is_some();
         let compactable = root.uninstalled == 0 && has_entry;
         let stop = self.config.l0_stop.max(1);
         let slowdown = self.config.effective_l0_slowdown();

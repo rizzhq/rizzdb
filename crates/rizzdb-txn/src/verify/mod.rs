@@ -231,7 +231,7 @@ struct ScrubCursor {
 
 /// Leaf-locked incremental background scrub state and atomic metrics on [`EngineInner`].
 pub(crate) struct ScrubState {
-    cursor: rizzdb_sync::sync::Mutex<ScrubCursor>,
+    cursor: rizzdb_sync::locks::RankedMutex<ScrubCursor, { rizzdb_sync::locks::rank::LEAF }>,
     steps: AtomicU64,
     files_scrubbed: AtomicU64,
     bytes_scrubbed: AtomicU64,
@@ -242,7 +242,7 @@ pub(crate) struct ScrubState {
 impl Default for ScrubState {
     fn default() -> Self {
         Self {
-            cursor: rizzdb_sync::sync::Mutex::new(ScrubCursor::default()),
+            cursor: rizzdb_sync::locks::RankedMutex::new(ScrubCursor::default()),
             steps: AtomicU64::new(0),
             files_scrubbed: AtomicU64::new(0),
             bytes_scrubbed: AtomicU64::new(0),
@@ -885,7 +885,7 @@ impl EngineInner {
         let all_targets = self.build_scrub_queue(&hold);
 
         let batch: Vec<ScrubTarget> = {
-            let mut cur = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor);
+            let mut cur = self.tasks.scrub.cursor.lock();
             let live_names: FxSet<String> =
                 all_targets.iter().map(ScrubTarget::display_name).collect();
             cur.scrubbed_in_cycle
@@ -1059,7 +1059,7 @@ impl EngineInner {
         };
         let pause = self.config.scrub.interval.max(rate_delay);
         {
-            let mut cur = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor);
+            let mut cur = self.tasks.scrub.cursor.lock();
             cur.last_end = Some(now);
             cur.next_due = Some(now.saturating_add(pause));
         }
@@ -1077,7 +1077,7 @@ impl EngineInner {
         };
         {
             let now = self.clock().now();
-            let mut cur = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor);
+            let mut cur = self.tasks.scrub.cursor.lock();
             cur.last_end = Some(now);
             cur.next_due = Some(now.saturating_add(self.config.scrub.interval));
         }
@@ -1105,7 +1105,7 @@ impl EngineInner {
         if self.poisoned() {
             return Step::Done;
         }
-        let due = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor).next_due;
+        let due = self.tasks.scrub.cursor.lock().next_due;
         if let Some(due) = due
             && self.clock().now() < due
         {
@@ -1114,7 +1114,7 @@ impl EngineInner {
         }
         match self.scrub_step() {
             Ok(_) => {
-                let next_due = rizzdb_sync::sync::lock(&self.tasks.scrub.cursor).next_due;
+                let next_due = self.tasks.scrub.cursor.lock().next_due;
                 if let Some(due) = next_due {
                     self.wake_task_at(StorageTask::Scrub, Some(due));
                 }
@@ -1126,7 +1126,7 @@ impl EngineInner {
                     .clock()
                     .now()
                     .saturating_add(self.config.scrub.interval);
-                rizzdb_sync::sync::lock(&self.tasks.scrub.cursor).next_due = Some(due);
+                self.tasks.scrub.cursor.lock().next_due = Some(due);
                 self.wake_task_at(StorageTask::Scrub, Some(due));
                 Step::Idle
             }

@@ -19,7 +19,7 @@ use crate::authority::assert_outside_commit_section;
 use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk, RowIdRange, TableReader};
 use rizzdb_sync::sync::Ordering;
 
-use super::{LsmAuthority, LsmRoot, std_lock};
+use super::{LsmAuthority, LsmRoot};
 
 /// Runs `f` with this thread's table-columns scans on the merge-all oracle (tests).
 #[cfg(feature = "testing")]

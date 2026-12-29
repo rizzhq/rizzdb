@@ -75,7 +75,7 @@ impl EngineInner {
         let Some(executor) = &self.tasks.executor else {
             return;
         };
-        *rizzdb_sync::sync::lock(&self.tasks.gc_task) = GcTaskState {
+        *self.tasks.gc_task.lock() = GcTaskState {
             last_end: Some(self.clock().now()),
             seen: Some(self.gc_mark()),
         };
@@ -107,7 +107,7 @@ impl EngineInner {
             };
             let mark = self.gc_mark();
             let due = {
-                let state = rizzdb_sync::sync::lock(&self.tasks.gc_task);
+                let state = self.tasks.gc_task.lock();
                 if state.seen == Some(mark) {
                     return Step::Idle;
                 }
@@ -124,7 +124,7 @@ impl EngineInner {
             let stats = self.gc_inner();
             self.gc_blobs(stats.horizon);
             let end = self.clock().now();
-            *rizzdb_sync::sync::lock(&self.tasks.gc_task) = GcTaskState {
+            *self.tasks.gc_task.lock() = GcTaskState {
                 last_end: Some(end),
                 seen: Some(mark),
             };

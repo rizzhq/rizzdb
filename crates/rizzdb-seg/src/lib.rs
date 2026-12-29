@@ -32,7 +32,7 @@ use rizzdb_sync::clock::{Clock, MonoTime};
 use rizzdb_sync::locks::{
     KeyedRankedEngineMutex, RankedEngineMutex, RankedEngineMutexGuard, RankedRwLock, rank,
 };
-use rizzdb_sync::sync::{EngineCondvar, EngineMutex, RwLock, engine_lock, read, write};
+use rizzdb_sync::sync::EngineCondvar;
 
 pub use self::build::{
     BuildContext, BuildExecutor, SPILL_MERGE_FANIN, TempSegSpill, cleanup_temp_segs,
@@ -737,15 +737,15 @@ impl<F: SegmentFamily> Default for SegmentRegistry<F> {
 /// Engine-wide registry and lifecycle coordinator for one segmented derived-index family
 /// (`ADR-0107`).
 pub struct SegmentedIndexStore<F: SegmentFamily> {
-    registry: RwLock<SegmentRegistry<F>>,
+    registry: RankedRwLock<SegmentRegistry<F>, { rank::SEG_REGISTRY }>,
     cache: Arc<dyn SegmentCache>,
     max_delta_bytes: u64,
     total_delta_bytes: AtomicU64,
     /// Leaf mutex synchronizing `total_delta_bytes` updates to `memory_slot`.
-    bytes_mu: EngineMutex<u64>,
+    bytes_mu: RankedEngineMutex<u64, { rank::LEAF }>,
     memory_slot: MemorySlot,
     /// Weak handles to live segment readers for deferred retirement (`ADR-0036`).
-    open_readers: EngineMutex<BTreeMap<FileId, Weak<F::Reader>>>,
+    open_readers: RankedEngineMutex<BTreeMap<FileId, Weak<F::Reader>>, { rank::LEAF }>,
 }
 
 impl<F: SegmentFamily> SegmentedIndexStore<F> {
@@ -757,13 +757,13 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     ) -> Self {
         let max_delta_bytes = max_delta_bytes.max(F::min_delta_bytes());
         Self {
-            registry: RwLock::new(SegmentRegistry::default()),
+            registry: RankedRwLock::new(SegmentRegistry::default()),
             cache,
             max_delta_bytes,
             total_delta_bytes: AtomicU64::new(0),
-            bytes_mu: EngineMutex::new(0),
+            bytes_mu: RankedEngineMutex::new(0),
             memory_slot,
-            open_readers: EngineMutex::new(BTreeMap::new()),
+            open_readers: RankedEngineMutex::new(BTreeMap::new()),
         }
     }
 
@@ -780,7 +780,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     /// Records a weak reference to `reader` so retirement can defer deletion until readers drop.
     pub fn track_reader(&self, reader: &Arc<F::Reader>) {
-        let mut map = engine_lock(&self.open_readers);
+        let mut map = self.open_readers.lock();
         map.insert(reader.file_id(), Arc::downgrade(reader));
     }
 
@@ -792,7 +792,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         unreferenced: impl IntoIterator<Item = (FileId, FileKind)>,
     ) -> Vec<(FileId, FileKind)> {
         let mut leftover = Vec::new();
-        let mut map = engine_lock(&self.open_readers);
+        let mut map = self.open_readers.lock();
         for (fid, kind) in unreferenced {
             if kind == FileKind::IndexSegment
                 && let Some(weak) = map.remove(&fid)
@@ -846,7 +846,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         if before == after {
             return;
         }
-        let mut total = engine_lock(&self.bytes_mu);
+        let mut total = self.bytes_mu.lock();
         *total = if after > before {
             total.saturating_add(after - before)
         } else {
@@ -897,12 +897,12 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     /// Looks up a live index handle by [`IndexId`].
     pub fn get(&self, index: IndexId) -> Option<Arc<LiveSegmentIndex<F>>> {
-        read(&self.registry).by_id.get(&index).cloned()
+        self.registry.read().by_id.get(&index).cloned()
     }
 
     /// Returns all live index handles belonging to `table`.
     pub fn indexes_of_table(&self, table: TableId) -> Vec<Arc<LiveSegmentIndex<F>>> {
-        let reg = read(&self.registry);
+        let reg = self.registry.read();
         let Some(ids) = reg.by_table.get(&table) else {
             return Vec::new();
         };
@@ -919,7 +919,8 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     /// Returns `true` if `table` has at least one registered index in this store.
     #[must_use]
     pub fn has_table_indexes(&self, table: TableId) -> bool {
-        read(&self.registry)
+        self.registry
+            .read()
             .by_table
             .get(&table)
             .is_some_and(|v| !v.is_empty())
@@ -932,7 +933,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         written: &BTreeSet<TableId>,
         prepared: &PreparedSegCommit<F>,
     ) -> bool {
-        let reg = read(&self.registry);
+        let reg = self.registry.read();
         for table in written {
             if let Some(ids) = reg.by_table.get(table) {
                 for id in ids {
@@ -957,7 +958,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     /// Returns all live index handles registered in this store.
     pub fn all_indexes(&self) -> Vec<Arc<LiveSegmentIndex<F>>> {
-        read(&self.registry).by_id.values().cloned().collect()
+        self.registry.read().by_id.values().cloned().collect()
     }
 
     /// Registers a fully live index (used during recovery or tests).
@@ -1075,7 +1076,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         bytes: u64,
     ) -> Arc<LiveSegmentIndex<F>> {
         let live = Arc::new(LiveSegmentIndex::new(def.clone(), spec, st));
-        let mut reg = write(&self.registry);
+        let mut reg = self.registry.write();
         if let Some(old) = reg.by_id.insert(def.id, Arc::clone(&live)) {
             let old_st = old.state.lock();
             self.adjust_bytes(old_st.accounted_bytes, 0);
@@ -1195,7 +1196,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         vfs: Option<&dyn Vfs>,
     ) -> Option<Arc<LiveSegmentIndex<F>>> {
         let removed = {
-            let mut reg = write(&self.registry);
+            let mut reg = self.registry.write();
             let live = reg.by_id.remove(&index)?;
             if let Some(ids) = reg.by_table.get_mut(&live.def.table) {
                 ids.retain(|id| *id != index);
@@ -1384,7 +1385,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         if prepared.is_empty() {
             return (Vec::new(), false);
         }
-        let reg = read(&self.registry);
+        let reg = self.registry.read();
         let mut retired = Vec::with_capacity(prepared.by_index.len());
         let mut needs_maint = false;
 
@@ -1625,7 +1626,7 @@ impl<F: SegmentFamily> DerivedIndexStore for SegmentedIndexStore<F> {
     }
 
     fn all_index_ids(&self) -> Vec<IndexId> {
-        read(&self.registry).by_id.keys().copied().collect()
+        self.registry.read().by_id.keys().copied().collect()
     }
 
     fn largest_delta_index(&self, skip_locked_io: bool) -> Option<(IndexId, TableId, u64)> {

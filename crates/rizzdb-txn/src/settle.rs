@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rizzdb_core::{Error, Result};
-use rizzdb_sync::sync::{Condvar, Mutex, lock};
+use rizzdb_sync::locks::{RankedMutex, rank};
+use rizzdb_sync::sync::Condvar;
 
 use crate::clock::MonoTime;
 use crate::{EngineInner, RepId, Step, StorageTask, TaskName};
@@ -20,7 +21,7 @@ const SLICE: Duration = Duration::from_millis(10);
 
 /// What the tasks' last steps found (a leaf lock: taken after a step, with no lock held).
 pub(crate) struct SettleState {
-    state: Mutex<Steps>,
+    state: RankedMutex<Steps, { rank::LEAF }>,
     /// Notified after every noted step.
     changed: Condvar,
 }
@@ -28,7 +29,7 @@ pub(crate) struct SettleState {
 impl Default for SettleState {
     fn default() -> Self {
         Self {
-            state: Mutex::new(Steps::default()),
+            state: RankedMutex::new(Steps::default()),
             changed: Condvar::new(),
         }
     }
@@ -55,7 +56,7 @@ impl EngineInner {
     /// The work generation now: what a step reads before it looks for work
     /// ([`EngineInner::guarded_step`]) and hands to [`EngineInner::note_step`].
     pub(crate) fn work_generation(&self) -> u64 {
-        lock(&self.tasks.settle.state).generation
+        self.tasks.settle.state.lock().generation
     }
 
     /// Notes work made outside the tasks' steps, at the wake of the task it is for (a commit
@@ -63,7 +64,7 @@ impl EngineInner {
     /// that began before it may have missed it, so no task counts as idle until it has
     /// looked again. Called after the work is visible, with no lock held.
     pub(crate) fn note_news(&self) {
-        lock(&self.tasks.settle.state).generation += 1;
+        self.tasks.settle.state.lock().generation += 1;
         self.tasks.settle.changed.notify_all();
     }
 
@@ -72,7 +73,7 @@ impl EngineInner {
     /// after its step, with no lock held.
     pub(crate) fn note_step(&self, task: TaskName, step: Step, busy: bool, seen: u64) {
         {
-            let mut s = lock(&self.tasks.settle.state);
+            let mut s = self.tasks.settle.state.lock();
             s.steps += 1;
             match step {
                 Step::Progress => {
@@ -103,7 +104,7 @@ impl EngineInner {
                 let message = crate::executor::panic_message(&*panic);
                 self.record_failure(task, Error::TaskPanicked { message }, 0);
                 {
-                    let mut s = lock(&self.tasks.settle.state);
+                    let mut s = self.tasks.settle.state.lock();
                     s.steps += 1;
                     s.idle_at.remove(&task);
                     s.dead.insert(task);
@@ -139,7 +140,7 @@ impl EngineInner {
             }
             let live = self.live_tasks();
             let (pending, generation, seen) = {
-                let s = lock(&self.tasks.settle.state);
+                let s = self.tasks.settle.state.lock();
                 let pending: Vec<TaskName> = live
                     .into_iter()
                     .filter(|t| !s.dead.contains(t) && s.idle_at.get(t) != Some(&s.generation))
@@ -160,14 +161,9 @@ impl EngineInner {
                 }
                 woken_at = Some((generation, seen));
             }
-            let s = lock(&self.tasks.settle.state);
+            let s = self.tasks.settle.state.lock();
             if s.steps == seen {
-                let (s, timed_out) = self
-                    .tasks
-                    .settle
-                    .changed
-                    .wait_timeout(s, SLICE)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (s, timed_out) = s.wait_timeout(&self.tasks.settle.changed, SLICE);
                 if timed_out.timed_out() && s.steps == seen {
                     woken_at = None;
                 }
@@ -223,7 +219,7 @@ impl EngineInner {
 
     /// A settled engine's answer: the first unresolved background failure, else `true`.
     fn settled(&self) -> Result<bool> {
-        match lock(&self.tasks.errors).first_error() {
+        match self.tasks.errors.lock().first_error() {
             Some(e) => Err(e),
             None => Ok(true),
         }

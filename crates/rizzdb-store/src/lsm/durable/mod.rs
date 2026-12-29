@@ -19,7 +19,7 @@ use rizzdb_sync::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 
 use super::{
     FlushState, Frozen, Handle, LsmAuthority, LsmConfig, LsmEnv, LsmRoot, MemRoot, MemWriter,
-    Publisher, RETAINED_CAP, RetainedLog, SchemaSnapshot, Uninstalled, block_format, std_lock,
+    Publisher, RETAINED_CAP, RetainedLog, SchemaSnapshot, Uninstalled, block_format,
 };
 
 /// Durability state, changed only under the manifest mutex (`component`, `uninstalled`) or by
@@ -114,8 +114,7 @@ impl LsmAuthority {
         let retire = env.retire.clone();
         Self {
             def,
-            // lock: leaf (LSM schema snapshot)
-            schema: rizzdb_sync::sync::EngineMutex::new(schema),
+            schema: rizzdb_sync::locks::RankedEngineMutex::new(schema),
             // The definition a table opens with is the catalog's at `checkpoint_ts`: its drops
             // are in a durable system file (code review of items 2b and 3, finding 3).
             durable_through: AtomicU64::new(durable_through),
@@ -133,14 +132,12 @@ impl LsmAuthority {
             publisher: Publisher::new(root),
             writer: Mutex::new(writer),
             retained: Mutex::new(RetainedLog::new(RETAINED_CAP)),
-            // lock: leaf (LSM durability watermarks)
-            durability: rizzdb_sync::sync::EngineMutex::new(Durability {
+            durability: rizzdb_sync::locks::RankedEngineMutex::new(Durability {
                 component,
                 ..Durability::default()
             }),
             flush: rizzdb_sync::locks::RankedEngineMutex::new(FlushState::new(retire)),
-            // lock: leaf (per-tree compaction mutex map)
-            compaction: rizzdb_sync::sync::EngineMutex::default(),
+            compaction: rizzdb_sync::locks::RankedEngineMutex::default(),
             next_token: AtomicU64::new(1),
             replay_wal: AtomicU64::new(0),
             storage: AtomicBool::new(false),
@@ -148,18 +145,14 @@ impl LsmAuthority {
             compactions: AtomicU64::new(0),
             spills_skipped: AtomicU64::new(0),
             #[cfg(feature = "testing")]
-            install_hook: rizzdb_sync::sync::EngineMutex::new(None),
+            install_hook: rizzdb_sync::locks::RankedEngineMutex::new(None),
             #[cfg(feature = "testing")]
-            flush_hook: rizzdb_sync::sync::EngineMutex::new(None),
-            // lock: leaf (per-tree corruption map)
-            corrupt: rizzdb_sync::sync::EngineMutex::default(),
-            // lock: leaf (index tree states map)
-            index_states: rizzdb_sync::sync::EngineMutex::new(index_states),
-            // lock: leaf (completed index tree set)
-            complete: rizzdb_sync::sync::EngineMutex::default(),
+            flush_hook: rizzdb_sync::locks::RankedEngineMutex::new(None),
+            corrupt: rizzdb_sync::locks::RankedEngineMutex::default(),
+            index_states: rizzdb_sync::locks::RankedEngineMutex::new(index_states),
+            complete: rizzdb_sync::locks::RankedEngineMutex::default(),
             any_corrupt: AtomicBool::new(false),
-            // lock: leaf (idle flush marks)
-            flush_marks: rizzdb_sync::sync::EngineMutex::default(),
+            flush_marks: rizzdb_sync::locks::RankedEngineMutex::default(),
             task_dead: AtomicBool::new(false),
             storage_news: AtomicBool::new(false),
             row_cache,
@@ -188,8 +181,10 @@ impl LsmAuthority {
         };
         let a = Self::build(def, created_at, config, env, locks, version, None);
         if let Some(pk) = pk_id {
-            std_lock(&a.index_states).insert(pk, rizzdb_log::manifest::IndexTreeState::Backfilled);
-            std_lock(&a.complete).insert(pk, Timestamp::ZERO);
+            a.index_states
+                .lock()
+                .insert(pk, rizzdb_log::manifest::IndexTreeState::Backfilled);
+            a.complete.lock().insert(pk, Timestamp::ZERO);
         }
         a.next_sequence.store(next_sequence, Ordering::Relaxed);
         a.committed_next.store(next_sequence, Ordering::Relaxed);
@@ -306,28 +301,41 @@ impl LsmAuthority {
             });
         }
         drop(root);
-        let mut d = std_lock(&self.durability);
-        // A memtable whose schema is newer than the
-        // durable system file installs in memory only; the next checkpoint names it.
-        if d.component.is_some()
-            && self.storage.load(Ordering::Acquire)
-            && self.durable(&f.schema)
-            && !f.spill_only
-        {
+        // `m` (MANIFEST) serializes all mutations to `durability.{component, uninstalled}`, so
+        // `durability` stays a strict leaf lock and is never held across `index_list` or `load`.
+        let durable_install = {
+            let d = self.durability.lock();
+            d.component.is_some()
+                && self.storage.load(Ordering::Acquire)
+                && self.durable(&f.schema)
+                && !f.spill_only
+        };
+        if durable_install {
             // Step 4: name the uninstalled runs (oldest first), then this flush's outputs.
             let indexes = self.index_list();
             let listed = |t: &Tree| match t {
                 Tree::Index(i) => indexes.iter().any(|(x, _)| x == i),
                 Tree::Rows => true,
             };
-            let runs = d
-                .uninstalled
-                .iter()
-                .flat_map(|u| u.runs.iter())
-                .chain(&out.runs)
-                .filter(|(t, _)| listed(t))
-                .map(|(t, r)| (t.kind(), r.clone()))
-                .collect();
+            let (runs, uninstalled_run_ids) = {
+                let d = self.durability.lock();
+                let runs = d
+                    .uninstalled
+                    .iter()
+                    .flat_map(|u| u.runs.iter())
+                    .chain(&out.runs)
+                    .filter(|(t, _)| listed(t))
+                    .map(|(t, r)| (t.kind(), r.clone()))
+                    .collect();
+                let uninstalled_run_ids: FxSet<FileId> = d
+                    .uninstalled
+                    .iter()
+                    .flat_map(|u| u.runs.iter())
+                    .filter(|(t, _)| listed(t))
+                    .map(|(_, r)| r.file.id)
+                    .collect();
+                (runs, uninstalled_run_ids)
+            };
             let mut needed_blob_ids: FxSet<FileId> = FxSet::new();
             for h in &handles {
                 if listed(&h.tree()) {
@@ -336,14 +344,7 @@ impl LsmAuthority {
                     }
                 }
             }
-            if !d.uninstalled.is_empty() {
-                let uninstalled_run_ids: FxSet<FileId> = d
-                    .uninstalled
-                    .iter()
-                    .flat_map(|u| u.runs.iter())
-                    .filter(|(t, _)| listed(t))
-                    .map(|(_, r)| r.file.id)
-                    .collect();
+            if !uninstalled_run_ids.is_empty() {
                 let cur = self.load();
                 for levels in cur.version.trees() {
                     for l in 0..LEVELS {
@@ -357,7 +358,6 @@ impl LsmAuthority {
                     }
                 }
             }
-            drop(d);
             let missing_blobs: Vec<rizzdb_log::manifest::BlobEntry> = self
                 .env
                 .blobs
@@ -411,12 +411,14 @@ impl LsmAuthority {
                 trees.push(Levels::new(tree, id, runs)?);
             }
             drop(cur);
-            d.uninstalled.push(Uninstalled {
-                freeze_ts: f.freeze_ts,
-                runs: out.runs.clone(),
-            });
-            let uninstalled = d.uninstalled.len();
-            drop(d);
+            let uninstalled = {
+                let mut d = self.durability.lock();
+                d.uninstalled.push(Uninstalled {
+                    freeze_ts: f.freeze_ts,
+                    runs: out.runs.clone(),
+                });
+                d.uninstalled.len()
+            };
             self.swap_version(Version::from_trees(trees), Some(f.token), uninstalled);
         }
         drop(m);
@@ -455,7 +457,7 @@ impl LsmAuthority {
         let old = self.publisher.swap_version_with(
             &self.locks,
             |cur| {
-                let attached = std_lock(&self.index_states);
+                let attached = self.index_states.lock();
                 let next = version.with_trees_of(cur).retain_trees(|t| match t {
                     Tree::Index(i) => attached.contains_key(&i),
                     Tree::Rows => true,
@@ -501,7 +503,9 @@ impl LsmAuthority {
                     && !named.contains(&r.file.id)
             })
         };
-        let uninstalled: Vec<Uninstalled> = std_lock(&self.durability)
+        let uninstalled: Vec<Uninstalled> = self
+            .durability
+            .lock()
             .uninstalled
             .iter()
             .filter(|u| still(u))
@@ -555,13 +559,13 @@ impl LsmAuthority {
         drop(cur);
         #[cfg(feature = "testing")]
         {
-            let hook = std_lock(&self.install_hook).clone();
+            let hook = self.install_hook.lock().clone();
             if let Some(hook) = hook {
                 hook();
             }
         }
         {
-            let mut d = std_lock(&self.durability);
+            let mut d = self.durability.lock();
             d.component = Some(entry.clone());
             d.uninstalled.retain(still);
             debug_assert_eq!(
@@ -576,14 +580,15 @@ impl LsmAuthority {
 
 impl DurableComponent for LsmAuthority {
     fn component(&self) -> Option<TableComponent> {
-        std_lock(&self.durability)
+        self.durability
+            .lock()
             .component
             .clone()
             .map(TableComponent::Lsm)
     }
 
     fn needs_write(&self) -> bool {
-        std_lock(&self.durability).component.is_none()
+        self.durability.lock().component.is_none()
     }
 
     fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
@@ -593,7 +598,7 @@ impl DurableComponent for LsmAuthority {
         // naming edit raises `replay_from` to `C`), or if it holds back at least half of
         // `checkpoint_wal_bytes` of WAL. Otherwise it stays active and the ticket keeps the
         // WAL: `replay_from` is not raised past it.
-        let needs_write = std_lock(&self.durability).component.is_none();
+        let needs_write = self.durability.lock().component.is_none();
         let root = self.load();
         let uninstalled = root.uninstalled > 0;
         // The WAL the table holds back starts where its `replay_from` will be after this
@@ -633,7 +638,7 @@ impl DurableComponent for LsmAuthority {
         };
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let live = self.live_bytes.load(Ordering::Relaxed);
-        std_lock(&self.durability).capture = Some(Capture {
+        self.durability.lock().capture = Some(Capture {
             token,
             ts,
             live,
@@ -643,11 +648,12 @@ impl DurableComponent for LsmAuthority {
         let root = self.load();
         // An attached index tree the entry does not list yet must be named (an index
         // created at or below `C` is listed by every entry with `replay_from ≥ C`).
+        let indexes = self.index_list();
         let unlisted = {
-            let d = std_lock(&self.durability);
+            let d = self.durability.lock();
             d.component
                 .as_ref()
-                .is_some_and(|e| e.index_states() != self.index_list())
+                .is_some_and(|e| e.index_states() != indexes)
         };
         let dirty = needs_write || !root.frozen.is_empty() || root.uninstalled > 0 || unlisted;
         CheckpointTicket {
@@ -685,7 +691,7 @@ impl DurableComponent for LsmAuthority {
         // mutex. An index attached at or below `C` was attached before the capture; one
         // attached later may be listed too (its tree is empty at `C`).
         let indexes = self.index_list();
-        let d = std_lock(&self.durability);
+        let d = self.durability.lock();
         let live = match d.capture {
             Some(c) if c.token == ticket.token => c.live,
             _ => {
@@ -760,7 +766,7 @@ impl DurableComponent for LsmAuthority {
         match entry {
             TableComponent::Lsm(e) => {
                 // A checkpoint that raised the entry to its `C` moves the table's WAL position.
-                let capture = std_lock(&self.durability).capture;
+                let capture = self.durability.lock().capture;
                 if let Some(c) = capture.filter(|c| e.replay_from >= c.ts) {
                     self.replay_wal.fetch_max(c.wal, Ordering::Relaxed);
                 }

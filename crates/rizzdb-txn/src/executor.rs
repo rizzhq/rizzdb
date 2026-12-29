@@ -189,8 +189,7 @@ enum Slot<T> {
 /// `--cfg shuttle`), so a simulated receiver yields to the schedule instead of parking an OS
 /// thread (ADR-0011).
 struct OneShot<T> {
-    // lock: leaf (one-shot result slot)
-    slot: rizzdb_sync::sync::EngineMutex<Slot<T>>,
+    slot: rizzdb_sync::locks::RankedEngineMutex<Slot<T>, { rizzdb_sync::locks::rank::LEAF }>,
     filled: rizzdb_sync::sync::EngineCondvar,
 }
 
@@ -204,7 +203,7 @@ pub(crate) struct OneShotReceiver<T>(std::sync::Arc<OneShot<T>>);
 /// A slot for one value from a spawned task to its waiter.
 pub(crate) fn one_shot<T>() -> (OneShotSender<T>, OneShotReceiver<T>) {
     let shared = std::sync::Arc::new(OneShot {
-        slot: rizzdb_sync::sync::EngineMutex::new(Slot::Empty),
+        slot: rizzdb_sync::locks::RankedEngineMutex::new(Slot::Empty),
         filled: rizzdb_sync::sync::EngineCondvar::new(),
     });
     (
@@ -216,14 +215,14 @@ pub(crate) fn one_shot<T>() -> (OneShotSender<T>, OneShotReceiver<T>) {
 impl<T> OneShotSender<T> {
     /// Fills the slot and wakes the receiver.
     pub(crate) fn send(&self, value: T) {
-        *rizzdb_sync::sync::engine_lock(&self.0.slot) = Slot::Full(value);
+        *self.0.slot.lock() = Slot::Full(value);
         self.0.filled.notify_all();
     }
 }
 
 impl<T> Drop for OneShotSender<T> {
     fn drop(&mut self) {
-        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        let mut slot = self.0.slot.lock();
         if matches!(*slot, Slot::Empty) {
             *slot = Slot::Closed;
             drop(slot);
@@ -235,18 +234,14 @@ impl<T> Drop for OneShotSender<T> {
 impl<T> OneShotReceiver<T> {
     /// The value once sent; `None` if the sender left without sending.
     pub(crate) fn recv(&self) -> Option<T> {
-        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        let mut slot = self.0.slot.lock();
         loop {
             match std::mem::replace(&mut *slot, Slot::Closed) {
                 Slot::Full(value) => return Some(value),
                 Slot::Closed => return None,
                 Slot::Empty => {
                     *slot = Slot::Empty;
-                    slot = self
-                        .0
-                        .filled
-                        .wait(slot)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    slot = slot.wait(&self.0.filled);
                 }
             }
         }

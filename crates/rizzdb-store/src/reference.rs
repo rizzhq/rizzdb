@@ -551,7 +551,7 @@ impl RefAuthority {
     /// ([`RefAuthority::load_row`]); coverage `[replay_from, replay_from]`.
     pub fn opened_at(self, replay_from: Timestamp) -> Self {
         {
-            let mut v = rizzdb_sync::sync::write(&self.versions);
+            let mut v = self.locks.write(&self.versions, LockClass::Authority);
             v.lower = replay_from;
             v.applied_through = replay_from;
         }
@@ -612,7 +612,7 @@ impl RefAuthority {
     /// the chains (what `Txn::prepare` computes from the transaction's reads).
     pub fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
         let (prevs, deltas) = {
-            let v = rizzdb_sync::sync::read(&self.versions);
+            let v = self.locks.read(&self.versions, LockClass::Authority);
             let mut prevs = Vec::with_capacity(mutations.len());
             let mut deltas = Vec::with_capacity(mutations.len());
             for m in mutations {

@@ -4,7 +4,10 @@ use crate::tokens::{Item, Kind, Tok, attr_args, direct, has_feature, named, path
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::{Source, marked, walk};
+use syn::visit::{self, Visit};
+
+use super::memory_rules::{is_test_or_testing_attr, parse_syn_file};
+use super::{Res, Source, marked, walk};
 
 /// ADR-0028: the identifier/keyword `unsafe` or `unsafe_code` in Rust tokens (ignoring string/char
 /// literals and comments).
@@ -433,4 +436,242 @@ pub(crate) fn bare_cargo_bin_exe(src: &Source) -> BTreeSet<usize> {
         }
     }
     out
+}
+
+/// Files allowed to name raw `rizzdb_sync::sync::EngineMutex` because the field is acquired
+/// exclusively through `LockStats::lock_engine(..., LockClass::Commit)` (`ADR-0019`).
+const ENGINE_MUTEX_ALLOW_FILES: &[&str] = &[
+    "crates/rizzdb-txn/src/lib.rs",
+    "crates/rizzdb-txn/src/open.rs",
+];
+
+const UNRANKED_SYNC_FNS: &[&str] = &["lock", "engine_lock", "read", "write"];
+
+fn is_loom_cfg_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let Ok(meta) = attr.meta.require_list() else {
+            return false;
+        };
+        let tokens = meta.tokens.to_string();
+        tokens.contains("loom") && !tokens.contains("not (loom)") && !tokens.contains("not(loom)")
+    })
+}
+
+fn skip_sync_lock_attrs(attrs: &[syn::Attribute]) -> bool {
+    is_test_or_testing_attr(attrs) || is_loom_cfg_attr(attrs)
+}
+
+#[derive(Default)]
+struct SyncImports {
+    sync_mods: BTreeSet<String>,
+    fns: BTreeSet<String>,
+    engine_mutexes: BTreeSet<String>,
+}
+
+fn collect_sync_use_tree(prefix: &[String], tree: &syn::UseTree, out: &mut SyncImports) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            let mut next = prefix.to_vec();
+            next.push(p.ident.to_string());
+            collect_sync_use_tree(&next, &p.tree, out);
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_sync_use_tree(prefix, item, out);
+            }
+        }
+        syn::UseTree::Name(n) => {
+            let orig = n.ident.to_string();
+            record_sync_import(prefix, &orig, &orig, out);
+        }
+        syn::UseTree::Rename(r) => {
+            record_sync_import(prefix, &r.ident.to_string(), &r.rename.to_string(), out);
+        }
+        syn::UseTree::Glob(_) => {
+            if is_rizzdb_sync_mod(prefix) {
+                for name in UNRANKED_SYNC_FNS {
+                    out.fns.insert((*name).to_owned());
+                }
+                out.engine_mutexes.insert("EngineMutex".to_owned());
+            }
+        }
+    }
+}
+
+fn is_rizzdb_sync_mod(prefix: &[String]) -> bool {
+    matches!(prefix, [a, b] if a == "rizzdb_sync" && b == "sync")
+}
+
+fn record_sync_import(prefix: &[String], orig: &str, alias: &str, out: &mut SyncImports) {
+    if matches!(prefix, [a] if a == "rizzdb_sync") && orig == "sync" {
+        out.sync_mods.insert(alias.to_owned());
+        return;
+    }
+    if is_rizzdb_sync_mod(prefix) {
+        if UNRANKED_SYNC_FNS.contains(&orig) {
+            out.fns.insert(alias.to_owned());
+        } else if orig == "EngineMutex" {
+            out.engine_mutexes.insert(alias.to_owned());
+        }
+    }
+}
+
+struct SyncImportCollector {
+    imports: SyncImports,
+}
+
+impl<'ast> Visit<'ast> for SyncImportCollector {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if skip_sync_lock_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if skip_sync_lock_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        if skip_sync_lock_attrs(&node.attrs) {
+            return;
+        }
+        collect_sync_use_tree(&[], &node.tree, &mut self.imports);
+    }
+}
+
+struct UnrankedSyncLocksVisitor<'a> {
+    imports: &'a SyncImports,
+    allow_engine_mutex: bool,
+    hits: BTreeSet<usize>,
+}
+
+impl UnrankedSyncLocksVisitor<'_> {
+    fn is_unranked_fn_path(&self, path: &syn::Path) -> bool {
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        match segs.as_slice() {
+            [a, b, c] if a == "rizzdb_sync" && b == "sync" => {
+                UNRANKED_SYNC_FNS.contains(&c.as_str())
+            }
+            [a, b] if self.imports.sync_mods.contains(a) => UNRANKED_SYNC_FNS.contains(&b.as_str()),
+            [a] => self.imports.fns.contains(a),
+            _ => false,
+        }
+    }
+
+    fn is_engine_mutex_path(&self, path: &syn::Path) -> bool {
+        if self.allow_engine_mutex {
+            return false;
+        }
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        match segs.as_slice() {
+            [a, b, c, ..] if a == "rizzdb_sync" && b == "sync" && c == "EngineMutex" => true,
+            [a, b, ..] if self.imports.sync_mods.contains(a) && b == "EngineMutex" => true,
+            [a, ..] if self.imports.engine_mutexes.contains(a) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for UnrankedSyncLocksVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if skip_sync_lock_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if skip_sync_lock_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if skip_sync_lock_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if skip_sync_lock_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        if skip_sync_lock_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_item_struct(self, node);
+    }
+
+    fn visit_field(&mut self, node: &'ast syn::Field) {
+        if skip_sync_lock_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_field(self, node);
+    }
+
+    fn visit_item_use(&mut self, _node: &'ast syn::ItemUse) {}
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(ep) = node.func.as_ref()
+            && ep.qself.is_none()
+            && self.is_unranked_fn_path(&ep.path)
+            && let Some(seg) = ep.path.segments.last()
+        {
+            self.hits.insert(seg.ident.span().start().line);
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        if node.qself.is_none()
+            && self.is_engine_mutex_path(&node.path)
+            && let Some(seg) = node.path.segments.first()
+        {
+            self.hits.insert(seg.ident.span().start().line);
+        }
+        visit::visit_type_path(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if node.qself.is_none()
+            && self.is_engine_mutex_path(&node.path)
+            && let Some(seg) = node.path.segments.first()
+        {
+            self.hits.insert(seg.ident.span().start().line);
+        }
+        visit::visit_expr_path(self, node);
+    }
+}
+
+/// ADR-0019 (amended): production code outside `rizzdb-sync` must use typed ranked locks
+/// (`RankedMutex`, `RankedEngineMutex`, `RankedRwLock`, `KeyedRanked*`) or `LockStats` instead
+/// of direct unranked `rizzdb_sync::sync::{lock, engine_lock, read, write}` calls or raw
+/// `EngineMutex` declarations.
+pub(crate) fn unranked_sync_locks(src: &Source) -> Res<BTreeSet<usize>> {
+    let file = parse_syn_file(src)?;
+    let mut collector = SyncImportCollector {
+        imports: SyncImports::default(),
+    };
+    collector.visit_file(&file);
+    let allow_engine_mutex = ENGINE_MUTEX_ALLOW_FILES.contains(&src.rel.as_str());
+    let mut visitor = UnrankedSyncLocksVisitor {
+        imports: &collector.imports,
+        allow_engine_mutex,
+        hits: BTreeSet::new(),
+    };
+    visitor.visit_file(&file);
+    Ok(visitor.hits)
 }

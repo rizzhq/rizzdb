@@ -261,13 +261,13 @@ struct CommitPipeline {
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
     /// Notified when a waiting maintenance install got the commit mutex.
     priority_gate: (
-        rizzdb_sync::sync::EngineMutex<()>,
+        rizzdb_sync::locks::RankedEngineMutex<(), { locks::rank::LEAF }>,
         rizzdb_sync::sync::EngineCondvar,
     ),
     /// `true` while a chunked commit (`ADR-0081`) has been popped from `section.queue` and is
     /// streaming into authorities outside `CommitSection`; notified when `visible_ts` advances.
     chunked_publish: (
-        rizzdb_sync::sync::EngineMutex<bool>,
+        rizzdb_sync::locks::RankedEngineMutex<bool, { locks::rank::LEAF }>,
         rizzdb_sync::sync::EngineCondvar,
     ),
     /// Shared by commit sections; held exclusively only while a direct-run bulk load installs its
@@ -383,7 +383,7 @@ struct Tasks {
     /// task).
     spares_seen: AtomicU64,
     /// The GC task's due rule (ADR-0042 decision 3; a leaf lock, never held across a pass).
-    gc_task: rizzdb_sync::sync::Mutex<retention::GcTaskState>,
+    gc_task: rizzdb_sync::locks::RankedMutex<retention::GcTaskState, { locks::rank::LEAF }>,
     /// Incremental background checksum scrubbing state and counters.
     scrub: verify::ScrubState,
     /// The tasks' unresolved failures (ADR-0042 decision 4).
@@ -725,28 +725,13 @@ impl EngineInner {
     }
 
     fn is_chunked_publishing(&self) -> bool {
-        *self
-            .commit
-            .chunked_publish
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.commit.chunked_publish.0.lock()
     }
 
     pub(crate) fn wait_chunked_publish_done(&self) {
-        let mut guard = self
-            .commit
-            .chunked_publish
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.commit.chunked_publish.0.lock();
         while *guard && !self.close.is_poisoned() {
-            guard = self
-                .commit
-                .chunked_publish
-                .1
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = guard.wait(&self.commit.chunked_publish.1);
         }
     }
 
@@ -822,12 +807,7 @@ impl EngineInner {
     pub(crate) fn poison(&self) {
         self.close.poison();
         self.commit.leader.wake_all(&self.locks);
-        let _guard = self
-            .commit
-            .chunked_publish
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.commit.chunked_publish.0.lock();
         self.commit.chunked_publish.1.notify_all();
     }
 
@@ -1030,7 +1010,7 @@ impl EngineInner {
             }
         }
         if first.is_none() {
-            first = rizzdb_sync::sync::lock(&self.tasks.errors).first_error();
+            first = self.tasks.errors.lock().first_error();
         }
         first.map_or(Ok(()), Err)
     }
@@ -1273,9 +1253,7 @@ impl EngineInner {
                 .now()
                 .saturating_add(self.config.maintenance_priority_wait);
             let (mutex, condvar) = &self.commit.priority_gate;
-            let mut guard = mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = mutex.lock();
             while self
                 .commit
                 .maintenance_waiting
@@ -1286,9 +1264,8 @@ impl EngineInner {
                 if now >= deadline {
                     break;
                 }
-                guard = condvar
-                    .wait_timeout(guard, deadline.saturating_since(now))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                guard = guard
+                    .wait_timeout(condvar, deadline.saturating_since(now))
                     .0;
             }
         }
@@ -1355,12 +1332,7 @@ impl EngineInner {
 
     /// Wakes committers waiting for a maintenance install (also the `SimClock` test hook).
     pub(crate) fn notify_priority_gate(&self) {
-        let _guard = self
-            .commit
-            .priority_gate
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.commit.priority_gate.0.lock();
         self.commit.priority_gate.1.notify_all();
     }
 

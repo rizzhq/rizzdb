@@ -510,8 +510,7 @@ enum OneShotSlot<T> {
 }
 
 struct OneShot<T> {
-    // lock: leaf (one-shot result slot)
-    slot: rizzdb_sync::sync::EngineMutex<OneShotSlot<T>>,
+    slot: rizzdb_sync::locks::RankedEngineMutex<OneShotSlot<T>, { rizzdb_sync::locks::rank::LEAF }>,
     filled: rizzdb_sync::sync::EngineCondvar,
 }
 
@@ -520,7 +519,7 @@ pub(super) struct OneShotReceiver<T>(std::sync::Arc<OneShot<T>>);
 
 pub(super) fn one_shot<T>() -> (OneShotSender<T>, OneShotReceiver<T>) {
     let shared = std::sync::Arc::new(OneShot {
-        slot: rizzdb_sync::sync::EngineMutex::new(OneShotSlot::Empty),
+        slot: rizzdb_sync::locks::RankedEngineMutex::new(OneShotSlot::Empty),
         filled: rizzdb_sync::sync::EngineCondvar::new(),
     });
     (
@@ -531,14 +530,14 @@ pub(super) fn one_shot<T>() -> (OneShotSender<T>, OneShotReceiver<T>) {
 
 impl<T> OneShotSender<T> {
     pub(super) fn send(&self, value: T) {
-        *rizzdb_sync::sync::engine_lock(&self.0.slot) = OneShotSlot::Full(value);
+        *self.0.slot.lock() = OneShotSlot::Full(value);
         self.0.filled.notify_all();
     }
 }
 
 impl<T> Drop for OneShotSender<T> {
     fn drop(&mut self) {
-        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        let mut slot = self.0.slot.lock();
         if matches!(*slot, OneShotSlot::Empty) {
             *slot = OneShotSlot::Closed;
             drop(slot);
@@ -549,25 +548,21 @@ impl<T> Drop for OneShotSender<T> {
 
 impl<T> OneShotReceiver<T> {
     pub(super) fn recv(&self) -> Option<T> {
-        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        let mut slot = self.0.slot.lock();
         loop {
             match std::mem::replace(&mut *slot, OneShotSlot::Closed) {
                 OneShotSlot::Full(value) => return Some(value),
                 OneShotSlot::Closed => return None,
                 OneShotSlot::Empty => {
                     *slot = OneShotSlot::Empty;
-                    slot = self
-                        .0
-                        .filled
-                        .wait(slot)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    slot = slot.wait(&self.0.filled);
                 }
             }
         }
     }
 
     pub(super) fn try_recv(&self) -> std::result::Result<T, TryRecv> {
-        let mut slot = rizzdb_sync::sync::engine_lock(&self.0.slot);
+        let mut slot = self.0.slot.lock();
         match std::mem::replace(&mut *slot, OneShotSlot::Closed) {
             OneShotSlot::Full(value) => Ok(value),
             OneShotSlot::Closed => Err(TryRecv::Closed),

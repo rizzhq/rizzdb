@@ -11,7 +11,7 @@ use rizzdb_sync::clock::MonoTime;
 use rizzdb_sync::locks::rank;
 use rizzdb_sync::sync::Ordering;
 
-use super::{LsmAuthority, entry_tree, retry_after, std_lock};
+use super::{LsmAuthority, entry_tree, retry_after};
 
 #[derive(Debug)]
 struct ActiveCompaction {
@@ -253,7 +253,8 @@ impl LsmAuthority {
     ) -> std::sync::Arc<
         rizzdb_sync::locks::RankedEngineMutex<CompactionState, { rank::STORAGE_MAINT }>,
     > {
-        std_lock(&self.compaction)
+        self.compaction
+            .lock()
             .entry(tree)
             .or_insert_with(|| {
                 std::sync::Arc::new(rizzdb_sync::locks::RankedEngineMutex::new(
@@ -268,7 +269,7 @@ impl LsmAuthority {
         if !self.any_corrupt.load(Ordering::Acquire) {
             return None;
         }
-        std_lock(&self.corrupt).values().next().cloned()
+        self.corrupt.lock().values().next().cloned()
     }
 
     /// When `tree`'s failed compaction may be retried (clock seam), or `None` after a success.
@@ -381,7 +382,7 @@ impl LsmAuthority {
                         else {
                             break; // the pending runs left the level (moved or merged)
                         };
-                        if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
+                        if root.uninstalled > 0 || self.durability.lock().component.is_none() {
                             return Err(Error::Unsupported {
                                 message: "rewrite of a table with uninstalled runs or no entry"
                                     .to_owned(),
@@ -433,14 +434,14 @@ impl LsmAuthority {
                     let Some(levels) = root.version.get(tree) else {
                         drop(root);
                         drop(state);
-                        std_lock(&self.compaction).remove(&tree);
+                        self.compaction.lock().remove(&tree);
                         return Ok(installed);
                     };
                     let Some(mut plan) = Picker::level0(levels, h) else {
                         return Ok(installed); // level 0 is empty
                     };
                     plan.keep_tombstones = self.index_building(tree);
-                    if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
+                    if root.uninstalled > 0 || self.durability.lock().component.is_none() {
                         return Err(Error::Unsupported {
                             message: "level-0 drain of a table with uninstalled runs or no entry"
                                 .to_owned(),
@@ -491,10 +492,10 @@ impl LsmAuthority {
                 self.retire(active.job.take_files());
             }
             drop(state);
-            std_lock(&self.compaction).remove(&tree);
+            self.compaction.lock().remove(&tree);
             return Ok(CompactStep::Nothing);
         }
-        if std_lock(&self.corrupt).contains_key(&tree) {
+        if self.corrupt.lock().contains_key(&tree) {
             return Ok(CompactStep::Nothing);
         }
         if task && state.failures > 0 && self.env.clock.now() < state.retry_at {
@@ -503,14 +504,14 @@ impl LsmAuthority {
         let config = self.config.compaction();
         if state.job.is_none() {
             let root = self.load();
-            if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
+            if root.uninstalled > 0 || self.durability.lock().component.is_none() {
                 return Ok(CompactStep::Nothing);
             }
             let h = Timestamp::new(self.lower.load(Ordering::Acquire));
             let Some(levels) = root.version.get(tree).cloned() else {
                 drop(root);
                 drop(state);
-                std_lock(&self.compaction).remove(&tree);
+                self.compaction.lock().remove(&tree);
                 return Ok(CompactStep::Nothing);
             };
             // Work item 9: writes since the last flush suppress level-0 push-downs, per tree:
@@ -550,11 +551,11 @@ impl LsmAuthority {
                 self.retire(active.job.take_files());
                 if matches!(tree, Tree::Index(_)) && self.load().version.get(tree).is_none() {
                     drop(state);
-                    std_lock(&self.compaction).remove(&tree);
+                    self.compaction.lock().remove(&tree);
                     return Ok(CompactStep::Nothing);
                 }
                 if matches!(e, Error::StorageCorrupted { .. }) {
-                    std_lock(&self.corrupt).insert(tree, e.clone());
+                    self.corrupt.lock().insert(tree, e.clone());
                     self.any_corrupt.store(true, Ordering::Release);
                     self.env
                         .counters
@@ -584,7 +585,7 @@ impl LsmAuthority {
                 if installed && idle_push {
                     state.idle_push_at = self.env.wal_position();
                     // Spec note 70: the push-down consumes an explicit checkpoint's mark.
-                    std_lock(&self.flush_marks).explicit.remove(&tree);
+                    self.flush_marks.lock().explicit.remove(&tree);
                     let counters = &self.env.counters;
                     counters.idle_push_downs.fetch_add(1, Ordering::Relaxed);
                     counters

@@ -234,7 +234,10 @@ pub(crate) struct TxnMutableState {
     /// Row and table locks held by this transaction (`None` until first lock; ADR-0082).
     /// Wrapped in an uncontended mutex so `SELECT ... FOR UPDATE/SHARE` can lock rows through
     /// `&Txn` (`&dyn Storage`) while keeping `OwnedTxn: Send + 'static`.
-    pub(crate) row_locks: rizzdb_sync::sync::EngineMutex<Option<Box<crate::lock_table::TxnLocks>>>,
+    pub(crate) row_locks: rizzdb_sync::locks::RankedEngineMutex<
+        Option<Box<crate::lock_table::TxnLocks>>,
+        { rizzdb_sync::locks::rank::LEAF },
+    >,
     /// Unified memory reservation tracking in-memory write-set bytes (`MemoryClass::TxnSpill`).
     pub(crate) write_mem_guard: rizzdb_core::MemoryGuard,
     /// Active `TxnSpill` consumer registration (`None` while read-only or quiescent; lazily
@@ -266,7 +269,7 @@ impl TxnMutableState {
             next_savepoint_gen: 0,
             undo: Vec::new(),
             undo_bytes: 0,
-            row_locks: rizzdb_sync::sync::EngineMutex::new(None),
+            row_locks: rizzdb_sync::locks::RankedEngineMutex::new(None),
             write_mem_guard: rizzdb_core::MemoryGuard::empty(
                 memory,
                 rizzdb_core::MemoryClass::TxnSpill,
@@ -639,7 +642,7 @@ impl<'e> Txn<'e> {
 
     /// Releases all row and table locks currently held by this transaction (called after publish).
     pub(crate) fn release_row_locks(&self) {
-        let taken = rizzdb_sync::sync::engine_lock(&self.state.row_locks).take();
+        let taken = self.state.row_locks.lock().take();
         drop(taken);
     }
 
@@ -662,7 +665,7 @@ impl<'e> Txn<'e> {
         // Check if already held at >= mode (table-escalated or row-level), and read current
         // per-table lock state without holding `self.state.row_locks` across any lock-table wait.
         let (cur_table, table_covers_row, cur_table_rows, had_row, has_exclusive_row) = {
-            let guard = rizzdb_sync::sync::engine_lock(&self.state.row_locks);
+            let guard = self.state.row_locks.lock();
             if let Some(locks) = guard.as_ref() {
                 // Only an explicit row lock on `(table, id)` already ran `row_changed_after` for
                 // `id`. An escalated table lock (`S`/`X`) covers the lock acquisition but MUST
@@ -719,7 +722,7 @@ impl<'e> Txn<'e> {
                     | crate::lock_table::AcquireResult::AfterWait
             ) {
                 let prev_rows = {
-                    let mut guard = rizzdb_sync::sync::engine_lock(&self.state.row_locks);
+                    let mut guard = self.state.row_locks.lock();
                     let locks = guard.get_or_insert_with(|| {
                         Box::new(crate::lock_table::TxnLocks::new(
                             self.txn_id,
@@ -757,7 +760,7 @@ impl<'e> Txn<'e> {
                 crate::lock_table::AcquireResult::Immediate
                     | crate::lock_table::AcquireResult::AfterWait
             ) {
-                let mut guard = rizzdb_sync::sync::engine_lock(&self.state.row_locks);
+                let mut guard = self.state.row_locks.lock();
                 let locks = guard.get_or_insert_with(|| {
                     Box::new(crate::lock_table::TxnLocks::new(
                         self.txn_id,
@@ -788,7 +791,7 @@ impl<'e> Txn<'e> {
             if newly_acquired_row {
                 self.engine.row_locks.release_row(self.txn_id, table, id);
                 let table_update = {
-                    let mut guard = rizzdb_sync::sync::engine_lock(&self.state.row_locks);
+                    let mut guard = self.state.row_locks.lock();
                     guard.as_mut().and_then(|locks| locks.remove_row(table, id))
                 };
                 if let Some(new_table_mode) = table_update {
@@ -1693,7 +1696,9 @@ impl<'e> Txn<'e> {
 
     /// Whether this transaction currently holds any row or table locks.
     pub fn has_row_locks(&self) -> bool {
-        rizzdb_sync::sync::engine_lock(&self.state.row_locks)
+        self.state
+            .row_locks
+            .lock()
             .as_ref()
             .is_some_and(|l| !l.is_empty())
     }

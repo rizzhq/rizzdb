@@ -34,7 +34,7 @@ pub(crate) use query_rules::{
 pub(crate) use recursion_rules::unbounded_recursion;
 pub(crate) use safety_rules::{
     bare_cargo_bin_exe, index_gates, loom_names, model_uses, raw_parts_uses, std_locks,
-    test_feature_cfgs, testing_gates, tree_features, unsafe_words,
+    test_feature_cfgs, testing_gates, tree_features, unranked_sync_locks, unsafe_words,
 };
 #[cfg(test)]
 pub(crate) use trait_rules::{
@@ -247,6 +247,7 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.clippy_config()?;
     lint.slot()?;
     lint.std_locks()?;
+    lint.unranked_sync_locks()?;
     lint.dispatch()?;
     lint.unsafe_code()?;
     lint.loom()?;

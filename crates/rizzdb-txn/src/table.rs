@@ -604,8 +604,10 @@ impl LsmHooks<'_> {
 pub(crate) struct EphemeralTable {
     lower: Timestamp,
     next_sequence: std::sync::atomic::AtomicU64,
-    // lock: leaf (staged DDL ordered-index set)
-    indexes: rizzdb_sync::sync::EngineMutex<BTreeSet<IndexId>>,
+    indexes: rizzdb_sync::locks::RankedEngineMutex<
+        BTreeSet<IndexId>,
+        { rizzdb_sync::locks::rank::LEAF },
+    >,
 }
 
 impl EphemeralTable {
@@ -618,12 +620,12 @@ impl EphemeralTable {
         Self {
             lower: created_at,
             next_sequence: std::sync::atomic::AtomicU64::new(0),
-            indexes: rizzdb_sync::sync::EngineMutex::new(indexes),
+            indexes: rizzdb_sync::locks::RankedEngineMutex::new(indexes),
         }
     }
 
     fn has_index(&self, index: IndexId) -> bool {
-        rizzdb_sync::sync::engine_lock(&self.indexes).contains(&index)
+        self.indexes.lock().contains(&index)
     }
 }
 
@@ -828,12 +830,12 @@ impl ApplySink for EphemeralTable {
     }
 
     fn index_added(&self, def: &IndexDef, _table: &TableDef, _ts: Timestamp) -> Result<()> {
-        rizzdb_sync::sync::engine_lock(&self.indexes).insert(def.id);
+        self.indexes.lock().insert(def.id);
         Ok(())
     }
 
     fn index_dropped(&self, index: IndexId, _ts: Timestamp) {
-        rizzdb_sync::sync::engine_lock(&self.indexes).remove(&index);
+        self.indexes.lock().remove(&index);
     }
 }
 

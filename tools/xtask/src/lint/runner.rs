@@ -19,7 +19,8 @@ use super::{
     is_production_name, is_rust, limit_uses, lock_reexports, loom_names, memory_method_bans,
     model_uses, raw_parts_uses, result_string_errors, scope_rules, slot_reads, std_locks,
     test_feature_cfgs, testing_gates, thread_locals, tree_features, unbounded_dynamic_allocations,
-    unbounded_recursion, unbudgeted_blob_reads, unsafe_words, user_doc_leaks, whole_reads,
+    unbounded_recursion, unbudgeted_blob_reads, unranked_sync_locks, unsafe_words, user_doc_leaks,
+    whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -1493,6 +1494,39 @@ impl Lint<'_> {
         )?;
         println!(
             "check-disallowed: error string matching ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
+    /// ADR-0019 (amended): production library code outside `rizzdb-sync` must use typed ranked
+    /// locks (`RankedMutex`, `RankedEngineMutex`, `RankedRwLock`, `KeyedRanked*`) or `LockStats`
+    /// rather than direct unranked `rizzdb_sync::sync::{lock, engine_lock, read, write}` calls
+    /// or raw `EngineMutex` declarations.
+    pub(super) fn unranked_sync_locks(&self) -> Res<()> {
+        let fixture = self.fixture_fallible(
+            "unranked-sync-locks",
+            &["locks/unranked_sync.rs"],
+            &unranked_sync_locks,
+        )?;
+        let sync_crate = self.root.join("crates/rizzdb-sync");
+        let sim_exec = self.root.join("crates/rizzdb-txn/src/executor/sim.rs");
+        let paths: Vec<PathBuf> = self
+            .prod_lib_files("unranked-sync-locks")?
+            .into_iter()
+            .filter(|p| {
+                !p.starts_with(&sync_crate)
+                    && p != &sim_exec
+                    && !p.components().any(|c| c.as_os_str() == "loom_read_guard")
+            })
+            .collect();
+        self.scan_fallible(
+            &paths,
+            "unranked rizzdb_sync::sync lock or raw EngineMutex in production code; use RankedMutex/RankedEngineMutex/RankedRwLock or LockStats (ADR-0019)",
+            &unranked_sync_locks,
+        )?;
+        println!(
+            "check-disallowed: ranked sync locks ok ({} files; fixture: {fixture} flagged)",
             paths.len()
         );
         Ok(())

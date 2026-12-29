@@ -9,7 +9,7 @@ use crate::table::ApplySink;
 use rizzdb_sync::locks::LockClass;
 use rizzdb_sync::sync::Ordering;
 
-use super::{LsmAuthority, MemWriter, SchemaSnapshot, std_lock};
+use super::{LsmAuthority, MemWriter, SchemaSnapshot};
 
 impl ApplySink for LsmAuthority {
     fn sequence_allocated(&self) -> bool {
@@ -19,7 +19,7 @@ impl ApplySink for LsmAuthority {
     /// Marks the index's entries complete (created so, or recovered `Ready`): its
     /// state becomes `Backfilled` (persisted by the next install or checkpoint).
     fn index_backfilled(&self, index: rizzdb_core::IndexId) {
-        if let Some(st) = std_lock(&self.index_states).get_mut(&index) {
+        if let Some(st) = self.index_states.lock().get_mut(&index) {
             *st = IndexTreeState::Backfilled;
         }
     }
@@ -35,7 +35,7 @@ impl ApplySink for LsmAuthority {
         }
         let tree = Tree::Index(index);
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
-        if std_lock(&self.index_states).remove(&index).is_none() {
+        if self.index_states.lock().remove(&index).is_none() {
             return;
         }
         w.logs.retain(|(t, _)| *t != tree);
@@ -59,27 +59,27 @@ impl ApplySink for LsmAuthority {
             .counters
             .metadata_delta(new_meta, old.version.metadata_bytes());
         drop(old);
-        std_lock(&self.corrupt).remove(&tree);
-        std_lock(&self.compaction).remove(&tree);
-        std_lock(&self.complete).remove(&index);
+        self.corrupt.lock().remove(&tree);
+        self.compaction.lock().remove(&tree);
+        self.complete.lock().remove(&index);
     }
 
     fn index_is_backfilled(&self, index: rizzdb_core::IndexId) -> bool {
-        std_lock(&self.index_states).get(&index) == Some(&IndexTreeState::Backfilled)
+        self.index_states.lock().get(&index) == Some(&IndexTreeState::Backfilled)
     }
 
     /// Separate from the tree's `Backfilled` state, set in the commit section with snapshot floor
     /// `since` (`F` during online unique build, or `Timestamp::ZERO` when already exact at `T0`).
     fn set_index_complete_at(&self, index: rizzdb_core::IndexId, since: Timestamp) {
         // Never for an index the table no longer holds.
-        let states = std_lock(&self.index_states);
+        let states = self.index_states.lock();
         if states.contains_key(&index) {
-            std_lock(&self.complete).insert(index, since);
+            self.complete.lock().insert(index, since);
         }
     }
 
     fn index_complete_since(&self, index: rizzdb_core::IndexId) -> Option<Timestamp> {
-        std_lock(&self.complete).get(&index).copied()
+        self.complete.lock().get(&index).copied()
     }
 
     /// ADR-0029 decision 1: the index's tree joins the table. A tree the version
@@ -105,7 +105,8 @@ impl ApplySink for LsmAuthority {
         }
         let tree = Tree::Index(def.id);
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
-        std_lock(&self.index_states)
+        self.index_states
+            .lock()
             .entry(def.id)
             .or_insert(IndexTreeState::Building);
         if w.logs.iter().all(|(t, _)| *t != tree) {
@@ -193,7 +194,7 @@ impl ApplySink for LsmAuthority {
         // The atomic first: `storage_view` reads it without the mutex (code review of item 4,
         // finding 4).
         self.schema_changed_at.store(ts.get(), Ordering::Release);
-        *std_lock(&self.schema) = next;
+        *self.schema.lock() = next;
         if new_types {
             *w = self.fresh_writer(&w.trees());
             self.publish_mem(Self::mem_root(w), None);

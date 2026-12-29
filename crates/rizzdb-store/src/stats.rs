@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use rizzdb_core::Timestamp;
 use rizzdb_sync::clock::MonoTime;
-use rizzdb_sync::locks::{self, WaitHistogram};
-use rizzdb_sync::sync::{Condvar, Mutex};
+use rizzdb_sync::locks::{self, RankedMutex, WaitHistogram, rank};
+use rizzdb_sync::sync::Condvar;
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
 
@@ -38,19 +38,19 @@ pub struct PruneStep {
 /// only while it is unchanged, so a wake-up between the check and the sleep is never lost.
 #[derive(Debug, Default)]
 pub struct StorageProgress {
-    generation: Mutex<u64>,
+    generation: RankedMutex<u64, { rank::LEAF }>,
     changed: Condvar,
 }
 
 impl StorageProgress {
     /// The current generation (read before checking a condition).
     pub fn generation(&self) -> u64 {
-        *rizzdb_sync::sync::lock(&self.generation)
+        *self.generation.lock()
     }
 
     /// Advances the generation and wakes every waiter.
     pub fn bump(&self) {
-        let mut g = rizzdb_sync::sync::lock(&self.generation);
+        let mut g = self.generation.lock();
         *g = g.wrapping_add(1);
         self.changed.notify_all();
     }
@@ -59,26 +59,19 @@ impl StorageProgress {
     /// time (under loom: until a bump). Returns `true` when the wait timed out without a
     /// generation bump.
     pub fn wait_unchanged(&self, seen: u64, slice: Duration) -> bool {
-        let g = rizzdb_sync::sync::lock(&self.generation);
+        let g = self.generation.lock();
         if *g != seen {
             return false;
         }
         #[cfg(not(loom))]
         {
-            let (g, res) = self
-                .changed
-                .wait_timeout(g, slice)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (g, res) = g.wait_timeout(&self.changed, slice);
             *g == seen && res.timed_out()
         }
         #[cfg(loom)]
         {
             let _ = slice;
-            drop(
-                self.changed
-                    .wait(g)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+            drop(g.wait(&self.changed));
             false
         }
     }
@@ -87,13 +80,9 @@ impl StorageProgress {
     /// sleeping, demonstrating a lost wake-up when a waiter omits the generation check.
     #[cfg(loom)]
     pub fn wait_unchecked_for_test(&self, seen: u64) {
-        let g = rizzdb_sync::sync::lock(&self.generation);
+        let g = self.generation.lock();
         assert_eq!(*g, seen, "lost wake-up");
-        drop(
-            self.changed
-                .wait(g)
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        drop(g.wait(&self.changed));
     }
 }
 

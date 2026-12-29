@@ -13,7 +13,7 @@ use crate::table::ApplySink;
 use crate::table::TableProbe;
 use rizzdb_sync::sync::Ordering;
 
-use super::{LsmAuthority, LsmConfig, LsmRoot, std_lock};
+use super::{LsmAuthority, LsmConfig, LsmRoot};
 
 /// Counters of an LSM authority (tests and measurements).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,13 +80,13 @@ impl LsmAuthority {
     /// **Test only:** a hook run inside `installed` between the `Version` build and the swap.
     #[cfg(feature = "testing")]
     pub fn set_install_hook(&self, hook: Option<InstallHook>) {
-        *std_lock(&self.install_hook) = hook;
+        *self.install_hook.lock() = hook;
     }
 
     /// **Test only:** a hook run by a flush between its job's end and its install.
     #[cfg(feature = "testing")]
     pub fn set_flush_hook(&self, hook: Option<InstallHook>) {
-        *std_lock(&self.flush_hook) = hook;
+        *self.flush_hook.lock() = hook;
     }
 
     /// The table's trees in list order (the published `Version`'s).
@@ -188,7 +188,7 @@ impl LsmAuthority {
             }
         }
         let (corrupt, corrupt_index_trees) = {
-            let c = std_lock(&self.corrupt);
+            let c = self.corrupt.lock();
             (
                 [
                     c.contains_key(&Tree::Rows),
@@ -210,7 +210,7 @@ impl LsmAuthority {
             uninstalled: root.uninstalled,
             row_runs,
             key_runs,
-            has_entry: std_lock(&self.durability).component.is_some(),
+            has_entry: self.durability.lock().component.is_some(),
             active_since: root.mem.first_ts,
             flushes: self.flushes.load(Ordering::Relaxed),
             compactions: self.compactions.load(Ordering::Relaxed),

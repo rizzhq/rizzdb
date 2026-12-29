@@ -11,12 +11,13 @@ use rizzdb_lsm::{LEVELS, MergeCursor, Origin, RunValue, Tree};
 
 use crate::authority::{ComponentEdit, ManifestMutex, TableComponent, lock_manifest};
 
-use super::{LsmAuthority, std_lock};
+use super::LsmAuthority;
 
 impl LsmAuthority {
     /// The attached ordered indexes and their tree states, by id.
     pub(super) fn index_list(&self) -> Vec<(rizzdb_core::IndexId, IndexTreeState)> {
-        std_lock(&self.index_states)
+        self.index_states
+            .lock()
             .iter()
             .map(|(i, s)| (*i, *s))
             .collect()
@@ -25,9 +26,7 @@ impl LsmAuthority {
     /// Whether `tree` is an index tree in `Building` (ADR-0030 decision 3).
     pub(super) fn index_building(&self, tree: Tree) -> bool {
         match tree {
-            Tree::Index(i) => {
-                std_lock(&self.index_states).get(&i) == Some(&IndexTreeState::Building)
-            }
+            Tree::Index(i) => self.index_states.lock().get(&i) == Some(&IndexTreeState::Building),
             Tree::Rows => false,
         }
     }
@@ -237,7 +236,7 @@ impl LsmAuthority {
         // Review of 8, 7b, 9 (M1): an index dropped since the build began installs nothing;
         // the runs' handles drop here and retire them. Check before `debug_assert!(ready(&m))`
         // because a concurrent `DROP INDEX` + flush removes the tree from the manifest entry.
-        if !std_lock(&self.index_states).contains_key(&index) {
+        if !self.index_states.lock().contains_key(&index) {
             drop(m);
             drop(handles);
             return Err(Error::UnknownIndex { index });
@@ -248,7 +247,7 @@ impl LsmAuthority {
             runs: runs.to_vec(),
         };
         let entry = self.install_edit(&mut m, &edit)?;
-        if let Some(st) = std_lock(&self.index_states).get_mut(&index) {
+        if let Some(st) = self.index_states.lock().get_mut(&index) {
             *st = IndexTreeState::Backfilled;
         }
         self.installed_locked(&entry, &handles, None);
@@ -263,7 +262,8 @@ impl LsmAuthority {
 
     /// The attached ordered indexes' trees, by id.
     pub(super) fn index_trees(&self) -> Vec<Tree> {
-        std_lock(&self.index_states)
+        self.index_states
+            .lock()
             .keys()
             .map(|i| Tree::Index(*i))
             .collect()
@@ -271,7 +271,7 @@ impl LsmAuthority {
 
     /// Number of ordered-index trees currently attached to this table.
     pub fn index_tree_count(&self) -> usize {
-        std_lock(&self.index_states).len()
+        self.index_states.lock().len()
     }
 
     /// Bytes of index `index`'s tree above its last level (`None`: no such tree).

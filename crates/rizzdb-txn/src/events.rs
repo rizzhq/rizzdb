@@ -95,7 +95,8 @@ pub struct BackgroundError {
 
 /// The engine's unresolved background failures, by task (a leaf lock: no engine lock is
 /// taken under it, and events are sent after it is released).
-pub(crate) type BackgroundErrors = rizzdb_sync::sync::Mutex<ErrorMap>;
+pub(crate) type BackgroundErrors =
+    rizzdb_sync::locks::RankedMutex<ErrorMap, { rizzdb_sync::locks::rank::LEAF }>;
 
 /// The recorded failures, each with the number of the record that last changed it (review
 /// of 30b, D1: a success clears only the record it checked).
@@ -180,7 +181,9 @@ impl EngineInner {
     /// was recorded by a failing step and is cleared by a later successful step of the same
     /// task. GC cannot fail (`gc` returns no error).
     pub fn background_errors(&self) -> Vec<BackgroundError> {
-        rizzdb_sync::sync::lock(&self.tasks.errors)
+        self.tasks
+            .errors
+            .lock()
             .by_task
             .values()
             .map(|(b, _)| b.clone())
@@ -189,7 +192,9 @@ impl EngineInner {
 
     /// Task `task`'s unresolved error, if any.
     pub(crate) fn background_error(&self, task: TaskName) -> Option<Error> {
-        rizzdb_sync::sync::lock(&self.tasks.errors)
+        self.tasks
+            .errors
+            .lock()
             .by_task
             .get(&task)
             .map(|(b, _)| b.error.clone())
@@ -214,11 +219,14 @@ impl EngineInner {
         resolved: impl FnOnce() -> bool,
     ) {
         let now = self.clock().now();
-        let (seq, event) =
-            rizzdb_sync::sync::lock(&self.tasks.errors).note_failure(task, error, extra, now);
+        let (seq, event) = self
+            .tasks
+            .errors
+            .lock()
+            .note_failure(task, error, extra, now);
         self.send_event(&event);
         if resolved()
-            && let Some(event) = rizzdb_sync::sync::lock(&self.tasks.errors).clear(task, Some(seq))
+            && let Some(event) = self.tasks.errors.lock().clear(task, Some(seq))
         {
             self.send_event(&event);
         }
@@ -228,7 +236,9 @@ impl EngineInner {
     /// lock sends it with [`Self::send_event`] once released).
     pub(crate) fn note_failure(&self, task: TaskName, error: Error, extra: u32) -> Event {
         let now = self.clock().now();
-        rizzdb_sync::sync::lock(&self.tasks.errors)
+        self.tasks
+            .errors
+            .lock()
             .note_failure(task, error, extra, now)
             .1
     }
@@ -242,7 +252,7 @@ impl EngineInner {
         base: std::time::Duration,
     ) -> (Event, MonoTime) {
         let now = self.clock().now();
-        let mut map = rizzdb_sync::sync::lock(&self.tasks.errors);
+        let mut map = self.tasks.errors.lock();
         let (_, event) = map.note_failure(task, error, 0, now);
         let failures = map.by_task.get(&task).map_or(1, |(b, _)| b.failures.max(1));
         let at = crate::lsm::retry_after(now, base, failures);
@@ -252,16 +262,13 @@ impl EngineInner {
 
     /// When a failed background task may retry after backoff, if any.
     pub(crate) fn task_retry_at(&self, task: TaskName) -> Option<MonoTime> {
-        rizzdb_sync::sync::lock(&self.tasks.errors)
-            .retry_at
-            .get(&task)
-            .copied()
+        self.tasks.errors.lock().retry_at.get(&task).copied()
     }
 
     /// Clears `task`'s recorded failure without sending the event (see
     /// [`Self::note_failure`]).
     pub(crate) fn note_success(&self, task: TaskName) -> Option<Event> {
-        rizzdb_sync::sync::lock(&self.tasks.errors).clear(task, None)
+        self.tasks.errors.lock().clear(task, None)
     }
 
     /// Sends `event` (no engine lock held).
@@ -273,13 +280,13 @@ impl EngineInner {
     /// confirms that nothing of it is pending (evaluated only then), and sends
     /// [`Event::TaskRecovered`]. A failure recorded while `resolved` is evaluated is kept.
     pub(crate) fn record_success(&self, task: TaskName, resolved: impl FnOnce() -> bool) {
-        let Some(seq) = rizzdb_sync::sync::lock(&self.tasks.errors).seq_of(task) else {
+        let Some(seq) = self.tasks.errors.lock().seq_of(task) else {
             return;
         };
         if !resolved() {
             return;
         }
-        let removed = rizzdb_sync::sync::lock(&self.tasks.errors).clear(task, Some(seq));
+        let removed = self.tasks.errors.lock().clear(task, Some(seq));
         if let Some(event) = removed {
             self.send_event(&event);
         }
@@ -287,9 +294,7 @@ impl EngineInner {
 
     /// Forgets `task`'s recorded failure without an event (a task that ended for good).
     pub(crate) fn forget_failure(&self, task: TaskName) {
-        rizzdb_sync::sync::lock(&self.tasks.errors)
-            .by_task
-            .remove(&task);
+        self.tasks.errors.lock().by_task.remove(&task);
     }
 }
 

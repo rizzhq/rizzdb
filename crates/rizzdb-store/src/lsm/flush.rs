@@ -12,7 +12,7 @@ use rizzdb_sync::clock::MonoTime;
 use rizzdb_sync::locks::rank;
 use rizzdb_sync::sync::Ordering;
 
-use super::{LsmAuthority, LsmRoot, std_lock};
+use super::{LsmAuthority, LsmRoot};
 
 /// A flush installed in memory only (flush step 0, a replay spill): its runs are in the
 /// `Version` and named by the table's next install.
@@ -489,7 +489,7 @@ impl LsmAuthority {
         let out = active.job.finish();
         #[cfg(feature = "testing")]
         {
-            let hook = std_lock(&self.flush_hook).clone();
+            let hook = self.flush_hook.lock().clone();
             if let Some(hook) = hook {
                 hook();
             }
@@ -533,7 +533,7 @@ impl LsmAuthority {
     ) -> TreeActivity {
         let now = self.env.wal_position();
         let mark = {
-            let mut marks = std_lock(&self.flush_marks);
+            let mut marks = self.flush_marks.lock();
             if traffic {
                 marks.explicit.remove(&tree);
             } else if marks.explicit.contains(&tree) {
@@ -551,7 +551,7 @@ impl LsmAuthority {
     /// The idle marks of the trees `runs` wrote into (a flush install; ADR-0037 rule 4).
     pub(super) fn mark_flushed(&self, runs: &[(Tree, RunRef)]) {
         let now = self.env.wal_position();
-        let mut marks = std_lock(&self.flush_marks);
+        let mut marks = self.flush_marks.lock();
         for (tree, _) in runs {
             marks.flushed.insert(*tree, now);
             marks.explicit.remove(tree);
@@ -571,7 +571,7 @@ impl LsmAuthority {
             .filter(|t| !Self::tree_traffic(&root, *t))
             .collect();
         drop(root);
-        std_lock(&self.flush_marks).explicit.extend(quiet);
+        self.flush_marks.lock().explicit.extend(quiet);
     }
 
     /// Rule B's traffic flag of `tree` (work item 9): this tree's part of the active or a

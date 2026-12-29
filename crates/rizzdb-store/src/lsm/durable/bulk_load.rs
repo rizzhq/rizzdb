@@ -9,7 +9,7 @@ use crate::authority::ManifestMutex;
 use rizzdb_sync::sync::Ordering;
 
 use super::bulk_sorter::{BulkEncoderPool, BulkKeySorter, OneShotReceiver, TryRecv, one_shot};
-use super::{Handle, LsmAuthority, std_lock};
+use super::{Handle, LsmAuthority};
 
 /// Output of [`LsmAuthority::bulk_load_write`].
 pub struct BulkLoadRuns {
@@ -37,21 +37,19 @@ impl LsmAuthority {
         {
             return false;
         }
-        if std_lock(&self.index_states)
+        if self
+            .index_states
+            .lock()
             .keys()
             .any(|&id| Some(id) != self.def.primary_key_index)
         {
             return false;
         }
-        if std_lock(&self.durability)
-            .component
-            .as_ref()
-            .is_some_and(|e| {
-                e.indexes
-                    .iter()
-                    .any(|ix| Some(ix.index) != self.def.primary_key_index)
-            })
-        {
+        if self.durability.lock().component.as_ref().is_some_and(|e| {
+            e.indexes
+                .iter()
+                .any(|ix| Some(ix.index) != self.def.primary_key_index)
+        }) {
             return false;
         }
         let root = self.load();
@@ -640,7 +638,7 @@ impl LsmAuthority {
             .fetch_max(load_ts.get(), Ordering::AcqRel);
         self.replay_wal.fetch_max(wal_now, Ordering::Relaxed);
         {
-            let mut d = std_lock(&self.durability);
+            let mut d = self.durability.lock();
             d.component = Some(entry);
             d.uninstalled.clear();
         }

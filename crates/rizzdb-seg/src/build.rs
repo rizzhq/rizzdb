@@ -17,7 +17,7 @@ use rizzdb_lsm::encoding::ValueChunk;
 use rizzdb_store::authority::ManifestMutex;
 use rizzdb_store::lsm::{LsmAuthority, clean_group_doc_ids};
 use rizzdb_store::table::{RowIdRange, ScanRequest, TableReader};
-use rizzdb_sync::sync::EngineMutex;
+use rizzdb_sync::locks::{RankedEngineMutex, rank};
 
 use super::{
     BuildState, LiveSegmentIndex, SegmentFamily, SegmentedIndexStore, alloc_segment_file_id,
@@ -227,9 +227,9 @@ where
             }
             out
         } else {
-            type ShardSlot<T> = Arc<EngineMutex<Option<(T, usize, u64)>>>;
+            type ShardSlot<T> = Arc<RankedEngineMutex<Option<(T, usize, u64)>, { rank::LEAF }>>;
             let slots: Vec<ShardSlot<T>> = (0..raw_tasks.len())
-                .map(|_| Arc::new(EngineMutex::new(None)))
+                .map(|_| Arc::new(RankedEngineMutex::new(None)))
                 .collect();
             let unit_tasks: Vec<Box<dyn FnOnce() -> Result<()> + Send>> = raw_tasks
                 .into_iter()
@@ -238,7 +238,7 @@ where
                     let slot = Arc::clone(slot);
                     Box::new(move || {
                         let val = task()?;
-                        *rizzdb_sync::sync::engine_lock(&slot) = Some(val);
+                        *slot.lock() = Some(val);
                         Ok(())
                     }) as Box<dyn FnOnce() -> Result<()> + Send>
                 })
@@ -248,11 +248,7 @@ where
                 .run_build_tasks(index_id, unit_tasks)?;
             slots
                 .into_iter()
-                .map(|slot| {
-                    rizzdb_sync::sync::engine_lock(&slot)
-                        .take()
-                        .expect("build task produced result")
-                })
+                .map(|slot| slot.lock().take().expect("build task produced result"))
                 .collect()
         };
         drop(wave_guard);

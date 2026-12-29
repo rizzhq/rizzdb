@@ -23,7 +23,7 @@ use rizzdb_lsm::{LEVELS, Levels, Origin, RunOptions, RunValue, RunWriter, Tree, 
 use rizzdb_sync::locks::LockClass;
 
 use super::flush::Uninstalled;
-use super::{Handle, LsmAuthority, std_lock};
+use super::{Handle, LsmAuthority};
 use crate::authority::{Applied, ComponentEdit, ManifestMutex, lock_manifest};
 
 /// Target uncompressed block size for temporary index-sorter spill files (64 KiB).
@@ -843,9 +843,8 @@ impl ChunkedL0Builder {
         //    install the runs under `MANIFEST`.
         let wal_now = self.lsm.env.wal_position();
         let mut m = lock_manifest(manifest);
-        let mut d = std_lock(&self.lsm.durability);
         let can_install_durable = !self.stage_only
-            && d.component.is_some()
+            && self.lsm.durability.lock().component.is_some()
             && self.lsm.storage.load(Ordering::Acquire)
             && schema.changed_at.get() <= self.lsm.durable_through.load(Ordering::Acquire);
 
@@ -867,16 +866,16 @@ impl ChunkedL0Builder {
                 Tree::Index(i) => indexes.iter().any(|(x, _)| x == i),
                 Tree::Rows => true,
             };
-            let runs = d
-                .uninstalled
-                .iter()
-                .flat_map(|u| u.runs.iter())
-                .chain(&out_runs)
-                .filter(|(t, _)| listed(t))
-                .map(|(t, r)| (t.kind(), r.clone()))
-                .collect();
-            let mut needed_blob_ids = self.blob_ids.clone();
-            if !d.uninstalled.is_empty() {
+            let (runs, uninstalled_run_ids) = {
+                let d = self.lsm.durability.lock();
+                let runs = d
+                    .uninstalled
+                    .iter()
+                    .flat_map(|u| u.runs.iter())
+                    .chain(&out_runs)
+                    .filter(|(t, _)| listed(t))
+                    .map(|(t, r)| (t.kind(), r.clone()))
+                    .collect();
                 let uninstalled_run_ids: FxSet<FileId> = d
                     .uninstalled
                     .iter()
@@ -884,6 +883,10 @@ impl ChunkedL0Builder {
                     .filter(|(t, _)| listed(t))
                     .map(|(_, r)| r.file.id)
                     .collect();
+                (runs, uninstalled_run_ids)
+            };
+            let mut needed_blob_ids = self.blob_ids.clone();
+            if !uninstalled_run_ids.is_empty() {
                 let cur = self.lsm.load();
                 for levels in cur.version.trees() {
                     for l in 0..LEVELS {
@@ -897,7 +900,6 @@ impl ChunkedL0Builder {
                     }
                 }
             }
-            drop(d);
             let missing_blobs: Vec<rizzdb_log::manifest::BlobEntry> = self
                 .lsm
                 .env
@@ -970,12 +972,14 @@ impl ChunkedL0Builder {
                 trees.push(Levels::new(tree, self.lsm.def.id, runs)?);
             }
             drop(cur);
-            d.uninstalled.push(Uninstalled {
-                freeze_ts: self.commit_ts,
-                runs: out_runs,
-            });
-            let uninstalled = d.uninstalled.len();
-            drop(d);
+            let uninstalled = {
+                let mut d = self.lsm.durability.lock();
+                d.uninstalled.push(Uninstalled {
+                    freeze_ts: self.commit_ts,
+                    runs: out_runs,
+                });
+                d.uninstalled.len()
+            };
             self.lsm.write_gen.fetch_add(1, Ordering::SeqCst);
             self.lsm.row_cache.clear();
             self.lsm

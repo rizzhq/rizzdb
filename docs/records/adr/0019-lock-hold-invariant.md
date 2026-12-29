@@ -5,7 +5,7 @@ status: accepted
 created: 2026-11-02
 amended-by: [ADR-0034, ADR-0035, ADR-0041]
 note: "(Phase 10); (Phase 29c: the lock classes and the commit-section flag in `rizzdb-base`)"
-issues: [IS-qxqz, IS-9s41, IS-r041]
+issues: [IS-qxqz, IS-9s41, IS-r041, IS-d2tn]
 ---
 
 # ADR-0019 — Lock-hold invariant
@@ -198,3 +198,28 @@ Replaced manual `locks::ranked(...)` conventions with type-enforced ranked lock 
    nesting is now allowed only at `rank::GATE`, `rank::AUTHORITY`, and keyed locks acquired in
    strictly ascending key order (`prev_key < key`).
 
+### 2026-12-29, IS-d2tn
+
+Eliminated all remaining unranked `rizzdb_sync::sync` production locks across `rizzdb-seg`,
+`rizzdb-store`, and `rizzdb-txn` and locked down the invariant in `cargo xtask check-disallowed`:
+
+1. Extended `rizzdb_sync::locks::rank` (`0..=19`) with `SEG_REGISTRY` (`12`, between `ROOT` and
+   `SEG_STATE`, for `SegmentedIndexStore::registry`) and `LSM_INDEX_STATES` (`18`, before
+   `LEAF = 19`, for `LsmAuthority::index_states` which updates `LsmAuthority::complete` while
+   checking attachment), and added a `#[cfg(loom)]` `RankedGuard<MutexGuard<'a, T>, RANK>::wait`
+   impl so ranked condvar waits compile identically under `loom`, `shuttle`, and `std`.
+2. Converted every remaining unranked `rizzdb_sync::sync` mutex/rwlock in production code
+   (`SegmentedIndexStore::{registry, bytes_mu, open_readers}`, `build::ShardSlot`,
+   `BlobCatalog::inner`, `RowCache::shards`, `StorageProgress::generation`, `LsmAuthority`
+   metadata/durability/compaction/hook/corrupt/index/mark mutexes, `bulk_sorter::OneShot`,
+   `executor::OneShot`, `executor::pool::Shared::state`, `CommitPipeline::{priority_gate,
+   chunked_publish}`, `Tasks::{errors, gc_task}`, `SettleState::state`, `ScrubState::cursor`, `EphemeralTable::indexes`,
+   `TxnMutableState::row_locks`, `WaiterNode::state`) to typed ranked locks, routed
+   `RefAuthority::{opened_at, apply_rows}` through `LockStats`, and fixed three real leaf-lock
+   inversions in `LsmAuthority::durability` (`begin_checkpoint`, `install_flush`, `chunked.rs`)
+   where `durability` had been held across `index_list()` and `load()`.
+3. Added the fail-closed `syn`-based `unranked_sync_locks` rule to `cargo xtask check-disallowed`
+   (`tools/xtask/src/lint/safety_rules.rs`, proven by `tests/fixtures/locks/unranked_sync.rs`),
+   forbidding direct production calls to `rizzdb_sync::sync::{lock, engine_lock, read, write}`
+   and raw `EngineMutex` declarations outside `rizzdb-sync` (except the `LockStats`-managed
+   `CommitPipeline::section` field in `rizzdb-txn/src/{lib,open}.rs`).

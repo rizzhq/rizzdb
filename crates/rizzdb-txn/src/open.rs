@@ -383,9 +383,11 @@ impl EngineInner {
                 _clock_wake: clock_wake,
                 checkpoint_woken: AtomicBool::new(false),
                 spares_seen: AtomicU64::new(0),
-                gc_task: rizzdb_sync::sync::Mutex::new(crate::retention::GcTaskState::default()),
+                gc_task: rizzdb_sync::locks::RankedMutex::new(
+                    crate::retention::GcTaskState::default(),
+                ),
                 scrub: crate::verify::ScrubState::default(),
-                errors: rizzdb_sync::sync::Mutex::new(crate::events::ErrorMap::default()),
+                errors: rizzdb_sync::locks::RankedMutex::new(crate::events::ErrorMap::default()),
                 settle: crate::settle::SettleState::default(),
             },
             reps: crate::Representations {
@@ -398,14 +400,12 @@ impl EngineInner {
                 anatomy: anatomy::AnatomyStats::default(),
                 commit_times: anatomy::CommitTimes::default(),
                 maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
-                // lock: leaf (commit priority condvar)
                 priority_gate: (
-                    rizzdb_sync::sync::EngineMutex::new(()),
+                    rizzdb_sync::locks::RankedEngineMutex::new(()),
                     rizzdb_sync::sync::EngineCondvar::new(),
                 ),
-                // lock: leaf (chunked unlocked publish completion condvar)
                 chunked_publish: (
-                    rizzdb_sync::sync::EngineMutex::new(false),
+                    rizzdb_sync::locks::RankedEngineMutex::new(false),
                     rizzdb_sync::sync::EngineCondvar::new(),
                 ),
                 bulk_gate: rizzdb_sync::locks::RankedRwLock::new(()),

@@ -28,7 +28,8 @@ use shuttle::sync::atomic::{AtomicUsize, fence as atomic_fence};
 use std::sync::atomic::{AtomicUsize, fence as atomic_fence};
 
 use rizzdb_core::{Row, RowId, Timestamp};
-use rizzdb_sync::sync::{Arc, AtomicU64, Mutex, MutexGuard, Ordering, lock};
+use rizzdb_sync::locks::{RankedMutex, RankedMutexGuard, rank};
+use rizzdb_sync::sync::{Arc, AtomicU64, Ordering};
 
 const SHARDS: usize = 16;
 
@@ -292,7 +293,7 @@ fn shard_index(key: &[u8]) -> usize {
 /// Engine-wide bounded 16-shard MVCC-safe LRU row cache shared across all LSM tables (`ADR-0014`,
 /// `ADR-0122`).
 pub struct RowCache {
-    shards: Box<[Mutex<Shard>]>,
+    shards: Box<[RankedMutex<Shard, { rank::LEAF }>]>,
     max_capacity: u64,
     shard_capacity: AtomicU64,
     used_bytes: AtomicU64,
@@ -308,10 +309,7 @@ impl RowCache {
             Vec::new().into_boxed_slice()
         } else {
             (0..SHARDS)
-                .map(|_| {
-                    // lock: leaf (sharded RowCache)
-                    Mutex::new(Shard::default())
-                })
+                .map(|_| RankedMutex::new(Shard::default()))
                 .collect()
         };
         Self {
@@ -369,7 +367,7 @@ impl RowCache {
         if new_shard_cap < prev {
             for shard in &self.shards {
                 let evicted = {
-                    let mut s = lock(shard);
+                    let mut s = shard.lock();
                     let before = s.bytes();
                     let cap = self.shard_capacity.load(Ordering::Acquire);
                     let evicted = if s.bytes() > cap {
@@ -402,8 +400,8 @@ impl RowCache {
     }
 
     #[inline]
-    fn shard(&self, table_key: &[u8]) -> MutexGuard<'_, Shard> {
-        lock(&self.shards[shard_index(table_key)])
+    fn shard(&self, table_key: &[u8]) -> RankedMutexGuard<'_, Shard, { rank::LEAF }> {
+        self.shards[shard_index(table_key)].lock()
     }
 }
 
@@ -514,7 +512,7 @@ impl TableRowCache {
             if starts[s] == end {
                 continue;
             }
-            let shard = lock(&self.shared.shards[s]);
+            let shard = self.shared.shards[s].lock();
             for &i in &order[starts[s]..end] {
                 let (start, len, seq) = specs[i];
                 let key = &arena[start..start + len];
@@ -637,7 +635,7 @@ impl TableRowCache {
         let prefix = self.table_id.to_le_bytes();
         for shard in &self.shared.shards {
             let removed = {
-                let mut s = lock(shard);
+                let mut s = shard.lock();
                 let before = s.bytes();
                 let removed = s.clear_table(prefix);
                 self.shared.adjust_used_bytes(before, s.bytes());

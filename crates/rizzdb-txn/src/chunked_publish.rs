@@ -34,12 +34,7 @@ impl EngineInner {
                 // Derived indexes (bitmap, JSON bitmap, FTS) apply via `apply_prepared` and do
                 // not consume `consumer_batches`; only live commit-stream subscriptions need them.
                 let has_consumers = !section.subscriptions.is_empty();
-                *self
-                    .commit
-                    .chunked_publish
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                *self.commit.chunked_publish.0.lock() = true;
                 deferred_chunked = Some((pending, has_consumers));
                 break;
             }
@@ -60,13 +55,7 @@ impl EngineInner {
         struct ClearChunkedPublish<'a>(&'a EngineInner);
         impl Drop for ClearChunkedPublish<'_> {
             fn drop(&mut self) {
-                let mut g = self
-                    .0
-                    .commit
-                    .chunked_publish
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut g = self.0.commit.chunked_publish.0.lock();
                 *g = false;
                 self.0.commit.chunked_publish.1.notify_all();
             }

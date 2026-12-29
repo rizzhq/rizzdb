@@ -922,7 +922,7 @@ fn more_frozen_memtables_than_max_frozen_read_exactly_and_flush_oldest_first() {
     assert_reads_equal(&f.lsm, &reference, ts(t), 15);
     let mut flushed = Vec::new();
     while f.lsm.flush_oldest(&f.manifest).unwrap() {
-        let d = std_lock(&f.lsm.durability);
+        let d = f.lsm.durability.lock();
         flushed.push(d.uninstalled.last().unwrap().freeze_ts);
         drop(d);
         assert_reads_equal(&f.lsm, &reference, ts(t), 15);
