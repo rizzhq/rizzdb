@@ -294,6 +294,7 @@ impl PackedU64 {
         let safe = h.base.checked_add(mask).is_some();
         let mut out = Vec::with_capacity(h.n.min(1 << 16));
         if h.width == 0 {
+            // alloc-bounded: h.n is validated row-group row count (GroupMeta)
             out.resize(h.n, h.base);
             return Ok(out);
         }

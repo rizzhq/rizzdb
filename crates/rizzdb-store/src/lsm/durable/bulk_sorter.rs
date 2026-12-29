@@ -13,7 +13,6 @@ const MAX_BULK_KEY_SPILL_FANIN: usize = 16;
 
 /// Heap item for k-way merge over sorted primary-key `Tree::Index(pk_id)` spill runs.
 #[derive(Eq, PartialEq)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct SpillMergeItem {
     key: Vec<u8>,
     owner: u64,
@@ -41,7 +40,6 @@ impl PartialOrd for SpillMergeItem {
 /// encoded as `enc(pk) || seq_be_8 -> seq_le_8`), compacting older spill runs whenever fan-in
 /// reaches the adaptive memory/FD ceiling so peak RAM and open file descriptors remain strictly
 /// bounded even for multi-gigabyte streams with megabyte-scale keys.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct BulkKeySorter<'a> {
     vfs: &'a dyn rizzdb_log::Vfs,
     table_id: rizzdb_core::TableId,

@@ -101,10 +101,10 @@ impl ValueChunk {
                         let span = dhi - dlo;
                         // Without a branch per value: each value is written past the kept ones,
                         // and the count grows by whether it passed.
-                        let (base, len) = (h.base, r.len());
+                        let base = h.base;
                         let (k0, v0) = (kept.len(), v.len());
-                        kept.resize(k0 + len, 0);
-                        v.resize(v0 + len, T::default());
+                        kept.resize(kept.len() + r.len(), 0);
+                        v.resize(v.len() + r.len(), T::default());
                         let mut m = 0;
                         let result = self.unpack_for(h, r, f, |i, deltas| {
                             for (k, d) in deltas.iter().enumerate() {
@@ -126,9 +126,8 @@ impl ValueChunk {
                 let t = self.spec.data_type;
                 let (t_lo, t_hi) = t.i64_range().expect("Delta2 slot is integer");
                 let (k0, v0) = (kept.len(), v.len());
-                let len = r.len();
-                kept.resize(k0 + len, 0);
-                v.resize(v0 + len, T::default());
+                kept.resize(kept.len() + r.len(), 0);
+                v.resize(v.len() + r.len(), T::default());
                 let mut m = 0usize;
                 let mut f = f;
                 let mut blk_buf = [0i64; super::ts_codecs::DELTA2_BLOCK];

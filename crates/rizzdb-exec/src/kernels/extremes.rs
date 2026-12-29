@@ -10,7 +10,6 @@ use super::*;
 /// `F64::new(f64::NAN)` / `F64::new(f64::NEG_INFINITY)` per ADR-0010 total order) so once
 /// `unset == 0` whole-batch non-NULL folds run branchlessly without touching `valid`.
 #[derive(Clone, Debug)]
-// mem-bounded: metered explicitly through Aggregate mem.charge
 pub enum Extremes {
     /// `Int64`, `Decimal`, `Date`, `Timestamp` (physical `i64` order equals logical order).
     I64 {

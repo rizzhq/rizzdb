@@ -15,7 +15,6 @@ use super::{LsmAuthority, SchemaSnapshot, Sources, Tokened};
 
 /// The active memtable's writers (commit section only): the row tree's delta log and one key
 /// log per key-form ordered-index tree (including the primary-key index when keyed).
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct MemWriter {
     pub(super) rows: DeltaWriter,
     pub(super) logs: Vec<(Tree, KeyLogWriter)>,
@@ -41,7 +40,6 @@ impl MemWriter {
 
 /// A published memtable of every tree.
 #[derive(Clone)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct MemRoot {
     pub(super) rows: DeltaRoot,
     /// One key log per key-form ordered-index tree, in the writer's order.
@@ -141,7 +139,6 @@ impl Sources<MemRoot, Frozen, Version> {
 }
 
 /// A computed memtable run merge (outside every lock), installed in the commit section.
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct MemMerge {
     rows: Option<rizzdb_lsm::memtable::MergedRun>,
     logs: Vec<(Tree, rizzdb_lsm::keylog::MergedKeyRun)>,

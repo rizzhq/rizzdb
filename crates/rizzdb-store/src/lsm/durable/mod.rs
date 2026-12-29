@@ -25,7 +25,6 @@ use super::{
 /// Durability state, changed only under the manifest mutex (`component`, `uninstalled`) or by
 /// the capture (`capture`, commit section). A rank-7 mutex held O(1) or O(uninstalled).
 #[derive(Debug, Default)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct Durability {
     pub(super) component: Option<LsmEntry>,
     /// Oldest first.

@@ -44,7 +44,6 @@ pub(crate) fn pg_regex_match(
 }
 
 #[derive(Clone, Debug)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct CharClass {
     negated: bool,
     ranges: Vec<(char, char)>,
@@ -98,7 +97,6 @@ enum Inst {
 }
 
 #[derive(Debug)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct CompiledRegex {
     insts: Vec<Inst>,
     classes: Vec<CharClass>,
@@ -264,7 +262,6 @@ impl CompiledRegex {
     }
 }
 
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct SimScratch {
     curr: Vec<u32>,
     next: Vec<u32>,
@@ -291,6 +288,7 @@ impl SimScratch {
         self.next.clear();
         self.eps_stack.clear();
         if self.seen.len() < n_states {
+            // alloc-bounded: compiled NFA state count <= MAX_STATES
             self.seen.resize(n_states, 0);
         }
         self.seeding = true;
@@ -305,7 +303,6 @@ impl SimScratch {
     }
 }
 
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct CompileCache {
     entries: VecDeque<((String, bool), Arc<CompiledRegex>)>,
 }
@@ -365,7 +362,6 @@ fn get_or_compile(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-// mem-bounded: bounded by regex compile limit
 enum AstNode {
     Empty,
     StartAnchor,
@@ -382,7 +378,6 @@ enum AstNode {
     },
 }
 
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct GroupFrame {
     branches: Vec<u32>,
     seq: Vec<u32>,
@@ -400,7 +395,6 @@ impl GroupFrame {
     }
 }
 
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct Parser<'a> {
     pat: &'a [char],
     pos: usize,

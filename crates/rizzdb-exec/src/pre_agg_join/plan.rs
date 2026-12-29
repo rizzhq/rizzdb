@@ -14,7 +14,6 @@ use crate::select::walk;
 
 use super::{DimJoin, PreAggJoin, Stage2Agg, TopNPlan};
 
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct DimCand<'a> {
     table: TableId,
     def: &'a Arc<TableDef>,

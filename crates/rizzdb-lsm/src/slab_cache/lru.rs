@@ -24,7 +24,6 @@ struct LruNode<K, V> {
 ///
 /// Every mutating method that discards cached entries returns them to the caller so heavy values
 /// (`Arc<Block>`, `Row`, `Box<[u8]>`, etc.) are always dropped **after** releasing the shard mutex.
-// mem-bounded: accounted via MemorySlot / MemoryArbitrator and bounded by shard capacity
 pub struct LruIndex<K, V> {
     map: FxMap<K, usize>,
     nodes: Vec<Option<LruNode<K, V>>>,

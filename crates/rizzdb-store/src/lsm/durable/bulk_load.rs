@@ -12,7 +12,6 @@ use super::bulk_sorter::{BulkEncoderPool, BulkKeySorter, OneShotReceiver, TryRec
 use super::{Handle, LsmAuthority, std_lock};
 
 /// Output of [`LsmAuthority::bulk_load_write`].
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct BulkLoadRuns {
     /// Persisted row-tree runs at the deepest level.
     pub rows: Vec<RunRef>,
@@ -259,7 +258,6 @@ impl LsmAuthority {
             let mut group_blob_ids: Vec<u64> = Vec::new();
 
             type EncodedGroup = (Vec<u8>, rizzdb_lsm::group::GroupMeta);
-            // mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
             struct PendingGroup {
                 rx: OneShotReceiver<EncodedGroup>,
                 fallback: std::sync::Arc<std::sync::Mutex<Option<rizzdb_lsm::group::GroupBuilder>>>,

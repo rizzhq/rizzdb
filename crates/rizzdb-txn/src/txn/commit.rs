@@ -45,7 +45,6 @@ impl CrossCheck {
 
 /// Precomputed DML commit payloads built outside the commit lock (shared by ordinary DML
 /// commits and mixed DDL+DML commits).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct PreparedDml {
     /// Each write's encoded key, in write-set order (`None` for a table without a primary key).
     pub(super) keys: Vec<Option<Key>>,

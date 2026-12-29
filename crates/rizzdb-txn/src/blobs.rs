@@ -81,7 +81,6 @@ pub(crate) fn resolve_write_ops_for_cols(
 /// Writers are created lazily per table only when a value exceeds `inline_value_threshold`.
 /// Dropping `StagedBlobs` before handoff to the commit sequence best-effort deletes all
 /// uncommitted `.blb` files.
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct StagedBlobs {
     vfs: Arc<dyn Vfs>,
     file_pool: Arc<rizzdb_log::FilePool>,

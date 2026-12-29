@@ -33,7 +33,6 @@ const GROUP_BYTES: usize = 96;
 /// The input positions of one aggregate's argument, `STRING_AGG` delimiter, `FILTER` predicate,
 /// and intra-aggregate `ORDER BY` expressions.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct AggArgs {
     arg: Option<usize>,
     delim: Option<usize>,
@@ -43,7 +42,6 @@ struct AggArgs {
 
 /// The aggregation a plan's rows come from.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Aggregate {
     /// The input rows: the group keys, then the arguments.
     input: SelectPlan,
@@ -1093,7 +1091,6 @@ impl Aggregate {
     }
 }
 
-// mem-bounded: metered explicitly via held Reservation
 enum KernelOutcome<'a> {
     Done(Vec<ResultBatch>, Reservation<'a>),
     Overflow,

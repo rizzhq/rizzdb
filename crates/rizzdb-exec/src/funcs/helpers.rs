@@ -37,6 +37,7 @@ pub(super) fn bounded_replace(rc: &dyn Resources, s: &str, from: &str, to: &str)
     let added = matches.saturating_mul(to.len());
     let out_len = s.len().saturating_sub(removed).saturating_add(added);
     let _guard = reserve_scalar_bytes(rc, out_len)?;
+    // alloc-bounded: pre-reserved via reserve_scalar_bytes
     let mut out = String::with_capacity(out_len);
     let mut last = 0usize;
     for (i, (pos, _)) in s.match_indices(from).enumerate() {

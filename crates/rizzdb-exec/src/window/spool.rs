@@ -33,7 +33,6 @@ fn call_is_volatile(c: &WindowCall) -> bool {
 
 /// Accumulates one contiguous partition from [`SortedRowIter`], spilling to a [`SpillFile`] when
 /// `Reservation::try_grow` refuses.
-// mem-bounded: metered explicitly through window partition Reservation / spill
 enum PartitionSpool<'a> {
     InMem {
         rows: Vec<Vec<Value>>,
@@ -106,7 +105,6 @@ impl<'a> PartitionSpool<'a> {
 
 /// Active output stream for one evaluated partition, holding either its in-memory [`Reservation`]
 /// or its temporary [`SpillFile`] handles until the partition finishes or is dropped.
-// mem-bounded: metered explicitly through window output Reservation / spill
 enum PartitionOut<'a> {
     InMem {
         rows: Vec<Vec<Value>>,
@@ -229,7 +227,6 @@ impl PartitionOut<'_> {
 }
 
 /// Streaming operator for one window specification group `(partition_by, order_by)`.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct WindowSpecStream<'a> {
     sorted: SortedRowIter<'a>,
     peeked: Option<Vec<Value>>,

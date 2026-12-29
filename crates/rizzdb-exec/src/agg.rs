@@ -273,7 +273,6 @@ impl AggState {
 }
 
 #[derive(Clone)]
-// mem-bounded: metered explicitly through Aggregate mem.charge / Reservation
 enum Kind {
     Count(i64),
     CountDistinct(FxSet<SqlSetKey>),
@@ -1130,7 +1129,7 @@ impl Kind {
                     if mem.metered() && total_len > 0 {
                         mem.charge(total_len)?;
                     }
-                    let mut out = String::with_capacity(total_len);
+                    let mut out = String::with_capacity(total_len.min(MAX_SCALAR_STRING_BYTES));
                     for (idx, (s, d, _)) in ordered.into_iter().enumerate() {
                         if idx > 0
                             && let Some(dl) = d
@@ -1255,7 +1254,7 @@ impl Kind {
                     if mem.metered() && exact_len > 0 {
                         mem.charge(exact_len)?;
                     }
-                    let mut out = String::with_capacity(exact_len);
+                    let mut out = String::with_capacity(exact_len.min(MAX_SCALAR_STRING_BYTES));
                     for (pos, &i) in idxs.iter().enumerate() {
                         let (s, d, _) = &ordered[i];
                         if pos > 0

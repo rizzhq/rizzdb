@@ -18,8 +18,8 @@ use super::{
     edge_violates, files, has_word, hidden_calls, index_gates, is_production_name, is_rust,
     limit_uses, lock_reexports, loom_names, memory_method_bans, model_uses, raw_parts_uses,
     scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates, thread_locals,
-    tree_features, unbounded_recursion, unbounded_with_capacity, unbudgeted_blob_reads,
-    unsafe_words, untracked_struct_collections, user_doc_leaks, whole_reads,
+    tree_features, unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads,
+    unsafe_words, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -1126,9 +1126,9 @@ impl Lint<'_> {
     ///    unmarked `*_mandatory` allocations.
     /// 2. Forbids `_ =>` and catch-all ident wildcards inside integer-returning `*_bytes` /
     ///    `approx_bytes` estimators across all production crates.
-    /// 3. Requires `Tracked*`/`Accounting*` or `// mem-bounded: <reason>` on production `struct`
-    ///    and `enum` collection fields across data-path crates.
-    /// 4. Flags unbounded non-constant `with_capacity(...)` calls in data-path crates.
+    /// 3. Flags unclamped dynamic allocations (`with_capacity`, repeat-form `vec![x; n]`,
+    ///    `.resize`/`.resize_with`, `.reserve`/`.reserve_exact`) across data-path and
+    ///    untrusted-input crates (`rizzdb-sql`, `rizzdb-wire`, and runtime crates).
     pub(super) fn memory_accounting(&self) -> Res<()> {
         // 1. Method bans across all production crates (excluding rizzdb-bench and the defining
         //    impls of `MemoryManager` and `QueryMemoryPool::new`).
@@ -1184,13 +1184,13 @@ impl Lint<'_> {
             &byte_estimator_wildcards,
         )?;
 
-        // 3. Data-path struct and enum collection fields across core runtime crates.
-        let struct_fixture = self.fixture_fallible(
-            "struct-collections",
-            &["memory/structs.rs"],
-            &untracked_struct_collections,
+        // 3. Unclamped dynamic allocations across data-path and untrusted-input crates.
+        let alloc_fixture = self.fixture_fallible(
+            "dynamic-alloc",
+            &["memory/dynamic_alloc.rs"],
+            &unbounded_dynamic_allocations,
         )?;
-        let struct_crates = [
+        let alloc_crates = [
             "rizzdb-exec",
             "rizzdb-query",
             "rizzdb-lsm",
@@ -1199,11 +1199,13 @@ impl Lint<'_> {
             "rizzdb-store",
             "rizzdb-index",
             "rizzdb-server",
+            "rizzdb-sql",
+            "rizzdb-wire",
             "rizzdb",
         ];
         // Small explicit allowlist of non-data-path files (EXPLAIN formatting, reference test
         // store, offline verification helpers, DST simulation executors, diagnostic event maps).
-        let struct_allowlist = [
+        let alloc_allowlist = [
             "crates/rizzdb-exec/src/explain.rs",
             "crates/rizzdb-store/src/reference.rs",
             "crates/rizzdb-txn/src/verify/mod.rs",
@@ -1214,49 +1216,36 @@ impl Lint<'_> {
             "crates/rizzdb-txn/src/checkpoint_capture.rs",
             "crates/rizzdb-txn/src/events.rs",
         ];
-        let mut struct_dirs = Vec::new();
-        for name in struct_crates {
+        let mut alloc_dirs = Vec::new();
+        for name in alloc_crates {
             let dir = self.root.join("crates").join(name).join("src");
             if !dir.is_dir() {
                 return Err(format!(
                     "the memory-accounting check's directory crates/{name}/src does not exist"
                 ));
             }
-            struct_dirs.push(dir);
+            alloc_dirs.push(dir);
         }
-        let struct_paths = self.non_empty(
-            "struct-collections",
-            files(&struct_dirs, &|p| {
+        let alloc_paths = self.non_empty(
+            "dynamic-alloc",
+            files(&alloc_dirs, &|p| {
                 is_production_name(p)
                     && p.file_name().is_none_or(|n| n != "testing.rs")
                     && !p.components().any(|c| c.as_os_str() == "testing")
-                    && !struct_allowlist.iter().any(|rel| p.ends_with(rel))
+                    && !alloc_allowlist.iter().any(|rel| p.ends_with(rel))
             })?,
         )?;
         self.scan_fallible(
-            &struct_paths,
-            "untracked std/Fx collection field in production struct/enum (use Tracked*/Accounting* or add `// mem-bounded: <reason>`; ADR-0113, ADR-0119)",
-            &untracked_struct_collections,
-        )?;
-
-        // 4. Non-constant `Vec`/`VecDeque`/`HashMap`/`FxMap::with_capacity(...)` in data-path crates.
-        let with_cap_fixture = self.fixture_fallible(
-            "with-capacity",
-            &["memory/with_capacity.rs"],
-            &unbounded_with_capacity,
-        )?;
-        self.scan_fallible(
-            &struct_paths,
-            "unbounded non-constant Vec/VecDeque/HashMap/FxMap::with_capacity(...) in data-path crate (clamp with `.min(...)`, use Tracked*/Accounting*, or add `// mem-bounded: <reason>`; ADR-0113)",
-            &unbounded_with_capacity,
+            &alloc_paths,
+            "unclamped dynamic allocation (`with_capacity`, `vec![x; n]`, `.resize`/`.resize_with`, `.reserve`/`.reserve_exact`) in data-path or untrusted-input crate (clamp with `.min`/`.clamp`, use Tracked*/Accounting*, or add `// alloc-bounded: <reason>`; ADR-0113)",
+            &unbounded_dynamic_allocations,
         )?;
 
         println!(
-            "check-disallowed: memory accounting ok (methods: {} files [fixture: {methods_fixture}]; wildcards: {} files [fixture: {wild_fixture}]; structs/enums: {} files [fixture: {struct_fixture}]; with_capacity: {} files [fixture: {with_cap_fixture}])",
+            "check-disallowed: memory accounting ok (methods: {} files [fixture: {methods_fixture}]; wildcards: {} files [fixture: {wild_fixture}]; dynamic_alloc: {} files [fixture: {alloc_fixture}])",
             method_paths.len(),
             estimator_paths.len(),
-            struct_paths.len(),
-            struct_paths.len(),
+            alloc_paths.len(),
         );
         Ok(())
     }

@@ -71,7 +71,6 @@ pub(in crate::run) fn count_row_materialized() {
 
 /// One group touched by a point read or a fetch: the chunks it has needed so far, read once
 /// each and held while the group serves its keys, and the search position.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(super) struct Touched<'a> {
     run: &'a RunHandle,
     index: &'a Index,
@@ -118,6 +117,7 @@ impl<'a> Touched<'a> {
             seqs: None,
             ts: None,
             kinds: None,
+            // alloc-bounded: O(schema) u16 column slot count
             slots: vec![None; usize::from(m.slots)],
             from: 0,
             #[cfg(debug_assertions)]

@@ -25,7 +25,6 @@ use super::session::{DEFAULT_FRAME_AND_WRITE_TIMEOUT, SessionState};
 use super::simple::{aborted_sqlstate, flush_param_statuses, handle_simple_query};
 
 /// Pre-authentication state handed off from the non-blocking reactor to a connection worker.
-// mem-bounded: O(wire startup packet) startup parameters
 pub(crate) enum PreAuthHandoff {
     /// Reactor received `SSLRequest` and TLS is enabled; worker must send `'S'`, complete the TLS
     /// handshake, and read the post-TLS startup/cancel packet.

@@ -33,7 +33,6 @@ pub(crate) const OUT_BATCH_ROWS: usize = 1024;
 
 /// A planned single-table `SELECT`.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct SelectPlan {
     source: Source,
     filter: Option<TypedExpr>,
@@ -97,7 +96,6 @@ pub(crate) enum Source {
 }
 
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Union {
     arms: Vec<crate::subquery::Statement>,
     /// Set operator and `ALL` flag for each arm after the first (`ops.len() + 1 == arms.len()`).
@@ -107,7 +105,6 @@ pub(crate) struct Union {
 }
 
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct TableSource {
     table: TableId,
     def: Arc<TableDef>,

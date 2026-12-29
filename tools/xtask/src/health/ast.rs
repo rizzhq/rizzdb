@@ -25,7 +25,6 @@ pub(super) struct FileMetrics {
     pub(super) unsafe_cnt: usize,
     pub(super) disallowed_allows: usize,
     pub(super) direct_vfs_handles: usize,
-    pub(super) mem_bounded: usize,
     pub(super) norm_tokens: Vec<String>,
 }
 
@@ -692,12 +691,6 @@ pub(super) fn analyze_source(
         .filter(|&(line_no, &is_code)| is_code && !in_excluded(line_no))
         .count();
 
-    let mem_bounded = text
-        .lines()
-        .enumerate()
-        .filter(|&(idx, line)| !in_excluded(idx + 1) && line.contains("// mem-bounded:"))
-        .count();
-
     let norm_tokens = extract_norm_tokens(text, &visitor.excluded_line_ranges)?;
     let max_ctrl_depth = visitor
         .fns
@@ -716,7 +709,6 @@ pub(super) fn analyze_source(
         unsafe_cnt: visitor.unsafe_cnt,
         disallowed_allows: visitor.disallowed_allows,
         direct_vfs_handles: visitor.direct_vfs_handles,
-        mem_bounded,
         norm_tokens,
     })
 }

@@ -841,7 +841,6 @@ pub(crate) fn decode_uvarint64(buf: &[u8], pos: &mut usize) -> Option<u64> {
 
 /// One cached decoded data block of a key-bitmap segment: sorted `(K, Candidates)` pairs.
 #[derive(Clone, Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct KeyBitmapBlock<K> {
     /// Strictly ascending keys with non-empty bitmaps.
     pub entries: Vec<(K, Candidates)>,

@@ -98,35 +98,57 @@ pub fn eval_column_with_budget(
     }
 }
 
+#[inline]
+fn repeat_batch<T: Clone>(val: T, n: usize) -> Vec<T> {
+    // alloc-bounded: batch row count (n == input batch.len())
+    vec![val; n]
+}
+
 pub(super) fn lit_column(val: &Value, dt: DataType, n: usize) -> Column {
     if *val == Value::Null {
         return null_column(dt, n);
     }
     match (dt, val) {
-        (DataType::Int16, Value::Int16(x)) => {
-            Column::typed(dt, ColumnVec::Int16(vec![*x; n]), vec![true; n])
-        }
-        (DataType::Int32, Value::Int32(x)) => {
-            Column::typed(dt, ColumnVec::Int32(vec![*x; n]), vec![true; n])
-        }
-        (DataType::Int64, Value::Int64(x)) => {
-            Column::typed(dt, ColumnVec::Int64(vec![*x; n]), vec![true; n])
-        }
-        (DataType::Float32, Value::Float32(f)) => {
-            Column::typed(dt, ColumnVec::Float32(vec![*f; n]), vec![true; n])
-        }
-        (DataType::Float64, Value::Float64(f)) => {
-            Column::typed(dt, ColumnVec::Float64(vec![*f; n]), vec![true; n])
-        }
-        (DataType::Bool, Value::Bool(b)) => {
-            Column::typed(dt, ColumnVec::Bool(vec![*b; n]), vec![true; n])
-        }
-        (DataType::Text, Value::Text(s)) => {
-            Column::typed(dt, ColumnVec::Text(vec![Arc::clone(s); n]), vec![true; n])
-        }
-        (DataType::Bytes, Value::Bytes(b)) => {
-            Column::typed(dt, ColumnVec::Bytes(vec![Arc::clone(b); n]), vec![true; n])
-        }
+        (DataType::Int16, Value::Int16(x)) => Column::typed(
+            dt,
+            ColumnVec::Int16(repeat_batch(*x, n)),
+            repeat_batch(true, n),
+        ),
+        (DataType::Int32, Value::Int32(x)) => Column::typed(
+            dt,
+            ColumnVec::Int32(repeat_batch(*x, n)),
+            repeat_batch(true, n),
+        ),
+        (DataType::Int64, Value::Int64(x)) => Column::typed(
+            dt,
+            ColumnVec::Int64(repeat_batch(*x, n)),
+            repeat_batch(true, n),
+        ),
+        (DataType::Float32, Value::Float32(f)) => Column::typed(
+            dt,
+            ColumnVec::Float32(repeat_batch(*f, n)),
+            repeat_batch(true, n),
+        ),
+        (DataType::Float64, Value::Float64(f)) => Column::typed(
+            dt,
+            ColumnVec::Float64(repeat_batch(*f, n)),
+            repeat_batch(true, n),
+        ),
+        (DataType::Bool, Value::Bool(b)) => Column::typed(
+            dt,
+            ColumnVec::Bool(repeat_batch(*b, n)),
+            repeat_batch(true, n),
+        ),
+        (DataType::Text, Value::Text(s)) => Column::typed(
+            dt,
+            ColumnVec::Text(repeat_batch(Arc::clone(s), n)),
+            repeat_batch(true, n),
+        ),
+        (DataType::Bytes, Value::Bytes(b)) => Column::typed(
+            dt,
+            ColumnVec::Bytes(repeat_batch(Arc::clone(b), n)),
+            repeat_batch(true, n),
+        ),
         _ => {
             let mut c = Column::with_capacity(dt, n);
             for _ in 0..n {
@@ -139,28 +161,28 @@ pub(super) fn lit_column(val: &Value, dt: DataType, n: usize) -> Column {
 
 pub(super) fn null_column(dt: DataType, n: usize) -> Column {
     let data = match dt.physical() {
-        PhysicalType::I16 => ColumnVec::Int16(vec![0; n]),
-        PhysicalType::I32 => ColumnVec::Int32(vec![0; n]),
-        PhysicalType::I64 => ColumnVec::Int64(vec![0; n]),
-        PhysicalType::I128 => ColumnVec::Int128(vec![0; n]),
-        PhysicalType::F32 => ColumnVec::Float32(vec![F32::new(0.0); n]),
-        PhysicalType::F64 => ColumnVec::Float64(vec![F64::new(0.0); n]),
-        PhysicalType::Bool => ColumnVec::Bool(vec![false; n]),
-        PhysicalType::Text => ColumnVec::Text(vec![Arc::from(""); n]),
-        PhysicalType::Bytes => ColumnVec::Bytes(vec![Arc::from(&[][..]); n]),
+        PhysicalType::I16 => ColumnVec::Int16(repeat_batch(0, n)),
+        PhysicalType::I32 => ColumnVec::Int32(repeat_batch(0, n)),
+        PhysicalType::I64 => ColumnVec::Int64(repeat_batch(0, n)),
+        PhysicalType::I128 => ColumnVec::Int128(repeat_batch(0, n)),
+        PhysicalType::F32 => ColumnVec::Float32(repeat_batch(F32::new(0.0), n)),
+        PhysicalType::F64 => ColumnVec::Float64(repeat_batch(F64::new(0.0), n)),
+        PhysicalType::Bool => ColumnVec::Bool(repeat_batch(false, n)),
+        PhysicalType::Text => ColumnVec::Text(repeat_batch(Arc::from(""), n)),
+        PhysicalType::Bytes => ColumnVec::Bytes(repeat_batch(Arc::from(&[][..]), n)),
         PhysicalType::Json => {
             let null_j = rizzdb_core::Json::parse("null").expect("valid JSON");
-            ColumnVec::Json(vec![null_j; n])
+            ColumnVec::Json(repeat_batch(null_j, n))
         }
         PhysicalType::Array => {
             let elem = match dt {
                 DataType::Array(e) => e,
                 _ => rizzdb_core::ArrayElemType::Text,
             };
-            ColumnVec::Array(vec![rizzdb_core::ArrayVal::empty(elem); n])
+            ColumnVec::Array(repeat_batch(rizzdb_core::ArrayVal::empty(elem), n))
         }
     };
-    Column::typed(dt, data, vec![false; n])
+    Column::typed(dt, data, repeat_batch(false, n))
 }
 
 #[inline]

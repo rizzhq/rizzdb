@@ -209,7 +209,6 @@ impl MemCursor {
 
 /// A cursor over the runs of one level ≥ 1 (sorted, disjoint key ranges), one run at a time.
 #[derive(Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct LevelCursor {
     runs: Vec<Arc<RunHandle>>,
     /// The run the cursor is in (`runs.len()` at the end).
@@ -357,7 +356,6 @@ impl KeyVersion {
 /// linear minimum over the sources per entry (at most a few dozen: memtables, level-0 runs and
 /// six levels).
 #[derive(Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct MergeCursor {
     /// Newest first.
     sources: Vec<Source>,
@@ -772,7 +770,6 @@ impl MemRevCursor {
 
 /// Reverse cursor over a non-overlapping sorted level's runs.
 #[derive(Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct RevLevelCursor {
     runs: Vec<Arc<RunHandle>>,
     /// Index of the current run in `runs` (walks downwards to 0).
@@ -851,7 +848,6 @@ impl RevSource {
 /// Reverse merge cursor over key-tree memtables and LSM levels, yielding keys in strictly
 /// descending key order with exact MVCC visibility at `at`.
 #[derive(Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct RevMergeCursor {
     /// Newest first.
     sources: Vec<RevSource>,

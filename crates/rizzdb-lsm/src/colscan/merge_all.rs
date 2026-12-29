@@ -22,7 +22,6 @@ use super::{
 /// One source of the merge. A scan holds at most 21 (memtables, level-0 runs, one per level):
 /// the variants' sizes do not matter.
 #[allow(clippy::large_enum_variant)]
-// mem-bounded: O(levels/runs) merge-all scan source list
 enum Source {
     /// A memtable (active or frozen): its root and a cursor over `(sequence, ts, entry)`.
     Mem(Box<MemSource>),
@@ -44,7 +43,6 @@ struct MemSource {
 }
 
 /// The block a run source is in.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct RunBlock {
     keys: BlockKeys,
     /// Put index of each entry (`u32::MAX` for a tombstone).
@@ -62,7 +60,6 @@ struct RunBlock {
 }
 
 /// A sequence's newest version at or below the scan's timestamp.
-// mem-bounded: O(schema) single-row merge candidate
 enum Candidate {
     /// A tombstone: the row is hidden.
     Tombstone,
@@ -75,7 +72,6 @@ enum Candidate {
 /// Per-entry merging scan: every sequence merged per entry (the oracle, `#[doc(hidden)]` in
 /// spirit: tests and the `merge_all` switch only). Its rows equal [`super::LsmColumnScan`]'s
 /// (README invariant 1).
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct MergeAllScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
     _hold: Box<dyn Send>,

@@ -32,7 +32,6 @@ use super::{
 };
 
 /// In-flight recovered state for one segmented derived index during WAL replay.
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct RecoveredSeg<F: SegmentFamily> {
     /// Index definition.
     pub def: IndexDef,
@@ -60,7 +59,6 @@ pub struct RecoveredSeg<F: SegmentFamily> {
 }
 
 /// Finalized recovered segmented index handed from `recovery::open` to `EngineInner::from_parts`.
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct RecoveredSegLive<F: SegmentFamily> {
     /// Index definition.
     pub def: IndexDef,
@@ -88,7 +86,6 @@ pub struct RecoveredSegLive<F: SegmentFamily> {
 }
 
 /// Mutable Step 5b output accumulator shared across all segment families in `recovery::open`.
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct Step5bAcc {
     /// Manifest edit operations staged during Step 5b.
     pub extra_ops: Vec<EditOp>,
@@ -107,7 +104,6 @@ pub struct Step5bAcc {
 }
 
 /// Generic per-family map of recovered segmented indexes used by `recovery::open`.
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct RecoveredSegMap<F: SegmentFamily> {
     /// Indexes currently loaded and receiving WAL replay.
     pub active: BTreeMap<IndexId, RecoveredSeg<F>>,

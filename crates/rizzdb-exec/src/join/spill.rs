@@ -3,7 +3,6 @@
 use super::*;
 
 /// The joined rows of a [`JoinPlan`], as batches of its `read` columns.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct Joined<'a> {
     pub(super) plan: &'a JoinPlan,
     pub(super) env: Env<'a>,
@@ -425,7 +424,6 @@ pub(super) enum GraceJoinStep<'a> {
     Spilled(Box<SpilledJoinState<'a>>),
 }
 
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct InMemoryJoinStep<'a> {
     pub(super) env: Env<'a>,
     pub(super) step: Step,
@@ -438,7 +436,6 @@ pub(super) struct InMemoryJoinStep<'a> {
     pub(super) unmatched_cursor: usize,
 }
 
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct SpilledJoinState<'a> {
     pub(super) env: Env<'a>,
     pub(super) storage: &'a dyn Storage,
@@ -481,7 +478,6 @@ pub(super) enum ActiveJoinPart<'a> {
     ChunkedBnl(Box<ChunkedBnlPart<'a>>),
 }
 
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct ChunkedBnlPart<'a> {
     /// Kept alive until `build_reader` finishes so Drop deletes the file only after reading.
     pub(super) _build_sf: rizzdb_txn::SpillFile,
@@ -517,7 +513,6 @@ pub(super) fn bit_set(bits: &mut [u8], idx: usize) {
     bits[idx >> 3] |= 1u8 << (idx & 7);
 }
 
-// mem-bounded: metered explicitly through HashJoin build Reservation / spill
 enum BuildAttempt<'a> {
     InMemory(Box<Hashed>),
     Spill {
@@ -1152,6 +1147,7 @@ impl<'a> SpilledJoinState<'a> {
                 let n_probe = usize::try_from(psf.row_count()).unwrap_or(usize::MAX);
                 let byte_len = n_probe.div_ceil(8);
                 matched_held.grow(byte_len)?;
+                // alloc-bounded: pre-reserved via matched_held.grow(byte_len)
                 vec![0u8; byte_len]
             } else {
                 Vec::new()

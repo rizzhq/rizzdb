@@ -3,7 +3,7 @@ id: ADR-0113
 title: "Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification"
 status: accepted
 created: 2026-12-24
-issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh, IS-dk7q, IS-jksd, IS-tx04]
+issues: [IS-eq89, IS-xmnm, IS-s8mr, IS-cprc, IS-qzbw, IS-p090, IS-dncb, IS-knzh, IS-dk7q, IS-jksd, IS-tx04, IS-ejs6]
 ---
 
 # ADR-0113 — Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification
@@ -171,4 +171,37 @@ and moved soft-limit reclamation cleanly outside allocator calls:
    latch), split `QueryMemoryPool::try_add_used_no_reclaim` (using `checked_add` instead of
    `saturating_add`) from `try_reclaim_for`, and wired tracked `JsonTape` parsing
    (`normalize_json_tracked`, `shred_json_batch_tracked`, `reconstruct_json_row_tracked`).
+
+### 2026-12-29, IS-ejs6
+
+Codified an explicit three-tier memory boundary across the workspace, retired struct-level
+`// mem-bounded:` boilerplate enforcement, and replaced it with targeted dynamic-allocation
+guardrails and adversarial runtime enforcement:
+
+1. **Three-tier memory boundary:**
+   - **Tier 1 (`O(N)` data-proportional state):** Query execution buffers, caches, LSM write
+     buffers, derived-index preimages/deltas, and large transaction/spill buffers are accounted
+     explicitly via `Tracked*` / `Accounting*` / `WorkSlab` / `MemoryManager` / `QueryMemoryPool`
+     with fallible growth or spill.
+   - **Tier 2 (input- and concurrency-proportional state):** Network frames, SQL parser/AST
+     structures, prepared statements, portals, and per-session retained state are bounded by
+     explicit budget-scaled global and per-connection hard caps and `Limit` checks rather than
+     per-collection allocator wrappers.
+   - **Tier 3 (`O(schema)` / `O(levels)` metadata):** Small catalog, plan-shape, schema-width, and
+     fixed-level structs remain plain Rust collections without comment-based escape hatches.
+2. **Retire `untracked_struct_collections` and `mem_bounded` ratchet:** Struct-level
+   `// mem-bounded:` comments silently waived future fields added to an annotated struct, added
+   ~350 lines of boilerplate across small metadata types, and missed function-local unclamped
+   allocations. Removed `untracked_struct_collections` from `tools/xtask/src/lint/`, removed the
+   `mem_bounded` column and ratchet from `tools/xtask/src/health/` and
+   `docs/project/health-baseline.json`, and removed all `// mem-bounded:` comments from `crates/`.
+   `memory_method_bans` and `byte_estimator_wildcards` remain active.
+3. **Expanded dynamic-allocation guardrails (`unbounded_dynamic_allocations`):** Expanded
+   `tools/xtask/src/lint/memory_rules.rs` across all data-path crates plus untrusted-input crates
+   (`rizzdb-sql`, `rizzdb-wire`) to flag unclamped `with_capacity` (including `String`, `FxSet`,
+   `HashSet`), repeat-form `vec![expr; n]` (not list literals `vec![a, b]`),
+   `.resize`/`.resize_with`, and collection `.reserve`/`.reserve_exact` calls unless bounded by a
+   compile-time constant, `.min`/`.clamp`, a linearly bounded already-resident `.len()`, a
+   `Tracked*`/`Accounting*` container, or a narrow `// alloc-bounded: <reason>` marker for verified
+   pre-bounded sites.
 

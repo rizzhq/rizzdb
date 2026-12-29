@@ -4,7 +4,6 @@ use super::*;
 
 /// Wait-free immutable snapshot of one segmented JSON path bitmap index (`ADR-0083`).
 #[derive(Clone, Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct JsonBitmapSnapshot {
     /// Index identifier.
     pub index: IndexId,

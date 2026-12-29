@@ -181,7 +181,6 @@ pub fn alloc_segment_file_id(manifest: &ManifestMutex) -> Result<FileId> {
 }
 
 /// Bundled inputs to [`SegmentFamily::make_snapshot`].
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct SnapshotParts<'a, F: SegmentFamily + ?Sized> {
     /// Index definition.
     pub def: &'a IndexDef,
@@ -381,7 +380,6 @@ pub trait SegmentFamily: Send + Sync + 'static {
 /// Prepared signed changes for one transaction across all live indexes of family `F`, computed
 /// outside `CommitSection`.
 #[derive(Clone, Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct PreparedSegCommit<F: SegmentFamily> {
     /// Indexes inspected during preparation (to detect concurrent `CREATE INDEX` races).
     pub prepared_indexes: BTreeSet<IndexId>,
@@ -411,7 +409,6 @@ impl<F: SegmentFamily> PreparedSegCommit<F> {
 }
 
 /// Post-commit base-build lifecycle state for a segmented derived index (`ADR-0107`).
-// mem-bounded: O(segments) staged delta segment handles
 pub enum BuildState<F: SegmentFamily> {
     /// Initial base segment is installed; reads are served from `published`.
     Live,
@@ -460,7 +457,6 @@ impl<F: SegmentFamily> BuildState<F> {
 }
 
 /// Mutable state of one live segmented index under its leaf mutex (never held across VFS I/O).
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct SegmentIndexState<F: SegmentFamily> {
     /// Base segment reader, if one has been written.
     pub base: Option<Arc<F::Reader>>,
@@ -724,7 +720,6 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
     }
 }
 
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct SegmentRegistry<F: SegmentFamily> {
     by_id: BTreeMap<IndexId, Arc<LiveSegmentIndex<F>>>,
     by_table: BTreeMap<TableId, Vec<IndexId>>,
@@ -741,7 +736,6 @@ impl<F: SegmentFamily> Default for SegmentRegistry<F> {
 
 /// Engine-wide registry and lifecycle coordinator for one segmented derived-index family
 /// (`ADR-0107`).
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct SegmentedIndexStore<F: SegmentFamily> {
     registry: RwLock<SegmentRegistry<F>>,
     cache: Arc<dyn SegmentCache>,

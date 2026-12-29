@@ -54,7 +54,6 @@ use rizzdb_sync::locks::LockStats;
 
 /// Reasons any derived index was rebuilt during recovery (mid-CREATE crash or P3 corrupt file).
 #[derive(Default)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct DerivedReport {
     rebuilt: Vec<(RepKey, String)>,
     rebuilt_kinds: Vec<(RepKey, rizzdb_log::recovery::DerivedRebuildKind)>,
@@ -62,7 +61,6 @@ struct DerivedReport {
 
 /// One recovered table: its definition, its component's replay point (the creation timestamp
 /// for a table created in the replayed tail) and its storage (`Table::storage` spills).
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct RecoveredTable {
     def: TableDef,
     replay_from: Timestamp,
@@ -105,7 +103,6 @@ impl RecoveredTable {
 }
 
 /// The engine's [`ReplayTarget`]: the authorities of every table, opened from their components.
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(crate) struct EngineReplay<'a> {
     config: &'a EngineConfig,
     /// The chosen manifest's name (errors name it).

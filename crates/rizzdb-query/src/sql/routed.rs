@@ -38,7 +38,6 @@ fn caches_of<'a>(txn: &'a rizzdb_txn::Txn<'_>) -> Option<&'a EngineSqlCaches> {
 #[derive(Clone, Default)]
 pub(super) struct Memo(Arc<Mutex<Option<Memoized>>>);
 
-// mem-bounded: O(query params) memoized plan parameter types
 struct Memoized {
     engine_id: u64,
     version: CatalogVersion,
@@ -310,7 +309,6 @@ fn prepare(reader: &impl Reader, stmt: &Parsed, params: &[Value]) -> Result<Cach
 #[derive(Clone, Default)]
 pub(super) struct WriteMemo(Arc<Mutex<Option<WriteMemoized>>>);
 
-// mem-bounded: O(query params) memoized write plan parameter types
 struct WriteMemoized {
     engine_id: u64,
     version: CatalogVersion,

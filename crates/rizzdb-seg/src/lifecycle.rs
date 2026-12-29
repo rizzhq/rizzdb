@@ -20,7 +20,6 @@ use super::{
 };
 
 /// Snapshot of one segmented index captured inside `capture_checkpoint` (`O(1)`).
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct CapturedSegmentIndex<F: SegmentFamily> {
     /// Live index handle.
     pub live: Arc<LiveSegmentIndex<F>>,
@@ -57,7 +56,6 @@ pub fn manifest_index_stamp(manifest: &ManifestV2, id: IndexId) -> ManifestIndex
 /// Staged checkpoint flush for one segmented derived index (files written to VFS, not yet
 /// installed into the manifest or memory).
 #[must_use = "StagedSegmentCheckpoint must call commit_in_memory or abort_files"]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct StagedSegmentCheckpoint<F: SegmentFamily> {
     /// Live index handle.
     pub live: Arc<LiveSegmentIndex<F>>,

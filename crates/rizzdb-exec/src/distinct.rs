@@ -36,7 +36,6 @@ fn unbias_to_raw(biased: u64) -> u64 {
 }
 
 /// Per-group dense bitset over biased keys `bbase .. bbase + span`.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct DenseSeen {
     /// Biased lower bound (`bias_i64(min)` for `Int64`, `SIGN_BIT` for dense 0-based codes).
     bbase: u64,
@@ -86,9 +85,11 @@ impl DenseSeen {
             return false;
         }
         if g >= self.groups.len() {
+            // alloc-bounded: pre-checked self.alloc_bytes + added <= DENSE_MAX_BYTES
             self.groups.resize_with(g + 1, Vec::new);
         }
         if self.groups[g].is_empty() {
+            // alloc-bounded: pre-checked self.alloc_bytes + added <= DENSE_MAX_BYTES
             self.groups[g] = vec![0u64; self.words];
             self.alloc_bytes += self.words * 8;
             self.charge_alloc(mem);
@@ -191,7 +192,6 @@ impl DenseSeen {
 }
 
 #[derive(Default)]
-// mem-bounded: metered explicitly through Distinct mem.charge / spill
 enum Seen {
     #[default]
     Empty,
@@ -256,7 +256,6 @@ impl Seen {
 }
 
 /// Cached dictionary-to-key mapping for consecutive `ColumnVec::Dict` batches sharing an `Arc`.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct DictCache {
     dict: Arc<[Arc<str>]>,
     /// `0` = code not yet resolved into `Distinct::texts`, else `1 + key`.
@@ -265,7 +264,6 @@ struct DictCache {
 }
 
 /// One `DISTINCT` aggregate's seen values.
-// mem-bounded: accounted via Meter on Distinct::insert*
 #[derive(Default)]
 pub struct Distinct {
     /// The (group, value key) pairs seen (dense bitset when small span, else hash set).

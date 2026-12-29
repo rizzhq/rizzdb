@@ -1312,7 +1312,7 @@ fn read_v3_key(
         .ok_or_else(|| "key suffix truncated".to_owned())?;
     *pos = end;
     cur_key.clear();
-    cur_key.reserve(shared + unshared);
+    cur_key.reserve(prev_key[..shared].len() + suffix.len());
     cur_key.extend_from_slice(&prev_key[..shared]);
     cur_key.extend_from_slice(suffix);
     Ok(())
@@ -1322,7 +1322,6 @@ fn read_v3_key(
 /// and reusing its internal buffers for Format-3 compressed blocks, while running the exact same
 /// CRC-32C, ordering, key-length and row-framing checks as [`Block::decode_owned`].
 #[derive(Default)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct RowBlockScratch {
     pub(crate) seqs: Vec<u64>,
     pub(crate) ts: Vec<u64>,
@@ -1360,9 +1359,10 @@ impl RowBlockScratch {
         self.ts.clear();
         self.values.clear();
         self.use_decompressed = false;
-        self.seqs.reserve(count);
-        self.ts.reserve(count);
-        self.values.reserve(count);
+        let cap = count.min(bytes.len());
+        self.seqs.reserve(cap);
+        self.ts.reserve(cap);
+        self.values.reserve(cap);
         let base = bytes.as_ptr() as usize;
         let mut prev: Option<(u64, u64)> = None;
         for _ in 0..count {
@@ -1417,9 +1417,10 @@ impl RowBlockScratch {
         self.values.clear();
         self.decompressed.clear();
         self.use_decompressed = true;
-        self.seqs.reserve(count);
-        self.ts.reserve(count);
-        self.values.reserve(count);
+        let cap = count.min(src.len());
+        self.seqs.reserve(cap);
+        self.ts.reserve(cap);
+        self.values.reserve(cap);
 
         let mut pos = 0usize;
         let mut prev_key = Vec::with_capacity(8);

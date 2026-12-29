@@ -102,7 +102,6 @@ fn disagree(e: &str, stmt: &Parsed, sql: Option<&str>) -> ! {
 }
 
 /// The check of a streamed result, item by item.
-// mem-bounded: O(schema) query result column metadata
 pub(super) struct Stream<'a> {
     declared: &'a Result<Option<Vec<(String, DataType)>>, String>,
     stmt: &'a Parsed,

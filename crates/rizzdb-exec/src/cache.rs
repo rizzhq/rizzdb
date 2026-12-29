@@ -12,7 +12,6 @@ use crate::Prepared;
 
 /// What a plan is cached under.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub struct PlanKey {
     /// The statement's text.
     pub text: Arc<str>,
@@ -32,7 +31,6 @@ pub struct PlanCache {
 }
 
 #[derive(Default)]
-// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 struct Inner {
     plans: FxMap<PlanKey, Cached>,
     order: VecDeque<PlanKey>,

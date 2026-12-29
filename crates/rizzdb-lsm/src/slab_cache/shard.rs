@@ -244,7 +244,6 @@ pub(super) struct ShardCounters {
     pub(super) resident_bytes: AtomicU64,
 }
 
-// mem-bounded: accounted directly in MemoryArbitrator (cache_slab + cache_meta + cache_large)
 pub(super) struct SlabShard {
     arb: Arc<MemoryArbitrator>,
     max_inline_bytes: usize,

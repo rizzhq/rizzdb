@@ -282,7 +282,6 @@ where
 
 /// RAII manager for temporary `.seg` spill files during base-segment construction with tiered
 /// compaction (`SPILL_MERGE_FANIN = 8`) and automatic disk cleanup on drop (`ADR-0107`).
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct TempSegSpill<'a, F: SegmentFamily> {
     vfs: &'a dyn Vfs,
     manifest: &'a ManifestMutex,

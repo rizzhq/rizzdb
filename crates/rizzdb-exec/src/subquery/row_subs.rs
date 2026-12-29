@@ -18,7 +18,6 @@ use super::split::pull_all_guarded;
 /// that may contain zero or more scalar, `EXISTS`, `IN`, or `ARRAY` subqueries (uncorrelated or
 /// correlated against `0..input_len`) with exact SQL short-circuit guards.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct RowExprPlan {
     expr: TypedExpr,
     steps: Vec<ApplyStep>,
@@ -112,7 +111,6 @@ impl RowExprPlan {
 
 /// Evaluates a slice of [`RowExprPlan`]s with per-step memoization across rows of a DML
 /// statement (`UPDATE`, `INSERT VALUES`, `RETURNING`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct RowExprMemos(Vec<Vec<FxMap<Vec<Value>, Memo>>>);
 
 impl RowExprMemos {

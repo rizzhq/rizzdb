@@ -110,7 +110,6 @@ impl AuthConfig {
 
 /// TLS certificate and policy for [`ServerConfig`].
 #[derive(Clone)]
-// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub struct TlsConfig {
     /// PEM-encoded certificate chain.
     pub cert_pem: Vec<u8>,
@@ -428,7 +427,6 @@ impl RuntimeAuth {
     }
 }
 
-// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct ServerRuntime {
     pub(crate) engine: Arc<Engine>,
     pub(crate) query_pool: Option<Arc<QueryMemoryPool>>,
@@ -1392,7 +1390,7 @@ pub fn seed_corpus_pgwire() -> Vec<(&'static str, Vec<u8>)> {
         out
     }
     let build_der_seed = |oid: &[u8], tbs_len: usize| -> Vec<u8> {
-        let tbs = der_tlv(0x30, &vec![0xA5u8; tbs_len]);
+        let tbs = der_tlv(0x30, &vec![0xA5u8; tbs_len.min(4096)]);
         let oid_tlv = der_tlv(0x06, oid);
         let alg_seq = der_tlv(0x30, &oid_tlv);
         let sig = der_tlv(0x03, &[0x00, 0x01, 0x02]);

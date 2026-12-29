@@ -35,7 +35,6 @@ pub struct CteSpool {
 }
 
 #[derive(Debug)]
-// mem-bounded: metered explicitly through CTE spool Reservation / spill
 enum CteSpoolKind {
     InMem {
         batches: Vec<ResultBatch>,
@@ -99,7 +98,6 @@ impl Iterator for InMemCteScan {
     }
 }
 
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 struct SpilledCteScan<'a> {
     _spool: Arc<CteSpool>,
     reader: SpillReader,
@@ -166,7 +164,6 @@ fn read_metered_spill_batch(
 
 /// Strict RAII batch iterator that keeps its [`Reservation`] (or [`OwnedSpillReader`]) alive
 /// until every batch is consumed or the iterator is dropped.
-// mem-bounded: O(row/schema) streaming spool iterator state
 pub(crate) enum SpillableBatchIter<'a> {
     InMem {
         iter: std::vec::IntoIter<ResultBatch>,
@@ -215,7 +212,6 @@ impl Iterator for SpillableBatchIter<'_> {
 
 /// Coalesces small batches into a [`CteSpool`] or [`SpillableBatchIter`], automatically spilling
 /// to a VFS [`SpillFile`] when `Reservation::try_grow` refuses.
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct CteSpoolBuilder<'a> {
     state: BuilderState,
     held: Reservation<'a>,
@@ -224,7 +220,6 @@ pub(crate) struct CteSpoolBuilder<'a> {
     storage: &'a dyn Storage,
 }
 
-// mem-bounded: metered explicitly through CTE spool builder Reservation / spill
 enum BuilderState {
     InMem {
         batches: Vec<ResultBatch>,

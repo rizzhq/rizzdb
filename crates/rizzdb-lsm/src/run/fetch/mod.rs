@@ -43,7 +43,6 @@ const PARALLEL_BLOCK_WINDOW: usize = 32;
 pub(crate) const PARALLEL_PREFETCH_GROUPS: usize = 16;
 
 /// One coalesced file read span covering one or more non-empty chunk ranges.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct CoalescedSpan<T> {
     start: u64,
     end: u64,

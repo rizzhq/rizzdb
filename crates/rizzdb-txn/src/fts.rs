@@ -44,7 +44,6 @@ pub struct FtsStats {
 
 /// Result of [`Engine::fts_search`]: BM25-ranked visible rows at the read snapshot.
 #[derive(Clone, Debug)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct FtsHits {
     /// Total matching documents at the read snapshot (including uncommitted own writes).
     pub total_hits: u64,
@@ -662,7 +661,6 @@ impl SegmentFamily for FtsFamily {
     }
 }
 
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct DictTerms64 {
     ranges: Vec<(u32, u32, u32)>,
     pool: Vec<(u32, u32)>,
@@ -673,6 +671,7 @@ impl DictTerms64 {
 
     fn new(n_codes: usize) -> Self {
         Self {
+            // alloc-bounded: resident dictionary code count
             ranges: vec![(Self::UNINIT, 0, 0); n_codes],
             pool: Vec::new(),
         }
@@ -749,7 +748,6 @@ impl DecodedTextCol64 {
     }
 }
 
-// mem-bounded: O(block) decoded FTS text subcolumns
 enum DecodedFtsCol64 {
     Regular(DecodedTextCol64),
     Shredded {

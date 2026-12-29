@@ -432,7 +432,6 @@ pub(crate) enum BitmapCondAgg<'a> {
 }
 
 /// Resolved bitmap histogram positions for a batch of [`BitmapCondAgg`] items.
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct ResolvedCondAggs {
     pub(super) counts: Vec<FacetIndexColumn>,
     pub(super) item_col_idx: Vec<Option<usize>>,
@@ -587,6 +586,7 @@ pub(crate) fn bitmap_conditional_counts(
         })
         .max()
         .unwrap_or(0);
+    // alloc-bounded: O(schema) max column slot (<= Limit::Columns)
     let mut row_buf = vec![Value::Null; max_slot + 1];
     let mut out = Vec::with_capacity(items.len());
     for (item, col_idx) in items.iter().zip(&item_col_idx) {
@@ -639,7 +639,6 @@ pub(crate) fn bitmap_conditional_counts(
 }
 
 /// Resolved banded-bitmap range plan for `COUNT(*)`.
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct BandedCountPlan {
     pub(super) index_id: IndexId,
     pub(super) index_name: String,
@@ -1058,7 +1057,7 @@ pub(super) fn extreme_prefix(
     cmps: &[KeyCmp],
 ) -> Option<Option<(Vec<Value>, Bound<Value>, Bound<Value>)>> {
     let target = cols[slot];
-    let mut eq: Vec<Option<Value>> = vec![None; slot];
+    let mut eq: Vec<Option<Value>> = vec![None; slot.min(cols.len())];
     let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
     for (c, op, v) in cmps {
         if *c == target {

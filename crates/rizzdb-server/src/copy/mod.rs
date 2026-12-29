@@ -38,7 +38,6 @@ pub(crate) enum CopyDirection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-// mem-bounded: O(schema) COPY column list
 pub(crate) enum CopySource {
     Table {
         table: String,
@@ -48,7 +47,6 @@ pub(crate) enum CopySource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-// mem-bounded: O(schema) COPY FORCE_QUOTE column list
 pub(crate) enum CopyForceQuote {
     None,
     All,
@@ -69,7 +67,6 @@ pub(crate) struct CopySpec {
 }
 
 /// Resolved target table and column mapping validated before emitting `CopyInResponse`.
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct ResolvedCopyTarget {
     pub(super) table_id: TableId,
     pub(super) catalog_version: rizzdb_core::CatalogVersion,

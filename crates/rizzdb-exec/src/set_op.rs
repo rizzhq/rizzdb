@@ -114,7 +114,6 @@ struct UnionDistinctIter<'a> {
     storage: &'a dyn Storage,
 }
 
-// mem-bounded: metered explicitly through UnionDistinct Reservation / spill
 enum UnionDistinctState<'a> {
     InMem {
         input: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
@@ -283,7 +282,6 @@ impl Iterator for UnionDistinctIter<'_> {
 
 /// $O(1)$-RAM sorted merge iterator for `INTERSECT [ALL]` and `EXCEPT [ALL]`, backed by two
 /// external [`RunSorter`] streams.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct SortedSetOpIter<'a> {
     left: SortedRowIter<'a>,
     right: SortedRowIter<'a>,

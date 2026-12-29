@@ -35,7 +35,6 @@ const MAX_CONCURRENT_METRICS: usize = 16;
 /// Maximum `SSLRequest`/`GSSENCRequest` negotiation rounds before startup.
 const MAX_PRE_AUTH_ROUNDS: u8 = 2;
 
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct PreAuthConn {
     stream: TcpStream,
     len_buf: [u8; 4],

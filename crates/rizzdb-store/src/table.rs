@@ -156,7 +156,6 @@ impl<'a> ScanRequest<'a> {
 
 /// Rows of one read, in the projection's shape; ascending `RowId` unless stated.
 #[derive(Debug)]
-// mem-bounded: O(work_batch) single scan chunk
 pub enum Fetched {
     /// `Projection::Rows` or `Projection::FilteredRows`: each visible row with its commit
     /// timestamp.
@@ -580,7 +579,6 @@ pub fn read_all(
 
 /// One chunk of [`TableReader::index_entries`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct IndexChunk {
     /// Visible entries and their rows, in entry order.
     pub entries: Vec<(Key, RowId)>,

@@ -122,7 +122,6 @@ pub fn multi_point_read_projected_with_cache_blobs(
 
 /// The answer of [`multi_point_read_columns`].
 #[derive(Debug)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct ColumnFetch {
     /// Per key: whether its put was gathered into [`ColumnFetch::columns`].
     pub gathered: Vec<bool>,

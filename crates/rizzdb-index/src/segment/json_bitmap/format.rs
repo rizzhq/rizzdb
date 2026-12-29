@@ -43,7 +43,6 @@ pub struct JsonBlockDirEntry {
 
 /// Fixed metadata of a JSON bitmap `.seg` file.
 #[derive(Clone, Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct JsonSegmentMeta {
     /// Index identifier.
     pub index: IndexId,
@@ -115,7 +114,6 @@ pub struct JsonSegmentExpect {
 }
 
 /// Streaming writer for one immutable JSON bitmap `.seg` file (`IndexSegmentFamily::JsonBitmap`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct JsonBitmapSegmentWriter {
     seg: SegWriter,
     index: IndexId,

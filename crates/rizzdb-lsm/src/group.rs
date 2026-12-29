@@ -664,7 +664,6 @@ pub enum Close {
 /// Builds one group: entries in entry order, typed per slot, with a deterministic size estimate
 /// (keys at their FOR widths).
 #[derive(Debug)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct GroupBuilder {
     specs: Arc<[ColumnSpec]>,
     /// The group's slot count, fixed by its first put.
@@ -1435,7 +1434,7 @@ impl RawGroup {
             ts.push(tss.get(i).map_err(|e| format!("timestamps: {e}"))?);
         }
         let puts: Vec<bool> = if m.clean {
-            vec![true; n]
+            vec![true; sequences.len()]
         } else {
             let k = self.chunk(ChunkId::Kinds);
             let body = k.len().checked_sub(4).filter(|b| *b == n.div_ceil(8));
@@ -1608,7 +1607,6 @@ impl RawGroup {
 /// A group checked completely (keys and every slot): rows materialize from it infallibly. The
 /// cache's form of a group until item A5's chunk cache.
 #[derive(Clone, Debug)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct CheckedGroup {
     /// The raw group.
     pub raw: RawGroup,

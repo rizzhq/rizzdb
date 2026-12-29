@@ -49,7 +49,6 @@ fn corrupted(file: &str, reason: impl Into<String>) -> Error {
 
 /// Expected identity checked when opening an [`FtsSegmentReader`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct FtsSegmentExpect {
     /// Expected index ID.
     pub index: IndexId,
@@ -165,7 +164,6 @@ pub struct DocLenBlockRef {
 
 /// Metadata parsed from the metadata section of a full-text `.seg` file on open.
 #[derive(Clone, Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct FtsSegmentMeta {
     /// Index ID.
     pub index: IndexId,

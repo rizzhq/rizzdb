@@ -194,7 +194,6 @@ fn sample_report(
     det_struct: f64,
     big_files: usize,
     direct_vfs_handles: usize,
-    mem_bounded: usize,
 ) -> FullReport {
     FullReport {
         subsystems: vec![SubsystemReport {
@@ -217,7 +216,6 @@ fn sample_report(
             unsafe_cnt: 0,
             disallowed_allows: 0,
             direct_vfs_handles,
-            mem_bounded,
             oracles: ["-"; 7],
             oracle_gaps: 0,
             det_struct,
@@ -249,7 +247,6 @@ fn sample_existing_baseline(slug: &str) -> BaselineFile {
             det_struct: 6.2,
             big_files: 1,
             direct_vfs_handles: 3,
-            mem_bounded: 5,
             soundness: 7.0,
             design: 7.5,
             reviewed_date: "2026-12-28".to_owned(),
@@ -266,7 +263,7 @@ fn sample_existing_baseline(slug: &str) -> BaselineFile {
 
 #[test]
 fn ratchet_allows_improvements_and_tolerance_and_rejects_regressions() {
-    let base_report = sample_report("seg-orch", 6.2, 1, 3, 5);
+    let base_report = sample_report("seg-orch", 6.2, 1, 3);
     let existing = sample_existing_baseline("seg-orch");
     let raw = format_baseline(&base_report, &existing).unwrap();
     let baseline = parse_baseline(&raw).unwrap();
@@ -276,7 +273,6 @@ fn ratchet_allows_improvements_and_tolerance_and_rejects_regressions() {
             det_struct: 6.2,
             big_files: 1,
             direct_vfs_handles: 3,
-            mem_bounded: 5,
             soundness: 7.0,
             design: 7.5,
             reviewed_date: "2026-12-28".to_owned(),
@@ -293,34 +289,23 @@ fn ratchet_allows_improvements_and_tolerance_and_rejects_regressions() {
     );
 
     // Improvement and exact -0.2 tolerance boundary pass.
-    evaluate_ratchet(&sample_report("seg-orch", 6.8, 0, 2, 4), &baseline, None).unwrap();
-    evaluate_ratchet(&sample_report("seg-orch", 6.0, 1, 3, 5), &baseline, None).unwrap();
+    evaluate_ratchet(&sample_report("seg-orch", 6.8, 0, 2), &baseline, None).unwrap();
+    evaluate_ratchet(&sample_report("seg-orch", 6.0, 1, 3), &baseline, None).unwrap();
 
     // Drop beyond tolerance (>0.2) fails.
-    let err =
-        evaluate_ratchet(&sample_report("seg-orch", 5.9, 1, 3, 5), &baseline, None).unwrap_err();
+    let err = evaluate_ratchet(&sample_report("seg-orch", 5.9, 1, 3), &baseline, None).unwrap_err();
     assert!(err.contains("Det-Struct regressed"), "err={err}");
 
     // Any new >1.5k LOC file fails even when Det-Struct is within tolerance.
-    let err =
-        evaluate_ratchet(&sample_report("seg-orch", 6.1, 2, 3, 5), &baseline, None).unwrap_err();
+    let err = evaluate_ratchet(&sample_report("seg-orch", 6.1, 2, 3), &baseline, None).unwrap_err();
     assert!(err.contains("files >1500 LOC grew: 1 -> 2"), "err={err}");
 
     // Any growth in direct VFS handles fails.
-    let err =
-        evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 4, 5), &baseline, None).unwrap_err();
+    let err = evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 4), &baseline, None).unwrap_err();
     assert!(err.contains("direct VFS handles grew: 3 -> 4"), "err={err}");
 
-    // Any growth in `// mem-bounded:` markers fails.
-    let err =
-        evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 3, 6), &baseline, None).unwrap_err();
-    assert!(
-        err.contains("`// mem-bounded:` markers grew: 5 -> 6"),
-        "err={err}"
-    );
-
     // Missing or stale subsystem slug fails.
-    let err = evaluate_ratchet(&sample_report("sql", 6.2, 1, 0, 0), &baseline, None).unwrap_err();
+    let err = evaluate_ratchet(&sample_report("sql", 6.2, 1, 0), &baseline, None).unwrap_err();
     assert!(err.contains("missing from"), "err={err}");
     assert!(err.contains("does not match any subsystem"), "err={err}");
 }
@@ -332,7 +317,7 @@ fn parse_baseline_rejects_invalid_review_metadata() {
       "review_churn_threshold_pct": 25.0,
       "subsystems": {
         "core": {
-          "big_files": 0, "det_struct": 7.0, "direct_vfs_handles": 0, "mem_bounded": 0,
+          "big_files": 0, "det_struct": 7.0, "direct_vfs_handles": 0,
           "soundness": 7.0, "design": 7.0, "reviewed_date": "2026-12-26",
           "reviewed_commit": "not-hex!",
           "review_doc": "docs/records/reviews/2026-12-26-bars-reaudit.md"
@@ -425,26 +410,6 @@ fn replace_generated_section_swaps_marker_body_and_rejects_missing_markers() {
     assert!(updated.contains("## Footer\n"));
 
     assert!(replace_generated_section("# Missing markers", "x").is_err());
-}
-
-#[test]
-fn mem_bounded_count_ignores_test_cfg_sections() {
-    let src = r#"
-struct Prod {
-// mem-bounded: fixed schema width
-cols: Vec<u8>,
-}
-
-#[cfg(test)]
-mod tests {
-struct TestOnly {
-    // mem-bounded: ignored inside cfg(test)
-    items: Vec<u8>,
-}
-}
-"#;
-    let fm = analyze_source("crates/rizzdb-core/src/sample.rs", "core", src).unwrap();
-    assert_eq!(fm.mem_bounded, 1);
 }
 
 #[test]

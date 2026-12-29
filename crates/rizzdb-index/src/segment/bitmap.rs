@@ -168,7 +168,6 @@ pub struct LevelNodeEntry {
 
 /// In-memory metadata for one indexed position of a bitmap segment.
 #[derive(Clone, Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct PositionMeta {
     /// Column, type, and optional bands (cross-checked against catalog on open).
     pub header: PositionHeader,
@@ -189,7 +188,6 @@ pub struct PositionMeta {
 
 /// Fixed metadata of a bitmap segment header.
 #[derive(Clone, Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct BitmapSegmentMeta {
     /// The index.
     pub index: IndexId,
@@ -244,7 +242,6 @@ impl BitmapSegmentMeta {
 
 /// Expected identity and schema passed to [`BitmapSegmentReader::open`].
 #[derive(Clone, Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct BitmapSegmentExpect {
     /// Owning index definition from catalog.
     pub def: IndexDef,
@@ -264,7 +261,6 @@ struct PendingLevelNode {
 }
 
 /// Writer for one immutable bitmap `.seg` file.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct BitmapSegmentWriter {
     seg: SegWriter,
     total_blocks: u32,
@@ -541,6 +537,7 @@ impl BitmapSegmentWriter {
     ) -> Result<()> {
         let fanout = u32::try_from(LEVEL_FANOUT).expect("LEVEL_FANOUT fits u32");
         if self.pending_levels.len() <= level_idx {
+            // alloc-bounded: O(log_fanout N) B-tree level depth
             self.pending_levels.resize_with(level_idx + 1, || None);
         }
         let merged = match self.pending_levels[level_idx].take() {
@@ -611,6 +608,7 @@ impl BitmapSegmentWriter {
 
         let levels = &mut self.positions[pos].level_trees;
         if levels.len() <= level_idx {
+            // alloc-bounded: O(log_fanout N) B-tree level depth
             levels.resize_with(level_idx + 1, Vec::new);
         }
         levels[level_idx].push(LevelNodeEntry {

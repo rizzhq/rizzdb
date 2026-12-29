@@ -32,7 +32,6 @@ pub use rizzdb_core::IndexDelta;
 /// The values one column takes among a row's retained versions at a horizon (the engine's
 /// `Gc::retained_values`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct RetainedValues {
     /// The distinct values of the column among the retained versions that are rows.
     pub values: std::collections::BTreeSet<rizzdb_core::Value>,
@@ -44,7 +43,6 @@ pub struct RetainedValues {
 
 /// What the engine's `Gc::retained_values` found for a prefix of the requested rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct RetainedBatch {
     /// The `applied_through` the values reflect.
     pub applied_through: Timestamp,
@@ -154,7 +152,6 @@ pub type ManifestGuard<'a> =
 /// files it created (retired by the engine if the checkpoint fails). Also runs the test-only
 /// checkpoint hook before every chunk read.
 #[must_use = "ComponentFiles must be disarmed or consumed after installing or retiring created files"]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct ComponentFiles<'a> {
     manifest: &'a ManifestMutex,
     vfs: &'a dyn Vfs,

@@ -127,7 +127,6 @@ impl InvertibleAgg {
 pub(crate) struct MonotonicDeque<'a> {
     is_max: bool,
     soft: bool,
-    // mem-bounded: queued values and ring capacity are reserved in `held` before growth
     deque: VecDeque<(usize, Value)>,
     cap_bytes: usize,
     held: Reservation<'a>,

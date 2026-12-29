@@ -38,7 +38,6 @@ pub(super) const TYPO_BOOST: f32 = 0.55;
 
 /// Result of [`FtsSnapshot::search`] / [`FtsSnapshot::search_with_overlay`].
 #[derive(Clone, Debug)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct FtsSearchResult64 {
     /// Exact total number of matching documents (after intersecting with `filter`, if any).
     pub total_hits: u64,
@@ -55,7 +54,6 @@ pub type FtsTopKResult64 = (u64, Vec<(u64, f32)>, bool);
 
 /// Wait-free O(1)-cloned snapshot of a segmented full-text index (`ADR-0083`).
 #[derive(Clone, Debug)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct FtsSnapshot {
     /// Index ID.
     pub index: IndexId,
@@ -101,7 +99,6 @@ fn charge_posting_pair(
     Ok(())
 }
 
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct ResolvedToken64 {
     bitmap: Arc<Candidates>,
     exact: Option<PostingPair64>,
@@ -121,7 +118,6 @@ pub(super) enum Layer<'a> {
     Delta(&'a FtsDelta),
 }
 
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct LayerPlan<'a> {
     layers: Vec<Layer<'a>>,
     masks: Vec<Candidates>,

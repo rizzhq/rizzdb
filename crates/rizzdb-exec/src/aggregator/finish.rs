@@ -181,9 +181,11 @@ impl<'q> Aggregator<'q> {
         }
         if n > 0 {
             self.keys[0] = Column::with_capacity(self.q.output[0].1, n);
+            // alloc-bounded: pre-charged and checked via self.mem above
             self.counts.reserve(n);
             for (s, agg) in self.sums.iter_mut().zip(&self.q.aggs) {
                 if agg.column.is_some() {
+                    // alloc-bounded: pre-charged and checked via self.mem above
                     s.reserve(n);
                 }
             }

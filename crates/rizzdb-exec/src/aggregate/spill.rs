@@ -32,7 +32,6 @@ pub(super) fn max_group_finish_extra(groups: &[(Vec<Value>, Vec<AggState>)]) -> 
 
 /// Streams finalized `(key, Vec<AggState>)` groups in metered [`crate::spill::MeteredBatchBuilder`]
 /// batches (`ADR-0080`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct FinishedGroupsIter<'a> {
     pub(super) groups: std::vec::IntoIter<(Vec<Value>, Vec<AggState>)>,
     pub(super) types: &'a [DataType],
@@ -126,7 +125,6 @@ pub(super) enum ActiveAggPart<'a> {
     Sorted(Box<SortedAggIter<'a>>),
 }
 
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct SpilledAggregateIter<'a> {
     pub(super) agg: &'a Aggregate,
     pub(super) pending: Vec<(rizzdb_txn::SpillFile, usize)>,
@@ -313,7 +311,6 @@ impl Iterator for SpilledAggregateIter<'_> {
 /// Sorts raw rows by `group_key` for non-distinct aggregates, and sorts `(group_key, arg_val)`
 /// separately for each `DISTINCT` aggregate so duplicate values per group are eliminated in
 /// streaming `O(1)` memory without any `HashSet`.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct SortedAggIter<'a> {
     agg: &'a Aggregate,
     /// Sorted raw rows stream (for group discovery and all non-distinct aggregates).

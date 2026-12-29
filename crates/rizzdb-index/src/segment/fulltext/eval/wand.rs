@@ -69,7 +69,6 @@ pub(crate) fn wand_sub_block_bounds(
     (sub, sub_start, sub_last)
 }
 
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub(super) struct TokenScorer64<'a> {
     pub(super) idf: f32,
     pub(super) exact: Option<(&'a PostingList64, Option<&'a PostingList64>)>,
@@ -241,7 +240,6 @@ pub(super) fn lookup_tf_in_slice64(slice: &[(u64, u16)], doc_id: u64) -> u16 {
     }
 }
 
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct TopKState<'a> {
     pub(super) heap: BinaryHeap<ScoredDoc64>,
     pub(super) ties: Vec<ScoredDoc64>,

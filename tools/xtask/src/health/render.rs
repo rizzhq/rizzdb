@@ -72,7 +72,7 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
     }
     let _ = writeln!(
         out,
-        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | VFS / MemBnd | Oracle gaps | Det-Struct | Sound | Design | Prep | Reviewed | Churn | Status |"
+        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | VFS | Oracle gaps | Det-Struct | Sound | Design | Prep | Reviewed | Churn | Status |"
     );
     let _ = writeln!(
         out,
@@ -86,7 +86,7 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
         let reviewed_cell = r.reviewed_date.as_deref().unwrap_or("—");
         let _ = writeln!(
             out,
-            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} / {} | {} | **{:.1}** | {} | {} | {} | {} | {} | {} |",
+            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} | {} | **{:.1}** | {} | {} | {} | {} | {} | {} |",
             r.slug,
             r.title,
             fmt_commas(r.prod_loc),
@@ -101,7 +101,6 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
             r.dup_intra_pct,
             r.dup_cross_pct,
             r.direct_vfs_handles,
-            r.mem_bounded,
             r.oracle_gaps,
             r.det_struct,
             fmt_score_opt(r.soundness),
@@ -120,12 +119,11 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
         let tot_fns100: usize = rows.iter().map(|r| r.fns_gt_100).sum();
         let tot_high_cog: usize = rows.iter().map(|r| r.fns_high_cog).sum();
         let tot_vfs: usize = rows.iter().map(|r| r.direct_vfs_handles).sum();
-        let tot_mem_bnd: usize = rows.iter().map(|r| r.mem_bounded).sum();
         let tot_gaps: usize = rows.iter().map(|r| r.oracle_gaps).sum();
         let tot_prep: usize = rows.iter().map(|r| r.prep_findings).sum();
         let _ = writeln!(
             out,
-            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{} / {}** | **{}** | — | — | — | **{}** | — | — | — |",
+            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{}** | **{}** | — | — | — | **{}** | — | — | — |",
             CORE_CRATES.len(),
             fmt_commas(tot_loc),
             tot_files,
@@ -133,7 +131,6 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
             tot_fns100,
             tot_high_cog,
             tot_vfs,
-            tot_mem_bnd,
             tot_gaps,
             tot_prep,
         );
@@ -257,7 +254,7 @@ pub(super) fn format_health_doc_section(report: &FullReport) -> String {
     );
     let _ = writeln!(
         out,
-        "| Subsystem | Prod LOC | Files (>1.5k) | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross | VFS / MemBnd | Oracle gaps | `Det-Struct` | `Soundness` | `Design` | Prep | Last review | Status |"
+        "| Subsystem | Prod LOC | Files (>1.5k) | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross | VFS | Oracle gaps | `Det-Struct` | `Soundness` | `Design` | Prep | Last review | Status |"
     );
     let _ = writeln!(
         out,
@@ -276,7 +273,7 @@ pub(super) fn format_health_doc_section(report: &FullReport) -> String {
         };
         let _ = writeln!(
             out,
-            "| `{}` {} | {} | {} ({}) | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} / {} | {} | **{:.1}** | **{}** | **{}** | {} | {} | **{}** |",
+            "| `{}` {} | {} | {} ({}) | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} | {} | **{:.1}** | **{}** | **{}** | {} | {} | **{}** |",
             r.slug,
             r.title,
             fmt_commas(r.prod_loc),
@@ -289,7 +286,6 @@ pub(super) fn format_health_doc_section(report: &FullReport) -> String {
             r.dup_intra_pct,
             r.dup_cross_pct,
             r.direct_vfs_handles,
-            r.mem_bounded,
             r.oracle_gaps,
             r.det_struct,
             fmt_score_opt(r.soundness),
@@ -365,7 +361,6 @@ pub(super) fn format_json(report: &FullReport) -> Result<String, String> {
                 "unsafe": r.unsafe_cnt,
                 "disallowed_allows": r.disallowed_allows,
                 "direct_vfs_handles": r.direct_vfs_handles,
-                "mem_bounded": r.mem_bounded,
                 "oracles": oracles,
                 "oracle_gaps": r.oracle_gaps,
                 "det_struct": r.det_struct,
@@ -410,7 +405,6 @@ pub(super) fn format_json(report: &FullReport) -> Result<String, String> {
             "unsafe": report.subsystems.iter().map(|r| r.unsafe_cnt).sum::<usize>(),
             "disallowed_allows": report.subsystems.iter().map(|r| r.disallowed_allows).sum::<usize>(),
             "direct_vfs_handles": report.subsystems.iter().map(|r| r.direct_vfs_handles).sum::<usize>(),
-            "mem_bounded": report.subsystems.iter().map(|r| r.mem_bounded).sum::<usize>(),
             "oracle_gaps": report.subsystems.iter().map(|r| r.oracle_gaps).sum::<usize>(),
             "prep_findings": report.subsystems.iter().map(|r| r.prep_findings).sum::<usize>(),
         },

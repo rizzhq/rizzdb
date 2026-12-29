@@ -39,7 +39,6 @@ pub(super) const RANGE_ESTIMATE_MIN_ENTRIES: u64 = 4096;
 
 /// What the filter and the sort say about the table's columns.
 #[derive(Clone, Debug, Default)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Facts {
     /// Conjuncts comparing a column with a constant or parameter: `(slot, op, value)`, the
     /// operator as seen from the column.
@@ -72,7 +71,6 @@ pub(super) struct JsonFact {
 }
 
 #[derive(Clone, Debug)]
-// mem-bounded: O(query plan) IN-list literals
 pub(super) enum JsonTest {
     /// A comparison (not `<>`), the operator as seen from the path.
     Cmp(CmpOp, TypedExpr),
@@ -231,7 +229,6 @@ pub(super) enum Member {
 /// The keys of a point read that answers the whole filter: its only conjunct pins one
 /// column (`col = v`, `col IN (...)`).
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Points(Vec<Member>);
 
 impl Points {
@@ -722,7 +719,6 @@ impl AsRef<[RowId]> for RowIds {
 
 /// The read a path resolved to.
 #[derive(Clone, Debug)]
-// mem-bounded: O(query plan) access-path specification
 pub(crate) enum Read {
     Full,
     Nothing,
@@ -752,7 +748,6 @@ pub(crate) struct Stop {
 
 /// The rows an ordered read that runs the filter reads.
 #[derive(Clone, Debug)]
-// mem-bounded: O(query plan) prefilter specification
 pub(crate) enum Prefilter {
     /// The rows of a bitmap scan; with the `bool`, they satisfy the whole filter.
     Bitmap(BitmapScan, bool),
@@ -764,7 +759,6 @@ pub(crate) enum Prefilter {
 /// One key over index columns `cols` (the primary key's or an ordered index's), as the
 /// conjuncts bind it: equalities on a prefix, then an `IN` set or bounds on the next column
 /// (after an `IN` set, bounds on the column after it).
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct KeyUse<'f> {
     pub(super) eq: Vec<&'f TypedExpr>,
     pub(super) lead_in: Option<&'f [Member]>,
@@ -1097,7 +1091,6 @@ pub(crate) struct Target<'a> {
 /// A table's primary key as the key read uses it: the key columns' slots, index columns and
 /// types.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct PkKey {
     pub(super) slots: Vec<usize>,
     pub(super) icols: Vec<IndexColumn>,

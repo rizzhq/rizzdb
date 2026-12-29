@@ -5,7 +5,6 @@ use super::*;
 /// A read of primary-key points that is the whole statement: the filter only pins the
 /// single-column key, and the outputs are read columns.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct PointGet {
     pub(super) points: Points,
     /// The key's type.
@@ -147,7 +146,6 @@ impl Iterator for PkPointsIter<'_> {
 
 /// The compiled filter and outputs of a plan.
 #[derive(Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct Compiled {
     pub(super) filter: Option<Arc<CompiledExpr>>,
     pub(super) outputs: Vec<Arc<CompiledExpr>>,
@@ -317,7 +315,6 @@ impl Iterator for Input<'_> {
 }
 
 /// The rows of a union's arms, one arm after the other.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct UnionRows<'a> {
     pub(super) arms: &'a [crate::subquery::Statement],
     pub(super) distinct_arms: usize,
@@ -494,7 +491,6 @@ pub(super) fn nulls(n: usize) -> ResultBatch {
 }
 
 /// Filtered and projected batches, distinct when the plan asks, in input order.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct Rows<'a> {
     pub(super) visible: usize,
     pub(super) distinct: bool,
@@ -673,7 +669,6 @@ pub(super) fn row_bytes(row: &[Value]) -> usize {
 /// Every row of its input, sorted by the plan's keys (a stable sort keeps input order among
 /// equal keys, spilling sorted runs to disk when exceeding the memory budget; ADR-0080), in
 /// batches of the visible columns.
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct Sorted<'a> {
     pub(super) rows: crate::spill::SortedRowIter<'a>,
     pub(super) types: Vec<DataType>,
@@ -1011,7 +1006,6 @@ impl Iterator for HeldLockingBatches<'_> {
 
 /// Bounded max-heap entry for two-phase Top-N late materialization: compares by `(keys, seq)`
 /// using [`cmp_order`], so `BinaryHeap::peek` holds the worst row currently in the top `k`.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct LateTopEntry {
     pub(super) keys: Vec<Value>,
     pub(super) seq: u64,
@@ -1076,7 +1070,6 @@ pub(super) fn remap_slot_map(e: &mut TypedExpr, slot_map: &rizzdb_core::FxMap<us
 /// JSON projections, and FTS columns using the shared [`crate::spill::AdaptiveChunker`] with
 /// speculative chunk-halving retry down to 1 row so wide-row high-`LIMIT` queries stay within
 /// tight query memory budgets (`ADR-0080`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct LateMaterializeIter<'a> {
     plan: &'a SelectPlan,
     table: &'a TableSource,

@@ -100,7 +100,6 @@ pub type DictEntries = std::sync::Arc<[std::sync::Arc<str>]>;
 /// A dictionary's codes as key texts: per code seen in a valid row, its part of a key's hash
 /// and its one string ([`Aggregator::strings`]).
 #[derive(Clone)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct CodeTexts {
     pub(super) dict: DictEntries,
     pub(super) hashes: Vec<u64>,
@@ -126,14 +125,12 @@ pub(super) const DENSE_GROUP_MAX: usize = 65_536;
 
 /// Dense direct-indexed group cache for one integer key column (when `Kernel` does not apply,
 /// such as grouped `MIN`/`MAX` or `Float64` `SUM`/`AVG`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct DenseIntGroups {
     pub(super) base: i64,
     pub(super) groups: Vec<u32>,
 }
 
 /// Dense 2D direct-indexed group cache for a `(Int, Dict)` or `(Dict, Int)` key pair.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct DensePairGroups {
     pub(super) base: i64,
     pub(super) int_span: usize,
@@ -142,7 +139,6 @@ pub(super) struct DensePairGroups {
 }
 
 /// Dense 2D direct-indexed group cache for an `(Int, Int)` key pair.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct DenseIntPairGroups {
     pub(super) base0: i64,
     pub(super) span0: usize,
@@ -153,7 +149,6 @@ pub(super) struct DenseIntPairGroups {
 
 /// At most one dense direct-indexed group lookup cache is active for a given `GROUP BY` shape.
 #[derive(Default)]
-// mem-bounded: metered explicitly through Aggregator mem.charge / Reservation
 pub(super) enum DenseGroups {
     #[default]
     None,
@@ -186,7 +181,6 @@ impl DenseGroups {
 /// running `MIN`/`MAX`. Folding the batches of a scan in order equals aggregating their
 /// concatenation in one batch: sums add in row order, and the running extremes keep the first
 /// minimum and the last maximum, as `Iterator::min`/`max` do.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct Aggregator<'q> {
     pub(super) q: &'q BoundQuery,
     pub(super) mem: &'q crate::meter::Meter<'q>,
@@ -280,7 +274,6 @@ pub(super) struct SparseSlot2 {
 /// together in one 16-, 32-, or 48-byte flat open-addressing slot (`rows == 0` empty sentinel) so
 /// each input row touches a single cache line with 64-ahead prefetch.
 #[derive(Default)]
-// mem-bounded: metered explicitly through Aggregator mem.charge / Reservation
 pub(super) enum SparseGroups {
     #[default]
     Empty,
@@ -607,6 +600,7 @@ impl SparseGroups {
                     slot_of: Default::default(),
                     keys: Vec::new(),
                     rows: Vec::new(),
+                    // alloc-bounded: O(schema) aggregate expression count
                     sums: vec![Vec::new(); k],
                     charged: 0,
                 },

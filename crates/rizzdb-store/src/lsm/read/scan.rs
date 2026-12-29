@@ -60,7 +60,6 @@ pub(super) fn walk_rows(
 
 /// One-pass whole-row scan over an LSM row tree reading blocks outside the cache and checking
 /// pushed [`ValueRange`] predicates on projected slots before decoding non-matching rows.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(super) struct LsmFilteredRowScan<'a> {
     _root: rizzdb_sync::sync::Arc<LsmRoot>,
     blob_reader: std::sync::Arc<dyn rizzdb_core::BlobReader>,

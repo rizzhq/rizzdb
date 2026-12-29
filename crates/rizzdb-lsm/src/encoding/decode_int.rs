@@ -214,6 +214,7 @@ impl ValueChunk {
         let b = self.body();
         let end = r.end;
         let t = self.spec.data_type;
+        // alloc-bounded: resident dictionary entry count k <= self.body().len()
         let mut memo: Vec<Option<T>> = vec![None; k];
         v.reserve(r.len());
         validity.reserve(r.len());

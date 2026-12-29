@@ -24,7 +24,6 @@ use super::{Kind, Statement, Sub, plan};
 /// statement's own. Pulled volatile guard expressions run once per row alongside them so short-
 /// circuit conditions are never evaluated twice.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Apply {
     pub(crate) input: Option<Box<Statement>>,
     pub(crate) steps: Vec<ApplyStep>,
@@ -41,7 +40,6 @@ pub(crate) enum ApplyStep {
 }
 
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Correlated {
     pub(crate) sub: Sub,
     pub(crate) sub_scans: usize,
@@ -722,6 +720,7 @@ impl Correlated {
         }
         env.rc.check_cancel()?;
         let mut params: Vec<Value> = env.params.to_vec();
+        // alloc-bounded: O(schema) query param count (<= Limit::ParamIndex)
         params.resize(self.own_params, Value::Null);
         params.extend(key.iter().cloned());
         let scans = crate::scan_cells(self.sub_scans);
@@ -778,7 +777,6 @@ impl Correlated {
 /// A `LEFT JOIN` whose `ON` clause contains one or more correlated subqueries reading left, right,
 /// or both sides of the join.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct CorrelatedLeftJoin {
     left: Box<Statement>,
     right: Box<Statement>,
@@ -1221,6 +1219,7 @@ fn build_unmatched_left_row(lcols: &[Column], left_idx: usize, width: usize) -> 
     for lc in lcols {
         r.push(lc.get(left_idx));
     }
+    // alloc-bounded: O(schema) joined row width (<= Limit::Columns)
     r.resize(width, Value::Null);
     r
 }

@@ -196,7 +196,6 @@ pub fn resolve_row_slots_budgeted<'a>(
 }
 
 #[derive(Default)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 struct BlobCatalogInner {
     /// All committed `.blb` files known to this engine (both manifested and pending-manifest).
     entries: BTreeMap<FileId, BlobEntry>,

@@ -230,7 +230,6 @@ impl<V> GucStackEntry<V> {
 
 /// Per-GUC 4-state transactional savepoint stack (`refs/postgres/src/backend/utils/misc/guc.c`).
 #[derive(Clone, Debug)]
-// mem-bounded: O(savepoint nesting) GUC value stack
 pub(crate) struct GucStack<V> {
     entries: Vec<GucStackEntry<V>>,
 }
@@ -304,7 +303,6 @@ impl<V> GucStack<V> {
 /// a per-GUC 4-state transactional `GucStack` for `SET`, `SET LOCAL`, `RESET`, `RESET ALL`,
 /// `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `COMMIT`, and `ROLLBACK`.
 #[derive(Clone, Debug, Default)]
-// mem-bounded: O(fixed GUC keys) session configuration map
 pub struct SessionGucs {
     cur: GucValues,
     defaults: GucValues,
@@ -1058,7 +1056,6 @@ pub enum CommitOutcome {
 ///
 /// Holds a `Weak<Engine>` so an idle session never prevents `Database::close` from releasing the
 /// engine; active transactions hold an [`OwnedTxn`] which pins the engine until commit/rollback.
-// mem-bounded: O(active savepoints) transaction savepoint stack
 pub struct SqlSession {
     engine: Weak<Engine>,
     txn: Option<OwnedTxn>,

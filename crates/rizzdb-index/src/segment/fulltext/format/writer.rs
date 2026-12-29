@@ -27,7 +27,6 @@ use super::{
 };
 
 /// Buffered sequential writer for one immutable full-text `.seg` file.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct FtsSegmentWriter {
     seg: SegWriter,
     index: IndexId,

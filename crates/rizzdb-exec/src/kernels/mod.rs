@@ -770,7 +770,6 @@ pub const MAX_SPAN: usize = 65_536;
 ///   the slot's `i128` spill and restarts the lane at the value (a predictable branch, no
 ///   pre-pass over the batch).
 #[derive(Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct Kernel {
     /// Whether the kernel groups by one key (else one slot).
     pub(super) grouped: bool,
@@ -804,7 +803,6 @@ pub enum Step {
 }
 
 /// One slot's totals ([`Kernel::totals`]): its key, rows, and per summed aggregate the sum.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct SlotTotals {
     pub key: i64,
     pub rows: u64,
@@ -838,8 +836,11 @@ impl Kernel {
             grouped,
             base: 0,
             slots,
+            // alloc-bounded: pre-charged via mem.charge(Self::alloc_bytes(slots, summed))
             counts: vec![0; slots * LANES],
+            // alloc-bounded: pre-charged via mem.charge(Self::alloc_bytes(slots, summed))
             sums: vec![vec![0; slots * LANES]; summed],
+            // alloc-bounded: pre-charged via mem.charge(Self::alloc_bytes(slots, summed))
             spill: vec![vec![0; slots]; summed],
             since_rebase: 0,
             charged_bytes: bytes,
@@ -881,11 +882,14 @@ impl Kernel {
         }
         self.base = lo;
         self.slots = slots;
+        // alloc-bounded: pre-charged via mem.try_charge(new_bytes)
         self.counts = vec![0; slots * LANES];
         for s in &mut self.sums {
+            // alloc-bounded: pre-charged via mem.try_charge(new_bytes)
             *s = vec![0; slots * LANES];
         }
         for s in &mut self.spill {
+            // alloc-bounded: pre-charged via mem.try_charge(new_bytes)
             *s = vec![0; slots];
         }
         self.since_rebase = 0;
@@ -1039,10 +1043,12 @@ impl Kernel {
             usize::try_from(i128::from(self.base) - new_lo).expect("the new range covers the old")
         };
         let move_lanes = |v: &mut Vec<i64>| {
+            // alloc-bounded: pre-charged via mem.try_charge(delta + copy_peak)
             let mut n = vec![0; slots * LANES];
             n[shift * LANES..(shift + old) * LANES].copy_from_slice(&v[..old * LANES]);
             *v = n;
         };
+        // alloc-bounded: pre-charged via mem.try_charge(delta + copy_peak)
         let mut counts = vec![0; slots * LANES];
         counts[shift * LANES..(shift + old) * LANES].copy_from_slice(&self.counts[..old * LANES]);
         self.counts = counts;
@@ -1050,6 +1056,7 @@ impl Kernel {
             move_lanes(s);
         }
         for s in &mut self.spill {
+            // alloc-bounded: pre-charged via mem.try_charge(delta + copy_peak)
             let mut n = vec![0; slots];
             n[shift..shift + old].copy_from_slice(&s[..old]);
             *s = n;

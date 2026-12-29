@@ -129,7 +129,6 @@ pub struct FtsInsertScratch {
 
 /// One pre-tokenized term entry produced during commit preparation outside the global commit lock.
 #[derive(Clone, Debug)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct PreparedFtsTerm {
     /// Normalized term key.
     pub term: TermKey,
@@ -142,7 +141,6 @@ pub struct PreparedFtsTerm {
 /// Pre-tokenized document delta ready to install into a segmented full-text index without
 /// tokenizing under the global commit lock.
 #[derive(Clone, Debug)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct PreparedFtsDoc {
     /// Clamped document length (`>= 1`, `<= u16::MAX`).
     pub doc_len: u16,

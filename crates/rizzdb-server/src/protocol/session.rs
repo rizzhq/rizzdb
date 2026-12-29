@@ -55,7 +55,6 @@ impl ControlCommand {
     }
 }
 
-// mem-bounded: O(query params/columns) prepared statement metadata
 pub(super) enum StatementKind {
     Empty,
     Control(ControlCommand),
@@ -90,7 +89,6 @@ pub(super) type StatementDesc = (Vec<i32>, Option<Vec<(String, DataType)>>);
 /// The error of a prepared statement whose result columns changed since it was first described.
 pub(super) const RESULT_SHAPE_CHANGED: &str = "cached plan must not change result type";
 
-// mem-bounded: O(schema) portal format codes
 pub(super) enum PortalResult {
     Rows {
         rs: ResultSet,
@@ -132,7 +130,6 @@ impl PortalResult {
 /// Snapshot of the statement bound into a portal so re-parsing `""` or overwriting/closing a
 /// prepared statement name cannot redirect or invalidate an already-bound portal.
 #[derive(Clone)]
-// mem-bounded: O(query params) bound statement metadata
 pub(super) enum BoundStatement {
     Empty,
     Control(ControlCommand),
@@ -170,7 +167,6 @@ impl BoundStatement {
     }
 }
 
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct StoredPortal {
     pub(super) bound_stmt: BoundStatement,
     pub(super) params: Vec<Value>,
@@ -185,7 +181,6 @@ pub(super) struct StoredPortal {
     pub(super) _param_mem: Option<MemoryReservation>,
 }
 
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct SessionState {
     pub(super) session: Session,
     pub(super) engine: Arc<Engine>,

@@ -244,7 +244,6 @@ pub(super) fn equi_join_pair<'a>(
 
 /// One input of the `FROM` clause: a table or a derived table.
 #[derive(Clone, Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct Leaf {
     pub(super) from: BoundFrom,
     /// The table, when the input is one.
@@ -666,7 +665,6 @@ impl<K: std::hash::Hash + Eq> Groups<K> {
 }
 
 /// The build rows by key (`NULL` keys are left out).
-// mem-bounded: metered explicitly through HashJoin mem.charge / spill
 pub(super) enum KeyTable {
     /// No key: every row matches.
     All(rizzdb_core::TrackedVec<usize>),
@@ -826,7 +824,6 @@ impl KeyTable {
 }
 
 /// Looks up the build rows of each probe row of `keys`.
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct Prober<'a> {
     pub(super) table: &'a KeyTable,
     pub(super) keys: Vec<&'a Column>,
@@ -871,7 +868,6 @@ impl<'a> Prober<'a> {
 }
 
 /// A hashed side.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct Build {
     pub(super) cols: Vec<Column>,
     pub(super) len: usize,
@@ -988,7 +984,6 @@ impl Build {
 }
 
 /// One join of the chain, as it runs.
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct Step {
     pub(super) kind: JoinKind,
     /// The key columns or expressions of a probe batch.
@@ -1002,7 +997,6 @@ pub(super) struct Step {
 }
 
 /// A step's hashed side.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct Hashed {
     pub(super) build: Build,
     /// The build side is the first table and the probe side the second (an inner join whose
@@ -1023,6 +1017,7 @@ impl Hashed {
         let matched = if matches!(kind, JoinKind::Right | JoinKind::Full) {
             let bytes = build.len.div_ceil(8);
             held.grow(bytes)?;
+            // alloc-bounded: pre-reserved via held.grow(bytes)
             vec![0u8; bytes]
         } else {
             Vec::new()
@@ -1056,6 +1051,7 @@ impl Hashed {
             if !held.try_grow(bytes)? {
                 return Ok(std::result::Result::Err(build));
             }
+            // alloc-bounded: pre-reserved via held.try_grow(bytes)
             vec![0u8; bytes]
         } else {
             Vec::new()
@@ -1186,7 +1182,9 @@ pub(super) fn collect_probe_pairs(
             if metered && room > 0 {
                 held.grow(room.saturating_mul(pair_idx_bytes))?;
             }
+            // alloc-bounded: pre-reserved via held.grow (room <= pair_cap)
             pi.reserve(room);
+            // alloc-bounded: pre-reserved via held.grow (room <= pair_cap)
             bi.reserve(room);
             for &r in &rows[off..off + room] {
                 pi.push(i);
@@ -1204,7 +1202,9 @@ pub(super) fn collect_probe_pairs(
             if metered {
                 held.grow(avail.saturating_mul(pair_idx_bytes))?;
             }
+            // alloc-bounded: pre-reserved via held.grow (avail <= rows.len())
             pi.reserve(avail);
+            // alloc-bounded: pre-reserved via held.grow (avail <= rows.len())
             bi.reserve(avail);
             for &r in &rows[off..] {
                 pi.push(i);
@@ -1450,7 +1450,6 @@ pub(super) fn probe_chunk(
 
 /// One join as bound: its kind and the conjuncts it runs (statement slots).
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct Join {
     pub(super) kind: JoinKind,
     /// `ON`, and the inner join's `WHERE` conjuncts that first have their columns here.

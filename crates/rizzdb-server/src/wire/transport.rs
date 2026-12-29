@@ -19,7 +19,6 @@ use super::TrackedTlsConn;
 const READ_BUF_CAP: usize = 8 * 1024;
 const WRITE_BUF_CAP: usize = 16 * 1024;
 
-// mem-bounded: in-memory test/mock wire transport buffer
 enum Transport {
     Plain(TcpStream),
     #[cfg(feature = "tls")]
@@ -91,7 +90,6 @@ impl Read for Transport {
 /// an internal read buffer without per-header syscalls, and backend messages (`RowDescription`,
 /// `DataRow`s, `CommandComplete`, `ReadyForQuery`) are coalesced in an internal write buffer
 /// flushed explicitly at protocol sync points.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(crate) struct ClientStream {
     inner: Transport,
     read_buf: Vec<u8>,

@@ -1392,7 +1392,6 @@ impl Connection {
 
 /// Result of [`Database::fts_search`]: BM25-ranked visible rows plus total hit count.
 #[derive(Clone, Debug)]
-// mem-bounded: caller-owned query result payload
 pub struct FtsRows {
     /// Exact total matching documents in the inverted roaring bitmap.
     pub total_hits: u64,
@@ -1406,7 +1405,6 @@ pub struct FtsRows {
 
 /// Materialized query result with column schema and named/typed row accessors.
 #[derive(Clone, Debug, PartialEq)]
-// mem-bounded: caller-owned query result payload
 pub struct QueryRows {
     columns: Vec<(String, DataType)>,
     rows: Vec<Vec<Value>>,
@@ -1614,6 +1612,7 @@ fn expand_live_row(
             actual: vals.len(),
         });
     }
+    // alloc-bounded: O(schema) table slot count (<= Limit::Columns)
     let mut full = vec![Value::Null; total_slots];
     for (&slot, v) in live_slots.iter().zip(vals) {
         full[slot] = v;

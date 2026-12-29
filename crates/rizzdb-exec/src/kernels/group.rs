@@ -167,7 +167,7 @@ pub fn group_firsts(columns: &[&Column], rows: &[usize]) -> (Vec<usize>, Vec<u32
         // The pair of two local groups as one number; small products index an array.
         let pairs = firsts.len() as u64 * width;
         let mut dense = if pairs <= 1 << 16 {
-            vec![u32::MAX; usize::try_from(pairs).expect("at most 65536")]
+            vec![u32::MAX; usize::try_from(pairs).expect("at most 65536").min(1 << 16)]
         } else {
             Vec::new()
         };
@@ -505,6 +505,7 @@ pub fn slots_same(a: &Column, i: usize, b: &Column, j: usize) -> bool {
 pub(super) fn assign(col: &Column, rows: &[usize]) -> (Vec<usize>, Vec<u32>) {
     match col.data() {
         ColumnVec::Dict(d) if d.code_count() <= 2 * rows.len() + 64 => {
+            // alloc-bounded: guard above enforces d.code_count() <= 2 * rows.len() + 64
             let mut slots = vec![u32::MAX; d.code_count()];
             assign_by(
                 col,

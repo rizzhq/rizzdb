@@ -1,19 +1,21 @@
 //! Static memory-accounting enforcement rules (`ADR-0113`).
 //!
-//! 1. [`memory_method_bans`]: forbids `MemoryManager::unlimited` and `QueryMemoryPool::new` in
-//!    production code, and requires an explicit `// mem-mandatory: <reason>` marker on
-//!    `reserve_mandatory`, `grow_mandatory`, and `resize_mandatory` calls.
+//! 1. [`memory_method_bans`]: forbids `MemoryManager::unlimited`, `MemoryManager::new`, and
+//!    `QueryMemoryPool::new` in production code, and requires an explicit
+//!    `// mem-mandatory: <reason>` marker on `reserve_mandatory`, `grow_mandatory`, and
+//!    `resize_mandatory` calls.
 //! 2. [`byte_estimator_wildcards`]: forbids `_ =>` wildcard match arms inside integer-returning
-//!    `*_bytes` / `approx_bytes` functions in `rizzdb-core` and `rizzdb-index` so adding a new
-//!    enum variant cannot silently default to `0 B`.
-//! 3. [`untracked_struct_collections`]: requires production `struct` fields of type `Vec`,
-//!    `HashMap`, `BTreeMap`, `VecDeque`, `HashSet`, or `BTreeSet` across core data-path crates to
-//!    use `Tracked*`/`Accounting*` wrappers or carry an explicit `// mem-bounded: <reason>`
-//!    justification marker.
+//!    `*_bytes` / `approx_bytes` functions so adding a new enum variant cannot silently default to
+//!    `0 B`.
+//! 3. [`unbounded_dynamic_allocations`]: flags unclamped dynamic allocations (`with_capacity`,
+//!    repeat-form `vec![x; n]`, `.resize`/`.resize_with`, `.reserve`/`.reserve_exact`) across
+//!    data-path and untrusted-input crates unless bounded by a constant, `.min`/`.clamp`, an
+//!    already-resident `.len()`, or an explicit `// alloc-bounded: <reason>` marker.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::Span;
+use syn::parse::{Parse, ParseStream};
 use syn::visit::{self, Visit};
 
 use crate::tokens::{Kind, Tok, direct, path_sep, test_only};
@@ -22,10 +24,6 @@ use super::safety_rules::testing_only;
 use super::{Res, Source, marked, walk};
 
 const MANDATORY_METHODS: [&str; 3] = ["reserve_mandatory", "grow_mandatory", "resize_mandatory"];
-
-const RAW_COLLECTION_TYPES: [&str; 8] = [
-    "Vec", "HashMap", "BTreeMap", "VecDeque", "HashSet", "BTreeSet", "FxMap", "FxSet",
-];
 
 /// Fail-closed `syn` parser shared by AST-based rules (`ADR-0119`).
 pub(crate) fn parse_syn_file(src: &Source) -> Res<syn::File> {
@@ -271,157 +269,40 @@ pub(crate) fn byte_estimator_wildcards(src: &Source) -> Res<BTreeSet<usize>> {
     Ok(visitor.hits)
 }
 
-/// Returns `Some(span)` if `ty` contains an untracked standard heap collection (`Vec`, `HashMap`,
-/// `BTreeMap`, `VecDeque`, `HashSet`, `BTreeSet`). Allows `Vec<T, AccountingAlloc>` (2-arg
-/// allocator-parameterized `Vec`) as well as `TrackedVec`/`AccountingVec`/`TrackedBuf`/etc.
-fn raw_collection_span(ty: &syn::Type) -> Option<Span> {
-    match ty {
-        syn::Type::Path(tp) => {
-            for seg in &tp.path.segments {
-                let name = seg.ident.to_string();
-                if RAW_COLLECTION_TYPES.contains(&name.as_str()) {
-                    // Allow `Vec<T, Alloc>` when explicitly parameterized with a custom allocator.
-                    if name == "Vec"
-                        && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
-                        && args.args.len() >= 2
-                    {
-                        // Still inspect element type `T` for nested untracked collections.
-                        if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
-                            return raw_collection_span(inner);
-                        }
-                        return None;
-                    }
-                    return Some(seg.ident.span());
-                }
-                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
-                    for arg in &args.args {
-                        if let syn::GenericArgument::Type(inner) = arg
-                            && let Some(span) = raw_collection_span(inner)
-                        {
-                            return Some(span);
-                        }
-                    }
-                }
-            }
-            None
-        }
-        syn::Type::Array(a) => raw_collection_span(&a.elem),
-        syn::Type::Group(g) => raw_collection_span(&g.elem),
-        syn::Type::Paren(p) => raw_collection_span(&p.elem),
-        syn::Type::Reference(_) => None,
-        syn::Type::Slice(s) => raw_collection_span(&s.elem),
-        syn::Type::Tuple(t) => t.elems.iter().find_map(raw_collection_span),
-        _ => None,
-    }
+const ALLOC_BOUNDED_MARKER: &str = "// alloc-bounded:";
+
+const WITH_CAPACITY_TYPES: [&str; 7] = [
+    "Vec", "VecDeque", "HashMap", "HashSet", "FxMap", "FxSet", "String",
+];
+
+const BUDGET_RESERVE_RECEIVERS: [&str; 8] = [
+    "pool",
+    "budget",
+    "statement",
+    "stmt",
+    "manager",
+    "memory",
+    "reservation",
+    "gathered",
+];
+
+/// Parses the repeat form of `vec![elem; len]` (rejecting list literals `vec![a, b]`).
+struct VecRepeat {
+    elem: syn::Expr,
+    len: syn::Expr,
 }
 
-struct StructCollectionVisitor<'a> {
-    src: &'a Source,
-    hits: BTreeSet<usize>,
-}
-
-impl StructCollectionVisitor<'_> {
-    fn check_fields(&mut self, fields: &syn::Fields) {
-        for field in fields {
-            let Some(ty_span) = raw_collection_span(&field.ty) else {
-                continue;
-            };
-            let ty_line = ty_span.start().line;
-            let field_line = field
-                .ident
-                .as_ref()
-                .map_or(ty_line, |id| id.span().start().line);
-            let field_first_attr = field
-                .attrs
-                .first()
-                .map_or(field_line, |a| a.pound_token.span.start().line);
-            if has_header_marker(self.src, field_line, "// mem-bounded:")
-                || has_header_marker(self.src, field_first_attr, "// mem-bounded:")
-                || has_header_marker(self.src, ty_line, "// mem-bounded:")
-            {
-                continue;
-            }
-            self.hits.insert(field_line);
+impl Parse for VecRepeat {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let elem: syn::Expr = input.parse()?;
+        let _semi: syn::Token![;] = input.parse()?;
+        let len: syn::Expr = input.parse()?;
+        if !input.is_empty() {
+            return Err(input.error("unexpected trailing tokens in vec![elem; len]"));
         }
+        Ok(Self { elem, len })
     }
 }
-
-impl<'ast> Visit<'ast> for StructCollectionVisitor<'_> {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if is_test_or_testing_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_item_mod(self, node);
-    }
-
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if is_test_or_testing_attr(&node.attrs) {
-            return;
-        }
-        visit::visit_item_fn(self, node);
-    }
-
-    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
-        if is_test_or_testing_attr(&node.attrs) {
-            return;
-        }
-        let struct_line = node.struct_token.span.start().line;
-        let first_attr_line = node
-            .attrs
-            .first()
-            .map_or(struct_line, |a| a.pound_token.span.start().line);
-        if has_header_marker(self.src, struct_line, "// mem-bounded:")
-            || has_header_marker(self.src, first_attr_line, "// mem-bounded:")
-        {
-            return;
-        }
-        self.check_fields(&node.fields);
-    }
-
-    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
-        if is_test_or_testing_attr(&node.attrs) {
-            return;
-        }
-        let enum_line = node.enum_token.span.start().line;
-        let first_attr_line = node
-            .attrs
-            .first()
-            .map_or(enum_line, |a| a.pound_token.span.start().line);
-        if has_header_marker(self.src, enum_line, "// mem-bounded:")
-            || has_header_marker(self.src, first_attr_line, "// mem-bounded:")
-        {
-            return;
-        }
-        for variant in &node.variants {
-            let var_line = variant.ident.span().start().line;
-            let var_first_attr = variant
-                .attrs
-                .first()
-                .map_or(var_line, |a| a.pound_token.span.start().line);
-            if has_header_marker(self.src, var_line, "// mem-bounded:")
-                || has_header_marker(self.src, var_first_attr, "// mem-bounded:")
-            {
-                continue;
-            }
-            self.check_fields(&variant.fields);
-        }
-    }
-}
-
-/// `ADR-0113` / `ADR-0119`: requires production `struct` and `enum` fields of raw `std`/`Fx*`
-/// collection types in data-path crates to use `Tracked*`/`Accounting*` wrappers or carry an
-/// explicit `// mem-bounded: <reason>` marker. Fails closed on `syn` parse errors.
-pub(crate) fn untracked_struct_collections(src: &Source) -> Res<BTreeSet<usize>> {
-    let file = parse_syn_file(src)?;
-    let mut visitor = StructCollectionVisitor {
-        src,
-        hits: BTreeSet::new(),
-    };
-    visitor.visit_file(&file);
-    Ok(visitor.hits)
-}
-
-const WITH_CAPACITY_TYPES: [&str; 4] = ["Vec", "VecDeque", "HashMap", "FxMap"];
 
 fn is_upper_const_ident(ident: &syn::Ident) -> bool {
     let s = ident.to_string();
@@ -506,6 +387,10 @@ fn is_resident_len_expr(expr: &syn::Expr, bounded_vars: &BTreeSet<String>) -> bo
             (is_resident_len_expr(&b.left, bounded_vars) && small_int_lit(&b.right))
                 || (small_int_lit(&b.left) && is_resident_len_expr(&b.right, bounded_vars))
         }
+        syn::Expr::MethodCall(m) if m.method == "saturating_mul" && m.args.len() == 1 => {
+            (is_resident_len_expr(&m.receiver, bounded_vars) && small_int_lit(&m.args[0]))
+                || (small_int_lit(&m.receiver) && is_resident_len_expr(&m.args[0], bounded_vars))
+        }
         syn::Expr::MethodCall(m)
             if matches!(
                 m.method.to_string().as_str(),
@@ -525,13 +410,65 @@ fn is_bounded_cap_expr(expr: &syn::Expr, bounded_vars: &BTreeSet<String>) -> boo
     is_const_cap_expr(expr) || has_min_clamp(expr) || is_resident_len_expr(expr, bounded_vars)
 }
 
-struct WithCapacityVisitor<'a> {
+/// Returns `true` when `expr` is clearly a budget/pool/manager handle whose `.reserve(bytes)`
+/// accounts memory (`Result`) rather than pre-allocating a `Vec`/`String`/`HashMap`.
+fn is_budget_reserve_receiver(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Path(p) => p
+            .path
+            .get_ident()
+            .is_some_and(|id| BUDGET_RESERVE_RECEIVERS.contains(&id.to_string().as_str())),
+        syn::Expr::Field(f) => match &f.member {
+            syn::Member::Named(id) => BUDGET_RESERVE_RECEIVERS.contains(&id.to_string().as_str()),
+            syn::Member::Unnamed(_) => false,
+        },
+        syn::Expr::MethodCall(m) => {
+            m.method == "get" || BUDGET_RESERVE_RECEIVERS.contains(&m.method.to_string().as_str())
+        }
+        syn::Expr::Paren(p) => is_budget_reserve_receiver(&p.expr),
+        syn::Expr::Group(g) => is_budget_reserve_receiver(&g.expr),
+        syn::Expr::Reference(r) => is_budget_reserve_receiver(&r.expr),
+        _ => false,
+    }
+}
+
+fn is_reserve_method_call(expr: &syn::Expr) -> bool {
+    matches!(
+        expr,
+        syn::Expr::MethodCall(m) if m.method == "reserve" && m.args.len() == 1
+    )
+}
+
+struct DynamicAllocVisitor<'a> {
     src: &'a Source,
     bounded_vars: BTreeSet<String>,
+    /// Line numbers of `.reserve(...)` calls whose return value is consumed (so they are
+    /// `Result`-returning budget reservations, not unit-returning `Vec::reserve` calls).
+    value_reserve_lines: BTreeSet<usize>,
     hits: BTreeSet<usize>,
 }
 
-impl<'ast> Visit<'ast> for WithCapacityVisitor<'_> {
+impl DynamicAllocVisitor<'_> {
+    fn mark_if_value_reserve(&mut self, expr: &syn::Expr) {
+        if let syn::Expr::MethodCall(m) = expr
+            && m.method == "reserve"
+            && m.args.len() == 1
+        {
+            self.value_reserve_lines
+                .insert(m.method.span().start().line);
+        }
+    }
+
+    fn record_if_unmarked(&mut self, line: usize, anchor_line: usize) {
+        if !has_header_marker(self.src, line, ALLOC_BOUNDED_MARKER)
+            && !has_header_marker(self.src, anchor_line, ALLOC_BOUNDED_MARKER)
+        {
+            self.hits.insert(line);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for DynamicAllocVisitor<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         if is_test_or_testing_attr(&node.attrs) {
             return;
@@ -564,7 +501,16 @@ impl<'ast> Visit<'ast> for WithCapacityVisitor<'_> {
         self.bounded_vars = saved;
     }
 
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let saved = self.bounded_vars.clone();
+        visit::visit_expr_closure(self, node);
+        self.bounded_vars = saved;
+    }
+
     fn visit_local(&mut self, node: &'ast syn::Local) {
+        if let Some(init) = &node.init {
+            self.mark_if_value_reserve(&init.expr);
+        }
         visit::visit_local(self, node);
         let ident = match &node.pat {
             syn::Pat::Ident(pi) if pi.mutability.is_none() => Some(pi.ident.to_string()),
@@ -585,7 +531,25 @@ impl<'ast> Visit<'ast> for WithCapacityVisitor<'_> {
         }
     }
 
+    fn visit_expr_try(&mut self, node: &'ast syn::ExprTry) {
+        self.mark_if_value_reserve(&node.expr);
+        visit::visit_expr_try(self, node);
+    }
+
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        self.mark_if_value_reserve(&node.expr);
+        visit::visit_expr_match(self, node);
+    }
+
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        self.mark_if_value_reserve(&node.expr);
+        visit::visit_expr_let(self, node);
+    }
+
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        for arg in &node.args {
+            self.mark_if_value_reserve(arg);
+        }
         if let syn::Expr::Path(ep) = node.func.as_ref() {
             let segs: Vec<&syn::PathSegment> = ep.path.segments.iter().collect();
             if segs.len() >= 2
@@ -596,26 +560,75 @@ impl<'ast> Visit<'ast> for WithCapacityVisitor<'_> {
             {
                 let call_line = segs[segs.len() - 1].ident.span().start().line;
                 let type_line = segs[segs.len() - 2].ident.span().start().line;
-                if !has_header_marker(self.src, call_line, "// mem-bounded:")
-                    && !has_header_marker(self.src, type_line, "// mem-bounded:")
-                {
-                    self.hits.insert(call_line);
-                }
+                self.record_if_unmarked(call_line, type_line);
             }
         }
         visit::visit_expr_call(self, node);
     }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        for arg in &node.args {
+            self.mark_if_value_reserve(arg);
+        }
+        if is_reserve_method_call(&node.receiver) {
+            self.mark_if_value_reserve(&node.receiver);
+        }
+        let method = node.method.to_string();
+        let call_line = node.method.span().start().line;
+        let is_collection_alloc = match method.as_str() {
+            "resize" | "resize_with" => node.args.len() == 2,
+            "reserve_exact" => node.args.len() == 1,
+            "reserve" => {
+                node.args.len() == 1
+                    && !self.value_reserve_lines.contains(&call_line)
+                    && !is_budget_reserve_receiver(&node.receiver)
+            }
+            _ => false,
+        };
+        if is_collection_alloc
+            && let Some(arg) = node.args.first()
+            && !is_bounded_cap_expr(arg, &self.bounded_vars)
+        {
+            self.record_if_unmarked(call_line, call_line);
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        let is_vec_mac = node
+            .mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "vec");
+        if is_vec_mac && let Ok(rep) = syn::parse2::<VecRepeat>(node.mac.tokens.clone()) {
+            if !is_bounded_cap_expr(&rep.len, &self.bounded_vars) {
+                let mac_line = node
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map_or(1, |seg| seg.ident.span().start().line);
+                self.record_if_unmarked(mac_line, mac_line);
+            }
+            self.visit_expr(&rep.elem);
+            self.visit_expr(&rep.len);
+        }
+        visit::visit_expr_macro(self, node);
+    }
 }
 
-/// `ADR-0113` / `ADR-0119`: flags non-constant `Vec`/`VecDeque`/`HashMap`/`FxMap::with_capacity`
-/// calls in data-path crates unless explicitly clamped (`.min(...)`), linearly sized by an
-/// already-resident `.len()`, using `Tracked*`/`Accounting*`, or carrying an explicit
-/// `// mem-bounded: <reason>` marker. Fails closed on `syn` parse errors.
-pub(crate) fn unbounded_with_capacity(src: &Source) -> Res<BTreeSet<usize>> {
+/// `ADR-0113` / `ADR-0119`: flags unclamped dynamic allocations (`with_capacity`, repeat-form
+/// `vec![expr; n]`, `.resize`/`.resize_with`, `.reserve`/`.reserve_exact`) in data-path and
+/// untrusted-input crates unless explicitly clamped (`.min`/`.clamp`), constant, linearly sized by
+/// an already-resident `.len()`, using `Tracked*`/`Accounting*`, or carrying an explicit
+/// `// alloc-bounded: <reason>` marker. Fails closed on `syn` parse errors.
+pub(crate) fn unbounded_dynamic_allocations(src: &Source) -> Res<BTreeSet<usize>> {
     let file = parse_syn_file(src)?;
-    let mut visitor = WithCapacityVisitor {
+    let mut visitor = DynamicAllocVisitor {
         src,
         bounded_vars: BTreeSet::new(),
+        value_reserve_lines: BTreeSet::new(),
         hits: BTreeSet::new(),
     };
     visitor.visit_file(&file);

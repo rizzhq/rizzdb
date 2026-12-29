@@ -7,7 +7,6 @@ use rizzdb_query::QueryMemoryPool;
 
 use super::{CopyFormat, CopySpec, MAX_COPY_ROW_BYTES, ResolvedCopyTarget};
 
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(super) struct CopyRecordParser {
     format: CopyFormat,
     delimiter: u8,

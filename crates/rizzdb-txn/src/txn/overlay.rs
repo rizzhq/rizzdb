@@ -110,7 +110,6 @@ impl<'a> TableWriteIter<'a> {
 
 /// Unified per-transaction write overlay (`ADR-0102`).
 #[derive(Debug, Default)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct WriteOverlay {
     writes: BTreeMap<(TableId, RowId), WriteOp>,
     spilled: Option<Box<SpilledWriteSet>>,

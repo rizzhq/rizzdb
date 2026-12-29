@@ -549,6 +549,7 @@ fn eval_agg_whole(
     drop(agg_mem);
     let per_row = value_bytes(&res).saturating_add(std::mem::size_of::<Value>());
     soft_grow(held, per_row.saturating_mul(m))?;
+    // alloc-bounded: pre-reserved via soft_grow(held, per_row * m)
     Ok(vec![res; m])
 }
 

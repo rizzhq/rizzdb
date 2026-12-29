@@ -19,7 +19,6 @@ use super::{Handle, LsmColumnScan, Out, Source, corrupt, row_id};
 const HINT_AHEAD: usize = 8;
 
 /// A format-2 source: its runs in order and the group it is at.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(super) struct GroupSource {
     pub(super) runs: Vec<Handle>,
     pub(super) run: usize,
@@ -66,7 +65,6 @@ enum DictMemo {
 
 /// A loaded group: the chunks the scan has needed so far (read once each, released when the
 /// source leaves the group) and the merge winners waiting for their gather.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(super) struct Loaded {
     /// The group's hoisted directory and its index there.
     dir: Arc<crate::run::GroupDir>,
@@ -795,6 +793,7 @@ impl LsmColumnScan {
             return Ok(None);
         }
         if g.last_dicts.len() <= k {
+            // alloc-bounded: O(schema) column slot index
             g.last_dicts.resize(k + 1, None);
         }
         match vc.text_dict_after(g.last_dicts[k].as_ref()) {
@@ -2007,7 +2006,6 @@ fn adopt_dict(target: &mut Column, src: &Column) {
 }
 
 /// A filter slot's values decoded by step 1 of late materialization.
-// mem-bounded: O(batch) decoded column selection
 enum Decoded {
     /// Over the put range (index: put − the range's start).
     Range(Column),

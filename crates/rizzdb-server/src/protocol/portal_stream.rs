@@ -23,7 +23,6 @@ use super::simple::{
 /// materialization (`ADR-0112`).
 pub(super) const MAX_STREAMING_PORTALS_PER_CONN: usize = 4;
 
-// mem-bounded: O(schema) portal result column metadata
 enum ProducerItem {
     Columns(Vec<(String, DataType)>),
     Batch(ResultBatch),
@@ -165,7 +164,6 @@ impl PortalChannel {
 }
 
 /// Demand-driven streaming state for a suspended `PORTAL_ONE_SELECT` portal (`ADR-0112`).
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(super) struct StreamingPortal {
     channel: Arc<PortalChannel>,
     portal_cancel: Arc<AtomicBool>,

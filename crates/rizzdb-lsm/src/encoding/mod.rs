@@ -358,7 +358,7 @@ impl ChunkDict {
     /// An empty `Text` column of dictionary codes over the entries.
     pub fn column(&self, capacity: usize) -> Column {
         let mut dict = rizzdb_core::Dict::new(self.entries.clone());
-        dict.codes.reserve(capacity);
+        dict.codes.reserve(capacity.min(65_536));
         Column::typed(
             DataType::Text,
             ColumnVec::Dict(dict),
@@ -2574,6 +2574,7 @@ impl ValueChunk {
         let used = if let Some(u) = used {
             u
         } else {
+            // alloc-bounded: resident dictionary entry bitset (k / 64 words)
             let mut u = vec![0u64; k.div_ceil(64)];
             for j in 0..self.q {
                 let c = self.code(b, codes, width, j, k)?;

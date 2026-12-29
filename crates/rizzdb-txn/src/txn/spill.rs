@@ -136,7 +136,6 @@ fn decode_key_entry(r: &mut Reader<'_>) -> std::result::Result<(TableId, Key, u3
 
 /// One sorted private spill file of `(TableId, RowId) -> WriteOp` blocks.
 #[derive(Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct SpillRun {
     file: String,
     /// Sparse index: `(first_key_in_block, byte_offset, byte_len)`.
@@ -462,7 +461,6 @@ impl SpillRun {
     }
 }
 
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct SpillRunCursor<'a> {
     run: &'a SpillRun,
     pool: &'a FilePool,
@@ -519,7 +517,6 @@ impl SpillRunCursor<'_> {
 
 /// One sorted private spill file of `(TableId, Key) -> (u32, RowId)` blocks.
 #[derive(Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 struct KeySpillRun {
     file: String,
     blocks: Vec<((TableId, Key), u64, u32)>,
@@ -633,7 +630,6 @@ impl KeySpillRun {
     }
 }
 
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct KeySpillCursor<'a> {
     run: &'a KeySpillRun,
     pool: &'a FilePool,
@@ -708,7 +704,6 @@ impl PartialOrd for WriteMergeItem {
 /// Streaming k-way merge over in-memory writes and spilled private runs, yielding each distinct
 /// `(TableId, RowId)` once with its newest [`WriteOp`] in strict ascending `(TableId, RowId)`
 /// order.
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub(crate) struct MergedWriteIter<'a> {
     mem: std::collections::btree_map::Range<'a, (TableId, RowId), WriteOp>,
     stop_table: Option<TableId>,
@@ -834,7 +829,6 @@ impl<'a> MergedWriteIter<'a> {
 }
 
 /// Private disk-backed spilled write set of one transaction (`ADR-0081`, `ADR-0106`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct SpilledWriteSet {
     pool: Arc<FilePool>,
     txn_id: TxnId,
@@ -1228,7 +1222,6 @@ impl SpilledWriteSet {
 /// Bounded-memory buffer of [`RowId`]s that stays in memory up to `fair_budget` (capped by
 /// `threshold_bytes`) and spills to a private `txn-spill-*.tmp` file on the engine's [`Vfs`]
 /// above it (`ADR-0081`, `ADR-0113`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct IdSpillBuffer {
     pool: Arc<FilePool>,
     file_name: String,
@@ -1471,7 +1464,6 @@ impl IdSpillBuffer {
 /// Bounded-memory buffer of `Vec<Value>` rows that stays in memory up to `fair_budget` (capped by
 /// `threshold_bytes`) and spills CRC-32C framed length-prefixed rows to a private `txn-spill-*.tmp`
 /// file on the engine's [`Vfs`] above it (`ADR-0081`, `ADR-0113`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct RowSpillBuffer {
     pool: Arc<FilePool>,
     file_name: String,
@@ -1949,7 +1941,6 @@ impl SpillFile {
 
 /// Streaming reader over a finalized [`SpillFile`], decoding one CRC-32C-checked chunk at a time
 /// through the shared [`FilePool`] (`ADR-0106`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct SpillReader {
     pool: Option<Arc<FilePool>>,
     file_name: String,
@@ -2043,7 +2034,7 @@ impl SpillReader {
                 "spill chunk row_count exceeds payload capacity",
             ));
         }
-        self.chunk_rows.reserve(row_count);
+        self.chunk_rows.reserve(row_count.min(payload.len() / 4));
         for _ in 0..row_count {
             let ncols = r
                 .count(1)

@@ -4,7 +4,6 @@ use super::*;
 
 /// A planned join of a statement's `FROM` tables, producing the columns of `read`.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct JoinPlan {
     pub(super) leaves: Vec<Leaf>,
     /// The leaf and its slot of each statement slot.

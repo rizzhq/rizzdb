@@ -48,7 +48,6 @@ pub(super) const MAX_STAGED_DDL_OPS: usize = 256;
 /// Transaction-private catalog overlay populated lazily on the first DDL statement inside a
 /// [`Txn`] (`ADR-0060`).
 #[derive(Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct StagedCatalog {
     /// Working catalog snapshot reflecting the transaction's snapshot plus staged DDL ops.
     pub(crate) overlay: CatalogSnapshot,
@@ -115,7 +114,6 @@ impl StagedCatalog {
 
 /// Reversible truncation mark for one staged DDL mutation in `Txn::undo`.
 #[derive(Debug)]
-// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct DdlUndoMark {
     tables_len: usize,
     indexes_len: usize,

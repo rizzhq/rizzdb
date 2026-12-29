@@ -262,7 +262,6 @@ fn probe_dim_chunk<'a, R: AsRef<[Value]>>(
 
 /// Streaming iterator joining Stage-1 pre-aggregated batches with dimensions using the shared
 /// [`AdaptiveChunker`] for both prescanned and unprescanned dimensions.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(super) struct StreamingDimLookup<'a> {
     plan: &'a PreAggJoin,
     prescanned: Vec<Option<DimMap>>,
@@ -456,7 +455,6 @@ fn cmp_values_order(a: &Value, b: &Value, order: Order) -> std::cmp::Ordering {
     }
 }
 
-// mem-bounded: metered explicitly via TopN stage-2 Reservation
 pub(super) enum TopNStage2Source<'a> {
     Spilled(crate::spill::SortedRowIter<'a>),
     SingleBatch {

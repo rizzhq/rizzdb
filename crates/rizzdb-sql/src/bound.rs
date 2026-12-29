@@ -435,6 +435,17 @@ pub fn bind(
     )?)))
 }
 
+fn alloc_param_slots(
+    param_count: usize,
+    param_hints: &[Option<DataType>],
+) -> Result<Vec<Option<DataType>>> {
+    let n = param_count.max(param_hints.len());
+    Limit::ParamIndex.check(n, || "statement".to_owned())?;
+    let mut params: Vec<Option<DataType>> = vec![None; n.min(Limit::ParamIndex.max())];
+    params[..param_hints.len()].copy_from_slice(param_hints);
+    Ok(params)
+}
+
 /// Binds, coerces, and finalizes a `SELECT` statement (shared by [`bind`] and `DESCRIBE` on
 /// `EXPLAIN`).
 pub(crate) fn bind_select_query(
@@ -443,8 +454,7 @@ pub(crate) fn bind_select_query(
     catalog: &impl CatalogLookup,
     param_hints: &[Option<DataType>],
 ) -> Result<BoundQuery> {
-    let mut params: Vec<Option<DataType>> = vec![None; param_count.max(param_hints.len())];
-    params[..param_hints.len()].copy_from_slice(param_hints);
+    let mut params = alloc_param_slots(param_count, param_hints)?;
     let mut bound = bind_and_coerce_select(catalog, select, BindMode::Strict, &mut params)?;
     if !params.is_empty() {
         // A parameter typed by a later occurrence was bound untyped at its earlier ones, and so
@@ -601,8 +611,7 @@ fn bind_target<X>(
     // The row clauses bind before the filter, so their errors come first.
     let def = catalog.table_def(resolve_writable_table_id(catalog, table)?)?;
     let select = target_select(table, filter);
-    let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
-    params[..param_hints.len()].copy_from_slice(param_hints);
+    let mut params = alloc_param_slots(parsed.param_count, param_hints)?;
     let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<Option<_>> {
         let x = extra(&def, params)?;
         let target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
@@ -877,8 +886,7 @@ fn bind_insert(
             ids
         }
     };
-    let mut params: Vec<Option<DataType>> = vec![None; parsed.param_count.max(param_hints.len())];
-    params[..param_hints.len()].copy_from_slice(param_hints);
+    let mut params = alloc_param_slots(parsed.param_count, param_hints)?;
     let values_clause = crate::row_bind::RowClause {
         place: "in VALUES expression",
         params: true,

@@ -613,7 +613,6 @@ impl<'e> Txn<'e> {
     ) -> Result<Vec<(TableId, TableId)>> {
         self.writable()?;
         self.enter()?;
-        // mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
         struct TruncatePlan {
             old_table: TableId,
             old_name: String,

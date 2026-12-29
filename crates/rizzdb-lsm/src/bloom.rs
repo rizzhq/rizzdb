@@ -48,6 +48,7 @@ impl BloomFilter {
         let bits = wanted.div_ceil(64).max(1) * 64;
         let k = probes(bpk);
         let len = usize::try_from(bits / 64).expect("filter fits in memory");
+        // alloc-bounded: bits_per_key * hashes.len() / 64
         let mut words = vec![0u64; len].into_boxed_slice();
         for h in hashes {
             for b in probe_bits(*h, k, bits) {

@@ -55,7 +55,6 @@ pub(crate) const WAND_BLOCK_SHIFT: u32 = 7;
 /// sparse term frequencies strictly for documents with `tf >= 2` (`extra_tf` is empty whenever
 /// `max_tf <= 1`).
 #[derive(Clone, Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct PostingList64 {
     /// All matching 64-bit `RowId` sequences.
     pub bm: Arc<Candidates>,
@@ -196,7 +195,6 @@ pub(crate) fn merge_sorted_extra_tf64(a: &[(u64, u16)], b: &[(u64, u16)]) -> Vec
 /// Compact CSR-encoded per-document sorted position lists for one term (64-bit `doc_id`, loaded
 /// lazily only on exact phrase queries).
 #[derive(Clone, Debug, Default)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct PositionList64 {
     /// Sorted 64-bit document IDs.
     pub doc_ids: Vec<u64>,
@@ -333,7 +331,6 @@ impl PositionList64 {
 /// Decoded chunked document-length block (up to `DOC_LEN_BLOCK_DOCS` = 4,096 documents) cached
 /// in the shared `SegmentCache` (`BlockCache`).
 #[derive(Clone, Debug)]
-// mem-bounded: fixed-size doc-length block (<= DOC_LEN_BLOCK_DOCS)
 pub enum DocLenBlock {
     /// Contiguous range `[first_doc_id .. first_doc_id + lengths.len())` with O(1) indexing.
     Dense {
@@ -540,7 +537,6 @@ type BatchTermPosting = (u64, Arc<[u32]>, u16);
 /// - `doc_count_delta` / `total_doc_len_delta`: exact signed BM25 corpus deltas;
 /// - `dirty_by_ts`: exact per-commit mutated row sets for MVCC `dirty_after(read_ts)`.
 #[derive(Clone, Debug, Default)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct FtsDelta {
     /// Inverted postings keyed by normalized term.
     pub terms: PMap<TermKey, DeltaTermData>,
@@ -1246,7 +1242,6 @@ pub struct ShardTermEntry64 {
 
 /// Disjoint-document sorted shard built by [`FtsBulkBuilder64`] for streaming parallel base
 /// segment construction (`CREATE FULLTEXT INDEX`).
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct SortedFtsShard64 {
     /// Sorted `(doc_id: u64, doc_len: u16)` pairs.
     pub doc_lengths: Vec<(u64, u16)>,
@@ -1280,7 +1275,6 @@ fn hash_term_bytes(bytes: &[u8]) -> u64 {
 
 /// Compact 64-bit bulk FTS shard builder supporting arbitrary `u64` `RowId`s and dictionary-column
 /// term interning using a contiguous byte-arena vocabulary and `O(M)` counting-scatter.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct FtsBulkBuilder64 {
     tok: TokenizeScratch,
     /// Open-addressed linear-probing hash table indexing into `vocab_spans` (`HASH_EMPTY` = empty).
@@ -1583,7 +1577,8 @@ impl FtsBulkBuilder64 {
         }
         rank_starts.push(total);
 
-        let mut scattered = vec![(0u64, 0u32); total];
+        debug_assert_eq!(total, self.occurrences.len());
+        let mut scattered = vec![(0u64, 0u32); self.occurrences.len()];
         let occs = std::mem::take(&mut self.occurrences);
         for occ in occs {
             let dst = &mut cursor_by_tid[occ.term_id as usize];
@@ -1681,7 +1676,6 @@ impl FtsBulkBuilder64 {
 
 /// Pre-sorted and counting-scattered output of [`FtsBulkBuilder64`] ready to stream directly into
 /// a `.seg` file without constructing intermediate `ShardTermEntry64` allocations.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct ScatteredFtsShard64 {
     pub(crate) vocab_buf: Vec<u8>,
     pub(crate) vocab_spans: Vec<(u32, u16)>,

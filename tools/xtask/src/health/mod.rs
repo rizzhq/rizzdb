@@ -468,7 +468,6 @@ struct SubsystemReport {
     unsafe_cnt: usize,
     disallowed_allows: usize,
     direct_vfs_handles: usize,
-    mem_bounded: usize,
     oracles: [&'static str; 7],
     oracle_gaps: usize,
     det_struct: f64,
@@ -579,7 +578,6 @@ fn build_report(
         let unsafe_cnt: usize = fms.iter().map(|f| f.unsafe_cnt).sum();
         let disallowed_allows: usize = fms.iter().map(|f| f.disallowed_allows).sum();
         let direct_vfs_handles: usize = fms.iter().map(|f| f.direct_vfs_handles).sum();
-        let mem_bounded: usize = fms.iter().map(|f| f.mem_bounded).sum();
         let (dup_intra, dup_cross) = dup_pcts.get(sub.slug).copied().unwrap_or((0.0, 0.0));
         let oracles = evaluate_oracles(root, sub)?;
         let oracle_gaps = oracles.iter().filter(|&&v| v == ".").count();
@@ -669,7 +667,6 @@ fn build_report(
             unsafe_cnt,
             disallowed_allows,
             direct_vfs_handles,
-            mem_bounded,
             oracles,
             oracle_gaps,
             det_struct,

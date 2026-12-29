@@ -327,7 +327,6 @@ const CHECK_CLAUSE: RowClause<'static> = RowClause {
 
 /// Pre-parsed `DEFAULT` and `CHECK` expressions for a table, reused across every row of an
 /// `INSERT`, `UPDATE`, or `COPY FROM STDIN` (ADR-0056).
-// mem-bounded: O(table columns/constraints) compiled table constraints
 pub struct CompiledTableConstraints {
     defaults: FxMap<ColumnId, (String, RowExpr)>,
     checks: Vec<(Option<String>, RowExpr)>,
@@ -504,7 +503,6 @@ impl CompiledTableConstraints {
 /// immediately when no self-reference exists, while self-referential (or statement-deferred) rows
 /// record only their 8-byte [`rizzdb_core::RowId`] under optional [`crate::QueryMemoryPool`]
 /// metering and verify every written row once the statement finishes.
-// mem-bounded: metered explicitly through held MemoryReservation list
 pub struct InsertFkValidator {
     has_fks: bool,
     has_self_ref_fk: bool,

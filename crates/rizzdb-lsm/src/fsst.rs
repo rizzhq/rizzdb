@@ -227,6 +227,7 @@ impl FsstTable {
         if max_possible <= max_bytes {
             let need = max_possible.saturating_add(MAX_SYM_LEN);
             if scratch.len() < need {
+                // alloc-bounded: max_possible <= max_bytes (caller budget) + MAX_SYM_LEN
                 scratch.resize(need, 0);
             }
             let dst = scratch.as_mut_slice();
@@ -264,6 +265,7 @@ impl FsstTable {
         // and check every symbol against `max_bytes` before writing.
         let cap = max_bytes.saturating_add(MAX_SYM_LEN);
         if scratch.len() < cap {
+            // alloc-bounded: capped to caller max_bytes + MAX_SYM_LEN
             scratch.resize(cap, 0);
         }
         let dst = scratch.as_mut_slice();
@@ -373,7 +375,6 @@ impl HashSlot {
 
 /// Working lookup table used both during iterative training and final compression.
 #[derive(Clone)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 struct WorkingTable {
     symbols: Vec<Sym>,
     n_syms: usize,

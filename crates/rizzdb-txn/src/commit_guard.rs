@@ -7,7 +7,6 @@ use rizzdb_sync::sync::{Arc, AtomicBool, Ordering};
 use crate::catalog::CatalogSnapshot;
 use crate::{Subscription, anatomy, conflict, pipeline};
 
-// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct CommitSection {
     /// The WAL writer and the row-free meta state (no row mirror).
     pub durable: Durable,
@@ -97,7 +96,6 @@ impl Drop for PoisonOnUnwind<'_> {
 /// The commit-section guard: the timed commit mutex guard plus the thread's in-section flag
 /// (released in that order); then the roots and writers retired during the section are
 /// dropped, outside the commit mutex (`SyncReps::retired`).
-// mem-bounded: O(connections), O(workers), or O(catalog) bounded runtime state
 pub(crate) struct CommitGuard<'a> {
     /// Always `Some` until dropped.
     pub(crate) timed: Option<

@@ -1303,6 +1303,7 @@ impl RunHandle {
         dir: Option<&GroupDir>,
     ) -> Result<Vec<u8>> {
         let e = index.entry(i);
+        // alloc-bounded: e.len is validated against run file length in Index::decode
         let mut bytes = vec![0; e.len as usize];
         if let Some(dir) = dir
             && !dir.group_is_contiguous(i)
@@ -1426,6 +1427,7 @@ impl RunHandle {
         }
         let span = usize::try_from(end - start).expect("a span fits usize");
         if buf.len() < span {
+            // alloc-bounded: span is bounded by caller max (or single validated block e.len)
             buf.resize(span, 0);
         }
         if self.file_read_into(start, &mut buf[..span])? != span {

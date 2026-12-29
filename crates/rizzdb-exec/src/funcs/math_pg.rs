@@ -366,6 +366,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                             let quotes = s.bytes().filter(|&b| b == b'"').count();
                             let out_len = s.len().saturating_add(quotes).saturating_add(2);
                             let _guard = reserve_scalar_bytes(rc, out_len)?;
+                            // alloc-bounded: pre-reserved via reserve_scalar_bytes
                             let mut out = String::with_capacity(out_len);
                             out.push('"');
                             for ch in s.chars() {

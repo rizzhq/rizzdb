@@ -19,7 +19,6 @@ pub(super) struct BaselineEntry {
     pub(super) det_struct: f64,
     pub(super) big_files: usize,
     pub(super) direct_vfs_handles: usize,
-    pub(super) mem_bounded: usize,
     pub(super) soundness: f64,
     pub(super) design: f64,
     pub(super) reviewed_date: String,
@@ -316,7 +315,6 @@ pub(super) fn parse_baseline(raw: &str) -> Result<BaselineFile, String> {
         let det_struct = parse_baseline_score(obj, slug, "det_struct", 0.0, 10.0)?;
         let big_files = parse_baseline_usize(obj, slug, "big_files")?;
         let direct_vfs_handles = parse_baseline_usize(obj, slug, "direct_vfs_handles")?;
-        let mem_bounded = parse_baseline_usize(obj, slug, "mem_bounded")?;
         let soundness = parse_baseline_score(obj, slug, "soundness", 1.0, 10.0)?;
         let design = parse_baseline_score(obj, slug, "design", 1.0, 10.0)?;
         let reviewed_date = parse_baseline_str(obj, slug, "reviewed_date")?;
@@ -340,7 +338,6 @@ pub(super) fn parse_baseline(raw: &str) -> Result<BaselineFile, String> {
                 det_struct,
                 big_files,
                 direct_vfs_handles,
-                mem_bounded,
                 soundness,
                 design,
                 reviewed_date,
@@ -375,7 +372,6 @@ pub(super) fn format_baseline(
                 "design": prev.design,
                 "det_struct": r.det_struct,
                 "direct_vfs_handles": r.direct_vfs_handles,
-                "mem_bounded": r.mem_bounded,
                 "review_doc": prev.review_doc,
                 "reviewed_commit": prev.reviewed_commit,
                 "reviewed_date": prev.reviewed_date,
@@ -441,12 +437,6 @@ pub(super) fn evaluate_ratchet(
             violations.push(format!(
                 "- `{}` direct VFS handles grew: {} -> {} (route reads through FilePool instead of vfs.open_read())",
                 r.slug, base.direct_vfs_handles, r.direct_vfs_handles,
-            ));
-        }
-        if r.mem_bounded > base.mem_bounded {
-            violations.push(format!(
-                "- `{}` `// mem-bounded:` markers grew: {} -> {} (use Tracked*/Accounting* or explicit clamps instead of escape-hatch comments)",
-                r.slug, base.mem_bounded, r.mem_bounded,
             ));
         }
     }

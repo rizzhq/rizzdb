@@ -69,7 +69,6 @@ const REAGG_GROUP_BYTES: usize = 96;
 
 /// One dimension table in a star-schema [`PreAggJoin`].
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct DimJoin {
     pub(super) table: TableId,
     pub(super) def: Arc<TableDef>,
@@ -147,7 +146,6 @@ impl ReaggState {
 
 /// Planned pre-aggregation pushdown with late dimension lookup.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct PreAggJoin {
     /// Stage 1: aggregation over `fact` grouped by `[fk_0, ..., fk_{d-1}]`, outputting
     /// `[fk_0, ..., fk_{d-1}, stage1_agg_0, ...]`.
@@ -173,7 +171,6 @@ pub(crate) struct PreAggJoin {
 
 /// Stage-2 Top-N early-stop metadata over Stage-1 `[fk, agg_0, ..., agg_{m-1}]` columns.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct TopNPlan {
     /// `offset + limit` verified `dim` matches needed before stopping.
     pub(super) keep: usize,

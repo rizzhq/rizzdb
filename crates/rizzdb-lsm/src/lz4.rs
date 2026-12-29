@@ -206,7 +206,7 @@ pub fn decompress_block(
         };
     }
     if out.capacity() < uncompressed_len {
-        out.reserve(uncompressed_len - out.len());
+        out.reserve((uncompressed_len - out.len()).min(MAX_DECOMPRESSED_BYTES));
     }
     let mut pos = 0usize;
     let n = src.len();

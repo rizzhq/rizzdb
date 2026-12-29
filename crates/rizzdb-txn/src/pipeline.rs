@@ -43,7 +43,6 @@ pub(crate) const NO_PENDING_SYNC: u64 = u64::MAX;
 
 /// Streaming payload carried by [`Pending`] for a chunked transaction (`ADR-0081`).
 #[derive(Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct PendingChunked {
     pub commit_ts: rizzdb_core::Timestamp,
     pub txn_id: rizzdb_core::TxnId,
@@ -60,7 +59,6 @@ pub(crate) struct PendingChunked {
 
 /// A sequenced commit waiting in the publish queue (commit section state).
 #[derive(Debug)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub(crate) struct Pending {
     /// The record appended to the WAL.
     pub record: Record,

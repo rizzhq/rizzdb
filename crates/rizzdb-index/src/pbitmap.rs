@@ -429,7 +429,6 @@ impl fmt::Debug for PBitmap {
 /// or a bit test per value through the bitmap's iterator (about four times the instructions).
 /// At most [`DENSE_MAX_CHUNKS`] chunks are prepared (8 KiB each); the others count as
 /// [`Candidates::and_len`] does.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct DenseCandidates {
     chunks: std::collections::BTreeMap<u64, DenseChunk>,
 }
@@ -538,7 +537,6 @@ impl DenseCandidates {
 /// conditions, the set `X` of rows to recheck, and their differences. Invariant: no chunk is
 /// empty.
 #[derive(Clone, Default, PartialEq)]
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
 pub struct Candidates {
     chunks: std::collections::BTreeMap<u64, RoaringBitmap>,
 }
@@ -945,7 +943,7 @@ fn sorted_to_roaring(los: &[u32]) -> Option<RoaringBitmap> {
         if !los.windows(2).all(|w| w[0] < w[1]) {
             return None;
         }
-        let mut bytes = vec![0u8; span.div_ceil(8)];
+        let mut bytes = vec![0u8; span.div_ceil(8).min(los.len().saturating_mul(2))];
         for &lo in los {
             let at = (lo - base) as usize;
             bytes[at / 8] |= 1 << (at % 8);

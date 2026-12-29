@@ -42,7 +42,6 @@ enum Kind {
 
 /// How a call names its index.
 #[derive(Clone, Debug, PartialEq)]
-// mem-bounded: O(schema) FTS index column list
 enum Index {
     /// The table's one full-text index.
     Single,
@@ -143,7 +142,6 @@ pub(crate) fn extract(
 
 /// The full-text calls of a statement and how its read uses them.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Fts {
     /// Each call, computed as the column after the read's table columns (and any JSON-path
     /// projections), in order.
@@ -227,7 +225,6 @@ enum Default<'s> {
 }
 
 /// A computed column's values.
-// mem-bounded: bounded by FTS candidate set and query ReadBudget
 enum Computed {
     /// Whether the row is in the set; `None` matches no row.
     Match(Option<Candidates>),

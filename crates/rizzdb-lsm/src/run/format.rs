@@ -214,7 +214,6 @@ pub(super) fn decode_value(
 /// The properties block: statistics of the run, checked against the manifest's [`RunRef`] at
 /// open.
 #[derive(Clone, Debug, PartialEq, Eq)]
-// mem-bounded: O(levels), O(runs), or O(segments) storage and index metadata
 pub struct RunProps {
     /// Entries.
     pub entries: u64,
@@ -294,7 +293,7 @@ impl RunProps {
             if n == 0 {
                 return Err("blob_ids section must be omitted when empty".to_owned());
             }
-            blob_ids.reserve(n);
+            blob_ids.reserve(n.min(4096));
             let mut prev = 0u64;
             for _ in 0..n {
                 let id = r.u64()?;

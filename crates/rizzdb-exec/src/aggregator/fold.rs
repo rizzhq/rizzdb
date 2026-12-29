@@ -865,7 +865,7 @@ impl<'q> Aggregator<'q> {
                 };
                 DenseIntGroups {
                     base: lo,
-                    groups: vec![u32::MAX; span],
+                    groups: vec![u32::MAX; span.min(DENSE_GROUP_MAX)],
                 }
             }
         };
@@ -892,7 +892,7 @@ impl<'q> Aggregator<'q> {
                 }
                 let new_span = usize::try_from(new_span).expect("fits");
                 let shift = usize::try_from(old_lo - new_lo).expect("fits");
-                let mut grown = vec![u32::MAX; new_span];
+                let mut grown = vec![u32::MAX; new_span.min(DENSE_GROUP_MAX)];
                 grown[shift..shift + cache.groups.len()].copy_from_slice(&cache.groups);
                 cache.base = i64::try_from(new_lo).expect("fits");
                 cache.groups = grown;
@@ -943,7 +943,7 @@ impl<'q> Aggregator<'q> {
                     self.set_dense(DenseGroups::None);
                     return false;
                 }
-                let mut carried = vec![u32::MAX; c.int_span * dict_len];
+                let mut carried = vec![u32::MAX; (c.int_span * dict_len).min(DENSE_PAIR_MAX)];
                 let old_dict_len = c.dict.len();
                 let mut old_c = 0;
                 for (new_c, s) in d.dict.iter().enumerate() {
@@ -972,7 +972,7 @@ impl<'q> Aggregator<'q> {
                     base: lo,
                     int_span: span,
                     dict: d.dict.clone(),
-                    groups: vec![u32::MAX; span * dict_len],
+                    groups: vec![u32::MAX; (span * dict_len).min(DENSE_PAIR_MAX)],
                 }
             }
         };
@@ -1000,7 +1000,7 @@ impl<'q> Aggregator<'q> {
                 }
                 let new_span = usize::try_from(new_span).expect("fits");
                 let shift = usize::try_from(old_lo - new_lo).expect("fits");
-                let mut grown = vec![u32::MAX; new_span * dict_len];
+                let mut grown = vec![u32::MAX; (new_span * dict_len).min(DENSE_PAIR_MAX)];
                 grown[shift * dict_len..(shift + cache.int_span) * dict_len]
                     .copy_from_slice(&cache.groups);
                 cache.base = i64::try_from(new_lo).expect("fits");
@@ -1154,7 +1154,7 @@ impl<'q> Aggregator<'q> {
                     span0,
                     base1: lo1,
                     span1,
-                    groups: vec![u32::MAX; span0 * span1],
+                    groups: vec![u32::MAX; (span0 * span1).min(DENSE_GROUP_MAX)],
                 }
             }
         };
@@ -1198,7 +1198,7 @@ impl<'q> Aggregator<'q> {
                 let new_span1 = usize::try_from(new_span1).expect("fits");
                 let shift0 = usize::try_from(i128::from(cache.base0) - new_lo0).expect("fits");
                 let shift1 = usize::try_from(i128::from(cache.base1) - new_lo1).expect("fits");
-                let mut grown = vec![u32::MAX; new_span0 * new_span1];
+                let mut grown = vec![u32::MAX; (new_span0 * new_span1).min(DENSE_GROUP_MAX)];
                 for r0 in 0..cache.span0 {
                     let dst = (r0 + shift0) * new_span1 + shift1;
                     let src = r0 * cache.span1;

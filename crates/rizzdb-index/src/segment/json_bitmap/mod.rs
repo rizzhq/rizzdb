@@ -178,7 +178,6 @@ impl JsonKey {
 /// Deduplicated set of indexable keys extracted from one row's JSON column value outside the
 /// global commit lock.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-// mem-bounded: O(batch) or O(block) bounded scan, decode, or wire buffer
 pub struct PreparedJsonKeySet {
     /// Document exceeded flatten depth or `MAX_JSON_BITMAP_PATH_LEN`.
     pub overflow_any: bool,
@@ -969,6 +968,7 @@ impl JsonBitmapDelta {
         }
         match col.data() {
             ColumnVec::Dict(d) => {
+                // alloc-bounded: resident dictionary code count
                 let mut per_code: Vec<Candidates> = vec![Candidates::new(); d.code_count()];
                 for ((&code, &valid), &rid) in
                     d.codes.iter().zip(validity.iter()).zip(row_ids.iter())

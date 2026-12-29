@@ -16,7 +16,6 @@ use super::{
 const READ_CHUNK_CAP: usize = 8 * 1024;
 
 /// Outcome of reading a startup packet on a newly accepted connection.
-// mem-bounded: O(wire startup packet) bounded by max frame size
 pub(crate) enum StartupPacket {
     SslRequest,
     GssEncRequest,

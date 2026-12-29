@@ -195,7 +195,6 @@ pub(crate) fn choose_with_base(
     // The rows of the JSON-path tests (and base_rows when given), how many conjuncts they answer,
     // which table slots their scalar bitmap conjuncts already cover, and whether they answer every
     // conjunct of `facts`.
-    // mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
     struct CandRows {
         set: Arc<Candidates>,
         used: Vec<IndexId>,
@@ -639,7 +638,6 @@ pub(super) fn bitmap_conds(
 
 /// The bitmap conditions of a table's filter: their scan, the slot and conjunct count of each,
 /// and the estimated candidates and table rows.
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct BitmapConds {
     pub(super) scan: BitmapScan,
     pub(super) slots: Vec<usize>,
@@ -689,7 +687,6 @@ pub(super) fn stop_entries(n: usize, residual: usize, eqs: usize, entries: u64) 
 
 /// The rows the JSON-path bitmap indexes keep, the indexes, how many conjuncts they answer,
 /// whether that is all of them, and the cost of reading the rows by id.
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(super) struct JsonRows {
     pub(super) set: Candidates,
     pub(super) used: Vec<IndexId>,

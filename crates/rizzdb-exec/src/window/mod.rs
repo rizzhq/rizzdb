@@ -29,7 +29,6 @@ use self::spool::WindowSpecStream;
 
 /// One deduplicated window function call extracted from a `SELECT` target list or `ORDER BY`.
 #[derive(Clone, Debug, PartialEq)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct WindowCall {
     pub(crate) func: WindowFunc,
     pub(crate) args: Vec<TypedExpr>,
@@ -41,7 +40,6 @@ pub(crate) struct WindowCall {
 /// Physical `Window` operator streaming partitions through one [`WindowSpecStream`] per unique
 /// `(PARTITION BY, ORDER BY)` specification.
 #[derive(Clone, Debug)]
-// mem-bounded: O(schema) or O(query) compiled plan, predicate, or catalog metadata
 pub(crate) struct Window {
     input: SelectPlan,
     base_types: Vec<DataType>,

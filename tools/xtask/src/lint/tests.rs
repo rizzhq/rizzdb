@@ -63,14 +63,9 @@ fn every_rule_reports_exactly_its_fixture_lines() {
             &byte_estimator_wildcards,
         ),
         (
-            "struct-collections",
-            &["memory/structs.rs"],
-            &untracked_struct_collections,
-        ),
-        (
-            "with-capacity",
-            &["memory/with_capacity.rs"],
-            &unbounded_with_capacity,
+            "dynamic-alloc",
+            &["memory/dynamic_alloc.rs"],
+            &unbounded_dynamic_allocations,
         ),
         (
             "disallowed-allows",
@@ -90,8 +85,7 @@ fn every_rule_reports_exactly_its_fixture_lines() {
 fn syn_based_rules_fail_closed_on_parse_error() {
     let broken = Source::from_text("broken.rs", "fn unclosed( {");
     assert!(byte_estimator_wildcards(&broken).is_err());
-    assert!(untracked_struct_collections(&broken).is_err());
-    assert!(unbounded_with_capacity(&broken).is_err());
+    assert!(unbounded_dynamic_allocations(&broken).is_err());
     assert!(disallowed_allow_attrs(&broken).is_err());
     assert!(check_trait_impls_in_source(&broken, "T", &[]).is_err());
 }
@@ -345,22 +339,31 @@ fn parse_bytes(b: &[u8]) -> Result<u8, ()> {
         vec![4]
     );
 
-    let struct_code = r#"
-struct Nested {
-    a: Vec<u8, AccountingAlloc>,
-    b: Vec<Vec<u8>, AccountingAlloc>,
-    // mem-bounded: O(1)
-    c: Option<HashMap<u64, u64>>,
-    d: (u64, BTreeSet<u64>),
+    let dyn_code = r#"
+fn dyn_cases(n: usize, rows: &[u8], pool: &Pool, mem: &mut Mem) -> Result<(), ()> {
+    let _ = vec![1, 2, n];
+    let _ = vec![0u8; n];
+    let _ = String::with_capacity(n);
+    let mut v = Vec::new();
+    v.resize(n, 0);
+    v.resize_with(n, Default::default);
+    v.reserve(n);
+    v.reserve_exact(n);
+    let _ = pool.reserve(n)?;
+    mem.resize(n)?;
+    let _ = vec![0u8; rows.len()];
+    // alloc-bounded: pre-checked
+    let _ = vec![0u8; n];
+    Ok(())
 }
 "#;
     assert_eq!(
-        untracked_struct_collections(
-            &Source::from_rust("crates/rizzdb-exec/src/sample.rs", struct_code).unwrap()
+        unbounded_dynamic_allocations(
+            &Source::from_rust("crates/rizzdb-sql/src/sample.rs", dyn_code).unwrap()
         )
         .unwrap()
         .into_iter()
         .collect::<Vec<_>>(),
-        vec![4, 7]
+        vec![4, 5, 7, 8, 9, 10]
     );
 }
