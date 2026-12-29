@@ -38,7 +38,6 @@ pub(crate) enum PreAuthHandoff {
 }
 
 /// Entry point for a TCP connection handed off by [`crate::reactor`].
-#[allow(clippy::disallowed_methods)] // OS socket setup at network boundary (ADR-0011)
 pub(crate) fn handle_client_handoff(
     tcp: TcpStream,
     runtime: Arc<ServerRuntime>,
@@ -62,7 +61,7 @@ pub(crate) fn handle_client_handoff(
         stream.set_wake_latch(Arc::clone(&runtime.shutdown_wake));
         let auth_timeout = frame_timeout.min(DEFAULT_AUTH_TIMEOUT);
         stream.set_write_control(Arc::clone(&runtime.shutdown), None, auth_timeout);
-        let startup_deadline = Some(Instant::now() + auth_timeout);
+        let startup_deadline = Some(crate::clock::deadline(auth_timeout));
 
         let startup_params = match handoff {
             PreAuthHandoff::Startup { params } => params,
@@ -137,7 +136,6 @@ pub(crate) fn handle_client_handoff(
     }
 }
 
-#[allow(clippy::disallowed_methods)]
 fn read_startup_after_upgrade(
     stream: &mut ClientStream,
     runtime: &ServerRuntime,
@@ -180,7 +178,6 @@ fn read_startup_after_upgrade(
 }
 
 /// Deterministic in-memory entrypoint used by the `pgwire` fuzz harness.
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn handle_client_stream(
     stream: &mut ClientStream,
     runtime: Arc<ServerRuntime>,
@@ -191,7 +188,7 @@ pub(crate) fn handle_client_stream(
         .unwrap_or(DEFAULT_FRAME_AND_WRITE_TIMEOUT)
         .min(DEFAULT_FRAME_AND_WRITE_TIMEOUT);
     let auth_timeout = frame_timeout.min(DEFAULT_AUTH_TIMEOUT);
-    let startup_deadline = Some(Instant::now() + auth_timeout);
+    let startup_deadline = Some(crate::clock::deadline(auth_timeout));
 
     let Some(startup_params) = read_startup_after_upgrade(stream, &runtime, startup_deadline)?
     else {
@@ -246,7 +243,6 @@ fn panic_payload_str(payload: &(dyn std::any::Any + Send)) -> &str {
     }
 }
 
-#[allow(clippy::disallowed_methods)]
 fn handle_post_startup(
     stream: &mut ClientStream,
     startup_params: Vec<(String, String)>,
@@ -445,7 +441,6 @@ fn handle_post_startup(
     }
 }
 
-#[allow(clippy::disallowed_methods)]
 fn run_session_loop(
     stream: &mut ClientStream,
     mut state: SessionState,
@@ -453,7 +448,7 @@ fn run_session_loop(
     pid: u32,
     frame_timeout: Duration,
 ) -> io::Result<()> {
-    let mut last_activity = Instant::now();
+    let mut last_activity = crate::clock::now();
 
     loop {
         if runtime.is_shutting_down() {
@@ -486,7 +481,7 @@ fn run_session_loop(
             Some(&state.session_pool),
         ) {
             Ok(Some(f)) => {
-                last_activity = Instant::now();
+                last_activity = crate::clock::now();
                 f
             }
             Ok(None) => {
@@ -532,7 +527,6 @@ fn run_session_loop(
     Ok(())
 }
 
-#[allow(clippy::disallowed_methods)]
 fn compute_idle_deadline(
     last_activity: Instant,
     state: &SessionState,
@@ -556,7 +550,6 @@ fn compute_idle_deadline(
 
 /// Handles a non-message wakeup (drain, shutdown, or idle timeout). Returns `true` to close the
 /// connection.
-#[allow(clippy::disallowed_methods)]
 fn handle_idle_wakeup(
     stream: &mut ClientStream,
     state: &mut SessionState,
@@ -575,7 +568,7 @@ fn handle_idle_wakeup(
         let _ = stream.flush();
         return true;
     }
-    let idle = last_activity.elapsed();
+    let idle = crate::clock::elapsed(last_activity);
     if let Some(txn_timeout) = runtime.idle_in_transaction_timeout
         && state.in_transaction()
         && idle >= txn_timeout

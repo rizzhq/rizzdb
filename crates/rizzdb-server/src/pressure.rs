@@ -811,7 +811,7 @@ impl WatchdogThread {
                     if let Err(payload) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let sample = controller.sample_now(&mem_mgr, &system);
-                            controller.evaluate_at(Instant::now(), sample, &mem_mgr);
+                            controller.evaluate_at(crate::clock::now(), sample, &mem_mgr);
                         }))
                     {
                         let msg = payload

@@ -254,7 +254,6 @@ impl ClientStream {
     }
 
     #[cfg(feature = "tls")]
-    #[allow(clippy::disallowed_methods)]
     pub(crate) fn upgrade_tls(
         mut self,
         tls_cfg: Arc<RustlsServerConfig>,
@@ -286,7 +285,7 @@ impl ClientStream {
                             "server shutting down during TLS handshake",
                         ));
                     }
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    if deadline.is_some_and(|dl| crate::clock::now() >= dl) {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "TLS handshake timed out",
@@ -377,7 +376,7 @@ impl ClientStream {
                             "server shutting down during TLS handshake",
                         ));
                     }
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    if deadline.is_some_and(|dl| crate::clock::now() >= dl) {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "TLS handshake timed out",
@@ -452,7 +451,6 @@ impl ClientStream {
         }
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn check_write_abort(&self, deadline: Instant, kind_label: &str) -> io::Result<()> {
         if self
             .shutdown
@@ -477,7 +475,7 @@ impl ClientStream {
                 format!("statement cancelled during {kind_label}"),
             ));
         }
-        let now = Instant::now();
+        let now = crate::clock::now();
         if let Some(stmt_dl) = self.statement_deadline
             && now >= stmt_dl
         {
@@ -496,7 +494,6 @@ impl ClientStream {
         Ok(())
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn check_shutdown_or_socket_timeout(
         &self,
         socket_deadline: Instant,
@@ -512,7 +509,7 @@ impl ClientStream {
                 "server shutting down",
             ));
         }
-        if Instant::now() >= socket_deadline {
+        if crate::clock::now() >= socket_deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("socket {kind_label} timed out"),
@@ -521,7 +518,6 @@ impl ClientStream {
         Ok(())
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn write_all_checked(&mut self, buf: &[u8]) -> io::Result<()> {
         let res = self.write_all_checked_inner(buf);
         if res.is_err() {
@@ -533,12 +529,11 @@ impl ClientStream {
         res
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn write_all_checked_inner(&mut self, mut buf: &[u8]) -> io::Result<()> {
         if let Transport::Memory { output, .. } = &mut self.inner {
             return output.write_all(buf);
         }
-        let socket_deadline = Instant::now() + self.write_timeout;
+        let socket_deadline = crate::clock::now() + self.write_timeout;
         let mut abort_deadline = socket_deadline;
         if let Some(stmt_dl) = self.statement_deadline {
             abort_deadline = abort_deadline.min(stmt_dl);
@@ -614,7 +609,6 @@ impl ClientStream {
         Ok(())
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn flush_inner_checked(&mut self) -> io::Result<()> {
         let res = self.flush_inner_checked_body();
         if res.is_err() {
@@ -623,12 +617,11 @@ impl ClientStream {
         res
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn flush_inner_checked_body(&mut self) -> io::Result<()> {
         if let Transport::Memory { output, .. } = &mut self.inner {
             return output.flush();
         }
-        let socket_deadline = Instant::now() + self.write_timeout;
+        let socket_deadline = crate::clock::now() + self.write_timeout;
         let mut abort_deadline = socket_deadline;
         if let Some(stmt_dl) = self.statement_deadline {
             abort_deadline = abort_deadline.min(stmt_dl);

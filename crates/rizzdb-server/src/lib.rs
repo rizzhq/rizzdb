@@ -6,6 +6,7 @@
 //! idle-in-transaction timeout rolls back any open transaction and releases its MVCC snapshot pin
 //! immediately.
 
+mod clock;
 mod copy;
 mod poll_io;
 mod pressure;
@@ -35,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use poll_io::WakeLatch;
 use rizzdb::{Database, DatabaseMetrics};
@@ -500,7 +501,6 @@ impl ServerRuntime {
 
     /// Enters `ShutdownPhase::Draining`, waking idle connections immediately and waiting up to
     /// `drain_timeout` for active sessions to finish cleanly (`ADR-0110`).
-    #[allow(clippy::disallowed_methods)]
     pub(crate) fn drain_active(&self, drain_timeout: Duration) {
         let _ = self.phase.compare_exchange(
             ShutdownPhase::Running as u8,
@@ -512,14 +512,14 @@ impl ServerRuntime {
         if drain_timeout.is_zero() {
             return;
         }
-        let deadline = Instant::now() + drain_timeout;
+        let deadline = crate::clock::deadline(drain_timeout);
         let Ok(mut guard) = self.active_zero_mu.lock() else {
             return;
         };
         while self.metrics.connections_active.load(Ordering::Acquire) > 0
             && !self.is_shutting_down()
         {
-            let now = Instant::now();
+            let now = crate::clock::now();
             if now >= deadline {
                 break;
             }
@@ -1020,12 +1020,11 @@ impl Drop for ServerHandle {
     }
 }
 
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn handle_metrics_http(
     stream: &mut TcpStream,
     runtime: &ServerRuntime,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = crate::clock::deadline(Duration::from_secs(2));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     let mut buf = [0u8; 2048];

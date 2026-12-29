@@ -207,8 +207,8 @@ pub(super) const DISALLOWED_ALLOW_FILES: &[(&str, &str)] = &[
         "CLI secret read and signal escalation thread",
     ),
     (
-        "crates/rizzdb-server/src/copy/copy_from.rs",
-        "server COPY wall-clock deadline",
+        "crates/rizzdb-server/src/clock.rs",
+        "centralized server wall-clock and sleep gate",
     ),
     (
         "crates/rizzdb-server/src/lib.rs",
@@ -216,39 +216,23 @@ pub(super) const DISALLOWED_ALLOW_FILES: &[(&str, &str)] = &[
     ),
     (
         "crates/rizzdb-server/src/poll_io.rs",
-        "OS self-pipe and network poll deadline",
-    ),
-    (
-        "crates/rizzdb-server/src/protocol/auth.rs",
-        "server auth OS boundary",
-    ),
-    (
-        "crates/rizzdb-server/src/protocol/conn.rs",
-        "server socket/timeout boundary",
+        "OS self-pipe at network boundary",
     ),
     (
         "crates/rizzdb-server/src/pressure.rs",
-        "server background memory-pressure watchdog thread and wall-clock cooldown boundary",
+        "server background memory-pressure watchdog thread boundary",
     ),
     (
         "crates/rizzdb-server/src/protocol/control.rs",
         "server backup-root canonicalization boundary",
     ),
     (
-        "crates/rizzdb-server/src/protocol/extended.rs",
-        "server extended-query statement_timeout boundary",
-    ),
-    (
         "crates/rizzdb-server/src/protocol/portal_stream.rs",
-        "server portal worker thread and deadline",
-    ),
-    (
-        "crates/rizzdb-server/src/protocol/simple.rs",
-        "server simple-query statement_timeout boundary",
+        "server portal worker thread boundary",
     ),
     (
         "crates/rizzdb-server/src/reactor.rs",
-        "OS network reactor boundary",
+        "OS network reactor worker thread boundary",
     ),
     (
         "crates/rizzdb-server/src/scram.rs",
@@ -257,14 +241,6 @@ pub(super) const DISALLOWED_ALLOW_FILES: &[(&str, &str)] = &[
     (
         "crates/rizzdb-server/src/system.rs",
         "OS cgroup/procfs/statvfs resource detection and Prometheus process telemetry boundary",
-    ),
-    (
-        "crates/rizzdb-server/src/wire/frame.rs",
-        "pgwire frame deadline boundary",
-    ),
-    (
-        "crates/rizzdb-server/src/wire/transport.rs",
-        "pgwire TCP transport boundary",
     ),
 ];
 

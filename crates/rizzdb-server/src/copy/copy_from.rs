@@ -20,7 +20,7 @@ use super::{CopySpec, ResolvedCopyTarget, resolve_copy_target};
 /// Executes a validated `COPY ... FROM STDIN` over `stream`, streaming `CopyData` chunks directly
 /// into `bulk_load_try_with_mode` (`BulkLoadMode::Atomic`) or an active transaction (`OwnedTxn` /
 /// `TxnSavepoint`). Any failure or `CopyFail` commits zero rows.
-#[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_copy_from_stdin(
     stream: &mut ClientStream,
     engine: &Engine,
@@ -59,7 +59,7 @@ pub(crate) fn handle_copy_from_stdin(
     )
 }
 
-#[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
+#[allow(clippy::too_many_arguments)]
 fn handle_copy_from_stdin_inner(
     stream: &mut ClientStream,
     engine: &Engine,
@@ -75,7 +75,7 @@ fn handle_copy_from_stdin_inner(
     statement: &Arc<rizzdb_query::Statement>,
 ) -> std::result::Result<(), super::CopyError> {
     let target = resolve_copy_target(engine, txn.as_ref(), spec, statement)?;
-    let deadline = statement_timeout.map(|d| Instant::now() + d);
+    let deadline = crate::clock::opt_deadline(statement_timeout);
 
     write_copy_in_response(stream, target.target_slots.len())
         .map_err(|e| crate::io_err("pgwire_write", e))?;
@@ -236,7 +236,7 @@ fn handle_copy_from_stdin_inner(
                             });
                         }
                         if let Some(dl) = deadline
-                            && Instant::now() >= dl
+                            && crate::clock::now() >= dl
                         {
                             return Err(Error::QueryCancelled {
                                 kind: rizzdb_core::CancelKind::StatementTimeout,
@@ -345,7 +345,6 @@ impl<'a> CopyWireIter<'a> {
         }
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn check_cancelled(&self) -> Result<()> {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(Error::QueryCancelled {
@@ -360,7 +359,7 @@ impl<'a> CopyWireIter<'a> {
             });
         }
         if let Some(deadline) = self.deadline
-            && Instant::now() >= deadline
+            && crate::clock::now() >= deadline
         {
             return Err(Error::QueryCancelled {
                 kind: rizzdb_core::CancelKind::StatementTimeout,
@@ -372,7 +371,6 @@ impl<'a> CopyWireIter<'a> {
 
     /// Releases parser buffers and drains remaining COPY frames until `CopyDone` (`'c'`) or
     /// `CopyFail` (`'f'`). Returns `true` only if the wire stream reached a clean COPY terminator.
-    #[allow(clippy::disallowed_methods)]
     fn drain_until_done(&mut self) -> bool {
         self.parser.clear();
         if self.done_on_wire {
@@ -382,12 +380,12 @@ impl<'a> CopyWireIter<'a> {
         // sending `CopyDone`; let the caller close the connection immediately.
         if self.shutdown.load(Ordering::Acquire)
             || self.cancel_flag.load(Ordering::Acquire)
-            || self.deadline.is_some_and(|d| Instant::now() >= d)
+            || self.deadline.is_some_and(|d| crate::clock::now() >= d)
         {
             return false;
         }
         let max_drain = self.frame_timeout.min(Duration::from_secs(5));
-        let now = Instant::now();
+        let now = crate::clock::now();
         let drain_deadline = match self.deadline {
             Some(d) => d.min(now + max_drain),
             None => now + max_drain,
@@ -395,11 +393,11 @@ impl<'a> CopyWireIter<'a> {
         while !self.done_on_wire {
             if self.shutdown.load(Ordering::Acquire)
                 || self.cancel_flag.load(Ordering::Acquire)
-                || Instant::now() >= drain_deadline
+                || crate::clock::now() >= drain_deadline
             {
                 return false;
             }
-            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            let rem = drain_deadline.saturating_duration_since(crate::clock::now());
             match try_drain_message_poll(
                 self.stream,
                 self.shutdown,
@@ -424,7 +422,6 @@ impl<'a> CopyWireIter<'a> {
 impl Iterator for CopyWireIter<'_> {
     type Item = Result<Row>;
 
-    #[allow(clippy::disallowed_methods)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.emitted_error {
             return None;
@@ -450,7 +447,7 @@ impl Iterator for CopyWireIter<'_> {
                     }
                 }
             }
-            let wait_start = Instant::now();
+            let wait_start = crate::clock::now();
             loop {
                 if let Err(e) = self.check_cancelled() {
                     self.emitted_error = true;
@@ -458,14 +455,14 @@ impl Iterator for CopyWireIter<'_> {
                 }
                 let read_timeout = match self.deadline {
                     Some(d) => self.frame_timeout.min(
-                        d.saturating_duration_since(Instant::now())
+                        d.saturating_duration_since(crate::clock::now())
                             .max(Duration::from_millis(1)),
                     ),
                     None => self.frame_timeout,
                 };
                 let poll_deadline = Some(
                     (wait_start + self.frame_timeout)
-                        .min(Instant::now() + read_timeout.min(Duration::from_millis(250))),
+                        .min(crate::clock::now() + read_timeout.min(Duration::from_millis(250))),
                 );
                 match try_read_message_metered(
                     self.stream,

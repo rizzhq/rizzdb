@@ -95,7 +95,6 @@ impl PortalChannel {
         }
     }
 
-    #[allow(clippy::disallowed_methods)] // wall-clock deadline check at network boundary
     fn pull_next(
         &self,
         portal_slot: &crate::CancelSlot,
@@ -144,7 +143,7 @@ impl PortalChannel {
                 });
             }
             let wait_for = if let Some(dl) = deadline {
-                let now = Instant::now();
+                let now = crate::clock::now();
                 if now >= dl {
                     portal_slot.flag().store(true, Ordering::Release);
                     guard.closed = true;

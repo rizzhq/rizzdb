@@ -323,7 +323,6 @@ pub(crate) use decode::{decode_param, parse_startup_packet_body, read_cstr, read
 /// Reads the next startup packet, waiting via `poll_readable` and capping pre-auth payload
 /// allocation to [`MAX_STARTUP_MESSAGE_LEN`].
 // Network socket deadline sits outside the deterministic engine core (ADR-0011).
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn read_startup_packet(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
@@ -349,7 +348,6 @@ pub(crate) fn read_startup_packet(
 /// Reads `buf.len()` bytes using event-driven `poll_readable` so reads wake immediately on data,
 /// exact `deadline`, or shutdown without 100 ms busy-polling (`ADR-0110`).
 // Network socket deadline sits outside the deterministic engine core (ADR-0011).
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn read_exact_polling(
     stream: &mut ClientStream,
     buf: &mut [u8],
@@ -365,7 +363,7 @@ pub(crate) fn read_exact_polling(
             ));
         }
         if let Some(d) = deadline
-            && Instant::now() >= d
+            && crate::clock::now() >= d
         {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "read timeout"));
         }
@@ -412,7 +410,6 @@ pub(crate) fn read_exact_polling(
 /// (`<= READ_CHUNK_CAP`) so a peer advertising a large frame and disconnecting cannot trigger a
 /// giant upfront allocation, growth never overshoots `total_len`, and a concurrent budget breach
 /// drains remaining bytes cleanly.
-#[allow(clippy::disallowed_methods)]
 fn read_incremental_tracked_polling(
     stream: &mut ClientStream,
     total_len: usize,
@@ -504,7 +501,6 @@ pub(crate) struct WireFrame {
 
 /// Drains `total_len` bytes from `stream` into a fixed stack buffer without heap allocation so
 /// wire framing remains synchronized after rejecting an oversized/OOM message (`ADR-0111`).
-#[allow(clippy::disallowed_methods)]
 fn drain_exact_polling(
     stream: &mut ClientStream,
     mut remaining: usize,
@@ -526,7 +522,6 @@ fn drain_exact_polling(
 /// Returns `Ok(None)` when `idle_deadline` expires or a wake latch fires before any byte of the
 /// frame arrives. Once the tag byte arrives, the remaining header and body must complete before
 /// `body_timeout` and must not exceed `max_len` (`ADR-0110`).
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn try_read_message_poll(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
@@ -552,7 +547,6 @@ pub(crate) fn try_read_message_poll(
 
 /// Reads and discards a single regular frontend message `(tag, body)` into a fixed stack buffer
 /// without heap allocation, returning its message tag byte (`ADR-0111`).
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn try_drain_message_poll(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
@@ -584,7 +578,7 @@ pub(crate) fn try_drain_message_poll(
         }
         Err(e) => return Err(e),
     }
-    let body_deadline = Some(Instant::now() + body_timeout);
+    let body_deadline = Some(crate::clock::now() + body_timeout);
     let mut len_buf = [0u8; 4];
     read_exact_polling(stream, &mut len_buf, shutdown, body_deadline)?;
     let len = i32::from_be_bytes(len_buf);
@@ -602,7 +596,6 @@ pub(crate) fn try_drain_message_poll(
 /// Like [`try_read_message_poll`], but enforces the budget-scaled wire frame cap and reserves
 /// frame bytes from `session_pool` (and its backing `QueryMemoryPool`) so concurrent large frames
 /// cannot bypass the server memory budget (`ADR-0111`).
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn try_read_message_metered(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
@@ -635,7 +628,7 @@ pub(crate) fn try_read_message_metered(
         }
         Err(e) => return Err(e),
     }
-    let body_deadline = Some(Instant::now() + body_timeout);
+    let body_deadline = Some(crate::clock::now() + body_timeout);
     let mut len_buf = [0u8; 4];
     read_exact_polling(stream, &mut len_buf, shutdown, body_deadline)?;
     let len = i32::from_be_bytes(len_buf);

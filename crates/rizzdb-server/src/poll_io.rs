@@ -108,7 +108,6 @@ pub(crate) fn duration_to_timespec(d: Duration) -> Timespec {
 
 /// Waits until `sock` is readable (or writable when `want_write`), a wake latch fires, or
 /// `deadline` expires.
-#[allow(clippy::disallowed_methods)] // Wall-clock deadline at network I/O boundary (ADR-0011)
 pub(crate) fn poll_socket(
     sock: &TcpStream,
     wake_a: Option<&WakeLatch>,
@@ -130,7 +129,7 @@ pub(crate) fn poll_socket(
         loop {
             let timeout = match deadline {
                 Some(dl) => {
-                    let now = Instant::now();
+                    let now = crate::clock::now();
                     if now >= dl {
                         return Ok(PollOutcome::TimedOut);
                     }

@@ -13,8 +13,6 @@ use crate::wire::{
 
 use super::session::DEFAULT_FRAME_AND_WRITE_TIMEOUT;
 
-// Network auth deadline sits outside the deterministic engine core (ADR-0011).
-#[allow(clippy::disallowed_methods)]
 fn read_auth_message(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
@@ -25,7 +23,7 @@ fn read_auth_message(
             return Ok(None);
         }
         let remaining = if let Some(d) = deadline {
-            let now = Instant::now();
+            let now = crate::clock::now();
             if now >= d {
                 return Ok(None);
             }

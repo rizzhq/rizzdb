@@ -162,7 +162,6 @@ impl Drop for CounterGuard {
 
 /// Runs the single event-driven reactor thread until `runtime.is_shutting_down()`, then joins all
 /// spawned client and HTTP ops threads (`ADR-0110`).
-#[allow(clippy::disallowed_methods)] // OS reactor loop at server boundary (ADR-0011)
 pub(crate) fn run_reactor(
     pgwire_listener: TcpListener,
     metrics_listener: Option<TcpListener>,
@@ -191,7 +190,7 @@ pub(crate) fn run_reactor(
             workers.retain(|h| !h.is_finished());
         }
 
-        let now = Instant::now();
+        let now = crate::clock::now();
         // Reap timed-out pre-auth sockets before polling.
         pre_auth.retain(|c| now < c.deadline);
 
@@ -242,7 +241,7 @@ pub(crate) fn run_reactor(
                 if e == rustix::io::Errno::INTR {
                     continue;
                 }
-                thread::sleep(Duration::from_millis(5));
+                crate::clock::sleep(Duration::from_millis(5));
                 continue;
             }
 
@@ -303,7 +302,7 @@ pub(crate) fn run_reactor(
             );
             let dummy = vec![(); pre_auth.len()];
             let _ = dummy;
-            thread::sleep(Duration::from_millis(10));
+            crate::clock::sleep(Duration::from_millis(10));
         }
     }
 
@@ -361,7 +360,7 @@ fn accept_metrics_connections(
     }
 }
 
-#[allow(clippy::disallowed_methods, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn accept_pgwire_connections(
     listener: &TcpListener,
     pre_auth: &mut Vec<PreAuthConn>,
@@ -392,9 +391,9 @@ fn accept_pgwire_connections(
                     + runtime.metrics.pre_auth_active.load(Ordering::Acquire);
                 let fast_lane = draining || active_full || normal_count >= normal_cap;
                 let deadline = if fast_lane {
-                    Instant::now() + FAST_LANE_TIMEOUT
+                    crate::clock::deadline(FAST_LANE_TIMEOUT)
                 } else {
-                    Instant::now() + DEFAULT_AUTH_TIMEOUT
+                    crate::clock::deadline(DEFAULT_AUTH_TIMEOUT)
                 };
                 pre_auth.push(PreAuthConn::new(stream, deadline, fast_lane));
             }
@@ -408,7 +407,7 @@ fn accept_pgwire_connections(
                     .metrics
                     .accept_errors
                     .fetch_add(1, Ordering::Relaxed);
-                let now = Instant::now();
+                let now = crate::clock::now();
                 if last_err_log
                     .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(1))
                 {
@@ -659,7 +658,6 @@ fn spawn_tls_reject_or_cancel(
 
 /// Completes a TLS upgrade on a saturated/draining connection so TLS-wrapped `CancelRequest`
 /// packets still cancel running queries and `Startup` receives `57P01` or `53300`.
-#[allow(clippy::disallowed_methods)]
 fn handle_tls_reject_or_cancel(tcp: TcpStream, runtime: &ServerRuntime) {
     let _ = tcp.set_nonblocking(false);
     let _ = tcp.set_nodelay(true);
@@ -667,7 +665,7 @@ fn handle_tls_reject_or_cancel(tcp: TcpStream, runtime: &ServerRuntime) {
     let mut stream = wire::ClientStream::plain(tcp);
     stream.set_wake_latch(Arc::clone(&runtime.shutdown_wake));
     stream.set_write_control(Arc::clone(&runtime.shutdown), None, FAST_LANE_TIMEOUT);
-    let deadline = Some(Instant::now() + FAST_LANE_TIMEOUT);
+    let deadline = Some(crate::clock::deadline(FAST_LANE_TIMEOUT));
 
     #[cfg(feature = "tls")]
     if let Some(tls_cfg) = &runtime.tls_config {

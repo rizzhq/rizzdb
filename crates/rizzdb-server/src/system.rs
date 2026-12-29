@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Minimum auto-sized engine memory budget when effective RAM is at least 64 MiB.
 const MIN_AUTO_MEMORY_BUDGET: u64 = 32 * 1024 * 1024;
@@ -248,10 +248,9 @@ pub struct SystemTelemetry {
 
 impl SystemTelemetry {
     /// Creates a new telemetry collector for a running server instance.
-    #[allow(clippy::disallowed_methods)] // Server startup timestamp outside deterministic core (ADR-0011)
     #[must_use]
     pub fn new(limits: ResourceLimits, data_dir: Option<PathBuf>) -> Self {
-        let start_time_seconds = SystemTime::now()
+        let start_time_seconds = crate::clock::system_now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         Self {
@@ -373,7 +372,7 @@ impl SystemTelemetry {
 
     #[allow(clippy::disallowed_methods)] // TTL cache clock & OS directory walk outside deterministic core (ADR-0011)
     fn read_or_refresh_slow_stats(&self) -> (Option<u64>, Option<StorageSnapshot>) {
-        let now = Instant::now();
+        let now = crate::clock::now();
         {
             let guard = self
                 .slow_cache

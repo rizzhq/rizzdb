@@ -178,17 +178,11 @@ fn execute_simple_statement(
         if let ControlCommand::Copy(spec) = cmd {
             check_not_aborted(state, false)?;
             state.sql.ensure_implicit(is_multi)?;
-            #[allow(clippy::disallowed_methods)]
-            let stmt_deadline = state
-                .effective_statement_timeout()
-                .map(|d| Instant::now() + d);
+            let stmt_deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
             return run_copy_from_stdin(stream, state, &spec, stmt_deadline);
         }
         let res = execute_control(state, runtime, &cmd, &[], is_multi, is_multi)?;
-        #[allow(clippy::disallowed_methods)]
-        let deadline = state
-            .effective_statement_timeout()
-            .map(|d| Instant::now() + d);
+        let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
         return emit_portal_result_all(
             stream,
             &mut state.row_scratch,
@@ -205,10 +199,7 @@ fn execute_simple_statement(
         Some(pool) if pre_parse_bytes > 0 => Some(pool.reserve(pre_parse_bytes)?),
         _ => None,
     };
-    #[allow(clippy::disallowed_methods)]
-    let deadline = state
-        .effective_statement_timeout()
-        .map(|d| Instant::now() + d);
+    let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
     let prepared = rizzdb_query::prepare_sql_with(trimmed, &session_statement(state, deadline))?;
     let ast_extra_bytes = prepared
         .estimated_ast_bytes()
@@ -293,7 +284,6 @@ pub(super) fn check_described_shape(
     }
 }
 
-#[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stream_prepared_select(
     stream: &mut ClientStream,
@@ -310,9 +300,7 @@ pub(super) fn stream_prepared_select(
     // Mark the snapshot used BEFORE streaming row 0 so a subsequent lock-wait conflict in the same
     // transaction can never advance the snapshot past rows already sent to the client (ADR-0082).
     state.sql.mark_snapshot_used();
-    let deadline = state
-        .effective_statement_timeout()
-        .map(|d| Instant::now() + d);
+    let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let statement = session_statement(state, deadline);
     let _active_query = state.pressure.enter_query(
@@ -365,7 +353,6 @@ pub(super) fn stream_prepared_select(
         .map_err(|e| crate::io_err("pgwire_write", e))
 }
 
-#[allow(clippy::disallowed_methods)]
 pub(super) fn run_copy_from_stdin(
     stream: &mut ClientStream,
     state: &mut SessionState,
@@ -468,7 +455,6 @@ fn sql_result_keep_bytes(res: &SqlResult) -> usize {
     }
 }
 
-#[allow(clippy::disallowed_methods)] // wall-clock statement deadline at pgwire boundary
 pub(super) fn execute_prepared_sql(
     state: &mut SessionState,
     prepared: &PreparedSql,
@@ -556,7 +542,6 @@ pub(super) fn execute_prepared_sql(
 /// Checks user cancellation and statement timeout at a clean `DataRow` frame boundary so an
 /// actively reading client receives SQLSTATE `57014` (`ErrorResponse`) and keeps its connection
 /// usable instead of suffering a mid-frame socket close.
-#[allow(clippy::disallowed_methods)]
 pub(super) fn check_frame_cancel_or_timeout(
     cancel_flag: &AtomicBool,
     deadline: Option<Instant>,
@@ -570,7 +555,7 @@ pub(super) fn check_frame_cancel_or_timeout(
     }
     if row_idx & 63 == 0
         && let Some(dl) = deadline
-        && Instant::now() >= dl
+        && crate::clock::now() >= dl
     {
         return Err(Error::QueryCancelled {
             kind: rizzdb_core::CancelKind::StatementTimeout,

@@ -45,15 +45,12 @@ fn read_cstr_slice<'a>(body: &'a [u8], off: &mut usize) -> Result<&'a str> {
     Ok(s)
 }
 
-#[allow(clippy::disallowed_methods)] // Wall-clock statement_timeout at network boundary (ADR-0011)
 pub(super) fn handle_parse(
     state: &mut SessionState,
     body_buf: rizzdb_core::TrackedBuf,
     frame_slot: Option<SessionPoolSlot>,
 ) -> Result<()> {
-    let deadline = state
-        .effective_statement_timeout()
-        .map(|d| Instant::now() + d);
+    let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
     check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
 
     let max_prepared = state.session_pool.max_prepared_bytes_per_conn();
@@ -292,10 +289,7 @@ fn describe_bound_statement(
                     }
                 })
                 .collect();
-            #[allow(clippy::disallowed_methods)]
-            let deadline = state
-                .effective_statement_timeout()
-                .map(|d| Instant::now() + d);
+            let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
             let stmt_ctx = session_statement(state, deadline);
             let desc = if let Some(tx) = state.sql.txn() {
                 stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
@@ -406,11 +400,7 @@ fn describe_statement_with_params(
             }
         })
         .collect();
-    #[allow(clippy::disallowed_methods)]
-    // Wall-clock statement_timeout at network boundary (ADR-0011)
-    let deadline = state
-        .effective_statement_timeout()
-        .map(|d| Instant::now() + d);
+    let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
     check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
     let stmt_ctx = session_statement(state, deadline);
     let desc: PreparedDescription = if let Some(tx) = state.sql.txn() {
@@ -1054,10 +1044,7 @@ pub(super) fn handle_execute(
         }
     })?;
 
-    #[allow(clippy::disallowed_methods)]
-    let stmt_deadline = state
-        .effective_statement_timeout()
-        .map(|d| Instant::now() + d);
+    let stmt_deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
     if portal.executed.is_none() {
         let bypasses = match &portal.bound_stmt {
             BoundStatement::Empty => true,
