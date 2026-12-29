@@ -670,7 +670,7 @@ impl RunHandle {
     /// Chunks `cs` of group `g` (distinct), cached or read, fully checked and inserted, in the
     /// order asked: [`RunHandle::chunk`] for each, probing the cache once per chunk and reading
     /// missed chunks through greedily coalesced spans (up to [`COALESCE_SPAN`] bytes and
-    /// `4 * needed + 4096`) via [`rizzdb_log::VfsReadFile::read_many`]. Each chunk is counted
+    /// `4 * needed + 4096`) via `RunHandle::file_read_many_with`. Each chunk is counted
     /// once in `CacheStats::chunks_read`.
     ///
     /// # Errors
@@ -752,39 +752,48 @@ impl RunHandle {
                 .iter()
                 .map(|s| (s.start, (s.end - s.start) as usize))
                 .collect();
-            let buffers = self.file_read_many(&reqs)?;
-            for (span, bytes) in spans.into_iter().zip(buffers) {
+            let mut batch_err: Option<Error> = None;
+            self.file_read_many_with(&reqs, |span_idx, res| {
+                let span = &spans[span_idx];
+                let bytes = match res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        batch_err = Some(e);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                };
                 let want = (span.end - span.start) as usize;
                 if bytes.len() != want {
-                    return Err(self.corrupt_at(offset, "G1: chunks truncated".into()));
+                    batch_err = Some(self.corrupt_at(offset, "G1: chunks truncated".into()));
+                    return std::ops::ControlFlow::Break(());
                 }
-                if span.items.len() == 1 {
-                    let (i, _) = span.items[0];
-                    let chunk = Arc::new(self.check_chunk_with(
-                        g,
-                        cs[i],
-                        mode,
-                        bytes.into(),
-                        &index,
-                        &dir,
-                    )?);
-                    if fill_cache && let Some(cache) = &self.cache {
-                        cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
-                    }
-                    out[i] = Some(chunk);
-                } else {
-                    for (i, r) in span.items {
-                        let own: Arc<[u8]> = bytes
-                            [(r.start - span.start) as usize..(r.end - span.start) as usize]
-                            .into();
-                        let chunk =
-                            Arc::new(self.check_chunk_with(g, cs[i], mode, own, &index, &dir)?);
-                        if fill_cache && let Some(cache) = &self.cache {
-                            cache.insert_chunk(self.id(), offset, part_of(cs[i]), chunk.clone());
+                for (i, r) in &span.items {
+                    let own: Arc<[u8]> = bytes
+                        [(r.start - span.start) as usize..(r.end - span.start) as usize]
+                        .into();
+                    match self.check_chunk_with(g, cs[*i], mode, own, &index, &dir) {
+                        Ok(checked) => {
+                            let chunk = Arc::new(checked);
+                            if fill_cache && let Some(cache) = &self.cache {
+                                cache.insert_chunk(
+                                    self.id(),
+                                    offset,
+                                    part_of(cs[*i]),
+                                    chunk.clone(),
+                                );
+                            }
+                            out[*i] = Some(chunk);
                         }
-                        out[i] = Some(chunk);
+                        Err(e) => {
+                            batch_err = Some(e);
+                            return std::ops::ControlFlow::Break(());
+                        }
                     }
                 }
+                std::ops::ControlFlow::Continue(())
+            })?;
+            if let Some(e) = batch_err {
+                return Err(e);
             }
         }
         Ok(out
@@ -794,7 +803,7 @@ impl RunHandle {
     }
 
     /// Prefetches distinct `(group, chunk)` pairs of this column run in one greedily coalesced
-    /// [`RunHandle::file_read_many`] batch. Each distinct `(g, c)` is probed in the cache once
+    /// [`RunHandle::file_read_many_with`] batch. Each distinct `(g, c)` is probed in the cache once
     /// (counted in `CacheStats::chunks_read`), validated with [`RunHandle::check_chunk_with`],
     /// inserted on a miss when `fill_cache` is true, and returned in a map for immediate use
     /// without a second cache lookup.
@@ -860,20 +869,41 @@ impl RunHandle {
                 .iter()
                 .map(|s| (s.start, (s.end - s.start) as usize))
                 .collect();
-            let buffers = self.file_read_many(&reqs)?;
-            for (span, bytes) in spans.into_iter().zip(buffers) {
-                self.finish_coalesced_chunk_span(span, bytes, &index, &dir, fill_cache, &mut out)?;
+            let mut batch_err: Option<Error> = None;
+            self.file_read_many_with(&reqs, |span_idx, res| {
+                let bytes = match res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        batch_err = Some(e);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                };
+                if let Err(e) = self.finish_coalesced_chunk_span(
+                    &spans[span_idx],
+                    bytes,
+                    &index,
+                    &dir,
+                    fill_cache,
+                    &mut out,
+                ) {
+                    batch_err = Some(e);
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            })?;
+            if let Some(e) = batch_err {
+                return Err(e);
             }
         }
         Ok(out)
     }
 
     /// Validates, caches (when `fill_cache` is true), and inserts every `(group, chunk)` of a
-    /// coalesced span read into `out`.
+    /// coalesced span slice read directly from an `IoBatch` `WorkSlab` into `out`.
     fn finish_coalesced_chunk_span(
         &self,
-        span: CoalescedSpan<(usize, ChunkId)>,
-        bytes: Vec<u8>,
+        span: &CoalescedSpan<(usize, ChunkId)>,
+        bytes: &[u8],
         index: &Index,
         dir: &GroupDir,
         fill_cache: bool,
@@ -889,31 +919,21 @@ impl RunHandle {
             let g = span.items[0].0.0;
             return Err(self.corrupt_at(index.entry(g).offset, "G1: chunks truncated".into()));
         }
-        if span.items.len() == 1 {
-            let ((g, c), _) = span.items[0];
-            let chunk = Arc::new(self.check_chunk_with(g, c, mode, bytes.into(), index, dir)?);
+        for ((g, c), r) in &span.items {
+            let own: Arc<[u8]> =
+                bytes[(r.start - span.start) as usize..(r.end - span.start) as usize].into();
+            let chunk = Arc::new(self.check_chunk_with(*g, *c, mode, own, index, dir)?);
             if fill_cache && let Some(cache) = &self.cache {
-                let offset = index.entry(g).offset;
-                cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+                let offset = index.entry(*g).offset;
+                cache.insert_chunk(self.id(), offset, part_of(*c), chunk.clone());
             }
-            out.insert((g, c), chunk);
-        } else {
-            for ((g, c), r) in span.items {
-                let own: Arc<[u8]> =
-                    bytes[(r.start - span.start) as usize..(r.end - span.start) as usize].into();
-                let chunk = Arc::new(self.check_chunk_with(g, c, mode, own, index, dir)?);
-                if fill_cache && let Some(cache) = &self.cache {
-                    let offset = index.entry(g).offset;
-                    cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
-                }
-                out.insert((g, c), chunk);
-            }
+            out.insert((*g, *c), chunk);
         }
         Ok(())
     }
 
     /// Prefetches distinct `(group, chunk)` pairs across multiple column runs in one cross-file
-    /// [`RunHandle::file_read_many_files`] batch, coalescing adjacent misses within each run.
+    /// [`RunHandle::file_read_many_files_with`] batch, coalescing adjacent misses within each run.
     ///
     /// # Errors
     ///
@@ -1004,17 +1024,35 @@ impl RunHandle {
             run_meta.push((index, dir));
         }
         if !reqs.is_empty() {
-            let buffers = Self::file_read_many_files(&reqs)?;
-            for ((run_idx, span), bytes) in pending.into_iter().zip(buffers) {
+            let arb = per_run
+                .iter()
+                .find_map(|(run, _)| run.cache.as_ref().map(|c| c.slab_cache().arbitrator()));
+            let mut batch_err: Option<Error> = None;
+            Self::file_read_many_files_with(arb, &reqs, |req_idx, res| {
+                let (run_idx, ref span) = pending[req_idx];
+                let bytes = match res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        batch_err = Some(e);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                };
                 let (ref index, ref dir) = run_meta[run_idx];
-                per_run[run_idx].0.finish_coalesced_chunk_span(
+                if let Err(e) = per_run[run_idx].0.finish_coalesced_chunk_span(
                     span,
                     bytes,
                     index,
                     dir,
                     fill_cache,
                     &mut maps[run_idx],
-                )?;
+                ) {
+                    batch_err = Some(e);
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            })?;
+            if let Some(e) = batch_err {
+                return Err(e);
             }
         }
         Ok(per_run
@@ -1490,6 +1528,79 @@ impl RunHandle {
             .map_or(0, |cache| cache.scan_chunk_room())
     }
 
+    fn finish_decoded_block(
+        &self,
+        i: usize,
+        mut block: Block,
+        eager: bool,
+        index: &Index,
+        offset: u64,
+    ) -> Result<Block> {
+        let corrupt = |reason: String| self.corrupt_at(offset, reason);
+        if !matches!(
+            (&self.format, self.tree),
+            (BlockFormat::Columns(_), Tree::Rows)
+        ) && let Some(cache) = &self.cache
+        {
+            if eager && self.tree == Tree::Rows {
+                let puts = (0..block.len()).filter(|j| block.is_put(*j)).count();
+                cache
+                    .entry_values_counter()
+                    .fetch_add(puts as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            block.count_decodes_in(cache.entry_values_counter());
+        }
+        let last = block.len() - 1;
+        self.check_bounds_with(
+            index,
+            i,
+            (block.key(0), block.ts(0)),
+            (block.key(last), block.ts(last)),
+        )
+        .map_err(|r| corrupt(r.into()))?;
+        for j in 0..block.len() {
+            self.check_ts_range(block.ts(j))
+                .map_err(|r| corrupt(r.into()))?;
+        }
+        Ok(block)
+    }
+
+    pub(super) fn decode_block_slice(
+        &self,
+        i: usize,
+        bytes: &[u8],
+        eager: bool,
+        index: &Index,
+        dir: Option<&GroupDir>,
+    ) -> Result<Block> {
+        let offset = index.entry(i).offset;
+        let corrupt = |reason: String| self.corrupt_at(offset, reason);
+        let block = match (&self.format, self.tree) {
+            (BlockFormat::Columns(specs), Tree::Rows) => {
+                let meta = dir
+                    .and_then(|d| d.get(i))
+                    .ok_or_else(|| corrupt("a group beyond the directory".into()))?;
+                Block::decode_group(Arc::<[u8]>::from(bytes), specs, meta).map_err(corrupt)?
+            }
+            _ => match self.entries_format {
+                super::super::ENTRIES_DELTA_FORMAT => {
+                    Block::decode_v4_slice(bytes, self.tree).map_err(corrupt)?
+                }
+                super::super::ENTRIES_COMPRESSED_FORMAT => {
+                    Block::decode_v3_slice(bytes, self.tree, eager).map_err(corrupt)?
+                }
+                _ => {
+                    if eager {
+                        Block::decode_eager(bytes.to_vec(), self.tree).map_err(corrupt)?
+                    } else {
+                        Block::decode_owned(bytes.to_vec(), self.tree).map_err(corrupt)?
+                    }
+                }
+            },
+        };
+        self.finish_decoded_block(i, block, eager, index, offset)
+    }
+
     pub(super) fn decode_block_with(
         &self,
         i: usize,
@@ -1507,51 +1618,26 @@ impl RunHandle {
                     .ok_or_else(|| corrupt("a group beyond the directory".into()))?;
                 Block::decode_group(bytes.into(), specs, meta).map_err(corrupt)?
             }
-            _ => {
-                let mut block = match self.entries_format {
-                    super::super::ENTRIES_DELTA_FORMAT => {
-                        Block::decode_v4_owned(bytes, self.tree).map_err(corrupt)?
-                    }
-                    super::super::ENTRIES_COMPRESSED_FORMAT => {
-                        if eager {
-                            Block::decode_v3_eager(bytes, self.tree).map_err(corrupt)?
-                        } else {
-                            Block::decode_v3_owned(bytes, self.tree).map_err(corrupt)?
-                        }
-                    }
-                    _ => {
-                        if eager {
-                            Block::decode_eager(bytes, self.tree).map_err(corrupt)?
-                        } else {
-                            Block::decode_owned(bytes, self.tree).map_err(corrupt)?
-                        }
-                    }
-                };
-                if let Some(cache) = &self.cache {
-                    if eager && self.tree == Tree::Rows {
-                        // An eager decode decodes every put value now (counted as decodes).
-                        let puts = (0..block.len()).filter(|i| block.is_put(*i)).count();
-                        cache
-                            .entry_values_counter()
-                            .fetch_add(puts as u64, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    block.count_decodes_in(cache.entry_values_counter());
+            _ => match self.entries_format {
+                super::super::ENTRIES_DELTA_FORMAT => {
+                    Block::decode_v4_owned(bytes, self.tree).map_err(corrupt)?
                 }
-                block
-            }
+                super::super::ENTRIES_COMPRESSED_FORMAT => {
+                    if eager {
+                        Block::decode_v3_eager(bytes, self.tree).map_err(corrupt)?
+                    } else {
+                        Block::decode_v3_owned(bytes, self.tree).map_err(corrupt)?
+                    }
+                }
+                _ => {
+                    if eager {
+                        Block::decode_eager(bytes, self.tree).map_err(corrupt)?
+                    } else {
+                        Block::decode_owned(bytes, self.tree).map_err(corrupt)?
+                    }
+                }
+            },
         };
-        let last = block.len() - 1;
-        self.check_bounds_with(
-            index,
-            i,
-            (block.key(0), block.ts(0)),
-            (block.key(last), block.ts(last)),
-        )
-        .map_err(|r| corrupt(r.into()))?;
-        for j in 0..block.len() {
-            self.check_ts_range(block.ts(j))
-                .map_err(|r| corrupt(r.into()))?;
-        }
-        Ok(block)
+        self.finish_decoded_block(i, block, eager, index, offset)
     }
 }

@@ -1434,6 +1434,49 @@ fn slow_parallel_read_many_speeds_up_batched_cold_lookups_and_propagates_errors(
                     .collect()
             })
         }
+
+        fn supports_batch_reads(&self) -> bool {
+            self.parallel
+        }
+
+        fn read_batch_unordered(
+            &self,
+            slots: &mut [rizzdb_log::IoReadSlot<'_>],
+            on_complete: &mut rizzdb_log::IoBatchComplete<'_>,
+        ) -> Result<rizzdb_log::IoBatchSummary> {
+            self.read_many_calls.fetch_add(1, Ordering::Relaxed);
+            if !self.parallel || slots.len() < 2 {
+                return rizzdb_log::execute_sequential_batch(slots, on_complete);
+            }
+            let results: Vec<Result<usize>> = std::thread::scope(|s| {
+                let handles: Vec<_> = slots
+                    .iter_mut()
+                    .map(|slot| {
+                        let file = slot.file;
+                        let offset = slot.offset;
+                        let buf: &mut [u8] = slot.buf;
+                        s.spawn(move || file.read_into(offset, buf))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("batch reader thread"))
+                    .collect()
+            });
+            let mut summary = rizzdb_log::IoBatchSummary::default();
+            for (idx, (slot, res)) in slots.iter().zip(results).enumerate() {
+                summary.completed += 1;
+                let flow = match res {
+                    Ok(n) => on_complete(idx, Ok(&slot.buf[..n])),
+                    Err(e) => on_complete(idx, Err(e)),
+                };
+                if flow.is_break() {
+                    summary.cancelled = slots.len().saturating_sub(idx + 1);
+                    break;
+                }
+            }
+            Ok(summary)
+        }
     }
 
     impl Vfs for LatencyVfs {

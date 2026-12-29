@@ -39,11 +39,10 @@ const RING_ENTRIES: u32 = 128;
 const MAX_IN_FLIGHT: usize = 64;
 /// Bounded stack buffer size for two-phase CQE draining before invoking callbacks or resubmitting.
 const CQE_DRAIN_BATCH: usize = 64;
-/// Minimum single-read byte length that triggers `IOSQE_ASYNC` on buffered reads (PostgreSQL
-/// `method_io_uring.c` heuristic: parallelize page-cache copies on >= 32 KiB reads or deep waves).
+/// Minimum single-read byte length that triggers `IOSQE_ASYNC` on buffered reads so large
+/// page-cache copies parallelize across kernel workers without penalizing small `4–16 KiB`
+/// inline page-cache hits (`ADR-0123`).
 const ASYNC_SIZE_THRESHOLD: usize = 32 * 1024;
-/// Minimum remaining batch depth that triggers `IOSQE_ASYNC` on buffered reads.
-const ASYNC_DEPTH_THRESHOLD: usize = 4;
 
 /// High bit marking `IORING_OP_ASYNC_CANCEL` CQEs.
 const CANCEL_BIT: u64 = 1u64 << 63;
@@ -352,11 +351,7 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
     /// Pushes one read SQE for `slot_idx` using its cached `IoUringFileRef`.
     /// Returns `Ok(true)` if submitted into SQ, `Ok(false)` if this op must fall back to
     /// synchronous `read_into`, or `Err(errno)` on a fatal `io_uring_enter` failure.
-    fn push_read_sqe(
-        &mut self,
-        slot_idx: usize,
-        remaining_batch_ops: usize,
-    ) -> std::result::Result<bool, i32> {
+    fn push_read_sqe(&mut self, slot_idx: usize) -> std::result::Result<bool, i32> {
         let Some(fref) = self.slots[slot_idx].file_ref else {
             return Ok(false);
         };
@@ -396,8 +391,7 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
 
         let slot_gen = self.slots[slot_idx].slot_gen.wrapping_add(1);
         let ud = encode_ud(false, self.batch_gen, slot_gen, slot_idx);
-        let use_async =
-            remaining_batch_ops > ASYNC_DEPTH_THRESHOLD || chunk >= ASYNC_SIZE_THRESHOLD;
+        let use_async = chunk >= ASYNC_SIZE_THRESHOLD;
         let ptr = self.ops[op_idx].buf[filled..filled + chunk].as_mut_ptr();
 
         let mut entry = opcode::Read::new(types::Fd(fref.fd.as_raw_fd()), ptr, chunk as u32)
@@ -690,13 +684,11 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
         next_op: usize,
         on_complete: &mut IoBatchComplete<'_>,
     ) -> std::result::Result<ControlFlow<IoBatchSummary>, i32> {
-        let remaining_ops = self.ops.len().saturating_sub(next_op) + self.pending_reads;
         for slot_idx in 0..MAX_IN_FLIGHT {
             if !self.slots[slot_idx].needs_resubmit {
                 continue;
             }
-            if !self.push_read_sqe(slot_idx, remaining_ops)? && !self.slots[slot_idx].needs_resubmit
-            {
+            if !self.push_read_sqe(slot_idx)? && !self.slots[slot_idx].needs_resubmit {
                 let op_idx = self.slots[slot_idx].op_idx;
                 let filled = self.slots[slot_idx].filled;
                 self.slots[slot_idx].active = false;
@@ -752,8 +744,7 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
                 pending_user_data: POISON_USER_DATA,
                 file_ref: Some(fref),
             };
-            let rem = (total_ops - op_idx) + self.pending_reads;
-            if !self.push_read_sqe(slot_idx, rem)? && !self.slots[slot_idx].needs_resubmit {
+            if !self.push_read_sqe(slot_idx)? && !self.slots[slot_idx].needs_resubmit {
                 self.slots[slot_idx].active = false;
                 self.slots[slot_idx].file_ref = None;
                 if self.run_sync_op(op_idx, 0, on_complete).is_break() {

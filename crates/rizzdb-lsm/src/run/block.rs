@@ -165,6 +165,20 @@ impl Block {
         Self::decode_v3_mode(&bytes, tree, false)
     }
 
+    /// Decodes a Format-3 block directly from a borrowed slice (e.g. a [`rizzdb_core::WorkSlab`]
+    /// slice from `IoBatch`; `ADR-0123`) without allocating an intermediate `Vec<u8>`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Block::decode_v3_owned`] / [`Block::decode_v3_eager`].
+    pub fn decode_v3_slice(
+        bytes: &[u8],
+        tree: Tree,
+        eager: bool,
+    ) -> std::result::Result<Self, String> {
+        Self::decode_v3_mode(bytes, tree, eager)
+    }
+
     /// Decodes a Format-3 block eagerly (as [`Block::decode_eager`]). Total on arbitrary
     /// corrupted input.
     ///
@@ -182,12 +196,22 @@ impl Block {
     ///
     /// The rule that failed (CRC, truncation, LZ4 framing, delta/prefix framing, ordering).
     pub fn decode_v4_owned(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
+        Self::decode_v4_slice(&bytes, tree)
+    }
+
+    /// Decodes a Format-4 key or ordered-index block directly from a borrowed slice (e.g. a
+    /// [`rizzdb_core::WorkSlab`] slice from `IoBatch`; `ADR-0123`) without copying `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Block::decode_v4_owned`].
+    pub fn decode_v4_slice(bytes: &[u8], tree: Tree) -> std::result::Result<Self, String> {
         if !tree.is_key_form() {
             return Err("format 4 is only valid for key and ordered-index trees".to_owned());
         }
         let disk_len = bytes.len();
         let mut lz4_buf = Vec::new();
-        let (src, count) = unpack_v3_payload(&bytes, &mut lz4_buf)?;
+        let (src, count) = unpack_v3_payload(bytes, &mut lz4_buf)?;
         let mut pos = 0usize;
         let mut prev_prefix: Vec<u8> = Vec::new();
         let mut cur_prefix: Vec<u8> = Vec::new();

@@ -366,7 +366,7 @@ impl RunHandle {
     }
 
     /// Cross-run parallel batched prefix probe across multiple index runs in one level, loading
-    /// uncached blocks via `file_read_many_files`.
+    /// uncached blocks via `file_read_many_files_with`.
     ///
     /// # Errors
     ///
@@ -543,7 +543,7 @@ impl RunHandle {
     }
 
     /// Loads distinct entries-run `block_ids` in order: hits come straight from the cache, and
-    /// misses are read in one [`RunHandle::file_read_many`] call (decoded and optionally inserted
+    /// misses are read in one [`RunHandle::file_read_many_with`] call (decoded and optionally inserted
     /// into the cache when `fill_cache` is true, without double-probing).
     fn prefetch_entry_blocks(
         &self,
@@ -566,16 +566,37 @@ impl RunHandle {
         if !missed.is_empty() {
             let reqs: Vec<(u64, usize)> =
                 missed.iter().map(|&(_, _, off, len)| (off, len)).collect();
-            let buffers = self.file_read_many(&reqs)?;
-            for ((pos, b, offset, want), bytes) in missed.into_iter().zip(buffers) {
+            let mut batch_err: Option<rizzdb_core::Error> = None;
+            self.file_read_many_with(&reqs, |req_i, res| {
+                let (pos, b, offset, want) = missed[req_i];
+                let bytes = match res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        batch_err = Some(e);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                };
                 if bytes.len() != want {
-                    return Err(self.corrupt_at(offset, "block truncated".into()));
+                    batch_err = Some(self.corrupt_at(offset, "block truncated".into()));
+                    return std::ops::ControlFlow::Break(());
                 }
-                let block = Arc::new(self.decode_block_with(b, bytes, false, index, None)?);
-                if fill_cache && let Some(cache) = &self.cache {
-                    cache.insert(self.id(), offset, block.clone());
+                match self.decode_block_slice(b, bytes, false, index, None) {
+                    Ok(decoded) => {
+                        let block = Arc::new(decoded);
+                        if fill_cache && let Some(cache) = &self.cache {
+                            cache.insert(self.id(), offset, block.clone());
+                        }
+                        out[pos] = Some(block);
+                        std::ops::ControlFlow::Continue(())
+                    }
+                    Err(e) => {
+                        batch_err = Some(e);
+                        std::ops::ControlFlow::Break(())
+                    }
                 }
-                out[pos] = Some(block);
+            })?;
+            if let Some(e) = batch_err {
+                return Err(e);
             }
         }
         Ok(out
@@ -754,7 +775,7 @@ impl RunHandle {
 
     /// Visits planned `(run, index, hit_keys, blocks)` across multiple entries runs, loading
     /// uncached blocks in bounded cross-file waves of [`PARALLEL_BLOCK_WINDOW`] via
-    /// [`RunHandle::file_read_many_files`].
+    /// [`RunHandle::file_read_many_files_with`].
     #[allow(clippy::type_complexity)]
     fn for_each_multi_run_entry_block(
         plans: &[(
@@ -801,17 +822,41 @@ impl RunHandle {
                 }
             }
             if !reqs.is_empty() {
-                let buffers = Self::file_read_many_files(&reqs)?;
-                for ((pos, run_idx, b, offset, want), bytes) in missed.into_iter().zip(buffers) {
+                let arb = plans
+                    .iter()
+                    .find_map(|(run, ..)| run.cache.as_ref().map(|c| c.slab_cache().arbitrator()));
+                let mut batch_err: Option<rizzdb_core::Error> = None;
+                Self::file_read_many_files_with(arb, &reqs, |req_i, res| {
+                    let (pos, run_idx, b, offset, want) = missed[req_i];
                     let (run, ref index, _, _) = plans[run_idx];
+                    let bytes = match res {
+                        Ok(b) => b,
+                        Err(e) => {
+                            batch_err = Some(e);
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    };
                     if bytes.len() != want {
-                        return Err(run.corrupt_at(offset, "block truncated".into()));
+                        batch_err = Some(run.corrupt_at(offset, "block truncated".into()));
+                        return std::ops::ControlFlow::Break(());
                     }
-                    let block = Arc::new(run.decode_block_with(b, bytes, false, index, None)?);
-                    if fill_cache && let Some(cache) = &run.cache {
-                        cache.insert(run.id(), offset, block.clone());
+                    match run.decode_block_slice(b, bytes, false, index, None) {
+                        Ok(decoded) => {
+                            let block = Arc::new(decoded);
+                            if fill_cache && let Some(cache) = &run.cache {
+                                cache.insert(run.id(), offset, block.clone());
+                            }
+                            loaded[pos] = Some(block);
+                            std::ops::ControlFlow::Continue(())
+                        }
+                        Err(e) => {
+                            batch_err = Some(e);
+                            std::ops::ControlFlow::Break(())
+                        }
                     }
-                    loaded[pos] = Some(block);
+                })?;
+                if let Some(e) = batch_err {
+                    return Err(e);
                 }
             }
             for (&(run_idx, b, start, end), block) in window.iter().zip(&loaded) {

@@ -139,6 +139,144 @@ impl SegmentFile {
         })
     }
 
+    fn dispatch_batch<F>(
+        reqs: &[(&dyn VfsReadFile, u64, usize)],
+        mem: &Arc<MemoryManager>,
+        on_complete: F,
+    ) -> Result<rizzdb_log::IoBatchSummary>
+    where
+        F: FnMut(usize, Result<&[u8]>) -> std::ops::ControlFlow<()>,
+    {
+        const MAX_SEG_WORK_SLABS: usize = 4;
+        let arb = mem.arbitrator();
+        let slab_len = arb.slab_bytes().max(1);
+        let eligible_bytes = reqs
+            .iter()
+            .map(|&(_, _, len)| len)
+            .filter(|&len| len <= slab_len)
+            .fold(0usize, usize::saturating_add);
+        let want = if eligible_bytes == 0 {
+            0
+        } else {
+            eligible_bytes
+                .div_ceil(slab_len)
+                .clamp(1, MAX_SEG_WORK_SLABS)
+        };
+        let mut slabs = Vec::with_capacity(want.min(MAX_SEG_WORK_SLABS));
+        for _ in 0..want {
+            match arb.try_claim_work_slab() {
+                Ok(slab) => slabs.push(slab),
+                Err(_) => break,
+            }
+        }
+        // Any request that cannot fit into a claimed WorkSlab (either because no slab could be
+        // claimed or because `len > max_slab_len`) falls back to one sequential `read_at` buffer
+        // at a time inside `read_batch_into_slabs`; reserve the peak fallback buffer up front so
+        // `ADR-0113` stays enforced even under tight budgets.
+        let max_slab = slabs
+            .iter()
+            .map(rizzdb_core::WorkSlab::len)
+            .max()
+            .unwrap_or(0);
+        let fallback_peak = reqs
+            .iter()
+            .map(|&(_, _, len)| len)
+            .filter(|&len| len > max_slab)
+            .max()
+            .unwrap_or(0);
+        let _fallback_guard = if fallback_peak > 0 {
+            let class = if mem.share(MemoryClass::Cache) > 0 {
+                MemoryClass::Cache
+            } else {
+                MemoryClass::Query
+            };
+            Some(mem.reserve_hard(class, fallback_peak as u64)?)
+        } else {
+            None
+        };
+        rizzdb_log::read_batch_into_slabs(reqs, &mut slabs, on_complete)
+    }
+
+    /// Reads multiple `(offset, len)` ranges from this `.seg` file via closure-scoped `IoBatch`
+    /// over pre-reserved `WorkSlab`s (`ADR-0123`), delivering zero-copy `&[u8]` slices out of
+    /// order to `on_complete`.
+    pub(crate) fn read_many_into_slabs<F>(
+        &self,
+        ranges: &[(u64, usize)],
+        mem: &Arc<MemoryManager>,
+        on_complete: F,
+    ) -> Result<rizzdb_log::IoBatchSummary>
+    where
+        F: FnMut(usize, Result<&[u8]>) -> std::ops::ControlFlow<()>,
+    {
+        const STACK_REQ_CAP: usize = 64;
+        if ranges.is_empty() {
+            return Ok(rizzdb_log::IoBatchSummary::default());
+        }
+        let pooled_guard;
+        let file_ref: &dyn VfsReadFile = match self {
+            Self::Owned(f) => &**f,
+            Self::Pooled {
+                pool,
+                id,
+                len: file_len,
+            } => {
+                pooled_guard = pool.get(*id, FileKind::IndexSegment, *file_len)?;
+                &*pooled_guard
+            }
+        };
+        if ranges.len() <= STACK_REQ_CAP {
+            let mut stack_reqs = [(file_ref, 0u64, 0usize); STACK_REQ_CAP];
+            for (dst, &(off, len)) in stack_reqs.iter_mut().zip(ranges.iter()) {
+                *dst = (file_ref, off, len);
+            }
+            Self::dispatch_batch(&stack_reqs[..ranges.len()], mem, on_complete)
+        } else {
+            let reqs: Vec<(&dyn VfsReadFile, u64, usize)> = ranges
+                .iter()
+                .map(|&(off, len)| (file_ref, off, len))
+                .collect();
+            Self::dispatch_batch(&reqs, mem, on_complete)
+        }
+    }
+
+    /// Reads `(segment_file, offset, len)` spans across one or more `.seg` files via
+    /// closure-scoped `IoBatch` over pre-reserved `WorkSlab`s (`ADR-0123`).
+    #[allow(dead_code)]
+    pub(crate) fn read_many_files_into_slabs<F>(
+        requests: &[(&SegmentFile, u64, usize)],
+        mem: &Arc<MemoryManager>,
+        on_complete: F,
+    ) -> Result<rizzdb_log::IoBatchSummary>
+    where
+        F: FnMut(usize, Result<&[u8]>) -> std::ops::ControlFlow<()>,
+    {
+        if requests.is_empty() {
+            return Ok(rizzdb_log::IoBatchSummary::default());
+        }
+        // Pin pooled `Arc<dyn VfsReadFile>` handles for the full closure scope.
+        let mut pinned: Vec<Option<Arc<dyn VfsReadFile>>> = Vec::with_capacity(requests.len());
+        for &(seg, _, _) in requests {
+            match seg {
+                Self::Owned(_) => pinned.push(None),
+                Self::Pooled {
+                    pool,
+                    id,
+                    len: file_len,
+                } => pinned.push(Some(pool.get(*id, FileKind::IndexSegment, *file_len)?)),
+            }
+        }
+        let mut reqs: Vec<(&dyn VfsReadFile, u64, usize)> = Vec::with_capacity(requests.len());
+        for (idx, &(seg, off, len)) in requests.iter().enumerate() {
+            let file_ref: &dyn VfsReadFile = match seg {
+                Self::Owned(f) => &**f,
+                Self::Pooled { .. } => &**pinned[idx].as_ref().expect("pinned handle"),
+            };
+            reqs.push((file_ref, off, len));
+        }
+        Self::dispatch_batch(&reqs, mem, on_complete)
+    }
+
     pub(crate) fn close(self) {
         drop(self);
     }

@@ -1892,3 +1892,296 @@ fn segment_cache_contract_noop_and_counting() {
         "evict_all_of_file(10) must preserve FileId(20) entries"
     );
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // creates a temporary directory for StdVfs io_uring testing
+fn segment_prefetch_blocks_and_multi_file_batch_match_under_std_and_sim_faults() {
+    use crate::segment::SegmentDelta;
+    use crate::segment::cache::SegmentFile;
+    use crate::segment::json_bitmap::{
+        JsonBitmapDelta, JsonBitmapSegmentReader, JsonKey, JsonRowChange, JsonSegmentExpect,
+        PreparedJsonKeySet, flush_json_delta_to_segment,
+    };
+    use rizzdb_log::{SimBatchFaults, StdVfs};
+
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let run_on_vfs = |vfs: &dyn Vfs, label: &str| {
+        let (def, positions) = test_index_def();
+        let mut delta1 = BitmapDelta::empty(positions.len());
+        let mut delta2 = BitmapDelta::empty(positions.len());
+        // Insert enough distinct keys so multiple data blocks are emitted.
+        for row_seq in 1..=800u64 {
+            let key_i = Value::Int64(row_seq as i64);
+            let s = format!("k_{row_seq:04}_padding_for_multiple_blocks");
+            let key_s = Value::text(&s);
+            let target = if row_seq <= 400 {
+                &mut delta1
+            } else {
+                &mut delta2
+            };
+            target.apply_row_changes(
+                Timestamp::new(10),
+                &[BitmapRowChange {
+                    row_seq,
+                    old_codes: None,
+                    new_codes: Some(vec![key_i, key_s]),
+                }],
+            );
+        }
+        let ref1 = flush_delta_to_segment(
+            vfs,
+            FileId(501),
+            def.id,
+            def.table,
+            positions.clone(),
+            &delta1,
+            true,
+            Timestamp::new(1),
+            Timestamp::new(20),
+        )
+        .expect("flush bitmap seg 1");
+        let ref2 = flush_delta_to_segment(
+            vfs,
+            FileId(502),
+            def.id,
+            def.table,
+            positions.clone(),
+            &delta2,
+            true,
+            Timestamp::new(1),
+            Timestamp::new(20),
+        )
+        .expect("flush bitmap seg 2");
+
+        let expect = BitmapSegmentExpect { def, positions };
+        let cache: Arc<dyn SegmentCache> = Arc::new(CountingCache::default());
+        let r1 =
+            BitmapSegmentReader::open(vfs, &ref1, &expect, Arc::clone(&cache)).expect("open seg 1");
+        let r2 =
+            BitmapSegmentReader::open(vfs, &ref2, &expect, Arc::clone(&cache)).expect("open seg 2");
+
+        // Exercise BitmapSegmentReader::prefetch_blocks (cold miss batch, then warm cache hit).
+        let dir1: Vec<&_> = r1.blocks(1, Polarity::Add).iter().collect();
+        assert!(!dir1.is_empty(), "{label}: expected bitmap data blocks");
+        let prefetched = r1.prefetch_blocks(&dir1).expect("prefetch bitmap blocks");
+        assert_eq!(prefetched.len(), dir1.len());
+        for (entry, block) in dir1.iter().zip(prefetched.iter()) {
+            let direct = r1
+                .read_block_uncached(entry)
+                .expect("uncached bitmap block");
+            assert_eq!(
+                block.entries, direct.entries,
+                "{label}: bitmap block mismatch"
+            );
+        }
+        // Second call hits cache for every block.
+        let prefetched_warm = r1
+            .prefetch_blocks(&dir1)
+            .expect("warm prefetch bitmap blocks");
+        assert_eq!(prefetched_warm.len(), dir1.len());
+
+        // Exercise SegmentFile::read_many_files_into_slabs across both `.seg` files.
+        let sf1 = SegmentFile::Owned(
+            vfs.open_read(&file_name(ref1.file.id, FileKind::IndexSegment))
+                .expect("open sf1"),
+        );
+        let sf2 = SegmentFile::Owned(
+            vfs.open_read(&file_name(ref2.file.id, FileKind::IndexSegment))
+                .expect("open sf2"),
+        );
+        let len1 = ref1.file.len.min(64) as usize;
+        let len2 = ref2.file.len.min(64) as usize;
+        let exp1 = sf1.read_at(0, len1, &cache.memory()).expect("read sf1");
+        let exp2 = sf2.read_at(0, len2, &cache.memory()).expect("read sf2");
+        let mut got: [Option<Vec<u8>>; 2] = [None, None];
+        SegmentFile::read_many_files_into_slabs(
+            &[(&sf1, 0, len1), (&sf2, 0, len2)],
+            &cache.memory(),
+            |idx, res| {
+                got[idx] = Some(res.expect("multi-file seg batch").to_vec());
+                std::ops::ControlFlow::Continue(())
+            },
+        )
+        .expect("read_many_files_into_slabs");
+        assert_eq!(
+            got[0].as_deref(),
+            Some(&*exp1),
+            "{label}: sf1 batch mismatch"
+        );
+        assert_eq!(
+            got[1].as_deref(),
+            Some(&*exp2),
+            "{label}: sf2 batch mismatch"
+        );
+
+        // Exercise JsonBitmapSegmentReader::prefetch_blocks.
+        let mut jdelta = JsonBitmapDelta::empty();
+        for row_id in 1..=200u64 {
+            let mut ks = PreparedJsonKeySet::default();
+            let val = format!("val_{row_id:03}_padding_json_block");
+            ks.keys
+                .push(JsonKey::scalar(format!("p{row_id:03}"), Value::text(&val)));
+            jdelta.apply_row_change(
+                Timestamp::new(12),
+                &JsonRowChange {
+                    row_id,
+                    old: None,
+                    new: Some(ks),
+                },
+            );
+        }
+        let jref = flush_json_delta_to_segment(
+            vfs,
+            FileId(503),
+            IndexId::new(11),
+            TableId::new(1),
+            ColumnId::new(3),
+            &jdelta,
+            true,
+            Timestamp::new(1),
+            Timestamp::new(20),
+        )
+        .expect("flush json seg");
+        let jexpect = JsonSegmentExpect {
+            index: IndexId::new(11),
+            table: TableId::new(1),
+            column: ColumnId::new(3),
+            is_base: true,
+        };
+        let jr = JsonBitmapSegmentReader::open(vfs, &jref, &jexpect, Arc::clone(&cache))
+            .expect("open json seg");
+        let jdir: Vec<&_> = jr.blocks(Polarity::Add).iter().collect();
+        assert!(!jdir.is_empty(), "{label}: expected json bitmap blocks");
+        let jpref = jr.prefetch_blocks(&jdir).expect("prefetch json blocks");
+        for (entry, block) in jdir.iter().zip(jpref.iter()) {
+            let direct = jr.read_block_uncached(entry).expect("uncached json block");
+            assert_eq!(
+                block.entries, direct.entries,
+                "{label}: json block mismatch"
+            );
+        }
+        let _ = r2;
+    };
+
+    // 1. SimVfs with aggressive IoBatch faults (reorder + short read + transient retry).
+    let sim = SimVfs::new(0x5E6_BA7C);
+    sim.set_batch_faults(SimBatchFaults {
+        reorder: true,
+        short_read_prob: 0.45,
+        retry_prob: 0.35,
+    });
+    run_on_vfs(&sim, "SimVfs+SimBatchFaults");
+
+    // 2. Real StdVfs (exercises Linux io_uring when available).
+    let dir = std::env::temp_dir().join(format!(
+        "rizzdb_seg_iobatch_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create tempdir");
+    let _guard = DirGuard(dir.clone());
+    let std_vfs = StdVfs::new(&dir).expect("open StdVfs");
+    run_on_vfs(&std_vfs, "StdVfs");
+
+    // 3. Pooled `SegmentFile::Pooled` via `FilePool`, plus mid-batch CRC corruption under
+    //    `SimBatchFaults { reorder: true }` verifying error propagation and zero cache poisoning.
+    let sim2 = Arc::new(SimVfs::new(0xC0C0_A001));
+    sim2.set_batch_faults(SimBatchFaults {
+        reorder: true,
+        short_read_prob: 0.4,
+        retry_prob: 0.3,
+    });
+    let (def, positions) = test_index_def();
+    let mut delta = BitmapDelta::empty(positions.len());
+    for row_seq in 1..=500u64 {
+        let s = format!("pool_k_{row_seq:04}_padding_for_multiple_blocks");
+        delta.apply_row_changes(
+            Timestamp::new(10),
+            &[BitmapRowChange {
+                row_seq,
+                old_codes: None,
+                new_codes: Some(vec![Value::Int64(row_seq as i64), Value::text(&s)]),
+            }],
+        );
+    }
+    let seg_ref = flush_delta_to_segment(
+        sim2.as_ref(),
+        FileId(601),
+        def.id,
+        def.table,
+        positions.clone(),
+        &delta,
+        true,
+        Timestamp::new(1),
+        Timestamp::new(20),
+    )
+    .expect("flush pooled seg");
+    let pool = Arc::new(rizzdb_log::FilePool::new(
+        Arc::clone(&sim2) as Arc<dyn Vfs>,
+        4,
+    ));
+    let pooled_cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::with_file_pool(
+        rizzdb_core::MemoryManager::new(16 << 20),
+        Arc::clone(&pool),
+    ));
+    let expect = BitmapSegmentExpect { def, positions };
+    let pooled_reader =
+        BitmapSegmentReader::open(sim2.as_ref(), &seg_ref, &expect, Arc::clone(&pooled_cache))
+            .expect("open pooled seg");
+    let pdir: Vec<&_> = pooled_reader.blocks(1, Polarity::Add).iter().collect();
+    assert!(!pdir.is_empty());
+    let loaded = pooled_reader
+        .prefetch_blocks(&pdir)
+        .expect("pooled prefetch_blocks");
+    assert_eq!(loaded.len(), pdir.len());
+
+    // Corrupt one data block payload byte in SimVfs and ensure `prefetch_blocks` returns an error
+    // without inserting the corrupted block into cache.
+    let seg_name = file_name(seg_ref.file.id, FileKind::IndexSegment);
+    let victim = pdir[pdir.len() / 2];
+    {
+        let mut raw = sim2
+            .open_read(&seg_name)
+            .expect("open seg read")
+            .read_at(0, seg_ref.file.len as usize)
+            .expect("read seg bytes");
+        raw[victim.offset as usize] ^= 0xFF;
+        sim2.remove(&seg_name).expect("remove original seg");
+        let mut f = sim2.create(&seg_name).expect("recreate corrupted seg");
+        f.append(&raw).expect("write corrupted seg");
+        f.sync().expect("sync corrupted seg");
+    }
+
+    let fresh_cache = Arc::new(CountingCache::default());
+    let fresh_cache_dyn: Arc<dyn SegmentCache> = Arc::clone(&fresh_cache) as Arc<dyn SegmentCache>;
+    let corrupt_reader = BitmapSegmentReader::open(
+        sim2.as_ref(),
+        &seg_ref,
+        &expect,
+        Arc::clone(&fresh_cache_dyn),
+    )
+    .expect("open corrupt seg");
+    let cdir: Vec<&_> = corrupt_reader.blocks(1, Polarity::Add).iter().collect();
+    let err = corrupt_reader
+        .prefetch_blocks(&cdir)
+        .expect_err("corrupted block must fail prefetch_blocks");
+    assert!(
+        matches!(err, rizzdb_core::Error::CheckpointCorrupted { .. }),
+        "expected CheckpointCorrupted, got {err:?}"
+    );
+    assert!(
+        fresh_cache
+            .get_any(seg_ref.file.id, victim.offset, 0)
+            .is_none(),
+        "corrupted block must never be cached"
+    );
+}

@@ -915,39 +915,146 @@ impl RunHandle {
         }
     }
 
-    /// Reads every `(offset, len)` range of the run's file
-    /// ([`rizzdb_log::VfsReadFile::read_many`]), recording wall-clock `Phase::FileRead` and
-    /// exact read/byte counters on the calling thread.
-    pub(super) fn file_read_many(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+    /// Dispatches `(file, offset, len)` batch reads through closure-scoped `IoBatch` over up to 4
+    /// pre-reserved `WorkSlab`s (`ADR-0123`), avoiding heap allocations when `<= 64` requests fit
+    /// in a single slab and never claiming unused slabs when every request exceeds `slab_bytes`.
+    fn dispatch_batch_with_slabs<F>(
+        arb: Option<&Arc<rizzdb_core::MemoryArbitrator>>,
+        reqs: &[(&dyn rizzdb_log::VfsReadFile, u64, usize)],
+        on_complete: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, Result<&[u8]>) -> std::ops::ControlFlow<()>,
+    {
+        const MAX_BATCH_WORK_SLABS: usize = 4;
+        let want = match arb {
+            Some(a) => {
+                let slab_len = a.slab_bytes().max(1);
+                let eligible_bytes = reqs
+                    .iter()
+                    .map(|&(_, _, len)| len)
+                    .filter(|&len| len <= slab_len)
+                    .fold(0usize, usize::saturating_add);
+                if eligible_bytes == 0 {
+                    0
+                } else {
+                    eligible_bytes
+                        .div_ceil(slab_len)
+                        .clamp(1, MAX_BATCH_WORK_SLABS)
+                }
+            }
+            None => 0,
+        };
+        if want == 0 {
+            let _ = rizzdb_log::read_batch_into_slabs(reqs, &mut [], on_complete)?;
+            return Ok(());
+        }
+        let arb = arb.expect("want > 0 implies arbitrator");
+        if want == 1 {
+            if let Ok(mut single) = arb.try_claim_work_slab() {
+                let _ = rizzdb_log::read_batch_into_slabs(
+                    reqs,
+                    std::slice::from_mut(&mut single),
+                    on_complete,
+                )?;
+                return Ok(());
+            }
+            let _ = rizzdb_log::read_batch_into_slabs(reqs, &mut [], on_complete)?;
+            return Ok(());
+        }
+        let mut slabs = Vec::with_capacity(want.min(MAX_BATCH_WORK_SLABS));
+        for _ in 0..want {
+            match arb.try_claim_work_slab() {
+                Ok(slab) => slabs.push(slab),
+                Err(_) => break,
+            }
+        }
+        let _ = rizzdb_log::read_batch_into_slabs(reqs, &mut slabs, on_complete)?;
+        Ok(())
+    }
+
+    /// Reads every `(offset, len)` range of the run's file through closure-scoped `IoBatch` over
+    /// pre-reserved `WorkSlab`s (`ADR-0123`), delivering slices out of order to `on_complete`
+    /// without per-read `Vec<u8>` allocations.
+    pub(super) fn file_read_many_with<F>(
+        &self,
+        ranges: &[(u64, usize)],
+        on_complete: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, Result<&[u8]>) -> std::ops::ControlFlow<()>,
+    {
+        const STACK_REQ_CAP: usize = 64;
         if ranges.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         use rizzdb_core::profile::{self, Counter, Phase};
         let _t = profile::timer(Phase::FileRead);
         profile::count(Counter::FileReads, ranges.len() as u64);
-        let bytes: u64 = ranges.iter().map(|&(_, len)| len as u64).sum();
-        profile::count(Counter::FileReadBytes, bytes);
-        match &self.file {
-            RunFile::Own(f) => f.read_many(ranges),
-            RunFile::Shared(files) => files.get(self.id(), self.run.file.len)?.read_many(ranges),
+        let total_bytes: usize = ranges
+            .iter()
+            .map(|&(_, len)| len)
+            .fold(0usize, usize::saturating_add);
+        profile::count(Counter::FileReadBytes, total_bytes as u64);
+
+        let file = self.read_file()?;
+        let file_ref: &dyn rizzdb_log::VfsReadFile = &*file;
+        let arb = self.cache.as_ref().map(|c| c.slab_cache().arbitrator());
+        if ranges.len() <= STACK_REQ_CAP {
+            let mut stack_reqs = [(file_ref, 0u64, 0usize); STACK_REQ_CAP];
+            for (dst, &(off, len)) in stack_reqs.iter_mut().zip(ranges.iter()) {
+                *dst = (file_ref, off, len);
+            }
+            Self::dispatch_batch_with_slabs(arb, &stack_reqs[..ranges.len()], on_complete)
+        } else {
+            let mut req_buf: Vec<(&dyn rizzdb_log::VfsReadFile, u64, usize)> =
+                Vec::with_capacity(ranges.len());
+            for &(off, len) in ranges {
+                req_buf.push((file_ref, off, len));
+            }
+            Self::dispatch_batch_with_slabs(arb, &req_buf, on_complete)
         }
     }
 
-    /// Reads every `(file, offset, len)` span across one or more run files
-    /// ([`rizzdb_log::VfsReadFile::read_many_files`]), recording wall-clock `Phase::FileRead` and
-    /// exact read/byte counters on the calling thread.
-    pub(super) fn file_read_many_files(
+    /// Reads every `(file, offset, len)` span across one or more run files through closure-scoped
+    /// `IoBatch` over pre-reserved `WorkSlab`s (`ADR-0123`), delivering slices out of order to
+    /// `on_complete` without per-read `Vec<u8>` allocations.
+    pub(super) fn file_read_many_files_with<F>(
+        arb: Option<&Arc<rizzdb_core::MemoryArbitrator>>,
         requests: &[(Arc<dyn rizzdb_log::VfsReadFile>, u64, usize)],
-    ) -> Result<Vec<Vec<u8>>> {
+        on_complete: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, Result<&[u8]>) -> std::ops::ControlFlow<()>,
+    {
+        const STACK_REQ_CAP: usize = 64;
         if requests.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         use rizzdb_core::profile::{self, Counter, Phase};
         let _t = profile::timer(Phase::FileRead);
         profile::count(Counter::FileReads, requests.len() as u64);
-        let bytes: u64 = requests.iter().map(|&(_, _, len)| len as u64).sum();
-        profile::count(Counter::FileReadBytes, bytes);
-        requests[0].0.read_many_files(requests)
+        let total_bytes: usize = requests
+            .iter()
+            .map(|&(_, _, len)| len)
+            .fold(0usize, usize::saturating_add);
+        profile::count(Counter::FileReadBytes, total_bytes as u64);
+
+        if requests.len() <= STACK_REQ_CAP {
+            let first_ref: &dyn rizzdb_log::VfsReadFile = &*requests[0].0;
+            let mut stack_reqs = [(first_ref, 0u64, 0usize); STACK_REQ_CAP];
+            for (dst, (file, off, len)) in stack_reqs.iter_mut().zip(requests.iter()) {
+                *dst = (&**file, *off, *len);
+            }
+            Self::dispatch_batch_with_slabs(arb, &stack_reqs[..requests.len()], on_complete)
+        } else {
+            let mut req_buf: Vec<(&dyn rizzdb_log::VfsReadFile, u64, usize)> =
+                Vec::with_capacity(requests.len());
+            for (file, off, len) in requests {
+                req_buf.push((&**file, *off, *len));
+            }
+            Self::dispatch_batch_with_slabs(arb, &req_buf, on_complete)
+        }
     }
 
     /// A read-ahead hint for `len` bytes at `offset` of the run's file

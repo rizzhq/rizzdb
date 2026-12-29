@@ -533,6 +533,35 @@ impl JsonBitmapSegmentReader {
         )
     }
 
+    /// Loads multiple JSON bitmap `.seg` blocks through [`SegmentCache`], batch-reading all
+    /// misses in one closure-scoped `IoBatch` over `WorkSlab`s (`ADR-0123`).
+    pub fn prefetch_blocks(
+        &self,
+        entries: &[&JsonBlockDirEntry],
+    ) -> Result<Vec<Arc<JsonBitmapBlock>>> {
+        let file = self
+            .file
+            .as_ref()
+            .expect("reader handle open while referenced");
+        super::super::container::prefetch_key_blocks(
+            file,
+            &*self.cache,
+            self.file_ref.id,
+            &self.file_name,
+            entries,
+            |e| super::super::container::KeyBlockMeta {
+                offset: e.offset,
+                len: e.len,
+                entry_count: e.entry_count,
+                first_key: &e.first_key,
+                last_key: &e.last_key,
+                row_sum: e.row_sum,
+            },
+            |r| get_json_key(&self.file_name, r),
+            JsonKey::heap_bytes,
+        )
+    }
+
     /// Point lookup of `key` in `polarity`, fetching at most one block via `BlockCache`.
     pub fn get_key(&self, polarity: Polarity, key: &JsonKey) -> Result<Option<Candidates>> {
         lookup_key_in_dir(
@@ -545,7 +574,7 @@ impl JsonBitmapSegmentReader {
     }
 
     /// Point lookup of `(overflow_key, scalar_key)` for one path, reading a shared data block from
-    /// `BlockCache` at most once.
+    /// `BlockCache` at most once and batch-reading distinct blocks via `IoBatch`.
     pub fn get_path_overflow_and_key(
         &self,
         polarity: Polarity,
@@ -561,6 +590,40 @@ impl JsonBitmapSegmentReader {
             (Some(oe), Some(_)) if ov_idx == key_idx => {
                 let block = self.read_block(oe)?;
                 Ok((block.get(ov_key).cloned(), block.get(key).cloned()))
+            }
+            (Some(oe), Some(ke)) => {
+                let file = self
+                    .file
+                    .as_ref()
+                    .expect("reader handle open while referenced");
+                let mut ov = None;
+                let mut val = None;
+                super::super::container::for_each_key_block(
+                    file,
+                    &*self.cache,
+                    self.file_ref.id,
+                    &self.file_name,
+                    &[oe, ke],
+                    |e| super::super::container::KeyBlockMeta {
+                        offset: e.offset,
+                        len: e.len,
+                        entry_count: e.entry_count,
+                        first_key: &e.first_key,
+                        last_key: &e.last_key,
+                        row_sum: e.row_sum,
+                    },
+                    |r| get_json_key(&self.file_name, r),
+                    JsonKey::heap_bytes,
+                    |pos, block| {
+                        if pos == 0 {
+                            ov = block.get(ov_key).cloned();
+                        } else {
+                            val = block.get(key).cloned();
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok((ov, val))
             }
             (oe, ke) => {
                 let ov = match oe {

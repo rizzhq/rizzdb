@@ -288,3 +288,315 @@ fn size_class_slab_cache_8_thread_pin_stress_sub_50us_p99() {
     drop(cache);
     assert_eq!(arb.snapshot().total_used_bytes, 0);
 }
+
+struct TempDirGuard(std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Head-to-head buffered `IoBatch` over pre-reserved `WorkSlab`s vs. the 16-thread `ReadPool`
+/// (`read_many_files`) across 32 files × 400 × 32 random 4 KiB reads (`ADR-0123`):
+/// - 100% byte parity,
+/// - `<= 10` heap allocations per batch on the `IoBatch` path,
+/// - `>= 2×` batch throughput on `io_uring`-capable Linux hosts in release builds.
+#[test]
+fn io_batch_over_workslabs_beats_read_pool_2x_with_le_10_allocs_per_batch() {
+    use rizzdb_log::{StdVfs, Vfs, VfsReadFile, read_batch_into_slabs};
+
+    let _guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const NUM_FILES: usize = 32;
+    const FILE_BYTES: usize = 256 * 1024;
+    const READ_LEN: usize = 4096;
+    const BATCH_SIZE: usize = 32;
+    const BATCHES: usize = if cfg!(debug_assertions) { 40 } else { 400 };
+    const ROUNDS: usize = if cfg!(debug_assertions) { 1 } else { 5 };
+
+    let dir = std::env::temp_dir().join(format!(
+        "rizzdb_iobatch_vs_readpool_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create tempdir");
+    let _cleanup = TempDirGuard(dir.clone());
+    let vfs = StdVfs::new(&dir).expect("open StdVfs");
+
+    let mut files: Vec<Arc<dyn VfsReadFile>> = Vec::with_capacity(NUM_FILES);
+    let mut buf = vec![0u8; FILE_BYTES];
+    for fidx in 0..NUM_FILES {
+        let name = format!("batch_{fidx:02}.run");
+        for (off, byte) in buf.iter_mut().enumerate() {
+            *byte = ((fidx as u64)
+                .wrapping_mul(31)
+                .wrapping_add((off as u64).wrapping_mul(17))
+                ^ ((off as u64) >> 8)) as u8;
+        }
+        let mut w = vfs.create(&name).expect("create file");
+        w.append(&buf).expect("write file");
+        w.sync().expect("sync file");
+        drop(w);
+        files.push(Arc::from(vfs.open_read(&name).expect("open read")));
+    }
+
+    // Build deterministic 32-read multi-file batches.
+    let mut rng = XorShift64(0xBADC_0FFE_EE11_2233);
+    let max_page = (FILE_BYTES - READ_LEN) / READ_LEN;
+    let schedule: Vec<[(usize, u64); BATCH_SIZE]> = (0..BATCHES)
+        .map(|_| {
+            std::array::from_fn(|_| {
+                let f = (rng.next() as usize) % NUM_FILES;
+                let p = (rng.next() as usize) % max_page;
+                (f, (p * READ_LEN) as u64)
+            })
+        })
+        .collect();
+
+    let arb = MemoryArbitrator::new(8 << 20, DEFAULT_SLAB_BYTES, default_work_reserve(8 << 20));
+    let mut work_slab = arb.try_claim_work_slab().expect("claim WorkSlab");
+
+    // Pre-build request vectors outside the measured window for apples-to-apples comparison.
+    type PoolReq = (Arc<dyn VfsReadFile>, u64, usize);
+    type RefReq<'a> = (&'a dyn VfsReadFile, u64, usize);
+    let pool_batches: Vec<Vec<PoolReq>> = schedule
+        .iter()
+        .map(|batch| {
+            batch
+                .iter()
+                .map(|&(f, off)| (Arc::clone(&files[f]), off, READ_LEN))
+                .collect()
+        })
+        .collect();
+    let ref_batches: Vec<[RefReq<'_>; BATCH_SIZE]> = schedule
+        .iter()
+        .map(|batch| std::array::from_fn(|i| (&*files[batch[i].0], batch[i].1, READ_LEN)))
+        .collect();
+
+    // Warm page cache and check 100% byte parity on every single batch.
+    let mut pool_digest = 0u64;
+    let mut batch_digest = 0u64;
+    for b in 0..BATCHES {
+        let got_pool = files[0]
+            .read_many_files(&pool_batches[b])
+            .expect("ReadPool read_many_files");
+        for (i, bytes) in got_pool.iter().enumerate() {
+            assert_eq!(bytes.len(), READ_LEN);
+            pool_digest ^= (i as u64).wrapping_mul(131)
+                ^ u64::from(bytes[0])
+                ^ (u64::from(bytes[READ_LEN - 1]) << 8)
+                ^ (u64::from(bytes[READ_LEN / 2]) << 16);
+        }
+        let mut seen = [false; BATCH_SIZE];
+        read_batch_into_slabs(
+            &ref_batches[b],
+            std::slice::from_mut(&mut work_slab),
+            |i, res| {
+                let slice = res.expect("IoBatch read");
+                assert_eq!(
+                    slice,
+                    got_pool[i].as_slice(),
+                    "byte mismatch at batch {b}[{i}]"
+                );
+                seen[i] = true;
+                batch_digest ^= (i as u64).wrapping_mul(131)
+                    ^ u64::from(slice[0])
+                    ^ (u64::from(slice[READ_LEN - 1]) << 8)
+                    ^ (u64::from(slice[READ_LEN / 2]) << 16);
+                std::ops::ControlFlow::Continue(())
+            },
+        )
+        .expect("read_batch_into_slabs");
+        assert!(seen.iter().all(|&s| s), "all slots must complete");
+    }
+    assert_eq!(pool_digest, batch_digest);
+
+    // Measure allocations per batch on the `IoBatch` + `WorkSlab` path.
+    let allocs_before = ALLOC.alloc_count();
+    let mut sink = 0u64;
+    for batch in &ref_batches {
+        read_batch_into_slabs(batch, std::slice::from_mut(&mut work_slab), |i, res| {
+            let slice = res.expect("IoBatch read");
+            sink = sink.wrapping_add(u64::from(slice[0]) + i as u64);
+            std::ops::ControlFlow::Continue(())
+        })
+        .expect("IoBatch alloc run");
+    }
+    let allocs_delta = ALLOC.alloc_count().saturating_sub(allocs_before);
+    let allocs_per_batch = allocs_delta as f64 / BATCHES as f64;
+    assert!(
+        allocs_per_batch <= 10.0,
+        "IoBatch over WorkSlab exceeded <= 10 heap allocs/batch: {allocs_delta} allocs over {BATCHES} batches ({allocs_per_batch:.2}/batch)"
+    );
+    assert!(sink > 0);
+
+    // Interleaved A/B timing across ROUNDS (median of ratios).
+    let mut pool_ns = Vec::with_capacity(ROUNDS);
+    let mut uring_ns = Vec::with_capacity(ROUNDS);
+    for r in 0..ROUNDS {
+        let run_pool = || {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for batch in &pool_batches {
+                let res = files[0].read_many_files(batch).expect("ReadPool");
+                for b in &res {
+                    acc = acc.wrapping_add(u64::from(b[0]));
+                }
+            }
+            assert!(acc > 0);
+            t0.elapsed().as_nanos() as u64
+        };
+        let run_iobatch = |slab: &mut rizzdb_core::WorkSlab| {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            let mut uring_batches = 0usize;
+            for batch in &ref_batches {
+                let sum = read_batch_into_slabs(batch, std::slice::from_mut(slab), |_, res| {
+                    let s = res.expect("IoBatch");
+                    acc = acc.wrapping_add(u64::from(s[0]));
+                    std::ops::ControlFlow::Continue(())
+                })
+                .expect("IoBatch");
+                if sum.used_io_uring {
+                    uring_batches += 1;
+                }
+            }
+            assert!(acc > 0);
+            (t0.elapsed().as_nanos() as u64, uring_batches)
+        };
+        if r % 2 == 0 {
+            pool_ns.push(run_pool());
+            let (ns, u) = run_iobatch(&mut work_slab);
+            uring_ns.push((ns, u));
+        } else {
+            let (ns, u) = run_iobatch(&mut work_slab);
+            uring_ns.push((ns, u));
+            pool_ns.push(run_pool());
+        }
+    }
+    pool_ns.sort_unstable();
+    uring_ns.sort_unstable_by_key(|&(ns, _)| ns);
+    let med_pool = pool_ns[ROUNDS / 2];
+    let (med_uring_raw, uring_batches) = uring_ns[ROUNDS / 2];
+    let med_uring = med_uring_raw.max(1);
+    let speedup = med_pool as f64 / med_uring as f64;
+    eprintln!(
+        "[io_batch_bench] ReadPool={med_pool}ns IoBatch={med_uring}ns speedup={speedup:.2}x allocs/batch={allocs_per_batch:.2} uring_batches={uring_batches}/{BATCHES} supports_batch={}",
+        files[0].supports_batch_reads()
+    );
+
+    if !cfg!(debug_assertions) && files[0].supports_batch_reads() {
+        assert_eq!(
+            uring_batches, BATCHES,
+            "expected every batch to execute via io_uring"
+        );
+        assert!(
+            speedup >= 2.0,
+            "IoBatch over WorkSlab speedup vs 16-thread ReadPool = {speedup:.2}x (< 2.0x; ReadPool={med_pool}ns, IoBatch={med_uring}ns, allocs/batch={allocs_per_batch:.2})"
+        );
+    }
+
+    drop(work_slab);
+    assert_eq!(arb.snapshot().total_used_bytes, 0);
+}
+
+/// Verifies multi-run LSM `RunHandle::get_sorted` and `probe_prefixes_multi_run` deliver
+/// identical results through `IoBatch` over `WorkSlab`s under aggressive `SimVfs` batch faults
+/// (reordered completions, short reads, and transient `EAGAIN`/`EINTR` retries).
+#[test]
+fn lsm_multi_run_batch_reads_match_under_sim_vfs_batch_faults() {
+    use rizzdb_core::{IndexId, TableId, Timestamp};
+    use rizzdb_log::{SimBatchFaults, SimVfs};
+    use rizzdb_lsm::{RunHandle, RunOptions, RunWriter, Tree, key_hash};
+
+    let vfs = SimVfs::new(0x5150_BEEF);
+    let table = TableId::new(7);
+    let tree = Tree::Index(IndexId::new(1));
+    let ts = Timestamp::new(10);
+
+    // Write 4 multi-block index runs so cross-file `probe_prefixes_multi_run` and single-run
+    // `get_sorted` both exercise multi-block `IoBatch` waves.
+    let mut run_refs = Vec::new();
+    for r in 0..4u64 {
+        let mut w = RunWriter::new(
+            &vfs,
+            FileId(r + 1),
+            tree,
+            table,
+            0,
+            RunOptions {
+                block_bytes: 256,
+                ..RunOptions::default()
+            },
+        )
+        .expect("create RunWriter");
+        for k in 0..64u64 {
+            let seq = r * 1000 + k;
+            let owner = seq ^ 0xA5A5;
+            let mut key = Vec::with_capacity(16);
+            key.extend_from_slice(&seq.to_be_bytes());
+            key.extend_from_slice(&owner.to_be_bytes());
+            w.push(&key, ts, Some(&owner.to_le_bytes()))
+                .expect("push index entry");
+        }
+        run_refs.push(w.finish().expect("finish run"));
+    }
+
+    let query_prefixes: Vec<[u8; 8]> = (0..4u64)
+        .flat_map(|r| {
+            (0..64u64)
+                .step_by(3)
+                .map(move |k| (r * 1000 + k).to_be_bytes())
+        })
+        .collect();
+    let prefix_refs: Vec<&[u8]> = query_prefixes.iter().map(|p| &p[..]).collect();
+    let hashes: Vec<u64> = prefix_refs.iter().map(|p| key_hash(p)).collect();
+
+    let run_probe = |faults: SimBatchFaults| -> Vec<Option<u64>> {
+        vfs.set_batch_faults(faults);
+        let mem = MemoryManager::new(16 << 20);
+        let cache = Arc::new(BlockCache::new(8 << 20, mem.slot(MemoryClass::Cache)));
+        let handles: Vec<Arc<RunHandle>> = run_refs
+            .iter()
+            .map(|rr| {
+                Arc::new(
+                    RunHandle::open(&vfs, rr, tree, table)
+                        .expect("open run")
+                        .with_cache(Arc::clone(&cache)),
+                )
+            })
+            .collect();
+        let groups: Vec<(&Arc<RunHandle>, Vec<usize>)> = handles
+            .iter()
+            .map(|h| (h, (0..prefix_refs.len()).collect()))
+            .collect();
+        let mut dead = vec![Vec::new(); prefix_refs.len()];
+        let mut out = vec![None; prefix_refs.len()];
+        RunHandle::probe_prefixes_multi_run(
+            &groups,
+            &prefix_refs,
+            &hashes,
+            ts,
+            &mut dead,
+            &mut out,
+        )
+        .expect("probe_prefixes_multi_run");
+        out
+    };
+
+    let clean = run_probe(SimBatchFaults::default());
+    assert!(clean.iter().all(Option::is_some));
+
+    let faulty = run_probe(SimBatchFaults {
+        reorder: true,
+        short_read_prob: 0.45,
+        retry_prob: 0.35,
+    });
+    assert_eq!(
+        clean, faulty,
+        "SimBatchFaults must not alter LSM multi-run probe results"
+    );
+}

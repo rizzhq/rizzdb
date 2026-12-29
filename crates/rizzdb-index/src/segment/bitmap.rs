@@ -997,6 +997,36 @@ impl BitmapSegmentReader {
         )
     }
 
+    fn key_block_meta(e: &BlockIndexEntry) -> super::container::KeyBlockMeta<'_, Value> {
+        super::container::KeyBlockMeta {
+            offset: e.offset,
+            len: e.len,
+            entry_count: e.entry_count,
+            first_key: &e.first_value,
+            last_key: &e.last_value,
+            row_sum: e.row_sum,
+        }
+    }
+
+    /// Loads multiple bitmap `.seg` blocks through `SegmentCache`, batch-reading all cache misses
+    /// in one closure-scoped `IoBatch` over `WorkSlab`s (`ADR-0123`).
+    pub fn prefetch_blocks(&self, entries: &[&BlockIndexEntry]) -> Result<Vec<Arc<BitmapBlock>>> {
+        let file = self
+            .file
+            .as_ref()
+            .expect("segment reader file is live until Drop");
+        super::container::prefetch_key_blocks(
+            file,
+            self.cache.as_ref(),
+            self.file_ref.id,
+            &self.name,
+            entries,
+            Self::key_block_meta,
+            |r| get_value(r).map_err(|e| seg_decode_err(&self.name, e)),
+            value_heap_bytes,
+        )
+    }
+
     /// Reads and decodes a level-tree summary bitmap through the shared `BlockCache`.
     pub fn read_level_node(&self, entry: &LevelNodeEntry) -> Result<Arc<LevelNodeBitmap>> {
         get_or_load_cached(
@@ -1158,18 +1188,37 @@ impl BitmapSegmentReader {
         }
         res.check_cancel()?;
         let Some(li) = level_idx else {
-            for b in &dir[lo..hi] {
+            const LEAF_BATCH_WAVE: usize = 32;
+            let file = self
+                .file
+                .as_ref()
+                .expect("segment reader file is live until Drop");
+            for wave in dir[lo..hi].chunks(LEAF_BATCH_WAVE) {
                 res.check_cancel()?;
-                let block = self.read_block(b)?;
-                stats.leaf_blocks_read += 1;
-                for (_, bm) in &block.entries {
-                    out.or_assign(bm);
-                }
-                let now = out.approx_bytes();
-                if now > *tracked_bytes {
-                    held.grow(now - *tracked_bytes)?;
-                    *tracked_bytes = now;
-                }
+                let refs: Vec<&BlockIndexEntry> = wave.iter().collect();
+                super::container::for_each_key_block(
+                    file,
+                    self.cache.as_ref(),
+                    self.file_ref.id,
+                    &self.name,
+                    &refs,
+                    Self::key_block_meta,
+                    |r| get_value(r).map_err(|e| seg_decode_err(&self.name, e)),
+                    value_heap_bytes,
+                    |_pos, block| {
+                        res.check_cancel()?;
+                        stats.leaf_blocks_read += 1;
+                        for (_, bm) in &block.entries {
+                            out.or_assign(bm);
+                        }
+                        let now = out.approx_bytes();
+                        if now > *tracked_bytes {
+                            held.grow(now - *tracked_bytes)?;
+                            *tracked_bytes = now;
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             return Ok(());
         };

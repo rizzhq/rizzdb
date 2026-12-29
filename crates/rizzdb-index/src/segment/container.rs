@@ -1052,6 +1052,186 @@ pub(crate) fn get_or_load_cached<T: Send + Sync + 'static>(
     Ok(val)
 }
 
+/// CRC-verifies and decodes a `(K, Candidates)` data block directly from a borrowed `[payload || crc32c]`
+/// slice (e.g. a [`rizzdb_core::WorkSlab`] slice from `IoBatch`; `ADR-0123`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_crc_key_block_slice<K: Ord>(
+    raw: &[u8],
+    file_name: &str,
+    offset: u64,
+    len: u32,
+    entry_count: u32,
+    first_key: &K,
+    last_key: &K,
+    row_sum: u64,
+    memory: &Arc<MemoryManager>,
+    get_key: impl FnMut(&mut Reader<'_>) -> Result<K>,
+    key_heap_bytes: impl Fn(&K) -> u64,
+) -> Result<KeyBitmapBlock<K>> {
+    let payload_len = len as usize;
+    let payload = wire::decode_crc_block(raw, payload_len).map_err(|msg| {
+        if msg == "block CRC mismatch" {
+            corrupted(file_name, format!("block CRC mismatch at offset {offset}"))
+        } else {
+            corrupted(file_name, msg)
+        }
+    })?;
+    let entries = decode_key_block_entries(
+        file_name,
+        payload,
+        entry_count,
+        first_key,
+        last_key,
+        row_sum,
+        memory,
+        MemoryClass::Query,
+        get_key,
+    )?;
+    let charge = KeyBitmapBlock::compute_charge_with(&entries, key_heap_bytes);
+    Ok(KeyBitmapBlock { entries, charge })
+}
+
+/// Directory summary fields for one `(K, Candidates)` data block in a `.seg` file.
+pub(crate) struct KeyBlockMeta<'a, K> {
+    pub(crate) offset: u64,
+    pub(crate) len: u32,
+    pub(crate) entry_count: u32,
+    pub(crate) first_key: &'a K,
+    pub(crate) last_key: &'a K,
+    pub(crate) row_sum: u64,
+}
+
+/// Streams `(K, Candidates)` blocks through [`SegmentCache`], batch-reading cache misses in one
+/// closure-scoped `IoBatch` over pre-reserved `WorkSlab`s (`ADR-0123`) and invoking `visit(pos,
+/// block)` as each block completes so uncached callers retain at most one decoded block at a time
+/// and can abort/cancel remaining in-flight reads immediately on cancel or budget errors.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_key_block<K: Ord + Send + Sync + 'static, E>(
+    file: &SegmentFile,
+    cache: &dyn SegmentCache,
+    file_id: FileId,
+    file_name: &str,
+    entries: &[&E],
+    meta_of: impl Fn(&E) -> KeyBlockMeta<'_, K>,
+    mut get_key: impl FnMut(&mut Reader<'_>) -> Result<K>,
+    key_heap_bytes: impl Fn(&K) -> u64,
+    mut visit: impl FnMut(usize, Arc<KeyBitmapBlock<K>>) -> Result<()>,
+) -> Result<()> {
+    let mut misses: Vec<(usize, &E)> = Vec::new();
+    for (pos, &entry) in entries.iter().enumerate() {
+        let meta = meta_of(entry);
+        if let Some(hit) =
+            crate::segment::cache::get_cached::<KeyBitmapBlock<K>>(cache, file_id, meta.offset, 0)
+        {
+            visit(pos, hit)?;
+        } else {
+            misses.push((pos, entry));
+        }
+    }
+    if misses.is_empty() {
+        return Ok(());
+    }
+    let mut ranges = Vec::with_capacity(misses.len());
+    for &(_, entry) in &misses {
+        let meta = meta_of(entry);
+        let total = (meta.len as usize)
+            .checked_add(4)
+            .ok_or_else(|| corrupted(file_name, "block length overflow"))?;
+        ranges.push((meta.offset, total));
+    }
+    let memory = cache.memory();
+    let mut batch_err: Option<Error> = None;
+    file.read_many_into_slabs(&ranges, &memory, |miss_i, res| {
+        let (pos, entry) = misses[miss_i];
+        let meta = meta_of(entry);
+        let raw = match res {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                batch_err = Some(e);
+                return std::ops::ControlFlow::Break(());
+            }
+        };
+        match decode_crc_key_block_slice(
+            raw,
+            file_name,
+            meta.offset,
+            meta.len,
+            meta.entry_count,
+            meta.first_key,
+            meta.last_key,
+            meta.row_sum,
+            &memory,
+            &mut get_key,
+            &key_heap_bytes,
+        ) {
+            Ok(block) => {
+                let charge = block.charge;
+                let arc = Arc::new(block);
+                crate::segment::cache::insert_cached(
+                    cache,
+                    file_id,
+                    meta.offset,
+                    0,
+                    Arc::clone(&arc),
+                    charge,
+                );
+                if let Err(e) = visit(pos, arc) {
+                    batch_err = Some(e);
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+            Err(e) => {
+                batch_err = Some(e);
+                std::ops::ControlFlow::Break(())
+            }
+        }
+    })?;
+    if let Some(e) = batch_err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Loads multiple `(K, Candidates)` blocks through [`SegmentCache`], batch-reading every cache
+/// miss in one closure-scoped `IoBatch` over pre-reserved `WorkSlab`s (`ADR-0123`) while keeping
+/// cumulative multi-block heap retention metered by `MemoryManager` (`ADR-0113`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefetch_key_blocks<K: Ord + Send + Sync + 'static, E>(
+    file: &SegmentFile,
+    cache: &dyn SegmentCache,
+    file_id: FileId,
+    file_name: &str,
+    entries: &[&E],
+    meta_of: impl Fn(&E) -> KeyBlockMeta<'_, K>,
+    get_key: impl FnMut(&mut Reader<'_>) -> Result<K>,
+    key_heap_bytes: impl Fn(&K) -> u64,
+) -> Result<Vec<Arc<KeyBitmapBlock<K>>>> {
+    let mut out: Vec<Option<Arc<KeyBitmapBlock<K>>>> = vec![None; entries.len()];
+    let mut retained_guard = rizzdb_core::MemoryGuard::empty(cache.memory(), MemoryClass::Query);
+    for_each_key_block(
+        file,
+        cache,
+        file_id,
+        file_name,
+        entries,
+        meta_of,
+        get_key,
+        key_heap_bytes,
+        |pos, arc| {
+            if entries.len() > 1 && arc.charge > 0 && !retained_guard.try_grow(arc.charge) {
+                return Err(retained_guard.budget_exceeded_error(arc.charge));
+            }
+            out[pos] = Some(arc);
+            Ok(())
+        },
+    )?;
+    Ok(out
+        .into_iter()
+        .map(|b| b.expect("every segment key block loaded"))
+        .collect())
+}
+
 /// Reads, CRC-verifies, and decodes a `(K, Candidates)` data block directly from VFS.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_key_block_uncached<K: Ord>(
