@@ -160,7 +160,7 @@ impl FtsSegmentWriter {
                 self.tmp = blob;
 
                 let pos_offset = self.seg.written();
-                self.write_merged_raw_positions(raw_sources)?;
+                self.write_merged_raw_positions(raw_sources, all.bm.len())?;
                 let pos_len = u32::try_from(self.seg.written().saturating_sub(pos_offset))
                     .map_err(|_| Error::InvalidQuery {
                         message: "fts positions blob exceeds u32 length".to_owned(),
@@ -182,38 +182,8 @@ impl FtsSegmentWriter {
     fn write_merged_raw_positions(
         &mut self,
         raw_sources: &[(RawPositionsSource, &Candidates)],
+        expected_docs: u64,
     ) -> Result<()> {
-        // Pass 1: validate all source blobs and count exact surviving unmasked documents (O(1) RAM).
-        let mut total_docs: u32 = 0;
-        for (src, mask) in raw_sources {
-            match src {
-                RawPositionsSource::Singleton { doc_id, .. } => {
-                    if !mask.contains(*doc_id) {
-                        total_docs =
-                            total_docs
-                                .checked_add(1)
-                                .ok_or_else(|| Error::InvalidQuery {
-                                    message: "fts positions doc count exceeds u32".to_owned(),
-                                })?;
-                    }
-                }
-                RawPositionsSource::Blob { file_name, raw } => {
-                    let mut it = RawPositionsIter::verify_blob(file_name, raw)?;
-                    while let Some((doc_id, _)) = it.next_doc()? {
-                        if !mask.contains(doc_id) {
-                            total_docs =
-                                total_docs
-                                    .checked_add(1)
-                                    .ok_or_else(|| Error::InvalidQuery {
-                                        message: "fts positions doc count exceeds u32".to_owned(),
-                                    })?;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Pass 2: k-way merge surviving docs in ascending doc_id order straight to `self.seg`.
         enum SourceCursor<'a> {
             Singleton {
                 pending: Option<(u64, u32)>,
@@ -253,24 +223,78 @@ impl FtsSegmentWriter {
             }
         }
 
-        let mut cursors: Vec<SourceCursor<'_>> = Vec::with_capacity(raw_sources.len());
-        for (src, mask) in raw_sources {
-            match src {
-                RawPositionsSource::Singleton { doc_id, pos } => {
-                    let pending = (!mask.contains(*doc_id)).then_some((*doc_id, *pos));
-                    cursors.push(SourceCursor::Singleton { pending });
+        fn build_cursors<'a>(
+            raw_sources: &'a [(RawPositionsSource, &Candidates)],
+            verify_crc: bool,
+        ) -> Result<Vec<SourceCursor<'a>>> {
+            let mut cursors: Vec<SourceCursor<'a>> = Vec::with_capacity(raw_sources.len());
+            for (src, mask) in raw_sources {
+                match src {
+                    RawPositionsSource::Singleton { doc_id, pos } => {
+                        let pending = (!mask.contains(*doc_id)).then_some((*doc_id, *pos));
+                        cursors.push(SourceCursor::Singleton { pending });
+                    }
+                    RawPositionsSource::Blob { file_name, raw } => {
+                        let iter = if verify_crc {
+                            RawPositionsIter::verify_blob(file_name, raw)?
+                        } else {
+                            RawPositionsIter::from_verified_blob(file_name, raw)?
+                        };
+                        let mut c = SourceCursor::Blob {
+                            iter,
+                            mask,
+                            next: None,
+                        };
+                        c.advance()?;
+                        cursors.push(c);
+                    }
                 }
-                RawPositionsSource::Blob { file_name, raw } => {
-                    let mut c = SourceCursor::Blob {
-                        iter: RawPositionsIter::verify_blob(file_name, raw)?,
-                        mask,
-                        next: None,
-                    };
-                    c.advance()?;
-                    cursors.push(c);
+            }
+            Ok(cursors)
+        }
+
+        // Pass 1: verify every blob once and count unique surviving unmasked doc_ids (O(1) RAM,
+        // newest-wins deduplication matching `PostingList64::merge_disjoint`).
+        let mut total_docs: u32 = 0;
+        {
+            let mut cursors = build_cursors(raw_sources, true)?;
+            loop {
+                let mut best_doc: Option<u64> = None;
+                for c in &cursors {
+                    if let Some(d) = c.peek_doc_id()
+                        && best_doc.is_none_or(|b| d < b)
+                    {
+                        best_doc = Some(d);
+                    }
+                }
+                let Some(doc) = best_doc else {
+                    break;
+                };
+                total_docs = total_docs
+                    .checked_add(1)
+                    .ok_or_else(|| Error::InvalidQuery {
+                        message: "fts positions doc count exceeds u32".to_owned(),
+                    })?;
+                for c in &mut cursors {
+                    if c.peek_doc_id() == Some(doc) {
+                        c.advance()?;
+                    }
                 }
             }
         }
+        if u64::from(total_docs) != expected_docs {
+            return Err(Error::CheckpointCorrupted {
+                file: "fts_segment_merge".to_owned(),
+                reason: format!(
+                    "fts merged positions doc count {total_docs} != posting list df {expected_docs}"
+                ),
+            });
+        }
+
+        // Pass 2: k-way merge unique surviving docs in strictly ascending doc_id order straight to
+        // `self.seg` (skipping redundant CRC-32C; on overlapping unmasked doc_ids, highest cursor
+        // index = newest source wins and all tied cursors advance).
+        let mut cursors = build_cursors(raw_sources, false)?;
 
         let mut crc = 0u32;
         let mut hdr = Vec::with_capacity(16);
@@ -286,13 +310,13 @@ impl FtsSegmentWriter {
             let mut best_doc = u64::MAX;
             for (idx, c) in cursors.iter().enumerate() {
                 if let Some(d) = c.peek_doc_id()
-                    && (best_idx.is_none() || d < best_doc)
+                    && (best_idx.is_none() || d < best_doc || d == best_doc)
                 {
                     best_idx = Some(idx);
                     best_doc = d;
                 }
             }
-            let Some(idx) = best_idx else {
+            let Some(win_idx) = best_idx else {
                 break;
             };
             let delta = if emitted == 0 {
@@ -305,7 +329,7 @@ impl FtsSegmentWriter {
 
             varint_buf.clear();
             encode_uvarint64(delta, &mut varint_buf);
-            match &cursors[idx] {
+            match &cursors[win_idx] {
                 SourceCursor::Singleton { pending } => {
                     let (_, pos) = pending.expect("peeked singleton");
                     encode_uvarint(1, &mut varint_buf);
@@ -321,7 +345,11 @@ impl FtsSegmentWriter {
                     self.seg.write_bytes(tail)?;
                 }
             }
-            cursors[idx].advance()?;
+            for c in &mut cursors {
+                if c.peek_doc_id() == Some(best_doc) {
+                    c.advance()?;
+                }
+            }
         }
         debug_assert_eq!(emitted, total_docs);
         self.seg.write_bytes(&crc.to_le_bytes())?;
@@ -1096,7 +1124,7 @@ fn find_first_unmasked_pos(
     raw_sources: &[(RawPositionsSource, &Candidates)],
     target_doc: u64,
 ) -> Result<Option<u32>> {
-    for (src, mask) in raw_sources {
+    for (src, mask) in raw_sources.iter().rev() {
         match src {
             RawPositionsSource::Singleton { doc_id, pos } => {
                 if *doc_id == target_doc && !mask.contains(*doc_id) {
@@ -1114,4 +1142,119 @@ fn find_first_unmasked_pos(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::segment::fulltext::format::FtsSegmentExpect;
+    use crate::segment::fulltext::format::reader::FtsSegmentReader;
+    use rizzdb_core::MemoryManager;
+    use rizzdb_log::SimVfs;
+
+    #[test]
+    fn raw_positions_merge_deduplicates_overlapping_unmasked_docs_newest_wins() {
+        let vfs = SimVfs::new(42);
+        let index = IndexId::new(1);
+        let table = TableId::new(1);
+        let columns = vec![ColumnId::new(1)];
+        let ts = Timestamp::new(1);
+        let expect = FtsSegmentExpect {
+            index,
+            table,
+            columns: columns.clone(),
+            is_base: true,
+        };
+
+        // Write an older segment containing docs [10 -> [1, 2], 20 -> [5]].
+        let mut old_bm = Candidates::new();
+        old_bm.insert(10);
+        old_bm.insert(20);
+        let old_all = PostingList64::from_parts(old_bm, vec![(10, 2)]);
+        let old_pos = PositionList64 {
+            doc_ids: vec![10, 20],
+            offsets: vec![0, 2, 3],
+            positions: vec![1, 2, 5],
+        };
+        let mut old_writer = FtsSegmentWriter::create(
+            &vfs,
+            FileId(1),
+            index,
+            table,
+            columns.clone(),
+            true,
+            ts,
+            ts,
+            ts,
+        )
+        .unwrap();
+        old_writer
+            .push_term("rust", &old_all, &old_pos, None)
+            .unwrap();
+        old_writer.write_doc_len_block(&[(10, 3), (20, 4)]).unwrap();
+        let old_ref = old_writer
+            .finish(
+                2,
+                2,
+                7,
+                &Candidates::new(),
+                &Candidates::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        let mgr = MemoryManager::new(64 << 20);
+        let old_reader =
+            FtsSegmentReader::open_uncached(&vfs, &old_ref, &expect, mgr.clone()).unwrap();
+        let old_entry = old_reader
+            .lookup_term("rust")
+            .unwrap()
+            .expect("old term present");
+        let old_raw = old_reader
+            .read_positions_raw_uncached(old_entry.all)
+            .unwrap();
+
+        // Newer source updates doc 10 -> [9] without masking doc 10 out of the older source.
+        let empty_mask = Candidates::new();
+        let raw_sources = vec![
+            (old_raw, &empty_mask),
+            (
+                RawPositionsSource::Singleton { doc_id: 10, pos: 9 },
+                &empty_mask,
+            ),
+        ];
+
+        // Singleton lookup must also prefer newest unmasked source.
+        assert_eq!(find_first_unmasked_pos(&raw_sources, 10).unwrap(), Some(9));
+
+        let mut merged_bm = Candidates::new();
+        merged_bm.insert(10);
+        merged_bm.insert(20);
+        let merged_all = PostingList64::from_parts(merged_bm, Vec::new());
+
+        let mut writer =
+            FtsSegmentWriter::create(&vfs, FileId(2), index, table, columns, true, ts, ts, ts)
+                .unwrap();
+        writer
+            .push_term_with_raw_positions("rust", &merged_all, &raw_sources, None)
+            .unwrap();
+        writer.write_doc_len_block(&[(10, 3), (20, 4)]).unwrap();
+        let seg_ref = writer
+            .finish(
+                2,
+                2,
+                7,
+                &Candidates::new(),
+                &Candidates::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        let reader = FtsSegmentReader::open_uncached(&vfs, &seg_ref, &expect, mgr).unwrap();
+        let entry = reader.lookup_term("rust").unwrap().expect("term present");
+        let pos = reader.read_positions(entry.all).unwrap();
+        assert_eq!(pos.doc_ids, vec![10, 20]);
+        assert_eq!(pos.positions_of(10), &[9]);
+        assert_eq!(pos.positions_of(20), &[5]);
+    }
 }

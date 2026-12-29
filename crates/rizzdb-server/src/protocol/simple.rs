@@ -33,6 +33,27 @@ pub(super) fn aborted_sqlstate(state: &SessionState, err: &Error) -> &'static st
     {
         return crate::CancelReason::MemoryPressure.sqlstate();
     }
+    if let Error::Io {
+        op: "copy_desync",
+        message,
+        ..
+    } = err
+    {
+        if state.cancel_slot.reason() == crate::CancelReason::MemoryPressure
+            || message.contains("memory budget exceeded")
+        {
+            return "53200";
+        }
+        if let Some(code) = extract_copy_desync_sqlstate(message) {
+            return code;
+        }
+        if state.cancel_slot.is_set()
+            || message.contains("query cancelled")
+            || message.contains("statement timeout")
+        {
+            return "57014";
+        }
+    }
     let msg = err.to_string();
     if state.sql.is_aborted() && msg.contains("current transaction is aborted") {
         "25P02"
@@ -49,12 +70,61 @@ pub(super) fn aborted_sqlstate(state: &SessionState, err: &Error) -> &'static st
     }
 }
 
+fn extract_copy_desync_sqlstate(message: &str) -> Option<&'static str> {
+    let rest = message.strip_prefix('[')?;
+    let (code, _) = rest.split_once("] ")?;
+    match code {
+        "53200" => Some("53200"),
+        "57014" => Some("57014"),
+        "57P01" => Some("57P01"),
+        "40001" => Some("40001"),
+        "22P02" => Some("22P02"),
+        "22021" => Some("22021"),
+        "22003" => Some("22003"),
+        "22007" => Some("22007"),
+        "22008" => Some("22008"),
+        "22012" => Some("22012"),
+        "22001" => Some("22001"),
+        "23505" => Some("23505"),
+        "23502" => Some("23502"),
+        "23503" => Some("23503"),
+        "23514" => Some("23514"),
+        "25006" => Some("25006"),
+        "40P01" => Some("40P01"),
+        "42601" => Some("42601"),
+        "42P01" => Some("42P01"),
+        "42703" => Some("42703"),
+        "53000" => Some("53000"),
+        "54000" => Some("54000"),
+        "55P03" => Some("55P03"),
+        "0A000" => Some("0A000"),
+        "08006" => Some("08006"),
+        _ => None,
+    }
+}
+
 pub(super) fn format_session_error(state: &SessionState, err: &Error) -> String {
     if let Error::QueryCancelled { reason } = err
         && (state.cancel_slot.reason() == crate::CancelReason::MemoryPressure
             || reason == crate::CancelReason::MemoryPressure.message())
     {
         return crate::CancelReason::MemoryPressure.message().to_owned();
+    }
+    if let Error::Io {
+        op: "copy_desync",
+        message,
+        ..
+    } = err
+    {
+        if state.cancel_slot.reason() == crate::CancelReason::MemoryPressure {
+            return crate::CancelReason::MemoryPressure.message().to_owned();
+        }
+        if let Some((_, clean)) = message
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once("] "))
+        {
+            return clean.to_owned();
+        }
     }
     err.to_string()
 }
@@ -128,7 +198,8 @@ pub(super) fn handle_simple_query(
                 }
             ) {
                 let code = aborted_sqlstate(state, &err);
-                let _ = write_fatal(stream, code, &err.to_string());
+                let msg = format_session_error(state, &err);
+                let _ = write_fatal(stream, code, &msg);
                 let _ = stream.flush();
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
             }

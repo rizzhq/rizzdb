@@ -693,7 +693,8 @@ fn dispatch_message(
                     }
                 ) {
                     let code = aborted_sqlstate(state, &err);
-                    let _ = write_fatal(stream, code, &err.to_string());
+                    let msg = format_session_error(state, &err);
+                    let _ = write_fatal(stream, code, &msg);
                     let _ = stream.flush();
                     return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
                 }

@@ -52,10 +52,18 @@ threads-required = 2
 slow-timeout = { period = "2s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
-filter = "binary_id(rizzdb-server::suite) | binary_id(rizzdb-server::alloc_telemetry) | binary_id(rizzdb-server::oom_drift_oracle) | binary_id(rizzdb-server::adversarial_oom_oracle)"
+filter = "binary_id(rizzdb-server::suite) | binary_id(rizzdb-server::alloc_telemetry) | binary_id(rizzdb-server::oom_drift_oracle)"
 threads-required = 2
 test-group = "server-suite"
 slow-timeout = { period = "2s", terminate-after = 5 }
+
+# Adversarial OOM oracle runs 3 multi-session seeds by default (CI sets `RIZZDB_SEED_CAP=1`, ~3s),
+# so give un-capped local `--profile ci` runs the same 30s headroom as `whole_engine_sim_smoke`.
+[[profile.ci.overrides]]
+filter = "binary_id(rizzdb-server::adversarial_oom_oracle)"
+threads-required = 2
+test-group = "server-suite"
+slow-timeout = { period = "5s", terminate-after = 6 }
 
 # Randomized whole-engine sim smoke can take >10s in unoptimized debug mode under
 # `RIZZDB_STORAGE=column` on loaded CI runners when a seed triggers heavy compaction/verify ops.

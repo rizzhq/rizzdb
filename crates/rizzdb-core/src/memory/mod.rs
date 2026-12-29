@@ -492,6 +492,7 @@ pub struct MemoryManager {
     #[cfg(feature = "std")]
     drift_tracker: OnceLock<Arc<MemoryDriftTracker>>,
     soft_process_limit: AtomicU64,
+    pending_cache_shed: AtomicU64,
     #[cfg(feature = "std")]
     // lock: leaf mutex (tracks active reclaimer ThreadId for same-thread non-reentrancy and cross-thread serialization; released before calling reclaim_hook)
     reclaim_owner: ReclaimOwnerMutex,
@@ -529,6 +530,18 @@ impl Drop for ReclaimOwnerGuard<'_> {
         let mut guard = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
         self.cv.notify_all();
+    }
+}
+
+#[cfg(feature = "std")]
+struct CacheShedGuard<'a> {
+    pending: &'a AtomicU64,
+}
+
+#[cfg(feature = "std")]
+impl Drop for CacheShedGuard<'_> {
+    fn drop(&mut self) {
+        self.pending.store(0, Ordering::Release);
     }
 }
 
@@ -582,6 +595,7 @@ impl MemoryManager {
             #[cfg(feature = "std")]
             drift_tracker: OnceLock::new(),
             soft_process_limit: AtomicU64::new(0),
+            pending_cache_shed: AtomicU64::new(0),
             #[cfg(feature = "std")]
             reclaim_owner,
             #[cfg(feature = "std")]
@@ -884,7 +898,13 @@ impl MemoryManager {
         }
         let pressure = self.pending_pressure_bytes();
         let dynamic = if self.total_budget == u64::MAX {
-            max_cache_cap.min(self.shares.cache)
+            if self.shares.cache == u64::MAX {
+                max_cache_cap
+            } else {
+                max_cache_cap
+                    .min(self.shares.cache)
+                    .saturating_sub(pressure)
+            }
         } else {
             let actual_non_cache = self.non_cache_used();
             let high_water = {
@@ -916,6 +936,11 @@ impl MemoryManager {
                 let cur_cache = self.used(MemoryClass::Cache);
                 target = target.min(cur_cache.saturating_sub(excess));
             }
+        }
+        let shed = self.pending_cache_shed.load(Ordering::Acquire);
+        if shed > 0 {
+            let cur_cache = self.used(MemoryClass::Cache);
+            target = target.min(cur_cache.saturating_sub(shed));
         }
         target
     }
@@ -967,6 +992,47 @@ impl MemoryManager {
     /// `ADR-0121`).
     pub fn reclaim_for_soft_limit(&self, needed_bytes: u64) {
         self.reclaim_with_pressure(needed_bytes);
+    }
+
+    /// Directly sheds up to `shed_bytes` from evictable caches via the registered reclaim hook,
+    /// regardless of whether pressure originated from `CountingAlloc` or OS working-set RSS/cgroup
+    /// probes (`ADR-0120`).
+    pub fn reclaim_cache_bytes(&self, shed_bytes: u64) {
+        #[cfg(not(feature = "std"))]
+        let _ = shed_bytes;
+        #[cfg(feature = "std")]
+        {
+            if shed_bytes == 0 {
+                return;
+            }
+            let Some(hook) = self.reclaim_hook.get() else {
+                return;
+            };
+            let me = current_reclaim_thread_id();
+            {
+                let mut owner = self.reclaim_owner.lock().unwrap_or_else(|e| e.into_inner());
+                if *owner == Some(me) {
+                    return;
+                }
+                while owner.is_some() {
+                    owner = self
+                        .reclaim_cv
+                        .wait(owner)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                *owner = Some(me);
+            }
+            let _owner_guard = ReclaimOwnerGuard {
+                owner: &self.reclaim_owner,
+                cv: &self.reclaim_cv,
+            };
+            self.pending_cache_shed.store(shed_bytes, Ordering::Release);
+            let _shed_guard = CacheShedGuard {
+                pending: &self.pending_cache_shed,
+            };
+            self.reclaims.fetch_add(1, Ordering::Relaxed);
+            hook();
+        }
     }
 
     /// Attempts to reclaim evictable cache memory (and free-list slabs under soft-limit pressure)

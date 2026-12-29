@@ -292,9 +292,10 @@ fn handle_copy_from_stdin_inner(
     // return a connection-fatal `copy_desync` I/O error so the caller closes the socket.
     if let Err(err) = result {
         if !wire_iter.drain_until_done() {
+            let code = crate::wire::sqlstate(&err);
             return Err(crate::io_err(
                 "copy_desync",
-                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()),
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("[{code}] {err}")),
             ));
         }
         return Err(err);
@@ -545,6 +546,13 @@ impl Iterator for CopyWireIter<'_> {
                     }
                     Err(e) => {
                         self.emitted_error = true;
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) && let Err(cancel_err) = self.check_cancelled()
+                        {
+                            return Some(Err(cancel_err));
+                        }
                         return Some(Err(crate::io_err("copy_read", e)));
                     }
                 }

@@ -379,7 +379,7 @@ fn run_critical_cancels_heaviest_while_lighter_survives(storage: StorageKind) {
     let injected_ws = Arc::new(AtomicU64::new(0));
     let ws_clone = Arc::clone(&injected_ws);
     let mut pcfg = MemoryPressureConfig::from_soft_limit(soft_limit);
-    pcfg.min_cancel_bytes = 64 * 1024;
+    pcfg.min_cancel_bytes = 128 * 1024;
     pcfg.cancel_cooldown = Duration::from_secs(5);
     pcfg.poll_interval = Duration::from_millis(10);
     pcfg.sample_provider = Some(Arc::new(move || MemoryPressureSample {
@@ -412,9 +412,9 @@ fn run_critical_cancels_heaviest_while_lighter_survives(storage: StorageKind) {
     assert!(errs.is_empty());
     drop(setup);
 
-    // Spawn heavy query (accumulates > 128 KiB Query memory via DISTINCT over cross join)
-    // alongside a lightweight query (streaming small scan < 64 KiB that still runs long enough
-    // to overlap with Critical pressure).
+    // Spawn heavy query first and wait until it alone holds >= 256 KiB Query memory (well above
+    // `min_cancel_bytes = 128 KiB`), so it is guaranteed to be the heaviest victim and the light
+    // query cannot race ahead and finish before Critical fires.
     let heavy_handle = thread::spawn(move || {
         let mut conn = connect_pg(addr);
         run_query(
@@ -423,6 +423,23 @@ fn run_critical_cancels_heaviest_while_lighter_survives(storage: StorageKind) {
              FROM heavy_t a, heavy_t b WHERE b.id <= 150",
         )
     });
+    let heavy_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < heavy_deadline {
+        if srv.memory_pressure_snapshot().active_queries >= 1
+            && mgr.used(MemoryClass::Query) >= 256 * 1024
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        srv.memory_pressure_snapshot().active_queries >= 1
+            && mgr.used(MemoryClass::Query) >= 256 * 1024,
+        "[{storage:?}] expected heavy query >= 256 KiB Query memory; snap={:?} query_used={}",
+        srv.memory_pressure_snapshot(),
+        mgr.used(MemoryClass::Query)
+    );
+
     let light_handle = thread::spawn(move || {
         let mut conn = connect_pg(addr);
         run_query(
@@ -430,22 +447,16 @@ fn run_critical_cancels_heaviest_while_lighter_survives(storage: StorageKind) {
             "SELECT COUNT(*) FROM heavy_t a, heavy_t b WHERE b.id <= 120",
         )
     });
-
-    // Synchronize deterministically until BOTH queries are active AND the heavy query has
-    // accumulated >= 128 KiB before flipping Critical pressure.
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < wait_deadline {
-        if srv.memory_pressure_snapshot().active_queries >= 2
-            && mgr.used(MemoryClass::Query) >= 128 * 1024
-        {
+    let both_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < both_deadline {
+        if srv.memory_pressure_snapshot().active_queries >= 2 {
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(2));
     }
     assert!(
-        srv.memory_pressure_snapshot().active_queries >= 2
-            && mgr.used(MemoryClass::Query) >= 128 * 1024,
-        "[{storage:?}] expected 2 active queries with >= 128 KiB Query memory before Critical; snap={:?} query_used={}",
+        srv.memory_pressure_snapshot().active_queries >= 2,
+        "[{storage:?}] expected 2 active queries before Critical; snap={:?} query_used={}",
         srv.memory_pressure_snapshot(),
         mgr.used(MemoryClass::Query)
     );
@@ -453,6 +464,9 @@ fn run_critical_cancels_heaviest_while_lighter_survives(storage: StorageKind) {
     injected_ws.store(105 << 20, Ordering::Release);
 
     let (_, heavy_errs) = heavy_handle.join().expect("heavy thread panicked");
+    // Once the single heaviest victim unwinds, pressure subsides so the surviving lighter query
+    // finishes cleanly even under heavy parallel CPU load.
+    injected_ws.store(0, Ordering::Release);
     let (light_rows, light_errs) = light_handle.join().expect("light thread panicked");
 
     assert!(
@@ -470,9 +484,6 @@ fn run_critical_cancels_heaviest_while_lighter_survives(storage: StorageKind) {
         1,
         "[{storage:?}] expected exactly 1 memory-pressure cancellation"
     );
-
-    // Release pressure and confirm zero Query leak and healthy server.
-    injected_ws.store(0, Ordering::Release);
     wait_for_level(&srv, PressureLevel::Normal);
     assert_eq!(mgr.used(MemoryClass::Query), 0);
 

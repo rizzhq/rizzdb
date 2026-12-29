@@ -889,52 +889,67 @@ fn detect_linux_cgroup() -> LinuxCgroupDetection {
     };
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
 
-    // 1. Try cgroup v2 unified hierarchy (`0::/<path>`).
+    // 1. Try cgroup v2 unified hierarchy (`0::/<path>`), checking each controller explicitly so
+    // hybrid cgroup v1+v2 hosts (e.g., v2 has `pids` while `memory`/`cpu` remain on v1) still fall
+    // through to cgroup v1 for any controller not active in v2.
+    let mut v2_has_memory = false;
+    let mut v2_has_cpu = false;
+    let mut v2_has_cpuset = false;
     if let Some(rel_v2) = parse_cgroup_v2_rel_path(&proc_cg) {
         let (mount_root, mount_point) = find_cgroup_v2_mount(&mountinfo)
             .unwrap_or_else(|| ("/".to_owned(), PathBuf::from("/sys/fs/cgroup")));
         let leaf = resolve_cgroup_dir(&mount_point, &mount_root, &rel_v2);
-        if leaf.join("cgroup.controllers").exists()
-            || mount_point.join("cgroup.controllers").exists()
-        {
-            out.memory_limit_bytes = walk_cgroup_v2_min_u64(&leaf, &mount_point, "memory.max");
+        let ctrls = fs::read_to_string(leaf.join("cgroup.controllers"))
+            .or_else(|_| fs::read_to_string(mount_point.join("cgroup.controllers")))
+            .unwrap_or_default();
+        let has_ctrl = |name: &str| ctrls.split_whitespace().any(|c| c == name);
+        v2_has_memory = has_ctrl("memory");
+        v2_has_cpu = has_ctrl("cpu");
+        v2_has_cpuset = has_ctrl("cpuset");
+        if v2_has_memory {
+            let mem_limit = walk_cgroup_v2_min_u64_with_dir(&leaf, &mount_point, "memory.max");
+            out.memory_limit_bytes = mem_limit.as_ref().map(|(v, _)| *v);
+            out.v2_dir = mem_limit.map(|(_, d)| d).or(Some(leaf.clone()));
+        }
+        if v2_has_cpu {
             out.cpu_quota_cpus = walk_cgroup_v2_min_cpu(&leaf, &mount_point);
+        }
+        if v2_has_cpuset {
             out.cpuset_cpus = walk_cgroup_v2_cpuset(&leaf, &mount_point);
-            out.v2_dir = Some(leaf);
-            return out;
         }
     }
 
-    // 2. Fall back to cgroup v1 controllers (`memory`, `cpu`, `cpuset`).
-    if let Some(rel_mem) = parse_cgroup_v1_rel_path(&proc_cg, "memory") {
-        let dir = find_cgroup_v1_dir(&mountinfo, "memory", &rel_mem)
-            .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup/memory"));
-        out.memory_limit_bytes = read_cgroup_u64(&dir.join("memory.limit_in_bytes"))
-            .or_else(|| read_cgroup_u64(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes")));
-        out.v1_mem_dir = Some(dir);
+    // 2. Fall back to cgroup v1 controllers for any resource not active on v2, walking ancestors
+    // up to the controller mount point so nested pod/slice limits are enforced.
+    if !v2_has_memory && let Some(rel_mem) = parse_cgroup_v1_rel_path(&proc_cg, "memory") {
+        let (mount_point, leaf) = find_cgroup_v1_mount_and_dir(&mountinfo, "memory", &rel_mem)
+            .unwrap_or_else(|| {
+                let root = PathBuf::from("/sys/fs/cgroup/memory");
+                let dir = resolve_cgroup_dir(&root, "/", &rel_mem);
+                (root, dir)
+            });
+        let mem_limit =
+            walk_cgroup_v2_min_u64_with_dir(&leaf, &mount_point, "memory.limit_in_bytes");
+        out.memory_limit_bytes = mem_limit.as_ref().map(|(v, _)| *v);
+        out.v1_mem_dir = mem_limit.map(|(_, d)| d).or(Some(leaf));
     }
-    if let Some(rel_cpu) = parse_cgroup_v1_rel_path(&proc_cg, "cpu") {
-        let dir = find_cgroup_v1_dir(&mountinfo, "cpu", &rel_cpu)
-            .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup/cpu"));
-        let quota = fs::read_to_string(dir.join("cpu.cfs_quota_us"))
-            .or_else(|_| fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"))
-            .ok();
-        let period = fs::read_to_string(dir.join("cpu.cfs_period_us"))
-            .or_else(|_| fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"))
-            .ok();
-        if let (Some(q), Some(p)) = (quota, period) {
-            out.cpu_quota_cpus = parse_cpu_quota_v1(&q, &p);
-        }
+    if !v2_has_cpu && let Some(rel_cpu) = parse_cgroup_v1_rel_path(&proc_cg, "cpu") {
+        let (mount_point, leaf) = find_cgroup_v1_mount_and_dir(&mountinfo, "cpu", &rel_cpu)
+            .unwrap_or_else(|| {
+                let root = PathBuf::from("/sys/fs/cgroup/cpu");
+                let dir = resolve_cgroup_dir(&root, "/", &rel_cpu);
+                (root, dir)
+            });
+        out.cpu_quota_cpus = walk_cgroup_v1_min_cpu(&leaf, &mount_point);
     }
-    if let Some(rel_cpuset) = parse_cgroup_v1_rel_path(&proc_cg, "cpuset") {
-        let dir = find_cgroup_v1_dir(&mountinfo, "cpuset", &rel_cpuset)
-            .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup/cpuset"));
-        let raw = fs::read_to_string(dir.join("cpuset.cpus"))
-            .or_else(|_| fs::read_to_string("/sys/fs/cgroup/cpuset/cpuset.cpus"))
-            .ok();
-        if let Some(s) = raw {
-            out.cpuset_cpus = parse_cpuset_count(&s);
-        }
+    if !v2_has_cpuset && let Some(rel_cpuset) = parse_cgroup_v1_rel_path(&proc_cg, "cpuset") {
+        let (mount_point, leaf) = find_cgroup_v1_mount_and_dir(&mountinfo, "cpuset", &rel_cpuset)
+            .unwrap_or_else(|| {
+                let root = PathBuf::from("/sys/fs/cgroup/cpuset");
+                let dir = resolve_cgroup_dir(&root, "/", &rel_cpuset);
+                (root, dir)
+            });
+        out.cpuset_cpus = walk_cgroup_v1_cpuset(&leaf, &mount_point);
     }
     out
 }
@@ -1061,12 +1076,10 @@ fn read_cgroup_v1_dir_working_set(dir: &Path) -> Option<u64> {
 #[allow(clippy::disallowed_methods)] // OS cgroup working-set probe outside deterministic core (ADR-0011)
 fn read_linux_cgroup_working_set(v2_dir: Option<&Path>, v1_mem_dir: Option<&Path>) -> Option<u64> {
     if let Some(dir) = v2_dir {
-        return read_cgroup_v2_dir_working_set(dir)
-            .or_else(|| read_cgroup_v2_dir_working_set(Path::new("/sys/fs/cgroup")));
+        return read_cgroup_v2_dir_working_set(dir);
     }
     if let Some(dir) = v1_mem_dir {
-        return read_cgroup_v1_dir_working_set(dir)
-            .or_else(|| read_cgroup_v1_dir_working_set(Path::new("/sys/fs/cgroup/memory")));
+        return read_cgroup_v1_dir_working_set(dir);
     }
     None
 }
@@ -1085,9 +1098,15 @@ fn parse_cgroup_v2_rel_path(proc_cgroup: &str) -> Option<String> {
 fn parse_cgroup_v1_rel_path(proc_cgroup: &str, controller: &str) -> Option<String> {
     for line in proc_cgroup.lines() {
         let mut parts = line.splitn(3, ':');
-        let _id = parts.next()?;
-        let controllers = parts.next()?;
-        let path = parts.next()?;
+        let Some(_id) = parts.next() else {
+            continue;
+        };
+        let Some(controllers) = parts.next() else {
+            continue;
+        };
+        let Some(path) = parts.next() else {
+            continue;
+        };
         if controllers.split(',').any(|c| c == controller) {
             return Some(path.trim().to_owned());
         }
@@ -1098,9 +1117,13 @@ fn parse_cgroup_v1_rel_path(proc_cgroup: &str, controller: &str) -> Option<Strin
 #[cfg(any(target_os = "linux", test))]
 fn find_cgroup_v2_mount(mountinfo: &str) -> Option<(String, PathBuf)> {
     for line in mountinfo.lines() {
-        let (pre, post) = line.split_once(" - ")?;
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
         let mut post_fields = post.split_whitespace();
-        let fs_type = post_fields.next()?;
+        let Some(fs_type) = post_fields.next() else {
+            continue;
+        };
         if fs_type != "cgroup2" {
             continue;
         }
@@ -1113,7 +1136,11 @@ fn find_cgroup_v2_mount(mountinfo: &str) -> Option<(String, PathBuf)> {
 }
 
 #[cfg(target_os = "linux")]
-fn find_cgroup_v1_dir(mountinfo: &str, controller: &str, rel_path: &str) -> Option<PathBuf> {
+fn find_cgroup_v1_mount_and_dir(
+    mountinfo: &str,
+    controller: &str,
+    rel_path: &str,
+) -> Option<(PathBuf, PathBuf)> {
     for line in mountinfo.lines() {
         let Some((pre, post)) = line.split_once(" - ") else {
             continue;
@@ -1133,8 +1160,9 @@ fn find_cgroup_v1_dir(mountinfo: &str, controller: &str, rel_path: &str) -> Opti
         let pre_fields: Vec<&str> = pre.split_whitespace().collect();
         if pre_fields.len() >= 5 {
             let root = pre_fields[3];
-            let mount_point = Path::new(pre_fields[4]);
-            return Some(resolve_cgroup_dir(mount_point, root, rel_path));
+            let mount_point = PathBuf::from(pre_fields[4]);
+            let leaf = resolve_cgroup_dir(&mount_point, root, rel_path);
+            return Some((mount_point, leaf));
         }
     }
     None
@@ -1143,9 +1171,18 @@ fn find_cgroup_v1_dir(mountinfo: &str, controller: &str, rel_path: &str) -> Opti
 #[cfg(any(target_os = "linux", test))]
 #[allow(clippy::disallowed_methods)] // OS cgroup mount path check outside deterministic core (ADR-0011)
 fn resolve_cgroup_dir(mount_point: &Path, mount_root: &str, proc_rel_path: &str) -> PathBuf {
-    // Handle cgroup namespaces where `mount_root` is a prefix of `proc_rel_path`.
-    let trimmed = if mount_root != "/" && proc_rel_path.starts_with(mount_root) {
-        &proc_rel_path[mount_root.len()..]
+    // Handle cgroup namespaces where `mount_root` is a path-component prefix of `proc_rel_path`.
+    let trimmed = if mount_root != "/" {
+        let clean_root = mount_root.trim_end_matches('/');
+        if proc_rel_path == clean_root {
+            ""
+        } else if let Some(rest) = proc_rel_path.strip_prefix(clean_root)
+            && rest.starts_with('/')
+        {
+            rest
+        } else {
+            proc_rel_path
+        }
     } else {
         proc_rel_path
     };
@@ -1183,12 +1220,22 @@ fn read_cgroup_u64(path: &Path) -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn walk_cgroup_v2_min_u64(leaf: &Path, root: &Path, file_name: &str) -> Option<u64> {
-    let mut best: Option<u64> = None;
+fn walk_cgroup_v2_min_u64_with_dir(
+    leaf: &Path,
+    root: &Path,
+    file_name: &str,
+) -> Option<(u64, PathBuf)> {
+    let mut best: Option<(u64, PathBuf)> = None;
     let mut cur = leaf;
     loop {
         if let Some(v) = read_cgroup_u64(&cur.join(file_name)) {
-            best = Some(best.map_or(v, |b| b.min(v)));
+            let replace = match &best {
+                None => true,
+                Some((b, _)) => v < *b,
+            };
+            if replace {
+                best = Some((v, cur.to_path_buf()));
+            }
         }
         if cur == root {
             break;
@@ -1199,6 +1246,11 @@ fn walk_cgroup_v2_min_u64(leaf: &Path, root: &Path, file_name: &str) -> Option<u
         }
     }
     best
+}
+
+#[cfg(test)]
+fn walk_cgroup_v2_min_u64(leaf: &Path, root: &Path, file_name: &str) -> Option<u64> {
+    walk_cgroup_v2_min_u64_with_dir(leaf, root, file_name).map(|(v, _)| v)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1252,6 +1304,30 @@ fn walk_cgroup_v2_min_cpu(leaf: &Path, root: &Path) -> Option<f64> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // OS cgroup v1 cpu.cfs_quota_us ancestor walk outside deterministic core (ADR-0011)
+fn walk_cgroup_v1_min_cpu(leaf: &Path, root: &Path) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    let mut cur = leaf;
+    loop {
+        if let (Ok(q), Ok(p)) = (
+            fs::read_to_string(cur.join("cpu.cfs_quota_us")),
+            fs::read_to_string(cur.join("cpu.cfs_period_us")),
+        ) && let Some(v) = parse_cpu_quota_v1(&q, &p)
+        {
+            best = Some(best.map_or(v, |b| b.min(v)));
+        }
+        if cur == root {
+            break;
+        }
+        match cur.parent() {
+            Some(p) if p.starts_with(root) => cur = p,
+            _ => break,
+        }
+    }
+    best
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::disallowed_methods)] // OS cgroup cpuset walk outside deterministic core (ADR-0011)
 fn walk_cgroup_v2_cpuset(leaf: &Path, root: &Path) -> Option<usize> {
     let mut cur = leaf;
@@ -1272,6 +1348,11 @@ fn walk_cgroup_v2_cpuset(leaf: &Path, root: &Path) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn walk_cgroup_v1_cpuset(leaf: &Path, root: &Path) -> Option<usize> {
+    walk_cgroup_v2_cpuset(leaf, root)
 }
 
 /// Counts CPUs in a Linux cpuset range list such as `"0-3,6,8-9"`.

@@ -787,10 +787,10 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
         .unwrap();
 
     let held_pin = e.begin();
-    for batch in 0..30i64 {
+    for batch in 0..100i64 {
         let mut tx = e.begin();
-        for i in 0..50i64 {
-            let id = batch * 50 + i;
+        for i in 0..15i64 {
+            let id = batch * 15 + i;
             let body = format!("term{id} alpha{id} beta{id}");
             let v = id % 48;
             let meta = rizzdb_core::Json::parse(&format!(

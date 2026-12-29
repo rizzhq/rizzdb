@@ -931,21 +931,24 @@ fn finalize_loaded_seg<F: SegmentFamily>(
                 },
             });
         }
-        Err(Error::Io { .. }) if same_ts_spilled.is_empty() => {
-            // Tight-disk fallback (`ADR-0107`): safe prefix spills have `max_ts < active_min_ts`,
-            // so staging them keeps `seg.replay_from` strictly below `seg.active`'s earliest
-            // commit while retaining `seg.active` in RAM for a later flush.
+        Err(Error::Io { .. } | Error::MemoryBudgetExceeded { .. })
+            if same_ts_spilled.is_empty() =>
+        {
+            // Tight-disk / tight-memory fallback (`ADR-0107`): safe prefix spills have
+            // `max_ts < active_min_ts`, so staging them keeps `seg.replay_from` strictly below
+            // `seg.active`'s earliest commit while retaining `seg.active` in RAM for a later flush.
             stage_spilled_items::<F>(idx_id, def.table, safe_spilled, &mut seg, acc);
         }
-        Err(Error::Io { .. }) => {
+        Err(Error::Io { .. } | Error::MemoryBudgetExceeded { .. }) => {
             // A chunked commit at `active_min_ts` spilled earlier chunks to disk but its tail hit
-            // `ENOSPC` (`ADR-0107`). Never advance `replay_from` past a partial chunked commit, and
-            // record the stale manifest `replay_from` so LSM GC preserves pre-images until rebuilt.
+            // `ENOSPC` or tight-memory budget (`ADR-0107`). Never advance `replay_from` past a
+            // partial chunked commit, and record the stale manifest `replay_from` so LSM GC
+            // preserves pre-images until rebuilt.
             discard_spilled_items::<F>(vfs, same_ts_spilled);
             discard_spilled_items::<F>(vfs, safe_spilled);
             acc.derived_rebuilt.push((
                 key,
-                "tight-disk ENOSPC on chunked-commit segment tail".to_owned(),
+                "tight-resource fallback on chunked-commit segment tail".to_owned(),
             ));
             acc.derived_rebuild_kinds
                 .push((key, DerivedRebuildKind::IoError));
@@ -1233,7 +1236,7 @@ fn try_spill_recovered_seg<F: SegmentFamily>(
         Ok(r) => r,
         Err(e) => {
             remove_seg_file(vfs, fid);
-            if matches!(e, Error::Io { .. }) {
+            if matches!(e, Error::Io { .. } | Error::MemoryBudgetExceeded { .. }) {
                 return Ok(false);
             }
             return Err(e);
@@ -1259,7 +1262,7 @@ fn try_spill_recovered_seg<F: SegmentFamily>(
         }
         Err(e) => {
             remove_seg_file(vfs, fid);
-            if matches!(e, Error::Io { .. }) {
+            if matches!(e, Error::Io { .. } | Error::MemoryBudgetExceeded { .. }) {
                 return Ok(false);
             }
             Err(e)

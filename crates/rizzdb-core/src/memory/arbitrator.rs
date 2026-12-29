@@ -1307,6 +1307,7 @@ impl MemoryArbitrator {
         // runs, `cache_target_with_pressure` already sees `hw.max(non_cache)`, and an OS OOM
         // rollback will not permanently elevate `non_cache_high_water`.
         {
+            let ext = self.external_non_cache_bytes();
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let sz = st.slab_bytes;
             let next_total = st.total_used_bytes.checked_add(sz).ok_or(OutOfMemory)?;
@@ -1319,6 +1320,8 @@ impl MemoryArbitrator {
                 SlabOwner::CacheSlab => unreachable!(),
             }
             st.total_used_bytes = next_total;
+            let non_cache = st.non_cache_used_bytes().max(ext);
+            self.publish_hw_locked(&st, non_cache);
         }
         match self.pop_or_alloc_slab() {
             Ok(slab) => {

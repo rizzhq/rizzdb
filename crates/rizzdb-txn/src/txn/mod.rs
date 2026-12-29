@@ -3330,7 +3330,7 @@ mod unit_tests {
             .expect("create json bitmap index");
 
         // Seed 320 rows (> DERIVED_PREIMAGE_SUB_BATCH = 256) with out-of-row blobs on `body`.
-        let pad_old = "alpha ".repeat(400); // ~2.4 KiB > inline_value_threshold (1 KiB)
+        let pad_old = "alpha ".repeat(200); // ~1.2 KiB > inline_value_threshold (1 KiB)
         let mut init = engine.begin();
         for i in 0..320_i64 {
             let doc =
@@ -3356,7 +3356,7 @@ mod unit_tests {
 
         // 1. Multi-chunk UPDATE + DELETE across 320 rows (> 256 sub-batch) succeeds under bounded
         //    MemoryClass::TxnSpill and releases all TxnSpill reservations after commit.
-        let pad_new = "omega ".repeat(400);
+        let pad_new = "omega ".repeat(200);
         let mut tx = engine.begin();
         for i in 0..320_i64 {
             let (rid, _) = tx

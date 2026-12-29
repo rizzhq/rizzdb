@@ -536,6 +536,7 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
         trait_name: "Resources",
         suite_files: &[
             "crates/rizzdb-core/src/ctx.rs",
+            "crates/rizzdb-txn/src/txn/commit.rs",
             "crates/rizzdb-txn/src/verify/mod.rs",
             "crates/rizzdb-exec/src/ctx.rs",
             "crates/rizzdb-query/tests/fast/resources_contract.rs",
@@ -543,6 +544,7 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
         enrolled: &[
             ("crates/rizzdb-core/src/ctx.rs", "Unmetered"),
             ("crates/rizzdb-core/src/ctx.rs", "OnIndexCancelResources"),
+            ("crates/rizzdb-txn/src/txn/commit.rs", "TxnSpillResources"),
             ("crates/rizzdb-txn/src/verify/mod.rs", "VerifyResources"),
             ("crates/rizzdb-exec/src/ctx.rs", "QueryCtxBudget"),
             ("crates/rizzdb-exec/src/ctx.rs", "QueryCtx"),

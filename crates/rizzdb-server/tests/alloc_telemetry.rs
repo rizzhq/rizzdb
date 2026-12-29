@@ -649,6 +649,7 @@ fn copy_stdin_and_pgwire_portal_n_vs_4n_drift_oracle() {
             db,
             ServerConfig {
                 listen_addr: "127.0.0.1:0".to_owned(),
+                max_connections: Some(1),
                 ..Default::default()
             },
         )

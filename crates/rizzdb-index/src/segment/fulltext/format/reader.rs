@@ -60,7 +60,12 @@ impl<'a> RawPositionsIter<'a> {
         if crc32c(&raw[..body_len]) != expected {
             return Err(corrupted(file, "fts positions blob crc mismatch"));
         }
-        let body = &raw[..body_len];
+        Self::from_verified_blob(file, raw)
+    }
+
+    /// Creates a streaming doc cursor over a blob whose CRC-32C was already verified in Pass 1.
+    pub(super) fn from_verified_blob(file: &'a str, raw: &'a [u8]) -> Result<Self> {
+        let body = &raw[..raw.len() - 4];
         let mut pos = 0usize;
         let remaining = decode_uvarint(body, &mut pos)
             .ok_or_else(|| corrupted(file, "truncated fts positions doc count"))?

@@ -40,6 +40,8 @@ struct Account {
     pool: Arc<QueryMemoryPool>,
     /// Initial free allowance (reset value for `fresh_for_retry`; `FREE_BYTES` unless disabled).
     initial_free: usize,
+    /// Optional per-statement cap on charged pool bytes (`usize::MAX` means unbounded beyond pool).
+    max_charged: usize,
     /// What is left of the statement's [`FREE_BYTES`].
     free: AtomicUsize,
     /// Pool bytes the statement holds.
@@ -52,13 +54,18 @@ struct Account {
 
 impl Account {
     fn new(pool: Arc<QueryMemoryPool>) -> Self {
-        Self::with_free(pool, FREE_BYTES)
+        Self::with_free_and_cap(pool, FREE_BYTES, usize::MAX)
     }
 
-    fn with_free(pool: Arc<QueryMemoryPool>, initial_free: usize) -> Self {
+    fn with_free_and_cap(
+        pool: Arc<QueryMemoryPool>,
+        initial_free: usize,
+        max_charged: usize,
+    ) -> Self {
         Self {
             pool,
             initial_free,
+            max_charged,
             free: AtomicUsize::new(initial_free),
             charged: AtomicUsize::new(0),
             peak_charged: AtomicUsize::new(0),
@@ -96,12 +103,60 @@ impl Account {
         };
         let need = bytes - from_free;
         if need > 0 {
+            // Reserve per-statement cap before hitting the shared pool so concurrent allocations
+            // on the same statement cannot breach `max_charged`.
+            let after = if self.max_charged < usize::MAX {
+                let mut cur = self.charged.load(Ordering::Relaxed);
+                loop {
+                    let Some(next) = cur.checked_add(need) else {
+                        if from_free > 0 {
+                            self.free.fetch_add(from_free, Ordering::Relaxed);
+                        }
+                        let err = Error::MemoryBudgetExceeded {
+                            used: usize::MAX,
+                            budget: self.max_charged,
+                        };
+                        if latch {
+                            let _ = self.exceeded.set((usize::MAX, self.max_charged));
+                        }
+                        return Err(err);
+                    };
+                    if next > self.max_charged {
+                        if from_free > 0 {
+                            self.free.fetch_add(from_free, Ordering::Relaxed);
+                        }
+                        let err = Error::MemoryBudgetExceeded {
+                            used: next,
+                            budget: self.max_charged,
+                        };
+                        if latch {
+                            let _ = self.exceeded.set((next, self.max_charged));
+                        }
+                        return Err(err);
+                    }
+                    match self.charged.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break next,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            } else {
+                self.charged
+                    .fetch_add(need, Ordering::Relaxed)
+                    .saturating_add(need)
+            };
+
             let res = if allow_reclaim {
                 self.pool.try_add_used(need)
             } else {
                 self.pool.try_add_used_no_reclaim(need)
             };
             if let Err(err) = res {
+                self.charged.fetch_sub(need, Ordering::Relaxed);
                 if from_free > 0 {
                     self.free.fetch_add(from_free, Ordering::Relaxed);
                 }
@@ -110,10 +165,6 @@ impl Account {
                 }
                 return Err(err);
             }
-            let after = self
-                .charged
-                .fetch_add(need, Ordering::Relaxed)
-                .saturating_add(need);
             self.peak_charged.fetch_max(after, Ordering::Relaxed);
         }
         Ok(())
@@ -143,9 +194,15 @@ impl Account {
     }
 
     fn remaining_bytes(&self) -> usize {
-        self.free
-            .load(Ordering::Relaxed)
-            .saturating_add(self.pool.remaining_bytes())
+        let pool_rem = self.pool.remaining_bytes();
+        let cap_rem = if self.max_charged < usize::MAX {
+            self.max_charged
+                .saturating_sub(self.charged.load(Ordering::Relaxed))
+                .min(pool_rem)
+        } else {
+            pool_rem
+        };
+        self.free.load(Ordering::Relaxed).saturating_add(cap_rem)
     }
 }
 
@@ -390,6 +447,15 @@ impl Statement {
         self
     }
 
+    /// Caps the bytes this statement may charge from its backing [`QueryMemoryPool`].
+    #[must_use]
+    pub fn with_memory_cap(mut self, max_charged: usize) -> Self {
+        if let Some(account) = &mut self.account {
+            account.max_charged = max_charged;
+        }
+        self
+    }
+
     /// This statement, cancelled once `deadline` passes.
     #[must_use]
     pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
@@ -422,10 +488,9 @@ impl Statement {
     /// accounting and timestamp (ADR-0082 lock-wait retries).
     #[must_use]
     pub fn fresh_for_retry(&self) -> Arc<Self> {
-        let account = self
-            .account
-            .as_ref()
-            .map(|a| Account::with_free(Arc::clone(&a.pool), a.initial_free));
+        let account = self.account.as_ref().map(|a| {
+            Account::with_free_and_cap(Arc::clone(&a.pool), a.initial_free, a.max_charged)
+        });
         Self {
             account,
             deadline: self.deadline,

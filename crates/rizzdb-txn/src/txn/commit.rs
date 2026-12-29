@@ -66,6 +66,174 @@ pub(super) struct PreparedDml {
     pub(super) fts_deltas: crate::fts::PreparedFtsCommit,
     /// Precomputed segmented JSON path bitmap index deltas built outside the global commit lock.
     pub(super) jbm_deltas: crate::json_bitmap::PreparedJsonCommit,
+    /// `MemoryClass::TxnSpill` reservation metering the accumulated derived-index commit deltas
+    /// until `PreparedDml` is published and dropped.
+    pub(super) _derived_delta_mem: Option<rizzdb_core::MemoryGuard>,
+}
+
+/// Adapts `MemoryManager(MemoryClass::TxnSpill)` into [`rizzdb_core::Resources`] so
+/// `reader.multi_get` (and its `BudgetedBlobReader`) always pre-reserves externalized blob reads
+/// against `MemoryClass::TxnSpill` — even when `Txn::commit()` runs outside a metered SQL
+/// statement — without latching permanent failure onto the caller's query statement during
+/// adaptive sub-batch halving.
+struct TxnSpillResources {
+    memory: Arc<rizzdb_core::MemoryManager>,
+    held: std::sync::atomic::AtomicU64,
+    inner: rizzdb_core::ctx::SharedResources,
+    weak: std::sync::Weak<Self>,
+}
+
+impl TxnSpillResources {
+    fn new_shared(
+        memory: Arc<rizzdb_core::MemoryManager>,
+        inner: rizzdb_core::ctx::SharedResources,
+    ) -> rizzdb_core::ctx::SharedResources {
+        let this = Arc::new_cyclic(|weak| Self {
+            memory,
+            held: std::sync::atomic::AtomicU64::new(0),
+            inner,
+            weak: weak.clone(),
+        });
+        rizzdb_core::ctx::SharedResources::new(
+            this as Arc<dyn rizzdb_core::ctx::Resources + Send + Sync>,
+        )
+    }
+
+    fn try_claim_atomic(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let delta = bytes as u64;
+        if !self
+            .memory
+            .try_claim_bounded(rizzdb_core::MemoryClass::TxnSpill, delta)
+        {
+            return false;
+        }
+        self.held
+            .fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    fn release_atomic(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let delta = bytes as u64;
+        let mut cur = self.held.load(std::sync::atomic::Ordering::Relaxed);
+        let released = loop {
+            let take = cur.min(delta);
+            if take == 0 {
+                return;
+            }
+            match self.held.compare_exchange_weak(
+                cur,
+                cur - take,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break take,
+                Err(actual) => cur = actual,
+            }
+        };
+        self.memory
+            .sub_bytes(rizzdb_core::MemoryClass::TxnSpill, released);
+    }
+}
+
+impl Drop for TxnSpillResources {
+    fn drop(&mut self) {
+        let held = *self.held.get_mut();
+        if held > 0 {
+            self.memory
+                .sub_bytes(rizzdb_core::MemoryClass::TxnSpill, held);
+        }
+    }
+}
+
+impl rizzdb_core::ctx::Resources for TxnSpillResources {
+    fn check_cancel(&self) -> Result<()> {
+        self.inner.get().check_cancel()
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        self.check_cancel()?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        #[cfg(feature = "testing")]
+        let trips_before = self.memory.oom_failpoint_trips();
+        if self.try_claim_atomic(bytes) {
+            return Ok(());
+        }
+        #[cfg(feature = "testing")]
+        let failpoint_tripped = self.memory.oom_failpoint_trips() > trips_before;
+        #[cfg(not(feature = "testing"))]
+        let failpoint_tripped = false;
+        if !failpoint_tripped
+            && self.try_reclaim_and_retry(bytes, &mut || self.try_claim_atomic(bytes))
+        {
+            return Ok(());
+        }
+        Err(self
+            .memory
+            .budget_exceeded_error(rizzdb_core::MemoryClass::TxnSpill, bytes as u64))
+    }
+
+    fn release(&self, bytes: usize) {
+        self.release_atomic(bytes);
+    }
+
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        if self.inner.get().check_cancel().is_err() {
+            return false;
+        }
+        self.try_claim_atomic(bytes)
+    }
+
+    fn release_lock_free(&self, bytes: usize) {
+        self.release_atomic(bytes);
+    }
+
+    fn try_reclaim_for(&self, bytes: usize) -> bool {
+        self.memory
+            .try_reclaim_for_class(rizzdb_core::MemoryClass::TxnSpill, bytes as u64)
+    }
+
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.memory
+            .with_reclaim_retry(rizzdb_core::MemoryClass::TxnSpill, bytes as u64, retry)
+    }
+
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        self.memory.oom_failpoint_trips()
+    }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        let cap = self
+            .memory
+            .fair_budget(rizzdb_core::MemoryClass::TxnSpill, 0);
+        let used = self.memory.used(rizzdb_core::MemoryClass::TxnSpill);
+        Some(usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX))
+    }
+
+    fn statement(&self) -> rizzdb_core::ctx::SharedResources {
+        self.tracked_resources()
+    }
+
+    fn tracked_resources(&self) -> rizzdb_core::ctx::SharedResources {
+        match self.weak.upgrade() {
+            Some(this) => rizzdb_core::ctx::SharedResources::new(
+                this as Arc<dyn rizzdb_core::ctx::Resources + Send + Sync>,
+            ),
+            None => rizzdb_core::ctx::SharedResources::default(),
+        }
+    }
+
+    fn statement_micros(&self) -> i64 {
+        self.inner.get().statement_micros()
+    }
 }
 
 impl<'e> Txn<'e> {
@@ -213,6 +381,42 @@ impl<'e> Txn<'e> {
         {
             return self.commit_chunked();
         }
+        let unspilled = self.state.overlay.unspilled_writes();
+        let external_blob_bytes: u64 = if unspilled.len() > 1 {
+            unspilled
+                .values()
+                .map(|op| match op {
+                    WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..)
+                        if r.has_blobs() =>
+                    {
+                        (0..r.values().len())
+                            .filter_map(|i| r.blob_at(i))
+                            .map(|(_, bref)| u64::from(bref.len))
+                            .sum::<u64>()
+                    }
+                    _ => 0,
+                })
+                .sum()
+        } else {
+            0
+        };
+        let index_delta_half = self
+            .engine
+            .lsm_env
+            .memory
+            .share(rizzdb_core::MemoryClass::IndexDelta)
+            / 2;
+        if unspilled.len() > 1
+            && external_blob_bytes > 0
+            && (self
+                .state
+                .writes_bytes
+                .saturating_add(external_blob_bytes as usize)
+                > rizzdb_log::wal::MAX_RECORD
+                || external_blob_bytes > index_delta_half)
+        {
+            return self.commit_chunked();
+        }
         if let Err(e) = self.finish_staged_blobs() {
             return (Err(e), None);
         }
@@ -229,6 +433,11 @@ impl<'e> Txn<'e> {
         let started = now();
         let (mut prepared, tables) = match self.prepare() {
             Ok(prepared) => prepared,
+            Err(Error::MemoryBudgetExceeded { .. })
+                if self.state.overlay.unspilled_writes().len() > 1 =>
+            {
+                return self.commit_chunked();
+            }
             Err(e) => return (Err(e), None),
         };
         let prepared_at = now();
@@ -240,7 +449,9 @@ impl<'e> Txn<'e> {
         } else {
             Vec::new()
         };
-        let mut staged_blobs = self.state.staged_blobs.take();
+        // Declare `staged_blobs` BEFORE `section` so Rust's reverse drop order ALWAYS releases
+        // `CommitFence` before `StagedBlobs::drop` can invoke `Vfs::remove` on error or unwind.
+        let mut staged_blobs;
         let mut section = loop {
             let section = match crate::commit_fence::CommitFence::enter_txn(&self.engine) {
                 Ok(section) => section,
@@ -260,18 +471,26 @@ impl<'e> Txn<'e> {
                     .has_unprepared_indexes(&written_ids, &prepared.fts_deltas);
             if need_derived_retry {
                 drop(section);
+                prepared._derived_delta_mem = None;
                 match self.prepare_derived_indexes() {
-                    Ok((bm, fts, jbm)) => {
+                    Ok((bm, fts, jbm, delta_mem)) => {
                         prepared.bitmap_deltas = bm;
                         prepared.fts_deltas = fts;
                         prepared.jbm_deltas = jbm;
+                        prepared._derived_delta_mem = Some(delta_mem);
                         continue;
+                    }
+                    Err(Error::MemoryBudgetExceeded { .. })
+                        if self.state.overlay.unspilled_writes().len() > 1 =>
+                    {
+                        return self.commit_chunked();
                     }
                     Err(e) => return (Err(e), None),
                 }
             }
             break section;
         };
+        staged_blobs = self.state.staged_blobs.take();
         let entered_at = now();
         let trace = CommitTrace {
             assigned: Timestamp::new(self.engine.commit.assigned_ts.load(Ordering::Acquire)),
@@ -289,6 +508,7 @@ impl<'e> Txn<'e> {
             Err(e) => {
                 // A failed validation is validate time, not publication (L2).
                 section.mark(crate::anatomy::CommitPhase::Validate);
+                drop(section);
                 return (Err(e), Some(trace));
             }
         };
@@ -308,6 +528,7 @@ impl<'e> Txn<'e> {
             prepared.jbm_deltas,
             staged_blobs.as_mut(),
         ) {
+            drop(section);
             return (Err(e), Some(trace));
         }
         drop(section);
@@ -463,7 +684,8 @@ impl<'e> Txn<'e> {
                 skip_tombstones,
             )?);
         }
-        let (bitmap_deltas, fts_deltas, jbm_deltas) = self.prepare_derived_indexes()?;
+        let (bitmap_deltas, fts_deltas, jbm_deltas, derived_delta_mem) =
+            self.prepare_derived_indexes()?;
         Ok(PreparedDml {
             keys,
             mutations,
@@ -474,6 +696,7 @@ impl<'e> Txn<'e> {
             bitmap_deltas,
             fts_deltas,
             jbm_deltas,
+            _derived_delta_mem: Some(derived_delta_mem),
         })
     }
 
@@ -487,13 +710,18 @@ impl<'e> Txn<'e> {
         crate::bitmap_segments::PreparedBitmapCommit,
         crate::fts::PreparedFtsCommit,
         crate::json_bitmap::PreparedJsonCommit,
+        rizzdb_core::MemoryGuard,
     )> {
         let mut bitmap_deltas = crate::bitmap_segments::PreparedBitmapCommit::default();
         let mut fts_deltas = crate::fts::PreparedFtsCommit::default();
         let mut jbm_deltas = crate::json_bitmap::PreparedJsonCommit::default();
+        let mut delta_guard = rizzdb_core::MemoryGuard::empty(
+            Arc::clone(&self.engine.lsm_env.memory),
+            rizzdb_core::MemoryClass::TxnSpill,
+        );
         let writes = self.state.overlay.unspilled_writes();
         if writes.is_empty() {
-            return Ok((bitmap_deltas, fts_deltas, jbm_deltas));
+            return Ok((bitmap_deltas, fts_deltas, jbm_deltas, delta_guard));
         }
 
         // `writes` is keyed by `(TableId, RowId)`, so entries for each table are contiguous.
@@ -578,6 +806,16 @@ impl<'e> Txn<'e> {
             proj_cols.dedup();
             all_derived_cols.sort();
             all_derived_cols.dedup();
+
+            // A concurrent `ALTER TABLE ADD COLUMN` + `CREATE [BITMAP|FTS|JSON_BITMAP] INDEX`
+            // can add a live derived index referencing a column beyond this transaction's older
+            // snapshot `TableDef`. Surface `SchemaChanged` so retry logic handles it cleanly.
+            if all_derived_cols
+                .iter()
+                .any(|c| c.index() >= def.columns.len())
+            {
+                return Err(Error::SchemaChanged { table: table_id });
+            }
 
             // Collect columns of derived indexes touched by a Patch so multi-column indexes
             // (e.g. FTS (title, body)) still resolve sibling columns when one column changes,
@@ -723,11 +961,12 @@ impl<'e> Txn<'e> {
                         if !need_old.is_empty()
                             && let Some(reader) = reader.as_ref()
                         {
-                            let stmt = self.statement();
-                            let batch = {
-                                let _spec = (take > 1)
-                                    .then(|| rizzdb_core::ctx::SpeculativeGuard::new(stmt.get()));
-                                reader.multi_get(
+                            let spill_stmt = TxnSpillResources::new_shared(
+                                Arc::clone(&self.engine.lsm_env.memory),
+                                self.statement(),
+                            );
+                            let batch = reader
+                                .multi_get(
                                     self.snapshot.read_ts,
                                     &need_old,
                                     crate::table::Projection::Columns {
@@ -735,11 +974,10 @@ impl<'e> Txn<'e> {
                                         columns: &proj_cols,
                                     },
                                     crate::table::ReadCache::Fill,
-                                    Some(&stmt),
+                                    Some(&spill_stmt),
                                 )?
-                            }
-                            .into_batch()
-                            .expect("projected multi_get");
+                                .into_batch()
+                                .expect("projected multi_get");
                             for (r_idx, &rid) in batch.row_ids.iter().enumerate() {
                                 let vals: Vec<Value> =
                                     batch.columns.iter().map(|c| c.get(r_idx)).collect();
@@ -845,6 +1083,10 @@ impl<'e> Txn<'e> {
                     .map(|&(rid, op)| (rid, op.as_seg_op()))
                     .collect();
 
+                let bm_before = bitmap_deltas.by_index.len();
+                let fts_before = fts_deltas.by_index.len();
+                let jbm_before = jbm_deltas.by_index.len();
+
                 if !bm_ixs.is_empty() {
                     self.engine.bitmap_segments.prepare_table_with_preimages(
                         &bm_ixs,
@@ -885,6 +1127,76 @@ impl<'e> Txn<'e> {
                     );
                 }
 
+                // Release per-sub-batch preimage/resolved buffers before charging the accumulated
+                // prepared deltas so peak TxnSpill accounting does not double-count transient I/O.
+                drop(seg_ops);
+                drop(effective_ops);
+                resolved_owned.clear();
+                old_by_row.clear();
+                old_guard.clear();
+
+                let mut added_delta_bytes = 0u64;
+                for (_, changes, _) in &bitmap_deltas.by_index[bm_before..] {
+                    for c in changes {
+                        added_delta_bytes = added_delta_bytes
+                            .saturating_add(std::mem::size_of_val(c) as u64)
+                            .saturating_add(c.old_codes.as_deref().map_or(0, &row_vals_bytes))
+                            .saturating_add(c.new_codes.as_deref().map_or(0, &row_vals_bytes));
+                    }
+                }
+                for (_, changes, _) in &fts_deltas.by_index[fts_before..] {
+                    for c in changes {
+                        added_delta_bytes = added_delta_bytes
+                            .saturating_add(std::mem::size_of_val(c) as u64)
+                            .saturating_add(
+                                c.new_doc.as_ref().map_or(0, |d| d.approx_bytes as u64),
+                            );
+                    }
+                }
+                for (_, changes, _) in &jbm_deltas.by_index[jbm_before..] {
+                    for c in changes {
+                        let ks_bytes =
+                            |ks: &rizzdb_index::segment::json_bitmap::PreparedJsonKeySet| {
+                                ks.keys
+                                    .iter()
+                                    .map(|k| (std::mem::size_of_val(k) + k.path.len() + 32) as u64)
+                                    .sum::<u64>()
+                            };
+                        added_delta_bytes = added_delta_bytes
+                            .saturating_add(std::mem::size_of_val(c) as u64)
+                            .saturating_add(c.old.as_ref().map_or(0, ks_bytes))
+                            .saturating_add(c.new.as_ref().map_or(0, ks_bytes));
+                    }
+                }
+                if added_delta_bytes > 0 {
+                    let mem = &self.engine.lsm_env.memory;
+                    let per_txn_cap = mem
+                        .share(rizzdb_core::MemoryClass::IndexDelta)
+                        .max(mem.share(rizzdb_core::MemoryClass::TxnSpill));
+                    let next_txn = delta_guard.bytes().saturating_add(added_delta_bytes);
+                    if next_txn > per_txn_cap {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: usize::try_from(next_txn).unwrap_or(usize::MAX),
+                            budget: usize::try_from(per_txn_cap).unwrap_or(usize::MAX),
+                        });
+                    }
+                    if !delta_guard.try_grow(added_delta_bytes) {
+                        let fits_total = || {
+                            mem.total_budget() == u64::MAX
+                                || mem.total_used().saturating_add(added_delta_bytes)
+                                    <= mem.total_budget()
+                        };
+                        if !fits_total() {
+                            mem.reclaim();
+                        }
+                        if !fits_total() {
+                            return Err(delta_guard.budget_exceeded_error(added_delta_bytes));
+                        }
+                        // mem-mandatory: per-txn prepared derived deltas verified <= max(IndexDelta, TxnSpill) and total_used + added <= total_budget
+                        delta_guard.grow_mandatory(added_delta_bytes);
+                    }
+                }
+
                 pos += take;
                 if sub_batch < DERIVED_PREIMAGE_SUB_BATCH {
                     sub_batch = sub_batch.saturating_mul(2).min(DERIVED_PREIMAGE_SUB_BATCH);
@@ -903,7 +1215,7 @@ impl<'e> Txn<'e> {
             coalesce_prepared_by_index(&mut jbm_deltas.by_index, jbm_start, |_, _| {});
         }
 
-        Ok((bitmap_deltas, fts_deltas, jbm_deltas))
+        Ok((bitmap_deltas, fts_deltas, jbm_deltas, delta_guard))
     }
 
     /// The sequence step's validation, in the commit section: prune the recent-change table,
@@ -1977,7 +2289,12 @@ fn check_write_encoded_key_lens(
                 }
             }
         }
-        // blob-budget: commit-path index key-length check runs outside query ReadBudget
+        for &c in &ix_cols {
+            if let Some((_, bref)) = after.blob_at(c.index()) {
+                rizzdb_core::check_encoded_key_len(bref.len as usize)?;
+            }
+        }
+        // blob-budget: bounded above by MAX_ENCODED_KEY_BYTES per indexed column
         Some(crate::blobs::resolve_row_slots(
             after,
             &ix_cols,
@@ -2172,5 +2489,49 @@ fn coalesce_prepared_by_index<C, M>(
             index_pos.insert(idx_id, pos);
             entries.push((idx_id, changes, meta));
         }
+    }
+}
+
+#[cfg(test)]
+mod txn_spill_resources_tests {
+    use super::TxnSpillResources;
+    use rizzdb_core::ctx::SharedResources;
+    use rizzdb_core::{Error, MemoryClass, MemoryManager, MemoryShares, TrackedVec};
+
+    #[test]
+    fn txn_spill_resources_lock_free_contract() {
+        let shares = MemoryShares::from_budget(64 * 1024).with_txn_spill(4_096);
+        let mgr = MemoryManager::with_shares(64 * 1024, shares);
+        let shared = TxnSpillResources::new_shared(mgr.clone(), SharedResources::default());
+        let res = shared.get();
+
+        assert!(res.statement().is_some());
+        assert!(res.tracked_resources().is_some());
+        assert!(res.metered());
+        assert_eq!(res.remaining_bytes(), Some(4_096));
+
+        res.reserve(1_024).unwrap();
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 1_024);
+        assert!(matches!(
+            res.reserve(4_000),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 1_024);
+        res.release(5_000);
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
+
+        {
+            let mut tv: TrackedVec<u8> = TrackedVec::new_query(res.tracked_resources());
+            tv.try_reserve_exact(1_024).unwrap();
+            assert!(mgr.used(MemoryClass::TxnSpill) >= 1_024);
+            assert!(tv.try_reserve_exact(8_192).is_err());
+        }
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
+
+        // Residual bytes held in TxnSpillResources are refunded on Drop.
+        res.reserve(512).unwrap();
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 512);
+        drop(shared);
+        assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
     }
 }

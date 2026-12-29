@@ -282,6 +282,10 @@ impl MemoryPressureConfig {
         ((self.soft_limit_bytes as u128 * num as u128) / 100) as u64
     }
 
+    fn soft_exit_bytes(&self) -> u64 {
+        self.pct(75)
+    }
+
     /// Computes the next [`PressureLevel`] from `current` and `effective_bytes` using a 5%
     /// downward hysteresis band on every tier boundary.
     #[must_use]
@@ -340,15 +344,18 @@ struct ActiveQueryEntry {
     cancel: CancelSlot,
     statement: Arc<Statement>,
     alloc_stats: Arc<QueryAllocStats>,
-    /// Extra fixed/session bytes attributed to this active execution (e.g., pre-reserved frame/params).
-    extra_bytes: u64,
+    /// Dynamic extra bytes attributed to this active execution (e.g., retained `StreamingPortal`
+    /// output batch held on the connection thread after the producer drains).
+    extra_bytes: Arc<AtomicU64>,
 }
 
 impl ActiveQueryEntry {
     fn live_bytes(&self) -> u64 {
         let pool_live = self.statement.charged() as u64;
         let alloc_live = self.alloc_stats.snapshot().live_bytes.max(0) as u64;
-        pool_live.max(alloc_live).saturating_add(self.extra_bytes)
+        pool_live
+            .max(alloc_live)
+            .saturating_add(self.extra_bytes.load(Ordering::Acquire))
     }
 }
 
@@ -368,7 +375,7 @@ impl ActiveQueryRegistry {
         cancel: CancelSlot,
         statement: Arc<Statement>,
         alloc_stats: Arc<QueryAllocStats>,
-        extra_bytes: u64,
+        extra_bytes: Arc<AtomicU64>,
     ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -506,6 +513,26 @@ impl MemoryPressureController {
         extra_bytes: u64,
     ) -> ActiveQueryGuard {
         let stats = QueryAllocStats::new();
+        self.enter_query_with_stats(
+            pid,
+            cancel,
+            statement,
+            stats,
+            Arc::new(AtomicU64::new(extra_bytes)),
+        )
+    }
+
+    /// Variant of [`Self::enter_query`] sharing caller-owned [`QueryAllocStats`] and dynamic
+    /// `extra_bytes` handles so cross-thread producers/consumers (e.g. `StreamingPortal`) balance
+    /// deallocations and reflect retained suspended output batches accurately.
+    pub(crate) fn enter_query_with_stats(
+        self: &Arc<Self>,
+        pid: u32,
+        cancel: CancelSlot,
+        statement: Arc<Statement>,
+        stats: Arc<QueryAllocStats>,
+        extra_bytes: Arc<AtomicU64>,
+    ) -> ActiveQueryGuard {
         let scope = QueryAllocScope::enter(Arc::clone(&stats));
         let query_id = self
             .active_queries
@@ -563,13 +590,19 @@ impl MemoryPressureController {
         let next = cfg.next_level(prev, effective);
         self.level.store(next as u8, Ordering::Release);
 
-        // Tier 1 (Soft+): evict caches and trim arbitrator free-list with cooldown.
+        // Tier 1 (Soft+): shed warm caches toward `soft_exit_bytes` and trim arbitrator free-list
+        // with cooldown. If eviction/trim actually freed memory on this tick, defer Tier 3
+        // cancellation to the next poll tick so re-sampling observes the freed headroom first.
+        let mut freed_by_evict = 0u64;
+        if prev >= PressureLevel::Soft && next == PressureLevel::Normal {
+            // Restore cache `effective_capacity` after a prior Tier 1 shed pass once pressure
+            // subsides below the Soft exit band.
+            mem_mgr.reclaim();
+        }
         if next >= PressureLevel::Soft {
-            let should_evict = self
-                .timing
-                .lock()
-                .ok()
-                .is_some_and(|mut t| match t.last_evict {
+            let should_evict = {
+                let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+                match t.last_evict {
                     None => {
                         t.last_evict = Some(now);
                         true
@@ -581,33 +614,39 @@ impl MemoryPressureController {
                         true
                     }
                     _ => false,
-                });
+                }
+            };
             if should_evict {
-                mem_mgr.reclaim();
-                let _ = mem_mgr.arbitrator().trim_free_list();
-                self.evictions_total.fetch_add(1, Ordering::Relaxed);
+                let shed_bytes = effective.saturating_sub(cfg.soft_exit_bytes()).max(1);
+                let before = mem_mgr.total_used();
+                mem_mgr.reclaim_cache_bytes(shed_bytes);
+                let trimmed = mem_mgr.arbitrator().trim_free_list() as u64;
+                freed_by_evict = before
+                    .saturating_sub(mem_mgr.total_used())
+                    .saturating_add(trimmed);
+                if freed_by_evict > 0 {
+                    self.evictions_total.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
 
         // Tier 3 (Critical): cancel the single heaviest active query >= min_cancel_bytes,
         // guarded by `cancel_cooldown` so one victim unwinds before another is chosen.
-        if next >= PressureLevel::Critical {
-            let can_cancel = self
-                .timing
-                .lock()
-                .ok()
-                .is_some_and(|t| match t.last_cancel {
+        if next >= PressureLevel::Critical && freed_by_evict == 0 {
+            let can_cancel = {
+                let t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+                match t.last_cancel {
                     None => true,
                     Some(prev_ts) => now.saturating_duration_since(prev_ts) >= cfg.cancel_cooldown,
-                });
+                }
+            };
             if can_cancel
                 && let Some((pid, live_bytes)) = self
                     .active_queries
                     .cancel_heaviest(cfg.min_cancel_bytes, CancelReason::MemoryPressure)
             {
-                if let Ok(mut t) = self.timing.lock() {
-                    t.last_cancel = Some(now);
-                }
+                let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+                t.last_cancel = Some(now);
                 self.cancellations_total.fetch_add(1, Ordering::Relaxed);
                 eprintln!(
                     "rizzdb-server event=memory_pressure_cancel pid={pid} query_live_bytes={live_bytes} effective_bytes={effective} soft_limit_bytes={}",
@@ -750,11 +789,20 @@ impl WatchdogThread {
                     if shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    let sample = controller.sample_now(&mem_mgr, &system);
-                    controller.evaluate_at(Instant::now(), sample, &mem_mgr);
-                    let Ok(guard) = mu.lock() else {
-                        break;
-                    };
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let sample = controller.sample_now(&mem_mgr, &system);
+                            controller.evaluate_at(Instant::now(), sample, &mem_mgr);
+                        }))
+                    {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown panic");
+                        eprintln!("rizzdb-server event=memory_pressure_watchdog_panic error={msg}");
+                    }
+                    let guard = mu.lock().unwrap_or_else(|e| e.into_inner());
                     if *guard || shutdown.load(Ordering::Acquire) {
                         break;
                     }
@@ -796,6 +844,20 @@ mod tests {
     #[test]
     fn pressure_state_machine_hysteresis_cooldown_and_no_spiral() {
         let mgr = MemoryManager::new(16 << 20);
+        // Seed 210 B of warm cache and attach a reconcile hook matching `LsmEnv::reconcile_caches`.
+        mgr.add_bytes(MemoryClass::Cache, 210);
+        {
+            let weak = Arc::downgrade(&mgr);
+            mgr.set_reclaim_hook(Arc::new(move || {
+                if let Some(m) = weak.upgrade() {
+                    let cur = m.used(MemoryClass::Cache);
+                    let target = m.cache_target(8 << 20, 0);
+                    if cur > target {
+                        m.sub_bytes(MemoryClass::Cache, cur - target);
+                    }
+                }
+            }));
+        }
         let sys = SystemTelemetry::new(ResourceLimits::unknown(), None);
         let mut cfg = MemoryPressureConfig::from_soft_limit(1000);
         cfg.min_cancel_bytes = 200;
@@ -818,7 +880,7 @@ mod tests {
         );
         assert!(ctrl.admit_query().is_ok());
 
-        // Enter Soft at 800 -> triggers reclaim/trim once.
+        // Enter Soft at 800 (soft_exit=750) -> sheds 50 B from warm cache (210 -> 160).
         assert_eq!(
             ctrl.evaluate_at(
                 t0 + Duration::from_millis(10),
@@ -830,6 +892,7 @@ mod tests {
             ),
             PressureLevel::Soft
         );
+        assert_eq!(mgr.used(MemoryClass::Cache), 160);
         assert_eq!(ctrl.snapshot(&sys).evictions_total, 1);
 
         // Hysteresis: dropping to 770 (>= 75% exit band) stays Soft without flapping.
@@ -860,7 +923,8 @@ mod tests {
             PressureLevel::Normal
         );
 
-        // Enter High at 900 (via OS working set) -> admit_query rejects with 53200.
+        // Enter High at 910 (via OS working set while CountingAlloc is low) -> sheds remaining
+        // 160 B from cache (160 -> 0) and admit_query rejects with 53200.
         assert_eq!(
             ctrl.evaluate_at(
                 t0 + Duration::from_millis(120),
@@ -876,6 +940,7 @@ mod tests {
             .admit_query()
             .expect_err("High pressure must reject new queries");
         assert!(matches!(err, Error::MemoryBudgetExceeded { .. }));
+        assert_eq!(mgr.used(MemoryClass::Cache), 0);
         assert_eq!(ctrl.snapshot(&sys).rejections_total, 1);
         assert_eq!(ctrl.snapshot(&sys).evictions_total, 2);
 

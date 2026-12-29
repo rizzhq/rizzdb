@@ -188,7 +188,7 @@ impl BoundStatement {
 
 pub(super) struct StoredPortal {
     pub(super) bound_stmt: BoundStatement,
-    pub(super) params: Vec<Value>,
+    pub(super) params: Arc<[Value]>,
     pub(super) params_bytes: usize,
     pub(super) result_bytes: usize,
     pub(super) result_formats: Vec<i16>,
