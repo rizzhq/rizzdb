@@ -199,12 +199,15 @@ def restore_tracked_file_mtimes(
     blobs: Mapping[str, str] | None = None,
     dirty: set[str] | None = None,
     utime: Callable[[Path, tuple[int, int] | None], None] | None = None,
+    cache_watermark_ns: int | None = None,
+    now_ns: int | None = None,
 ) -> tuple[int, int, int]:
     """Restore cached nanosecond `mtime`s for clean tracked files whose git blob SHA matches.
 
     Returns `(matched, changed, skipped_dirty)`.
-    For modified files whose mtime accidentally equals the cached mtime, touches the file to
-    current time so Cargo can never serve a stale build artifact.
+    For modified, newly added, or dirty files whose `mtime` could be older than or equal to
+    restored build artifacts (<= `cache_watermark_ns`, or equal to `cached_mtime_ns`), bumps the
+    file's `mtime` strictly past the watermark so Cargo never links stale cached artifacts.
     """
     local_blobs = git_tracked_blobs(root) if blobs is None else blobs
     local_dirty = git_dirty_paths(root) if dirty is None else dirty
@@ -213,19 +216,38 @@ def restore_tracked_file_mtimes(
         if utime is None
         else utime
     )
+    current_ns = time.time_ns() if now_ns is None else now_ns
+    watermark_ns = 0 if cache_watermark_ns is None else cache_watermark_ns
+    for entry in tracked_manifest.values():
+        if len(entry) == 2:
+            watermark_ns = max(watermark_ns, int(entry[1]))
+
+    def bump_if_stale(path: Path, *, exact_ns: int | None = None) -> None:
+        st_ns = path.stat().st_mtime_ns
+        if (exact_ns is not None and st_ns == exact_ns) or (
+            watermark_ns > 0 and st_ns <= watermark_ns
+        ):
+            if current_ns > watermark_ns:
+                set_time(path, None)
+            else:
+                bumped = watermark_ns + 1_000_000_000
+                set_time(path, (bumped, bumped))
 
     matched = 0
     changed = 0
     skipped_dirty = 0
     for rel_path, local_sha in local_blobs.items():
+        full = root / rel_path
         if rel_path in local_dirty:
+            if not full.is_symlink() and full.is_file():
+                bump_if_stale(full)
             skipped_dirty += 1
             continue
-        full = root / rel_path
         if full.is_symlink() or not full.is_file():
             continue
         entry = tracked_manifest.get(rel_path)
         if entry is None or len(entry) != 2:
+            bump_if_stale(full)
             changed += 1
             continue
         cached_sha, cached_mtime_ns = str(entry[0]), int(entry[1])
@@ -233,8 +255,7 @@ def restore_tracked_file_mtimes(
             set_time(full, (cached_mtime_ns, cached_mtime_ns))
             matched += 1
         else:
-            if full.stat().st_mtime_ns == cached_mtime_ns:
-                set_time(full, None)
+            bump_if_stale(full, exact_ns=cached_mtime_ns)
             changed += 1
     return matched, changed, skipped_dirty
 
@@ -551,6 +572,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "packed_at_ns": time.time_ns(),
         "commit": detect_git_commit(root),
         "cargo_lock_sha256": sha256_file(cargo_lock) if cargo_lock.is_file() else "",
         "rustc_version": detect_rustc_version(),
@@ -584,6 +606,26 @@ def cmd_pack(args: argparse.Namespace) -> int:
         flush=True,
     )
     return 0
+
+
+def max_target_artifact_mtime_ns(root: Path, target_entries: Sequence[str]) -> int:
+    """Return the maximum nanosecond `mtime` observed across restored Cargo build directories."""
+    max_ns = 0
+    for entry in target_entries:
+        base = root / entry
+        if not base.is_dir():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(base):
+            try:
+                max_ns = max(max_ns, os.lstat(dirpath).st_mtime_ns)
+            except OSError:
+                pass
+            for fname in filenames:
+                try:
+                    max_ns = max(max_ns, os.lstat(os.path.join(dirpath, fname)).st_mtime_ns)
+                except OSError:
+                    pass
+    return max_ns
 
 
 def _fail_or_skip(message: str, *, best_effort: bool) -> int:
@@ -715,8 +757,9 @@ def cmd_restore(args: argparse.Namespace) -> int:
                 return _fail_or_skip(err, best_effort=best_effort)
 
         t_extract = time.monotonic()
+        target_entries = manifest.get("target_entries", ["target"])
         if args.force:
-            for rel_entry in manifest.get("target_entries", ["target"]):
+            for rel_entry in target_entries:
                 dst = root / rel_entry
                 if dst.is_dir():
                     shutil.rmtree(dst)
@@ -737,9 +780,14 @@ def cmd_restore(args: argparse.Namespace) -> int:
         extract_secs = time.monotonic() - t_extract
 
         t_mtime = time.monotonic()
+        cache_watermark_ns = max(
+            int(manifest.get("packed_at_ns", 0)),
+            max_target_artifact_mtime_ns(root, target_entries),
+        )
         matched, changed, skipped_dirty = restore_tracked_file_mtimes(
             manifest.get("tracked_files", {}),
             root=root,
+            cache_watermark_ns=cache_watermark_ns,
         )
         subprocess.run(
             ["git", "-C", str(root), "update-index", "-q", "--refresh"],

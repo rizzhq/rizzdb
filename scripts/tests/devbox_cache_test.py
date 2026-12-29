@@ -96,6 +96,48 @@ class DevboxCacheTests(unittest.TestCase):
             self.assertIn((changed, None), calls)
             self.assertNotIn(dirty, [p for p, _ in calls])
 
+    def test_restore_tracked_file_mtimes_bumps_files_older_than_target_watermark(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            same = root / "same.rs"
+            changed = root / "changed.rs"
+            dirty = root / "dirty.rs"
+            added = root / "added.rs"
+            for p in (same, changed, dirty, added):
+                p.write_text("x", encoding="utf-8")
+
+            cached_src_ns = 1_700_000_000_000_000_000
+            older_local_ns = 1_700_000_100_000_000_000
+            target_artifact_ns = 1_700_000_500_000_000_000
+            for p in (changed, dirty, added):
+                os.utime(p, ns=(older_local_ns, older_local_ns))
+
+            manifest_tracked = {
+                "same.rs": ["1" * 40, cached_src_ns],
+                "changed.rs": ["2" * 40, cached_src_ns],
+                "dirty.rs": ["3" * 40, cached_src_ns],
+            }
+            local_blobs = {
+                "same.rs": "1" * 40,
+                "changed.rs": "9" * 40,
+                "dirty.rs": "3" * 40,
+                "added.rs": "4" * 40,
+            }
+
+            matched, changed_cnt, skipped_dirty = mod.restore_tracked_file_mtimes(
+                manifest_tracked,
+                root=root,
+                blobs=local_blobs,
+                dirty={"dirty.rs"},
+                cache_watermark_ns=target_artifact_ns,
+                now_ns=target_artifact_ns - 10,
+            )
+            self.assertEqual((matched, changed_cnt, skipped_dirty), (1, 2, 1))
+            self.assertEqual(same.stat().st_mtime_ns, cached_src_ns)
+            for p in (changed, dirty, added):
+                self.assertGreater(p.stat().st_mtime_ns, target_artifact_ns)
+
     def test_check_manifest_compatibility(self) -> None:
         mod = load_module()
         root = Path("/home/antigravity/rizzhq/rizzdb")

@@ -164,6 +164,9 @@ class CheckCloseoutTests(unittest.TestCase):
         slow_cmd = plan[0][1]
         self.assertIn("--no-fail-fast", slow_cmd)
         self.assertEqual(slow_cmd[slow_cmd.index("-E") + 1], mod.PRE_NIGHTLY_SLOW_FILTER)
+        self.assertIn(
+            "binary_id(rizzdb-store) & test(/colscan_tests::/)", mod.PRE_NIGHTLY_SLOW_FILTER
+        )
         self.assertEqual(plan[1][2], {"RIZZDB_STORAGE": "column"})
         tiny_cmd, tiny_env = plan[2][1], plan[2][2]
         self.assertEqual(tiny_env, {"RIZZDB_LSM_TINY": "1"})

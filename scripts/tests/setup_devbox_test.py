@@ -121,6 +121,46 @@ class SetupDevboxTests(unittest.TestCase):
                 ["restore CI Cargo build cache"],
             )
 
+    def test_with_kani_installs_and_sets_up_kani_verifier_idempotently(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            pg_bin = Path(tmp) / "pg"
+            pg_bin.mkdir()
+            for name in ("initdb", "postgres", "psql"):
+                (pg_bin / name).write_text("", encoding="utf-8")
+            kani_home = Path(tmp) / "kani_home"
+
+            plan = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                with_kani=True,
+                use_sudo=False,
+                find_spec=lambda _: object(),
+                which=lambda tool: None if tool == "cargo-kani" else f"/usr/bin/{tool}",
+                kani_home=kani_home,
+            )
+            self.assertEqual(
+                [label for label, _ in plan],
+                [f"install kani-verifier {mod.KANI_VERSION}", "setup kani-verifier"],
+            )
+            self.assertEqual(
+                plan[0][1],
+                ["cargo", "install", "--locked", "kani-verifier", "--version", mod.KANI_VERSION],
+            )
+            self.assertEqual(plan[1][1], ["cargo", "kani", "setup"])
+
+            rustc = kani_home / f"kani-{mod.KANI_VERSION}" / "toolchain" / "bin" / "rustc"
+            rustc.parent.mkdir(parents=True)
+            rustc.write_text("", encoding="utf-8")
+            plan_ready = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                with_kani=True,
+                use_sudo=False,
+                find_spec=lambda _: object(),
+                which=lambda tool: f"/usr/bin/{tool}",
+                kani_home=kani_home,
+            )
+            self.assertEqual(plan_ready, [])
+
 
 if __name__ == "__main__":
     unittest.main()

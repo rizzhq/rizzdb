@@ -11,6 +11,7 @@ Usage:
   scripts/setup-devbox.py --check         # exit 0 if all prerequisites are present, 1 otherwise
   scripts/setup-devbox.py --dry-run       # print commands without executing
   scripts/setup-devbox.py --with-lints    # also install ruff and shellcheck-py
+  scripts/setup-devbox.py --with-kani     # also install and set up kani-verifier (CBMC)
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ PG_MAJOR = 19
 PG_BIN_DIR = Path(f"/usr/lib/postgresql/{PG_MAJOR}/bin")
 PGDG_SCRIPT = Path("/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh")
 DEVBOX_CACHE_SCRIPT = ROOT / "scripts" / "devbox-cache.py"
+KANI_VERSION = "0.69.0"
 
 COMPAT_PYTHON_PACKAGES: tuple[str, ...] = (
     "psycopg[binary]>=3.2",
@@ -64,10 +66,12 @@ def build_install_plan(
     pg_bin_dir: Path = PG_BIN_DIR,
     with_lints: bool = False,
     with_cache: bool = False,
+    with_kani: bool = False,
     use_sudo: bool | None = None,
     find_spec: Callable[[str], object] = importlib.util.find_spec,
     which: Callable[[str], str | None] = shutil.which,
     pgdg_script: Path = PGDG_SCRIPT,
+    kani_home: Path | None = None,
     python_exe: str = sys.executable,
 ) -> list[tuple[str, list[str]]]:
     """Return `(label, argv)` commands needed to provision missing dependencies."""
@@ -142,6 +146,18 @@ def build_install_plan(
             )
         )
 
+    if with_kani:
+        if which("cargo-kani") is None:
+            plan.append(
+                (
+                    f"install kani-verifier {KANI_VERSION}",
+                    ["cargo", "install", "--locked", "kani-verifier", "--version", KANI_VERSION],
+                )
+            )
+        kani_root = (Path.home() / ".kani") if kani_home is None else kani_home
+        if not (kani_root / f"kani-{KANI_VERSION}" / "toolchain" / "bin" / "rustc").is_file():
+            plan.append(("setup kani-verifier", ["cargo", "kani", "setup"]))
+
     return plan
 
 
@@ -167,6 +183,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Also install zstd and hydrate the latest CI-warmed Cargo build cache.",
     )
+    p.add_argument(
+        "--with-kani",
+        action="store_true",
+        help=f"Also install and set up kani-verifier {KANI_VERSION} for local CBMC proofs.",
+    )
     return p.parse_args(argv)
 
 
@@ -180,7 +201,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"setup-devbox: ok (PostgreSQL {PG_MAJOR}, psql, and Python compat clients ready)")
         return 0
 
-    plan = build_install_plan(with_lints=args.with_lints, with_cache=args.with_cache)
+    plan = build_install_plan(
+        with_lints=args.with_lints, with_cache=args.with_cache, with_kani=args.with_kani
+    )
     if not plan:
         print(
             f"setup-devbox: already provisioned (PostgreSQL {PG_MAJOR} and Python compat clients)"

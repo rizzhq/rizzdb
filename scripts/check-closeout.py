@@ -55,7 +55,10 @@ def _cmd(text: str) -> list[str]:
 # sole reader of `RIZZDB_STORAGE` and `RIZZDB_LSM_TINY`; nextest derives the set from the graph.
 STORAGE_FILTER = "rdeps(rizzdb-store)"
 STORAGE_PROFILE = "release-checked"
-PRE_NIGHTLY_SLOW_FILTER = "binary_id(/::slow$/) | test(/(^|::)slow_/) | test(/::slow::/)"
+PRE_NIGHTLY_SLOW_FILTER = (
+    "binary_id(/::slow$/) | test(/(^|::)slow_/) | test(/::slow::/)"
+    " | (binary_id(rizzdb-store) & test(/colscan_tests::/))"
+)
 PRE_NIGHTLY_LSM_TINY_FILTER = (
     "binary_id(rizzdb-query::fast)"
     " | binary_id(rizzdb-bench::drift_oracle)"

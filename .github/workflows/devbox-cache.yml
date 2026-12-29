@@ -41,7 +41,7 @@ jobs:
        github.event.workflow_run.event == 'push')
     # Pinned to Ubuntu 24.04 (glibc 2.39) to match the cloud devbox VM 1:1.
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -120,7 +120,7 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Build pre-push workspace targets
+      - name: Build pre-push and release-checked workspace targets
         if: steps.latest.outputs.skip != 'true'
         working-directory: /home/antigravity/rizzhq/rizzdb
         run: |
@@ -128,6 +128,9 @@ jobs:
           # for workspace crates relative to a default devbox (incremental on dev/test, off on release).
           unset CARGO_INCREMENTAL
           python3 scripts/check-closeout.py --pre-push --build-only
+          # Pre-warm release-checked library & dependency `.rlib`s (no large test executables) so
+          # local `check-closeout.py --pre-nightly --build-only` completes well within 600s.
+          cargo build --workspace --lib --profile release-checked
 
       - name: Pack devbox cache bundle
         if: steps.latest.outputs.skip != 'true'
