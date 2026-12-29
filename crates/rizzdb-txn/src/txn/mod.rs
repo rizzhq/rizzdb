@@ -3277,4 +3277,256 @@ mod unit_tests {
         assert_eq!(tx2.state.key_refs_bytes, 0);
         assert_eq!(tx2.state.undo_bytes, 0);
     }
+
+    fn run_prepare_derived_deltas_chunks_and_meters_txn_spill(storage: crate::RowStorage) {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(SimVfs::new(0x7055 + storage as u64));
+        // 4 MiB budget -> TxnSpill share (~400 KiB) triggers adaptive chunk halving across 320
+        // ~2.4 KiB blob rows while leaving enough Memtable/index headroom for background tasks.
+        let mut cfg = EngineConfig {
+            row_storage: storage,
+            inline_value_threshold: 1024,
+            write_set_spill_bytes: 64 << 10,
+            ..Default::default()
+        };
+        cfg.lsm.memory_budget = 4 << 20;
+        let engine = Engine::create(vfs, cfg).expect("create engine");
+
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "docs".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "cat".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "body".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "meta".to_owned(),
+                        data_type: DataType::Json,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .expect("create table");
+        engine
+            .create_index("docs_cat_bm", t, ColumnId::new(1))
+            .expect("create bitmap index");
+        engine
+            .create_fulltext_index("docs_fts", t, vec![ColumnId::new(2)])
+            .expect("create fulltext index");
+        engine
+            .create_json_bitmap_index("docs_meta_jbm", t, ColumnId::new(3))
+            .expect("create json bitmap index");
+
+        // Seed 320 rows (> DERIVED_PREIMAGE_SUB_BATCH = 256) with out-of-row blobs on `body`.
+        let pad_old = "alpha ".repeat(400); // ~2.4 KiB > inline_value_threshold (1 KiB)
+        let mut init = engine.begin();
+        for i in 0..320_i64 {
+            let doc =
+                rizzdb_core::Json::parse(&format!(r#"{{"tier":{}}}"#, i % 4)).expect("parse json");
+            init.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(i),
+                    Value::text(if i % 2 == 0 { "even" } else { "odd" }),
+                    Value::text(&format!("doc{i} {pad_old}")),
+                    Value::Json(doc),
+                ]),
+            )
+            .expect("seed insert");
+        }
+        init.commit().expect("seed commit").expect("seed committed");
+        assert_eq!(
+            engine
+                .memory_manager()
+                .used(rizzdb_core::MemoryClass::TxnSpill),
+            0
+        );
+
+        // 1. Multi-chunk UPDATE + DELETE across 320 rows (> 256 sub-batch) succeeds under bounded
+        //    MemoryClass::TxnSpill and releases all TxnSpill reservations after commit.
+        let pad_new = "omega ".repeat(400);
+        let mut tx = engine.begin();
+        for i in 0..320_i64 {
+            let (rid, _) = tx
+                .get_by_pk(t, &[Value::Int64(i)])
+                .expect("lookup pk")
+                .expect("row present");
+            if i < 200 {
+                let doc = rizzdb_core::Json::parse(r#"{"tier":9}"#).expect("parse json");
+                tx.update(
+                    t,
+                    rid,
+                    Row::new(vec![
+                        Value::Int64(i),
+                        Value::text("updated"),
+                        Value::text(&format!("doc{i} {pad_new}")),
+                        Value::Json(doc),
+                    ]),
+                )
+                .expect("update row");
+            } else {
+                tx.delete(t, rid).expect("delete row");
+            }
+        }
+        tx.commit().expect("dml commit").expect("dml committed");
+        assert_eq!(
+            engine
+                .memory_manager()
+                .used(rizzdb_core::MemoryClass::TxnSpill),
+            0
+        );
+
+        // Verify surviving and deleted rows after chunked prepare.
+        let ro = engine.begin_read_only();
+        for i in 0..320_i64 {
+            let got = ro.get_by_pk(t, &[Value::Int64(i)]).expect("verify pk");
+            if i < 200 {
+                let (_, row) = got.unwrap_or_else(|| panic!("row {i} missing"));
+                assert_eq!(row.get(ColumnId::new(1)), Some(&Value::text("updated")));
+            } else {
+                assert!(got.is_none(), "row {i} should be deleted");
+            }
+        }
+        drop(ro);
+
+        // 2. Pin almost all of MemoryClass::TxnSpill so resolving a single ~22.5 KiB blob preimage
+        //    in `delete_preimages` (bitmap-indexed `cat` column) AND resolving a single ~22.5 KiB
+        //    blob in `resolved_owned` (FTS-indexed `body` column on UPDATE) both fail cleanly with
+        //    `MemoryBudgetExceeded` (zero leak, row intact) and succeed once budget is freed.
+        let huge_cat = "bigcat_".repeat(3200); // ~22.4 KiB blob on bitmap-indexed `cat`
+        let huge_body = "bigtoken ".repeat(2500); // ~22.5 KiB blob on FTS-indexed `body`
+        let mut seed_big = engine.begin();
+        let doc = rizzdb_core::Json::parse(r#"{"tier":1}"#).expect("parse json");
+        seed_big
+            .insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(999),
+                    Value::text(&huge_cat),
+                    Value::text("short body"),
+                    Value::Json(doc),
+                ]),
+            )
+            .expect("insert big row");
+        seed_big
+            .commit()
+            .expect("big seed commit")
+            .expect("big seed committed");
+
+        let mm = engine.memory_manager();
+        let share = mm.share(rizzdb_core::MemoryClass::TxnSpill);
+        let pin_bytes = share.saturating_sub(4 * 1024);
+
+        // 2a. `delete_preimages` blob resolution hits TxnSpill refusal before WAL commit.
+        let mut del_tx = engine.begin();
+        let (big_rid, _) = del_tx
+            .get_by_pk(t, &[Value::Int64(999)])
+            .expect("lookup big row")
+            .expect("big row exists");
+        del_tx.delete(t, big_rid).expect("stage delete");
+        let already = mm.used(rizzdb_core::MemoryClass::TxnSpill);
+        let pin = mm
+            .try_reserve(
+                rizzdb_core::MemoryClass::TxnSpill,
+                pin_bytes.saturating_sub(already),
+            )
+            .expect("reserve TxnSpill pin");
+
+        let commit_err = del_tx
+            .commit()
+            .expect_err("single delete_preimage blob > remaining TxnSpill must fail commit");
+        assert!(
+            matches!(commit_err, Error::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded on delete_preimages ({storage:?}), got {commit_err:?}"
+        );
+        assert_eq!(
+            mm.used(rizzdb_core::MemoryClass::TxnSpill),
+            pin.bytes(),
+            "failed delete_preimages prepare leaked TxnSpill bytes on {storage:?}"
+        );
+        drop(pin);
+        assert_eq!(mm.used(rizzdb_core::MemoryClass::TxnSpill), 0);
+
+        // 2b. `resolved_owned` UPDATE blob resolution hits TxnSpill refusal before WAL commit.
+        let mut upd_tx = engine.begin();
+        let (rid_upd, _) = upd_tx
+            .get_by_pk(t, &[Value::Int64(999)])
+            .expect("lookup row 999")
+            .expect("row 999 must remain intact after failed delete commit");
+        let doc2 = rizzdb_core::Json::parse(r#"{"tier":2}"#).expect("parse json");
+        upd_tx
+            .update(
+                t,
+                rid_upd,
+                Row::new(vec![
+                    Value::Int64(999),
+                    Value::text("smallcat"),
+                    Value::text(&huge_body),
+                    Value::Json(doc2),
+                ]),
+            )
+            .expect("stage update");
+        let already_upd = mm.used(rizzdb_core::MemoryClass::TxnSpill);
+        let pin_upd = mm
+            .try_reserve(
+                rizzdb_core::MemoryClass::TxnSpill,
+                pin_bytes.saturating_sub(already_upd),
+            )
+            .expect("reserve TxnSpill pin for update");
+        let upd_err = upd_tx
+            .commit()
+            .expect_err("single UPDATE blob > remaining TxnSpill must fail commit");
+        assert!(
+            matches!(upd_err, Error::MemoryBudgetExceeded { .. }),
+            "expected MemoryBudgetExceeded on resolved_owned UPDATE ({storage:?}), got {upd_err:?}"
+        );
+        assert_eq!(
+            mm.used(rizzdb_core::MemoryClass::TxnSpill),
+            pin_upd.bytes(),
+            "failed UPDATE prepare leaked TxnSpill bytes on {storage:?}"
+        );
+        drop(pin_upd);
+        assert_eq!(mm.used(rizzdb_core::MemoryClass::TxnSpill), 0);
+
+        // Row 999 must still exist intact; retrying the delete with free budget succeeds.
+        let mut retry_tx = engine.begin();
+        let (rid_retry, _) = retry_tx
+            .get_by_pk(t, &[Value::Int64(999)])
+            .expect("lookup row 999 for retry")
+            .expect("row 999 must remain intact after failed update commit");
+        retry_tx.delete(t, rid_retry).expect("stage retry delete");
+        retry_tx
+            .commit()
+            .expect("retry delete commit")
+            .expect("retry delete committed");
+        assert_eq!(mm.used(rizzdb_core::MemoryClass::TxnSpill), 0);
+        let ro2 = engine.begin_read_only();
+        assert!(
+            ro2.get_by_pk(t, &[Value::Int64(999)])
+                .expect("verify deleted")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn prepare_derived_deltas_chunks_and_meters_txn_spill_row() {
+        run_prepare_derived_deltas_chunks_and_meters_txn_spill(crate::RowStorage::Lsm);
+    }
+
+    #[test]
+    fn prepare_derived_deltas_chunks_and_meters_txn_spill_column() {
+        run_prepare_derived_deltas_chunks_and_meters_txn_spill(crate::RowStorage::Column);
+    }
 }

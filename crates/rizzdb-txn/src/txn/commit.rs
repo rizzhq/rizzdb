@@ -477,9 +477,10 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// Prepares bitmap, FTS, and JSON bitmap deltas for all written tables using at most ONE
-    /// projected `multi_get` per table (zero storage reads on pure inserts or tables without
-    /// derived indexes).
+    /// Prepares bitmap, FTS, and JSON bitmap deltas for all written tables in bounded,
+    /// `MemoryClass::TxnSpill`-metered preimage sub-batches (zero storage reads on pure inserts
+    /// or tables without derived indexes), coalescing deltas back to one entry per index so
+    /// `apply_prepared` remains atomic per `commit_ts`.
     fn prepare_derived_indexes(
         &self,
     ) -> Result<(
@@ -578,62 +579,6 @@ impl<'e> Txn<'e> {
             all_derived_cols.sort();
             all_derived_cols.dedup();
 
-            let blob_reader = self.engine.blob_reader.as_ref();
-            let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
-            if !proj_cols.is_empty() {
-                let mut need_old: Vec<RowId> = Vec::new();
-                for &(rid, op) in &ops {
-                    match op {
-                        WriteOp::Insert(_) | WriteOp::Cancelled => {}
-                        WriteOp::Update(..) => need_old.push(rid),
-                        WriteOp::Delete(..) => {
-                            if let Some(row) = self.state.delete_preimages.get(&(table_id, rid)) {
-                                let mut vals = Vec::with_capacity(proj_cols.len());
-                                for &c in &proj_cols {
-                                    // blob-budget: commit-path derived-index preimage maintenance
-                                    vals.push(
-                                        crate::blobs::resolve_slot_cow(row, &def, c, blob_reader)?
-                                            .into_owned(),
-                                    );
-                                }
-                                old_by_row.insert(rid, vals);
-                            } else {
-                                need_old.push(rid);
-                            }
-                        }
-                        WriteOp::Patch(_, changed, ..) => {
-                            if changed.iter().any(|c| proj_cols.binary_search(c).is_ok()) {
-                                need_old.push(rid);
-                            }
-                        }
-                    }
-                }
-
-                if !need_old.is_empty() {
-                    let reader = self.reader_of(table_id);
-                    for chunk in need_old.chunks(4_096) {
-                        let stmt = self.statement();
-                        let batch = reader
-                            .multi_get(
-                                self.snapshot.read_ts,
-                                chunk,
-                                crate::table::Projection::Columns {
-                                    def: &def,
-                                    columns: &proj_cols,
-                                },
-                                crate::table::ReadCache::Fill,
-                                Some(&stmt),
-                            )?
-                            .into_batch()
-                            .expect("projected multi_get");
-                        for (r_idx, &rid) in batch.row_ids.iter().enumerate() {
-                            old_by_row
-                                .insert(rid, batch.columns.iter().map(|c| c.get(r_idx)).collect());
-                        }
-                    }
-                }
-            }
-
             // Collect columns of derived indexes touched by a Patch so multi-column indexes
             // (e.g. FTS (title, body)) still resolve sibling columns when one column changes,
             // while completely untouched indexes (e.g. JSON_BITMAP on specs) resolve zero blobs.
@@ -665,107 +610,297 @@ impl<'e> Txn<'e> {
                 cols
             };
 
-            // Resolve any out-of-row blobs on derived-indexed columns in `ops` (zero-copy when
-            // no indexed slot is externalized; patches only resolve touched derived indexes).
-            let any_indexed_blob = ops.iter().any(|(_, op)| match op {
-                WriteOp::Insert(r) | WriteOp::Update(r, _) => {
-                    r.has_blobs()
-                        && all_derived_cols
-                            .iter()
-                            .any(|c| r.blob_at(c.index()).is_some())
+            let try_grow_guard = |guard: &mut rizzdb_core::MemoryGuard, delta: u64| -> Result<()> {
+                if delta == 0 || guard.try_grow(delta) {
+                    Ok(())
+                } else {
+                    Err(guard.budget_exceeded_error(delta))
                 }
-                WriteOp::Patch(r, changed, ..) => {
-                    r.has_blobs()
-                        && patch_derived_cols(changed)
-                            .iter()
-                            .any(|c| r.blob_at(c.index()).is_some())
+            };
+            let row_vals_bytes = |vals: &[Value]| -> u64 {
+                vals.iter()
+                    .map(|v| rizzdb_core::query_memory::value_bytes(v) as u64)
+                    .sum::<u64>()
+                    .saturating_add(64)
+            };
+            let blob_slots_bytes = |row: &Row, cols: &[rizzdb_core::ColumnId]| -> u64 {
+                if !row.has_blobs() {
+                    return 0;
                 }
-                WriteOp::Delete(..) | WriteOp::Cancelled => false,
-            });
-            let resolved_owned: Vec<(RowId, WriteOp)> = if any_indexed_blob {
-                let mut v = Vec::with_capacity(ops.len());
-                for &(rid, op) in &ops {
-                    let resolved = match op {
-                        WriteOp::Insert(r) => WriteOp::Insert(
-                            // blob-budget: commit-path derived-index maintenance
-                            crate::blobs::resolve_row_slots(r, &all_derived_cols, blob_reader)?
-                                .into_owned(),
-                        ),
-                        WriteOp::Update(r, len) => WriteOp::Update(
-                            // blob-budget: commit-path derived-index maintenance
-                            crate::blobs::resolve_row_slots(r, &all_derived_cols, blob_reader)?
-                                .into_owned(),
-                            *len,
-                        ),
-                        WriteOp::Patch(r, changed, len, base) => {
-                            let touched = patch_derived_cols(changed);
-                            // blob-budget: commit-path derived-index maintenance
-                            WriteOp::Patch(
-                                crate::blobs::resolve_row_slots(r, &touched, blob_reader)?
-                                    .into_owned(),
-                                changed.clone(),
-                                *len,
-                                *base,
-                            )
+                cols.iter()
+                    .filter_map(|c| row.blob_at(c.index()))
+                    .map(|(_, bref)| {
+                        (bref.len as u64).saturating_add(std::mem::size_of::<Value>() as u64)
+                    })
+                    .sum()
+            };
+
+            const DERIVED_PREIMAGE_SUB_BATCH: usize = 256;
+            let blob_reader = self.engine.blob_reader.as_ref();
+            let reader = (!proj_cols.is_empty()).then(|| self.reader_of(table_id));
+            let mut old_guard = rizzdb_core::MemoryGuard::empty(
+                Arc::clone(&self.engine.lsm_env.memory),
+                rizzdb_core::MemoryClass::TxnSpill,
+            );
+            let mut old_by_row: BTreeMap<RowId, Vec<Value>> = BTreeMap::new();
+            let mut need_old: Vec<RowId> = Vec::with_capacity(DERIVED_PREIMAGE_SUB_BATCH);
+            let mut resolved_owned: Vec<(RowId, WriteOp)> = Vec::new();
+            let bm_start = bitmap_deltas.by_index.len();
+            let fts_start = fts_deltas.by_index.len();
+            let jbm_start = jbm_deltas.by_index.len();
+
+            let mut pos = 0usize;
+            let mut sub_batch = DERIVED_PREIMAGE_SUB_BATCH;
+            while pos < ops.len() {
+                let take = sub_batch.min(ops.len() - pos);
+                let sub_ops = &ops[pos..pos + take];
+                old_by_row.clear();
+                resolved_owned.clear();
+                old_guard.clear();
+                need_old.clear();
+
+                let prep_res: Result<()> = (|| {
+                    if !proj_cols.is_empty() {
+                        for &(rid, op) in sub_ops {
+                            match op {
+                                WriteOp::Insert(_) | WriteOp::Cancelled => {}
+                                WriteOp::Update(..) => need_old.push(rid),
+                                WriteOp::Delete(..) => {
+                                    if let Some(row) =
+                                        self.state.delete_preimages.get(&(table_id, rid))
+                                    {
+                                        let mut vals = Vec::with_capacity(proj_cols.len());
+                                        try_grow_guard(&mut old_guard, 64)?;
+                                        for &c in &proj_cols {
+                                            if row.has_blobs()
+                                                && !def.is_dropped(c)
+                                                && let Some((_, bref)) = row.blob_at(c.index())
+                                            {
+                                                let est = (bref.len as u64).saturating_add(
+                                                    std::mem::size_of::<Value>() as u64,
+                                                );
+                                                try_grow_guard(&mut old_guard, est)?;
+                                                // blob-budget: pre-reserved in MemoryClass::TxnSpill above
+                                                vals.push(
+                                                    crate::blobs::resolve_slot_cow(
+                                                        row,
+                                                        &def,
+                                                        c,
+                                                        blob_reader,
+                                                    )?
+                                                    .into_owned(),
+                                                );
+                                            } else {
+                                                // blob-budget: non-blob inline slot metered below
+                                                let val = crate::blobs::resolve_slot_cow(
+                                                    row,
+                                                    &def,
+                                                    c,
+                                                    blob_reader,
+                                                )?
+                                                .into_owned();
+                                                try_grow_guard(
+                                                    &mut old_guard,
+                                                    rizzdb_core::query_memory::value_bytes(&val)
+                                                        as u64,
+                                                )?;
+                                                vals.push(val);
+                                            }
+                                        }
+                                        old_by_row.insert(rid, vals);
+                                    } else {
+                                        need_old.push(rid);
+                                    }
+                                }
+                                WriteOp::Patch(_, changed, ..) => {
+                                    if changed.iter().any(|c| proj_cols.binary_search(c).is_ok()) {
+                                        need_old.push(rid);
+                                    }
+                                }
+                            }
                         }
-                        other => other.clone(),
-                    };
-                    v.push((rid, resolved));
+
+                        if !need_old.is_empty()
+                            && let Some(reader) = reader.as_ref()
+                        {
+                            let stmt = self.statement();
+                            let batch = {
+                                let _spec = (take > 1)
+                                    .then(|| rizzdb_core::ctx::SpeculativeGuard::new(stmt.get()));
+                                reader.multi_get(
+                                    self.snapshot.read_ts,
+                                    &need_old,
+                                    crate::table::Projection::Columns {
+                                        def: &def,
+                                        columns: &proj_cols,
+                                    },
+                                    crate::table::ReadCache::Fill,
+                                    Some(&stmt),
+                                )?
+                            }
+                            .into_batch()
+                            .expect("projected multi_get");
+                            for (r_idx, &rid) in batch.row_ids.iter().enumerate() {
+                                let vals: Vec<Value> =
+                                    batch.columns.iter().map(|c| c.get(r_idx)).collect();
+                                try_grow_guard(&mut old_guard, row_vals_bytes(&vals))?;
+                                old_by_row.insert(rid, vals);
+                            }
+                        }
+                    }
+
+                    // Resolve any out-of-row blobs on derived-indexed columns in `sub_ops`
+                    // (zero-copy when no indexed slot is externalized; patches only resolve
+                    // touched derived indexes), pre-charging blob payload bytes under TxnSpill.
+                    let any_indexed_blob = sub_ops.iter().any(|(_, op)| match op {
+                        WriteOp::Insert(r) | WriteOp::Update(r, _) => {
+                            r.has_blobs()
+                                && all_derived_cols
+                                    .iter()
+                                    .any(|c| r.blob_at(c.index()).is_some())
+                        }
+                        WriteOp::Patch(r, changed, ..) => {
+                            r.has_blobs()
+                                && patch_derived_cols(changed)
+                                    .iter()
+                                    .any(|c| r.blob_at(c.index()).is_some())
+                        }
+                        WriteOp::Delete(..) | WriteOp::Cancelled => false,
+                    });
+                    if any_indexed_blob {
+                        resolved_owned.reserve(take.min(DERIVED_PREIMAGE_SUB_BATCH));
+                        for &(rid, op) in sub_ops {
+                            let resolved = match op {
+                                WriteOp::Insert(r) => {
+                                    let est = blob_slots_bytes(r, &all_derived_cols)
+                                        .saturating_add(row_vals_bytes(r.values()));
+                                    try_grow_guard(&mut old_guard, est)?;
+                                    // blob-budget: pre-reserved in MemoryClass::TxnSpill above
+                                    WriteOp::Insert(
+                                        crate::blobs::resolve_row_slots(
+                                            r,
+                                            &all_derived_cols,
+                                            blob_reader,
+                                        )?
+                                        .into_owned(),
+                                    )
+                                }
+                                WriteOp::Update(r, len) => {
+                                    let est = blob_slots_bytes(r, &all_derived_cols)
+                                        .saturating_add(row_vals_bytes(r.values()));
+                                    try_grow_guard(&mut old_guard, est)?;
+                                    // blob-budget: pre-reserved in MemoryClass::TxnSpill above
+                                    WriteOp::Update(
+                                        crate::blobs::resolve_row_slots(
+                                            r,
+                                            &all_derived_cols,
+                                            blob_reader,
+                                        )?
+                                        .into_owned(),
+                                        *len,
+                                    )
+                                }
+                                WriteOp::Patch(r, changed, len, base) => {
+                                    let touched = patch_derived_cols(changed);
+                                    let est = blob_slots_bytes(r, &touched)
+                                        .saturating_add(row_vals_bytes(r.values()));
+                                    try_grow_guard(&mut old_guard, est)?;
+                                    // blob-budget: pre-reserved in MemoryClass::TxnSpill above
+                                    WriteOp::Patch(
+                                        crate::blobs::resolve_row_slots(r, &touched, blob_reader)?
+                                            .into_owned(),
+                                        changed.clone(),
+                                        *len,
+                                        *base,
+                                    )
+                                }
+                                other => other.clone(),
+                            };
+                            resolved_owned.push((rid, resolved));
+                        }
+                    }
+                    Ok(())
+                })();
+
+                match prep_res {
+                    Ok(()) => {}
+                    Err(Error::MemoryBudgetExceeded { .. }) if take > 1 => {
+                        old_by_row.clear();
+                        resolved_owned.clear();
+                        old_guard.clear();
+                        sub_batch = (take / 2).max(1);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 }
-                v
-            } else {
-                Vec::new()
-            };
-            let effective_ops: Vec<(RowId, &WriteOp)> = if any_indexed_blob {
-                resolved_owned.iter().map(|(rid, op)| (*rid, op)).collect()
-            } else {
-                ops
-            };
 
-            let seg_ops: Vec<(RowId, crate::seg_store::SegWriteOp<'_>)> = effective_ops
-                .iter()
-                .map(|&(rid, op)| (rid, op.as_seg_op()))
-                .collect();
+                let effective_ops: Vec<(RowId, &WriteOp)> = if !resolved_owned.is_empty() {
+                    resolved_owned.iter().map(|(rid, op)| (*rid, op)).collect()
+                } else {
+                    sub_ops.to_vec()
+                };
 
-            if !bm_ixs.is_empty() {
-                self.engine.bitmap_segments.prepare_table_with_preimages(
-                    &bm_ixs,
-                    &seg_ops,
-                    &def,
-                    &proj_cols,
-                    &old_by_row,
-                    &mut bitmap_deltas,
-                );
+                let seg_ops: Vec<(RowId, crate::seg_store::SegWriteOp<'_>)> = effective_ops
+                    .iter()
+                    .map(|&(rid, op)| (rid, op.as_seg_op()))
+                    .collect();
+
+                if !bm_ixs.is_empty() {
+                    self.engine.bitmap_segments.prepare_table_with_preimages(
+                        &bm_ixs,
+                        &seg_ops,
+                        &def,
+                        &proj_cols,
+                        &old_by_row,
+                        &mut bitmap_deltas,
+                    );
+                }
+                for (ix, snap) in &ready_fts {
+                    crate::fts::prepare_index_with_snapshot(
+                        ix,
+                        snap,
+                        &effective_ops,
+                        &def,
+                        &mut fts_deltas,
+                    )?;
+                }
+                if !fallback_fts.is_empty() {
+                    self.engine.fts.prepare_table_with_preimages(
+                        &fallback_fts,
+                        &seg_ops,
+                        &def,
+                        &proj_cols,
+                        &old_by_row,
+                        &mut fts_deltas,
+                    );
+                }
+                if !jbm_ixs.is_empty() {
+                    self.engine.json_bitmaps.prepare_table_with_preimages(
+                        &jbm_ixs,
+                        &seg_ops,
+                        &def,
+                        &proj_cols,
+                        &old_by_row,
+                        &mut jbm_deltas,
+                    );
+                }
+
+                pos += take;
+                if sub_batch < DERIVED_PREIMAGE_SUB_BATCH {
+                    sub_batch = sub_batch.saturating_mul(2).min(DERIVED_PREIMAGE_SUB_BATCH);
+                }
             }
-            for (ix, snap) in &ready_fts {
-                crate::fts::prepare_index_with_snapshot(
-                    ix,
-                    snap,
-                    &effective_ops,
-                    &def,
-                    &mut fts_deltas,
-                )?;
-            }
-            if !fallback_fts.is_empty() {
-                self.engine.fts.prepare_table_with_preimages(
-                    &fallback_fts,
-                    &seg_ops,
-                    &def,
-                    &proj_cols,
-                    &old_by_row,
-                    &mut fts_deltas,
-                );
-            }
-            if !jbm_ixs.is_empty() {
-                self.engine.json_bitmaps.prepare_table_with_preimages(
-                    &jbm_ixs,
-                    &seg_ops,
-                    &def,
-                    &proj_cols,
-                    &old_by_row,
-                    &mut jbm_deltas,
-                );
-            }
+            drop(resolved_owned);
+            drop(old_by_row);
+            drop(old_guard);
+
+            coalesce_prepared_by_index(&mut bitmap_deltas.by_index, bm_start, |dst, src| {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = d.saturating_add(s);
+                }
+            });
+            coalesce_prepared_by_index(&mut fts_deltas.by_index, fts_start, |_, _| {});
+            coalesce_prepared_by_index(&mut jbm_deltas.by_index, jbm_start, |_, _| {});
         }
 
         Ok((bitmap_deltas, fts_deltas, jbm_deltas))
@@ -2013,4 +2148,29 @@ pub(crate) fn build_chunk_mutation(
         image,
         deltas,
     ))
+}
+
+/// Coalesces sub-batch `(IndexId, Vec<C>, M)` entries appended at `start..` so each derived
+/// index appears at most once per commit, keeping `apply_prepared` snapshot publication and
+/// delta-freeze boundaries atomic per `commit_ts`.
+fn coalesce_prepared_by_index<C, M>(
+    entries: &mut Vec<(rizzdb_core::IndexId, Vec<C>, M)>,
+    start: usize,
+    merge_meta: impl Fn(&mut M, M),
+) {
+    if entries.len().saturating_sub(start) <= 1 {
+        return;
+    }
+    let tail = entries.split_off(start);
+    let mut index_pos: BTreeMap<rizzdb_core::IndexId, usize> = BTreeMap::new();
+    for (idx_id, mut changes, meta) in tail {
+        if let Some(&pos) = index_pos.get(&idx_id) {
+            entries[pos].1.append(&mut changes);
+            merge_meta(&mut entries[pos].2, meta);
+        } else {
+            let pos = entries.len();
+            index_pos.insert(idx_id, pos);
+            entries.push((idx_id, changes, meta));
+        }
+    }
 }
