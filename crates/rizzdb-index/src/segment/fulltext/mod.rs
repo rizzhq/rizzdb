@@ -1024,11 +1024,22 @@ pub(crate) fn encode_posting64_blob(pl: &PostingList64, out: &mut Vec<u8>) {
 }
 
 /// Decodes a CRC-32C-checked `PostingList64` blob, validating chunk bounds and metering Roaring
-/// deserialization against `memory` (`ADR-0113`).
+/// deserialization against `memory` under `MemoryClass::Query` (`ADR-0113`).
 pub fn decode_posting64_blob(
     file: &str,
     raw: &[u8],
     memory: &Arc<MemoryManager>,
+) -> Result<PostingList64> {
+    decode_posting64_blob_in(file, raw, memory, MemoryClass::Query)
+}
+
+/// Decodes a CRC-32C-checked `PostingList64` blob, metering Roaring deserialization against
+/// `memory` under `class` (`ADR-0113`).
+pub fn decode_posting64_blob_in(
+    file: &str,
+    raw: &[u8],
+    memory: &Arc<MemoryManager>,
+    class: MemoryClass,
 ) -> Result<PostingList64> {
     if raw.len() < 5 {
         return Err(corrupted(file, "truncated fts posting blob"));
@@ -1040,15 +1051,8 @@ pub fn decode_posting64_blob(
     }
     let body = &raw[..body_len];
     let mut pos = 0usize;
-    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
-    let bm = decode_candidates_varint_guarded(
-        body,
-        &mut pos,
-        file,
-        memory,
-        MemoryClass::Query,
-        &mut guard,
-    )?;
+    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
+    let bm = decode_candidates_varint_guarded(body, &mut pos, file, memory, class, &mut guard)?;
     let extra_n = decode_uvarint(body, &mut pos)
         .ok_or_else(|| corrupted(file, "truncated fts extra_tf count"))? as usize;
     if extra_n > bm.len() as usize {
@@ -2444,5 +2448,160 @@ mod tests {
             .search("zlpha", None, 10, &cancel_res)
             .expect_err("cancelled typo search must abort");
         assert!(matches!(err, Error::QueryCancelled { .. }));
+    }
+
+    #[test]
+    fn fts_streaming_merge_and_verify_bypass_query_budget_and_preserve_positions() {
+        use std::sync::Arc;
+
+        use rizzdb_core::{ColumnId, IndexId, MemoryManager, MemoryShares, TableId, Timestamp};
+        use rizzdb_log::SimVfs;
+        use rizzdb_log::files::FileId;
+
+        use crate::segment::cache::{NoopSegmentCache, SegmentCache};
+
+        let vfs = SimVfs::new(0x55a1);
+        let idx = IndexId::new(1);
+        let tbl = TableId::new(1);
+        let cols = vec![ColumnId::new(0)];
+        let rep_body = "tok ".repeat(600); // 600 positions per doc
+
+        // Segment 1: docs 1..=20 (12,000 positions = 48 KiB uncompressed `Vec<u32>`).
+        let mut d1 = FtsDelta::empty();
+        let mut scratch = FtsInsertScratch::default();
+        for doc_id in 1..=20u64 {
+            let doc = PreparedFtsDoc::from_text("", &format!("d{doc_id} {rep_body}"), &mut scratch);
+            d1.apply_row_change(
+                Timestamp::new(1),
+                &FtsRowChange {
+                    row_id: doc_id,
+                    old_doc_len: None,
+                    new_doc: Some(doc),
+                },
+            );
+        }
+        let s1_ref = flush_fts_delta_to_segment(
+            &vfs,
+            FileId(1),
+            idx,
+            tbl,
+            &cols,
+            &d1,
+            true,
+            Timestamp::ZERO,
+            Timestamp::ZERO,
+        )
+        .expect("write seg 1");
+
+        // Segment 2: overwrite docs 1..=5 with distinct token, delete doc 6, add docs 21..=30.
+        let mut d2 = FtsDelta::empty();
+        for doc_id in 1..=5u64 {
+            let doc = PreparedFtsDoc::from_text("", &format!("over{doc_id} tok"), &mut scratch);
+            d2.apply_row_change(
+                Timestamp::new(2),
+                &FtsRowChange {
+                    row_id: doc_id,
+                    old_doc_len: Some(601),
+                    new_doc: Some(doc),
+                },
+            );
+        }
+        d2.apply_row_change(
+            Timestamp::new(2),
+            &FtsRowChange {
+                row_id: 6,
+                old_doc_len: Some(601),
+                new_doc: None,
+            },
+        );
+        for doc_id in 21..=30u64 {
+            let doc = PreparedFtsDoc::from_text("", &format!("d{doc_id} {rep_body}"), &mut scratch);
+            d2.apply_row_change(
+                Timestamp::new(2),
+                &FtsRowChange {
+                    row_id: doc_id,
+                    old_doc_len: None,
+                    new_doc: Some(doc),
+                },
+            );
+        }
+        let s2_ref = flush_fts_delta_to_segment(
+            &vfs,
+            FileId(2),
+            idx,
+            tbl,
+            &cols,
+            &d2,
+            false,
+            Timestamp::new(1),
+            Timestamp::ZERO,
+        )
+        .expect("write seg 2");
+
+        // Tiny `Query` share (4 KiB << 58 KiB uncompressed merged `PositionList64`), while
+        // `Cache` / `MaintenanceRecovery` have plenty of headroom: compaction and `verify` must
+        // succeed via zero-expansion streaming position merge without touching `Query` budget.
+        let tight_query_shares = MemoryShares::from_budget(4 << 20).with_query(4 * 1024);
+        let tight_mem = MemoryManager::with_shares(4 << 20, tight_query_shares);
+        let tight_cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::new(tight_mem));
+        let expect_base = FtsSegmentExpect {
+            index: idx,
+            table: tbl,
+            columns: cols.clone(),
+            is_base: true,
+        };
+        let expect_delta = FtsSegmentExpect {
+            index: idx,
+            table: tbl,
+            columns: cols.clone(),
+            is_base: false,
+        };
+        let r1 = FtsSegmentReader::open(&vfs, &s1_ref, &expect_base, Arc::clone(&tight_cache))
+            .expect("open seg 1");
+        let r2 = Arc::new(
+            FtsSegmentReader::open(&vfs, &s2_ref, &expect_delta, Arc::clone(&tight_cache))
+                .expect("open seg 2"),
+        );
+
+        let merged_ref = merge_fts_segments(
+            &vfs,
+            FileId(3),
+            idx,
+            tbl,
+            &cols,
+            Some(&r1),
+            &[r2],
+            true,
+            Timestamp::new(2),
+        )
+        .expect("streaming merge must bypass Query budget and avoid PositionList64 expansion");
+
+        let rm_tight =
+            FtsSegmentReader::open(&vfs, &merged_ref, &expect_base, Arc::clone(&tight_cache))
+                .expect("open merged under tight Query share");
+        rm_tight
+            .verify_all_blocks()
+            .expect("verify_all_blocks must validate positions in O(1) RAM");
+
+        // Read back with unlimited cache to verify exact merged positions and masking parity.
+        let ok_cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::unlimited());
+        let rm = FtsSegmentReader::open(&vfs, &merged_ref, &expect_base, ok_cache)
+            .expect("open merged with full cache");
+        let tok_entry = rm
+            .lookup_term("tok")
+            .expect("lookup tok")
+            .expect("tok present");
+        let pos = rm
+            .read_positions_uncached(tok_entry.all)
+            .expect("decode merged positions");
+        assert_eq!(pos.doc_ids.len(), 29, "docs 1..=30 minus deleted doc 6");
+        assert_eq!(pos.positions_of(1), &[1], "overwritten doc 1 has 1 tok");
+        assert!(pos.positions_of(6).is_empty(), "deleted doc 6 masked out");
+        assert_eq!(
+            pos.positions_of(7).len(),
+            600,
+            "surviving doc 7 kept 600 toks"
+        );
+        assert_eq!(pos.positions_of(30).len(), 600, "new doc 30 kept 600 toks");
     }
 }

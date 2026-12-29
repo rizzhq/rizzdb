@@ -4,13 +4,13 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
-use rizzdb_core::{ColumnId, Error, IndexId, Result, TableId, Timestamp};
+use rizzdb_core::{ColumnId, Error, IndexId, MemoryClass, Result, TableId, Timestamp};
 use rizzdb_log::Vfs;
 use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::IndexSegmentRef;
 
-use super::super::{DOC_LEN_BLOCK_DOCS, DocLenBlock, PositionList64, PostingList64};
-use super::reader::FtsSegmentReader;
+use super::super::{DOC_LEN_BLOCK_DOCS, DocLenBlock, PostingList64};
+use super::reader::{FtsSegmentReader, RawPositionsSource};
 use super::writer::FtsSegmentWriter;
 use super::{FtsAllRef, FtsDictEntry};
 use crate::pbitmap::Candidates;
@@ -140,20 +140,30 @@ fn compute_mask_above(inputs: &[&FtsSegmentReader], disjoint: bool) -> Vec<Candi
     mask_above
 }
 
-/// Merges postings, positions, and optional title postings for one term across source segments.
-fn merge_term_postings(
+/// Merges postings, raw compressed position sources, and optional title postings for one term
+/// across source segments under `MemoryClass::MaintenanceRecovery` (avoiding `PositionList64`
+/// `Vec<u32>` expansion during compaction).
+#[allow(clippy::type_complexity)]
+fn merge_term_postings<'a>(
     inputs: &[&FtsSegmentReader],
-    mask_above: &[Candidates],
+    mask_above: &'a [Candidates],
     srcs: Vec<(usize, FtsDictEntry)>,
-) -> Result<Option<(PostingList64, PositionList64, Option<PostingList64>)>> {
+) -> Result<
+    Option<(
+        PostingList64,
+        Vec<(RawPositionsSource, &'a Candidates)>,
+        Option<PostingList64>,
+    )>,
+> {
     let mut merged_all: Option<PostingList64> = None;
-    let mut merged_pos: Option<PositionList64> = None;
+    let mut raw_pos_sources: Vec<(RawPositionsSource, &'a Candidates)> = Vec::new();
     let mut merged_title: Option<PostingList64> = None;
 
     for (src, entry) in srcs {
         let reader = inputs[src];
         let mask = &mask_above[src];
-        let raw_all = reader.read_all_posting_uncached(entry.all)?;
+        let raw_all =
+            reader.read_all_posting_uncached_in(entry.all, MemoryClass::MaintenanceRecovery)?;
         let filtered_all = if mask.is_empty() {
             raw_all.clone()
         } else {
@@ -162,15 +172,14 @@ fn merge_term_postings(
             };
             fa
         };
-        let raw_pos = reader.read_positions_uncached(entry.all)?;
-        let filtered_pos = if mask.is_empty() {
-            raw_pos
-        } else {
-            raw_pos.filter_out(mask)
-        };
+        let raw_pos = reader.read_positions_raw_uncached(entry.all)?;
         let filtered_title = match entry.title {
             Some(tr) => {
-                let raw_t = reader.read_title_posting_uncached(tr, &raw_all)?;
+                let raw_t = reader.read_title_posting_uncached_in(
+                    tr,
+                    &raw_all,
+                    MemoryClass::MaintenanceRecovery,
+                )?;
                 if mask.is_empty() {
                     Some(raw_t)
                 } else {
@@ -183,10 +192,7 @@ fn merge_term_postings(
             None => filtered_all,
             Some(acc) => acc.merge_disjoint(&filtered_all),
         });
-        merged_pos = Some(match merged_pos {
-            None => filtered_pos,
-            Some(acc) => PositionList64::merge_disjoint(&acc, &filtered_pos),
-        });
+        raw_pos_sources.push((raw_pos, mask));
         if let Some(ft) = filtered_title {
             merged_title = Some(match merged_title {
                 None => ft,
@@ -194,9 +200,7 @@ fn merge_term_postings(
             });
         }
     }
-    Ok(merged_all
-        .zip(merged_pos)
-        .map(|(all, pos)| (all, pos, merged_title)))
+    Ok(merged_all.map(|all| (all, raw_pos_sources, merged_title)))
 }
 
 #[derive(Eq, PartialEq)]
@@ -281,8 +285,9 @@ fn merge_terms_kway(
             }
         }
         srcs.sort_unstable_by_key(|(s, _)| *s);
-        if let Some((all, pos, title)) = merge_term_postings(inputs, mask_above, srcs)? {
-            writer.push_term(&term, &all, &pos, title.as_ref())?;
+        if let Some((all, raw_pos_sources, title)) = merge_term_postings(inputs, mask_above, srcs)?
+        {
+            writer.push_term_with_raw_positions(&term, &all, &raw_pos_sources, title.as_ref())?;
         }
     }
     Ok(())

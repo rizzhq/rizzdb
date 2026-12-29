@@ -12,7 +12,9 @@ use rizzdb_log::{Vfs, crc32c};
 use crate::fts::automaton::{BLOCK_BLOOM_BYTES, BlockBloom};
 use crate::fts::{decode_uvarint, decode_uvarint64};
 use crate::pbitmap::Candidates;
-use crate::segment::cache::{NoopSegmentCache, SegmentCache, get_cached, insert_cached};
+use crate::segment::cache::{
+    MeteredBuf, NoopSegmentCache, SegmentCache, get_cached, insert_cached,
+};
 use crate::segment::container::{
     SEG_META_HEADER_LEN, SEG_META_TS_RANGE_LEN, get_seg_meta_header, get_seg_meta_ts_range,
     open_segment, verify_seg_ref_matches,
@@ -20,7 +22,7 @@ use crate::segment::container::{
 
 use super::super::{
     DICT_BLOCK_TERMS, DOC_LEN_BLOCK_DOCS, DocLenBlock, PositionList64, PostingList64,
-    WAND_BLOCK_SHIFT, decode_posting64_blob,
+    WAND_BLOCK_SHIFT, decode_posting64_blob_in,
 };
 use super::{
     DocLenBlockRef, FLAG_ALL_SINGLETON, FLAG_HAS_TITLE, FLAG_TITLE_SAME_AS_ALL,
@@ -28,6 +30,122 @@ use super::{
     FtsSegmentMeta, FtsSparseBlockRef, FtsTitleRef, PART_DICT_BLOCK, PART_DOC_LENS, PART_POSITIONS,
     PART_POSTING, corrupted,
 };
+
+/// Uncompressed-avoidance handle to a term's on-disk position list for streaming compaction merges
+/// and O(1)-memory integrity verification.
+pub(super) enum RawPositionsSource {
+    Singleton { doc_id: u64, pos: u32 },
+    Blob { file_name: String, raw: MeteredBuf },
+}
+
+/// Zero-allocation streaming iterator and structural validator over a CRC-32C-verified
+/// `PositionList64` blob.
+pub(super) struct RawPositionsIter<'a> {
+    file: &'a str,
+    body: &'a [u8],
+    pos: usize,
+    remaining: usize,
+    prev_doc: u64,
+    first: bool,
+}
+
+impl<'a> RawPositionsIter<'a> {
+    /// Verifies the trailing CRC-32C and header of `raw` and returns a streaming doc cursor.
+    pub(super) fn verify_blob(file: &'a str, raw: &'a [u8]) -> Result<Self> {
+        if raw.len() < 5 {
+            return Err(corrupted(file, "truncated fts positions blob"));
+        }
+        let body_len = raw.len() - 4;
+        let expected = u32::from_le_bytes(raw[body_len..].try_into().expect("4 bytes"));
+        if crc32c(&raw[..body_len]) != expected {
+            return Err(corrupted(file, "fts positions blob crc mismatch"));
+        }
+        let body = &raw[..body_len];
+        let mut pos = 0usize;
+        let remaining = decode_uvarint(body, &mut pos)
+            .ok_or_else(|| corrupted(file, "truncated fts positions doc count"))?
+            as usize;
+        Ok(Self {
+            file,
+            body,
+            pos,
+            remaining,
+            prev_doc: 0,
+            first: true,
+        })
+    }
+
+    /// Returns the next `(doc_id, encoded_positions_tail)` pair, validating ascending `doc_id`
+    /// deltas, position delta overflow, and absence of trailing bytes at EOF.
+    pub(super) fn next_doc(&mut self) -> Result<Option<(u64, &'a [u8])>> {
+        if self.remaining == 0 {
+            if self.pos != self.body.len() {
+                return Err(corrupted(self.file, "trailing bytes in fts positions blob"));
+            }
+            return Ok(None);
+        }
+        let delta = decode_uvarint64(self.body, &mut self.pos)
+            .ok_or_else(|| corrupted(self.file, "truncated fts positions doc delta"))?;
+        let doc_id = if self.first {
+            self.first = false;
+            delta
+        } else {
+            if delta == 0 {
+                return Err(corrupted(
+                    self.file,
+                    "fts positions doc_ids not strictly ascending",
+                ));
+            }
+            self.prev_doc
+                .checked_add(delta)
+                .ok_or_else(|| corrupted(self.file, "fts positions doc_id overflow"))?
+        };
+        self.prev_doc = doc_id;
+        let tail_start = self.pos;
+        let n_pos = decode_uvarint(self.body, &mut self.pos)
+            .ok_or_else(|| corrupted(self.file, "truncated fts positions count"))?
+            as usize;
+        if n_pos > self.body.len().saturating_sub(self.pos) {
+            return Err(corrupted(
+                self.file,
+                "fts positions count exceeds remaining bytes",
+            ));
+        }
+        let mut prev_p = 0u32;
+        for j in 0..n_pos {
+            let pd = decode_uvarint(self.body, &mut self.pos)
+                .ok_or_else(|| corrupted(self.file, "truncated fts position delta"))?;
+            let p = if j == 0 {
+                pd
+            } else {
+                prev_p
+                    .checked_add(pd)
+                    .ok_or_else(|| corrupted(self.file, "fts position overflow"))?
+            };
+            prev_p = p;
+        }
+        self.remaining -= 1;
+        Ok(Some((doc_id, &self.body[tail_start..self.pos])))
+    }
+
+    /// Validates every document entry and trailing bytes without allocating.
+    pub(super) fn verify_all(&mut self) -> Result<()> {
+        while self.next_doc()?.is_some() {}
+        Ok(())
+    }
+
+    /// Decodes the first position `u32` (or `0` if empty) from an encoded per-doc tail slice.
+    pub(super) fn first_pos_of_tail(file: &str, tail: &[u8]) -> Result<u32> {
+        let mut pos = 0usize;
+        let n_pos = decode_uvarint(tail, &mut pos)
+            .ok_or_else(|| corrupted(file, "truncated fts positions count"))?;
+        if n_pos == 0 {
+            return Ok(0);
+        }
+        decode_uvarint(tail, &mut pos)
+            .ok_or_else(|| corrupted(file, "truncated fts position delta"))
+    }
+}
 
 /// Block-cached immutable reader for one full-text `.seg` file (`IndexSegmentFamily::Fulltext`).
 ///
@@ -287,11 +405,22 @@ impl FtsSegmentReader {
         }
     }
 
-    /// Reads `all` [`PostingList64`] uncached (for streaming merges).
+    /// Reads `all` [`PostingList64`] uncached under `MemoryClass::Query`.
     pub fn read_all_posting_uncached(&self, all_ref: FtsAllRef) -> Result<PostingList64> {
+        self.read_all_posting_uncached_in(all_ref, MemoryClass::Query)
+    }
+
+    /// Reads `all` [`PostingList64`] uncached, charging decoded memory to `class`.
+    pub(super) fn read_all_posting_uncached_in(
+        &self,
+        all_ref: FtsAllRef,
+        class: MemoryClass,
+    ) -> Result<PostingList64> {
         match all_ref {
             FtsAllRef::Singleton { doc_id, .. } => Ok(PostingList64::singleton(doc_id)),
-            FtsAllRef::Range { offset, len, .. } => self.read_posting_blob_uncached(offset, len),
+            FtsAllRef::Range { offset, len, .. } => {
+                self.read_posting_blob_uncached(offset, len, class)
+            }
         }
     }
 
@@ -308,16 +437,28 @@ impl FtsSegmentReader {
         }
     }
 
-    /// Reads `title` [`PostingList64`] uncached (for streaming merges).
+    /// Reads `title` [`PostingList64`] uncached under `MemoryClass::Query`.
     pub fn read_title_posting_uncached(
         &self,
         tr: FtsTitleRef,
         all_posting: &PostingList64,
     ) -> Result<PostingList64> {
+        self.read_title_posting_uncached_in(tr, all_posting, MemoryClass::Query)
+    }
+
+    /// Reads `title` [`PostingList64`] uncached, charging decoded memory to `class`.
+    pub(super) fn read_title_posting_uncached_in(
+        &self,
+        tr: FtsTitleRef,
+        all_posting: &PostingList64,
+        class: MemoryClass,
+    ) -> Result<PostingList64> {
         match tr {
             FtsTitleRef::SameAsAll => Ok(all_posting.clone()),
             FtsTitleRef::Singleton(doc_id) => Ok(PostingList64::singleton(doc_id)),
-            FtsTitleRef::Range { offset, len, .. } => self.read_posting_blob_uncached(offset, len),
+            FtsTitleRef::Range { offset, len, .. } => {
+                self.read_posting_blob_uncached(offset, len, class)
+            }
         }
     }
 
@@ -327,7 +468,7 @@ impl FtsSegmentReader {
         {
             return Ok(hit);
         }
-        let pl = self.read_posting_blob_uncached(offset, len)?;
+        let pl = self.read_posting_blob_uncached(offset, len, MemoryClass::Query)?;
         let charge = pl.approx_bytes();
         let arc = Arc::new(pl);
         insert_cached(
@@ -341,10 +482,15 @@ impl FtsSegmentReader {
         Ok(arc)
     }
 
-    fn read_posting_blob_uncached(&self, offset: u64, len: u32) -> Result<PostingList64> {
+    fn read_posting_blob_uncached(
+        &self,
+        offset: u64,
+        len: u32,
+        class: MemoryClass,
+    ) -> Result<PostingList64> {
         let memory = self.cache.memory();
         let raw = self.file_handle()?.read_at(offset, len as usize, &memory)?;
-        decode_posting64_blob(&self.file_name, &raw, &memory)
+        decode_posting64_blob_in(&self.file_name, &raw, &memory, class)
     }
 
     /// Reads (or retrieves from `SegmentCache`) the lazy [`PositionList64`] referenced by `all_ref`.
@@ -378,7 +524,7 @@ impl FtsSegmentReader {
         }
     }
 
-    /// Reads [`PositionList64`] uncached (for streaming merges).
+    /// Reads [`PositionList64`] uncached under `MemoryClass::Query`.
     pub fn read_positions_uncached(&self, all_ref: FtsAllRef) -> Result<PositionList64> {
         match all_ref {
             FtsAllRef::Singleton { doc_id, pos } => Ok(PositionList64::singleton(doc_id, pos)),
@@ -397,6 +543,33 @@ impl FtsSegmentReader {
                     &memory,
                     MemoryClass::Query,
                 )
+            }
+        }
+    }
+
+    /// Reads the raw delta-varint positions blob uncached (for zero-expansion streaming merges
+    /// and integrity verification).
+    pub(super) fn read_positions_raw_uncached(
+        &self,
+        all_ref: FtsAllRef,
+    ) -> Result<RawPositionsSource> {
+        match all_ref {
+            FtsAllRef::Singleton { doc_id, pos } => {
+                Ok(RawPositionsSource::Singleton { doc_id, pos })
+            }
+            FtsAllRef::Range {
+                pos_offset,
+                pos_len,
+                ..
+            } => {
+                let memory = self.cache.memory();
+                let raw = self
+                    .file_handle()?
+                    .read_at(pos_offset, pos_len as usize, &memory)?;
+                Ok(RawPositionsSource::Blob {
+                    file_name: self.file_name.clone(),
+                    raw,
+                })
             }
         }
     }
@@ -497,10 +670,19 @@ impl FtsSegmentReader {
             let entries = self.read_dict_block_uncached(bidx)?;
             for entry in entries {
                 check_cancel()?;
-                let all_posting = self.read_all_posting_uncached(entry.all)?;
-                let _ = self.read_positions_uncached(entry.all)?;
+                let all_posting =
+                    self.read_all_posting_uncached_in(entry.all, MemoryClass::MaintenanceRecovery)?;
+                if let RawPositionsSource::Blob { file_name, raw } =
+                    self.read_positions_raw_uncached(entry.all)?
+                {
+                    RawPositionsIter::verify_blob(&file_name, &raw)?.verify_all()?;
+                }
                 if let Some(title_ref) = entry.title {
-                    let _ = self.read_title_posting_uncached(title_ref, &all_posting)?;
+                    let _ = self.read_title_posting_uncached_in(
+                        title_ref,
+                        &all_posting,
+                        MemoryClass::MaintenanceRecovery,
+                    )?;
                 }
             }
         }

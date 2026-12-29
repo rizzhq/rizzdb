@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rizzdb_core::{ColumnId, Error, IndexId, Result, TableId, Timestamp};
 use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::{IndexSegmentFamily, IndexSegmentRef};
-use rizzdb_log::{Vfs, crc32c};
+use rizzdb_log::{Vfs, crc32c, crc32c_append};
 
 use crate::fts::automaton::BlockBloom;
 use crate::fts::{encode_uvarint, encode_uvarint64};
@@ -20,6 +20,7 @@ use super::super::{
     DICT_BLOCK_TERMS, DOC_LEN_BLOCK_DOCS, DocLenBlock, FtsDelta, PositionList64, PostingList64,
     SortedFtsShard64, encode_positions64_blob, encode_posting64_blob,
 };
+use super::reader::{RawPositionsIter, RawPositionsSource};
 use super::{
     DocLenBlockRef, FLAG_ALL_SINGLETON, FLAG_HAS_TITLE, FLAG_TITLE_SAME_AS_ALL,
     FLAG_TITLE_SINGLETON, FTS_FORMAT_VERSION, FtsAllRef, FtsDictEntry, FtsSparseBlockRef,
@@ -127,6 +128,213 @@ impl FtsSegmentWriter {
             }
         };
 
+        self.finish_term(term, all, all_ref, title)
+    }
+
+    /// Writes one merged term while stream-merging delta-varint position blobs directly into
+    /// `self.seg` with incremental CRC-32C (zero `PositionList64` `Vec<u32>` expansion).
+    pub(super) fn push_term_with_raw_positions(
+        &mut self,
+        term: &str,
+        all: &PostingList64,
+        raw_sources: &[(RawPositionsSource, &Candidates)],
+        title: Option<&PostingList64>,
+    ) -> Result<()> {
+        if all.bm.is_empty() {
+            return Ok(());
+        }
+        let all_ref =
+            if all.bm.len() == 1 && all.max_tf <= 1 {
+                let doc_id = all.bm.iter().next().expect("non-empty singleton");
+                let pos = find_first_unmasked_pos(raw_sources, doc_id)?.unwrap_or(0);
+                FtsAllRef::Singleton { doc_id, pos }
+            } else {
+                let offset = self.seg.written();
+                self.tmp.clear();
+                encode_posting64_blob(all, &mut self.tmp);
+                let len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+                    message: "fts posting blob exceeds u32 length".to_owned(),
+                })?;
+                let blob = std::mem::take(&mut self.tmp);
+                self.seg.write_bytes(&blob)?;
+                self.tmp = blob;
+
+                let pos_offset = self.seg.written();
+                self.write_merged_raw_positions(raw_sources)?;
+                let pos_len = u32::try_from(self.seg.written().saturating_sub(pos_offset))
+                    .map_err(|_| Error::InvalidQuery {
+                        message: "fts positions blob exceeds u32 length".to_owned(),
+                    })?;
+
+                FtsAllRef::Range {
+                    df: all.bm.len(),
+                    max_tf: all.max_tf,
+                    offset,
+                    len,
+                    pos_offset,
+                    pos_len,
+                }
+            };
+
+        self.finish_term(term, all, all_ref, title)
+    }
+
+    fn write_merged_raw_positions(
+        &mut self,
+        raw_sources: &[(RawPositionsSource, &Candidates)],
+    ) -> Result<()> {
+        // Pass 1: validate all source blobs and count exact surviving unmasked documents (O(1) RAM).
+        let mut total_docs: u32 = 0;
+        for (src, mask) in raw_sources {
+            match src {
+                RawPositionsSource::Singleton { doc_id, .. } => {
+                    if !mask.contains(*doc_id) {
+                        total_docs =
+                            total_docs
+                                .checked_add(1)
+                                .ok_or_else(|| Error::InvalidQuery {
+                                    message: "fts positions doc count exceeds u32".to_owned(),
+                                })?;
+                    }
+                }
+                RawPositionsSource::Blob { file_name, raw } => {
+                    let mut it = RawPositionsIter::verify_blob(file_name, raw)?;
+                    while let Some((doc_id, _)) = it.next_doc()? {
+                        if !mask.contains(doc_id) {
+                            total_docs =
+                                total_docs
+                                    .checked_add(1)
+                                    .ok_or_else(|| Error::InvalidQuery {
+                                        message: "fts positions doc count exceeds u32".to_owned(),
+                                    })?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: k-way merge surviving docs in ascending doc_id order straight to `self.seg`.
+        enum SourceCursor<'a> {
+            Singleton {
+                pending: Option<(u64, u32)>,
+            },
+            Blob {
+                iter: RawPositionsIter<'a>,
+                mask: &'a Candidates,
+                next: Option<(u64, &'a [u8])>,
+            },
+        }
+
+        impl<'a> SourceCursor<'a> {
+            fn peek_doc_id(&self) -> Option<u64> {
+                match self {
+                    Self::Singleton { pending } => pending.map(|(d, _)| d),
+                    Self::Blob { next, .. } => next.map(|(d, _)| d),
+                }
+            }
+
+            fn advance(&mut self) -> Result<()> {
+                match self {
+                    Self::Singleton { pending } => {
+                        *pending = None;
+                        Ok(())
+                    }
+                    Self::Blob { iter, mask, next } => {
+                        *next = loop {
+                            match iter.next_doc()? {
+                                Some((d, tail)) if !mask.contains(d) => break Some((d, tail)),
+                                Some(_) => continue,
+                                None => break None,
+                            }
+                        };
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        let mut cursors: Vec<SourceCursor<'_>> = Vec::with_capacity(raw_sources.len());
+        for (src, mask) in raw_sources {
+            match src {
+                RawPositionsSource::Singleton { doc_id, pos } => {
+                    let pending = (!mask.contains(*doc_id)).then_some((*doc_id, *pos));
+                    cursors.push(SourceCursor::Singleton { pending });
+                }
+                RawPositionsSource::Blob { file_name, raw } => {
+                    let mut c = SourceCursor::Blob {
+                        iter: RawPositionsIter::verify_blob(file_name, raw)?,
+                        mask,
+                        next: None,
+                    };
+                    c.advance()?;
+                    cursors.push(c);
+                }
+            }
+        }
+
+        let mut crc = 0u32;
+        let mut hdr = Vec::with_capacity(16);
+        encode_uvarint(total_docs, &mut hdr);
+        crc = crc32c_append(crc, &hdr);
+        self.seg.write_bytes(&hdr)?;
+
+        let mut prev_doc = 0u64;
+        let mut emitted = 0u32;
+        let mut varint_buf = Vec::with_capacity(24);
+        loop {
+            let mut best_idx: Option<usize> = None;
+            let mut best_doc = u64::MAX;
+            for (idx, c) in cursors.iter().enumerate() {
+                if let Some(d) = c.peek_doc_id()
+                    && (best_idx.is_none() || d < best_doc)
+                {
+                    best_idx = Some(idx);
+                    best_doc = d;
+                }
+            }
+            let Some(idx) = best_idx else {
+                break;
+            };
+            let delta = if emitted == 0 {
+                best_doc
+            } else {
+                best_doc - prev_doc
+            };
+            prev_doc = best_doc;
+            emitted += 1;
+
+            varint_buf.clear();
+            encode_uvarint64(delta, &mut varint_buf);
+            match &cursors[idx] {
+                SourceCursor::Singleton { pending } => {
+                    let (_, pos) = pending.expect("peeked singleton");
+                    encode_uvarint(1, &mut varint_buf);
+                    encode_uvarint(pos, &mut varint_buf);
+                    crc = crc32c_append(crc, &varint_buf);
+                    self.seg.write_bytes(&varint_buf)?;
+                }
+                SourceCursor::Blob { next, .. } => {
+                    let (_, tail) = next.expect("peeked blob");
+                    crc = crc32c_append(crc, &varint_buf);
+                    self.seg.write_bytes(&varint_buf)?;
+                    crc = crc32c_append(crc, tail);
+                    self.seg.write_bytes(tail)?;
+                }
+            }
+            cursors[idx].advance()?;
+        }
+        debug_assert_eq!(emitted, total_docs);
+        self.seg.write_bytes(&crc.to_le_bytes())?;
+        Ok(())
+    }
+
+    fn finish_term(
+        &mut self,
+        term: &str,
+        all: &PostingList64,
+        all_ref: FtsAllRef,
+        title: Option<&PostingList64>,
+    ) -> Result<()> {
         let title_ref = match title {
             None => None,
             Some(tpl) if tpl.bm.is_empty() => None,
@@ -880,4 +1088,30 @@ pub fn write_fts_scattered_to_segment(
     }
 
     finish_doc_lengths_segment(writer, &doc_lengths, as_base)
+}
+
+/// Finds the first position of unmasked `target_doc` across raw position sources without
+/// materializing `PositionList64`.
+fn find_first_unmasked_pos(
+    raw_sources: &[(RawPositionsSource, &Candidates)],
+    target_doc: u64,
+) -> Result<Option<u32>> {
+    for (src, mask) in raw_sources {
+        match src {
+            RawPositionsSource::Singleton { doc_id, pos } => {
+                if *doc_id == target_doc && !mask.contains(*doc_id) {
+                    return Ok(Some(*pos));
+                }
+            }
+            RawPositionsSource::Blob { file_name, raw } => {
+                let mut it = RawPositionsIter::verify_blob(file_name, raw)?;
+                while let Some((doc_id, tail)) = it.next_doc()? {
+                    if doc_id == target_doc && !mask.contains(doc_id) {
+                        return Ok(Some(RawPositionsIter::first_pos_of_tail(file_name, tail)?));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }

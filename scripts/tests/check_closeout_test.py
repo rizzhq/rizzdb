@@ -176,6 +176,7 @@ class CheckCloseoutTests(unittest.TestCase):
             "rizzdb-bench::drift_oracle",
             "rizzdb-server::alloc_telemetry",
             "rizzdb-server::oom_drift_oracle",
+            "rizzdb-server::adversarial_oom_oracle",
         ):
             self.assertIn(target, mod.PRE_NIGHTLY_LSM_TINY_FILTER)
         spill_cmd, spill_env = plan[3][1], plan[3][2]

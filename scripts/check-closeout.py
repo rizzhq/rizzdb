@@ -64,6 +64,7 @@ PRE_NIGHTLY_LSM_TINY_FILTER = (
     " | binary_id(rizzdb-bench::drift_oracle)"
     " | binary_id(rizzdb-server::alloc_telemetry)"
     " | binary_id(rizzdb-server::oom_drift_oracle)"
+    " | binary_id(rizzdb-server::adversarial_oom_oracle)"
 )
 PRE_NIGHTLY_SPILL_ORACLE_FILTER = (
     "binary_id(rizzdb-query::diff)"
@@ -72,7 +73,7 @@ PRE_NIGHTLY_SPILL_ORACLE_FILTER = (
 PRE_NIGHTLY_TARGETS = tuple(
     _cmd(
         "slow fast suite block_charge column_scan drift_oracle alloc_telemetry oom_drift_oracle "
-        "diff"
+        "adversarial_oom_oracle diff"
     )
 )
 DIFFERENTIAL_CRATES = ("rizzdb-bench", "rizzdb-lsm", "rizzdb-query", "rizzdb-store", "rizzdb-txn")
@@ -94,7 +95,7 @@ CI_NEXTEST_TARGETS = tuple(
     _cmd(
         "fast suite sim_pages block_charge chunked_memory_bound pgwire_decoupled "
         "roaring_calibration tls_calibration alloc_telemetry bloom_zero_alloc copy_drift_oracle "
-        "slab_cache_bench oom_drift_oracle"
+        "slab_cache_bench oom_drift_oracle adversarial_oom_oracle"
     )
 )
 BENCH_CI_EXTRA_TARGETS = ("resource",)
@@ -271,7 +272,8 @@ def pre_nightly_steps(
         slow_cmd = [*base, "-E", PRE_NIGHTLY_SLOW_FILTER]
         col_cmd = [*base, "--test", "fast", "-E", "binary_id(rizzdb-query::fast)"]
         tiny_flags = _cmd(
-            "--test fast --test drift_oracle --test alloc_telemetry --test oom_drift_oracle -E"
+            "--test fast --test drift_oracle --test alloc_telemetry --test oom_drift_oracle "
+            "--test adversarial_oom_oracle -E"
         )
         tiny_cmd = [*base, *tiny_flags, PRE_NIGHTLY_LSM_TINY_FILTER]
         spill_cmd = [*base, "--test", "diff", "-E", PRE_NIGHTLY_SPILL_ORACLE_FILTER]
