@@ -217,7 +217,8 @@ pub const fn can_release_hysteresis(
     if actual_non_cache == 0 {
         return true;
     }
-    let three_quarters = (high_water / 4).saturating_mul(3);
+    let q = high_water >> 2;
+    let three_quarters = q + (q << 1);
     if actual_non_cache >= three_quarters {
         return false;
     }
@@ -984,6 +985,13 @@ impl MemoryArbitrator {
             self.slabs_allocated_from_os.fetch_add(1, Ordering::Relaxed);
             return Ok(slab);
         }
+        // Check if another thread returned a ready slab while OS allocation failed before
+        // trimming the free-list back to the OS.
+        if let Some(slab) = self.free_pool.pop(&self.free_list_count) {
+            self.slabs_reused_from_freelist
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(slab);
+        }
         // RetryAfterReclaiming: drop cached free-list slabs back to the OS allocator and retry
         // only when reclamation actually released memory (or another thread returned a slab).
         let reclaimed = self.trim_free_list();
@@ -1043,6 +1051,7 @@ impl MemoryArbitrator {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let non_cache = st.non_cache_used_bytes();
             st.observe_non_cache(non_cache, now);
+            self.publish_hw_locked(&st);
             st.try_claim_cache_slab(pressure)?;
         }
         match self.pop_or_alloc_slab() {
@@ -1092,6 +1101,7 @@ impl MemoryArbitrator {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let non_cache = st.non_cache_used_bytes();
         st.observe_non_cache(non_cache, now);
+        self.publish_hw_locked(&st);
         st.try_claim_cache_large(bytes, pressure)
     }
 
@@ -1103,52 +1113,64 @@ impl MemoryArbitrator {
         }
     }
 
-    /// Claims one physical working slab for a `Query` operator or `IoBatch` reader.
-    pub fn try_claim_work_slab(self: &Arc<Self>) -> Result<WorkSlab, OutOfMemory> {
-        let now = self.now_nanos();
+    fn try_claim_non_cache_slab(
+        self: &Arc<Self>,
+        owner: SlabOwner,
+    ) -> Result<WorkSlab, OutOfMemory> {
+        debug_assert_ne!(owner, SlabOwner::CacheSlab);
+        // Reserve budget first without latching `non_cache_high_water` yet: while `pop_or_alloc_slab`
+        // runs, `cache_target_with_pressure` already sees `hw.max(non_cache)`, and an OS OOM
+        // rollback will not permanently elevate `non_cache_high_water`.
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.try_claim_work_slab(SlabOwner::QueryWork, now)?;
-            self.publish_hw_locked(&st);
+            let sz = st.slab_bytes;
+            let next_total = st.total_used_bytes.checked_add(sz).ok_or(OutOfMemory)?;
+            if next_total > st.total_budget_bytes {
+                return Err(OutOfMemory);
+            }
+            match owner {
+                SlabOwner::QueryWork => st.work_slab_bytes += sz,
+                SlabOwner::WriteBuffer => st.write_buffer_bytes += sz,
+                SlabOwner::CacheSlab => unreachable!(),
+            }
+            st.total_used_bytes = next_total;
         }
         match self.pop_or_alloc_slab() {
-            Ok(slab) => Ok(WorkSlab {
-                arb: Arc::clone(self),
-                slab: Some(slab),
-                owner: SlabOwner::QueryWork,
-            }),
-            Err(oom) => {
-                let rollback_now = self.now_nanos();
+            Ok(slab) => {
+                let now = self.now_nanos();
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.return_work_slab(SlabOwner::QueryWork, rollback_now);
+                let non_cache = st.non_cache_used_bytes();
+                st.observe_non_cache(non_cache, now);
+                self.publish_hw_locked(&st);
+                Ok(WorkSlab {
+                    arb: Arc::clone(self),
+                    slab: Some(slab),
+                    owner,
+                })
+            }
+            Err(oom) => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let sz = st.slab_bytes;
+                match owner {
+                    SlabOwner::QueryWork => st.work_slab_bytes -= sz,
+                    SlabOwner::WriteBuffer => st.write_buffer_bytes -= sz,
+                    SlabOwner::CacheSlab => unreachable!(),
+                }
+                st.total_used_bytes -= sz;
                 self.publish_hw_locked(&st);
                 Err(oom)
             }
         }
     }
 
+    /// Claims one physical working slab for a `Query` operator or `IoBatch` reader.
+    pub fn try_claim_work_slab(self: &Arc<Self>) -> Result<WorkSlab, OutOfMemory> {
+        self.try_claim_non_cache_slab(SlabOwner::QueryWork)
+    }
+
     /// Claims one physical working slab for a `WriteBuffer` (memtable / flush pipeline).
     pub fn try_claim_write_buffer_slab(self: &Arc<Self>) -> Result<WorkSlab, OutOfMemory> {
-        let now = self.now_nanos();
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.try_claim_work_slab(SlabOwner::WriteBuffer, now)?;
-            self.publish_hw_locked(&st);
-        }
-        match self.pop_or_alloc_slab() {
-            Ok(slab) => Ok(WorkSlab {
-                arb: Arc::clone(self),
-                slab: Some(slab),
-                owner: SlabOwner::WriteBuffer,
-            }),
-            Err(oom) => {
-                let rollback_now = self.now_nanos();
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.return_work_slab(SlabOwner::WriteBuffer, rollback_now);
-                self.publish_hw_locked(&st);
-                Err(oom)
-            }
-        }
+        self.try_claim_non_cache_slab(SlabOwner::WriteBuffer)
     }
 
     /// Gap-free RAII handover of an evicted physical cache [`Slab`] directly into a [`WorkSlab`]
@@ -1169,7 +1191,7 @@ impl MemoryArbitrator {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let res = st.transfer_slab(SlabOwner::CacheSlab, target, 0, now);
-            debug_assert!(res.is_ok(), "live cache slab transfer must succeed");
+            assert!(res.is_ok(), "live cache slab transfer must succeed");
             self.publish_hw_locked(&st);
         }
         WorkSlab {
@@ -1182,13 +1204,29 @@ impl MemoryArbitrator {
     /// Advertises `bytes` of transient pending non-cache pressure to shrink [`Self::cache_target_bytes`]
     /// during cache reclamation without latching `non_cache_high_water` or skewing `total_used`.
     pub fn reserve_pressure(self: &Arc<Self>, bytes: u64) -> PressureGuard {
+        let mut added = 0u64;
         if bytes > 0 {
-            self.pending_pressure_bytes
-                .fetch_add(bytes, Ordering::AcqRel);
+            let mut cur = self.pending_pressure_bytes.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_add(bytes);
+                let delta = next - cur;
+                match self.pending_pressure_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        added = delta;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
         }
         PressureGuard {
             arb: Arc::clone(self),
-            bytes,
+            bytes: added,
         }
     }
 
@@ -1292,7 +1330,7 @@ impl WorkSlab {
         let now = self.arb.now_nanos();
         let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
         let res = st.transfer_slab(self.owner, target, 0, now);
-        debug_assert!(res.is_ok(), "work-to-work transfer must succeed");
+        assert!(res.is_ok(), "work-to-work transfer must succeed");
         self.arb.publish_hw_locked(&st);
         self.owner = target;
     }
@@ -1597,5 +1635,17 @@ mod tests {
             }
         }
         assert_eq!(arb.snapshot().total_used_bytes, 0);
+    }
+
+    #[test]
+    fn reserve_pressure_saturates_without_wrapping() {
+        let arb = MemoryArbitrator::with_release_delay(16 << 20, DEFAULT_SLAB_BYTES, 1 << 20, 0);
+        let g1 = arb.reserve_pressure(u64::MAX - 64);
+        let g2 = arb.reserve_pressure(1024);
+        assert_eq!(arb.cache_target_bytes(), 0);
+        drop(g2);
+        assert_eq!(arb.cache_target_bytes(), 0);
+        drop(g1);
+        assert_eq!(arb.cache_target_bytes(), 15 << 20);
     }
 }

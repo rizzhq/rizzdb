@@ -1150,9 +1150,10 @@ impl SlabShard {
                 return ShardInsertOutcome::Skip(SlabInsertSkip::BudgetFull);
             }
             if self.arb.try_claim_cache_large(needed).is_err() {
-                // Evict more local slabs if possible; caller will flush `drops` and retry once
-                // if physical slabs were freed into `drops`.
-                self.shrink_to_target(target, counters, drops);
+                // Evict local slabs below current resident bytes so the caller can flush `drops`
+                // and retry once if physical slabs were freed into `drops`.
+                let local_target = self.resident_bytes().saturating_sub(needed);
+                self.shrink_to_target(local_target, counters, drops);
                 if self.arb.try_claim_cache_large(needed).is_err() {
                     self.free_entries.push(id.0);
                     return ShardInsertOutcome::Skip(SlabInsertSkip::BudgetFull);

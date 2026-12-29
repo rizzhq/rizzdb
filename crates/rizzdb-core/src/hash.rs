@@ -186,6 +186,9 @@ impl<K: Hash + Eq, V> FxMap<K, V> {
             self.table = OpenTable::new_vec();
             return;
         }
+        if needed >= self.table.bucket_count() {
+            return;
+        }
         let target = capacity_for_entries(needed).expect("FxMap capacity overflow");
         if target < self.table.bucket_count() {
             self.rehash(target);
@@ -581,6 +584,7 @@ mod tests {
         assert!(map.is_empty());
         assert_eq!(map.iter().count(), 0);
         map.shrink_to(1);
+        map.shrink_to(usize::MAX);
         for i in 100..120u64 {
             assert_eq!(map.insert(i, i), None);
         }
@@ -601,6 +605,7 @@ mod tests {
         assert!(set.is_empty());
         assert_eq!(set.iter().count(), 0);
         set.shrink_to(1);
+        set.shrink_to(usize::MAX);
         assert!(set.insert(999));
         assert_eq!(set.len(), 1);
     }

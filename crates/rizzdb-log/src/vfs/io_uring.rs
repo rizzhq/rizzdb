@@ -254,6 +254,18 @@ enum ReadyCqe<'b> {
     },
 }
 
+/// Outcome of attempting to push one read SQE onto the `io_uring` submission queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushOutcome {
+    /// SQE pushed and marked in-flight.
+    Submitted,
+    /// Submission queue remained full (`EBUSY` with pending CQEs); keep `needs_resubmit = true`.
+    DeferredSqFull,
+    /// Request cannot be represented as an `io_uring` read SQE (e.g. `off >= i64::MAX` or no raw
+    /// FD); complete synchronously via `read_into`.
+    SyncFallback,
+}
+
 /// RAII guard owning an active closure-scoped `io_uring` batch (`ADR-0123`).
 ///
 /// Guarantees that if the caller breaks early or panics inside `on_complete`, `Drop` issues
@@ -349,31 +361,29 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
     }
 
     /// Pushes one read SQE for `slot_idx` using its cached `IoUringFileRef`.
-    /// Returns `Ok(true)` if submitted into SQ, `Ok(false)` if this op must fall back to
-    /// synchronous `read_into`, or `Err(errno)` on a fatal `io_uring_enter` failure.
-    fn push_read_sqe(&mut self, slot_idx: usize) -> std::result::Result<bool, i32> {
+    fn push_read_sqe(&mut self, slot_idx: usize) -> std::result::Result<PushOutcome, i32> {
         let Some(fref) = self.slots[slot_idx].file_ref else {
-            return Ok(false);
+            return Ok(PushOutcome::SyncFallback);
         };
         let op_idx = self.slots[slot_idx].op_idx;
         let filled = self.slots[slot_idx].filled;
         let buf_len = self.ops[op_idx].buf.len();
         let remaining = buf_len.saturating_sub(filled);
         if remaining == 0 {
-            return Ok(false);
+            return Ok(PushOutcome::SyncFallback);
         }
         let Some(off) = self.ops[op_idx].offset.checked_add(filled as u64) else {
-            return Ok(false);
+            return Ok(PushOutcome::SyncFallback);
         };
         if off >= i64::MAX as u64 {
-            return Ok(false);
+            return Ok(PushOutcome::SyncFallback);
         }
         // Clamp transfer so `off + chunk <= i64::MAX` (preventing Linux rw_verify_area EINVAL)
         // and <= 0x7FFF_F000 (Linux single-read syscall cap).
         let max_to_i64_max = usize::try_from((i64::MAX as u64) - off).unwrap_or(usize::MAX);
         let chunk = remaining.min(max_to_i64_max).min(0x7FFF_F000);
         if chunk == 0 {
-            return Ok(false);
+            return Ok(PushOutcome::SyncFallback);
         }
 
         // Flush SQ before deriving the raw buffer pointer so provenance stays minimal.
@@ -384,8 +394,7 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
             }
             if self.ring_mut().submission().is_full() {
                 // SQ remained full due to EBUSY with pending CQEs; leave op pending for next cycle.
-                self.slots[slot_idx].needs_resubmit = true;
-                return Ok(false);
+                return Ok(PushOutcome::DeferredSqFull);
             }
         }
 
@@ -416,8 +425,7 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
         let pushed = unsafe { self.ring_mut().submission().push(&entry).is_ok() };
         if !pushed {
             fref.barrier.exit();
-            self.slots[slot_idx].needs_resubmit = true;
-            return Ok(false);
+            return Ok(PushOutcome::DeferredSqFull);
         }
 
         let slot = &mut self.slots[slot_idx];
@@ -426,7 +434,7 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
         slot.needs_resubmit = false;
         slot.pending_user_data = ud;
         self.pending_reads += 1;
-        Ok(true)
+        Ok(PushOutcome::Submitted)
     }
 
     /// Two-phase bounded CQE drain: copies up to `CQE_DRAIN_BATCH` CQEs out of the kernel ring
@@ -688,13 +696,20 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
             if !self.slots[slot_idx].needs_resubmit {
                 continue;
             }
-            if !self.push_read_sqe(slot_idx)? && !self.slots[slot_idx].needs_resubmit {
-                let op_idx = self.slots[slot_idx].op_idx;
-                let filled = self.slots[slot_idx].filled;
-                self.slots[slot_idx].active = false;
-                self.slots[slot_idx].file_ref = None;
-                if self.run_sync_op(op_idx, filled, on_complete).is_break() {
-                    return Ok(ControlFlow::Break(self.finish_break(next_op, 0)));
+            self.slots[slot_idx].needs_resubmit = false;
+            match self.push_read_sqe(slot_idx)? {
+                PushOutcome::Submitted => {}
+                PushOutcome::DeferredSqFull => {
+                    self.slots[slot_idx].needs_resubmit = true;
+                }
+                PushOutcome::SyncFallback => {
+                    let op_idx = self.slots[slot_idx].op_idx;
+                    let filled = self.slots[slot_idx].filled;
+                    self.slots[slot_idx].active = false;
+                    self.slots[slot_idx].file_ref = None;
+                    if self.run_sync_op(op_idx, filled, on_complete).is_break() {
+                        return Ok(ControlFlow::Break(self.finish_break(next_op, 0)));
+                    }
                 }
             }
         }
@@ -744,11 +759,17 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
                 pending_user_data: POISON_USER_DATA,
                 file_ref: Some(fref),
             };
-            if !self.push_read_sqe(slot_idx)? && !self.slots[slot_idx].needs_resubmit {
-                self.slots[slot_idx].active = false;
-                self.slots[slot_idx].file_ref = None;
-                if self.run_sync_op(op_idx, 0, on_complete).is_break() {
-                    return Ok(ControlFlow::Break(self.finish_break(*next_op, 0)));
+            match self.push_read_sqe(slot_idx)? {
+                PushOutcome::Submitted => {}
+                PushOutcome::DeferredSqFull => {
+                    self.slots[slot_idx].needs_resubmit = true;
+                }
+                PushOutcome::SyncFallback => {
+                    self.slots[slot_idx].active = false;
+                    self.slots[slot_idx].file_ref = None;
+                    if self.run_sync_op(op_idx, 0, on_complete).is_break() {
+                        return Ok(ControlFlow::Break(self.finish_break(*next_op, 0)));
+                    }
                 }
             }
         }
@@ -956,5 +977,42 @@ mod tests {
         barrier.wait_zero();
         assert_eq!(barrier.in_flight(), 0);
         h.join().expect("join barrier thread");
+    }
+
+    #[test]
+    fn resubmit_slots_falls_back_on_i64_max_without_livelock() {
+        use crate::vfs::Vfs;
+        let dir = std::env::temp_dir().join(format!(
+            "rizzdb_io_uring_i64max_{}_{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let vfs = crate::StdVfs::new(&dir).expect("std vfs");
+        let mut f = vfs.create("eof_edge.dat").expect("create");
+        f.append(&[0x5Au8; 64]).expect("append");
+        f.sync().expect("sync");
+        drop(f);
+
+        let reader = vfs.open_read("eof_edge.dat").expect("open_read");
+        let mut buf = [0u8; 16];
+        let mut ops = [IoReadSlot {
+            file: &*reader,
+            offset: (i64::MAX as u64) - 4,
+            buf: &mut buf,
+        }];
+        let mut delivered = 0usize;
+        let mut on_complete = |_idx: usize, res: Result<&[u8]>| {
+            delivered += 1;
+            let slice = res.expect("boundary read should succeed at EOF");
+            assert!(slice.is_empty());
+            ControlFlow::Continue(())
+        };
+        let summary = execute_io_uring_batch(&mut ops, &mut on_complete).expect("batch ok");
+        assert_eq!(delivered, 1);
+        assert_eq!(summary.completed, 1);
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

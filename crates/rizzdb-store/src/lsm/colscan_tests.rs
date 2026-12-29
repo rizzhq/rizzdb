@@ -1452,13 +1452,17 @@ fn a_scan_of_columns_small_against_the_cache_leaves_its_chunks() {
     assert!(h.f.lsm.get(ts(h.now), id).unwrap().is_some());
     assert_eq!(h.f.env.cache.stats().misses, misses);
 
-    // The room is a quarter of the block cache (`MemoryShares::from_budget`): with room for one
-    // column but not both, the scan of one is kept and the scan of both is not.
+    // The room is a quarter of the block cache (`default_cache_ceiling`, ADR-0121): with room for
+    // one column but not both, the scan of one is kept and the scan of both is not.
     assert!(k >= 12 && v >= 12, "{k} {v}");
+    let cache_room_for = |budget: u64| {
+        let cap = rizzdb_core::default_cache_ceiling(budget);
+        let shards = rizzdb_lsm::cache::SHARDS as u64;
+        ((cap / shards) * shards) / 4
+    };
     let target_room = k.max(v) + (k + v - k.max(v)) / 2;
-    let sample = rizzdb_core::MemoryShares::from_budget(1024 * 1024);
-    let budget = target_room.saturating_mul(4).saturating_mul(1024 * 1024) / sample.cache.max(1);
-    let room = rizzdb_core::MemoryShares::from_budget(budget).cache / 4;
+    let budget = target_room.saturating_mul(4).saturating_mul(10) / 9;
+    let room = cache_room_for(budget);
     assert!(room >= k.max(v) && room < k + v, "{room} vs {k}, {v}");
     let h = kept_table(budget);
     assert_eq!(h.f.env.cache.scan_chunk_room(), room);
@@ -1476,9 +1480,13 @@ fn a_scan_of_columns_small_against_the_cache_leaves_its_chunks() {
             "{columns:?}"
         );
     }
-    // Exactly the room: kept.
-    let room = (k + v).div_ceil(12) * 12;
-    let h = kept_table(room * 32 / 3);
+    // Exactly the room: kept. Choose `room` divisible by `SHARDS * 9` so `budget = room * 40 / 9`
+    // has `default_cache_ceiling(budget) == room * 4`, divisible by `SHARDS`.
+    let align = (rizzdb_lsm::cache::SHARDS as u64) * 9;
+    let room = (k + v).div_ceil(align) * align;
+    let exact_budget = room * 40 / 9;
+    assert_eq!(cache_room_for(exact_budget), room);
+    let h = kept_table(exact_budget);
     assert_eq!(h.f.env.cache.scan_chunk_room(), room);
     let (_, s) = chunk_results(&h, &KV, &[]);
     assert_eq!(s.chunks_checked_structural, 0);

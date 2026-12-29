@@ -584,14 +584,10 @@ fn kani_speculative_guard_drop_and_non_latching_balance() {
     }
 }
 
-/// Unbounded mathematical induction over the production [`crate::memory::ArbitratorAccounting`]
-/// kernel (`ADR-0121`): proves base case (`new()`) and inductive step across all reachable `u64`
-/// states and all 14 arbitrator operations (claims, returns, gap-free slab transfers across all
-/// owner pairs, and `3/4` hysteresis + monotonic release-delay updates) preserve exact byte
-/// conservation, `total_used <= total_budget`, and zero overflow/underflow for all trace lengths.
-#[kani::proof]
-fn kani_arbitrator_accounting_conservation() {
-    use crate::memory::{ArbitratorAccounting, SlabOwner};
+/// Helper building an arbitrary reachable `ArbitratorAccounting` state for Kani induction.
+#[cfg(kani)]
+fn kani_any_arbitrator_state() -> Option<crate::memory::ArbitratorAccounting> {
+    use crate::memory::ArbitratorAccounting;
 
     let total_budget: u64 = kani::any();
     let slab_shift: u32 = kani::any();
@@ -600,13 +596,7 @@ fn kani_arbitrator_accounting_conservation() {
     let work_reserve: u64 = kani::any();
     let release_delay: u64 = kani::any();
 
-    // Base case: fresh arbitrator satisfies every invariant.
     let base = ArbitratorAccounting::new(total_budget, slab_bytes, work_reserve, release_delay);
-    assert!(base.invariants_hold());
-    assert!(base.total_used_bytes == 0);
-    assert!(base.work_reserve_bytes <= total_budget / 2);
-
-    // Inductive step: start from ANY reachable `u64` state satisfying `invariants_hold()`.
     let cache_slab: u64 = kani::any();
     let cache_meta: u64 = kani::any();
     let cache_large: u64 = kani::any();
@@ -615,22 +605,14 @@ fn kani_arbitrator_accounting_conservation() {
     let high_water: u64 = kani::any();
     let last_inc: u64 = kani::any();
 
-    let Some(s1) = cache_slab.checked_add(cache_meta) else {
-        return;
-    };
-    let Some(s2) = s1.checked_add(cache_large) else {
-        return;
-    };
-    let Some(s3) = s2.checked_add(work_slab) else {
-        return;
-    };
-    let Some(total_used) = s3.checked_add(write_buffer) else {
-        return;
-    };
+    let s1 = cache_slab.checked_add(cache_meta)?;
+    let s2 = s1.checked_add(cache_large)?;
+    let s3 = s2.checked_add(work_slab)?;
+    let total_used = s3.checked_add(write_buffer)?;
     kani::assume(total_used <= total_budget);
     kani::assume(high_water <= total_budget);
 
-    let mut st = ArbitratorAccounting {
+    Some(ArbitratorAccounting {
         total_budget_bytes: total_budget,
         slab_bytes,
         work_reserve_bytes: base.work_reserve_bytes,
@@ -643,16 +625,42 @@ fn kani_arbitrator_accounting_conservation() {
         write_buffer_bytes: write_buffer,
         non_cache_high_water: high_water,
         last_increase_nanos: last_inc,
+    })
+}
+
+/// Unbounded mathematical induction over production [`crate::memory::ArbitratorAccounting`]
+/// claims, returns, and `3/4` hysteresis updates (`ADR-0121`): proves base case (`new()`) and
+/// inductive step across all reachable `u64` states preserve exact byte conservation,
+/// `total_used <= total_budget`, immediate high-water rise, release-delay hold, and zero
+/// overflow/underflow.
+#[kani::proof]
+fn kani_arbitrator_accounting_claims_and_returns() {
+    use crate::memory::{ArbitratorAccounting, SlabOwner};
+
+    // Base case: fresh arbitrator satisfies every invariant.
+    let base_budget: u64 = kani::any();
+    let base_shift: u32 = kani::any();
+    kani::assume((12..=24).contains(&base_shift));
+    let base = ArbitratorAccounting::new(base_budget, 1u64 << base_shift, kani::any(), kani::any());
+    assert!(base.invariants_hold());
+    assert!(base.total_used_bytes == 0);
+    assert!(base.work_reserve_bytes <= (base_budget >> 1));
+
+    // Inductive step over any reachable `u64` state.
+    let Some(mut st) = kani_any_arbitrator_state() else {
+        return;
     };
     assert!(st.invariants_hold());
 
+    let slab_bytes = st.slab_bytes;
     let op: u8 = kani::any();
+    kani::assume(op < 11);
     let arg: u64 = kani::any();
     let pressure: u64 = kani::any();
     let now: u64 = kani::any();
     let before_total = st.total_used_bytes;
 
-    match op % 16 {
+    match op {
         0 => {
             if st.try_claim_cache_slab(pressure).is_ok() {
                 assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
@@ -720,57 +728,62 @@ fn kani_arbitrator_accounting_conservation() {
                 assert!(st.total_used_bytes == before_total - slab_bytes);
             }
         }
-        10 => {
-            // Gap-free QueryWork -> WriteBuffer transfer preserves `total_used_bytes`.
-            let _ = st.transfer_slab(SlabOwner::QueryWork, SlabOwner::WriteBuffer, pressure, now);
-            assert!(st.total_used_bytes == before_total);
-        }
-        11 => {
-            let _ = st.transfer_slab(SlabOwner::WriteBuffer, SlabOwner::QueryWork, pressure, now);
-            assert!(st.total_used_bytes == before_total);
-        }
-        12 => {
-            // Gap-free CacheSlab <-> QueryWork transfers preserve `total_used_bytes` and target.
-            if arg & 1 == 0 {
-                let _ = st.transfer_slab(SlabOwner::CacheSlab, SlabOwner::QueryWork, pressure, now);
-            } else if st
-                .transfer_slab(SlabOwner::QueryWork, SlabOwner::CacheSlab, pressure, now)
-                .is_ok()
-            {
-                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
-            }
-            assert!(st.total_used_bytes == before_total);
-        }
-        13 => {
-            // Gap-free CacheSlab <-> WriteBuffer transfers preserve `total_used_bytes` and target.
-            if arg & 1 == 0 {
-                let _ =
-                    st.transfer_slab(SlabOwner::CacheSlab, SlabOwner::WriteBuffer, pressure, now);
-            } else if st
-                .transfer_slab(SlabOwner::WriteBuffer, SlabOwner::CacheSlab, pressure, now)
-                .is_ok()
-            {
-                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
-            }
-            assert!(st.total_used_bytes == before_total);
-        }
-        14 => {
-            // Failed transfer into CacheSlab must not mutate `non_cache_high_water`.
-            let hw_before = st.non_cache_high_water;
-            let res = st.transfer_slab(SlabOwner::QueryWork, SlabOwner::CacheSlab, pressure, now);
-            if res.is_err() {
-                assert!(st.non_cache_high_water == hw_before);
-            } else {
-                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
-            }
-            assert!(st.total_used_bytes == before_total);
-        }
         _ => {
+            let hw_before = st.non_cache_high_water;
+            let last_before = st.last_increase_nanos;
+            let clamped = arg.min(st.total_budget_bytes);
             st.observe_non_cache(arg, now);
             assert!(st.total_used_bytes == before_total);
+            // Behavioral hysteresis: immediate rise on higher demand, hold before release delay.
+            if clamped > hw_before {
+                assert!(st.non_cache_high_water == clamped);
+            } else if now.saturating_sub(last_before) < st.release_delay_nanos {
+                assert!(st.non_cache_high_water == hw_before);
+            }
         }
     }
 
+    assert!(st.invariants_hold());
+}
+
+/// Unbounded mathematical induction over production [`crate::memory::ArbitratorAccounting::transfer_slab`]
+/// across all 9 `(from, to)` [`crate::memory::SlabOwner`] pairs (`ADR-0121`): proves exact
+/// gap-free byte conservation (`total_used_bytes` unchanged), cache target enforcement on
+/// transfer into `CacheSlab`, and untouched `non_cache_high_water` on rejected transfers.
+#[kani::proof]
+fn kani_arbitrator_accounting_transfers() {
+    use crate::memory::SlabOwner;
+
+    let Some(mut st) = kani_any_arbitrator_state() else {
+        return;
+    };
+    assert!(st.invariants_hold());
+
+    let owners = [
+        SlabOwner::CacheSlab,
+        SlabOwner::QueryWork,
+        SlabOwner::WriteBuffer,
+    ];
+    let from_idx: usize = kani::any();
+    let to_idx: usize = kani::any();
+    kani::assume(from_idx < 3 && to_idx < 3);
+    let from = owners[from_idx];
+    let to = owners[to_idx];
+
+    let pressure: u64 = kani::any();
+    let now: u64 = kani::any();
+    let before_total = st.total_used_bytes;
+    let hw_before = st.non_cache_high_water;
+
+    let res = st.transfer_slab(from, to, pressure, now);
+    assert!(st.total_used_bytes == before_total);
+    if res.is_ok() {
+        if from != to && to == SlabOwner::CacheSlab {
+            assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+        }
+    } else {
+        assert!(st.non_cache_high_water == hw_before);
+    }
     assert!(st.invariants_hold());
 }
 

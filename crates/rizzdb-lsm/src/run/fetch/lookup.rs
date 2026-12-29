@@ -616,7 +616,7 @@ impl RunHandle {
         fill_cache: bool,
         mut visit: impl FnMut(usize, usize, usize, &Block) -> Result<()>,
     ) -> Result<()> {
-        if self.supports_parallel_reads() && blocks.len() >= 2 {
+        if self.supports_batch_reads() && blocks.len() >= 2 {
             for window in blocks.chunks(PARALLEL_BLOCK_WINDOW) {
                 let ids: Vec<usize> = window.iter().map(|&(b, ..)| b).collect();
                 let loaded = self.prefetch_entry_blocks(index, &ids, fill_cache)?;
@@ -822,11 +822,11 @@ impl RunHandle {
                 }
             }
             if !reqs.is_empty() {
-                let arb = plans
+                let mem = plans
                     .iter()
-                    .find_map(|(run, ..)| run.cache.as_ref().map(|c| c.slab_cache().arbitrator()));
+                    .find_map(|(run, ..)| run.cache.as_ref().map(|c| c.memory()));
                 let mut batch_err: Option<rizzdb_core::Error> = None;
-                Self::file_read_many_files_with(arb, &reqs, |req_i, res| {
+                Self::file_read_many_files_with(mem, &reqs, |req_i, res| {
                     let (pos, run_idx, b, offset, want) = missed[req_i];
                     let (run, ref index, _, _) = plans[run_idx];
                     let bytes = match res {

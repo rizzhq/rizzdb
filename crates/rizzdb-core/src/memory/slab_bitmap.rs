@@ -158,10 +158,10 @@ impl SlabSlotBitmap {
     ///
     /// # Panics
     ///
-    /// Panics in debug builds if `entry_id == SLAB_NONE_IDX`.
+    /// Panics if `entry_id == SLAB_NONE_IDX`.
     #[inline]
     pub fn alloc_slot(&mut self, entry_id: u32) -> Option<u8> {
-        debug_assert_ne!(entry_id, SLAB_NONE_IDX, "occupant id must not be sentinel");
+        assert_ne!(entry_id, SLAB_NONE_IDX, "occupant id must not be sentinel");
         if self.free_mask == 0 {
             return None;
         }

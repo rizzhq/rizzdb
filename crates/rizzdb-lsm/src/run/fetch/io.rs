@@ -1024,11 +1024,11 @@ impl RunHandle {
             run_meta.push((index, dir));
         }
         if !reqs.is_empty() {
-            let arb = per_run
+            let mem = per_run
                 .iter()
-                .find_map(|(run, _)| run.cache.as_ref().map(|c| c.slab_cache().arbitrator()));
+                .find_map(|(run, _)| run.cache.as_ref().map(|c| c.memory()));
             let mut batch_err: Option<Error> = None;
-            Self::file_read_many_files_with(arb, &reqs, |req_idx, res| {
+            Self::file_read_many_files_with(mem, &reqs, |req_idx, res| {
                 let (run_idx, ref span) = pending[req_idx];
                 let bytes = match res {
                     Ok(b) => b,

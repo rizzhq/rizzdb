@@ -1105,7 +1105,6 @@ impl MemoryManager {
             } else {
                 0
             };
-            let _pressure_guard = PressureAddGuard::new(&self.soft_reclaim_pressure, needed);
             let me = current_reclaim_thread_id();
             {
                 let mut owner = self.reclaim_owner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1124,12 +1123,28 @@ impl MemoryManager {
                 owner: &self.reclaim_owner,
                 cv: &self.reclaim_cv,
             };
+            // Declare pressure AFTER owner so on drop pressure clears before waking the next
+            // waiting reclaimer (preventing transient double-counting of claimed + pressure).
+            let _pressure_guard = PressureAddGuard::new(&self.soft_reclaim_pressure, needed);
             if self.try_claim_bounded(class, bytes) {
                 return true;
             }
-            self.reclaims.fetch_add(1, Ordering::Relaxed);
-            hook();
-            self.try_claim_bounded(class, bytes)
+            // Bounded retry handles concurrent fast-path callers consuming reclaimed cache
+            // headroom between `hook()` and `try_claim_bounded` while evictable cache remains.
+            const MAX_RECLAIM_ATTEMPTS: usize = 4;
+            for _ in 0..MAX_RECLAIM_ATTEMPTS {
+                let cache_before = self.used(MemoryClass::Cache);
+                self.reclaims.fetch_add(1, Ordering::Relaxed);
+                hook();
+                if self.try_claim_bounded(class, bytes) {
+                    return true;
+                }
+                let cache_after = self.used(MemoryClass::Cache);
+                if cache_after == 0 || cache_after >= cache_before {
+                    break;
+                }
+            }
+            false
         }
     }
 
@@ -1464,7 +1479,12 @@ impl MemoryManager {
             return false;
         };
         let cap = if class == MemoryClass::Cache {
-            self.dynamic_cache_ceiling()
+            let ceiling = self.dynamic_cache_ceiling();
+            if ceiling == u64::MAX {
+                u64::MAX
+            } else {
+                ceiling.saturating_sub(self.soft_reclaim_pressure.load(Ordering::Acquire))
+            }
         } else {
             self.share(class)
         };
@@ -1745,6 +1765,13 @@ pub struct MemorySlot {
 }
 
 impl MemorySlot {
+    /// Returns the owning [`MemoryManager`].
+    #[inline]
+    #[must_use]
+    pub fn manager(&self) -> &Arc<MemoryManager> {
+        &self.manager
+    }
+
     /// Atomically replaces the slot's recorded byte count with `new_bytes`, updating the owning
     /// [`MemoryManager`] by the exact signed delta.
     #[inline]

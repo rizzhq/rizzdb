@@ -557,18 +557,11 @@ impl SizeClassSlabCache {
     /// (unlock-before-free).
     pub fn shrink_to_watermark(&self) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
-        let target = self.inner.shard_cap();
         for (idx, shard) in self.inner.shards.iter().enumerate() {
-            if self.inner.counters[idx]
-                .resident_bytes
-                .load(Ordering::Relaxed)
-                <= target
-            {
-                continue;
-            }
             let mut drops = DeferredDrops::default();
             {
                 let mut g = lock(shard);
+                let target = self.inner.shard_cap();
                 if g.resident_bytes() > target {
                     g.shrink_to_target(target, &self.inner.counters[idx], &mut drops);
                     self.inner.counters[idx]

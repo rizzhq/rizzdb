@@ -591,6 +591,7 @@ impl RunHandle {
         };
         let schema_columns = props.schema_columns as usize;
         let parallel_reads = file.supports_parallel_reads();
+        let batch_reads = file.supports_batch_reads();
         let meta = RunMetaLoc {
             index_offset: f.index_offset,
             index_len: f.index_len,
@@ -629,6 +630,7 @@ impl RunHandle {
             },
             entries_format,
             parallel_reads,
+            batch_reads,
             blobs: None,
         })
     }
@@ -893,6 +895,11 @@ impl RunHandle {
         self.parallel_reads
     }
 
+    /// Whether this run's VFS handle provides native or simulated batch reads (`ADR-0123`).
+    pub(crate) fn supports_batch_reads(&self) -> bool {
+        self.batch_reads
+    }
+
     /// Returns a shared read handle for this run's file (reopening through [`RunFiles`] if needed).
     pub(super) fn read_file(&self) -> Result<Arc<dyn rizzdb_log::VfsReadFile>> {
         match &self.file {
@@ -915,11 +922,39 @@ impl RunHandle {
         }
     }
 
+    /// Reserves a peak fallback buffer guard when any request in `reqs` cannot fit into the
+    /// claimed `WorkSlab`s (either `len > max_slab` or no slab could be claimed), ensuring
+    /// `ADR-0113` budget enforcement even on the sequential `read_at` fallback path.
+    fn reserve_batch_fallback_guard(
+        mem: Option<&Arc<rizzdb_core::MemoryManager>>,
+        reqs: &[(&dyn rizzdb_log::VfsReadFile, u64, usize)],
+        max_slab: usize,
+    ) -> Result<Option<rizzdb_core::MemoryGuard>> {
+        let Some(mem) = mem else {
+            return Ok(None);
+        };
+        let fallback_peak = reqs
+            .iter()
+            .map(|&(_, _, len)| len)
+            .filter(|&len| len > max_slab)
+            .max()
+            .unwrap_or(0);
+        if fallback_peak == 0 {
+            return Ok(None);
+        }
+        let class = if mem.share(rizzdb_core::MemoryClass::Cache) > 0 {
+            rizzdb_core::MemoryClass::Cache
+        } else {
+            rizzdb_core::MemoryClass::Query
+        };
+        Ok(Some(mem.reserve_hard(class, fallback_peak as u64)?))
+    }
+
     /// Dispatches `(file, offset, len)` batch reads through closure-scoped `IoBatch` over up to 4
     /// pre-reserved `WorkSlab`s (`ADR-0123`), avoiding heap allocations when `<= 64` requests fit
-    /// in a single slab and never claiming unused slabs when every request exceeds `slab_bytes`.
+    /// in a single slab and metering any fallback `read_at` span through `MemoryManager`.
     fn dispatch_batch_with_slabs<F>(
-        arb: Option<&Arc<rizzdb_core::MemoryArbitrator>>,
+        mem: Option<&Arc<rizzdb_core::MemoryManager>>,
         reqs: &[(&dyn rizzdb_log::VfsReadFile, u64, usize)],
         on_complete: F,
     ) -> Result<()>
@@ -927,6 +962,7 @@ impl RunHandle {
         F: FnMut(usize, Result<&[u8]>) -> std::ops::ControlFlow<()>,
     {
         const MAX_BATCH_WORK_SLABS: usize = 4;
+        let arb = mem.map(|m| m.arbitrator());
         let want = match arb {
             Some(a) => {
                 let slab_len = a.slab_bytes().max(1);
@@ -946,12 +982,14 @@ impl RunHandle {
             None => 0,
         };
         if want == 0 {
+            let _fallback_guard = Self::reserve_batch_fallback_guard(mem, reqs, 0)?;
             let _ = rizzdb_log::read_batch_into_slabs(reqs, &mut [], on_complete)?;
             return Ok(());
         }
         let arb = arb.expect("want > 0 implies arbitrator");
         if want == 1 {
             if let Ok(mut single) = arb.try_claim_work_slab() {
+                let _fallback_guard = Self::reserve_batch_fallback_guard(mem, reqs, single.len())?;
                 let _ = rizzdb_log::read_batch_into_slabs(
                     reqs,
                     std::slice::from_mut(&mut single),
@@ -959,6 +997,7 @@ impl RunHandle {
                 )?;
                 return Ok(());
             }
+            let _fallback_guard = Self::reserve_batch_fallback_guard(mem, reqs, 0)?;
             let _ = rizzdb_log::read_batch_into_slabs(reqs, &mut [], on_complete)?;
             return Ok(());
         }
@@ -969,6 +1008,12 @@ impl RunHandle {
                 Err(_) => break,
             }
         }
+        let max_slab = slabs
+            .iter()
+            .map(rizzdb_core::WorkSlab::len)
+            .max()
+            .unwrap_or(0);
+        let _fallback_guard = Self::reserve_batch_fallback_guard(mem, reqs, max_slab)?;
         let _ = rizzdb_log::read_batch_into_slabs(reqs, &mut slabs, on_complete)?;
         Ok(())
     }
@@ -999,20 +1044,20 @@ impl RunHandle {
 
         let file = self.read_file()?;
         let file_ref: &dyn rizzdb_log::VfsReadFile = &*file;
-        let arb = self.cache.as_ref().map(|c| c.slab_cache().arbitrator());
+        let mem = self.cache.as_ref().map(|c| c.memory());
         if ranges.len() <= STACK_REQ_CAP {
             let mut stack_reqs = [(file_ref, 0u64, 0usize); STACK_REQ_CAP];
             for (dst, &(off, len)) in stack_reqs.iter_mut().zip(ranges.iter()) {
                 *dst = (file_ref, off, len);
             }
-            Self::dispatch_batch_with_slabs(arb, &stack_reqs[..ranges.len()], on_complete)
+            Self::dispatch_batch_with_slabs(mem, &stack_reqs[..ranges.len()], on_complete)
         } else {
             let mut req_buf: Vec<(&dyn rizzdb_log::VfsReadFile, u64, usize)> =
                 Vec::with_capacity(ranges.len());
             for &(off, len) in ranges {
                 req_buf.push((file_ref, off, len));
             }
-            Self::dispatch_batch_with_slabs(arb, &req_buf, on_complete)
+            Self::dispatch_batch_with_slabs(mem, &req_buf, on_complete)
         }
     }
 
@@ -1020,7 +1065,7 @@ impl RunHandle {
     /// `IoBatch` over pre-reserved `WorkSlab`s (`ADR-0123`), delivering slices out of order to
     /// `on_complete` without per-read `Vec<u8>` allocations.
     pub(super) fn file_read_many_files_with<F>(
-        arb: Option<&Arc<rizzdb_core::MemoryArbitrator>>,
+        mem: Option<&Arc<rizzdb_core::MemoryManager>>,
         requests: &[(Arc<dyn rizzdb_log::VfsReadFile>, u64, usize)],
         on_complete: F,
     ) -> Result<()>
@@ -1046,14 +1091,14 @@ impl RunHandle {
             for (dst, (file, off, len)) in stack_reqs.iter_mut().zip(requests.iter()) {
                 *dst = (&**file, *off, *len);
             }
-            Self::dispatch_batch_with_slabs(arb, &stack_reqs[..requests.len()], on_complete)
+            Self::dispatch_batch_with_slabs(mem, &stack_reqs[..requests.len()], on_complete)
         } else {
             let mut req_buf: Vec<(&dyn rizzdb_log::VfsReadFile, u64, usize)> =
                 Vec::with_capacity(requests.len());
             for (file, off, len) in requests {
                 req_buf.push((&**file, *off, *len));
             }
-            Self::dispatch_batch_with_slabs(arb, &req_buf, on_complete)
+            Self::dispatch_batch_with_slabs(mem, &req_buf, on_complete)
         }
     }
 

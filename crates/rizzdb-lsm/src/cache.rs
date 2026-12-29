@@ -386,6 +386,13 @@ impl BlockCache {
         &self.slab_cache
     }
 
+    /// Owning [`rizzdb_core::MemoryManager`] for this cache.
+    #[inline]
+    #[must_use]
+    pub fn memory(&self) -> &Arc<rizzdb_core::MemoryManager> {
+        self.memory_slot.manager()
+    }
+
     /// Inserts a raw encoded payload into the physical-slab [`SizeClassSlabCache`] under
     /// `(file, offset, part)`.
     pub fn insert_raw(

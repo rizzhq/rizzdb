@@ -1120,6 +1120,17 @@ impl VfsReadFile for StdFile {
         true
     }
 
+    fn supports_batch_reads(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            io_uring::io_uring_available()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     fn read_many(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
         match ranges {
             [] => Ok(Vec::new()),
