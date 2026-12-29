@@ -60,9 +60,12 @@ fn current_reclaim_thread_id() -> ReclaimThreadId {
     }
 }
 
+mod accounting_vec;
 pub mod alloc;
 pub mod arbitrator;
 pub mod collections;
+#[cfg(feature = "std")]
+pub mod drift;
 pub mod slab_bitmap;
 pub use alloc::{AccountingAlloc, AccountingBuf, AccountingVec, TrackedBuf, TrackedVec};
 #[cfg(feature = "std")]
@@ -76,6 +79,10 @@ pub use arbitrator::{
 };
 #[cfg(feature = "std")]
 pub use arbitrator::{MemoryArbitrator, MonotonicNanosHook, PressureGuard, WorkSlab};
+#[cfg(feature = "std")]
+pub use drift::{
+    AllocatedBytesFn, DEFAULT_DRIFT_THRESHOLD_BYTES, DriftSnapshot, MemoryDriftTracker,
+};
 pub use slab_bitmap::{
     MAX_SLAB_SLOTS, NUM_SIZE_CLASSES, SIZE_CLASS_BYTES, SLAB_NONE_IDX, SlabSlotBitmap,
     size_class_for, valid_slot_mask,
@@ -489,6 +496,8 @@ pub struct MemoryManager {
     reclaim_hook: OnceLock<ReclaimHook>,
     #[cfg(feature = "std")]
     process_allocated_hook: OnceLock<ProcessAllocatedHook>,
+    #[cfg(feature = "std")]
+    drift_tracker: OnceLock<Arc<MemoryDriftTracker>>,
     soft_process_limit: AtomicU64,
     /// Sum of transient headroom pressure advertised by active/waiting reclaim passes so
     /// [`Self::cache_target`] shrinks evictable caches enough for concurrent bursts without
@@ -622,6 +631,8 @@ impl MemoryManager {
             reclaim_hook: OnceLock::new(),
             #[cfg(feature = "std")]
             process_allocated_hook: OnceLock::new(),
+            #[cfg(feature = "std")]
+            drift_tracker: OnceLock::new(),
             soft_process_limit: AtomicU64::new(0),
             soft_reclaim_pressure: AtomicU64::new(0),
             #[cfg(feature = "std")]
@@ -802,6 +813,21 @@ impl MemoryManager {
     pub fn untracked_bytes(&self) -> u64 {
         self.process_allocated_bytes()
             .map_or(0, |actual| actual.saturating_sub(self.total_used()))
+    }
+
+    /// Attaches a lock-free [`MemoryDriftTracker`] observed on every reservation delta
+    /// (`add_bytes` / `sub_bytes`; `ADR-0113`). First registration wins.
+    #[cfg(feature = "std")]
+    pub fn attach_drift_tracker(&self, tracker: Arc<MemoryDriftTracker>) {
+        let _ = self.drift_tracker.set(tracker);
+    }
+
+    /// Returns the attached [`MemoryDriftTracker`], if any.
+    #[cfg(feature = "std")]
+    #[inline]
+    #[must_use]
+    pub fn drift_tracker(&self) -> Option<&Arc<MemoryDriftTracker>> {
+        self.drift_tracker.get()
     }
 
     #[inline]
@@ -1036,6 +1062,77 @@ impl MemoryManager {
         false
     }
 
+    /// Serializes cache reclamation and immediately executes `try_claim_bounded` before releasing
+    /// `reclaim_owner` or `soft_reclaim_pressure`, preventing concurrent bursts from observing a
+    /// stale post-reclaim `non_cache` total and suffering spurious OOM (`ADR-0121`).
+    fn reclaim_and_try_claim(&self, class: MemoryClass, bytes: u64) -> bool {
+        if self.fail_allocations.load(Ordering::Acquire) {
+            return false;
+        }
+        let within_class_cap = if class == MemoryClass::Cache {
+            bytes <= self.dynamic_cache_ceiling()
+        } else {
+            let cap = self.share(class);
+            cap == u64::MAX || self.used(class).saturating_add(bytes) <= cap
+        };
+        if !within_class_cap {
+            return false;
+        }
+        let soft_exceeded = self.soft_limit_exceeded(bytes);
+        let cache_reclaimable = self.total_budget != u64::MAX
+            && self.used(MemoryClass::Cache) > 0
+            && self.total_used().saturating_add(bytes) > self.total_budget;
+        if !(soft_exceeded || class == MemoryClass::Cache || cache_reclaimable) {
+            return false;
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = (soft_exceeded, cache_reclaimable);
+            false
+        }
+        #[cfg(feature = "std")]
+        {
+            let trimmed = if soft_exceeded {
+                self.arbitrator.trim_free_list()
+            } else {
+                0
+            };
+            let Some(hook) = self.reclaim_hook.get() else {
+                return trimmed > 0 && self.try_claim_bounded(class, bytes);
+            };
+            let needed = if soft_exceeded || cache_reclaimable {
+                bytes
+            } else {
+                0
+            };
+            let _pressure_guard = PressureAddGuard::new(&self.soft_reclaim_pressure, needed);
+            let me = current_reclaim_thread_id();
+            {
+                let mut owner = self.reclaim_owner.lock().unwrap_or_else(|e| e.into_inner());
+                if *owner == Some(me) {
+                    return false;
+                }
+                while owner.is_some() {
+                    owner = self
+                        .reclaim_cv
+                        .wait(owner)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                *owner = Some(me);
+            }
+            let _owner_guard = ReclaimOwnerGuard {
+                owner: &self.reclaim_owner,
+                cv: &self.reclaim_cv,
+            };
+            if self.try_claim_bounded(class, bytes) {
+                return true;
+            }
+            self.reclaims.fetch_add(1, Ordering::Relaxed);
+            hook();
+            self.try_claim_bounded(class, bytes)
+        }
+    }
+
     fn reclaim_with_pressure(&self, needed_bytes: u64) {
         #[cfg(not(feature = "std"))]
         let _ = needed_bytes;
@@ -1101,6 +1198,10 @@ impl MemoryManager {
         if total > 0 {
             self.peak_total.fetch_max(total as u64, Ordering::Relaxed);
         }
+        #[cfg(feature = "std")]
+        if let Some(tracker) = self.drift_tracker.get() {
+            tracker.observe(usize::try_from(clamp_non_neg(total)).unwrap_or(usize::MAX));
+        }
     }
 
     /// Atomically subtracts `bytes` from `class` and `total_used` using signed arithmetic
@@ -1112,7 +1213,16 @@ impl MemoryManager {
         }
         let delta = i64::try_from(bytes).unwrap_or(i64::MAX);
         self.used[class.index()].fetch_sub(delta, Ordering::Relaxed);
-        self.total_used.fetch_sub(delta, Ordering::Relaxed);
+        let total = self
+            .total_used
+            .fetch_sub(delta, Ordering::Relaxed)
+            .saturating_sub(delta);
+        #[cfg(feature = "std")]
+        if let Some(tracker) = self.drift_tracker.get() {
+            tracker.observe(usize::try_from(clamp_non_neg(total)).unwrap_or(usize::MAX));
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = total;
     }
 
     /// Atomically applies a signed byte `delta` to `class` and `total_used`.
@@ -1304,14 +1414,7 @@ impl MemoryManager {
         {
             return Some(self.reserve_mandatory(class, bytes));
         }
-        if self.try_claim_bounded(class, bytes) {
-            return Some(MemoryGuard {
-                manager: Arc::clone(self),
-                class,
-                bytes,
-            });
-        }
-        if self.try_reclaim_for_class(class, bytes) && self.try_claim_bounded(class, bytes) {
+        if self.try_claim_bounded(class, bytes) || self.reclaim_and_try_claim(class, bytes) {
             return Some(MemoryGuard {
                 manager: Arc::clone(self),
                 class,
@@ -1424,6 +1527,10 @@ impl MemoryManager {
         if after_total > 0 {
             self.peak_total
                 .fetch_max(after_total as u64, Ordering::Relaxed);
+        }
+        #[cfg(feature = "std")]
+        if let Some(tracker) = self.drift_tracker.get() {
+            tracker.observe(usize::try_from(clamp_non_neg(after_total)).unwrap_or(usize::MAX));
         }
         true
     }
@@ -1538,12 +1645,8 @@ impl MemoryGuard {
         let Some(next) = self.bytes.checked_add(delta) else {
             return false;
         };
-        if self.manager.try_claim_bounded(self.class, delta) {
-            self.bytes = next;
-            return true;
-        }
-        if self.manager.try_reclaim_for_class(self.class, delta)
-            && self.manager.try_claim_bounded(self.class, delta)
+        if self.manager.try_claim_bounded(self.class, delta)
+            || self.manager.reclaim_and_try_claim(self.class, delta)
         {
             self.bytes = next;
             return true;

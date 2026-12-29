@@ -24,7 +24,7 @@ use crate::alloc_prelude::*;
 use ::alloc::boxed::Box;
 use ::alloc::sync::Arc;
 #[cfg(feature = "std")]
-use ::alloc::vec;
+use ::alloc::vec::Vec;
 #[cfg(all(feature = "std", not(loom)))]
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(all(feature = "std", loom))]
@@ -68,13 +68,18 @@ pub struct Slab {
 }
 
 impl Slab {
-    /// Allocates a zero-initialized physical slab of `slab_bytes` bytes.
+    /// Fallibly allocates a zero-initialized physical slab of `slab_bytes` bytes so OS or
+    /// fault-injected allocator OOM surfaces as `Err(OutOfMemory)` instead of aborting.
     #[cfg(feature = "std")]
-    #[must_use]
-    pub(crate) fn allocate(slab_bytes: usize) -> Self {
-        Self {
-            bytes: vec![0u8; slab_bytes].into_boxed_slice(),
+    pub(crate) fn try_allocate(slab_bytes: usize) -> Result<Self, OutOfMemory> {
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(slab_bytes).is_err() {
+            return Err(OutOfMemory);
         }
+        buf.resize(slab_bytes, 0);
+        Ok(Self {
+            bytes: buf.into_boxed_slice(),
+        })
     }
 
     /// Length of the slab in bytes.
@@ -681,116 +686,76 @@ pub struct ArbitratorSnapshot {
     pub slabs_trimmed_to_os: u64,
 }
 
-#[cfg(feature = "std")]
-struct FreeSlabNode {
-    slab: Slab,
-    next: Option<Box<FreeSlabNode>>,
-}
-
-#[cfg(feature = "std")]
-struct FreeSlabStack {
-    head: Option<Box<FreeSlabNode>>,
-    len: usize,
-}
-
-#[cfg(feature = "std")]
-fn drop_slab_chain(mut head: Option<Box<FreeSlabNode>>) -> usize {
-    let mut count = 0usize;
-    while let Some(mut node) = head {
-        head = node.next.take();
-        drop(node);
-        count += 1;
-    }
-    count
-}
-
 #[cfg(all(feature = "std", not(loom)))]
 struct FreeSlabPool {
-    // lock: leaf mutex (O(1) stack push/pop; slabs and nodes are always dropped outside this lock)
-    stack: std::sync::Mutex<FreeSlabStack>,
+    // lock: leaf mutex (O(1) stack push/pop; slabs are always dropped outside this lock)
+    stack: std::sync::Mutex<Vec<Slab>>,
 }
 
 #[cfg(all(feature = "std", loom))]
 struct FreeSlabPool {
-    stack: loom::sync::Mutex<FreeSlabStack>,
+    stack: loom::sync::Mutex<Vec<Slab>>,
 }
 
 #[cfg(feature = "std")]
 impl FreeSlabPool {
     fn new() -> Self {
-        let init = FreeSlabStack { head: None, len: 0 };
         #[cfg(not(loom))]
         {
             Self {
                 // lock: leaf mutex (O(1) stack push/pop; slabs are always dropped outside this lock)
-                stack: std::sync::Mutex::new(init),
+                stack: std::sync::Mutex::new(Vec::new()),
             }
         }
         #[cfg(loom)]
         {
             Self {
-                stack: loom::sync::Mutex::new(init),
+                stack: loom::sync::Mutex::new(Vec::new()),
             }
         }
     }
 
     fn pop(&self, count: &AtomicUsize) -> Option<Slab> {
-        let popped = {
-            let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
-            let mut node = guard.head.take()?;
-            guard.head = node.next.take();
-            guard.len -= 1;
-            count.store(guard.len, Ordering::Release);
-            node
-        };
-        // Unwrap node outside the leaf mutex so Box<FreeSlabNode> frees unlock-before-free.
-        Some(popped.slab)
+        let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
+        let slab = guard.pop()?;
+        count.store(guard.len(), Ordering::Release);
+        Some(slab)
     }
 
-    /// Pushes `slab` into the free-list up to `max_cached`, returning `Some(slab)` when full so
-    /// the caller drops the excess slab **outside** the mutex (unlock-before-free).
+    /// Pushes `slab` into the free-list up to `max_cached`, returning `Some(slab)` when full or
+    /// when free-list growth fails under OS OOM so the caller drops the slab **outside** the mutex
+    /// (unlock-before-free, infallible drop path).
     fn push(&self, slab: Slab, max_cached: usize, count: &AtomicUsize) -> Option<Slab> {
         if count.load(Ordering::Acquire) >= max_cached {
             return Some(slab);
         }
-        // Allocate the small list node outside the mutex so no allocator call runs under lock.
-        let mut node = Box::new(FreeSlabNode { slab, next: None });
-        let overflow = {
-            let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len < max_cached {
-                node.next = guard.head.take();
-                guard.head = Some(node);
-                guard.len += 1;
-                count.store(guard.len, Ordering::Release);
-                None
-            } else {
-                Some(node)
-            }
-        };
-        overflow.map(|n| n.slab)
+        let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= max_cached {
+            return Some(slab);
+        }
+        if guard.len() == guard.capacity() && guard.try_reserve(1).is_err() {
+            return Some(slab);
+        }
+        guard.push(slab);
+        count.store(guard.len(), Ordering::Release);
+        None
     }
 
-    /// Drains all cached free slabs and returns the chain head so iterative deallocation runs
-    /// **outside** the mutex (`RetryAfterReclaiming`).
-    fn take_all(&self, count: &AtomicUsize) -> Option<Box<FreeSlabNode>> {
+    /// Drains all cached free slabs and returns the vector so deallocation runs **outside** the
+    /// mutex (`RetryAfterReclaiming`).
+    fn take_all(&self, count: &AtomicUsize) -> Vec<Slab> {
         let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
-        let head = guard.head.take();
-        guard.len = 0;
+        let drained = core::mem::take(&mut *guard);
         count.store(0, Ordering::Release);
-        head
+        drained
     }
 }
 
 #[cfg(feature = "std")]
 impl Drop for FreeSlabPool {
     fn drop(&mut self) {
-        let head = self
-            .stack
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .head
-            .take();
-        let _ = drop_slab_chain(head);
+        let drained = core::mem::take(&mut *self.stack.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(drained);
     }
 }
 
@@ -979,14 +944,37 @@ impl MemoryArbitrator {
         target / (shards.max(1) as u64)
     }
 
-    fn pop_or_alloc_slab(&self) -> Slab {
+    /// Pops a cached slab from the free-list or fallibly allocates a fresh one, retrying once
+    /// after trimming the free-list (`RetryAfterReclaiming` pattern from DuckDB
+    /// `block_allocator.cpp`) so cached backing never causes an avoidable OOM.
+    fn pop_or_alloc_slab(&self) -> Result<Slab, OutOfMemory> {
         if let Some(slab) = self.free_pool.pop(&self.free_list_count) {
             self.slabs_reused_from_freelist
                 .fetch_add(1, Ordering::Relaxed);
-            return slab;
+            return Ok(slab);
         }
-        self.slabs_allocated_from_os.fetch_add(1, Ordering::Relaxed);
-        Slab::allocate(self.slab_bytes)
+        if let Ok(slab) = Slab::try_allocate(self.slab_bytes) {
+            self.slabs_allocated_from_os.fetch_add(1, Ordering::Relaxed);
+            return Ok(slab);
+        }
+        // RetryAfterReclaiming: drop cached free-list slabs back to the OS allocator and retry
+        // only when reclamation actually released memory (or another thread returned a slab).
+        let reclaimed = self.trim_free_list();
+        if let Some(slab) = self.free_pool.pop(&self.free_list_count) {
+            self.slabs_reused_from_freelist
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(slab);
+        }
+        if reclaimed == 0 {
+            return Err(OutOfMemory);
+        }
+        match Slab::try_allocate(self.slab_bytes) {
+            Ok(slab) => {
+                self.slabs_allocated_from_os.fetch_add(1, Ordering::Relaxed);
+                Ok(slab)
+            }
+            Err(_) => Err(OutOfMemory),
+        }
     }
 
     fn push_free_slab(&self, mut slab: Slab) {
@@ -1009,8 +997,9 @@ impl MemoryArbitrator {
     /// Releases all cached free-list slabs back to the OS allocator outside the free-list mutex
     /// (`RetryAfterReclaiming`), returning the number of bytes freed.
     pub fn trim_free_list(&self) -> usize {
-        let chain = self.free_pool.take_all(&self.free_list_count);
-        let count = drop_slab_chain(chain);
+        let drained = self.free_pool.take_all(&self.free_list_count);
+        let count = drained.len();
+        drop(drained);
         if count > 0 {
             self.slabs_trimmed_to_os
                 .fetch_add(count as u64, Ordering::Relaxed);
@@ -1029,7 +1018,14 @@ impl MemoryArbitrator {
             st.observe_non_cache(non_cache, now);
             st.try_claim_cache_slab(pressure)?;
         }
-        Ok(self.pop_or_alloc_slab())
+        match self.pop_or_alloc_slab() {
+            Ok(slab) => Ok(slab),
+            Err(oom) => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.return_cache_slab();
+                Err(oom)
+            }
+        }
     }
 
     /// Returns a physical cache slab to the free-list and releases its budget.
@@ -1087,11 +1083,19 @@ impl MemoryArbitrator {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.try_claim_work_slab(SlabOwner::QueryWork, now)?;
         }
-        Ok(WorkSlab {
-            arb: Arc::clone(self),
-            slab: Some(self.pop_or_alloc_slab()),
-            owner: SlabOwner::QueryWork,
-        })
+        match self.pop_or_alloc_slab() {
+            Ok(slab) => Ok(WorkSlab {
+                arb: Arc::clone(self),
+                slab: Some(slab),
+                owner: SlabOwner::QueryWork,
+            }),
+            Err(oom) => {
+                let rollback_now = self.now_nanos();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.return_work_slab(SlabOwner::QueryWork, rollback_now);
+                Err(oom)
+            }
+        }
     }
 
     /// Claims one physical working slab for a `WriteBuffer` (memtable / flush pipeline).
@@ -1101,11 +1105,19 @@ impl MemoryArbitrator {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.try_claim_work_slab(SlabOwner::WriteBuffer, now)?;
         }
-        Ok(WorkSlab {
-            arb: Arc::clone(self),
-            slab: Some(self.pop_or_alloc_slab()),
-            owner: SlabOwner::WriteBuffer,
-        })
+        match self.pop_or_alloc_slab() {
+            Ok(slab) => Ok(WorkSlab {
+                arb: Arc::clone(self),
+                slab: Some(slab),
+                owner: SlabOwner::WriteBuffer,
+            }),
+            Err(oom) => {
+                let rollback_now = self.now_nanos();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.return_work_slab(SlabOwner::WriteBuffer, rollback_now);
+                Err(oom)
+            }
+        }
     }
 
     /// Gap-free RAII handover of an evicted physical cache [`Slab`] directly into a [`WorkSlab`]

@@ -600,3 +600,182 @@ fn lsm_multi_run_batch_reads_match_under_sim_vfs_batch_faults() {
         "SimBatchFaults must not alter LSM multi-run probe results"
     );
 }
+
+struct FailReset;
+impl Drop for FailReset {
+    fn drop(&mut self) {
+        ALLOC.clear_fail_after();
+        ALLOC.set_cap(None);
+    }
+}
+
+/// Deterministic fail-at-*k*-th-alloc and DuckDB `RetryAfterReclaiming` verification for
+/// `MemoryArbitrator` and `SizeClassSlabCache` (`ADR-0121`, `ADR-0122`).
+#[test]
+fn size_class_slab_cache_fail_at_kth_alloc_and_retry_after_reclaiming() {
+    let _guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = FailReset;
+
+    // 1. DuckDB RetryAfterReclaiming: prime 3 free-list slabs, arm a tight hard cap that leaves
+    //    room for 1 fresh slab only after trimming the free-list, and verify trimming allows a
+    //    second arbitrator to claim a fresh slab cleanly without abort or accounting leak.
+    let arb = MemoryArbitrator::with_release_delay(
+        4 << 20,
+        DEFAULT_SLAB_BYTES,
+        default_work_reserve(4 << 20),
+        0,
+    );
+    let arb2 = MemoryArbitrator::with_release_delay(
+        4 << 20,
+        DEFAULT_SLAB_BYTES,
+        default_work_reserve(4 << 20),
+        0,
+    );
+    let primed: Vec<_> = (0..3)
+        .map(|_| arb.try_claim_work_slab().expect("prime work slab"))
+        .collect();
+    drop(primed);
+    assert_eq!(arb.snapshot().free_list_slabs, 3);
+    let cap_with_free_slabs = ALLOC.live() + (64 * 1024);
+    ALLOC.set_cap(Some(cap_with_free_slabs));
+    assert!(
+        arb2.try_claim_work_slab().is_err(),
+        "128 KiB claim must fail cleanly under +64 KiB cap while arb holds 3 cached slabs"
+    );
+    assert_eq!(arb2.snapshot().work_slab_bytes, 0);
+    // Reclaiming arb's cached free-list releases 384 KiB so the same cap now fits a fresh slab.
+    assert!(arb.trim_free_list() >= 3 * DEFAULT_SLAB_BYTES);
+    ALLOC.set_cap(Some(cap_with_free_slabs));
+    let recovered = arb2
+        .try_claim_work_slab()
+        .expect("claim must succeed once cached free-list slabs are trimmed");
+    ALLOC.set_cap(None);
+    drop(recovered);
+    let _ = arb2.trim_free_list();
+    assert_eq!(arb2.snapshot().total_used_bytes, 0);
+
+    // 2. Deterministic fail-at-k on `try_claim_work_slab`, `try_claim_write_buffer_slab`, and
+    //    `try_claim_cache_slab`: k=0 must fail cleanly and roll back accounting to 0.
+    ALLOC.reset_injected_failures();
+    for k in 0..3u64 {
+        ALLOC.set_fail_after(Some(k));
+        let res = arb.try_claim_work_slab();
+        ALLOC.clear_fail_after();
+        if k == 0 {
+            assert!(res.is_err(), "try_claim_work_slab must return Err at k=0");
+        }
+        if let Ok(ws) = res {
+            drop(ws);
+            let _ = arb.trim_free_list();
+        }
+        assert_eq!(
+            arb.snapshot().work_slab_bytes,
+            0,
+            "work_slab_bytes must roll back to 0 at k={k}"
+        );
+
+        ALLOC.set_fail_after(Some(k));
+        let res_wb = arb.try_claim_write_buffer_slab();
+        ALLOC.clear_fail_after();
+        if k == 0 {
+            assert!(
+                res_wb.is_err(),
+                "try_claim_write_buffer_slab must return Err at k=0"
+            );
+        }
+        if let Ok(wb) = res_wb {
+            drop(wb);
+            let _ = arb.trim_free_list();
+        }
+        assert_eq!(
+            arb.snapshot().write_buffer_bytes,
+            0,
+            "write_buffer_bytes must roll back to 0 at k={k}"
+        );
+
+        ALLOC.set_fail_after(Some(k));
+        let res_c = arb.try_claim_cache_slab();
+        ALLOC.clear_fail_after();
+        if k == 0 {
+            assert!(
+                res_c.is_err(),
+                "try_claim_cache_slab must return Err at k=0"
+            );
+        }
+        if let Ok(slab) = res_c {
+            arb.return_cache_slab(slab);
+            let _ = arb.trim_free_list();
+        }
+        assert_eq!(
+            arb.snapshot().cache_slab_bytes,
+            0,
+            "cache_slab_bytes must roll back to 0 at k={k}"
+        );
+    }
+    assert!(
+        ALLOC.injected_failures() >= 3,
+        "expected deterministic fail_after injections to trip"
+    );
+
+    // 3. SizeClassSlabCache::insert under fail-at-k (metadata pre-reserve steps k = 0..5) and
+    //    tight cap (+64 KiB, blocking the 128 KiB physical `Slab::try_allocate`) degrades cleanly
+    //    without aborting or leaking accounting.
+    let payload = vec![0x77u8; 4096];
+    let mut saw_skip = 0usize;
+    for k in 0..5u64 {
+        let cache = SizeClassSlabCache::new(Arc::clone(&arb));
+        let _ = arb.trim_free_list();
+        ALLOC.set_fail_after(Some(k));
+        let ins = cache.insert(
+            SlabCacheKey::for_file(FileId(99), k * 4096, 0),
+            SlabEntryTag::DataBlock,
+            &payload,
+        );
+        ALLOC.clear_fail_after();
+        if ins.is_err() {
+            saw_skip += 1;
+        }
+        cache
+            .insert(
+                SlabCacheKey::for_file(FileId(99), 1000 + k * 4096, 0),
+                SlabEntryTag::DataBlock,
+                &payload,
+            )
+            .expect("insert after disarm");
+        drop(cache);
+        assert_eq!(
+            arb.snapshot().total_used_bytes,
+            0,
+            "total_used_bytes must return to 0 after drop at k={k}"
+        );
+    }
+    assert_eq!(
+        saw_skip, 5,
+        "every metadata pre-reserve step k=0..5 must skip cleanly"
+    );
+
+    // Tight one-shot 64 KiB cap allows small metadata allocations, trips on the 128 KiB
+    // `Slab::try_allocate` attempt (with empty free-list, no wasted retry), and proves clean
+    // `Err` degradation + zero accounting leak.
+    let cache = SizeClassSlabCache::new(Arc::clone(&arb));
+    let _ = arb.trim_free_list();
+    let inj_before = ALLOC.injected_failures();
+    ALLOC.set_cap(Some(ALLOC.live() + (64 * 1024)));
+    let ins_capped = cache.insert(
+        SlabCacheKey::for_file(FileId(100), 0, 0),
+        SlabEntryTag::DataBlock,
+        &payload,
+    );
+    ALLOC.set_cap(None);
+    assert!(
+        ins_capped.is_err(),
+        "64 KiB cap must fail 128 KiB Slab::try_allocate cleanly"
+    );
+    assert!(
+        ALLOC.injected_failures() > inj_before,
+        "64 KiB cap must trip on 128 KiB Slab::try_allocate"
+    );
+    assert_eq!(arb.snapshot().cache_slab_bytes, 0);
+    drop(cache);
+    assert_eq!(arb.snapshot().total_used_bytes, 0);
+}

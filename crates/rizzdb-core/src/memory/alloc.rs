@@ -52,6 +52,12 @@ mod std_alloc {
         /// Encoded live byte ceiling: `0` means uncapped; `n > 0` means cap is `n - 1` bytes so
         /// `set_cap(Some(0))` enforces a real 0-byte ceiling.
         cap_plus_one: AtomicUsize,
+        /// Encoded deterministic one-shot fail-at-*k*-th-alloc countdown: `0` means disabled;
+        /// `k + 1` lets the next `k` allocations succeed and fails the `(k + 1)`-th allocation
+        /// before atomically disarming to `0` so error handling/reporting can still allocate.
+        fail_after_plus_one: AtomicU64,
+        /// Cumulative number of allocations rejected by `set_cap` or `set_fail_after`.
+        injected_failures: AtomicU64,
     }
 
     impl Default for CountingAlloc<System> {
@@ -78,6 +84,8 @@ mod std_alloc {
                 peak: AtomicUsize::new(0),
                 alloc_count: AtomicU64::new(0),
                 cap_plus_one: AtomicUsize::new(0),
+                fail_after_plus_one: AtomicU64::new(0),
+                injected_failures: AtomicU64::new(0),
             }
         }
 
@@ -90,6 +98,38 @@ mod std_alloc {
                 Some(c) => c.saturating_add(1),
             };
             self.cap_plus_one.store(encoded, StdOrdering::Release);
+        }
+
+        /// Arms deterministic one-shot fail-at-*k*-th-alloc fault injection: `Some(k)` allows the
+        /// next `k` allocations (`alloc` / `alloc_zeroed` / growing `realloc`) to succeed and makes
+        /// the `(k + 1)`-th return null, atomically disarming to `None` so error handling can still
+        /// allocate. `Some(0)` fails the very next allocation; `None` disarms immediately.
+        pub fn set_fail_after(&self, after: Option<u64>) {
+            let encoded = match after {
+                None => 0,
+                Some(k) => k.saturating_add(1),
+            };
+            self.fail_after_plus_one
+                .store(encoded, StdOrdering::Release);
+        }
+
+        /// Disarms any pending [`CountingAlloc::set_fail_after`] countdown.
+        #[inline]
+        pub fn clear_fail_after(&self) {
+            self.fail_after_plus_one.store(0, StdOrdering::Release);
+        }
+
+        /// Cumulative count of allocations rejected by `set_cap` or `set_fail_after`.
+        #[inline]
+        #[must_use]
+        pub fn injected_failures(&self) -> u64 {
+            self.injected_failures.load(StdOrdering::Relaxed)
+        }
+
+        /// Resets [`CountingAlloc::injected_failures`] to zero.
+        #[inline]
+        pub fn reset_injected_failures(&self) {
+            self.injected_failures.store(0, StdOrdering::Relaxed);
         }
 
         /// Returns whether adding `bytes > 0` would take live bytes past the cap; if so, atomically
@@ -108,9 +148,46 @@ mod std_alloc {
             if self.live().saturating_add(bytes) <= cap {
                 return false;
             }
-            self.cap_plus_one
+            if self
+                .cap_plus_one
                 .compare_exchange(encoded, 0, StdOrdering::AcqRel, StdOrdering::Relaxed)
                 .is_ok()
+            {
+                self.injected_failures.fetch_add(1, StdOrdering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Lock-free one-shot countdown for [`CountingAlloc::set_fail_after`].
+        #[inline]
+        fn hit_fail_after(&self) -> bool {
+            let mut cur = self.fail_after_plus_one.load(StdOrdering::Acquire);
+            while cur > 0 {
+                let next = cur - 1;
+                match self.fail_after_plus_one.compare_exchange_weak(
+                    cur,
+                    next,
+                    StdOrdering::AcqRel,
+                    StdOrdering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if cur == 1 {
+                            self.injected_failures.fetch_add(1, StdOrdering::Relaxed);
+                            return true;
+                        }
+                        return false;
+                    }
+                    Err(observed) => cur = observed,
+                }
+            }
+            false
+        }
+
+        #[inline]
+        fn should_fail(&self, bytes: usize) -> bool {
+            self.over_cap(bytes) || self.hit_fail_after()
         }
 
         /// Bytes currently allocated and not yet freed.
@@ -496,7 +573,7 @@ mod std_alloc {
     // atomics and re-entrancy-guarded thread-local batching, and never unwinds.
     unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if self.over_cap(layout.size()) {
+            if self.should_fail(layout.size()) {
                 return core::ptr::null_mut();
             }
             // SAFETY: Caller upholds `GlobalAlloc::alloc`'s non-zero layout precondition.
@@ -516,7 +593,7 @@ mod std_alloc {
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            if self.over_cap(layout.size()) {
+            if self.should_fail(layout.size()) {
                 return core::ptr::null_mut();
             }
             // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed`'s non-zero layout precondition.
@@ -528,7 +605,7 @@ mod std_alloc {
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            if new_size > layout.size() && self.over_cap(new_size - layout.size()) {
+            if new_size > layout.size() && self.should_fail(new_size - layout.size()) {
                 return core::ptr::null_mut();
             }
             // SAFETY: `ptr` was allocated by `self.inner` with `layout` and `new_size` meets the
@@ -1715,324 +1792,7 @@ impl io::Write for TrackedBuf {
     }
 }
 
-// ---------------------------------------------------------------------------
-// AccountingVec<T> & AccountingBuf (eviction / backpressure classes)
-// ---------------------------------------------------------------------------
-
-/// A heap vector whose exact backing capacity is automatically accounted into a [`MemoryManager`]
-/// class via [`AccountingAlloc`] (`ADR-0113`), for eviction/backpressure classes (`Cache`,
-/// `WriteBuffer`, `IndexDelta`) where growth is braked externally rather than failing allocations.
-#[derive(Clone)]
-pub struct AccountingVec<T> {
-    inner: Vec<T, AccountingAlloc>,
-}
-
-impl<T> AccountingVec<T> {
-    /// Creates an empty vector accounting into `manager` / `class`.
-    #[must_use]
-    pub fn new(manager: Arc<MemoryManager>, class: MemoryClass) -> Self {
-        Self {
-            inner: Vec::new_in(AccountingAlloc::new(manager, class)),
-        }
-    }
-
-    /// Creates a vector pre-allocated for `capacity` elements in `manager` / `class`.
-    #[must_use]
-    pub fn with_capacity(capacity: usize, manager: Arc<MemoryManager>, class: MemoryClass) -> Self {
-        Self {
-            inner: Vec::with_capacity_in(capacity, AccountingAlloc::new(manager, class)),
-        }
-    }
-
-    /// Appends `value`.
-    #[inline]
-    pub fn push(&mut self, value: T) {
-        self.inner.push(value);
-    }
-
-    /// Appends all elements from `slice`.
-    #[inline]
-    pub fn extend_from_slice(&mut self, slice: &[T])
-    where
-        T: Clone,
-    {
-        self.inner.extend_from_slice(slice);
-    }
-
-    /// Reserves capacity for at least `additional` more elements.
-    #[inline]
-    pub fn reserve(&mut self, additional: usize) {
-        self.inner.reserve(additional);
-    }
-
-    /// Resizes the vector to `new_len`.
-    #[inline]
-    pub fn resize(&mut self, new_len: usize, value: T)
-    where
-        T: Clone,
-    {
-        self.inner.resize(new_len, value);
-    }
-
-    /// Number of elements.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Whether the vector is empty.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    /// Allocated capacity in elements.
-    #[inline]
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.inner.capacity()
-    }
-
-    /// Exact heap bytes currently accounted by this vector's backing allocation.
-    #[inline]
-    #[must_use]
-    pub fn allocated_bytes(&self) -> usize {
-        self.inner
-            .capacity()
-            .saturating_mul(core::mem::size_of::<T>())
-    }
-
-    /// Clears elements without releasing capacity (retained capacity stays accounted).
-    #[inline]
-    pub fn clear(&mut self) {
-        self.inner.clear();
-    }
-
-    /// Shortens the vector to `len`.
-    #[inline]
-    pub fn truncate(&mut self, len: usize) {
-        self.inner.truncate(len);
-    }
-
-    /// Shrinks capacity to fit `self.len()`, releasing excess bytes back to the manager.
-    #[inline]
-    pub fn shrink_to_fit(&mut self) {
-        self.inner.shrink_to_fit();
-    }
-
-    /// Immutable slice view.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[T] {
-        self.inner.as_slice()
-    }
-
-    /// Mutable slice view.
-    #[inline]
-    #[must_use]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.inner.as_mut_slice()
-    }
-}
-
-impl<T: fmt::Debug> fmt::Debug for AccountingVec<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.as_slice().fmt(f)
-    }
-}
-
-impl<T> Deref for AccountingVec<T> {
-    type Target = [T];
-
-    #[inline]
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T> DerefMut for AccountingVec<T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T: PartialEq> PartialEq for AccountingVec<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: Eq> Eq for AccountingVec<T> {}
-
-/// Byte buffer backed by [`AccountingAlloc`] for eviction/backpressure classes (`ADR-0113`).
-#[derive(Clone)]
-pub struct AccountingBuf {
-    inner: AccountingVec<u8>,
-}
-
-impl AccountingBuf {
-    /// Creates an empty byte buffer accounting into `manager` / `class`.
-    #[must_use]
-    pub fn new(manager: Arc<MemoryManager>, class: MemoryClass) -> Self {
-        Self {
-            inner: AccountingVec::new(manager, class),
-        }
-    }
-
-    /// Creates a byte buffer with `capacity` bytes pre-allocated in `manager` / `class`.
-    #[must_use]
-    pub fn with_capacity(capacity: usize, manager: Arc<MemoryManager>, class: MemoryClass) -> Self {
-        Self {
-            inner: AccountingVec::with_capacity(capacity, manager, class),
-        }
-    }
-
-    /// Copies `bytes` into an exact-capacity accounted buffer.
-    #[must_use]
-    pub fn from_slice(bytes: &[u8], manager: Arc<MemoryManager>, class: MemoryClass) -> Self {
-        let mut buf = Self::with_capacity(bytes.len(), manager, class);
-        buf.extend_from_slice(bytes);
-        buf
-    }
-
-    /// Appends one byte.
-    #[inline]
-    pub fn push(&mut self, byte: u8) {
-        self.inner.push(byte);
-    }
-
-    /// Appends `bytes`.
-    #[inline]
-    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
-        self.inner.extend_from_slice(bytes);
-    }
-
-    /// Reserves capacity for at least `additional` more bytes.
-    #[inline]
-    pub fn reserve(&mut self, additional: usize) {
-        self.inner.reserve(additional);
-    }
-
-    /// Resizes the buffer to `new_len`.
-    #[inline]
-    pub fn resize(&mut self, new_len: usize, value: u8) {
-        self.inner.resize(new_len, value);
-    }
-
-    /// Number of bytes.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Whether the buffer is empty.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    /// Allocated capacity in bytes.
-    #[inline]
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.inner.capacity()
-    }
-
-    /// Clears bytes while keeping retained capacity accounted.
-    #[inline]
-    pub fn clear(&mut self) {
-        self.inner.clear();
-    }
-
-    /// Shortens the buffer to `len`.
-    #[inline]
-    pub fn truncate(&mut self, len: usize) {
-        self.inner.truncate(len);
-    }
-
-    /// Shrinks capacity to fit `self.len()`, releasing excess bytes.
-    #[inline]
-    pub fn shrink_to_fit(&mut self) {
-        self.inner.shrink_to_fit();
-    }
-
-    /// Immutable byte slice view.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        self.inner.as_slice()
-    }
-
-    /// Mutable byte slice view.
-    #[inline]
-    #[must_use]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.inner.as_mut_slice()
-    }
-}
-
-impl fmt::Debug for AccountingBuf {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AccountingBuf")
-            .field("len", &self.len())
-            .field("capacity", &self.capacity())
-            .finish()
-    }
-}
-
-impl Deref for AccountingBuf {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl DerefMut for AccountingBuf {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] {
-        self.as_mut_slice()
-    }
-}
-
-impl AsRef<[u8]> for AccountingBuf {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl PartialEq for AccountingBuf {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl PartialEq<[u8]> for AccountingBuf {
-    fn eq(&self, other: &[u8]) -> bool {
-        self.as_slice() == other
-    }
-}
-
-impl Eq for AccountingBuf {}
-
-#[cfg(feature = "std")]
-impl io::Write for AccountingBuf {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+pub use super::accounting_vec::{AccountingBuf, AccountingVec};
 
 #[cfg(all(test, not(loom)))]
 mod tests {

@@ -133,6 +133,18 @@ impl<K: Hash + Eq, V> FxMap<K, V> {
         self.table.install_rehashed(new_ctrl, new_slots);
     }
 
+    fn try_rehash(&mut self, new_cap: usize) -> Result<(), alloc::collections::TryReserveError> {
+        debug_assert!(new_cap.is_power_of_two() && new_cap >= MIN_TABLE_CAP);
+        let mut new_ctrl = Vec::new();
+        new_ctrl.try_reserve_exact(new_cap)?;
+        new_ctrl.resize(new_cap, CTRL_EMPTY);
+        let mut new_slots = Vec::new();
+        new_slots.try_reserve_exact(new_cap)?;
+        new_slots.resize_with(new_cap, || None);
+        self.table.install_rehashed(new_ctrl, new_slots);
+        Ok(())
+    }
+
     /// Reserves capacity for at least `additional` more entries without rehashing.
     pub fn reserve(&mut self, additional: usize) {
         if let Some(new_cap) = self
@@ -142,6 +154,24 @@ impl<K: Hash + Eq, V> FxMap<K, V> {
         {
             self.rehash(new_cap);
         }
+    }
+
+    /// Fallibly reserves capacity for at least `additional` more entries without aborting on OOM.
+    pub fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), ::alloc::collections::TryReserveError> {
+        let Some(new_cap) = self.table.target_rehash_cap(additional).map_err(|_| {
+            let mut v = Vec::<u8>::new();
+            match v.try_reserve_exact(usize::MAX) {
+                Err(err) => err,
+                Ok(()) => unreachable!("usize::MAX allocation always overflows capacity"),
+            }
+        })?
+        else {
+            return Ok(());
+        };
+        self.try_rehash(new_cap)
     }
 
     /// Shrinks backing capacity to fit the current number of entries.

@@ -52,7 +52,7 @@ threads-required = 2
 slow-timeout = { period = "2s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
-filter = "binary_id(rizzdb-server::suite) | binary_id(rizzdb-server::alloc_telemetry)"
+filter = "binary_id(rizzdb-server::suite) | binary_id(rizzdb-server::alloc_telemetry) | binary_id(rizzdb-server::oom_drift_oracle)"
 threads-required = 2
 test-group = "server-suite"
 slow-timeout = { period = "2s", terminate-after = 5 }

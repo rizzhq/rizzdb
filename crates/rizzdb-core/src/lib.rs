@@ -188,7 +188,8 @@ pub use memory::{
 };
 #[cfg(feature = "std")]
 pub use memory::{
-    CountingAlloc, MemoryArbitrator, MonotonicNanosHook, PressureGuard, ProcessAllocatedHook,
+    AllocatedBytesFn, CountingAlloc, DEFAULT_DRIFT_THRESHOLD_BYTES, DriftSnapshot,
+    MemoryArbitrator, MemoryDriftTracker, MonotonicNanosHook, PressureGuard, ProcessAllocatedHook,
     QueryAllocPauseGuard, QueryAllocScope, QueryAllocSnapshot, QueryAllocStats, WorkSlab,
 };
 pub use query_memory::ReadBudget;
