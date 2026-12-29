@@ -12,14 +12,16 @@ use rizzdb_query::{
 };
 use rizzdb_txn::{Engine, Session};
 
+use crate::{SessionMemoryPool, SessionReservation};
+
 pub(super) const MAX_STATEMENTS_PER_CONN: usize = 256;
 /// Maximum estimated memory retained by cached prepared statements per connection (4 MiB).
-pub(super) const MAX_PREPARED_BYTES_PER_CONN: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PREPARED_BYTES_PER_CONN: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PORTALS_PER_CONN: usize = 64;
 /// Maximum total decoded parameter bytes retained across all open portals on a single connection.
-pub(super) const MAX_PORTAL_PARAMS_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PORTAL_PARAMS_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
 /// Maximum total suspended portal result bytes retained on a single connection.
-pub(super) const MAX_PORTAL_RESULT_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PORTAL_RESULT_BYTES_PER_CONN: usize = 16 * 1024 * 1024;
 pub(super) const DEFAULT_FRAME_AND_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
@@ -81,7 +83,7 @@ pub(super) struct StoredStatement {
     pub(super) kind: StatementKind,
     pub(super) approx_bytes: usize,
     pub(super) cached_desc_bytes: usize,
-    pub(super) stmt_mem: Option<rizzdb_query::MemoryReservation>,
+    pub(super) stmt_mem: Option<SessionReservation>,
 }
 
 pub(super) type StatementDesc = (Vec<i32>, Option<Vec<(String, DataType)>>);
@@ -95,9 +97,11 @@ pub(super) enum PortalResult {
         formats: Vec<i16>,
         cursor: usize,
         tag: String,
-        /// Memory reservation held against `QueryMemoryPool` for `rs` from execution through wire
-        /// emission (and across portal suspension) until dropped.
+        /// Memory reservation held against `QueryMemoryPool` for `rs` during execution/emission.
         mem: Option<MemoryReservation>,
+        /// Budget-scaled session reservation held across portal suspension (adopting `mem` when
+        /// present so `QueryMemoryPool` is never double-charged).
+        session_mem: Option<SessionReservation>,
     },
     /// Demand-driven pull-based streaming portal (`ADR-0112`).
     Streaming(Box<super::portal_stream::StreamingPortal>),
@@ -177,14 +181,15 @@ pub(super) struct StoredPortal {
     pub(super) executed: Option<PortalResult>,
     /// The column types a `Describe` of the portal sent; its rows must have them.
     pub(super) described: Option<Vec<DataType>>,
-    /// Memory reservation held against `QueryMemoryPool` for decoded `params` from `Bind` until drop.
-    pub(super) _param_mem: Option<MemoryReservation>,
+    /// Session memory reservation held for decoded `params` and detached AST from `Bind` until drop.
+    pub(super) _param_mem: Option<SessionReservation>,
 }
 
 pub(super) struct SessionState {
     pub(super) session: Session,
     pub(super) engine: Arc<Engine>,
     pub(super) query_pool: Option<Arc<QueryMemoryPool>>,
+    pub(super) session_pool: Arc<SessionMemoryPool>,
     pub(super) sql: SqlSession,
     pub(super) statements: FxMap<String, StoredStatement>,
     pub(super) statements_bytes: usize,
@@ -208,6 +213,17 @@ pub(super) struct SessionState {
 }
 
 impl SessionState {
+    /// Total retained session bytes held by this connection across prepared statements, portal
+    /// parameters/detached ASTs, and suspended portal results.
+    pub(super) fn total_session_bytes(&self) -> usize {
+        let portal_bytes: usize = self
+            .portals
+            .values()
+            .map(|p| p.params_bytes.saturating_add(p.result_bytes))
+            .sum();
+        self.statements_bytes.saturating_add(portal_bytes)
+    }
+
     /// Effective per-statement timeout combining the session's transactional `statement_timeout`
     /// GUC with the server-enforced `max_statement_timeout` ceiling (`min`, `ADR-0105`).
     pub(super) fn effective_statement_timeout(&self) -> Option<Duration> {

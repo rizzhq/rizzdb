@@ -4854,19 +4854,31 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
         ),
         "finish_agg_rows out_rows must enforce QueryMemoryPool"
     );
+    // Chunked wide projection + external sort spills 20 × 100 KiB sort keys cleanly under 512 KiB,
+    // while a single 600 KiB sort key exceeding the pool still fails with MemoryBudgetExceeded.
+    {
+        let st = small_pool.statement();
+        let res = rizzdb_query::execute_sql_with(
+            &engine,
+            "SELECT 1 FROM generate_series(1, 20) AS g ORDER BY REPEAT('a', 100000)",
+            &st,
+        )
+        .expect("chunked wide ORDER BY should spill within 512 KiB pool");
+        assert!(matches!(res, rizzdb_query::SqlResult::Query(rs) if rs.row_count() == 20));
+    }
     assert!(
         matches!(
             {
                 let st = small_pool.statement();
                 rizzdb_query::execute_sql_with(
                     &engine,
-                    "SELECT 1 FROM generate_series(1, 20) AS g ORDER BY REPEAT('a', 100000)",
+                    "SELECT 1 FROM generate_series(1, 4) AS g ORDER BY REPEAT('a', 600000)",
                     &st,
                 )
             },
             Err(Error::MemoryBudgetExceeded { .. })
         ),
-        "sort_keys must enforce QueryMemoryPool"
+        "sort_keys must enforce QueryMemoryPool on oversized single key"
     );
 
     // 4. stream_join bounded chunking: 200 x 1000 = 200,000 joined pairs executes within a

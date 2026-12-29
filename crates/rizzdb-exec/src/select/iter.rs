@@ -490,6 +490,281 @@ pub(super) fn nulls(n: usize) -> ResultBatch {
     ResultBatch::new(vec![c])
 }
 
+/// Chunked projection state for metered batches whose output expressions may amplify row width
+/// (e.g. `repeat(...)`, `||`, JSON/array constructors, or wide literals). Evaluates rows into a
+/// [`crate::spill::MeteredBatchBuilder`] so a multi-row narrow scan batch never materializes an
+/// oversized projected column in one allocation.
+pub(super) struct PendingProjection {
+    batch: Option<ResultBatch>,
+    out_types: Vec<DataType>,
+    has_volatile: bool,
+    offset: usize,
+    pending_row: Option<Vec<Value>>,
+    max_row_bytes: usize,
+}
+
+impl PendingProjection {
+    pub(super) fn new(batch: ResultBatch, c: &Compiled) -> Self {
+        let out_types = c
+            .outputs
+            .iter()
+            .map(|e| match &**e {
+                CompiledExpr::Col { idx, .. } => batch.columns()[*idx].data_type(),
+                _ => e.data_type(),
+            })
+            .collect();
+        Self {
+            batch: Some(batch),
+            out_types,
+            has_volatile: compiled_has_volatile(c),
+            offset: 0,
+            pending_row: None,
+            max_row_bytes: 0,
+        }
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        self.pending_row.is_none() && self.batch.as_ref().is_none_or(|b| self.offset >= b.len())
+    }
+
+    pub(super) fn next_chunk(
+        &mut self,
+        c: &Compiled,
+        env: &Env<'_>,
+    ) -> Result<Option<ResultBatch>> {
+        if self.is_done() {
+            return Ok(None);
+        }
+        let mut out = crate::spill::MeteredBatchBuilder::new(&self.out_types, env.rc);
+        if let Some(row) = self.pending_row.take() {
+            self.max_row_bytes = self.max_row_bytes.max(row_bytes(&row));
+            let pushed = out.try_push_row(&row)?;
+            debug_assert!(
+                pushed,
+                "first row in empty MeteredBatchBuilder must push or err"
+            );
+        }
+        let mut row_buf: Vec<Value> = self
+            .batch
+            .as_ref()
+            .map_or_else(Vec::new, |b| Vec::with_capacity(b.columns().len()));
+        if let Some(batch) = self.batch.as_ref() {
+            while self.offset < batch.len() {
+                if out.len() > 0 {
+                    if out.is_full() {
+                        break;
+                    }
+                    let headroom = self.max_row_bytes.saturating_mul(2).max(4096);
+                    if env.rc.remaining_bytes().is_some_and(|rem| rem < headroom) {
+                        break;
+                    }
+                }
+                if self.offset & 255 == 0 {
+                    env.rc.check_cancel()?;
+                }
+                // Only retry on OOM when `out` is non-empty AND no output is volatile (so
+                // `nextval`/`random` can never execute twice), and run inside `SpeculativeGuard`
+                // so a caught `MemoryBudgetExceeded` does not permanently latch `Account::exceeded`.
+                let can_retry = out.len() > 0 && !self.has_volatile;
+                let eval_res = {
+                    let _spec = can_retry.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+                    eval_compiled_outputs(c, batch, self.offset, &mut row_buf, env)
+                };
+                match eval_res {
+                    Ok(out_row) => {
+                        self.max_row_bytes = self.max_row_bytes.max(row_bytes(&out_row));
+                        if out.try_push_row(&out_row)? {
+                            self.offset += 1;
+                        } else {
+                            self.offset += 1;
+                            self.pending_row = Some(out_row);
+                            break;
+                        }
+                    }
+                    Err(Error::MemoryBudgetExceeded { .. }) if can_retry => {
+                        // Flush accumulated rows first so this row retries with full headroom.
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if self.offset >= batch.len() {
+                self.batch = None;
+                self.offset = 0;
+            }
+        }
+        Ok(out.finish())
+    }
+}
+
+/// Returns `true` when any compiled output expression contains a volatile function (`nextval`,
+/// `random`, etc.), disabling speculative OOM retries that would re-evaluate side effects.
+fn compiled_has_volatile(c: &Compiled) -> bool {
+    let mut stack: Vec<&CompiledExpr> = c.outputs.iter().map(Arc::as_ref).collect();
+    while let Some(cur) = stack.pop() {
+        match cur {
+            CompiledExpr::Row { expr, .. } => {
+                let mut found = false;
+                walk(expr, |n| {
+                    if let TypedExpr::Func { name, .. } = n
+                        && rizzdb_sql::is_volatile_func(name)
+                    {
+                        found = true;
+                    }
+                });
+                if found {
+                    return true;
+                }
+            }
+            CompiledExpr::Col { .. }
+            | CompiledExpr::Lit { .. }
+            | CompiledExpr::InTextLits { .. }
+            | CompiledExpr::InIntLits { .. }
+            | CompiledExpr::CaseTextToIntLut { .. }
+            | CompiledExpr::CaseIntBands { .. } => {}
+            CompiledExpr::BinOp { lhs, rhs, .. }
+            | CompiledExpr::Cmp { lhs, rhs, .. }
+            | CompiledExpr::And(lhs, rhs)
+            | CompiledExpr::Or(lhs, rhs) => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            CompiledExpr::Neg { expr, .. }
+            | CompiledExpr::Not(expr)
+            | CompiledExpr::IsNull(expr)
+            | CompiledExpr::LikeConst { expr, .. }
+            | CompiledExpr::IntToFloat(expr) => stack.push(expr),
+            CompiledExpr::CaseCond {
+                branches,
+                else_expr,
+                ..
+            } => {
+                for (w, t) in branches {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(e) = else_expr {
+                    stack.push(e);
+                }
+            }
+            CompiledExpr::CaseSimple {
+                operand,
+                branches,
+                else_expr,
+                ..
+            } => {
+                stack.push(operand);
+                for (w, t) in branches {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(e) = else_expr {
+                    stack.push(e);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when any compiled output expression can amplify narrow input rows into much
+/// wider output values (per-row computed functions/casts/operators or wide literals).
+pub(super) fn compiled_may_amplify(c: &Compiled) -> bool {
+    let mut stack: Vec<&CompiledExpr> = c.outputs.iter().map(Arc::as_ref).collect();
+    while let Some(cur) = stack.pop() {
+        match cur {
+            CompiledExpr::Row { .. } => return true,
+            CompiledExpr::Lit { val, .. } if value_bytes(val) >= 512 => return true,
+            CompiledExpr::Col { .. }
+            | CompiledExpr::Lit { .. }
+            | CompiledExpr::InTextLits { .. }
+            | CompiledExpr::InIntLits { .. }
+            | CompiledExpr::CaseTextToIntLut { .. }
+            | CompiledExpr::CaseIntBands { .. } => {}
+            CompiledExpr::BinOp { lhs, rhs, .. }
+            | CompiledExpr::Cmp { lhs, rhs, .. }
+            | CompiledExpr::And(lhs, rhs)
+            | CompiledExpr::Or(lhs, rhs) => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            CompiledExpr::Neg { expr, .. }
+            | CompiledExpr::Not(expr)
+            | CompiledExpr::IsNull(expr)
+            | CompiledExpr::LikeConst { expr, .. }
+            | CompiledExpr::IntToFloat(expr) => stack.push(expr),
+            CompiledExpr::CaseCond {
+                branches,
+                else_expr,
+                ..
+            } => {
+                for (w, t) in branches {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(e) = else_expr {
+                    stack.push(e);
+                }
+            }
+            CompiledExpr::CaseSimple {
+                operand,
+                branches,
+                else_expr,
+                ..
+            } => {
+                stack.push(operand);
+                for (w, t) in branches {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(e) = else_expr {
+                    stack.push(e);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn eval_compiled_outputs(
+    c: &Compiled,
+    batch: &ResultBatch,
+    row_idx: usize,
+    row_buf: &mut Vec<Value>,
+    env: &Env<'_>,
+) -> Result<Vec<Value>> {
+    let cols = batch.columns();
+    let mut row_populated = false;
+    let mut one_row_batch: Option<ResultBatch> = None;
+    let mut out_row = Vec::with_capacity(c.outputs.len());
+    for e in &c.outputs {
+        let v = match &**e {
+            CompiledExpr::Col { idx, .. } => cols[*idx].get(row_idx),
+            CompiledExpr::Lit { val, .. } => val.clone(),
+            CompiledExpr::Row { expr, dt } => {
+                if !row_populated {
+                    row_buf.clear();
+                    row_buf.extend(cols.iter().map(|col| col.get(row_idx)));
+                    row_populated = true;
+                }
+                let mut v = eval_row(expr, row_buf, &[], env)?;
+                if v != Value::Null && !dt.admits(&v) {
+                    v = v.coerce_to_type(*dt)?;
+                }
+                v
+            }
+            other => {
+                let single = one_row_batch.get_or_insert_with(|| {
+                    ResultBatch::new(cols.iter().map(|col| col.gather(&[row_idx])).collect())
+                });
+                eval_column(other, single, env)?.get(0)
+            }
+        };
+        out_row.push(v);
+    }
+    Ok(out_row)
+}
+
 /// Filtered and projected batches, distinct when the plan asks, in input order.
 pub(crate) struct Rows<'a> {
     pub(super) visible: usize,
@@ -498,6 +773,7 @@ pub(crate) struct Rows<'a> {
     pub(super) env: Env<'a>,
     pub(super) storage: &'a dyn Storage,
     pub(super) input: Input<'a>,
+    pub(super) pending_proj: Option<PendingProjection>,
     pub(super) seen: FxSet<Vec<SqlSetKey>>,
     pub(super) held: Reservation<'a>,
     pub(super) max_batch_bytes: usize,
@@ -512,11 +788,24 @@ impl Iterator for Rows<'_> {
             if let Some(sp) = &mut self.spilled {
                 return sp.next();
             }
-            let input = match self.input.next()? {
-                Ok(b) => b,
-                Err(e) => return Some(Err(e)),
+            let out = if self.pending_proj.is_some() {
+                match self.next_pending_chunk() {
+                    Ok(Some(b)) => b,
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                let input = match self.input.next()? {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                match self.project_input(input) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
             };
-            match self.project(input) {
+            match self.apply_distinct(out) {
                 Ok(None) => {}
                 Ok(Some(b)) => return Some(Ok(b)),
                 Err(e) => return Some(Err(e)),
@@ -526,6 +815,17 @@ impl Iterator for Rows<'_> {
 }
 
 impl Rows<'_> {
+    fn next_pending_chunk(&mut self) -> Result<Option<ResultBatch>> {
+        let Some(pending) = &mut self.pending_proj else {
+            return Ok(None);
+        };
+        let chunk = pending.next_chunk(&self.compiled, &self.env)?;
+        if pending.is_done() {
+            self.pending_proj = None;
+        }
+        Ok(chunk)
+    }
+
     pub(super) fn start_spill(
         &mut self,
         types: Vec<DataType>,
@@ -537,8 +837,25 @@ impl Rows<'_> {
         let compiled = Arc::clone(&self.compiled);
         let env = self.env;
         let input_iter = &mut self.input;
+        let mut pending = self.pending_proj.take();
+        let may_amplify = env.rc.metered() && compiled_may_amplify(&compiled);
         let mut remaining = std::iter::from_fn(|| {
             loop {
+                if let Some(p) = &mut pending {
+                    match p.next_chunk(&compiled, &env) {
+                        Ok(Some(chunk)) => {
+                            if p.is_done() {
+                                pending = None;
+                            }
+                            return Some(Ok(chunk));
+                        }
+                        Ok(None) => {
+                            pending = None;
+                            continue;
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
                 let raw = match input_iter.next()? {
                     Ok(b) => b,
                     Err(e) => return Some(Err(e)),
@@ -554,6 +871,10 @@ impl Rows<'_> {
                     },
                     None => raw,
                 };
+                if may_amplify && filtered.len() > 1 {
+                    pending = Some(PendingProjection::new(filtered, &compiled));
+                    continue;
+                }
                 return Some(project(&compiled, filtered, &env));
             }
         });
@@ -570,7 +891,7 @@ impl Rows<'_> {
         Ok(())
     }
 
-    pub(super) fn project(&mut self, input: ResultBatch) -> Result<Option<ResultBatch>> {
+    fn project_input(&mut self, input: ResultBatch) -> Result<Option<ResultBatch>> {
         self.env.rc.check_cancel()?;
         self.max_batch_bytes = self
             .max_batch_bytes
@@ -583,7 +904,17 @@ impl Rows<'_> {
             },
             None => input,
         };
-        let out = project(c, batch, &self.env)?;
+        if self.env.rc.metered() && batch.len() > 1 && compiled_may_amplify(c) {
+            self.pending_proj = Some(PendingProjection::new(batch, c));
+            return self.next_pending_chunk();
+        }
+        Ok(Some(project(c, batch, &self.env)?))
+    }
+
+    fn apply_distinct(&mut self, out: ResultBatch) -> Result<Option<ResultBatch>> {
+        self.max_batch_bytes = self
+            .max_batch_bytes
+            .max(columns_bytes(out.columns(), out.len()));
         if !self.distinct {
             return Ok(Some(out));
         }

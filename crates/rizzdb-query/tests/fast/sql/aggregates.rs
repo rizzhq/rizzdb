@@ -1273,16 +1273,31 @@ fn having_names_read_input_columns_before_select_aliases() {
     );
 }
 
-/// Aggregate arguments evaluated for a batch are charged as they are made: one batch of large
-/// values (a `generate_series` batch is one statement-wide batch) stops at the pool limit.
+/// Aggregate arguments evaluated for a batch are chunked when single values fit the pool, and
+/// charged as they are made so a value exceeding the pool limit stops immediately with
+/// `MemoryBudgetExceeded` and zero pool leak.
 #[test]
 fn aggregate_argument_batches_are_charged_to_the_pool() {
     let engine = Engine::create(Arc::new(SimVfs::new(0x6d2)), EngineConfig::default()).unwrap();
+    // Chunked wide projection streams 2000 × 10 KiB within a 2 MiB pool.
     for sql in [
         "SELECT COUNT(REPEAT('x', 10000)) FROM generate_series(1, 2000) g",
         "SELECT g % 3, MAX(REPEAT('x', 10000)) FROM generate_series(1, 2000) g GROUP BY 1",
     ] {
         let pool = rizzdb_query::QueryMemoryPool::new(2 * 1024 * 1024);
+        {
+            let st = pool.statement();
+            rizzdb_query::execute_sql_with(&engine, sql, &st)
+                .unwrap_or_else(|e| panic!("chunked wide aggregate failed on {sql}: {e}"));
+        }
+        assert_eq!(pool.used(), 0, "{sql}");
+    }
+    // A single aggregate argument exceeding the 256 KiB pool must still fail immediately.
+    for sql in [
+        "SELECT COUNT(REPEAT('x', 400000)) FROM generate_series(1, 4) g",
+        "SELECT g % 3, MAX(REPEAT('x', 400000)) FROM generate_series(1, 4) g GROUP BY 1",
+    ] {
+        let pool = rizzdb_query::QueryMemoryPool::new(256 * 1024);
         let err = {
             let st = pool.statement();
             rizzdb_query::execute_sql_with(&engine, sql, &st)

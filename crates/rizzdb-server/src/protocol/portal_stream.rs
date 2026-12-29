@@ -173,6 +173,7 @@ pub(super) struct StreamingPortal {
     current_batch: Option<ResultBatch>,
     batch_row_idx: usize,
     batch_mem: Option<MemoryReservation>,
+    suspended_mem: Option<crate::SessionReservation>,
     finished: bool,
 }
 
@@ -259,6 +260,7 @@ impl StreamingPortal {
             current_batch: None,
             batch_row_idx: 0,
             batch_mem: None,
+            suspended_mem: None,
             finished: false,
         };
 
@@ -285,6 +287,13 @@ impl StreamingPortal {
         }
     }
 
+    /// Bytes currently retained in a suspended streaming portal batch.
+    pub(super) fn suspended_bytes(&self) -> usize {
+        self.suspended_mem
+            .as_ref()
+            .map_or(0, crate::SessionReservation::bytes)
+    }
+
     /// Emits up to `max_rows` rows directly to `stream`. Returns `Ok(true)` if the portal ran to
     /// completion (`CommandComplete` written), or `Ok(false)` if suspended (`PortalSuspended`
     /// written).
@@ -294,6 +303,9 @@ impl StreamingPortal {
         stream: &mut ClientStream,
         max_rows: usize,
         query_pool: Option<&Arc<QueryMemoryPool>>,
+        session_pool: &Arc<crate::SessionMemoryPool>,
+        other_result_bytes: usize,
+        other_conn_bytes: usize,
         conn_cancel: &Arc<AtomicBool>,
         shutdown: &AtomicBool,
         deadline: Option<Instant>,
@@ -319,6 +331,7 @@ impl StreamingPortal {
                         self.current_batch = None;
                         self.batch_row_idx = 0;
                         self.batch_mem = None;
+                        self.suspended_mem = None;
                     }
                     if emitted == max_rows {
                         break;
@@ -328,6 +341,7 @@ impl StreamingPortal {
                 self.current_batch = None;
                 self.batch_row_idx = 0;
                 self.batch_mem = None;
+                self.suspended_mem = None;
             }
 
             if self.finished {
@@ -342,16 +356,36 @@ impl StreamingPortal {
                     if batch.is_empty() {
                         continue;
                     }
-                    let mem = if let Some(pool) = query_pool {
-                        let bytes =
-                            rizzdb_core::query_memory::columns_bytes(batch.columns(), batch.len());
-                        Some(pool.reserve(bytes)?)
+                    let bytes =
+                        rizzdb_core::query_memory::columns_bytes(batch.columns(), batch.len());
+                    let will_suspend_here = batch.len() > (max_rows - emitted);
+                    if will_suspend_here {
+                        let max_res = session_pool.max_portal_result_bytes_per_conn();
+                        let total_res = other_result_bytes.saturating_add(bytes);
+                        if total_res > max_res {
+                            return Err(Error::MemoryBudgetExceeded {
+                                used: total_res,
+                                budget: max_res,
+                            });
+                        }
+                        let total_conn = other_conn_bytes.saturating_add(bytes);
+                        if total_conn > session_pool.per_conn_limit() {
+                            return Err(Error::MemoryBudgetExceeded {
+                                used: total_conn,
+                                budget: session_pool.per_conn_limit(),
+                            });
+                        }
+                        self.suspended_mem = Some(session_pool.reserve(bytes)?);
+                        self.batch_mem = None;
                     } else {
-                        None
-                    };
+                        self.suspended_mem = None;
+                        self.batch_mem = match query_pool {
+                            Some(pool) => Some(pool.reserve(bytes)?),
+                            None => None,
+                        };
+                    }
                     self.current_batch = Some(batch);
                     self.batch_row_idx = 0;
-                    self.batch_mem = mem;
                 }
                 ProducerItem::Done => {
                     self.finished = true;
@@ -384,6 +418,7 @@ impl Drop for StreamingPortal {
         }
         self.current_batch = None;
         self.batch_mem = None;
+        self.suspended_mem = None;
         self.global_counter.fetch_sub(1, Ordering::AcqRel);
     }
 }

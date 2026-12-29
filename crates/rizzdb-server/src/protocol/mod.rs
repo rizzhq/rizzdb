@@ -11,7 +11,7 @@ mod conn;
 mod control;
 mod extended;
 mod portal_stream;
-mod session;
+pub(crate) mod session;
 mod simple;
 
 pub(crate) use conn::{

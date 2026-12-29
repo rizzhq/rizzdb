@@ -598,6 +598,7 @@ pub(super) fn execute_control(
                 cursor: 0,
                 tag: "SHOW".to_owned(),
                 mem: None,
+                session_mem: None,
             })
         }
         ControlCommand::ShowAll => {
@@ -621,6 +622,7 @@ pub(super) fn execute_control(
                 cursor: 0,
                 tag: "SHOW".to_owned(),
                 mem: None,
+                session_mem: None,
             })
         }
         ControlCommand::Deallocate(name) => match name {
@@ -714,6 +716,7 @@ pub(super) fn execute_control(
                 cursor: 0,
                 tag: "BACKUP".to_owned(),
                 mem: None,
+                session_mem: None,
             })
         }
         ControlCommand::Verify => {
@@ -761,6 +764,7 @@ pub(super) fn execute_control(
                 cursor: 0,
                 tag: "VERIFY".to_owned(),
                 mem: None,
+                session_mem: None,
             })
         }
     }

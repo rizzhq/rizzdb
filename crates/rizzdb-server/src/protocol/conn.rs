@@ -396,6 +396,7 @@ fn handle_post_startup(
         session: runtime.engine.session(),
         engine: Arc::clone(&runtime.engine),
         query_pool: runtime.query_pool.clone(),
+        session_pool: Arc::clone(&runtime.session_pool),
         sql: SqlSession::new(Arc::downgrade(&runtime.engine), gucs),
         statements: FxMap::new(),
         statements_bytes: 0,
@@ -474,7 +475,7 @@ fn run_session_loop(
             idle_deadline,
             MAX_MESSAGE_LEN,
             frame_timeout,
-            state.query_pool.as_ref(),
+            Some(&state.session_pool),
         ) {
             Ok(Some(f)) => {
                 last_activity = Instant::now();
@@ -648,11 +649,11 @@ fn dispatch_message(
 
     match tag {
         b'Q' => dispatch_simple_query(stream, state, runtime, &frame.body)?,
-        b'P' => match handle_parse(state, &frame.body) {
+        b'P' => match handle_parse(state, frame.body, frame.session_slot) {
             Ok(()) => write_parse_complete(stream)?,
             Err(err) => send_extended_error(stream, state, &err)?,
         },
-        b'B' => match handle_bind(state, frame.body) {
+        b'B' => match handle_bind(state, frame.body, frame.session_slot) {
             Ok(()) => write_bind_complete(stream)?,
             Err(err) => send_extended_error(stream, state, &err)?,
         },

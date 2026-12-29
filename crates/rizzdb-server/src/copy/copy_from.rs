@@ -30,6 +30,7 @@ pub(crate) fn handle_copy_from_stdin(
     shutdown: &AtomicBool,
     frame_timeout: Duration,
     query_pool: Option<&Arc<QueryMemoryPool>>,
+    session_pool: &Arc<crate::SessionMemoryPool>,
     statement_timeout: Option<Duration>,
     cancel_flag: &AtomicBool,
     statement: &Arc<rizzdb_query::Statement>,
@@ -51,6 +52,7 @@ pub(crate) fn handle_copy_from_stdin(
         shutdown,
         frame_timeout,
         query_pool,
+        session_pool,
         statement_timeout,
         cancel_flag,
         statement,
@@ -67,6 +69,7 @@ fn handle_copy_from_stdin_inner(
     shutdown: &AtomicBool,
     frame_timeout: Duration,
     query_pool: Option<&Arc<QueryMemoryPool>>,
+    session_pool: &Arc<crate::SessionMemoryPool>,
     statement_timeout: Option<Duration>,
     cancel_flag: &AtomicBool,
     statement: &Arc<rizzdb_query::Statement>,
@@ -87,6 +90,7 @@ fn handle_copy_from_stdin_inner(
         spec,
         &target,
         query_pool,
+        session_pool,
         deadline,
         cancel_flag,
     );
@@ -307,7 +311,7 @@ struct CopyWireIter<'a> {
     frame_timeout: Duration,
     parser: CopyRecordParser,
     target: &'a ResolvedCopyTarget,
-    query_pool: Option<&'a Arc<QueryMemoryPool>>,
+    session_pool: &'a Arc<crate::SessionMemoryPool>,
     deadline: Option<Instant>,
     cancel_flag: &'a AtomicBool,
     done_on_wire: bool,
@@ -323,6 +327,7 @@ impl<'a> CopyWireIter<'a> {
         spec: &CopySpec,
         target: &'a ResolvedCopyTarget,
         query_pool: Option<&'a Arc<QueryMemoryPool>>,
+        session_pool: &'a Arc<crate::SessionMemoryPool>,
         deadline: Option<Instant>,
         cancel_flag: &'a AtomicBool,
     ) -> Self {
@@ -332,7 +337,7 @@ impl<'a> CopyWireIter<'a> {
             frame_timeout,
             parser: CopyRecordParser::new(spec, query_pool),
             target,
-            query_pool,
+            session_pool,
             deadline,
             cancel_flag,
             done_on_wire: false,
@@ -466,10 +471,13 @@ impl Iterator for CopyWireIter<'_> {
                     poll_deadline,
                     MAX_MESSAGE_LEN,
                     read_timeout,
-                    self.query_pool,
+                    Some(self.session_pool),
                 ) {
                     Ok(Some(frame)) => {
                         if let Some(oom) = frame.oom {
+                            if matches!(frame.tag, b'c' | b'f') {
+                                self.done_on_wire = true;
+                            }
                             self.emitted_error = true;
                             return Some(Err(oom));
                         }

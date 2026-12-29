@@ -5777,3 +5777,188 @@ fn pgwire_depth_10_000_nested_sql_and_json_return_clean_errors() {
     pg.terminate();
     handle.shutdown().unwrap();
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)] // wall-clock poll deadline for async connection teardown
+fn pgwire_global_and_per_connection_session_memory_caps_and_recovery() {
+    // 1. Explicit `session_memory_limit = 512 KiB` (`per_conn_limit = 128 KiB`,
+    //    `max_message_len = 512 KiB`) enforces per-connection combined caps, multi-connection
+    //    global caps, and budget-scaled wire frame limits without dropping healthy connections.
+    let db = Database::in_memory_with(DatabaseConfig {
+        memory_budget: Some(16 * 1024 * 1024),
+        query_memory_limit: Some(2 * 1024 * 1024),
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            metrics_addr: Some("127.0.0.1:0".to_owned()),
+            session_memory_limit: Some(512 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    assert_eq!(handle.session_memory_limit_bytes(), 512 * 1024);
+
+    // Check Prometheus metrics expose both session memory gauges.
+    let maddr = handle.metrics_addr().expect("metrics_addr");
+    let prom = {
+        let mut s = TcpStream::connect(maddr).unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    assert!(
+        prom.contains("rizzdb_server_session_memory_limit_bytes 524288"),
+        "missing session memory limit gauge in /metrics: {prom}"
+    );
+    assert!(
+        prom.contains("rizzdb_server_session_memory_used_bytes "),
+        "missing session memory used gauge in /metrics: {prom}"
+    );
+
+    // (a) Combined per-connection cap (prepared statement + bound portal params > 128 KiB -> 53200).
+    let mut c_comb = PgClient::connect(addr, false);
+    assert!(c_comb.query("BEGIN").errors.is_empty());
+    let stmt_72k = format!("SELECT '{}', $1::text", "a".repeat(9 * 1024));
+    let mut p_msg = Vec::new();
+    p_msg.extend_from_slice(b"s_comb\0");
+    p_msg.extend_from_slice(stmt_72k.as_bytes());
+    p_msg.push(0);
+    p_msg.extend_from_slice(&0_i16.to_be_bytes());
+    c_comb.send_msg(b'P', &p_msg);
+    c_comb.send_msg(b'S', &[]);
+    c_comb.stream.flush().unwrap();
+    assert!(c_comb.read_until_ready().errors.is_empty());
+
+    let param_70k = vec![b'b'; 70 * 1024];
+    let mut b_msg = Vec::new();
+    b_msg.extend_from_slice(b"p_comb\0s_comb\0");
+    b_msg.extend_from_slice(&0_i16.to_be_bytes());
+    b_msg.extend_from_slice(&1_i16.to_be_bytes());
+    b_msg.extend_from_slice(&(param_70k.len() as i32).to_be_bytes());
+    b_msg.extend_from_slice(&param_70k);
+    b_msg.extend_from_slice(&0_i16.to_be_bytes());
+    c_comb.send_msg(b'B', &b_msg);
+    c_comb.send_msg(b'S', &[]);
+    c_comb.stream.flush().unwrap();
+    let r_comb = c_comb.read_until_ready();
+    assert_eq!(r_comb.errors.len(), 1, "{r_comb:?}");
+    assert_eq!(r_comb.errors[0].0, "53200", "{r_comb:?}");
+    assert!(c_comb.query("ROLLBACK").errors.is_empty());
+    c_comb.terminate();
+
+    // (b) Multi-connection global cap: 5 connections each hold ~96 KiB (under 128 KiB per-conn);
+    //     a 6th connection trips the global 512 KiB session pool with 53200 while connections 0..5
+    //     remain intact and usable.
+    let stmt_96k = format!("SELECT '{}'", "m".repeat(12 * 1024));
+    let parse_96k = |client: &mut PgClient, name: &str| -> PgResponse {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(name.as_bytes());
+        msg.push(0);
+        msg.extend_from_slice(stmt_96k.as_bytes());
+        msg.push(0);
+        msg.extend_from_slice(&0_i16.to_be_bytes());
+        client.send_msg(b'P', &msg);
+        client.send_msg(b'S', &[]);
+        client.stream.flush().unwrap();
+        client.read_until_ready()
+    };
+    let mut conns: Vec<PgClient> = (0..5).map(|_| PgClient::connect(addr, false)).collect();
+    for (idx, client) in conns.iter_mut().enumerate() {
+        let r = parse_96k(client, &format!("g_{idx}"));
+        assert!(r.errors.is_empty(), "holder {idx} must fit: {r:?}");
+    }
+    assert!(
+        handle.session_memory_used_bytes() > 400 * 1024
+            && handle.session_memory_used_bytes() <= 512 * 1024,
+        "unexpected global session used bytes: {}",
+        handle.session_memory_used_bytes()
+    );
+
+    let mut c_extra = PgClient::connect(addr, false);
+    let r_oom = parse_96k(&mut c_extra, "g_overflow");
+    assert_eq!(r_oom.errors.len(), 1, "{r_oom:?}");
+    assert_eq!(r_oom.errors[0].0, "53200", "{r_oom:?}");
+
+    // Existing holders remain healthy.
+    for (idx, client) in conns.iter_mut().enumerate() {
+        let ok = client.query("SELECT 1");
+        assert!(ok.errors.is_empty(), "holder {idx} corrupted: {ok:?}");
+    }
+
+    // (c) Budget-scaled wire frame cap (> max_message_len = 512 KiB) rejects cleanly with 53200
+    //     without closing or desynchronizing the connection.
+    let huge_query = format!("SELECT '{}'", "z".repeat(600 * 1024));
+    let r_frame = c_extra.query(&huge_query);
+    assert_eq!(r_frame.errors.len(), 1, "{r_frame:?}");
+    assert_eq!(r_frame.errors[0].0, "53200", "{r_frame:?}");
+    let r_after = c_extra.query("SELECT 7");
+    assert!(r_after.errors.is_empty(), "{r_after:?}");
+    assert_eq!(r_after.rows, vec![vec![Some("7".to_owned())]]);
+
+    // (d) Closing all holders releases 100% of session and query pool reservations.
+    for client in conns {
+        client.terminate();
+    }
+    c_extra.terminate();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while handle.session_memory_used_bytes() != 0
+        || handle.database_metrics().query_memory_used_bytes != 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "leaked session={} query={}",
+            handle.session_memory_used_bytes(),
+            handle.database_metrics().query_memory_used_bytes
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Healthy recovery: fresh client can now prepare the 96 KiB statement.
+    let mut c_fresh = PgClient::connect(addr, false);
+    assert!(parse_96k(&mut c_fresh, "g_recovered").errors.is_empty());
+    c_fresh.terminate();
+    handle.shutdown().unwrap();
+
+    // 2. Even when `query_memory_limit: None`, `SessionMemoryPool` auto-scales from
+    //    `MemoryManager` (`32 MiB` budget -> `4 MiB` query share -> `2 MiB` global session cap,
+    //    `512 KiB` per connection) so idle connections cannot bypass `MemoryManager`.
+    let db_unmetered = Database::in_memory_with(DatabaseConfig {
+        memory_budget: Some(32 * 1024 * 1024),
+        query_memory_limit: None,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle2 = Server::start(
+        db_unmetered,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(handle2.session_memory_limit_bytes(), 2 * 1024 * 1024);
+    let mut c_auto = PgClient::connect(handle2.local_addr(), false);
+    // Single statement > 512 KiB per-conn limit fails 53200 even with query_memory_limit: None.
+    let stmt_600k = format!("SELECT '{}'", "q".repeat(75 * 1024));
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"too_big\0");
+    msg.extend_from_slice(stmt_600k.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(&0_i16.to_be_bytes());
+    c_auto.send_msg(b'P', &msg);
+    c_auto.send_msg(b'S', &[]);
+    c_auto.stream.flush().unwrap();
+    let r_auto = c_auto.read_until_ready();
+    assert_eq!(r_auto.errors.len(), 1, "{r_auto:?}");
+    assert_eq!(r_auto.errors[0].0, "53200", "{r_auto:?}");
+    c_auto.terminate();
+    handle2.shutdown().unwrap();
+}

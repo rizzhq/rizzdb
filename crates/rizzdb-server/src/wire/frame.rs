@@ -317,7 +317,7 @@ pub(crate) fn read_startup_packet(
     }
     let body_len = (len as usize) - 4;
     let mut rest = rizzdb_core::TrackedBuf::new_query(rizzdb_core::ctx::SharedResources::default());
-    read_incremental_tracked_polling(stream, body_len, &mut rest, shutdown, deadline)?
+    read_incremental_tracked_polling(stream, body_len, &mut rest, None, shutdown, deadline)?
         .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err.to_string()))?;
     Ok(parse_startup_packet_body(&rest))
 }
@@ -393,10 +393,27 @@ fn read_incremental_tracked_polling(
     stream: &mut ClientStream,
     total_len: usize,
     out: &mut rizzdb_core::TrackedBuf,
+    mut slot: Option<&mut crate::SessionPoolSlot>,
     shutdown: &AtomicBool,
     deadline: Option<Instant>,
 ) -> io::Result<std::result::Result<(), Error>> {
-    if let Err(err) = out.try_reserve_exact(total_len.min(READ_CHUNK_CAP)) {
+    let release_before_drain =
+        |out: &mut rizzdb_core::TrackedBuf, slot: &mut Option<&mut crate::SessionPoolSlot>| {
+            *out = rizzdb_core::TrackedBuf::new_query(rizzdb_core::ctx::SharedResources::default());
+            if let Some(s) = slot.as_deref_mut() {
+                let _ = s.resize(0);
+            }
+        };
+    let init = total_len.min(READ_CHUNK_CAP);
+    if let Some(s) = slot.as_deref_mut()
+        && let Err(err) = s.resize(init)
+    {
+        release_before_drain(out, &mut slot);
+        drain_exact_polling(stream, total_len, shutdown, deadline)?;
+        return Ok(Err(err));
+    }
+    if let Err(err) = out.try_reserve_exact(init) {
+        release_before_drain(out, &mut slot);
         drain_exact_polling(stream, total_len, shutdown, deadline)?;
         return Ok(Err(err));
     }
@@ -411,7 +428,18 @@ fn read_incremental_tracked_polling(
             // Double amortized capacity up to `total_len` using `try_reserve_exact` so frames that
             // fit the pool never spuriously fail from 2x power-of-two overshoot.
             let target = out.capacity().saturating_mul(2).max(needed).min(total_len);
+            if let Some(s) = slot.as_deref_mut()
+                && let Err(err) = s.resize(target)
+            {
+                release_before_drain(out, &mut slot);
+                let remaining = total_len - read_so_far;
+                if remaining > 0 {
+                    drain_exact_polling(stream, remaining, shutdown, deadline)?;
+                }
+                return Ok(Err(err));
+            }
             if let Err(err) = out.try_reserve_exact(target.saturating_sub(out.len())) {
+                release_before_drain(out, &mut slot);
                 let remaining = total_len - read_so_far;
                 if remaining > 0 {
                     drain_exact_polling(stream, remaining, shutdown, deadline)?;
@@ -420,6 +448,7 @@ fn read_incremental_tracked_polling(
             }
         }
         if let Err(err) = out.try_extend_from_slice(&chunk[..want]) {
+            release_before_drain(out, &mut slot);
             let remaining = total_len - read_so_far;
             if remaining > 0 {
                 drain_exact_polling(stream, remaining, shutdown, deadline)?;
@@ -430,18 +459,22 @@ fn read_incremental_tracked_polling(
     Ok(Ok(()))
 }
 
-/// Threshold above which incoming wire frame bodies charge the shared `QueryMemoryPool`
-/// (`ADR-0111`).
+/// Threshold above which incoming wire frame bodies charge `SessionMemoryPool` and its backing
+/// `QueryMemoryPool` (`ADR-0111`). Frames exceeding `session_pool.max_message_len()` are always
+/// rejected upfront regardless of this threshold.
 const METERED_FRAME_MIN_BYTES: usize = 64 * 1024;
 
 /// A decoded wire message whose `body` is a [`rizzdb_core::TrackedBuf`] automatically charging its
-/// live heap capacity to `QueryMemoryPool` when `>= METERED_FRAME_MIN_BYTES` (`ADR-0111`,
-/// `ADR-0113`).
+/// live heap capacity to the server's [`crate::SessionMemoryPool`] and backing `QueryMemoryPool`
+/// (`ADR-0111`, `ADR-0113`).
 pub(crate) struct WireFrame {
     pub(crate) tag: u8,
     pub(crate) body: rizzdb_core::TrackedBuf,
-    /// Populated when the frame's body exceeded `QueryMemoryPool` and was drained into a fixed
-    /// stack buffer without retaining heap memory.
+    /// Mirrors `body`'s live bytes against [`crate::SessionMemoryPool::used`] while `body` itself
+    /// reserves from `session_pool.backing()`.
+    pub(crate) session_slot: Option<crate::SessionPoolSlot>,
+    /// Populated when the frame's body exceeded the session/query budget and was drained into a
+    /// fixed stack buffer without retaining heap memory.
     pub(crate) oom: Option<Error>,
 }
 
@@ -542,9 +575,9 @@ pub(crate) fn try_drain_message_poll(
     Ok(Some(tag[0]))
 }
 
-/// Like [`try_read_message_poll`], but reserves `body_len` from `query_pool` before reading
-/// frames of at least [`METERED_FRAME_MIN_BYTES`] so concurrent large frames cannot bypass the
-/// shared query memory budget (`ADR-0111`).
+/// Like [`try_read_message_poll`], but enforces the budget-scaled wire frame cap and reserves
+/// frame bytes from `session_pool` (and its backing `QueryMemoryPool`) so concurrent large frames
+/// cannot bypass the server memory budget (`ADR-0111`).
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn try_read_message_metered(
     stream: &mut ClientStream,
@@ -553,7 +586,7 @@ pub(crate) fn try_read_message_metered(
     idle_deadline: Option<Instant>,
     max_len: usize,
     body_timeout: Duration,
-    query_pool: Option<&Arc<rizzdb_query::QueryMemoryPool>>,
+    session_pool: Option<&Arc<crate::SessionMemoryPool>>,
 ) -> io::Result<Option<WireFrame>> {
     match stream.poll_readable(extra_wake, idle_deadline)? {
         PollOutcome::Woken | PollOutcome::TimedOut => return Ok(None),
@@ -591,42 +624,91 @@ pub(crate) fn try_read_message_metered(
     let body_len = (len as usize) - 4;
     let empty_buf =
         || rizzdb_core::TrackedBuf::new_query(rizzdb_core::ctx::SharedResources::default());
-    let body_res = if body_len >= METERED_FRAME_MIN_BYTES
-        && let Some(pool) = query_pool
-    {
-        let res = pool.shared_resources();
-        // Fast-fail upfront before reading chunks if the advertised body cannot fit in the pool.
-        if let Some(rem) = res.get().remaining_bytes()
-            && body_len > rem
-        {
+
+    let (body_res, mut session_slot) = if let Some(sp) = session_pool {
+        if body_len > sp.max_message_len() {
             drain_exact_polling(stream, body_len, shutdown, body_deadline)?;
             return Ok(Some(WireFrame {
                 tag: tag[0],
                 body: empty_buf(),
+                session_slot: None,
                 oom: Some(Error::MemoryBudgetExceeded {
-                    used: pool.used().saturating_add(body_len),
-                    budget: pool.limit(),
+                    used: body_len,
+                    budget: sp.max_message_len(),
                 }),
             }));
         }
-        res
+        if body_len >= METERED_FRAME_MIN_BYTES {
+            // Fast-fail upfront before reading chunks if the advertised body cannot fit.
+            if body_len > sp.remaining() {
+                drain_exact_polling(stream, body_len, shutdown, body_deadline)?;
+                return Ok(Some(WireFrame {
+                    tag: tag[0],
+                    body: empty_buf(),
+                    session_slot: None,
+                    oom: Some(Error::MemoryBudgetExceeded {
+                        used: sp.used().saturating_add(body_len),
+                        budget: sp.limit(),
+                    }),
+                }));
+            }
+            let backing = sp.backing();
+            let res = backing.shared_resources();
+            if let Some(rem) = res.get().remaining_bytes()
+                && body_len > rem
+            {
+                drain_exact_polling(stream, body_len, shutdown, body_deadline)?;
+                return Ok(Some(WireFrame {
+                    tag: tag[0],
+                    body: empty_buf(),
+                    session_slot: None,
+                    oom: Some(Error::MemoryBudgetExceeded {
+                        used: backing.used().saturating_add(body_len),
+                        budget: backing.limit(),
+                    }),
+                }));
+            }
+            let slot = match sp.reserve_slot(0) {
+                Ok(s) => s,
+                Err(err) => {
+                    drain_exact_polling(stream, body_len, shutdown, body_deadline)?;
+                    return Ok(Some(WireFrame {
+                        tag: tag[0],
+                        body: empty_buf(),
+                        session_slot: None,
+                        oom: Some(err),
+                    }));
+                }
+            };
+            (res, Some(slot))
+        } else {
+            (rizzdb_core::ctx::SharedResources::default(), None)
+        }
     } else {
-        rizzdb_core::ctx::SharedResources::default()
+        (rizzdb_core::ctx::SharedResources::default(), None)
     };
     let mut body = rizzdb_core::TrackedBuf::new_query(body_res);
-    if let Err(err) =
-        read_incremental_tracked_polling(stream, body_len, &mut body, shutdown, body_deadline)?
-    {
+    if let Err(err) = read_incremental_tracked_polling(
+        stream,
+        body_len,
+        &mut body,
+        session_slot.as_mut(),
+        shutdown,
+        body_deadline,
+    )? {
         drop(body);
+        drop(session_slot);
         return Ok(Some(WireFrame {
             tag: tag[0],
             body: empty_buf(),
+            session_slot: None,
             oom: Some(err),
         }));
     }
     Ok(Some(WireFrame {
         tag: tag[0],
         body,
+        session_slot,
         oom: None,
     }))
 }

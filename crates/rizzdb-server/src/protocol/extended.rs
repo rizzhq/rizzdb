@@ -9,41 +9,53 @@ use rizzdb_query::{PreparedDescription, estimate_result_set_bytes, strip_leading
 
 use super::control::{execute_control, parse_control_command, verify_result_columns};
 use super::session::{
-    BoundStatement, ControlCommand, MAX_PORTAL_PARAMS_BYTES_PER_CONN,
-    MAX_PORTAL_RESULT_BYTES_PER_CONN, MAX_PORTALS_PER_CONN, MAX_PREPARED_BYTES_PER_CONN,
-    MAX_STATEMENTS_PER_CONN, PortalResult, RESULT_SHAPE_CHANGED, SessionState, StatementDesc,
-    StatementKind, StoredPortal, StoredStatement,
+    BoundStatement, ControlCommand, MAX_PORTALS_PER_CONN, MAX_STATEMENTS_PER_CONN, PortalResult,
+    RESULT_SHAPE_CHANGED, SessionState, StatementDesc, StatementKind, StoredPortal,
+    StoredStatement,
 };
 use super::simple::{
     CancelFlagGuard, check_described_shape, check_frame_cancel_or_timeout, check_not_aborted,
     execute_prepared_sql, resolve_result_formats, run_copy_from_stdin, session_statement,
     stream_prepared_select,
 };
-use crate::ServerRuntime;
 use crate::wire::{
     ClientStream, decode_param, format_wire_tag, read_cstr, read_i16, read_i32,
     write_command_complete, write_empty_query, write_no_data, write_notice,
     write_param_description, write_param_status, write_portal_suspended, write_row_description,
     write_row_view,
 };
+use crate::{ServerRuntime, SessionPoolSlot};
 
 #[allow(clippy::disallowed_methods)] // Wall-clock statement_timeout at network boundary (ADR-0011)
-pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> {
+pub(super) fn handle_parse(
+    state: &mut SessionState,
+    body_buf: rizzdb_core::TrackedBuf,
+    frame_slot: Option<SessionPoolSlot>,
+) -> Result<()> {
     let deadline = state
         .effective_statement_timeout()
         .map(|d| Instant::now() + d);
     check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
-    let mut off = 0;
-    let stmt_name = read_cstr(body, &mut off)?;
-    let query = read_cstr(body, &mut off)?;
-    let num_oids = usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
-        message: "negative parameter OID count in Parse".to_owned(),
-    })?;
-    let mut declared_param_oids =
-        Vec::with_capacity(num_oids.min(body.len().saturating_sub(off) / 4));
-    for _ in 0..num_oids {
-        declared_param_oids.push(read_i32(body, &mut off)?);
-    }
+    let (stmt_name, query, declared_param_oids) = {
+        let body = body_buf.as_slice();
+        let mut off = 0;
+        let stmt_name = read_cstr(body, &mut off)?;
+        let query = read_cstr(body, &mut off)?;
+        let num_oids =
+            usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
+                message: "negative parameter OID count in Parse".to_owned(),
+            })?;
+        let mut declared_param_oids =
+            Vec::with_capacity(num_oids.min(body.len().saturating_sub(off) / 4));
+        for _ in 0..num_oids {
+            declared_param_oids.push(read_i32(body, &mut off)?);
+        }
+        (stmt_name, query, declared_param_oids)
+    };
+    // Release the wire-frame reservation before parsing and reserving `StoredStatement` memory so
+    // large Parse messages never double-charge `SessionMemoryPool` / `QueryMemoryPool`.
+    drop(body_buf);
+    drop(frame_slot);
 
     let trimmed = query.trim().trim_end_matches(';').trim();
     // Enforce 25P02 in aborted transactions, permitting only ROLLBACK/COMMIT/ABORT/END so
@@ -68,6 +80,8 @@ pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> 
         });
     }
 
+    let max_prepared = state.session_pool.max_prepared_bytes_per_conn();
+    let per_conn_cap = state.session_pool.per_conn_limit();
     let base_approx_bytes = stmt_name
         .len()
         .saturating_add(trimmed.len().saturating_mul(8))
@@ -81,10 +95,20 @@ pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> 
         .statements_bytes
         .saturating_sub(old_bytes)
         .saturating_add(base_approx_bytes);
-    if pre_next_bytes > MAX_PREPARED_BYTES_PER_CONN {
+    if pre_next_bytes > max_prepared {
         return Err(Error::MemoryBudgetExceeded {
             used: pre_next_bytes,
-            budget: MAX_PREPARED_BYTES_PER_CONN,
+            budget: max_prepared,
+        });
+    }
+    let pre_conn_bytes = state
+        .total_session_bytes()
+        .saturating_sub(old_bytes)
+        .saturating_add(base_approx_bytes);
+    if pre_conn_bytes > per_conn_cap {
+        return Err(Error::MemoryBudgetExceeded {
+            used: pre_conn_bytes,
+            budget: per_conn_cap,
         });
     }
 
@@ -107,10 +131,20 @@ pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> 
             .statements_bytes
             .saturating_sub(old_bytes)
             .saturating_add(approx_bytes);
-        if next_bytes > MAX_PREPARED_BYTES_PER_CONN {
+        if next_bytes > max_prepared {
             return Err(Error::MemoryBudgetExceeded {
                 used: next_bytes,
-                budget: MAX_PREPARED_BYTES_PER_CONN,
+                budget: max_prepared,
+            });
+        }
+        let next_conn_bytes = state
+            .total_session_bytes()
+            .saturating_sub(old_bytes)
+            .saturating_add(approx_bytes);
+        if next_conn_bytes > per_conn_cap {
+            return Err(Error::MemoryBudgetExceeded {
+                used: next_conn_bytes,
+                budget: per_conn_cap,
             });
         }
         StatementKind::Sql {
@@ -126,18 +160,10 @@ pub(super) fn handle_parse(state: &mut SessionState, body: &[u8]) -> Result<()> 
             mem.resize(approx_bytes)?;
             prev.stmt_mem.take()
         } else {
-            state
-                .query_pool
-                .as_ref()
-                .map(|pool| pool.reserve(approx_bytes))
-                .transpose()?
+            Some(state.session_pool.reserve(approx_bytes)?)
         }
     } else {
-        state
-            .query_pool
-            .as_ref()
-            .map(|pool| pool.reserve(approx_bytes))
-            .transpose()?
+        Some(state.session_pool.reserve(approx_bytes)?)
     };
 
     state.insert_statement(
@@ -387,39 +413,50 @@ fn describe_statement_with_params(
         }
         _ => None,
     };
+    drop(_post_desc_mem);
+    drop(_pre_desc_mem);
 
-    if !staged_ddl && let Some(stmt) = state.statements.get_mut(stmt_name) {
-        let base_bytes = stmt.approx_bytes.saturating_sub(stmt.cached_desc_bytes);
-        let new_stmt_bytes = base_bytes.saturating_add(desc_bytes);
-        let next_total = state
-            .statements_bytes
-            .saturating_sub(stmt.cached_desc_bytes)
-            .saturating_add(desc_bytes);
-        if let StatementKind::Sql { cached_desc, .. } = &mut stmt.kind {
-            let can_cache = next_total <= MAX_PREPARED_BYTES_PER_CONN
-                && stmt
-                    .stmt_mem
-                    .as_mut()
-                    .is_none_or(|mem| mem.resize(new_stmt_bytes).is_ok());
-            if can_cache {
-                *cached_desc = Some((
-                    cat_ver,
-                    cur_search_path,
-                    desc.param_types.clone(),
-                    result.clone(),
-                ));
-                stmt.approx_bytes = new_stmt_bytes;
-                stmt.cached_desc_bytes = desc_bytes;
-                state.statements_bytes = next_total;
-            } else if stmt.cached_desc_bytes > 0 {
-                *cached_desc = None;
-                stmt.approx_bytes = base_bytes;
-                state.statements_bytes = state
-                    .statements_bytes
-                    .saturating_sub(stmt.cached_desc_bytes);
-                stmt.cached_desc_bytes = 0;
-                if let Some(mem) = stmt.stmt_mem.as_mut() {
-                    let _ = mem.resize(base_bytes);
+    if !staged_ddl && state.statements.contains_key(stmt_name) {
+        let max_prepared = state.session_pool.max_prepared_bytes_per_conn();
+        let per_conn_cap = state.session_pool.per_conn_limit();
+        let cur_total_conn = state.total_session_bytes();
+        if let Some(stmt) = state.statements.get_mut(stmt_name) {
+            let base_bytes = stmt.approx_bytes.saturating_sub(stmt.cached_desc_bytes);
+            let new_stmt_bytes = base_bytes.saturating_add(desc_bytes);
+            let next_total = state
+                .statements_bytes
+                .saturating_sub(stmt.cached_desc_bytes)
+                .saturating_add(desc_bytes);
+            let next_conn_total = cur_total_conn
+                .saturating_sub(stmt.cached_desc_bytes)
+                .saturating_add(desc_bytes);
+            if let StatementKind::Sql { cached_desc, .. } = &mut stmt.kind {
+                let can_cache = next_total <= max_prepared
+                    && next_conn_total <= per_conn_cap
+                    && stmt
+                        .stmt_mem
+                        .as_mut()
+                        .is_none_or(|mem| mem.resize(new_stmt_bytes).is_ok());
+                if can_cache {
+                    *cached_desc = Some((
+                        cat_ver,
+                        cur_search_path,
+                        desc.param_types.clone(),
+                        result.clone(),
+                    ));
+                    stmt.approx_bytes = new_stmt_bytes;
+                    stmt.cached_desc_bytes = desc_bytes;
+                    state.statements_bytes = next_total;
+                } else if stmt.cached_desc_bytes > 0 {
+                    *cached_desc = None;
+                    stmt.approx_bytes = base_bytes;
+                    state.statements_bytes = state
+                        .statements_bytes
+                        .saturating_sub(stmt.cached_desc_bytes);
+                    stmt.cached_desc_bytes = 0;
+                    if let Some(mem) = stmt.stmt_mem.as_mut() {
+                        let _ = mem.resize(base_bytes);
+                    }
                 }
             }
         }
@@ -430,6 +467,7 @@ fn describe_statement_with_params(
 pub(super) fn handle_bind(
     state: &mut SessionState,
     body_buf: rizzdb_core::TrackedBuf,
+    frame_slot: Option<SessionPoolSlot>,
 ) -> Result<()> {
     let body = body_buf.as_slice();
     let mut off = 0;
@@ -648,6 +686,8 @@ pub(super) fn handle_bind(
         .saturating_add(portal_name.len())
         .saturating_add(stmt_name.len())
         .saturating_add(result_formats.len() * std::mem::size_of::<i16>());
+    let max_portal_params = state.session_pool.max_portal_params_bytes_per_conn();
+    let per_conn_cap = state.session_pool.per_conn_limit();
     let existing_params_bytes: usize = state
         .portals
         .iter()
@@ -655,19 +695,36 @@ pub(super) fn handle_bind(
         .map(|(_, p)| p.params_bytes)
         .sum();
     let total_params_bytes = existing_params_bytes.saturating_add(params_bytes);
-    if total_params_bytes > MAX_PORTAL_PARAMS_BYTES_PER_CONN {
+    if total_params_bytes > max_portal_params {
         return Err(Error::MemoryBudgetExceeded {
             used: total_params_bytes,
-            budget: MAX_PORTAL_PARAMS_BYTES_PER_CONN,
+            budget: max_portal_params,
+        });
+    }
+    let replaced_portal_bytes = state
+        .portals
+        .get(&portal_name)
+        .map_or(0, |p| p.params_bytes.saturating_add(p.result_bytes));
+    let total_conn_bytes = state
+        .total_session_bytes()
+        .saturating_sub(replaced_portal_bytes)
+        .saturating_add(params_bytes);
+    if total_conn_bytes > per_conn_cap {
+        return Err(Error::MemoryBudgetExceeded {
+            used: total_conn_bytes,
+            budget: per_conn_cap,
         });
     }
     // Drop any previous portal with the same name and free the incoming wire-frame `TrackedBuf`
-    // before reserving for the replacement so Bind never double-charges the pool (`ADR-0111`).
+    // and its `SessionPoolSlot` before reserving for the replacement so Bind never double-charges
+    // either pool (`ADR-0111`).
     state.portals.remove(&portal_name);
     drop(body_buf);
-    let param_mem = match &state.query_pool {
-        Some(pool) if params_bytes > 0 => Some(pool.reserve(params_bytes)?),
-        _ => None,
+    drop(frame_slot);
+    let param_mem = if params_bytes > 0 {
+        Some(state.session_pool.reserve(params_bytes)?)
+    } else {
+        None
     };
 
     state.portals.insert(
@@ -949,6 +1006,7 @@ pub(super) fn handle_execute(
         let StoredPortal {
             executed,
             result_bytes,
+            params_bytes,
             ..
         } = &mut portal;
         match executed.as_mut().expect("populated above") {
@@ -983,10 +1041,16 @@ pub(super) fn handle_execute(
                     .map_err(|e| crate::io_err("pgwire_write", e))?;
             }
             PortalResult::Streaming(sp) => {
+                let other_result_bytes: usize =
+                    state.portals.values().map(|p| p.result_bytes).sum();
+                let other_conn_bytes = state.total_session_bytes().saturating_add(*params_bytes);
                 let finished = sp.emit_rows(
                     stream,
                     max_rows,
                     state.query_pool.as_ref(),
+                    &state.session_pool,
+                    other_result_bytes,
+                    other_conn_bytes,
                     &state.cancel_flag,
                     &state.shutdown,
                     write_deadline,
@@ -994,7 +1058,7 @@ pub(super) fn handle_execute(
                 )?;
                 done = finished;
                 completed_is_query = true;
-                *result_bytes = 0;
+                *result_bytes = sp.suspended_bytes();
             }
             PortalResult::Rows {
                 rs,
@@ -1002,6 +1066,7 @@ pub(super) fn handle_execute(
                 cursor,
                 tag,
                 mem,
+                session_mem,
             } => {
                 let total = rs.row_count();
                 let remaining = total.saturating_sub(*cursor);
@@ -1009,21 +1074,35 @@ pub(super) fn handle_execute(
                 let will_suspend = *cursor + take < total;
                 if will_suspend {
                     let suspended_bytes = estimate_result_set_bytes(rs);
+                    let max_result = state.session_pool.max_portal_result_bytes_per_conn();
+                    let per_conn_cap = state.session_pool.per_conn_limit();
                     let existing_result_bytes: usize =
                         state.portals.values().map(|p| p.result_bytes).sum();
                     let total_result_bytes = existing_result_bytes.saturating_add(suspended_bytes);
-                    if total_result_bytes > MAX_PORTAL_RESULT_BYTES_PER_CONN {
+                    if total_result_bytes > max_result {
                         return Err(Error::MemoryBudgetExceeded {
                             used: total_result_bytes,
-                            budget: MAX_PORTAL_RESULT_BYTES_PER_CONN,
+                            budget: max_result,
                         });
                     }
-                    // SQL results already retain their `QueryMemoryPool` reservation in `mem` via
-                    // `Statement::keep`; reserve here only for non-SQL control results that suspend.
-                    if mem.is_none()
-                        && let Some(pool) = &state.query_pool
-                    {
-                        *mem = Some(pool.reserve(suspended_bytes)?);
+                    let total_conn_bytes = state
+                        .total_session_bytes()
+                        .saturating_add(*params_bytes)
+                        .saturating_add(suspended_bytes);
+                    if total_conn_bytes > per_conn_cap {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: total_conn_bytes,
+                            budget: per_conn_cap,
+                        });
+                    }
+                    // Adopt the query-pool reservation into `SessionMemoryPool` (or reserve fresh
+                    // for control results / unmetered queries) without double-charging.
+                    if session_mem.is_none() {
+                        *session_mem = Some(
+                            state
+                                .session_pool
+                                .adopt_or_reserve(mem.take(), suspended_bytes)?,
+                        );
                     }
                     *result_bytes = suspended_bytes;
                 }

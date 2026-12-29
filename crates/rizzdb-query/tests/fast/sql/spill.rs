@@ -4796,3 +4796,156 @@ fn ordered_string_agg_and_array_agg_finish_headroom_and_pre_free_row() {
 fn ordered_string_agg_and_array_agg_finish_headroom_and_pre_free_column() {
     run_ordered_string_agg_and_array_agg_finish_headroom(rizzdb_txn::RowStorage::Column);
 }
+
+fn run_wide_computed_projection_chunks_under_tight_budget(storage: rizzdb_txn::RowStorage) {
+    let vfs = Arc::new(SimVfs::new(5509_u64.wrapping_add(storage as u64)));
+    let cfg = EngineConfig {
+        row_storage: storage,
+        ..Default::default()
+    };
+    let engine = Engine::create(vfs.clone(), cfg).expect("create engine");
+    execute_sql(
+        &engine,
+        "CREATE TABLE wide_proj (id BIGINT PRIMARY KEY, grp INT NOT NULL)",
+    )
+    .expect("create wide_proj");
+    execute_sql(&engine, "CREATE SEQUENCE wide_proj_seq").expect("create seq");
+    let vals: Vec<String> = (1..=64_i64).map(|i| format!("({i}, {})", i % 4)).collect();
+    insert_chunked(&engine, "wide_proj", &vals);
+
+    // 64 rows × 20 KiB = 1.28 MiB >> 96 KiB pool, while each individual row fits easily.
+    let tight_budget = 96 * 1024;
+    let queries = [
+        "SELECT id, repeat('w', 20000) FROM wide_proj",
+        "SELECT id, repeat('w', 20000) FROM wide_proj ORDER BY id",
+        "SELECT DISTINCT grp, repeat('w', 20000) FROM wide_proj",
+        "SELECT id + 1, CASE WHEN id % 2 = 0 THEN repeat('a', 20000) ELSE repeat('b', 20000) END FROM wide_proj",
+    ];
+    for sql in queries {
+        let mut expected = query_rows(&engine, sql);
+        sort_rows_canonical(&mut expected);
+        let pool = QueryMemoryPool::new(tight_budget);
+        let st = Arc::new(
+            Statement::new()
+                .metered(Some(&pool))
+                .without_free_allowance(),
+        );
+        let prep = prepare_sql(sql).expect("prepare");
+        let ro = engine.begin_read_only();
+        let mut got = Vec::new();
+        let mut batches = 0usize;
+        st.run(&ro, || {
+            prep.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(batch) = item {
+                    batches += 1;
+                    for i in 0..batch.len() {
+                        got.push(batch.columns().iter().map(|c| c.get(i)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .unwrap_or_else(|e| panic!("storage={storage:?} failed on {sql}: {e}"));
+        drop(ro);
+        assert_eq!(pool.used(), 0, "pool leaked on {storage:?} {sql}");
+        if !sql.contains("DISTINCT") {
+            assert!(
+                batches > 1,
+                "expected multiple projected chunks for {storage:?} {sql}, got {batches}"
+            );
+        }
+        sort_rows_canonical(&mut got);
+        assert_eq!(got, expected, "storage={storage:?} mismatch on {sql}");
+        assert_no_query_spill_files(&vfs, &format!("{storage:?}:{sql}"));
+    }
+
+    // Volatile expressions (`nextval`) must be evaluated strictly once per row across chunks.
+    let vol_sql = "SELECT id, nextval('wide_proj_seq'), repeat('w', 20000) FROM wide_proj";
+    let pool = QueryMemoryPool::new(tight_budget);
+    let st = Arc::new(
+        Statement::new()
+            .metered(Some(&pool))
+            .without_free_allowance(),
+    );
+    let prep = prepare_sql(vol_sql).expect("prepare volatile");
+    let ro = engine.begin_read_only();
+    let mut seq_vals = Vec::new();
+    st.run(&ro, || {
+        prep.stream_query(&ro, &[], |item| {
+            if let StreamItem::Batch(batch) = item {
+                for i in 0..batch.len() {
+                    if let Value::Int64(v) = batch.columns()[1].get(i) {
+                        seq_vals.push(v);
+                    }
+                }
+            }
+            Ok(())
+        })
+    })
+    .expect("volatile wide projection must succeed");
+    drop(ro);
+    assert_eq!(pool.used(), 0);
+    assert_eq!(
+        seq_vals,
+        (1..=64_i64).collect::<Vec<_>>(),
+        "volatile nextval evaluated more than once across chunk boundaries on {storage:?}"
+    );
+
+    // Sudden row-width jump (row 1 tiny, row 2 = 48 KiB) under a 64 KiB pool forces the reactive
+    // OOM flush-and-retry path inside `PendingProjection::next_chunk`; `SpeculativeGuard` must
+    // keep `Account::exceeded` unlatched so the retry and `Statement::finish()` both succeed.
+    let jump_sql =
+        "SELECT id, CASE WHEN id % 2 = 1 THEN 'ok' ELSE repeat('w', 48000) END FROM wide_proj";
+    let mut expected_jump = query_rows(&engine, jump_sql);
+    sort_rows_canonical(&mut expected_jump);
+    let jump_pool = QueryMemoryPool::new(64 * 1024);
+    let jump_st = Arc::new(
+        Statement::new()
+            .metered(Some(&jump_pool))
+            .without_free_allowance(),
+    );
+    let prep_jump = prepare_sql(jump_sql).expect("prepare jump");
+    let ro = engine.begin_read_only();
+    let mut got_jump = Vec::new();
+    jump_st
+        .run(&ro, || {
+            prep_jump.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(batch) = item {
+                    for i in 0..batch.len() {
+                        got_jump.push(batch.columns().iter().map(|c| c.get(i)).collect());
+                    }
+                }
+                Ok(())
+            })
+        })
+        .unwrap_or_else(|e| panic!("storage={storage:?} sudden width jump failed: {e}"));
+    drop(ro);
+    assert_eq!(jump_pool.used(), 0);
+    sort_rows_canonical(&mut got_jump);
+    assert_eq!(got_jump, expected_jump);
+
+    // Single row exceeding budget must still fail cleanly with MemoryBudgetExceeded.
+    let too_big_sql = "SELECT id, repeat('w', 120000) FROM wide_proj";
+    let prep_big = prepare_sql(too_big_sql).expect("prepare too big");
+    let ro = engine.begin_read_only();
+    let err = st
+        .run(&ro, || prep_big.stream_query(&ro, &[], |_| Ok(())))
+        .expect_err("single row exceeding budget must fail");
+    drop(ro);
+    assert!(
+        matches!(err, Error::MemoryBudgetExceeded { .. }),
+        "expected MemoryBudgetExceeded on {storage:?}, got {err:?}"
+    );
+    assert_eq!(pool.used(), 0);
+    assert_no_query_spill_files(&vfs, &format!("{storage:?}:too_big"));
+}
+
+#[test]
+fn wide_computed_projection_chunks_under_tight_budget_row() {
+    run_wide_computed_projection_chunks_under_tight_budget(rizzdb_txn::RowStorage::Lsm);
+}
+
+#[test]
+fn wide_computed_projection_chunks_under_tight_budget_column() {
+    run_wide_computed_projection_chunks_under_tight_budget(rizzdb_txn::RowStorage::Column);
+}

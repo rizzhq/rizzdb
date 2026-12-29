@@ -11,9 +11,11 @@ mod poll_io;
 mod protocol;
 mod reactor;
 mod scram;
+mod session_pool;
 mod system;
 mod wire;
 
+pub(crate) use session_pool::{SessionMemoryPool, SessionPoolSlot, SessionReservation};
 pub use system::{
     AutoSizedDefaults, MemorySource, ProcessSnapshot, ResourceLimits, StorageSnapshot,
 };
@@ -210,6 +212,11 @@ pub struct ServerConfig {
     /// Optional shared query memory limit for wire queries when `DatabaseConfig::query_memory_limit`
     /// is unset (defaults to [`DEFAULT_QUERY_MEMORY_LIMIT`]; `None` = unlimited).
     pub query_memory_limit: Option<usize>,
+    /// Optional global session memory cap across all open connections (prepared statements,
+    /// portal parameters/detached ASTs, suspended portal results, and in-flight wire frames).
+    /// When `None`, auto-scales from `MemoryManager` (`min(query_cap / 2, total_budget / 8)`,
+    /// clamped to `[64 KiB, 256 MiB]` and never exceeding `query_cap`).
+    pub session_memory_limit: Option<usize>,
     /// Optional root directory allowing online `BACKUP TO '<path>'` over `pgwire`.
     ///
     /// Defaults to `None` (disabled over the wire). When set, backup targets must resolve inside
@@ -257,6 +264,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("max_pre_auth_connections", &self.max_pre_auth_connections)
             .field("statement_timeout", &self.statement_timeout)
             .field("query_memory_limit", &self.query_memory_limit)
+            .field("session_memory_limit", &self.session_memory_limit)
             .field("backup_root", &self.backup_root)
             .field("allow_maintenance", &self.allow_maintenance)
             .field("shutdown_drain_timeout", &self.shutdown_drain_timeout)
@@ -284,6 +292,7 @@ impl Default for ServerConfig {
             max_pre_auth_connections: Some(DEFAULT_MAX_PRE_AUTH_CONNECTIONS),
             statement_timeout: Some(DEFAULT_STATEMENT_TIMEOUT),
             query_memory_limit: Some(DEFAULT_QUERY_MEMORY_LIMIT),
+            session_memory_limit: None,
             backup_root: None,
             allow_maintenance: false,
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
@@ -430,6 +439,7 @@ impl RuntimeAuth {
 pub(crate) struct ServerRuntime {
     pub(crate) engine: Arc<Engine>,
     pub(crate) query_pool: Option<Arc<QueryMemoryPool>>,
+    pub(crate) session_pool: Arc<SessionMemoryPool>,
     pub(crate) shutdown: Arc<AtomicBool>,
     pub(crate) phase: AtomicU8,
     pub(crate) drain_wake: Arc<WakeLatch>,
@@ -565,7 +575,10 @@ impl ServerRuntime {
     fn db_metrics(&self) -> DatabaseMetrics {
         DatabaseMetrics {
             engine: self.engine.metrics(),
-            query_memory_used_bytes: self.query_pool.as_ref().map_or(0, |p| p.used() as u64),
+            query_memory_used_bytes: self
+                .query_pool
+                .as_ref()
+                .map_or_else(|| self.session_pool.used() as u64, |p| p.used() as u64),
             query_memory_limit_bytes: self.query_pool.as_ref().map(|p| p.limit() as u64),
         }
     }
@@ -626,6 +639,18 @@ impl ServerRuntime {
             "Transient accept() errors retried without stopping the listener.",
             s.accept_errors,
         );
+        add(
+            "rizzdb_server_session_memory_used_bytes",
+            "gauge",
+            "Live retained session memory bytes across open connections.",
+            self.session_pool.used() as u64,
+        );
+        add(
+            "rizzdb_server_session_memory_limit_bytes",
+            "gauge",
+            "Budget-scaled global session memory cap across open connections.",
+            self.session_pool.limit() as u64,
+        );
         self.system.write_prometheus(&mut out);
         out
     }
@@ -637,7 +662,7 @@ impl ServerRuntime {
         // Inject `"server":{...}` plus process/runtime/storage objects before the final `}`.
         let prefix = db_json.strip_suffix('}').unwrap_or(&db_json);
         format!(
-            "{prefix},\"server\":{{\"connections_active\":{},\"connections_total\":{},\"auth_failures\":{},\"connections_rejected\":{},\"connection_timeouts\":{},\"idle_txn_timeouts\":{},\"queries_total\":{},\"accept_errors\":{}}}{sys_fields}}}",
+            "{prefix},\"server\":{{\"connections_active\":{},\"connections_total\":{},\"auth_failures\":{},\"connections_rejected\":{},\"connection_timeouts\":{},\"idle_txn_timeouts\":{},\"queries_total\":{},\"accept_errors\":{},\"session_memory_used_bytes\":{},\"session_memory_limit_bytes\":{}}}{sys_fields}}}",
             s.connections_active,
             s.connections_total,
             s.auth_failures,
@@ -646,6 +671,8 @@ impl ServerRuntime {
             s.idle_txn_timeouts,
             s.queries_total,
             s.accept_errors,
+            self.session_pool.used() as u64,
+            self.session_pool.limit() as u64,
         )
     }
 }
@@ -748,6 +775,12 @@ impl Server {
             )),
             (None, None) => None,
         };
+        let session_pool = SessionMemoryPool::new(
+            db.engine_arc().memory_manager(),
+            query_pool.clone(),
+            config.session_memory_limit,
+            config.max_connections,
+        );
         let statement_timeout = match (config.statement_timeout, db.statement_timeout()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -762,6 +795,7 @@ impl Server {
         let runtime = Arc::new(ServerRuntime {
             engine: db.engine_arc(),
             query_pool,
+            session_pool,
             shutdown: Arc::clone(&shutdown),
             phase: AtomicU8::new(ShutdownPhase::Running as u8),
             drain_wake,
@@ -867,6 +901,20 @@ impl ServerHandle {
         self.runtime
             .as_ref()
             .map_or_else(DatabaseMetrics::default, |r| r.db_metrics())
+    }
+
+    /// Live retained session memory bytes across all open connections.
+    pub fn session_memory_used_bytes(&self) -> u64 {
+        self.runtime
+            .as_ref()
+            .map_or(0, |r| r.session_pool.used() as u64)
+    }
+
+    /// Configured / auto-scaled global session memory ceiling across all open connections.
+    pub fn session_memory_limit_bytes(&self) -> u64 {
+        self.runtime
+            .as_ref()
+            .map_or(0, |r| r.session_pool.limit() as u64)
     }
 
     /// Captures a live snapshot of [`ServerMetricsSnapshot`].
@@ -1092,10 +1140,17 @@ pub fn fuzz_pgwire_bytes(
     let Ok(shutdown_wake) = WakeLatch::new() else {
         return Vec::new();
     };
+    let session_pool = SessionMemoryPool::new(
+        db.engine_arc().memory_manager(),
+        query_pool.clone(),
+        None,
+        None,
+    );
     let runtime_auth = auth.map(RuntimeAuth::from_config);
     let runtime = Arc::new(ServerRuntime {
         engine: db.engine_arc(),
         query_pool,
+        session_pool,
         shutdown: Arc::new(AtomicBool::new(false)),
         phase: AtomicU8::new(ShutdownPhase::Running as u8),
         drain_wake: Arc::new(drain_wake),

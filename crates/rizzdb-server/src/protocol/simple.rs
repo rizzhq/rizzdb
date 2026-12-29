@@ -333,6 +333,7 @@ pub(super) fn run_copy_from_stdin(
     // cannot silently wipe COPY rows or advance the snapshot (ADR-0082).
     state.sql.mark_snapshot_used();
     let pool = state.query_pool.clone();
+    let session_pool = Arc::clone(&state.session_pool);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let statement = session_statement(state, deadline);
     let shutdown = Arc::clone(&state.shutdown);
@@ -358,6 +359,7 @@ pub(super) fn run_copy_from_stdin(
                 &shutdown,
                 frame_timeout,
                 pool.as_ref(),
+                &session_pool,
                 statement_timeout,
                 &cancel_flag,
                 &statement,
@@ -466,6 +468,7 @@ pub(super) fn execute_prepared_sql(
                 cursor: 0,
                 tag,
                 mem: result_mem,
+                session_mem: None,
             }
         }
         SqlResult::Explain(text) => {
@@ -479,6 +482,7 @@ pub(super) fn execute_prepared_sql(
                 cursor: 0,
                 tag: "EXPLAIN".to_owned(),
                 mem: result_mem,
+                session_mem: None,
             }
         }
         SqlResult::Affected(n) => PortalResult::command(prepared.command_tag(Some(n))),

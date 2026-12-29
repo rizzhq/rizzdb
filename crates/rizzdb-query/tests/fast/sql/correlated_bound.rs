@@ -171,13 +171,34 @@ fn correlated_subquery_work_is_charged_to_the_pool() {
         .map(|i| format!("({i}, {}, 'x{i}')", i % 7))
         .collect();
     execute_sql(&e, &format!("INSERT INTO cm VALUES {}", values.join(", "))).expect("ok");
-    for sql in [
-        "SELECT a.id FROM cm a WHERE a.id < 3 AND 'zz' IN \
-         (SELECT REPEAT(b.s, 2000) FROM cm b WHERE b.g <> a.g)",
-        "SELECT a.id FROM cm a WHERE a.id < 3 AND EXISTS \
-         (SELECT 1 FROM cm b WHERE b.g <> a.g GROUP BY REPEAT(b.s, 2000) HAVING COUNT(*) > 5)",
-    ] {
+    // Chunked wide projection + spilling GROUP BY runs `REPEAT(b.s, 2000)` within a 1 MiB pool.
+    {
         let pool = rizzdb_query::QueryMemoryPool::new(1024 * 1024);
+        let st = pool.statement();
+        let res = rizzdb_query::execute_sql_with(
+            &e,
+            "SELECT a.id FROM cm a WHERE a.id < 3 AND EXISTS \
+             (SELECT 1 FROM cm b WHERE b.g <> a.g GROUP BY REPEAT(b.s, 2000) HAVING COUNT(*) > 5)",
+            &st,
+        )
+        .expect("chunked spilling correlated GROUP BY should succeed within 1 MiB pool");
+        assert!(matches!(res, rizzdb_query::SqlResult::Query(rs) if rs.row_count() == 0));
+        drop(st);
+        assert_eq!(pool.used(), 0);
+    }
+    for (budget, sql) in [
+        (
+            1024 * 1024,
+            "SELECT a.id FROM cm a WHERE a.id < 3 AND 'zz' IN \
+             (SELECT REPEAT(b.s, 2000) FROM cm b WHERE b.g <> a.g)",
+        ),
+        (
+            256 * 1024,
+            "SELECT a.id FROM cm a WHERE a.id < 3 AND EXISTS \
+             (SELECT 1 FROM cm b WHERE b.g <> a.g GROUP BY REPEAT(b.s, 120000) HAVING COUNT(*) > 5)",
+        ),
+    ] {
+        let pool = rizzdb_query::QueryMemoryPool::new(budget);
         let err = {
             let st = pool.statement();
             rizzdb_query::execute_sql_with(&e, sql, &st)

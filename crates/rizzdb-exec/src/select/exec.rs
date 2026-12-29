@@ -213,18 +213,41 @@ impl SelectPlan {
                     },
                     None => (input_rb, row_ids),
                 };
-                let proj = project(&compiled, filtered_rb, &env)?;
-                for (i, &row_id) in filtered_ids.iter().enumerate() {
-                    let mut row: Vec<Value> = proj.columns().iter().map(|c| c.get(i)).collect();
-                    // Append the RowId sequence as the trailing slot (outside `self.sort` and
-                    // `self.visible`) so external merge sort carries it without changing sort keys.
-                    row.push(Value::Int64(row_id.sequence as i64));
-                    sorter.push(row)?;
+                if env.rc.metered() && filtered_rb.len() > 1 && compiled_may_amplify(&compiled) {
+                    let mut pending = PendingProjection::new(filtered_rb, &compiled);
+                    let mut id_offset = 0usize;
+                    while let Some(proj) = pending.next_chunk(&compiled, &env)? {
+                        let chunk_len = proj.len();
+                        max_batch_bytes =
+                            max_batch_bytes.max(columns_bytes(proj.columns(), chunk_len));
+                        for i in 0..chunk_len {
+                            let row_id = filtered_ids[id_offset + i];
+                            let mut row: Vec<Value> =
+                                proj.columns().iter().map(|c| c.get(i)).collect();
+                            row.push(Value::Int64(row_id.sequence as i64));
+                            sorter.push(row)?;
+                        }
+                        id_offset += chunk_len;
+                        drop(proj);
+                        sorter.ensure_headroom(crate::spill::sort_upstream_headroom(
+                            max_batch_bytes,
+                            env.rc,
+                        ))?;
+                    }
+                } else {
+                    let proj = project(&compiled, filtered_rb, &env)?;
+                    for (i, &row_id) in filtered_ids.iter().enumerate() {
+                        let mut row: Vec<Value> = proj.columns().iter().map(|c| c.get(i)).collect();
+                        // Append the RowId sequence as the trailing slot (outside `self.sort` and
+                        // `self.visible`) so external merge sort carries it without changing sort keys.
+                        row.push(Value::Int64(row_id.sequence as i64));
+                        sorter.push(row)?;
+                    }
+                    sorter.ensure_headroom(crate::spill::sort_upstream_headroom(
+                        max_batch_bytes,
+                        env.rc,
+                    ))?;
                 }
-                sorter.ensure_headroom(crate::spill::sort_upstream_headroom(
-                    max_batch_bytes,
-                    env.rc,
-                ))?;
             }
             let sorted = sorter.finish()?;
             let mut held = Reservation::new(env.rc);
@@ -384,6 +407,7 @@ impl SelectPlan {
             env,
             storage,
             input,
+            pending_proj: None,
             seen: FxSet::new(),
             held: Reservation::new(env.rc),
             max_batch_bytes: 0,

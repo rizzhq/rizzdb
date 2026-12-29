@@ -2315,22 +2315,28 @@ fn pgwire_prepared_statements_share_global_query_memory_pool_and_meter_select_as
         "expected SQLSTATE 53200, got {err_msg}"
     );
 
-    // 2. Prepared statements across multiple connections share the global QueryMemoryPool.
-    // Fill ~768 KiB accounted on c1 (3 * 32 KiB * 8); a ~384 KiB statement on c2 must fail 53200.
-    let lit_32k = format!("SELECT '{}'", "x".repeat(32 * 1024));
-    for i in 0..3 {
-        c1.send_parse(&format!("hold_{i}"), &lit_32k, &[]);
-        c1.send_sync();
-        let (msgs, status) = c1.read_until_ready();
+    // 2. Prepared statements across multiple connections share the budget-scaled global session
+    //    pool (`512 KiB` global, `128 KiB` per connection under a 1 MiB query pool). Fill ~104 KiB
+    //    on each of 4 connections (~416 KiB total); a 5th connection requesting ~120 KiB must fail
+    //    with SQLSTATE 53200 and succeed once one holder disconnects.
+    let lit_13k = format!("SELECT '{}'", "x".repeat(13 * 1024));
+    let mut holders = vec![c1];
+    for _ in 0..3 {
+        holders.push(ExtClient::connect_plain(addr, "postgres", None).expect("holder"));
+    }
+    for (idx, h) in holders.iter_mut().enumerate() {
+        h.send_parse(&format!("hold_{idx}"), &lit_13k, &[]);
+        h.send_sync();
+        let (msgs, status) = h.read_until_ready();
         assert_eq!(status, b'I');
         assert!(
             msgs.iter().all(|m| m.tag != b'E'),
-            "hold_{i} should fit in 1 MiB pool: {msgs:?}"
+            "hold_{idx} should fit within per-conn and global session pool: {msgs:?}"
         );
     }
 
-    let lit_48k = format!("SELECT '{}'", "y".repeat(48 * 1024));
-    c2.send_parse("overflow_c2", &lit_48k, &[]);
+    let lit_15k = format!("SELECT '{}'", "y".repeat(15 * 1024));
+    c2.send_parse("overflow_c2", &lit_15k, &[]);
     c2.send_sync();
     let (msgs, status) = c2.read_until_ready();
     assert_eq!(status, b'I');
@@ -2338,18 +2344,18 @@ fn pgwire_prepared_statements_share_global_query_memory_pool_and_meter_select_as
         .iter()
         .find(|m| m.tag == b'E')
         .map(|m| String::from_utf8_lossy(&m.body).into_owned())
-        .expect("expected 53200 when c1+c2 prepared statements exceed global QueryMemoryPool");
+        .expect("expected 53200 when concurrent prepared statements exceed global session pool");
     assert!(
         err_msg.contains("53200"),
         "expected SQLSTATE 53200 across connections, got {err_msg}"
     );
 
-    // Disconnecting c1 releases its StoredStatement reservations so c2 can parse the 48 KiB query.
+    // Disconnecting a holder releases its StoredStatement reservation so c2 can parse the query.
     // The server releases them when it sees the close, which a busy host can delay: retry.
-    c1.terminate();
+    holders.remove(0).terminate();
     let started = std::time::Instant::now();
     let (msgs, status) = loop {
-        c2.send_parse("now_fits_c2", &lit_48k, &[]);
+        c2.send_parse("now_fits_c2", &lit_15k, &[]);
         c2.send_sync();
         let (msgs, status) = c2.read_until_ready();
         if msgs.iter().all(|m| m.tag != b'E') || started.elapsed() > Duration::from_secs(30) {
@@ -2360,8 +2366,11 @@ fn pgwire_prepared_statements_share_global_query_memory_pool_and_meter_select_as
     assert_eq!(status, b'I');
     assert!(
         msgs.iter().all(|m| m.tag != b'E'),
-        "c2 Parse must succeed after c1 disconnects and releases pool bytes: {msgs:?}"
+        "c2 Parse must succeed after holder disconnects and releases pool bytes: {msgs:?}"
     );
+    for h in holders {
+        h.terminate();
+    }
 
     // 3. Parser rejects duplicate LIMIT / OFFSET and VALUES tuples wider than MAX_COLUMNS (1600).
     for bad_sql in [
@@ -2744,10 +2753,18 @@ fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_
     .expect("server");
     let addr = handle.local_addr();
 
-    // 1. Non-suspended Extended Query `Execute(max_rows = i32::MAX)` materializes ~16 MiB and
-    //    stalls mid-write while client 1 pauses reading. The shared QueryMemoryPool must stay
-    //    charged, rejecting a 2nd concurrent connection with SQLSTATE 53200.
+    // 1. Non-suspended Extended Query `Execute(max_rows = i32::MAX)` inside a dirty transaction
+    //    materializes ~16 MiB in `PortalResult::Rows` (whereas a clean read-only `SELECT` streams
+    //    chunked wide projections via `StreamingPortal` + `MeteredBatchBuilder`) and stalls
+    //    mid-write while client 1 pauses reading. The shared QueryMemoryPool must stay charged,
+    //    rejecting a 2nd concurrent materialized query with SQLSTATE 53200.
     let mut c1 = ExtClient::connect_plain(addr, "postgres", None).expect("c1");
+    let (_, _) = c1.simple_query("CREATE TABLE dirty_c1 (k INT PRIMARY KEY)");
+    let (_, _) = c1.simple_query("CREATE TABLE dirty_c2 (k INT PRIMARY KEY)");
+    let (_, st) = c1.simple_query("BEGIN");
+    assert_eq!(st, b'T');
+    let (m, _) = c1.simple_query("INSERT INTO dirty_c1 VALUES (1)");
+    assert!(m.iter().all(|x| x.tag != b'E'), "{m:?}");
     c1.send_parse("q1", "SELECT id, REPEAT(pad, 10) FROM big_res", &[]);
     c1.send_bind("p1", "q1", &[], &[], &[]);
     c1.send_execute("p1", i32::MAX);
@@ -2764,6 +2781,10 @@ fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_
     }
 
     let mut c2 = ExtClient::connect_plain(addr, "postgres", None).expect("c2");
+    let (_, st2) = c2.simple_query("BEGIN");
+    assert_eq!(st2, b'T');
+    let (m2, _) = c2.simple_query("INSERT INTO dirty_c2 VALUES (1)");
+    assert!(m2.iter().all(|x| x.tag != b'E'), "{m2:?}");
     c2.send_parse("q2", "SELECT id, REPEAT(pad, 10) FROM big_res", &[]);
     c2.send_bind("p2", "q2", &[], &[], &[]);
     c2.send_execute("p2", i32::MAX);
@@ -2779,8 +2800,10 @@ fn materialized_result_holds_pool_during_slow_read_and_statement_timeout_aborts_
 
     // Drain c1 and verify reservation returns cleanly to 0.
     let (msgs1, status1) = c1.read_until_ready();
-    assert_eq!(status1, b'I');
+    assert_eq!(status1, b'T');
     assert!(msgs1.iter().all(|m| m.tag != b'E'), "{msgs1:?}");
+    let (_, st_rb) = c1.simple_query("ROLLBACK");
+    assert_eq!(st_rb, b'I');
     c1.terminate();
 
     let drain_start = std::time::Instant::now();
