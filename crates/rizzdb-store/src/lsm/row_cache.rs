@@ -31,7 +31,6 @@ use rizzdb_core::{Row, RowId, Timestamp};
 use rizzdb_sync::sync::{Arc, AtomicU64, Mutex, MutexGuard, Ordering, lock};
 
 const SHARDS: usize = 16;
-const NONE: usize = usize::MAX;
 
 #[derive(Default)]
 struct BytesHasher(u64);
@@ -83,91 +82,35 @@ fn with_table_key<R>(table_id: u32, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R
     }
 }
 
-struct Node {
-    key: Box<[u8]>,
+struct RowEntry {
     owner_entries: Arc<AtomicUsize>,
     valid_from: Timestamp,
     commit_ts: Timestamp,
     row_id: RowId,
     row: Row,
-    charge: u64,
-    prev: usize,
-    next: usize,
 }
 
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
+#[derive(Default)]
 struct Shard {
-    map: rizzdb_core::FxMap<Box<[u8]>, usize>,
-    nodes: Vec<Option<Node>>,
-    free: Vec<usize>,
-    head: usize,
-    tail: usize,
-    bytes: u64,
-}
-
-impl Default for Shard {
-    fn default() -> Self {
-        Self {
-            map: rizzdb_core::FxMap::new(),
-            nodes: Vec::new(),
-            free: Vec::new(),
-            head: NONE,
-            tail: NONE,
-            bytes: 0,
-        }
-    }
+    lru: rizzdb_lsm::LruIndex<Box<[u8]>, RowEntry>,
 }
 
 impl Shard {
     #[inline]
-    fn unlink(&mut self, idx: usize) {
-        let (prev, next) = {
-            let n = self.nodes[idx].as_ref().expect("valid node index");
-            (n.prev, n.next)
-        };
-        if prev != NONE {
-            self.nodes[prev].as_mut().expect("valid prev").next = next;
-        } else {
-            self.head = next;
-        }
-        if next != NONE {
-            self.nodes[next].as_mut().expect("valid next").prev = prev;
-        } else {
-            self.tail = prev;
-        }
-        let n = self.nodes[idx].as_mut().expect("valid node index");
-        n.prev = NONE;
-        n.next = NONE;
-    }
-
-    #[inline]
-    fn push_tail(&mut self, idx: usize) {
-        let old_tail = self.tail;
-        {
-            let n = self.nodes[idx].as_mut().expect("valid node index");
-            n.prev = old_tail;
-            n.next = NONE;
-        }
-        if old_tail != NONE {
-            self.nodes[old_tail].as_mut().expect("valid tail").next = idx;
-        } else {
-            self.head = idx;
-        }
-        self.tail = idx;
+    fn bytes(&self) -> u64 {
+        self.lru.bytes()
     }
 
     fn get(&mut self, key: &[u8], read_ts: Timestamp) -> Option<(RowId, Row)> {
-        let &idx = self.map.get(key)?;
-        let node = self.nodes[idx].as_ref().expect("mapped node exists");
-        if read_ts < node.valid_from {
-            return None;
-        }
-        let res = (node.row_id, node.row.clone());
-        if idx != self.tail {
-            self.unlink(idx);
-            self.push_tail(idx);
-        }
-        Some(res)
+        self.lru
+            .get_mut_with(key, |entry, charge| {
+                if read_ts < entry.valid_from {
+                    (false, charge, None)
+                } else {
+                    (true, charge, Some((entry.row_id, entry.row.clone())))
+                }
+            })
+            .flatten()
     }
 
     /// Scan-resistant read-only lookup: verifies `read_ts >= valid_from` and matching `seq`
@@ -179,17 +122,16 @@ impl Shard {
         read_ts: Timestamp,
         expected_seq: u64,
     ) -> Option<(RowId, Timestamp, Row)> {
-        let &idx = self.map.get(key)?;
-        let node = self.nodes[idx].as_ref().expect("mapped node exists");
-        if read_ts < node.valid_from || node.row_id.sequence != expected_seq {
+        let entry = self.lru.peek(key)?;
+        if read_ts < entry.valid_from || entry.row_id.sequence != expected_seq {
             return None;
         }
-        Some((node.row_id, node.commit_ts, node.row.clone()))
+        Some((entry.row_id, entry.commit_ts, entry.row.clone()))
     }
 
-    /// Inserts or updates `key` and returns `true` if a new node was created (which takes
-    /// ownership of the caller's optimistic `+1` `owner_entries` reservation). Any evicted
-    /// nodes decrement their own `owner_entries` directly.
+    /// Inserts or updates `key`, taking `*row` only if stored and returning
+    /// `(inserted_new, dropped_entries)` so callers drop both unconsumed and replaced/evicted
+    /// [`Row`] payloads **outside** the shard mutex (`ADR-0122`).
     #[allow(clippy::too_many_arguments)]
     fn put(
         &mut self,
@@ -197,139 +139,138 @@ impl Shard {
         valid_from: Timestamp,
         commit_ts: Timestamp,
         row_id: RowId,
-        row: Row,
+        row: &mut Option<Row>,
         charge: u64,
         capacity: u64,
         owner_entries: &Arc<AtomicUsize>,
-    ) -> bool {
+    ) -> (bool, Vec<RowEntry>) {
         if charge > capacity {
-            self.remove(key);
-            return false;
+            let removed = self.remove(key).into_iter().collect();
+            return (false, removed);
         }
-        let inserted_new = if let Some(&idx) = self.map.get(key) {
-            let node = self.nodes[idx].as_mut().expect("mapped node exists");
-            if valid_from >= node.valid_from {
-                self.bytes = self.bytes - node.charge + charge;
-                node.valid_from = valid_from;
-                node.commit_ts = commit_ts;
-                node.row_id = row_id;
-                node.row = row;
-                node.charge = charge;
-                if idx != self.tail {
-                    self.unlink(idx);
-                    self.push_tail(idx);
-                }
+        let mut to_drop = Vec::new();
+        let inserted_new = if let Some(replaced_row) = self.lru.get_mut_with(key, |entry, old_c| {
+            if valid_from >= entry.valid_from {
+                let incoming = row.take().expect("incoming row");
+                entry.valid_from = valid_from;
+                entry.commit_ts = commit_ts;
+                entry.row_id = row_id;
+                let old_row = std::mem::replace(&mut entry.row, incoming);
+                (true, charge, Some(old_row))
+            } else {
+                (false, old_c, None)
+            }
+        }) {
+            if let Some(old_row) = replaced_row {
+                to_drop.push(RowEntry {
+                    owner_entries: Arc::clone(owner_entries),
+                    valid_from,
+                    commit_ts,
+                    row_id,
+                    row: old_row,
+                });
             }
             false
         } else {
-            let boxed: Box<[u8]> = key.into();
-            let node = Node {
-                key: boxed.clone(),
+            let entry = RowEntry {
                 owner_entries: Arc::clone(owner_entries),
                 valid_from,
                 commit_ts,
                 row_id,
-                row,
-                charge,
-                prev: NONE,
-                next: NONE,
+                row: row.take().expect("incoming row"),
             };
-            let idx = if let Some(slot) = self.free.pop() {
-                self.nodes[slot] = Some(node);
-                slot
-            } else {
-                let slot = self.nodes.len();
-                self.nodes.push(Some(node));
-                slot
-            };
-            self.push_tail(idx);
-            self.map.insert(boxed, idx);
-            self.bytes += charge;
+            if let Some((old, _)) = self.lru.insert(key.into(), entry, charge) {
+                old.owner_entries.fetch_sub(1, Ordering::Relaxed);
+                to_drop.push(old);
+            }
             true
         };
-        self.evict_to(capacity);
-        inserted_new
+        for (evicted, _) in self.lru.evict_to(capacity) {
+            evicted.owner_entries.fetch_sub(1, Ordering::Relaxed);
+            to_drop.push(evicted);
+        }
+        (inserted_new, to_drop)
     }
 
+    /// Updates or removes `key` if cached, taking `*value` only on an actual in-place update and
+    /// returning replaced/removed/evicted entries so all [`Row`] drops happen **outside** the
+    /// shard mutex (`ADR-0122`).
     fn update_if_present(
         &mut self,
         key: &[u8],
         commit_ts: Timestamp,
-        value: Option<(RowId, Row)>,
+        value: &mut Option<(RowId, Row)>,
         capacity: u64,
-    ) {
-        let Some(&idx) = self.map.get(key) else {
-            return;
+    ) -> Vec<RowEntry> {
+        let Some(existing_owner) = self.lru.peek(key).map(|e| Arc::clone(&e.owner_entries)) else {
+            return Vec::new();
         };
-        match value {
-            Some((row_id, row)) => {
-                let charge = estimate_charge(key, &row);
+        let mut to_drop = Vec::new();
+        match value.as_ref() {
+            Some((_, row_ref)) => {
+                let charge = estimate_charge(key, row_ref);
                 if charge > capacity {
-                    self.remove(key);
-                    return;
+                    if let Some(removed) = self.remove(key) {
+                        to_drop.push(removed);
+                    }
+                    return to_drop;
                 }
-                let node = self.nodes[idx].as_mut().expect("mapped node exists");
-                self.bytes = self.bytes - node.charge + charge;
-                node.valid_from = commit_ts;
-                node.commit_ts = commit_ts;
-                node.row_id = row_id;
-                node.row = row;
-                node.charge = charge;
-                if idx != self.tail {
-                    self.unlink(idx);
-                    self.push_tail(idx);
+                let (row_id, row) = value.take().expect("value present");
+                if let Some(old_row) = self.lru.get_mut_with(key, |entry, _| {
+                    entry.valid_from = commit_ts;
+                    entry.commit_ts = commit_ts;
+                    entry.row_id = row_id;
+                    let old = std::mem::replace(&mut entry.row, row);
+                    (true, charge, old)
+                }) {
+                    to_drop.push(RowEntry {
+                        owner_entries: existing_owner,
+                        valid_from: commit_ts,
+                        commit_ts,
+                        row_id,
+                        row: old_row,
+                    });
                 }
-                self.evict_to(capacity);
+                for (evicted, _) in self.lru.evict_to(capacity) {
+                    evicted.owner_entries.fetch_sub(1, Ordering::Relaxed);
+                    to_drop.push(evicted);
+                }
             }
             None => {
-                self.remove(key);
+                if let Some(removed) = self.remove(key) {
+                    to_drop.push(removed);
+                }
             }
         }
+        to_drop
     }
 
-    fn remove(&mut self, key: &[u8]) -> bool {
-        let Some(idx) = self.map.remove(key) else {
-            return false;
-        };
-        self.unlink(idx);
-        let node = self.nodes[idx].take().expect("mapped node exists");
-        node.owner_entries.fetch_sub(1, Ordering::Relaxed);
-        self.free.push(idx);
-        self.bytes -= node.charge;
-        true
+    fn remove(&mut self, key: &[u8]) -> Option<RowEntry> {
+        let (entry, _) = self.lru.remove(key)?;
+        entry.owner_entries.fetch_sub(1, Ordering::Relaxed);
+        Some(entry)
     }
 
-    fn evict_to(&mut self, capacity: u64) {
-        while self.bytes > capacity && self.head != NONE {
-            let lru = self.head;
-            self.unlink(lru);
-            let node = self.nodes[lru].take().expect("head node exists");
-            self.map.remove(&node.key);
-            node.owner_entries.fetch_sub(1, Ordering::Relaxed);
-            self.free.push(lru);
-            self.bytes -= node.charge;
+    fn evict_to(&mut self, capacity: u64) -> Vec<RowEntry> {
+        let evicted = self.lru.evict_to(capacity);
+        let mut out = Vec::with_capacity(evicted.len());
+        for (entry, _) in evicted {
+            entry.owner_entries.fetch_sub(1, Ordering::Relaxed);
+            out.push(entry);
         }
+        out
     }
 
     /// Removes every entry belonging to `table_prefix` (`table_id.to_le_bytes()`) in this shard
-    /// without touching other tables' cached entries.
-    fn clear_table(&mut self, table_prefix: [u8; 4]) {
-        let mut cur = self.head;
-        while cur != NONE {
-            let (next, matches) = {
-                let n = self.nodes[cur].as_ref().expect("valid node index");
-                (n.next, n.key.starts_with(&table_prefix))
-            };
-            if matches {
-                self.unlink(cur);
-                let node = self.nodes[cur].take().expect("valid node index");
-                self.map.remove(&node.key);
-                node.owner_entries.fetch_sub(1, Ordering::Relaxed);
-                self.free.push(cur);
-                self.bytes -= node.charge;
-            }
-            cur = next;
+    /// without touching other tables' cached entries, returning them to drop outside the lock.
+    fn clear_table(&mut self, table_prefix: [u8; 4]) -> Vec<RowEntry> {
+        let removed = self.lru.remove_where(|k| k.starts_with(&table_prefix));
+        let mut out = Vec::with_capacity(removed.len());
+        for (entry, _) in removed {
+            entry.owner_entries.fetch_sub(1, Ordering::Relaxed);
+            out.push(entry);
         }
+        out
     }
 }
 
@@ -348,7 +289,8 @@ fn shard_index(key: &[u8]) -> usize {
     i
 }
 
-/// Engine-wide bounded 16-shard MVCC-safe LRU row cache shared across all LSM tables (`ADR-0014`).
+/// Engine-wide bounded 16-shard MVCC-safe LRU row cache shared across all LSM tables (`ADR-0014`,
+/// `ADR-0122`).
 pub struct RowCache {
     shards: Box<[Mutex<Shard>]>,
     max_capacity: u64,
@@ -365,7 +307,12 @@ impl RowCache {
         let shards = if shard_capacity == 0 {
             Vec::new().into_boxed_slice()
         } else {
-            (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect()
+            (0..SHARDS)
+                .map(|_| {
+                    // lock: leaf (sharded RowCache)
+                    Mutex::new(Shard::default())
+                })
+                .collect()
         };
         Self {
             shards,
@@ -406,7 +353,8 @@ impl RowCache {
     }
 
     /// Adjusts the effective total capacity (clamped to the configured maximum) and immediately
-    /// evicts excess cached entries across all shards (`ADR-0014`).
+    /// evicts excess cached entries across all shards, dropping evicted rows **outside** shard
+    /// locks (`ADR-0014`, `ADR-0122`).
     pub fn set_effective_capacity(&self, capacity_bytes: u64) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
         if self.shards.is_empty() {
@@ -420,10 +368,19 @@ impl RowCache {
         let prev = self.shard_capacity.swap(new_shard_cap, Ordering::AcqRel);
         if new_shard_cap < prev {
             for shard in &self.shards {
-                let mut s = lock(shard);
-                let before = s.bytes;
-                s.evict_to(new_shard_cap);
-                self.adjust_used_bytes(before, s.bytes);
+                let evicted = {
+                    let mut s = lock(shard);
+                    let before = s.bytes();
+                    let cap = self.shard_capacity.load(Ordering::Acquire);
+                    let evicted = if s.bytes() > cap {
+                        s.evict_to(cap)
+                    } else {
+                        Vec::new()
+                    };
+                    self.adjust_used_bytes(before, s.bytes());
+                    evicted
+                };
+                drop(evicted);
             }
         }
     }
@@ -433,16 +390,15 @@ impl RowCache {
         if after == before {
             return;
         }
-        let now = if after > before {
-            self.used_bytes
-                .fetch_add(after - before, Ordering::Relaxed)
-                .saturating_add(after - before)
+        if after > before {
+            let delta = after - before;
+            self.used_bytes.fetch_add(delta, Ordering::Relaxed);
+            self.memory_slot.add(delta);
         } else {
-            self.used_bytes
-                .fetch_sub(before - after, Ordering::Relaxed)
-                .saturating_sub(before - after)
-        };
-        self.memory_slot.set(now);
+            let delta = before - after;
+            self.used_bytes.fetch_sub(delta, Ordering::Relaxed);
+            self.memory_slot.sub(delta);
+        }
     }
 
     #[inline]
@@ -574,7 +530,8 @@ impl TableRowCache {
     }
 
     /// Populates `key` on a read miss only if `write_gen` has not changed since before the
-    /// miss read started.
+    /// miss read started. Evicted, replaced, and unconsumed rows are all dropped **outside** the
+    /// shard mutex.
     ///
     /// Announces the pending fill with `entries.fetch_add(1, Relaxed)` -> `fence(SeqCst)` *before*
     /// reading `write_gen.load(Acquire)` while holding the shard lock, closing both the
@@ -598,63 +555,76 @@ impl TableRowCache {
         if fast_cap == 0 {
             return;
         }
+        let mut row = Some(row);
         with_table_key(self.table_id, key, |tk| {
-            let charge = estimate_charge(tk, &row);
+            let charge = estimate_charge(tk, row.as_ref().expect("incoming row"));
             if charge > fast_cap {
                 return;
             }
-            let mut s = self.shared.shard(tk);
-            let shard_cap = self.shared.shard_capacity.load(Ordering::Acquire);
-            if shard_cap == 0 || charge > shard_cap {
-                return;
-            }
-            self.entries.fetch_add(1, Ordering::Relaxed);
-            atomic_fence(Ordering::SeqCst);
-            if write_gen.load(Ordering::Acquire) != expected_gen {
-                self.entries.fetch_sub(1, Ordering::Relaxed);
-                return;
-            }
-            let before = s.bytes;
-            let inserted_new = s.put(
-                tk,
-                valid_from,
-                commit_ts,
-                row_id,
-                row,
-                charge,
-                shard_cap,
-                &self.entries,
-            );
-            if !inserted_new {
-                self.entries.fetch_sub(1, Ordering::Relaxed);
-            }
-            self.shared.adjust_used_bytes(before, s.bytes);
+            let dropped = {
+                let mut s = self.shared.shard(tk);
+                let shard_cap = self.shared.shard_capacity.load(Ordering::Acquire);
+                if shard_cap == 0 || charge > shard_cap {
+                    return;
+                }
+                self.entries.fetch_add(1, Ordering::Relaxed);
+                atomic_fence(Ordering::SeqCst);
+                if write_gen.load(Ordering::Acquire) != expected_gen {
+                    self.entries.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+                let before = s.bytes();
+                let (inserted_new, dropped) = s.put(
+                    tk,
+                    valid_from,
+                    commit_ts,
+                    row_id,
+                    &mut row,
+                    charge,
+                    shard_cap,
+                    &self.entries,
+                );
+                if !inserted_new {
+                    self.entries.fetch_sub(1, Ordering::Relaxed);
+                }
+                self.shared.adjust_used_bytes(before, s.bytes());
+                dropped
+            };
+            drop(dropped);
         });
+        drop(row);
     }
 
     /// Updates or removes `key` if it is already cached (called by `LsmAuthority::apply`).
-    /// Cold keys that are not cached are ignored to avoid bulk-load overhead.
+    /// Cold keys that are not cached are ignored to avoid bulk-load overhead; unconsumed,
+    /// replaced, and evicted rows are all freed **outside** the shard mutex.
     pub(crate) fn update_if_present(
         &self,
         key: &[u8],
         commit_ts: Timestamp,
-        value: Option<(RowId, Row)>,
+        mut value: Option<(RowId, Row)>,
     ) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
         if self.shared.shards.is_empty() || self.entries.load(Ordering::Acquire) == 0 {
             return;
         }
         with_table_key(self.table_id, key, |tk| {
-            let mut s = self.shared.shard(tk);
-            let shard_cap = self.shared.shard_capacity.load(Ordering::Acquire);
-            let before = s.bytes;
-            s.update_if_present(tk, commit_ts, value, shard_cap);
-            self.shared.adjust_used_bytes(before, s.bytes);
+            let dropped = {
+                let mut s = self.shared.shard(tk);
+                let shard_cap = self.shared.shard_capacity.load(Ordering::Acquire);
+                let before = s.bytes();
+                let dropped = s.update_if_present(tk, commit_ts, &mut value, shard_cap);
+                self.shared.adjust_used_bytes(before, s.bytes());
+                dropped
+            };
+            drop(dropped);
         });
+        drop(value);
     }
 
     /// Drops all cached entries belonging to this table (called on schema change / DDL / bulk
-    /// load under an odd `write_gen`, and on `LsmAuthority::drop`) without evicting other tables.
+    /// load under an odd `write_gen`, and on `LsmAuthority::drop`) without evicting other tables,
+    /// freeing removed rows **outside** shard mutexes.
     pub(crate) fn clear(&self) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
         if self.shared.shards.is_empty() {
@@ -666,10 +636,14 @@ impl TableRowCache {
         }
         let prefix = self.table_id.to_le_bytes();
         for shard in &self.shared.shards {
-            let mut s = lock(shard);
-            let before = s.bytes;
-            s.clear_table(prefix);
-            self.shared.adjust_used_bytes(before, s.bytes);
+            let removed = {
+                let mut s = lock(shard);
+                let before = s.bytes();
+                let removed = s.clear_table(prefix);
+                self.shared.adjust_used_bytes(before, s.bytes());
+                removed
+            };
+            drop(removed);
         }
     }
 }

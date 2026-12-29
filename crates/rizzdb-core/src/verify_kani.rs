@@ -773,3 +773,121 @@ fn kani_arbitrator_accounting_conservation() {
 
     assert!(st.invariants_hold());
 }
+
+/// Unbounded induction over production [`crate::memory::SlabSlotBitmap`] (`ADR-0122`): proves
+/// base case (`new()`) and inductive step across `alloc_slot`, `free_slot`, `pin`, `unpin`, and
+/// `reformat` preserve exact free-mask popcount (`free_mask.count_ones() + live_count ==
+/// slots_total`), occupant/bit agreement, non-overlapping in-bounds slot offsets, and pin-count
+/// safety across all 5 size classes (`4K..64K`) and slab sizes (`64 KiB..2 MiB`).
+#[kani::proof]
+#[kani::unwind(34)]
+fn kani_slab_slot_bitmap_and_pin_invariants() {
+    use crate::memory::{
+        MAX_SLAB_SLOTS, NUM_SIZE_CLASSES, SLAB_NONE_IDX, SlabSlotBitmap, valid_slot_mask,
+    };
+
+    let class: usize = kani::any();
+    kani::assume(class < NUM_SIZE_CLASSES);
+    let slab_shift: u32 = kani::any();
+    kani::assume((16..=21).contains(&slab_shift)); // 64 KiB .. 2 MiB
+    let slab_bytes: usize = 1usize << slab_shift;
+
+    // Base case: fresh bitmap satisfies all invariants.
+    let fresh = SlabSlotBitmap::new(class, slab_bytes);
+    assert!(fresh.invariants_hold(slab_bytes));
+    assert!(fresh.is_empty_unpinned());
+    assert!(fresh.has_free());
+
+    // Inductive step: construct ANY reachable `SlabSlotBitmap` state satisfying `invariants_hold`.
+    let slots_total = fresh.slots_total;
+    let valid = valid_slot_mask(slots_total);
+    let free_mask: u32 = kani::any::<u32>() & valid;
+    let live_count = slots_total - (free_mask.count_ones() as u8);
+    let pin_count: u32 = kani::any();
+    let mut occupants = [SLAB_NONE_IDX; MAX_SLAB_SLOTS];
+    let mut i = 0usize;
+    while i < (slots_total as usize) {
+        if (free_mask & (1u32 << i)) == 0 {
+            let eid: u32 = kani::any();
+            kani::assume(eid != SLAB_NONE_IDX);
+            occupants[i] = eid;
+        }
+        i += 1;
+    }
+
+    let mut bm = SlabSlotBitmap {
+        class: class as u8,
+        slots_total,
+        free_mask,
+        live_count,
+        pin_count,
+        occupants,
+    };
+    assert!(bm.invariants_hold(slab_bytes));
+
+    let op: u8 = kani::any();
+    match op % 5 {
+        0 => {
+            // `alloc_slot`: returns an in-bounds, previously-free slot and increments `live_count`.
+            let eid: u32 = kani::any();
+            kani::assume(eid != SLAB_NONE_IDX);
+            let before_live = bm.live_count;
+            let had_free = bm.has_free();
+            match bm.alloc_slot(eid) {
+                Some(slot_idx) => {
+                    assert!(had_free);
+                    assert!(slot_idx < bm.slots_total);
+                    assert!(bm.slot_offset(slot_idx) + bm.slot_bytes() <= slab_bytes);
+                    assert!(bm.live_count == before_live + 1);
+                    assert!(bm.occupants[slot_idx as usize] == eid);
+                }
+                None => {
+                    assert!(!had_free);
+                    assert!(bm.live_count == before_live);
+                }
+            }
+        }
+        1 => {
+            // `free_slot` on an occupied slot restores the free bit and decrements `live_count`.
+            let slot_idx: u8 = kani::any();
+            kani::assume(slot_idx < bm.slots_total);
+            if (bm.free_mask & (1u32 << slot_idx)) == 0 {
+                let expected_eid = bm.occupants[slot_idx as usize];
+                let before_live = bm.live_count;
+                let prev = bm.free_slot(slot_idx);
+                assert!(prev == expected_eid);
+                assert!(bm.live_count == before_live - 1);
+                assert!((bm.free_mask & (1u32 << slot_idx)) != 0);
+            }
+        }
+        2 => {
+            // `pin`: increments pin_count without overflow.
+            if bm.pin_count < u32::MAX {
+                let before = bm.pin_count;
+                bm.pin();
+                assert!(bm.pin_count == before + 1);
+            }
+        }
+        3 => {
+            // `unpin`: decrements pin_count without underflow.
+            if bm.pin_count > 0 {
+                let before = bm.pin_count;
+                bm.unpin();
+                assert!(bm.pin_count == before - 1);
+            }
+        }
+        _ => {
+            // `reformat` when empty and unpinned switches cleanly to any size class.
+            let new_class: usize = kani::any();
+            kani::assume(new_class < NUM_SIZE_CLASSES);
+            if bm.is_empty_unpinned() {
+                bm.reformat(new_class, slab_bytes);
+                assert!(bm.class == new_class as u8);
+                assert!(bm.is_empty_unpinned());
+                assert!(bm.has_free());
+            }
+        }
+    }
+
+    assert!(bm.invariants_hold(slab_bytes));
+}

@@ -26,6 +26,7 @@ pub mod lz4;
 pub mod memtable;
 pub mod run;
 pub mod scan_stats;
+pub mod slab_cache;
 mod sum;
 pub mod version;
 
@@ -48,5 +49,9 @@ pub use keylog::{KeyLogCursor, KeyLogRoot, KeyLogWriter, MergedKeyRun, TOMBSTONE
 pub use run::{
     Block, EntryRef, Origin, Retire, RunCursor, RunHandle, RunOptions, RunProps, RunValue,
     RunWriter, Seek, Tree,
+};
+pub use slab_cache::{
+    DEFAULT_SLAB_CACHE_SHARDS, LruIndex, SizeClassSlabCache, SizeClassSlabStats, SlabCacheKey,
+    SlabEntryTag, SlabInsertSkip, SlabPin,
 };
 pub use version::{LEVELS, LevelEdit, Levels, Version, deep_fingerprint};

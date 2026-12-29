@@ -29,7 +29,7 @@ use super::{MemoryClass, MemoryManager};
 #[cfg(feature = "std")]
 mod std_alloc {
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as StdOrdering};
     use std::alloc::{GlobalAlloc, Layout, System};
 
     // ---------------------------------------------------------------------------
@@ -37,8 +37,8 @@ mod std_alloc {
     // ---------------------------------------------------------------------------
 
     /// A `GlobalAlloc` wrapper that delegates unchanged to `A` (default [`System`]), counting exact
-    /// live allocated bytes, a resettable peak watermark, and an optional one-shot hard cap
-    /// (`ADR-0028`, `ADR-0113`).
+    /// live allocated bytes, cumulative allocation count, a resettable peak watermark, and an
+    /// optional one-shot hard cap (`ADR-0028`, `ADR-0113`).
     ///
     /// Generic over `A: GlobalAlloc` so binaries can swap the backing allocator without changing
     /// accounting or telemetry. Uses `std::sync::atomic::AtomicUsize` directly (never `loom` atomics)
@@ -48,6 +48,7 @@ mod std_alloc {
         inner: A,
         live: AtomicUsize,
         peak: AtomicUsize,
+        alloc_count: AtomicU64,
         /// Encoded live byte ceiling: `0` means uncapped; `n > 0` means cap is `n - 1` bytes so
         /// `set_cap(Some(0))` enforces a real 0-byte ceiling.
         cap_plus_one: AtomicUsize,
@@ -75,6 +76,7 @@ mod std_alloc {
                 inner,
                 live: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
+                alloc_count: AtomicU64::new(0),
                 cap_plus_one: AtomicUsize::new(0),
             }
         }
@@ -118,6 +120,13 @@ mod std_alloc {
             self.live.load(StdOrdering::Relaxed)
         }
 
+        /// Cumulative number of heap allocations (`alloc` / `alloc_zeroed` / growing `realloc`).
+        #[inline]
+        #[must_use]
+        pub fn alloc_count(&self) -> u64 {
+            self.alloc_count.load(StdOrdering::Relaxed)
+        }
+
         /// Highest [`CountingAlloc::live`] observed since the last [`CountingAlloc::reset_peak`].
         #[inline]
         #[must_use]
@@ -133,6 +142,7 @@ mod std_alloc {
 
         #[inline]
         fn grew(&self, bytes: usize) {
+            self.alloc_count.fetch_add(1, StdOrdering::Relaxed);
             let now = self
                 .live
                 .fetch_add(bytes, StdOrdering::Relaxed)

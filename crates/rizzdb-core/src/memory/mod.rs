@@ -63,6 +63,7 @@ fn current_reclaim_thread_id() -> ReclaimThreadId {
 pub mod alloc;
 pub mod arbitrator;
 pub mod collections;
+pub mod slab_bitmap;
 pub use alloc::{AccountingAlloc, AccountingBuf, AccountingVec, TrackedBuf, TrackedVec};
 #[cfg(feature = "std")]
 pub use alloc::{
@@ -75,6 +76,10 @@ pub use arbitrator::{
 };
 #[cfg(feature = "std")]
 pub use arbitrator::{MemoryArbitrator, MonotonicNanosHook, PressureGuard, WorkSlab};
+pub use slab_bitmap::{
+    MAX_SLAB_SLOTS, NUM_SIZE_CLASSES, SIZE_CLASS_BYTES, SLAB_NONE_IDX, SlabSlotBitmap,
+    size_class_for, valid_slot_mask,
+};
 
 /// Pure capacity-doubling and byte-delta calculation for [`TrackedVec`] growth (`ADR-0113`).
 ///

@@ -37,6 +37,9 @@ use rizzdb_log::files::FileId;
 use crate::group::CheckedChunk;
 use crate::memtable::sync::{AtomicU64, Mutex, MutexGuard, Ordering, lock};
 use crate::run::Block;
+use crate::slab_cache::{
+    LruIndex, SizeClassSlabCache, SlabCacheKey, SlabEntryTag, SlabInsertSkip, SlabPin,
+};
 
 /// Shards of a cache.
 pub const SHARDS: usize = 16;
@@ -95,184 +98,114 @@ impl Entry {
     }
 }
 
-const NONE: usize = usize::MAX;
-
-struct Node {
-    key: Key,
-    entry: Entry,
-    charged: u64,
-    prev: usize,
-    next: usize,
-}
-
-/// Per-shard O(1) LRU cache: hash map to slot index + intrusive index-based doubly-linked list
-/// (`head` = LRU, `tail` = MRU), inspired by SQLite `pcache1.c` and RocksDB `lru_cache.cc`.
-// mem-bounded: accounted via Meter, MemoryGuard, MemorySlot, or explicit pool/cap
+/// Per-shard wrapper over the shared O(1) intrusive [`LruIndex`] tracking metadata subtotals
+/// (`ADR-0122`).
+#[derive(Default)]
 struct Shard {
-    map: rizzdb_core::FxMap<Key, usize>,
-    nodes: Vec<Option<Node>>,
-    free: Vec<usize>,
-    head: usize,
-    tail: usize,
-    bytes: u64,
+    lru: LruIndex<Key, Entry>,
     meta_bytes: u64,
     meta_entries: u64,
 }
 
-impl Default for Shard {
-    fn default() -> Self {
-        Self {
-            map: rizzdb_core::FxMap::new(),
-            nodes: Vec::new(),
-            free: Vec::new(),
-            head: NONE,
-            tail: NONE,
-            bytes: 0,
-            meta_bytes: 0,
-            meta_entries: 0,
-        }
-    }
-}
-
 impl Shard {
     #[inline]
-    fn unlink(&mut self, idx: usize) {
-        let (prev, next) = {
-            let n = self.nodes[idx].as_ref().expect("valid node index");
-            (n.prev, n.next)
-        };
-        if prev != NONE {
-            self.nodes[prev].as_mut().expect("valid prev").next = next;
-        } else {
-            self.head = next;
-        }
-        if next != NONE {
-            self.nodes[next].as_mut().expect("valid next").prev = prev;
-        } else {
-            self.tail = prev;
-        }
-        let n = self.nodes[idx].as_mut().expect("valid node index");
-        n.prev = NONE;
-        n.next = NONE;
+    fn bytes(&self) -> u64 {
+        self.lru.bytes()
     }
 
     #[inline]
-    fn push_tail(&mut self, idx: usize) {
-        let old_tail = self.tail;
-        {
-            let n = self.nodes[idx].as_mut().expect("valid node index");
-            n.prev = old_tail;
-            n.next = NONE;
-        }
-        if old_tail != NONE {
-            self.nodes[old_tail].as_mut().expect("valid tail").next = idx;
-        } else {
-            self.head = idx;
-        }
-        self.tail = idx;
+    fn len(&self) -> usize {
+        self.lru.len()
     }
 
     /// Makes `key` the most recently used and reconciles its charge (it may have grown).
     fn touch(&mut self, key: Key) -> Option<Entry> {
-        let &idx = self.map.get(&key)?;
-        if idx != self.tail {
-            self.unlink(idx);
-            self.push_tail(idx);
-        }
-        let node = self.nodes[idx].as_mut().expect("mapped node exists");
-        let now = node.entry.charge();
-        debug_assert!(now >= node.charged, "a block's charge never shrinks");
-        let delta = now - node.charged;
-        self.bytes += delta;
-        if node.entry.is_meta() {
-            self.meta_bytes += delta;
-        }
-        node.charged = now;
-        Some(node.entry.clone())
+        let mut meta_delta = 0u64;
+        let found = self.lru.touch_with(&key, |entry, old_charged| {
+            let now = entry.charge();
+            debug_assert!(now >= old_charged, "a block's charge never shrinks");
+            if entry.is_meta() {
+                meta_delta = now - old_charged;
+            }
+            (now, entry.clone())
+        });
+        self.meta_bytes += meta_delta;
+        found
     }
 
     fn peek(&self, key: &Key) -> Option<Entry> {
-        let &idx = self.map.get(key)?;
-        self.nodes[idx].as_ref().map(|n| n.entry.clone())
+        self.lru.peek(key).cloned()
+    }
+
+    fn reconcile_tail(&mut self) {
+        if let Some(meta_delta) = self.lru.reconcile_tail(|entry, old_charged| {
+            let now = entry.charge();
+            debug_assert!(now >= old_charged, "a block's charge never shrinks");
+            let delta = if entry.is_meta() {
+                now - old_charged
+            } else {
+                0
+            };
+            (now, delta)
+        }) {
+            self.meta_bytes += meta_delta;
+        }
     }
 
     fn insert(&mut self, key: Key, entry: Entry, charged: u64) -> Option<Entry> {
-        let replaced = self.remove(&key);
         let is_meta = entry.is_meta();
-        let node = Node {
-            key,
-            entry,
-            charged,
-            prev: NONE,
-            next: NONE,
-        };
-        let idx = if let Some(slot) = self.free.pop() {
-            self.nodes[slot] = Some(node);
-            slot
-        } else {
-            let slot = self.nodes.len();
-            self.nodes.push(Some(node));
-            slot
-        };
-        self.push_tail(idx);
-        self.map.insert(key, idx);
-        self.bytes += charged;
+        let replaced = self.lru.insert(key, entry, charged);
+        if let Some((ref old, old_c)) = replaced
+            && old.is_meta()
+        {
+            self.meta_bytes -= old_c;
+            self.meta_entries -= 1;
+        }
         if is_meta {
             self.meta_bytes += charged;
             self.meta_entries += 1;
         }
-        replaced
+        replaced.map(|(old, _)| old)
     }
 
     fn remove(&mut self, key: &Key) -> Option<Entry> {
-        let idx = self.map.remove(key)?;
-        self.unlink(idx);
-        let node = self.nodes[idx].take().expect("mapped node exists");
-        self.free.push(idx);
-        self.bytes -= node.charged;
-        if node.entry.is_meta() {
-            self.meta_bytes -= node.charged;
+        let (entry, charged) = self.lru.remove(key)?;
+        if entry.is_meta() {
+            self.meta_bytes -= charged;
             self.meta_entries -= 1;
         }
-        Some(node.entry)
+        Some(entry)
     }
 
     /// Removes every entry belonging to `file` from this shard and returns them for dropping
     /// outside the shard lock.
     fn remove_file(&mut self, file: FileId) -> Vec<Entry> {
-        let keys: Vec<Key> = self.map.keys().copied().filter(|k| k.0 == file).collect();
-        let mut removed = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(entry) = self.remove(&key) {
-                removed.push(entry);
+        let removed = self.lru.remove_where(|k| k.0 == file);
+        let mut out = Vec::with_capacity(removed.len());
+        for (entry, charged) in removed {
+            if entry.is_meta() {
+                self.meta_bytes -= charged;
+                self.meta_entries -= 1;
             }
+            out.push(entry);
         }
-        removed
+        out
     }
 
     /// Evicts least recently used blocks until the shard is within `capacity` (the most
     /// recently used last: a block grown past the capacity on its own goes too; its readers
     /// keep it). Returns the evicted blocks, to drop after the lock is released.
     fn evict_to(&mut self, capacity: u64) -> Vec<Entry> {
-        if self.bytes <= capacity {
-            return Vec::new();
-        }
-        let mut evicted = Vec::new();
-        while self.bytes > capacity {
-            let lru = self.head;
-            debug_assert_ne!(lru, NONE, "over capacity, so not empty");
-            self.unlink(lru);
-            let node = self.nodes[lru].take().expect("head node exists");
-            self.map.remove(&node.key);
-            self.free.push(lru);
-            self.bytes -= node.charged;
-            if node.entry.is_meta() {
-                self.meta_bytes -= node.charged;
+        let evicted = self.lru.evict_to(capacity);
+        let mut out = Vec::with_capacity(evicted.len());
+        for (entry, charged) in evicted {
+            if entry.is_meta() {
+                self.meta_bytes -= charged;
                 self.meta_entries -= 1;
             }
-            evicted.push(node.entry);
+            out.push(entry);
         }
-        evicted
+        out
     }
 }
 
@@ -323,9 +256,10 @@ pub struct CacheStats {
 }
 
 /// A sharded LRU cache of decoded data blocks, column chunks, segment blocks, and run metadata
-/// with byte charges.
+/// with byte charges, paired with a physical-slab [`SizeClassSlabCache`] (`ADR-0122`).
 pub struct BlockCache {
     shards: Box<[Mutex<Shard>]>,
+    slab_cache: Arc<SizeClassSlabCache>,
     configured_shard_capacity: u64,
     effective_shard_capacity: AtomicU64,
     hits: AtomicU64,
@@ -373,17 +307,55 @@ impl BlockCache {
         Self::with_shards(capacity, SHARDS, memory_slot)
     }
 
+    /// A cache of `capacity` charged bytes backed by the engine's shared
+    /// [`rizzdb_core::MemoryArbitrator`] (`ADR-0121`, `ADR-0122`).
+    pub fn with_arbitrator(
+        capacity: u64,
+        arbitrator: Arc<rizzdb_core::MemoryArbitrator>,
+        memory_slot: rizzdb_core::MemorySlot,
+    ) -> Self {
+        Self::with_shards_and_arbitrator(capacity, SHARDS, arbitrator, memory_slot)
+    }
+
     /// A cache with `shards` shards (tests use one, for a deterministic LRU order).
     ///
     /// # Panics
     ///
     /// Panics if `shards` is 0.
     pub fn with_shards(capacity: u64, shards: usize, memory_slot: rizzdb_core::MemorySlot) -> Self {
+        let arb_budget = if capacity == 0 { u64::MAX } else { capacity };
+        let arbitrator = rizzdb_core::MemoryArbitrator::new(
+            arb_budget,
+            rizzdb_core::DEFAULT_SLAB_BYTES,
+            rizzdb_core::default_work_reserve(arb_budget),
+        );
+        Self::with_shards_and_arbitrator(capacity, shards, arbitrator, memory_slot)
+    }
+
+    /// A cache with explicit `shards` count backed by `arbitrator` (`ADR-0122`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shards` is 0.
+    pub fn with_shards_and_arbitrator(
+        capacity: u64,
+        shards: usize,
+        arbitrator: Arc<rizzdb_core::MemoryArbitrator>,
+        memory_slot: rizzdb_core::MemorySlot,
+    ) -> Self {
         assert!(shards > 0, "a cache has a shard");
         let shard_capacity = capacity / shards as u64;
+        let slab_shards = if shards.is_power_of_two() {
+            shards
+        } else {
+            SHARDS
+        };
+        let slab_cache = Arc::new(SizeClassSlabCache::with_shards(arbitrator, slab_shards));
+        slab_cache.set_effective_capacity(capacity);
         Self {
             // lock: leaf (sharded BlockCache)
             shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
+            slab_cache,
             configured_shard_capacity: shard_capacity,
             effective_shard_capacity: AtomicU64::new(shard_capacity),
             hits: AtomicU64::new(0),
@@ -406,6 +378,44 @@ impl BlockCache {
         }
     }
 
+    /// Embedded physical-slab [`SizeClassSlabCache`] backed by [`rizzdb_core::MemoryArbitrator`]
+    /// (`ADR-0122`).
+    #[inline]
+    #[must_use]
+    pub fn slab_cache(&self) -> &Arc<SizeClassSlabCache> {
+        &self.slab_cache
+    }
+
+    /// Inserts a raw encoded payload into the physical-slab [`SizeClassSlabCache`] under
+    /// `(file, offset, part)`.
+    pub fn insert_raw(
+        &self,
+        file: FileId,
+        offset: u64,
+        part: u32,
+        tag: SlabEntryTag,
+        payload: &[u8],
+    ) -> std::result::Result<(), SlabInsertSkip> {
+        self.check_allowed();
+        self.slab_cache
+            .insert(SlabCacheKey::for_file(file, offset, part), tag, payload)
+    }
+
+    /// Returns an owned zero-copy [`SlabPin`] for a raw payload cached under `(file, offset, part)`
+    /// readable outside shard locks (`ADR-0122`).
+    pub fn get_raw(&self, file: FileId, offset: u64, part: u32) -> Option<SlabPin> {
+        self.check_allowed();
+        self.slab_cache
+            .get_pinned(SlabCacheKey::for_file(file, offset, part))
+    }
+
+    /// Scan-resistant lookup returning an owned zero-copy [`SlabPin`] without LRU promotion.
+    pub fn peek_raw(&self, file: FileId, offset: u64, part: u32) -> Option<SlabPin> {
+        self.check_allowed();
+        self.slab_cache
+            .peek_pinned(SlabCacheKey::for_file(file, offset, part))
+    }
+
     /// O(1) live charged bytes currently held across all shards.
     #[must_use]
     pub fn used_bytes(&self) -> u64 {
@@ -418,12 +428,14 @@ impl BlockCache {
             return;
         }
         if after > before {
-            self.used_bytes.fetch_add(after - before, Ordering::Relaxed);
+            let delta = after - before;
+            self.used_bytes.fetch_add(delta, Ordering::Relaxed);
+            self.memory_slot.add(delta);
         } else {
-            self.used_bytes.fetch_sub(before - after, Ordering::Relaxed);
+            let delta = before - after;
+            self.used_bytes.fetch_sub(delta, Ordering::Relaxed);
+            self.memory_slot.sub(delta);
         }
-        self.memory_slot
-            .set(self.used_bytes.load(Ordering::Relaxed));
     }
 
     /// Sets the check run (debug builds) at every lookup and insert: `forbidden()` must be
@@ -553,15 +565,15 @@ impl BlockCache {
         self.check_allowed();
         let (found, evicted) = {
             let mut s = self.shard(&key);
-            let before = s.bytes;
+            let before = s.bytes();
             let shard_cap = self.shard_capacity();
             let found = s.touch(key);
-            let evicted = if s.bytes > shard_cap {
+            let evicted = if s.bytes() > shard_cap {
                 s.evict_to(shard_cap)
             } else {
                 Vec::new()
             };
-            self.adjust_used_bytes(before, s.bytes);
+            self.adjust_used_bytes(before, s.bytes());
             (found, evicted)
         };
         if is_meta {
@@ -675,31 +687,17 @@ impl BlockCache {
         let replaced;
         {
             let mut s = self.shard(&key);
-            let before = s.bytes;
+            let before = s.bytes();
             let shard_cap = self.shard_capacity();
             if c > shard_cap {
                 return;
             }
             // Reconcile the most recently cached block's charge in O(1): sequential scans decode
             // lazy rows after `insert` without re-touching the block via `get`.
-            let tail_idx = s.tail;
-            if tail_idx != NONE {
-                let (delta, tail_is_meta) = {
-                    let tail = s.nodes[tail_idx].as_mut().expect("valid tail");
-                    let now = tail.entry.charge();
-                    debug_assert!(now >= tail.charged, "a block's charge never shrinks");
-                    let d = now - tail.charged;
-                    tail.charged = now;
-                    (d, tail.entry.is_meta())
-                };
-                s.bytes += delta;
-                if tail_is_meta {
-                    s.meta_bytes += delta;
-                }
-            }
+            s.reconcile_tail();
             replaced = s.insert(key, entry, c);
             evicted = s.evict_to(shard_cap);
-            self.adjust_used_bytes(before, s.bytes);
+            self.adjust_used_bytes(before, s.bytes());
         }
         if is_meta {
             self.meta_inserts.fetch_add(1, Ordering::Relaxed);
@@ -722,35 +720,40 @@ impl BlockCache {
             // Dropped after the shard lock is released.
             let removed = {
                 let mut s = self.shard(&key);
-                let before = s.bytes;
+                let before = s.bytes();
                 let removed = s.remove(&key);
-                self.adjust_used_bytes(before, s.bytes);
+                self.adjust_used_bytes(before, s.bytes());
                 removed
             };
             drop(removed);
+            let _ = self
+                .slab_cache
+                .remove(SlabCacheKey::for_file(file, offset, part));
         }
     }
 
-    /// Evicts every cached entry (data blocks, chunks, custom segments, and run metadata)
-    /// belonging to `file` across all shards, in memory with zero disk I/O (ADR-0014).
+    /// Evicts every cached entry (data blocks, chunks, custom segments, run metadata, and raw
+    /// physical-slab payloads) belonging to `file` across all shards, in memory with zero disk I/O
+    /// (ADR-0014, ADR-0122).
     pub fn evict_all_of_file(&self, file: FileId) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
         for shard in &self.shards {
             let removed = {
                 let mut s = lock(shard);
-                let before = s.bytes;
+                let before = s.bytes();
                 let removed = s.remove_file(file);
-                self.adjust_used_bytes(before, s.bytes);
+                self.adjust_used_bytes(before, s.bytes());
                 removed
             };
             drop(removed);
         }
+        let _ = self.slab_cache.evict_file(file);
     }
 
     /// Dynamically adjusts the cache's effective byte capacity (clamped to
     /// [`Self::configured_capacity`]), immediately evicting least-recently-used blocks across all
-    /// shards when the effective capacity shrinks (ADR-0014). Must be called outside the commit
-    /// section.
+    /// shards and shrinking the embedded [`SizeClassSlabCache`] when the effective capacity shrinks
+    /// (`ADR-0014`, `ADR-0122`). Must be called outside the commit section.
     pub fn set_effective_capacity(&self, capacity: u64) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
         let target_shard =
@@ -759,6 +762,8 @@ impl BlockCache {
             return;
         }
         self.check_allowed();
+        self.slab_cache
+            .set_effective_capacity(capacity.min(self.configured_capacity()));
         let prev = self
             .effective_shard_capacity
             .swap(target_shard, Ordering::AcqRel);
@@ -766,14 +771,14 @@ impl BlockCache {
             for shard in &self.shards {
                 let evicted = {
                     let mut s = lock(shard);
-                    let before = s.bytes;
+                    let before = s.bytes();
                     let cap = self.shard_capacity();
-                    let evicted = if s.bytes > cap {
+                    let evicted = if s.bytes() > cap {
                         s.evict_to(cap)
                     } else {
                         Vec::new()
                     };
-                    self.adjust_used_bytes(before, s.bytes);
+                    self.adjust_used_bytes(before, s.bytes());
                     evicted
                 };
                 if !evicted.is_empty() {
@@ -790,10 +795,10 @@ impl BlockCache {
         let (mut bytes, mut blocks, mut meta_bytes, mut meta_entries) = (0, 0, 0, 0);
         for s in &self.shards {
             let s = lock(s);
-            bytes += s.bytes;
+            bytes += s.bytes();
             meta_bytes += s.meta_bytes;
             meta_entries += s.meta_entries;
-            blocks += (s.map.len() as u64).saturating_sub(s.meta_entries);
+            blocks += (s.len() as u64).saturating_sub(s.meta_entries);
         }
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),

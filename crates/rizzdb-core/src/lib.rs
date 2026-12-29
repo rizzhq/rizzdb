@@ -180,10 +180,11 @@ pub use like::{LikePattern, LikeToken, TextFilter};
 pub use lock::{LockMode, LockOutcome, LockWait};
 pub use memory::{
     AccountingAlloc, AccountingBuf, AccountingVec, ArbitratorAccounting, ArbitratorSnapshot,
-    ConsumerGuard, DEFAULT_RELEASE_DELAY_NANOS, DEFAULT_SLAB_BYTES, HysteresisState, MemoryClass,
-    MemoryGuard, MemoryManager, MemoryShares, MemorySlot, MemorySnapshot, OutOfMemory, Slab,
-    SlabOwner, SlabSlice, TrackedArc, TrackedBuf, TrackedHashMap, TrackedHashSet, TrackedString,
-    TrackedVec, default_cache_ceiling, default_work_reserve,
+    ConsumerGuard, DEFAULT_RELEASE_DELAY_NANOS, DEFAULT_SLAB_BYTES, HysteresisState,
+    MAX_SLAB_SLOTS, MemoryClass, MemoryGuard, MemoryManager, MemoryShares, MemorySlot,
+    MemorySnapshot, NUM_SIZE_CLASSES, OutOfMemory, SIZE_CLASS_BYTES, SLAB_NONE_IDX, Slab,
+    SlabOwner, SlabSlice, SlabSlotBitmap, TrackedArc, TrackedBuf, TrackedHashMap, TrackedHashSet,
+    TrackedString, TrackedVec, default_cache_ceiling, default_work_reserve, size_class_for,
 };
 #[cfg(feature = "std")]
 pub use memory::{

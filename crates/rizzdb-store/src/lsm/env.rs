@@ -138,8 +138,9 @@ impl LsmEnv {
             .effective_row_cache_bytes()
             .min(max_cache_bytes / 2);
         let write_buffer_bytes = config.lsm.write_buffer_bytes().min(shares.write_buffer);
-        let cache = BlockCache::new(
+        let cache = BlockCache::with_arbitrator(
             max_cache_bytes.saturating_sub(max_row_cache_bytes),
+            std::sync::Arc::clone(memory.arbitrator()),
             memory.slot(rizzdb_core::MemoryClass::Cache),
         )
         .with_guard(rizzdb_sync::locks::in_commit_section);
