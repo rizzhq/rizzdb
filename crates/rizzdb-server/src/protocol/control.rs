@@ -26,6 +26,7 @@ fn parse_deallocate_command(clean: &str) -> Result<ControlCommand> {
     let after_kw = clean.get("DEALLOCATE".len()..).unwrap_or("").trim_start();
     if after_kw.is_empty() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "syntax error at end of DEALLOCATE".to_owned(),
         });
     }
@@ -42,6 +43,7 @@ fn parse_deallocate_command(clean: &str) -> Result<ControlCommand> {
     };
     if target.is_empty() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "syntax error at end of DEALLOCATE".to_owned(),
         });
     }
@@ -71,6 +73,7 @@ fn parse_deallocate_command(clean: &str) -> Result<ControlCommand> {
         }
         if !closed || !target[i..].trim().is_empty() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("invalid DEALLOCATE statement name {target:?}"),
             });
         }
@@ -78,6 +81,7 @@ fn parse_deallocate_command(clean: &str) -> Result<ControlCommand> {
     }
     if target.split_whitespace().count() != 1 {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid DEALLOCATE statement name {target:?}"),
         });
     }
@@ -126,6 +130,7 @@ pub(super) fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>
     };
     if trimmed.len() > max_len {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("control command exceeds maximum length ({max_len} bytes)"),
         });
     }
@@ -172,6 +177,7 @@ pub(super) fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>
         "VERIFY" => match words.as_slice() {
             ["VERIFY"] | ["VERIFY", "DATABASE"] => Ok(Some(ControlCommand::Verify)),
             _ => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "syntax: VERIFY [DATABASE]".to_owned(),
             }),
         },
@@ -251,6 +257,7 @@ fn parse_savepoint_ident(raw: &str, ctx: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("expected savepoint name in {ctx}"),
         });
     }
@@ -273,16 +280,19 @@ fn parse_savepoint_ident(raw: &str, ctx: &str) -> Result<String> {
         }
         if !closed {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("unterminated quoted savepoint name in {ctx}"),
             });
         }
         if chars.peek().is_some() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("unexpected trailing tokens in {ctx}: {trimmed:?}"),
             });
         }
         if unescaped.is_empty() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("savepoint name cannot be empty in {ctx}"),
             });
         }
@@ -297,6 +307,7 @@ fn parse_savepoint_ident(raw: &str, ctx: &str) -> Result<String> {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
     if !valid_unquoted {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid savepoint name in {ctx}: {trimmed:?}"),
         });
     }
@@ -305,6 +316,7 @@ fn parse_savepoint_ident(raw: &str, ctx: &str) -> Result<String> {
 
 fn parse_savepoint_command(raw: &str) -> Result<ControlCommand> {
     let rest = strip_leading_keyword(raw, "SAVEPOINT").ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: format!("invalid SAVEPOINT statement: {raw}"),
     })?;
     Ok(ControlCommand::Savepoint(parse_savepoint_ident(
@@ -315,6 +327,7 @@ fn parse_savepoint_command(raw: &str) -> Result<ControlCommand> {
 
 fn parse_release_command(raw: &str) -> Result<ControlCommand> {
     let mut rest = strip_leading_keyword(raw, "RELEASE").ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: format!("invalid RELEASE statement: {raw}"),
     })?;
     if let Some(after) = strip_leading_keyword(rest, "SAVEPOINT") {
@@ -338,6 +351,7 @@ fn parse_rollback_command(words: &[&str], raw: &str) -> Result<ControlCommand> {
             }
             let mut rest =
                 strip_leading_keyword(rest, "TO").ok_or_else(|| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!("invalid ROLLBACK TO SAVEPOINT statement: {raw}"),
                 })?;
             if let Some(after) = strip_leading_keyword(rest, "SAVEPOINT") {
@@ -385,6 +399,7 @@ fn parse_backup_dest(stmt: &str) -> Result<String> {
     let rest = upper
         .strip_prefix("BACKUP")
         .ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "expected BACKUP".to_owned(),
         })?;
     let trimmed_offset = stmt.len() - rest.trim_start().len();
@@ -406,6 +421,7 @@ fn parse_backup_dest(stmt: &str) -> Result<String> {
             .is_some_and(|b| b.is_ascii_whitespace()))
     {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "syntax: BACKUP [DATABASE] TO '<directory>'".to_owned(),
         });
     }
@@ -414,12 +430,14 @@ fn parse_backup_dest(stmt: &str) -> Result<String> {
         let inner = path_tok[1..path_tok.len() - 1].replace("''", "'");
         if inner.is_empty() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "BACKUP destination path cannot be empty".to_owned(),
             });
         }
         Ok(inner)
     } else {
         Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "BACKUP destination must be a single-quoted path literal".to_owned(),
         })
     }
@@ -639,6 +657,7 @@ pub(super) fn execute_control(
             DiscardKind::All => {
                 if state.in_transaction() || in_multi_simple {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
                         message: "DISCARD ALL cannot run inside a transaction block".to_owned(),
                     });
                 }
@@ -671,6 +690,7 @@ pub(super) fn execute_control(
         ControlCommand::Backup(dest) => {
             if state.in_transaction() || in_multi_simple {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
                     message: "BACKUP cannot run inside a transaction block".to_owned(),
                 });
             }
@@ -723,6 +743,7 @@ pub(super) fn execute_control(
             check_maintenance_allowed(state.allow_maintenance)?;
             if state.in_transaction() || in_multi_simple {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
                     message: "VERIFY cannot run inside a transaction block".to_owned(),
                 });
             }

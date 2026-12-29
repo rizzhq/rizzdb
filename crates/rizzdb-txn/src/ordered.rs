@@ -331,6 +331,7 @@ impl crate::Txn<'_> {
                     crate::table::Fetched::Columns(b) => b,
                     crate::table::Fetched::Rows(_) => {
                         return Err(rizzdb_core::Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: "a column projection read rows".to_owned(),
                         });
                     }

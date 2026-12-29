@@ -474,6 +474,7 @@ impl Aggregate {
                 let n = Value::Int64(i64::try_from(n).unwrap_or(i64::MAX));
                 for c in &mut cols {
                     c.try_push(&n).map_err(|e| Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: e.to_string(),
                     })?;
                 }
@@ -567,6 +568,7 @@ impl Aggregate {
             let v = end.read(storage)?;
             let mut c = Column::with_capacity(*ty, 1);
             c.try_push(&v).map_err(|e| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: e.to_string(),
             })?;
             cols.push(c);
@@ -633,11 +635,13 @@ impl Aggregate {
                 .collect();
             for (val, cnt) in chunk {
                 cols[0].try_push(val).map_err(|e| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: e.to_string(),
                 })?;
                 let n = Value::Int64(i64::try_from(*cnt).unwrap_or(i64::MAX));
                 for c in &mut cols[1..] {
                     c.try_push(&n).map_err(|e| Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: e.to_string(),
                     })?;
                 }
@@ -708,6 +712,7 @@ impl Aggregate {
             .collect();
         for (c, v) in cols.iter_mut().zip(&vals) {
             c.try_push(v).map_err(|e| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: e.to_string(),
             })?;
         }
@@ -891,6 +896,7 @@ impl Aggregate {
                 let key: Vec<Value> = cols[..self.groups].iter().map(|c| c.get(i)).collect();
                 if key.iter().any(|v| matches!(v, Value::Json(_))) {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "GROUP BY on Json".into(),
                     });
                 }
@@ -1064,6 +1070,7 @@ impl Aggregate {
                     .any(|v| matches!(v, Value::Json(_)))
                 {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "GROUP BY on Json".into(),
                     });
                 }

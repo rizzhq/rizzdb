@@ -51,6 +51,7 @@ pub(crate) fn parse_copy_command(raw: &str) -> Result<CopySpec> {
     p.skip_ws();
     if !p.is_eof() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("unexpected trailing tokens in COPY: {:?}", p.rest()),
         });
     }
@@ -76,6 +77,7 @@ fn parse_parenthesized_ident_list(p: &mut CopySqlParser<'_>, ctx: &str) -> Resul
             }
             _ => {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!("expected ',' or ')' in {ctx} list"),
                 });
             }
@@ -83,6 +85,7 @@ fn parse_parenthesized_ident_list(p: &mut CopySqlParser<'_>, ctx: &str) -> Resul
     }
     if cols.is_empty() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("{ctx} column list cannot be empty"),
         });
     }
@@ -116,6 +119,7 @@ fn parse_copy_direction(p: &mut CopySqlParser<'_>, source: &CopySource) -> Resul
     if dir.eq_ignore_ascii_case("FROM") {
         if matches!(source, CopySource::Query(_)) {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "COPY (query) FROM is not supported; use COPY (query) TO STDOUT"
                     .to_owned(),
             });
@@ -161,6 +165,7 @@ fn parse_copy_direction(p: &mut CopySqlParser<'_>, source: &CopySource) -> Resul
         Ok(CopyDirection::ToStdout)
     } else {
         Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("expected FROM or TO in COPY statement, got {dir:?}"),
         })
     }
@@ -219,6 +224,7 @@ fn parse_parenthesized_options(p: &mut CopySqlParser<'_>, opts: &mut CopyOptions
                     )?);
                 } else {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "COPY FORCE_QUOTE expects '*' or '(col, ...)'".to_owned(),
                     });
                 }
@@ -239,6 +245,7 @@ fn parse_parenthesized_options(p: &mut CopySqlParser<'_>, opts: &mut CopyOptions
             }
             _ => {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "expected ',' or ')' in COPY option list".to_owned(),
                 });
             }
@@ -324,17 +331,20 @@ fn finalize_copy_spec(
 ) -> Result<CopySpec> {
     if opts.format == CopyFormat::Text && (opts.quote.is_some() || opts.escape.is_some()) {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "COPY QUOTE and ESCAPE options require FORMAT csv".to_owned(),
         });
     }
     if opts.force_quote != CopyForceQuote::None {
         if opts.format != CopyFormat::Csv {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "COPY FORCE_QUOTE requires FORMAT csv".to_owned(),
             });
         }
         if direction != CopyDirection::ToStdout {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "COPY FORCE_QUOTE is only supported in COPY TO mode".to_owned(),
             });
         }
@@ -352,11 +362,13 @@ fn finalize_copy_spec(
     let escape = opts.escape.unwrap_or(quote);
     if opts.format == CopyFormat::Csv && delimiter == quote {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "COPY DELIMITER cannot be the same as QUOTE".to_owned(),
         });
     }
     if opts.format == CopyFormat::Text && delimiter == b'\\' {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "COPY DELIMITER cannot be '\\' in text format".to_owned(),
         });
     }
@@ -385,6 +397,7 @@ fn parse_format_value(v: &str) -> Result<CopyFormat> {
         })
     } else {
         Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("unknown COPY format {v:?}"),
         })
     }
@@ -395,6 +408,7 @@ fn parse_bool_option(name: &str, v: &str) -> Result<bool> {
         "true" | "on" | "1" | "t" | "yes" | "y" => Ok(true),
         "false" | "off" | "0" | "f" | "no" | "n" => Ok(false),
         _ => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("COPY {name} requires a boolean value, got {v:?}"),
         }),
     }
@@ -404,11 +418,13 @@ fn parse_single_ascii_byte(name: &str, s: &str, forbid_cr_lf: bool) -> Result<u8
     let bytes = s.as_bytes();
     if bytes.len() != 1 || !bytes[0].is_ascii() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("COPY {name} must be a single one-byte ASCII character"),
         });
     }
     if forbid_cr_lf && matches!(bytes[0], b'\r' | b'\n') {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("COPY {name} cannot be newline or carriage return"),
         });
     }
@@ -478,6 +494,7 @@ impl<'a> CopySqlParser<'a> {
             Ok(())
         } else {
             Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("expected keyword {kw} in COPY statement"),
             })
         }
@@ -495,6 +512,7 @@ impl<'a> CopySqlParser<'a> {
         }
         if self.pos == start {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("unexpected token in COPY near {:?}", self.rest()),
             });
         }
@@ -515,6 +533,7 @@ impl<'a> CopySqlParser<'a> {
                     } else {
                         if out.is_empty() {
                             return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::Syntax,
                                 message: "zero-length delimited identifier in COPY".to_owned(),
                             });
                         }
@@ -527,6 +546,7 @@ impl<'a> CopySqlParser<'a> {
                 }
             }
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "unterminated quoted identifier in COPY".to_owned(),
             });
         }
@@ -545,6 +565,7 @@ impl<'a> CopySqlParser<'a> {
         };
         if self.peek() != Some(b'\'') {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "expected single-quoted string in COPY near {:?}",
                     self.rest()
@@ -566,6 +587,7 @@ impl<'a> CopySqlParser<'a> {
                 self.pos += 1;
                 let Some(ch) = self.src[self.pos..].chars().next() else {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "unterminated escape in COPY string literal".to_owned(),
                     });
                 };
@@ -585,6 +607,7 @@ impl<'a> CopySqlParser<'a> {
             }
         }
         Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "unterminated string literal in COPY".to_owned(),
         })
     }

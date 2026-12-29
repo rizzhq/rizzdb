@@ -34,11 +34,11 @@ pub(crate) fn handle_copy_from_stdin(
     statement_timeout: Option<Duration>,
     cancel_flag: &AtomicBool,
     statement: &Arc<rizzdb_query::Statement>,
-) -> Result<()> {
+) -> std::result::Result<(), super::CopyError> {
     if let Some(tx) = txn.as_ref()
         && tx.kind() == rizzdb_txn::TxnKind::ReadOnly
     {
-        return Err(Error::ReadOnlyTransaction);
+        return Err(Error::ReadOnlyTransaction.into());
     }
     let _entered = txn
         .as_ref()
@@ -73,7 +73,7 @@ fn handle_copy_from_stdin_inner(
     statement_timeout: Option<Duration>,
     cancel_flag: &AtomicBool,
     statement: &Arc<rizzdb_query::Statement>,
-) -> Result<()> {
+) -> std::result::Result<(), super::CopyError> {
     let target = resolve_copy_target(engine, txn.as_ref(), spec, statement)?;
     let deadline = statement_timeout.map(|d| Instant::now() + d);
 
@@ -225,11 +225,13 @@ fn handle_copy_from_stdin_inner(
                     let check_cancel = || -> Result<()> {
                         if shutdown.load(Ordering::Acquire) {
                             return Err(Error::QueryCancelled {
+                                kind: rizzdb_core::CancelKind::Shutdown,
                                 reason: "server shutting down".to_owned(),
                             });
                         }
                         if cancel_flag.load(Ordering::Acquire) {
                             return Err(Error::QueryCancelled {
+                                kind: rizzdb_core::CancelKind::UserRequest,
                                 reason: "canceling statement due to user request".to_owned(),
                             });
                         }
@@ -237,6 +239,7 @@ fn handle_copy_from_stdin_inner(
                             && Instant::now() >= dl
                         {
                             return Err(Error::QueryCancelled {
+                                kind: rizzdb_core::CancelKind::StatementTimeout,
                                 reason: "canceling statement due to statement timeout".to_owned(),
                             });
                         }
@@ -289,21 +292,17 @@ fn handle_copy_from_stdin_inner(
     // Keep the PostgreSQL v3.0 connection synchronized by releasing parser buffers and draining
     // any remaining CopyData frames until CopyDone ('c') or CopyFail ('f') before ErrorResponse.
     // If the wire stream could not be cleanly synchronized (timeout, cancellation, framing error),
-    // return a connection-fatal `copy_desync` I/O error so the caller closes the socket.
+    // return a typed connection-fatal `CopyError::Desync` carrying the original error (`ADR-0125`).
     if let Err(err) = result {
         if !wire_iter.drain_until_done() {
-            let code = crate::wire::sqlstate(&err);
-            return Err(crate::io_err(
-                "copy_desync",
-                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("[{code}] {err}")),
-            ));
+            return Err(super::CopyError::Desync(Box::new(err)));
         }
-        return Err(err);
+        return Err(super::CopyError::Engine(err));
     }
 
     let count = result?;
     write_command_complete(stream, &format!("COPY {count}"))
-        .map_err(|e| crate::io_err("pgwire_write", e))
+        .map_err(|e| super::CopyError::Engine(crate::io_err("pgwire_write", e)))
 }
 
 struct CopyWireIter<'a> {
@@ -350,11 +349,13 @@ impl<'a> CopyWireIter<'a> {
     fn check_cancelled(&self) -> Result<()> {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::Shutdown,
                 reason: "server shutting down during COPY".to_owned(),
             });
         }
         if self.cancel_flag.load(Ordering::Acquire) {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "statement cancelled".to_owned(),
             });
         }
@@ -362,6 +363,7 @@ impl<'a> CopyWireIter<'a> {
             && Instant::now() >= deadline
         {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::StatementTimeout,
                 reason: "statement timeout exceeded".to_owned(),
             });
         }
@@ -512,6 +514,7 @@ impl Iterator for CopyWireIter<'_> {
                                     }
                                 };
                                 return Some(Err(Error::QueryCancelled {
+                                    kind: rizzdb_core::CancelKind::UserRequest,
                                     reason: if reason.is_empty() {
                                         "COPY from stdin failed".to_owned()
                                     } else {
@@ -523,6 +526,7 @@ impl Iterator for CopyWireIter<'_> {
                             tag => {
                                 self.emitted_error = true;
                                 return Some(Err(Error::InvalidQuery {
+                                    kind: rizzdb_core::QueryErrorKind::Syntax,
                                     message: format!(
                                         "unexpected wire message {} during COPY FROM STDIN",
                                         crate::wire::format_wire_tag(tag)
@@ -539,6 +543,7 @@ impl Iterator for CopyWireIter<'_> {
                         if wait_start.elapsed() >= self.frame_timeout {
                             self.emitted_error = true;
                             return Some(Err(Error::QueryCancelled {
+                                kind: rizzdb_core::CancelKind::UserRequest,
                                 reason: "COPY FROM STDIN read timeout".to_owned(),
                             }));
                         }

@@ -338,6 +338,7 @@ mod tests {
         fn check_cancel(&self) -> Result<()> {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err(crate::Error::QueryCancelled {
+                    kind: crate::CancelKind::UserRequest,
                     reason: "cancelled in test".to_owned(),
                 });
             }

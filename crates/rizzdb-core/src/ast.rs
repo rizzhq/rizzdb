@@ -589,6 +589,7 @@ fn is_boolean(e: &BoundExpr) -> bool {
 
 fn invalid<T>(message: &str) -> Result<T> {
     Err(Error::InvalidQuery {
+        kind: crate::QueryErrorKind::Syntax,
         message: message.to_owned(),
     })
 }
@@ -617,7 +618,10 @@ fn bind_expr(
             // ADR-0026 decision 5: same kind, and a decimal's scale (not its precision).
             match (a.data_type(), b.data_type()) {
                 (Some(x), Some(y)) if !DataType::comparable(x, y) => {
-                    return invalid(&format!("comparison of {x:?} with {y:?}"));
+                    return Err(Error::query_error(
+                        crate::QueryErrorKind::UndefinedFunction,
+                        format!("comparison of {x:?} with {y:?}"),
+                    ));
                 }
                 (Some(DataType::Json), _) | (_, Some(DataType::Json))
                     if !matches!(op, CmpOp::Eq | CmpOp::Ne) =>

@@ -100,6 +100,7 @@ pub(crate) struct ClientStream {
     wake_latch: Option<Arc<WakeLatch>>,
     cancel: Option<Arc<AtomicBool>>,
     statement_deadline: Option<Instant>,
+    statement_timed_out: AtomicBool,
     write_timeout: Duration,
     broken: bool,
 }
@@ -116,6 +117,7 @@ impl ClientStream {
             wake_latch: None,
             cancel: None,
             statement_deadline: None,
+            statement_timed_out: AtomicBool::new(false),
             write_timeout: Duration::from_secs(30),
             broken: false,
         }
@@ -135,6 +137,7 @@ impl ClientStream {
             wake_latch: None,
             cancel: None,
             statement_deadline: None,
+            statement_timed_out: AtomicBool::new(false),
             write_timeout: Duration::from_secs(30),
             broken: false,
         }
@@ -144,6 +147,12 @@ impl ClientStream {
     /// mid-frame and must be closed without emitting further messages (`ADR-0100`).
     pub(crate) fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    /// Returns `true` if a statement deadline expired during an outbound write or flush
+    /// (`ADR-0125`).
+    pub(crate) fn statement_timed_out(&self) -> bool {
+        self.statement_timed_out.load(Ordering::Acquire)
     }
 
     /// Attaches the server's shutdown broadcast latch so idle and mid-frame reads wake
@@ -182,6 +191,9 @@ impl ClientStream {
 
     pub(crate) fn set_statement_deadline(&mut self, deadline: Option<Instant>) {
         self.statement_deadline = deadline;
+        if deadline.is_some() {
+            self.statement_timed_out.store(false, Ordering::Release);
+        }
     }
 
     /// Waits via `poll` until buffered or socket input is ready, `extra_wake` or `self.wake_latch`
@@ -424,6 +436,7 @@ impl ClientStream {
                     wake_latch: self.wake_latch,
                     cancel: self.cancel,
                     statement_deadline: self.statement_deadline,
+                    statement_timed_out: self.statement_timed_out,
                     write_timeout,
                     broken: false,
                 })
@@ -468,6 +481,7 @@ impl ClientStream {
         if let Some(stmt_dl) = self.statement_deadline
             && now >= stmt_dl
         {
+            self.statement_timed_out.store(true, Ordering::Release);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("statement timeout exceeded during {kind_label}"),

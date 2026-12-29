@@ -697,6 +697,7 @@ mod tests {
             calls += 1;
             if calls >= 2 {
                 return Err(Error::QueryCancelled {
+                    kind: crate::CancelKind::UserRequest,
                     reason: "test".to_owned(),
                 });
             }

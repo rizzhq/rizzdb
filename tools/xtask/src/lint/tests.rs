@@ -80,6 +80,11 @@ fn every_rule_reports_exactly_its_fixture_lines() {
             &["errors/result_string.rs"],
             &result_string_errors,
         ),
+        (
+            "error-string-matching",
+            &["errors/string_matching.rs"],
+            &error_string_matching,
+        ),
     ];
     for &(name, fixtures, rule) in fallible_cases {
         lint.fixture_fallible(name, fixtures, rule).unwrap();
@@ -94,6 +99,7 @@ fn syn_based_rules_fail_closed_on_parse_error() {
     assert!(disallowed_allow_attrs(&broken).is_err());
     assert!(check_trait_impls_in_source(&broken, "T", &[]).is_err());
     assert!(result_string_errors(&broken).is_err());
+    assert!(error_string_matching(&broken).is_err());
 }
 
 #[test]

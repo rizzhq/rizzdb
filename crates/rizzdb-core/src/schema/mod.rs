@@ -536,7 +536,12 @@ impl TableDef {
     /// the wrong type or `Null` for a NOT NULL column, a drop of a primary-key column, or too
     /// many slots.
     pub fn evolve(&self, change: &SchemaChange, ts: Timestamp, version: u64) -> Result<TableDef> {
-        let invalid = |message: String| Err(Error::InvalidSchema { message });
+        let invalid = |message: String| {
+            Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message,
+            })
+        };
         let mut next = self.clone();
         let live = |c: ColumnId| c.index() < self.columns.len() && !self.is_dropped(c);
         let name_free = |name: &str, except: Option<ColumnId>| {
@@ -545,10 +550,19 @@ impl TableDef {
                     .live_columns()
                     .all(|(c, d)| Some(c) == except || d.name != name)
         };
+        let dup_col = |message: String| {
+            Err(Error::schema_error(
+                crate::SchemaErrorKind::DuplicateColumn,
+                message,
+            ))
+        };
         match change {
             SchemaChange::AddColumn { column, default } => {
-                if !name_free(&column.name, None) {
+                if column.name.is_empty() {
                     return invalid(format!("column name {:?} empty or taken", column.name));
+                }
+                if !name_free(&column.name, None) {
+                    return dup_col(format!("column name {:?} empty or taken", column.name));
                 }
                 if !column.data_type.is_valid() {
                     return invalid(format!("invalid type {:?}", column.data_type));
@@ -573,8 +587,11 @@ impl TableDef {
                 default,
                 type_bound,
             } => {
-                if !name_free(&column.name, None) {
+                if column.name.is_empty() {
                     return invalid(format!("column name {:?} empty or taken", column.name));
+                }
+                if !name_free(&column.name, None) {
+                    return dup_col(format!("column name {:?} empty or taken", column.name));
                 }
                 if !column.data_type.is_valid() {
                     return invalid(format!("invalid type {:?}", column.data_type));
@@ -605,8 +622,11 @@ impl TableDef {
                 if !live(*column) {
                     return invalid(format!("no live column {column}"));
                 }
-                if !name_free(name, Some(*column)) {
+                if name.is_empty() {
                     return invalid(format!("column name {name:?} empty or taken"));
+                }
+                if !name_free(name, Some(*column)) {
+                    return dup_col(format!("column name {name:?} empty or taken"));
                 }
                 let old_name = next.columns[column.index()].name.clone();
                 let live_cols: Vec<(&str, DataType)> = self
@@ -636,9 +656,11 @@ impl TableDef {
                 if self.constraints.checks.iter().any(|ck| {
                     check_expr_references_column(&ck.expr, &self.name, &live_cols, col_name)
                 }) {
-                    return invalid(format!(
-                        "cannot drop column {col_name:?} because a CHECK constraint depends on it"
-                    ));
+                    return Err(Error::DependentObjectsStillExist {
+                        message: format!(
+                            "cannot drop column {col_name:?} because a CHECK constraint depends on it"
+                        ),
+                    });
                 }
                 next.evolution.dropped.insert(*column, ts);
                 next.constraints.default_exprs.remove(column);
@@ -666,6 +688,7 @@ impl TableDef {
     pub fn validate(&self) -> Result<()> {
         let invalid = |message: &str| {
             Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: message.to_owned(),
             })
         };
@@ -687,7 +710,10 @@ impl TableDef {
                 return invalid("empty column name");
             }
             if !names.insert(column.name.as_str()) {
-                return invalid("duplicate column name");
+                return Err(Error::schema_error(
+                    crate::SchemaErrorKind::DuplicateColumn,
+                    "duplicate column name",
+                ));
             }
         }
         if self.primary_key.len() > MAX_KEY_COLUMNS {
@@ -763,7 +789,10 @@ impl TableDef {
                     return invalid("foreign key references invalid or dropped column");
                 }
                 if !seen.insert(col) {
-                    return invalid("duplicate column in foreign key");
+                    return Err(Error::schema_error(
+                        crate::SchemaErrorKind::DuplicateColumn,
+                        "duplicate column in foreign key",
+                    ));
                 }
             }
         }
@@ -801,6 +830,7 @@ impl TableDef {
         }
         for (i, (value, column)) in row.values().iter().zip(&self.columns).enumerate() {
             let column_id = ColumnId::new(u16::try_from(i).map_err(|_| Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: "too many columns".to_owned(),
             })?);
             if let Some((kind, _)) = row.blob_at(i) {

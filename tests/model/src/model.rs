@@ -1028,6 +1028,7 @@ impl ModelTxn {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
         if columns.is_empty() {
             return Err(Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                 message: "update_columns without changes".to_owned(),
             });
         }
@@ -1035,6 +1036,7 @@ impl ModelTxn {
         for (c, _) in columns {
             if c.index() >= def.columns.len() || def.is_dropped(*c) || !seen.insert(*c) {
                 return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                     message: format!("update_columns of an unknown, dropped or repeated slot {c}"),
                 });
             }
@@ -1234,6 +1236,7 @@ impl ModelTxn {
             .find(|(_, created, dropped)| *created <= ver && dropped.is_none_or(|d| d > ver))
         else {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("unknown fulltext index {index_name:?}"),
             });
         };

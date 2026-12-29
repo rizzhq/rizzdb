@@ -187,7 +187,10 @@ pub struct Estimate {
 }
 
 fn invalid(message: String) -> Error {
-    Error::InvalidQuery { message }
+    Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
+        message,
+    }
 }
 
 /// A validated request: per involved index its definition, per involved position its column

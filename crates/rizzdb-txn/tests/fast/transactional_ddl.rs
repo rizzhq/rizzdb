@@ -2601,6 +2601,7 @@ fn staged_unique_index_enforces_txn_spill_budget_and_cancellation() {
         impl rizzdb_core::ctx::Resources for AlwaysCancelled {
             fn check_cancel(&self) -> rizzdb_core::Result<()> {
                 Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "cancelled".to_owned(),
                 })
             }

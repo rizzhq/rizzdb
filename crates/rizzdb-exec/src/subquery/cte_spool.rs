@@ -545,6 +545,7 @@ fn eval_one_recursive<'a>(
         iterations += 1;
         if iterations > MAX_RECURSIVE_CTE_ITERATIONS {
             return Err(rizzdb_core::Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "recursive CTE {name:?} exceeded maximum iteration limit ({MAX_RECURSIVE_CTE_ITERATIONS})"
                 ),
@@ -552,6 +553,7 @@ fn eval_one_recursive<'a>(
         }
         if total.spilled_bytes() > MAX_RECURSIVE_SPILL_BYTES {
             return Err(rizzdb_core::Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "recursive CTE {name:?} exceeded maximum spill size ({MAX_RECURSIVE_SPILL_BYTES} bytes)"
                 ),

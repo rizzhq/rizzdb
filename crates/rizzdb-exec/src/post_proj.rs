@@ -146,6 +146,7 @@ pub(crate) fn pack_rows(rows: &[Vec<Value>], types: &[DataType]) -> Result<Resul
     for row in rows {
         for (c, v) in cols.iter_mut().zip(row) {
             c.try_push(v).map_err(|e| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: e.to_string(),
             })?;
         }

@@ -434,6 +434,7 @@ impl Sub {
         match self.value_inner(env, storage, false)? {
             SubEval::Done(v, vals, held) => Ok((v, vals, held)),
             SubEval::SpillIn { oom, .. } => Err(oom.unwrap_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "unexpected soft IN spill".into(),
             })),
         }
@@ -1089,6 +1090,7 @@ fn eval_with_subqueries<'a>(
     }
     let bound = substitute(select, subs, &mut values, &mut sets)?;
     let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "a statement with its subqueries' values did not plan".into(),
     })?;
     Ok((Statement::Plan(Box::new(plan)), sub_held))

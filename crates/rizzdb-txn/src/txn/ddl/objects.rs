@@ -9,12 +9,14 @@ impl<'e> Txn<'e> {
         self.enter()?;
         if def.name.is_empty() || def.sql.trim().is_empty() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "view name and SQL definition must be non-empty".to_owned(),
             });
         }
         let (schema, _) = rizzdb_core::split_schema_name(&def.name);
         if !self.schema_exists(schema) {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
                 message: format!("schema \"{schema}\" does not exist"),
             });
         }
@@ -61,6 +63,7 @@ impl<'e> Txn<'e> {
         if self.view(name).is_none() {
             if self.table_unguarded(name).is_ok() {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!("\"{name}\" is not a view"),
                 });
             }
@@ -105,11 +108,13 @@ impl<'e> Txn<'e> {
         let lower = name.to_ascii_lowercase();
         if lower.is_empty() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "schema name must be non-empty".to_owned(),
             });
         }
         if lower.starts_with("pg_") || lower == "information_schema" {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("unacceptable schema name \"{name}\": reserved prefix"),
             });
         }
@@ -118,6 +123,7 @@ impl<'e> Txn<'e> {
                 return Ok(false);
             }
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::DuplicateSchema,
                 message: format!("schema \"{name}\" already exists"),
             });
         }
@@ -158,6 +164,7 @@ impl<'e> Txn<'e> {
         ) || lower.starts_with("pg_")
         {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("cannot drop system schema \"{name}\""),
             });
         }
@@ -166,6 +173,7 @@ impl<'e> Txn<'e> {
                 return Ok(false);
             }
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
                 message: format!("schema \"{name}\" does not exist"),
             });
         }
@@ -281,6 +289,7 @@ impl<'e> Txn<'e> {
         let (schema, _) = rizzdb_core::split_schema_name(&def.name);
         if !self.schema_exists(schema) {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
                 message: format!("schema \"{schema}\" does not exist"),
             });
         }
@@ -392,6 +401,7 @@ impl<'e> Txn<'e> {
         let Some(seq_def) = self.sequence_def(name) else {
             if self.table_unguarded(name).is_ok() || self.view(name).is_some() {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::WrongObjectType,
                     message: format!("\"{name}\" is not a sequence"),
                 });
             }
@@ -721,6 +731,7 @@ impl<'e> Txn<'e> {
                     let new_cid =
                         ColumnId::new(u16::try_from(new_columns.len()).map_err(|_| {
                             Error::InvalidSchema {
+                                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                                 message: "too many columns".to_owned(),
                             }
                         })?);
@@ -731,6 +742,7 @@ impl<'e> Txn<'e> {
                 next_tid = next_tid
                     .checked_add(1)
                     .ok_or_else(|| Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                         message: "too many tables".to_owned(),
                     })?;
                 new_tids.insert(old_tid, new_table_id);
@@ -841,6 +853,7 @@ impl<'e> Txn<'e> {
                 } else {
                     Some(IndexId::new(u32::try_from(base_idx).map_err(|_| {
                         Error::InvalidSchema {
+                            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                             message: "too many indexes".to_owned(),
                         }
                     })?))
@@ -864,6 +877,7 @@ impl<'e> Txn<'e> {
                     let new_idx_id =
                         IndexId::new(u32::try_from(base_idx + offset).map_err(|_| {
                             Error::InvalidSchema {
+                                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                                 message: "too many indexes".to_owned(),
                             }
                         })?);
@@ -916,6 +930,7 @@ impl<'e> Txn<'e> {
                 plans,
                 next_tid,
                 u32::try_from(next_idx).map_err(|_| Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                     message: "too many indexes".to_owned(),
                 })?,
             )

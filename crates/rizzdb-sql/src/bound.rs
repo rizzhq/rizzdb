@@ -595,6 +595,7 @@ fn resolve_writable_table_id(
     match catalog.resolve_relation(table)? {
         crate::ResolvedRelation::Table { id, .. } => Ok(id),
         crate::ResolvedRelation::View { .. } => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("cannot modify view {table:?}"),
         }),
     }
@@ -740,6 +741,7 @@ fn update_clauses(
             .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
         if out.iter().any(|(prev, _)| *prev == id) {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("column {name:?} assigned more than once in UPDATE"),
             });
         }
@@ -878,6 +880,7 @@ fn bind_insert(
                     .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
                 if ids.contains(&id) {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                         message: format!("column {name:?} specified more than once in INSERT"),
                     });
                 }
@@ -900,6 +903,7 @@ fn bind_insert(
                     let expected_len = first.len();
                     if rows.iter().any(|r| r.len() != expected_len) {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: "VALUES lists must all be the same length".to_owned(),
                         });
                     }
@@ -908,6 +912,7 @@ fn bind_insert(
                 for row in rows {
                     if row.len() > slots.len() || (columns.is_some() && row.len() != slots.len()) {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: format!(
                                 "INSERT expected {} values, got {}",
                                 slots.len(),
@@ -967,6 +972,7 @@ fn bind_insert(
                 let got_cols = bound.output_schema.len();
                 if got_cols > slots.len() {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "INSERT has more expressions than target columns (expected {}, got {got_cols})",
                             slots.len()
@@ -975,6 +981,7 @@ fn bind_insert(
                 }
                 if columns.is_some() && got_cols < slots.len() {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "INSERT has more target columns than expressions (expected {}, got {got_cols})",
                             slots.len()
@@ -1069,6 +1076,7 @@ fn bind_on_conflict(
         Some(cols) => {
             if cols.is_empty() {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "ON CONFLICT column list cannot be empty".to_owned(),
                 });
             }
@@ -1079,6 +1087,7 @@ fn bind_on_conflict(
                     .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
                 if ids.contains(&id) {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                         message: format!(
                             "column {name:?} specified more than once in ON CONFLICT target"
                         ),
@@ -1113,6 +1122,7 @@ fn bind_on_conflict(
             .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
         if out.iter().any(|(prev, _)| *prev == id) {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "column {name:?} assigned more than once in ON CONFLICT DO UPDATE"
                 ),
@@ -1169,6 +1179,7 @@ fn bind_on_conflict(
                 && dt != DataType::Bool
             {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
                     message: format!(
                         "ON CONFLICT WHERE condition must be boolean, found {:?}",
                         Some(dt)
@@ -1584,7 +1595,10 @@ fn describe_node(e: &TypedExpr) -> String {
 }
 
 fn untyped(message: String) -> Error {
-    Error::InvalidQuery { message }
+    Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
+        message,
+    }
 }
 
 // recursion-bounded: parsed SelectStmt nesting is bounded by parser Limit::ExprDepth / DepthBudget

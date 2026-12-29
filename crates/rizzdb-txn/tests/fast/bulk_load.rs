@@ -962,6 +962,7 @@ fn bulk_load_fallback_paths_poll_cancel_hook() {
         let cancel = || {
             if polls.fetch_add(1, Ordering::Relaxed) >= 2 {
                 Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "cancelled in fallback".to_owned(),
                 })
             } else {

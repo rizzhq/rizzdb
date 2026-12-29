@@ -7,13 +7,13 @@ fn the_function_list_is_what_the_dispatch_knows() {
     let rc = Unmetered { micros: 0 };
     assert!(SCALAR_FUNCTIONS.windows(2).all(|w| w[0] < w[1]));
     for name in SCALAR_FUNCTIONS {
-        if let Err(Error::InvalidQuery { message }) = eval_scalar(name, &[], &rc) {
+        if let Err(Error::InvalidQuery { message, .. }) = eval_scalar(name, &[], &rc) {
             assert!(!message.starts_with("unknown scalar function"), "{name}");
         }
     }
     assert!(matches!(
         eval_scalar("NO_SUCH_FUNCTION", &[], &rc),
-        Err(Error::InvalidQuery { message }) if message.starts_with("unknown scalar function")
+        Err(Error::InvalidQuery { message, .. }) if message.starts_with("unknown scalar function")
     ));
 }
 
@@ -30,6 +30,7 @@ fn left_right_utf8_and_array_funcs_pre_reserve_and_cancel() {
         fn check_cancel(&self) -> Result<()> {
             if self.cancelled.load(Ordering::Relaxed) {
                 Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "test".into(),
                 })
             } else {

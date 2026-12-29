@@ -102,6 +102,7 @@ impl FtsSegmentWriter {
             self.tmp.clear();
             encode_posting64_blob(all, &mut self.tmp);
             let len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "fts posting blob exceeds u32 length".to_owned(),
             })?;
             let blob = std::mem::take(&mut self.tmp);
@@ -112,6 +113,7 @@ impl FtsSegmentWriter {
             self.tmp.clear();
             encode_positions64_blob(positions, &mut self.tmp);
             let pos_len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "fts positions blob exceeds u32 length".to_owned(),
             })?;
             let pblob = std::mem::take(&mut self.tmp);
@@ -153,6 +155,7 @@ impl FtsSegmentWriter {
                 self.tmp.clear();
                 encode_posting64_blob(all, &mut self.tmp);
                 let len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "fts posting blob exceeds u32 length".to_owned(),
                 })?;
                 let blob = std::mem::take(&mut self.tmp);
@@ -163,6 +166,7 @@ impl FtsSegmentWriter {
                 self.write_merged_raw_positions(raw_sources, all.bm.len())?;
                 let pos_len = u32::try_from(self.seg.written().saturating_sub(pos_offset))
                     .map_err(|_| Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "fts positions blob exceeds u32 length".to_owned(),
                     })?;
 
@@ -273,6 +277,7 @@ impl FtsSegmentWriter {
                 total_docs = total_docs
                     .checked_add(1)
                     .ok_or_else(|| Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "fts positions doc count exceeds u32".to_owned(),
                     })?;
                 for c in &mut cursors {
@@ -377,6 +382,7 @@ impl FtsSegmentWriter {
                     self.tmp.clear();
                     encode_posting64_blob(tpl, &mut self.tmp);
                     let len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "fts title posting blob exceeds u32 length".to_owned(),
                     })?;
                     let blob = std::mem::take(&mut self.tmp);
@@ -508,6 +514,7 @@ impl FtsSegmentWriter {
         self.tmp.extend_from_slice(&crc.to_le_bytes());
         let block_off = self.seg.written();
         let block_len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "fts dict block exceeds u32 length".to_owned(),
         })?;
         let blk = std::mem::take(&mut self.tmp);
@@ -573,6 +580,7 @@ impl FtsSegmentWriter {
         self.tmp.extend_from_slice(&crc.to_le_bytes());
         let block_off = self.seg.written();
         let block_len = u32::try_from(self.tmp.len()).map_err(|_| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "fts doc_len block exceeds u32 length".to_owned(),
         })?;
         let blk = std::mem::take(&mut self.tmp);

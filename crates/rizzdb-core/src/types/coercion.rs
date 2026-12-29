@@ -370,7 +370,10 @@ impl Value {
         if lhs == Value::Null || rhs == Value::Null {
             return Ok(Value::Null);
         }
-        let inv = |msg: String| Error::InvalidQuery { message: msg };
+        let inv = |msg: String| Error::InvalidQuery {
+            kind: crate::QueryErrorKind::Syntax,
+            message: msg,
+        };
         match (lhs, rhs) {
             (Value::Int16(a), Value::Int16(b)) => {
                 let res = match op {
@@ -556,6 +559,7 @@ impl Value {
             }
             Value::Decimal(d) => d.round(digits).map(Value::Decimal),
             other => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "ROUND requires numeric argument, found {:?}",
                     DataType::of_literal(&other)
@@ -575,6 +579,7 @@ impl Value {
             Value::Float64(f) => Ok(Value::float(crate::f64_math::floor(f.get()))),
             Value::Decimal(d) => d.floor().map(Value::Decimal),
             other => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "FLOOR requires numeric argument, found {:?}",
                     DataType::of_literal(&other)
@@ -595,6 +600,7 @@ impl Value {
             Value::Float64(f) => Ok(Value::float(crate::f64_math::ceil(f.get()))),
             Value::Decimal(d) => d.ceil().map(Value::Decimal),
             other => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "CEIL requires numeric argument, found {:?}",
                     DataType::of_literal(&other)
@@ -616,6 +622,7 @@ impl Value {
             ),
             other => {
                 return Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::Syntax,
                     message: format!(
                         "DATE_TRUNC requires Date or Timestamp argument, found {:?}",
                         DataType::of_literal(other)
@@ -641,6 +648,7 @@ impl Value {
             Value::Date(d) => TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
             other => {
                 return Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::Syntax,
                     message: format!(
                         "EXTRACT/DATE_PART requires Date or Timestamp argument, found {:?}",
                         DataType::of_literal(other)
@@ -702,6 +710,7 @@ impl Value {
                 ))),
             },
             other => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::DatatypeMismatch,
                 message: format!("cannot CAST {:?} to NUMERIC", DataType::of_literal(other)),
             }),
         }
@@ -840,7 +849,10 @@ impl Value {
     /// overflow.
     #[allow(clippy::cast_precision_loss)]
     pub fn sum_accum(acc: Option<Value>, val: &Value) -> Result<Value> {
-        let err = |msg: String| Error::InvalidQuery { message: msg };
+        let err = |msg: String| Error::InvalidQuery {
+            kind: crate::QueryErrorKind::Syntax,
+            message: msg,
+        };
         match (acc, val) {
             (None, v) if v.as_i64().is_some() => Ok(Value::Int64(v.as_i64().expect("int"))),
             (Some(Value::Int64(a)), v) if v.as_i64().is_some() => {
@@ -919,6 +931,7 @@ impl Value {
                     .and_then(|u| Decimal::new(u, d.scale()).ok())
                     .map(Value::Decimal)
                     .ok_or_else(|| Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: "decimal negation overflow".to_owned(),
                     }),
             ),
@@ -935,6 +948,7 @@ impl Value {
                     .and_then(|u| Decimal::new(u, d.scale()).ok())
                     .map(Value::Decimal)
                     .ok_or_else(|| Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: "decimal ABS overflow".to_owned(),
                     }),
             ),

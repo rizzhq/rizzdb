@@ -34,6 +34,7 @@ pub struct Env<'a> {
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: msg.into(),
     }
 }
@@ -56,10 +57,13 @@ pub fn expect_bool_condition(val: Value, clause: &str) -> Result<bool> {
     match val {
         Value::Bool(b) => Ok(b),
         Value::Null => Ok(false),
-        other => Err(invalid(format!(
-            "{clause} condition must be boolean, found {:?}",
-            value_data_type(&other)
-        ))),
+        other => Err(Error::query_error(
+            rizzdb_core::QueryErrorKind::DatatypeMismatch,
+            format!(
+                "{clause} condition must be boolean, found {:?}",
+                value_data_type(&other)
+            ),
+        )),
     }
 }
 

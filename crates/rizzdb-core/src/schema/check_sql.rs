@@ -587,6 +587,7 @@ fn total_constraint_expr_bytes(def: &TableDef) -> usize {
 pub(super) fn check_total_constraint_expr_bytes(def: &TableDef) -> Result<()> {
     if total_constraint_expr_bytes(def) > MAX_TABLE_CONSTRAINT_EXPR_BYTES {
         return Err(Error::InvalidSchema {
+            kind: crate::SchemaErrorKind::InvalidDefinition,
             message: "table constraint expressions exceed maximum total length (64 KiB)".to_owned(),
         });
     }
@@ -597,11 +598,13 @@ pub(super) fn check_evolved_default_len(def: &TableDef, default: &Value) -> Resu
     let len = evolved_default_bytes(default);
     if len > MAX_CONSTRAINT_EXPR_BYTES {
         return Err(Error::InvalidSchema {
+            kind: crate::SchemaErrorKind::InvalidDefinition,
             message: "column default value exceeds maximum length (16 KiB)".to_owned(),
         });
     }
     if total_constraint_expr_bytes(def).saturating_add(len) > MAX_TABLE_CONSTRAINT_EXPR_BYTES {
         return Err(Error::InvalidSchema {
+            kind: crate::SchemaErrorKind::InvalidDefinition,
             message: "table constraint expressions exceed maximum total length (64 KiB)".to_owned(),
         });
     }
@@ -619,6 +622,7 @@ pub(super) fn rewrite_check_column_ident(
     if spans.is_empty() {
         if expr.len() > MAX_CONSTRAINT_EXPR_BYTES {
             return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: "CHECK constraint expression exceeds maximum length (16 KiB)".to_owned(),
             });
         }
@@ -632,11 +636,13 @@ pub(super) fn rewrite_check_column_ident(
         .and_then(|added| (expr.len() - removed).checked_add(added))
     else {
         return Err(Error::InvalidSchema {
+            kind: crate::SchemaErrorKind::InvalidDefinition,
             message: "CHECK constraint expression exceeds maximum length (16 KiB)".to_owned(),
         });
     };
     if new_len > MAX_CONSTRAINT_EXPR_BYTES {
         return Err(Error::InvalidSchema {
+            kind: crate::SchemaErrorKind::InvalidDefinition,
             message: "CHECK constraint expression exceeds maximum length (16 KiB)".to_owned(),
         });
     }

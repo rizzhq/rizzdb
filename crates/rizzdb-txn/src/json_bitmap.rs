@@ -699,6 +699,7 @@ impl crate::Txn<'_> {
         let def = cat.index_def(version, index)?;
         let Some(col) = def.json_bitmap_column() else {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("index {:?} is not a JSON bitmap index", def.name),
             });
         };

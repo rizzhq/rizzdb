@@ -150,15 +150,18 @@ pub(crate) mod decode {
     pub(crate) fn read_cstr(buf: &[u8], offset: &mut usize) -> Result<String> {
         let start = *offset;
         let tail = buf.get(start..).ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "unterminated wire string".to_owned(),
         })?;
         let rel = tail
             .iter()
             .position(|&b| b == 0)
             .ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "unterminated wire string".to_owned(),
             })?;
         let raw = tail.get(..rel).ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "unterminated wire string".to_owned(),
         })?;
         let s = std::str::from_utf8(raw)
@@ -170,6 +173,7 @@ pub(crate) mod decode {
             .checked_add(rel)
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "wire string offset overflow".to_owned(),
             })?;
         *offset = next;
@@ -188,6 +192,7 @@ pub(crate) mod decode {
     /// Reads a big-endian `i16` starting at `offset` without panicking.
     pub(crate) fn read_i16(buf: &[u8], offset: &mut usize) -> Result<i16> {
         read_i16_opt(buf, offset).ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "truncated wire i16".to_owned(),
         })
     }
@@ -204,6 +209,7 @@ pub(crate) mod decode {
     /// Reads a big-endian `i32` starting at `offset` without panicking.
     pub(crate) fn read_i32(buf: &[u8], offset: &mut usize) -> Result<i32> {
         read_i32_opt(buf, offset).ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "truncated wire i32".to_owned(),
         })
     }
@@ -224,6 +230,7 @@ pub(crate) mod decode {
         }
         if format != 0 {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("unsupported parameter format code {format}"),
             });
         }

@@ -37,6 +37,7 @@ impl EngineInner {
             let table_def = cat.catalog.table_def(latest, table)?.clone();
             let id = rizzdb_core::IndexId::new(u32::try_from(cat.catalog.indexes.len()).map_err(
                 |_| Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                     message: "too many indexes".to_owned(),
                 },
             )?);

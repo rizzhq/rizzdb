@@ -778,6 +778,7 @@ pub fn seed_database(db: &Database, scale: Scale) -> Result<Option<SeedSummary>>
     ] {
         if !db.wait_indexes_ready(tbl, wait)? {
             return Err(rizzdb::Error::InvalidQuery {
+                kind: rizzdb::QueryErrorKind::Syntax,
                 message: format!("timed out waiting for secondary indexes on `{tbl}`"),
             });
         }

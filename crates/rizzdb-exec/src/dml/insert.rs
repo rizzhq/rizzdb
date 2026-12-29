@@ -91,6 +91,7 @@ impl Insert {
             let existing = writer
                 .row(self.table, rid)?
                 .ok_or_else(|| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "conflicting row disappeared during ON CONFLICT DO UPDATE".to_owned(),
                 })?;
             let old: Vec<Value> = (0..def.columns.len())
@@ -323,6 +324,7 @@ impl Insert {
                 let arity = row_buf.first_arity().unwrap_or(self.slots.len());
                 if arity > self.slots.len() {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "INSERT ... SELECT expected at most {} columns, got {}",
                             self.slots.len(),

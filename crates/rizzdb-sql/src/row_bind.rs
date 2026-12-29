@@ -149,6 +149,7 @@ impl<'a> RowBinder<'a> {
                         u16::try_from(i)
                             .map(ColumnId::new)
                             .map_err(|_| Error::InvalidSchema {
+                                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                                 message: format!("table {table:?} has too many columns"),
                             })
                     })
@@ -352,6 +353,7 @@ fn schema_table_matches(schema: &str, tbl: &str, canonical_table: &str) -> bool 
 
 fn not_allowed(what: &str, clause: RowClause<'_>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: format!("{what} not allowed {}", clause.place),
     }
 }
@@ -389,6 +391,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
         }
         SqlExpr::Column(c) => match scope {
             RowScope::Constant => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "column reference {:?} is not allowed {}",
                     c.column, clause.place
@@ -458,6 +461,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
 
 fn qualifier_mismatch(t: &str, table: &str, or: &str, clause: RowClause<'_>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: format!(
             "table qualifier {t:?} does not match target table {table:?}{or} {}",
             clause.place

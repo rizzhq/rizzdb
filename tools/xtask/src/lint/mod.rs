@@ -23,7 +23,7 @@ mod trait_rules;
 
 pub(crate) use deps_rules::{edge_lines, edge_violates, hidden_calls, lock_reexports};
 pub(crate) use doc_rules::{broken_links, user_doc_leaks};
-pub(crate) use error_rules::result_string_errors;
+pub(crate) use error_rules::{error_string_matching, result_string_errors};
 pub(crate) use memory_rules::{
     byte_estimator_wildcards, memory_method_bans, unbounded_dynamic_allocations,
 };
@@ -268,5 +268,6 @@ pub(crate) fn check_disallowed(root: &Path) -> Res<()> {
     lint.disallowed_allows()?;
     lint.trait_conformance()?;
     lint.result_string_errors()?;
+    lint.error_string_matching()?;
     lint.foundation()
 }

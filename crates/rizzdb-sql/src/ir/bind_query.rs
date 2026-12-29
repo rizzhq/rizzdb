@@ -106,9 +106,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
             if !matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
                 if self.mode == BindMode::Strict && seen_quals.contains(&qual) {
-                    return Err(invalid(format!(
-                        "table name {qual:?} specified more than once"
-                    )));
+                    return Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::DuplicateAlias,
+                        format!("table name {qual:?} specified more than once"),
+                    ));
                 }
                 seen_quals.push(qual.clone());
             }
@@ -173,6 +174,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         for cte in &select.ctes {
             if !seen_cte_names.insert(cte.name.clone()) {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                     message: format!("WITH query name \"{}\" specified more than once", cte.name),
                 });
             }
@@ -184,6 +186,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     .position(|(_, _, b)| select_references_table(b, &cte.name))
                 else {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
                             cte.name
@@ -193,6 +196,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let (rec_op, union_all, _) = &cte.query.unions[rec_idx];
                 if *rec_op != SetOp::Union {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
                             cte.name
@@ -223,6 +227,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let mut tail = anchor.unions.split_off(rec_idx);
                 if select_references_table(&anchor, &cte.name) {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "recursive reference to query \"{}\" must not appear within its non-recursive term",
                             cte.name
@@ -233,6 +238,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 if !tail.is_empty() {
                     if tail.iter().any(|(op, _, _)| *op != SetOp::Union) {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: format!(
                                 "recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term",
                                 cte.name
@@ -254,6 +260,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let mut bound_step = self.bind_select(&rec_step, params)?;
                 if bound_step.output_schema.len() != cols.len() {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "each UNION query must have the same number of columns".into(),
                     });
                 }
@@ -264,6 +271,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     let common = match (a_dt, r_dt) {
                         (Some(a), Some(r)) => {
                             Some(a.common_type(r).ok_or_else(|| Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
                                 message: format!(
                                     "recursive query \"{}\" column {} types {a:?} and {r:?} cannot be matched",
                                     cte.name,
@@ -605,10 +613,13 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         OrderTarget::Ordinal(ord) => {
                             if *ord == 0 || *ord > projections.len() {
                                 if self.mode == BindMode::Strict {
-                                    return Err(invalid(format!(
-                                        "ORDER BY position {ord} is out of range (1..={})",
-                                        projections.len()
-                                    )));
+                                    return Err(Error::query_error(
+                                        rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                                        format!(
+                                            "ORDER BY position {ord} is out of range (1..={})",
+                                            projections.len()
+                                        ),
+                                    ));
                                 }
                                 BoundOrderTarget::OutputSlot(SlotId(0))
                             } else {
@@ -624,10 +635,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                                         .iter()
                                         .any(|&i| projections[i].expr != projections[*pos].expr)
                                 {
-                                    return Err(invalid(format!(
-                                        "ambiguous ORDER BY column {:?}",
-                                        col.column
-                                    )));
+                                    return Err(Error::query_error(
+                                        rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                                        format!("ambiguous ORDER BY column {:?}", col.column),
+                                    ));
                                 }
                                 order_by.push(BoundOrderItem {
                                     target: BoundOrderTarget::OutputSlot(SlotId(*pos)),
@@ -712,7 +723,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     && !matches!(e, TypedExpr::Literal(..))
                     && !projections.iter().any(|p| p.expr == *e)
                 {
-                    return Err(invalid(
+                    return Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::InvalidColumnReference,
                         "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
                     ));
                 }
@@ -807,6 +819,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     common = Some(match common {
                         None => dt,
                         Some(prev) => prev.common_type(dt).ok_or_else(|| Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
                             message: format!("UNION types {prev:?} and {dt:?} cannot be matched"),
                         })?,
                     });
@@ -842,10 +855,13 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     OrderTarget::Ordinal(ord) => {
                         if *ord == 0 || *ord > output_schema.len() {
                             if self.mode == BindMode::Strict {
-                                return Err(invalid(format!(
-                                    "ORDER BY position {ord} is out of range (1..={})",
-                                    output_schema.len()
-                                )));
+                                return Err(Error::query_error(
+                                    rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                                    format!(
+                                        "ORDER BY position {ord} is out of range (1..={})",
+                                        output_schema.len()
+                                    ),
+                                ));
                             }
                             BoundOrderTarget::OutputSlot(SlotId(0))
                         } else {
@@ -870,10 +886,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                                 [pos] => BoundOrderTarget::OutputSlot(SlotId(*pos)),
                                 [pos, ..] => {
                                     if self.mode == BindMode::Strict {
-                                        return Err(invalid(format!(
-                                            "ambiguous ORDER BY column {:?}",
-                                            col.column
-                                        )));
+                                        return Err(Error::query_error(
+                                            rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                                            format!("ambiguous ORDER BY column {:?}", col.column),
+                                        ));
                                     }
                                     BoundOrderTarget::OutputSlot(SlotId(*pos))
                                 }
@@ -919,26 +935,31 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if !select.locking.is_empty() {
             if select.distinct {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "FOR UPDATE/SHARE is not allowed with DISTINCT clause".into(),
                 });
             }
             if !group_by.is_empty() {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "FOR UPDATE/SHARE is not allowed with GROUP BY clause".into(),
                 });
             }
             if having.is_some() {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "FOR UPDATE/SHARE is not allowed with HAVING clause".into(),
                 });
             }
             if !unions.is_empty() {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "FOR UPDATE/SHARE is not allowed with UNION".into(),
                 });
             }
             if crate::grouping::select_is_aggregate(select) {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "FOR UPDATE/SHARE is not allowed with aggregate functions".into(),
                 });
             }
@@ -983,6 +1004,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             .find(|(_, _, q)| q.eq_ignore_ascii_case(target_name));
                         let Some(&(relation_index, table, _)) = found else {
                             return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::Syntax,
                                 message: format!(
                                     "FOR UPDATE/SHARE OF table \"{target_name}\" not found in FROM clause"
                                 ),

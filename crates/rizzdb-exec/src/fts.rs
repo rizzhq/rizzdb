@@ -625,6 +625,7 @@ fn text(e: &TypedExpr, context: &str, env: &Env<'_>) -> Result<Option<String>> {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: message.into(),
     }
 }

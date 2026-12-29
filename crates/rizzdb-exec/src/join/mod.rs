@@ -1256,6 +1256,7 @@ pub(super) fn keep_residual(
     let mask = eval_column(res, &cand, env)?;
     let ColumnVec::Bool(bits) = mask.data() else {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
             message: format!(
                 "JOIN ON condition must be boolean, found {:?}",
                 mask.data_type()

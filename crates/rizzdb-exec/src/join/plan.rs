@@ -712,6 +712,7 @@ pub(super) fn compile_all(exprs: Vec<TypedExpr>, params: &[Value]) -> Result<Opt
             crate::vector::compile_typed_filter(&e)
                 .map(Some)
                 .ok_or_else(|| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "expression outside the evaluator".into(),
                 })
         }
@@ -724,6 +725,7 @@ pub(super) fn compile(e: &TypedExpr, params: Option<&[Value]>) -> Result<Compile
     let mut e = e.clone();
     select::bind_params(&mut e, params)?;
     compile_typed_expr(&e).ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "expression outside the evaluator".into(),
     })
 }

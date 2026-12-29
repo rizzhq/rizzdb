@@ -67,8 +67,10 @@ pub enum Error {
         /// Requested name.
         name: String,
     },
-    /// The query is ill-typed or ill-formed (ADR-0010).
+    /// The query is ill-typed or ill-formed (ADR-0010, ADR-0125).
     InvalidQuery {
+        /// Typed classification for SQLSTATE dispatch and programmatic handling.
+        kind: QueryErrorKind,
         /// What is wrong.
         message: String,
     },
@@ -118,8 +120,10 @@ pub enum Error {
         /// What is wrong.
         message: String,
     },
-    /// A table definition is invalid.
+    /// A table or index definition is invalid (`ADR-0125`).
     InvalidSchema {
+        /// Typed classification for SQLSTATE dispatch.
+        kind: SchemaErrorKind,
         /// What is wrong.
         message: String,
     },
@@ -244,6 +248,12 @@ pub enum Error {
         /// What is not supported.
         message: String,
     },
+    /// An LSM-only maintenance or inspection operation was called on a table that is not stored
+    /// as an LSM tree (`ADR-0125`).
+    NotAnLsmTable {
+        /// The non-LSM table.
+        table: TableId,
+    },
     /// A query operator (such as a hash join build side) exceeded its memory budget.
     MemoryBudgetExceeded {
         /// Bytes required so far.
@@ -291,8 +301,11 @@ pub enum Error {
         message: String,
     },
     /// A query was cancelled because its statement deadline expired, the client disconnected,
-    /// or an explicit cancellation request was received.
+    /// the memory-pressure watchdog selected it, or an explicit cancellation request was received
+    /// (`ADR-0125`).
     QueryCancelled {
+        /// Typed cancellation reason for SQLSTATE dispatch and observability.
+        kind: CancelKind,
         /// Why the query was cancelled.
         reason: String,
     },
@@ -394,6 +407,48 @@ pub enum Error {
     DeadlockDetected,
 }
 
+impl Error {
+    /// Constructs a generic syntax/shape [`Error::InvalidQuery`] (`QueryErrorKind::Syntax`).
+    pub fn invalid_query(message: impl Into<String>) -> Self {
+        Self::InvalidQuery {
+            kind: QueryErrorKind::Syntax,
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a classified [`Error::InvalidQuery`] with an explicit [`QueryErrorKind`].
+    pub fn query_error(kind: QueryErrorKind, message: impl Into<String>) -> Self {
+        Self::InvalidQuery {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a generic [`Error::InvalidSchema`] (`SchemaErrorKind::InvalidDefinition`).
+    pub fn invalid_schema(message: impl Into<String>) -> Self {
+        Self::InvalidSchema {
+            kind: SchemaErrorKind::InvalidDefinition,
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a classified [`Error::InvalidSchema`] with an explicit [`SchemaErrorKind`].
+    pub fn schema_error(kind: SchemaErrorKind, message: impl Into<String>) -> Self {
+        Self::InvalidSchema {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a classified [`Error::QueryCancelled`] with an explicit [`CancelKind`].
+    pub fn query_cancelled(kind: CancelKind, reason: impl Into<String>) -> Self {
+        Self::QueryCancelled {
+            kind,
+            reason: reason.into(),
+        }
+    }
+}
+
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -418,7 +473,7 @@ impl core::fmt::Display for Error {
             Self::UnknownTable { table } => write!(f, "unknown table {table}"),
             Self::UnknownIndex { index } => write!(f, "unknown index {index}"),
             Self::UnknownColumnName { name } => write!(f, "unknown column {name:?}"),
-            Self::InvalidQuery { message } => write!(f, "invalid query: {message}"),
+            Self::InvalidQuery { message, .. } => write!(f, "invalid query: {message}"),
             Self::NumericOverflow => f.write_str("numeric overflow"),
             Self::AccessPathUnavailable { path } => {
                 write!(f, "access path {path:?} is not applicable")
@@ -432,7 +487,7 @@ impl core::fmt::Display for Error {
             Self::InvalidJson { message } => write!(f, "invalid JSON: {message}"),
             Self::InvalidValue { message } => write!(f, "invalid value: {message}"),
             Self::InvalidEncoding { message } => f.write_str(message),
-            Self::InvalidSchema { message } => write!(f, "invalid schema: {message}"),
+            Self::InvalidSchema { message, .. } => write!(f, "invalid schema: {message}"),
             Self::DependentObjectsStillExist { message } => f.write_str(message),
             Self::CommitOutcomeUnknown => f.write_str("commit outcome unknown"),
             Self::Poisoned => {
@@ -498,6 +553,7 @@ impl core::fmt::Display for Error {
             Self::DatabaseLocked { message } => write!(f, "database locked: {message}"),
             Self::Closed => f.write_str("the engine is closed"),
             Self::Unsupported { message } => write!(f, "unsupported: {message}"),
+            Self::NotAnLsmTable { table } => write!(f, "table {table} is not an LSM table"),
             Self::MemoryBudgetExceeded { used, budget } => {
                 write!(f, "memory budget exceeded: {used} bytes > {budget} bytes")
             }
@@ -521,7 +577,7 @@ impl core::fmt::Display for Error {
                 write!(f, "column {column} of table {table} is used by an index")
             }
             Self::TaskPanicked { message } => write!(f, "a background task panicked: {message}"),
-            Self::QueryCancelled { reason } => write!(f, "query cancelled: {reason}"),
+            Self::QueryCancelled { reason, .. } => write!(f, "query cancelled: {reason}"),
             Self::PermissionDenied { message } => write!(f, "permission denied: {message}"),
             Self::IndexBuildFailed { index, reason } => {
                 write!(f, "ordered index {index} build failed: {reason}")
@@ -578,6 +634,129 @@ impl core::fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+/// Structured classification for [`Error::InvalidQuery`], carrying the exact PostgreSQL SQLSTATE
+/// from the producer so callers and the wire layer never parse error prose (`ADR-0125`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum QueryErrorKind {
+    /// Generic syntax error or invalid query shape (SQLSTATE `42601`).
+    #[default]
+    Syntax,
+    /// Statement exceeded the lexer token limit (SQLSTATE `42601`).
+    TokenLimitExceeded,
+    /// Duplicate column name in a table definition or column list (SQLSTATE `42701`).
+    DuplicateColumn,
+    /// Ambiguous column reference (SQLSTATE `42702`).
+    AmbiguousColumn,
+    /// Duplicate table, CTE, or column alias (SQLSTATE `42712`).
+    DuplicateAlias,
+    /// Invalid column reference (e.g. `SELECT DISTINCT`/`ORDER BY`, ordinal out of range, or
+    /// missing unique constraint for `ON CONFLICT`; SQLSTATE `42P10`).
+    InvalidColumnReference,
+    /// Grouping or aggregate placement violation (SQLSTATE `42803`).
+    GroupingError,
+    /// Undefined function or operator for the given argument types (SQLSTATE `42883`).
+    UndefinedFunction,
+    /// Datatype mismatch in an expression, cast, predicate, or clause (SQLSTATE `42804`).
+    DatatypeMismatch,
+    /// Prepared statement name already exists (SQLSTATE `42P05`).
+    DuplicatePreparedStatement,
+    /// Cursor or portal name already exists (SQLSTATE `42P03`).
+    DuplicateCursor,
+    /// Wire protocol violation (e.g. mismatched `Bind` parameter counts or formats; SQLSTATE `08P01`).
+    ProtocolViolation,
+    /// Object is not in a prerequisite state (e.g. `currval`/`lastval` before `nextval`, or
+    /// re-executing a completed non-query portal; SQLSTATE `55000`).
+    ObjectNotInPrerequisiteState,
+    /// Schema already exists (SQLSTATE `42P06`).
+    DuplicateSchema,
+    /// Schema does not exist or no schema selected (SQLSTATE `3F000`).
+    InvalidSchemaName,
+    /// Object is of the wrong type (e.g. sequence operation on a non-sequence; SQLSTATE `42809`).
+    WrongObjectType,
+    /// Explicit non-`DEFAULT` value supplied for a `GENERATED ALWAYS` column (SQLSTATE `428C9`).
+    GeneratedAlways,
+    /// Command issued inside an aborted transaction block (SQLSTATE `25P02`).
+    InFailedSqlTransaction,
+    /// Command cannot run inside a transaction block (SQLSTATE `25001`).
+    ActiveSqlTransaction,
+    /// Unrecognized configuration parameter or catalog object (SQLSTATE `42704`).
+    UndefinedObject,
+}
+
+impl QueryErrorKind {
+    /// PostgreSQL SQLSTATE corresponding to this query error kind.
+    #[must_use]
+    pub const fn sqlstate(self) -> &'static str {
+        match self {
+            Self::Syntax | Self::TokenLimitExceeded => "42601",
+            Self::DuplicateColumn => "42701",
+            Self::AmbiguousColumn => "42702",
+            Self::DuplicateAlias => "42712",
+            Self::InvalidColumnReference => "42P10",
+            Self::GroupingError => "42803",
+            Self::UndefinedFunction => "42883",
+            Self::DatatypeMismatch => "42804",
+            Self::DuplicatePreparedStatement => "42P05",
+            Self::DuplicateCursor => "42P03",
+            Self::ProtocolViolation => "08P01",
+            Self::ObjectNotInPrerequisiteState => "55000",
+            Self::DuplicateSchema => "42P06",
+            Self::InvalidSchemaName => "3F000",
+            Self::WrongObjectType => "42809",
+            Self::GeneratedAlways => "428C9",
+            Self::InFailedSqlTransaction => "25P02",
+            Self::ActiveSqlTransaction => "25001",
+            Self::UndefinedObject => "42704",
+        }
+    }
+}
+
+/// Structured classification for [`Error::InvalidSchema`] (`ADR-0125`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SchemaErrorKind {
+    /// Generic invalid table or index definition (SQLSTATE `42P16`).
+    #[default]
+    InvalidDefinition,
+    /// Duplicate column name in a table definition or `ALTER TABLE` (SQLSTATE `42701`).
+    DuplicateColumn,
+}
+
+impl SchemaErrorKind {
+    /// PostgreSQL SQLSTATE corresponding to this schema error kind.
+    #[must_use]
+    pub const fn sqlstate(self) -> &'static str {
+        match self {
+            Self::InvalidDefinition => "42P16",
+            Self::DuplicateColumn => "42701",
+        }
+    }
+}
+
+/// Typed cancellation reason carried by [`Error::QueryCancelled`] (`ADR-0125`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CancelKind {
+    /// Explicit cancellation request (`CancelRequest` or cooperative cancel flag; SQLSTATE `57014`).
+    #[default]
+    UserRequest,
+    /// Statement exceeded `statement_timeout` (SQLSTATE `57014`).
+    StatementTimeout,
+    /// Server memory-pressure watchdog cancelled the query (SQLSTATE `53200`).
+    MemoryPressure,
+    /// Server shutdown or client disconnect interrupted the query (SQLSTATE `57014`).
+    Shutdown,
+}
+
+impl CancelKind {
+    /// PostgreSQL SQLSTATE corresponding to this cancellation kind.
+    #[must_use]
+    pub const fn sqlstate(self) -> &'static str {
+        match self {
+            Self::MemoryPressure => "53200",
+            Self::UserRequest | Self::StatementTimeout | Self::Shutdown => "57014",
+        }
+    }
+}
 
 /// A physical access path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

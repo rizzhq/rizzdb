@@ -176,7 +176,7 @@ fn statements_the_planner_rejects_raise_their_errors_when_prepared() {
     ] {
         let bound = rizzdb_sql::bind(&rizzdb_sql::parse(sql).unwrap(), &Cat(&txn), &[]).unwrap();
         match prepare(&bound) {
-            Err(Error::InvalidQuery { message: m }) => assert_eq!(m, message, "{sql}"),
+            Err(Error::InvalidQuery { message: m, .. }) => assert_eq!(m, message, "{sql}"),
             other => panic!("{sql}: {other:?}"),
         }
     }

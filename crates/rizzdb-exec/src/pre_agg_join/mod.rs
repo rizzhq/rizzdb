@@ -515,6 +515,7 @@ impl PreAggJoin {
             for (gvals, row_idx) in matched {
                 if gvals.iter().any(|v| matches!(v, Value::Json(_))) {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "GROUP BY on Json".into(),
                     });
                 }
@@ -570,6 +571,7 @@ impl PreAggJoin {
                             if *val != Value::Null {
                                 let exact = target.widened_sum_units(val).ok_or_else(|| {
                                     Error::InvalidQuery {
+                                        kind: rizzdb_core::QueryErrorKind::Syntax,
                                         message: "unexpected value in widened SUM re-aggregation"
                                             .into(),
                                     }
@@ -720,6 +722,7 @@ impl PreAggJoin {
                     for (expr, col) in computed_orders.iter().zip(&mut key_cols) {
                         let kv = eval_row(expr, &row_vals, &[], &env)?;
                         col.try_push(&kv).map_err(|e| Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: e.to_string(),
                         })?;
                     }
@@ -1032,6 +1035,7 @@ impl PreAggJoin {
             }
             for (i, gv) in gvals.iter().enumerate() {
                 out_cols[i].try_push(gv).map_err(|e| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: e.to_string(),
                 })?;
             }
@@ -1041,12 +1045,14 @@ impl PreAggJoin {
                     out_cols[gcount + j]
                         .try_push(&narrowed)
                         .map_err(|e| Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: e.to_string(),
                         })?;
                 } else {
                     out_cols[gcount + j]
                         .try_push(av)
                         .map_err(|e| Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: e.to_string(),
                         })?;
                 }

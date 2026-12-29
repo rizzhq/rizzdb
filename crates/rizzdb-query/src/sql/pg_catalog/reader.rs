@@ -72,6 +72,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
                     }
                     rizzdb_txn::ResolvedCatalogObject::Sequence { .. } => {
                         Err(rizzdb_core::Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: format!("cannot query sequence {name:?} as a table"),
                         })
                     }

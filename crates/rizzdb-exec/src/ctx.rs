@@ -77,6 +77,7 @@ impl Resources for QueryCtxBudget {
     fn check_cancel(&self) -> Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "canceling statement due to user request".into(),
             });
         }

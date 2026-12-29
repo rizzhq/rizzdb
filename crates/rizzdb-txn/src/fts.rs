@@ -1144,6 +1144,7 @@ impl crate::Txn<'_> {
         index_name: &str,
     ) -> Result<(IndexId, TableId, Vec<ColumnId>)> {
         let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("unknown fulltext index {index_name:?}"),
         })?;
         let (table, columns, _) = self.resolve_fts_index_by_id(idx_id)?;

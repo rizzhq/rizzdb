@@ -56,6 +56,7 @@ impl RowEval for RowExpr {
         for &(is_excluded, cid) in &self.inputs {
             let src = if is_excluded {
                 excluded.ok_or_else(|| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "EXCLUDED is only available in ON CONFLICT DO UPDATE".to_owned(),
                 })?
             } else {

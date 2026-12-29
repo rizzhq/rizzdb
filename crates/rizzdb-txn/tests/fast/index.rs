@@ -72,7 +72,9 @@ fn index_ddl_is_validated() {
         ("i", ColumnId::new(9), "out of range"),
     ] {
         match e.create_index(name, T, column) {
-            Err(Error::InvalidSchema { message }) => assert!(message.contains(needle), "{message}"),
+            Err(Error::InvalidSchema { message, .. }) => {
+                assert!(message.contains(needle), "{message}")
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -498,7 +500,9 @@ fn indexes_on_date_and_decimal_columns() {
     .unwrap();
     e.create_table(def).unwrap();
     match e.create_index("at", T, ColumnId::new(3)) {
-        Err(Error::InvalidSchema { message }) => assert!(message.contains("NOT NULL"), "{message}"),
+        Err(Error::InvalidSchema { message, .. }) => {
+            assert!(message.contains("NOT NULL"), "{message}")
+        }
         other => panic!("{other:?}"),
     }
     let (by_day, _) = e.create_index("day", T, ColumnId::new(1)).unwrap();

@@ -209,7 +209,7 @@ fn keyless_sql_unique_on_conflict_fk_and_pg_catalog() {
             &engine,
             "CREATE TABLE bad_child (u TEXT REFERENCES users_no_pk)"
         ),
-        Err(Error::InvalidQuery { ref message }) if message.contains("no primary key")
+        Err(Error::InvalidQuery { ref message, .. }) if message.contains("no primary key")
     ));
 
     // FOREIGN KEY referencing a UNIQUE column on a keyless parent works with CASCADE.

@@ -335,6 +335,7 @@ impl<'a> VerifyCtx<'a> {
                 mirror.store(true, std::sync::atomic::Ordering::Release);
             }
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "verify cancelled".to_owned(),
             });
         }
@@ -346,6 +347,7 @@ impl<'a> VerifyCtx<'a> {
                 mirror.store(true, std::sync::atomic::Ordering::Release);
             }
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "verify cancelled".to_owned(),
             });
         }
@@ -428,6 +430,7 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
         #[cfg(feature = "testing")]
         if self.failpoint.as_ref().is_some_and(|fp| fp.step()) {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "verify cancelled".to_owned(),
             });
         }
@@ -437,6 +440,7 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
         {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "verify cancelled".to_owned(),
             });
         }

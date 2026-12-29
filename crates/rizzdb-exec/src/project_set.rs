@@ -327,6 +327,7 @@ fn eval_srf_call(
         "UNNEST" => {
             if vals.len() != 1 {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "UNNEST requires 1 argument".into(),
                 });
             }
@@ -381,6 +382,7 @@ fn eval_srf_call(
         "GENERATE_SUBSCRIPTS" => {
             if !(2..=3).contains(&vals.len()) {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "GENERATE_SUBSCRIPTS requires 2 or 3 arguments".into(),
                 });
             }
@@ -393,6 +395,7 @@ fn eval_srf_call(
                 Some(Value::Null) => return Ok(Vec::new()),
                 Some(_) => {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
                         message: "GENERATE_SUBSCRIPTS reverse argument must be boolean".into(),
                     });
                 }
@@ -453,6 +456,7 @@ fn eval_srf_call(
         }
         "GENERATE_SERIES" => eval_generate_series_vec(&vals, call.out_type, env, held),
         other => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("unsupported set-returning function {other:?}"),
         }),
     }
@@ -466,6 +470,7 @@ fn eval_generate_series_vec(
 ) -> Result<Vec<Value>> {
     if !(2..=3).contains(&values.len()) {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "GENERATE_SERIES requires 2 or 3 arguments".into(),
         });
     }
@@ -495,6 +500,7 @@ fn eval_generate_series_vec(
             }
             if out.len() >= SERIES_MAX_ROWS {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "generate_series exceeded row limit".into(),
                 });
             }
@@ -534,6 +540,7 @@ fn eval_generate_series_vec(
         }
         if out.len() >= SERIES_MAX_ROWS {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "generate_series exceeded row limit".into(),
             });
         }

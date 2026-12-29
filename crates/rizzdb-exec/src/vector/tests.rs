@@ -214,7 +214,7 @@ fn depth_10_000_eval_and_compiled_drop_never_overflow_stack() {
     // Row evaluator hits DepthBudget cleanly.
     let row_err = crate::expr::eval_row(&deep_typed, &[], &[], &env);
     assert!(
-        matches!(row_err, Err(Error::InvalidQuery { ref message }) if message.contains("depth")),
+        matches!(row_err, Err(Error::InvalidQuery { ref message, .. }) if message.contains("depth")),
         "10k-deep TypedExpr eval_row must hit DepthBudget, got {row_err:?}"
     );
 
@@ -241,7 +241,7 @@ fn depth_10_000_eval_and_compiled_drop_never_overflow_stack() {
     assert!(!deep_compiled.may_error());
     let vec_err = eval_column(&deep_compiled, &batch, &env);
     assert!(
-        matches!(vec_err, Err(Error::InvalidQuery { ref message }) if message.contains("depth")),
+        matches!(vec_err, Err(Error::InvalidQuery { ref message, .. }) if message.contains("depth")),
         "10k-deep CompiledExpr eval_column must hit DepthBudget, got {vec_err:?}"
     );
 

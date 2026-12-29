@@ -272,6 +272,7 @@ impl SpillFrameWriter {
     fn write_query_chunk(&mut self, bytes: &[u8], row_count: u32) -> Result<u64> {
         self.check_poisoned()?;
         let payload_len = u32::try_from(bytes.len()).map_err(|_| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "spill chunk exceeds 4 GiB".into(),
         })?;
         let crc = query_spill_chunk_crc(payload_len, row_count, bytes);

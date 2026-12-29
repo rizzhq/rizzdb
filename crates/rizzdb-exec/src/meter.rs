@@ -187,6 +187,7 @@ mod tests {
         fn check_cancel(&self) -> Result<()> {
             if self.cancelled.get() {
                 Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "cancelled".to_owned(),
                 })
             } else {

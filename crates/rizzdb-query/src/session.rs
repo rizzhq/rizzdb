@@ -883,6 +883,7 @@ impl SessionGucs {
             "in_hot_standby" => "off".to_owned(),
             _ => {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::UndefinedObject,
                     message: format!("unrecognized configuration parameter \"{what}\""),
                 });
             }
@@ -1067,6 +1068,7 @@ pub struct SqlSession {
 
 fn aborted_txn_error() -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::InFailedSqlTransaction,
         message: "current transaction is aborted, commands ignored until end of transaction block"
             .to_owned(),
     }
@@ -1227,6 +1229,7 @@ impl SqlSession {
     pub fn begin_implicit(&mut self) -> Result<()> {
         if self.state != TxnBlockState::Idle {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "cannot begin implicit transaction while another transaction is active"
                     .to_owned(),
             });
@@ -1278,6 +1281,7 @@ impl SqlSession {
     pub fn begin_explicit_strict(&mut self) -> Result<()> {
         if self.state != TxnBlockState::Idle {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "a transaction is already active on this connection".to_owned(),
             });
         }
@@ -1399,6 +1403,7 @@ impl SqlSession {
             drop(tx);
             let _ = self.gucs.at_eoxact(false, 1);
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "canceling statement due to user request".to_owned(),
             });
         }
@@ -1443,6 +1448,7 @@ impl SqlSession {
         }
         if name.len() > MAX_SAVEPOINT_NAME_BYTES {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "savepoint name exceeds maximum length ({MAX_SAVEPOINT_NAME_BYTES} bytes)"
                 ),
@@ -1450,6 +1456,7 @@ impl SqlSession {
         }
         if self.savepoints.len() >= MAX_SAVEPOINTS_PER_TXN {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "too many active savepoints in transaction (limit {MAX_SAVEPOINTS_PER_TXN})"
                 ),

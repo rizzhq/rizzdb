@@ -339,14 +339,16 @@ impl BindScope {
                     continue;
                 };
                 if left.next().is_some() {
-                    return Err(invalid(format!(
-                        "NATURAL JOIN column {name:?} is ambiguous on left side"
-                    )));
+                    return Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                        format!("NATURAL JOIN column {name:?} is ambiguous on left side"),
+                    ));
                 }
                 if cols.iter().filter(|(n, _)| n == name).count() > 1 {
-                    return Err(invalid(format!(
-                        "NATURAL JOIN column {name:?} is ambiguous on right side"
-                    )));
+                    return Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                        format!("NATURAL JOIN column {name:?} is ambiguous on right side"),
+                    ));
                 }
                 if rizzdb_core::BinaryTypeCoercer::comparison_type(l.binding.data_type, *dt)
                     .is_none()
@@ -501,7 +503,10 @@ pub(super) fn resolve_in<'a>(
         };
         if matched {
             if found.is_some() {
-                return Err(invalid(format!("ambiguous column {:?}", r.column)));
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                    format!("ambiguous column {:?}", r.column),
+                ));
             }
             found = Some(i);
         }

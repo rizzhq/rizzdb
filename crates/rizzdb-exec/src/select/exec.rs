@@ -163,6 +163,7 @@ impl SelectPlan {
         };
         let Source::Table(t) = &self.source else {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "FOR UPDATE/SHARE is currently supported on base-table SELECT queries"
                     .into(),
             });
@@ -177,6 +178,7 @@ impl SelectPlan {
         let (input, exact) = self.open(&env, storage, None, None)?;
         let Input::Table(batches) = input else {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "FOR UPDATE/SHARE is currently supported on base-table SELECT queries"
                     .into(),
             });
@@ -297,6 +299,7 @@ impl SelectPlan {
                                 )?)
                             };
                             c.try_push(&coerced).map_err(|e| Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::Syntax,
                                 message: e.to_string(),
                             })?;
                         }
@@ -639,6 +642,7 @@ impl SelectPlan {
             compile_typed_expr(&e)
                 .map(Arc::new)
                 .ok_or_else(|| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "expression outside the evaluator".into(),
                 })
         };
@@ -649,6 +653,7 @@ impl SelectPlan {
                 bind_params(&mut e, Some(params))?;
                 Some(Arc::new(
                     crate::vector::compile_typed_filter(&e).ok_or_else(|| Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "expression outside the evaluator".into(),
                     })?,
                 ))
@@ -867,10 +872,12 @@ impl SelectPlan {
                     usize::try_from(n)
                         .map(Some)
                         .map_err(|_| Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: format!("{clause} must not be negative (got {n})"),
                         })
                 }
                 other => Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
                     message: format!("{clause} expression must evaluate to integer, got {other:?}"),
                 }),
             },

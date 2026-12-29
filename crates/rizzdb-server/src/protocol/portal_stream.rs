@@ -63,6 +63,7 @@ impl PortalChannel {
         }
         if guard.closed {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "portal closed".to_owned(),
             });
         }
@@ -75,6 +76,7 @@ impl PortalChannel {
         }
         if guard.closed {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "portal closed".to_owned(),
             });
         }
@@ -103,9 +105,7 @@ impl PortalChannel {
     ) -> Result<ProducerItem> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if portal_slot.is_set() {
-            return Err(Error::QueryCancelled {
-                reason: portal_slot.reason().message().to_owned(),
-            });
+            return Err(portal_slot.reason().to_error());
         }
         if let Some(item) = guard.item.take() {
             return Ok(item);
@@ -117,9 +117,7 @@ impl PortalChannel {
         self.cvar.notify_all();
         loop {
             if portal_slot.is_set() {
-                return Err(Error::QueryCancelled {
-                    reason: portal_slot.reason().message().to_owned(),
-                });
+                return Err(portal_slot.reason().to_error());
             }
             if let Some(item) = guard.item.take() {
                 return Ok(item);
@@ -132,6 +130,7 @@ impl PortalChannel {
                 guard.closed = true;
                 self.cvar.notify_all();
                 return Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::Shutdown,
                     reason: "terminating connection due to server shutdown".to_owned(),
                 });
             }
@@ -140,6 +139,7 @@ impl PortalChannel {
                 guard.closed = true;
                 self.cvar.notify_all();
                 return Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "canceling statement due to user request".to_owned(),
                 });
             }
@@ -150,6 +150,7 @@ impl PortalChannel {
                     guard.closed = true;
                     self.cvar.notify_all();
                     return Err(Error::QueryCancelled {
+                        kind: rizzdb_core::CancelKind::StatementTimeout,
                         reason: "canceling statement due to statement timeout".to_owned(),
                     });
                 }
@@ -385,9 +386,7 @@ impl StreamingPortal {
         if self.portal_slot.is_set() {
             self.clear_retained_batch();
             self.finished = true;
-            return Err(Error::QueryCancelled {
-                reason: self.portal_slot.reason().message().to_owned(),
-            });
+            return Err(self.portal_slot.reason().to_error());
         }
         let mut guarded = CancelFlagGuard::new(stream, Arc::clone(conn_cancel), deadline);
         let stream: &mut ClientStream = &mut guarded;
@@ -397,9 +396,7 @@ impl StreamingPortal {
             if self.portal_slot.is_set() {
                 self.clear_retained_batch();
                 self.finished = true;
-                return Err(Error::QueryCancelled {
-                    reason: self.portal_slot.reason().message().to_owned(),
-                });
+                return Err(self.portal_slot.reason().to_error());
             }
             if let Some(batch) = &self.current_batch {
                 let remaining = batch.len().saturating_sub(self.batch_row_idx);
@@ -409,9 +406,7 @@ impl StreamingPortal {
                         if self.portal_slot.is_set() {
                             self.clear_retained_batch();
                             self.finished = true;
-                            return Err(Error::QueryCancelled {
-                                reason: self.portal_slot.reason().message().to_owned(),
-                            });
+                            return Err(self.portal_slot.reason().to_error());
                         }
                         check_frame_cancel_or_timeout(conn_cancel, deadline, emitted + i)?;
                         write_row_view(stream, row, &self.formats, row_scratch)

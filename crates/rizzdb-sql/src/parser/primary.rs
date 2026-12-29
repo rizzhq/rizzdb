@@ -144,6 +144,7 @@ impl<'a> Parser<'a> {
             array_dims += 1;
             if array_dims > 6 {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "array dimensions exceed maximum (6)".to_owned(),
                 });
             }

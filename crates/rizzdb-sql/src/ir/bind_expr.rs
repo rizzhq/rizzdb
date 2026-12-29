@@ -193,11 +193,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             && let Some(from) = inner.data_type()
             && !DataType::can_cast_to(from, target)
         {
-            return Err(invalid(format!(
-                "cannot cast type {} to {}",
-                from.pg_type_name(),
-                target.display_sql()
-            )));
+            return Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                format!(
+                    "cannot cast type {} to {}",
+                    from.pg_type_name(),
+                    target.display_sql()
+                ),
+            ));
         }
         Ok(TypedExpr::Cast {
             expr: Box::new(inner),
@@ -254,10 +257,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         && let ExprType::Known(dt) = bw.expr_type()
                         && dt != DataType::Bool
                     {
-                        return Err(invalid(format!(
-                            "CASE WHEN condition must be boolean, found {:?}",
-                            Some(dt)
-                        )));
+                        return Err(Error::query_error(
+                            rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                            format!("CASE WHEN condition must be boolean, found {:?}", Some(dt)),
+                        ));
                     }
                 }
             }
@@ -358,11 +361,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         if rizzdb_core::BinaryTypeCoercer::comparison_type(lhs_dt, elem_dt)
                             .is_none()
                         {
-                            return Err(invalid(format!(
-                                "operator does not exist: {} {name} {}[]",
-                                lhs_dt.pg_type_name(),
-                                elem_dt.pg_type_name()
-                            )));
+                            return Err(Error::query_error(
+                                rizzdb_core::QueryErrorKind::UndefinedFunction,
+                                format!(
+                                    "operator does not exist: {} {name} {}[]",
+                                    lhs_dt.pg_type_name(),
+                                    elem_dt.pg_type_name()
+                                ),
+                            ));
                         }
                         if ordered && (lhs_dt == DataType::Json || elem_dt == DataType::Json) {
                             return Err(invalid("Json supports only = and <>"));
@@ -439,11 +445,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     && let Some(s) = bound_args[1].data_type()
                 {
                     if e.common_type(s).is_none() {
-                        return Err(invalid(format!(
-                            "ARRAY_APPEND types {} and {} cannot be matched",
-                            e.pg_type_name(),
-                            s.pg_type_name()
-                        )));
+                        return Err(Error::query_error(
+                            rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                            format!(
+                                "ARRAY_APPEND types {} and {} cannot be matched",
+                                e.pg_type_name(),
+                                s.pg_type_name()
+                            ),
+                        ));
                     }
                     narrow_int_literal_to_elem(&mut bound_args[1], e);
                 }
@@ -456,11 +465,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     && let Some(s) = bound_args[0].data_type()
                 {
                     if e.common_type(s).is_none() {
-                        return Err(invalid(format!(
-                            "ARRAY_PREPEND types {} and {} cannot be matched",
-                            s.pg_type_name(),
-                            e.pg_type_name()
-                        )));
+                        return Err(Error::query_error(
+                            rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                            format!(
+                                "ARRAY_PREPEND types {} and {} cannot be matched",
+                                s.pg_type_name(),
+                                e.pg_type_name()
+                            ),
+                        ));
                     }
                     narrow_int_literal_to_elem(&mut bound_args[0], e);
                 }
@@ -473,11 +485,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             )
             && e1.common_type(e2).is_none()
         {
-            return Err(invalid(format!(
-                "ARRAY_CAT types {} and {} cannot be matched",
-                e1.pg_type_name(),
-                e2.pg_type_name()
-            )));
+            return Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                format!(
+                    "ARRAY_CAT types {} and {} cannot be matched",
+                    e1.pg_type_name(),
+                    e2.pg_type_name()
+                ),
+            ));
         }
         let ty = TypedExpr::infer_func_type(name, &bound_args);
         Ok(TypedExpr::Func {
@@ -500,10 +515,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             && let ExprType::Known(dt) = bound.expr_type()
             && dt != DataType::Bool
         {
-            return Err(invalid(format!(
-                "{clause} condition must be boolean, found {:?}",
-                Some(dt)
-            )));
+            return Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                format!("{clause} condition must be boolean, found {:?}", Some(dt)),
+            ));
         }
         Ok(bound)
     }
@@ -534,18 +549,24 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 func.name()
             ))),
             AggFunc::Sum | AggFunc::SumDistinct if dt.sum_type().is_none() => {
-                Err(invalid(format!(
-                    "function {}({}) does not exist",
-                    func.name(),
-                    dt.pg_type_name()
-                )))
+                Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedFunction,
+                    format!(
+                        "function {}({}) does not exist",
+                        func.name(),
+                        dt.pg_type_name()
+                    ),
+                ))
             }
             AggFunc::Avg | AggFunc::AvgDistinct if dt.avg_type().is_none() => {
-                Err(invalid(format!(
-                    "function {}({}) does not exist",
-                    func.name(),
-                    dt.pg_type_name()
-                )))
+                Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedFunction,
+                    format!(
+                        "function {}({}) does not exist",
+                        func.name(),
+                        dt.pg_type_name()
+                    ),
+                ))
             }
             AggFunc::Min | AggFunc::Max
                 if matches!(
@@ -1031,11 +1052,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     (lhs.data_type(), bound_select_col_type(&bound_sub, 0))
                 && rizzdb_core::BinaryTypeCoercer::comparison_type(ldt, rdt).is_none()
             {
-                return Err(invalid(format!(
-                    "operator does not exist: {} IN {}",
-                    ldt.pg_type_name(),
-                    rdt.pg_type_name()
-                )));
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedFunction,
+                    format!(
+                        "operator does not exist: {} IN {}",
+                        ldt.pg_type_name(),
+                        rdt.pg_type_name()
+                    ),
+                ));
             }
         }
         Ok(TypedExpr::InSubquery {
@@ -1107,11 +1131,14 @@ fn finish_concat_op(
         match (l_arr, r_arr) {
             (Some(e1), Some(e2)) => {
                 if e1.common_type(e2).is_none() {
-                    return Err(invalid(format!(
-                        "operator does not exist: {} || {}",
-                        ldt.expect("arr").pg_type_name(),
-                        rdt.expect("arr").pg_type_name()
-                    )));
+                    return Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::UndefinedFunction,
+                        format!(
+                            "operator does not exist: {} || {}",
+                            ldt.expect("arr").pg_type_name(),
+                            rdt.expect("arr").pg_type_name()
+                        ),
+                    ));
                 }
                 "ARRAY_CAT"
             }
@@ -1124,11 +1151,14 @@ fn finish_concat_op(
                     && let Some(s) = bound_args[1].data_type()
                 {
                     if e.common_type(s).is_none() {
-                        return Err(invalid(format!(
-                            "operator does not exist: {} || {}",
-                            ldt.expect("arr").pg_type_name(),
-                            s.pg_type_name()
-                        )));
+                        return Err(Error::query_error(
+                            rizzdb_core::QueryErrorKind::UndefinedFunction,
+                            format!(
+                                "operator does not exist: {} || {}",
+                                ldt.expect("arr").pg_type_name(),
+                                s.pg_type_name()
+                            ),
+                        ));
                     }
                     narrow_int_literal_to_elem(&mut bound_args[1], e);
                 }
@@ -1143,11 +1173,14 @@ fn finish_concat_op(
                     && let Some(s) = bound_args[0].data_type()
                 {
                     if e.common_type(s).is_none() {
-                        return Err(invalid(format!(
-                            "operator does not exist: {} || {}",
-                            s.pg_type_name(),
-                            rdt.expect("arr").pg_type_name()
-                        )));
+                        return Err(Error::query_error(
+                            rizzdb_core::QueryErrorKind::UndefinedFunction,
+                            format!(
+                                "operator does not exist: {} || {}",
+                                s.pg_type_name(),
+                                rdt.expect("arr").pg_type_name()
+                            ),
+                        ));
                     }
                     narrow_int_literal_to_elem(&mut bound_args[0], e);
                 }

@@ -1128,6 +1128,7 @@ mod tests {
         impl Resources for Cancelled {
             fn check_cancel(&self) -> Result<()> {
                 Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "cancelled".into(),
                 })
             }

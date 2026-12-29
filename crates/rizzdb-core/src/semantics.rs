@@ -183,6 +183,7 @@ pub fn select_common_type(
             None => Some(dt),
             Some(prev) => Some(BinaryTypeCoercer::common_type(prev, dt).ok_or_else(|| {
                 Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::Syntax,
                     message: format!(
                         "{context} cannot coerce incompatible types {prev:?} and {dt:?}"
                     ),
@@ -389,6 +390,7 @@ impl CastRegistry {
                     && bound.is_some()
                 {
                     return Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::DatatypeMismatch,
                         message: "cannot cast type uuid to character varying/character".to_owned(),
                     });
                 }
@@ -452,6 +454,7 @@ impl CastRegistry {
                             .map_err(|_| Error::NumericOverflow)
                     }),
                     _ => Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: format!("cannot CAST JSON {} to SMALLINT", j.as_str()),
                     }),
                 },
@@ -482,6 +485,7 @@ impl CastRegistry {
                             .map_err(|_| Error::NumericOverflow)
                     }),
                     _ => Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: format!("cannot CAST JSON {} to INT", j.as_str()),
                     }),
                 },
@@ -500,6 +504,7 @@ impl CastRegistry {
                     Some(Value::Int64(n)) => Ok(Value::Int64(n)),
                     Some(Value::Text(s)) => DataType::parse_pg_int(&s).map(Value::Int64),
                     _ => Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: format!("cannot CAST JSON {} to BIGINT", j.as_str()),
                     }),
                 },
@@ -532,6 +537,7 @@ impl CastRegistry {
                     }
                     Some(Value::Text(s)) => DataType::parse_pg_float32(&s).map(Value::float32),
                     _ => Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: format!("cannot CAST JSON {} to REAL", j.as_str()),
                     }),
                 },
@@ -550,6 +556,7 @@ impl CastRegistry {
                     Some(Value::Float64(f)) => Ok(Value::Float64(f)),
                     Some(Value::Text(s)) => DataType::parse_pg_float(&s).map(Value::float),
                     _ => Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: format!("cannot CAST JSON {} to FLOAT", j.as_str()),
                     }),
                 },
@@ -565,6 +572,7 @@ impl CastRegistry {
                     Some(Value::Null) => Ok(Value::Null),
                     Some(Value::Bool(b)) => Ok(Value::Bool(b)),
                     _ => Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: format!("cannot CAST JSON {} to BOOL", j.as_str()),
                     }),
                 },
@@ -600,6 +608,7 @@ impl CastRegistry {
                 Value::Text(s) => other_ty.parse_assignment_value(s.trim()),
                 other if other_ty.admits(&other) => Ok(other),
                 other => Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::Syntax,
                     message: format!(
                         "cannot CAST {:?} to {other_ty:?}",
                         DataType::of_literal(&other)
@@ -617,6 +626,7 @@ impl CastRegistry {
         let elem_dt = leaf_target.output_data_type();
         let elem_type = crate::types::ArrayElemType::from_data_type(elem_dt).ok_or_else(|| {
             Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!("unsupported array element type {elem_dt:?}"),
             }
         })?;
@@ -634,6 +644,7 @@ impl CastRegistry {
             }
             other => {
                 return Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::Syntax,
                     message: format!("cannot CAST {:?} to array", DataType::of_literal(&other)),
                 });
             }
@@ -653,6 +664,7 @@ impl CastRegistry {
             total_bytes = total_bytes.saturating_add(added);
             if total_bytes > ctx.max_string_bytes {
                 return Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::Syntax,
                     message: format!(
                         "ARRAY result exceeds maximum allowed string size ({} bytes)",
                         ctx.max_string_bytes
@@ -666,6 +678,7 @@ impl CastRegistry {
             crate::array_val::ArrayVal::from_values(elem_type, &dims, &lbounds, &casted_vals)?;
         if out.byte_len() > ctx.max_string_bytes {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "ARRAY result exceeds maximum allowed string size ({} bytes)",
                     ctx.max_string_bytes
@@ -705,6 +718,7 @@ fn round_f64_to_i64(x: f64) -> Result<Value> {
 
 fn invalid_cast(v: &Value, target: &str) -> Error {
     Error::InvalidQuery {
+        kind: crate::QueryErrorKind::Syntax,
         message: format!("cannot CAST {:?} to {target}", DataType::of_literal(v)),
     }
 }

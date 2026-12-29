@@ -863,6 +863,7 @@ impl SelectPlan {
                 compile_typed_expr(&e)
             };
             compiled.map(Arc::new).ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "expression outside the evaluator".into(),
             })
         };
@@ -1193,6 +1194,7 @@ impl SelectPlan {
                                 bind_params(&mut e, Some(env.params))?;
                                 let compiled =
                                     compile_typed_expr(&e).ok_or_else(|| Error::InvalidQuery {
+                                        kind: rizzdb_core::QueryErrorKind::Syntax,
                                         message: "expression outside the evaluator".into(),
                                     })?;
                                 p1_sort_exprs.push(Arc::new(compiled));

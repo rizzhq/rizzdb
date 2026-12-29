@@ -594,6 +594,7 @@ impl Value {
         };
         if at.kind() != bt.kind() {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::UndefinedFunction,
                 message: format!("comparison of {at:?} with {bt:?}"),
             });
         }

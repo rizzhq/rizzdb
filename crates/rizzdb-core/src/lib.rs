@@ -156,7 +156,10 @@ pub use blob::{
     DEFAULT_INLINE_VALUE_THRESHOLD, MAX_VALUE_BYTES,
 };
 pub use chunk::RowChunk;
-pub use error::{ConflictTarget, DecodeError, Error, FormatKind, Result};
+pub use error::{
+    CancelKind, ConflictTarget, DecodeError, Error, FormatKind, QueryErrorKind, Result,
+    SchemaErrorKind,
+};
 pub use guard::{DEFAULT_RECURSION_DEPTH, DepthBudget, DropBomb};
 pub use hash::{FxEntry, FxHasher, FxMap, FxSet};
 pub use ids::{

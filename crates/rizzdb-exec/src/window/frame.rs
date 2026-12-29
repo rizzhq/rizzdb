@@ -298,13 +298,16 @@ pub(crate) fn eval_nonneg_int_offset(e: &TypedExpr, row: &[Value], env: &Env<'_>
     let v = expr::eval_row(e, row, &[], env)?;
     if v == Value::Null {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "frame offset must not be null".to_owned(),
         });
     }
     let n = v.as_i64().ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "ROWS/GROUPS frame offset must be an integer".to_owned(),
     })?;
     clamp_nonneg_int_offset(n).ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "frame offset must not be negative".to_owned(),
     })
 }
@@ -354,6 +357,7 @@ pub(crate) fn const_signed_int_offset(
         return Ok(Some(None));
     }
     let n = v.as_i64().ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: type_err.to_owned(),
     })?;
     Ok(Some(Some(n)))
@@ -372,11 +376,13 @@ pub(super) fn has_column_ref(e: &TypedExpr) -> bool {
 fn validate_nonneg_range_offset(v: &Value) -> Result<()> {
     if *v == Value::Null {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "frame offset must not be null".to_owned(),
         });
     }
     if v.is_negative_or_nan_numeric() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "frame offset must not be negative or NaN".to_owned(),
         });
     }
@@ -384,6 +390,7 @@ fn validate_nonneg_range_offset(v: &Value) -> Result<()> {
         let us = parse_pg_interval_micros(s)?;
         if us < 0 {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "frame offset must not be negative".to_owned(),
             });
         }
@@ -466,8 +473,7 @@ pub(crate) fn compare_cand_to_bound(
         let off_us = match off {
             Value::Text(s) => parse_pg_interval_micros(s)?,
             _ => {
-                return Err(Error::InvalidQuery {
-                    message:
+                return Err(Error::InvalidQuery { kind: rizzdb_core::QueryErrorKind::Syntax, message:
                         "RANGE with offset PRECEDING/FOLLOWING for temporal types requires an INTERVAL offset"
                             .to_owned(),
                 });
@@ -510,6 +516,7 @@ pub(crate) fn compare_cand_to_bound(
 
 fn numeric_to_f64(v: &Value) -> Result<f64> {
     v.numeric_to_f64().ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: format!("unsupported RANGE offset value: {v:?}"),
     })
 }
@@ -524,6 +531,7 @@ fn parse_pg_interval_micros(s: &str) -> Result<i128> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid interval literal {s:?}"),
         });
     }
@@ -537,16 +545,19 @@ fn parse_pg_interval_micros(s: &str) -> Result<i128> {
             total = total
                 .checked_add(hms_us)
                 .ok_or_else(|| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!("interval literal out of range: {s:?}"),
                 })?;
             i += 1;
             continue;
         }
         let val: f64 = tok.parse().map_err(|_| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid interval literal {s:?}"),
         })?;
         if !val.is_finite() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("invalid interval literal {s:?}"),
             });
         }
@@ -559,12 +570,14 @@ fn parse_pg_interval_micros(s: &str) -> Result<i128> {
         let prod = val * mult;
         if !prod.is_finite() || prod.abs() >= (i128::MAX as f64) / 2.0 {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("interval literal out of range: {s:?}"),
             });
         }
         total = total
             .checked_add(prod.round() as i128)
             .ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("interval literal out of range: {s:?}"),
             })?;
         i += if parts.get(i + 1).is_some() { 2 } else { 1 };
@@ -580,21 +593,26 @@ fn parse_hms_micros(tok: &str, us_per_hour: i128, us_per_min: i128) -> Result<i1
     let hms: Vec<&str> = body.split(':').collect();
     if hms.len() < 2 || hms.len() > 3 {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid interval time component {tok:?}"),
         });
     }
     let h: i128 = hms[0].parse().map_err(|_| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: format!("invalid interval hours in {tok:?}"),
     })?;
     let m: i128 = hms[1].parse().map_err(|_| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: format!("invalid interval minutes in {tok:?}"),
     })?;
     let sec_us: i128 = if hms.len() == 3 {
         let sf: f64 = hms[2].parse().map_err(|_| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid interval seconds in {tok:?}"),
         })?;
         if !sf.is_finite() || sf.abs() >= (i128::MAX as f64) / 4_000_000.0 {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("invalid interval seconds in {tok:?}"),
             });
         }
@@ -605,21 +623,25 @@ fn parse_hms_micros(tok: &str, us_per_hour: i128, us_per_min: i128) -> Result<i1
     let h_us = h
         .checked_mul(us_per_hour)
         .ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("interval time component out of range: {tok:?}"),
         })?;
     let m_us = m
         .checked_mul(us_per_min)
         .ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("interval time component out of range: {tok:?}"),
         })?;
     let mag = h_us
         .checked_add(m_us)
         .and_then(|v| v.checked_add(sec_us))
         .ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("interval time component out of range: {tok:?}"),
         })?;
     if neg {
         mag.checked_neg().ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("interval time component out of range: {tok:?}"),
         })
     } else {
@@ -644,6 +666,7 @@ fn interval_unit_micros(
         "d" | "day" | "days" => Ok(us_per_day as f64),
         "w" | "week" | "weeks" => Ok((7 * us_per_day) as f64),
         _ => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("unsupported interval unit {unit:?} in {raw:?}"),
         }),
     }

@@ -446,6 +446,7 @@ impl EngineInner {
                         .is_some_and(|lsm| lsm.index_tree_count() >= usize::from(u16::MAX))
                 {
                     return Err(Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                         message: format!(
                             "table {:?} already has the maximum number of ordered indexes ({})",
                             table_def.name,
@@ -456,6 +457,7 @@ impl EngineInner {
                 let id =
                     IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
                         Error::InvalidSchema {
+                            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                             message: "too many indexes".to_owned(),
                         }
                     })?);
@@ -477,6 +479,7 @@ impl EngineInner {
                 }
                 if empty && handle.sink.sequence_allocated() {
                     return Err(Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                         message: format!(
                             "create_ordered_index_empty on table {:?}, which is not empty",
                             table_def.name

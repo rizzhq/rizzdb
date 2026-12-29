@@ -156,6 +156,7 @@ impl TableFunc {
             Some(Value::Null) => return Ok(Box::new(std::iter::empty())),
             Some(_) => {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
                     message: "GENERATE_SUBSCRIPTS reverse argument must be boolean".into(),
                 });
             }
@@ -254,6 +255,7 @@ impl TableFunc {
                 if rows >= SERIES_MAX_ROWS {
                     next = None;
                     return Some(Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "generate_series exceeded row limit".into(),
                     }));
                 }
@@ -318,6 +320,7 @@ impl TableFunc {
                 if rows >= SERIES_MAX_ROWS {
                     next = None;
                     return Some(Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "generate_series exceeded row limit".into(),
                     }));
                 }
@@ -380,6 +383,7 @@ fn stream_table_func_values<'a>(
             if let Err(e) = col.try_push(v) {
                 pos = items.len();
                 return Some(Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: e.to_string(),
                 }));
             }

@@ -139,12 +139,17 @@ impl<'a> Parser<'a> {
                     SqlExpr::Literal(v) if v.as_i64().is_some() => {
                         let n = v.as_i64().expect("checked");
                         if n < 1 {
-                            return Err(
-                                self.err(format!("ORDER BY position {n} is not in select list"))
-                            );
+                            return Err(self.err_kind(
+                                rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                                format!("ORDER BY position {n} is not in select list"),
+                            ));
                         }
-                        let pos = usize::try_from(n)
-                            .map_err(|_| self.err("ORDER BY position out of range"))?;
+                        let pos = usize::try_from(n).map_err(|_| {
+                            self.err_kind(
+                                rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                                "ORDER BY position out of range",
+                            )
+                        })?;
                         OrderTarget::Ordinal(pos)
                     }
                     SqlExpr::Agg {

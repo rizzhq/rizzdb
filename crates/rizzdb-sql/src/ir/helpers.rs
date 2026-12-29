@@ -61,7 +61,8 @@ pub(super) fn check_count_expr(e: &TypedExpr) -> Result<()> {
             ));
         }
         TypedExpr::Agg { .. } => {
-            return Err(invalid(
+            return Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::GroupingError,
                 "aggregate functions are not allowed in LIMIT/OFFSET",
             ));
         }
@@ -306,11 +307,14 @@ pub(super) fn check_comparable_pair(lhs: &TypedExpr, rhs: &TypedExpr, op: &str) 
     if let (Some(ldt), Some(rdt)) = (lhs.data_type(), rhs.data_type())
         && rizzdb_core::BinaryTypeCoercer::comparison_type(ldt, rdt).is_none()
     {
-        return Err(invalid(format!(
-            "operator does not exist: {} {op} {}",
-            ldt.pg_type_name(),
-            rdt.pg_type_name()
-        )));
+        return Err(Error::query_error(
+            rizzdb_core::QueryErrorKind::UndefinedFunction,
+            format!(
+                "operator does not exist: {} {op} {}",
+                ldt.pg_type_name(),
+                rdt.pg_type_name()
+            ),
+        ));
     }
     Ok(())
 }
@@ -336,10 +340,10 @@ pub(super) fn finish_neg(mode: BindMode, bound: TypedExpr) -> Result<TypedExpr> 
         && let ExprType::Known(dt) = ty
         && !dt.is_numeric()
     {
-        return Err(invalid(format!(
-            "operator does not exist: - {}",
-            dt.pg_type_name()
-        )));
+        return Err(Error::query_error(
+            rizzdb_core::QueryErrorKind::UndefinedFunction,
+            format!("operator does not exist: - {}", dt.pg_type_name()),
+        ));
     }
     Ok(TypedExpr::Neg {
         expr: Box::new(bound),
@@ -363,20 +367,26 @@ pub(super) fn finish_binop(
             if let ExprType::Known(dt) = operand
                 && !dt.is_numeric()
             {
-                return Err(invalid(format!(
-                    "operator does not exist: arithmetic {op:?} requires numeric operands, found {}",
-                    dt.pg_type_name()
-                )));
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedFunction,
+                    format!(
+                        "operator does not exist: arithmetic {op:?} requires numeric operands, found {}",
+                        dt.pg_type_name()
+                    ),
+                ));
             }
         }
         if let (ExprType::Known(a), ExprType::Known(b)) = (lty, rty)
             && a.arith_result(b, op.numeric_op()).is_none()
         {
-            return Err(invalid(format!(
-                "operator does not exist: {} {op:?} {}",
-                a.pg_type_name(),
-                b.pg_type_name()
-            )));
+            return Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::UndefinedFunction,
+                format!(
+                    "operator does not exist: {} {op:?} {}",
+                    a.pg_type_name(),
+                    b.pg_type_name()
+                ),
+            ));
         }
     }
     let ty = TypedExpr::infer_binop_type(op, lty, rty);
@@ -550,11 +560,14 @@ pub(super) fn check_branch_types<'a>(
         acc = Some(match acc {
             None => dt,
             Some(prev) => prev.common_type(dt).ok_or_else(|| {
-                invalid(format!(
-                    "{context} types {} and {} cannot be matched",
-                    prev.pg_type_name(),
-                    dt.pg_type_name()
-                ))
+                Error::query_error(
+                    rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                    format!(
+                        "{context} types {} and {} cannot be matched",
+                        prev.pg_type_name(),
+                        dt.pg_type_name()
+                    ),
+                )
             })?,
         });
     }
@@ -680,6 +693,7 @@ pub(crate) fn bound_select_col_type(bs: &BoundSelect, col_idx: usize) -> Option<
 
 pub(super) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: msg.into(),
     }
 }

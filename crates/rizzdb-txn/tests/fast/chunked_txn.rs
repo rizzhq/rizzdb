@@ -2016,6 +2016,7 @@ fn ordered_index_chunk_columns_meters_own_write_blobs_and_preserves_index_order(
         fn check_cancel(&self) -> rizzdb_core::Result<()> {
             if self.cancel.load(Ordering::Acquire) {
                 return Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "test cancel".to_owned(),
                 });
             }

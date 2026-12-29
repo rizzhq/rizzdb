@@ -2070,6 +2070,7 @@ mod tests {
             fn check_cancel(&self) -> Result<()> {
                 if self.cancelled.load(Ordering::Relaxed) {
                     return Err(Error::QueryCancelled {
+                        kind: rizzdb_core::CancelKind::UserRequest,
                         reason: "test cancel".into(),
                     });
                 }
@@ -2179,6 +2180,7 @@ mod tests {
         let err = reader
             .verify_all_blocks_cancellable(&|| {
                 Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "cancelled".into(),
                 })
             })
@@ -2259,6 +2261,7 @@ mod tests {
             fn check_cancel(&self) -> rizzdb_core::Result<()> {
                 if self.cancelled.load(Ordering::Relaxed) {
                     return Err(Error::QueryCancelled {
+                        kind: rizzdb_core::CancelKind::UserRequest,
                         reason: "cancelled".into(),
                     });
                 }

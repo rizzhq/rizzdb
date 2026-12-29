@@ -617,6 +617,7 @@ pub(super) fn try_eval_spilled_value_nav_general(
             None => Some(None),
             Some(n) if n <= 0 => {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "argument of NTH_VALUE must be greater than zero".to_owned(),
                 });
             }

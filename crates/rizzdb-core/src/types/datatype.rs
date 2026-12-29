@@ -711,6 +711,7 @@ impl DataType {
                     .map_err(|_| Error::NumericOverflow)
             }
             t => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!("SUM({t:?}) has no integer sum"),
             }),
         }

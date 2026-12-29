@@ -197,6 +197,7 @@ fn parse_set_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
             .and_then(|s| strip_leading_keyword(s, "AS"))
             .and_then(|s| strip_leading_keyword(s, "TRANSACTION"))
             .ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("invalid SET SESSION CHARACTERISTICS statement: {raw}"),
             })?;
         validate_transaction_modes(rest)?;
@@ -242,6 +243,7 @@ fn parse_set_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
                     s.trim()
                 } else {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!("expected '=' or 'TO' in SET statement: {raw}"),
                     });
                 };
@@ -249,6 +251,7 @@ fn parse_set_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
             }
             (None, None) => {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!("incomplete SET statement: {raw}"),
                 });
             }
@@ -282,6 +285,7 @@ fn parse_reset_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
             Ok(GucSqlCommand::Reset(Some(name)))
         }
         _ => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid RESET statement: {raw}"),
         }),
     }
@@ -304,6 +308,7 @@ fn parse_show_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
             Ok(GucSqlCommand::Show(what.to_owned()))
         }
         _ => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid SHOW statement: {raw}"),
         }),
     }
@@ -316,6 +321,7 @@ fn parse_discard_guc_command(words: &[&str]) -> Result<GucSqlCommand> {
         Some(["SEQUENCES"]) => Ok(GucSqlCommand::Discard(DiscardKind::Sequences)),
         Some(["TEMP" | "TEMPORARY"]) => Ok(GucSqlCommand::Discard(DiscardKind::Temp)),
         _ => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid DISCARD statement: {}", words.join(" ")),
         }),
     }
@@ -384,6 +390,7 @@ pub fn validate_transaction_modes(raw: &str) -> Result<()> {
     let trimmed = raw.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "expected transaction mode after TRANSACTION".to_owned(),
         });
     }
@@ -406,6 +413,7 @@ pub fn validate_transaction_modes(raw: &str) -> Result<()> {
             }
             _ => {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!("invalid transaction mode: {part:?}"),
                 });
             }

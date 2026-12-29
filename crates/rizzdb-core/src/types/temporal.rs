@@ -285,6 +285,7 @@ impl TimestampMicros {
                 trunc_date(((year - 1) / 1000) * 1000 + 1, 1, 1)
             }
             _ => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!("unsupported DATE_TRUNC field {field:?}"),
             }),
         }
@@ -329,6 +330,7 @@ impl TimestampMicros {
             "epoch" => (self.0 as f64) / 1_000_000.0,
             _ => {
                 return Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::Syntax,
                     message: format!("unsupported EXTRACT/DATE_PART field {field:?}"),
                 });
             }

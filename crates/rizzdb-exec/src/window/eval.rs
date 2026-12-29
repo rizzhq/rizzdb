@@ -181,10 +181,12 @@ pub(super) fn eval_ntile_row(
         return Ok(Value::Null);
     }
     let n_buckets = nv.as_i64().ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "NTILE argument must be an integer".to_owned(),
     })?;
     if n_buckets <= 0 {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "argument of ntile must be greater than zero".to_owned(),
         });
     }
@@ -231,6 +233,7 @@ fn eval_lag_lead(
                 None
             } else {
                 Some(ov.as_i64().ok_or_else(|| Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "LAG/LEAD offset must be an integer".to_owned(),
                 })?)
             }
@@ -350,10 +353,12 @@ fn eval_nth_target(
         return Ok(None);
     }
     let nth = nv.as_i64().ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "NTH_VALUE argument must be an integer".to_owned(),
     })?;
     if nth <= 0 {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "argument of nth_value must be greater than zero".to_owned(),
         });
     }

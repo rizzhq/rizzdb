@@ -51,6 +51,7 @@ impl Bands {
             .find(|b| core::mem::discriminant(*b) != first)
         {
             return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: format!(
                     "band bounds must be of one variant: {:?} then {b:?}",
                     bands.bounds[0]
@@ -96,7 +97,12 @@ impl Bands {
     }
 
     fn check(&self, ty: DataType) -> Result<()> {
-        let invalid = |message: String| Err(Error::InvalidSchema { message });
+        let invalid = |message: String| {
+            Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message,
+            })
+        };
         if !ty.is_bandable() {
             return invalid(format!(
                 "a banded column must be Int64, Decimal, Date or Timestamp, not {ty:?}"
@@ -112,6 +118,7 @@ impl Bands {
     fn check_count(&self) -> Result<()> {
         if self.bounds.is_empty() || self.bounds.len() > MAX_BAND_BOUNDS {
             return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: format!(
                     "bands have 1 to {MAX_BAND_BOUNDS} bounds, not {}",
                     self.bounds.len()
@@ -124,6 +131,7 @@ impl Bands {
     fn check_ascending(&self) -> Result<()> {
         if let Some(w) = self.bounds.windows(2).find(|w| w[0] >= w[1]) {
             return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: format!(
                     "band bounds must be strictly ascending: {:?} then {:?}",
                     w[0], w[1]
@@ -145,7 +153,7 @@ mod tests {
 
     fn message(r: Result<Bands>) -> String {
         match r {
-            Err(Error::InvalidSchema { message }) => message,
+            Err(Error::InvalidSchema { message, .. }) => message,
             other => panic!("expected InvalidSchema, got {other:?}"),
         }
     }

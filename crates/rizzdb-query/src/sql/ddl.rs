@@ -12,8 +12,7 @@ use super::constraints::{
 use super::*;
 
 fn transaction_control() -> Error {
-    Error::InvalidQuery {
-        message: "transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) must be executed via Connection::execute or pgwire".to_owned(),
+    Error::InvalidQuery { kind: rizzdb_core::QueryErrorKind::Syntax, message: "transaction control statements (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) must be executed via Connection::execute or pgwire".to_owned(),
     }
 }
 
@@ -84,6 +83,7 @@ fn resolve_create_name(txn: &Txn<'_>, raw: &str) -> Result<String> {
     if let Some((sch, bare)) = raw.split_once('.') {
         if !txn.schema_exists(sch) {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
                 message: format!("schema \"{sch}\" does not exist"),
             });
         }
@@ -92,6 +92,7 @@ fn resolve_create_name(txn: &Txn<'_>, raw: &str) -> Result<String> {
         let path = effective_search_path(txn);
         let Some(first) = path.first() else {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
                 message: "no schema has been selected to create in".to_owned(),
             });
         };
@@ -107,6 +108,7 @@ pub(super) fn resolve_table(txn: &Txn<'_>, raw: &str) -> Result<rizzdb_core::Tab
             rizzdb_txn::ResolvedCatalogObject::View { .. }
             | rizzdb_txn::ResolvedCatalogObject::Sequence { .. },
         ) => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("\"{raw}\" is not a table"),
         }),
         None => Err(Error::UnknownTableName {
@@ -318,6 +320,7 @@ fn exec_alter_sequence_in_txn(txn: &mut Txn<'_>, alt: &AlterSequence) -> Result<
     let Some(seq_key) = resolve_sequence_key(txn, &alt.name) else {
         if resolve_table(txn, &alt.name).is_ok() || resolve_view_key(txn, &alt.name).is_some() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::WrongObjectType,
                 message: format!("\"{}\" is not a sequence", alt.name),
             });
         }
@@ -410,6 +413,7 @@ fn exec_drop_sequences_in_txn(
             let _ = txn.drop_sequence_with_options(&key, if_exists, cascade)?;
         } else if resolve_table(txn, name).is_ok() || resolve_view_key(txn, name).is_some() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::WrongObjectType,
                 message: format!("\"{name}\" is not a sequence"),
             });
         } else if !if_exists {
@@ -557,6 +561,7 @@ pub(super) fn exec_stmt_in_txn(
         Utility::DropIndex { name } => with_stmt_savepoint(txn, |txn| {
             let Some(idx_id) = txn.index(name) else {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!("unknown index {name:?}"),
                 });
             };
@@ -608,7 +613,7 @@ pub(super) fn exec_stmt_in_txn(
                     let col_name = &def.columns[cid.index()].name;
                     for chk in &def.constraints.checks {
                         if check_reads_column(&def, &chk.expr, cid) {
-                            return Err(Error::InvalidQuery {
+                            return Err(Error::DependentObjectsStillExist {
                                 message: format!(
                                     "cannot drop column {col_name:?} because a CHECK constraint depends on it"
                                 ),
@@ -683,6 +688,7 @@ pub(super) fn exec_stmt_in_txn(
             Ok(SqlResult::Ddl)
         }),
         Utility::Checkpoint | Utility::CompactTable { .. } => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
             message: "CHECKPOINT and COMPACT cannot run inside a transaction block".to_owned(),
         }),
     }
@@ -712,6 +718,7 @@ fn prepare_create_table_ddl(
         .enumerate()
         .map(|(pos, c)| {
             let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                 message: format!("table {name:?} has too many columns"),
             })?);
             Ok((c.name.as_str(), cid))
@@ -736,6 +743,7 @@ fn prepare_create_table_ddl(
     for (opt_name, cols) in unique_constraints {
         if cols.is_empty() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "UNIQUE constraint must specify at least one column".to_owned(),
             });
         }
@@ -750,6 +758,7 @@ fn prepare_create_table_ddl(
                     })?;
             if col_ids.contains(&cid) {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                     message: format!(
                         "column {col_name:?} specified more than once in UNIQUE constraint"
                     ),
@@ -1112,9 +1121,7 @@ pub(super) fn exec_stmt_on_engine(
                 // The internal Reference test authority has no LSM runs; treating COMPACT as a
                 // post-checkpoint no-op lets sqllogictest suites run unchanged across Reference,
                 // Lsm, and Column (ADR-0054).
-                Err(Error::Unsupported { message }) if message.ends_with("is not an LSM table") => {
-                    Ok(SqlResult::Ddl)
-                }
+                Err(Error::NotAnLsmTable { .. }) => Ok(SqlResult::Ddl),
                 Err(e) => Err(e),
             }
         }
@@ -1178,6 +1185,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
     if let Some(explicit_cols) = &cv.columns {
         if explicit_cols.len() > cols.len() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "CREATE VIEW specifies more column names ({}) than columns ({})",
                     explicit_cols.len(),
@@ -1193,6 +1201,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
     for (cname, _) in &cols {
         if !seen.insert(cname.to_ascii_lowercase()) {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                 message: format!("column {cname:?} specified more than once"),
             });
         }
@@ -1200,6 +1209,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
     if let Some(old) = existing {
         if cols.len() < old.columns.len() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "cannot drop columns from view".to_owned(),
             });
         }
@@ -1207,6 +1217,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
             let (new_name, new_ty) = &cols[i];
             if !old_name.eq_ignore_ascii_case(new_name) {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
                         "cannot change name of view column {old_name:?} to {new_name:?}"
                     ),
@@ -1214,6 +1225,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
             }
             if old_ty != new_ty {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
                         "cannot change data type of view column {old_name:?} from {old_ty:?} to {new_ty:?}"
                     ),
@@ -1248,6 +1260,7 @@ fn exec_drop_views_in_txn(
             }
         } else if resolve_table(txn, name).is_ok() || resolve_sequence_key(txn, name).is_some() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("\"{name}\" is not a view"),
             });
         } else if !if_exists {

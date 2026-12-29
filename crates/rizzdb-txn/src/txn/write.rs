@@ -776,6 +776,7 @@ impl<'e> Txn<'e> {
         let (checks, authority) = self.resolve(t, |def| {
             if changes.is_empty() {
                 return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                     message: "update_columns without changes".to_owned(),
                 });
             }
@@ -783,6 +784,7 @@ impl<'e> Txn<'e> {
             for (c, _) in changes {
                 if c.index() >= def.columns.len() || def.is_dropped(*c) || !seen.insert(*c) {
                     return Err(Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                         message: format!(
                             "update_columns of an unknown, dropped or repeated slot {c}"
                         ),
@@ -897,6 +899,7 @@ impl<'e> Txn<'e> {
         let (def, authority) = self.resolve(t, |def| {
             if changed.is_empty() {
                 return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                     message: format!("{op} without changes"),
                 });
             }
@@ -904,6 +907,7 @@ impl<'e> Txn<'e> {
             for &c in changed {
                 if c.index() >= def.columns.len() || def.is_dropped(c) || !seen.insert(c) {
                     return Err(Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                         message: format!("{op} of an unknown, dropped or repeated slot {c}"),
                     });
                 }

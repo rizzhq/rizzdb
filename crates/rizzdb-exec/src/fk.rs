@@ -213,6 +213,7 @@ fn checked_child(def: &TableDef, mut values: Vec<Value>, rc: &dyn Resources) -> 
             }
             other => {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
                     message: format!("CHECK constraint must evaluate to boolean, found {other:?}"),
                 });
             }
@@ -224,6 +225,7 @@ fn checked_child(def: &TableDef, mut values: Vec<Value>, rc: &dyn Resources) -> 
 fn too_deep(depth: usize) -> Result<()> {
     if depth > MAX_CASCADE_DEPTH {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("foreign key cascade depth exceeded limit ({MAX_CASCADE_DEPTH})"),
         });
     }

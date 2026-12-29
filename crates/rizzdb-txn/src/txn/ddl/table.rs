@@ -71,6 +71,7 @@ impl<'e> Txn<'e> {
             let primary_key_index = if has_pk {
                 Some(IndexId::new(u32::try_from(base_idx).map_err(|_| {
                     Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                         message: "too many indexes".to_owned(),
                     }
                 })?))
@@ -91,6 +92,7 @@ impl<'e> Txn<'e> {
             let (target_schema, _) = rizzdb_core::split_schema_name(&def.name);
             if !store.catalog.schema_exists(ver, target_schema) {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
                     message: format!("schema \"{target_schema}\" does not exist"),
                 });
             }
@@ -113,6 +115,7 @@ impl<'e> Txn<'e> {
             }
             if pk_offset + unique_indexes.len() > usize::from(u16::MAX) {
                 return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                     message: format!(
                         "table {:?} exceeds maximum of {} ordered indexes",
                         def.name,
@@ -160,6 +163,7 @@ impl<'e> Txn<'e> {
                 let idx_id =
                     IndexId::new(u32::try_from(base_idx + pk_offset + offset).map_err(|_| {
                         Error::InvalidSchema {
+                            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                             message: "too many indexes".to_owned(),
                         }
                     })?);
@@ -197,6 +201,7 @@ impl<'e> Txn<'e> {
                         });
                     if !matches_pk && !matches_unique {
                         return Err(Error::InvalidSchema {
+                            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                             message: format!(
                                 "foreign key on {:?} requires a primary key or unique index on referenced columns",
                                 def.name
@@ -232,6 +237,7 @@ impl<'e> Txn<'e> {
                         });
                 if !matches_pk && !matches_ready_unique {
                     return Err(Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                         message: format!(
                             "foreign key on {:?} requires a primary key or ready unique index on referenced table {:?}",
                             def.name, parent_def.name
@@ -390,6 +396,7 @@ impl<'e> Txn<'e> {
                     || attached_trees.saturating_add(staged_ordered) >= usize::from(u16::MAX)
                 {
                     return Err(Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                         message: format!(
                             "table {:?} already has the maximum number of ordered indexes ({})",
                             table_def.name,
@@ -789,6 +796,7 @@ impl<'e> Txn<'e> {
                 && table_def.primary_key_index == Some(index)
             {
                 return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                     message: format!(
                         "cannot drop primary key index {:?} of table {:?}",
                         def.name, table_def.name

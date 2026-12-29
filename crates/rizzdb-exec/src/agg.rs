@@ -79,6 +79,7 @@ impl Charge for SoftCharge<'_, '_> {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: message.into(),
     }
 }

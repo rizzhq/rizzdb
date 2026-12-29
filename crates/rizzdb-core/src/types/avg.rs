@@ -292,6 +292,7 @@ impl AvgAcc {
             (Self::Float { sum, count }, other) => {
                 let Some(f) = other.as_numeric_f64() else {
                     return Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: format!("AVG requires numeric expression, found {other:?}"),
                     });
                 };
@@ -300,6 +301,7 @@ impl AvgAcc {
                 Ok(())
             }
             (_, other) => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!("AVG requires numeric expression, found {other:?}"),
             }),
         }

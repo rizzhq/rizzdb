@@ -6,11 +6,9 @@ use rizzdb_core::{Error, Result, TableId};
 use crate::table::{LsmHooks, LsmStorage};
 use crate::{EngineInner, LsmStatus};
 
-/// `Unsupported` for a table that is not an LSM table.
+/// [`Error::NotAnLsmTable`] for a table that is not an LSM table (`ADR-0125`).
 fn not_lsm(table: TableId) -> Error {
-    Error::Unsupported {
-        message: format!("table {table} is not an LSM table"),
-    }
+    Error::NotAnLsmTable { table }
 }
 
 /// Every explicit freeze, flush and compaction below is a storage entry point (`crate::close`):
@@ -120,6 +118,7 @@ impl EngineInner {
     ) -> Result<()> {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "compaction cancelled".to_owned(),
             });
         }
@@ -132,6 +131,7 @@ impl EngineInner {
             loop {
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(Error::QueryCancelled {
+                        kind: rizzdb_core::CancelKind::UserRequest,
                         reason: "compaction cancelled".to_owned(),
                     });
                 }

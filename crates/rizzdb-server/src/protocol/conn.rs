@@ -674,21 +674,26 @@ fn dispatch_message(
             }
         }
         b'E' => {
-            if let Err(err) = handle_execute(stream, state, runtime, &frame.body) {
+            if let Err(copy_err) = handle_execute(stream, state, runtime, &frame.body) {
+                let err = match copy_err {
+                    crate::copy::CopyError::Desync(cause) => {
+                        let (code, msg) = super::simple::copy_desync_response(state, &cause);
+                        let _ = write_fatal(stream, code, &msg);
+                        let _ = stream.flush();
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, cause.to_string()));
+                    }
+                    crate::copy::CopyError::Engine(err) => err,
+                };
                 if is_fatal_write_err(&err) || stream.is_broken() {
-                    if let Error::Io { message, .. } = &err
-                        && message.contains("statement timeout")
-                    {
-                        eprintln!(
-                            "rizzdb-server event=statement_timeout pid={pid} reason={message:?}"
-                        );
+                    if stream.statement_timed_out() {
+                        eprintln!("rizzdb-server event=statement_timeout pid={pid} reason={err:?}");
                     }
                     return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
                 }
                 if matches!(
                     err,
                     Error::Io {
-                        op: "copy_read" | "copy_desync",
+                        op: "copy_read",
                         ..
                     }
                 ) {
@@ -814,8 +819,10 @@ pub(super) fn is_fatal_write_err(err: &Error) -> bool {
 }
 
 pub(super) fn log_statement_timeout(err: &Error) {
-    if let Error::QueryCancelled { reason } = err
-        && reason.contains("timeout")
+    if let Error::QueryCancelled {
+        kind: rizzdb_core::CancelKind::StatementTimeout,
+        reason,
+    } = err
     {
         eprintln!("rizzdb-server event=statement_timeout reason={reason:?}");
     }

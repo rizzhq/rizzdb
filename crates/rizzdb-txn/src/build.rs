@@ -647,6 +647,7 @@ impl EngineInner {
                         tuple.extend(batch.columns.iter().map(|c| c.get(j)));
                         let off =
                             u32::try_from(buffer.bytes.len()).map_err(|_| Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::Syntax,
                                 message: "backfill key arena exceeds 4 GiB".to_owned(),
                             })?;
                         rizzdb_core::Key::encode_index_into(

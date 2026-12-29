@@ -15,11 +15,11 @@ use super::trait_rules::{
 use super::{
     CODEC_FNS, FallibleRule, Lint, Res, Rule, Source, bare_cargo_bin_exe, broken_links,
     byte_estimator_wildcards, canonical_semantics, crate_srcs, dispatch_uses, edge_lines,
-    edge_violates, files, has_word, hidden_calls, index_gates, is_production_name, is_rust,
-    limit_uses, lock_reexports, loom_names, memory_method_bans, model_uses, raw_parts_uses,
-    result_string_errors, scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates,
-    thread_locals, tree_features, unbounded_dynamic_allocations, unbounded_recursion,
-    unbudgeted_blob_reads, unsafe_words, user_doc_leaks, whole_reads,
+    edge_violates, error_string_matching, files, has_word, hidden_calls, index_gates,
+    is_production_name, is_rust, limit_uses, lock_reexports, loom_names, memory_method_bans,
+    model_uses, raw_parts_uses, result_string_errors, scope_rules, slot_reads, std_locks,
+    test_feature_cfgs, testing_gates, thread_locals, tree_features, unbounded_dynamic_allocations,
+    unbounded_recursion, unbudgeted_blob_reads, unsafe_words, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -1437,19 +1437,11 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0124 (amended): production library code across all workspace crates must return
-    /// typed error enums/structs (`Copy` on low-level storage/wire decoders, `rizzdb_core::Error`
-    /// or domain error enums elsewhere), never `Result<..., String>`.
-    pub(super) fn result_string_errors(&self) -> Res<()> {
-        let fixture = self.fixture_fallible(
-            "result-string-errors",
-            &["errors/result_string.rs"],
-            &result_string_errors,
-        )?;
+    fn prod_lib_files(&self, name: &str) -> Res<Vec<PathBuf>> {
         let bench = self.root.join("crates/rizzdb-bench");
         let demo = self.root.join("demo/shop");
-        let paths = self.non_empty(
-            "result-string-errors",
+        self.non_empty(
+            name,
             files(&crate_srcs(self.root)?, &|p| {
                 is_production_name(p)
                     && !p.starts_with(&bench)
@@ -1460,7 +1452,19 @@ impl Lint<'_> {
                         s == "testing" || s == "bin"
                     })
             })?,
+        )
+    }
+
+    /// ADR-0124 (amended): production library code across all workspace crates must return
+    /// typed error enums/structs (`Copy` on low-level storage/wire decoders, `rizzdb_core::Error`
+    /// or domain error enums elsewhere), never `Result<..., String>`.
+    pub(super) fn result_string_errors(&self) -> Res<()> {
+        let fixture = self.fixture_fallible(
+            "result-string-errors",
+            &["errors/result_string.rs"],
+            &result_string_errors,
         )?;
+        let paths = self.prod_lib_files("result-string-errors")?;
         self.scan_fallible(
             &paths,
             "Result<..., String> in production library code; use a typed error enum or rizzdb_core::Error instead (ADR-0124)",
@@ -1468,6 +1472,27 @@ impl Lint<'_> {
         )?;
         println!(
             "check-disallowed: typed errors ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
+    /// ADR-0125: production library code must match typed error variants/kinds rather than
+    /// substring-matching `Error` message/reason prose or `<err>.to_string()`.
+    pub(super) fn error_string_matching(&self) -> Res<()> {
+        let fixture = self.fixture_fallible(
+            "error-string-matching",
+            &["errors/string_matching.rs"],
+            &error_string_matching,
+        )?;
+        let paths = self.prod_lib_files("error-string-matching")?;
+        self.scan_fallible(
+            &paths,
+            "string matching on Error prose in production library code; classify with typed Error variants/kinds instead (ADR-0125)",
+            &error_string_matching,
+        )?;
+        println!(
+            "check-disallowed: error string matching ok ({} files; fixture: {fixture} flagged)",
             paths.len()
         );
         Ok(())

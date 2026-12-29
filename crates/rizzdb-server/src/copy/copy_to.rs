@@ -118,6 +118,7 @@ pub(crate) fn handle_copy_to_stdout(
                             .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
                         if seen.contains(&cid) {
                             return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                                 message: format!(
                                     "column {name:?} specified more than once in COPY"
                                 ),
@@ -146,6 +147,7 @@ pub(crate) fn handle_copy_to_stdout(
     let prepared = rizzdb_query::prepare_sql_with(&query_sql, statement)?;
     if !prepared.is_select() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "COPY (query) TO STDOUT requires a SELECT query".to_owned(),
         });
     }

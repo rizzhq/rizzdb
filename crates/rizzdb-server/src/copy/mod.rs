@@ -21,6 +21,23 @@ use copy_to::write_copy_csv_field;
 use parse::{CopyRecordParser, unescape_pg_text};
 pub(crate) use sql::parse_copy_command;
 
+/// Typed execution error separating normal engine errors from connection-fatal `COPY FROM STDIN`
+/// wire desynchronizations without smuggling SQLSTATE prefixes inside `Error::Io` (`ADR-0125`).
+#[derive(Debug)]
+pub(crate) enum CopyError {
+    /// Normal engine or framing error.
+    Engine(Error),
+    /// `COPY FROM STDIN` failed and could not drain remaining `CopyData` frames until `CopyDone`
+    /// or `CopyFail`; the caller emits `FATAL` using the preserved `cause` and closes the socket.
+    Desync(Box<Error>),
+}
+
+impl From<Error> for CopyError {
+    fn from(err: Error) -> Self {
+        Self::Engine(err)
+    }
+}
+
 /// Maximum buffered bytes allowed for a single unterminated COPY row (hard ceiling in addition
 /// to the shared `QueryMemoryPool` limit).
 const MAX_COPY_ROW_BYTES: usize = 16 * 1024 * 1024;
@@ -89,6 +106,7 @@ pub(super) fn resolve_copy_table_id(
     match txn.resolve_catalog_object(table, search_path) {
         Some(rizzdb_txn::ResolvedCatalogObject::Table { id, .. }) => Ok(id),
         Some(rizzdb_txn::ResolvedCatalogObject::View { .. }) => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: if for_copy_to {
                 format!(
                     "cannot copy from view {table:?}; use COPY (SELECT * FROM {table}) TO STDOUT"
@@ -98,6 +116,7 @@ pub(super) fn resolve_copy_table_id(
             },
         }),
         Some(rizzdb_txn::ResolvedCatalogObject::Sequence { .. }) => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: if for_copy_to {
                 format!("cannot copy from sequence {table:?}")
             } else {
@@ -118,6 +137,7 @@ pub(super) fn resolve_copy_target(
 ) -> Result<ResolvedCopyTarget> {
     let CopySource::Table { table, columns } = &spec.source else {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "COPY FROM STDIN requires a target table".to_owned(),
         });
     };
@@ -146,6 +166,7 @@ pub(super) fn resolve_copy_target(
                     .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
                 if ids.contains(&id) {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                         message: format!("column {name:?} specified more than once in COPY"),
                     });
                 }

@@ -147,6 +147,7 @@ fn aggregate_call(e: &TypedExpr) -> Option<Error> {
 
 fn invalid(message: &str) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: message.to_owned(),
     }
 }

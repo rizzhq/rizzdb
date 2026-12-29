@@ -513,6 +513,7 @@ impl<'e> Txn<'e> {
                 if let SchemaChange::DropColumn { column } = &change {
                     if current.is_key_column(*column) {
                         return Err(Error::InvalidSchema {
+                            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                             message: format!(
                                 "cannot drop primary-key column {} of table {:?}",
                                 column.index(),

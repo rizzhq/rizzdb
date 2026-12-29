@@ -63,12 +63,13 @@ pub fn prepare_sql_with(sql: &str, statement: &crate::Statement) -> Result<Prepa
     let max_tokens = pool_max_tokens.unwrap_or(rizzdb_sql::Limit::Tokens.max());
     let stmt = match rizzdb_sql::parse_with_token_limit(sql, max_tokens) {
         Ok(s) => s,
-        Err(Error::InvalidQuery { ref message })
-            if pool_max_tokens.is_some_and(|cap| cap < rizzdb_sql::Limit::Tokens.max())
-                && message.contains("maximum token limit") =>
-        {
+        Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::TokenLimitExceeded,
+            ref message,
+        }) if pool_max_tokens.is_some_and(|cap| cap < rizzdb_sql::Limit::Tokens.max()) => {
             statement.reserve(max_tokens.saturating_mul(64).saturating_add(64))?;
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::TokenLimitExceeded,
                 message: message.clone(),
             });
         }
@@ -121,6 +122,7 @@ impl PreparedSql {
         self.check_params(params)?;
         if self.stmt.kind() != StatementKind::Query {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "PreparedSql::query accepts SELECT statements only".to_owned(),
             });
         }
@@ -222,6 +224,7 @@ impl PreparedSql {
         self.check_params(params)?;
         if self.stmt.kind() != StatementKind::Query {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "PreparedSql::stream_query accepts SELECT statements only".to_owned(),
             });
         }
@@ -341,6 +344,7 @@ impl PreparedSql {
     fn check_params(&self, params: &[Value]) -> Result<()> {
         if params.len() < self.param_count {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "statement expects at least {} parameter(s), got {}",
                     self.param_count,
@@ -410,6 +414,7 @@ pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
     let stmt = parse(sql)?;
     if stmt.kind() != StatementKind::Query {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "execute_sql_query accepts SELECT statements only".to_owned(),
         });
     }

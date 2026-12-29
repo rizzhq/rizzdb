@@ -625,6 +625,7 @@ fn wand_doc_len_visitor_multi_block_brute_force_oracle() {
         fn release(&self, _bytes: usize) {}
         fn check_cancel(&self) -> rizzdb_core::Result<()> {
             Err(rizzdb_core::Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "wand cancel test".to_owned(),
             })
         }

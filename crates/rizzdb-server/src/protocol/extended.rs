@@ -28,12 +28,14 @@ use crate::{ServerRuntime, SessionPoolSlot};
 
 fn read_cstr_slice<'a>(body: &'a [u8], off: &mut usize) -> Result<&'a str> {
     let rest = body.get(*off..).ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "truncated message".to_owned(),
     })?;
     let nul = rest
         .iter()
         .position(|&b| b == 0)
         .ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "unterminated string in wire message".to_owned(),
         })?;
     let s = std::str::from_utf8(&rest[..nul]).map_err(|_| Error::InvalidEncoding {
@@ -66,6 +68,7 @@ pub(super) fn handle_parse(
         let query_s = read_cstr_slice(body, &mut off)?;
         let num_oids =
             usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "negative parameter OID count in Parse".to_owned(),
             })?;
         let trimmed_s = query_s.trim().trim_end_matches(';').trim();
@@ -78,11 +81,13 @@ pub(super) fn handle_parse(
         }
         if !stmt_name_s.is_empty() && state.statements.contains_key(stmt_name_s) {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::DuplicatePreparedStatement,
                 message: format!("prepared statement \"{stmt_name_s}\" already exists"),
             });
         }
         if !stmt_name_s.is_empty() && state.statements.len() >= MAX_STATEMENTS_PER_CONN {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("too many prepared statements (limit {MAX_STATEMENTS_PER_CONN})"),
             });
         }
@@ -364,6 +369,7 @@ fn describe_statement_with_params(
         }
     } else {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("prepared statement {stmt_name:?} does not exist"),
         });
     }
@@ -546,6 +552,7 @@ pub(super) fn handle_bind(
 
     let num_param_fmts =
         usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "negative param format count in Bind".to_owned(),
         })?;
     let mut param_fmts = Vec::with_capacity(num_param_fmts.min(body.len().saturating_sub(off) / 2));
@@ -555,6 +562,7 @@ pub(super) fn handle_bind(
 
     let num_params =
         usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "negative param count in Bind".to_owned(),
         })?;
     let mut raw_params: Vec<Option<&[u8]>> =
@@ -567,6 +575,7 @@ pub(super) fn handle_bind(
             let len = len as usize;
             let end = off + len;
             let slice = body.get(off..end).ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "truncated parameter bytes in Bind".to_owned(),
             })?;
             off = end;
@@ -583,6 +592,7 @@ pub(super) fn handle_bind(
     }
     if num_param_fmts > 1 && num_param_fmts != num_params {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::ProtocolViolation,
             message: format!(
                 "bind message has {num_param_fmts} parameter formats but {num_params} parameters"
             ),
@@ -591,6 +601,7 @@ pub(super) fn handle_bind(
 
     let num_result_fmts =
         usize::try_from(read_i16(body, &mut off)?).map_err(|_| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "negative result format count in Bind".to_owned(),
         })?;
     let mut result_formats =
@@ -607,18 +618,21 @@ pub(super) fn handle_bind(
 
     if !portal_name.is_empty() && state.portals.contains_key(&portal_name) {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::DuplicateCursor,
             message: format!("cursor \"{portal_name}\" already exists"),
         });
     }
 
     if !portal_name.is_empty() && state.portals.len() >= MAX_PORTALS_PER_CONN {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("too many open portals (limit {MAX_PORTALS_PER_CONN})"),
         });
     }
 
     if !state.statements.contains_key(&stmt_name) {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("prepared statement {stmt_name:?} does not exist"),
         });
     }
@@ -634,6 +648,7 @@ pub(super) fn handle_bind(
     }
     if num_params != expected_params {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::ProtocolViolation,
             message: format!(
                 "bind message supplies {num_params} parameters, but prepared statement \"{stmt_name}\" requires {expected_params}"
             ),
@@ -645,6 +660,7 @@ pub(super) fn handle_bind(
         let ncols = describe_bound_statement(state, &bound_preview)?.map_or(0, |cols| cols.len());
         if num_result_fmts != ncols {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::ProtocolViolation,
                 message: format!(
                     "bind message has {num_result_fmts} result formats but query has {ncols} columns"
                 ),
@@ -865,6 +881,7 @@ pub(super) fn handle_describe(
     body: &[u8],
 ) -> Result<()> {
     let kind = *body.first().ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "empty Describe message".to_owned(),
     })?;
     let mut off = 1;
@@ -899,11 +916,11 @@ pub(super) fn handle_describe(
                 .ok_or_else(|| {
                     if state.sql.is_aborted() {
                         Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::InFailedSqlTransaction,
                             message: "current transaction is aborted, commands ignored until end of transaction block".to_owned(),
                         }
                     } else {
-                        Error::InvalidQuery {
-                            message: format!("portal {name:?} does not exist"),
+                        Error::InvalidQuery { kind: rizzdb_core::QueryErrorKind::Syntax, message: format!("portal {name:?} does not exist"),
                         }
                     }
                 })?;
@@ -927,6 +944,7 @@ pub(super) fn handle_describe(
             Ok(())
         }
         other => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid Describe target {}", format_wire_tag(other)),
         }),
     }
@@ -1000,7 +1018,7 @@ pub(super) fn handle_execute(
     state: &mut SessionState,
     runtime: &ServerRuntime,
     body: &[u8],
-) -> Result<()> {
+) -> std::result::Result<(), crate::copy::CopyError> {
     let mut off = 0;
     let portal_name = read_cstr(body, &mut off)?;
     let max_rows = read_i32(body, &mut off)?;
@@ -1016,22 +1034,21 @@ pub(super) fn handle_execute(
         .fetch_add(1, Ordering::Relaxed);
 
     if state.in_implicit_transaction() && state.cancel_flag.load(Ordering::Acquire) {
-        let reason = state.cancel_slot.reason();
-        return Err(Error::QueryCancelled {
-            reason: reason.message().to_owned(),
-        });
+        return Err(state.cancel_slot.reason().to_error().into());
     }
 
     // Take portal out temporarily so we can mutate `state` cleanly, then re-insert if suspended.
     let mut portal = state.portals.remove(&portal_name).ok_or_else(|| {
         if state.sql.is_aborted() {
             Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::InFailedSqlTransaction,
                 message:
                     "current transaction is aborted, commands ignored until end of transaction block"
                         .to_owned(),
             }
         } else {
             Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("portal {portal_name:?} does not exist"),
             }
         }
@@ -1073,7 +1090,7 @@ pub(super) fn handle_execute(
                 portal.result_bytes = 0;
                 state.portals.insert(portal_name, portal);
             }
-            return res;
+            return res.map_err(Into::into);
         }
         if let BoundStatement::Control(ControlCommand::Copy(spec)) = &portal.bound_stmt {
             let spec = spec.clone();
@@ -1122,7 +1139,7 @@ pub(super) fn handle_execute(
                     if !state.sql.is_aborted() {
                         state.portals.insert(portal_name, portal);
                     }
-                    return Err(err);
+                    return Err(err.into());
                 }
             }
         }
@@ -1147,8 +1164,10 @@ pub(super) fn handle_execute(
             PortalResult::Completed { is_query: false } => {
                 state.portals.insert(portal_name.clone(), portal);
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::ObjectNotInPrerequisiteState,
                     message: format!("portal \"{portal_name}\" cannot be run"),
-                });
+                }
+                .into());
             }
             PortalResult::Empty => {
                 write_empty_query(stream).map_err(|e| crate::io_err("pgwire_write", e))?;
@@ -1212,7 +1231,8 @@ pub(super) fn handle_execute(
                         return Err(Error::MemoryBudgetExceeded {
                             used: total_result_bytes,
                             budget: max_result,
-                        });
+                        }
+                        .into());
                     }
                     let total_conn_bytes = state
                         .total_session_bytes()
@@ -1222,7 +1242,8 @@ pub(super) fn handle_execute(
                         return Err(Error::MemoryBudgetExceeded {
                             used: total_conn_bytes,
                             budget: per_conn_cap,
-                        });
+                        }
+                        .into());
                     }
                     // Adopt the query-pool reservation into `SessionMemoryPool` (or reserve fresh
                     // for control results / unmetered queries) without double-charging.
@@ -1285,6 +1306,7 @@ pub(super) fn handle_execute(
 
 pub(super) fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> {
     let kind = *body.first().ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "empty Close message".to_owned(),
     })?;
     let mut off = 1;
@@ -1299,6 +1321,7 @@ pub(super) fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> 
             Ok(())
         }
         other => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid Close target {}", format_wire_tag(other)),
         }),
     }

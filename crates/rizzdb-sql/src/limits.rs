@@ -114,7 +114,12 @@ impl Limit {
         if n <= max {
             return Ok(());
         }
+        let kind = match self {
+            Limit::Tokens => rizzdb_core::QueryErrorKind::TokenLimitExceeded,
+            _ => rizzdb_core::QueryErrorKind::Syntax,
+        };
         Err(Error::InvalidQuery {
+            kind,
             message: format!(
                 "{} exceeds maximum {} ({max}{})",
                 subject(),
@@ -155,13 +160,13 @@ mod tests {
     /// The error tail every violation of `limit` ends with.
     fn tail(limit: Limit) -> String {
         match limit.check(usize::MAX, String::new) {
-            Err(Error::InvalidQuery { message }) => message,
+            Err(Error::InvalidQuery { message, .. }) => message,
             other => panic!("{limit:?}: {other:?}"),
         }
     }
 
     fn violates(sql: &str, limit: Limit) -> bool {
-        matches!(parse_sql(sql), Err(Error::InvalidQuery { message }) if message.ends_with(&tail(limit)))
+        matches!(parse_sql(sql), Err(Error::InvalidQuery { message, .. }) if message.ends_with(&tail(limit)))
     }
 
     /// A statement of shape `n` for `limit`: `n` = `max` is accepted by that limit, `max + 1`
@@ -351,7 +356,7 @@ mod tests {
         let mut scope = crate::ir::BindScope::new(crate::ir::ScopeId(0));
         let bind_res = binder.bind_expr_lent(&deep_sql, &mut scope, &mut []);
         assert!(
-            matches!(bind_res, Err(Error::InvalidQuery { ref message }) if message.contains("depth")),
+            matches!(bind_res, Err(Error::InvalidQuery { ref message, .. }) if message.contains("depth")),
             "10k-deep programmatic SqlExpr must hit binder DepthBudget, got {bind_res:?}"
         );
 

@@ -23,6 +23,7 @@ pub(crate) use self::helpers::parse_pg_array_metered;
 #[inline(never)]
 pub(super) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: msg.into(),
     }
 }
@@ -250,7 +251,10 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
         "STRING_AGG" | "STRING_AGG_DISTINCT" => Err(invalid(
             "aggregate function STRING_AGG is not allowed in this clause",
         )),
-        _ => Err(invalid(format!("unknown scalar function {name:?}"))),
+        _ => Err(Error::query_error(
+            rizzdb_core::QueryErrorKind::UndefinedFunction,
+            format!("unknown scalar function {name:?}"),
+        )),
     }
 }
 

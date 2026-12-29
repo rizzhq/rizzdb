@@ -14,6 +14,7 @@ use rizzdb_core::{Error, Result};
 
 fn scan_err(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: msg.into(),
     }
 }

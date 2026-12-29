@@ -1853,6 +1853,7 @@ mod tests {
         fn check_cancel(&self) -> Result<()> {
             if self.cancelled.load(StdOrdering::Acquire) {
                 Err(Error::QueryCancelled {
+                    kind: crate::CancelKind::UserRequest,
                     reason: "test cancel".to_owned(),
                 })
             } else {

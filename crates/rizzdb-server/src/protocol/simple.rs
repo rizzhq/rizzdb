@@ -27,106 +27,40 @@ pub(super) fn check_not_aborted(state: &SessionState, is_rollback_or_commit: boo
 }
 
 pub(super) fn aborted_sqlstate(state: &SessionState, err: &Error) -> &'static str {
-    if let Error::QueryCancelled { reason } = err
-        && (state.cancel_slot.reason() == crate::CancelReason::MemoryPressure
-            || reason == crate::CancelReason::MemoryPressure.message())
-    {
-        return crate::CancelReason::MemoryPressure.sqlstate();
-    }
-    if let Error::Io {
-        op: "copy_desync",
-        message,
-        ..
-    } = err
-    {
-        if state.cancel_slot.reason() == crate::CancelReason::MemoryPressure
-            || message.contains("memory budget exceeded")
-        {
-            return "53200";
+    if let Error::QueryCancelled { kind, .. } = err {
+        if state.cancel_slot.reason() == crate::CancelReason::MemoryPressure {
+            return crate::CancelReason::MemoryPressure.sqlstate();
         }
-        if let Some(code) = extract_copy_desync_sqlstate(message) {
-            return code;
-        }
-        if state.cancel_slot.is_set()
-            || message.contains("query cancelled")
-            || message.contains("statement timeout")
-        {
-            return "57014";
-        }
+        return kind.sqlstate();
     }
-    let msg = err.to_string();
-    if state.sql.is_aborted() && msg.contains("current transaction is aborted") {
-        "25P02"
-    } else if msg.contains("cannot run inside a transaction block")
-        || msg.contains("cannot run inside an implicit transaction")
-    {
-        "25001"
-    } else if msg.contains("unrecognized configuration parameter") {
-        "42704"
-    } else if msg.contains("there is no unique or exclusion constraint") {
-        "42P10"
-    } else {
-        sqlstate(err)
-    }
-}
-
-fn extract_copy_desync_sqlstate(message: &str) -> Option<&'static str> {
-    let rest = message.strip_prefix('[')?;
-    let (code, _) = rest.split_once("] ")?;
-    match code {
-        "53200" => Some("53200"),
-        "57014" => Some("57014"),
-        "57P01" => Some("57P01"),
-        "40001" => Some("40001"),
-        "22P02" => Some("22P02"),
-        "22021" => Some("22021"),
-        "22003" => Some("22003"),
-        "22007" => Some("22007"),
-        "22008" => Some("22008"),
-        "22012" => Some("22012"),
-        "22001" => Some("22001"),
-        "23505" => Some("23505"),
-        "23502" => Some("23502"),
-        "23503" => Some("23503"),
-        "23514" => Some("23514"),
-        "25006" => Some("25006"),
-        "40P01" => Some("40P01"),
-        "42601" => Some("42601"),
-        "42P01" => Some("42P01"),
-        "42703" => Some("42703"),
-        "53000" => Some("53000"),
-        "54000" => Some("54000"),
-        "55P03" => Some("55P03"),
-        "0A000" => Some("0A000"),
-        "08006" => Some("08006"),
-        _ => None,
-    }
+    sqlstate(err)
 }
 
 pub(super) fn format_session_error(state: &SessionState, err: &Error) -> String {
-    if let Error::QueryCancelled { reason } = err
+    if let Error::QueryCancelled { kind, .. } = err
         && (state.cancel_slot.reason() == crate::CancelReason::MemoryPressure
-            || reason == crate::CancelReason::MemoryPressure.message())
+            || *kind == rizzdb_core::CancelKind::MemoryPressure)
     {
         return crate::CancelReason::MemoryPressure.message().to_owned();
     }
-    if let Error::Io {
-        op: "copy_desync",
-        message,
-        ..
-    } = err
-    {
-        if state.cancel_slot.reason() == crate::CancelReason::MemoryPressure {
-            return crate::CancelReason::MemoryPressure.message().to_owned();
-        }
-        if let Some((_, clean)) = message
-            .strip_prefix('[')
-            .and_then(|rest| rest.split_once("] "))
-        {
-            return clean.to_owned();
-        }
-    }
     err.to_string()
+}
+
+/// Computes `(sqlstate, message)` for a connection-fatal `COPY FROM STDIN` wire desynchronization
+/// directly from the preserved underlying [`Error`] (`ADR-0125`).
+pub(super) fn copy_desync_response(state: &SessionState, cause: &Error) -> (&'static str, String) {
+    if state.cancel_slot.reason() == crate::CancelReason::MemoryPressure {
+        return (
+            crate::CancelReason::MemoryPressure.sqlstate(),
+            crate::CancelReason::MemoryPressure.message().to_owned(),
+        );
+    }
+    let code = if matches!(cause, Error::Io { .. }) && state.cancel_slot.is_set() {
+        state.cancel_slot.reason().sqlstate()
+    } else {
+        aborted_sqlstate(state, cause)
+    };
+    (code, format_session_error(state, cause))
 }
 
 pub(super) fn flush_param_statuses(
@@ -174,26 +108,32 @@ pub(super) fn handle_simple_query(
             .queries_total
             .fetch_add(1, Ordering::Relaxed);
         let step_res = if state.cancel_flag.load(Ordering::Acquire) {
-            let reason = state.cancel_slot.reason();
-            Err(Error::QueryCancelled {
-                reason: reason.message().to_owned(),
-            })
+            Err(crate::copy::CopyError::Engine(
+                state.cancel_slot.reason().to_error(),
+            ))
         } else {
             execute_simple_statement(stream, state, runtime, stmt, is_multi)
         };
-        if let Err(err) = step_res {
+        if let Err(copy_err) = step_res {
+            let err = match copy_err {
+                crate::copy::CopyError::Desync(cause) => {
+                    let (code, msg) = copy_desync_response(state, &cause);
+                    let _ = write_fatal(stream, code, &msg);
+                    let _ = stream.flush();
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, cause.to_string()));
+                }
+                crate::copy::CopyError::Engine(err) => err,
+            };
             if is_fatal_write_err(&err) || stream.is_broken() {
-                if let Error::Io { message, .. } = &err
-                    && message.contains("statement timeout")
-                {
-                    eprintln!("rizzdb-server event=statement_timeout reason={message:?}");
+                if stream.statement_timed_out() {
+                    eprintln!("rizzdb-server event=statement_timeout reason={err:?}");
                 }
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
             }
             if matches!(
                 err,
                 Error::Io {
-                    op: "copy_read" | "copy_desync",
+                    op: "copy_read",
                     ..
                 }
             ) {
@@ -229,7 +169,7 @@ fn execute_simple_statement(
     runtime: &ServerRuntime,
     stmt: &str,
     is_multi: bool,
-) -> Result<()> {
+) -> std::result::Result<(), crate::copy::CopyError> {
     let trimmed = stmt.trim();
     if let Some(cmd) = parse_control_command(trimmed)? {
         if !cmd.bypasses_memory_pressure() {
@@ -255,7 +195,8 @@ fn execute_simple_statement(
             Arc::clone(&state.cancel_flag),
             deadline,
             res,
-        );
+        )
+        .map_err(Into::into);
     }
     check_not_aborted(state, false)?;
     runtime.pressure.admit_query()?;
@@ -277,7 +218,8 @@ fn execute_simple_statement(
         _ => None,
     };
     if prepared.is_select() && !prepared.is_locking_select() {
-        return stream_prepared_select(stream, state, &prepared, &[], &[], true, None, is_multi);
+        return stream_prepared_select(stream, state, &prepared, &[], &[], true, None, is_multi)
+            .map_err(Into::into);
     }
     let res = execute_prepared_sql(state, &prepared, &[], &[], is_multi, is_multi, deadline)?;
     emit_portal_result_all(
@@ -287,6 +229,7 @@ fn execute_simple_statement(
         deadline,
         res,
     )
+    .map_err(Into::into)
 }
 
 /// The context of one statement of the session (ADR-0080): its memory pool, the session's
@@ -428,7 +371,7 @@ pub(super) fn run_copy_from_stdin(
     state: &mut SessionState,
     spec: &crate::copy::CopySpec,
     deadline: Option<Instant>,
-) -> Result<()> {
+) -> std::result::Result<(), crate::copy::CopyError> {
     // Both COPY FROM STDIN (writes/snapshot reads) and COPY TO STDOUT (streaming rows) pin the
     // active transaction's snapshot BEFORE reading or emitting row 0 so a later lock-wait conflict
     // cannot silently wipe COPY rows or advance the snapshot (ADR-0082).
@@ -541,6 +484,7 @@ pub(super) fn execute_prepared_sql(
     }
     if prepared.is_maintenance() && (state.in_transaction() || in_multi_simple) {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
             message: "CHECKPOINT and COMPACT cannot run inside a transaction block".to_owned(),
         });
     }
@@ -620,6 +564,7 @@ pub(super) fn check_frame_cancel_or_timeout(
 ) -> Result<()> {
     if cancel_flag.load(Ordering::Acquire) {
         return Err(Error::QueryCancelled {
+            kind: rizzdb_core::CancelKind::UserRequest,
             reason: "canceling statement due to user request".to_owned(),
         });
     }
@@ -628,6 +573,7 @@ pub(super) fn check_frame_cancel_or_timeout(
         && Instant::now() >= dl
     {
         return Err(Error::QueryCancelled {
+            kind: rizzdb_core::CancelKind::StatementTimeout,
             reason: "canceling statement due to statement timeout".to_owned(),
         });
     }

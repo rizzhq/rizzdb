@@ -668,7 +668,7 @@ mod tests {
         let parsed = parse("SELECT * FROM v0").expect("parse");
         let err = bind(&parsed, &cat, &[]).expect_err("exponential view DAG must fail");
         assert!(
-            matches!(err, Error::InvalidQuery { ref message } if message.contains("view expansion limit")),
+            matches!(err, Error::InvalidQuery { ref message, .. } if message.contains("view expansion limit")),
             "expected view expansion limit error, got {err:?}"
         );
 
@@ -691,6 +691,7 @@ mod tests {
         impl rizzdb_core::ctx::Resources for Cancelled {
             fn check_cancel(&self) -> Result<()> {
                 Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "cancelled".to_owned(),
                 })
             }

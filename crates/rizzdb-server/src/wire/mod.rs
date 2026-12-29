@@ -100,67 +100,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::UnknownColumnName { .. } => "42703",
         Error::UnknownIndex { .. } => "42704",
         Error::TableExists { .. } => "42P07",
-        Error::InvalidQuery { message } => {
-            if message.contains("duplicate column") {
-                "42701"
-            } else if message.contains("ambiguous") {
-                "42702"
-            } else if message.contains("specified more than once") {
-                "42712"
-            } else if message.contains("for SELECT DISTINCT, ORDER BY")
-                || message.contains("GROUP BY position")
-                || message.contains("ORDER BY position")
-            {
-                "42P10"
-            } else if message.contains("aggregate functions are not allowed")
-                || message.contains("must appear in GROUP BY")
-            {
-                "42803"
-            } else if message.contains("comparison of ")
-                || message.contains("unknown function")
-                || message.contains("operator does not exist")
-                || message.contains("not supported for types")
-            {
-                "42883"
-            } else if message.contains("cannot be matched")
-                || message.contains("must be boolean")
-                || message.contains("must evaluate to")
-                || message.contains("cannot cast ")
-            {
-                "42804"
-            } else if message.starts_with("prepared statement ")
-                && message.ends_with(" already exists")
-            {
-                "42P05"
-            } else if message.starts_with("cursor ") && message.ends_with(" already exists") {
-                "42P03"
-            } else if message.starts_with("bind message ") {
-                "08P01"
-            } else if message.ends_with(" cannot be run")
-                || message.contains("currval of sequence")
-                || message.contains("lastval is not yet defined")
-            {
-                "55000"
-            } else if message.starts_with("schema ") && message.ends_with(" already exists") {
-                "42P06"
-            } else if message.starts_with("schema ") && message.ends_with(" does not exist")
-                || message == "no schema has been selected to create in"
-            {
-                "3F000"
-            } else if message.starts_with("cannot drop schema ")
-                || message.starts_with("cannot drop view ")
-            {
-                "2BP01"
-            } else if message.ends_with(" is not a sequence") {
-                "42809"
-            } else if message.starts_with("cannot insert a non-DEFAULT value into column")
-                || message.ends_with(" can only be updated to DEFAULT")
-            {
-                "428C9"
-            } else {
-                "42601"
-            }
-        }
+        Error::InvalidQuery { kind, .. } => kind.sqlstate(),
         Error::ArityMismatch { .. } => "42601",
         Error::TypeMismatch { .. } => "42804",
         Error::StringDataRightTruncation { .. } => "22001",
@@ -184,27 +124,17 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::NoActiveTransaction => "25P01",
         Error::ReadOnlyTransaction => "25006",
         Error::ColumnInUse { .. } | Error::DependentObjectsStillExist { .. } => "2BP01",
-        Error::InvalidSchema { message } => {
-            if message.contains("CHECK constraint")
-                || message.contains("depends on")
-                || message.contains("references")
-                || message.contains("referenced")
-            {
-                "2BP01"
-            } else if message.contains("duplicate column") || message.contains("empty or taken") {
-                "42701"
-            } else {
-                "42P16"
-            }
-        }
-        Error::PrimaryKeyChanged { .. } | Error::Unsupported { .. } => "0A000",
+        Error::InvalidSchema { kind, .. } => kind.sqlstate(),
+        Error::PrimaryKeyChanged { .. }
+        | Error::Unsupported { .. }
+        | Error::NotAnLsmTable { .. } => "0A000",
         Error::WriteConflict { .. } | Error::SchemaChanged { .. } => "40001",
         Error::DeadlockDetected => "40P01",
         Error::LockNotAvailable { .. } => "55P03",
         Error::MemoryBudgetExceeded { .. } => "53200",
         Error::TransactionTooLarge { .. } => "54000",
         Error::WriteStalled { .. } => "53000",
-        Error::QueryCancelled { .. } => "57014",
+        Error::QueryCancelled { kind, .. } => kind.sqlstate(),
         Error::PermissionDenied { .. } => "42501",
         _ => "XX000",
     }
@@ -213,6 +143,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rizzdb_core::{CancelKind, QueryErrorKind, SchemaErrorKind};
 
     #[test]
     fn sqlstate_maps_regex_and_data_errors() {
@@ -225,40 +156,60 @@ mod tests {
         );
         assert_eq!(sqlstate(&Error::NumericOverflow), "22003");
         assert_eq!(
-            sqlstate(&Error::InvalidQuery {
-                message: "GROUP BY position 5 is not in select list".to_owned(),
-            }),
+            sqlstate(&Error::query_error(
+                QueryErrorKind::InvalidColumnReference,
+                "GROUP BY position 5 is not in select list",
+            )),
             "42P10"
         );
         assert_eq!(
-            sqlstate(&Error::InvalidQuery {
-                message: "ORDER BY position 9 is not in select list".to_owned(),
-            }),
+            sqlstate(&Error::query_error(
+                QueryErrorKind::InvalidColumnReference,
+                "ORDER BY position 9 is not in select list",
+            )),
             "42P10"
         );
         assert_eq!(
-            sqlstate(&Error::InvalidQuery {
-                message: "aggregate functions are not allowed in GROUP BY".to_owned(),
-            }),
+            sqlstate(&Error::query_error(
+                QueryErrorKind::GroupingError,
+                "aggregate functions are not allowed in GROUP BY",
+            )),
             "42803"
         );
         assert_eq!(
-            sqlstate(&Error::InvalidQuery {
-                message: "ambiguous ORDER BY column \"id\"".to_owned(),
-            }),
+            sqlstate(&Error::query_error(
+                QueryErrorKind::AmbiguousColumn,
+                "ambiguous ORDER BY column \"id\"",
+            )),
             "42702"
         );
         assert_eq!(
-            sqlstate(&Error::InvalidQuery {
-                message: "ambiguous column \"id\"".to_owned(),
-            }),
+            sqlstate(&Error::query_error(
+                QueryErrorKind::AmbiguousColumn,
+                "ambiguous column \"id\"",
+            )),
             "42702"
         );
         assert_eq!(
-            sqlstate(&Error::InvalidQuery {
-                message: "table name \"a1\" specified more than once".to_owned(),
-            }),
+            sqlstate(&Error::query_error(
+                QueryErrorKind::DuplicateAlias,
+                "table name \"a1\" specified more than once",
+            )),
             "42712"
+        );
+        assert_eq!(
+            sqlstate(&Error::query_cancelled(
+                CancelKind::MemoryPressure,
+                "canceling statement due to server memory pressure",
+            )),
+            "53200"
+        );
+        assert_eq!(
+            sqlstate(&Error::query_cancelled(
+                CancelKind::StatementTimeout,
+                "statement timeout exceeded",
+            )),
+            "57014"
         );
         assert_eq!(
             sqlstate(&Error::InvalidParameterValue {
@@ -343,13 +294,14 @@ mod tests {
             "2BP01"
         );
         assert_eq!(
-            sqlstate(&Error::InvalidSchema {
-                message: "duplicate column 'a'".to_owned(),
-            }),
+            sqlstate(&Error::schema_error(
+                SchemaErrorKind::DuplicateColumn,
+                "duplicate column 'a'",
+            )),
             "42701"
         );
         assert_eq!(
-            sqlstate(&Error::InvalidSchema {
+            sqlstate(&Error::DependentObjectsStillExist {
                 message: "column referenced by CHECK constraint".to_owned(),
             }),
             "2BP01"

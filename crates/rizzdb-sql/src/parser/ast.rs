@@ -884,6 +884,7 @@ impl InValueSet {
             let mixed_compat = DataType::is_mixed_comparable(lv_dt, set_dt);
             if lv_dt.kind() != set_dt.kind() && !mixed_compat {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::UndefinedFunction,
                     message: format!("comparison of {lv_dt:?} with {set_dt:?}"),
                 });
             }

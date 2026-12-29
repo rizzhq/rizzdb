@@ -412,6 +412,7 @@ pub fn merge_fts_segments_with_sync(
 ) -> Result<IndexSegmentRef> {
     if base.is_some() && !into_base {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "merge_fts_segments cannot include base segment when into_base is false"
                 .to_owned(),
         });
@@ -425,6 +426,7 @@ pub fn merge_fts_segments_with_sync(
     }
     if inputs.is_empty() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "merge_fts_segments called with zero inputs".to_owned(),
         });
     }

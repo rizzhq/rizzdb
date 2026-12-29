@@ -105,6 +105,7 @@ pub(crate) fn parse_select_only(sql: &str) -> Result<SelectStmt> {
     match stmt {
         Statement::Select(s) => Ok(s),
         _ => Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "view definition must be a SELECT query".to_owned(),
         }),
     }
@@ -169,9 +170,15 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn err(&self, msg: impl Into<String>) -> Error {
-        Error::InvalidQuery {
-            message: msg.into(),
-        }
+        self.err_kind(rizzdb_core::QueryErrorKind::Syntax, msg)
+    }
+
+    pub(super) fn err_kind(
+        &self,
+        kind: rizzdb_core::QueryErrorKind,
+        msg: impl Into<String>,
+    ) -> Error {
+        Error::query_error(kind, msg)
     }
 
     pub(super) fn is_kw(&self, kw: &str) -> bool {

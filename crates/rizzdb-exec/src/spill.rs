@@ -277,6 +277,7 @@ impl<'a> MeteredBatchBuilder<'a> {
         for (c, v) in self.cols.iter_mut().zip(row) {
             c.try_push(v)
                 .map_err(|e| rizzdb_core::Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: e.to_string(),
                 })?;
         }
@@ -306,6 +307,7 @@ impl<'a> MeteredBatchBuilder<'a> {
         for (c, v) in self.cols[..base_len].iter_mut().zip(base) {
             c.try_push(v)
                 .map_err(|e| rizzdb_core::Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: e.to_string(),
                 })?;
         }
@@ -313,6 +315,7 @@ impl<'a> MeteredBatchBuilder<'a> {
             let v = exp.get(k).unwrap_or(&Value::Null);
             self.cols[base_len + idx].try_push(v).map_err(|e| {
                 rizzdb_core::Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: e.to_string(),
                 }
             })?;

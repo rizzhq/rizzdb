@@ -78,6 +78,7 @@ pub(crate) fn eval_partition_spilled(
     let mut out_file = storage
         .create_spill_file()
         .ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "spill storage unavailable for window partition".to_owned(),
         })?;
 
@@ -687,6 +688,7 @@ fn eval_spilled_nth_value(
     };
     if nth <= 0 {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: "argument of nth_value must be greater than zero".to_owned(),
         });
     }

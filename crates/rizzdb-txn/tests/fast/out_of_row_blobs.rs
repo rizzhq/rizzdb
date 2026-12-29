@@ -1094,6 +1094,7 @@ fn committed_projected_blob_reads_enforce_pre_io_budget_and_cancel_across_storag
         fn check_cancel(&self) -> rizzdb_core::Result<()> {
             if self.cancelled.load(Ordering::SeqCst) {
                 return Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "cancelled in test".to_owned(),
                 });
             }

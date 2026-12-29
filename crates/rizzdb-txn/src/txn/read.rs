@@ -11,6 +11,7 @@ use crate::table::{Projection, Table, TableReader};
 
 fn require_pk(def: &rizzdb_core::TableDef) -> Result<IndexId> {
     def.primary_key_index.ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: format!("table {:?} has no primary key", def.name),
     })
 }
@@ -1774,6 +1775,7 @@ impl<'e> Txn<'e> {
                 crate::table::Fetched::Columns(b) => b,
                 crate::table::Fetched::Rows(_) => {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "a column projection read rows".to_owned(),
                     });
                 }

@@ -65,6 +65,7 @@ impl DepthBudget {
                 max: self.max,
             }),
             None => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!("{} exceeds maximum {} ({})", context(), kind, self.max),
             }),
         }
@@ -198,7 +199,7 @@ mod tests {
         assert_eq!(b2.try_enter(), None);
         assert!(matches!(
             b2.enter("depth", || "expression".to_owned()),
-            Err(Error::InvalidQuery { message }) if message == "expression exceeds maximum depth (2)"
+            Err(Error::InvalidQuery { message, .. }) if message == "expression exceeds maximum depth (2)"
         ));
     }
 
@@ -257,7 +258,7 @@ mod tests {
             .filter(deep_expr)
             .bind(&schema);
         assert!(
-            matches!(bind_res, Err(Error::InvalidQuery { ref message }) if message.contains("depth")),
+            matches!(bind_res, Err(Error::InvalidQuery { ref message, .. }) if message.contains("depth")),
             "expected depth error binding 10k-deep Expr, got {bind_res:?}"
         );
 

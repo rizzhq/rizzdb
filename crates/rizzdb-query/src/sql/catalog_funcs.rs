@@ -260,9 +260,12 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             };
             let st = sn.seq_state().lock().unwrap_or_else(|e| e.into_inner());
             st.currval(&seq_key).map(Value::Int64).ok_or_else(|| {
-                invalid(format!(
-                    "currval of sequence \"{display_name}\" is not yet defined in this session"
-                ))
+                rizzdb_core::Error::query_error(
+                    rizzdb_core::QueryErrorKind::ObjectNotInPrerequisiteState,
+                    format!(
+                        "currval of sequence \"{display_name}\" is not yet defined in this session"
+                    ),
+                )
             })
         }
         "LASTVAL" => {
@@ -271,9 +274,12 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             }
             let sn = snap.ok_or_else(|| invalid("LASTVAL requires an active catalog snapshot"))?;
             let st = sn.seq_state().lock().unwrap_or_else(|e| e.into_inner());
-            st.lastval()
-                .map(Value::Int64)
-                .ok_or_else(|| invalid("lastval is not yet defined in this session"))
+            st.lastval().map(Value::Int64).ok_or_else(|| {
+                rizzdb_core::Error::query_error(
+                    rizzdb_core::QueryErrorKind::ObjectNotInPrerequisiteState,
+                    "lastval is not yet defined in this session",
+                )
+            })
         }
         "SETVAL" => {
             if !(2..=3).contains(&args.len()) {
@@ -316,9 +322,10 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                     Value::Null => return Ok(Value::Null),
                     Value::Bool(b) => b,
                     other => {
-                        return Err(invalid(format!(
-                            "SETVAL third argument must be boolean, found {other:?}"
-                        )));
+                        return Err(rizzdb_core::Error::query_error(
+                            rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                            format!("SETVAL third argument must be boolean, found {other:?}"),
+                        ));
                     }
                 },
             };
@@ -351,6 +358,9 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                 _ => Ok(Value::Null),
             }
         }
-        _ => Err(invalid(format!("unknown scalar function {name:?}"))),
+        _ => Err(rizzdb_core::Error::query_error(
+            rizzdb_core::QueryErrorKind::UndefinedFunction,
+            format!("unknown scalar function {name:?}"),
+        )),
     }
 }

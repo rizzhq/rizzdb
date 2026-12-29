@@ -506,6 +506,7 @@ fn bulk_load_external_key_spill_merge_and_duplicate_detection() {
                 Some(256 * 1024),
                 Some(&|| {
                     Err(Error::QueryCancelled {
+                        kind: rizzdb_core::CancelKind::UserRequest,
                         reason: "test cancel".to_owned(),
                     })
                 }),

@@ -304,6 +304,7 @@ impl SequenceDef {
             DataType::Int32 => Ok((i64::from(i32::MIN), i64::from(i32::MAX))),
             DataType::Int64 => Ok((i64::MIN, i64::MAX)),
             other => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "sequence type must be smallint, integer, or bigint (got {other:?})"
                 ),
@@ -353,11 +354,13 @@ impl SequenceDef {
         let (type_min, type_max) = Self::type_limits(self.data_type)?;
         if self.increment == 0 {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: "INCREMENT must not be zero".to_owned(),
             });
         }
         if self.min_value < type_min || self.min_value > type_max {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "MINVALUE ({}) is out of range for sequence type {:?}",
                     self.min_value, self.data_type
@@ -366,6 +369,7 @@ impl SequenceDef {
         }
         if self.max_value < type_min || self.max_value > type_max {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "MAXVALUE ({}) is out of range for sequence type {:?}",
                     self.max_value, self.data_type
@@ -374,6 +378,7 @@ impl SequenceDef {
         }
         if self.min_value >= self.max_value {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "MINVALUE ({}) must be less than MAXVALUE ({})",
                     self.min_value, self.max_value
@@ -382,6 +387,7 @@ impl SequenceDef {
         }
         if self.start_value < self.min_value {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "START value ({}) cannot be less than MINVALUE ({})",
                     self.start_value, self.min_value
@@ -390,6 +396,7 @@ impl SequenceDef {
         }
         if self.start_value > self.max_value {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "START value ({}) cannot be greater than MAXVALUE ({})",
                     self.start_value, self.max_value
@@ -398,6 +405,7 @@ impl SequenceDef {
         }
         if self.cache < 1 {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!("CACHE ({}) must be greater than zero", self.cache),
             });
         }
@@ -417,6 +425,7 @@ impl SequenceDef {
                 _ if self.cycle => self.min_value,
                 _ => {
                     return Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: format!(
                             "nextval: reached maximum value of sequence {:?} ({})",
                             self.name, self.max_value
@@ -430,6 +439,7 @@ impl SequenceDef {
                 _ if self.cycle => self.max_value,
                 _ => {
                     return Err(Error::InvalidQuery {
+                        kind: crate::QueryErrorKind::Syntax,
                         message: format!(
                             "nextval: reached minimum value of sequence {:?} ({})",
                             self.name, self.min_value
@@ -446,6 +456,7 @@ impl SequenceDef {
     pub fn set_value(&mut self, value: i64, is_called: bool) -> Result<i64> {
         if value < self.min_value || value > self.max_value {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!(
                     "setval: value {} is out of bounds for sequence {:?} ({}..{})",
                     value, self.name, self.min_value, self.max_value
@@ -606,6 +617,7 @@ impl IndexDef {
     pub fn validate(&self, table: &TableDef) -> Result<()> {
         let invalid = |message: &str| {
             Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: message.to_owned(),
             })
         };
@@ -615,11 +627,13 @@ impl IndexDef {
         let live = |c: ColumnId| -> Result<&ColumnDef> {
             let Some(col) = table.columns.get(c.index()) else {
                 return Err(Error::InvalidSchema {
+                    kind: crate::SchemaErrorKind::InvalidDefinition,
                     message: "index column out of range".to_owned(),
                 });
             };
             if table.is_dropped(c) {
                 return Err(Error::InvalidSchema {
+                    kind: crate::SchemaErrorKind::InvalidDefinition,
                     message: "index column is dropped".to_owned(),
                 });
             }

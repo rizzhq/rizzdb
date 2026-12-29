@@ -490,6 +490,7 @@ pub(crate) fn filter_selection(
     let pred = eval_column(post_filter, batch, env)?;
     let ColumnVec::Bool(bits) = pred.data() else {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
             message: format!(
                 "filter condition must be boolean, found {:?}",
                 pred.data_type()

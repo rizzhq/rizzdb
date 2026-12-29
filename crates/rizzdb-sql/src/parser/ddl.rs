@@ -169,7 +169,10 @@ impl<'a> Parser<'a> {
                     Limit::Columns.check(columns.len() + 1, || "CREATE TABLE".into())?;
                     let col_name = self.parse_ident()?;
                     if !seen_cols.insert(col_name.clone()) {
-                        return Err(self.err(format!("duplicate column name {col_name:?}")));
+                        return Err(self.err_kind(
+                            rizzdb_core::QueryErrorKind::DuplicateColumn,
+                            format!("duplicate column name {col_name:?}"),
+                        ));
                     }
                     let is_serial = matches!(
                         self.peek(),
@@ -927,6 +930,7 @@ impl<'a> Parser<'a> {
             }
             if array_dims > rizzdb_core::array::MAX_ARRAY_DIMS {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "array dimensions exceed maximum (6)".to_owned(),
                 });
             }

@@ -41,6 +41,7 @@ pub(super) fn resolve_create_table_fks(
     for pfk in parsed_fks {
         if pfk.columns.is_empty() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "FOREIGN KEY must reference at least one child column".to_owned(),
             });
         }
@@ -53,10 +54,12 @@ pub(super) fn resolve_create_table_fks(
                     name: col_name.clone(),
                 })?;
             let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                 message: format!("table {table_name:?} has too many columns"),
             })?);
             if child_cols.contains(&cid) {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                     message: format!("column {col_name:?} specified more than once in FOREIGN KEY"),
                 });
             }
@@ -77,6 +80,7 @@ pub(super) fn resolve_create_table_fks(
                 None => {
                     if pk_ids.is_empty() {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: format!(
                                 "there is no primary key for referenced table {table_name:?}"
                             ),
@@ -87,6 +91,7 @@ pub(super) fn resolve_create_table_fks(
                 Some(names) => {
                     if names.is_empty() {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: "FOREIGN KEY REFERENCES column list cannot be empty"
                                 .to_owned(),
                         });
@@ -102,11 +107,13 @@ pub(super) fn resolve_create_table_fks(
                                 })?;
                         let cid = ColumnId::new(u16::try_from(pos).map_err(|_| {
                             Error::InvalidSchema {
+                                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                                 message: format!("table {table_name:?} has too many columns"),
                             }
                         })?);
                         if ids.contains(&cid) {
                             return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                                 message: format!(
                                     "referenced column {pname:?} specified more than once in FOREIGN KEY"
                                 ),
@@ -124,6 +131,7 @@ pub(super) fn resolve_create_table_fks(
                     .any(|(_, ucols)| sorted_cols(ucols) == p_sorted);
             if !matches_unique {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
                         "there is no unique constraint matching given keys for referenced table {:?}",
                         table_name
@@ -142,6 +150,7 @@ pub(super) fn resolve_create_table_fks(
                 None => {
                     if !parent_def.has_primary_key() {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: format!(
                                 "there is no primary key for referenced table {:?}",
                                 parent_def.name
@@ -153,6 +162,7 @@ pub(super) fn resolve_create_table_fks(
                 Some(names) => {
                     if names.is_empty() {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: "FOREIGN KEY REFERENCES column list cannot be empty"
                                 .to_owned(),
                         });
@@ -166,6 +176,7 @@ pub(super) fn resolve_create_table_fks(
                         })?;
                         if ids.contains(&cid) {
                             return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                                 message: format!(
                                     "referenced column {pname:?} specified more than once in FOREIGN KEY"
                                 ),
@@ -185,6 +196,7 @@ pub(super) fn resolve_create_table_fks(
                     .any(|ix| sorted_cols(&ix.columns()) == p_sorted);
             if !matches_unique {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
                         "there is no unique constraint matching given keys for referenced table {:?}",
                         parent_def.name
@@ -200,6 +212,7 @@ pub(super) fn resolve_create_table_fks(
 
         if child_cols.len() != parent_cols.len() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!(
                     "FOREIGN KEY column count ({}) does not match referenced column count ({})",
                     child_cols.len(),
@@ -211,6 +224,7 @@ pub(super) fn resolve_create_table_fks(
             let ctype = columns[ccid.index()].data_type;
             if ctype != ptype && !(ctype.is_integer() && ptype.is_integer()) {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
                         "FOREIGN KEY column {:?} type {:?} does not match referenced column type {:?}",
                         columns[ccid.index()].name,
@@ -469,6 +483,7 @@ impl CompiledTableConstraints {
                 }
                 other => {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
                         message: format!(
                             "CHECK constraint must evaluate to boolean, found {:?}",
                             expr_eval::value_data_type(&other)
@@ -625,6 +640,7 @@ pub(super) fn build_table_constraints(
                 name: col_name.clone(),
             })?;
         let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
             message: format!("table {table_name:?} has too many columns"),
         })?);
         bounds_map.insert(cid, *bound);
@@ -638,6 +654,7 @@ pub(super) fn build_table_constraints(
                 name: col_name.clone(),
             })?;
         let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
             message: format!("table {table_name:?} has too many columns"),
         })?);
         let col = &columns[pos];

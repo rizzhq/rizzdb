@@ -128,6 +128,7 @@ impl EngineInner {
         }
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
             return Err(Error::QueryCancelled {
+                kind: rizzdb_core::CancelKind::UserRequest,
                 reason: "backup cancelled".to_owned(),
             });
         }
@@ -156,6 +157,7 @@ impl EngineInner {
         let check_cancel = || -> Result<()> {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "backup cancelled".to_owned(),
                 });
             }

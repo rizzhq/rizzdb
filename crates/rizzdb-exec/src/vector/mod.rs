@@ -500,6 +500,7 @@ pub(super) fn eval_row_column(
             guard.grow(rizzdb_core::query_memory::value_bytes(&v))?;
         }
         out.try_push(&v).map_err(|e| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: e.to_string(),
         })?;
     }

@@ -6,6 +6,7 @@ use rizzdb_core::{DataType, Error, Result, Value};
 
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: msg.into(),
     }
 }

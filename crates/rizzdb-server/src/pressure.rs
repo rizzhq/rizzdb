@@ -69,6 +69,25 @@ impl CancelReason {
             Self::None | Self::UserRequest => "canceling statement due to user request",
         }
     }
+
+    /// Converts this server [`CancelReason`] into the shared [`rizzdb_core::CancelKind`].
+    #[must_use]
+    pub const fn to_cancel_kind(self) -> rizzdb_core::CancelKind {
+        match self {
+            Self::MemoryPressure => rizzdb_core::CancelKind::MemoryPressure,
+            Self::StatementTimeout => rizzdb_core::CancelKind::StatementTimeout,
+            Self::None | Self::UserRequest => rizzdb_core::CancelKind::UserRequest,
+        }
+    }
+
+    /// Builds a typed [`Error::QueryCancelled`] carrying both the kind and message.
+    #[must_use]
+    pub fn to_error(self) -> Error {
+        Error::QueryCancelled {
+            kind: self.to_cancel_kind(),
+            reason: self.message().to_owned(),
+        }
+    }
 }
 
 /// Shared cancellation flag paired with a synchronized [`CancelReason`] and optional wake hook so

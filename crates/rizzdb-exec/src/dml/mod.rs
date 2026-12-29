@@ -395,6 +395,7 @@ fn arbiter(
         })
         .map(|(id, _)| Arbiter::UniqueIndex(*id))
         .ok_or_else(|| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::InvalidColumnReference,
             message:
                 "there is no unique or exclusion constraint matching the ON CONFLICT specification"
                     .to_owned(),
@@ -1125,6 +1126,7 @@ fn check_row(
             }
             other => {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
                     message: format!("CHECK constraint must evaluate to boolean, found {other:?}"),
                 });
             }
@@ -1182,6 +1184,7 @@ fn row_ids(
         let id = writer
             .row_id_by_pk(def.id, &k)?
             .ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "a row the statement read has no primary-key entry".into(),
             })?;
         ids.push(id);

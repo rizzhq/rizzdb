@@ -482,6 +482,7 @@ impl BoundSelect {
         } else {
             if self.input_scope.entries.len() != expected_types.len() {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
                         "BoundSelect invariant violation: input_scope has {} entries, relations expose {}",
                         self.input_scope.entries.len(),
@@ -498,6 +499,7 @@ impl BoundSelect {
             {
                 if entry.binding.slot != SlotId(i) {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "BoundSelect invariant violation: input_scope[{i}] has slot {:?}, expected SlotId({i})",
                             entry.binding.slot
@@ -506,6 +508,7 @@ impl BoundSelect {
                 }
                 if entry.binding.data_type != expected_dt {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "BoundSelect invariant violation: input_scope[{i}] has type {:?}, relation exposes {expected_dt:?}",
                             entry.binding.data_type
@@ -540,6 +543,7 @@ impl BoundSelect {
                 BoundOrderTarget::OutputSlot(slot) => {
                     if slot.0 >= self.projections.len() {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: format!(
                                 "BoundSelect invariant violation: ORDER BY OutputSlot({}) out of bounds (projections={})",
                                 slot.0,
@@ -577,6 +581,7 @@ fn verify_from_invariants(
         } => {
             if !columns.is_empty() && query.projections.len() != columns.len() {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
                         "BoundSelect invariant violation: derived subquery has {} projections, columns has {}",
                         query.projections.len(),
@@ -615,6 +620,7 @@ fn verify_expr_invariants(
                     && b.slot.0 >= w
                 {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "BoundSelect invariant violation: depth-0 slot {} out of bounds (width={w})",
                             b.slot.0
@@ -625,6 +631,7 @@ fn verify_expr_invariants(
                 let d = b.depth as usize;
                 let Some(idx) = outer_widths.len().checked_sub(d) else {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "BoundSelect invariant violation: depth-{} exceeds outer scope stack len {}",
                             b.depth,
@@ -636,6 +643,7 @@ fn verify_expr_invariants(
                     && b.slot.0 >= w
                 {
                     return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!(
                             "BoundSelect invariant violation: depth-{} slot {} out of bounds (outer width={w})",
                             b.depth, b.slot.0

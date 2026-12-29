@@ -289,7 +289,7 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
     );
     let err = parse(&deep).unwrap_err();
     assert!(
-        matches!(err, Error::InvalidQuery { ref message } if message.contains("maximum depth")),
+        matches!(err, Error::InvalidQuery { ref message, .. } if message.contains("maximum depth")),
         "unexpected error: {err:?}"
     );
 
@@ -313,7 +313,7 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
     // Ambiguous unqualified column in self-join is refused.
     let err = execute_sql(&engine, "SELECT id FROM t a INNER JOIN t b ON a.id = b.id").unwrap_err();
     assert!(
-        matches!(err, Error::InvalidQuery { ref message } if message.contains("ambiguous")),
+        matches!(err, Error::InvalidQuery { ref message, .. } if message.contains("ambiguous")),
         "{err:?}"
     );
 }

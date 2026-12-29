@@ -260,6 +260,7 @@ impl Key {
     pub fn encode(def: &TableDef, values: &[Value]) -> Result<Key> {
         if def.primary_key.is_empty() {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: format!("table {:?} has no primary key", def.name),
             });
         }
@@ -407,6 +408,7 @@ impl Key {
         dst.reserve(row_ids.len().saturating_mul(per_row_est));
         for (j, id) in row_ids.iter().enumerate() {
             let off = u32::try_from(dst.len()).map_err(|_| Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
                 message: "backfill key arena exceeds 4 GiB".to_owned(),
             })?;
             for (c_idx, (c, &(vals, valid))) in cols.iter().zip(slices).enumerate() {

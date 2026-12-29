@@ -32,7 +32,7 @@ fn items() -> TableDef {
 
 fn schema_error(def: &TableDef) -> String {
     match def.validate() {
-        Err(Error::InvalidSchema { message }) => message,
+        Err(Error::InvalidSchema { message, .. }) => message,
         other => panic!("expected InvalidSchema, got {other:?}"),
     }
 }
@@ -102,7 +102,7 @@ fn new_types_are_columns_keys_and_index_columns() {
     };
     assert!(matches!(
         items().evolve(&add, Timestamp::new(2), 2),
-        Err(Error::InvalidSchema { message }) if message.contains("invalid type")
+        Err(Error::InvalidSchema { message, .. }) if message.contains("invalid type")
     ));
     let wrong = SchemaChange::AddColumn {
         column: col("n", DataType::Int64, false),
@@ -285,7 +285,7 @@ fn composite_primary_keys() {
         assert!(
             matches!(
                 d.evolve(&drop, Timestamp::new(2), 2),
-                Err(Error::InvalidSchema { message }) if message == "a primary key column cannot be dropped"
+                Err(Error::InvalidSchema { message, .. }) if message == "a primary key column cannot be dropped"
             ),
             "{c}"
         );
@@ -487,7 +487,7 @@ fn ordered_index_rules() {
         },
     };
     let message = |d: IndexDef| match d.validate(&table) {
-        Err(Error::InvalidSchema { message }) => message,
+        Err(Error::InvalidSchema { message, .. }) => message,
         other => panic!("expected InvalidSchema, got {other:?}"),
     };
     // Float64 and nullable columns are allowed; Json is not.
@@ -583,7 +583,7 @@ fn bitmap_index_rules() {
         kind: IndexKind::Bitmap { columns },
     };
     let message = |d: IndexDef, t: &TableDef| match d.validate(t) {
-        Err(Error::InvalidSchema { message }) => message,
+        Err(Error::InvalidSchema { message, .. }) => message,
         other => panic!("expected InvalidSchema, got {other:?}"),
     };
     let repeated = def(vec![

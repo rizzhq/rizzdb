@@ -506,6 +506,7 @@ impl ArrayVal {
     pub fn cmp_mixed(&self, other: &Self) -> Result<Ordering> {
         if !self.same_sql_family(other) {
             return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::UndefinedFunction,
                 message: format!(
                     "comparison of {:?} with {:?}",
                     DataType::Array(self.elem_type()),

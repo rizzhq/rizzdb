@@ -41,6 +41,7 @@ pub(super) fn stream_reagg_groups<'a>(
             for (i, gv) in key.into_iter().enumerate() {
                 if let Err(e) = cols[i].try_push(&gv) {
                     return Some(Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: e.to_string(),
                     }));
                 }
@@ -53,6 +54,7 @@ pub(super) fn stream_reagg_groups<'a>(
                 };
                 if let Err(e) = cols[gcount + j].try_push(&v) {
                     return Some(Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: e.to_string(),
                     }));
                 }

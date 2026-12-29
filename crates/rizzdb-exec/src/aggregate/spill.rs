@@ -384,6 +384,7 @@ impl<'a> SortedAggIter<'a> {
                             other => {
                                 let text = other.format_text().ok_or_else(|| {
                                     rizzdb_core::Error::InvalidQuery {
+                                        kind: rizzdb_core::QueryErrorKind::Syntax,
                                         message: format!(
                                             "STRING_AGG cannot convert {:?} to Text",
                                             DataType::of_literal(other)

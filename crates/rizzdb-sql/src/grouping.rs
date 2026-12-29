@@ -13,6 +13,7 @@ use rizzdb_core::{DataType, Error, Result};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: msg.into(),
     }
 }
@@ -68,7 +69,12 @@ pub(crate) fn group_by_ordinal(select: &SelectStmt, key: &SqlExpr) -> Result<Opt
     let Some(n) = v.as_i64() else {
         return Ok(None);
     };
-    let out_of_range = || invalid(format!("GROUP BY position {n} is not in select list"));
+    let out_of_range = || {
+        Error::query_error(
+            rizzdb_core::QueryErrorKind::InvalidColumnReference,
+            format!("GROUP BY position {n} is not in select list"),
+        )
+    };
     let mut left = usize::try_from(n)
         .ok()
         .and_then(|n| n.checked_sub(1))
@@ -84,7 +90,10 @@ pub(crate) fn group_by_ordinal(select: &SelectStmt, key: &SqlExpr) -> Result<Opt
                 return Ok(Some(expr.clone()));
             }
             SelectItem::Expr { .. } | SelectItem::Agg { .. } => {
-                return Err(invalid("aggregate functions are not allowed in GROUP BY"));
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::GroupingError,
+                    "aggregate functions are not allowed in GROUP BY",
+                ));
             }
         }
     }
@@ -127,7 +136,10 @@ pub(crate) fn expand_group_by_aliases(
                 }
             }
             if contains_agg(g) {
-                return Err(invalid("aggregate functions are not allowed in GROUP BY"));
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::GroupingError,
+                    "aggregate functions are not allowed in GROUP BY",
+                ));
             }
             Ok(g.clone())
         })
@@ -415,7 +427,10 @@ impl PlanBuilder<'_> {
                             .scope
                             .col_ref_for_slot(b.slot)
                             .map_or_else(|| format!("#{}", b.slot.0), |c: ColRef| c.column);
-                        return Err(invalid(format!("column {name:?} must appear in GROUP BY")));
+                        return Err(Error::query_error(
+                            rizzdb_core::QueryErrorKind::GroupingError,
+                            format!("column {name:?} must appear in GROUP BY"),
+                        ));
                     }
                 }
             }

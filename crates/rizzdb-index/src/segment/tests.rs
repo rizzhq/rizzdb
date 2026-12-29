@@ -999,6 +999,7 @@ fn bitmap_snapshot_clean_value_counts_enforces_budget_and_cancel() {
         fn check_cancel(&self) -> rizzdb_core::Result<()> {
             if self.cancelled.load(Ordering::Relaxed) {
                 Err(rizzdb_core::Error::QueryCancelled {
+                    kind: rizzdb_core::CancelKind::UserRequest,
                     reason: "test cancel".to_owned(),
                 })
             } else {

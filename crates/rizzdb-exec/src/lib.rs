@@ -292,6 +292,7 @@ fn bind_param_values<'a>(
 ) -> Result<std::borrow::Cow<'a, [Value]>> {
     if params.len() < types.len() {
         return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!(
                 "the statement has {} parameters, {} values were given",
                 types.len(),

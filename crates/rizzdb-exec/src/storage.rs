@@ -1116,6 +1116,7 @@ impl Writer for Txn<'_> {
         })?;
         if ids.len() < rows.len() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "a row the statement read is no longer in the table".into(),
             });
         }

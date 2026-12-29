@@ -54,6 +54,7 @@ impl PointGet {
         for (pos, t) in self.outputs.iter().zip(types) {
             let mut c = Column::with_capacity(*t, 1);
             c.try_push(&row[*pos]).map_err(|e| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: e.to_string(),
             })?;
             cols.push(c);
@@ -207,6 +208,7 @@ pub(crate) fn bind_params(e: &mut TypedExpr, params: Option<&[Value]>) -> Result
                 p.get(index.wrapping_sub(1))
                     .cloned()
                     .ok_or_else(|| Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: format!("no value for parameter ${index}"),
                     })?
             }
@@ -1149,6 +1151,7 @@ pub(super) fn declared(c: Column, t: DataType) -> Result<Column> {
     let mut out = Column::with_capacity(t, c.len());
     for i in 0..c.len() {
         out.try_push(&c.get(i)).map_err(|e| Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
             message: e.to_string(),
         })?;
     }

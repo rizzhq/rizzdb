@@ -419,9 +419,10 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 match val {
                     Some(v) => Ok(Value::text(v)),
                     None if missing_ok => Ok(Value::Null),
-                    None => Err(invalid(format!(
-                        "unrecognized configuration parameter {key:?}"
-                    ))),
+                    None => Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::UndefinedObject,
+                        format!("unrecognized configuration parameter {key:?}"),
+                    )),
                 }
             }
             "PG_ARRAY" => {

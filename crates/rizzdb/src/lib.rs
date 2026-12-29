@@ -46,7 +46,10 @@ pub mod vfs {
     };
 }
 pub use metrics::DatabaseMetrics;
-pub use rizzdb_core::{DataType, Error, Json, JsonScalarRef, Result, Timestamp, Value};
+pub use rizzdb_core::{
+    CancelKind, DataType, Error, Json, JsonScalarRef, QueryErrorKind, Result, SchemaErrorKind,
+    Timestamp, Value,
+};
 pub use rizzdb_log::RecoveryReport;
 pub use rizzdb_query::{
     Expr, Order, QueryMemoryPool, ResultSet, SqlQueryStats, SqlResult, col, lit,
@@ -361,12 +364,14 @@ impl Database {
         let prepared = rizzdb_query::prepare_sql_with(sql, &stmt)?;
         if !prepared.is_select() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "query() expects a SELECT statement".to_owned(),
             });
         }
         if prepared.is_locking_select() {
             let SqlResult::Query(rs) = prepared.execute_with(&self.engine, &[], &stmt)? else {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "query() expects a SELECT statement".to_owned(),
                 });
             };
@@ -965,6 +970,7 @@ impl PreparedStatement {
         let engine = self.engine()?;
         if !self.inner.is_select() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "PreparedSql::query accepts SELECT statements only".to_owned(),
             });
         }
@@ -974,6 +980,7 @@ impl PreparedStatement {
                     .execute_with(&engine, params, &self.statement())?
             else {
                 return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "PreparedSql::query accepts SELECT statements only".to_owned(),
                 });
             };
@@ -1261,6 +1268,7 @@ impl Connection {
     fn execute_guc_sql(&mut self, sql: &str) -> Result<SqlResult> {
         let Some(cmd) = rizzdb_query::parse_guc_sql_command(sql)? else {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("invalid GUC command: {sql:?}"),
             });
         };
@@ -1307,6 +1315,7 @@ impl Connection {
                 rizzdb_query::DiscardKind::All => {
                     if self.in_transaction() {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
                             message: "DISCARD ALL cannot run inside a transaction block".to_owned(),
                         });
                     }
@@ -1343,6 +1352,7 @@ impl Connection {
         let prepared = rizzdb_query::prepare_sql_with(sql, &self.statement())?;
         if !prepared.returns_rows() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "query() expects a SELECT statement".to_owned(),
             });
         }
@@ -1357,6 +1367,7 @@ impl Connection {
                 rows: plan.lines().map(|line| vec![Value::text(line)]).collect(),
             }),
             _ => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "query() expects a SELECT statement".to_owned(),
             }),
         }
@@ -1372,6 +1383,7 @@ impl Connection {
     ) -> Result<QueryRows> {
         if !stmt.inner.returns_rows() {
             return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "query_prepared() expects a SELECT statement".to_owned(),
             });
         }
@@ -1384,6 +1396,7 @@ impl Connection {
                 rows: plan.lines().map(|line| vec![Value::text(line)]).collect(),
             }),
             _ => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "query_prepared() expects a SELECT statement".to_owned(),
             }),
         }
@@ -1510,6 +1523,7 @@ impl<'a> NamedRow<'a> {
             Value::Null => Ok(None),
             v if v.as_i64().is_some() => Ok(v.as_i64()),
             other => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("column {name:?} is not an integer: {other:?}"),
             }),
         }
@@ -1522,6 +1536,7 @@ impl<'a> NamedRow<'a> {
             Value::Float32(f) => Ok(Some(f64::from(f.get()))),
             Value::Float64(f) => Ok(Some(f.get())),
             other => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("column {name:?} is not a float: {other:?}"),
             }),
         }
@@ -1533,6 +1548,7 @@ impl<'a> NamedRow<'a> {
             Value::Null => Ok(None),
             Value::Bool(b) => Ok(Some(*b)),
             other => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("column {name:?} is not Bool: {other:?}"),
             }),
         }
@@ -1544,6 +1560,7 @@ impl<'a> NamedRow<'a> {
             Value::Null => Ok(None),
             Value::Text(s) => Ok(Some(s.as_ref())),
             other => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("column {name:?} is not Text: {other:?}"),
             }),
         }
@@ -1555,6 +1572,7 @@ impl<'a> NamedRow<'a> {
             Value::Null => Ok(None),
             Value::Bytes(b) => Ok(Some(b.as_ref())),
             other => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("column {name:?} is not Bytes: {other:?}"),
             }),
         }
@@ -1566,6 +1584,7 @@ impl<'a> NamedRow<'a> {
             Value::Null => Ok(None),
             Value::Json(j) => Ok(Some(j.as_str())),
             other => Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("column {name:?} is not Json: {other:?}"),
             }),
         }

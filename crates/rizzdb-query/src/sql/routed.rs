@@ -101,6 +101,7 @@ fn hint(v: &Value) -> Option<DataType> {
 /// The error of a statement the engine does not run.
 fn not_covered() -> Error {
     Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "this statement shape is not supported".to_owned(),
     }
 }
@@ -108,6 +109,7 @@ fn not_covered() -> Error {
 /// The transaction `reader` reads.
 pub(super) fn txn_of(reader: &impl Reader) -> Result<&rizzdb_txn::Txn<'_>> {
     reader.as_txn().ok_or_else(|| Error::InvalidQuery {
+        kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "a statement runs in a transaction".to_owned(),
     })
 }
@@ -482,6 +484,7 @@ pub(super) fn enforce_identity_rules(
                         };
                         if violates {
                             return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::GeneratedAlways,
                                 message: format!(
                                     "cannot insert a non-DEFAULT value into column \"{col_name}\""
                                 ),
@@ -502,6 +505,7 @@ pub(super) fn enforce_identity_rules(
                         && !matches!(assign, rizzdb_sql::BoundAssign::Default(_))
                     {
                         return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::GeneratedAlways,
                             message: format!(
                                 "column \"{col_name}\" can only be updated to DEFAULT"
                             ),
@@ -525,6 +529,7 @@ pub(super) fn enforce_identity_rules(
                             && !matches!(assign, rizzdb_sql::BoundAssign::Default(_))
                         {
                             return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::GeneratedAlways,
                                 message: format!(
                                     "column \"{}\" can only be updated to DEFAULT",
                                     col.name
