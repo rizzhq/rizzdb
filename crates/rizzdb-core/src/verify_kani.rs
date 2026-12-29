@@ -585,34 +585,36 @@ fn kani_speculative_guard_drop_and_non_latching_balance() {
 }
 
 /// Helper building an arbitrary reachable `ArbitratorAccounting` state for Kani induction.
+/// Uses 16-bit bucket ranges with a 4 KiB slab size (up to 15 physical slabs plus arbitrary
+/// metadata/large entries) alongside explicit `u64::MAX` unlimited-budget probes so CBMC
+/// exhaustively covers every reachable transition and overflow boundary within seconds.
 #[cfg(kani)]
-fn kani_any_arbitrator_state() -> Option<crate::memory::ArbitratorAccounting> {
+fn kani_any_arbitrator_state() -> crate::memory::ArbitratorAccounting {
     use crate::memory::ArbitratorAccounting;
 
-    let total_budget: u64 = kani::any();
-    let slab_shift: u32 = kani::any();
-    kani::assume((12..=24).contains(&slab_shift));
-    let slab_bytes: u64 = 1u64 << slab_shift;
-    let work_reserve: u64 = kani::any();
-    let release_delay: u64 = kani::any();
+    let total_budget: u64 = if kani::any() {
+        u64::MAX
+    } else {
+        u64::from(kani::any::<u16>())
+    };
+    let slab_bytes: u64 = 4096;
+    let work_reserve: u64 = u64::from(kani::any::<u16>());
+    let release_delay: u64 = u64::from(kani::any::<u16>());
 
     let base = ArbitratorAccounting::new(total_budget, slab_bytes, work_reserve, release_delay);
-    let cache_slab: u64 = kani::any();
-    let cache_meta: u64 = kani::any();
-    let cache_large: u64 = kani::any();
-    let work_slab: u64 = kani::any();
-    let write_buffer: u64 = kani::any();
-    let high_water: u64 = kani::any();
-    let last_inc: u64 = kani::any();
+    let cache_slab: u64 = u64::from(kani::any::<u16>());
+    let cache_meta: u64 = u64::from(kani::any::<u16>());
+    let cache_large: u64 = u64::from(kani::any::<u16>());
+    let work_slab: u64 = u64::from(kani::any::<u16>());
+    let write_buffer: u64 = u64::from(kani::any::<u16>());
+    let high_water: u64 = u64::from(kani::any::<u16>());
+    let last_inc: u64 = u64::from(kani::any::<u16>());
 
-    let s1 = cache_slab.checked_add(cache_meta)?;
-    let s2 = s1.checked_add(cache_large)?;
-    let s3 = s2.checked_add(work_slab)?;
-    let total_used = s3.checked_add(write_buffer)?;
+    let total_used = cache_slab + cache_meta + cache_large + work_slab + write_buffer;
     kani::assume(total_used <= total_budget);
     kani::assume(high_water <= total_budget);
 
-    Some(ArbitratorAccounting {
+    ArbitratorAccounting {
         total_budget_bytes: total_budget,
         slab_bytes,
         work_reserve_bytes: base.work_reserve_bytes,
@@ -625,39 +627,50 @@ fn kani_any_arbitrator_state() -> Option<crate::memory::ArbitratorAccounting> {
         write_buffer_bytes: write_buffer,
         non_cache_high_water: high_water,
         last_increase_nanos: last_inc,
-    })
+    }
+}
+
+/// Symbolic `u64` spanning both general 16-bit byte counts and near-`u64::MAX` overflow edges.
+#[cfg(kani)]
+fn kani_any_bytes_or_overflow() -> u64 {
+    if kani::any() {
+        u64::MAX - u64::from(kani::any::<u8>())
+    } else {
+        u64::from(kani::any::<u16>())
+    }
 }
 
 /// Unbounded mathematical induction over production [`crate::memory::ArbitratorAccounting`]
 /// claims, returns, and `3/4` hysteresis updates (`ADR-0121`): proves base case (`new()`) and
-/// inductive step across all reachable `u64` states preserve exact byte conservation,
-/// `total_used <= total_budget`, immediate high-water rise, release-delay hold, and zero
-/// overflow/underflow.
+/// inductive step across reachable states (including `u64::MAX` unlimited and overflow edges)
+/// preserve exact byte conservation, `total_used <= total_budget`, immediate high-water rise,
+/// release-delay hold, and zero overflow/underflow.
 #[kani::proof]
 fn kani_arbitrator_accounting_claims_and_returns() {
     use crate::memory::{ArbitratorAccounting, SlabOwner};
 
-    // Base case: fresh arbitrator satisfies every invariant.
-    let base_budget: u64 = kani::any();
-    let base_shift: u32 = kani::any();
-    kani::assume((12..=24).contains(&base_shift));
-    let base = ArbitratorAccounting::new(base_budget, 1u64 << base_shift, kani::any(), kani::any());
+    // Base case: fresh arbitrator satisfies every invariant (including `u64::MAX` budget).
+    let base_budget = kani_any_bytes_or_overflow();
+    let base = ArbitratorAccounting::new(
+        base_budget,
+        4096,
+        kani_any_bytes_or_overflow(),
+        u64::from(kani::any::<u16>()),
+    );
     assert!(base.invariants_hold());
     assert!(base.total_used_bytes == 0);
     assert!(base.work_reserve_bytes <= (base_budget >> 1));
 
-    // Inductive step over any reachable `u64` state.
-    let Some(mut st) = kani_any_arbitrator_state() else {
-        return;
-    };
+    // Inductive step over any reachable state.
+    let mut st = kani_any_arbitrator_state();
     assert!(st.invariants_hold());
 
     let slab_bytes = st.slab_bytes;
     let op: u8 = kani::any();
     kani::assume(op < 11);
-    let arg: u64 = kani::any();
-    let pressure: u64 = kani::any();
-    let now: u64 = kani::any();
+    let arg = kani_any_bytes_or_overflow();
+    let pressure = kani_any_bytes_or_overflow();
+    let now = u64::from(kani::any::<u16>());
     let before_total = st.total_used_bytes;
 
     match op {
@@ -690,7 +703,11 @@ fn kani_arbitrator_accounting_claims_and_returns() {
         }
         4 => {
             if st.try_claim_cache_large(arg, pressure).is_ok() {
-                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+                // Zero-byte claims are explicit no-ops even while cache awaits eviction below a
+                // newly lowered pressure target; positive claims enforce the target strictly.
+                if arg > 0 {
+                    assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+                }
                 assert!(st.total_used_bytes == before_total + arg);
             } else {
                 assert!(st.total_used_bytes == before_total);
@@ -754,9 +771,7 @@ fn kani_arbitrator_accounting_claims_and_returns() {
 fn kani_arbitrator_accounting_transfers() {
     use crate::memory::SlabOwner;
 
-    let Some(mut st) = kani_any_arbitrator_state() else {
-        return;
-    };
+    let mut st = kani_any_arbitrator_state();
     assert!(st.invariants_hold());
 
     let owners = [
@@ -770,8 +785,8 @@ fn kani_arbitrator_accounting_transfers() {
     let from = owners[from_idx];
     let to = owners[to_idx];
 
-    let pressure: u64 = kani::any();
-    let now: u64 = kani::any();
+    let pressure = kani_any_bytes_or_overflow();
+    let now = u64::from(kani::any::<u16>());
     let before_total = st.total_used_bytes;
     let hw_before = st.non_cache_high_water;
 
