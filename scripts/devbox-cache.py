@@ -645,6 +645,41 @@ def _verify_archive_sha(archive: Path, manifest: Mapping[str, Any], name: str) -
     return None
 
 
+def ensure_zstd_installed(
+    *,
+    which: Callable[[str], str | None] | None = None,
+    run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    geteuid: Callable[[], int] | None = None,
+) -> bool:
+    """Return True if `zstd` is available, attempting a non-interactive apt-get install if absent."""
+    which_fn = shutil.which if which is None else which
+    run_fn = subprocess.run if run is None else run
+    geteuid_fn = os.geteuid if geteuid is None else geteuid
+    if which_fn("zstd") is not None:
+        return True
+    if which_fn("apt-get") is None:
+        return False
+    prefix: list[str]
+    if geteuid_fn() == 0:
+        prefix = []
+    elif which_fn("sudo") is not None:
+        probe = run_fn(["sudo", "-n", "true"], capture_output=True, text=True, check=False)
+        if probe.returncode != 0:
+            return False
+        prefix = ["sudo", "-n"]
+    else:
+        return False
+    print("devbox-cache: 'zstd' not found; installing via apt-get...", flush=True)
+    for cmd in (
+        [*prefix, "apt-get", "update", "-qq"],
+        [*prefix, "apt-get", "install", "-y", "-qq", "zstd"],
+    ):
+        res = run_fn(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            return False
+    return which_fn("zstd") is not None
+
+
 def cmd_restore(args: argparse.Namespace) -> int:
     """Download and restore the latest compatible CI devbox cache."""
     root = Path(args.root).resolve()
@@ -660,7 +695,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
         )
         return 0
 
-    if shutil.which("zstd") is None:
+    if not ensure_zstd_installed():
         return _fail_or_skip(
             "'zstd' is not installed (run `sudo apt-get update -qq && sudo apt-get install -y -qq zstd` "
             "or `scripts/setup-devbox.py --with-cache`)",

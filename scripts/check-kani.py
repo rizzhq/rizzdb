@@ -51,8 +51,17 @@ def kill_group(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
         pass
 
 
-def build_command(extra_args: list[str], mem_limit_gib: float | None) -> list[str]:
+def build_command(
+    extra_args: list[str],
+    mem_limit_gib: float | None,
+    harnesses: list[str] | None = None,
+    exact: bool = False,
+) -> list[str]:
     cmd = ["cargo", "kani", *extra_args, "--output-format", "terse"]
+    for harness in harnesses or []:
+        cmd.extend(["--harness", harness])
+    if exact:
+        cmd.append("--exact")
     if mem_limit_gib is not None and mem_limit_gib > 0:
         prlimit = shutil.which("prlimit")
         if prlimit:
@@ -66,8 +75,10 @@ def run_suite(
     extra_args: list[str],
     timeout_s: int,
     mem_limit_gib: float | None,
+    harnesses: list[str] | None = None,
+    exact: bool = False,
 ) -> int:
-    cmd = build_command(extra_args, mem_limit_gib)
+    cmd = build_command(extra_args, mem_limit_gib, harnesses=harnesses, exact=exact)
     env = os.environ.copy()
     # Kani's instrumented rustc rejects custom linker RUSTFLAGS (e.g. `-fuse-ld=mold`).
     env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"] = ""
@@ -121,6 +132,17 @@ def main(argv: list[str]) -> int:
         help=f"comma-separated subset of crates to verify (default: {','.join(known)})",
     )
     parser.add_argument(
+        "--harness",
+        action="append",
+        dest="harnesses",
+        help="run only matching Kani harness name(s) (repeatable; requires a single crate via --crates)",
+    )
+    parser.add_argument(
+        "--exact",
+        action="store_true",
+        help="pass --exact to cargo kani (requires --harness)",
+    )
+    parser.add_argument(
         "--timeout",
         type=int,
         default=300,
@@ -142,9 +164,21 @@ def main(argv: list[str]) -> int:
             parser.error(f"unknown Kani crate(s): {', '.join(unknown)} (known: {', '.join(known)})")
         selected = [(n, a) for n, a in SUITES if n in wanted]
 
+    if args.exact and not args.harnesses:
+        parser.error("--exact requires --harness")
+    if args.harnesses and len(selected) != 1:
+        parser.error("--harness requires selecting a single crate via --crates")
+
     mem_cap = args.mem_limit_gib if args.mem_limit_gib > 0 else None
     for name, extra in selected:
-        rc = run_suite(name, extra, args.timeout, mem_cap)
+        rc = run_suite(
+            name,
+            extra,
+            args.timeout,
+            mem_cap,
+            harnesses=args.harnesses,
+            exact=args.exact,
+        )
         if rc != 0:
             return rc
     print(f"kani: all {len(selected)} crate(s) verified cleanly", flush=True)

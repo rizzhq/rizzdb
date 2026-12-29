@@ -333,10 +333,25 @@ fn lazy_demo_shop_starts_before_db_and_recovers_across_server_restart() {
         db.close().unwrap();
     }
 
-    // Reserve a closed localhost port so `demo-shop` boots before `rizzdb-server` exists.
+    // Pick a free port outside the OS ephemeral port ranges (Linux 32768..60999, macOS/BSD
+    // 49152..65535) so parallel tests calling `TcpListener::bind("127.0.0.1:0")` cannot steal it
+    // while `rizzdb-server` is stopped during the lazy-boot and rollout-restart windows.
     let pg_addr = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap()
+        let base_port = 18_000u16 + ((std::process::id() as u16).wrapping_mul(37) % 10_000);
+        let mut chosen = None;
+        for offset in 0..2_000u16 {
+            let port = 18_000u16 + ((base_port - 18_000u16 + offset) % 12_000);
+            if let Ok(probe) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                chosen = Some(probe.local_addr().unwrap());
+                break;
+            }
+        }
+        chosen.unwrap_or_else(|| {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        })
     };
     let url = format!(
         "postgres://shop_user:shop-secret-pw@{}:{}/rizzdb?sslmode=disable",
@@ -370,19 +385,32 @@ fn lazy_demo_shop_starts_before_db_and_recovers_across_server_restart() {
 
     // 3. Start `rizzdb-server` on the configured port; verify lazy readiness & watermark init.
     let start_server = || {
-        let db = rizzdb::Database::open(dir.path()).unwrap();
-        Server::start(
-            db,
-            ServerConfig {
-                listen_addr: pg_addr.to_string(),
-                auth: Some(AuthConfig::scram_sha256(
-                    Some("shop_user".to_owned()),
-                    "shop-secret-pw",
-                )),
-                ..Default::default()
-            },
-        )
-        .unwrap()
+        for attempt in 0..40 {
+            let db = rizzdb::Database::open(dir.path()).unwrap();
+            match Server::start(
+                db,
+                ServerConfig {
+                    listen_addr: pg_addr.to_string(),
+                    auth: Some(AuthConfig::scram_sha256(
+                        Some("shop_user".to_owned()),
+                        "shop-secret-pw",
+                    )),
+                    ..Default::default()
+                },
+            ) {
+                Ok(srv) => return srv,
+                Err(e)
+                    if attempt + 1 < 40
+                        && e.to_string()
+                            .to_ascii_lowercase()
+                            .contains("address already in use") =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(e) => panic!("Server::start({pg_addr}) failed: {e}"),
+            }
+        }
+        unreachable!()
     };
     let srv1 = start_server();
 

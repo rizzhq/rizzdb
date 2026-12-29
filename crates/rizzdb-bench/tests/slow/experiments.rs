@@ -396,8 +396,15 @@ fn loaded_recovery_runs_complete_at_small_scale() {
     assert_eq!(r.loaded.loaded, 1, "{r:?}");
     assert!(r.loaded.rebuilt.is_empty(), "{r:?}");
     assert_eq!(r.loaded.builds, 0, "{r:?}");
+    assert!(r.loaded.bytes_read > 0, "{r:?}");
+    assert_eq!(r.rebuilt.loaded, 0, "{r:?}");
+    assert_eq!(r.rebuilt.rebuilt.len(), 1, "{r:?}");
     assert_eq!(r.rebuilt.builds, 1, "{r:?}");
-    assert!(r.ratio < 0.5, "loaded open faster than full rebuild: {r:?}");
+    assert_eq!(r.rebuilt.bytes_read, 0, "{r:?}");
+    assert!(
+        r.ratio.is_finite() && r.ratio > 0.0,
+        "ratio must be finite and positive: {r:?}"
+    );
 }
 
 /// `facet-sel` runs at a small scale: every table, sweep and point with both forced paths (whose

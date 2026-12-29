@@ -273,6 +273,46 @@ class DevboxCacheTests(unittest.TestCase):
             self.assertEqual(rc_strict, 1)
             self.assertEqual(rc_best_effort, 0)
 
+    def test_ensure_zstd_installed_auto_installs_with_passwordless_sudo(self) -> None:
+        mod = load_module()
+        installed = {"zstd": False}
+        calls: list[list[str]] = []
+
+        def fake_which(tool: str) -> str | None:
+            if tool == "zstd":
+                return "/usr/bin/zstd" if installed["zstd"] else None
+            if tool in {"apt-get", "sudo"}:
+                return f"/usr/bin/{tool}"
+            return None
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> object:
+            calls.append(cmd)
+            if "install" in cmd:
+                installed["zstd"] = True
+            return mock.Mock(returncode=0)
+
+        self.assertTrue(
+            mod.ensure_zstd_installed(which=fake_which, run=fake_run, geteuid=lambda: 1000)
+        )
+        self.assertEqual(
+            calls,
+            [
+                ["sudo", "-n", "true"],
+                ["sudo", "-n", "apt-get", "update", "-qq"],
+                ["sudo", "-n", "apt-get", "install", "-y", "-qq", "zstd"],
+            ],
+        )
+
+    def test_ensure_zstd_installed_returns_false_without_apt_or_sudo(self) -> None:
+        mod = load_module()
+        self.assertFalse(
+            mod.ensure_zstd_installed(
+                which=lambda _: None,
+                run=lambda *_a, **_kw: mock.Mock(returncode=1),
+                geteuid=lambda: 1000,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
