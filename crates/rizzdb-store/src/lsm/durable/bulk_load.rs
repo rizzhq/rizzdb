@@ -437,7 +437,7 @@ impl LsmAuthority {
                     .map_err(|reason| Error::StorageCorrupted {
                         file: format!("table-{}", self.def.id.get()),
                         offset: 0,
-                        reason,
+                        reason: reason.to_string(),
                     })?;
                 group_data_bytes += rlen;
                 if let Some(key) = key {

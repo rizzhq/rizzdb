@@ -129,7 +129,10 @@ fn applied(edit: &ManifestEdit) -> ManifestV2 {
 #[track_caller]
 fn refused(edit: &ManifestEdit, reason: &str) {
     let mut m = base();
-    let err = edit.apply_to(&mut m).expect_err("must not apply");
+    let err = edit
+        .apply_to(&mut m)
+        .expect_err("must not apply")
+        .to_string();
     assert!(err.contains(reason), "{err:?}, expected {reason:?}");
 }
 
@@ -310,7 +313,7 @@ fn edit_decode_classifies_failures() {
         assert!(
             matches!(
                 ManifestEdit::decode(&bytes[..cut]),
-                Err(EditDecodeError::Invalid(_))
+                Err(EditDecodeError::Invalid { .. })
             ),
             "cut {cut}"
         );
@@ -319,10 +322,11 @@ fn edit_decode_classifies_failures() {
     longer.push(0);
     assert!(matches!(
         ManifestEdit::decode(&longer),
-        Err(EditDecodeError::Invalid(r)) if r.contains("payload not consumed exactly")
+        Err(err @ EditDecodeError::Invalid { .. })
+            if err.to_string().contains("payload not consumed exactly")
     ));
     let unsupported = |bytes: &[u8], reason: &str| match ManifestEdit::decode(bytes) {
-        Err(EditDecodeError::Unsupported(r)) => assert_eq!(r, reason),
+        Err(err @ EditDecodeError::Unsupported { .. }) => assert_eq!(err.to_string(), reason),
         other => panic!("expected Unsupported({reason:?}), got {other:?}"),
     };
     let mut v = bytes.clone();
@@ -379,7 +383,10 @@ fn edit_decode_classifies_failures() {
     // Known but wrong: a system entry as a `Replace`, rep 1 (a retired projection), an unknown
     // tree tag or index state.
     let invalid = |bytes: &[u8], reason: &str| match ManifestEdit::decode(bytes) {
-        Err(EditDecodeError::Invalid(r)) => assert!(r.contains(reason), "{r:?}, {reason:?}"),
+        Err(err @ EditDecodeError::Invalid { .. }) => {
+            let msg = err.to_string();
+            assert!(msg.contains(reason), "{msg:?}, {reason:?}");
+        }
         other => panic!("expected Invalid({reason:?}), got {other:?}"),
     };
     let mut v = replace.clone();
@@ -733,6 +740,7 @@ fn edit_apply_goldens_install_backfill() {
         install
             .apply_to(&mut m)
             .unwrap_err()
+            .to_string()
             .contains("the last level is not empty")
     );
 }
@@ -914,7 +922,7 @@ fn edit_apply_goldens_ops_in_order() {
     let mut m = base();
     one(flush.clone()).apply_to(&mut m).unwrap();
     assert_eq!(
-        m.check().unwrap_err(),
+        m.check().unwrap_err().to_string(),
         "file id 150 not below next_file_id 100"
     );
     // The first op that fails is named.

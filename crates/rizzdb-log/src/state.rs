@@ -7,8 +7,8 @@ use rizzdb_core::{
 };
 
 use crate::codec::{
-    DecodeResult, Reader, Writer, get_index_def, get_row, get_row_id, get_table_def, put_index_def,
-    put_row, put_row_id, put_table_def, row_len,
+    Reader, Writer, get_index_def, get_row, get_row_id, get_table_def, put_index_def, put_row,
+    put_row_id, put_table_def, row_len,
 };
 use crate::meta::{
     CatalogLifecycle, CatalogView, DurableMeta, TableMeta, validate_index, validate_meta,
@@ -220,7 +220,7 @@ impl DurableState {
     /// the row-level rules (no delete of a missing row, no primary key change, no duplicate
     /// primary key). The error names the offending mutation (table, `RowId`, key) and the
     /// violated rule.
-    pub fn validate(&self, record: &Record) -> Result<(), String> {
+    pub fn validate(&self, record: &Record) -> Result<(), crate::ReplayValidationError> {
         validate_meta(self, record)?;
         let Record::Commit(c) = record else {
             return Ok(());
@@ -237,7 +237,7 @@ impl DurableState {
         &self,
         c: &CommitRecord,
         applies: impl Fn(TableId) -> bool,
-    ) -> Result<ResolvedRows, String> {
+    ) -> Result<ResolvedRows, crate::ReplayValidationError> {
         let Ok(verdict) = validate_commit_rows(c, applies, self);
         verdict
     }
@@ -353,7 +353,10 @@ impl DurableState {
     }
 
     /// Validates then applies.
-    pub fn validate_and_apply(&mut self, record: &Record) -> Result<(), String> {
+    pub fn validate_and_apply(
+        &mut self,
+        record: &Record,
+    ) -> Result<(), crate::ReplayValidationError> {
         self.validate(record)?;
         self.apply(record);
         Ok(())
@@ -408,7 +411,8 @@ impl DurableState {
     }
 
     /// Decodes and validates a checkpointed state, rebuilding the primary key index.
-    pub fn decode(r: &mut Reader<'_>) -> DecodeResult<Self> {
+    pub fn decode(r: &mut Reader<'_>) -> Result<Self, crate::ReplayValidationError> {
+        use crate::ReplayValidationError as E;
         let visible_ts = Timestamp::new(r.u64()?);
         let catalog_version = CatalogVersion::new(r.u64()?);
         let next_txn_id = TxnId::new(r.u64()?);
@@ -417,12 +421,15 @@ impl DurableState {
         for i in 0..n {
             let def = get_table_def(r)?;
             if def.id.get() as usize != i {
-                return Err(format!("table id {} at position {i}", def.id));
+                return Err(E::Detail(format!("table id {} at position {i}", def.id)));
             }
-            def.validate().map_err(|e| e.to_string())?;
+            def.validate().map_err(|e| E::Detail(e.to_string()))?;
             let created_at = Timestamp::new(r.u64()?);
             if created_at > visible_ts {
-                return Err(format!("table {} created after the checkpoint", def.id));
+                return Err(E::Detail(format!(
+                    "table {} created after the checkpoint",
+                    def.id
+                )));
             }
             let mut table = TableState::new(def, created_at);
             table.next_sequence = r.u64()?;
@@ -436,21 +443,21 @@ impl DurableState {
                     .last_key_value()
                     .is_some_and(|(last, _)| *last >= id)
                 {
-                    return Err(format!("{id:?}: rows not sorted"));
+                    return Err(E::Detail(format!("{id:?}: rows not sorted")));
                 }
                 if ts <= created_at || ts > visible_ts {
-                    return Err(format!(
+                    return Err(E::Detail(format!(
                         "{id:?}: commit_ts {ts} outside the table's lifetime"
-                    ));
+                    )));
                 }
                 table
                     .def
                     .check_row(&row)
-                    .map_err(|e| format!("{id:?}: {e}"))?;
+                    .map_err(|e| E::Detail(format!("{id:?}: {e}")))?;
                 if let Some(key) = table.def.key_of(&row)
                     && table.pk.insert(key, id).is_some()
                 {
-                    return Err(format!("{id:?}: duplicate primary key"));
+                    return Err(E::Detail(format!("{id:?}: duplicate primary key")));
                 }
                 table.next_sequence = table.next_sequence.max(id.sequence + 1);
                 table.rows.insert(id, (ts, row));
@@ -474,7 +481,10 @@ impl DurableState {
             let def = get_index_def(r)?;
             let created_at = Timestamp::new(r.u64()?);
             if created_at > visible_ts {
-                return Err(format!("index {} created after the checkpoint", def.id));
+                return Err(E::Detail(format!(
+                    "index {} created after the checkpoint",
+                    def.id
+                )));
             }
             let same_ts_as_table = def.is_ordered()
                 && state
@@ -514,7 +524,7 @@ impl DurableState {
         if r.remaining() > 0 {
             let n = r.count(16)?;
             if n == 0 {
-                return Err("empty index_failed section".to_owned());
+                return Err(E::Static("empty index_failed section"));
             }
             for _ in 0..n {
                 let index = IndexId::new(r.u32()?);
@@ -527,7 +537,7 @@ impl DurableState {
         let mut co_ready = 0usize;
         for (ts, change) in changes {
             if ts > visible_ts {
-                return Err(format!("{change:?} after the checkpoint"));
+                return Err(E::Detail(format!("{change:?} after the checkpoint")));
             }
             let created = match &change {
                 CatalogChange::DropIndex { index }
@@ -542,7 +552,9 @@ impl DurableState {
             if is_co_ready {
                 co_ready += 1;
             } else if created.is_some_and(|c| ts <= c) {
-                return Err(format!("{change:?} at {ts}, not after its creation"));
+                return Err(E::Detail(format!(
+                    "{change:?} at {ts}, not after its creation"
+                )));
             }
             crate::meta::validate_lifecycle(&state, &change, None)?;
             state.lifecycle.apply(&change, ts);
@@ -551,10 +563,10 @@ impl DurableState {
             + (state.indexes.len() - co_created.len())
             + (state.lifecycle.len() - co_ready);
         if state.catalog_version.get() != ddl as u64 {
-            return Err(format!(
-                "catalog version {} but {ddl} DDL statements",
-                state.catalog_version
-            ));
+            return Err(E::CatalogVersionCountMismatch {
+                version: state.catalog_version,
+                ddl_count: ddl,
+            });
         }
         let mut created: Vec<Timestamp> = state.tables.values().map(|t| t.created_at).collect();
         created.extend(
@@ -579,7 +591,7 @@ impl DurableState {
         created.extend(state.lifecycle.index_dropped.values().copied());
         created.sort();
         if created.windows(2).any(|w| w[0] == w[1]) {
-            return Err("two DDL statements share a commit timestamp".to_owned());
+            return Err(E::Static("two DDL statements share a commit timestamp"));
         }
         Ok(state)
     }
@@ -690,7 +702,7 @@ mod tests {
     #[test]
     fn validation_rules() {
         let s = base();
-        let err = |r: Record| s.validate(&r).unwrap_err();
+        let err = |r: Record| s.validate(&r).unwrap_err().to_string();
         assert!(err(commit(4, 1, vec![put(9, 9, 0)])).contains("commit_ts"));
         assert!(err(commit(3, 1, vec![])).contains("without mutations"));
         assert!(err(commit(3, 1, vec![put(9, 9, 0), put(8, 8, 0)])).contains("sorted"));
@@ -754,6 +766,7 @@ mod tests {
         assert!(
             DurableState::decode(&mut Reader::new(&w.into_bytes()))
                 .unwrap_err()
+                .to_string()
                 .contains("duplicate")
         );
 
@@ -764,13 +777,16 @@ mod tests {
         assert!(
             DurableState::decode(&mut Reader::new(&w.into_bytes()))
                 .unwrap_err()
+                .to_string()
                 .contains("lifetime")
         );
 
         let decode_err = |s: &DurableState| {
             let mut w = Writer::new();
             s.encode(&mut w);
-            DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap_err()
+            DurableState::decode(&mut Reader::new(&w.into_bytes()))
+                .unwrap_err()
+                .to_string()
         };
         let mut s = base();
         let mut table = s.tables.remove(&TableId::ZERO).unwrap();
@@ -819,7 +835,7 @@ mod tests {
                 }),
             })
         };
-        let err = |r: Record| s.validate(&r).unwrap_err();
+        let err = |r: Record| s.validate(&r).unwrap_err().to_string();
         assert!(err(index(2, "i", 0)).contains("index id"));
         assert!(err(index(1, "", 0)).contains("empty"));
         assert!(err(index(1, "i", 1)).contains("NOT NULL"));
@@ -867,6 +883,7 @@ mod tests {
         assert!(
             DurableState::decode(&mut Reader::new(&w.into_bytes()))
                 .unwrap_err()
+                .to_string()
                 .contains("before its table")
         );
     }
@@ -895,7 +912,7 @@ mod tests {
                 },
             })
         };
-        let err = |s: &DurableState, r: Record| s.validate(&r).unwrap_err();
+        let err = |s: &DurableState, r: Record| s.validate(&r).unwrap_err().to_string();
         // The ordered rules: not exactly the primary key; a unique one not including it.
         assert!(err(&s, cat(3, 2, ordered(1, vec![0], false))).contains("exactly the primary key"));
         assert!(err(&s, cat(3, 2, ordered(1, vec![1, 0], true))).contains("by construction"));
@@ -965,6 +982,7 @@ mod tests {
         assert!(
             DurableState::decode(&mut Reader::new(&w.into_bytes()))
                 .unwrap_err()
+                .to_string()
                 .contains("not after its creation")
         );
         // After the drop, the column can be dropped.
@@ -1032,6 +1050,7 @@ mod tests {
         assert!(
             DurableState::decode(&mut Reader::new(&clean_w.into_bytes()))
                 .unwrap_err()
+                .to_string()
                 .contains("empty index_failed")
         );
     }
@@ -1096,7 +1115,7 @@ mod tests {
         };
         let verdict = crate::recovery::validate_commit_rows(c, |_| true, &lookup).unwrap();
         assert_eq!(
-            verdict.unwrap_err(),
+            verdict.unwrap_err().to_string(),
             "table 0 \"t\", RowId(0), key unknown: patch whose base row the lookup did not return"
         );
         // The same lookup serves a put: only a patch needs the base row.
@@ -1118,7 +1137,7 @@ mod tests {
     #[test]
     fn patches_resolve_against_the_live_version() {
         let s = base();
-        let err = |m: RowMutation| s.validate(&commit(3, 1, vec![m])).unwrap_err();
+        let err = |m: RowMutation| s.validate(&commit(3, 1, vec![m])).unwrap_err().to_string();
         assert_eq!(
             err(patch(9, 2, vec![(1, Value::Int64(5))])),
             "table 0 \"t\", RowId(9), key unknown: patch of a missing row"
@@ -1200,6 +1219,7 @@ mod tests {
             evolved
                 .validate(&null)
                 .unwrap_err()
+                .to_string()
                 .contains("patch value Null")
         );
         evolved.validate_and_apply(&c).unwrap();
@@ -1212,7 +1232,7 @@ mod tests {
     #[test]
     fn row_level_errors_name_table_row_and_key() {
         let s = base();
-        let err = |r: Record| s.validate(&r).unwrap_err();
+        let err = |r: Record| s.validate(&r).unwrap_err().to_string();
         assert_eq!(
             err(commit(3, 1, vec![put(9, 1, 0)])),
             "table 0 \"t\", RowId(9), key Int64(1): duplicate primary key"
@@ -1270,7 +1290,7 @@ mod tests {
             let full = s.validate(r).unwrap_err();
             let meta_err = meta.validate(r).unwrap_err();
             assert!(
-                meta_err.contains(expected),
+                meta_err.to_string().contains(expected),
                 "{meta_err}, expected {expected}"
             );
             assert_eq!(full, meta_err, "both states apply the same meta rules");

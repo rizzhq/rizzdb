@@ -2,7 +2,8 @@
 
 use std::ops::Range;
 
-use super::for_pack::{ForHdr, unbias};
+use super::error::ColumnDecodeError;
+use super::for_pack::{ForDecodeError, ForHdr, unbias};
 use super::fused::{i64_ok, rle_run_of};
 use super::{FusedCheck, ValueChunk};
 
@@ -83,7 +84,7 @@ impl ValueChunk {
         v.reserve(r.len());
         let t = self.spec.data_type;
         let (t_lo, t_hi) = t.i64_range().expect("Delta2 slot is integer");
-        let mut result = Ok(());
+        let mut result: Result<(), ColumnDecodeError> = Ok(());
         let (mut bmin, mut bmax) = (u64::MAX, 0u64);
         let mut any = false;
         let mut blk_buf = [0i64; super::ts_codecs::DELTA2_BLOCK];
@@ -96,20 +97,23 @@ impl ValueChunk {
                 let slice = match super::ts_codecs::block_slice(b, offsets, bytes, blk, "Delta2") {
                     Ok(s) => s,
                     Err(e) => {
-                        result = Err(e);
+                        result = Err(e.into());
                         break;
                     }
                 };
                 if let Err(e) = super::ts_codecs::decode_delta2_block(slice, blk_len, &mut blk_buf)
                 {
-                    result = Err(e);
+                    result = Err(e.into());
                     break;
                 }
                 let sub_lo = r.start.saturating_sub(blk_start);
                 let sub_hi = (r.end - blk_start).min(blk_len);
                 for &x in &blk_buf[sub_lo..sub_hi] {
                     if x < t_lo || x > t_hi {
-                        result = Err(format!("G12: {x} is not a value of {t:?}"));
+                        result = Err(ColumnDecodeError::IntOutOfRange {
+                            value: x,
+                            data_type: t,
+                        });
                         break 'blks;
                     }
                     let bx = super::for_pack::bias(x);
@@ -148,37 +152,42 @@ impl ValueChunk {
         let before = v.len();
         v.reserve(r.len());
         let t = self.spec.data_type;
-        let mut result = Ok(());
+        let mut result: Result<(), ColumnDecodeError> = Ok(());
         let mut pos = r.start;
         if pos < r.end {
             match rle_run_of(b, ends, runs, pos) {
                 Ok(mut run) => {
                     while pos < r.end {
                         if run >= runs {
-                            result = Err("G7: RLE run out of bounds".to_owned());
+                            result = Err(ColumnDecodeError::Rule("G7: RLE run out of bounds"));
                             break;
                         }
                         let run_end = match ends.get(b, run, "RLE ends") {
                             Ok(e) => e as usize,
                             Err(e) => {
-                                result = Err(e);
+                                result = Err(e.into());
                                 break;
                             }
                         };
                         if run_end <= pos || run_end > self.q {
-                            result = Err("G7: RLE ends not strictly ascending".to_owned());
+                            result = Err(ColumnDecodeError::Rule(
+                                "G7: RLE ends not strictly ascending",
+                            ));
                             break;
                         }
                         let raw = match values.get(b, run, "RLE values") {
                             Ok(w) => w,
                             Err(e) => {
-                                result = Err(e);
+                                result = Err(e.into());
                                 break;
                             }
                         };
                         let x = unbias(raw);
                         if !i64_ok(t, x) {
-                            result = Err(format!("G12: {x} is not a value of {t:?}"));
+                            result = Err(ColumnDecodeError::IntOutOfRange {
+                                value: x,
+                                data_type: t,
+                            });
                             break;
                         }
                         let take = run_end.min(r.end) - pos;
@@ -218,7 +227,7 @@ impl ValueChunk {
         let mut memo: Vec<Option<T>> = vec![None; k];
         v.reserve(r.len());
         validity.reserve(r.len());
-        let mut result = Ok(());
+        let mut result: Result<(), ColumnDecodeError> = Ok(());
         for i in r {
             if !self.is_valid(i) {
                 if folding && let Some(f) = fused.as_deref_mut() {
@@ -237,7 +246,10 @@ impl ValueChunk {
                     None => {
                         let x = unbias(entries.get(b, code, "DICT entries")?);
                         if !i64_ok(t, x) {
-                            return Err(format!("G12: {x} is not a value of {t:?}"));
+                            return Err(ColumnDecodeError::IntOutOfRange {
+                                value: x,
+                                data_type: t,
+                            });
                         }
                         let typed = T::from_checked_i64(x);
                         memo[code] = Some(typed);
@@ -269,7 +281,7 @@ impl ValueChunk {
         sel: &[u32],
         v: &mut Vec<T>,
         validity: &mut Vec<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ColumnDecodeError> {
         let b = self.body();
         let t = self.spec.data_type;
         let (lo, hi) = t.i64_range().expect("a FOR slot is of an integer type");
@@ -283,7 +295,7 @@ impl ValueChunk {
         };
         v.reserve(sel.len());
         let before = v.len();
-        let mut result = Ok(());
+        let mut result: Result<(), ColumnDecodeError> = Ok(());
         for &i in sel {
             let i = i as usize;
             assert!(i < self.puts, "slot {i} of {}", self.puts);
@@ -296,12 +308,15 @@ impl ValueChunk {
                 h.delta(b, i)
             };
             let Some(raw) = h.base.checked_add(d) else {
-                result = Err("G7: FOR: base + delta overflows".to_owned());
+                result = Err(ForDecodeError::BaseDeltaOverflow("FOR").into());
                 break;
             };
             let x = unbias(raw);
             if x < lo || x > hi {
-                result = Err(format!("G12: {x} is not a value of {t:?}"));
+                result = Err(ColumnDecodeError::IntOutOfRange {
+                    value: x,
+                    data_type: t,
+                });
                 break;
             }
             v.push(T::from_checked_i64(x));

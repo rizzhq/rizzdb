@@ -284,13 +284,13 @@ impl RepKey {
         }
     }
 
-    pub(super) fn decode(rep: u8, id: u32) -> std::result::Result<Self, String> {
+    pub(super) fn decode(rep: u8, id: u32) -> std::result::Result<Self, super::ManifestError> {
         match rep {
-            REP_RETIRED_PROJECTION => {
-                Err("derived entry: rep 1 (removed column projection, ADR-0035)".to_owned())
-            }
+            REP_RETIRED_PROJECTION => Err(super::ManifestError::RetiredProjectionRep),
             2 => Ok(RepKey::Index(IndexId::new(id))),
-            _ => Err(format!("derived entry: unknown rep {rep}")),
+            _ => Err(super::ManifestError::Unsupported(
+                super::UnsupportedManifestReason::DerivedRep(rep),
+            )),
         }
     }
 
@@ -419,52 +419,60 @@ impl IndexSegmentsEntry {
     }
 
     /// Validates local invariants of this index's segment list.
-    pub(super) fn check(&self) -> std::result::Result<(), String> {
+    pub(super) fn check(&self) -> std::result::Result<(), super::ManifestError> {
+        use super::ManifestError as E;
         if self.replay_from.get() == u64::MAX {
-            return Err(format!(
-                "index segments {}: replay_from at u64::MAX cannot advance",
-                self.index
-            ));
+            return Err(E::IndexSegmentsRule {
+                index: self.index,
+                file_id: None,
+                reason: "replay_from at u64::MAX cannot advance",
+            });
         }
         if let Some(base) = &self.base {
             if !base.is_base {
-                return Err(format!(
-                    "index segments {}: base segment {} is marked as delta",
-                    self.index, base.file.id.0
-                ));
+                return Err(E::IndexSegmentsRule {
+                    index: self.index,
+                    file_id: Some(base.file.id),
+                    reason: "base segment is marked as delta",
+                });
             }
             if base.min_ts > base.max_ts {
-                return Err(format!(
-                    "index segments {}: base segment {} min_ts {} > max_ts {}",
-                    self.index, base.file.id.0, base.min_ts, base.max_ts
-                ));
+                return Err(E::IndexSegmentsRule {
+                    index: self.index,
+                    file_id: Some(base.file.id),
+                    reason: "base segment min_ts > max_ts",
+                });
             }
             if base.max_ts > self.replay_from {
-                return Err(format!(
-                    "index segments {}: base segment {} max_ts {} > replay_from {}",
-                    self.index, base.file.id.0, base.max_ts, self.replay_from
-                ));
+                return Err(E::IndexSegmentsRule {
+                    index: self.index,
+                    file_id: Some(base.file.id),
+                    reason: "base segment max_ts > replay_from",
+                });
             }
         }
         let mut prev_range = self.base.map(|b| (b.min_ts, b.max_ts));
         for d in &self.deltas {
             if d.is_base {
-                return Err(format!(
-                    "index segments {}: delta segment {} is marked as base",
-                    self.index, d.file.id.0
-                ));
+                return Err(E::IndexSegmentsRule {
+                    index: self.index,
+                    file_id: Some(d.file.id),
+                    reason: "delta segment is marked as base",
+                });
             }
             if d.min_ts > d.max_ts {
-                return Err(format!(
-                    "index segments {}: delta segment {} min_ts {} > max_ts {}",
-                    self.index, d.file.id.0, d.min_ts, d.max_ts
-                ));
+                return Err(E::IndexSegmentsRule {
+                    index: self.index,
+                    file_id: Some(d.file.id),
+                    reason: "delta segment min_ts > max_ts",
+                });
             }
             if d.max_ts > self.replay_from {
-                return Err(format!(
-                    "index segments {}: delta segment {} max_ts {} > replay_from {}",
-                    self.index, d.file.id.0, d.max_ts, self.replay_from
-                ));
+                return Err(E::IndexSegmentsRule {
+                    index: self.index,
+                    file_id: Some(d.file.id),
+                    reason: "delta segment max_ts > replay_from",
+                });
             }
             if let Some((prev_min, prev_max)) = prev_range {
                 // Chunked commits (ADR-0081) can spill multiple derived-index delta segments at
@@ -473,10 +481,11 @@ impl IndexSegmentsEntry {
                 let same_single_ts =
                     prev_min == prev_max && d.min_ts == d.max_ts && d.min_ts == prev_max;
                 if d.min_ts <= prev_max && !same_single_ts {
-                    return Err(format!(
-                        "index segments {}: delta segment {} min_ts {} not above previous max_ts {prev_max}",
-                        self.index, d.file.id.0, d.min_ts
-                    ));
+                    return Err(E::IndexSegmentsRule {
+                        index: self.index,
+                        file_id: Some(d.file.id),
+                        reason: "delta segment min_ts not above previous max_ts",
+                    });
                 }
             }
             prev_range = Some((d.min_ts, d.max_ts));
@@ -522,40 +531,69 @@ pub enum IndexSegmentsEdit {
 }
 
 /// Checks the rules of one LSM tree of an entry at `replay_from`.
-fn check_tree(tree: &LsmTree, replay_from: Timestamp) -> std::result::Result<(), String> {
+fn check_tree(
+    table: TableId,
+    kind: LsmTreeKind,
+    tree: &LsmTree,
+    replay_from: Timestamp,
+) -> std::result::Result<(), super::ManifestError> {
+    use super::ManifestError as E;
     if !(1..=MAX_LSM_LEVELS).contains(&tree.levels.len()) {
-        return Err(format!("level_count {} outside 1..=7", tree.levels.len()));
+        return Err(E::InvalidLevelCount {
+            table: Some(table),
+            tree: Some(kind),
+            count: tree.levels.len(),
+        });
     }
     for (l, level) in tree.levels.iter().enumerate() {
         for run in level {
             if run.min_key > run.max_key {
-                return Err(format!(
-                    "level {l}: run {} min_key above max_key",
-                    run.file.id.0
-                ));
+                return Err(E::LsmTreeRule {
+                    table,
+                    tree: kind,
+                    level: Some(l),
+                    run_id: Some(run.file.id),
+                    reason: "min_key above max_key",
+                });
             }
             if run.min_ts > run.max_ts {
-                return Err(format!(
-                    "level {l}: run {} min_ts above max_ts",
-                    run.file.id.0
-                ));
+                return Err(E::LsmTreeRule {
+                    table,
+                    tree: kind,
+                    level: Some(l),
+                    run_id: Some(run.file.id),
+                    reason: "min_ts above max_ts",
+                });
             }
             if run.max_ts > replay_from {
-                return Err(format!(
-                    "level {l}: run {} max_ts above replay_from",
-                    run.file.id.0
-                ));
+                return Err(E::LsmTreeRule {
+                    table,
+                    tree: kind,
+                    level: Some(l),
+                    run_id: Some(run.file.id),
+                    reason: "max_ts above replay_from",
+                });
             }
         }
         for pair in level.windows(2) {
             if l == 0 {
                 if pair[1].max_ts > pair[0].max_ts {
-                    return Err("level 0: max_ts increases (not newest first)".to_owned());
+                    return Err(E::LsmTreeRule {
+                        table,
+                        tree: kind,
+                        level: Some(0),
+                        run_id: None,
+                        reason: "max_ts increases (not newest first)",
+                    });
                 }
             } else if pair[0].max_key >= pair[1].min_key {
-                return Err(format!(
-                    "level {l}: runs not sorted by key or overlapping (max_key ≥ next min_key)"
-                ));
+                return Err(E::LsmTreeRule {
+                    table,
+                    tree: kind,
+                    level: Some(l),
+                    run_id: None,
+                    reason: "runs not sorted by key or overlapping (max_key ≥ next min_key)",
+                });
             }
         }
     }
@@ -563,27 +601,25 @@ fn check_tree(tree: &LsmTree, replay_from: Timestamp) -> std::result::Result<(),
 }
 
 /// Checks the rules local to one table component.
-pub(super) fn check_component(c: &TableComponent) -> std::result::Result<(), String> {
+pub(super) fn check_component(c: &TableComponent) -> std::result::Result<(), super::ManifestError> {
+    use super::ManifestError as E;
     if c.replay_from().get() == u64::MAX {
-        return Err(format!(
-            "table {} replay_from at u64::MAX cannot advance",
-            c.table()
-        ));
+        return Err(E::ComponentEditRule {
+            table: c.table(),
+            subject: None,
+            reason: "replay_from at u64::MAX cannot advance",
+        });
     }
     match c {
         TableComponent::FullState(e) => {
             if e.file.is_none() {
-                return Err(format!(
-                    "full-state entry of table {} without a file",
-                    e.table
-                ));
+                return Err(E::FullStateWithoutFile(e.table));
             }
             Ok(())
         }
         TableComponent::Lsm(e) => {
             for (kind, tree) in e.trees() {
-                check_tree(tree, e.replay_from)
-                    .map_err(|r| format!("LSM table {} {kind} tree: {r}", e.table))?;
+                check_tree(e.table, kind, tree, e.replay_from)?;
             }
             Ok(())
         }
@@ -603,25 +639,30 @@ pub struct BlobEntry {
 
 impl ManifestV2 {
     /// The rules an in-memory manifest can break (every rule but the byte-level ones).
-    pub(super) fn validate(&self) -> std::result::Result<(), String> {
+    pub(super) fn validate(&self) -> std::result::Result<(), super::ManifestError> {
+        use super::ManifestError as E;
         if self.checkpoint_ts.get() == u64::MAX {
-            return Err("checkpoint_ts at u64::MAX cannot advance".to_owned());
+            return Err(E::Static("checkpoint_ts at u64::MAX cannot advance"));
         }
         if self.next_file_id.0 == u64::MAX {
-            return Err("next_file_id at u64::MAX cannot advance".to_owned());
+            return Err(E::Static("next_file_id at u64::MAX cannot advance"));
         }
         if self.system.replay_from != self.checkpoint_ts {
-            return Err(format!(
-                "system replay_from {} differs from checkpoint_ts {}",
-                self.system.replay_from, self.checkpoint_ts
-            ));
+            return Err(E::SystemReplayFromMismatch {
+                system: self.system.replay_from,
+                checkpoint_ts: self.checkpoint_ts,
+            });
         }
         if self.system.file.is_none() {
-            return Err("system entry without a file".to_owned());
+            return Err(E::Static("system entry without a file"));
         }
         for (&t, c) in &self.tables {
             if c.table() != t {
-                return Err(format!("table entry {} keyed as table {t}", c.table()));
+                return Err(E::KeyMismatch {
+                    what: "table entry",
+                    entry_id: u64::from(c.table().get()),
+                    key_id: u64::from(t.get()),
+                });
             }
             check_component(c)?;
         }
@@ -631,42 +672,46 @@ impl ManifestV2 {
             if let Some(r) = state.replay_from()
                 && r > self.checkpoint_ts
             {
-                return Err(format!(
-                    "derived entry {key:?}: replay_from {r} above checkpoint_ts {}",
-                    self.checkpoint_ts
-                ));
+                let super::RepKey::Index(index) = *key;
+                return Err(E::DerivedReplayAboveCheckpoint {
+                    index,
+                    replay_from: r,
+                    checkpoint_ts: self.checkpoint_ts,
+                });
             }
         }
         for (&idx, entry) in &self.index_segments {
             if entry.index != idx {
-                return Err(format!(
-                    "index segments entry {} keyed as index {idx}",
-                    entry.index
-                ));
+                return Err(E::KeyMismatch {
+                    what: "index segments entry",
+                    entry_id: u64::from(entry.index.get()),
+                    key_id: u64::from(idx.get()),
+                });
             }
             entry.check()?;
         }
         for (&fid, entry) in &self.blobs {
             if entry.file.id != fid {
-                return Err(format!(
-                    "blob entry {} keyed as file {}",
-                    entry.file.id.0, fid.0
-                ));
+                return Err(E::KeyMismatch {
+                    what: "blob entry",
+                    entry_id: entry.file.id.0,
+                    key_id: fid.0,
+                });
             }
         }
         let mut seen = rizzdb_core::FxSet::new();
         for (_, f) in self.files() {
             if f.id.0 == 0 {
-                return Err("file id 0".to_owned());
+                return Err(E::Static("file id 0"));
             }
             if f.id >= self.next_file_id {
-                return Err(format!(
-                    "file id {} not below next_file_id {}",
-                    f.id.0, self.next_file_id.0
-                ));
+                return Err(E::FileIdOutOfLease {
+                    id: f.id,
+                    next_file_id: self.next_file_id,
+                });
             }
             if !seen.insert(f.id) {
-                return Err(format!("file id {} referenced twice", f.id.0));
+                return Err(E::DuplicateFileId(f.id));
             }
         }
         Ok(())
@@ -678,34 +723,33 @@ impl ManifestV2 {
 /// in-memory build or a later recovery would reject is refused instead. Level 0 is strictly
 /// ordered by timestamps (each run's `min_ts` above the next, older, run's `max_ts`); levels
 /// ≥ 1 do not overlap (checked by [`check_tree`]); no run is named twice.
-pub(super) fn check_lsm_shape(e: &LsmEntry) -> std::result::Result<(), String> {
+pub(super) fn check_lsm_shape(e: &LsmEntry) -> std::result::Result<(), super::ManifestError> {
+    use super::ManifestError as E;
     let mut seen = rizzdb_core::FxSet::new();
     for (kind, tree) in e.trees() {
-        let name = kind.to_string();
         if let Some(l0) = tree.levels.first() {
             for pair in l0.windows(2) {
                 let same_single_ts = pair[0].min_ts == pair[0].max_ts
                     && pair[1].min_ts == pair[1].max_ts
                     && pair[0].min_ts == pair[1].max_ts;
                 if pair[0].min_ts <= pair[1].max_ts && !same_single_ts {
-                    return Err(format!(
-                        "LSM table {} {name} tree: level 0 run {} (min_ts {}) not above run {} \
-                         (max_ts {})",
-                        e.table,
-                        pair[0].file.id.0,
-                        pair[0].min_ts,
-                        pair[1].file.id.0,
-                        pair[1].max_ts
-                    ));
+                    return Err(E::LsmL0Overlap {
+                        table: e.table,
+                        tree: kind,
+                        newer_id: pair[0].file.id,
+                        newer_min_ts: pair[0].min_ts,
+                        older_id: pair[1].file.id,
+                        older_max_ts: pair[1].max_ts,
+                    });
                 }
             }
         }
         for run in tree.runs() {
             if !seen.insert(run.file.id) {
-                return Err(format!(
-                    "LSM table {}: run {} named twice",
-                    e.table, run.file.id.0
-                ));
+                return Err(E::LsmDuplicateRun {
+                    table: e.table,
+                    run_id: run.file.id,
+                });
             }
         }
     }

@@ -571,7 +571,10 @@ fn row_level_violations_fail_naming_the_mutation() {
             assert!(reason.contains(part), "{reason:?} lacks {part:?}");
         }
         // The same record against the full state gives the same verdict.
-        let rule = model(&records, 18).validate(&records[18]).unwrap_err();
+        let rule = model(&records, 18)
+            .validate(&records[18])
+            .unwrap_err()
+            .to_string();
         assert!(reason.ends_with(&rule), "{reason:?} vs {rule:?}");
 
         // Table 0's component is above 19 (its file holds a valid record 19): skipped.
@@ -599,7 +602,10 @@ fn commit_context_validation_matches_the_full_state() {
     assert_eq!(db.state(), &model(&records, 19));
     // Two inserts of one new key: a duplicate, naming the second.
     let records = with_record_19(vec![put(0, 60, 100, 0), put(0, 61, 100, 0)]);
-    let rule = model(&records, 18).validate(&records[18]).unwrap_err();
+    let rule = model(&records, 18)
+        .validate(&records[18])
+        .unwrap_err()
+        .to_string();
     assert!(rule.contains("RowId(61)") && rule.contains("duplicate primary key"));
     let reason = wal_corrupted(open(&bad_fixture(&records)));
     assert!(reason.ends_with(&rule), "{reason:?} vs {rule:?}");
@@ -1825,7 +1831,7 @@ impl ReplayTarget for Routing {
         &mut self,
         ts: Timestamp,
         record: &CommitRecord,
-    ) -> Result<Result<ResolvedRows, String>, Error> {
+    ) -> Result<Result<ResolvedRows, rizzdb_log::ReplayValidationError>, Error> {
         self.validated.push(ts.get());
         self.inner.validate(ts, record)
     }

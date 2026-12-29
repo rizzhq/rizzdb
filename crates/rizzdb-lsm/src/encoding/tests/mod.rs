@@ -286,6 +286,7 @@ proptest! {
         for chunk in [bytes.clone(), bad] {
             for zone in [&own, &foreign, &flipped] {
                 let two = ValueChunk::full(chunk.clone(), s, puts)
+                    .map_err(rizzdb_core::DecodeError::from)
                     .and_then(|c| c.check_zone(zone.as_ref()).map(|()| c));
                 let one = ValueChunk::full_zoned(chunk.clone(), s, puts, zone.as_ref());
                 prop_assert_eq!(one.is_ok(), two.is_ok(), "{:?} / {:?}", one.as_ref().err(), two.as_ref().err());
@@ -295,7 +296,7 @@ proptest! {
                         prop_assert_eq!(decoded(&a), decoded(&b));
                     }
                     (Err(a), Err(b)) => {
-                        prop_assert_eq!(a.starts_with("G13"), b.starts_with("G13"), "{} / {}", a, b);
+                        prop_assert_eq!(a.to_string().starts_with("G13"), b.to_string().starts_with("G13"), "{} / {}", a, b);
                     }
                     _ => unreachable!(),
                 }
@@ -471,7 +472,12 @@ fn structural_reads_use_checked_addition() {
             .to_string()
             .starts_with("G7")
     );
-    assert!(ValueChunk::full(bad, s, 2).unwrap_err().starts_with("G7"));
+    assert!(
+        ValueChunk::full(bad, s, 2)
+            .unwrap_err()
+            .to_string()
+            .starts_with("G7")
+    );
 }
 
 /// The trust boundary (finding H4): a non-minimal FOR base under a valid CRC. A gather-only
@@ -495,13 +501,19 @@ fn gather_only_read_trusts_the_base_under_the_crc() {
     assert!(
         ValueChunk::full(bad.clone(), s, 3)
             .unwrap_err()
+            .to_string()
             .starts_with("G7")
     );
     let mut f = FusedCheck::new(&c);
     let mut col = Column::empty(DataType::Int64);
     c.decode_range(0..1, &mut col, Some(&mut f)).unwrap();
     c.decode_range(1..3, &mut col, Some(&mut f)).unwrap();
-    assert!(f.finish(&c, None).unwrap_err().starts_with("G7"));
+    assert!(
+        f.finish(&c, None)
+            .unwrap_err()
+            .to_string()
+            .starts_with("G7")
+    );
     // A gap abandons the fused check.
     let mut f = FusedCheck::new(&c);
     c.decode_range(1..3, &mut Column::empty(DataType::Int64), Some(&mut f))
@@ -517,12 +529,12 @@ fn check_modes() {
     let ints = spec(DataType::Int64, false);
     let text = spec(DataType::Text, false);
     let structural = |b: Arc<[u8]>, s: ColumnSpec, puts: u32, rule: &str| {
-        let e = ValueChunk::structural(b, s, puts).unwrap_err();
+        let e = ValueChunk::structural(b, s, puts).unwrap_err().to_string();
         assert!(e.starts_with(rule), "{rule}: {e}");
     };
     let full_only = |b: Arc<[u8]>, s: ColumnSpec, puts: u32, rule: &str| {
         let c = ValueChunk::structural(b.clone(), s, puts).expect("structurally sound");
-        let e = ValueChunk::full(b, s, puts).unwrap_err();
+        let e = ValueChunk::full(b, s, puts).unwrap_err().to_string();
         assert!(e.starts_with(rule), "{rule}: {e}");
         c
     };
@@ -633,6 +645,7 @@ fn check_modes() {
     assert!(
         ValueChunk::full(far, dates, 1)
             .unwrap_err()
+            .to_string()
             .starts_with("G12")
     );
     let utf = resealed(&plain, |b| {
@@ -660,11 +673,21 @@ fn check_modes() {
     let (_, z) = encode(ints, &[i(1), i(5)]);
     let c = ValueChunk::full(z, ints, 2).unwrap();
     let loose = Zone::of(&[&i(0), &i(5)], 0);
-    assert!(c.check_zone(Some(&loose)).unwrap_err().starts_with("G13"));
+    assert!(
+        c.check_zone(Some(&loose))
+            .unwrap_err()
+            .to_string()
+            .starts_with("G13")
+    );
     let mut f = FusedCheck::new(&c);
     c.decode_range(0..2, &mut Column::empty(DataType::Int64), Some(&mut f))
         .unwrap();
-    assert!(f.finish(&c, Some(&loose)).unwrap_err().starts_with("G13"));
+    assert!(
+        f.finish(&c, Some(&loose))
+            .unwrap_err()
+            .to_string()
+            .starts_with("G13")
+    );
     // G14: trailing bytes.
     structural(resealed(&good, |b| b.push(0)), ints, 2, "G14");
 }
@@ -717,12 +740,12 @@ fn plain_offsets_need_the_minimal_width() {
     });
     let c = ValueChunk::structural(wide.clone(), text, 2).unwrap();
     assert_eq!(decoded(&c), values);
-    let e = ValueChunk::full(wide, text, 2).unwrap_err();
+    let e = ValueChunk::full(wide, text, 2).unwrap_err().to_string();
     assert!(e.starts_with("G7") && e.contains("not minimal"), "{e}");
     let mut f = FusedCheck::new(&c);
     c.decode_range(0..2, &mut Column::empty(DataType::Text), Some(&mut f))
         .unwrap();
-    let e = f.finish(&c, None).unwrap_err();
+    let e = f.finish(&c, None).unwrap_err().to_string();
     assert!(e.starts_with("G7"), "{e}");
 }
 

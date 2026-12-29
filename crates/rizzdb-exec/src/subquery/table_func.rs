@@ -377,9 +377,11 @@ fn stream_table_func_values<'a>(
         let mut col = Column::with_capacity(col_type, end - pos);
         let mut ord = Column::with_capacity(DataType::Int64, end - pos);
         for (offset, v) in items[pos..end].iter().enumerate() {
-            if let Err(message) = col.try_push(v) {
+            if let Err(e) = col.try_push(v) {
                 pos = items.len();
-                return Some(Err(Error::InvalidQuery { message }));
+                return Some(Err(Error::InvalidQuery {
+                    message: e.to_string(),
+                }));
             }
             if with_ordinality {
                 ord.push_i64((pos + offset + 1) as i64);

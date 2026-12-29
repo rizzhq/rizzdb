@@ -8,6 +8,7 @@ use rizzdb_core::{DataType, F64, Json, Physical, PhysicalType, Value};
 use crate::colblock::{Zone, packed_len, unpack_one};
 use crate::fsst::FsstEncoder;
 
+use super::error::ColumnDecodeError;
 use super::for_pack::{ForHdr, check_for_extremes, put_for_u64, unbias, unpack_block};
 use super::{Data, FSST_MIN_BYTES, ValueChunk};
 
@@ -39,7 +40,7 @@ pub struct FusedCheck {
     pub(super) used: Vec<u64>,
     pub(super) nulls: u32,
     /// The first F-rule violation the fold met.
-    pub(super) violation: Option<String>,
+    pub(super) violation: Option<Box<ColumnDecodeError>>,
 }
 
 impl FusedCheck {
@@ -113,12 +114,12 @@ impl FusedCheck {
     ///
     /// The violated rule; `fused check incomplete` if a slice was skipped or the chunk's last
     /// slot was not folded.
-    pub fn finish(self, chunk: &ValueChunk, zone: Option<&Zone>) -> Result<(), String> {
+    pub fn finish(self, chunk: &ValueChunk, zone: Option<&Zone>) -> Result<(), ColumnDecodeError> {
         if !self.complete(chunk) {
-            return Err("fused check incomplete".to_owned());
+            return Err(ColumnDecodeError::Rule("fused check incomplete"));
         }
         if let Some(v) = self.violation {
-            return Err(v);
+            return Err(*v);
         }
         let b = chunk.body();
         let t = chunk.spec.data_type;
@@ -203,7 +204,10 @@ impl FusedCheck {
                 if let Some(z) = zone {
                     let want = crate::colblock::Zone::unbounded_text(self.nulls);
                     if &want != z {
-                        return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
+                        return Err(ColumnDecodeError::ZoneMismatch {
+                            what: "zone does not match",
+                            data_type: t,
+                        });
                     }
                 }
                 return Ok(());
@@ -213,7 +217,10 @@ impl FusedCheck {
             let values: Vec<&Value> = min.iter().chain(max.iter()).collect();
             let want = Zone::of_typed(t, &values, self.nulls);
             if &want != z {
-                return Err(format!("G13: the zone {z:?} is not the slot's {want:?}"));
+                return Err(ColumnDecodeError::ZoneMismatch {
+                    what: "zone does not match",
+                    data_type: t,
+                });
             }
         }
         Ok(())
@@ -224,17 +231,17 @@ pub(super) fn check_bitmap_padding(
     b: &[u8],
     at: usize,
     n: usize,
-    what: &str,
-) -> Result<(), String> {
+    what: &'static str,
+) -> Result<(), ColumnDecodeError> {
     let rem = n % 8;
     if rem != 0 && b[at + n.div_ceil(8) - 1] >> rem != 0 {
-        return Err(format!("{what}: padding bits"));
+        return Err(ColumnDecodeError::BitmapPadding(what));
     }
     Ok(())
 }
 
 /// The value of integer-backed type `t` (`I16`, `I32`, `I64`) with integer `v`, checked (G12).
-pub(super) fn i64_value(t: DataType, v: i64) -> Result<Value, String> {
+pub(super) fn i64_value(t: DataType, v: i64) -> Result<Value, ColumnDecodeError> {
     match t.physical() {
         PhysicalType::I16 => i16::try_from(v)
             .ok()
@@ -244,7 +251,10 @@ pub(super) fn i64_value(t: DataType, v: i64) -> Result<Value, String> {
             .and_then(|x| Value::try_from_physical(t, Physical::I32(x))),
         _ => Value::try_from_physical(t, Physical::I64(v)),
     }
-    .ok_or_else(|| format!("G12: {v} is not a value of {t:?}"))
+    .ok_or(ColumnDecodeError::IntOutOfRange {
+        value: v,
+        data_type: t,
+    })
 }
 
 /// Whether `v` is an integer of `I64` type `t` (G12), without building a `Value` (item A10b:
@@ -255,30 +265,30 @@ pub(super) fn i64_ok(t: DataType, v: i64) -> bool {
 }
 
 /// A Text, Json, Bytes, or Array value from its bytes, checked (G12).
-pub(super) fn text_value(t: DataType, raw: &[u8]) -> Result<Value, String> {
+pub(super) fn text_value(t: DataType, raw: &[u8]) -> Result<Value, ColumnDecodeError> {
     if t.physical() == PhysicalType::Bytes {
         return Ok(Value::bytes(raw));
     }
     if t.physical() == PhysicalType::Array {
         let a = rizzdb_core::ArrayVal::from_bytes(Arc::from(raw))
-            .map_err(|e| format!("G12: invalid array: {e}"))?;
+            .map_err(|_| ColumnDecodeError::InvalidArray("malformed array payload"))?;
         if let DataType::Array(elem) = t
             && !a.matches_elem_type(elem)
         {
-            return Err(format!(
-                "G12: array elem tag {} does not match {elem:?}",
-                a.elem_tag()
-            ));
+            return Err(ColumnDecodeError::ArrayElemMismatch {
+                found: Some(a.elem_tag()),
+                expected: t,
+            });
         }
         return Ok(Value::Array(a));
     }
-    let s = std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+    let s = std::str::from_utf8(raw).map_err(|_| ColumnDecodeError::InvalidUtf8)?;
     match t.physical() {
         PhysicalType::Text => Ok(Value::Text(Arc::from(s))),
         _ => {
-            let j = Json::parse(s).map_err(|e| format!("G12: invalid JSON: {e}"))?;
+            let j = Json::parse(s).map_err(|_| ColumnDecodeError::InvalidJson)?;
             if j.as_str() != s {
-                return Err("G12: JSON not normalized".to_owned());
+                return Err(ColumnDecodeError::JsonNotNormalized);
             }
             Ok(Value::Json(j))
         }
@@ -286,28 +296,28 @@ pub(super) fn text_value(t: DataType, raw: &[u8]) -> Result<Value, String> {
 }
 
 /// Checks a Text, Json, Bytes, or Array slice (G12) without allocating a `Value` for Text, Bytes, or Array.
-pub(super) fn check_text_bytes(t: DataType, raw: &[u8]) -> Result<(), String> {
+pub(super) fn check_text_bytes(t: DataType, raw: &[u8]) -> Result<(), ColumnDecodeError> {
     if t.physical() == PhysicalType::Bytes {
         return Ok(());
     }
     if t.physical() == PhysicalType::Array {
         rizzdb_core::ArrayVal::validate_bytes(raw)
-            .map_err(|e| format!("G12: invalid array: {e}"))?;
+            .map_err(|_| ColumnDecodeError::InvalidArray("malformed array payload"))?;
         if let DataType::Array(elem) = t
             && raw.first().copied() != Some(elem.tag())
         {
-            return Err(format!(
-                "G12: array elem tag {:?} does not match {elem:?}",
-                raw.first()
-            ));
+            return Err(ColumnDecodeError::ArrayElemMismatch {
+                found: raw.first().copied(),
+                expected: t,
+            });
         }
         return Ok(());
     }
-    let s = std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+    let s = std::str::from_utf8(raw).map_err(|_| ColumnDecodeError::InvalidUtf8)?;
     if t.physical() == PhysicalType::Json {
-        let j = Json::parse(s).map_err(|e| format!("G12: invalid JSON: {e}"))?;
+        let j = Json::parse(s).map_err(|_| ColumnDecodeError::InvalidJson)?;
         if j.as_str() != s {
-            return Err("G12: JSON not normalized".to_owned());
+            return Err(ColumnDecodeError::JsonNotNormalized);
         }
     }
     Ok(())
@@ -322,20 +332,25 @@ impl FusedCheck {
 
 /// The ends rule (G9, structural) of a PLAIN or DICT Text offsets array: the first offset 0 and
 /// the bytes it spans present; returns the byte count (the last offset).
-pub(super) fn plain_ends(b: &[u8], offsets: &ForHdr, what: &str) -> Result<usize, String> {
+pub(super) fn plain_ends(
+    b: &[u8],
+    offsets: &ForHdr,
+    what: &'static str,
+) -> Result<usize, ColumnDecodeError> {
     let first = offsets.get(b, 0, what)?;
     let last = offsets.get(b, offsets.n - 1, what)?;
     if first != 0 {
-        return Err(format!("G9: {what}: first offset {first}"));
+        return Err(ColumnDecodeError::PlainFirstOffset { what, first });
     }
-    let len = usize::try_from(last).map_err(|_| format!("G9: {what}: last offset {last}"))?;
+    let len = usize::try_from(last)
+        .map_err(|_| ColumnDecodeError::PlainLastOffsetOverflow { what, last })?;
     let end = offsets
         .at
         .checked_add(packed_len(offsets.n, offsets.width))
         .and_then(|start| start.checked_add(len))
-        .ok_or_else(|| format!("G9: {what}: last offset {last} overflows chunk length"))?;
+        .ok_or(ColumnDecodeError::PlainLastOffsetOverflow { what, last })?;
     if b.len() < end {
-        return Err(format!("G9: {what}: last offset {last} beyond the chunk"));
+        return Err(ColumnDecodeError::PlainLastOffsetBeyond { what, last });
     }
     Ok(len)
 }
@@ -346,12 +361,17 @@ pub(super) fn slice_at<'a>(
     offsets: &ForHdr,
     bytes: &Range<usize>,
     i: usize,
-    what: &str,
-) -> Result<&'a [u8], String> {
+    what: &'static str,
+) -> Result<&'a [u8], ColumnDecodeError> {
     let lo = offsets.get(b, i, what)?;
     let hi = offsets.get(b, i + 1, what)?;
     if lo > hi || hi > bytes.len() as u64 {
-        return Err(format!("G9: {what}: offsets {lo}..{hi} of {}", bytes.len()));
+        return Err(ColumnDecodeError::PlainOffsetRange {
+            what,
+            lo,
+            hi,
+            len: bytes.len(),
+        });
     }
     Ok(&b[bytes.start + lo as usize..bytes.start + hi as usize])
 }
@@ -362,8 +382,8 @@ pub(super) fn slice_at<'a>(
 pub(super) fn for_each_offset(
     b: &[u8],
     offsets: &ForHdr,
-    f: impl FnMut(u64) -> Result<(), String>,
-) -> Result<(), String> {
+    f: impl FnMut(u64) -> Result<(), ColumnDecodeError>,
+) -> Result<(), ColumnDecodeError> {
     if offsets.n <= 1 {
         return Ok(());
     }
@@ -377,8 +397,8 @@ pub(super) fn for_each_offset_range(
     b: &[u8],
     offsets: &ForHdr,
     range: Range<usize>,
-    mut f: impl FnMut(u64) -> Result<(), String>,
-) -> Result<(), String> {
+    mut f: impl FnMut(u64) -> Result<(), ColumnDecodeError>,
+) -> Result<(), ColumnDecodeError> {
     if range.is_empty() {
         return Ok(());
     }
@@ -440,7 +460,12 @@ pub(super) fn slice_lt(a: &[u8], b: &[u8]) -> bool {
 
 /// Binary-searches sorted RLE run ends (`0 < ends[0] < ... < ends[runs - 1] == q`) for the
 /// run containing non-NULL index `j`. Total even on unverified structural chunks.
-pub(super) fn rle_run_of(b: &[u8], ends: &ForHdr, runs: usize, j: usize) -> Result<usize, String> {
+pub(super) fn rle_run_of(
+    b: &[u8],
+    ends: &ForHdr,
+    runs: usize,
+    j: usize,
+) -> Result<usize, ColumnDecodeError> {
     let target = j as u64;
     let mut lo = 0usize;
     let mut hi = runs;
@@ -454,7 +479,7 @@ pub(super) fn rle_run_of(b: &[u8], ends: &ForHdr, runs: usize, j: usize) -> Resu
         }
     }
     if lo >= runs {
-        return Err(format!("G7: RLE index {j} past all {runs} runs"));
+        return Err(ColumnDecodeError::RleIndexPastRuns { index: j, runs });
     }
     Ok(lo)
 }

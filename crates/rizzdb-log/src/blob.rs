@@ -61,21 +61,26 @@ impl BlobFooter {
         out
     }
 
-    /// Decodes and checks a 32-byte footer.
-    pub fn decode(bytes: &[u8]) -> std::result::Result<Self, String> {
+    /// Decodes and checks a 32-byte footer (`ADR-0124`).
+    pub fn decode(bytes: &[u8]) -> std::result::Result<Self, crate::codec::CodecError> {
+        use crate::codec::CodecError;
         if bytes.len() != BLOB_FOOTER_LEN {
-            return Err("blob footer truncated".to_owned());
+            return Err(CodecError::Corrupt("blob footer truncated"));
         }
         if bytes[24..28] != BLOB_FOOTER_MAGIC {
-            return Err("blob footer magic mismatch".to_owned());
+            return Err(CodecError::BadMagic {
+                what: "blob footer magic mismatch",
+            });
         }
         if u32::from_le_bytes(bytes[20..24].try_into().expect("4 bytes")) != 0 {
-            return Err("blob footer reserved bytes non-zero".to_owned());
+            return Err(CodecError::Corrupt("blob footer reserved bytes non-zero"));
         }
         let stored_crc = u32::from_le_bytes(bytes[28..32].try_into().expect("4 bytes"));
         let actual_crc = crc32c(&bytes[..28]);
         if stored_crc != actual_crc {
-            return Err("blob footer CRC mismatch".to_owned());
+            return Err(CodecError::CrcMismatch {
+                what: "blob footer CRC mismatch",
+            });
         }
         Ok(Self {
             blob_count: u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes")),
@@ -253,10 +258,10 @@ impl BlobFileWriter {
     }
 }
 
-fn corrupt(file: &str, offset: u64, reason: impl Into<String>) -> Error {
+fn corrupt(file: &str, offset: u64, reason: impl std::fmt::Display) -> Error {
     Error::CheckpointCorrupted {
         file: file.to_owned(),
-        reason: format!("offset {offset}: {}", reason.into()),
+        reason: format!("offset {offset}: {reason}"),
     }
 }
 

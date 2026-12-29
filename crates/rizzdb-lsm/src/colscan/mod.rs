@@ -115,7 +115,7 @@ fn zone_of<'z>(specs: &[ColumnSpec], zones: Option<&'z [Zone]>, c: usize) -> Opt
     zones.get(k)
 }
 
-fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> rizzdb_core::Error {
+fn corrupt(handle: &RunHandle, block: usize, reason: impl std::fmt::Display) -> rizzdb_core::Error {
     rizzdb_core::Error::StorageCorrupted {
         file: handle.name().to_owned(),
         offset: 0,
@@ -1053,7 +1053,7 @@ impl LsmColumnScan {
                         rizzdb_core::Error::StorageCorrupted {
                             file: "rows".to_owned(),
                             offset: 0,
-                            reason,
+                            reason: reason.to_string(),
                         }
                     })?;
                 }
@@ -1064,7 +1064,7 @@ impl LsmColumnScan {
                         .map_err(|reason| rizzdb_core::Error::StorageCorrupted {
                             file: "rows".to_owned(),
                             offset: 0,
-                            reason,
+                            reason: reason.to_string(),
                         })?;
                 }
                 Ok(())

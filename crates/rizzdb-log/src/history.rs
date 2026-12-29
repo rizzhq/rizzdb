@@ -74,7 +74,8 @@ impl CatalogHistory {
     /// The meta's catalog is not the result of a valid DDL sequence: two objects share a
     /// creation timestamp, a record fails the catalog rules in that order, an object was
     /// created after `visible_ts`, or `catalog_version` is not the number of DDL statements.
-    pub fn from_meta(meta: &DurableMeta) -> Result<Self, String> {
+    pub fn from_meta(meta: &DurableMeta) -> Result<Self, crate::ReplayValidationError> {
+        use crate::ReplayValidationError as E;
         // (created_at, kind order, id) makes the order total; equal timestamps fail `push`.
         let mut co_created = std::collections::BTreeSet::new();
         let mut changes: Vec<(Timestamp, u8, u32, CatalogChange)> = Vec::new();
@@ -108,10 +109,10 @@ impl CatalogHistory {
         let mut history = Self::default();
         for (version, (commit_ts, _, _, change)) in (1u64..).zip(changes) {
             if commit_ts > meta.visible_ts {
-                return Err(format!(
-                    "object created at {commit_ts}, after the state at {}",
-                    meta.visible_ts
-                ));
+                return Err(E::ObjectCreatedAfterState {
+                    created_at: commit_ts,
+                    visible_ts: meta.visible_ts,
+                });
             }
             history.push(&CatalogRecord {
                 commit_ts,
@@ -120,11 +121,10 @@ impl CatalogHistory {
             })?;
         }
         if history.current.catalog_version != meta.catalog_version {
-            return Err(format!(
-                "catalog version {} but {} DDL statements",
-                meta.catalog_version,
-                history.records.len()
-            ));
+            return Err(E::CatalogVersionCountMismatch {
+                version: meta.catalog_version,
+                ddl_count: history.records.len(),
+            });
         }
         Ok(history)
     }
@@ -136,16 +136,15 @@ impl CatalogHistory {
     /// # Errors
     ///
     /// The violated rule.
-    pub fn push(&mut self, record: &CatalogRecord) -> Result<(), String> {
+    pub fn push(&mut self, record: &CatalogRecord) -> Result<(), crate::ReplayValidationError> {
+        use crate::ReplayValidationError as E;
         let ts = record.commit_ts;
         let after = self
             .records
             .last()
             .map_or(Timestamp::new(0), |r| r.commit_ts);
         if ts <= after {
-            return Err(format!(
-                "catalog record at commit_ts {ts} does not follow the one at {after}"
-            ));
+            return Err(E::CatalogTsNotAdvancing { ts, after });
         }
         let wrapped = Record::Catalog(record.clone());
         let view = At {
@@ -646,7 +645,7 @@ mod tests {
             ),
         ];
         for (record, rule) in cases {
-            let err = history.push(&record).unwrap_err();
+            let err = history.push(&record).unwrap_err().to_string();
             assert!(err.contains(rule), "{err} does not name {rule}");
             assert_eq!(history, before);
         }
@@ -660,6 +659,7 @@ mod tests {
             empty
                 .push(&at_zero)
                 .unwrap_err()
+                .to_string()
                 .contains("does not follow")
         );
     }
@@ -678,6 +678,7 @@ mod tests {
         assert!(
             CatalogHistory::from_meta(&bad)
                 .unwrap_err()
+                .to_string()
                 .contains("catalog version 4 but 3")
         );
         // Two objects at one timestamp.
@@ -686,6 +687,7 @@ mod tests {
         assert!(
             CatalogHistory::from_meta(&bad)
                 .unwrap_err()
+                .to_string()
                 .contains("does not follow")
         );
         // Created after the state.
@@ -694,6 +696,7 @@ mod tests {
         assert!(
             CatalogHistory::from_meta(&bad)
                 .unwrap_err()
+                .to_string()
                 .contains("after the state")
         );
     }
@@ -754,7 +757,7 @@ mod tests {
                 op: crate::record::MutationOp::Delete,
             }],
         });
-        let err = validate_meta(view, &bad_commit).unwrap_err();
+        let err = validate_meta(view, &bad_commit).unwrap_err().to_string();
         assert!(
             err.contains("dropped table"),
             "{label}: expected dropped-table commit rejection, got: {err}"

@@ -180,13 +180,21 @@ impl Index {
         Self::parse(&self.bytes, i).expect("index entries validated at open")
     }
 
-    fn parse(bytes: &[u8], i: usize) -> std::result::Result<IndexEntry<'_>, String> {
+    fn parse(
+        bytes: &[u8],
+        i: usize,
+    ) -> std::result::Result<IndexEntry<'_>, super::BlockDecodeError> {
+        use super::BlockDecodeError;
         let at_pos = 4 + 4 * i;
         let at = bytes
             .get(at_pos..at_pos + 4)
-            .ok_or("index offset array truncated")?;
+            .ok_or(BlockDecodeError::Static("index offset array truncated"))?;
         let at = u32::from_le_bytes(at.try_into().expect("4 bytes")) as usize;
-        let mut r = Reader::new(bytes.get(at..).ok_or("index entry offset out of range")?);
+        let mut r = Reader::new(
+            bytes
+                .get(at..)
+                .ok_or(BlockDecodeError::Static("index entry offset out of range"))?,
+        );
         Ok(IndexEntry {
             last_key: get_bytes(&mut r)?,
             last_ts: Timestamp::new(r.u64()?),
@@ -203,20 +211,28 @@ impl Index {
         block_count: u32,
         data_end: u64,
         min_block_len: usize,
-    ) -> std::result::Result<Self, String> {
+    ) -> std::result::Result<Self, super::BlockDecodeError> {
+        use super::BlockDecodeError;
         let count = bytes
             .get(..4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
-            .ok_or("index truncated")?;
+            .ok_or(BlockDecodeError::Static("index truncated"))?;
         if count != block_count || count == 0 {
-            return Err(format!("index of {count} blocks, footer {block_count}"));
+            return Err(BlockDecodeError::IndexBlockCount {
+                found: count,
+                footer: block_count,
+            });
         }
         let count = count as usize;
         let header_len = 4usize
-            .checked_add(count.checked_mul(4).ok_or("index count")?)
-            .ok_or("index count")?;
+            .checked_add(
+                count
+                    .checked_mul(4)
+                    .ok_or(BlockDecodeError::Static("index count"))?,
+            )
+            .ok_or(BlockDecodeError::Static("index count"))?;
         if header_len > bytes.len() {
-            return Err("index offset array truncated".to_owned());
+            return Err(BlockDecodeError::Static("index offset array truncated"));
         }
         let mut expected_at = header_len;
         let mut next_block = RUN_HEADER_LEN as u64;
@@ -224,29 +240,45 @@ impl Index {
         for i in 0..count {
             let at = u32_at(bytes, 4 + 4 * i) as usize;
             if at != expected_at {
-                return Err(format!("index entry {i} at {at}, expected {expected_at}"));
+                return Err(BlockDecodeError::IndexEntryOffset {
+                    entry: i,
+                    found: at,
+                    expected: expected_at,
+                });
             }
             let e = Self::parse(bytes, i)?;
             expected_at = at + 4 + e.last_key.len() + 20;
             if e.offset != next_block {
-                return Err(format!("block {i} at {}, expected {next_block}", e.offset));
+                return Err(BlockDecodeError::IndexBlockOffset {
+                    block: i,
+                    found: e.offset,
+                    expected: next_block,
+                });
             }
             if (e.len as usize) < min_block_len {
-                return Err(format!("block {i} of {} bytes", e.len));
+                return Err(BlockDecodeError::IndexBlockTooShort {
+                    block: i,
+                    len: e.len,
+                });
             }
             next_block = e.offset + u64::from(e.len);
             if let Some(p) = prev
                 && entry_cmp((p.last_key, p.last_ts), (e.last_key, e.last_ts)) != Ordering::Less
             {
-                return Err(format!("index entry {i} out of order"));
+                return Err(BlockDecodeError::IndexEntryOutOfOrder(i));
             }
             prev = Some(e);
         }
         if expected_at != bytes.len() {
-            return Err("index entries do not fill the block".to_owned());
+            return Err(BlockDecodeError::Static(
+                "index entries do not fill the block",
+            ));
         }
         if next_block != data_end {
-            return Err(format!("blocks end at {next_block}, index at {data_end}"));
+            return Err(BlockDecodeError::BlocksEndMismatch {
+                end: next_block,
+                index_at: data_end,
+            });
         }
         Ok(Self {
             bytes: bytes.into(),
@@ -395,7 +427,7 @@ impl RunHandle {
         }
         let footer_at = len - FOOTER_LEN as u64;
         let (footer, footer_crc) = Footer::decode(&file.read_at(footer_at, FOOTER_LEN)?)
-            .map_err(|r| corrupt(footer_at, r))?;
+            .map_err(|r| corrupt(footer_at, r.to_string()))?;
         if footer_crc != run.file.footer_crc {
             return Err(corrupt(
                 footer_at,
@@ -406,7 +438,7 @@ impl RunHandle {
             return Err(corrupt(footer_at, format!("footer id {}", footer.file_id)));
         }
         let header = file.read_at(0, RUN_HEADER_LEN)?;
-        check_header(&header, FileKind::Run, run.file.id).map_err(|r| corrupt(0, r))?;
+        check_header(&header, FileKind::Run, run.file.id).map_err(|r| corrupt(0, r.to_string()))?;
         let hdr =
             super::format::wire::decode_run_header(&header).map_err(|r| corrupt(0, r.into()))?;
         if hdr.tree != tree.tag() {
@@ -654,10 +686,10 @@ impl RunHandle {
         let len = self.meta.index_len as usize;
         let bytes = self.file_read_at(self.meta.index_offset, len)?;
         if bytes.len() != len {
-            return Err(self.corrupt_at(self.meta.index_offset, "index truncated".into()));
+            return Err(self.corrupt_at(self.meta.index_offset, "index truncated"));
         }
         if crate::sum::crc32c(&bytes) != self.meta.index_crc {
-            return Err(self.corrupt_at(self.meta.index_offset, "index CRC".into()));
+            return Err(self.corrupt_at(self.meta.index_offset, "index CRC"));
         }
         let min_block_len = if self.entries_format != 0 {
             TRAILER_LEN + 2
@@ -730,10 +762,10 @@ impl RunHandle {
         let len = self.meta.filter_len as usize;
         let bytes = self.file_read_at(self.meta.filter_offset, len)?;
         if bytes.len() != len {
-            return Err(self.corrupt_at(self.meta.filter_offset, "filter truncated".into()));
+            return Err(self.corrupt_at(self.meta.filter_offset, "filter truncated"));
         }
         if crate::sum::crc32c(&bytes) != self.meta.filter_crc {
-            return Err(self.corrupt_at(self.meta.filter_offset, "filter CRC".into()));
+            return Err(self.corrupt_at(self.meta.filter_offset, "filter CRC"));
         }
         let filter = Arc::new(
             BloomFilter::decode(&bytes)
@@ -792,13 +824,13 @@ impl RunHandle {
         let len = self.meta.dir_len as usize;
         let bytes = self.file_read_at(self.meta.dir_offset, len)?;
         if bytes.len() != len {
-            return Err(self.corrupt_at(self.meta.dir_offset, "directory truncated".into()));
+            return Err(self.corrupt_at(self.meta.dir_offset, "directory truncated"));
         }
         if crate::sum::crc32c(&bytes) != self.meta.dir_crc {
-            return Err(self.corrupt_at(self.meta.dir_offset, "directory CRC".into()));
+            return Err(self.corrupt_at(self.meta.dir_offset, "directory CRC"));
         }
         let BlockFormat::Columns(specs) = &self.format else {
-            return Err(self.corrupt_at(self.meta.dir_offset, "directory on non-column run".into()));
+            return Err(self.corrupt_at(self.meta.dir_offset, "directory on non-column run"));
         };
         let dir = Arc::new(decode_group_dir(
             &self.name,
@@ -821,11 +853,11 @@ impl RunHandle {
         Ok(dir)
     }
 
-    pub(super) fn corrupt_at(&self, offset: u64, reason: String) -> Error {
+    pub(super) fn corrupt_at(&self, offset: u64, reason: impl std::fmt::Display) -> Error {
         Error::StorageCorrupted {
             file: self.name.clone(),
             offset,
-            reason,
+            reason: reason.to_string(),
         }
     }
 
@@ -1336,7 +1368,7 @@ fn decode_group_dir(
         props.entries,
         props.distinct_keys,
     )
-    .map_err(|r| corrupt(dir_at, r))?;
+    .map_err(|r| corrupt(dir_at, r.to_string()))?;
     for (g, m) in groups.iter().enumerate() {
         if m.min_ts < props.min_ts || m.max_ts > props.max_ts {
             return Err(corrupt(

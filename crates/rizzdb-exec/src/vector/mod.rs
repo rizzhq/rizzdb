@@ -499,8 +499,9 @@ pub(super) fn eval_row_column(
         if metered {
             guard.grow(rizzdb_core::query_memory::value_bytes(&v))?;
         }
-        out.try_push(&v)
-            .map_err(|message| Error::InvalidQuery { message })?;
+        out.try_push(&v).map_err(|e| Error::InvalidQuery {
+            message: e.to_string(),
+        })?;
     }
     Ok(out)
 }

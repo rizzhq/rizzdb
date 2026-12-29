@@ -2,10 +2,70 @@
 //! (or a caller-supplied ceiling) before allocation across every column, dictionary, FSST,
 //! shredded-JSON, and row-block decoder in `rizzdb-lsm`.
 
+use std::fmt;
+
 use rizzdb_core::{Column, Json, Value};
 
-use crate::fsst::FsstTable;
+use crate::fsst::{FsstDecodeError, FsstTable};
 use crate::lz4::MAX_DECOMPRESSED_BYTES;
+
+/// Zero-allocation `Copy` error returned by bounded decode sinks (`ADR-0124`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeBudgetError {
+    /// Cumulative decoded/expanded bytes would exceed the sink's ceiling.
+    DecompressedLimitExceeded {
+        /// Context label describing the bounded decode stream.
+        context: &'static str,
+        /// Projected cumulative byte count.
+        projected: usize,
+        /// Hard byte ceiling.
+        limit: usize,
+    },
+    /// Bounded byte sink write would exceed its hard byte ceiling.
+    ByteSinkExceeded {
+        /// Context label describing the byte sink.
+        context: &'static str,
+        /// Hard byte ceiling.
+        limit: usize,
+    },
+    /// Underlying FSST decompression error.
+    Fsst(FsstDecodeError),
+}
+
+impl From<FsstDecodeError> for DecodeBudgetError {
+    #[inline]
+    fn from(err: FsstDecodeError) -> Self {
+        Self::Fsst(err)
+    }
+}
+
+impl fmt::Display for DecodeBudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::DecompressedLimitExceeded {
+                context,
+                projected,
+                limit,
+            } => write!(
+                f,
+                "{context} {projected} exceed MAX_DECOMPRESSED_BYTES {limit}"
+            ),
+            Self::ByteSinkExceeded { context, limit } => {
+                write!(f, "{context} exceeds {limit} bytes")
+            }
+            Self::Fsst(err) => fmt::Display::fmt(&err, f),
+        }
+    }
+}
+
+impl std::error::Error for DecodeBudgetError {}
+
+impl From<DecodeBudgetError> for rizzdb_core::DecodeError {
+    #[inline]
+    fn from(err: DecodeBudgetError) -> Self {
+        Self::Corrupt(err.to_string())
+    }
+}
 
 /// Tracks cumulative decoded/expanded bytes against a hard upper bound, rejecting before
 /// allocation whenever a decode step would exceed the ceiling.
@@ -58,16 +118,17 @@ impl BoundedDecodeSink {
 
     #[cold]
     #[inline(never)]
-    fn exceeded_err(&self, projected: usize) -> String {
-        format!(
-            "{} {projected} exceed MAX_DECOMPRESSED_BYTES {}",
-            self.context, self.limit
-        )
+    const fn exceeded_err(&self, projected: usize) -> DecodeBudgetError {
+        DecodeBudgetError::DecompressedLimitExceeded {
+            context: self.context,
+            projected,
+            limit: self.limit,
+        }
     }
 
     /// Fails fast without advancing `used` when `self.used + min_bytes > self.limit`.
     #[inline]
-    pub fn check_lower_bound(&self, min_bytes: usize) -> Result<(), String> {
+    pub fn check_lower_bound(&self, min_bytes: usize) -> Result<(), DecodeBudgetError> {
         let projected = self.used.saturating_add(min_bytes);
         if projected > self.limit {
             return Err(self.exceeded_err(projected));
@@ -78,7 +139,7 @@ impl BoundedDecodeSink {
     /// Charges `bytes` to the sink before allocation/emission, failing if the total exceeds
     /// [`Self::limit`].
     #[inline]
-    pub fn charge(&mut self, bytes: usize) -> Result<(), String> {
+    pub fn charge(&mut self, bytes: usize) -> Result<(), DecodeBudgetError> {
         let next = self.used.saturating_add(bytes);
         if next > self.limit {
             return Err(self.exceeded_err(next));
@@ -89,7 +150,7 @@ impl BoundedDecodeSink {
 
     /// Charges `bytes.max(1)` so degenerate zero-length entries still consume budget.
     #[inline]
-    pub fn charge_at_least_one(&mut self, bytes: usize) -> Result<(), String> {
+    pub fn charge_at_least_one(&mut self, bytes: usize) -> Result<(), DecodeBudgetError> {
         self.charge(bytes.max(1))
     }
 
@@ -101,15 +162,15 @@ impl BoundedDecodeSink {
         table: &FsstTable,
         src: &[u8],
         scratch: &'a mut Vec<u8>,
-    ) -> Result<&'a [u8], String> {
+    ) -> Result<&'a [u8], DecodeBudgetError> {
         let rem = self.remaining();
         let dec = table
             .decompress_bounded(src, scratch, rem)
             .map_err(|e| match e {
-                crate::fsst::FsstDecodeError::Corrupt(msg) => msg,
-                crate::fsst::FsstDecodeError::ExceedsBudget(needed) => {
+                FsstDecodeError::ExceedsBudget(needed) => {
                     self.exceeded_err(self.used.saturating_add(needed))
                 }
+                other => DecodeBudgetError::Fsst(other),
             })?;
         self.charge(dec.len().max(1))?;
         Ok(dec)
@@ -176,13 +237,16 @@ impl BoundedByteSink {
 
     #[cold]
     #[inline(never)]
-    fn exceeded_err(&self) -> String {
-        format!("{} exceeds {} bytes", self.context, self.limit)
+    const fn exceeded_err(&self) -> DecodeBudgetError {
+        DecodeBudgetError::ByteSinkExceeded {
+            context: self.context,
+            limit: self.limit,
+        }
     }
 
     /// Checks whether `additional` more bytes fit within the limit without mutating the buffer.
     #[inline]
-    pub fn check_add(&self, additional: usize) -> Result<(), String> {
+    pub fn check_add(&self, additional: usize) -> Result<(), DecodeBudgetError> {
         if self.buf.len().saturating_add(additional) > self.limit {
             return Err(self.exceeded_err());
         }
@@ -191,7 +255,7 @@ impl BoundedByteSink {
 
     /// Appends one byte after checking the limit.
     #[inline]
-    pub fn push(&mut self, byte: u8) -> Result<(), String> {
+    pub fn push(&mut self, byte: u8) -> Result<(), DecodeBudgetError> {
         self.check_add(1)?;
         self.buf.push(byte);
         Ok(())
@@ -199,7 +263,7 @@ impl BoundedByteSink {
 
     /// Appends `slice` after checking the limit.
     #[inline]
-    pub fn extend_from_slice(&mut self, slice: &[u8]) -> Result<(), String> {
+    pub fn extend_from_slice(&mut self, slice: &[u8]) -> Result<(), DecodeBudgetError> {
         self.check_add(slice.len())?;
         self.buf.extend_from_slice(slice);
         Ok(())
@@ -285,13 +349,16 @@ impl BoundedAccountingByteSink {
 
     #[cold]
     #[inline(never)]
-    fn exceeded_err(&self) -> String {
-        format!("{} exceeds {} bytes", self.context, self.limit)
+    const fn exceeded_err(&self) -> DecodeBudgetError {
+        DecodeBudgetError::ByteSinkExceeded {
+            context: self.context,
+            limit: self.limit,
+        }
     }
 
     /// Checks whether `additional` more bytes fit within the limit without mutating the buffer.
     #[inline]
-    pub fn check_add(&self, additional: usize) -> Result<(), String> {
+    pub fn check_add(&self, additional: usize) -> Result<(), DecodeBudgetError> {
         if self.buf.len().saturating_add(additional) > self.limit {
             return Err(self.exceeded_err());
         }
@@ -300,7 +367,7 @@ impl BoundedAccountingByteSink {
 
     /// Appends one byte after checking the limit.
     #[inline]
-    pub fn push(&mut self, byte: u8) -> Result<(), String> {
+    pub fn push(&mut self, byte: u8) -> Result<(), DecodeBudgetError> {
         self.check_add(1)?;
         self.buf.push(byte);
         Ok(())
@@ -308,7 +375,7 @@ impl BoundedAccountingByteSink {
 
     /// Appends `slice` after checking the limit.
     #[inline]
-    pub fn extend_from_slice(&mut self, slice: &[u8]) -> Result<(), String> {
+    pub fn extend_from_slice(&mut self, slice: &[u8]) -> Result<(), DecodeBudgetError> {
         self.check_add(slice.len())?;
         self.buf.extend_from_slice(slice);
         Ok(())
@@ -390,7 +457,7 @@ impl<'a> BoundedColumnSink<'a> {
 
     /// Charges `value_decoded_bytes(val)` against the budget before appending `val`.
     #[inline]
-    pub fn push_owned_value(&mut self, val: &Value) -> Result<(), String> {
+    pub fn push_owned_value(&mut self, val: &Value) -> Result<(), DecodeBudgetError> {
         self.budget.charge(value_decoded_bytes(val))?;
         let (data, validity) = self.out.raw_parts_mut();
         validity.push(data.push_value(val));
@@ -399,7 +466,7 @@ impl<'a> BoundedColumnSink<'a> {
 
     /// Charges `json.as_str().len().max(1)` against the budget before appending `Value::Json(json)`.
     #[inline]
-    pub fn push_json(&mut self, json: Json) -> Result<(), String> {
+    pub fn push_json(&mut self, json: Json) -> Result<(), DecodeBudgetError> {
         self.budget.charge_at_least_one(json.as_str().len())?;
         let (data, validity) = self.out.raw_parts_mut();
         validity.push(data.push_value(&Value::Json(json)));
@@ -431,7 +498,7 @@ mod tests {
         assert_eq!(sink.remaining(), 40);
 
         let err = sink.charge(41).unwrap_err();
-        assert!(err.contains("MAX_DECOMPRESSED_BYTES"));
+        assert!(err.to_string().contains("MAX_DECOMPRESSED_BYTES"));
         assert_eq!(sink.used(), 60, "failed charge must not advance used");
 
         sink.charge(40).unwrap();
@@ -458,7 +525,7 @@ mod tests {
         sink.push_owned_value(&Value::text("hello")).unwrap();
         sink.push_null();
         let err = sink.push_owned_value(&Value::text("world!")).unwrap_err();
-        assert!(err.contains("MAX_DECOMPRESSED_BYTES"));
+        assert!(err.to_string().contains("MAX_DECOMPRESSED_BYTES"));
         // Shared dictionary Arc already accounted once can still be emitted without re-charging.
         let shared = Value::text("ok");
         sink.push_shared_value(&shared);

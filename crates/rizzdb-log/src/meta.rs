@@ -135,7 +135,7 @@ impl DurableMeta {
 
     /// Checks a record against the meta rules. The error names the offending mutation and the
     /// violated rule.
-    pub fn validate(&self, record: &Record) -> Result<(), String> {
+    pub fn validate(&self, record: &Record) -> Result<(), crate::ReplayValidationError> {
         validate_meta(self, record)
     }
 
@@ -171,21 +171,26 @@ impl DurableMeta {
         ts: Timestamp,
         txn_id: TxnId,
         catalog_version: CatalogVersion,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::ReplayValidationError> {
+        use crate::ReplayValidationError as E;
         let Some(expected) = self.visible_ts.checked_next() else {
-            return Err("visible_ts u64::MAX overflows".to_owned());
+            return Err(E::CounterOverflow("visible_ts u64::MAX overflows"));
         };
         if ts != expected {
-            return Err(format!("commit_ts {ts}, expected {expected}"));
+            return Err(E::CommitTsMismatch {
+                found: ts,
+                expected,
+            });
         }
         if txn_id.get() == u64::MAX {
-            return Err("txn_id u64::MAX overflows next_txn_id".to_owned());
+            return Err(E::CounterOverflow("txn_id u64::MAX overflows next_txn_id"));
         }
         if catalog_version != self.catalog_version {
-            return Err(format!(
-                "catalog version {catalog_version}, current {}",
-                self.catalog_version
-            ));
+            return Err(E::CatalogVersionMismatch {
+                found: catalog_version,
+                expected: self.catalog_version,
+                label: "current",
+            });
         }
         Ok(())
     }
@@ -197,39 +202,43 @@ impl DurableMeta {
         ts: Timestamp,
         mutations: &[crate::record::RowMutation],
         prev_last: &mut Option<(TableId, rizzdb_core::RowId)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::ReplayValidationError> {
+        use crate::ReplayValidationError as E;
         for m in mutations {
             if let Some(prev) = *prev_last
                 && prev >= (m.table, m.row_id)
             {
-                return Err(format!(
-                    "mutations not strictly sorted by (table, row_id): table {} {:?} before table {} {:?}",
-                    prev.0, prev.1, m.table, m.row_id
-                ));
+                return Err(E::UnsortedMutations {
+                    prev_table: prev.0,
+                    prev_row: prev.1,
+                    next_table: m.table,
+                    next_row: m.row_id,
+                });
             }
             *prev_last = Some((m.table, m.row_id));
             if m.row_id.sequence == u64::MAX {
-                return Err(format!(
-                    "table {}, {:?}: row_id sequence u64::MAX overflows next_sequence",
-                    m.table, m.row_id
-                ));
+                return Err(E::RowSequenceOverflow {
+                    table: m.table,
+                    row_id: m.row_id,
+                });
             }
-            let (def, _) = self
-                .table(m.table)
-                .ok_or_else(|| format!("table {}, {:?}: unknown table", m.table, m.row_id))?;
+            let (def, _) = self.table(m.table).ok_or(E::UnknownTable {
+                table: m.table,
+                row_id: Some(m.row_id),
+            })?;
             match &m.op {
                 MutationOp::Put(row) => def
                     .check_row(row)
-                    .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?,
+                    .map_err(|e| E::Detail(format!("{}: {e}", mutation_at(def, m, None))))?,
                 MutationOp::Patch { base_ts, slots } => {
                     if *base_ts == Timestamp::ZERO || *base_ts >= ts {
-                        return Err(format!(
+                        return Err(E::Detail(format!(
                             "{}: patch base_ts {base_ts} out of range for commit_ts {ts}",
                             mutation_at(def, m, None)
-                        ));
+                        )));
                     }
                     check_patch(def, slots)
-                        .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?;
+                        .map_err(|e| E::Detail(format!("{}: {e}", mutation_at(def, m, None))))?;
                 }
                 MutationOp::Delete => {}
             }
@@ -333,7 +342,10 @@ impl DurableMeta {
     }
 
     /// Validates then applies.
-    pub fn validate_and_apply(&mut self, record: &Record) -> Result<(), String> {
+    pub fn validate_and_apply(
+        &mut self,
+        record: &Record,
+    ) -> Result<(), crate::ReplayValidationError> {
         self.validate(record)?;
         self.apply(record);
         Ok(())
@@ -418,26 +430,32 @@ pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) 
 /// Checks a patch's slots against the definition at the record's catalog version (ADR-0027):
 /// in range, live, not key columns, each value admitted by its column's type and NULL only in
 /// a nullable column.
-fn check_patch(def: &TableDef, slots: &[(ColumnId, Value)]) -> Result<(), String> {
+fn check_patch(
+    def: &TableDef,
+    slots: &[(ColumnId, Value)],
+) -> Result<(), crate::ReplayValidationError> {
+    use crate::ReplayValidationError as E;
     for (c, v) in slots {
         let Some(column) = def.columns.get(c.index()) else {
-            return Err(format!("patch of slot {c}, beyond the table's columns"));
+            return Err(E::Detail(format!(
+                "patch of slot {c}, beyond the table's columns"
+            )));
         };
         if def.is_dropped(*c) {
-            return Err(format!("patch of the dropped slot {c}"));
+            return Err(E::Detail(format!("patch of the dropped slot {c}")));
         }
         if def.is_key_column(*c) {
-            return Err(format!("patch of the key column {c}"));
+            return Err(E::Detail(format!("patch of the key column {c}")));
         }
         let fits = match v {
             Value::Null => column.nullable,
             v => column.data_type.admits(v),
         };
         if !fits {
-            return Err(format!(
+            return Err(E::Detail(format!(
                 "patch value {v:?} for column {c} of type {:?}",
                 column.data_type
-            ));
+            )));
         }
     }
     Ok(())
@@ -450,72 +468,83 @@ fn validate_single_catalog_change(
     ts: Timestamp,
     catalog_version: CatalogVersion,
     batch_dropping_tables: Option<&std::collections::BTreeSet<TableId>>,
-) -> Result<(), String> {
+) -> Result<(), crate::ReplayValidationError> {
+    use crate::ReplayValidationError as E;
     match change {
         CatalogChange::CreateTable(def) => {
             let next_id =
-                u32::try_from(view.table_count()).map_err(|_| "too many tables".to_owned())?;
+                u32::try_from(view.table_count()).map_err(|_| E::Static("too many tables"))?;
             if def.id != TableId::new(next_id) {
-                return Err(format!("table id {}, expected {next_id}", def.id));
+                return Err(E::UnexpectedTableId {
+                    found: def.id,
+                    expected: next_id,
+                });
             }
             if view.has_table_named(&def.name) {
-                return Err(format!("table {:?} exists", def.name));
+                return Err(E::Detail(format!("table {:?} exists", def.name)));
             }
             if def.has_primary_key() || def.primary_key_index.is_some() {
-                return Err(
-                    "table with a primary key must be created via CreateTableWithIndexes"
-                        .to_owned(),
-                );
+                return Err(E::Static(
+                    "table with a primary key must be created via CreateTableWithIndexes",
+                ));
             }
-            def.validate().map_err(|e| e.to_string())
+            def.validate().map_err(|e| E::Detail(e.to_string()))
         }
         CatalogChange::CreateTableWithIndexes { table, indexes } => {
             let next_id =
-                u32::try_from(view.table_count()).map_err(|_| "too many tables".to_owned())?;
+                u32::try_from(view.table_count()).map_err(|_| E::Static("too many tables"))?;
             if table.id != TableId::new(next_id) {
-                return Err(format!("table id {}, expected {next_id}", table.id));
+                return Err(E::UnexpectedTableId {
+                    found: table.id,
+                    expected: next_id,
+                });
             }
             if view.has_table_named(&table.name) {
-                return Err(format!("table {:?} exists", table.name));
+                return Err(E::Detail(format!("table {:?} exists", table.name)));
             }
-            table.validate().map_err(|e| e.to_string())?;
+            table.validate().map_err(|e| E::Detail(e.to_string()))?;
             if indexes.is_empty() {
-                return Err("CreateTableWithIndexes must include at least one index".to_owned());
+                return Err(E::Static(
+                    "CreateTableWithIndexes must include at least one index",
+                ));
             }
             if table.has_primary_key() && table.primary_key_index != Some(indexes[0].id) {
-                return Err(format!(
+                return Err(E::Detail(format!(
                     "table {:?}: primary_key_index {:?} must match indexes[0] {}",
                     table.name, table.primary_key_index, indexes[0].id
-                ));
+                )));
             }
             let base_idx = view.indexes().len();
             let lifecycle = view.lifecycle();
             let mut seen_names = std::collections::BTreeSet::new();
             for (offset, idx) in indexes.iter().enumerate() {
                 let expected_idx =
-                    u32::try_from(base_idx + offset).map_err(|_| "too many indexes".to_owned())?;
+                    u32::try_from(base_idx + offset).map_err(|_| E::Static("too many indexes"))?;
                 if idx.id != IndexId::new(expected_idx) {
-                    return Err(format!("index id {}, expected {expected_idx}", idx.id));
+                    return Err(E::UnexpectedIndexId {
+                        found: idx.id,
+                        expected: expected_idx,
+                    });
                 }
                 if idx.table != table.id {
-                    return Err(format!(
+                    return Err(E::Detail(format!(
                         "index {} belongs to table {}, expected {}",
                         idx.id, idx.table, table.id
-                    ));
+                    )));
                 }
                 if !idx.is_ordered() {
-                    return Err(format!(
+                    return Err(E::Detail(format!(
                         "CreateTableWithIndexes index {} must be an ordered index",
                         idx.id
-                    ));
+                    )));
                 }
-                idx.validate(table).map_err(|e| e.to_string())?;
+                idx.validate(table).map_err(|e| E::Detail(e.to_string()))?;
                 if !seen_names.insert(idx.name.as_str())
                     || view.indexes().iter().any(|(id, (existing, _))| {
                         existing.name == idx.name && !lifecycle.index_dropped.contains_key(id)
                     })
                 {
-                    return Err(format!("index {:?} exists", idx.name));
+                    return Err(E::Detail(format!("index {:?} exists", idx.name)));
                 }
             }
             Ok(())
@@ -524,66 +553,81 @@ fn validate_single_catalog_change(
         CatalogChange::AlterTable { table, change } => {
             validate_alter(view, *table, change, ts, catalog_version).map(|_| ())
         }
-        CatalogChange::Batch(_) => Err("nested CatalogChange::Batch is not allowed".to_owned()),
+        CatalogChange::Batch(_) => Err(E::Static("nested CatalogChange::Batch is not allowed")),
         // Drops and readiness of live objects (ADR-0030, ADR-0090).
         change => validate_lifecycle(view, change, batch_dropping_tables),
     }
 }
 
 /// The meta rules shared by [`DurableMeta::validate`] and `crate::DurableState::validate`.
-pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<(), String> {
+pub(crate) fn validate_meta(
+    view: &impl CatalogView,
+    record: &Record,
+) -> Result<(), crate::ReplayValidationError> {
+    use crate::ReplayValidationError as E;
     let ts = record.commit_ts();
     if view.visible_ts().get() == u64::MAX || ts.get() == u64::MAX {
-        return Err(format!("commit_ts {ts} overflows Timestamp::MAX"));
+        return Err(E::Detail(format!(
+            "commit_ts {ts} overflows Timestamp::MAX"
+        )));
     }
     let expected = view.visible_ts().next();
     if ts != expected {
-        return Err(format!("commit_ts {ts}, expected {expected}"));
+        return Err(E::CommitTsMismatch {
+            found: ts,
+            expected,
+        });
     }
     match record {
         Record::Commit(c) => {
             if c.txn_id.get() == u64::MAX {
-                return Err("txn_id u64::MAX overflows next_txn_id".to_owned());
+                return Err(E::CounterOverflow("txn_id u64::MAX overflows next_txn_id"));
             }
             if c.catalog_version != view.catalog_version() {
-                return Err(format!(
-                    "catalog version {}, current {}",
-                    c.catalog_version,
-                    view.catalog_version()
-                ));
+                return Err(E::CatalogVersionMismatch {
+                    found: c.catalog_version,
+                    expected: view.catalog_version(),
+                    label: "current",
+                });
             }
             if c.mutations.is_empty() {
-                return Err("commit without mutations".to_owned());
+                return Err(E::EmptyCommit);
             }
             if let Some(w) = c
                 .mutations
                 .windows(2)
                 .find(|w| (w[0].table, w[0].row_id) >= (w[1].table, w[1].row_id))
             {
-                return Err(format!(
-                    "mutations not strictly sorted by (table, row_id): table {} {:?} before table {} {:?}",
-                    w[0].table, w[0].row_id, w[1].table, w[1].row_id
-                ));
+                return Err(E::UnsortedMutations {
+                    prev_table: w[0].table,
+                    prev_row: w[0].row_id,
+                    next_table: w[1].table,
+                    next_row: w[1].row_id,
+                });
             }
             for m in &c.mutations {
                 if m.row_id.sequence == u64::MAX {
-                    return Err(format!(
-                        "table {}, {:?}: row_id sequence u64::MAX overflows next_sequence",
-                        m.table, m.row_id
-                    ));
+                    return Err(E::RowSequenceOverflow {
+                        table: m.table,
+                        row_id: m.row_id,
+                    });
                 }
-                let (def, _) = view
-                    .table(m.table)
-                    .ok_or_else(|| format!("table {}, {:?}: unknown table", m.table, m.row_id))?;
+                let (def, _) = view.table(m.table).ok_or(E::UnknownTable {
+                    table: m.table,
+                    row_id: Some(m.row_id),
+                })?;
                 if view.lifecycle().table_dropped.contains_key(&m.table) {
-                    return Err(format!("table {}, {:?}: dropped table", m.table, m.row_id));
+                    return Err(E::DroppedTable {
+                        table: m.table,
+                        row_id: Some(m.row_id),
+                    });
                 }
                 match &m.op {
                     MutationOp::Put(row) => def
                         .check_row(row)
-                        .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?,
+                        .map_err(|e| E::Detail(format!("{}: {e}", mutation_at(def, m, None))))?,
                     MutationOp::Patch { slots, .. } => check_patch(def, slots)
-                        .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?,
+                        .map_err(|e| E::Detail(format!("{}: {e}", mutation_at(def, m, None))))?,
                     MutationOp::Delete => {}
                 }
             }
@@ -592,15 +636,18 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
         Record::Catalog(c) => {
             let expected = view.catalog_version().next();
             if c.catalog_version != expected {
-                return Err(format!(
-                    "catalog version {}, expected {expected}",
-                    c.catalog_version
-                ));
+                return Err(E::CatalogVersionMismatch {
+                    found: c.catalog_version,
+                    expected,
+                    label: "expected",
+                });
             }
             match &c.change {
                 CatalogChange::Batch(ops) => {
                     if ops.is_empty() {
-                        return Err("CatalogChange::Batch must include at least one op".to_owned());
+                        return Err(E::Static(
+                            "CatalogChange::Batch must include at least one op",
+                        ));
                     }
                     let dropping_tables: std::collections::BTreeSet<TableId> = ops
                         .iter()
@@ -636,7 +683,8 @@ pub(crate) fn validate_lifecycle(
     view: &impl CatalogView,
     change: &CatalogChange,
     batch_dropping_tables: Option<&std::collections::BTreeSet<TableId>>,
-) -> Result<(), String> {
+) -> Result<(), crate::ReplayValidationError> {
+    use crate::ReplayValidationError as E;
     match change {
         CatalogChange::DropIndex { index } => {
             let def = live_index(view, *index)?;
@@ -644,87 +692,115 @@ pub(crate) fn validate_lifecycle(
                 .table(def.table)
                 .is_some_and(|(tdef, _)| tdef.primary_key_index == Some(*index));
             if is_pk && !batch_dropping_tables.is_some_and(|s| s.contains(&def.table)) {
-                return Err(format!("cannot drop primary key index {:?}", def.name));
+                return Err(E::Detail(format!(
+                    "cannot drop primary key index {:?}",
+                    def.name
+                )));
             }
             Ok(())
         }
         CatalogChange::DropTable { table } => {
             if view.table(*table).is_none() {
-                return Err(format!("unknown table {table}"));
+                return Err(E::UnknownTable {
+                    table: *table,
+                    row_id: None,
+                });
             }
             if view.lifecycle().table_dropped.contains_key(table) {
-                return Err(format!("table {table} is dropped"));
+                return Err(E::DroppedTable {
+                    table: *table,
+                    row_id: None,
+                });
             }
             Ok(())
         }
         CatalogChange::IndexReady { index } => {
             let def = live_index(view, *index)?;
             if !def.is_ordered() {
-                return Err(format!("index {index} is not an ordered index"));
+                return Err(E::IndexRule {
+                    index: *index,
+                    reason: "is not an ordered index",
+                });
             }
             if view.lifecycle().index_ready.contains_key(index) {
-                return Err(format!("index {index} is already ready"));
+                return Err(E::IndexRule {
+                    index: *index,
+                    reason: "is already ready",
+                });
             }
             if view.lifecycle().index_failed.contains_key(index) {
-                return Err(format!("index {index} build already failed"));
+                return Err(E::IndexRule {
+                    index: *index,
+                    reason: "build already failed",
+                });
             }
             Ok(())
         }
         CatalogChange::IndexFailed { index, .. } => {
             let def = live_index(view, *index)?;
             if !def.is_ordered() {
-                return Err(format!("index {index} is not an ordered index"));
+                return Err(E::IndexRule {
+                    index: *index,
+                    reason: "is not an ordered index",
+                });
             }
             if view.lifecycle().index_ready.contains_key(index) {
-                return Err(format!("index {index} is already ready"));
+                return Err(E::IndexRule {
+                    index: *index,
+                    reason: "is already ready",
+                });
             }
             if view.lifecycle().index_failed.contains_key(index) {
-                return Err(format!("index {index} build already failed"));
+                return Err(E::IndexRule {
+                    index: *index,
+                    reason: "build already failed",
+                });
             }
             Ok(())
         }
         CatalogChange::CreateView(def) => {
             if def.name.is_empty() || def.sql.trim().is_empty() {
-                return Err("view name and SQL must be non-empty".to_owned());
+                return Err(E::Static("view name and SQL must be non-empty"));
             }
             Ok(())
         }
         CatalogChange::DropView { name } => {
             if name.is_empty() {
-                return Err("view name must be non-empty".to_owned());
+                return Err(E::Static("view name must be non-empty"));
             }
             Ok(())
         }
         CatalogChange::CreateSchema { name } | CatalogChange::DropSchema { name } => {
             if name.is_empty() {
-                return Err("schema name must be non-empty".to_owned());
+                return Err(E::Static("schema name must be non-empty"));
             }
             Ok(())
         }
         CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
             if def.name.is_empty() {
-                return Err("sequence name must be non-empty".to_owned());
+                return Err(E::Static("sequence name must be non-empty"));
             }
-            def.validate().map_err(|e| e.to_string())
+            def.validate().map_err(|e| E::Detail(e.to_string()))
         }
         CatalogChange::DropSequence { name } => {
             if name.is_empty() {
-                return Err("sequence name must be non-empty".to_owned());
+                return Err(E::Static("sequence name must be non-empty"));
             }
             Ok(())
         }
-        other => Err(format!("{other:?} is not a lifecycle change")),
+        other => Err(E::Detail(format!("{other:?} is not a lifecycle change"))),
     }
 }
 
 /// A live (not dropped) index of the catalog.
-fn live_index(view: &impl CatalogView, index: IndexId) -> Result<&IndexDef, String> {
-    let (def, _) = view
-        .indexes()
-        .get(&index)
-        .ok_or_else(|| format!("unknown index {index}"))?;
+fn live_index(
+    view: &impl CatalogView,
+    index: IndexId,
+) -> Result<&IndexDef, crate::ReplayValidationError> {
+    use crate::ReplayValidationError as E;
+    let (def, _) = view.indexes().get(&index).ok_or(E::UnknownIndex(index))?;
     if view.lifecycle().index_dropped.contains_key(&index) {
-        return Err(format!("index {index} is dropped"));
+        return Err(E::DroppedIndex(index));
     }
     Ok(def)
 }
@@ -737,18 +813,22 @@ pub(crate) fn validate_alter(
     change: &rizzdb_core::SchemaChange,
     ts: Timestamp,
     version: CatalogVersion,
-) -> Result<TableDef, String> {
+) -> Result<TableDef, crate::ReplayValidationError> {
+    use crate::ReplayValidationError as E;
     let (def, _) = view
         .table(table)
-        .ok_or_else(|| format!("alter of unknown table {table}"))?;
+        .ok_or_else(|| E::Detail(format!("alter of unknown table {table}")))?;
     if view.lifecycle().table_dropped.contains_key(&table) {
-        return Err(format!("table {table} is dropped"));
+        return Err(E::DroppedTable {
+            table,
+            row_id: None,
+        });
     }
     if let rizzdb_core::SchemaChange::DropColumn { column } = change {
         if def.is_key_column(*column) {
             return def
                 .evolve(change, ts, version.get())
-                .map_err(|e| e.to_string());
+                .map_err(|e| E::Detail(e.to_string()));
         }
         // Dropped representations no longer reference the column.
         let lifecycle = view.lifecycle();
@@ -759,13 +839,14 @@ pub(crate) fn validate_alter(
                 && !lifecycle.index_dropped.contains_key(id)
         });
         if indexed {
-            return Err(format!(
-                "column {column} of table {table} is used by an index"
-            ));
+            return Err(E::ColumnUsedByIndex {
+                table,
+                column: *column,
+            });
         }
     }
     def.evolve(change, ts, version.get())
-        .map_err(|e| e.to_string())
+        .map_err(|e| E::Detail(e.to_string()))
 }
 
 /// The definition after a validated `AlterTable`.
@@ -789,10 +870,14 @@ pub(crate) fn validate_index(
     view: &impl CatalogView,
     def: &IndexDef,
     created_at: Option<Timestamp>,
-) -> Result<(), String> {
-    let next_id = u32::try_from(view.indexes().len()).map_err(|_| "too many indexes".to_owned())?;
+) -> Result<(), crate::ReplayValidationError> {
+    use crate::ReplayValidationError as E;
+    let next_id = u32::try_from(view.indexes().len()).map_err(|_| E::Static("too many indexes"))?;
     if def.id != IndexId::new(next_id) {
-        return Err(format!("index id {}, expected {next_id}", def.id));
+        return Err(E::UnexpectedIndexId {
+            found: def.id,
+            expected: next_id,
+        });
     }
     // A dropped index's name is free again.
     if view
@@ -800,16 +885,23 @@ pub(crate) fn validate_index(
         .iter()
         .any(|(id, (i, _))| i.name == def.name && !view.lifecycle().index_dropped.contains_key(id))
     {
-        return Err(format!("index {:?} exists", def.name));
+        return Err(E::Detail(format!("index {:?} exists", def.name)));
     }
-    let (table, table_created) = view
-        .table(def.table)
-        .ok_or_else(|| format!("unknown table {}", def.table))?;
+    let (table, table_created) = view.table(def.table).ok_or(E::UnknownTable {
+        table: def.table,
+        row_id: None,
+    })?;
     if view.lifecycle().table_dropped.contains_key(&def.table) {
-        return Err(format!("table {} is dropped", def.table));
+        return Err(E::DroppedTable {
+            table: def.table,
+            row_id: None,
+        });
     }
     if created_at.is_some_and(|ts| ts <= table_created) {
-        return Err(format!("index {} created before its table", def.id));
+        return Err(E::IndexRule {
+            index: def.id,
+            reason: "created before its table",
+        });
     }
-    def.validate(table).map_err(|e| e.to_string())
+    def.validate(table).map_err(|e| E::Detail(e.to_string()))
 }

@@ -39,8 +39,10 @@ pub(super) fn stream_reagg_groups<'a>(
                 return Some(Err(e));
             }
             for (i, gv) in key.into_iter().enumerate() {
-                if let Err(message) = cols[i].try_push(&gv) {
-                    return Some(Err(Error::InvalidQuery { message }));
+                if let Err(e) = cols[i].try_push(&gv) {
+                    return Some(Err(Error::InvalidQuery {
+                        message: e.to_string(),
+                    }));
                 }
             }
             let mut finish_mem = Reservation::new(rc);
@@ -49,8 +51,10 @@ pub(super) fn stream_reagg_groups<'a>(
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
                 };
-                if let Err(message) = cols[gcount + j].try_push(&v) {
-                    return Some(Err(Error::InvalidQuery { message }));
+                if let Err(e) = cols[gcount + j].try_push(&v) {
+                    return Some(Err(Error::InvalidQuery {
+                        message: e.to_string(),
+                    }));
                 }
             }
             drop(finish_mem);

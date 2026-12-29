@@ -388,7 +388,7 @@ mod unit_tests {
                     for _ in 0..n {
                         heap += skip_value(&mut r)?;
                     }
-                    Ok::<_, String>((n, heap))
+                    Ok::<_, CodecError>((n, heap))
                 })();
                 (walked, r.remaining())
             };
@@ -470,7 +470,7 @@ mod unit_tests {
         w.str("{ \"a\": 1 }");
         assert_eq!(
             get_value(&mut Reader::new(&w.into_bytes())),
-            Err("non-normalized JSON".to_owned())
+            Err(CodecError::InvalidJson)
         );
     }
 
@@ -487,6 +487,7 @@ mod unit_tests {
         assert!(
             decode_record(&w.into_bytes())
                 .unwrap_err()
+                .to_string()
                 .contains("exceeds")
         );
     }
@@ -509,7 +510,12 @@ mod unit_tests {
         });
         let mut bytes = encode_record(&rec);
         bytes.push(0);
-        assert!(decode_record(&bytes).unwrap_err().contains("trailing"));
+        assert!(
+            decode_record(&bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("trailing")
+        );
     }
 
     /// Value tags 6 (`Decimal`: scale, units), 7 (ADR-0026 decision 7),
@@ -734,6 +740,7 @@ mod unit_tests {
             assert!(
                 decode_record(&bytes)
                     .unwrap_err()
+                    .to_string()
                     .contains(&format!("primary key of {bad} columns")),
                 "{bad}"
             );
@@ -790,7 +797,7 @@ mod unit_tests {
                 b.push(2);
                 b.extend_from_slice(&v.to_le_bytes());
             }
-            decode_record(&b).unwrap_err()
+            decode_record(&b).unwrap_err().to_string()
         };
         assert!(bad(5, &[]).contains("without slots"));
         assert!(bad(0, &[(1, 1)]).contains("base_ts"));
@@ -877,6 +884,7 @@ mod unit_tests {
         assert!(
             decode_record(&unknown)
                 .unwrap_err()
+                .to_string()
                 .contains("invalid catalog change tag 21")
         );
     }
@@ -973,6 +981,7 @@ mod unit_tests {
             assert!(
                 decode_record(&bad)
                     .unwrap_err()
+                    .to_string()
                     .contains(&format!("a bitmap index of {n} columns")),
                 "{n}"
             );
@@ -980,7 +989,7 @@ mod unit_tests {
         let mut bad = head();
         bad.extend_from_slice(&[1, 1, 0, 1, 99]);
         assert!(
-            decode_record(&bad).unwrap_err().contains("99"),
+            decode_record(&bad).unwrap_err().to_string().contains("99"),
             "an unknown bound tag"
         );
     }
@@ -1023,7 +1032,7 @@ mod unit_tests {
             vec![Value::Null, Value::Int64(1)],
             vec![Value::Int64(1), Value::date_days(2).unwrap()],
         ] {
-            let err = decode_record(&bytes(&bad)).unwrap_err();
+            let err = decode_record(&bytes(&bad)).unwrap_err().to_string();
             assert!(err.contains("band bounds of column 0"), "{bad:?}: {err}");
         }
     }
@@ -1104,6 +1113,7 @@ mod unit_tests {
         assert!(
             decode_record(&bad_kind)
                 .unwrap_err()
+                .to_string()
                 .contains("invalid index kind 6")
         );
         for (tag, change) in [
@@ -1142,10 +1152,8 @@ mod unit_tests {
             let mut bytes = head(tag);
             bytes.extend_from_slice(&0x0102u32.to_le_bytes());
             assert_eq!(
-                decode_record(&bytes),
-                Err(format!(
-                    "invalid catalog change tag {tag} (removed column projection, ADR-0035)"
-                ))
+                decode_record(&bytes).unwrap_err().to_string(),
+                format!("invalid catalog change tag {tag} (removed column projection, ADR-0035)")
             );
         }
     }
@@ -1166,14 +1174,15 @@ mod unit_tests {
             let mut bytes = v2.clone();
             bytes[0] = other;
             assert_eq!(
-                decode_record(&bytes),
-                Err(format!("unknown format version {other}"))
+                decode_record(&bytes).unwrap_err().to_string(),
+                format!("unknown format version {other}")
             );
         }
         v2[2] = KIND_VERSION + 1;
         assert!(
             decode_record(&v2)
                 .unwrap_err()
+                .to_string()
                 .contains("unknown version 2 of record kind 1")
         );
     }
@@ -1228,6 +1237,7 @@ mod unit_tests {
         assert!(
             decode_record(&explicit)
                 .unwrap_err()
+                .to_string()
                 .contains("invalid storage kind 4")
         );
         let mut truncated = lsm.clone();
@@ -1250,7 +1260,7 @@ mod unit_tests {
         w.u64(0x7ff8_0000_0000_0001);
         assert_eq!(
             get_value(&mut Reader::new(&w.into_bytes())),
-            Err("non-canonical float".to_owned())
+            Err(CodecError::NonCanonicalFloat)
         );
     }
 

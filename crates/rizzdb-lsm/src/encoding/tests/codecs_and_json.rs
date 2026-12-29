@@ -228,9 +228,13 @@ fn full_zoned_rejects_utf8_split_across_offsets() {
     let crc = rizzdb_log::crc32c(&plain);
     plain.extend_from_slice(&crc.to_le_bytes());
     let plain_bytes: Arc<[u8]> = plain.into();
-    let err = ValueChunk::full(plain_bytes.clone(), s, 2).unwrap_err();
+    let err = ValueChunk::full(plain_bytes.clone(), s, 2)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G12"), "{err}");
-    let err = ValueChunk::full_zoned(plain_bytes, s, 2, None).unwrap_err();
+    let err = ValueChunk::full_zoned(plain_bytes, s, 2, None)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G12"), "{err}");
 
     // Same split inside a DICT Text chunk's 2-entry dictionary (entries [0..1] and [1..3]).
@@ -243,9 +247,13 @@ fn full_zoned_rejects_utf8_split_across_offsets() {
     let crc = rizzdb_log::crc32c(&dict);
     dict.extend_from_slice(&crc.to_le_bytes());
     let dict_bytes: Arc<[u8]> = dict.into();
-    let err = ValueChunk::full(dict_bytes.clone(), s, 2).unwrap_err();
+    let err = ValueChunk::full(dict_bytes.clone(), s, 2)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G12"), "{err}");
-    let err = ValueChunk::full_zoned(dict_bytes, s, 2, None).unwrap_err();
+    let err = ValueChunk::full_zoned(dict_bytes, s, 2, None)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G12"), "{err}");
 }
 
@@ -773,7 +781,9 @@ fn rle_fsst_and_dict_fsst_rules_ratios_and_dict_reuse() {
     let len0 = bad_adj.len();
     seal(&mut bad_adj, 0);
     assert!(len0 > 0);
-    let err = ValueChunk::full(bad_adj.into(), s_i64, 4).unwrap_err();
+    let err = ValueChunk::full(bad_adj.into(), s_i64, 4)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G7"), "adjacent equal RLE: {err}");
 
     let mut bad_ends = vec![Encoding::Rle as u8, 0];
@@ -781,7 +791,9 @@ fn rle_fsst_and_dict_fsst_rules_ratios_and_dict_reuse() {
     put_for_u64(&[4, 4], &mut bad_ends);
     put_for_u64(&[bias(1), bias(2)], &mut bad_ends);
     seal(&mut bad_ends, 0);
-    let err = ValueChunk::full(bad_ends.into(), s_i64, 4).unwrap_err();
+    let err = ValueChunk::full(bad_ends.into(), s_i64, 4)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G7"), "non-ascending RLE ends: {err}");
 
     let mut bad_bool = vec![Encoding::Rle as u8, 0];
@@ -789,7 +801,9 @@ fn rle_fsst_and_dict_fsst_rules_ratios_and_dict_reuse() {
     put_for_u64(&[4], &mut bad_bool);
     bad_bool.push(2); // invalid bool first byte
     seal(&mut bad_bool, 0);
-    let err = ValueChunk::structural(bad_bool.into(), s_bool, 4).unwrap_err();
+    let err = ValueChunk::structural(bad_bool.into(), s_bool, 4)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G7"), "invalid RLE bool first: {err}");
 
     // 4. FSST on unique structured JSON payloads: > 3x smaller than PLAIN.
@@ -979,13 +993,17 @@ fn json_shredded_subcolumns_zone_pruning_and_corruption() {
     let mut bad_zero = raw[..body_end].to_vec();
     bad_zero[data_start..data_start + 2].copy_from_slice(&0u16.to_le_bytes());
     seal(&mut bad_zero, 0);
-    let err = ValueChunk::structural(bad_zero.into(), s, 600).unwrap_err();
+    let err = ValueChunk::structural(bad_zero.into(), s, 600)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G6"), "{err}");
 
     // 2b. Truncated chunk -> G14.
     let mut bad_trunc = raw[..body_end - 3].to_vec();
     seal(&mut bad_trunc, 0);
-    let err = ValueChunk::structural(bad_trunc.into(), s, 600).unwrap_err();
+    let err = ValueChunk::structural(bad_trunc.into(), s, 600)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G14") || err.starts_with("G1"), "{err}");
 
     // 2c. Corrupted subcolumn zone (increment first subcol's zone nulls byte) -> G13 in full().
@@ -996,7 +1014,9 @@ fn json_shredded_subcolumns_zone_pruning_and_corruption() {
     let orig_nulls = u32::from_le_bytes(bad_zone[zone_off..zone_off + 4].try_into().unwrap());
     bad_zone[zone_off..zone_off + 4].copy_from_slice(&(orig_nulls + 1).to_le_bytes());
     seal(&mut bad_zone, 0);
-    let err = ValueChunk::full(bad_zone.into(), s, 600).unwrap_err();
+    let err = ValueChunk::full(bad_zone.into(), s, 600)
+        .unwrap_err()
+        .to_string();
     assert!(err.starts_with("G13"), "{err}");
 }
 
@@ -1321,7 +1341,9 @@ fn json_shredded_nested_residual_rejected_before_recursion() {
         outer.extend_from_slice(&crc.to_le_bytes());
         nested = outer;
     }
-    let err = ValueChunk::structural(Arc::from(nested), s, 64).unwrap_err();
+    let err = ValueChunk::structural(Arc::from(nested), s, 64)
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("residual cannot be JsonShredded"),
         "unexpected error: {err}"
@@ -1343,7 +1365,9 @@ fn plain_ends_wrapping_offset_rejected() {
     assert_eq!(body.len(), 31);
     let crc = rizzdb_log::crc32c(&body);
     body.extend_from_slice(&crc.to_le_bytes());
-    let err = ValueChunk::structural(Arc::from(body), spec(DataType::Text, false), 60).unwrap_err();
+    let err = ValueChunk::structural(Arc::from(body), spec(DataType::Text, false), 60)
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("overflows") || err.contains("beyond"),
         "unexpected error: {err}"
@@ -1430,7 +1454,9 @@ fn json_shredded_decompression_bomb_bounded_and_dict_text_always_shares_arcs() {
     let res_crc = rizzdb_log::crc32c(&res_bytes);
     res_bytes.extend_from_slice(&res_crc.to_le_bytes());
     let bomb_with_res = build_shredded(Some(&res_bytes));
-    let err_full = ValueChunk::full(bomb_with_res, json_spec, n as u32).unwrap_err();
+    let err_full = ValueChunk::full(bomb_with_res, json_spec, n as u32)
+        .unwrap_err()
+        .to_string();
     assert!(
         err_full.contains("MAX_DECOMPRESSED_BYTES"),
         "full/check_all must reject JsonShredded residual bomb, got: {err_full}"
@@ -1672,7 +1698,9 @@ fn json_shredded_tiled_cap_and_o1_float_zone_check() {
     let bomb: Arc<[u8]> = Arc::from(body);
 
     let json_spec = spec(DataType::Json, false);
-    let err_full = ValueChunk::full(Arc::clone(&bomb), json_spec, n as u32).unwrap_err();
+    let err_full = ValueChunk::full(Arc::clone(&bomb), json_spec, n as u32)
+        .unwrap_err()
+        .to_string();
     assert!(
         err_full.contains("MAX_DECOMPRESSED_BYTES"),
         "tiled check_all must reject 128-subcol bomb, got: {err_full}"
@@ -1731,7 +1759,9 @@ fn json_shredded_tiled_cap_and_o1_float_zone_check() {
     let mut nonfinite_vals = vec![Value::Float64(F64::new(1.0)); 256];
     nonfinite_vals[123] = Value::Float64(F64::new(f64::INFINITY));
     let bad_chunk = build_float_shredded(&nonfinite_vals);
-    let err_inf = ValueChunk::full(bad_chunk, json_spec, nonfinite_vals.len() as u32).unwrap_err();
+    let err_inf = ValueChunk::full(bad_chunk, json_spec, nonfinite_vals.len() as u32)
+        .unwrap_err()
+        .to_string();
     assert!(
         err_inf.contains("non-finite"),
         "non-finite Float64 subcolumn must be rejected with G12, got: {err_inf}"

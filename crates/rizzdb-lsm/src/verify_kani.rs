@@ -26,8 +26,8 @@ use rizzdb_core::F64;
 
 use crate::colblock::{Zone, ZoneValue, pack_with, packed_len, unpack_one, width_of};
 use crate::encoding::{
-    ForHdr, decode_delta2_block_typed, decode_float_xor_block_typed, put_for_u64_with,
-    zigzag_decode, zigzag_encode,
+    ForHdr, decode_delta2_block, decode_float_xor_block, put_for_u64_with, zigzag_decode,
+    zigzag_encode,
 };
 use crate::lz4::decompress_block_into;
 
@@ -210,7 +210,7 @@ fn kani_zone_map_text_may_match_zero_false_negatives() {
     }
 }
 
-/// Proves `ForHdr::parse_typed` / `ForHdr::get_typed` panic-freedom & overflow-freedom on
+/// Proves `ForHdr::parse` / `ForHdr::get` panic-freedom & overflow-freedom on
 /// arbitrary corrupted bytes (including invalid widths `> 64` and `base + delta` `u64` overflow).
 #[kani::proof]
 #[kani::unwind(4)]
@@ -223,18 +223,18 @@ fn kani_for_hdr_parse_and_get_panic_free() {
     let n: usize = kani::any();
     kani::assume(n <= 2);
     let mut at = 0usize;
-    if let Ok(hdr) = ForHdr::parse_typed(&raw[..len], &mut at, n) {
+    if let Ok(hdr) = ForHdr::parse(&raw[..len], &mut at, n, "keys") {
         assert!(hdr.width <= 64);
         assert!(at <= len);
         if n > 0 {
             let idx: usize = kani::any();
             kani::assume(idx < n);
-            let _ = hdr.get_typed(&raw[..len], idx);
+            let _ = hdr.get(&raw[..len], idx, "keys");
         }
     }
 }
 
-/// Proves exact `put_for_u64_with -> ForHdr::parse_typed -> ForHdr::get_typed` roundtrip across
+/// Proves exact `put_for_u64_with -> ForHdr::parse -> ForHdr::get` roundtrip across
 /// arbitrary 64-bit bases (including near `u64::MAX`) and bounded deltas (`0..=15`, widths `0..=4`).
 #[kani::proof]
 #[kani::unwind(4)]
@@ -254,11 +254,11 @@ fn kani_for_hdr_put_roundtrip() {
     });
 
     let mut pos = 0usize;
-    let hdr = ForHdr::parse_typed(&encoded[..enc_len], &mut pos, vals.len()).unwrap();
+    let hdr = ForHdr::parse(&encoded[..enc_len], &mut pos, vals.len(), "keys").unwrap();
     assert_eq!(pos, enc_len);
     assert!(hdr.width <= 4);
-    assert_eq!(hdr.get_typed(&encoded[..enc_len], 0).unwrap(), base);
-    assert_eq!(hdr.get_typed(&encoded[..enc_len], 1).unwrap(), v1);
+    assert_eq!(hdr.get(&encoded[..enc_len], 0, "keys").unwrap(), base);
+    assert_eq!(hdr.get(&encoded[..enc_len], 1, "keys").unwrap(), v1);
 }
 
 /// Proves `zigzag_encode`/`zigzag_decode` is an exact bijection across all 2^64 `i64`/`u64`.
@@ -270,7 +270,7 @@ fn kani_ts_codecs_zigzag_bijection() {
     assert_eq!(zigzag_encode(zigzag_decode(u)), u);
 }
 
-/// Proves `decode_delta2_block_typed` never panics on arbitrary corrupted bytes (`m in 1..=3`).
+/// Proves `decode_delta2_block` never panics on arbitrary corrupted bytes (`m in 1..=3`).
 #[kani::proof]
 #[kani::unwind(6)]
 fn kani_ts_codecs_delta2_decode_panic_free() {
@@ -282,10 +282,10 @@ fn kani_ts_codecs_delta2_decode_panic_free() {
     let m: usize = kani::any();
     kani::assume((1..=3).contains(&m));
     let mut out = [0i64; 3];
-    let _ = decode_delta2_block_typed(&raw[..len], m, &mut out);
+    let _ = decode_delta2_block(&raw[..len], m, &mut out);
 }
 
-/// Proves `decode_float_xor_block_typed` never panics on arbitrary bytes (`m = 1` and `m = 2`)
+/// Proves `decode_float_xor_block` never panics on arbitrary bytes (`m = 1` and `m = 2`)
 /// and enforces canonical IEEE-754 output floats across all bitstream branches (`0`, `10`, `11`).
 #[kani::proof]
 #[kani::unwind(4)]
@@ -295,11 +295,11 @@ fn kani_ts_codecs_float_xor_decode_panic_free() {
     kani::assume(len <= raw.len());
     let mut out = [F64::new(0.0); 2];
 
-    if decode_float_xor_block_typed(&raw[..len], 1, &mut out).is_ok() {
+    if decode_float_xor_block(&raw[..len], 1, &mut out).is_ok() {
         let bits = out[0].get().to_bits();
         assert_eq!(F64::new(f64::from_bits(bits)).get().to_bits(), bits);
     }
-    if decode_float_xor_block_typed(&raw[..len], 2, &mut out).is_ok() {
+    if decode_float_xor_block(&raw[..len], 2, &mut out).is_ok() {
         let b0 = out[0].get().to_bits();
         let b1 = out[1].get().to_bits();
         assert_eq!(F64::new(f64::from_bits(b0)).get().to_bits(), b0);

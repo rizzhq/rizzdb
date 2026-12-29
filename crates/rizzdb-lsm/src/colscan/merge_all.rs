@@ -254,7 +254,7 @@ impl MergeAllScan {
                     corrupt(
                         handle,
                         b,
-                        &format!("row key length {} != 8", block.key(i).len()),
+                        format!("row key length {} != 8", block.key(i).len()),
                     )
                 })?;
                 keys.sequences.push(seq);
@@ -278,7 +278,7 @@ impl MergeAllScan {
         self.stats.blocks_read += 1;
         self.stats.scan.chunks_read += 1;
         self.stats.bytes_read += raw.encoded_len() as u64;
-        let keys = raw.decode_keys().map_err(|r| corrupt(handle, b, &r))?;
+        let keys = raw.decode_keys().map_err(|r| corrupt(handle, b, r))?;
         handle.check_keys(b, &keys)?;
         let mut put_of = Vec::with_capacity(keys.puts.len());
         let mut j = 0u32;

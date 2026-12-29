@@ -65,13 +65,124 @@ pub fn deep_fingerprint(tree: &LsmTree) -> u64 {
     )
 }
 
-/// A shape violation: the offending run and the rule.
-type ShapeError = (FileId, String);
+/// Zero-allocation `Copy` error for LSM level-shape and [`LevelEdit::apply`] validation
+/// (`ADR-0124`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelShapeError {
+    /// Tree has more than [`LEVELS`] levels.
+    TooManyLevels {
+        /// Representative run file ID.
+        file: FileId,
+        /// Observed level count.
+        count: usize,
+    },
+    /// Same run file ID appears more than once in the tree.
+    DuplicateRun(FileId),
+    /// Run's key range or timestamp range is inverted.
+    InvertedRange {
+        /// Offending run file ID.
+        file: FileId,
+        /// Level index.
+        level: usize,
+    },
+    /// Level 0 run timestamps are not newer than the next run's (source order violation).
+    Level0NotNewer(FileId),
+    /// Runs in a level ≥ 1 are not sorted by key or overlap.
+    LevelNotSortedOrOverlapping {
+        /// Offending run file ID.
+        file: FileId,
+        /// Level index.
+        level: usize,
+    },
+    /// Edit's input runs or deep-level fingerprint no longer match the tree.
+    StaleEdit,
+    /// Edit's output level is ≥ [`LEVELS`].
+    OutputLevelOutOfRange(usize),
+    /// A run listed for removal is absent from its level.
+    RemovedRunMissing(FileId),
+}
+
+impl LevelShapeError {
+    /// Offending run file ID, when the violation names a specific run.
+    #[must_use]
+    pub const fn file_id(self) -> Option<FileId> {
+        match self {
+            Self::TooManyLevels { file, .. }
+            | Self::DuplicateRun(file)
+            | Self::InvertedRange { file, .. }
+            | Self::Level0NotNewer(file)
+            | Self::LevelNotSortedOrOverlapping { file, .. }
+            | Self::RemovedRunMissing(file) => Some(file),
+            Self::StaleEdit | Self::OutputLevelOutOfRange(_) => None,
+        }
+    }
+
+    fn fmt_reason(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::TooManyLevels { count, .. } => write!(f, "{count} levels, at most {LEVELS}"),
+            Self::DuplicateRun(_) => f.write_str("run named twice"),
+            Self::InvertedRange { level, .. } => write!(f, "level {level}: run range inverted"),
+            Self::Level0NotNewer(_) => {
+                f.write_str("level 0: timestamps not newer than the next run's (source order)")
+            }
+            Self::LevelNotSortedOrOverlapping { level, .. } => {
+                write!(f, "level {level}: runs not sorted by key or overlapping")
+            }
+            Self::StaleEdit => {
+                f.write_str("stale edit: an input run left the tree or a level ≥ 1 changed")
+            }
+            Self::OutputLevelOutOfRange(level) => {
+                write!(f, "output level {level} beyond {}", LEVELS - 1)
+            }
+            Self::RemovedRunMissing(_) => f.write_str("a removed run is missing"),
+        }
+    }
+}
+
+impl std::fmt::Display for LevelShapeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(id) = self.file_id()
+            && !matches!(self, Self::RemovedRunMissing(_))
+        {
+            write!(f, "run {}: ", id.0)?;
+        }
+        self.fmt_reason(f)
+    }
+}
+
+impl std::error::Error for LevelShapeError {}
+
+/// Source-order violation discovered by [`Levels::verify_source_order`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceOrderViolation {
+    /// Index of the offending source.
+    pub source: usize,
+    /// Run filename within that source.
+    pub run_name: String,
+    /// Offending encoded key bytes.
+    pub key: Box<[u8]>,
+    /// Timestamp found in the older source.
+    pub ts: Timestamp,
+    /// Smallest timestamp previously observed for `key` in a newer source.
+    pub newer_ts: Timestamp,
+}
+
+impl std::fmt::Display for SourceOrderViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "source {} ({}): key {:?} at {} not older than {} in a newer source",
+            self.source, self.run_name, self.key, self.ts, self.newer_ts
+        )
+    }
+}
+
+impl std::error::Error for SourceOrderViolation {}
 
 /// Checks the level shapes over the runs' references: at most [`LEVELS`] levels; every run's
 /// key and timestamp range ordered; level 0 newest first with disjoint timestamp ranges; levels
 /// ≥ 1 sorted by key without overlap; no file named twice.
-fn check_shape(levels: &[Vec<&RunRef>]) -> std::result::Result<(), ShapeError> {
+fn check_shape(levels: &[Vec<&RunRef>]) -> std::result::Result<(), LevelShapeError> {
     let first = || {
         levels
             .iter()
@@ -80,19 +191,22 @@ fn check_shape(levels: &[Vec<&RunRef>]) -> std::result::Result<(), ShapeError> {
             .map_or(FileId(0), |r| r.file.id)
     };
     if levels.len() > LEVELS {
-        return Err((
-            first(),
-            format!("{} levels, at most {LEVELS}", levels.len()),
-        ));
+        return Err(LevelShapeError::TooManyLevels {
+            file: first(),
+            count: levels.len(),
+        });
     }
     let mut seen = FxMap::new();
     for (l, level) in levels.iter().enumerate() {
         for run in level {
             if seen.insert(run.file.id, l).is_some() {
-                return Err((run.file.id, "run named twice".to_owned()));
+                return Err(LevelShapeError::DuplicateRun(run.file.id));
             }
             if run.min_key > run.max_key || run.min_ts > run.max_ts {
-                return Err((run.file.id, format!("level {l}: run range inverted")));
+                return Err(LevelShapeError::InvertedRange {
+                    file: run.file.id,
+                    level: l,
+                });
             }
         }
         for pair in level.windows(2) {
@@ -103,17 +217,13 @@ fn check_shape(levels: &[Vec<&RunRef>]) -> std::result::Result<(), ShapeError> {
                     && pair[1].min_ts == pair[1].max_ts
                     && pair[0].min_ts == pair[1].max_ts;
                 if pair[0].min_ts <= pair[1].max_ts && !same_single_ts {
-                    return Err((
-                        pair[0].file.id,
-                        "level 0: timestamps not newer than the next run's (source order)"
-                            .to_owned(),
-                    ));
+                    return Err(LevelShapeError::Level0NotNewer(pair[0].file.id));
                 }
             } else if pair[0].max_key >= pair[1].min_key {
-                return Err((
-                    pair[1].file.id,
-                    format!("level {l}: runs not sorted by key or overlapping"),
-                ));
+                return Err(LevelShapeError::LevelNotSortedOrOverlapping {
+                    file: pair[1].file.id,
+                    level: l,
+                });
             }
         }
     }
@@ -153,7 +263,7 @@ impl Levels {
             .iter()
             .map(|l| l.iter().map(|h| h.run()).collect())
             .collect();
-        let named = |levels: &[Vec<Arc<RunHandle>>], (id, reason): ShapeError| {
+        let named = |levels: &[Vec<Arc<RunHandle>>], id: FileId, reason: String| {
             let file = levels
                 .iter()
                 .flatten()
@@ -166,7 +276,8 @@ impl Levels {
             }
         };
         if let Err(e) = check_shape(&refs) {
-            return Err(named(&levels, e));
+            let id = e.file_id().unwrap_or(FileId(0));
+            return Err(named(&levels, id, e.to_string()));
         }
         if let Some(h) = levels
             .iter()
@@ -178,7 +289,7 @@ impl Levels {
                 h.tree(),
                 h.table()
             );
-            return Err(named(&levels, (h.id(), reason)));
+            return Err(named(&levels, h.id(), reason));
         }
         levels.resize_with(LEVELS, Vec::new);
         let index = levels
@@ -870,7 +981,7 @@ impl Levels {
     /// # Errors
     ///
     /// A block's `StorageCorrupted` or `Io`.
-    pub fn verify_source_order(&self) -> Result<std::result::Result<(), String>> {
+    pub fn verify_source_order(&self) -> Result<std::result::Result<(), SourceOrderViolation>> {
         // Per key, the smallest ts seen in newer sources.
         let mut oldest_newer: FxMap<Box<[u8]>, Timestamp> = FxMap::new();
         let sources: Vec<Vec<&Arc<RunHandle>>> = self.levels[0]
@@ -886,12 +997,13 @@ impl Levels {
                     if let Some(newer) = oldest_newer.get(e.key)
                         && e.ts >= *newer
                     {
-                        return Ok(Err(format!(
-                            "source {s} ({}): key {:?} at {} not older than {newer} in a newer source",
-                            run.name(),
-                            e.key,
-                            e.ts
-                        )));
+                        return Ok(Err(SourceOrderViolation {
+                            source: s,
+                            run_name: run.name().to_owned(),
+                            key: e.key.into(),
+                            ts: e.ts,
+                            newer_ts: *newer,
+                        }));
                     }
                     let slot = here.entry(e.key.into()).or_insert(e.ts);
                     *slot = (*slot).min(e.ts);
@@ -1092,12 +1204,12 @@ impl LevelEdit {
     ///
     /// The reason, if the edit is stale ([`LevelEdit::is_current`]) or the result breaks a
     /// level shape (an engine bug).
-    pub fn apply(&self, tree: &LsmTree) -> std::result::Result<LsmTree, String> {
+    pub fn apply(&self, tree: &LsmTree) -> std::result::Result<LsmTree, LevelShapeError> {
         if !self.is_current(tree) {
-            return Err("stale edit: an input run left the tree or a level ≥ 1 changed".to_owned());
+            return Err(LevelShapeError::StaleEdit);
         }
         if self.level >= LEVELS {
-            return Err(format!("output level {} beyond {}", self.level, LEVELS - 1));
+            return Err(LevelShapeError::OutputLevelOutOfRange(self.level));
         }
         let mut levels = tree.levels.clone();
         levels.resize_with(LEVELS, Vec::new);
@@ -1107,7 +1219,7 @@ impl LevelEdit {
             let i = runs
                 .iter()
                 .position(|r| r.file.id == *id)
-                .ok_or_else(|| "a removed run is missing".to_owned())?;
+                .ok_or(LevelShapeError::RemovedRunMissing(*id))?;
             runs.remove(i);
             if *l == 0 {
                 l0_at = Some(l0_at.map_or(i, |a: usize| a.min(i)));
@@ -1127,7 +1239,7 @@ impl LevelEdit {
             .map_or(1, |d| d + 1);
         levels.truncate(depth);
         let refs: Vec<Vec<&RunRef>> = levels.iter().map(|l| l.iter().collect()).collect();
-        check_shape(&refs).map_err(|(id, reason)| format!("run {}: {reason}", id.0))?;
+        check_shape(&refs)?;
         Ok(LsmTree { levels })
     }
 }

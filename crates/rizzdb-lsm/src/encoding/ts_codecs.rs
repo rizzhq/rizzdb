@@ -117,27 +117,92 @@ pub(super) fn encode_delta2(vals: &[i64]) -> Vec<u8> {
     out
 }
 
-/// Zero-allocation decode errors for [`Encoding::Delta2`](super::Encoding::Delta2) and
-/// [`Encoding::FloatXor`](super::Encoding::FloatXor) blocks.
+/// Zero-allocation `Copy` decode error for [`Encoding::Delta2`](super::Encoding::Delta2) and
+/// [`Encoding::FloatXor`](super::Encoding::FloatXor) blocks (`ADR-0124`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TsDecodeError {
-    Delta2LenMismatch { actual: usize, expected: usize },
+pub enum TsDecodeError {
+    /// Underlying FOR block-offset decode error.
+    For(super::for_pack::ForDecodeError),
+    /// Block byte bounds out of range or inverted.
+    BlockBoundsOutOfRange {
+        /// Context label for the codec.
+        what: &'static str,
+        /// Zero-based block index.
+        block_idx: usize,
+        /// Start byte offset.
+        start: u64,
+        /// End byte offset.
+        end: u64,
+        /// Total available block byte length.
+        len: usize,
+    },
+    /// Delta2 block byte length did not match expected length.
+    Delta2LenMismatch {
+        /// Observed byte length.
+        actual: usize,
+        /// Expected byte length.
+        expected: usize,
+    },
+    /// Delta2 block truncated before its 17-byte header.
     Delta2HeaderTruncated,
+    /// Delta2 bit width `> 64`.
     Delta2WidthInvalid(u8),
+    /// Delta2 final packed byte had non-zero padding bits.
     Delta2PaddingBits,
-    Delta2WidthNotMinimal { actual: u8, needed: u8 },
+    /// Delta2 bit width was wider than minimal for its values.
+    Delta2WidthNotMinimal {
+        /// Observed bit width.
+        actual: u8,
+        /// Minimal required bit width.
+        needed: u8,
+    },
+    /// FloatXor bitstream truncated.
     FloatXorTruncated,
+    /// Single-value FloatXor block had length other than 8 bytes.
     FloatXorSingleLenMismatch(usize),
+    /// Decoded IEEE-754 float was not canonical (`-0.0` or NaN).
     FloatXorNotCanonical,
+    /// FloatXor control bit reused an unset XOR window.
     FloatXorUnsetWindow,
-    FloatXorWindowOverflow { lead: u8, sig_len: u8 },
-    FloatXorLenMismatch { actual: usize, expected: usize },
+    /// FloatXor XOR window exceeded 64 bits.
+    FloatXorWindowOverflow {
+        /// Leading zero count.
+        lead: u8,
+        /// Significant bit length.
+        sig_len: u8,
+    },
+    /// FloatXor block byte length did not match consumed bits.
+    FloatXorLenMismatch {
+        /// Observed byte length.
+        actual: usize,
+        /// Expected byte length.
+        expected: usize,
+    },
+    /// FloatXor final byte had non-zero padding bits.
     FloatXorPaddingBits,
+}
+
+impl From<super::for_pack::ForDecodeError> for TsDecodeError {
+    #[inline]
+    fn from(err: super::for_pack::ForDecodeError) -> Self {
+        Self::For(err)
+    }
 }
 
 impl std::fmt::Display for TsDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
+            Self::For(err) => std::fmt::Display::fmt(&err, f),
+            Self::BlockBoundsOutOfRange {
+                what,
+                block_idx,
+                start,
+                end,
+                len,
+            } => write!(
+                f,
+                "G7: {what} block {block_idx} bounds {start}..{end} out of {len}"
+            ),
             Self::Delta2LenMismatch { actual, expected } => {
                 write!(f, "G7: Delta2 block len {actual} != {expected}")
             }
@@ -170,19 +235,12 @@ impl std::fmt::Display for TsDecodeError {
     }
 }
 
-/// Decodes one [`Encoding::Delta2`](super::Encoding::Delta2) block of `m` (`1..=128`) values
-/// from `block_bytes` into `out[..m]`, verifying exact block length, canonical `width` (G7),
-/// and zero packed padding bits (G7).
-pub(crate) fn decode_delta2_block(
-    block_bytes: &[u8],
-    m: usize,
-    out: &mut [i64; DELTA2_BLOCK],
-) -> Result<(), String> {
-    decode_delta2_block_typed(block_bytes, m, out).map_err(|e| e.to_string())
-}
+impl std::error::Error for TsDecodeError {}
 
-/// Zero-allocation core of [`decode_delta2_block`] writing into `out[..m]` (`out.len() >= m`).
-pub(crate) fn decode_delta2_block_typed(
+/// Decodes one [`Encoding::Delta2`](super::Encoding::Delta2) block of `m` (`1..=128`) values
+/// from `block_bytes` into `out[..m]` (`out.len() >= m`), verifying exact block length, canonical
+/// `width` (G7), and zero packed padding bits (G7).
+pub(crate) fn decode_delta2_block(
     block_bytes: &[u8],
     m: usize,
     out: &mut [i64],
@@ -297,15 +355,18 @@ pub(super) fn block_slice<'a>(
     offsets: &ForHdr,
     bytes: &std::ops::Range<usize>,
     block_idx: usize,
-    what: &str,
-) -> Result<&'a [u8], String> {
+    what: &'static str,
+) -> Result<&'a [u8], TsDecodeError> {
     let start = offsets.get(body, block_idx, what)?;
     let end = offsets.get(body, block_idx + 1, what)?;
     if start > end || end > bytes.len() as u64 {
-        return Err(format!(
-            "G7: {what} block {block_idx} bounds {start}..{end} out of {}",
-            bytes.len()
-        ));
+        return Err(TsDecodeError::BlockBoundsOutOfRange {
+            what,
+            block_idx,
+            start,
+            end,
+            len: bytes.len(),
+        });
     }
     Ok(&body[bytes.start + start as usize..bytes.start + end as usize])
 }
@@ -517,18 +578,9 @@ pub(super) fn encode_float_xor(vals: &[F64]) -> Vec<u8> {
 }
 
 /// Decodes one [`Encoding::FloatXor`](super::Encoding::FloatXor) block of `m` (`1..=128`) values
-/// from `block_bytes` into `out[..m]`, checking every float is canonical (G12) and verifying
-/// exact block byte consumption + zero trailing padding bits (G7).
+/// from `block_bytes` into `out[..m]` (`out.len() >= m`), checking every float is canonical (G12)
+/// and verifying exact block byte consumption + zero trailing padding bits (G7).
 pub(crate) fn decode_float_xor_block(
-    block_bytes: &[u8],
-    m: usize,
-    out: &mut [F64; FLOAT_XOR_BLOCK],
-) -> Result<(), String> {
-    decode_float_xor_block_typed(block_bytes, m, out).map_err(|e| e.to_string())
-}
-
-/// Zero-allocation core of [`decode_float_xor_block`] writing into `out[..m]` (`out.len() >= m`).
-pub(crate) fn decode_float_xor_block_typed(
     block_bytes: &[u8],
     m: usize,
     out: &mut [F64],

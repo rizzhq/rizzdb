@@ -9,6 +9,7 @@
 
 use rizzdb_core::{Error, Result};
 
+use crate::CodecError;
 use crate::vfs::{Vfs, VfsFile, VfsReadFile};
 
 /// A data file's identity; the file is named `<id:020>.<ext>`. Ids are never reused, and every
@@ -135,20 +136,27 @@ pub fn encode_header(kind: FileKind, id: FileId) -> [u8; HEADER_LEN] {
     out
 }
 
-/// Checks a header against the expected kind and id; the error names the failed check.
-pub fn check_header(bytes: &[u8], kind: FileKind, id: FileId) -> std::result::Result<(), String> {
+/// Checks a header against the expected kind and id; the error names the failed check (`ADR-0124`).
+pub fn check_header(
+    bytes: &[u8],
+    kind: FileKind,
+    id: FileId,
+) -> std::result::Result<(), crate::codec::CodecError> {
+    use crate::codec::CodecError;
     if bytes.len() < HEADER_LEN {
-        return Err("header truncated".to_owned());
+        return Err(CodecError::Corrupt("header truncated"));
     }
     if bytes[..8] != kind.magic() {
-        return Err("header magic".to_owned());
+        return Err(CodecError::BadMagic {
+            what: "header magic",
+        });
     }
     let found = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
     if found != id.0 {
-        return Err(format!(
-            "header id {found} does not match the file id {}",
-            id.0
-        ));
+        return Err(CodecError::FileIdMismatch {
+            found,
+            expected: id.0,
+        });
     }
     Ok(())
 }
@@ -179,19 +187,21 @@ impl SmallFooter {
     }
 
     /// Decodes a footer, returning it with its `footer_crc`; the error names the failed check.
-    pub fn decode(bytes: &[u8]) -> std::result::Result<(SmallFooter, u32), String> {
+    pub fn decode(bytes: &[u8]) -> std::result::Result<(SmallFooter, u32), CodecError> {
         let bytes: &[u8; SMALL_FOOTER_LEN] = bytes
             .try_into()
-            .map_err(|_| "footer truncated".to_owned())?;
+            .map_err(|_| CodecError::Corrupt("footer truncated"))?;
         if bytes[24..28] != SMALL_FOOTER_MAGIC {
-            return Err("footer magic".to_owned());
+            return Err(CodecError::BadMagic {
+                what: "footer magic",
+            });
         }
         let crc = u32::from_le_bytes(bytes[28..32].try_into().expect("4 bytes"));
         if crate::crc32c(&bytes[..28]) != crc {
-            return Err("footer CRC".to_owned());
+            return Err(CodecError::CrcMismatch { what: "footer CRC" });
         }
         if bytes[20..24] != [0; 4] {
-            return Err("footer reserved bytes".to_owned());
+            return Err(CodecError::Corrupt("footer reserved bytes"));
         }
         let footer = SmallFooter {
             body_len: u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes")),
@@ -204,10 +214,10 @@ impl SmallFooter {
 
 /// The error for a referenced file that is not what its manifest recorded (the name
 /// `CheckpointCorrupted` is kept for every component file).
-pub fn corrupted(file: &str, reason: impl Into<String>) -> Error {
+pub fn corrupted(file: &str, reason: impl std::fmt::Display) -> Error {
     Error::CheckpointCorrupted {
         file: file.to_owned(),
-        reason: reason.into(),
+        reason: reason.to_string(),
     }
 }
 
@@ -655,7 +665,7 @@ mod tests {
         bytes[28..].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(
             SmallFooter::decode(&bytes),
-            Err("footer reserved bytes".to_owned())
+            Err(CodecError::Corrupt("footer reserved bytes"))
         );
     }
 }

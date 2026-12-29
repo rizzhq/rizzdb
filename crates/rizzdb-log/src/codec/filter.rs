@@ -4,7 +4,6 @@ use rizzdb_core::{
     BlobReader, Column, DataType, DecodeError, F64, Physical, TextFilter, Value, ValueRange,
 };
 
-use super::DecodeResult;
 use super::primitives::{
     Reader, TAG_BLOB_ARRAY, TAG_BLOB_BYTES, TAG_BLOB_JSON, TAG_BLOB_TEXT, get_value_or_blob,
     pass_value,
@@ -25,8 +24,8 @@ use super::primitives::{get_value, skip_row};
 pub fn get_walked_row_slots(
     r: &mut Reader<'_>,
     slots: &[usize],
-) -> DecodeResult<Vec<Option<Value>>> {
-    get_walked_row_slots_with_blobs(r, slots, None).map_err(|e| e.to_string())
+) -> std::result::Result<Vec<Option<Value>>, DecodeError> {
+    get_walked_row_slots_with_blobs(r, slots, None)
 }
 
 /// Like [`get_walked_row_slots`], resolving out-of-row blob references via `blobs` only for
@@ -50,8 +49,8 @@ pub fn get_walked_row_slots_into(
     r: &mut Reader<'_>,
     slots: &[usize],
     out: &mut Vec<Option<Value>>,
-) -> DecodeResult<()> {
-    get_walked_row_slots_into_with_blobs(r, slots, out, None).map_err(|e| e.to_string())
+) -> std::result::Result<(), DecodeError> {
+    get_walked_row_slots_into_with_blobs(r, slots, out, None)
 }
 
 /// Like [`get_walked_row_slots_into`], resolving out-of-row blob references via `blobs` only for
@@ -240,8 +239,8 @@ pub fn eval_walked_row_filters(
     r: &mut Reader<'_>,
     filters: &[(usize, RowSlotFilter<'_>, bool, &Value)],
     evals: &mut u64,
-) -> DecodeResult<bool> {
-    eval_walked_row_filters_with_blobs(r, filters, evals, None).map_err(|e| e.to_string())
+) -> std::result::Result<bool, DecodeError> {
+    eval_walked_row_filters_with_blobs(r, filters, evals, None)
 }
 
 /// Like [`eval_walked_row_filters`], resolving out-of-row blob references via `blobs` only for
@@ -437,10 +436,8 @@ pub fn append_walked_row_slots(
     wanted: &[(usize, usize)],
     cols: &mut [Column],
     missing: &mut Vec<usize>,
-) -> DecodeResult<()> {
-    append_walked_row_slots_with_blobs(r, wanted, cols, missing, None)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+) -> std::result::Result<(), DecodeError> {
+    append_walked_row_slots_with_blobs(r, wanted, cols, missing, None).map(|_| ())
 }
 
 /// Like [`append_walked_row_slots`], resolving out-of-row blob references via `blobs` only for

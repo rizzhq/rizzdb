@@ -145,8 +145,9 @@ pub(crate) fn pack_rows(rows: &[Vec<Value>], types: &[DataType]) -> Result<Resul
     let mut cols = empty_columns(types, rows.len());
     for row in rows {
         for (c, v) in cols.iter_mut().zip(row) {
-            c.try_push(v)
-                .map_err(|message| Error::InvalidQuery { message })?;
+            c.try_push(v).map_err(|e| Error::InvalidQuery {
+                message: e.to_string(),
+            })?;
         }
     }
     Ok(ResultBatch::new(cols))

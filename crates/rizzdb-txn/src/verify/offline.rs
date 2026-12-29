@@ -633,7 +633,7 @@ pub(super) fn verify_manifest_on_vfs(
             report.findings.push(VerifyFinding {
                 kind: VerifyFindingKind::ManifestCorrupted,
                 target: name,
-                detail: reason,
+                detail: reason.to_string(),
             });
         }
     }

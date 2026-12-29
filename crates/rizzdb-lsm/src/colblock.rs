@@ -744,25 +744,34 @@ impl Zone {
     }
 
     /// Decodes a zone of type `t` at `*at` (C11's form).
-    pub(crate) fn decode(bytes: &[u8], at: &mut usize, t: DataType) -> Result<Self, String> {
-        let take = |at: &mut usize, n: usize| -> Result<&[u8], String> {
-            let s = bytes
-                .get(*at..*at + n)
-                .ok_or_else(|| "C12: zone block truncated".to_owned())?;
-            *at += n;
+    pub(crate) fn decode(
+        bytes: &[u8],
+        at: &mut usize,
+        t: DataType,
+    ) -> Result<Self, ZoneDecodeError> {
+        let take = |at: &mut usize, n: usize| -> Result<&[u8], ZoneDecodeError> {
+            let end = at.checked_add(n).ok_or(ZoneDecodeError::Truncated)?;
+            let s = bytes.get(*at..end).ok_or(ZoneDecodeError::Truncated)?;
+            *at = end;
             Ok(s)
         };
         let nulls = u32::from_le_bytes(take(at, 4)?.try_into().expect("4"));
         let flags = take(at, 1)?[0];
         if flags & !(ZF_VALUES | ZF_ROUNDED | ZF_UNBOUNDED) != 0 {
-            return Err(format!("C11: zone flags {flags:#x}"));
+            return Err(ZoneDecodeError::InvalidFlags {
+                flags,
+                data_type: None,
+            });
         }
         let text = t.physical() == PhysicalType::Text;
         if (!text && flags & (ZF_ROUNDED | ZF_UNBOUNDED) != 0)
             || flags & (ZF_ROUNDED | ZF_UNBOUNDED) == (ZF_ROUNDED | ZF_UNBOUNDED)
             || (flags & ZF_VALUES == 0 && flags != 0)
         {
-            return Err(format!("C11: zone flags {flags:#x} for {t:?}"));
+            return Err(ZoneDecodeError::InvalidFlags {
+                flags,
+                data_type: Some(t),
+            });
         }
         if flags & ZF_VALUES == 0 {
             return Ok(Zone {
@@ -772,39 +781,57 @@ impl Zone {
                 rounded: false,
             });
         }
-        let value = |at: &mut usize| -> Result<ZoneValue, String> {
+        let value = |at: &mut usize| -> Result<ZoneValue, ZoneDecodeError> {
             Ok(match t.physical() {
                 PhysicalType::I16 => {
                     let i = i64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
                     let Ok(narrow) = i16::try_from(i) else {
-                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                        return Err(ZoneDecodeError::IntOutOfRange {
+                            value: i,
+                            data_type: t,
+                        });
                     };
                     if Value::try_from_physical(t, Physical::I16(narrow)).is_none() {
-                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                        return Err(ZoneDecodeError::IntOutOfRange {
+                            value: i,
+                            data_type: t,
+                        });
                     }
                     ZoneValue::Int(i)
                 }
                 PhysicalType::I32 => {
                     let i = i64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
                     let Ok(narrow) = i32::try_from(i) else {
-                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                        return Err(ZoneDecodeError::IntOutOfRange {
+                            value: i,
+                            data_type: t,
+                        });
                     };
                     if Value::try_from_physical(t, Physical::I32(narrow)).is_none() {
-                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                        return Err(ZoneDecodeError::IntOutOfRange {
+                            value: i,
+                            data_type: t,
+                        });
                     }
                     ZoneValue::Int(i)
                 }
                 PhysicalType::I64 => {
                     let i = i64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
                     if Value::try_from_physical(t, Physical::I64(i)).is_none() {
-                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                        return Err(ZoneDecodeError::IntOutOfRange {
+                            value: i,
+                            data_type: t,
+                        });
                     }
                     ZoneValue::Int(i)
                 }
                 PhysicalType::I128 => {
                     let i = i128::from_le_bytes(take(at, 16)?.try_into().expect("16"));
                     if Value::try_from_physical(t, Physical::I128(i)).is_none() {
-                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                        return Err(ZoneDecodeError::Int128OutOfRange {
+                            value: i,
+                            data_type: t,
+                        });
                     }
                     ZoneValue::Int128(i)
                 }
@@ -812,19 +839,19 @@ impl Zone {
                     let bits = u64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
                     let f = F64::new(f64::from_bits(bits));
                     if f.get().to_bits() != bits {
-                        return Err("C11: zone float not canonical".to_owned());
+                        return Err(ZoneDecodeError::NonCanonicalFloat);
                     }
                     ZoneValue::Float(f)
                 }
                 PhysicalType::Bool => match take(at, 1)?[0] {
                     0 => ZoneValue::Bool(false),
                     1 => ZoneValue::Bool(true),
-                    b => return Err(format!("C11: zone bool {b}")),
+                    b => return Err(ZoneDecodeError::InvalidBool(b)),
                 },
                 PhysicalType::Text => {
                     let len = usize::from(take(at, 1)?[0]);
                     if len > ZONE_TEXT_LEN {
-                        return Err(format!("C11: zone text length {len}"));
+                        return Err(ZoneDecodeError::TextTooLong(len));
                     }
                     ZoneValue::Bytes(take(at, len)?.into())
                 }
@@ -849,7 +876,7 @@ impl Zone {
                 _ => true,
             };
             if inverted {
-                return Err("C11: zone min above max".to_owned());
+                return Err(ZoneDecodeError::MinAboveMax);
             }
         }
         Ok(Zone {
@@ -860,6 +887,70 @@ impl Zone {
         })
     }
 }
+
+/// Zero-allocation `Copy` error returned by `Zone::decode` (`ADR-0124`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoneDecodeError {
+    /// Zone block truncated before completing the record (C12).
+    Truncated,
+    /// Invalid zone flag bits or flag combination for the column type (C11).
+    InvalidFlags {
+        /// Observed flag byte.
+        flags: u8,
+        /// Column type when the flag combination is incompatible with the type.
+        data_type: Option<DataType>,
+    },
+    /// Signed 64-bit zone bound outside the column's legal domain (C11).
+    IntOutOfRange {
+        /// Observed integer value.
+        value: i64,
+        /// Column data type.
+        data_type: DataType,
+    },
+    /// Signed 128-bit zone bound outside the column's legal domain (C11).
+    Int128OutOfRange {
+        /// Observed 128-bit integer value.
+        value: i128,
+        /// Column data type.
+        data_type: DataType,
+    },
+    /// Zone float bound is `-0.0` or non-canonical NaN (C11).
+    NonCanonicalFloat,
+    /// Zone bool byte is not `0` or `1` (C11).
+    InvalidBool(u8),
+    /// Zone text bound length exceeds [`ZONE_TEXT_LEN`] (C11).
+    TextTooLong(usize),
+    /// Zone `min` bound exceeds `max` bound (C11).
+    MinAboveMax,
+}
+
+impl std::fmt::Display for ZoneDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Truncated => f.write_str("C12: zone block truncated"),
+            Self::InvalidFlags {
+                flags,
+                data_type: None,
+            } => write!(f, "C11: zone flags {flags:#x}"),
+            Self::InvalidFlags {
+                flags,
+                data_type: Some(t),
+            } => write!(f, "C11: zone flags {flags:#x} for {t:?}"),
+            Self::IntOutOfRange { value, data_type } => {
+                write!(f, "C11: zone value {value} is not a {data_type:?}")
+            }
+            Self::Int128OutOfRange { value, data_type } => {
+                write!(f, "C11: zone value {value} is not a {data_type:?}")
+            }
+            Self::NonCanonicalFloat => f.write_str("C11: zone float not canonical"),
+            Self::InvalidBool(b) => write!(f, "C11: zone bool {b}"),
+            Self::TextTooLong(len) => write!(f, "C11: zone text length {len}"),
+            Self::MinAboveMax => f.write_str("C11: zone min above max"),
+        }
+    }
+}
+
+impl std::error::Error for ZoneDecodeError {}
 
 fn round_up(prefix: &[u8]) -> Option<Vec<u8>> {
     let i = prefix.iter().rposition(|b| *b < 0xFF)?;

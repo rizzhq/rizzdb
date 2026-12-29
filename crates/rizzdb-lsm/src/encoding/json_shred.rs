@@ -438,7 +438,7 @@ fn push_coerced_bounded(
     memo: &mut rizzdb_core::FxMap<(usize, usize), Value>,
     sink: &mut crate::decode_sink::BoundedDecodeSink,
     out: &mut Column,
-) -> Result<(), String> {
+) -> Result<(), super::error::ColumnDecodeError> {
     let key = match v {
         Value::Text(s) => Some((s.as_ptr() as usize, s.len())),
         Value::Json(j) => Some((j.as_str().as_ptr() as usize, j.as_str().len())),
@@ -473,7 +473,7 @@ fn push_extracted_bounded(
     memo: &mut rizzdb_core::FxMap<(usize, usize), Value>,
     sink: &mut crate::decode_sink::BoundedDecodeSink,
     out: &mut Column,
-) -> Result<(), String> {
+) -> Result<(), super::error::ColumnDecodeError> {
     let Value::Json(j) = v else {
         out.push(&Value::Null);
         return Ok(());
@@ -483,7 +483,8 @@ fn push_extracted_bounded(
         out.push(cached);
         return Ok(());
     }
-    let ext = json_extract_normalized_typed(j, norm, target).map_err(|e| format!("G12: {e}"))?;
+    let ext = json_extract_normalized_typed(j, norm, target)
+        .map_err(|_| super::error::ColumnDecodeError::InvalidJson)?;
     let bytes = value_heap_bytes(&ext);
     if bytes > 0 {
         sink.charge(bytes)?;

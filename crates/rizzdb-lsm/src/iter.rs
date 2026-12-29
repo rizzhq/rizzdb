@@ -726,7 +726,7 @@ impl MergeCursor {
                             .map_err(|reason| rizzdb_core::Error::StorageCorrupted {
                                 file: "row scan".to_owned(),
                                 offset: 0,
-                                reason,
+                                reason: reason.to_string(),
                             })?;
                     if let Some(RunValue::Row(row)) = val {
                         matched = Some((e.ts, row.clone()));

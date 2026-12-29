@@ -101,28 +101,44 @@ impl std::fmt::Display for LsmTreeKind {
 
 /// `tree` with a level edit applied (see [`ComponentEdit::ApplyLevelEdit`]).
 fn apply_level_edit(
+    table: TableId,
+    kind: LsmTreeKind,
     tree: &LsmTree,
     removed: &[(usize, FileId)],
     level: usize,
     added: &[RunRef],
-) -> std::result::Result<LsmTree, String> {
+) -> std::result::Result<LsmTree, super::ManifestError> {
+    use super::ManifestError as E;
     if level >= MAX_LSM_LEVELS {
-        return Err(format!(
-            "output level {level} beyond {}",
-            MAX_LSM_LEVELS - 1
-        ));
+        return Err(E::LevelEditRule {
+            table,
+            tree: kind,
+            level,
+            run_id: None,
+            reason: "output level beyond max",
+        });
     }
     let mut levels = tree.levels.clone();
     levels.resize_with(MAX_LSM_LEVELS, Vec::new);
     let mut l0_at: Option<usize> = None;
     for (l, id) in removed {
-        let runs = levels
-            .get_mut(*l)
-            .ok_or_else(|| format!("stale edit: removed level {l} beyond the tree"))?;
+        let runs = levels.get_mut(*l).ok_or(E::LevelEditRule {
+            table,
+            tree: kind,
+            level: *l,
+            run_id: Some(*id),
+            reason: "stale edit: removed level beyond the tree",
+        })?;
         let i = runs
             .iter()
             .position(|r| r.file.id == *id)
-            .ok_or_else(|| format!("stale edit: run {} is not in level {l}", id.0))?;
+            .ok_or(E::LevelEditRule {
+                table,
+                tree: kind,
+                level: *l,
+                run_id: Some(*id),
+                reason: "stale edit: run is not in level",
+            })?;
         runs.remove(i);
         if *l == 0 {
             l0_at = Some(l0_at.map_or(i, |a| a.min(i)));
@@ -190,30 +206,42 @@ impl ComponentEdit {
         &self,
         table: TableId,
         current: Option<&TableComponent>,
-    ) -> std::result::Result<TableComponent, String> {
+    ) -> std::result::Result<TableComponent, super::ManifestError> {
+        use super::ManifestError as E;
         let next = match self {
             ComponentEdit::Replace(c) => {
                 let current_is_lsm = current.map(|cur| matches!(cur, TableComponent::Lsm(_)));
                 let new_is_lsm = matches!(c, TableComponent::Lsm(_));
                 if !is_valid_replace_transition(table, c.table(), current_is_lsm, new_is_lsm) {
                     if c.table() != table {
-                        return Err(format!(
-                            "Replace of table {table} names table {}",
-                            c.table()
-                        ));
+                        return Err(E::ComponentEditRule {
+                            table,
+                            subject: Some(u64::from(c.table().get())),
+                            reason: "Replace names another table",
+                        });
                     }
                     if current_is_lsm == Some(true) {
-                        return Err(format!("Replace of LSM table {table}"));
+                        return Err(E::ComponentEditRule {
+                            table,
+                            subject: None,
+                            reason: "Replace of LSM table",
+                        });
                     }
-                    return Err(format!(
-                        "Replace of table {table} with an LSM entry over an existing entry"
-                    ));
+                    return Err(E::ComponentEditRule {
+                        table,
+                        subject: None,
+                        reason: "Replace with an LSM entry over an existing entry",
+                    });
                 }
                 c.clone()
             }
             ComponentEdit::RaiseReplayFrom { ts, next_sequence } => {
                 let mut c = current
-                    .ok_or_else(|| format!("RaiseReplayFrom of table {table} without an entry"))?
+                    .ok_or(E::ComponentEditRule {
+                        table,
+                        subject: None,
+                        reason: "RaiseReplayFrom without an entry",
+                    })?
                     .clone();
                 let (replay_from, seq) = match &mut c {
                     TableComponent::FullState(e) => (&mut e.replay_from, &mut e.next_sequence),
@@ -232,11 +260,19 @@ impl ComponentEdit {
             } => {
                 let mut e = match current {
                     None => {
-                        return Err(format!("AddL0Runs of table {table} without an entry"));
+                        return Err(E::ComponentEditRule {
+                            table,
+                            subject: None,
+                            reason: "AddL0Runs without an entry",
+                        });
                     }
                     Some(TableComponent::Lsm(e)) => e.clone(),
                     Some(TableComponent::FullState(_)) => {
-                        return Err(format!("AddL0Runs to full-state table {table}"));
+                        return Err(E::ComponentEditRule {
+                            table,
+                            subject: None,
+                            reason: "AddL0Runs to full-state table",
+                        });
                     }
                 };
                 let named: rizzdb_core::FxSet<FileId> = e.runs().map(|r| r.file.id).collect();
@@ -252,22 +288,32 @@ impl ComponentEdit {
                 // The runs hold exactly the records in `(old replay_from, ts]` (review of item
                 // 1): anything else would be replayed twice or lost.
                 if *ts < old && !runs.is_empty() {
-                    return Err(format!(
-                        "AddL0Runs of table {table} at {ts} below its replay_from {old}"
-                    ));
+                    return Err(E::AddL0RunsTsRule {
+                        table,
+                        run_id: None,
+                        found: *ts,
+                        bound: old,
+                        kind: 0,
+                    });
                 }
                 for (_, run) in &runs {
                     if run.max_ts > *ts {
-                        return Err(format!(
-                            "AddL0Runs of table {table}: run {} max_ts {} above {ts}",
-                            run.file.id.0, run.max_ts
-                        ));
+                        return Err(E::AddL0RunsTsRule {
+                            table,
+                            run_id: Some(run.file.id),
+                            found: run.max_ts,
+                            bound: *ts,
+                            kind: 1,
+                        });
                     }
                     if run.min_ts <= old {
-                        return Err(format!(
-                            "AddL0Runs of table {table}: run {} min_ts {} not above replay_from {old}",
-                            run.file.id.0, run.min_ts
-                        ));
+                        return Err(E::AddL0RunsTsRule {
+                            table,
+                            run_id: Some(run.file.id),
+                            found: run.min_ts,
+                            bound: old,
+                            kind: 2,
+                        });
                     }
                 }
                 if *ts >= old {
@@ -275,9 +321,14 @@ impl ComponentEdit {
                 }
                 // Oldest first: each run goes in front of the newer ones before it.
                 for (kind, run) in &runs {
-                    let tree = e
-                        .tree_mut(*kind)
-                        .ok_or_else(|| format!("AddL0Runs of table {table}: no {kind:?} tree"))?;
+                    let tree = e.tree_mut(*kind).ok_or(E::ComponentEditRule {
+                        table,
+                        subject: match *kind {
+                            LsmTreeKind::Rows => None,
+                            LsmTreeKind::Index(id) => Some(u64::from(id.get())),
+                        },
+                        reason: "AddL0Runs missing target tree",
+                    })?;
                     if tree.levels.is_empty() {
                         tree.levels.push(Vec::new());
                     }
@@ -294,23 +345,27 @@ impl ComponentEdit {
                 let mut e = match current {
                     Some(TableComponent::Lsm(e)) => e.clone(),
                     _ => {
-                        return Err(format!(
-                            "backfill install of table {table} without an LSM entry"
-                        ));
+                        return Err(E::ComponentEditRule {
+                            table,
+                            subject: Some(u64::from(index.get())),
+                            reason: "backfill install without an LSM entry",
+                        });
                     }
                 };
-                let entry = e
-                    .indexes
-                    .iter_mut()
-                    .find(|i| i.index == *index)
-                    .ok_or_else(|| {
-                        format!("backfill install of table {table}: no index {index} tree")
-                    })?;
+                let entry = e.indexes.iter_mut().find(|i| i.index == *index).ok_or(
+                    E::ComponentEditRule {
+                        table,
+                        subject: Some(u64::from(index.get())),
+                        reason: "backfill install missing index tree",
+                    },
+                )?;
                 entry.tree.levels.resize_with(MAX_LSM_LEVELS, Vec::new);
                 if !entry.tree.levels[MAX_LSM_LEVELS - 1].is_empty() {
-                    return Err(format!(
-                        "backfill install of table {table} index {index}: the last level is not empty"
-                    ));
+                    return Err(E::ComponentEditRule {
+                        table,
+                        subject: Some(u64::from(index.get())),
+                        reason: "backfill install: the last level is not empty",
+                    });
                 }
                 entry.tree.levels[MAX_LSM_LEVELS - 1] = runs.clone();
                 let depth = entry
@@ -332,15 +387,24 @@ impl ComponentEdit {
                 let mut e = match current {
                     Some(TableComponent::Lsm(e)) => e.clone(),
                     Some(TableComponent::FullState(_)) => {
-                        return Err(format!("level edit of full-state table {table}"));
+                        return Err(E::ComponentEditRule {
+                            table,
+                            subject: None,
+                            reason: "level edit of full-state table",
+                        });
                     }
-                    None => return Err(format!("level edit of table {table} without an entry")),
+                    None => {
+                        return Err(E::ComponentEditRule {
+                            table,
+                            subject: None,
+                            reason: "level edit without an entry",
+                        });
+                    }
                 };
                 let t = e
                     .tree_mut(*tree)
-                    .ok_or_else(|| format!("level edit of table {table}: no {tree:?} tree"))?;
-                *t = apply_level_edit(t, removed, *level, added)
-                    .map_err(|r| format!("table {table} {tree:?} tree: {r}"))?;
+                    .ok_or(E::LevelEditMissingTree { table, tree: *tree })?;
+                *t = apply_level_edit(table, *tree, t, removed, *level, added)?;
                 TableComponent::Lsm(e)
             }
         };

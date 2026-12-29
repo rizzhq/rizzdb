@@ -296,8 +296,9 @@ impl SelectPlan {
                                     *dt,
                                 )?)
                             };
-                            c.try_push(&coerced)
-                                .map_err(|message| Error::InvalidQuery { message })?;
+                            c.try_push(&coerced).map_err(|e| Error::InvalidQuery {
+                                message: e.to_string(),
+                            })?;
                         }
                         emitted += 1;
                     }

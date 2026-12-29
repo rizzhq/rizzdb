@@ -173,13 +173,13 @@ pub fn decode_tagged_value_chunk_seed(data: &[u8]) -> std::result::Result<Encodi
     let spec = spec_from_code(data[2]);
     let puts = u16::from_le_bytes([data[3], data[4]]) as u32;
     let raw: Arc<[u8]> = Arc::from(&data[5..]);
-    let full = ValueChunk::full(Arc::clone(&raw), spec, puts)?;
-    let col = full.decode_all_column()?;
+    let full = ValueChunk::full(Arc::clone(&raw), spec, puts).map_err(|e| e.to_string())?;
+    let col = full.decode_all_column().map_err(|e| e.to_string())?;
     if col.len() != puts as usize {
         return Err(format!("decoded {} rows, expected {puts}", col.len()));
     }
     exercise_decoded_value_chunk(&full);
-    let structural = ValueChunk::structural(raw, spec, puts)?;
+    let structural = ValueChunk::structural(raw, spec, puts).map_err(|e| e.to_string())?;
     exercise_decoded_value_chunk(&structural);
     Ok(full.encoding())
 }

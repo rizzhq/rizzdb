@@ -60,39 +60,48 @@ pub fn encode_system_body(
 /// # Errors
 ///
 /// The violated rule.
-pub fn decode_system_body(body: &[u8], count: u64) -> std::result::Result<SystemFile, String> {
+pub fn decode_system_body(
+    body: &[u8],
+    count: u64,
+) -> std::result::Result<SystemFile, crate::ReplayValidationError> {
+    use crate::ReplayValidationError as E;
     let mut r = Reader::new(body);
     let replay_from = Timestamp::new(r.u64()?);
     let next_txn_id = TxnId::new(r.u64()?);
     // Each record takes at least its 4-byte length: reject an impossible count before looping.
     if count > (r.remaining() / 4) as u64 {
-        return Err(format!(
-            "{count} records do not fit in {} bytes",
-            r.remaining()
-        ));
+        return Err(E::SystemRecordCountOverflow {
+            count,
+            remaining: r.remaining(),
+        });
     }
     let mut history = CatalogHistory::default();
     for i in 0..count {
         let len = r.u32()? as usize;
         let payload = r.bytes(len)?;
-        let record = match decode_record(payload).map_err(|e| format!("record {i}: {e}"))? {
+        let record = match decode_record(payload).map_err(|e| E::SystemRecord {
+            index: i,
+            detail: e.to_string(),
+        })? {
             Record::Catalog(c) => c,
             Record::Commit(c) => {
-                return Err(format!(
-                    "record {i}: a commit record at commit_ts {}",
-                    c.commit_ts
-                ));
+                return Err(E::SystemCommitRecord {
+                    index: i,
+                    commit_ts: c.commit_ts,
+                });
             }
         };
         if record.commit_ts > replay_from {
-            return Err(format!(
-                "record {i}: commit_ts {} after replay_from {replay_from}",
-                record.commit_ts
-            ));
+            return Err(E::SystemRecordAfterReplayFrom {
+                index: i,
+                commit_ts: record.commit_ts,
+                replay_from,
+            });
         }
-        history
-            .push(&record)
-            .map_err(|e| format!("record {i}: {e}"))?;
+        history.push(&record).map_err(|e| E::SystemRecord {
+            index: i,
+            detail: e.to_string(),
+        })?;
     }
     r.finish()?;
     Ok(SystemFile {
@@ -183,7 +192,7 @@ impl TableFileHeader {
         w.u64(self.next_sequence);
     }
 
-    fn decode(r: &mut Reader<'_>) -> std::result::Result<Self, String> {
+    fn decode(r: &mut Reader<'_>) -> std::result::Result<Self, crate::CodecError> {
         Ok(Self {
             table: TableId::new(r.u32()?),
             created_at: Timestamp::new(r.u64()?),
@@ -200,21 +209,24 @@ impl TableFileHeader {
         last: Option<RowId>,
         row_id: RowId,
         ts: Timestamp,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), crate::ReplayValidationError> {
+        use crate::ReplayValidationError as E;
         if last.is_some_and(|l| l >= row_id) {
-            return Err(format!("{row_id:?} does not follow {last:?}"));
+            return Err(E::UnsortedComponentRow { row_id, prev: last });
         }
         if row_id.sequence >= self.next_sequence {
-            return Err(format!(
-                "{row_id:?}: sequence not below next_sequence {}",
-                self.next_sequence
-            ));
+            return Err(E::RowSequenceOutOfBounds {
+                row_id,
+                next_sequence: self.next_sequence,
+            });
         }
         if ts <= self.created_at || ts > self.written_at {
-            return Err(format!(
-                "{row_id:?}: commit_ts {ts} outside the table's lifetime ({}, {}]",
-                self.created_at, self.written_at
-            ));
+            return Err(E::RowTimestampOutOfLifetime {
+                row_id,
+                ts,
+                created_at: self.created_at,
+                written_at: self.written_at,
+            });
         }
         Ok(())
     }
@@ -594,7 +606,7 @@ impl TableFileReader {
                 let id = get_row_id(&mut r)?;
                 let ts = Timestamp::new(r.u64()?);
                 let row = get_row(&mut r)?;
-                Ok::<_, String>((id, ts, row))
+                Ok::<_, crate::CodecError>((id, ts, row))
             })();
             let consumed = self.buf.len() - self.pos - r.remaining();
             match decoded {

@@ -89,7 +89,6 @@ impl RunHandle {
         let m = &dir[g];
         let n = m.entries as usize;
         let offset = index.entry(g).offset;
-        let corrupt = |r: String| self.corrupt_at(offset, r);
         let seqs = self.chunk_as_with(g, ChunkId::Sequences, false, index, dir)?;
         let tss = self.chunk_as_with(g, ChunkId::Timestamps, false, index, dir)?;
         let kinds = if m.clean {
@@ -98,7 +97,11 @@ impl RunHandle {
             Some(self.chunk_as_with(g, ChunkId::Kinds, false, index, dir)?)
         };
         let mut keys = Vec::with_capacity((8 * n).min(1 << 20));
-        for s in seqs.keys().to_vec().map_err(corrupt)? {
+        for s in seqs
+            .keys()
+            .to_vec()
+            .map_err(|r| self.corrupt_at(offset, r))?
+        {
             keys.extend_from_slice(&row_key(s));
         }
         let slots = (0..m.slots)
@@ -123,7 +126,7 @@ impl RunHandle {
             (block.key(0), block.ts(0)),
             (block.key(last), block.ts(last)),
         )
-        .map_err(|r| corrupt(r.into()))?;
+        .map_err(|r| self.corrupt_at(offset, r))?;
         Ok(block)
     }
 
@@ -348,7 +351,7 @@ impl RunHandle {
         }
         let bytes = self.file_read_at(start, span)?;
         if bytes.len() != span {
-            return Err(self.corrupt_at(offset, "G1: chunks truncated".into()));
+            return Err(self.corrupt_at(offset, "G1: chunks truncated"));
         }
         missed
             .into_iter()
@@ -464,10 +467,9 @@ impl RunHandle {
         let span = usize::try_from(end - start).unwrap_or(usize::MAX);
         let bytes = self.file_read_at(start, span)?;
         if bytes.len() != span {
-            return Err(self.corrupt_at(
-                index.entry(first_g).offset,
-                "G1: cluster chunks truncated".into(),
-            ));
+            return Err(
+                self.corrupt_at(index.entry(first_g).offset, "G1: cluster chunks truncated")
+            );
         }
         Ok(missed[..take_len]
             .iter()
@@ -598,7 +600,7 @@ impl RunHandle {
         let offset = index.entry(g).offset;
         let corrupt = |r: String| self.corrupt_at(offset, format!("{r} (chunk {c:?})"));
         let (Some(m), BlockFormat::Columns(_)) = (dir.get(g), &self.format) else {
-            return Err(self.corrupt_at(offset, "a chunk of a run without groups".into()));
+            return Err(self.corrupt_at(offset, "a chunk of a run without groups"));
         };
         let range = m.chunk_range(c);
         if range.is_empty() {
@@ -764,7 +766,7 @@ impl RunHandle {
                 };
                 let want = (span.end - span.start) as usize;
                 if bytes.len() != want {
-                    batch_err = Some(self.corrupt_at(offset, "G1: chunks truncated".into()));
+                    batch_err = Some(self.corrupt_at(offset, "G1: chunks truncated"));
                     return std::ops::ControlFlow::Break(());
                 }
                 for (i, r) in &span.items {
@@ -917,7 +919,7 @@ impl RunHandle {
         let want = (span.end - span.start) as usize;
         if bytes.len() != want {
             let g = span.items[0].0.0;
-            return Err(self.corrupt_at(index.entry(g).offset, "G1: chunks truncated".into()));
+            return Err(self.corrupt_at(index.entry(g).offset, "G1: chunks truncated"));
         }
         for ((g, c), r) in &span.items {
             let own: Arc<[u8]> =
@@ -1074,12 +1076,11 @@ impl RunHandle {
         dir: &GroupDir,
     ) -> Result<CheckedChunk> {
         let offset = index.entry(g).offset;
-        let corrupt = |r: String| self.corrupt_at(offset, format!("{r} (chunk {c:?})"));
         let (Some(m), BlockFormat::Columns(specs)) = (dir.get(g), &self.format) else {
-            return Err(self.corrupt_at(offset, "a chunk of a run without groups".into()));
+            return Err(self.corrupt_at(offset, "a chunk of a run without groups"));
         };
         if bytes.len() != m.chunk_range(c).len() {
-            return Err(corrupt("G1: chunk truncated".into()));
+            return Err(self.corrupt_at(offset, format!("G1: chunk truncated (chunk {c:?})")));
         }
         let full = mode != ChunkMode::Scan;
         let n = m.entries as usize;
@@ -1092,12 +1093,15 @@ impl RunHandle {
         };
         Ok(match c {
             ChunkId::Sequences => {
-                let k = keys(bytes).map_err(corrupt)?;
-                check_sequences(&k, m).map_err(corrupt)?;
+                let k = keys(bytes)
+                    .map_err(|r| self.corrupt_at(offset, format!("{r} (chunk {c:?})")))?;
+                check_sequences(&k, m)
+                    .map_err(|r| self.corrupt_at(offset, format!("{r} (chunk {c:?})")))?;
                 CheckedChunk::Keys(k)
             }
             ChunkId::Timestamps => {
-                let k = keys(bytes).map_err(corrupt)?;
+                let k = keys(bytes)
+                    .map_err(|r| self.corrupt_at(offset, format!("{r} (chunk {c:?})")))?;
                 // Within a sequence's entries the timestamps descend: they need the sequences.
                 let seqs = if m.distinct < m.entries {
                     Some(match mode {
@@ -1128,32 +1132,42 @@ impl RunHandle {
                     None
                 };
                 check_timestamps(&k, seqs.as_deref().map(CheckedChunk::keys), m)
-                    .map_err(corrupt)?;
+                    .map_err(|r| self.corrupt_at(offset, format!("{r} (chunk {c:?})")))?;
                 // G4 with the index: across a continuation the first is below the previous
                 // group's last; the last is the index entry's.
-                if m.continues && k.get(0).map_err(corrupt)? >= index.entry(g - 1).last_ts.get() {
-                    return Err(corrupt(
-                        "G4: a continuation's timestamp does not descend".into(),
+                if m.continues
+                    && k.get(0)
+                        .map_err(|r| self.corrupt_at(offset, format!("{r} (chunk {c:?})")))?
+                        >= index.entry(g - 1).last_ts.get()
+                {
+                    return Err(self.corrupt_at(
+                        offset,
+                        format!("G4: a continuation's timestamp does not descend (chunk {c:?})"),
                     ));
                 }
-                let last = k.get(n - 1).map_err(corrupt)?;
+                let last = k
+                    .get(n - 1)
+                    .map_err(|r| self.corrupt_at(offset, format!("{r} (chunk {c:?})")))?;
                 if last != index.entry(g).last_ts.get() {
-                    return Err(corrupt(
-                        "G4: the last timestamp differs from the index".into(),
+                    return Err(self.corrupt_at(
+                        offset,
+                        format!("G4: the last timestamp differs from the index (chunk {c:?})"),
                     ));
                 }
                 CheckedChunk::Keys(k)
             }
             ChunkId::Kinds => CheckedChunk::Kinds(
-                PutBits::structural(bytes, n, m.puts as usize).map_err(corrupt)?,
+                PutBits::structural(bytes, n, m.puts as usize)
+                    .map_err(|r| self.corrupt_at(offset, format!("{r} (chunk {c:?})")))?,
             ),
             ChunkId::Slot(slot) => {
                 let spec = specs[usize::from(slot)];
                 let mut v = if full {
                     ValueChunk::full_zoned(bytes, spec, m.puts, m.zone(specs, usize::from(slot)))
-                        .map_err(corrupt)?
+                        .map_err(|r| self.corrupt_at(offset, format!("{r} (chunk {c:?})")))?
                 } else {
-                    ValueChunk::structural(bytes, spec, m.puts).map_err(corrupt)?
+                    ValueChunk::structural(bytes, spec, m.puts)
+                        .map_err(|r| self.corrupt_at(offset, format!("{r} (chunk {c:?})")))?
                 };
                 if v.encoding() == crate::encoding::Encoding::BlobMixed
                     && let Some(reader) = &self.blobs
@@ -1171,16 +1185,11 @@ impl RunHandle {
         let index = self.load_index()?;
         let dir = self.load_dir_as(true)?;
         let e = index.entry(i);
-        let corrupt = |reason: String| Error::StorageCorrupted {
-            file: self.name.clone(),
-            offset: e.offset,
-            reason,
-        };
         let Some(meta) = dir.get(i) else {
-            return Err(corrupt("read_raw of an entries run".into()));
+            return Err(self.corrupt_at(e.offset, "read_raw of an entries run"));
         };
         let bytes = self.read_block_bytes_with(i, &index, Some(&dir))?;
-        RawGroup::new(bytes.into(), meta.clone()).map_err(corrupt)
+        RawGroup::new(bytes.into(), meta.clone()).map_err(|r| self.corrupt_at(e.offset, r))
     }
 
     /// Checks a group's keys against the run (G3 and G4 with the index): the last entry is the
@@ -1276,7 +1285,7 @@ impl RunHandle {
 
     /// `StorageCorrupted` naming this run and data block `i`'s offset (a decode failure).
     /// Peeks cached/pinned index without disk I/O (falls back to offset `0` if evicted).
-    pub fn corrupt_block(&self, i: usize, reason: String) -> Error {
+    pub fn corrupt_block(&self, i: usize, reason: impl std::fmt::Display) -> Error {
         let offset = self
             .peek_index()
             .filter(|idx| i < idx.count)
@@ -1284,7 +1293,7 @@ impl RunHandle {
         Error::StorageCorrupted {
             file: self.name.clone(),
             offset,
-            reason,
+            reason: reason.to_string(),
         }
     }
 
@@ -1323,14 +1332,14 @@ impl RunHandle {
                 }
                 let want = r.len();
                 if self.file_read_into(dir.chunk_at(index, i, c), &mut bytes[r])? != want {
-                    return Err(self.corrupt_at(e.offset, "block truncated".into()));
+                    return Err(self.corrupt_at(e.offset, "block truncated"));
                 }
             }
             return Ok(bytes);
         }
         let n = self.file_read_into(e.offset, &mut bytes)?;
         if n != bytes.len() {
-            return Err(self.corrupt_at(e.offset, "block truncated".into()));
+            return Err(self.corrupt_at(e.offset, "block truncated"));
         }
         Ok(bytes)
     }
@@ -1431,7 +1440,7 @@ impl RunHandle {
             buf.resize(span, 0);
         }
         if self.file_read_into(start, &mut buf[..span])? != span {
-            return Err(self.corrupt_at(start, "block truncated".into()));
+            return Err(self.corrupt_at(start, "block truncated"));
         }
         Ok(ranges)
     }
@@ -1478,11 +1487,12 @@ impl RunHandle {
         debug_assert!(self.tree == Tree::Rows && !self.grouped());
         let index = self.load_index()?;
         let offset = index.entry(i).offset;
-        let corrupt = |reason: String| self.corrupt_at(offset, reason);
         if self.entries_format == super::super::ENTRIES_COMPRESSED_FORMAT {
-            out.decode_into_v3(bytes).map_err(corrupt)?;
+            out.decode_into_v3(bytes)
+                .map_err(|r| self.corrupt_at(offset, r))?;
         } else {
-            out.decode_into(bytes).map_err(corrupt)?;
+            out.decode_into(bytes)
+                .map_err(|r| self.corrupt_at(offset, r))?;
         }
         let last = out.len() - 1;
         let first_key = crate::key::row_key(out.seqs[0]);
@@ -1493,10 +1503,10 @@ impl RunHandle {
             (&first_key, out.ts(0)),
             (&last_key, out.ts(last)),
         )
-        .map_err(|r| corrupt(r.into()))?;
+        .map_err(|r| self.corrupt_at(offset, r))?;
         for j in 0..out.len() {
             self.check_ts_range(out.ts(j))
-                .map_err(|r| corrupt(r.into()))?;
+                .map_err(|r| self.corrupt_at(offset, r))?;
         }
         Ok(())
     }
@@ -1538,7 +1548,6 @@ impl RunHandle {
         index: &Index,
         offset: u64,
     ) -> Result<Block> {
-        let corrupt = |reason: String| self.corrupt_at(offset, reason);
         if !matches!(
             (&self.format, self.tree),
             (BlockFormat::Columns(_), Tree::Rows)
@@ -1559,10 +1568,10 @@ impl RunHandle {
             (block.key(0), block.ts(0)),
             (block.key(last), block.ts(last)),
         )
-        .map_err(|r| corrupt(r.into()))?;
+        .map_err(|r| self.corrupt_at(offset, r))?;
         for j in 0..block.len() {
             self.check_ts_range(block.ts(j))
-                .map_err(|r| corrupt(r.into()))?;
+                .map_err(|r| self.corrupt_at(offset, r))?;
         }
         Ok(block)
     }
@@ -1576,26 +1585,28 @@ impl RunHandle {
         dir: Option<&GroupDir>,
     ) -> Result<Block> {
         let offset = index.entry(i).offset;
-        let corrupt = |reason: String| self.corrupt_at(offset, reason);
         let block = match (&self.format, self.tree) {
             (BlockFormat::Columns(specs), Tree::Rows) => {
                 let meta = dir
                     .and_then(|d| d.get(i))
-                    .ok_or_else(|| corrupt("a group beyond the directory".into()))?;
-                Block::decode_group(Arc::<[u8]>::from(bytes), specs, meta).map_err(corrupt)?
+                    .ok_or_else(|| self.corrupt_at(offset, "a group beyond the directory"))?;
+                Block::decode_group(Arc::<[u8]>::from(bytes), specs, meta)
+                    .map_err(|r| self.decode_err_at(offset, r))?
             }
             _ => match self.entries_format {
-                super::super::ENTRIES_DELTA_FORMAT => {
-                    Block::decode_v4_slice(bytes, self.tree).map_err(corrupt)?
-                }
+                super::super::ENTRIES_DELTA_FORMAT => Block::decode_v4_slice(bytes, self.tree)
+                    .map_err(|r| self.corrupt_at(offset, r))?,
                 super::super::ENTRIES_COMPRESSED_FORMAT => {
-                    Block::decode_v3_slice(bytes, self.tree, eager).map_err(corrupt)?
+                    Block::decode_v3_slice(bytes, self.tree, eager)
+                        .map_err(|r| self.corrupt_at(offset, r))?
                 }
                 _ => {
                     if eager {
-                        Block::decode_eager(bytes.to_vec(), self.tree).map_err(corrupt)?
+                        Block::decode_eager(bytes.to_vec(), self.tree)
+                            .map_err(|r| self.corrupt_at(offset, r))?
                     } else {
-                        Block::decode_owned(bytes.to_vec(), self.tree).map_err(corrupt)?
+                        Block::decode_owned(bytes.to_vec(), self.tree)
+                            .map_err(|r| self.corrupt_at(offset, r))?
                     }
                 }
             },
@@ -1612,30 +1623,33 @@ impl RunHandle {
         dir: Option<&GroupDir>,
     ) -> Result<Block> {
         let offset = index.entry(i).offset;
-        let corrupt = |reason: String| self.corrupt_at(offset, reason);
         let block = match (&self.format, self.tree) {
             (BlockFormat::Columns(specs), Tree::Rows) => {
                 let meta = dir
                     .and_then(|d| d.get(i))
-                    .ok_or_else(|| corrupt("a group beyond the directory".into()))?;
-                Block::decode_group(bytes.into(), specs, meta).map_err(corrupt)?
+                    .ok_or_else(|| self.corrupt_at(offset, "a group beyond the directory"))?;
+                Block::decode_group(bytes.into(), specs, meta)
+                    .map_err(|r| self.decode_err_at(offset, r))?
             }
             _ => match self.entries_format {
-                super::super::ENTRIES_DELTA_FORMAT => {
-                    Block::decode_v4_owned(bytes, self.tree).map_err(corrupt)?
-                }
+                super::super::ENTRIES_DELTA_FORMAT => Block::decode_v4_owned(bytes, self.tree)
+                    .map_err(|r| self.corrupt_at(offset, r))?,
                 super::super::ENTRIES_COMPRESSED_FORMAT => {
                     if eager {
-                        Block::decode_v3_eager(bytes, self.tree).map_err(corrupt)?
+                        Block::decode_v3_eager(bytes, self.tree)
+                            .map_err(|r| self.corrupt_at(offset, r))?
                     } else {
-                        Block::decode_v3_owned(bytes, self.tree).map_err(corrupt)?
+                        Block::decode_v3_owned(bytes, self.tree)
+                            .map_err(|r| self.corrupt_at(offset, r))?
                     }
                 }
                 _ => {
                     if eager {
-                        Block::decode_eager(bytes, self.tree).map_err(corrupt)?
+                        Block::decode_eager(bytes, self.tree)
+                            .map_err(|r| self.corrupt_at(offset, r))?
                     } else {
-                        Block::decode_owned(bytes, self.tree).map_err(corrupt)?
+                        Block::decode_owned(bytes, self.tree)
+                            .map_err(|r| self.corrupt_at(offset, r))?
                     }
                 }
             },

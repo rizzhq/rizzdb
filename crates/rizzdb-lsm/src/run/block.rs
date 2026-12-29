@@ -7,8 +7,8 @@ use rizzdb_core::{Column, Physical, Row, Timestamp, Value};
 use rizzdb_log::codec::{Reader, skip_row_framing};
 
 use super::{
-    BLOCK_LZ4_FLAG, MAX_BLOCK_ENTRIES, RESTART_INTERVAL, RunValue, TRAILER_LEN, Tree,
-    count_row_materialized, decode_value, get_bytes, get_varint_u32, get_varint_u64, u32_at,
+    BLOCK_LZ4_FLAG, BlockDecodeError, MAX_BLOCK_ENTRIES, RESTART_INTERVAL, RunValue, TRAILER_LEN,
+    Tree, count_row_materialized, decode_value, get_bytes, get_varint_u32, get_varint_u64, u32_at,
     u64_at, zigzag_decode_u64,
 };
 use crate::colblock::ColumnSpec;
@@ -29,7 +29,7 @@ pub struct Block {
 }
 
 /// One lazily decoded put value of an entries-format block: the decode's result, kept.
-type LazyCell = std::sync::OnceLock<std::result::Result<Option<RunValue>, String>>;
+type LazyCell = std::sync::OnceLock<std::result::Result<Option<RunValue>, BlockDecodeError>>;
 
 /// The values of a block: validated in place on the kept raw bytes with one offset array per
 /// entry (`RawKeys` for key/index trees, `LazyEntries` for row trees), eagerly decoded rows
@@ -126,7 +126,7 @@ impl Block {
     /// # Errors
     ///
     /// As [`Block::decode_owned`].
-    pub fn decode(bytes: &[u8], tree: Tree) -> std::result::Result<Self, String> {
+    pub fn decode(bytes: &[u8], tree: Tree) -> std::result::Result<Self, BlockDecodeError> {
         Self::decode_owned(bytes.to_vec(), tree)
     }
 
@@ -137,7 +137,7 @@ impl Block {
     /// # Errors
     ///
     /// As [`Block::decode_owned`]; a value's own check (UTF-8, JSON) as well.
-    pub fn decode_eager(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
+    pub fn decode_eager(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, BlockDecodeError> {
         Self::decode_mode(bytes, tree, true)
     }
 
@@ -151,7 +151,7 @@ impl Block {
     /// # Errors
     ///
     /// The rule that failed.
-    pub fn decode_owned(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
+    pub fn decode_owned(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, BlockDecodeError> {
         Self::decode_mode(bytes, tree, false)
     }
 
@@ -161,7 +161,10 @@ impl Block {
     /// # Errors
     ///
     /// The rule that failed (CRC, truncation, LZ4 framing, prefix/varint framing, ordering).
-    pub fn decode_v3_owned(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
+    pub fn decode_v3_owned(
+        bytes: Vec<u8>,
+        tree: Tree,
+    ) -> std::result::Result<Self, BlockDecodeError> {
         Self::decode_v3_mode(&bytes, tree, false)
     }
 
@@ -175,7 +178,7 @@ impl Block {
         bytes: &[u8],
         tree: Tree,
         eager: bool,
-    ) -> std::result::Result<Self, String> {
+    ) -> std::result::Result<Self, BlockDecodeError> {
         Self::decode_v3_mode(bytes, tree, eager)
     }
 
@@ -185,7 +188,10 @@ impl Block {
     /// # Errors
     ///
     /// As [`Block::decode_v3_owned`], plus full row decoding checks.
-    pub fn decode_v3_eager(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
+    pub fn decode_v3_eager(
+        bytes: Vec<u8>,
+        tree: Tree,
+    ) -> std::result::Result<Self, BlockDecodeError> {
         Self::decode_v3_mode(&bytes, tree, true)
     }
 
@@ -195,7 +201,10 @@ impl Block {
     /// # Errors
     ///
     /// The rule that failed (CRC, truncation, LZ4 framing, delta/prefix framing, ordering).
-    pub fn decode_v4_owned(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
+    pub fn decode_v4_owned(
+        bytes: Vec<u8>,
+        tree: Tree,
+    ) -> std::result::Result<Self, BlockDecodeError> {
         Self::decode_v4_slice(&bytes, tree)
     }
 
@@ -205,9 +214,14 @@ impl Block {
     /// # Errors
     ///
     /// As [`Block::decode_v4_owned`].
-    pub fn decode_v4_slice(bytes: &[u8], tree: Tree) -> std::result::Result<Self, String> {
+    pub fn decode_v4_slice(
+        bytes: &[u8],
+        tree: Tree,
+    ) -> std::result::Result<Self, BlockDecodeError> {
         if !tree.is_key_form() {
-            return Err("format 4 is only valid for key and ordered-index trees".to_owned());
+            return Err(BlockDecodeError::Static(
+                "format 4 is only valid for key and ordered-index trees",
+            ));
         }
         let disk_len = bytes.len();
         let mut lz4_buf = Vec::new();
@@ -231,17 +245,17 @@ impl Block {
             let shared = get_varint_u32(src, &mut pos)? as usize;
             let unshared = get_varint_u32(src, &mut pos)? as usize;
             if shared > prev_prefix.len() {
-                return Err(format!(
-                    "shared prefix {shared} exceeds previous length {}",
-                    prev_prefix.len()
-                ));
+                return Err(BlockDecodeError::SharedPrefixExceedsPrev {
+                    shared,
+                    prev: prev_prefix.len(),
+                });
             }
             let end = pos
                 .checked_add(unshared)
-                .ok_or_else(|| "key suffix length overflow".to_owned())?;
+                .ok_or(BlockDecodeError::Static("key suffix length overflow"))?;
             let suffix = src
                 .get(pos..end)
-                .ok_or_else(|| "key suffix truncated".to_owned())?;
+                .ok_or(BlockDecodeError::Static("key suffix truncated"))?;
             pos = end;
             cur_prefix.clear();
             cur_prefix.extend_from_slice(&prev_prefix[..shared]);
@@ -271,12 +285,12 @@ impl Block {
                     (&cur_full_key, t),
                 ) != Ordering::Less
             {
-                return Err("block entries out of order".to_owned());
+                return Err(BlockDecodeError::Static("block entries out of order"));
             }
 
             let kind = *src
                 .get(pos)
-                .ok_or_else(|| "entry kind truncated".to_owned())?;
+                .ok_or(BlockDecodeError::Static("entry kind truncated"))?;
             pos += 1;
 
             let entry_bytes = 4usize
@@ -285,9 +299,11 @@ impl Block {
                 .saturating_add(1)
                 .saturating_add(if kind == 1 { 12 } else { 0 });
             raw.check_add(entry_bytes)?;
-            let entry_start = u32::try_from(raw.len()).map_err(|_| "block too long")?;
+            let entry_start =
+                u32::try_from(raw.len()).map_err(|_| BlockDecodeError::Static("block too long"))?;
             offsets.push(entry_start);
-            let klen = u32::try_from(cur_full_key.len()).map_err(|_| "key too long")?;
+            let klen = u32::try_from(cur_full_key.len())
+                .map_err(|_| BlockDecodeError::Static("key too long"))?;
             raw.extend_from_slice(&klen.to_le_bytes())?;
             raw.extend_from_slice(&cur_full_key)?;
             raw.extend_from_slice(&t.get().to_le_bytes())?;
@@ -306,7 +322,7 @@ impl Block {
                     raw.extend_from_slice(&8u32.to_le_bytes())?;
                     raw.extend_from_slice(&owner.to_le_bytes())?;
                 }
-                k => return Err(format!("entry kind {k}")),
+                k => return Err(BlockDecodeError::EntryKind(k)),
             }
 
             std::mem::swap(&mut prev_prefix, &mut cur_prefix);
@@ -314,7 +330,7 @@ impl Block {
             prev_ts = t.get();
         }
         if pos != src.len() {
-            return Err("trailing bytes in block".to_owned());
+            return Err(BlockDecodeError::Static("trailing bytes in block"));
         }
         let raw = raw.into_boxed_slice();
         let offsets = offsets.into_boxed_slice();
@@ -331,7 +347,11 @@ impl Block {
         })
     }
 
-    fn decode_v3_mode(bytes: &[u8], tree: Tree, eager: bool) -> std::result::Result<Self, String> {
+    fn decode_v3_mode(
+        bytes: &[u8],
+        tree: Tree,
+        eager: bool,
+    ) -> std::result::Result<Self, BlockDecodeError> {
         let disk_len = bytes.len();
         let mut lz4_buf = Vec::new();
         let (src, count) = unpack_v3_payload(bytes, &mut lz4_buf)?;
@@ -349,15 +369,15 @@ impl Block {
             for idx in 0..count {
                 read_v3_key(src, &mut pos, idx, &prev_key, &mut cur_key)?;
                 if cur_key.len() != 8 {
-                    return Err(format!("row key of {} bytes", cur_key.len()));
+                    return Err(BlockDecodeError::RowKeyLen(cur_key.len()));
                 }
                 let t = Timestamp::new(get_varint_u64(src, &mut pos)?);
                 if idx > 0 && entry_cmp((&prev_key, prev_ts), (&cur_key, t)) != Ordering::Less {
-                    return Err("block entries out of order".to_owned());
+                    return Err(BlockDecodeError::Static("block entries out of order"));
                 }
                 let kind = *src
                     .get(pos)
-                    .ok_or_else(|| "entry kind truncated".to_owned())?;
+                    .ok_or(BlockDecodeError::Static("entry kind truncated"))?;
                 pos += 1;
                 let v = match kind {
                     0 => None,
@@ -365,14 +385,14 @@ impl Block {
                         let vlen = get_varint_u32(src, &mut pos)? as usize;
                         let vend = pos
                             .checked_add(vlen)
-                            .ok_or_else(|| "value length overflow".to_owned())?;
+                            .ok_or(BlockDecodeError::Static("value length overflow"))?;
                         let vbytes = src
                             .get(pos..vend)
-                            .ok_or_else(|| "value truncated".to_owned())?;
+                            .ok_or(BlockDecodeError::Static("value truncated"))?;
                         pos = vend;
                         Some(decode_value(tree, &cur_key, vbytes)?)
                     }
-                    k => return Err(format!("entry kind {k}")),
+                    k => return Err(BlockDecodeError::EntryKind(k)),
                 };
                 value_heap += v.as_ref().map_or(0, value_heap_bytes);
                 keys.extend_from_slice(&cur_key);
@@ -382,7 +402,7 @@ impl Block {
                 prev_ts = t;
             }
             if pos != src.len() {
-                return Err("trailing bytes in block".to_owned());
+                return Err(BlockDecodeError::Static("trailing bytes in block"));
             }
             let charge = 16
                 + std::mem::size_of::<Self>()
@@ -412,17 +432,17 @@ impl Block {
             read_v3_key(src, &mut pos, idx, &prev_key, &mut cur_key)?;
             let t = Timestamp::new(get_varint_u64(src, &mut pos)?);
             if idx > 0 && entry_cmp((&prev_key, prev_ts), (&cur_key, t)) != Ordering::Less {
-                return Err("block entries out of order".to_owned());
+                return Err(BlockDecodeError::Static("block entries out of order"));
             }
             if tree == Tree::Rows && cur_key.len() != 8 {
-                return Err(format!("row key of {} bytes", cur_key.len()));
+                return Err(BlockDecodeError::RowKeyLen(cur_key.len()));
             }
             if matches!(tree, Tree::Index(_)) && cur_key.len() < 8 {
-                return Err(format!("index entry of {} bytes", cur_key.len()));
+                return Err(BlockDecodeError::IndexEntryKeyLen(cur_key.len()));
             }
             let kind = *src
                 .get(pos)
-                .ok_or_else(|| "entry kind truncated".to_owned())?;
+                .ok_or(BlockDecodeError::Static("entry kind truncated"))?;
             pos += 1;
 
             let base_bytes = 4usize
@@ -430,9 +450,11 @@ impl Block {
                 .saturating_add(8)
                 .saturating_add(1);
             raw.check_add(base_bytes)?;
-            let entry_start = u32::try_from(raw.len()).map_err(|_| "block too long")?;
+            let entry_start =
+                u32::try_from(raw.len()).map_err(|_| BlockDecodeError::Static("block too long"))?;
             offsets.push(entry_start);
-            let klen = u32::try_from(cur_key.len()).map_err(|_| "key too long")?;
+            let klen = u32::try_from(cur_key.len())
+                .map_err(|_| BlockDecodeError::Static("key too long"))?;
             raw.extend_from_slice(&klen.to_le_bytes())?;
             raw.extend_from_slice(&cur_key)?;
             raw.extend_from_slice(&t.get().to_le_bytes())?;
@@ -452,10 +474,10 @@ impl Block {
                             let vlen = get_varint_u32(src, &mut pos)? as usize;
                             let vend = pos
                                 .checked_add(vlen)
-                                .ok_or_else(|| "value length overflow".to_owned())?;
+                                .ok_or(BlockDecodeError::Static("value length overflow"))?;
                             let vbytes = src
                                 .get(pos..vend)
-                                .ok_or_else(|| "value truncated".to_owned())?;
+                                .ok_or(BlockDecodeError::Static("value truncated"))?;
                             pos = vend;
                             raw.check_add(4usize.saturating_add(vlen))?;
                             let mut vr = Reader::new(vbytes);
@@ -466,13 +488,13 @@ impl Block {
                         }
                     }
                 }
-                k => return Err(format!("entry kind {k}")),
+                k => return Err(BlockDecodeError::EntryKind(k)),
             }
             std::mem::swap(&mut prev_key, &mut cur_key);
             prev_ts = t;
         }
         if pos != src.len() {
-            return Err("trailing bytes in block".to_owned());
+            return Err(BlockDecodeError::Static("trailing bytes in block"));
         }
         let raw = raw.into_boxed_slice();
         let offsets = offsets.into_boxed_slice();
@@ -499,19 +521,23 @@ impl Block {
         })
     }
 
-    fn decode_mode(bytes: Vec<u8>, tree: Tree, eager: bool) -> std::result::Result<Self, String> {
+    fn decode_mode(
+        bytes: Vec<u8>,
+        tree: Tree,
+        eager: bool,
+    ) -> std::result::Result<Self, BlockDecodeError> {
         if bytes.len() < TRAILER_LEN {
-            return Err("block truncated".to_owned());
+            return Err(BlockDecodeError::Static("block truncated"));
         }
         let body = bytes.len() - 4;
         if crate::sum::crc32c(&bytes[..body]) != u32_at(&bytes, body) {
-            return Err("block CRC".to_owned());
+            return Err(BlockDecodeError::Static("block CRC"));
         }
         let count = u32_at(&bytes, body - 4) as usize;
         let payload_len = body - 4;
         // Each entry takes at least 13 bytes, so the count bounds the allocations.
         if count == 0 || count.saturating_mul(13) > payload_len {
-            return Err(format!("block entry count {count}"));
+            return Err(BlockDecodeError::BlockEntryCount(count));
         }
         if tree.is_key_form() {
             return Self::decode_raw_keys(bytes, tree, count, payload_len);
@@ -532,7 +558,7 @@ impl Block {
             let value = match r.u8()? {
                 0 => None,
                 1 => Some(get_bytes(&mut r)?),
-                k => return Err(format!("entry kind {k}")),
+                k => return Err(BlockDecodeError::EntryKind(k)),
             };
             let v = value.map(|v| decode_value(tree, key, v)).transpose()?;
             value_heap += v.as_ref().map_or(0, value_heap_bytes);
@@ -540,10 +566,10 @@ impl Block {
             if let Some((pk, pt)) = prev
                 && entry_cmp((pk, pt), (key, t)) != Ordering::Less
             {
-                return Err("block entries out of order".to_owned());
+                return Err(BlockDecodeError::Static("block entries out of order"));
             }
             if key.len() != 8 {
-                return Err(format!("row key of {} bytes", key.len()));
+                return Err(BlockDecodeError::RowKeyLen(key.len()));
             }
             prev = Some((key, t));
             keys.extend_from_slice(key);
@@ -575,14 +601,17 @@ impl Block {
         tree: Tree,
         count: usize,
         payload_len: usize,
-    ) -> std::result::Result<Self, String> {
+    ) -> std::result::Result<Self, BlockDecodeError> {
         let mut offsets = Vec::with_capacity(count.min(payload_len / 2));
         let mut prev: Option<(&[u8], Timestamp)> = None;
         {
             let mut r = Reader::new(&bytes[..payload_len]);
             for _ in 0..count {
                 let entry_start = payload_len - r.remaining();
-                offsets.push(u32::try_from(entry_start).map_err(|_| "block too long")?);
+                offsets.push(
+                    u32::try_from(entry_start)
+                        .map_err(|_| BlockDecodeError::Static("block too long"))?,
+                );
                 let key = get_bytes(&mut r)?;
                 let t = Timestamp::new(r.u64()?);
                 match r.u8()? {
@@ -591,15 +620,15 @@ impl Block {
                         let v = get_bytes(&mut r)?;
                         let _ = decode_value(tree, key, v)?;
                     }
-                    k => return Err(format!("entry kind {k}")),
+                    k => return Err(BlockDecodeError::EntryKind(k)),
                 }
                 if let Some((pk, pt)) = prev
                     && entry_cmp((pk, pt), (key, t)) != Ordering::Less
                 {
-                    return Err("block entries out of order".to_owned());
+                    return Err(BlockDecodeError::Static("block entries out of order"));
                 }
                 if matches!(tree, Tree::Index(_)) && key.len() < 8 {
-                    return Err(format!("index entry of {} bytes", key.len()));
+                    return Err(BlockDecodeError::IndexEntryKeyLen(key.len()));
                 }
                 prev = Some((key, t));
             }
@@ -628,14 +657,17 @@ impl Block {
         bytes: Vec<u8>,
         count: usize,
         payload_len: usize,
-    ) -> std::result::Result<Self, String> {
+    ) -> std::result::Result<Self, BlockDecodeError> {
         let mut offsets = Vec::with_capacity(count.min(payload_len / 2));
         let mut prev: Option<(&[u8], Timestamp)> = None;
         {
             let mut r = Reader::new(&bytes[..payload_len]);
             for _ in 0..count {
                 let entry_start = payload_len - r.remaining();
-                offsets.push(u32::try_from(entry_start).map_err(|_| "block too long")?);
+                offsets.push(
+                    u32::try_from(entry_start)
+                        .map_err(|_| BlockDecodeError::Static("block too long"))?,
+                );
                 let key = get_bytes(&mut r)?;
                 let t = Timestamp::new(r.u64()?);
                 match r.u8()? {
@@ -643,21 +675,21 @@ impl Block {
                     1 => {
                         let v = get_bytes(&mut r)?;
                         if key.len() != 8 {
-                            return Err(format!("row key of {} bytes", key.len()));
+                            return Err(BlockDecodeError::RowKeyLen(key.len()));
                         }
                         let mut vr = Reader::new(v);
                         skip_row_framing(&mut vr)?;
                         vr.finish()?;
                     }
-                    k => return Err(format!("entry kind {k}")),
+                    k => return Err(BlockDecodeError::EntryKind(k)),
                 }
                 if let Some((pk, pt)) = prev
                     && entry_cmp((pk, pt), (key, t)) != Ordering::Less
                 {
-                    return Err("block entries out of order".to_owned());
+                    return Err(BlockDecodeError::Static("block entries out of order"));
                 }
                 if key.len() != 8 {
-                    return Err(format!("row key of {} bytes", key.len()));
+                    return Err(BlockDecodeError::RowKeyLen(key.len()));
                 }
                 prev = Some((key, t));
             }
@@ -692,7 +724,7 @@ impl Block {
         bytes: Arc<[u8]>,
         specs: &[ColumnSpec],
         meta: &GroupMeta,
-    ) -> std::result::Result<Self, String> {
+    ) -> std::result::Result<Self, rizzdb_core::DecodeError> {
         let group = CheckedGroup::check(bytes, specs, meta)?;
         let n = group.keys.sequences.len();
         let mut keys = Vec::with_capacity(8 * n);
@@ -864,7 +896,10 @@ impl Block {
     /// # Errors
     ///
     /// A value rule a chunk or lazy row breaks, as [`Block::value`].
-    pub fn build_row(&self, i: usize) -> std::result::Result<Option<RunValue>, String> {
+    pub fn build_row(
+        &self,
+        i: usize,
+    ) -> std::result::Result<Option<RunValue>, rizzdb_core::DecodeError> {
         match &self.values {
             Values::RawKeys { raw, offsets, .. } => {
                 Ok(Self::raw_key_owner(raw, offsets[i] as usize).map(RunValue::Owner))
@@ -883,7 +918,7 @@ impl Block {
                         values.push(Value::Null);
                         blobs.push((u16::try_from(c).expect("slot fits u16"), kind, bref));
                     } else {
-                        values.push(vc.get(j).map_err(|e| format!("{e} (slot {c})"))?);
+                        values.push(vc.get(j)?);
                     }
                 }
                 let row = if blobs.is_empty() {
@@ -893,7 +928,7 @@ impl Block {
                 };
                 Ok(Some(RunValue::Row(row)))
             }
-            _ => self.value(i).map(Option::<&RunValue>::cloned),
+            _ => Ok(self.value(i)?.cloned()),
         }
     }
 
@@ -915,16 +950,17 @@ impl Block {
     /// # Errors
     ///
     /// The decode rule the value broke.
-    pub fn check_put_bytes(&self, i: usize) -> std::result::Result<(), String> {
+    pub fn check_put_bytes(&self, i: usize) -> std::result::Result<(), BlockDecodeError> {
         let Some(bytes) = self.put_bytes(i) else {
             return Ok(());
         };
         if self.key(i).len() != 8 {
-            return Err(format!("row key of {} bytes", self.key(i).len()));
+            return Err(BlockDecodeError::RowKeyLen(self.key(i).len()));
         }
         let mut r = rizzdb_log::codec::Reader::new(bytes);
         rizzdb_log::codec::check_row(&mut r)?;
-        r.finish()
+        r.finish()?;
+        Ok(())
     }
 
     /// The value of entry `i` (`None`: tombstone). A row-tree entries block decodes it on
@@ -935,7 +971,7 @@ impl Block {
     ///
     /// The decode rule a row-tree value broke (bytes under a valid CRC: a writer bug); the
     /// error is kept, so every access reports it.
-    pub fn value(&self, i: usize) -> std::result::Result<Option<&RunValue>, String> {
+    pub fn value(&self, i: usize) -> std::result::Result<Option<&RunValue>, BlockDecodeError> {
         match &self.values {
             Values::Eager { values, .. } => Ok(values[i].as_ref()),
             Values::RawKeys {
@@ -988,7 +1024,7 @@ impl Block {
                 });
                 match cell {
                     Ok(v) => Ok(v.as_ref()),
-                    Err(e) => Err(e.clone()),
+                    Err(e) => Err(*e),
                 }
             }
             Values::Lazy { block, cells, .. } => Ok(cells[i]
@@ -1001,7 +1037,9 @@ impl Block {
                 })
                 .as_ref()),
             // Built by its cursor (`Block::build_row`), which holds the current row.
-            Values::Chunks { .. } => Err("a value of cached chunks is built by its cursor".into()),
+            Values::Chunks { .. } => Err(BlockDecodeError::Static(
+                "a value of cached chunks is built by its cursor",
+            )),
         }
     }
 
@@ -1019,9 +1057,8 @@ impl Block {
         wanted: &[(usize, usize)],
         cols: &mut [Column],
         missing: &mut Vec<usize>,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<bool, rizzdb_core::DecodeError> {
         self.append_columns_with_blobs(i, wanted, cols, missing, None)
-            .map_err(|e| e.to_string())
     }
 
     /// Appends `wanted` (`(stored_slot, out_col)` sorted by `stored_slot`) of lazy row `i` into
@@ -1071,9 +1108,8 @@ impl Block {
         &self,
         i: usize,
         slots: &[usize],
-    ) -> std::result::Result<Option<Vec<Option<Value>>>, String> {
+    ) -> std::result::Result<Option<Vec<Option<Value>>>, rizzdb_core::DecodeError> {
         self.value_columns_with_blobs(i, slots, None)
-            .map_err(|e| e.to_string())
     }
 
     /// Like [`Block::value_columns`], resolving projected out-of-row blobs through `blobs`
@@ -1099,9 +1135,8 @@ impl Block {
         i: usize,
         slots: &[usize],
         out: &mut Vec<Option<Value>>,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<bool, rizzdb_core::DecodeError> {
         self.value_columns_into_with_blobs(i, slots, out, None)
-            .map_err(|e| e.to_string())
     }
 
     /// Like [`Block::value_columns_into`], resolving projected out-of-row blobs through `blobs`
@@ -1155,7 +1190,7 @@ impl Block {
                             "a row-tree value that is not a row".to_owned(),
                         ));
                     }
-                    Err(e) => return Err(rizzdb_core::DecodeError::Corrupt(e.clone())),
+                    Err(e) => return Err((*e).into()),
                 }
             }
             if let Some(c) = decoded {
@@ -1261,27 +1296,26 @@ impl Block {
 fn unpack_v3_payload<'a>(
     bytes: &'a [u8],
     lz4_buf: &'a mut Vec<u8>,
-) -> std::result::Result<(&'a [u8], usize), String> {
+) -> std::result::Result<(&'a [u8], usize), BlockDecodeError> {
     if bytes.len() < TRAILER_LEN {
-        return Err("block truncated".to_owned());
+        return Err(BlockDecodeError::Static("block truncated"));
     }
     let body = bytes.len() - 4;
     if crate::sum::crc32c(&bytes[..body]) != u32_at(bytes, body) {
-        return Err("block CRC".to_owned());
+        return Err(BlockDecodeError::Static("block CRC"));
     }
     let count_and_flag = u32_at(bytes, body - 4);
     let compressed = (count_and_flag & BLOCK_LZ4_FLAG) != 0;
     let count = (count_and_flag & !BLOCK_LZ4_FLAG) as usize;
     if count == 0 || count > MAX_BLOCK_ENTRIES {
-        return Err(format!("block entry count {count}"));
+        return Err(BlockDecodeError::BlockEntryCount(count));
     }
     if compressed {
         if body < 8 {
-            return Err("compressed block truncated".to_owned());
+            return Err(BlockDecodeError::Static("compressed block truncated"));
         }
         let raw_len = u32_at(bytes, body - 8) as usize;
-        crate::lz4::decompress_block(&bytes[..body - 8], raw_len, lz4_buf)
-            .map_err(|e| e.to_string())?;
+        crate::lz4::decompress_block(&bytes[..body - 8], raw_len, lz4_buf)?;
         Ok((lz4_buf.as_slice(), count))
     } else {
         Ok((&bytes[..body - 4], count))
@@ -1296,21 +1330,25 @@ fn read_v3_key(
     idx: usize,
     prev_key: &[u8],
     cur_key: &mut Vec<u8>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), BlockDecodeError> {
     let shared = get_varint_u32(src, pos)? as usize;
     let unshared = get_varint_u32(src, pos)? as usize;
     if idx.is_multiple_of(RESTART_INTERVAL) && shared != 0 {
-        return Err("non-zero shared prefix at restart point".to_owned());
+        return Err(BlockDecodeError::Static(
+            "non-zero shared prefix at restart point",
+        ));
     }
     if shared > prev_key.len() {
-        return Err("shared prefix exceeds previous key".to_owned());
+        return Err(BlockDecodeError::Static(
+            "shared prefix exceeds previous key",
+        ));
     }
     let end = pos
         .checked_add(unshared)
-        .ok_or_else(|| "key suffix length overflow".to_owned())?;
+        .ok_or(BlockDecodeError::Static("key suffix length overflow"))?;
     let suffix = src
         .get(*pos..end)
-        .ok_or_else(|| "key suffix truncated".to_owned())?;
+        .ok_or(BlockDecodeError::Static("key suffix truncated"))?;
     *pos = end;
     cur_key.clear();
     cur_key.reserve(prev_key[..shared].len() + suffix.len());
@@ -1343,18 +1381,18 @@ impl RowBlockScratch {
     /// # Errors
     ///
     /// The check that failed (CRC, truncation, entry count, key length, entry order, row framing).
-    pub fn decode_into(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+    pub fn decode_into(&mut self, bytes: &[u8]) -> std::result::Result<(), BlockDecodeError> {
         if bytes.len() < TRAILER_LEN {
-            return Err("block truncated".to_owned());
+            return Err(BlockDecodeError::Static("block truncated"));
         }
         let body = bytes.len() - 4;
         if crate::sum::crc32c(&bytes[..body]) != u32_at(bytes, body) {
-            return Err("block CRC".to_owned());
+            return Err(BlockDecodeError::Static("block CRC"));
         }
         let count = u32_at(bytes, body - 4) as usize;
         let mut r = Reader::new(&bytes[..body - 4]);
         if count == 0 || count.saturating_mul(13) > r.remaining() {
-            return Err(format!("block entry count {count}"));
+            return Err(BlockDecodeError::BlockEntryCount(count));
         }
         self.seqs.clear();
         self.ts.clear();
@@ -1369,7 +1407,7 @@ impl RowBlockScratch {
         for _ in 0..count {
             let key = get_bytes(&mut r)?;
             if key.len() != 8 {
-                return Err(format!("row key of {} bytes", key.len()));
+                return Err(BlockDecodeError::RowKeyLen(key.len()));
             }
             let seq = u64::from_be_bytes(key.try_into().expect("8 bytes"));
             let t = r.u64()?;
@@ -1383,16 +1421,18 @@ impl RowBlockScratch {
                     let start = v.as_ptr() as usize - base;
                     let end = start + v.len();
                     Some((
-                        u32::try_from(start).map_err(|_| "block too long")?,
-                        u32::try_from(end).map_err(|_| "block too long")?,
+                        u32::try_from(start)
+                            .map_err(|_| BlockDecodeError::Static("block too long"))?,
+                        u32::try_from(end)
+                            .map_err(|_| BlockDecodeError::Static("block too long"))?,
                     ))
                 }
-                k => return Err(format!("entry kind {k}")),
+                k => return Err(BlockDecodeError::EntryKind(k)),
             };
             if let Some((ps, pt)) = prev
                 && (ps > seq || (ps == seq && pt <= t))
             {
-                return Err("block entries out of order".to_owned());
+                return Err(BlockDecodeError::Static("block entries out of order"));
             }
             prev = Some((seq, t));
             self.seqs.push(seq);
@@ -1411,7 +1451,7 @@ impl RowBlockScratch {
     ///
     /// The check that failed (CRC, LZ4, prefix/varint framing, key length, entry order, row
     /// framing).
-    pub fn decode_into_v3(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+    pub fn decode_into_v3(&mut self, bytes: &[u8]) -> std::result::Result<(), BlockDecodeError> {
         let (src, count) = unpack_v3_payload(bytes, &mut self.lz4_buf)?;
         self.seqs.clear();
         self.ts.clear();
@@ -1430,18 +1470,18 @@ impl RowBlockScratch {
         for idx in 0..count {
             read_v3_key(src, &mut pos, idx, &prev_key, &mut cur_key)?;
             if cur_key.len() != 8 {
-                return Err(format!("row key of {} bytes", cur_key.len()));
+                return Err(BlockDecodeError::RowKeyLen(cur_key.len()));
             }
             let seq = u64::from_be_bytes(cur_key.as_slice().try_into().expect("8 bytes"));
             let t = get_varint_u64(src, &mut pos)?;
             if let Some((ps, pt)) = prev
                 && (ps > seq || (ps == seq && pt <= t))
             {
-                return Err("block entries out of order".to_owned());
+                return Err(BlockDecodeError::Static("block entries out of order"));
             }
             let kind = *src
                 .get(pos)
-                .ok_or_else(|| "entry kind truncated".to_owned())?;
+                .ok_or(BlockDecodeError::Static("entry kind truncated"))?;
             pos += 1;
             let range = match kind {
                 0 => None,
@@ -1449,22 +1489,22 @@ impl RowBlockScratch {
                     let vlen = get_varint_u32(src, &mut pos)? as usize;
                     let vend = pos
                         .checked_add(vlen)
-                        .ok_or_else(|| "value length overflow".to_owned())?;
+                        .ok_or(BlockDecodeError::Static("value length overflow"))?;
                     let v = src
                         .get(pos..vend)
-                        .ok_or_else(|| "value truncated".to_owned())?;
+                        .ok_or(BlockDecodeError::Static("value truncated"))?;
                     pos = vend;
                     let mut vr = Reader::new(v);
                     rizzdb_log::codec::skip_row_framing(&mut vr)?;
                     vr.finish()?;
-                    let start =
-                        u32::try_from(self.decompressed.len()).map_err(|_| "block too long")?;
+                    let start = u32::try_from(self.decompressed.len())
+                        .map_err(|_| BlockDecodeError::Static("block too long"))?;
                     self.decompressed.extend_from_slice(v);
-                    let end =
-                        u32::try_from(self.decompressed.len()).map_err(|_| "block too long")?;
+                    let end = u32::try_from(self.decompressed.len())
+                        .map_err(|_| BlockDecodeError::Static("block too long"))?;
                     Some((start, end))
                 }
-                k => return Err(format!("entry kind {k}")),
+                k => return Err(BlockDecodeError::EntryKind(k)),
             };
             prev = Some((seq, t));
             self.seqs.push(seq);
@@ -1473,7 +1513,7 @@ impl RowBlockScratch {
             std::mem::swap(&mut prev_key, &mut cur_key);
         }
         if pos != src.len() {
-            return Err("trailing bytes in block".to_owned());
+            return Err(BlockDecodeError::Static("trailing bytes in block"));
         }
         if self.lz4_buf.capacity() > 64 << 10 {
             self.lz4_buf = Vec::new();
@@ -1587,7 +1627,7 @@ mod round3_bounds_tests {
         let err = Block::decode_v4_owned(compressed, Tree::Index(rizzdb_core::IndexId::ZERO))
             .unwrap_err();
         assert!(
-            err.contains("expanded block exceeds"),
+            err.to_string().contains("expanded block exceeds"),
             "unexpected error: {err}"
         );
     }

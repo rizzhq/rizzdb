@@ -179,7 +179,7 @@ pub fn append_manifest_edit(
         return Err(bad(format!("{name} is not a format 10 manifest")));
     }
     let salt = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
-    let frame = crate::manifest::edit_frame(salt, seq, edit).map_err(bad)?;
+    let frame = crate::manifest::edit_frame(salt, seq, edit).map_err(|e| bad(e.to_string()))?;
     let mut file = vfs.open(name)?;
     file.append(&frame)?;
     file.sync()
@@ -501,7 +501,7 @@ impl FixtureBuilder {
             if let Record::Catalog(c) = r
                 && c.commit_ts <= ts(self.system_at)
             {
-                history.push(c).map_err(invalid)?;
+                history.push(c).map_err(|e| invalid(e.to_string()))?;
             }
         }
         let mut next_id = 1u64;

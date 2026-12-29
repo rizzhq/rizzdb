@@ -271,7 +271,7 @@ proptest! {
     /// `min_replay_from` and `files()` include persisted derived entries (kind 5) only.
     #[test]
     fn slow_manifest_v2_round_trips(m in manifest(true, 6, 4)) {
-        let bytes = m.encode(SALT).map_err(TestCaseError::fail)?;
+        let bytes = m.encode(SALT).map_err(|e| TestCaseError::fail(e.to_string()))?;
         prop_assert_eq!(ManifestV2::decode_checked(&name(&m), &bytes), Ok(m.clone()));
         prop_assert_eq!(ManifestV2::decode(&name(&m), &bytes), Some(m.clone()));
         prop_assert_eq!(ManifestV2::decode(&manifest_name(m.n + 1), &bytes), None);
@@ -312,7 +312,7 @@ proptest! {
     /// Every truncation and every single-bit flip of a manifest is rejected.
     #[test]
     fn slow_manifest_v2_truncations_and_bit_flips_are_rejected(m in manifest(false, 3, 2)) {
-        let bytes = m.encode(SALT).map_err(TestCaseError::fail)?;
+        let bytes = m.encode(SALT).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let name = name(&m);
         for cut in 0..bytes.len() {
             prop_assert_eq!(ManifestV2::decode(&name, &bytes[..cut]), None, "cut {}", cut);
@@ -331,7 +331,7 @@ proptest! {
     /// The same with large keys (about 1 KB): every truncation and bit flip is rejected.
     #[test]
     fn slow_manifest_v2_with_large_keys_rejects_truncations_and_bit_flips(m in manifest(true, 2, 1)) {
-        let bytes = m.encode(SALT).map_err(TestCaseError::fail)?;
+        let bytes = m.encode(SALT).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let name = name(&m);
         for cut in 0..bytes.len() {
             prop_assert_eq!(ManifestV2::decode(&name, &bytes[..cut]), None, "cut {}", cut);
@@ -461,7 +461,10 @@ fn rejects(bytes: &[u8], rule: &str) {
     let name = manifest_name(5);
     match ManifestV2::decode_checked(&name, bytes) {
         Ok(_) => panic!("accepted; expected {rule:?}"),
-        Err(e) => assert!(e.contains(rule), "rule {e:?}, expected {rule:?}"),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(msg.contains(rule), "rule {msg:?}, expected {rule:?}");
+        }
     }
     assert_eq!(ManifestV2::decode(&name, bytes), None);
 }
@@ -469,7 +472,7 @@ fn rejects(bytes: &[u8], rule: &str) {
 /// Serializes a manifest that breaks an in-memory rule, bypassing `encode`'s check.
 #[track_caller]
 fn rejects_struct(m: &ManifestV2, rule: &str) {
-    let err = m.encode(SALT).expect_err("encode must refuse");
+    let err = m.encode(SALT).expect_err("encode must refuse").to_string();
     assert!(err.contains(rule), "encode rule {err:?}, expected {rule:?}");
     rejects(&m.serialize(SALT), rule);
 }
@@ -537,7 +540,9 @@ fn byte_level_rules_are_named() {
         rejects(&resealed(bad), &format!("manifest format {format}, "));
     }
     assert_eq!(
-        ManifestV2::decode_checked(&manifest_name(6), &good).unwrap_err(),
+        ManifestV2::decode_checked(&manifest_name(6), &good)
+            .unwrap_err()
+            .to_string(),
         "snapshot: number 5 differs from the name \"MANIFEST-00000000000000000006\""
     );
 
@@ -676,14 +681,17 @@ fn structural_rules_are_named() {
     // Review 13a-2.1: entries without a file are never encoded, and id 0 is invalid.
     let mut m = base();
     m.system.file = None;
-    assert_eq!(m.encode(SALT).unwrap_err(), "system entry without a file");
+    assert_eq!(
+        m.encode(SALT).unwrap_err().to_string(),
+        "system entry without a file"
+    );
     rejects(&m.serialize(SALT), "file id 0");
     let mut m = base();
     if let Some(TableComponent::FullState(e)) = m.tables.get_mut(&TableId::new(2)) {
         e.file = None;
     }
     assert_eq!(
-        m.encode(SALT).unwrap_err(),
+        m.encode(SALT).unwrap_err().to_string(),
         "full-state entry of table 2 without a file"
     );
     rejects(&m.serialize(SALT), "file id 0");
@@ -1231,12 +1239,14 @@ fn edits_apply_to_the_current_entry() {
         ComponentEdit::Replace(lsm.clone())
             .apply(t, Some(&lsm))
             .unwrap_err()
+            .to_string()
             .contains("Replace of LSM table")
     );
     assert!(
         ComponentEdit::Replace(lsm.clone())
             .apply(t, Some(&full))
             .unwrap_err()
+            .to_string()
             .contains("over an existing entry")
     );
     assert!(
@@ -1249,6 +1259,7 @@ fn edits_apply_to_the_current_entry() {
         }
         .apply(t, None)
         .unwrap_err()
+        .to_string()
         .contains("without an entry")
     );
 
@@ -1305,8 +1316,9 @@ fn edits_apply_to_the_current_entry() {
     assert!(raise(9, 0).apply(t, Some(&second)).is_ok());
     // Added runs must lie in `(replay_from, ts]` and `ts ≥ replay_from`; L0 runs never go to
     // full-state.
-    let err =
-        |edit: ComponentEdit, current: &TableComponent| edit.apply(t, Some(current)).unwrap_err();
+    let err = |edit: ComponentEdit, current: &TableComponent| {
+        edit.apply(t, Some(current)).unwrap_err().to_string()
+    };
     assert!(err(add(vec![run_ref(5, 7, 7)], vec![], 6), &second).contains("max_ts 7 above 6"));
     assert!(err(add(vec![], vec![run_ref(5, 7, 8)], 7), &second).contains("max_ts 8 above 7"));
     assert!(
@@ -1427,6 +1439,7 @@ fn edits_apply_to_the_current_entry() {
         level_edit(LsmTreeKind::Rows, vec![], 1, vec![])
             .apply(t, None)
             .unwrap_err()
+            .to_string()
             .contains("without an entry")
     );
     // The shape `rizzdb_lsm::Levels` builds is checked before an install: level 0 strictly
@@ -1435,12 +1448,14 @@ fn edits_apply_to_the_current_entry() {
         level_edit(LsmTreeKind::Rows, vec![(0, 2)], 0, vec![run_ref(12, 3, 4)])
             .apply(t, Some(&second))
             .unwrap_err()
+            .to_string()
             .contains("not above run 1")
     );
     assert!(
         level_edit(LsmTreeKind::Rows, vec![], 1, vec![run_ref(3, 2, 4)])
             .apply(t, Some(&second))
             .unwrap_err()
+            .to_string()
             .contains("named twice")
     );
 
@@ -1573,7 +1588,9 @@ fn index_segments_round_trip_and_validation() {
     let idx6 = p.entries.iter().position(|(k, _, _)| *k == 6).unwrap();
     // Body layout: index(4) + table(4) + family(1)
     p.entries[idx6].2[8] = 9;
-    let err = ManifestV2::decode_checked(&manifest_name(m.n), &join(&p)).unwrap_err();
+    let err = ManifestV2::decode_checked(&manifest_name(m.n), &join(&p))
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("written by a newer binary") && err.contains("unknown family 9"),
         "{err}"

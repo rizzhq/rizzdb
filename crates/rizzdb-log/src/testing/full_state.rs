@@ -341,7 +341,9 @@ impl MirroredDurable {
         }
         self.state
             .validate(&record)
-            .map_err(|reason| Error::InvalidRecord { reason })?;
+            .map_err(|reason| Error::InvalidRecord {
+                reason: reason.to_string(),
+            })?;
         // The full rules include the meta rules.
         debug_assert_eq!(self.durable.meta().validate(&record), Ok(()));
         self.durable.append_validated(&record)?;

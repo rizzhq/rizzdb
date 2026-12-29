@@ -32,14 +32,18 @@ mod sum;
 mod verify_kani;
 pub mod version;
 
-pub use bloom::{BloomFilter, key_hash};
+pub use bloom::{BloomDecodeError, BloomFilter, key_hash};
 pub use cache::{BlockCache, CacheStats};
+pub use colblock::ZoneDecodeError;
 pub use compact::{
     Compaction, CompactionConfig, CompactionKind, CompactionOutput, CompactionPlan, Level0Rule,
     Picker, TreeActivity,
 };
+pub use decode_sink::DecodeBudgetError;
+pub use encoding::{ColumnDecodeError, ForDecodeError, TsDecodeError};
 pub use files::{DEFAULT_MAX_OPEN_RUNS, RunFiles, RunFilesStats};
 pub use flush::{FlushJob, FlushOutput, StepWork, WriteStats};
+pub use fsst::FsstDecodeError;
 pub use iter::{
     ColumnFetch, KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, RevMergeCursor,
     multi_point_read, multi_point_read_columns, multi_point_read_columns_with_json,
@@ -49,11 +53,13 @@ pub use iter::{
 };
 pub use keylog::{KeyLogCursor, KeyLogRoot, KeyLogWriter, MergedKeyRun, TOMBSTONE};
 pub use run::{
-    Block, EntryRef, Origin, Retire, RunCursor, RunHandle, RunOptions, RunProps, RunValue,
-    RunWriter, Seek, Tree,
+    Block, BlockDecodeError, EntryRef, Origin, Retire, RunCursor, RunHandle, RunOptions, RunProps,
+    RunValue, RunWriter, Seek, Tree,
 };
 pub use slab_cache::{
     DEFAULT_SLAB_CACHE_SHARDS, LruIndex, SizeClassSlabCache, SizeClassSlabStats, SlabCacheKey,
     SlabEntryTag, SlabInsertSkip, SlabPin,
 };
-pub use version::{LEVELS, LevelEdit, Levels, Version, deep_fingerprint};
+pub use version::{
+    LEVELS, LevelEdit, LevelShapeError, Levels, SourceOrderViolation, Version, deep_fingerprint,
+};

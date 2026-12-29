@@ -159,24 +159,21 @@ impl FsstTable {
     ///
     /// Returns a G9 rule error if the table is truncated, empty, or contains an invalid symbol
     /// length outside `1..=8`.
-    pub fn parse(b: &[u8], at: &mut usize, what: &str) -> Result<Self, String> {
-        let n_syms = usize::from(
-            *b.get(*at)
-                .ok_or_else(|| format!("G9: {what}: FSST table truncated"))?,
-        );
+    pub fn parse(b: &[u8], at: &mut usize, what: &'static str) -> Result<Self, FsstDecodeError> {
+        let n_syms = usize::from(*b.get(*at).ok_or(FsstDecodeError::TableTruncated(what))?);
         if n_syms == 0 {
-            return Err(format!("G9: {what}: empty FSST table"));
+            return Err(FsstDecodeError::EmptyTable(what));
         }
         let lens_start = *at + 1;
         let lens_end = lens_start + n_syms;
         let lens_slice = b
             .get(lens_start..lens_end)
-            .ok_or_else(|| format!("G9: {what}: FSST lengths truncated"))?;
+            .ok_or(FsstDecodeError::LengthsTruncated(what))?;
         let mut total_bytes = 0usize;
         let mut lens = [0u8; MAX_SYMS];
         for (i, &l) in lens_slice.iter().enumerate() {
             if l == 0 || usize::from(l) > MAX_SYM_LEN {
-                return Err(format!("G9: {what}: FSST symbol length {l}"));
+                return Err(FsstDecodeError::InvalidSymbolLength { what, len: l });
             }
             lens[i] = l;
             total_bytes += usize::from(l);
@@ -184,10 +181,10 @@ impl FsstTable {
         let bytes_start = lens_end;
         let bytes_end = bytes_start
             .checked_add(total_bytes)
-            .ok_or_else(|| format!("G9: {what}: FSST symbol bytes overflow"))?;
+            .ok_or(FsstDecodeError::SymbolBytesOverflow(what))?;
         let raw = b
             .get(bytes_start..bytes_end)
-            .ok_or_else(|| format!("G9: {what}: FSST symbol bytes truncated"))?;
+            .ok_or(FsstDecodeError::SymbolBytesTruncated(what))?;
         let mut syms = [[0u8; MAX_SYM_LEN]; MAX_SYMS];
         let mut off = 0usize;
         for i in 0..n_syms {
@@ -208,8 +205,8 @@ impl FsstTable {
     ///
     /// # Errors
     ///
-    /// Returns [`FsstDecodeError::ExceedsBudget`] if the output would exceed `max_bytes` or
-    /// [`FsstDecodeError::Corrupt`] on a dangling escape byte or out-of-range symbol code.
+    /// Returns [`FsstDecodeError::ExceedsBudget`] if the output would exceed `max_bytes`, or
+    /// [`FsstDecodeError::DanglingEscape`] / [`FsstDecodeError::CodeOutOfRange`] on corrupt input.
     #[inline]
     pub fn decompress_bounded<'a>(
         &self,
@@ -240,9 +237,7 @@ impl FsstTable {
                 i += 1;
                 if c == FSST_ESC {
                     let Some(&lit) = src.get(i) else {
-                        return Err(FsstDecodeError::Corrupt(
-                            "G9: FSST dangling escape".to_owned(),
-                        ));
+                        return Err(FsstDecodeError::DanglingEscape);
                     };
                     i += 1;
                     dst[pos] = lit;
@@ -250,9 +245,7 @@ impl FsstTable {
                 } else {
                     let idx = usize::from(c);
                     if idx >= n_syms {
-                        return Err(FsstDecodeError::Corrupt(format!(
-                            "G9: FSST code {c} >= {n_syms}"
-                        )));
+                        return Err(FsstDecodeError::CodeOutOfRange { code: c, n_syms });
                     }
                     dst[pos..pos + MAX_SYM_LEN].copy_from_slice(&self.syms[idx]);
                     pos += usize::from(self.lens[idx]);
@@ -278,9 +271,7 @@ impl FsstTable {
             i += 1;
             if c == FSST_ESC {
                 let Some(&lit) = src.get(i) else {
-                    return Err(FsstDecodeError::Corrupt(
-                        "G9: FSST dangling escape".to_owned(),
-                    ));
+                    return Err(FsstDecodeError::DanglingEscape);
                 };
                 i += 1;
                 let next = pos.saturating_add(1);
@@ -292,9 +283,7 @@ impl FsstTable {
             } else {
                 let idx = usize::from(c);
                 if idx >= n_syms {
-                    return Err(FsstDecodeError::Corrupt(format!(
-                        "G9: FSST code {c} >= {n_syms}"
-                    )));
+                    return Err(FsstDecodeError::CodeOutOfRange { code: c, n_syms });
                 }
                 let sym_len = usize::from(self.lens[idx]);
                 let next = pos.saturating_add(sym_len);
@@ -320,15 +309,8 @@ impl FsstTable {
         &self,
         src: &[u8],
         scratch: &'a mut Vec<u8>,
-    ) -> Result<&'a [u8], String> {
+    ) -> Result<&'a [u8], FsstDecodeError> {
         self.decompress_bounded(src, scratch, crate::lz4::MAX_DECOMPRESSED_BYTES)
-            .map_err(|e| match e {
-                FsstDecodeError::Corrupt(msg) => msg,
-                FsstDecodeError::ExceedsBudget(n) => format!(
-                    "G9: FSST decompressed bytes {n} exceed MAX_DECOMPRESSED_BYTES {}",
-                    crate::lz4::MAX_DECOMPRESSED_BYTES
-                ),
-            })
     }
 
     /// Decompresses a single FSST-encoded value into `out` (replacing its contents), bounded by
@@ -339,21 +321,75 @@ impl FsstTable {
     /// Returns a G9 rule error on a dangling escape byte, an out-of-range symbol code, or if the
     /// output exceeds `MAX_DECOMPRESSED_BYTES`.
     #[inline]
-    pub fn decompress_into(&self, src: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    pub fn decompress_into(&self, src: &[u8], out: &mut Vec<u8>) -> Result<(), FsstDecodeError> {
         let len = self.decompress_slice(src, out)?.len();
         out.truncate(len);
         Ok(())
     }
 }
 
-/// Error returned by [`FsstTable::decompress_bounded`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Zero-allocation `Copy` error returned by [`FsstTable`] parsing and decompression (`ADR-0124`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsstDecodeError {
-    /// Corrupt FSST stream (dangling escape or out-of-range symbol code).
-    Corrupt(String),
+    /// Table header truncated before `n_syms`.
+    TableTruncated(&'static str),
+    /// Table has zero symbols.
+    EmptyTable(&'static str),
+    /// Symbol lengths array truncated.
+    LengthsTruncated(&'static str),
+    /// Symbol length outside `1..=8`.
+    InvalidSymbolLength {
+        /// Context label for the FSST table.
+        what: &'static str,
+        /// Observed invalid symbol length.
+        len: u8,
+    },
+    /// Total symbol byte length overflowed `usize`.
+    SymbolBytesOverflow(&'static str),
+    /// Raw symbol bytes truncated.
+    SymbolBytesTruncated(&'static str),
+    /// Trailing `0xFF` escape with no literal byte following it.
+    DanglingEscape,
+    /// Symbol code `>= n_syms`.
+    CodeOutOfRange {
+        /// Observed code byte.
+        code: u8,
+        /// Number of symbols in the table.
+        n_syms: usize,
+    },
     /// Output would require at least the reported byte count, exceeding the caller's budget.
     ExceedsBudget(usize),
 }
+
+impl std::fmt::Display for FsstDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::TableTruncated(what) => write!(f, "G9: {what}: FSST table truncated"),
+            Self::EmptyTable(what) => write!(f, "G9: {what}: empty FSST table"),
+            Self::LengthsTruncated(what) => write!(f, "G9: {what}: FSST lengths truncated"),
+            Self::InvalidSymbolLength { what, len } => {
+                write!(f, "G9: {what}: FSST symbol length {len}")
+            }
+            Self::SymbolBytesOverflow(what) => {
+                write!(f, "G9: {what}: FSST symbol bytes overflow")
+            }
+            Self::SymbolBytesTruncated(what) => {
+                write!(f, "G9: {what}: FSST symbol bytes truncated")
+            }
+            Self::DanglingEscape => f.write_str("G9: FSST dangling escape"),
+            Self::CodeOutOfRange { code, n_syms } => {
+                write!(f, "G9: FSST code {code} >= {n_syms}")
+            }
+            Self::ExceedsBudget(n) => write!(
+                f,
+                "G9: FSST decompressed bytes {n} exceed MAX_DECOMPRESSED_BYTES {}",
+                crate::lz4::MAX_DECOMPRESSED_BYTES
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FsstDecodeError {}
 
 /// One bucket in the 3..8-byte prefix lookup table.
 #[derive(Clone, Copy, Debug)]

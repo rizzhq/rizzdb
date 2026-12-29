@@ -481,7 +481,7 @@ pub fn clean_group_doc_ids(
         .map_err(|reason| Error::StorageCorrupted {
             file: run.name().to_owned(),
             offset: 0,
-            reason,
+            reason: reason.to_string(),
         })?;
     out.reserve(seqs.len());
     for s in seqs {

@@ -59,7 +59,7 @@ impl EntriesSource {
         };
         debug_assert_eq!(self.block, 0, "unloaded entries run starts at block 0");
         crate::key::row_sequence(&run.props().min_key)
-            .ok_or_else(|| run.corrupt_block(0, "non-row min_key".into()))
+            .ok_or_else(|| run.corrupt_block(0, "non-row min_key"))
             .map(Some)
     }
 

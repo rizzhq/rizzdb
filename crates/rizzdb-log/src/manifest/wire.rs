@@ -10,11 +10,12 @@ use super::{
     EDIT_HEADER_LEN, ENTRY_KIND_VERSION, EditDecodeError, FIXED_LEN, FullStateEntry,
     INDEX_SEGMENT_REF_LEN, IndexSegmentFamily, IndexSegmentRef, IndexSegmentsEntry, IndexTreeEntry,
     IndexTreeState, KIND_BLOBS, KIND_DERIVED, KIND_FULL_STATE, KIND_INDEX_SEGMENTS, KIND_LAST,
-    KIND_LSM, KIND_PERSISTED, KIND_SYSTEM, LsmEntry, LsmTree, MANIFEST_V10_MAGIC, MAX_LSM_LEVELS,
-    MIN_RUN_REF_LEN, ManifestDecode, ManifestEdit, ManifestV2, REP_RETIRED_PROJECTION, RepKey,
-    RunRef, SALT_AT, SystemEntry, TableComponent, parse_manifest_name,
+    KIND_LSM, KIND_PERSISTED, KIND_SYSTEM, LsmEntry, LsmTree, LsmTreeKind, MANIFEST_V10_MAGIC,
+    MAX_LSM_LEVELS, MIN_RUN_REF_LEN, ManifestDecode, ManifestEdit, ManifestError, ManifestV2,
+    REP_RETIRED_PROJECTION, RepKey, RunRef, SALT_AT, SystemEntry, TableComponent,
+    UnsupportedManifestReason, parse_manifest_name,
 };
-use crate::codec::{Reader, Writer};
+use crate::codec::{CodecError, Reader, Writer};
 use crate::files::{FileId, FileRef};
 
 /// Appends the CRC of everything written.
@@ -34,22 +35,34 @@ pub(super) fn check_crc(data: &[u8]) -> Option<&[u8]> {
 /// The length of the snapshot frame at the start of a format 10 file, CRC included, from its
 /// framing (`entry_count` and each entry's `body_len`); the reason if the framing runs past the
 /// file (a torn snapshot).
-fn snapshot_frame_len(data: &[u8]) -> std::result::Result<usize, String> {
+fn snapshot_frame_len(data: &[u8]) -> std::result::Result<usize, ManifestError> {
     let mut r = Reader::new(data);
     r.bytes(FIXED_LEN - 4)
-        .map_err(|_| "torn: shorter than the fixed part".to_owned())?;
+        .map_err(|_| ManifestError::TornSnapshot {
+            entry: None,
+            reason: "torn: shorter than the fixed part",
+        })?;
     // Each entry is at least its 6-byte framing.
-    let count = r
-        .count(6)
-        .map_err(|_| "torn: entry_count exceeds the file".to_owned())?;
+    let count = r.count(6).map_err(|_| ManifestError::TornSnapshot {
+        entry: None,
+        reason: "torn: entry_count exceeds the file",
+    })?;
     for i in 0..count {
         let framed = r.bytes(2).and_then(|_| r.u32());
-        let len = framed.map_err(|_| format!("torn: entry {i}: framing past the file"))?;
+        let len = framed.map_err(|_| ManifestError::TornSnapshot {
+            entry: Some(i),
+            reason: "framing past the file",
+        })?;
         r.bytes(len as usize)
-            .map_err(|_| format!("torn: entry {i}: body_len exceeds the file"))?;
+            .map_err(|_| ManifestError::TornSnapshot {
+                entry: Some(i),
+                reason: "body_len exceeds the file",
+            })?;
     }
-    r.bytes(4)
-        .map_err(|_| "torn: no room for the snapshot's CRC".to_owned())?;
+    r.bytes(4).map_err(|_| ManifestError::TornSnapshot {
+        entry: None,
+        reason: "torn: no room for the snapshot's CRC",
+    })?;
     Ok(data.len() - r.remaining())
 }
 
@@ -59,13 +72,13 @@ fn snapshot_frame_len(data: &[u8]) -> std::result::Result<usize, String> {
 pub(super) fn decode_v10(name: &str, data: &[u8]) -> ManifestDecode {
     let end = match snapshot_frame_len(data) {
         Ok(end) => end,
-        Err(reason) => return ManifestDecode::Invalid(reason),
+        Err(reason) => return ManifestDecode::Invalid(reason.to_string()),
     };
     let Some(body) = check_crc(&data[..end]) else {
         return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
     };
-    if let Some(reason) = unsupported_entry(body) {
-        return newer_binary(name, &reason);
+    if let Some((i, reason)) = unsupported_entry(body) {
+        return newer_binary(name, &format!("entry {i}: {reason}"));
     }
     let mut m = match ManifestV2::decode_body(name, body) {
         Ok(m) => m,
@@ -83,11 +96,11 @@ pub(super) fn decode_v10(name: &str, data: &[u8]) -> ManifestDecode {
         }
         let edit = match ManifestEdit::decode(payload) {
             Ok(edit) => edit,
-            Err(EditDecodeError::Unsupported(reason)) => {
-                return newer_binary(name, &format!("edit {frame_seq}: {reason}"));
+            Err(err @ EditDecodeError::Unsupported { .. }) => {
+                return newer_binary(name, &format!("edit {frame_seq}: {err}"));
             }
-            Err(EditDecodeError::Invalid(reason)) => {
-                return ManifestDecode::Corrupted(format!("edit {frame_seq}: {reason}"));
+            Err(err @ EditDecodeError::Invalid { .. }) => {
+                return ManifestDecode::Corrupted(format!("edit {frame_seq}: {err}"));
             }
         };
         if let Err(reason) = edit.apply_to(&mut m) {
@@ -148,7 +161,7 @@ fn edit_frame_at(data: &[u8], at: usize, salt: u64) -> Option<(u64, &[u8])> {
 /// an unknown `rep` or a kind 4 entry with an unknown `state`, if any: a newer binary may add a
 /// representation or a derived state without a new kind, so these are unsupported too. Framing
 /// errors are left to the full decode (corrupted).
-fn unsupported_entry(body: &[u8]) -> Option<String> {
+fn unsupported_entry(body: &[u8]) -> Option<(u32, UnsupportedManifestReason)> {
     let mut r = Reader::new(body.get(FIXED_LEN - 4..)?);
     let count = r.u32().ok()?;
     for i in 0..count {
@@ -157,7 +170,7 @@ fn unsupported_entry(body: &[u8]) -> Option<String> {
         let len = r.u32().ok()? as usize;
         let entry = r.bytes(len).ok()?;
         if let Some(reason) = unsupported_entry_kind(kind, kind_version, entry) {
-            return Some(format!("entry {i}: {reason}"));
+            return Some((i, reason));
         }
     }
     None
@@ -165,14 +178,16 @@ fn unsupported_entry(body: &[u8]) -> Option<String> {
 
 /// Whether one entry (kind, `kind_version`, body) is a newer binary's (see
 /// [`unsupported_entry`]); edits reuse it for the entries they carry.
-pub(super) fn unsupported_entry_kind(kind: u8, kind_version: u8, entry: &[u8]) -> Option<String> {
+pub(super) fn unsupported_entry_kind(
+    kind: u8,
+    kind_version: u8,
+    entry: &[u8],
+) -> Option<UnsupportedManifestReason> {
     if !(KIND_SYSTEM..=KIND_LAST).contains(&kind) {
-        return Some(format!("unknown kind {kind}"));
+        return Some(UnsupportedManifestReason::EntryKind(kind));
     }
     if kind_version != ENTRY_KIND_VERSION {
-        return Some(format!(
-            "unknown kind_version {kind_version} of kind {kind}"
-        ));
+        return Some(UnsupportedManifestReason::EntryKindVersion { kind, kind_version });
     }
     if kind == KIND_DERIVED || kind == KIND_PERSISTED {
         // Body: `rep: u8 | id: u32 | ...`; kind 4 then `state: u8`.
@@ -180,13 +195,13 @@ pub(super) fn unsupported_entry_kind(kind: u8, kind_version: u8, entry: &[u8]) -
             && rep != REP_RETIRED_PROJECTION
             && RepKey::decode(rep, 0).is_err()
         {
-            return Some(format!("derived entry: unknown rep {rep}"));
+            return Some(UnsupportedManifestReason::DerivedRep(rep));
         }
         if kind == KIND_DERIVED
             && let Some(&state) = entry.get(5)
             && state != DERIVED_STATE_REBUILD_REQUIRED
         {
-            return Some(format!("derived entry: unknown state {state}"));
+            return Some(UnsupportedManifestReason::DerivedState(state));
         }
     }
     if kind == KIND_INDEX_SEGMENTS {
@@ -194,7 +209,7 @@ pub(super) fn unsupported_entry_kind(kind: u8, kind_version: u8, entry: &[u8]) -
         if let Some(&family) = entry.get(8)
             && IndexSegmentFamily::from_tag(family).is_none()
         {
-            return Some(format!("index segments entry: unknown family {family}"));
+            return Some(UnsupportedManifestReason::IndexSegmentsFamily(family));
         }
     }
     None
@@ -206,7 +221,7 @@ pub(super) fn put_file_ref(w: &mut Writer, f: &FileRef) {
     w.u32(f.footer_crc);
 }
 
-pub(super) fn get_file_ref(r: &mut Reader<'_>) -> std::result::Result<FileRef, String> {
+pub(super) fn get_file_ref(r: &mut Reader<'_>) -> std::result::Result<FileRef, CodecError> {
     Ok(FileRef {
         id: FileId(r.u64()?),
         len: r.u64()?,
@@ -219,7 +234,7 @@ fn put_key(w: &mut Writer, key: &[u8]) {
     w.raw(key);
 }
 
-fn get_key(r: &mut Reader<'_>) -> std::result::Result<Box<[u8]>, String> {
+fn get_key(r: &mut Reader<'_>) -> std::result::Result<Box<[u8]>, CodecError> {
     let n = r.count(1)?;
     Ok(r.bytes(n)?.into())
 }
@@ -234,7 +249,7 @@ pub(super) fn put_run(w: &mut Writer, run: &RunRef) {
     put_key(w, &run.max_key);
 }
 
-pub(super) fn get_run(r: &mut Reader<'_>) -> std::result::Result<RunRef, String> {
+pub(super) fn get_run(r: &mut Reader<'_>) -> std::result::Result<RunRef, CodecError> {
     Ok(RunRef {
         file: get_file_ref(r)?,
         entries: r.u64()?,
@@ -256,10 +271,18 @@ fn put_tree(w: &mut Writer, tree: &LsmTree) {
     }
 }
 
-fn get_tree(r: &mut Reader<'_>) -> std::result::Result<LsmTree, String> {
+fn get_tree(
+    r: &mut Reader<'_>,
+    table: TableId,
+    tree: LsmTreeKind,
+) -> std::result::Result<LsmTree, ManifestError> {
     let level_count = usize::from(r.u8()?);
     if !(1..=MAX_LSM_LEVELS).contains(&level_count) {
-        return Err(format!("level_count {level_count} outside 1..=7"));
+        return Err(ManifestError::InvalidLevelCount {
+            table: Some(table),
+            tree: Some(tree),
+            count: level_count,
+        });
     }
     let mut levels = Vec::with_capacity(level_count);
     for _ in 0..level_count {
@@ -319,7 +342,10 @@ pub(super) fn put_component(w: &mut Writer, c: &TableComponent) {
 }
 
 /// The body of a kind 2 or 3 entry, consumed exactly.
-pub(super) fn get_component(kind: u8, bytes: &[u8]) -> std::result::Result<TableComponent, String> {
+pub(super) fn get_component(
+    kind: u8,
+    bytes: &[u8],
+) -> std::result::Result<TableComponent, ManifestError> {
     let mut b = Reader::new(bytes);
     let table = TableId::new(b.u32()?);
     let replay_from = Timestamp::new(b.u64()?);
@@ -333,20 +359,21 @@ pub(super) fn get_component(kind: u8, bytes: &[u8]) -> std::result::Result<Table
         })
     } else {
         let live_bytes = b.u64()?;
-        let rows = get_tree(&mut b).map_err(|e| format!("LSM table {table} rows tree: {e}"))?;
+        let rows = get_tree(&mut b, table, LsmTreeKind::Rows)?;
         let count = b.u16()?;
         let mut indexes: Vec<IndexTreeEntry> = Vec::new();
         for _ in 0..count {
             let index = IndexId::new(b.u32()?);
             let tag = b.u8()?;
-            let state = IndexTreeState::from_tag(tag)
-                .ok_or_else(|| format!("LSM table {table} index {index}: state {tag}"))?;
-            let tree = get_tree(&mut b)
-                .map_err(|e| format!("LSM table {table} index {index} tree: {e}"))?;
+            let state =
+                IndexTreeState::from_tag(tag).ok_or(ManifestError::InvalidIndexTreeState {
+                    table: Some(table),
+                    index,
+                    tag,
+                })?;
+            let tree = get_tree(&mut b, table, LsmTreeKind::Index(index))?;
             if indexes.last().is_some_and(|l| l.index >= index) {
-                return Err(format!(
-                    "LSM table {table}: index trees not ascending by id"
-                ));
+                return Err(ManifestError::UnsortedIndexTrees(table));
             }
             indexes.push(IndexTreeEntry { index, state, tree });
         }
@@ -359,8 +386,11 @@ pub(super) fn get_component(kind: u8, bytes: &[u8]) -> std::result::Result<Table
             indexes,
         })
     };
-    b.finish()
-        .map_err(|e| format!("body not consumed exactly ({e})"))?;
+    b.finish().map_err(|err| ManifestError::BodyNotConsumed {
+        entry: None,
+        err,
+        what: "body",
+    })?;
     Ok(c)
 }
 
@@ -388,14 +418,18 @@ pub(super) fn put_derived(w: &mut Writer, key: RepKey, state: &DerivedState) {
 pub(super) fn get_derived(
     kind: u8,
     bytes: &[u8],
-) -> std::result::Result<(RepKey, DerivedState), String> {
+) -> std::result::Result<(RepKey, DerivedState), ManifestError> {
     let mut b = Reader::new(bytes);
     let rep = b.u8()?;
     let id = b.u32()?;
     let state = if kind == KIND_DERIVED {
         match b.u8()? {
             DERIVED_STATE_REBUILD_REQUIRED => DerivedState::RebuildRequired,
-            s => return Err(format!("derived entry: unknown state {s}")),
+            s => {
+                return Err(ManifestError::Unsupported(
+                    UnsupportedManifestReason::DerivedState(s),
+                ));
+            }
         }
     } else {
         DerivedState::Persisted(DerivedEntry {
@@ -403,8 +437,11 @@ pub(super) fn get_derived(
             file: get_file_ref(&mut b)?,
         })
     };
-    b.finish()
-        .map_err(|e| format!("body not consumed exactly ({e})"))?;
+    b.finish().map_err(|err| ManifestError::BodyNotConsumed {
+        entry: None,
+        err,
+        what: "body",
+    })?;
     Ok((RepKey::decode(rep, id)?, state))
 }
 
@@ -447,12 +484,19 @@ pub(super) fn put_segment_ref(w: &mut Writer, s: &IndexSegmentRef) {
     w.u64(s.row_count);
 }
 
-pub(super) fn get_segment_ref(r: &mut Reader<'_>) -> std::result::Result<IndexSegmentRef, String> {
+pub(super) fn get_segment_ref(
+    r: &mut Reader<'_>,
+) -> std::result::Result<IndexSegmentRef, ManifestError> {
     let file = get_file_ref(r)?;
     let is_base = match r.u8()? {
         0 => false,
         1 => true,
-        b => return Err(format!("segment ref: invalid is_base {b}")),
+        b => {
+            return Err(ManifestError::InvalidFlagByte {
+                what: "segment ref: invalid is_base",
+                value: b,
+            });
+        }
     };
     let min_ts = Timestamp::new(r.u64()?);
     let max_ts = Timestamp::new(r.u64()?);
@@ -491,18 +535,26 @@ pub(super) fn put_index_segments(w: &mut Writer, entry: &IndexSegmentsEntry) {
     );
 }
 
-pub(super) fn get_index_segments(bytes: &[u8]) -> std::result::Result<IndexSegmentsEntry, String> {
+pub(super) fn get_index_segments(
+    bytes: &[u8],
+) -> std::result::Result<IndexSegmentsEntry, ManifestError> {
     let mut b = Reader::new(bytes);
     let index = IndexId::new(b.u32()?);
     let table = TableId::new(b.u32()?);
     let family_tag = b.u8()?;
-    let family = IndexSegmentFamily::from_tag(family_tag)
-        .ok_or_else(|| format!("index segments entry: unknown family {family_tag}"))?;
+    let family = IndexSegmentFamily::from_tag(family_tag).ok_or(ManifestError::Unsupported(
+        UnsupportedManifestReason::IndexSegmentsFamily(family_tag),
+    ))?;
     let replay_from = Timestamp::new(b.u64()?);
     let has_base = match b.u8()? {
         0 => false,
         1 => true,
-        tag => return Err(format!("index segments entry: invalid has_base {tag}")),
+        tag => {
+            return Err(ManifestError::InvalidFlagByte {
+                what: "index segments entry: invalid has_base",
+                value: tag,
+            });
+        }
     };
     let base = if has_base {
         Some(get_segment_ref(&mut b)?)
@@ -514,8 +566,11 @@ pub(super) fn get_index_segments(bytes: &[u8]) -> std::result::Result<IndexSegme
     for _ in 0..n {
         deltas.push(get_segment_ref(&mut b)?);
     }
-    b.finish()
-        .map_err(|e| format!("body not consumed exactly ({e})"))?;
+    b.finish().map_err(|err| ManifestError::BodyNotConsumed {
+        entry: None,
+        err,
+        what: "body",
+    })?;
     Ok(IndexSegmentsEntry {
         index,
         table,
@@ -552,7 +607,7 @@ pub(super) fn put_blob_entry(w: &mut Writer, b: &BlobEntry) {
     w.u64(b.created_ts.get());
 }
 
-pub(super) fn get_blob_entry(r: &mut Reader<'_>) -> std::result::Result<BlobEntry, String> {
+pub(super) fn get_blob_entry(r: &mut Reader<'_>) -> std::result::Result<BlobEntry, CodecError> {
     Ok(BlobEntry {
         table: TableId::new(r.u32()?),
         file: get_file_ref(r)?,
@@ -569,7 +624,9 @@ fn put_blobs_section(w: &mut Writer, blobs: &BTreeMap<FileId, BlobEntry>) {
     put_entry(w, KIND_BLOBS, ENTRY_KIND_VERSION, &body.into_bytes());
 }
 
-fn get_blobs_section(bytes: &[u8]) -> std::result::Result<BTreeMap<FileId, BlobEntry>, String> {
+fn get_blobs_section(
+    bytes: &[u8],
+) -> std::result::Result<BTreeMap<FileId, BlobEntry>, ManifestError> {
     let mut b = Reader::new(bytes);
     let n = b.count(BLOB_ENTRY_LEN)?;
     let mut out = BTreeMap::new();
@@ -579,15 +636,15 @@ fn get_blobs_section(bytes: &[u8]) -> std::result::Result<BTreeMap<FileId, BlobE
             .last_key_value()
             .is_some_and(|(&k, _)| k >= entry.file.id)
         {
-            return Err(format!(
-                "blob entries not strictly ascending by file id ({})",
-                entry.file.id.0
-            ));
+            return Err(ManifestError::UnsortedBlobEntries(entry.file.id));
         }
         out.insert(entry.file.id, entry);
     }
-    b.finish()
-        .map_err(|e| format!("body not consumed exactly ({e})"))?;
+    b.finish().map_err(|err| ManifestError::BodyNotConsumed {
+        entry: None,
+        err,
+        what: "body",
+    })?;
     Ok(out)
 }
 
@@ -655,15 +712,19 @@ impl ManifestV2 {
     }
 
     /// Decodes a CRC-valid snapshot frame without its CRC (from the magic on), with its rules.
-    fn decode_body(name: &str, body: &[u8]) -> std::result::Result<Self, String> {
+    fn decode_body(name: &str, body: &[u8]) -> std::result::Result<Self, ManifestError> {
         let mut r = Reader::new(body);
         if r.bytes(8)? != MANIFEST_V10_MAGIC {
-            return Err("magic".to_owned());
+            return Err(ManifestError::Codec(CodecError::BadMagic { what: "magic" }));
         }
         let _salt = r.u64()?;
         let n = r.u64()?;
-        if parse_manifest_name(name) != Some(n) {
-            return Err(format!("number {n} differs from the name {name:?}"));
+        let expected_n = parse_manifest_name(name);
+        if expected_n != Some(n) {
+            return Err(ManifestError::NumberMismatch {
+                found: n,
+                expected: expected_n,
+            });
         }
         let checkpoint_ts = Timestamp::new(r.u64()?);
         let next_file_id = FileId(r.u64()?);
@@ -675,109 +736,150 @@ impl ManifestV2 {
         let mut blobs: BTreeMap<FileId, BlobEntry> = BTreeMap::new();
         let mut seen_blobs = false;
         for i in 0..entry_count {
-            let at = |e: String| format!("entry {i}: {e}");
-            let kind = r.u8().map_err(at)?;
-            let kind_version = r.u8().map_err(at)?;
-            let len = r.u32().map_err(at)? as usize;
-            let bytes = r
-                .bytes(len)
-                .map_err(|_| at("body_len exceeds the manifest".to_owned()))?;
+            let at_codec = |err: CodecError| ManifestError::EntryCodec { index: i, err };
+            let kind = r.u8().map_err(at_codec)?;
+            let kind_version = r.u8().map_err(at_codec)?;
+            let len = r.u32().map_err(at_codec)? as usize;
+            let bytes = r.bytes(len).map_err(|_| ManifestError::EntryAt {
+                index: i,
+                reason: "body_len exceeds the manifest",
+            })?;
             if !(KIND_SYSTEM..=KIND_LAST).contains(&kind) {
-                return Err(at(format!("unknown kind {kind}")));
+                return Err(ManifestError::Unsupported(
+                    UnsupportedManifestReason::EntryKind(kind),
+                ));
             }
             if kind_version != ENTRY_KIND_VERSION {
-                return Err(at(format!(
-                    "unknown kind_version {kind_version} of kind {kind}"
-                )));
+                return Err(ManifestError::Unsupported(
+                    UnsupportedManifestReason::EntryKindVersion { kind, kind_version },
+                ));
             }
+            let with_entry = |err: ManifestError| err.at_entry(i);
             match kind {
                 KIND_SYSTEM => {
                     if system.is_some() {
-                        return Err(at("more than one system entry".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "more than one system entry",
+                        });
                     }
                     if i != 0 {
-                        return Err(at("system entry not first".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "system entry not first",
+                        });
                     }
                     let mut b = Reader::new(bytes);
-                    let replay_from = Timestamp::new(b.u64().map_err(at)?);
-                    let file = get_file_ref(&mut b).map_err(at)?;
-                    b.finish()
-                        .map_err(|e| at(format!("body not consumed exactly ({e})")))?;
+                    let replay_from = Timestamp::new(b.u64().map_err(at_codec)?);
+                    let file = get_file_ref(&mut b).map_err(at_codec)?;
+                    b.finish().map_err(|err| ManifestError::BodyNotConsumed {
+                        entry: Some(i),
+                        err,
+                        what: "body",
+                    })?;
                     system = Some(SystemEntry {
                         replay_from,
                         file: Some(file),
                     });
                 }
                 KIND_FULL_STATE | KIND_LSM => {
-                    let c = get_component(kind, bytes).map_err(at)?;
+                    let c = get_component(kind, bytes).map_err(with_entry)?;
                     let table = c.table();
                     if system.is_none() {
-                        return Err(at("system entry not first".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "system entry not first",
+                        });
                     }
                     if !derived.is_empty() || !index_segments.is_empty() || seen_blobs {
-                        return Err(at("table entry after a derived entry".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "table entry after a derived entry",
+                        });
                     }
                     if tables.last_key_value().is_some_and(|(&t, _)| t >= table) {
-                        return Err(at(format!(
-                            "table entries not strictly ascending by table id ({table})"
-                        )));
+                        return Err(ManifestError::EntryOrder {
+                            index: i,
+                            reason: "table entries not strictly ascending by table id",
+                            id: u64::from(table.get()),
+                        });
                     }
                     tables.insert(table, c);
                 }
                 KIND_DERIVED | KIND_PERSISTED => {
-                    let (key, state) = get_derived(kind, bytes).map_err(at)?;
+                    let (key, state) = get_derived(kind, bytes).map_err(with_entry)?;
                     if system.is_none() {
-                        return Err(at("system entry not first".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "system entry not first",
+                        });
                     }
                     if !index_segments.is_empty() || seen_blobs {
-                        return Err(at("derived entry after an index segments entry".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "derived entry after an index segments entry",
+                        });
                     }
                     if derived.last_key_value().is_some_and(|(&k, _)| k >= key) {
-                        return Err(at(format!(
-                            "derived entries not strictly ascending by (rep, id) ({key:?})"
-                        )));
+                        let RepKey::Index(id) = key;
+                        return Err(ManifestError::EntryOrder {
+                            index: i,
+                            reason: "derived entries not strictly ascending by (rep, id)",
+                            id: u64::from(id.get()),
+                        });
                     }
                     derived.insert(key, state);
                 }
                 KIND_INDEX_SEGMENTS => {
-                    let entry = get_index_segments(bytes).map_err(at)?;
+                    let entry = get_index_segments(bytes).map_err(with_entry)?;
                     if system.is_none() {
-                        return Err(at("system entry not first".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "system entry not first",
+                        });
                     }
                     if seen_blobs {
-                        return Err(at("index segments entry after blobs entry".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "index segments entry after blobs entry",
+                        });
                     }
                     let idx = entry.index;
                     if index_segments
                         .last_key_value()
                         .is_some_and(|(&k, _)| k >= idx)
                     {
-                        return Err(at(format!(
-                            "index segments entries not strictly ascending by index id ({idx})"
-                        )));
+                        return Err(ManifestError::EntryOrder {
+                            index: i,
+                            reason: "index segments entries not strictly ascending by index id",
+                            id: u64::from(idx.get()),
+                        });
                     }
                     index_segments.insert(idx, entry);
                 }
                 KIND_BLOBS => {
                     if system.is_none() {
-                        return Err(at("system entry not first".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "system entry not first",
+                        });
                     }
                     if seen_blobs {
-                        return Err(at("more than one blobs entry".to_owned()));
+                        return Err(ManifestError::EntryAt {
+                            index: i,
+                            reason: "more than one blobs entry",
+                        });
                     }
-                    blobs = get_blobs_section(bytes).map_err(at)?;
+                    blobs = get_blobs_section(bytes).map_err(with_entry)?;
                     seen_blobs = true;
                 }
                 _ => unreachable!("checked KIND_SYSTEM..=KIND_LAST above"),
             }
         }
         if r.remaining() != 0 {
-            return Err(format!(
-                "{} bytes after the last entry (entries not consumed exactly)",
-                r.remaining()
-            ));
+            return Err(ManifestError::TrailingAfterEntries(r.remaining()));
         }
-        let system = system.ok_or("system entry missing")?;
+        let system = system.ok_or(ManifestError::Static("system entry missing"))?;
         let m = ManifestV2 {
             n,
             checkpoint_ts,

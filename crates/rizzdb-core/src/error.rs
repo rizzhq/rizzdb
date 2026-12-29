@@ -707,5 +707,11 @@ impl From<Error> for DecodeError {
     }
 }
 
+impl From<crate::ColumnTypeMismatch> for DecodeError {
+    fn from(err: crate::ColumnTypeMismatch) -> Self {
+        Self::Corrupt(err.to_string())
+    }
+}
+
 /// Result alias using [`Error`].
 pub type Result<T, E = Error> = core::result::Result<T, E>;

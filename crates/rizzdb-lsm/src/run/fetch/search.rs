@@ -129,7 +129,7 @@ impl<'a> Touched<'a> {
         &self.dir[self.g]
     }
 
-    fn corrupt(&self, reason: String) -> Error {
+    fn corrupt(&self, reason: impl std::fmt::Display) -> Error {
         self.run.corrupt_at(self.index.entry(self.g).offset, reason)
     }
 

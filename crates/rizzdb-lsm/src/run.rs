@@ -45,6 +45,7 @@ use crate::files::RunFiles;
 
 mod block;
 mod cursor;
+mod error;
 mod fetch;
 mod format;
 mod handle;
@@ -52,6 +53,7 @@ mod writer;
 
 pub use block::*;
 pub use cursor::*;
+pub use error::BlockDecodeError;
 pub use fetch::*;
 pub use format::*;
 pub use handle::*;

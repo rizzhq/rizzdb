@@ -96,8 +96,8 @@ impl BloomFilter {
     }
 
     /// Decodes a filter block; the error names the failed rule. Total on any input.
-    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let view = BloomView::view(bytes).map_err(|e| e.to_string())?;
+    pub fn decode(bytes: &[u8]) -> Result<Self, BloomDecodeError> {
+        let view = BloomView::view(bytes)?;
         let words = view.words().iter().map(|w| w.get()).collect();
         Ok(Self {
             k: view.k(),

@@ -17,9 +17,9 @@ use super::{
     byte_estimator_wildcards, canonical_semantics, crate_srcs, dispatch_uses, edge_lines,
     edge_violates, files, has_word, hidden_calls, index_gates, is_production_name, is_rust,
     limit_uses, lock_reexports, loom_names, memory_method_bans, model_uses, raw_parts_uses,
-    scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates, thread_locals,
-    tree_features, unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads,
-    unsafe_words, user_doc_leaks, whole_reads,
+    result_string_errors, scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates,
+    thread_locals, tree_features, unbounded_dynamic_allocations, unbounded_recursion,
+    unbudgeted_blob_reads, unsafe_words, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -1433,6 +1433,49 @@ impl Lint<'_> {
         println!(
             "check-disallowed: trait conformance ok ({trait_count} traits, {enrolled_count} enrolled impls, {} wrappers; fixture: {conf_fixture} flagged)",
             FORWARDING_WRAPPERS.len()
+        );
+        Ok(())
+    }
+
+    /// ADR-0124: low-level storage and wire decoders must return typed `Copy` error enums, not
+    /// `Result<..., String>`, in production code.
+    pub(super) fn result_string_errors(&self) -> Res<()> {
+        let fixture = self.fixture_fallible(
+            "result-string-errors",
+            &["errors/result_string.rs"],
+            &result_string_errors,
+        )?;
+        let mut dirs = Vec::new();
+        for rel in [
+            "crates/rizzdb-lsm/src",
+            "crates/rizzdb-log/src",
+            "crates/rizzdb-wire/src",
+            "crates/rizzdb-server/src/wire",
+        ] {
+            let dir = self.root.join(rel);
+            if !dir.is_dir() {
+                return Err(format!(
+                    "the result-string-errors check's directory {rel} does not exist (moved? update its scope)"
+                ));
+            }
+            dirs.push(dir);
+        }
+        let paths = self.non_empty(
+            "result-string-errors",
+            files(&dirs, &|p| {
+                is_production_name(p)
+                    && p.file_name().is_none_or(|n| n != "testing.rs")
+                    && !p.components().any(|c| c.as_os_str() == "testing")
+            })?,
+        )?;
+        self.scan_fallible(
+            &paths,
+            "Result<..., String> in low-level storage/wire production code; use a Copy typed error enum instead (ADR-0124)",
+            &result_string_errors,
+        )?;
+        println!(
+            "check-disallowed: low-level typed errors ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
         );
         Ok(())
     }

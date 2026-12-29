@@ -8,6 +8,7 @@ use rizzdb_core::{Column, ColumnVec, DataType, Physical, TextFilter, Value, Valu
 use crate::colblock::{packed_len, unpack_one};
 
 use super::decode::DictMemo;
+use super::error::ColumnDecodeError;
 use super::for_pack::{bias, unbias, unpack_block};
 use super::fused::{FOR_BLOCK, for_each_offset, for_each_offset_range, slice_at};
 use super::{Checked, ChunkDict, Data, FusedCheck, ValueChunk};
@@ -82,7 +83,7 @@ impl ValueChunk {
         kept: &mut Vec<usize>,
         v: &mut Vec<T>,
         validity: &mut Vec<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ColumnDecodeError> {
         let folding = match fused.as_deref_mut() {
             Some(f) => f.begin(&r),
             None => false,
@@ -131,7 +132,7 @@ impl ValueChunk {
                 let mut m = 0usize;
                 let mut f = f;
                 let mut blk_buf = [0i64; super::ts_codecs::DELTA2_BLOCK];
-                let mut res = Ok(());
+                let mut res: Result<(), ColumnDecodeError> = Ok(());
                 if start < end {
                     let first_blk = start / super::ts_codecs::DELTA2_BLOCK;
                     let last_blk = (end - 1) / super::ts_codecs::DELTA2_BLOCK;
@@ -142,14 +143,14 @@ impl ValueChunk {
                             match super::ts_codecs::block_slice(b, offsets, bytes, blk, "Delta2") {
                                 Ok(s) => s,
                                 Err(e) => {
-                                    res = Err(e);
+                                    res = Err(e.into());
                                     break;
                                 }
                             };
                         if let Err(e) =
                             super::ts_codecs::decode_delta2_block(slice, blk_len, &mut blk_buf)
                         {
-                            res = Err(e);
+                            res = Err(e.into());
                             break;
                         }
                         let sub_lo = start.saturating_sub(blk_start);
@@ -157,7 +158,10 @@ impl ValueChunk {
                         let (mut bmin, mut bmax) = (u64::MAX, 0u64);
                         for (idx, &x) in blk_buf[sub_lo..sub_hi].iter().enumerate() {
                             if x < t_lo || x > t_hi {
-                                res = Err(format!("G12: {x} is not a value of {t:?}"));
+                                res = Err(ColumnDecodeError::IntOutOfRange {
+                                    value: x,
+                                    data_type: t,
+                                });
                                 break 'blks;
                             }
                             let bx = bias(x);
@@ -207,7 +211,7 @@ impl ValueChunk {
         fused: Option<&mut FusedCheck>,
         kept: &mut Vec<usize>,
         out: &mut Column,
-    ) -> Result<(), String> {
+    ) -> Result<(), ColumnDecodeError> {
         assert!(
             r.start <= r.end && r.end <= self.puts,
             "slots {r:?} of {}",
@@ -241,11 +245,17 @@ impl ValueChunk {
     /// # Errors
     ///
     /// A chunk value rule (G9, G12).
-    pub fn dict_text_matches(&self, filter: &TextFilter) -> Result<Option<Arc<[bool]>>, String> {
+    pub fn dict_text_matches(
+        &self,
+        filter: &TextFilter,
+    ) -> Result<Option<Arc<[bool]>>, ColumnDecodeError> {
         self.dict_text_matches_pred(TextPred::Like(filter))
     }
 
-    fn dict_text_matches_pred(&self, filter: TextPred<'_>) -> Result<Option<Arc<[bool]>>, String> {
+    fn dict_text_matches_pred(
+        &self,
+        filter: TextPred<'_>,
+    ) -> Result<Option<Arc<[bool]>>, ColumnDecodeError> {
         let Data::DictText {
             k,
             fsst,
@@ -267,29 +277,35 @@ impl ValueChunk {
                 crate::decode_sink::BoundedDecodeSink::new("G9: DICT decompressed bytes");
             for_each_offset(b, offsets, |hi_u64| {
                 if hi_u64 < lo as u64 || hi_u64 > total {
-                    return Err(format!(
-                        "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
-                    ));
+                    return Err(ColumnDecodeError::PlainOffsetRange {
+                        what: "DICT offsets",
+                        lo: lo as u64,
+                        hi: hi_u64,
+                        len: data_bytes.len(),
+                    });
                 }
                 let hi = hi_u64 as usize;
                 let dec = sink.decompress_fsst(table, &data_bytes[lo..hi], &mut scratch)?;
-                let s = std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                let s = std::str::from_utf8(dec).map_err(|_| ColumnDecodeError::InvalidUtf8)?;
                 entry_pass.push(filter.matches_str(s));
                 lo = hi;
                 Ok(())
             })?;
         } else {
             let dict_str =
-                std::str::from_utf8(data_bytes).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                std::str::from_utf8(data_bytes).map_err(|_| ColumnDecodeError::InvalidUtf8)?;
             for_each_offset(b, offsets, |hi_u64| {
                 if hi_u64 < lo as u64 || hi_u64 > total {
-                    return Err(format!(
-                        "G9: DICT offsets: offsets {lo}..{hi_u64} of {total}"
-                    ));
+                    return Err(ColumnDecodeError::PlainOffsetRange {
+                        what: "DICT offsets",
+                        lo: lo as u64,
+                        hi: hi_u64,
+                        len: data_bytes.len(),
+                    });
                 }
                 let hi = hi_u64 as usize;
                 if !dict_str.is_char_boundary(hi) {
-                    return Err("G12: invalid UTF-8".to_owned());
+                    return Err(ColumnDecodeError::InvalidUtf8);
                 }
                 entry_pass.push(filter.matches_str(&dict_str[lo..hi]));
                 lo = hi;
@@ -435,7 +451,7 @@ impl ValueChunk {
                 width,
                 codes,
                 ..
-            } => (|| -> Result<(), String> {
+            } => (|| -> Result<(), ColumnDecodeError> {
                 let owned_pass;
                 let entry_pass: &[bool] = match dict_pass {
                     Some(p) => p,
@@ -472,9 +488,9 @@ impl ValueChunk {
                     let mut handle_code = |slot: usize,
                                            c: usize,
                                            f: &mut Option<&mut FusedCheck>|
-                     -> Result<(), String> {
+                     -> Result<(), ColumnDecodeError> {
                         if c >= *k {
-                            return Err(format!("G8: code {c} >= {}", *k));
+                            return Err(ColumnDecodeError::DictCodeOutOfRange { code: c, k: *k });
                         }
                         if let Some(f) = f.as_deref_mut() {
                             f.fold_code(c);
@@ -491,7 +507,7 @@ impl ValueChunk {
                                         raw
                                     };
                                     let st = std::str::from_utf8(slice)
-                                        .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                        .map_err(|_| ColumnDecodeError::InvalidUtf8)?;
                                     Ok(Arc::from(st))
                                 })?;
                                 col.push(&Value::Text(Arc::clone(s)));
@@ -546,7 +562,7 @@ impl ValueChunk {
                                         raw
                                     };
                                     let st = std::str::from_utf8(slice)
-                                        .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                        .map_err(|_| ColumnDecodeError::InvalidUtf8)?;
                                     Ok(Arc::from(st))
                                 })?;
                                 col.push(&Value::Text(Arc::clone(s)));
@@ -557,20 +573,23 @@ impl ValueChunk {
                 Ok(())
             })()
             .map_err(rizzdb_core::DecodeError::from),
-            Data::Plain { offsets, bytes } => (|| -> Result<(), String> {
+            Data::Plain { offsets, bytes } => (|| -> Result<(), ColumnDecodeError> {
                 let data_bytes = &b[bytes.clone()];
                 let total = data_bytes.len() as u64;
                 let start_byte = offsets.get(b, p_start, "PLAIN offsets")?;
                 let end_byte = offsets.get(b, p_end, "PLAIN offsets")?;
                 if start_byte > end_byte || end_byte > total {
-                    return Err(format!(
-                        "G9: PLAIN offsets: offsets {start_byte}..{end_byte} of {total}"
-                    ));
+                    return Err(ColumnDecodeError::PlainOffsetRange {
+                        what: "PLAIN offsets",
+                        lo: start_byte,
+                        hi: end_byte,
+                        len: data_bytes.len(),
+                    });
                 }
                 let base_byte = start_byte as usize;
                 let sub_bytes = &data_bytes[base_byte..end_byte as usize];
                 let sub_str =
-                    std::str::from_utf8(sub_bytes).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    std::str::from_utf8(sub_bytes).map_err(|_| ColumnDecodeError::InvalidUtf8)?;
 
                 if let Some((needle, negated)) = filter.single_substring() {
                     // Structural chunks still verify offset monotonicity and UTF-8 boundaries.
@@ -578,12 +597,15 @@ impl ValueChunk {
                         let mut prev_off = start_byte;
                         for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
                             if hi_u64 < prev_off || hi_u64 > end_byte {
-                                return Err(format!(
-                                    "G9: PLAIN offsets: offsets {prev_off}..{hi_u64} of {total}"
-                                ));
+                                return Err(ColumnDecodeError::PlainOffsetRange {
+                                    what: "PLAIN offsets",
+                                    lo: prev_off,
+                                    hi: hi_u64,
+                                    len: data_bytes.len(),
+                                });
                             }
                             if !sub_str.is_char_boundary(hi_u64 as usize - base_byte) {
-                                return Err("G12: invalid UTF-8".to_owned());
+                                return Err(ColumnDecodeError::InvalidUtf8);
                             }
                             prev_off = hi_u64;
                             Ok(())
@@ -690,14 +712,17 @@ impl ValueChunk {
                     let mut p = p_start;
                     for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
                         if hi_u64 < prev_off || hi_u64 > end_byte {
-                            return Err(format!(
-                                "G9: PLAIN offsets: offsets {prev_off}..{hi_u64} of {total}"
-                            ));
+                            return Err(ColumnDecodeError::PlainOffsetRange {
+                                what: "PLAIN offsets",
+                                lo: prev_off,
+                                hi: hi_u64,
+                                len: data_bytes.len(),
+                            });
                         }
                         let rlo = prev_off as usize - base_byte;
                         let rhi = hi_u64 as usize - base_byte;
                         if !sub_str.is_char_boundary(rhi) {
-                            return Err("G12: invalid UTF-8".to_owned());
+                            return Err(ColumnDecodeError::InvalidUtf8);
                         }
                         let s = &sub_str[rlo..rhi];
                         if filter.matches_str(s) {
@@ -717,14 +742,17 @@ impl ValueChunk {
                             slot += 1;
                         }
                         if hi_u64 < prev_off || hi_u64 > end_byte {
-                            return Err(format!(
-                                "G9: PLAIN offsets: offsets {prev_off}..{hi_u64} of {total}"
-                            ));
+                            return Err(ColumnDecodeError::PlainOffsetRange {
+                                what: "PLAIN offsets",
+                                lo: prev_off,
+                                hi: hi_u64,
+                                len: data_bytes.len(),
+                            });
                         }
                         let rlo = prev_off as usize - base_byte;
                         let rhi = hi_u64 as usize - base_byte;
                         if !sub_str.is_char_boundary(rhi) {
-                            return Err("G12: invalid UTF-8".to_owned());
+                            return Err(ColumnDecodeError::InvalidUtf8);
                         }
                         let s = &sub_str[rlo..rhi];
                         if filter.matches_str(s) {
@@ -745,15 +773,18 @@ impl ValueChunk {
                 table,
                 offsets,
                 bytes,
-            } => (|| -> Result<(), String> {
+            } => (|| -> Result<(), ColumnDecodeError> {
                 let data_bytes = &b[bytes.clone()];
                 let total = data_bytes.len() as u64;
                 let mut prev_off = offsets.get(b, p_start, "FSST offsets")?;
                 let end_byte = offsets.get(b, p_end, "FSST offsets")?;
                 if prev_off > end_byte || end_byte > total {
-                    return Err(format!(
-                        "G9: FSST offsets: offsets {prev_off}..{end_byte} of {total}"
-                    ));
+                    return Err(ColumnDecodeError::PlainOffsetRange {
+                        what: "FSST offsets",
+                        lo: prev_off,
+                        hi: end_byte,
+                        len: data_bytes.len(),
+                    });
                 }
                 let mut scratch = Vec::new();
                 let mut sink =
@@ -763,9 +794,12 @@ impl ValueChunk {
                     let mut p = p_start;
                     for_each_offset_range(b, offsets, p_start + 1..p_end + 1, |hi_u64| {
                         if hi_u64 < prev_off || hi_u64 > end_byte {
-                            return Err(format!(
-                                "G9: FSST offsets: offsets {prev_off}..{hi_u64} of {total}"
-                            ));
+                            return Err(ColumnDecodeError::PlainOffsetRange {
+                                what: "FSST offsets",
+                                lo: prev_off,
+                                hi: hi_u64,
+                                len: data_bytes.len(),
+                            });
                         }
                         let raw = &data_bytes[prev_off as usize..hi_u64 as usize];
                         if raw.is_empty() {
@@ -778,7 +812,7 @@ impl ValueChunk {
                         } else if !skip_nonempty {
                             let dec = sink.decompress_fsst(table, raw, &mut scratch)?;
                             let s = std::str::from_utf8(dec)
-                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                .map_err(|_| ColumnDecodeError::InvalidUtf8)?;
                             if filter.matches_str(s) {
                                 kept.push(p - r.start);
                                 if let Some(col) = out.as_deref_mut() {
@@ -797,9 +831,12 @@ impl ValueChunk {
                             slot += 1;
                         }
                         if hi_u64 < prev_off || hi_u64 > end_byte {
-                            return Err(format!(
-                                "G9: FSST offsets: offsets {prev_off}..{hi_u64} of {total}"
-                            ));
+                            return Err(ColumnDecodeError::PlainOffsetRange {
+                                what: "FSST offsets",
+                                lo: prev_off,
+                                hi: hi_u64,
+                                len: data_bytes.len(),
+                            });
                         }
                         let raw = &data_bytes[prev_off as usize..hi_u64 as usize];
                         if raw.is_empty() {
@@ -812,7 +849,7 @@ impl ValueChunk {
                         } else if !skip_nonempty {
                             let dec = sink.decompress_fsst(table, raw, &mut scratch)?;
                             let s = std::str::from_utf8(dec)
-                                .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                                .map_err(|_| ColumnDecodeError::InvalidUtf8)?;
                             if filter.matches_str(s) {
                                 kept.push(slot - r.start);
                                 if let Some(col) = out.as_deref_mut() {
@@ -836,9 +873,10 @@ impl ValueChunk {
                     }
                     let v = self.get_with_blobs(slot, blobs)?;
                     let Value::Text(s) = &v else {
-                        return Err("G12: expected Text in BlobMixed select_text"
-                            .to_owned()
-                            .into());
+                        return Err(ColumnDecodeError::Rule(
+                            "G12: expected Text in BlobMixed select_text",
+                        )
+                        .into());
                     };
                     if filter.matches_str(s) {
                         kept.push(slot - r.start);
@@ -970,7 +1008,7 @@ impl ValueChunk {
                             raw
                         };
                         let s = std::str::from_utf8(slice)
-                            .map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                            .map_err(|_| ColumnDecodeError::InvalidUtf8)?;
                         let pass = filter.matches_str(s);
                         let arc = (pass && out.is_some()).then(|| Arc::from(s));
                         Ok((pass, arc))
@@ -1000,8 +1038,7 @@ impl ValueChunk {
                         continue;
                     }
                     sink.charge_at_least_one(raw.len())?;
-                    let s =
-                        std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    let s = std::str::from_utf8(raw).map_err(|_| ColumnDecodeError::InvalidUtf8)?;
                     if filter.matches_str(s) {
                         kept.push(x);
                         if let Some(col) = out.as_deref_mut() {
@@ -1039,8 +1076,7 @@ impl ValueChunk {
                         continue;
                     }
                     let dec = sink.decompress_fsst(table, raw, &mut scratch)?;
-                    let s =
-                        std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?;
+                    let s = std::str::from_utf8(dec).map_err(|_| ColumnDecodeError::InvalidUtf8)?;
                     if filter.matches_str(s) {
                         kept.push(x);
                         if let Some(col) = out.as_deref_mut() {
@@ -1058,9 +1094,10 @@ impl ValueChunk {
                     evaluated += 1;
                     let v = self.get_with_blobs(i, blobs)?;
                     let Value::Text(s) = &v else {
-                        return Err("G12: expected Text in BlobMixed select_text_candidates"
-                            .to_owned()
-                            .into());
+                        return Err(ColumnDecodeError::Rule(
+                            "G12: expected Text in BlobMixed select_text_candidates",
+                        )
+                        .into());
                     };
                     if filter.matches_str(s) {
                         kept.push(x);
@@ -1096,11 +1133,9 @@ impl ValueChunk {
         mut fused: Option<&mut FusedCheck>,
         kept: &mut Vec<usize>,
         out: &mut Column,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         if !self.codes_into(dict, out) {
-            return self
-                .select_text(r, filter, dict_pass, fused, kept, Some(out))
-                .map_err(|e| e.to_string());
+            return self.select_text(r, filter, dict_pass, fused, kept, Some(out));
         }
         assert!(
             r.start <= r.end && r.end <= self.puts,
@@ -1157,7 +1192,7 @@ impl ValueChunk {
             unreachable!("checked by `codes_into`");
         };
         let mut f = if folding { fused.as_deref_mut() } else { None };
-        let res: Result<(), String> = (|| {
+        let res: Result<(), ColumnDecodeError> = (|| {
             if self.validity.is_none() {
                 let w = usize::from(*width);
                 let packed = &b[*codes..*codes + packed_len(self.q, *width)];
@@ -1165,9 +1200,9 @@ impl ValueChunk {
                 let mut handle_code = |slot: usize,
                                        c: usize,
                                        f: &mut Option<&mut FusedCheck>|
-                 -> Result<(), String> {
+                 -> Result<(), ColumnDecodeError> {
                     if c >= *k {
-                        return Err(format!("G8: code {c} >= {}", *k));
+                        return Err(ColumnDecodeError::DictCodeOutOfRange { code: c, k: *k });
                     }
                     if let Some(f) = f.as_deref_mut() {
                         f.fold_code(c);
@@ -1246,11 +1281,9 @@ impl ValueChunk {
         dict_pass: Option<&[bool]>,
         kept: &mut Vec<usize>,
         out: &mut Column,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, rizzdb_core::DecodeError> {
         if !self.codes_into(dict, out) {
-            return self
-                .select_text_candidates(sel, filter, kept, Some(out))
-                .map_err(|e| e.to_string());
+            return self.select_text_candidates(sel, filter, kept, Some(out));
         }
         if sel.is_empty() {
             return Ok(0);
@@ -1279,7 +1312,7 @@ impl ValueChunk {
             unreachable!("checked by `codes_into`");
         };
         let mut evaluated = 0u64;
-        let mut result = Ok(());
+        let mut result: Result<(), ColumnDecodeError> = Ok(());
         for (x, &slot) in sel.iter().enumerate() {
             let i = slot as usize;
             if !self.is_valid(i) {

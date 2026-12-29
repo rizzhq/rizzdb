@@ -33,7 +33,8 @@ use rizzdb_core::{
 
 use crate::colblock::{BlockKeys, ColumnSpec, Zone, zoned};
 use crate::encoding::{
-    Encoding, FusedCheck, PackedU64, ValueChunk, encode_slot, encode_slot_blob_mixed,
+    ColumnDecodeError, Encoding, FusedCheck, PackedU64, ValueChunk, encode_slot,
+    encode_slot_blob_mixed,
 };
 
 /// The format bound of a group's entries (G2); `RunOptions::max_group_entries` is at most it.
@@ -46,6 +47,16 @@ const FLAG_CLEAN: u8 = 1;
 const FLAG_CONTINUES: u8 = 2;
 const FLAG_CONTINUED: u8 = 4;
 const FLAG_CLUSTERED: u8 = 8;
+
+#[inline]
+const fn r1(rule: &'static str, what: &'static str, a: u64) -> ColumnDecodeError {
+    ColumnDecodeError::group_rule1(rule, what, a)
+}
+
+#[inline]
+const fn r2(rule: &'static str, what: &'static str, a: u64, b: u64) -> ColumnDecodeError {
+    ColumnDecodeError::group_rule2(rule, what, a, b)
+}
 
 /// One group's directory entry (ADR-0034 decision 2), pinned in the `RunHandle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,11 +182,15 @@ impl GroupMeta {
     /// Decodes one directory entry at `*at` for a run of `specs` (G2's per-entry rules that
     /// need no neighbour: flags, counts, the zone entries' form; `last_seq` is set by the
     /// caller from the index).
-    fn decode(bytes: &[u8], at: &mut usize, specs: &[ColumnSpec]) -> Result<Self, String> {
-        let mut take = |n: usize| -> Result<&[u8], String> {
+    fn decode(
+        bytes: &[u8],
+        at: &mut usize,
+        specs: &[ColumnSpec],
+    ) -> Result<Self, ColumnDecodeError> {
+        let mut take = |n: usize| -> Result<&[u8], ColumnDecodeError> {
             let s = bytes
                 .get(*at..*at + n)
-                .ok_or_else(|| "G2: directory truncated".to_owned())?;
+                .ok_or(ColumnDecodeError::Rule("G2: directory truncated"))?;
             *at += n;
             Ok(s)
         };
@@ -190,10 +205,10 @@ impl GroupMeta {
         let max_ts = Timestamp::new(u64_of(take(8)?));
         let slots = u16::from_le_bytes(take(2)?.try_into().expect("2"));
         if flags & !(FLAG_CLEAN | FLAG_CONTINUES | FLAG_CONTINUED | FLAG_CLUSTERED) != 0 {
-            return Err(format!("G2: flags {flags:#x}"));
+            return Err(ColumnDecodeError::GroupFlags(flags));
         }
         if usize::from(slots) > specs.len() {
-            return Err(format!("G2: {slots} slots, the run has {}", specs.len()));
+            return Err(r2("G2", "slots", u64::from(slots), specs.len() as u64));
         }
         let mut chunk_lens = Vec::with_capacity((3 + usize::from(slots)).min(3 + specs.len()));
         for _ in 0..3 + usize::from(slots) {
@@ -203,18 +218,29 @@ impl GroupMeta {
         let mut zones = Vec::new();
         for spec in &specs[..usize::from(slots)] {
             if zoned(spec.data_type) {
-                let z = Zone::decode(bytes, at, spec.data_type).map_err(|e| format!("G2: {e}"))?;
+                let z = Zone::decode(bytes, at, spec.data_type)?;
                 if z.nulls > puts {
-                    return Err(format!("G2: zone nulls {} above puts {puts}", z.nulls));
+                    return Err(r2(
+                        "G2",
+                        "zone nulls above puts",
+                        u64::from(z.nulls),
+                        u64::from(puts),
+                    ));
                 }
                 if (z.nulls == puts) != z.min.is_none() {
-                    return Err(format!(
-                        "G2: zone presence disagrees with nulls {} of {puts} puts",
-                        z.nulls
+                    return Err(r2(
+                        "G2",
+                        "zone presence disagrees with nulls",
+                        u64::from(z.nulls),
+                        u64::from(puts),
                     ));
                 }
                 if !spec.nullable && z.nulls != 0 {
-                    return Err(format!("G2: non-nullable slot has {} zone nulls", z.nulls));
+                    return Err(r1(
+                        "G2",
+                        "non-nullable slot has zone nulls",
+                        u64::from(z.nulls),
+                    ));
                 }
                 zones.push(z);
             }
@@ -240,29 +266,38 @@ impl GroupMeta {
     }
 
     /// G2's rules within one entry.
-    fn check_local(&self) -> Result<(), String> {
+    fn check_local(&self) -> Result<(), ColumnDecodeError> {
         let (n, d, p) = (self.entries, self.distinct, self.puts);
         if n == 0 || n as usize > MAX_GROUP_ENTRIES {
-            return Err(format!("G2: {n} entries"));
+            return Err(r1("G2", "invalid entries", u64::from(n)));
         }
         if d == 0 || d > n || p > n {
-            return Err(format!("G2: distinct {d}, puts {p} of {n} entries"));
+            return Err(ColumnDecodeError::GroupEntryCounts {
+                distinct: d,
+                puts: p,
+                entries: n,
+            });
         }
         let counts_clean = d == n && p == n;
         if self.clean && (self.continues || self.continued) {
-            return Err("G2: a clean group with a continuation flag".to_owned());
-        }
-        if self.clean != (counts_clean && !self.continues && !self.continued) {
-            return Err(format!(
-                "G2: clean {} for distinct {d}, puts {p}, entries {n}",
-                self.clean
+            return Err(ColumnDecodeError::Rule(
+                "G2: a clean group with a continuation flag",
             ));
         }
+        if self.clean != (counts_clean && !self.continues && !self.continued) {
+            return Err(ColumnDecodeError::GroupEntryCounts {
+                distinct: d,
+                puts: p,
+                entries: n,
+            });
+        }
         if self.min_ts > self.max_ts {
-            return Err("G2: min_ts above max_ts".to_owned());
+            return Err(ColumnDecodeError::Rule("G2: min_ts above max_ts"));
         }
         if (self.chunk_lens[2] == 0) != self.clean {
-            return Err("G1: the kinds chunk is present iff the group is not clean".to_owned());
+            return Err(ColumnDecodeError::Rule(
+                "G1: the kinds chunk is present iff the group is not clean",
+            ));
         }
         let total_bytes = self
             .chunk_lens
@@ -271,44 +306,50 @@ impl GroupMeta {
         match total_bytes {
             Some(bytes) if bytes <= MAX_GROUP_BYTES => {}
             Some(bytes) => {
-                return Err(format!(
-                    "G2: group encoded length {bytes} above MAX_GROUP_BYTES {MAX_GROUP_BYTES}"
+                return Err(r2(
+                    "G2",
+                    "group encoded length above MAX_GROUP_BYTES",
+                    bytes as u64,
+                    MAX_GROUP_BYTES as u64,
                 ));
             }
-            None => return Err("G2: group chunk_lens overflow".to_owned()),
+            None => return Err(ColumnDecodeError::Rule("G2: group chunk_lens overflow")),
         }
         Ok(())
     }
 
     /// G2 against the index entry and the previous group: `first_seq ≤ last_seq`, the span
     /// holds the distinct sequences, and the continuation flags pair with equal sequences.
-    fn check_neighbours(&self, prev: Option<&GroupMeta>) -> Result<(), String> {
+    fn check_neighbours(&self, prev: Option<&GroupMeta>) -> Result<(), ColumnDecodeError> {
         if self.first_seq > self.last_seq {
-            return Err(format!(
-                "G2: first_seq {} above the last {}",
-                self.first_seq, self.last_seq
-            ));
+            return Err(r2("G2", "first_seq", self.first_seq, self.last_seq));
         }
         // Checked (review of A3–A4, L5): a span of 2^64 sequences overflows a `u64`, and
         // holds any `distinct`.
         let span = (self.last_seq - self.first_seq).checked_add(1);
         if span.is_some_and(|s| s < u64::from(self.distinct)) {
-            return Err("G2: more distinct sequences than the span".to_owned());
+            return Err(ColumnDecodeError::Rule(
+                "G2: more distinct sequences than the span",
+            ));
         }
         match prev {
-            None if self.continues => Err("G2: the first group continues".to_owned()),
-            None if self.clustered => Err("G2: the first group joins a cluster".to_owned()),
+            None if self.continues => Err(ColumnDecodeError::Rule("G2: the first group continues")),
+            None if self.clustered => Err(ColumnDecodeError::Rule(
+                "G2: the first group joins a cluster",
+            )),
             None => Ok(()),
             Some(p) => {
                 let equal = self.first_seq == p.last_seq;
                 if equal != self.continues || self.continues != p.continued {
-                    return Err(format!(
-                        "G2: first_seq {} after {} with continues {} and continued {}",
-                        self.first_seq, p.last_seq, self.continues, p.continued
-                    ));
+                    return Err(ColumnDecodeError::GroupContinuationMismatch {
+                        first_seq: self.first_seq,
+                        prev_last_seq: p.last_seq,
+                        continues: self.continues,
+                        prev_continued: p.continued,
+                    });
                 }
                 if self.first_seq < p.last_seq {
-                    return Err("G2: groups out of order".to_owned());
+                    return Err(ColumnDecodeError::Rule("G2: groups out of order"));
                 }
                 Ok(())
             }
@@ -329,53 +370,50 @@ pub fn decode_directory(
     group_lens: &[u32],
     entries: u64,
     distinct_keys: u64,
-) -> Result<Vec<GroupMeta>, String> {
+) -> Result<Vec<GroupMeta>, ColumnDecodeError> {
     let count = bytes
         .get(..4)
         .map(|b| u32::from_le_bytes(b.try_into().expect("4")) as usize)
-        .ok_or_else(|| "G2: directory truncated".to_owned())?;
+        .ok_or(ColumnDecodeError::Rule("G2: directory truncated"))?;
     if count != last_seqs.len() {
-        return Err(format!(
-            "G2: {count} groups, {} index entries",
-            last_seqs.len()
+        return Err(r2(
+            "G2",
+            "group_count",
+            count as u64,
+            last_seqs.len() as u64,
         ));
     }
     let mut at = 4;
     let mut out: Vec<GroupMeta> = Vec::with_capacity(count.min(last_seqs.len()));
-    for (g, (&last, &len)) in last_seqs.iter().zip(group_lens).enumerate() {
-        let mut m =
-            GroupMeta::decode(bytes, &mut at, specs).map_err(|e| format!("group {g}: {e}"))?;
+    for (&last, &len) in last_seqs.iter().zip(group_lens) {
+        let mut m = GroupMeta::decode(bytes, &mut at, specs)?;
         m.last_seq = last;
-        m.check_neighbours(out.last())
-            .map_err(|e| format!("group {g}: {e}"))?;
+        m.check_neighbours(out.last())?;
         if m.encoded_len() != len as usize {
-            return Err(format!(
-                "group {g}: G1: chunks of {} bytes, the index says {len}",
-                m.encoded_len()
+            return Err(r2(
+                "G1",
+                "chunk_lens sum",
+                len as u64,
+                m.encoded_len() as u64,
             ));
         }
         out.push(m);
     }
     if out.last().is_some_and(|m| m.continued) {
         // G2 (review of A3–A4, M1): a continuation pairs with a next group in the same run.
-        return Err(format!(
-            "group {}: G2: the last group is continued",
-            count - 1
-        ));
+        return Err(ColumnDecodeError::Rule("G2: the last group is continued"));
     }
     if at != bytes.len() {
-        return Err("G2: directory not consumed".to_owned());
+        return Err(ColumnDecodeError::Rule("G2: directory not consumed"));
     }
     let sum: u64 = out.iter().map(|m| u64::from(m.entries)).sum();
     if sum != entries {
-        return Err(format!("G2: Σ entries {sum}, properties {entries}"));
+        return Err(r2("G2", "Σ entries", sum, entries));
     }
     let distinct: u64 = out.iter().map(|m| u64::from(m.distinct)).sum::<u64>()
         - out.iter().filter(|m| m.continues).count() as u64;
     if distinct != distinct_keys {
-        return Err(format!(
-            "G2: Σ distinct {distinct}, properties {distinct_keys}"
-        ));
+        return Err(r2("G2", "Σ distinct", distinct, distinct_keys));
     }
     Ok(out)
 }
@@ -413,18 +451,18 @@ impl PutBits {
     /// # Errors
     ///
     /// The violated rule.
-    pub fn structural(bytes: Arc<[u8]>, n: usize, puts: usize) -> Result<Self, String> {
+    pub fn structural(bytes: Arc<[u8]>, n: usize, puts: usize) -> Result<Self, ColumnDecodeError> {
         let body = n.div_ceil(8);
         if bytes.len() != body + 4 {
-            return Err("G5: kinds chunk length".to_owned());
+            return Err(ColumnDecodeError::Rule("G5: kinds chunk length"));
         }
         if crate::sum::crc32c(&bytes[..body])
             != u32::from_le_bytes(bytes[body..].try_into().expect("4"))
         {
-            return Err("G1: kinds chunk CRC".to_owned());
+            return Err(ColumnDecodeError::Rule("G1: kinds chunk CRC"));
         }
         if !n.is_multiple_of(8) && bytes[body - 1] >> (n % 8) != 0 {
-            return Err("G5: kinds padding bits".to_owned());
+            return Err(ColumnDecodeError::Rule("G5: kinds padding bits"));
         }
         let mut rank = Vec::with_capacity(n.div_ceil(RANK_BITS).min(1 << 16));
         let mut count = 0u32;
@@ -435,7 +473,9 @@ impl PutBits {
             count += b.count_ones();
         }
         if count as usize != puts {
-            return Err("G5: the kinds' puts differ from the directory".to_owned());
+            return Err(ColumnDecodeError::Rule(
+                "G5: the kinds' puts differ from the directory",
+            ));
         }
         Ok(Self {
             bytes,
@@ -568,7 +608,7 @@ impl CheckedChunk {
 /// # Errors
 ///
 /// The violated rule.
-pub fn check_sequences(seqs: &PackedU64, m: &GroupMeta) -> Result<(), String> {
+pub fn check_sequences(seqs: &PackedU64, m: &GroupMeta) -> Result<(), ColumnDecodeError> {
     let n = m.entries as usize;
     let first = seqs.get(0)?;
     let mut prev = first;
@@ -576,7 +616,7 @@ pub fn check_sequences(seqs: &PackedU64, m: &GroupMeta) -> Result<(), String> {
     for i in 1..n {
         let s = seqs.get(i)?;
         if s < prev {
-            return Err(format!("G3: sequence {i} decreases"));
+            return Err(r1("G3", "sequence decreases at entry", i as u64));
         }
         if s != prev {
             distinct += 1;
@@ -584,12 +624,16 @@ pub fn check_sequences(seqs: &PackedU64, m: &GroupMeta) -> Result<(), String> {
         prev = s;
     }
     if first != m.first_seq || prev != m.last_seq {
-        return Err("G3: the sequences' ends differ from the directory".to_owned());
+        return Err(ColumnDecodeError::Rule(
+            "G3: the sequences' ends differ from the directory",
+        ));
     }
     if distinct != m.distinct as usize {
-        return Err(format!(
-            "G3: {distinct} distinct sequences, directory {}",
-            m.distinct
+        return Err(r2(
+            "G3",
+            "distinct_seqs",
+            distinct as u64,
+            u64::from(m.distinct),
         ));
     }
     Ok(())
@@ -606,7 +650,7 @@ pub fn check_timestamps(
     ts: &PackedU64,
     seqs: Option<&PackedU64>,
     m: &GroupMeta,
-) -> Result<(), String> {
+) -> Result<(), ColumnDecodeError> {
     let n = m.entries as usize;
     let (mut lo, mut hi) = (u64::MAX, 0);
     let mut prev = None;
@@ -620,13 +664,15 @@ pub fn check_timestamps(
                 && ps == s
                 && t >= pt
             {
-                return Err(format!("G4: entry {i}'s timestamp does not descend"));
+                return Err(r1("G4", "entry timestamp does not descend", i as u64));
             }
             prev = Some((s, t));
         }
     }
     if lo != m.min_ts.get() || hi != m.max_ts.get() {
-        return Err("G4: the timestamps' extremes differ from the directory".to_owned());
+        return Err(ColumnDecodeError::Rule(
+            "G4: the timestamps' extremes differ from the directory",
+        ));
     }
     Ok(())
 }
@@ -1015,32 +1061,43 @@ impl GroupBuilder {
     /// # Errors
     ///
     /// A row that does not fit the format (a caller bug, reported, never a panic).
-    pub fn push(&mut self, sequence: u64, ts: Timestamp, row: Option<&Row>) -> Result<(), String> {
+    pub fn push(
+        &mut self,
+        sequence: u64,
+        ts: Timestamp,
+        row: Option<&Row>,
+    ) -> Result<(), ColumnDecodeError> {
         let first = self.last_sequence() != Some(sequence);
         if let Some(row) = row {
             let values = row.values();
             if values.len() > self.specs.len() || self.s.is_some_and(|s| s != values.len()) {
-                return Err(format!(
-                    "row of {} values in a group of {} slots (format {})",
-                    values.len(),
-                    self.s.unwrap_or(values.len()),
-                    self.specs.len()
-                ));
+                return Err(ColumnDecodeError::GroupWriteRowLen {
+                    found: values.len(),
+                    expected: self.s.unwrap_or(self.specs.len()),
+                });
             }
             for (i, (v, spec)) in values.iter().zip(self.specs.iter()).enumerate() {
                 if let Some((kind, _)) = row.blob_at(i) {
                     if !kind.matches_data_type(spec.data_type) {
-                        return Err(format!("blob {kind:?} in {:?} column {i}", spec.data_type));
+                        return Err(ColumnDecodeError::GroupWriteBlobKind {
+                            kind,
+                            data_type: spec.data_type,
+                            column: i,
+                        });
                     }
                     continue;
                 }
                 match v {
                     Value::Null if !spec.nullable => {
-                        return Err(format!("NULL in NOT NULL column {i}"));
+                        return Err(ColumnDecodeError::GroupWriteNull(i));
                     }
                     Value::Null => {}
                     v if !spec.data_type.admits(v) => {
-                        return Err(format!("{v:?} in {:?} column {i}", spec.data_type));
+                        return Err(ColumnDecodeError::GroupWriteTypeMismatch {
+                            actual: v.kind_name(),
+                            expected: spec.data_type,
+                            column: i,
+                        });
                     }
                     _ => {}
                 }
@@ -1104,26 +1161,25 @@ impl GroupBuilder {
         columns: &[Column],
         j: usize,
         nulled: &[usize],
-    ) -> Result<(), String> {
+    ) -> Result<(), ColumnDecodeError> {
         let width = columns.len();
         if width > self.specs.len() || self.s.is_some_and(|s| s != width) {
-            return Err(format!(
-                "a put of {width} slots in a group of {} slots (format {})",
-                self.s.unwrap_or(width),
-                self.specs.len()
-            ));
+            return Err(ColumnDecodeError::GroupWriteRowLen {
+                found: width,
+                expected: self.s.unwrap_or(self.specs.len()),
+            });
         }
         for (c, (col, spec)) in columns.iter().zip(self.specs.iter()).enumerate() {
             if col.data_type() != spec.data_type {
-                return Err(format!(
-                    "a {:?} column in {:?} slot {c}",
-                    col.data_type(),
-                    spec.data_type
-                ));
+                return Err(ColumnDecodeError::GroupWriteColumnType {
+                    found: col.data_type(),
+                    expected: spec.data_type,
+                    column: c,
+                });
             }
             let null = nulled.contains(&c) || !col.validity()[j];
             if null && !spec.nullable {
-                return Err(format!("NULL in NOT NULL column {c}"));
+                return Err(ColumnDecodeError::GroupWriteNull(c));
             }
         }
         self.s = Some(width);
@@ -1348,12 +1404,13 @@ impl RawGroup {
     /// # Errors
     ///
     /// G1: the group's length is not its chunks'.
-    pub fn new(bytes: Arc<[u8]>, meta: GroupMeta) -> Result<Self, String> {
+    pub fn new(bytes: Arc<[u8]>, meta: GroupMeta) -> Result<Self, ColumnDecodeError> {
         if bytes.len() != meta.encoded_len() {
-            return Err(format!(
-                "G1: a group of {} bytes, its chunks {}",
-                bytes.len(),
-                meta.encoded_len()
+            return Err(r2(
+                "G1",
+                "bytes len",
+                bytes.len() as u64,
+                meta.encoded_len() as u64,
             ));
         }
         Ok(Self { bytes, meta })
@@ -1400,7 +1457,7 @@ impl RawGroup {
     /// # Errors
     ///
     /// The violated rule.
-    pub fn decode_keys(&self) -> Result<BlockKeys, String> {
+    pub fn decode_keys(&self) -> Result<BlockKeys, ColumnDecodeError> {
         self.decode_keys_checked(false)
     }
 
@@ -1410,11 +1467,11 @@ impl RawGroup {
     /// # Errors
     ///
     /// The violated rule.
-    pub fn decode_keys_full(&self) -> Result<BlockKeys, String> {
+    pub fn decode_keys_full(&self) -> Result<BlockKeys, ColumnDecodeError> {
         self.decode_keys_checked(true)
     }
 
-    fn decode_keys_checked(&self, full: bool) -> Result<BlockKeys, String> {
+    fn decode_keys_checked(&self, full: bool) -> Result<BlockKeys, ColumnDecodeError> {
         let m = &self.meta;
         let n = m.entries as usize;
         let check = if full {
@@ -1422,16 +1479,14 @@ impl RawGroup {
         } else {
             PackedU64::structural
         };
-        let seqs =
-            check(self.chunk(ChunkId::Sequences), n).map_err(|e| format!("sequences: {e}"))?;
-        let tss =
-            check(self.chunk(ChunkId::Timestamps), n).map_err(|e| format!("timestamps: {e}"))?;
+        let seqs = check(self.chunk(ChunkId::Sequences), n)?;
+        let tss = check(self.chunk(ChunkId::Timestamps), n)?;
         let cap = n.min(1 << 16);
         let mut sequences = Vec::with_capacity(cap);
         let mut ts = Vec::with_capacity(cap);
         for i in 0..n {
-            sequences.push(seqs.get(i).map_err(|e| format!("sequences: {e}"))?);
-            ts.push(tss.get(i).map_err(|e| format!("timestamps: {e}"))?);
+            sequences.push(seqs.get(i)?);
+            ts.push(tss.get(i)?);
         }
         let puts: Vec<bool> = if m.clean {
             vec![true; sequences.len()]
@@ -1439,53 +1494,63 @@ impl RawGroup {
             let k = self.chunk(ChunkId::Kinds);
             let body = k.len().checked_sub(4).filter(|b| *b == n.div_ceil(8));
             let Some(body) = body else {
-                return Err("G5: kinds chunk length".to_owned());
+                return Err(ColumnDecodeError::Rule("G5: kinds chunk length"));
             };
             if crate::sum::crc32c(&k[..body])
                 != u32::from_le_bytes(k[body..].try_into().expect("4"))
             {
-                return Err("G1: kinds chunk CRC".to_owned());
+                return Err(ColumnDecodeError::Rule("G1: kinds chunk CRC"));
             }
             if !n.is_multiple_of(8) && k[body - 1] >> (n % 8) != 0 {
-                return Err("G5: kinds padding bits".to_owned());
+                return Err(ColumnDecodeError::Rule("G5: kinds padding bits"));
             }
             (0..n).map(|i| k[i / 8] >> (i % 8) & 1 == 1).collect()
         };
         // G3: non-decreasing, the ends and the distinct count; G4: strictly descending within
         // a sequence, the extremes; G5: the puts.
         if sequences[0] != m.first_seq || sequences[n - 1] != m.last_seq {
-            return Err("G3: the sequences' ends differ from the directory".to_owned());
+            return Err(ColumnDecodeError::Rule(
+                "G3: the sequences' ends differ from the directory",
+            ));
         }
         let mut distinct = 1;
         for i in 1..n {
             if sequences[i] < sequences[i - 1] {
-                return Err(format!("G3: sequence {i} decreases"));
+                return Err(r1("G3", "sequence decreases at entry", i as u64));
             }
             if sequences[i] == sequences[i - 1] {
                 if ts[i] >= ts[i - 1] {
-                    return Err(format!("G4: entry {i}'s timestamp does not descend"));
+                    return Err(r1("G4", "entry timestamp does not descend", i as u64));
                 }
             } else {
                 distinct += 1;
             }
         }
         if distinct != m.distinct as usize {
-            return Err(format!(
-                "G3: {distinct} distinct sequences, directory {}",
-                m.distinct
+            return Err(r2(
+                "G3",
+                "distinct_seqs",
+                distinct as u64,
+                u64::from(m.distinct),
             ));
         }
         let (lo, hi) = ts
             .iter()
             .fold((u64::MAX, 0), |(a, b), t| (a.min(*t), b.max(*t)));
         if lo != m.min_ts.get() || hi != m.max_ts.get() {
-            return Err("G4: the timestamps' extremes differ from the directory".to_owned());
+            return Err(ColumnDecodeError::Rule(
+                "G4: the timestamps' extremes differ from the directory",
+            ));
         }
         if puts.iter().filter(|p| **p).count() != m.puts as usize {
-            return Err("G5: the kinds' puts differ from the directory".to_owned());
+            return Err(ColumnDecodeError::Rule(
+                "G5: the kinds' puts differ from the directory",
+            ));
         }
         if m.clean != (distinct == n && m.puts as usize == n && !m.continues && !m.continued) {
-            return Err("G15: the clean flag differs from the chunks".to_owned());
+            return Err(ColumnDecodeError::Rule(
+                "G15: the clean flag differs from the chunks",
+            ));
         }
         Ok(BlockKeys {
             sequences,
@@ -1499,10 +1564,9 @@ impl RawGroup {
     /// # Errors
     ///
     /// The chunk's rule.
-    pub fn slot(&self, c: usize, spec: ColumnSpec) -> Result<ValueChunk, String> {
+    pub fn slot(&self, c: usize, spec: ColumnSpec) -> Result<ValueChunk, ColumnDecodeError> {
         let id = ChunkId::Slot(u16::try_from(c).expect("slots fit"));
         ValueChunk::structural(self.chunk(id), spec, self.meta.puts)
-            .map_err(|e| format!("slot {c}: {e}"))
     }
 
     /// Decodes slot `c` whole, every value checked, its per-chunk rules completed by a fused
@@ -1516,16 +1580,12 @@ impl RawGroup {
         c: usize,
         spec: ColumnSpec,
         zone: Option<&Zone>,
-    ) -> Result<Column, String> {
+    ) -> Result<Column, rizzdb_core::DecodeError> {
         let chunk = self.slot(c, spec)?;
         let mut col = Column::with_capacity(spec.data_type, chunk.len());
         let mut fused = FusedCheck::new(&chunk);
-        chunk
-            .decode_range(0..chunk.len(), &mut col, Some(&mut fused))
-            .map_err(|e| format!("slot {c}: {e}"))?;
-        fused
-            .finish(&chunk, zone)
-            .map_err(|e| format!("slot {c}: {e}"))?;
+        chunk.decode_range(0..chunk.len(), &mut col, Some(&mut fused))?;
+        fused.finish(&chunk, zone)?;
         if zone.is_some()
             && matches!(
                 spec.data_type.physical(),
@@ -1537,9 +1597,7 @@ impl RawGroup {
             )
         {
             // PLAIN and FSST Text/Json are exempt from the fused G13 (R4-M4): checked here.
-            chunk
-                .check_zone(zone)
-                .map_err(|e| format!("slot {c}: {e}"))?;
+            chunk.check_zone(zone)?;
         }
         Ok(col)
     }
@@ -1552,7 +1610,7 @@ impl RawGroup {
         spec: ColumnSpec,
         zone: Option<&Zone>,
         blobs: Option<&Arc<dyn rizzdb_core::BlobReader>>,
-    ) -> Result<Column, String> {
+    ) -> Result<Column, rizzdb_core::DecodeError> {
         let mut chunk = self.slot(c, spec)?;
         if chunk.encoding() == Encoding::BlobMixed
             && let Some(reader) = blobs
@@ -1561,12 +1619,8 @@ impl RawGroup {
         }
         let mut col = Column::with_capacity(spec.data_type, chunk.len());
         let mut fused = FusedCheck::new(&chunk);
-        chunk
-            .decode_range(0..chunk.len(), &mut col, Some(&mut fused))
-            .map_err(|e| format!("slot {c}: {e}"))?;
-        fused
-            .finish(&chunk, zone)
-            .map_err(|e| format!("slot {c}: {e}"))?;
+        chunk.decode_range(0..chunk.len(), &mut col, Some(&mut fused))?;
+        fused.finish(&chunk, zone)?;
         if zone.is_some()
             && matches!(
                 spec.data_type.physical(),
@@ -1574,9 +1628,7 @@ impl RawGroup {
             )
             && matches!(chunk.encoding(), Encoding::Plain | Encoding::Fsst)
         {
-            chunk
-                .check_zone(zone)
-                .map_err(|e| format!("slot {c}: {e}"))?;
+            chunk.check_zone(zone)?;
         }
         Ok(col)
     }
@@ -1589,15 +1641,12 @@ impl RawGroup {
         c: usize,
         spec: ColumnSpec,
         zone: Option<&Zone>,
-    ) -> Result<(Column, crate::encoding::ColumnBlobs), String> {
+    ) -> Result<(Column, crate::encoding::ColumnBlobs), rizzdb_core::DecodeError> {
         let id = ChunkId::Slot(u16::try_from(c).expect("slots fit"));
         let raw_chunk = self.chunk(id);
         if raw_chunk.first() == Some(&(Encoding::BlobMixed as u8)) {
-            let chunk = ValueChunk::full_zoned(raw_chunk, spec, self.meta.puts, zone)
-                .map_err(|e| format!("slot {c}: {e}"))?;
-            return chunk
-                .extract_inline_and_blobs()
-                .map_err(|e| format!("slot {c}: {e}"));
+            let chunk = ValueChunk::full_zoned(raw_chunk, spec, self.meta.puts, zone)?;
+            return chunk.extract_inline_and_blobs();
         }
         self.decode_column(c, spec, zone)
             .map(|col| (col, Vec::new()))
@@ -1626,7 +1675,11 @@ impl CheckedGroup {
     /// # Errors
     ///
     /// The first violated rule.
-    pub fn check(bytes: Arc<[u8]>, specs: &[ColumnSpec], meta: &GroupMeta) -> Result<Self, String> {
+    pub fn check(
+        bytes: Arc<[u8]>,
+        specs: &[ColumnSpec],
+        meta: &GroupMeta,
+    ) -> Result<Self, rizzdb_core::DecodeError> {
         let raw = RawGroup::new(bytes, meta.clone())?;
         let keys = raw.decode_keys_full()?;
         let nslots = raw.slots().min(specs.len());

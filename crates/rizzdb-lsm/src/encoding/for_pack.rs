@@ -9,25 +9,67 @@ use super::{BIAS, Encoding, FOR_BLOCK};
 // ---------------------------------------------------------------------------------------------
 // FOR arrays
 
-/// Zero-allocation structural decode errors for [`ForHdr`].
+/// Zero-allocation `Copy` decode error for `ForHdr` and [`PackedU64`] (`ADR-0124`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ForDecodeError {
-    HeaderTruncated,
-    InvalidWidth(u8),
-    ValuesTruncated,
-    BaseDeltaOverflow,
+pub enum ForDecodeError {
+    /// FOR header truncated (fewer than 9 bytes).
+    HeaderTruncated(&'static str),
+    /// Bit width outside `0..=64`.
+    InvalidWidth {
+        /// Context label for the FOR array.
+        what: &'static str,
+        /// Observed bit width.
+        width: u8,
+    },
+    /// Packed values truncated or byte length overflowed.
+    ValuesTruncated(&'static str),
+    /// `base + delta` overflowed `u64`.
+    BaseDeltaOverflow(&'static str),
+    /// Non-zero unused high bits in the final packed byte.
+    PaddingBits(&'static str),
+    /// Empty FOR array has non-zero `base` or `width`.
+    EmptyNotCanonical(&'static str),
+    /// `base` is not the minimum element (`min delta != 0`).
+    BaseNotMinimum(&'static str),
+    /// Bit `width` is wider than required for `max delta`.
+    WidthNotMinimal {
+        /// Context label for the FOR array.
+        what: &'static str,
+        /// Observed non-minimal bit width.
+        width: u8,
+    },
+    /// Chunk shorter than minimum header + 4-byte CRC (G1).
+    ChunkTruncated,
+    /// Chunk CRC-32C mismatch (G1).
+    ChunkCrcMismatch,
+    /// Key chunk encoding byte is not FOR (G6).
+    NotForKeyChunk,
+    /// Trailing unconsumed bytes in a key chunk (G14).
+    TrailingKeyBytes,
 }
 
-impl ForDecodeError {
-    fn format(self, what: &str) -> String {
-        match self {
-            Self::HeaderTruncated => format!("G7: {what}: FOR header truncated"),
-            Self::InvalidWidth(w) => format!("G7: {what}: width {w}"),
-            Self::ValuesTruncated => format!("G7: {what}: packed values truncated"),
-            Self::BaseDeltaOverflow => format!("G7: {what}: base + delta overflows"),
+impl std::fmt::Display for ForDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::HeaderTruncated(what) => write!(f, "G7: {what}: FOR header truncated"),
+            Self::InvalidWidth { what, width } => write!(f, "G7: {what}: width {width}"),
+            Self::ValuesTruncated(what) => write!(f, "G7: {what}: packed values truncated"),
+            Self::BaseDeltaOverflow(what) => write!(f, "G7: {what}: base + delta overflows"),
+            Self::PaddingBits(what) => write!(f, "G7: {what}: padding bits"),
+            Self::EmptyNotCanonical(what) => write!(f, "G7: {what}: empty FOR not canonical"),
+            Self::BaseNotMinimum(what) => write!(f, "G7: {what}: base is not the minimum"),
+            Self::WidthNotMinimal { what, width } => {
+                write!(f, "G7: {what}: width {width} not minimal")
+            }
+            Self::ChunkTruncated => f.write_str("G1: chunk truncated"),
+            Self::ChunkCrcMismatch => f.write_str("G1: chunk CRC mismatch"),
+            Self::NotForKeyChunk => f.write_str("G6: a key chunk is not FOR"),
+            Self::TrailingKeyBytes => f.write_str("G14: trailing bytes in a key chunk"),
         }
     }
 }
+
+impl std::error::Error for ForDecodeError {}
 
 /// A FOR array's header and the range of its packed bytes in a chunk.
 #[derive(Clone, Copy, Debug)]
@@ -42,25 +84,30 @@ pub(crate) struct ForHdr {
 impl ForHdr {
     /// Parses `FOR_u64(n)` at `*at` of `b` without heap allocation (G7, structural: width ≤ 64,
     /// packed length in bounds).
-    pub(crate) fn parse_typed(b: &[u8], at: &mut usize, n: usize) -> Result<Self, ForDecodeError> {
+    pub(crate) fn parse(
+        b: &[u8],
+        at: &mut usize,
+        n: usize,
+        what: &'static str,
+    ) -> Result<Self, ForDecodeError> {
         let Some(end_head) = at.checked_add(9) else {
-            return Err(ForDecodeError::HeaderTruncated);
+            return Err(ForDecodeError::HeaderTruncated(what));
         };
         let head = b
             .get(*at..end_head)
-            .ok_or(ForDecodeError::HeaderTruncated)?;
+            .ok_or(ForDecodeError::HeaderTruncated(what))?;
         let base = u64::from_le_bytes(head[..8].try_into().expect("8"));
         let width = head[8];
         if width > 64 {
-            return Err(ForDecodeError::InvalidWidth(width));
+            return Err(ForDecodeError::InvalidWidth { what, width });
         }
         let start = end_head;
         let len = packed_len(n, width);
         let Some(end) = start.checked_add(len) else {
-            return Err(ForDecodeError::ValuesTruncated);
+            return Err(ForDecodeError::ValuesTruncated(what));
         };
         if b.len() < end {
-            return Err(ForDecodeError::ValuesTruncated);
+            return Err(ForDecodeError::ValuesTruncated(what));
         }
         *at = end;
         Ok(ForHdr {
@@ -69,11 +116,6 @@ impl ForHdr {
             at: start,
             n,
         })
-    }
-
-    /// Parses `FOR_u64(n)` at `*at` of `b` (G7, structural: width ≤ 64, the packed length).
-    pub(crate) fn parse(b: &[u8], at: &mut usize, n: usize, what: &str) -> Result<Self, String> {
-        Self::parse_typed(b, at, n).map_err(|e| e.format(what))
     }
 
     pub(super) fn packed<'a>(&self, b: &'a [u8]) -> &'a [u8] {
@@ -85,28 +127,28 @@ impl ForHdr {
     }
 
     /// Value `i` with checked addition (G16), zero heap allocation.
-    pub(crate) fn get_typed(&self, b: &[u8], i: usize) -> Result<u64, ForDecodeError> {
+    pub(crate) fn get(
+        &self,
+        b: &[u8],
+        i: usize,
+        what: &'static str,
+    ) -> Result<u64, ForDecodeError> {
         self.base
             .checked_add(self.delta(b, i))
-            .ok_or(ForDecodeError::BaseDeltaOverflow)
-    }
-
-    /// Value `i` with checked addition (G16).
-    pub(crate) fn get(&self, b: &[u8], i: usize, what: &str) -> Result<u64, String> {
-        self.get_typed(b, i).map_err(|e| e.format(what))
+            .ok_or(ForDecodeError::BaseDeltaOverflow(what))
     }
 
     /// G7's full part over the whole array: base the minimum, width minimal, padding 0, no
     /// overflow.
-    pub(super) fn check_full(&self, b: &[u8], what: &str) -> Result<(), String> {
+    pub(super) fn check_full(&self, b: &[u8], what: &'static str) -> Result<(), ForDecodeError> {
         let packed = self.packed(b);
         let rem = (self.n * usize::from(self.width)) % 8;
         if rem != 0 && packed.last().is_some_and(|x| x >> rem != 0) {
-            return Err(format!("G7: {what}: padding bits"));
+            return Err(ForDecodeError::PaddingBits(what));
         }
         if self.n == 0 {
             if self.base != 0 || self.width != 0 {
-                return Err(format!("G7: {what}: empty FOR not canonical"));
+                return Err(ForDecodeError::EmptyNotCanonical(what));
             }
             return Ok(());
         }
@@ -141,15 +183,23 @@ impl ForHdr {
 }
 
 /// G7 from the minimum and maximum deltas of a non-empty FOR array.
-pub(super) fn check_for_extremes(h: &ForHdr, min: u64, max: u64, what: &str) -> Result<(), String> {
+pub(super) fn check_for_extremes(
+    h: &ForHdr,
+    min: u64,
+    max: u64,
+    what: &'static str,
+) -> Result<(), ForDecodeError> {
     if min != 0 {
-        return Err(format!("G7: {what}: base is not the minimum"));
+        return Err(ForDecodeError::BaseNotMinimum(what));
     }
     if width_of(max) != h.width {
-        return Err(format!("G7: {what}: width {} not minimal", h.width));
+        return Err(ForDecodeError::WidthNotMinimal {
+            what,
+            width: h.width,
+        });
     }
     if h.base.checked_add(max).is_none() {
-        return Err(format!("G7: {what}: base + delta overflows"));
+        return Err(ForDecodeError::BaseDeltaOverflow(what));
     }
     Ok(())
 }
@@ -225,13 +275,13 @@ pub(super) fn put_bitmap(bits: impl IntoIterator<Item = bool>, out: &mut Vec<u8>
 }
 
 /// Splits the CRC off a chunk and checks it (G1).
-pub(super) fn body_of(bytes: &[u8]) -> Result<&[u8], String> {
+pub(super) fn body_of(bytes: &[u8]) -> Result<&[u8], ForDecodeError> {
     if bytes.len() < 5 {
-        return Err("G1: chunk truncated".to_owned());
+        return Err(ForDecodeError::ChunkTruncated);
     }
     let (body, crc) = bytes.split_at(bytes.len() - 4);
     if crate::sum::crc32c(body) != u32::from_le_bytes(crc.try_into().expect("4")) {
-        return Err("G1: chunk CRC mismatch".to_owned());
+        return Err(ForDecodeError::ChunkCrcMismatch);
     }
     Ok(body)
 }
@@ -273,15 +323,15 @@ impl PackedU64 {
     /// # Errors
     ///
     /// The violated rule.
-    pub fn structural(bytes: Arc<[u8]>, n: usize) -> Result<Self, String> {
+    pub fn structural(bytes: Arc<[u8]>, n: usize) -> Result<Self, ForDecodeError> {
         let body = body_of(&bytes)?;
         if body.first() != Some(&(Encoding::For as u8)) {
-            return Err("G6: a key chunk is not FOR".to_owned());
+            return Err(ForDecodeError::NotForKeyChunk);
         }
         let mut at = 1;
         let hdr = ForHdr::parse(body, &mut at, n, "keys")?;
         if at != body.len() {
-            return Err("G14: trailing bytes in a key chunk".to_owned());
+            return Err(ForDecodeError::TrailingKeyBytes);
         }
         Ok(Self { bytes, hdr })
     }
@@ -291,7 +341,7 @@ impl PackedU64 {
     /// # Errors
     ///
     /// The violated rule.
-    pub fn full(bytes: Arc<[u8]>, n: usize) -> Result<Self, String> {
+    pub fn full(bytes: Arc<[u8]>, n: usize) -> Result<Self, ForDecodeError> {
         let k = Self::structural(bytes, n)?;
         k.hdr.check_full(&k.bytes, "keys")?;
         Ok(k)
@@ -321,7 +371,7 @@ impl PackedU64 {
     /// # Panics
     ///
     /// If `i ≥ len()`.
-    pub fn get(&self, i: usize) -> Result<u64, String> {
+    pub fn get(&self, i: usize) -> Result<u64, ForDecodeError> {
         assert!(i < self.hdr.n, "key index {i} of {}", self.hdr.n);
         self.hdr.get(&self.bytes, i, "keys")
     }
@@ -332,7 +382,7 @@ impl PackedU64 {
     /// # Errors
     ///
     /// G7 on an overflowing `base + delta`.
-    pub fn to_vec(&self) -> Result<Vec<u64>, String> {
+    pub fn to_vec(&self) -> Result<Vec<u64>, ForDecodeError> {
         let h = &self.hdr;
         let packed = h.packed(&self.bytes);
         let mask = if h.width == 64 {
@@ -354,7 +404,7 @@ impl PackedU64 {
             } else {
                 h.base
                     .checked_add(d)
-                    .ok_or_else(|| "G7: keys: base + delta overflows".to_owned())?
+                    .ok_or(ForDecodeError::BaseDeltaOverflow("keys"))?
             });
         }
         Ok(out)
@@ -366,7 +416,7 @@ impl PackedU64 {
     /// # Errors
     ///
     /// As [`PackedU64::get`].
-    pub fn gallop(&self, from: usize, v: u64) -> Result<usize, String> {
+    pub fn gallop(&self, from: usize, v: u64) -> Result<usize, ForDecodeError> {
         let n = self.hdr.n;
         let (mut lo, mut step) = (from, 1);
         let mut hi = from;
@@ -389,11 +439,15 @@ impl PackedU64 {
 }
 
 impl ForHdr {
-    pub(super) fn check_full_padding(&self, b: &[u8], what: &str) -> Result<(), String> {
+    pub(super) fn check_full_padding(
+        &self,
+        b: &[u8],
+        what: &'static str,
+    ) -> Result<(), ForDecodeError> {
         let packed = self.packed(b);
         let rem = (self.n * usize::from(self.width)) % 8;
         if rem != 0 && packed.last().is_some_and(|x| x >> rem != 0) {
-            return Err(format!("G7: {what}: padding bits"));
+            return Err(ForDecodeError::PaddingBits(what));
         }
         Ok(())
     }

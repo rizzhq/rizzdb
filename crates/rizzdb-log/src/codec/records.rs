@@ -15,10 +15,35 @@ use super::primitives::{Reader, Writer, get_row, get_value, put_row, put_value};
 use super::{
     CATALOG_KIND_VERSION_2, CATALOG_KIND_VERSION_3, CATALOG_KIND_VERSION_4, CATALOG_KIND_VERSION_5,
     CATALOG_KIND_VERSION_6, CATALOG_KIND_VERSION_7, CATALOG_KIND_VERSION_8, CATALOG_KIND_VERSION_9,
-    CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, DecodeResult, FORMAT_VERSION, KIND_CATALOG,
-    KIND_CATALOG_AND_COMMIT, KIND_COMMIT, KIND_TXN_ABORT, KIND_TXN_CHUNK, KIND_TXN_COMMIT,
-    KIND_VERSION, MIXED_KIND_VERSION_1, is_known_kind_version,
+    CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, CodecError, DecodeResult, FORMAT_VERSION,
+    KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT, KIND_TXN_ABORT, KIND_TXN_CHUNK,
+    KIND_TXN_COMMIT, KIND_VERSION, MIXED_KIND_VERSION_1, is_known_kind_version,
 };
+
+#[inline]
+fn require_cat_ver(op: &'static str, min_version: u8, kind_version: u8) -> DecodeResult<()> {
+    if kind_version < min_version {
+        return Err(CodecError::CatalogVersionRequired { op, min_version });
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_frame_header(r: &mut Reader<'_>) -> DecodeResult<(u8, u8)> {
+    let version = r.u8()?;
+    if version != FORMAT_VERSION {
+        return Err(CodecError::UnsupportedVersion {
+            what: "format version",
+            version: u32::from(version),
+        });
+    }
+    let kind = r.u8()?;
+    let kind_version = r.u8()?;
+    if !is_known_kind_version(kind, kind_version) {
+        return Err(CodecError::UnsupportedKindVersion { kind, kind_version });
+    }
+    Ok((kind, kind_version))
+}
 
 /// Encodes a row id: its sequence, 8 bytes (ADR-0025 decision 5).
 pub fn put_row_id(w: &mut Writer, id: RowId) {
@@ -78,7 +103,7 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
         4 => DataType::Json,
         DECIMAL_TYPE_TAG => {
             let precision = r.u8()?;
-            DataType::decimal(precision, r.u8()?).map_err(|e| e.to_string())?
+            DataType::decimal(precision, r.u8()?).map_err(|_| CodecError::InvalidDecimal)?
         }
         6 => DataType::Date,
         7 => DataType::Timestamp,
@@ -88,12 +113,16 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
         11 => DataType::Float32,
         12 => {
             let elem = get_data_type(r)?;
-            DataType::array_of(elem)
-                .ok_or_else(|| format!("nested or unsupported array element type {elem:?}"))?
+            DataType::array_of(elem).ok_or(CodecError::UnsupportedArrayElement(elem))?
         }
         13 => DataType::Uuid,
         14 => DataType::Timestamptz,
-        t => return Err(format!("invalid data type tag {t}")),
+        t => {
+            return Err(CodecError::InvalidTag {
+                what: "data type tag",
+                tag: t,
+            });
+        }
     })
 }
 
@@ -112,17 +141,20 @@ fn storage_tag(storage: TableStorage) -> u8 {
 fn get_patch(r: &mut Reader<'_>, commit_ts: Timestamp) -> DecodeResult<MutationOp> {
     let base_ts = Timestamp::new(r.u64()?);
     if base_ts == Timestamp::ZERO || base_ts >= commit_ts {
-        return Err(format!("patch base_ts {base_ts} not in 1..{commit_ts}"));
+        return Err(CodecError::InvalidPatchBaseTs { base_ts, commit_ts });
     }
     let n = r.count(3)?;
     if n == 0 {
-        return Err("patch without slots".to_owned());
+        return Err(CodecError::Corrupt("patch without slots"));
     }
     let mut slots: Vec<(ColumnId, Value)> = Vec::with_capacity(n);
     for _ in 0..n {
         let c = ColumnId::new(r.u16()?);
         if slots.last().is_some_and(|(last, _)| *last >= c) {
-            return Err(format!("patch slots not strictly ascending at {c}"));
+            return Err(CodecError::UnsortedColumn {
+                what: "patch slots",
+                column: c,
+            });
         }
         slots.push((c, get_value(r)?));
     }
@@ -175,7 +207,10 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
     }
     let key_count = usize::from(r.u8()?);
     if key_count > MAX_KEY_COLUMNS {
-        return Err(format!("primary key of {key_count} columns (0 to 16)"));
+        return Err(CodecError::InvalidField {
+            what: "primary key column count",
+            value: key_count as u64,
+        });
     }
     let primary_key = (0..key_count)
         .map(|_| r.u16().map(ColumnId::new))
@@ -183,7 +218,12 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
     let primary_key_index = match r.u8()? {
         0 => None,
         1 => Some(IndexId::new(r.u32()?)),
-        tag => return Err(format!("invalid primary_key_index tag {tag}")),
+        tag => {
+            return Err(CodecError::InvalidTag {
+                what: "primary_key_index tag",
+                tag,
+            });
+        }
     };
     Ok(TableDef {
         id,
@@ -292,7 +332,10 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
                 let desc_mask = r.u16()?;
                 let n = r.u8()?;
                 if usize::from(n) > rizzdb_core::MAX_INDEX_COLUMNS {
-                    return Err(format!("an ordered index of {n} columns"));
+                    return Err(CodecError::InvalidField {
+                        what: "ordered index column count",
+                        value: u64::from(n),
+                    });
                 }
                 let allowed = if n == 16 {
                     u16::MAX
@@ -300,7 +343,10 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
                     (1u16 << n).saturating_sub(1)
                 };
                 if desc_mask == 0 || (desc_mask & !allowed) != 0 {
-                    return Err(format!("invalid ordered index desc mask {desc_mask:#x}"));
+                    return Err(CodecError::InvalidField {
+                        what: "ordered index desc mask",
+                        value: u64::from(desc_mask),
+                    });
                 }
                 let columns = (0..n)
                     .map(|_| r.u16().map(ColumnId::new))
@@ -317,7 +363,12 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
             5 => IndexKind::JsonBitmap {
                 column: ColumnId::new(r.u16()?),
             },
-            t => return Err(format!("invalid index kind {t}")),
+            t => {
+                return Err(CodecError::InvalidTag {
+                    what: "index kind",
+                    tag: t,
+                });
+            }
         },
     })
 }
@@ -328,7 +379,10 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
 fn get_bitmap_columns(r: &mut Reader<'_>) -> DecodeResult<Vec<rizzdb_core::BitmapColumn>> {
     let n = r.u8()?;
     if n == 0 || usize::from(n) > rizzdb_core::MAX_BITMAP_COLUMNS {
-        return Err(format!("a bitmap index of {n} columns"));
+        return Err(CodecError::InvalidField {
+            what: "bitmap index column count",
+            value: u64::from(n),
+        });
     }
     (0..n)
         .map(|_| {
@@ -343,7 +397,7 @@ fn get_bitmap_columns(r: &mut Reader<'_>) -> DecodeResult<Vec<rizzdb_core::Bitma
                 // Type-free rules here; the catalog checks the column type.
                 Some(
                     rizzdb_core::Bands::from_decoded(bounds)
-                        .map_err(|e| format!("band bounds of column {}: {e}", column.get()))?,
+                        .map_err(|_| CodecError::InvalidBandBounds { column })?,
                 )
             };
             Ok(rizzdb_core::BitmapColumn { column, bands })
@@ -511,18 +565,23 @@ fn get_column_type_bound(r: &mut Reader<'_>) -> DecodeResult<ColumnTypeBound> {
         3 => {
             let n = r.u32()?;
             if n == 0 {
-                return Err("varchar type bound length must be >= 1".to_owned());
+                return Err(CodecError::Corrupt(
+                    "varchar type bound length must be >= 1",
+                ));
             }
             Ok(ColumnTypeBound::Varchar(n))
         }
         4 => {
             let n = r.u32()?;
             if n == 0 {
-                return Err("char type bound length must be >= 1".to_owned());
+                return Err(CodecError::Corrupt("char type bound length must be >= 1"));
             }
             Ok(ColumnTypeBound::Char(n))
         }
-        t => Err(format!("invalid column type bound tag {t}")),
+        t => Err(CodecError::InvalidTag {
+            what: "column type bound tag",
+            tag: t,
+        }),
     }
 }
 
@@ -739,24 +798,41 @@ fn get_sequence_def(
     let cycle = match r.u8()? {
         0 => false,
         1 => true,
-        other => return Err(format!("invalid sequence cycle flag {other}")),
+        other => {
+            return Err(CodecError::InvalidTag {
+                what: "sequence cycle flag",
+                tag: other,
+            });
+        }
     };
     let last_value = r.i64()?;
     let is_called = match r.u8()? {
         0 => false,
         1 => true,
-        other => return Err(format!("invalid sequence is_called flag {other}")),
+        other => {
+            return Err(CodecError::InvalidTag {
+                what: "sequence is_called flag",
+                tag: other,
+            });
+        }
     };
     let owned_by = match r.u8()? {
         0 => None,
         1 => Some((r.str()?, r.str()?)),
-        other => return Err(format!("invalid sequence owned_by flag {other}")),
+        other => {
+            return Err(CodecError::InvalidTag {
+                what: "sequence owned_by flag",
+                tag: other,
+            });
+        }
     };
     let identity = match r.u8()? {
         0 => None,
         tag => Some(
-            rizzdb_core::IdentityKind::from_u8(tag)
-                .ok_or_else(|| format!("invalid sequence identity tag {tag}"))?,
+            rizzdb_core::IdentityKind::from_u8(tag).ok_or(CodecError::InvalidTag {
+                what: "sequence identity tag",
+                tag,
+            })?,
         ),
     };
     let owned_by_id = if include_owned_by_id {
@@ -767,7 +843,12 @@ fn get_sequence_def(
                 let cid = ColumnId::new(r.u16()?);
                 Some((tid, cid))
             }
-            other => return Err(format!("invalid sequence owned_by_id flag {other}")),
+            other => {
+                return Err(CodecError::InvalidTag {
+                    what: "sequence owned_by_id flag",
+                    tag: other,
+                });
+            }
         }
     } else {
         None
@@ -797,17 +878,24 @@ fn get_single_catalog_change(
     match r.u8()? {
         0 => {
             let mut def = get_table_def(r)?;
-            if def.primary_key.is_empty() && kind_version < CATALOG_KIND_VERSION_5 {
-                return Err(format!(
-                    "primary key of 0 columns requires catalog record version {CATALOG_KIND_VERSION_5}"
-                ));
+            if def.primary_key.is_empty() {
+                require_cat_ver(
+                    "primary key of 0 columns",
+                    CATALOG_KIND_VERSION_5,
+                    kind_version,
+                )?;
             }
             if kind_version >= CATALOG_KIND_VERSION_2 {
                 def.storage = match r.u8()? {
                     1 => TableStorage::Reference,
                     2 => TableStorage::Lsm,
                     3 => TableStorage::Column,
-                    t => return Err(format!("invalid storage kind {t}")),
+                    t => {
+                        return Err(CodecError::InvalidTag {
+                            what: "storage kind",
+                            tag: t,
+                        });
+                    }
                 };
             }
             if kind_version >= CATALOG_KIND_VERSION_3 {
@@ -868,23 +956,30 @@ fn get_single_catalog_change(
             reason: r.str()?,
         }),
         11 => {
-            if kind_version < CATALOG_KIND_VERSION_6 {
-                return Err(format!(
-                    "CreateTableWithIndexes requires catalog record version {CATALOG_KIND_VERSION_6}"
-                ));
-            }
+            require_cat_ver(
+                "CreateTableWithIndexes",
+                CATALOG_KIND_VERSION_6,
+                kind_version,
+            )?;
             let mut table = get_table_def(r)?;
             table.storage = match r.u8()? {
                 1 => TableStorage::Reference,
                 2 => TableStorage::Lsm,
                 3 => TableStorage::Column,
-                t => return Err(format!("invalid storage kind {t}")),
+                t => {
+                    return Err(CodecError::InvalidTag {
+                        what: "storage kind",
+                        tag: t,
+                    });
+                }
             };
             table.constraints =
                 get_table_constraints(r, true, kind_version >= CATALOG_KIND_VERSION_8)?;
             let n_idx = r.count(12)?;
             if n_idx == 0 {
-                return Err("CreateTableWithIndexes must include at least one index".to_owned());
+                return Err(CodecError::Corrupt(
+                    "CreateTableWithIndexes must include at least one index",
+                ));
             }
             let mut indexes = Vec::with_capacity(n_idx);
             for _ in 0..n_idx {
@@ -894,17 +989,17 @@ fn get_single_catalog_change(
         }
         12 => {
             if !allow_batch {
-                return Err("nested CatalogChange::Batch is not allowed".to_owned());
-            }
-            if kind_version < CATALOG_KIND_VERSION_7 {
-                return Err(format!(
-                    "CatalogChange::Batch requires catalog record version {CATALOG_KIND_VERSION_7}"
+                return Err(CodecError::Corrupt(
+                    "nested CatalogChange::Batch is not allowed",
                 ));
             }
+            require_cat_ver("CatalogChange::Batch", CATALOG_KIND_VERSION_7, kind_version)?;
             // Smallest valid sub-op (`DropIndex`/`DropTable`/`IndexReady`) is 5 bytes.
             let n_ops = r.count(5)?;
             if n_ops == 0 {
-                return Err("CatalogChange::Batch must include at least one op".to_owned());
+                return Err(CodecError::Corrupt(
+                    "CatalogChange::Batch must include at least one op",
+                ));
             }
             let mut ops = Vec::with_capacity(n_ops);
             for _ in 0..n_ops {
@@ -913,11 +1008,7 @@ fn get_single_catalog_change(
             Ok(CatalogChange::Batch(ops))
         }
         13 => {
-            if kind_version < CATALOG_KIND_VERSION_8 {
-                return Err(format!(
-                    "AddColumnBounded requires catalog record version {CATALOG_KIND_VERSION_8}"
-                ));
-            }
+            require_cat_ver("AddColumnBounded", CATALOG_KIND_VERSION_8, kind_version)?;
             let table = TableId::new(r.u32()?);
             let name = r.str()?;
             let data_type = get_data_type(r)?;
@@ -938,11 +1029,7 @@ fn get_single_catalog_change(
             })
         }
         14 => {
-            if kind_version < CATALOG_KIND_VERSION_9 {
-                return Err(format!(
-                    "CreateView requires catalog record version {CATALOG_KIND_VERSION_9}"
-                ));
-            }
+            require_cat_ver("CreateView", CATALOG_KIND_VERSION_9, kind_version)?;
             let name = r.str()?;
             let sql = r.str()?;
             let n_cols = r.count(5)?;
@@ -963,7 +1050,10 @@ fn get_single_catalog_change(
                                 0 => None,
                                 1 => Some(ColumnId::new(r.u16()?)),
                                 other => {
-                                    return Err(format!("invalid view dep column_id flag {other}"));
+                                    return Err(CodecError::InvalidTag {
+                                        what: "view dep column_id flag",
+                                        tag: other,
+                                    });
                                 }
                             };
                             deps.push(rizzdb_core::ViewDep::Table {
@@ -973,7 +1063,12 @@ fn get_single_catalog_change(
                         }
                         1 => deps.push(rizzdb_core::ViewDep::View { name: r.str()? }),
                         2 => deps.push(rizzdb_core::ViewDep::Sequence { name: r.str()? }),
-                        other => return Err(format!("invalid view dep tag {other}")),
+                        other => {
+                            return Err(CodecError::InvalidTag {
+                                what: "view dep tag",
+                                tag: other,
+                            });
+                        }
                     }
                 }
                 deps
@@ -988,69 +1083,45 @@ fn get_single_catalog_change(
             }))
         }
         15 => {
-            if kind_version < CATALOG_KIND_VERSION_9 {
-                return Err(format!(
-                    "DropView requires catalog record version {CATALOG_KIND_VERSION_9}"
-                ));
-            }
+            require_cat_ver("DropView", CATALOG_KIND_VERSION_9, kind_version)?;
             let name = r.str()?;
             Ok(CatalogChange::DropView { name })
         }
         16 => {
-            if kind_version < CATALOG_KIND_VERSION_10 {
-                return Err(format!(
-                    "CreateSchema requires catalog record version {CATALOG_KIND_VERSION_10}"
-                ));
-            }
+            require_cat_ver("CreateSchema", CATALOG_KIND_VERSION_10, kind_version)?;
             let name = r.str()?;
             Ok(CatalogChange::CreateSchema { name })
         }
         17 => {
-            if kind_version < CATALOG_KIND_VERSION_10 {
-                return Err(format!(
-                    "DropSchema requires catalog record version {CATALOG_KIND_VERSION_10}"
-                ));
-            }
+            require_cat_ver("DropSchema", CATALOG_KIND_VERSION_10, kind_version)?;
             let name = r.str()?;
             Ok(CatalogChange::DropSchema { name })
         }
         18 => {
-            if kind_version < CATALOG_KIND_VERSION_10 {
-                return Err(format!(
-                    "CreateSequence requires catalog record version {CATALOG_KIND_VERSION_10}"
-                ));
-            }
+            require_cat_ver("CreateSequence", CATALOG_KIND_VERSION_10, kind_version)?;
             Ok(CatalogChange::CreateSequence(get_sequence_def(
                 r,
                 kind_version >= CATALOG_KIND_VERSION_11,
             )?))
         }
         19 => {
-            if kind_version < CATALOG_KIND_VERSION_10 {
-                return Err(format!(
-                    "AlterSequence requires catalog record version {CATALOG_KIND_VERSION_10}"
-                ));
-            }
+            require_cat_ver("AlterSequence", CATALOG_KIND_VERSION_10, kind_version)?;
             Ok(CatalogChange::AlterSequence(get_sequence_def(
                 r,
                 kind_version >= CATALOG_KIND_VERSION_11,
             )?))
         }
         20 => {
-            if kind_version < CATALOG_KIND_VERSION_10 {
-                return Err(format!(
-                    "DropSequence requires catalog record version {CATALOG_KIND_VERSION_10}"
-                ));
-            }
+            require_cat_ver("DropSequence", CATALOG_KIND_VERSION_10, kind_version)?;
             let name = r.str()?;
             Ok(CatalogChange::DropSequence { name })
         }
         22 => {
-            if kind_version < CATALOG_KIND_VERSION_11 {
-                return Err(format!(
-                    "DropForeignKeysReferencing requires catalog record version {CATALOG_KIND_VERSION_11}"
-                ));
-            }
+            require_cat_ver(
+                "DropForeignKeysReferencing",
+                CATALOG_KIND_VERSION_11,
+                kind_version,
+            )?;
             let table = TableId::new(r.u32()?);
             let parent_table = TableId::new(r.u32()?);
             Ok(CatalogChange::AlterTable {
@@ -1059,11 +1130,7 @@ fn get_single_catalog_change(
             })
         }
         23 => {
-            if kind_version < CATALOG_KIND_VERSION_11 {
-                return Err(format!(
-                    "DropColumnDefault requires catalog record version {CATALOG_KIND_VERSION_11}"
-                ));
-            }
+            require_cat_ver("DropColumnDefault", CATALOG_KIND_VERSION_11, kind_version)?;
             let table = TableId::new(r.u32()?);
             let column = ColumnId::new(r.u16()?);
             Ok(CatalogChange::AlterTable {
@@ -1073,10 +1140,14 @@ fn get_single_catalog_change(
         }
         // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
         // are no longer catalog changes.
-        t @ (1 | 7) => Err(format!(
-            "invalid catalog change tag {t} (removed column projection, ADR-0035)"
-        )),
-        t => Err(format!("invalid catalog change tag {t}")),
+        t @ (1 | 7) => Err(CodecError::InvalidTag {
+            what: "catalog change tag (removed column projection, ADR-0035)",
+            tag: t,
+        }),
+        t => Err(CodecError::InvalidTag {
+            what: "catalog change tag",
+            tag: t,
+        }),
     }
 }
 
@@ -1145,7 +1216,10 @@ fn get_table_constraints(
     for _ in 0..n_defaults {
         let col = ColumnId::new(r.u16()?);
         if prev_col.is_some_and(|p| col <= p) {
-            return Err("default_exprs column ids not strictly ascending".to_owned());
+            return Err(CodecError::UnsortedColumn {
+                what: "default_exprs column ids",
+                column: col,
+            });
         }
         prev_col = Some(col);
         let expr = r.str()?;
@@ -1157,7 +1231,12 @@ fn get_table_constraints(
         let name = match r.u8()? {
             0 => None,
             1 => Some(r.str()?),
-            t => return Err(format!("invalid check constraint name tag {t}")),
+            t => {
+                return Err(CodecError::InvalidTag {
+                    what: "check constraint name tag",
+                    tag: t,
+                });
+            }
         };
         let expr = r.str()?;
         checks.push(CheckConstraint { name, expr });
@@ -1170,15 +1249,28 @@ fn get_table_constraints(
             let name = match r.u8()? {
                 0 => None,
                 1 => Some(r.str()?),
-                t => return Err(format!("invalid foreign key name tag {t}")),
+                t => {
+                    return Err(CodecError::InvalidTag {
+                        what: "foreign key name tag",
+                        tag: t,
+                    });
+                }
             };
             let parent_table = TableId::new(r.u32()?);
             let on_delete_tag = r.u8()?;
-            let on_delete = rizzdb_core::ForeignKeyAction::from_u8(on_delete_tag)
-                .ok_or_else(|| format!("invalid foreign key on_delete tag {on_delete_tag}"))?;
+            let on_delete = rizzdb_core::ForeignKeyAction::from_u8(on_delete_tag).ok_or(
+                CodecError::InvalidTag {
+                    what: "foreign key on_delete tag",
+                    tag: on_delete_tag,
+                },
+            )?;
             let on_update_tag = r.u8()?;
-            let on_update = rizzdb_core::ForeignKeyAction::from_u8(on_update_tag)
-                .ok_or_else(|| format!("invalid foreign key on_update tag {on_update_tag}"))?;
+            let on_update = rizzdb_core::ForeignKeyAction::from_u8(on_update_tag).ok_or(
+                CodecError::InvalidTag {
+                    what: "foreign key on_update tag",
+                    tag: on_update_tag,
+                },
+            )?;
             let n_cols = r.count(2)?;
             let mut columns = Vec::with_capacity(n_cols);
             for _ in 0..n_cols {
@@ -1206,7 +1298,10 @@ fn get_table_constraints(
         for _ in 0..n_bounds {
             let col = ColumnId::new(r.u16()?);
             if prev_bcol.is_some_and(|p| col <= p) {
-                return Err("type_bounds column ids not strictly ascending".to_owned());
+                return Err(CodecError::UnsortedColumn {
+                    what: "type_bounds column ids",
+                    column: col,
+                });
             }
             prev_bcol = Some(col);
             let bound = get_column_type_bound(r)?;
@@ -1227,17 +1322,7 @@ fn get_table_constraints(
 /// create and drop) are invalid (ADR-0035 decision 5).
 pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
-    let version = r.u8()?;
-    if version != FORMAT_VERSION {
-        return Err(format!("unknown format version {version}"));
-    }
-    let kind = r.u8()?;
-    let kind_version = r.u8()?;
-    if !is_known_kind_version(kind, kind_version) {
-        return Err(format!(
-            "unknown version {kind_version} of record kind {kind}"
-        ));
-    }
+    let (kind, kind_version) = check_frame_header(&mut r)?;
     let record = match kind {
         KIND_COMMIT => {
             let commit_ts = Timestamp::new(r.u64()?);
@@ -1252,7 +1337,12 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                     0 => MutationOp::Put(get_row(&mut r)?),
                     1 => MutationOp::Delete,
                     2 => get_patch(&mut r, commit_ts)?,
-                    t => return Err(format!("invalid mutation tag {t}")),
+                    t => {
+                        return Err(CodecError::InvalidTag {
+                            what: "mutation tag",
+                            tag: t,
+                        });
+                    }
                 };
                 mutations.push(RowMutation { table, row_id, op });
             }
@@ -1273,7 +1363,12 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
                 change,
             })
         }
-        k => return Err(format!("unknown record kind {k}")),
+        k => {
+            return Err(CodecError::InvalidTag {
+                what: "record kind",
+                tag: k,
+            });
+        }
     };
     r.finish()?;
     Ok(record)
@@ -1292,7 +1387,12 @@ fn get_mutations(
             0 => MutationOp::Put(get_row(r)?),
             1 => MutationOp::Delete,
             2 => get_patch(r, commit_ts.unwrap_or(Timestamp::new(u64::MAX)))?,
-            t => return Err(format!("invalid mutation tag {t}")),
+            t => {
+                return Err(CodecError::InvalidTag {
+                    what: "mutation tag",
+                    tag: t,
+                });
+            }
         };
         mutations.push(RowMutation { table, row_id, op });
     }
@@ -1386,7 +1486,7 @@ pub fn encode_txn_abort(abort: &TxnAbortRecord) -> Vec<u8> {
 pub fn decode_txn_chunk(data: &[u8]) -> DecodeResult<TxnChunkRecord> {
     match decode_wal_frame(data)? {
         WalFrame::TxnChunk(c) => Ok(c),
-        other => Err(format!("expected txn chunk frame, got {other:?}")),
+        _ => Err(CodecError::Corrupt("expected txn chunk frame")),
     }
 }
 
@@ -1396,23 +1496,15 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
         Some(KIND_CATALOG_AND_COMMIT) => {}
         Some(KIND_TXN_CHUNK) => {
             let mut r = Reader::new(data);
-            let version = r.u8()?;
-            if version != FORMAT_VERSION {
-                return Err(format!("unknown format version {version}"));
-            }
-            let kind = r.u8()?;
-            let kind_version = r.u8()?;
-            if !is_known_kind_version(kind, kind_version) {
-                return Err(format!(
-                    "unknown version {kind_version} of record kind {kind}"
-                ));
-            }
+            let _ = check_frame_header(&mut r)?;
             let txn_id = TxnId::new(r.u64()?);
             let chunk_no = r.u32()?;
             let mutations = get_mutations(&mut r, None)?;
             r.finish()?;
             if mutations.is_empty() {
-                return Err("txn chunk must carry at least one mutation".to_owned());
+                return Err(CodecError::Corrupt(
+                    "txn chunk must carry at least one mutation",
+                ));
             }
             return Ok(WalFrame::TxnChunk(TxnChunkRecord {
                 txn_id,
@@ -1422,17 +1514,7 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
         }
         Some(KIND_TXN_COMMIT) => {
             let mut r = Reader::new(data);
-            let version = r.u8()?;
-            if version != FORMAT_VERSION {
-                return Err(format!("unknown format version {version}"));
-            }
-            let kind = r.u8()?;
-            let kind_version = r.u8()?;
-            if !is_known_kind_version(kind, kind_version) {
-                return Err(format!(
-                    "unknown version {kind_version} of record kind {kind}"
-                ));
-            }
+            let _ = check_frame_header(&mut r)?;
             let commit_ts = Timestamp::new(r.u64()?);
             let txn_id = TxnId::new(r.u64()?);
             let catalog_version = CatalogVersion::new(r.u64()?);
@@ -1441,7 +1523,9 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
             let mutations = get_mutations(&mut r, Some(commit_ts))?;
             r.finish()?;
             if chunk_count == 0 && mutations.is_empty() {
-                return Err("chunked commit must carry chunks or mutations".to_owned());
+                return Err(CodecError::Corrupt(
+                    "chunked commit must carry chunks or mutations",
+                ));
             }
             return Ok(WalFrame::TxnCommit(TxnCommitRecord {
                 commit_ts,
@@ -1454,17 +1538,7 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
         }
         Some(KIND_TXN_ABORT) => {
             let mut r = Reader::new(data);
-            let version = r.u8()?;
-            if version != FORMAT_VERSION {
-                return Err(format!("unknown format version {version}"));
-            }
-            let kind = r.u8()?;
-            let kind_version = r.u8()?;
-            if !is_known_kind_version(kind, kind_version) {
-                return Err(format!(
-                    "unknown version {kind_version} of record kind {kind}"
-                ));
-            }
+            let _ = check_frame_header(&mut r)?;
             let txn_id = TxnId::new(r.u64()?);
             r.finish()?;
             return Ok(WalFrame::TxnAbort(TxnAbortRecord { txn_id }));
@@ -1472,17 +1546,7 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
         _ => return decode_record(data).map(WalFrame::Single),
     }
     let mut r = Reader::new(data);
-    let version = r.u8()?;
-    if version != FORMAT_VERSION {
-        return Err(format!("unknown format version {version}"));
-    }
-    let kind = r.u8()?;
-    let kind_version = r.u8()?;
-    if !is_known_kind_version(kind, kind_version) {
-        return Err(format!(
-            "unknown version {kind_version} of record kind {kind}"
-        ));
-    }
+    let _ = check_frame_header(&mut r)?;
     let header_ts = Timestamp::new(r.u64()?);
     let cat_len = r.u32()? as usize;
     let cat_slice = r.bytes(cat_len)?;
@@ -1490,33 +1554,33 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
     let commit_slice = r.bytes(commit_len)?;
     r.finish()?;
     let Record::Catalog(cat) = decode_record(cat_slice)? else {
-        return Err("mixed frame first payload must be a catalog record".to_owned());
+        return Err(CodecError::Corrupt(
+            "mixed frame first payload must be a catalog record",
+        ));
     };
     let Record::Commit(commit) = decode_record(commit_slice)? else {
-        return Err("mixed frame second payload must be a commit record".to_owned());
+        return Err(CodecError::Corrupt(
+            "mixed frame second payload must be a commit record",
+        ));
     };
     if cat.commit_ts != header_ts {
-        return Err(format!(
-            "mixed frame header ts {header_ts} differs from catalog ts {}",
-            cat.commit_ts
+        return Err(CodecError::Corrupt(
+            "mixed frame header ts differs from catalog ts",
         ));
     }
     let Some(expected_commit_ts) = cat.commit_ts.checked_next() else {
-        return Err(format!(
-            "mixed frame catalog ts {} overflows u64::MAX",
-            cat.commit_ts
+        return Err(CodecError::Corrupt(
+            "mixed frame catalog ts overflows u64::MAX",
         ));
     };
     if commit.commit_ts != expected_commit_ts {
-        return Err(format!(
-            "mixed frame commit ts {} does not follow catalog ts {}",
-            commit.commit_ts, cat.commit_ts
+        return Err(CodecError::Corrupt(
+            "mixed frame commit ts does not follow catalog ts",
         ));
     }
     if commit.catalog_version != cat.catalog_version {
-        return Err(format!(
-            "mixed frame commit catalog_version {} differs from catalog {}",
-            commit.catalog_version, cat.catalog_version
+        return Err(CodecError::Corrupt(
+            "mixed frame commit catalog_version differs from catalog",
         ));
     }
     Ok(WalFrame::Pair(cat, commit))

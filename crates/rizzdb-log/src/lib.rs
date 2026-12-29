@@ -22,6 +22,7 @@ pub mod state;
 pub(crate) mod sync;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod validation_error;
 #[cfg(kani)]
 mod verify_kani;
 pub mod vfs;
@@ -29,6 +30,7 @@ pub mod wal;
 
 pub use checkpoint::{CheckpointSource, Checkpointer};
 pub use checksum::{crc32c, crc32c_append};
+pub use codec::CodecError;
 pub use file_pool::{FilePool, FilePoolStats};
 pub use history::CatalogHistory;
 pub use meta::{CatalogLifecycle, DurableMeta, TableMeta};
@@ -42,6 +44,7 @@ pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
 pub use sim::{CrashMode, IoDelayHook, SimBatchFaults, SimHold, SimHolds, SimVfs};
 #[cfg(feature = "testing")]
 pub use state::{DurableState, TableState};
+pub use validation_error::ReplayValidationError;
 #[cfg(target_os = "linux")]
 pub use vfs::IoUringFileRef;
 #[cfg(unix)]
@@ -229,7 +232,9 @@ impl Durable {
         }
         self.meta
             .validate(record)
-            .map_err(|reason| Error::InvalidRecord { reason })?;
+            .map_err(|reason| Error::InvalidRecord {
+                reason: reason.to_string(),
+            })?;
         self.append_validated(record)
     }
 
@@ -253,7 +258,9 @@ impl Durable {
         }
         self.meta
             .validate_chunked_header(commit.commit_ts, commit.txn_id, commit.catalog_version)
-            .map_err(|reason| Error::InvalidRecord { reason })?;
+            .map_err(|reason| Error::InvalidRecord {
+                reason: reason.to_string(),
+            })?;
         self.lock_wal().append_txn_commit_unsynced(commit)?;
         self.meta
             .finish_chunked_commit(commit.commit_ts, commit.txn_id, max_seqs);
@@ -282,11 +289,15 @@ impl Durable {
         let mut scratch = self.meta.clone();
         scratch
             .validate(&cat_rec)
-            .map_err(|reason| Error::InvalidRecord { reason })?;
+            .map_err(|reason| Error::InvalidRecord {
+                reason: reason.to_string(),
+            })?;
         scratch.apply(&cat_rec);
         scratch
             .validate(&commit_rec)
-            .map_err(|reason| Error::InvalidRecord { reason })?;
+            .map_err(|reason| Error::InvalidRecord {
+                reason: reason.to_string(),
+            })?;
         self.lock_wal().append_pair(cat, commit)?;
         self.meta.apply(&cat_rec);
         self.meta.apply(&commit_rec);

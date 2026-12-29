@@ -37,6 +37,30 @@ fn bytes_to_pg_hex(bytes: &[u8]) -> String {
 }
 
 impl Value {
+    /// Static variant name of `self` for zero-allocation type-mismatch errors (`ADR-0124`).
+    #[inline]
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Value::Null => "Null",
+            Value::Bool(_) => "Bool",
+            Value::Int16(_) => "Int16",
+            Value::Int32(_) => "Int32",
+            Value::Int64(_) => "Int64",
+            Value::Float32(_) => "Float32",
+            Value::Float64(_) => "Float64",
+            Value::Decimal(_) => "Decimal",
+            Value::Text(_) => "Text",
+            Value::Bytes(_) => "Bytes",
+            Value::Uuid(_) => "Uuid",
+            Value::Json(_) => "Json",
+            Value::Date(_) => "Date",
+            Value::Timestamp(_) => "Timestamp",
+            Value::Timestamptz(_) => "Timestamptz",
+            Value::Array(_) => "Array",
+        }
+    }
+
     /// Whether `self` is a negative numeric value or floating-point `NaN`.
     #[inline]
     pub fn is_negative_or_nan_numeric(&self) -> bool {

@@ -55,11 +55,11 @@ fn index_spill_frame_crc(len: u32, payload: &[u8]) -> u32 {
     rizzdb_log::crc32c_append(rizzdb_log::crc32c(&len.to_le_bytes()), payload)
 }
 
-fn spill_corrupt(file: &str, offset: u64, reason: impl Into<String>) -> Error {
+fn spill_corrupt(file: &str, offset: u64, reason: impl std::fmt::Display) -> Error {
     Error::StorageCorrupted {
         file: file.to_owned(),
         offset,
-        reason: reason.into(),
+        reason: reason.to_string(),
     }
 }
 

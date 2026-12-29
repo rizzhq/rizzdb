@@ -473,8 +473,9 @@ impl Aggregate {
                     .collect();
                 let n = Value::Int64(i64::try_from(n).unwrap_or(i64::MAX));
                 for c in &mut cols {
-                    c.try_push(&n)
-                        .map_err(|message| Error::InvalidQuery { message })?;
+                    c.try_push(&n).map_err(|e| Error::InvalidQuery {
+                        message: e.to_string(),
+                    })?;
                 }
                 return Ok(Box::new(std::iter::once(Ok(ResultBatch::new(cols)))));
             }
@@ -565,8 +566,9 @@ impl Aggregate {
             env.rc.check_cancel()?;
             let v = end.read(storage)?;
             let mut c = Column::with_capacity(*ty, 1);
-            c.try_push(&v)
-                .map_err(|message| Error::InvalidQuery { message })?;
+            c.try_push(&v).map_err(|e| Error::InvalidQuery {
+                message: e.to_string(),
+            })?;
             cols.push(c);
         }
         Ok(ResultBatch::new(cols))
@@ -630,13 +632,14 @@ impl Aggregate {
                 .map(|t| Column::with_capacity(*t, chunk.len()))
                 .collect();
             for (val, cnt) in chunk {
-                cols[0]
-                    .try_push(val)
-                    .map_err(|message| Error::InvalidQuery { message })?;
+                cols[0].try_push(val).map_err(|e| Error::InvalidQuery {
+                    message: e.to_string(),
+                })?;
                 let n = Value::Int64(i64::try_from(*cnt).unwrap_or(i64::MAX));
                 for c in &mut cols[1..] {
-                    c.try_push(&n)
-                        .map_err(|message| Error::InvalidQuery { message })?;
+                    c.try_push(&n).map_err(|e| Error::InvalidQuery {
+                        message: e.to_string(),
+                    })?;
                 }
             }
             out.push(ResultBatch::new(cols));
@@ -704,8 +707,9 @@ impl Aggregate {
             .map(|t| Column::with_capacity(*t, 1))
             .collect();
         for (c, v) in cols.iter_mut().zip(&vals) {
-            c.try_push(v)
-                .map_err(|message| Error::InvalidQuery { message })?;
+            c.try_push(v).map_err(|e| Error::InvalidQuery {
+                message: e.to_string(),
+            })?;
         }
         Ok(Some(ResultBatch::new(cols)))
     }

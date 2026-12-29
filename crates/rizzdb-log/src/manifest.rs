@@ -26,10 +26,15 @@ use crate::vfs::Vfs;
 
 mod component_edit;
 mod entries;
+mod error;
 mod wire;
 
 pub use component_edit::*;
 pub use entries::*;
+pub use error::{
+    EditDecodeError, ManifestDecodeError, ManifestError, ManifestOpFailure,
+    UnsupportedManifestReason,
+};
 use wire::*;
 
 /// Format 10 manifest magic (ADR-0036, ADR-0053, ADR-0090): the format this binary writes and
@@ -297,11 +302,14 @@ impl ManifestV2 {
     /// The violated rule if the manifest breaks one (an entry without a file — the in-memory
     /// manifest of an upgrade, review 13a-2.1 —, a file id outside `1..next_file_id` or
     /// referenced twice, a broken LSM tree), or if the encoding exceeds [`MAX_MANIFEST_LEN`].
-    pub fn encode(&self, salt: u64) -> std::result::Result<Vec<u8>, String> {
+    pub fn encode(&self, salt: u64) -> std::result::Result<Vec<u8>, ManifestError> {
         self.validate()?;
         let expected_len = self.encoded_len();
         if expected_len > MAX_MANIFEST_LEN {
-            return Err(format!("length {expected_len} above 64 MiB"));
+            return Err(ManifestError::Oversized {
+                what: "length",
+                len: expected_len,
+            });
         }
         let bytes = self.serialize(salt);
         debug_assert_eq!(
@@ -330,11 +338,15 @@ impl ManifestV2 {
     /// max_key` and `min_ts ≤ max_ts ≤ replay_from`; a kind 5 entry's `replay_from ≤
     /// checkpoint_ts`. The manifest after the last
     /// edit satisfies the same in-memory rules ([`ManifestV2::check`]).
-    pub fn decode_checked(name: &str, data: &[u8]) -> std::result::Result<Self, String> {
+    pub fn decode_checked(
+        name: &str,
+        data: &[u8],
+    ) -> std::result::Result<Self, ManifestDecodeError> {
         match Self::decode_outcome(name, data) {
             ManifestDecode::Valid(m) => Ok(m),
-            ManifestDecode::Invalid(reason) | ManifestDecode::Corrupted(reason) => Err(reason),
-            ManifestDecode::Unsupported(e) => Err(e.to_string()),
+            ManifestDecode::Invalid(reason) => Err(ManifestDecodeError::Invalid(reason)),
+            ManifestDecode::Corrupted(reason) => Err(ManifestDecodeError::Corrupted(reason)),
+            ManifestDecode::Unsupported(e) => Err(ManifestDecodeError::Unsupported(e)),
         }
     }
 
@@ -344,7 +356,7 @@ impl ManifestV2 {
     /// # Errors
     ///
     /// The violated rule.
-    pub fn check(&self) -> std::result::Result<(), String> {
+    pub fn check(&self) -> std::result::Result<(), ManifestError> {
         self.validate()
     }
 
@@ -405,7 +417,7 @@ impl ManifestV2 {
 // ---------------------------------------------------------------------------------------------
 
 mod edit;
-pub use edit::{EditDecodeError, EditOp, EditUndo, ManifestEdit, edit_frame};
+pub use edit::{EditOp, EditUndo, ManifestEdit, edit_frame};
 
 #[cfg(test)]
 mod tests;

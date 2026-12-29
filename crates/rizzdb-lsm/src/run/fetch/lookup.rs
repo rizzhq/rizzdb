@@ -103,7 +103,9 @@ impl RunHandle {
                 if i < block.len() && block.key(i) == key {
                     let offset = index.entry(b).offset;
                     let value = match slots {
-                        None => block.build_row(i).map_err(|r| self.corrupt_at(offset, r))?,
+                        None => block
+                            .build_row(i)
+                            .map_err(|r| self.decode_err_at(offset, r))?,
                         Some(slots) => block
                             .value_columns_with_blobs(i, slots, self.blobs.as_deref())
                             .map_err(|r| self.decode_err_at(offset, r))?
@@ -577,7 +579,7 @@ impl RunHandle {
                     }
                 };
                 if bytes.len() != want {
-                    batch_err = Some(self.corrupt_at(offset, "block truncated".into()));
+                    batch_err = Some(self.corrupt_at(offset, "block truncated"));
                     return std::ops::ControlFlow::Break(());
                 }
                 match self.decode_block_slice(b, bytes, false, index, None) {
@@ -759,7 +761,9 @@ impl RunHandle {
             start_i = i;
             if i < block.len() && block.key(i) == key {
                 let value = match slots {
-                    None => block.build_row(i).map_err(|r| self.corrupt_at(offset, r))?,
+                    None => block
+                        .build_row(i)
+                        .map_err(|r| self.decode_err_at(offset, r))?,
                     Some(slots) => block
                         .value_columns_with_blobs(i, slots, blobs)
                         .map_err(|r| self.decode_err_at(offset, r))?
@@ -837,7 +841,7 @@ impl RunHandle {
                         }
                     };
                     if bytes.len() != want {
-                        batch_err = Some(run.corrupt_at(offset, "block truncated".into()));
+                        batch_err = Some(run.corrupt_at(offset, "block truncated"));
                         return std::ops::ControlFlow::Break(());
                     }
                     match run.decode_block_slice(b, bytes, false, index, None) {

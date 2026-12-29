@@ -669,7 +669,7 @@ impl ReplayTarget for EngineReplay<'_> {
         &mut self,
         ts: Timestamp,
         record: &CommitRecord,
-    ) -> Result<std::result::Result<ResolvedRows, String>> {
+    ) -> Result<std::result::Result<ResolvedRows, rizzdb_log::ReplayValidationError>> {
         validate_commit_rows(record, self.applies(ts), &*self)
     }
 
@@ -678,7 +678,7 @@ impl ReplayTarget for EngineReplay<'_> {
         ts: Timestamp,
         record: &CommitRecord,
         pk_state: &mut rizzdb_log::recovery::ChunkPkState,
-    ) -> Result<std::result::Result<ResolvedRows, String>> {
+    ) -> Result<std::result::Result<ResolvedRows, rizzdb_log::ReplayValidationError>> {
         rizzdb_log::recovery::validate_chunked_rows(record, self.applies(ts), &*self, pk_state)
     }
 

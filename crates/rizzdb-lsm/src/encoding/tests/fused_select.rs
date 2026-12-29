@@ -69,7 +69,8 @@ fn a_block_of_codes_with_one_out_of_range_fails_as_the_values_do() {
     let mut col = dict.column(400);
     assert_eq!(
         c.decode_codes(0..400, &dict, &mut col, Some(&mut f))
-            .unwrap_err(),
+            .unwrap_err()
+            .to_string(),
         by_value.to_string()
     );
     assert!(!f.alive());
@@ -95,8 +96,8 @@ fn a_failed_slice_abandons_the_fused_check() {
     );
     assert!(!f.complete(&c) && !f.alive());
     assert_eq!(
-        f.finish(&c, None).unwrap_err(),
-        "fused check incomplete".to_owned()
+        f.finish(&c, None).unwrap_err().to_string(),
+        "fused check incomplete"
     );
     // A slice that succeeds still advances it.
     let (_, good) = encode(s, &[i(0), i(3)]);
@@ -119,7 +120,7 @@ fn key_to_vec_uses_checked_addition() {
     PackedU64::encode(&[0, 3], &mut bytes);
     let bad = resealed(&bytes, |b| b[1..9].copy_from_slice(&le(u64::MAX - 1)));
     let k = PackedU64::structural(bad, 2).unwrap();
-    assert!(k.to_vec().unwrap_err().starts_with("G7"));
+    assert!(k.to_vec().unwrap_err().to_string().starts_with("G7"));
 }
 
 /// How [`fold`] reads a chunk's slices.
@@ -179,7 +180,7 @@ fn fold(
         at = r.end;
         slice += 1;
     }
-    f.finish(c, zone)?;
+    f.finish(c, zone).map_err(|e| e.to_string())?;
     Ok((0..col.len()).map(|j| col.get(j)).collect())
 }
 
@@ -226,7 +227,7 @@ fn slow_fused_check_folds_contiguous_slices() {
             c.decode_range(2..c.len(), &mut col, Some(&mut f)).unwrap();
             assert!(!f.alive() && !f.complete(&c));
             assert_eq!(
-                f.finish(&c, zone.as_ref()).unwrap_err(),
+                f.finish(&c, zone.as_ref()).unwrap_err().to_string(),
                 "fused check incomplete"
             );
         }
@@ -340,7 +341,9 @@ fn slow_fused_check_folds_contiguous_slices() {
     let ints = spec(DataType::Int64, false);
     let planted = |bytes: Arc<[u8]>, s: ColumnSpec, values: &[Value], rule: &str| {
         let puts = u32::try_from(values.len()).unwrap();
-        let full = ValueChunk::full(bytes.clone(), s, puts).unwrap_err();
+        let full = ValueChunk::full(bytes.clone(), s, puts)
+            .unwrap_err()
+            .to_string();
         assert!(full.starts_with(rule), "full, {rule}: {full}");
         let one = ValueChunk::full_zoned(
             bytes.clone(),
@@ -348,7 +351,8 @@ fn slow_fused_check_folds_contiguous_slices() {
             puts,
             zone_of(s.data_type, values).as_ref(),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(one.starts_with(rule), "one pass, {rule}: {one}");
         let c = ValueChunk::structural(bytes, s, puts).expect("structurally sound");
         for step in [1, 7, 1_024] {
@@ -426,6 +430,7 @@ fn slow_fused_check_folds_contiguous_slices() {
     assert!(
         ValueChunk::full(decreasing, text, 2)
             .unwrap_err()
+            .to_string()
             .starts_with("G9")
     );
     for step in [1, 7] {
@@ -441,7 +446,12 @@ fn slow_fused_check_folds_contiguous_slices() {
             let e = fold(&c, step, SliceMode::Mixed, Some(z)).unwrap_err();
             assert!(e.starts_with("G13"), "{e}");
         }
-        assert!(c.check_zone(Some(z)).unwrap_err().starts_with("G13"));
+        assert!(
+            c.check_zone(Some(z))
+                .unwrap_err()
+                .to_string()
+                .starts_with("G13")
+        );
     }
     fold(
         &c,
@@ -512,7 +522,8 @@ fn select_slices(
     while at < c.len() {
         let to = (at + step).min(c.len());
         let mut part = Vec::new();
-        c.select_i64(at..to, bounds, Some(&mut f), &mut part, &mut col)?;
+        c.select_i64(at..to, bounds, Some(&mut f), &mut part, &mut col)
+            .map_err(|e| e.to_string())?;
         kept.extend(part.iter().map(|x| x + at));
         at = to;
     }
@@ -645,7 +656,8 @@ fn select_i64_bounds_and_checks() {
             &mut Vec::new(),
             &mut Column::empty(DataType::Int64),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
     assert!(e.starts_with("G7"), "{e}");
     assert!(!f.alive() && !f.complete(&c));
     // G12 at the value: a Date base past the type's range.
@@ -667,13 +679,23 @@ fn select_i64_bounds_and_checks() {
     for step in [1, 7, 100] {
         let (kept, _, f) = select_slices(&c, step, (-10, 10)).unwrap();
         assert_eq!(kept, want_mid);
-        assert!(f.finish(&c, zone.as_ref()).unwrap_err().starts_with("G7"));
+        assert!(
+            f.finish(&c, zone.as_ref())
+                .unwrap_err()
+                .to_string()
+                .starts_with("G7")
+        );
     }
 }
 
 /// A structural FOR chunk of type `t` built by hand: `base`, `width` and the deltas `ds` as
 /// given (canonical or not: no minimum base, no minimal width), CRC sealed.
-fn for_chunk(t: DataType, base: u64, width: u8, ds: &[u64]) -> Result<ValueChunk, String> {
+fn for_chunk(
+    t: DataType,
+    base: u64,
+    width: u8,
+    ds: &[u64],
+) -> Result<ValueChunk, ColumnDecodeError> {
     let mut body = vec![Encoding::For as u8, 0];
     body.extend_from_slice(&base.to_le_bytes());
     body.push(width);
@@ -701,7 +723,9 @@ fn select_equals_decode(c: &ValueChunk, cuts: &[usize], (lo, hi): (i64, i64)) {
     for w in cuts.windows(2) {
         let r = w[0]..w[1];
         let mut kept = vec![usize::MAX];
-        let got = c.select_i64(r.clone(), (lo, hi), Some(&mut fa), &mut kept, &mut out);
+        let got = c
+            .select_i64(r.clone(), (lo, hi), Some(&mut fa), &mut kept, &mut out)
+            .map_err(|e| e.to_string());
         let mut dec = Column::empty(t);
         let expected = c
             .decode_range(r.clone(), &mut dec, Some(&mut fb))
@@ -894,14 +918,16 @@ fn select_i64_checks_the_values_it_drops() {
         let (mut kept, mut out) = (Vec::new(), Column::empty(DataType::Int64));
         let e = c
             .select_i64(0..5, b, Some(&mut f), &mut kept, &mut out)
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(e.starts_with("G7"), "{b:?}: {e}");
         assert!(!f.alive(), "{b:?}");
         assert!(kept.iter().all(|k| *k < 3), "{b:?}: {kept:?}");
         assert_eq!(kept.len(), out.len());
         let e = c
             .select_i64(3..5, b, None, &mut kept, &mut out)
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(e.starts_with("G7"), "{b:?}: {e}");
     }
     // G12 at a Date slot's values, with bounds that exclude every value.
@@ -925,7 +951,8 @@ fn select_i64_checks_the_values_it_drops() {
                     &mut Vec::new(),
                     &mut Column::empty(DataType::Date),
                 )
-                .unwrap_err();
+                .unwrap_err()
+                .to_string();
             assert!(e.starts_with("G12"), "{b:?}: {e}");
         }
     }
@@ -952,7 +979,7 @@ fn select_i64_checks_the_values_it_drops() {
                 &mut Column::empty(DataType::Int64),
             )
             .unwrap();
-            let e = f.finish(c, None).unwrap_err();
+            let e = f.finish(c, None).unwrap_err().to_string();
             assert!(e.contains(rule), "{b:?}: {e}");
         }
     }
@@ -984,7 +1011,10 @@ fn select_i64_abandons_the_fused_check_after_a_gap() {
         }
         assert!(!f.alive() && !f.complete(&c), "{f:?}");
         assert_eq!(format!("{f:?}"), format!("{g:?}"));
-        assert_eq!(f.finish(&c, None).unwrap_err(), "fused check incomplete");
+        assert_eq!(
+            f.finish(&c, None).unwrap_err().to_string(),
+            "fused check incomplete"
+        );
     }
     let mut f = FusedCheck::new(&c);
     let mut kept = Vec::new();

@@ -86,8 +86,8 @@ impl<'a> EntryRef<'a> {
     ///
     /// # Errors
     ///
-    /// Returns a corruption reason string if a lazy row fails validation or decoding.
-    pub fn try_value(&self) -> std::result::Result<Option<&'a RunValue>, String> {
+    /// Returns [`super::BlockDecodeError`] if a lazy row fails validation or decoding.
+    pub fn try_value(&self) -> std::result::Result<Option<&'a RunValue>, super::BlockDecodeError> {
         match self.value {
             EntryValue::Lazy(b, i) => b.value(i),
             _ => Ok(self.value()),
@@ -126,14 +126,13 @@ impl<'a> EntryRef<'a> {
     ///
     /// # Errors
     ///
-    /// Returns a corruption reason string if a lazy row fails to decode.
+    /// Returns [`rizzdb_core::DecodeError`] if a lazy row fails to decode.
     pub fn value_columns_into(
         &self,
         slots: &[usize],
         out: &mut Vec<Option<rizzdb_core::Value>>,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<bool, rizzdb_core::DecodeError> {
         self.value_columns_into_with_blobs(slots, out, None)
-            .map_err(|e| e.to_string())
     }
 
     /// Like [`EntryRef::value_columns_into`], resolving projected out-of-row blobs through

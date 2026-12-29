@@ -28,11 +28,34 @@ fn spill_filename(txn_id: TxnId, seq: u32) -> String {
     format!("txn-spill-{:016x}-{seq:08x}.tmp", txn_id.get())
 }
 
-fn spill_corrupt(file: &str, offset: u64, reason: impl Into<String>) -> Error {
+fn spill_corrupt(file: &str, offset: u64, reason: impl std::fmt::Display) -> Error {
     Error::StorageCorrupted {
         file: file.to_owned(),
         offset,
-        reason: reason.into(),
+        reason: reason.to_string(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpillDecodeError {
+    Codec(rizzdb_log::codec::CodecError),
+    InvalidDeleteKeyTag(u8),
+    InvalidWriteOpTag(u8),
+}
+
+impl From<rizzdb_log::codec::CodecError> for SpillDecodeError {
+    fn from(err: rizzdb_log::codec::CodecError) -> Self {
+        Self::Codec(err)
+    }
+}
+
+impl std::fmt::Display for SpillDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Codec(err) => std::fmt::Display::fmt(err, f),
+            Self::InvalidDeleteKeyTag(t) => write!(f, "invalid delete key tag {t}"),
+            Self::InvalidWriteOpTag(t) => write!(f, "invalid write-op tag {t}"),
+        }
     }
 }
 
@@ -79,7 +102,7 @@ fn encode_write_entry(w: &mut Writer, table: TableId, id: RowId, op: &WriteOp) {
 
 fn decode_write_entry(
     r: &mut Reader<'_>,
-) -> std::result::Result<(TableId, RowId, WriteOp), String> {
+) -> std::result::Result<(TableId, RowId, WriteOp), SpillDecodeError> {
     let table = TableId::new(r.u32()?);
     let id = get_row_id(r)?;
     let op = match r.u8()? {
@@ -96,7 +119,7 @@ fn decode_write_entry(
                     let len = r.u32()? as usize;
                     Some(Key::from_bytes(r.bytes(len)?))
                 }
-                t => return Err(format!("invalid delete key tag {t}")),
+                t => return Err(SpillDecodeError::InvalidDeleteKeyTag(t)),
             };
             WriteOp::Delete(key, prev_len)
         }
@@ -112,7 +135,7 @@ fn decode_write_entry(
             WriteOp::Patch(row, changed, prev_len, base_ts)
         }
         4 => WriteOp::Cancelled,
-        t => return Err(format!("invalid write-op tag {t}")),
+        t => return Err(SpillDecodeError::InvalidWriteOpTag(t)),
     };
     Ok((table, id, op))
 }
@@ -125,7 +148,9 @@ fn encode_key_entry(w: &mut Writer, table: TableId, key: &Key, count: u32, row_i
     put_row_id(w, row_id);
 }
 
-fn decode_key_entry(r: &mut Reader<'_>) -> std::result::Result<(TableId, Key, u32, RowId), String> {
+fn decode_key_entry(
+    r: &mut Reader<'_>,
+) -> std::result::Result<(TableId, Key, u32, RowId), SpillDecodeError> {
     let table = TableId::new(r.u32()?);
     let len = r.u32()? as usize;
     let key = Key::from_bytes(r.bytes(len)?);

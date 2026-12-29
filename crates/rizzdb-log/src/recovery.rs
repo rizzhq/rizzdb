@@ -287,7 +287,8 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
     c: &CommitRecord,
     applies: impl Fn(TableId) -> bool,
     lookup: &L,
-) -> std::result::Result<std::result::Result<ResolvedRows, String>, L::Error> {
+) -> std::result::Result<std::result::Result<ResolvedRows, crate::ReplayValidationError>, L::Error>
+{
     let mut state = ChunkPkState::default();
     validate_chunked_rows(c, applies, lookup, &mut state)
 }
@@ -303,7 +304,9 @@ pub fn validate_chunked_rows<L: RowLookup + ?Sized>(
     applies: impl Fn(TableId) -> bool,
     lookup: &L,
     pk_state: &mut ChunkPkState,
-) -> std::result::Result<std::result::Result<ResolvedRows, String>, L::Error> {
+) -> std::result::Result<std::result::Result<ResolvedRows, crate::ReplayValidationError>, L::Error>
+{
+    use crate::ReplayValidationError as E;
     use crate::meta::mutation_at;
     use crate::record::MutationOp;
     let mut prevs = Vec::with_capacity(c.mutations.len());
@@ -321,10 +324,10 @@ pub fn validate_chunked_rows<L: RowLookup + ?Sized>(
                 MutationOp::Patch { .. } => "patch",
                 MutationOp::Put(_) | MutationOp::Delete => "update or delete",
             };
-            return Ok(Err(format!(
+            return Ok(Err(E::Detail(format!(
                 "{}: {what} of a row of an insert-only table",
                 mutation_at(def, m, None)
-            )));
+            ))));
         }
         match (&m.op, &existing) {
             (MutationOp::Put(row), Some(old))
@@ -334,10 +337,10 @@ pub fn validate_chunked_rows<L: RowLookup + ?Sized>(
                     .key
                     .as_ref()
                     .map_or_else(|| "none".to_owned(), |k| k.display(def));
-                return Ok(Err(format!(
+                return Ok(Err(E::Detail(format!(
                     "{}: primary key changed (was {old_disp})",
                     mutation_at(def, m, None),
-                )));
+                ))));
             }
             (MutationOp::Put(_), Some(_)) => {}
             (MutationOp::Put(_), None) => added.push(i),
@@ -351,16 +354,16 @@ pub fn validate_chunked_rows<L: RowLookup + ?Sized>(
                 }
             }
             (MutationOp::Delete, None) => {
-                return Ok(Err(format!(
+                return Ok(Err(E::Detail(format!(
                     "{}: delete of a missing row",
                     mutation_at(def, m, None)
-                )));
+                ))));
             }
             (MutationOp::Patch { .. }, None) => {
-                return Ok(Err(format!(
+                return Ok(Err(E::Detail(format!(
                     "{}: patch of a missing row",
                     mutation_at(def, m, None)
-                )));
+                ))));
             }
             (MutationOp::Patch { base_ts, slots }, Some(old)) => {
                 if *base_ts != old.ts {
@@ -368,18 +371,18 @@ pub fn validate_chunked_rows<L: RowLookup + ?Sized>(
                         .key
                         .as_ref()
                         .map_or_else(String::new, |k| format!(", key {}", k.display(def)));
-                    return Ok(Err(format!(
+                    return Ok(Err(E::Detail(format!(
                         "table {} {:?}, {:?}{key_part}: patch of another version (base_ts {base_ts}, live version at {})",
                         def.id, def.name, m.row_id, old.ts
-                    )));
+                    ))));
                 }
                 // `RowLookup::live` returns the row; a lookup that does not is refused as a
                 // rule, not a panic in recovery (review of items 8–9, finding 3).
                 let Some(base) = old.row.as_ref() else {
-                    return Ok(Err(format!(
+                    return Ok(Err(E::Detail(format!(
                         "{}: patch whose base row the lookup did not return",
                         mutation_at(def, m, None)
-                    )));
+                    ))));
                 };
                 images[i] = Some(patch_image(def, base, slots));
             }
@@ -407,10 +410,10 @@ pub fn validate_chunked_rows<L: RowLookup + ?Sized>(
             .is_some_and(|r| r.contains(&key));
         let taken = !freed && lookup.key_taken(m.table, &key)?;
         if taken || !pk_state.seen.insert((m.table, key)) {
-            return Ok(Err(format!(
+            return Ok(Err(E::Detail(format!(
                 "{}: duplicate primary key",
                 mutation_at(def, m, None)
-            )));
+            ))));
         }
     }
     Ok(Ok(ResolvedRows { prevs, images }))
@@ -488,7 +491,7 @@ pub trait ReplayTarget {
         &mut self,
         ts: Timestamp,
         record: &CommitRecord,
-    ) -> Result<std::result::Result<ResolvedRows, String>>;
+    ) -> Result<std::result::Result<ResolvedRows, crate::ReplayValidationError>>;
 
     /// Like [`Self::validate`], carrying cross-sub-batch primary-key state across slices of one
     /// chunked commit (`ADR-0081`).
@@ -497,7 +500,7 @@ pub trait ReplayTarget {
         ts: Timestamp,
         record: &CommitRecord,
         pk_state: &mut ChunkPkState,
-    ) -> Result<std::result::Result<ResolvedRows, String>> {
+    ) -> Result<std::result::Result<ResolvedRows, crate::ReplayValidationError>> {
         let _ = pk_state;
         self.validate(ts, record)
     }
@@ -1068,7 +1071,7 @@ fn replay_chunked_commit(
     };
     let ts = tail.commit_ts;
     meta.validate_chunked_header(ts, tail.txn_id, tail.catalog_version)
-        .map_err(RecordFailure::Rule)?;
+        .map_err(|e| RecordFailure::Rule(e.to_string()))?;
     if ts <= checkpoint_ts && history.record_at(ts).is_some() {
         return Err(RecordFailure::Rule(
             "commit record where the system component has a catalog record".to_owned(),
@@ -1089,7 +1092,7 @@ fn replay_chunked_commit(
                 return Ok(());
             }
             meta.validate_chunk_mutations(ts, &mutations, &mut prev_last)
-                .map_err(RecordFailure::Rule)?;
+                .map_err(|e| RecordFailure::Rule(e.to_string()))?;
             let any_table = mutations
                 .iter()
                 .any(|m| target.replay_from(m.table).is_some_and(|r| r < ts));
@@ -1103,7 +1106,7 @@ fn replay_chunked_commit(
                 let _rows = target
                     .validate_chunk(ts, &chunk_rec, &mut pass1_pk)
                     .map_err(RecordFailure::Fatal)?
-                    .map_err(RecordFailure::Rule)?;
+                    .map_err(|e| RecordFailure::Rule(e.to_string()))?;
             }
             Ok(())
         };
@@ -1159,7 +1162,7 @@ fn replay_chunked_commit(
             let rows = target
                 .validate_chunk(ts, &chunk_rec, &mut pass2_pk)
                 .map_err(RecordFailure::Fatal)?
-                .map_err(RecordFailure::Rule)?;
+                .map_err(|e| RecordFailure::Rule(e.to_string()))?;
             target
                 .apply(&chunk_rec, &rows)
                 .map_err(RecordFailure::Fatal)?;
@@ -1213,7 +1216,8 @@ fn replay_record(
     target: &mut dyn ReplayTarget,
 ) -> std::result::Result<(), RecordFailure> {
     let ts = record.commit_ts();
-    meta.validate(record).map_err(RecordFailure::Rule)?;
+    meta.validate(record)
+        .map_err(|e| RecordFailure::Rule(e.to_string()))?;
     match record {
         Record::Catalog(c) if ts <= checkpoint_ts => {
             if history.record_at(ts) != Some(c) {
@@ -1223,7 +1227,9 @@ fn replay_record(
             }
         }
         Record::Catalog(c) => {
-            history.push(c).map_err(RecordFailure::Rule)?;
+            history
+                .push(c)
+                .map_err(|e| RecordFailure::Rule(e.to_string()))?;
             for op in c.change.ops() {
                 match op {
                     CatalogChange::CreateTable(def) => {
@@ -1273,7 +1279,7 @@ fn replay_record(
                 let rows = target
                     .validate(ts, c)
                     .map_err(RecordFailure::Fatal)?
-                    .map_err(RecordFailure::Rule)?;
+                    .map_err(|e| RecordFailure::Rule(e.to_string()))?;
                 target.apply(c, &rows).map_err(RecordFailure::Fatal)?;
             } else if c
                 .mutations
@@ -1360,16 +1366,19 @@ fn encode_report(t: &Truncation) -> Vec<u8> {
     bytes
 }
 
-fn decode_report(data: &[u8]) -> std::result::Result<Truncation, String> {
+fn decode_report(data: &[u8]) -> std::result::Result<Truncation, crate::CodecError> {
+    use crate::CodecError as E;
     let (body, crc) = data
         .split_last_chunk::<4>()
-        .ok_or_else(|| "too short".to_owned())?;
+        .ok_or(E::Corrupt("too short"))?;
     if crate::crc32c(body) != u32::from_le_bytes(*crc) {
-        return Err("CRC mismatch".to_owned());
+        return Err(E::CrcMismatch {
+            what: "CRC mismatch",
+        });
     }
     let mut r = Reader::new(body);
     if r.bytes(8)? != REPORT_MAGIC {
-        return Err("magic".to_owned());
+        return Err(E::BadMagic { what: "magic" });
     }
     let t = Truncation {
         first_lost: Timestamp::new(r.u64()?),
@@ -1772,7 +1781,7 @@ impl ReplayTarget for FullStateTarget {
         &mut self,
         ts: Timestamp,
         record: &CommitRecord,
-    ) -> Result<std::result::Result<ResolvedRows, String>> {
+    ) -> Result<std::result::Result<ResolvedRows, crate::ReplayValidationError>> {
         Ok(self.state.validate_rows(record, self.applies(ts)))
     }
 
@@ -1781,7 +1790,7 @@ impl ReplayTarget for FullStateTarget {
         ts: Timestamp,
         record: &CommitRecord,
         pk_state: &mut ChunkPkState,
-    ) -> Result<std::result::Result<ResolvedRows, String>> {
+    ) -> Result<std::result::Result<ResolvedRows, crate::ReplayValidationError>> {
         let Ok(res) = validate_chunked_rows(record, self.applies(ts), &self.state, pk_state);
         Ok(res)
     }

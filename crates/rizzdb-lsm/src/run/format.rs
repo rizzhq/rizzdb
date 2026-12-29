@@ -182,11 +182,12 @@ pub(super) fn decode_value(
     tree: Tree,
     key: &[u8],
     value: &[u8],
-) -> std::result::Result<RunValue, String> {
+) -> std::result::Result<RunValue, super::BlockDecodeError> {
+    use super::BlockDecodeError;
     match tree {
         Tree::Rows => {
             if key.len() != 8 {
-                return Err(format!("row key of {} bytes", key.len()));
+                return Err(BlockDecodeError::RowKeyLen(key.len()));
             }
             let mut r = Reader::new(value);
             let row = get_row(&mut r)?;
@@ -196,7 +197,7 @@ pub(super) fn decode_value(
         Tree::Index(_) => {
             let raw: [u8; 8] = value
                 .try_into()
-                .map_err(|_| format!("owner value of {} bytes", value.len()))?;
+                .map_err(|_| BlockDecodeError::OwnerValueLen(value.len()))?;
             let owner = u64::from_le_bytes(raw);
             // ADR-0029 decision 2: the value is the entry's own `RowId` suffix.
             let suffix = key
@@ -204,7 +205,7 @@ pub(super) fn decode_value(
                 .checked_sub(8)
                 .map(|at| u64::from_be_bytes(key[at..].try_into().expect("8 bytes")));
             if suffix != Some(owner) {
-                return Err(format!("index entry owner {owner} differs from its key"));
+                return Err(BlockDecodeError::OwnerDiffersFromKey(owner));
             }
             Ok(RunValue::Owner(owner))
         }
@@ -270,7 +271,8 @@ impl RunProps {
     }
 
     /// Decodes a properties block and checks its internal rules; total on any input.
-    pub fn decode(bytes: &[u8]) -> std::result::Result<Self, String> {
+    pub fn decode(bytes: &[u8]) -> std::result::Result<Self, super::BlockDecodeError> {
+        use super::BlockDecodeError;
         let mut r = Reader::new(bytes);
         let entries = r.u64()?;
         let distinct_keys = r.u64()?;
@@ -285,20 +287,22 @@ impl RunProps {
         let schema_columns = r.u32()?;
         let origin = {
             let tag = r.u8()?;
-            Origin::from_tag(tag).ok_or_else(|| format!("origin {tag}"))?
+            Origin::from_tag(tag).ok_or(BlockDecodeError::UnknownOrigin(tag))?
         };
         let mut blob_ids = Vec::new();
         if r.remaining() > 0 {
             let n = r.count(8)?;
             if n == 0 {
-                return Err("blob_ids section must be omitted when empty".to_owned());
+                return Err(BlockDecodeError::Static(
+                    "blob_ids section must be omitted when empty",
+                ));
             }
             blob_ids.reserve(n.min(4096));
             let mut prev = 0u64;
             for _ in 0..n {
                 let id = r.u64()?;
                 if id == 0 || id <= prev {
-                    return Err(format!("blob_ids not strictly ascending positive at {id}"));
+                    return Err(BlockDecodeError::BlobIdsNotAscending(id));
                 }
                 prev = id;
                 blob_ids.push(id);
@@ -320,7 +324,13 @@ impl RunProps {
             origin,
             blob_ids,
         };
-        let rule = |ok: bool, what: &str| if ok { Ok(()) } else { Err(what.to_owned()) };
+        let rule = |ok: bool, what: &'static str| {
+            if ok {
+                Ok(())
+            } else {
+                Err(BlockDecodeError::Static(what))
+            }
+        };
         rule(props.distinct_keys >= 1, "a run without keys")?;
         rule(
             props.entries >= props.distinct_keys,
@@ -353,7 +363,9 @@ pub(super) fn put_bytes(w: &mut Writer, bytes: &[u8]) {
     w.raw(bytes);
 }
 
-pub(super) fn get_bytes<'a>(r: &mut Reader<'a>) -> std::result::Result<&'a [u8], String> {
+pub(super) fn get_bytes<'a>(
+    r: &mut Reader<'a>,
+) -> std::result::Result<&'a [u8], rizzdb_log::CodecError> {
     let n = r.count(1)?;
     r.bytes(n)
 }
@@ -406,8 +418,10 @@ impl Footer {
     }
 
     /// Decodes a footer, returning it with its `footer_crc`.
-    pub(super) fn decode(bytes: &[u8]) -> std::result::Result<(Footer, u32), String> {
-        let (raw, crc) = wire::decode_run_footer(bytes).map_err(str::to_owned)?;
+    pub(super) fn decode(
+        bytes: &[u8],
+    ) -> std::result::Result<(Footer, u32), super::BlockDecodeError> {
+        let (raw, crc) = wire::decode_run_footer(bytes).map_err(super::BlockDecodeError::Static)?;
         let footer = Footer {
             index_offset: raw.index_offset.get(),
             index_len: raw.index_len.get(),
@@ -451,16 +465,20 @@ pub(super) fn put_varint_u32(v: u32, out: &mut Vec<u8>) {
 }
 
 #[inline]
-pub(super) fn get_varint_u64(src: &[u8], pos: &mut usize) -> std::result::Result<u64, String> {
+pub(super) fn get_varint_u64(
+    src: &[u8],
+    pos: &mut usize,
+) -> std::result::Result<u64, super::BlockDecodeError> {
+    use super::BlockDecodeError;
     let mut out = 0u64;
     let mut shift = 0u32;
     loop {
         let Some(&b) = src.get(*pos) else {
-            return Err("varint truncated".to_owned());
+            return Err(BlockDecodeError::Static("varint truncated"));
         };
         *pos += 1;
         if shift == 63 && b > 1 {
-            return Err("varint overflow".to_owned());
+            return Err(BlockDecodeError::Static("varint overflow"));
         }
         out |= u64::from(b & 0x7F) << shift;
         if b < 0x80 {
@@ -468,15 +486,18 @@ pub(super) fn get_varint_u64(src: &[u8], pos: &mut usize) -> std::result::Result
         }
         shift += 7;
         if shift > 63 {
-            return Err("varint overflow".to_owned());
+            return Err(BlockDecodeError::Static("varint overflow"));
         }
     }
 }
 
 #[inline]
-pub(super) fn get_varint_u32(src: &[u8], pos: &mut usize) -> std::result::Result<u32, String> {
+pub(super) fn get_varint_u32(
+    src: &[u8],
+    pos: &mut usize,
+) -> std::result::Result<u32, super::BlockDecodeError> {
     let v = get_varint_u64(src, pos)?;
-    u32::try_from(v).map_err(|_| "varint u32 overflow".to_owned())
+    u32::try_from(v).map_err(|_| super::BlockDecodeError::Static("varint u32 overflow"))
 }
 
 #[inline]

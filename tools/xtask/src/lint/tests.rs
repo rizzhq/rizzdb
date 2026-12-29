@@ -75,6 +75,11 @@ fn every_rule_reports_exactly_its_fixture_lines() {
         ("trait-conformance", &["traits/conformance.rs"], &|src| {
             check_trait_impls_in_source(src, "RegulatedTrait", &["EnrolledImpl"])
         }),
+        (
+            "result-string-errors",
+            &["errors/result_string.rs"],
+            &result_string_errors,
+        ),
     ];
     for &(name, fixtures, rule) in fallible_cases {
         lint.fixture_fallible(name, fixtures, rule).unwrap();
@@ -88,6 +93,7 @@ fn syn_based_rules_fail_closed_on_parse_error() {
     assert!(unbounded_dynamic_allocations(&broken).is_err());
     assert!(disallowed_allow_attrs(&broken).is_err());
     assert!(check_trait_impls_in_source(&broken, "T", &[]).is_err());
+    assert!(result_string_errors(&broken).is_err());
 }
 
 #[test]

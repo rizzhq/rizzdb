@@ -7,7 +7,7 @@ use rizzdb_core::{
     MAX_VALUE_BYTES, Row, TimestampMicros, Value,
 };
 
-use super::DecodeResult;
+use super::{CodecError, DecodeResult};
 
 /// Appends encoded values to a buffer.
 #[derive(Default, Debug)]
@@ -120,7 +120,9 @@ impl<'a> Reader<'a> {
         if self.remaining() == 0 {
             Ok(())
         } else {
-            Err(format!("{} trailing bytes", self.remaining()))
+            Err(CodecError::TrailingBytes {
+                remaining: self.remaining(),
+            })
         }
     }
 
@@ -128,7 +130,7 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn bytes(&mut self, n: usize) -> DecodeResult<&'a [u8]> {
         if n > self.remaining() {
-            return Err("unexpected end of input".to_owned());
+            return Err(CodecError::UnexpectedEof);
         }
         let out = &self.data[self.pos..self.pos + n];
         self.pos += n;
@@ -187,14 +189,14 @@ impl<'a> Reader<'a> {
     pub fn count(&mut self, min_size: usize) -> DecodeResult<usize> {
         let n = self.u32()? as usize;
         if n.saturating_mul(min_size.max(1)) > self.remaining() {
-            return Err(format!("count {n} exceeds remaining input"));
+            return Err(CodecError::CountExceedsInput { count: n });
         }
         Ok(n)
     }
     /// Reads a string.
     pub fn str(&mut self) -> DecodeResult<String> {
         let n = self.count(1)?;
-        String::from_utf8(self.bytes(n)?.to_vec()).map_err(|_| "invalid UTF-8".to_owned())
+        String::from_utf8(self.bytes(n)?.to_vec()).map_err(|_| CodecError::InvalidUtf8)
     }
     /// Reads a boolean byte.
     #[inline]
@@ -202,7 +204,7 @@ impl<'a> Reader<'a> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            b => Err(format!("invalid bool {b}")),
+            b => Err(CodecError::InvalidBool(b)),
         }
     }
 }
@@ -300,25 +302,25 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             let bits = r.u64()?;
             let f = F64::new(f64::from_bits(bits));
             if f.get().to_bits() != bits {
-                return Err("non-canonical float".to_owned());
+                return Err(CodecError::NonCanonicalFloat);
             }
             Value::Float64(f)
         }
         4 => Value::Text(Arc::from(r.str()?)),
         5 => {
             let text = r.str()?;
-            let json = Json::parse(&text).map_err(|e| e.to_string())?;
+            let json = Json::parse(&text).map_err(|_| CodecError::InvalidJson)?;
             if json.as_str() != text {
-                return Err("non-normalized JSON".to_owned());
+                return Err(CodecError::InvalidJson);
             }
             Value::Json(json)
         }
         6 => {
             let scale = r.u8()?;
-            Value::decimal(i128::from(r.i64()?), scale).map_err(|e| e.to_string())?
+            Value::decimal(i128::from(r.i64()?), scale).map_err(|_| CodecError::InvalidDecimal)?
         }
-        7 => Value::date_days(get_days(r)?).map_err(|e| e.to_string())?,
-        8 => Value::timestamp_micros(r.i64()?).map_err(|e| e.to_string())?,
+        7 => Value::date_days(get_days(r)?).map_err(|_| CodecError::InvalidDate)?,
+        8 => Value::timestamp_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?,
         9 => {
             let n = r.u32()? as usize;
             Value::bytes(r.bytes(n)?)
@@ -327,9 +329,9 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             let scale = r.u8()?;
             let units = r.i128()?;
             if i64::try_from(units).is_ok() {
-                return Err("non-canonical decimal128".to_owned());
+                return Err(CodecError::NonCanonicalDecimal128);
             }
-            Value::decimal(units, scale).map_err(|e| e.to_string())?
+            Value::decimal(units, scale).map_err(|_| CodecError::InvalidDecimal)?
         }
         14 => Value::Int16(r.i16()?),
         15 => Value::Int32(r.i32()?),
@@ -337,7 +339,7 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             let bits = r.u32()?;
             let f = F32::new(f32::from_bits(bits));
             if f.get().to_bits() != bits {
-                return Err("non-canonical float32".to_owned());
+                return Err(CodecError::NonCanonicalFloat32);
             }
             Value::Float32(f)
         }
@@ -345,15 +347,20 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             let raw: [u8; 16] = r.bytes(16)?.try_into().expect("16 bytes");
             Value::Uuid(raw)
         }
-        18 => Value::timestamptz_micros(r.i64()?).map_err(|e| e.to_string())?,
+        18 => Value::timestamptz_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?,
         19 => {
             let n = r.u32()? as usize;
             let raw = r.bytes(n)?;
-            let arr =
-                rizzdb_core::ArrayVal::from_bytes(Arc::from(raw)).map_err(|e| e.to_string())?;
+            let arr = rizzdb_core::ArrayVal::from_bytes(Arc::from(raw))
+                .map_err(|_| CodecError::InvalidArray)?;
             Value::Array(arr)
         }
-        t => return Err(format!("invalid value tag {t}")),
+        t => {
+            return Err(CodecError::InvalidTag {
+                what: "value tag",
+                tag: t,
+            });
+        }
     })
 }
 
@@ -375,12 +382,18 @@ pub fn put_blob_ref(w: &mut Writer, kind: BlobKind, bref: BlobRef) {
 /// Decodes a 24-byte [`BlobRef`] body (after its tag byte) and checks its structural bounds.
 pub fn get_blob_ref(r: &mut Reader<'_>) -> DecodeResult<BlobRef> {
     let raw = r.bytes(BLOB_REF_LEN)?;
-    let bref = BlobRef::decode(raw).ok_or_else(|| "invalid blob ref bytes".to_owned())?;
+    let bref = BlobRef::decode(raw).ok_or(CodecError::Corrupt("invalid blob ref bytes"))?;
     if bref.file_id == 0 {
-        return Err("blob ref file_id 0 is invalid".to_owned());
+        return Err(CodecError::InvalidBlobRef {
+            what: "file_id",
+            value: 0,
+        });
     }
     if bref.len == 0 || (bref.len as usize) > MAX_VALUE_BYTES {
-        return Err(format!("blob ref len {} out of bounds", bref.len));
+        return Err(CodecError::InvalidBlobRef {
+            what: "len",
+            value: u64::from(bref.len),
+        });
     }
     Ok(bref)
 }
@@ -494,7 +507,8 @@ pub fn get_row(r: &mut Reader<'_>) -> DecodeResult<Row> {
             r.pos += 1;
             let kind = BlobKind::from_codec_tag(tag).expect("checked tag range");
             let bref = get_blob_ref(r)?;
-            let slot_u16 = u16::try_from(slot).map_err(|_| "blob slot exceeds u16::MAX")?;
+            let slot_u16 = u16::try_from(slot)
+                .map_err(|_| CodecError::Corrupt("blob slot exceeds u16::MAX"))?;
             values.push(Value::Null);
             blobs.push((slot_u16, kind, bref));
         } else {
@@ -538,7 +552,7 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
         3 => {
             let bits = r.u64()?;
             if F64::new(f64::from_bits(bits)).get().to_bits() != bits {
-                return Err("non-canonical float".to_owned());
+                return Err(CodecError::NonCanonicalFloat);
             }
             0
         }
@@ -549,24 +563,24 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
         }
         6 => {
             let scale = r.u8()?;
-            Decimal::new(i128::from(r.i64()?), scale).map_err(|e| e.to_string())?;
+            Decimal::new(i128::from(r.i64()?), scale).map_err(|_| CodecError::InvalidDecimal)?;
             0
         }
         7 => {
-            Date::from_days(get_days(r)?).map_err(|e| e.to_string())?;
+            Date::from_days(get_days(r)?).map_err(|_| CodecError::InvalidDate)?;
             0
         }
         8 => {
-            TimestampMicros::from_micros(r.i64()?).map_err(|e| e.to_string())?;
+            TimestampMicros::from_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?;
             0
         }
         10 => {
             let scale = r.u8()?;
             let units = r.i128()?;
             if i64::try_from(units).is_ok() {
-                return Err("non-canonical decimal128".to_owned());
+                return Err(CodecError::NonCanonicalDecimal128);
             }
-            Decimal::new(units, scale).map_err(|e| e.to_string())?;
+            Decimal::new(units, scale).map_err(|_| CodecError::InvalidDecimal)?;
             0
         }
         TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY => {
@@ -584,7 +598,7 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
         16 => {
             let bits = r.u32()?;
             if F32::new(f32::from_bits(bits)).get().to_bits() != bits {
-                return Err("non-canonical float32".to_owned());
+                return Err(CodecError::NonCanonicalFloat32);
             }
             0
         }
@@ -593,16 +607,22 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
             0
         }
         18 => {
-            TimestampMicros::from_micros(r.i64()?).map_err(|e| e.to_string())?;
+            TimestampMicros::from_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?;
             0
         }
         19 => {
             let n = r.u32()? as usize;
             let raw = r.bytes(n)?;
-            let _ = rizzdb_core::ArrayVal::from_bytes(Arc::from(raw)).map_err(|e| e.to_string())?;
+            let _ = rizzdb_core::ArrayVal::from_bytes(Arc::from(raw))
+                .map_err(|_| CodecError::InvalidArray)?;
             arc_str_heap(n)
         }
-        t => return Err(format!("invalid value tag {t}")),
+        t => {
+            return Err(CodecError::InvalidTag {
+                what: "value tag",
+                tag: t,
+            });
+        }
     })
 }
 
@@ -695,7 +715,7 @@ pub fn check_row(r: &mut Reader<'_>) -> DecodeResult<()> {
             Some(4) => {
                 r.pos += 1;
                 let len = r.count(1)?;
-                std::str::from_utf8(r.bytes(len)?).map_err(|_| "invalid UTF-8".to_owned())?;
+                std::str::from_utf8(r.bytes(len)?).map_err(|_| CodecError::InvalidUtf8)?;
             }
             Some(5) => {
                 get_value(r)?;
@@ -785,7 +805,12 @@ pub(super) fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
         17 => 16,
         10 => 17,
         TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY => BLOB_REF_LEN,
-        t => return Err(format!("invalid value tag {t}")),
+        t => {
+            return Err(CodecError::InvalidTag {
+                what: "value tag",
+                tag: t,
+            });
+        }
     };
     r.bytes(n)?;
     Ok(())

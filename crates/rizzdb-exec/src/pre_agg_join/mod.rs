@@ -719,8 +719,9 @@ impl PreAggJoin {
                     }
                     for (expr, col) in computed_orders.iter().zip(&mut key_cols) {
                         let kv = eval_row(expr, &row_vals, &[], &env)?;
-                        col.try_push(&kv)
-                            .map_err(|message| Error::InvalidQuery { message })?;
+                        col.try_push(&kv).map_err(|e| Error::InvalidQuery {
+                            message: e.to_string(),
+                        })?;
                     }
                     keep_indices.push(r);
                 }
@@ -1030,20 +1031,24 @@ impl PreAggJoin {
                 out_held.grow(row_b)?;
             }
             for (i, gv) in gvals.iter().enumerate() {
-                out_cols[i]
-                    .try_push(gv)
-                    .map_err(|message| Error::InvalidQuery { message })?;
+                out_cols[i].try_push(gv).map_err(|e| Error::InvalidQuery {
+                    message: e.to_string(),
+                })?;
             }
             for (j, av) in row[dcount..stage1_cols].iter().enumerate() {
                 if let Some(target) = self.narrow_sums.get(j).copied().flatten() {
                     let narrowed = target.finish_sum_value(av.clone())?;
                     out_cols[gcount + j]
                         .try_push(&narrowed)
-                        .map_err(|message| Error::InvalidQuery { message })?;
+                        .map_err(|e| Error::InvalidQuery {
+                            message: e.to_string(),
+                        })?;
                 } else {
                     out_cols[gcount + j]
                         .try_push(av)
-                        .map_err(|message| Error::InvalidQuery { message })?;
+                        .map_err(|e| Error::InvalidQuery {
+                            message: e.to_string(),
+                        })?;
                 }
             }
         }

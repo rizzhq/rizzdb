@@ -8,7 +8,8 @@ use rizzdb_core::{Column, ColumnVec, DataType, F64, Value, ValueRange, reconstru
 
 use crate::colblock::packed_len;
 
-use super::for_pack::{ForHdr, unbias, unpack_block};
+use super::error::ColumnDecodeError;
+use super::for_pack::{ForDecodeError, ForHdr, unbias, unpack_block};
 use super::fused::{FOR_BLOCK, rle_run_of, slice_at, text_value};
 use super::{
     Checked, ChunkDict, Data, DictEntries, FusedCheck, ValueChunk, shredded_leaf_key_min_bytes,
@@ -38,8 +39,8 @@ impl<T> DictMemo<T> {
     pub(super) fn get_or_try_insert(
         &mut self,
         code: usize,
-        decode: impl FnOnce() -> Result<T, String>,
-    ) -> Result<&T, String> {
+        decode: impl FnOnce() -> Result<T, ColumnDecodeError>,
+    ) -> Result<&T, ColumnDecodeError> {
         match self {
             Self::Single(slot) => {
                 if !matches!(slot, Some((c, _)) if *c == code) {
@@ -167,16 +168,19 @@ impl ValueChunk {
                     let t = self.spec.data_type;
                     let (t_lo, t_hi) = t
                         .i128_range()
-                        .ok_or_else(|| format!("G12: INT128 slot has non-I128 type {t:?}"))?;
+                        .ok_or(ColumnDecodeError::Int128WrongType(t))?;
                     let before = v.len();
                     let bytes = &b[at + 16 * r.start..at + 16 * r.end];
                     let mut extremes: Option<(i128, i128)> = None;
-                    let mut result = Ok(());
+                    let mut result: Result<(), ColumnDecodeError> = Ok(());
                     v.reserve(r.len());
                     for word in bytes.as_chunks::<16>().0 {
                         let x = i128::from_le_bytes(*word);
                         if x < t_lo || x > t_hi {
-                            result = Err(format!("G12: {x} is not a value of {t:?}"));
+                            result = Err(ColumnDecodeError::Int128OutOfRange {
+                                value: x,
+                                data_type: t,
+                            });
                             break;
                         }
                         extremes = Some(extremes.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
@@ -197,13 +201,13 @@ impl ValueChunk {
                     let before = v.len();
                     let bytes = &b[at + 4 * r.start..at + 4 * r.end];
                     let mut extremes: Option<(F64, F64)> = None;
-                    let mut result = Ok(());
+                    let mut result: Result<(), ColumnDecodeError> = Ok(());
                     v.reserve(r.len());
                     for word in bytes.as_chunks::<4>().0 {
                         let bits = u32::from_le_bytes(*word);
                         let x = rizzdb_core::F32::new(f32::from_bits(bits));
                         if x.get().to_bits() != bits {
-                            result = Err("G12: float32 not canonical".to_owned());
+                            result = Err(ColumnDecodeError::Rule("G12: float32 not canonical"));
                             break;
                         }
                         let xf = F64::new(f64::from(x.get()));
@@ -226,13 +230,13 @@ impl ValueChunk {
                     let before = v.len();
                     let bytes = &b[at + 8 * r.start..at + 8 * r.end];
                     let mut extremes: Option<(F64, F64)> = None;
-                    let mut result = Ok(());
+                    let mut result: Result<(), ColumnDecodeError> = Ok(());
                     v.reserve(r.len());
                     for word in bytes.as_chunks::<8>().0 {
                         let bits = u64::from_le_bytes(*word);
                         let x = F64::new(f64::from_bits(bits));
                         if x.get().to_bits() != bits {
-                            result = Err("G12: float not canonical".to_owned());
+                            result = Err(ColumnDecodeError::Rule("G12: float not canonical"));
                             break;
                         }
                         extremes = Some(extremes.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
@@ -271,7 +275,7 @@ impl ValueChunk {
                     let before = v.len();
                     v.reserve(r.len());
                     let mut extremes: Option<(F64, F64)> = None;
-                    let mut result = Ok(());
+                    let mut result: Result<(), ColumnDecodeError> = Ok(());
                     let mut blk_buf = [F64::new(0.0); super::ts_codecs::FLOAT_XOR_BLOCK];
                     if r.start < r.end {
                         let first_blk = r.start / super::ts_codecs::FLOAT_XOR_BLOCK;
@@ -284,7 +288,7 @@ impl ValueChunk {
                             ) {
                                 Ok(s) => s,
                                 Err(e) => {
-                                    result = Err(e);
+                                    result = Err(e.into());
                                     break;
                                 }
                             };
@@ -293,7 +297,7 @@ impl ValueChunk {
                                 blk_len,
                                 &mut blk_buf,
                             ) {
-                                result = Err(e);
+                                result = Err(e.into());
                                 break;
                             }
                             let sub_lo = r.start.saturating_sub(blk_start);
@@ -338,26 +342,29 @@ impl ValueChunk {
                 (Data::RleBool { runs, ends, first }, ColumnVec::Bool(v)) => {
                     let before = v.len();
                     v.reserve(r.len());
-                    let mut result = Ok(());
+                    let mut result: Result<(), ColumnDecodeError> = Ok(());
                     let mut pos = r.start;
                     if pos < r.end {
                         match rle_run_of(b, ends, *runs, pos) {
                             Ok(mut run) => {
                                 while pos < r.end {
                                     if run >= *runs {
-                                        result = Err("G7: RLE run out of bounds".to_owned());
+                                        result = Err(ColumnDecodeError::Rule(
+                                            "G7: RLE run out of bounds",
+                                        ));
                                         break;
                                     }
                                     let run_end = match ends.get(b, run, "RLE ends") {
                                         Ok(e) => e as usize,
                                         Err(e) => {
-                                            result = Err(e);
+                                            result = Err(e.into());
                                             break;
                                         }
                                     };
                                     if run_end <= pos || run_end > self.q {
-                                        result =
-                                            Err("G7: RLE ends not strictly ascending".to_owned());
+                                        result = Err(ColumnDecodeError::Rule(
+                                            "G7: RLE ends not strictly ascending",
+                                        ));
                                         break;
                                     }
                                     let val = *first ^ (run & 1 == 1);
@@ -396,7 +403,7 @@ impl ValueChunk {
             let mut scratch = Vec::new();
             let mut sink =
                 crate::decode_sink::BoundedDecodeSink::new("G9: FSST decompressed bytes");
-            let mut result = Ok(());
+            let mut result: Result<(), ColumnDecodeError> = Ok(());
             for i in r {
                 if !self.is_valid(i) {
                     if folding && let Some(f) = fused.as_deref_mut() {
@@ -745,7 +752,7 @@ impl ValueChunk {
         r: Range<usize>,
         mut fused: Option<&mut FusedCheck>,
         mut each: impl FnMut(usize, &[u64]),
-    ) -> Result<(), String> {
+    ) -> Result<(), ColumnDecodeError> {
         let b = self.body();
         let t = self.spec.data_type;
         let (lo, hi) = t.i64_range().expect("a FOR slot is of an I64 type");
@@ -812,11 +819,14 @@ impl ValueChunk {
             for i in i..i + n {
                 let d = h.delta(b, i);
                 let Some(raw) = h.base.checked_add(d) else {
-                    return Err("G7: FOR: base + delta overflows".to_owned());
+                    return Err(ForDecodeError::BaseDeltaOverflow("FOR").into());
                 };
                 let x = unbias(raw);
                 if x < lo || x > hi {
-                    return Err(format!("G12: {x} is not a value of {t:?}"));
+                    return Err(ColumnDecodeError::IntOutOfRange {
+                        value: x,
+                        data_type: t,
+                    });
                 }
                 if let Some(f) = fused.as_deref_mut() {
                     f.fold_raw(d);
@@ -1036,7 +1046,12 @@ impl ValueChunk {
 
     /// [`ValueChunk::gather`] of a FOR chunk without NULLs: each slot's delta read word-wise
     /// (item A10's unpack) and checked as [`ValueChunk::decode_range`] checks it (G7, G12).
-    fn gather_for(&self, h: &ForHdr, sel: &[u32], out: &mut Column) -> Result<(), String> {
+    fn gather_for(
+        &self,
+        h: &ForHdr,
+        sel: &[u32],
+        out: &mut Column,
+    ) -> Result<(), ColumnDecodeError> {
         let (data, validity) = out.raw_parts_mut();
         let result = match data {
             ColumnVec::Int16(v) => self.gather_for_int(h, sel, v, validity),
@@ -1066,7 +1081,7 @@ impl ValueChunk {
     /// # Errors
     ///
     /// G9 or G12 of an entry.
-    pub fn text_dict(&self) -> Result<Option<ChunkDict>, String> {
+    pub fn text_dict(&self) -> Result<Option<ChunkDict>, ColumnDecodeError> {
         self.text_dict_after(None)
     }
 
@@ -1078,7 +1093,10 @@ impl ValueChunk {
     /// # Errors
     ///
     /// As [`ValueChunk::text_dict`].
-    pub fn text_dict_after(&self, last: Option<&DictEntries>) -> Result<Option<ChunkDict>, String> {
+    pub fn text_dict_after(
+        &self,
+        last: Option<&DictEntries>,
+    ) -> Result<Option<ChunkDict>, ColumnDecodeError> {
         let Data::DictText {
             k,
             fsst,
@@ -1113,10 +1131,10 @@ impl ValueChunk {
             let raw = slice_at(b, offsets, bytes, c, "DICT offsets")?;
             let s = if let Some(table) = fsst {
                 let dec = sink.decompress_fsst(table, raw, &mut scratch)?;
-                std::str::from_utf8(dec).map_err(|_| "G12: invalid UTF-8".to_owned())?
+                std::str::from_utf8(dec).map_err(|_| ColumnDecodeError::InvalidUtf8)?
             } else {
                 sink.charge_at_least_one(raw.len())?;
-                std::str::from_utf8(raw).map_err(|_| "G12: invalid UTF-8".to_owned())?
+                std::str::from_utf8(raw).map_err(|_| ColumnDecodeError::InvalidUtf8)?
             };
             if entries.last().is_some_and(|last| last.as_ref() >= s) {
                 return Ok(None);
@@ -1156,9 +1174,9 @@ impl ValueChunk {
         dict: &ChunkDict,
         out: &mut Column,
         mut fused: Option<&mut FusedCheck>,
-    ) -> Result<(), String> {
+    ) -> Result<(), rizzdb_core::DecodeError> {
         if !self.codes_into(dict, out) {
-            return self.decode_range(r, out, fused).map_err(|e| e.to_string());
+            return self.decode_range(r, out, fused);
         }
         assert!(
             r.start <= r.end && r.end <= self.puts,
@@ -1188,7 +1206,7 @@ impl ValueChunk {
         };
         d.codes.reserve(r.len());
         validity.reserve(r.len());
-        let mut result = Ok(());
+        let mut result: Result<(), ColumnDecodeError> = Ok(());
         // A chunk without NULLs (slot = code index): whole blocks of codes at once, each
         // checked by its greatest code; a block that fails goes slot by slot for the error.
         let w = usize::from(*width);
@@ -1253,7 +1271,7 @@ impl ValueChunk {
             f.folded(end, result.is_ok());
         }
         out.debug_assert_parts();
-        result
+        result.map_err(rizzdb_core::DecodeError::from)
     }
 
     /// [`ValueChunk::gather`] into a column of `dict`'s codes, under the condition of
@@ -1271,9 +1289,9 @@ impl ValueChunk {
         sel: &[u32],
         dict: &ChunkDict,
         out: &mut Column,
-    ) -> Result<(), String> {
+    ) -> Result<(), rizzdb_core::DecodeError> {
         if !self.codes_into(dict, out) {
-            return self.gather(sel, out).map_err(|e| e.to_string());
+            return self.gather(sel, out);
         }
         let Data::DictText {
             k, width, codes, ..
@@ -1286,7 +1304,7 @@ impl ValueChunk {
         let ColumnVec::Dict(d) = data else {
             unreachable!("checked by `codes_into`");
         };
-        let mut result = Ok(());
+        let mut result: Result<(), ColumnDecodeError> = Ok(());
         for &i in sel {
             let i = i as usize;
             if !self.is_valid(i) {
@@ -1307,13 +1325,18 @@ impl ValueChunk {
             }
         }
         out.debug_assert_parts();
-        result
+        result.map_err(rizzdb_core::DecodeError::from)
     }
 
     /// [`ValueChunk::gather`] of a DICT Text chunk: always memoizes decoded `Arc` values across
     /// repeated codes (dense Vec when `k <= 4 * sel.len()`, sparse HashMap otherwise) so each
     /// entry used is decoded and checked (G9 and G12) at most once and shared across all rows.
-    fn gather_dict_text(&self, sel: &[u32], k: usize, out: &mut Column) -> Result<(), String> {
+    fn gather_dict_text(
+        &self,
+        sel: &[u32],
+        k: usize,
+        out: &mut Column,
+    ) -> Result<(), ColumnDecodeError> {
         let Data::DictText {
             fsst,
             offsets,
@@ -1331,7 +1354,7 @@ impl ValueChunk {
         let mut scratch = Vec::new();
         let mut sink = crate::decode_sink::BoundedDecodeSink::new("G9: DICT decompressed bytes");
         let (data, validity) = out.raw_parts_mut();
-        let mut result = Ok(());
+        let mut result: Result<(), ColumnDecodeError> = Ok(());
         for &i in sel {
             let i = i as usize;
             if !self.is_valid(i) {

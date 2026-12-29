@@ -4,6 +4,7 @@
 //! reading and rejects trailing garbage, invalid UTF-8, and counts that claim more elements
 //! than the input length allows.
 
+mod error;
 mod filter;
 mod primitives;
 mod records;
@@ -15,6 +16,7 @@ use crate::record::TxnCommitRecord;
 #[cfg(doc)]
 use rizzdb_core::{ColumnTypeBound, TableConstraints};
 
+pub use error::CodecError;
 pub use filter::*;
 pub use primitives::*;
 pub use records::*;
@@ -121,5 +123,5 @@ pub fn accumulate_chunks_crc(running: u32, chunk_crc: u32) -> u32 {
     crate::crc32c_append(running, &chunk_crc.to_le_bytes())
 }
 
-/// A decoding failure, with a short reason.
-pub type DecodeResult<T> = Result<T, String>;
+/// A zero-allocation typed decoding result (`ADR-0124`).
+pub type DecodeResult<T> = Result<T, CodecError>;

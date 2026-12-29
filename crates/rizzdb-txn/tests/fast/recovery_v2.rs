@@ -599,7 +599,10 @@ fn engine_replay_validates_against_the_authorities() {
         let reason = wal_corrupted(open(&bad_fixture(&records)));
         assert!(reason.contains("commit record at commit_ts 19"), "{reason}");
         assert!(reason.contains(expected), "{reason:?} lacks {expected:?}");
-        let rule = model(&records, 18).validate(&records[18]).unwrap_err();
+        let rule = model(&records, 18)
+            .validate(&records[18])
+            .unwrap_err()
+            .to_string();
         assert!(reason.ends_with(&rule), "{reason:?} vs {rule:?}");
 
         // Table 0's component is above 19: the record is skipped.
@@ -653,7 +656,10 @@ fn engine_replay_applies_patches() {
     ] {
         let records = with_record_19(vec![bad]);
         let reason = wal_corrupted(open(&bad_fixture(&records)));
-        let rule = model(&records, 18).validate(&records[18]).unwrap_err();
+        let rule = model(&records, 18)
+            .validate(&records[18])
+            .unwrap_err()
+            .to_string();
         assert!(
             reason.contains(expected) && reason.ends_with(&rule),
             "{reason}"
@@ -709,7 +715,10 @@ fn lsm_replay_checks_patch_bases_under_both_policies() {
             (patch(7, 2), "patch of a missing row"),
         ] {
             let records = with(bad);
-            let rule = model(&records, 3).validate(&records[3]).unwrap_err();
+            let rule = model(&records, 3)
+                .validate(&records[3])
+                .unwrap_err()
+                .to_string();
             assert!(rule.ends_with(expected), "{rule}");
             let vfs = fixture(&FixtureBuilder::new(records.clone()), 1);
             let reason = wal_corrupted(Engine::open(
@@ -737,7 +746,10 @@ fn engine_replay_uses_the_records_context() {
     drop(e);
 
     let records = with_record_19(vec![put(0, 60, 100, 0), put(0, 61, 100, 0)]);
-    let rule = model(&records, 18).validate(&records[18]).unwrap_err();
+    let rule = model(&records, 18)
+        .validate(&records[18])
+        .unwrap_err()
+        .to_string();
     let reason = wal_corrupted(open(&bad_fixture(&records)));
     assert!(
         reason.contains("RowId(61)") && reason.ends_with(&rule),

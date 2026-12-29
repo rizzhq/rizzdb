@@ -53,8 +53,9 @@ impl PointGet {
         let mut cols = Vec::with_capacity(self.outputs.len());
         for (pos, t) in self.outputs.iter().zip(types) {
             let mut c = Column::with_capacity(*t, 1);
-            c.try_push(&row[*pos])
-                .map_err(|message| Error::InvalidQuery { message })?;
+            c.try_push(&row[*pos]).map_err(|e| Error::InvalidQuery {
+                message: e.to_string(),
+            })?;
             cols.push(c);
         }
         Ok(ResultBatch::new(cols))
@@ -1147,8 +1148,9 @@ pub(super) fn declared(c: Column, t: DataType) -> Result<Column> {
     }
     let mut out = Column::with_capacity(t, c.len());
     for i in 0..c.len() {
-        out.try_push(&c.get(i))
-            .map_err(|message| Error::InvalidQuery { message })?;
+        out.try_push(&c.get(i)).map_err(|e| Error::InvalidQuery {
+            message: e.to_string(),
+        })?;
     }
     Ok(out)
 }

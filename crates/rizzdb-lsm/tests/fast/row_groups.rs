@@ -864,9 +864,13 @@ fn open_checks_reject_the_sums() {
         .collect();
     let s = specs();
     assert!(decode_directory(&block, &s, &last, &lens, 8, 6).is_ok());
-    let e = decode_directory(&block, &s, &last, &lens, 9, 6).unwrap_err();
+    let e = decode_directory(&block, &s, &last, &lens, 9, 6)
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("Σ entries"), "{e}");
-    let e = decode_directory(&block, &s, &last, &lens, 8, 7).unwrap_err();
+    let e = decode_directory(&block, &s, &last, &lens, 8, 7)
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("Σ distinct"), "{e}");
 }
 
@@ -1930,7 +1934,9 @@ fn single_sequence_splits_at_max_group_bytes_and_admits_single_oversized_row() {
         bad_meta.encode(&mut dir);
         let mut block = Vec::new();
         encode_directory(&dir, 1, &mut block);
-        let err = decode_directory(&block, &[], &[2], &[34], 2, 2).unwrap_err();
+        let err = decode_directory(&block, &[], &[2], &[34], 2, 2)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("G2:"), "unexpected error: {err}");
     }
 }

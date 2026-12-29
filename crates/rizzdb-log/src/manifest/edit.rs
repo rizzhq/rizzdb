@@ -31,13 +31,14 @@ use rizzdb_core::{IndexId, TableId, Timestamp};
 
 use super::{
     BLOB_ENTRY_LEN, BlobEntry, ComponentEdit, DerivedState, EDIT_HEADER_LEN, EDIT_PAYLOAD_VERSION,
-    IndexSegmentFamily, IndexSegmentsEdit, IndexSegmentsEntry, IndexTreeState, KIND_DERIVED,
-    KIND_FULL_STATE, KIND_INDEX_SEGMENTS, KIND_LSM, KIND_PERSISTED, LsmTreeKind, MAX_MANIFEST_LEN,
-    ManifestV2, RepKey, SystemEntry, get_blob_entry, get_component, get_derived, get_file_ref,
+    EditDecodeError, IndexSegmentFamily, IndexSegmentsEdit, IndexSegmentsEntry, IndexTreeState,
+    KIND_DERIVED, KIND_FULL_STATE, KIND_INDEX_SEGMENTS, KIND_LSM, KIND_PERSISTED, LsmTreeKind,
+    MAX_MANIFEST_LEN, ManifestError, ManifestOpFailure, ManifestV2, RepKey, SystemEntry,
+    UnsupportedManifestReason, get_blob_entry, get_component, get_derived, get_file_ref,
     get_index_segments, get_run, get_segment_ref, put_blob_entry, put_component, put_derived,
     put_file_ref, put_index_segments, put_run, put_segment_ref, unsupported_entry_kind,
 };
-use crate::codec::{Reader, Writer};
+use crate::codec::{CodecError, Reader, Writer};
 use crate::files::{FileId, FileRef};
 
 const OP_CHECKPOINT: u8 = 1;
@@ -138,27 +139,6 @@ pub enum EditOp {
     },
 }
 
-/// Why an edit payload does not decode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EditDecodeError {
-    /// A newer binary's: an unknown payload version, op tag or `Table` sub-tag, an unknown
-    /// `Derived` sub-tag, or an entry with an unknown kind, `kind_version`, `rep` or state.
-    Unsupported(String),
-    /// Malformed: truncated, not consumed exactly, an entry of the wrong kind for its op, an
-    /// unknown tree tag or index state, or a broken entry body.
-    Invalid(String),
-}
-
-fn invalid(reason: impl Into<String>) -> EditDecodeError {
-    EditDecodeError::Invalid(reason.into())
-}
-
-impl From<String> for EditDecodeError {
-    fn from(reason: String) -> Self {
-        EditDecodeError::Invalid(reason)
-    }
-}
-
 impl ManifestEdit {
     /// An edit of `ops`.
     pub fn new(ops: Vec<EditOp>) -> Self {
@@ -187,24 +167,24 @@ impl ManifestEdit {
         let mut r = Reader::new(payload);
         let version = r.u8()?;
         if version != EDIT_PAYLOAD_VERSION {
-            return Err(EditDecodeError::Unsupported(format!(
-                "unknown payload version {version}"
-            )));
+            return Err(EditDecodeError::unsupported(
+                UnsupportedManifestReason::PayloadVersion(version),
+            ));
         }
         // Each op is at least its tag and one more byte.
         let count = r.count(2)?;
         let mut ops = Vec::with_capacity(count);
         for i in 0..count {
-            let op = get_op(&mut r).map_err(|e| match e {
-                EditDecodeError::Unsupported(m) => {
-                    EditDecodeError::Unsupported(format!("op {i}: {m}"))
-                }
-                EditDecodeError::Invalid(m) => EditDecodeError::Invalid(format!("op {i}: {m}")),
-            })?;
+            let op = get_op(&mut r).map_err(|e| e.with_op(i))?;
             ops.push(op);
         }
-        r.finish()
-            .map_err(|e| invalid(format!("payload not consumed exactly ({e})")))?;
+        r.finish().map_err(|err| {
+            EditDecodeError::invalid(ManifestError::BodyNotConsumed {
+                entry: None,
+                err,
+                what: "payload",
+            })
+        })?;
         Ok(Self { ops })
     }
 
@@ -233,9 +213,9 @@ impl ManifestEdit {
     ///
     /// The first op that does not apply, naming it. `m` is then partly changed (recovery
     /// fails; an install applies to a copy or validates first).
-    pub fn apply_to(&self, m: &mut ManifestV2) -> std::result::Result<(), String> {
+    pub fn apply_to(&self, m: &mut ManifestV2) -> std::result::Result<(), ManifestError> {
         for (i, op) in self.ops.iter().enumerate() {
-            apply_op(op, m).map_err(|e| format!("op {i}: {e}"))?;
+            apply_op(op, m).map_err(|e| e.at_op(i))?;
         }
         Ok(())
     }
@@ -249,13 +229,16 @@ impl ManifestEdit {
     /// # Errors
     ///
     /// As [`ManifestEdit::apply_to`]; `m` is unchanged then.
-    pub fn apply_undoable(&self, m: &mut ManifestV2) -> std::result::Result<EditUndo, String> {
+    pub fn apply_undoable(
+        &self,
+        m: &mut ManifestV2,
+    ) -> std::result::Result<EditUndo, ManifestError> {
         let mut undo = EditUndo::default();
         for (i, op) in self.ops.iter().enumerate() {
             undo.save(op, m);
             if let Err(e) = apply_op(op, m) {
                 undo.restore(m);
-                return Err(format!("op {i}: {e}"));
+                return Err(e.at_op(i));
             }
         }
         Ok(undo)
@@ -415,17 +398,17 @@ impl EditUndo {
     }
 }
 
-fn apply_op(op: &EditOp, m: &mut ManifestV2) -> std::result::Result<(), String> {
+fn apply_op(op: &EditOp, m: &mut ManifestV2) -> std::result::Result<(), ManifestError> {
     match op {
         EditOp::Checkpoint {
             checkpoint_ts,
             system,
         } => {
             if *checkpoint_ts < m.checkpoint_ts {
-                return Err(format!(
-                    "checkpoint_ts {checkpoint_ts} below the current {}",
-                    m.checkpoint_ts
-                ));
+                return Err(ManifestError::CheckpointTsRegression {
+                    found: *checkpoint_ts,
+                    current: m.checkpoint_ts,
+                });
             }
             m.checkpoint_ts = *checkpoint_ts;
             m.system = SystemEntry {
@@ -438,51 +421,60 @@ fn apply_op(op: &EditOp, m: &mut ManifestV2) -> std::result::Result<(), String> 
             m.tables.insert(*table, next);
         }
         EditOp::RemoveTable { table } => {
-            m.tables
-                .remove(table)
-                .ok_or_else(|| format!("RemoveTable of table {table} without an entry"))?;
+            m.tables.remove(table).ok_or(ManifestError::OpFailed {
+                op: 0,
+                kind: ManifestOpFailure::RemoveMissingTable(*table),
+            })?;
         }
         EditOp::Derived { key, state } => match state {
             Some(s) => {
                 m.derived.insert(*key, *s);
             }
             None => {
-                m.derived
-                    .remove(key)
-                    .ok_or_else(|| format!("removal of derived entry {key:?} without one"))?;
+                let RepKey::Index(id) = *key;
+                m.derived.remove(key).ok_or(ManifestError::OpFailed {
+                    op: 0,
+                    kind: ManifestOpFailure::RemoveMissingDerived(id),
+                })?;
             }
         },
         EditOp::NextFileId { next } => {
             if *next < m.next_file_id {
-                return Err(format!(
-                    "next_file_id {} below the current {}",
-                    next.0, m.next_file_id.0
-                ));
+                return Err(ManifestError::NextFileIdRegression {
+                    found: *next,
+                    current: m.next_file_id,
+                });
             }
             m.next_file_id = *next;
         }
         EditOp::IndexSegments { index, edit } => apply_index_segments(*index, edit, m)?,
         EditOp::AddBlobs { blobs } => {
             if blobs.is_empty() {
-                return Err("AddBlobs without entries".to_owned());
+                return Err(ManifestError::Static("AddBlobs without entries"));
             }
             for entry in blobs {
                 if entry.file.id == FileId(0) {
-                    return Err("AddBlobs file id 0 is invalid".to_owned());
+                    return Err(ManifestError::Static("AddBlobs file id 0 is invalid"));
                 }
                 if m.blobs.contains_key(&entry.file.id) {
-                    return Err(format!("AddBlobs duplicate file id {}", entry.file.id.0));
+                    return Err(ManifestError::OpFailed {
+                        op: 0,
+                        kind: ManifestOpFailure::DuplicateBlobFileId(entry.file.id),
+                    });
                 }
                 m.blobs.insert(entry.file.id, *entry);
             }
         }
         EditOp::RemoveBlobs { ids } => {
             if ids.is_empty() {
-                return Err("RemoveBlobs without ids".to_owned());
+                return Err(ManifestError::Static("RemoveBlobs without ids"));
             }
             for &id in ids {
                 if m.blobs.remove(&id).is_none() {
-                    return Err(format!("RemoveBlobs of unknown file id {}", id.0));
+                    return Err(ManifestError::OpFailed {
+                        op: 0,
+                        kind: ManifestOpFailure::UnknownBlobFileId(id),
+                    });
                 }
             }
         }
@@ -494,14 +486,15 @@ fn apply_index_segments(
     index: IndexId,
     edit: &IndexSegmentsEdit,
     m: &mut ManifestV2,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), ManifestError> {
     match edit {
         IndexSegmentsEdit::Set(entry) => {
             if entry.index != index {
-                return Err(format!(
-                    "IndexSegments::Set entry {} for index {index}",
-                    entry.index
-                ));
+                return Err(ManifestError::IndexSegmentsRule {
+                    index,
+                    file_id: None,
+                    reason: "IndexSegments::Set entry index mismatch",
+                });
             }
             entry.check()?;
             m.index_segments.insert(index, entry.clone());
@@ -515,9 +508,11 @@ fn apply_index_segments(
             let mut next = match m.index_segments.get(&index) {
                 Some(cur) => {
                     if cur.table != *table || cur.family != *family {
-                        return Err(format!(
-                            "IndexSegments::Flush index {index}: table/family mismatch"
-                        ));
+                        return Err(ManifestError::IndexSegmentsRule {
+                            index,
+                            file_id: None,
+                            reason: "IndexSegments::Flush table/family mismatch",
+                        });
                     }
                     cur.clone()
                 }
@@ -532,9 +527,11 @@ fn apply_index_segments(
             };
             if segment.is_base {
                 if next.base.is_some() {
-                    return Err(format!(
-                        "IndexSegments::Flush index {index}: base segment already present"
-                    ));
+                    return Err(ManifestError::IndexSegmentsRule {
+                        index,
+                        file_id: None,
+                        reason: "IndexSegments::Flush base segment already present",
+                    });
                 }
                 next.base = Some(*segment);
             } else {
@@ -545,28 +542,35 @@ fn apply_index_segments(
             m.index_segments.insert(index, next);
         }
         IndexSegmentsEdit::Merge { removed, added } => {
-            let mut next = m
-                .index_segments
-                .get(&index)
-                .cloned()
-                .ok_or_else(|| format!("IndexSegments::Merge of missing index {index}"))?;
+            let mut next =
+                m.index_segments
+                    .get(&index)
+                    .cloned()
+                    .ok_or(ManifestError::IndexSegmentsRule {
+                        index,
+                        file_id: None,
+                        reason: "IndexSegments::Merge of missing index",
+                    })?;
             for &id in removed {
                 if next.base.is_some_and(|b| b.file.id == id) {
                     next.base = None;
                 } else if let Some(pos) = next.deltas.iter().position(|d| d.file.id == id) {
                     next.deltas.remove(pos);
                 } else {
-                    return Err(format!(
-                        "IndexSegments::Merge index {index}: removed segment {} not present",
-                        id.0
-                    ));
+                    return Err(ManifestError::IndexSegmentsRule {
+                        index,
+                        file_id: Some(id),
+                        reason: "IndexSegments::Merge removed segment not present",
+                    });
                 }
             }
             if added.is_base {
                 if next.base.is_some() {
-                    return Err(format!(
-                        "IndexSegments::Merge index {index}: adding base while base still present"
-                    ));
+                    return Err(ManifestError::IndexSegmentsRule {
+                        index,
+                        file_id: None,
+                        reason: "IndexSegments::Merge adding base while base still present",
+                    });
                 }
                 next.base = Some(*added);
             } else {
@@ -577,9 +581,15 @@ fn apply_index_segments(
             m.index_segments.insert(index, next);
         }
         IndexSegmentsEdit::RaiseReplayFrom { replay_from } => {
-            let mut next = m.index_segments.get(&index).cloned().ok_or_else(|| {
-                format!("IndexSegments::RaiseReplayFrom of missing index {index}")
-            })?;
+            let mut next =
+                m.index_segments
+                    .get(&index)
+                    .cloned()
+                    .ok_or(ManifestError::IndexSegmentsRule {
+                        index,
+                        file_id: None,
+                        reason: "IndexSegments::RaiseReplayFrom of missing index",
+                    })?;
             next.replay_from = next.replay_from.max(*replay_from);
             next.check()?;
             m.index_segments.insert(index, next);
@@ -587,7 +597,11 @@ fn apply_index_segments(
         IndexSegmentsEdit::Remove => {
             m.index_segments
                 .remove(&index)
-                .ok_or_else(|| format!("IndexSegments::Remove of missing index {index}"))?;
+                .ok_or(ManifestError::IndexSegmentsRule {
+                    index,
+                    file_id: None,
+                    reason: "IndexSegments::Remove of missing index",
+                })?;
         }
     }
     Ok(())
@@ -603,13 +617,13 @@ pub fn edit_frame(
     salt: u64,
     seq: u64,
     edit: &ManifestEdit,
-) -> std::result::Result<Vec<u8>, String> {
+) -> std::result::Result<Vec<u8>, ManifestError> {
     let payload = edit.encode();
     if payload.len() > MAX_MANIFEST_LEN {
-        return Err(format!(
-            "edit payload of {} bytes above 64 MiB",
-            payload.len()
-        ));
+        return Err(ManifestError::Oversized {
+            what: "edit payload",
+            len: payload.len(),
+        });
     }
     let mut w = Writer::new();
     w.u64(salt);
@@ -641,7 +655,7 @@ fn get_tree_kind(r: &mut Reader<'_>) -> std::result::Result<LsmTreeKind, EditDec
     match r.u8()? {
         TREE_ROWS => Ok(LsmTreeKind::Rows),
         TREE_INDEX => Ok(LsmTreeKind::Index(IndexId::new(r.u32()?))),
-        t => Err(invalid(format!("unknown tree tag {t}"))),
+        t => Err(EditDecodeError::invalid(ManifestError::UnknownTreeTag(t))),
     }
 }
 
@@ -652,7 +666,7 @@ fn put_runs(w: &mut Writer, runs: &[super::RunRef]) {
     }
 }
 
-fn get_runs(r: &mut Reader<'_>) -> std::result::Result<Vec<super::RunRef>, String> {
+fn get_runs(r: &mut Reader<'_>) -> std::result::Result<Vec<super::RunRef>, CodecError> {
     let n = r.count(MIN_RUN_REF_LEN)?;
     (0..n).map(|_| get_run(r)).collect()
 }
@@ -811,14 +825,18 @@ fn get_entry<'a>(
     let kind = r.u8()?;
     let kind_version = r.u8()?;
     let len = r.u32()? as usize;
-    let body = r
-        .bytes(len)
-        .map_err(|_| invalid("body_len exceeds the payload"))?;
+    let body = r.bytes(len).map_err(|_| {
+        EditDecodeError::invalid(ManifestError::Static("body_len exceeds the payload"))
+    })?;
     if let Some(reason) = unsupported_entry_kind(kind, kind_version, body) {
-        return Err(EditDecodeError::Unsupported(reason));
+        return Err(EditDecodeError::unsupported(reason));
     }
     if !kinds.contains(&kind) {
-        return Err(invalid(format!("entry of kind {kind}, expected {kinds:?}")));
+        return Err(EditDecodeError::invalid(ManifestError::WrongEntryKind {
+            found: kind,
+            expected_a: kinds[0],
+            expected_b: kinds.get(1).copied(),
+        }));
     }
     Ok((kind, body))
 }
@@ -852,8 +870,13 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
                     for _ in 0..n {
                         let index = IndexId::new(r.u32()?);
                         let tag = r.u8()?;
-                        let state = IndexTreeState::from_tag(tag)
-                            .ok_or_else(|| invalid(format!("index {index}: state {tag}")))?;
+                        let state = IndexTreeState::from_tag(tag).ok_or(
+                            EditDecodeError::invalid(ManifestError::InvalidIndexTreeState {
+                                table: None,
+                                index,
+                                tag,
+                            }),
+                        )?;
                         indexes.push((index, state));
                     }
                     ComponentEdit::AddL0Runs {
@@ -884,9 +907,9 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
                     }
                 }
                 s => {
-                    return Err(EditDecodeError::Unsupported(format!(
-                        "unknown table op {s}"
-                    )));
+                    return Err(EditDecodeError::unsupported(
+                        UnsupportedManifestReason::TableOp(s),
+                    ));
                 }
             };
             EditOp::Table { table, edit }
@@ -900,9 +923,9 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
                 let id = r.u32()?;
                 if unsupported_entry_kind(KIND_DERIVED, super::ENTRY_KIND_VERSION, &[rep]).is_some()
                 {
-                    return Err(EditDecodeError::Unsupported(format!(
-                        "derived entry: unknown rep {rep}"
-                    )));
+                    return Err(EditDecodeError::unsupported(
+                        UnsupportedManifestReason::DerivedRep(rep),
+                    ));
                 }
                 EditOp::Derived {
                     key: RepKey::decode(rep, id)?,
@@ -918,9 +941,9 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
                 }
             }
             s => {
-                return Err(EditDecodeError::Unsupported(format!(
-                    "unknown derived op {s}"
-                )));
+                return Err(EditDecodeError::unsupported(
+                    UnsupportedManifestReason::DerivedOp(s),
+                ));
             }
         },
         OP_NEXT_FILE_ID => EditOp::NextFileId {
@@ -936,11 +959,11 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
                 SEG_FLUSH => {
                     let table = TableId::new(r.u32()?);
                     let family_tag = r.u8()?;
-                    let family = IndexSegmentFamily::from_tag(family_tag).ok_or_else(|| {
-                        EditDecodeError::Unsupported(format!(
-                            "index segments flush: unknown family {family_tag}"
-                        ))
-                    })?;
+                    let family = IndexSegmentFamily::from_tag(family_tag).ok_or(
+                        EditDecodeError::unsupported(
+                            UnsupportedManifestReason::IndexSegmentsFlushFamily(family_tag),
+                        ),
+                    )?;
                     let segment = get_segment_ref(r)?;
                     let replay_from = Timestamp::new(r.u64()?);
                     IndexSegmentsEdit::Flush {
@@ -964,9 +987,9 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
                 },
                 SEG_REMOVE => IndexSegmentsEdit::Remove,
                 s => {
-                    return Err(EditDecodeError::Unsupported(format!(
-                        "unknown index segments op {s}"
-                    )));
+                    return Err(EditDecodeError::unsupported(
+                        UnsupportedManifestReason::IndexSegmentsOp(s),
+                    ));
                 }
             };
             EditOp::IndexSegments { index, edit }
@@ -987,7 +1010,11 @@ fn get_op(r: &mut Reader<'_>) -> std::result::Result<EditOp, EditDecodeError> {
             }
             EditOp::RemoveBlobs { ids }
         }
-        t => return Err(EditDecodeError::Unsupported(format!("unknown op tag {t}"))),
+        t => {
+            return Err(EditDecodeError::unsupported(
+                UnsupportedManifestReason::OpTag(t),
+            ));
+        }
     })
 }
 

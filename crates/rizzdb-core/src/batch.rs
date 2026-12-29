@@ -14,6 +14,28 @@ use crate::schema::DataType;
 use crate::types::{Physical, PhysicalType};
 use crate::value::{F32, F64, Json, Value};
 
+/// Zero-allocation type mismatch returned by [`Column::try_push`] when decoding untrusted
+/// on-disk row blocks (`ADR-0124`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnTypeMismatch {
+    /// Expected logical column [`DataType`].
+    pub expected: DataType,
+    /// Actual non-null [`Value`] variant name.
+    pub actual: &'static str,
+}
+
+impl core::fmt::Display for ColumnTypeMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "row slot value {} does not match column type {:?}",
+            self.actual, self.expected
+        )
+    }
+}
+
+impl core::error::Error for ColumnTypeMismatch {}
+
 /// Typed column values. NULL slots hold a type default; [`Column::validity`] says which.
 #[derive(Clone, Debug)]
 pub enum ColumnVec {
@@ -512,14 +534,14 @@ impl Column {
 
     /// Fallible variant of [`Self::push`] for decoding untrusted on-disk row blocks: validates
     /// that `value` is `NULL` or admitted by this column's logical [`DataType`] (catching both
-    /// cross-physical-type and same-width logical mismatches without panicking).
+    /// cross-physical-type and same-width logical mismatches without panicking; `ADR-0124`).
     #[inline]
-    pub fn try_push(&mut self, value: &Value) -> core::result::Result<(), String> {
+    pub fn try_push(&mut self, value: &Value) -> core::result::Result<(), ColumnTypeMismatch> {
         if *value != Value::Null && !self.data_type.admits(value) {
-            return Err(format!(
-                "row slot value {value:?} does not match column type {:?}",
-                self.data_type
-            ));
+            return Err(ColumnTypeMismatch {
+                expected: self.data_type,
+                actual: value.kind_name(),
+            });
         }
         let valid = self.data.push_value(value);
         self.validity.push(valid);
