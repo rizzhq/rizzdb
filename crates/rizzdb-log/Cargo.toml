@@ -15,8 +15,12 @@ crc-fast.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# Read-ahead hints (`VfsReadFile::will_need`: `posix_fadvise`, a safe wrapper).
+# Read-ahead hints (`VfsReadFile::will_need`: `posix_fadvise`, a safe wrapper) and POSIX errnos.
 rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Closure-scoped multi-file batched reads over WorkSlabs (`ADR-0123`).
+io-uring.workspace = true
 
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true

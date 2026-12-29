@@ -288,4 +288,134 @@ impl SimVfs {
         inner.halt_after = None;
         inner.extra.halt_trigger = Some((op, file_prefix.to_owned()));
     }
+
+    /// Configures deterministic `IoBatch` fault simulation (reordered completion delivery,
+    /// short-read chunking + resubmission, and transient `EAGAIN`/`EINTR` retries; `ADR-0123`).
+    pub fn set_batch_faults(&self, faults: SimBatchFaults) {
+        self.state().extra.batch_faults = faults;
+    }
+
+    /// Deterministic [`crate::VfsReadFile::read_batch_unordered`] simulation driven by this
+    /// `SimVfs`'s seeded RNG (`ADR-0123`).
+    pub(super) fn sim_read_batch_unordered(
+        &self,
+        ops: &mut [crate::vfs::IoReadSlot<'_>],
+        on_complete: &mut crate::vfs::IoBatchComplete<'_>,
+    ) -> rizzdb_core::Result<crate::vfs::IoBatchSummary> {
+        let mut summary = crate::vfs::IoBatchSummary::default();
+        if ops.is_empty() {
+            return Ok(summary);
+        }
+
+        // Snapshot deterministic delivery order and per-op fault decisions under the SimVfs lock
+        // once, then execute reads and callbacks outside the lock.
+        let (mut queue, mut remaining_retries, short_reads) = {
+            let mut inner = self.state();
+            let cfg = inner.extra.batch_faults;
+            let mut order: Vec<usize> = (0..ops.len()).collect();
+            if cfg.reorder && order.len() > 1 {
+                for i in (1..order.len()).rev() {
+                    let j = inner.rng.random_usize_below(i + 1);
+                    order.swap(i, j);
+                }
+            }
+            let mut retries_vec = Vec::with_capacity(ops.len());
+            let mut short_vec = Vec::with_capacity(ops.len());
+            for op in ops.iter() {
+                let mut retries = 0usize;
+                if !op.buf.is_empty() && cfg.retry_prob > 0.0 {
+                    while retries < 3 && inner.rng.random_bool(cfg.retry_prob) {
+                        retries += 1;
+                    }
+                }
+                let short_read = !op.buf.is_empty()
+                    && cfg.short_read_prob > 0.0
+                    && inner.rng.random_bool(cfg.short_read_prob);
+                let split_seed = if short_read {
+                    inner.rng.random_usize_below(64) + 1
+                } else {
+                    0
+                };
+                retries_vec.push(retries);
+                short_vec.push((short_read, split_seed));
+            }
+            (
+                std::collections::VecDeque::from(order),
+                retries_vec,
+                short_vec,
+            )
+        };
+
+        while let Some(op_idx) = queue.pop_front() {
+            if remaining_retries[op_idx] > 0 {
+                remaining_retries[op_idx] -= 1;
+                summary.transient_retries += 1;
+                // Simulate genuine EAGAIN/EINTR deferral by pushing to the back of the queue.
+                queue.push_back(op_idx);
+                continue;
+            }
+
+            let (short_read, split_seed) = short_reads[op_idx];
+            let op = &mut ops[op_idx];
+            let outcome = if short_read && op.buf.len() > 1 {
+                let first_len = (op.buf.len() / 2)
+                    .min(split_seed.max(1))
+                    .max(1)
+                    .min(op.buf.len() - 1);
+                let mut filled = 0usize;
+                let mut err = None;
+                let mut target_chunk = first_len;
+                while filled < op.buf.len() {
+                    let end = (filled + target_chunk).min(op.buf.len());
+                    let off = op.offset.saturating_add(filled as u64);
+                    match op.file.read_into(off, &mut op.buf[filled..end]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            filled += n;
+                            if filled < op.buf.len() {
+                                summary.short_read_resubmits += 1;
+                                // Second chunk completes the remainder (or hits EOF).
+                                target_chunk = op.buf.len() - filled;
+                            }
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(filled),
+                }
+            } else {
+                // Always invoke `read_into` (including on empty buffers) so SimVfs accounting and
+                // CheckedReadFile checks run uniformly.
+                op.file.read_into(op.offset, op.buf)
+            };
+
+            summary.completed += 1;
+            let flow = match outcome {
+                Ok(n) => on_complete(op_idx, Ok(&op.buf[..n])),
+                Err(e) => on_complete(op_idx, Err(e)),
+            };
+            if flow.is_break() {
+                summary.cancelled = queue.len();
+                break;
+            }
+        }
+
+        Ok(summary)
+    }
+}
+
+/// Deterministic `IoBatch` fault-injection configuration for [`SimVfs`] (`ADR-0123`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SimBatchFaults {
+    /// When `true`, deterministically shuffles completion delivery order via `SimVfs`'s RNG.
+    pub reorder: bool,
+    /// Probability (`0.0..=1.0`) of splitting an op into multiple short reads before completion.
+    pub short_read_prob: f64,
+    /// Probability (`0.0..=1.0`) of simulating transient `EAGAIN`/`EINTR` retries before read.
+    pub retry_prob: f64,
 }

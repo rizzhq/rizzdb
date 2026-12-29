@@ -319,6 +319,27 @@ impl VfsReadFile for CheckedReadFile {
         }
         self.inner.read_many_files(requests)
     }
+
+    fn supports_batch_reads(&self) -> bool {
+        self.inner.supports_batch_reads()
+    }
+
+    fn read_batch_unordered(
+        &self,
+        ops: &mut [rizzdb_log::IoReadSlot<'_>],
+        on_complete: &mut rizzdb_log::IoBatchComplete<'_>,
+    ) -> Result<rizzdb_log::IoBatchSummary> {
+        if rizzdb_sync::locks::in_commit_section() {
+            return rizzdb_log::execute_sequential_batch(ops, on_complete);
+        }
+        self.inner.read_batch_unordered(ops, on_complete)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn io_uring_file(&self) -> Option<rizzdb_log::IoUringFileRef<'_>> {
+        self.check.op("read_at", Some(&self.name));
+        self.inner.io_uring_file()
+    }
 }
 
 #[cfg(all(test, not(loom)))]
@@ -740,5 +761,141 @@ mod tests {
             );
         }
         assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn checked_read_batch_unordered_checks_each_target_handle_not_receiver() {
+        use rizzdb_log::IoReadSlot;
+        use std::ops::ControlFlow;
+
+        let (vfs, counter) = vfs();
+        let mut wal = vfs.create("wal-000001.log").unwrap();
+        wal.append(b"WALDATA!").unwrap();
+        drop(wal);
+        let mut run = vfs.create("000001.run").unwrap();
+        run.append(b"RUNDATA!").unwrap();
+        drop(run);
+
+        let wal_r = vfs.open_read("wal-000001.log").unwrap();
+        let run_r = vfs.open_read("000001.run").unwrap();
+
+        // Outside commit section: multi-file batch reads work cleanly.
+        let mut b0 = [0u8; 3];
+        let mut b1 = [0u8; 3];
+        let mut slots = [
+            IoReadSlot::new(&*wal_r, 0, &mut b0),
+            IoReadSlot::new(&*run_r, 0, &mut b1),
+        ];
+        let mut got = [Vec::new(), Vec::new()];
+        let sum = wal_r
+            .read_batch_unordered(&mut slots, &mut |i, res| {
+                got[i] = res.unwrap().to_vec();
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(sum.completed, 2);
+        assert_eq!(got, [b"WAL".to_vec(), b"RUN".to_vec()]);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        // Inside commit section: receiver is `run_r`, target is `wal_r` -> allowed!
+        {
+            let _section = rizzdb_sync::locks::enter_commit_section();
+            let mut b = [0u8; 3];
+            let mut slots = [IoReadSlot::new(&*wal_r, 0, &mut b)];
+            let mut out = Vec::new();
+            let sum = run_r
+                .read_batch_unordered(&mut slots, &mut |_, res| {
+                    out = res.unwrap().to_vec();
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert_eq!(sum.completed, 1);
+            assert_eq!(out, b"WAL");
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        // Inside commit section: receiver is `wal_r`, target is `run_r` -> MUST flag!
+        let flagged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _section = rizzdb_sync::locks::enter_commit_section();
+            let mut b = [0u8; 3];
+            let mut slots = [IoReadSlot::new(&*run_r, 0, &mut b)];
+            let _ = wal_r.read_batch_unordered(&mut slots, &mut |_, _| ControlFlow::Continue(()));
+        }))
+        .is_err();
+        if cfg!(debug_assertions) {
+            assert!(
+                flagged,
+                "reading a non-WAL target handle via a WAL receiver's read_batch_unordered must fail"
+            );
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+
+        // Zero-length slot on a non-WAL target inside a commit section must ALSO flag!
+        let flagged_empty = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _section = rizzdb_sync::locks::enter_commit_section();
+            let mut empty = [];
+            let mut slots = [IoReadSlot::new(&*run_r, 0, &mut empty)];
+            let _ = wal_r.read_batch_unordered(&mut slots, &mut |_, _| ControlFlow::Continue(()));
+        }))
+        .is_err();
+        if cfg!(debug_assertions) {
+            assert!(
+                flagged_empty,
+                "zero-length non-WAL target read_batch_unordered inside commit section must fail"
+            );
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checked_vfs_over_std_vfs_uses_io_uring_and_checks_once_per_op() {
+        use rizzdb_log::{IoReadSlot, StdVfs, io_uring_available};
+        use std::ops::ControlFlow;
+
+        #[allow(clippy::disallowed_methods)]
+        fn remove_dir(dir: &std::path::Path) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("rizzdb-checked-io-uring-{}", std::process::id()));
+        remove_dir(&dir);
+        let counter = Arc::new(AtomicU64::new(0));
+        let counters = VfsCounters {
+            section_io: counter.clone(),
+            lists: Arc::default(),
+        };
+        let vfs = CheckedVfs::wrap(Arc::new(StdVfs::new(&dir).unwrap()), counters);
+        let mut f = vfs.create("000001.run").unwrap();
+        f.append(b"0123456789abcdef").unwrap();
+        f.sync().unwrap();
+        drop(f);
+
+        let r = vfs.open_read("000001.run").unwrap();
+        let mut b0 = [0u8; 4];
+        let mut b1 = [0u8; 4];
+        let mut slots = [
+            IoReadSlot::new(&*r, 0, &mut b0),
+            IoReadSlot::new(&*r, 8, &mut b1),
+        ];
+        let mut out = [Vec::new(), Vec::new()];
+        let sum = r
+            .read_batch_unordered(&mut slots, &mut |i, res| {
+                out[i] = res.unwrap().to_vec();
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(sum.completed, 2);
+        assert_eq!(out, [b"0123".to_vec(), b"89ab".to_vec()]);
+        if io_uring_available() {
+            assert!(
+                sum.used_io_uring,
+                "CheckedVfs over StdVfs should use io_uring"
+            );
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        drop(r);
+        remove_dir(&dir);
     }
 }

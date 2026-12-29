@@ -3,6 +3,28 @@
 // StdVfs is the only engine code allowed to touch std::fs and OS randomness (ADR-0011).
 #![allow(clippy::disallowed_methods)]
 
+mod batch;
+#[cfg(target_os = "linux")]
+mod io_uring;
+
+#[cfg(target_os = "linux")]
+pub use batch::IoUringFileRef;
+pub use batch::{
+    IoBatchComplete, IoBatchSummary, IoReadSlot, MAX_SLAB_BATCH_WAVE, execute_sequential_batch,
+    read_batch_into_slabs,
+};
+#[cfg(target_os = "linux")]
+pub use io_uring::io_uring_available;
+
+/// Returns `false` on non-Linux platforms (Linux `io_uring` is unavailable; `ADR-0123`).
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn io_uring_available() -> bool {
+    false
+}
+
+#[cfg(unix)]
+use batch::FdDrainBarrier;
 #[cfg(unix)]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +32,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(unix)]
@@ -264,6 +288,35 @@ pub trait VfsReadFile: Send + Sync {
             out.push(file.read_at(*offset, *len)?);
         }
         Ok(out)
+    }
+    /// Whether this handle provides a native batch reader (`io_uring` or `SimVfs` batch
+    /// simulation) rather than inheriting the default sequential fallback (`ADR-0123`).
+    fn supports_batch_reads(&self) -> bool {
+        self.supports_parallel_reads()
+    }
+    /// Executes a closure-scoped multi-file read batch into caller-borrowed buffers (`ADR-0123`).
+    ///
+    /// Completions may be delivered to `on_complete` out of order; returning
+    /// `ControlFlow::Break(())` cancels remaining in-flight operations and drains all kernel
+    /// completions before returning. Every file handle and buffer in `ops` stays pinned for the
+    /// entire call, including through early exit or panic unwind.
+    ///
+    /// Default: sequential [`execute_sequential_batch`]. [`StdVfs`] on Linux executes via
+    /// closure-scoped `io_uring` (with transparent `pread` fallback); [`crate::SimVfs`] executes
+    /// via deterministic fault-injecting batch simulation.
+    fn read_batch_unordered(
+        &self,
+        ops: &mut [IoReadSlot<'_>],
+        on_complete: &mut IoBatchComplete<'_>,
+    ) -> Result<IoBatchSummary> {
+        execute_sequential_batch(ops, on_complete)
+    }
+    /// Returns the lifetime-bound OS file descriptor, name, and `FdDrainBarrier` when this
+    /// handle is backed directly by a Linux OS read file (forwarded by transparent wrappers).
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    fn io_uring_file(&self) -> Option<IoUringFileRef<'_>> {
+        None
     }
 }
 
@@ -522,6 +575,7 @@ impl Vfs for StdVfs {
             name: name.to_owned(),
             file: Arc::new(file),
             at: None,
+            in_flight: Arc::new(FdDrainBarrier::new()),
         }))
     }
 
@@ -535,6 +589,7 @@ impl Vfs for StdVfs {
             name: name.to_owned(),
             file: Arc::new(file),
             at: None,
+            in_flight: Arc::new(FdDrainBarrier::new()),
         }))
     }
 
@@ -562,6 +617,7 @@ impl Vfs for StdVfs {
             name: name.to_owned(),
             file: Arc::new(file),
             at: Some(0),
+            in_flight: Arc::new(FdDrainBarrier::new()),
         }))
     }
 
@@ -571,6 +627,7 @@ impl Vfs for StdVfs {
             name: name.to_owned(),
             file: Arc::new(file),
             at: None,
+            in_flight: Arc::new(FdDrainBarrier::new()),
         }))
     }
 
@@ -933,6 +990,15 @@ struct StdFile {
     file: Arc<File>,
     /// A preallocated file's write position (`pwrite`); `None`: appends (`O_APPEND`).
     at: Option<u64>,
+    /// In-flight `io_uring` SQE barrier drained before closing the descriptor (`ADR-0123`).
+    in_flight: Arc<FdDrainBarrier>,
+}
+
+#[cfg(unix)]
+impl Drop for StdFile {
+    fn drop(&mut self) {
+        self.in_flight.wait_zero();
+    }
 }
 
 #[cfg(unix)]
@@ -1099,6 +1165,30 @@ impl VfsReadFile for StdFile {
             }
         }
         Ok(filled)
+    }
+
+    fn read_batch_unordered(
+        &self,
+        ops: &mut [IoReadSlot<'_>],
+        on_complete: &mut IoBatchComplete<'_>,
+    ) -> Result<IoBatchSummary> {
+        #[cfg(target_os = "linux")]
+        {
+            io_uring::execute_io_uring_batch(ops, on_complete)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            execute_sequential_batch(ops, on_complete)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn io_uring_file(&self) -> Option<IoUringFileRef<'_>> {
+        Some(IoUringFileRef::new(
+            self.file.as_fd(),
+            &self.name,
+            &self.in_flight,
+        ))
     }
 }
 

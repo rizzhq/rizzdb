@@ -4,7 +4,7 @@ title: "A counting allocator for `rizzdb-memory`"
 status: accepted
 created: 2026-11-16
 note: "(Phase 22)"
-issues: [IS-vtqh, IS-xmnm, IS-3pg2]
+issues: [IS-vtqh, IS-xmnm, IS-3pg2, IS-vg2m]
 ---
 
 # ADR-0028 — A counting allocator for `rizzdb-memory`
@@ -123,3 +123,14 @@ Migrated the remaining five allocation tests (`sim_pages.rs`, `block_charge.rs`,
 `QueryAllocScope`, and removed the `stats_alloc` dependency from workspace `Cargo.toml` and
 `Cargo.lock`. All allocation-bound and drift-oracle suites now share the single exact live/peak/
 realloc accounting implementation in `crates/rizzdb-core/src/memory/alloc.rs`.
+
+### 2026-12-29, IS-vg2m
+
+Expanded the audited `#![allow(unsafe_code)]` allowlist in `tools/xtask/src/lint/runner.rs` to
+include a second isolated module: `crates/rizzdb-log/src/vfs/io_uring.rs` (Linux-only, pure-Rust
+`io-uring = "0.7"`, `ADR-0123`). `unsafe` in that file is strictly confined to `io_uring` SQE
+submission (`sq.push`) over caller-borrowed buffers pinned for the full closure scope, guarded by
+an RAII 2-CQE cancel-and-drain barrier (including on early exit and unwind), generation-tagged +
+poisoned `user_data`, and an `FdDrainBarrier` on `StdFile`. Every `unsafe` block carries a
+`SAFETY:` comment; `cargo xtask check-disallowed` continues to forbid `unsafe` in all other files
+under `crates/` and `tests/`.

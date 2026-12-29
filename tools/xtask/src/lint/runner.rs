@@ -290,18 +290,29 @@ impl<'a> Lint<'a> {
         Ok(())
     }
 
-    /// ADR-0028 / ADR-0113: the only `unsafe` code is the audited allocator module
-    /// (`crates/rizzdb-core/src/memory/alloc.rs`); the workspace lint is `deny`, so this keeps
+    /// ADR-0028 / ADR-0113 / ADR-0123: the only `unsafe` code is confined to the audited
+    /// allocator module (`crates/rizzdb-core/src/memory/alloc.rs`) and Linux `io_uring` backend
+    /// (`crates/rizzdb-log/src/vfs/io_uring.rs`); the workspace lint is `deny`, so this keeps
     /// any other file from allowing it.
     pub(super) fn unsafe_code(&self) -> Res<()> {
-        let alloc_mod = self.root.join("crates/rizzdb-core/src/memory/alloc.rs");
-        let text = std::fs::read_to_string(&alloc_mod)
-            .map_err(|e| format!("cannot read crates/rizzdb-core/src/memory/alloc.rs: {e}"))?;
-        if !text.contains("allow(unsafe_code)") {
-            return Err("crates/rizzdb-core/src/memory/alloc.rs no longer allows unsafe code; update this check and ADR-0028".into());
+        let allowed = [
+            "crates/rizzdb-core/src/memory/alloc.rs",
+            "crates/rizzdb-log/src/vfs/io_uring.rs",
+        ];
+        let mut allowed_paths = Vec::with_capacity(allowed.len());
+        for rel in allowed {
+            let abs = self.root.join(rel);
+            let text =
+                std::fs::read_to_string(&abs).map_err(|e| format!("cannot read {rel}: {e}"))?;
+            if !text.contains("allow(unsafe_code)") {
+                return Err(format!(
+                    "{rel} no longer allows unsafe code; update this check and ADR-0028"
+                ));
+            }
+            allowed_paths.push(abs);
         }
         let paths = files(&[self.root.join("crates"), self.root.join("tests")], &|p| {
-            is_rust(p) && p != alloc_mod
+            is_rust(p) && !allowed_paths.iter().any(|a| a == p)
         })?;
         let mut report = Vec::new();
         for path in &paths {
@@ -310,12 +321,13 @@ impl<'a> Lint<'a> {
         }
         if !report.is_empty() {
             return Err(format!(
-                "unsafe code outside crates/rizzdb-core/src/memory/alloc.rs (ADR-0028):\n{}",
+                "unsafe code outside audited modules (ADR-0028, ADR-0123):\n{}",
                 report.join("\n")
             ));
         }
         println!(
-            "check-disallowed: unsafe confined to memory/alloc.rs ok ({} files)",
+            "check-disallowed: unsafe confined to {} audited modules ok ({} files)",
+            allowed.len(),
             paths.len()
         );
         Ok(())

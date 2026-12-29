@@ -39,6 +39,7 @@
 
 mod faults;
 use self::faults::NameMatch;
+pub use faults::SimBatchFaults;
 
 use rizzdb_core::FxMap;
 #[cfg(all(shuttle, not(loom)))]
@@ -389,6 +390,7 @@ struct ExtraFaults {
     fail_syncs_survived: f64,
     fail_sync_survived_match: Option<NameMatch>,
     halt_trigger: Option<(&'static str, String)>,
+    batch_faults: SimBatchFaults,
 }
 
 #[derive(Debug)]
@@ -1561,6 +1563,18 @@ impl VfsReadFile for SimFile {
         let current = &inner.files[&self.id].current;
         let start = usize::try_from(offset).map_or(current.len(), |o| o.min(current.len()));
         Ok(current.read_into(start, buf))
+    }
+
+    fn supports_batch_reads(&self) -> bool {
+        true
+    }
+
+    fn read_batch_unordered(
+        &self,
+        ops: &mut [crate::vfs::IoReadSlot<'_>],
+        on_complete: &mut crate::vfs::IoBatchComplete<'_>,
+    ) -> Result<crate::vfs::IoBatchSummary> {
+        self.vfs.sim_read_batch_unordered(ops, on_complete)
     }
 }
 

@@ -39,13 +39,17 @@ pub use record::{
     TxnChunkRecord, TxnCommitRecord,
 };
 pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
-pub use sim::{CrashMode, IoDelayHook, SimHold, SimHolds, SimVfs};
+pub use sim::{CrashMode, IoDelayHook, SimBatchFaults, SimHold, SimHolds, SimVfs};
 #[cfg(feature = "testing")]
 pub use state::{DurableState, TableState};
+#[cfg(target_os = "linux")]
+pub use vfs::IoUringFileRef;
 #[cfg(unix)]
 pub use vfs::StdVfs;
 pub use vfs::{
-    LOCK_FILE, ReadOnlyOverlayVfs, SyncHandle, Vfs, VfsFile, VfsLock, VfsReadFile, copy_export,
+    IoBatchComplete, IoBatchSummary, IoReadSlot, LOCK_FILE, MAX_SLAB_BATCH_WAVE,
+    ReadOnlyOverlayVfs, SyncHandle, Vfs, VfsFile, VfsLock, VfsReadFile, copy_export,
+    execute_sequential_batch, io_uring_available, read_batch_into_slabs,
 };
 
 use std::sync::Arc;

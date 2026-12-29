@@ -144,6 +144,7 @@ fn contract(vfs: &dyn Vfs) {
     vfs.remove("m2").unwrap();
 
     read_handles(vfs);
+    io_batch_contract(vfs);
 
     // Random bits: two draws are equal with probability 2^-64.
     assert_ne!(vfs.random_u64(), vfs.random_u64());
@@ -488,4 +489,373 @@ fn read_only_overlay_vfs_meets_the_contract() {
 fn loom_vfs_meets_the_contract() {
     let vfs = rizzdb_log::testing::LoomVfs::new();
     contract(&vfs);
+}
+
+/// Shared `IoBatch` contract run across every enrolled [`Vfs`] implementation (`ADR-0123`).
+fn io_batch_contract(vfs: &dyn Vfs) {
+    use rizzdb_core::{DEFAULT_SLAB_BYTES, MemoryArbitrator, WorkSlab};
+    use rizzdb_log::{IoReadSlot, execute_sequential_batch, read_batch_into_slabs};
+    use std::ops::ControlFlow;
+
+    let files_data: Vec<Vec<u8>> = (0..4usize)
+        .map(|f| {
+            let len = 48 * 1024 + f * 1_337;
+            (0..len)
+                .map(|i| ((f * 31 + i * 7 + (i >> 8)) % 251) as u8 | 1)
+                .collect()
+        })
+        .collect();
+    let names = ["b0.run", "b1.run", "b2.run", "b3.run"];
+    for (name, data) in names.iter().zip(&files_data) {
+        let mut wf = vfs.create(name).unwrap();
+        wf.append(data).unwrap();
+        wf.sync().unwrap();
+    }
+    vfs.sync_dir().unwrap();
+
+    let readers: Vec<Box<dyn rizzdb_log::VfsReadFile>> =
+        names.iter().map(|n| vfs.open_read(n).unwrap()).collect();
+
+    // 1. Empty batch.
+    let empty_summary = readers[0]
+        .read_batch_unordered(&mut [], &mut |_, _| ControlFlow::Continue(()))
+        .unwrap();
+    assert_eq!(empty_summary.completed, 0);
+    assert_eq!(empty_summary.cancelled, 0);
+
+    // 2. Multi-file > SQ-depth batch (160 ops > RING_ENTRIES=128) covering aligned, unaligned,
+    //    >= 32 KiB async-threshold spans, short-at-EOF, past-EOF, u64::MAX offset, and 0-len.
+    let mut specs: Vec<(usize, u64, usize)> = Vec::new();
+    for i in 0..150usize {
+        let f = i % readers.len();
+        let len = match i % 5 {
+            0 => 3_777,
+            1 => 8 * 1024,
+            2 => 16 * 1024,
+            3 => 36 * 1024,
+            _ => 512,
+        };
+        let max_off = files_data[f].len().saturating_sub(len / 2).max(1);
+        let off = ((i * 4_099 + f * 97) % max_off) as u64;
+        specs.push((f, off, len));
+    }
+    // Edge cases: exact EOF, past EOF, u64::MAX offset, i64::MAX-10 crossing i64::MAX, 0-len, short tail.
+    specs.push((0, files_data[0].len() as u64, 128));
+    specs.push((1, files_data[1].len() as u64 + 4096, 256));
+    specs.push((2, u64::MAX, 64));
+    specs.push((2, (i64::MAX as u64) - 10, 100));
+    specs.push((3, 17, 0));
+    specs.push((0, files_data[0].len() as u64 - 19, 128));
+
+    // Reference outputs via sequential fallback.
+    let mut ref_bufs: Vec<Vec<u8>> = specs.iter().map(|&(_, _, len)| vec![0xAA; len]).collect();
+    let mut ref_out: Vec<Option<Vec<u8>>> = vec![None; specs.len()];
+    {
+        let mut ref_slots: Vec<IoReadSlot<'_>> = specs
+            .iter()
+            .zip(ref_bufs.iter_mut())
+            .map(|(&(f, off, _), buf)| IoReadSlot::new(&*readers[f], off, buf.as_mut_slice()))
+            .collect();
+        let ref_sum = execute_sequential_batch(&mut ref_slots, &mut |idx, res| {
+            ref_out[idx] = Some(res.unwrap().to_vec());
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(ref_sum.completed, specs.len());
+    }
+
+    // Direct `read_batch_unordered` parity against sequential reference.
+    let mut batch_bufs: Vec<Vec<u8>> = specs.iter().map(|&(_, _, len)| vec![0x55; len]).collect();
+    let mut batch_out: Vec<Option<Vec<u8>>> = vec![None; specs.len()];
+    {
+        let mut slots: Vec<IoReadSlot<'_>> = specs
+            .iter()
+            .zip(batch_bufs.iter_mut())
+            .map(|(&(f, off, _), buf)| IoReadSlot::new(&*readers[f], off, buf.as_mut_slice()))
+            .collect();
+        let sum = readers[0]
+            .read_batch_unordered(&mut slots, &mut |idx, res| {
+                assert!(
+                    batch_out[idx].is_none(),
+                    "duplicate completion for op {idx}"
+                );
+                batch_out[idx] = Some(res.unwrap().to_vec());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(sum.completed, specs.len());
+        assert_eq!(sum.cancelled, 0);
+    }
+    assert_eq!(batch_out, ref_out);
+
+    // 3. `read_batch_into_slabs` over WorkSlabs (including oversized span > slab_bytes fallback,
+    //    empty-slabs fallback, and multi-wave chunking).
+    let arb = MemoryArbitrator::with_release_delay(4 << 20, DEFAULT_SLAB_BYTES, 1 << 20, 0);
+    let mut slabs: Vec<WorkSlab> = (0..4).map(|_| arb.try_claim_work_slab().unwrap()).collect();
+    let slab_reqs: Vec<(&dyn rizzdb_log::VfsReadFile, u64, usize)> = specs
+        .iter()
+        .map(|&(f, off, len)| (&*readers[f] as &dyn rizzdb_log::VfsReadFile, off, len))
+        .collect();
+    let mut slab_out: Vec<Option<Vec<u8>>> = vec![None; specs.len()];
+    let slab_sum = read_batch_into_slabs(&slab_reqs, &mut slabs, |idx, res| {
+        assert!(slab_out[idx].is_none(), "duplicate slab completion {idx}");
+        slab_out[idx] = Some(res.unwrap().to_vec());
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(slab_sum.completed, specs.len());
+    assert_eq!(slab_sum.cancelled, 0);
+    assert_eq!(slab_out, ref_out);
+
+    // Oversized span (> slab_bytes) + empty-slabs fallback parity.
+    let small_arb = MemoryArbitrator::with_release_delay(1 << 20, 4096, 256 << 10, 0);
+    let mut small_slabs = vec![small_arb.try_claim_work_slab().unwrap()];
+    let mut small_out: Vec<Option<Vec<u8>>> = vec![None; 6];
+    let small_sum = read_batch_into_slabs(&slab_reqs[..6], &mut small_slabs, |idx, res| {
+        small_out[idx] = Some(res.unwrap().to_vec());
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(small_sum.completed, 6);
+    assert_eq!(&small_out[..], &ref_out[..6]);
+    drop(small_slabs);
+    assert_eq!(small_arb.snapshot().work_slab_bytes, 0);
+
+    let mut empty_out: Vec<Option<Vec<u8>>> = vec![None; 3];
+    let empty_slab_sum = read_batch_into_slabs(&slab_reqs[..3], &mut [], |idx, res| {
+        empty_out[idx] = Some(res.unwrap().to_vec());
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(empty_slab_sum.completed, 3);
+    assert_eq!(&empty_out[..], &ref_out[..3]);
+
+    // 4. Early `ControlFlow::Break(())` mid-batch cancel-and-drain + canary check.
+    let mut delivered = 0usize;
+    let cancel_sum = read_batch_into_slabs(&slab_reqs[..64], &mut slabs, |idx, res| {
+        let got = res.unwrap();
+        assert_eq!(got, ref_out[idx].as_deref().unwrap());
+        delivered += 1;
+        if delivered >= 3 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+    assert_eq!(cancel_sum.completed, 3);
+    assert_eq!(cancel_sum.completed + cancel_sum.cancelled, 64);
+    for s in &mut slabs {
+        s.as_mut_slice().fill(0xCC);
+        assert!(s.as_slice().iter().all(|&b| b == 0xCC));
+    }
+    drop(slabs);
+    assert_eq!(arb.snapshot().work_slab_bytes, 0);
+
+    drop(readers);
+    for name in names {
+        vfs.remove(name).unwrap();
+    }
+}
+
+#[test]
+fn sim_vfs_io_batch_faults_reorder_short_read_retry_and_cancel() {
+    use rizzdb_core::{DEFAULT_SLAB_BYTES, MemoryArbitrator, WorkSlab};
+    use rizzdb_log::{SimBatchFaults, read_batch_into_slabs};
+    use std::ops::ControlFlow;
+
+    let build_and_run = |seed: u64| {
+        let vfs = SimVfs::new(seed);
+        let payload_a: Vec<u8> = (0..32_768usize)
+            .map(|i| ((i * 13) % 251) as u8 | 1)
+            .collect();
+        let payload_b: Vec<u8> = (0..24_576usize)
+            .map(|i| ((i * 29 + 7) % 251) as u8 | 1)
+            .collect();
+        let mut fa = vfs.create("a.run").unwrap();
+        fa.append(&payload_a).unwrap();
+        fa.sync().unwrap();
+        let mut fb = vfs.create("b.run").unwrap();
+        fb.append(&payload_b).unwrap();
+        fb.sync().unwrap();
+        vfs.sync_dir().unwrap();
+        drop((fa, fb));
+
+        vfs.set_batch_faults(SimBatchFaults {
+            reorder: true,
+            short_read_prob: 0.75,
+            retry_prob: 0.50,
+        });
+
+        let ra = vfs.open_read("a.run").unwrap();
+        let rb = vfs.open_read("b.run").unwrap();
+        let reqs: Vec<(&dyn rizzdb_log::VfsReadFile, u64, usize)> = (0..32usize)
+            .map(|i| {
+                if i % 2 == 0 {
+                    (
+                        &*ra as &dyn rizzdb_log::VfsReadFile,
+                        (i * 512) as u64,
+                        2_048,
+                    )
+                } else {
+                    (
+                        &*rb as &dyn rizzdb_log::VfsReadFile,
+                        (i * 384) as u64,
+                        1_536,
+                    )
+                }
+            })
+            .collect();
+
+        let arb = MemoryArbitrator::with_release_delay(4 << 20, DEFAULT_SLAB_BYTES, 1 << 20, 0);
+        let mut slabs: Vec<WorkSlab> = (0..2).map(|_| arb.try_claim_work_slab().unwrap()).collect();
+
+        let mut order = Vec::with_capacity(reqs.len());
+        let mut outputs: Vec<Option<Vec<u8>>> = vec![None; reqs.len()];
+        let sum = read_batch_into_slabs(&reqs, &mut slabs, |idx, res| {
+            order.push(idx);
+            outputs[idx] = Some(res.unwrap().to_vec());
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(sum.completed, reqs.len());
+        assert_eq!(sum.cancelled, 0);
+        assert!(
+            sum.short_read_resubmits > 0,
+            "expected simulated short reads"
+        );
+        assert!(
+            sum.transient_retries > 0,
+            "expected simulated transient retries"
+        );
+        assert_ne!(
+            order,
+            (0..reqs.len()).collect::<Vec<_>>(),
+            "expected reordered delivery"
+        );
+
+        for (i, out) in outputs.iter().enumerate() {
+            let expected = if i % 2 == 0 {
+                &payload_a[i * 512..i * 512 + 2_048]
+            } else {
+                &payload_b[i * 384..i * 384 + 1_536]
+            };
+            assert_eq!(out.as_deref().unwrap(), expected);
+        }
+
+        // Mid-batch cancel under SimVfs faults.
+        let mut seen = 0usize;
+        let csum = read_batch_into_slabs(&reqs, &mut slabs, |_, res| {
+            let _ = res.unwrap();
+            seen += 1;
+            if seen == 5 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+        assert_eq!(csum.completed, 5);
+        assert_eq!(csum.cancelled, reqs.len() - 5);
+
+        order
+    };
+
+    // Deterministic across runs with the same seed.
+    let order1 = build_and_run(0x51A7_BA7C);
+    let order2 = build_and_run(0x51A7_BA7C);
+    assert_eq!(order1, order2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn std_vfs_io_uring_cancel_drain_unwind_and_canary() {
+    use rizzdb_core::{DEFAULT_SLAB_BYTES, MemoryArbitrator, WorkSlab};
+    use rizzdb_log::{IoReadSlot, io_uring_available, read_batch_into_slabs};
+    use std::ops::ControlFlow;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[allow(clippy::disallowed_methods)]
+    fn remove_dir(dir: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    let dir = std::env::temp_dir().join(format!("rizzdb-io-uring-cancel-{}", std::process::id()));
+    remove_dir(&dir);
+    let vfs = rizzdb_log::StdVfs::new(&dir).unwrap();
+
+    let mut files = Vec::new();
+    let payload: Vec<u8> = (0..65_536usize)
+        .map(|i| ((i * 17) % 251) as u8 | 1)
+        .collect();
+    for f in 0..8usize {
+        let name = format!("uring_{f}.run");
+        let mut wf = vfs.create(&name).unwrap();
+        wf.append(&payload).unwrap();
+        wf.sync().unwrap();
+        drop(wf);
+        files.push(vfs.open_read(&name).unwrap());
+    }
+    vfs.sync_dir().unwrap();
+
+    let arb = MemoryArbitrator::with_release_delay(8 << 20, DEFAULT_SLAB_BYTES, 2 << 20, 0);
+    let mut slabs: Vec<WorkSlab> = (0..4).map(|_| arb.try_claim_work_slab().unwrap()).collect();
+
+    let reqs: Vec<(&dyn rizzdb_log::VfsReadFile, u64, usize)> = (0..64usize)
+        .map(|i| {
+            (
+                &*files[i % files.len()] as &dyn rizzdb_log::VfsReadFile,
+                ((i * 768) % (payload.len() - 4096)) as u64,
+                4096,
+            )
+        })
+        .collect();
+
+    // 1. Early break on 1st completion triggers 2-CQE cancel-and-drain of remaining in-flight ops.
+    let cancel_sum = read_batch_into_slabs(&reqs, &mut slabs, |_, res| {
+        assert_eq!(res.unwrap().len(), 4096);
+        ControlFlow::Break(())
+    })
+    .unwrap();
+    assert_eq!(cancel_sum.completed, 1);
+    assert_eq!(cancel_sum.completed + cancel_sum.cancelled, 64);
+    if io_uring_available() {
+        assert!(cancel_sum.used_io_uring, "expected Linux io_uring backend");
+    }
+
+    // 2. Panic unwind inside `on_complete` must invoke ActiveBatch::drop cancel-and-drain cleanly.
+    let panic_res = catch_unwind(AssertUnwindSafe(|| {
+        let mut bufs: Vec<Vec<u8>> = (0..64).map(|_| vec![0u8; 4096]).collect();
+        let mut slots: Vec<IoReadSlot<'_>> = reqs
+            .iter()
+            .zip(bufs.iter_mut())
+            .map(|(&(f, off, _), b)| IoReadSlot::new(f, off, b.as_mut_slice()))
+            .collect();
+        let _ = files[0].read_batch_unordered(&mut slots, &mut |_, _| {
+            panic!("intentional unwind during io_uring batch");
+        });
+    }));
+    assert!(panic_res.is_err(), "expected caught callback panic");
+
+    // 3. Post-drain canary and reuse of the same thread-local ring on a fresh full batch.
+    for s in &mut slabs {
+        s.as_mut_slice().fill(0xCC);
+        assert!(s.as_slice().iter().all(|&b| b == 0xCC));
+    }
+    let mut verified = 0usize;
+    let follow_sum = read_batch_into_slabs(&reqs, &mut slabs, |idx, res| {
+        let off = reqs[idx].1 as usize;
+        assert_eq!(res.unwrap(), &payload[off..off + 4096]);
+        verified += 1;
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(verified, 64);
+    assert_eq!(follow_sum.completed, 64);
+    assert_eq!(follow_sum.cancelled, 0);
+
+    drop(slabs);
+    assert_eq!(arb.snapshot().work_slab_bytes, 0);
+    drop(files);
+    remove_dir(&dir);
 }

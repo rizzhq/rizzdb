@@ -37,6 +37,7 @@ loom = "0.7"
 shuttle = "0.9"
 roaring = "0.12"
 rustix = { version = "1", features = ["fs"] }
+io-uring = "0.7"
 signal-hook = { version = "0.3", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -47,7 +48,8 @@ arbitrary = { version = "1", features = ["derive"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 
 [workspace.lints.rust]
-# ADR-0028: `deny`, so that `rizzdb-bench`'s `peak` module alone can allow it
+# ADR-0028 / ADR-0123: `deny`, so only the audited allocator (`rizzdb-core/src/memory/alloc.rs`)
+# and Linux `io_uring` (`rizzdb-log/src/vfs/io_uring.rs`) modules can allow it
 # (`cargo xtask check-disallowed` checks that no other file uses `unsafe`).
 unsafe_code = "deny"
 unused_must_use = "deny"
