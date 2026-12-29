@@ -448,10 +448,18 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
         if bytes == 0 {
             return Ok(());
         }
+        #[cfg(feature = "testing")]
+        let trips_before = self.memory.oom_failpoint_trips();
         if self.try_claim_atomic(bytes) {
             return Ok(());
         }
-        if self.try_reclaim_for(bytes) && self.try_claim_atomic(bytes) {
+        #[cfg(feature = "testing")]
+        let failpoint_tripped = self.memory.oom_failpoint_trips() > trips_before;
+        #[cfg(not(feature = "testing"))]
+        let failpoint_tripped = false;
+        if !failpoint_tripped
+            && self.try_reclaim_and_retry(bytes, &mut || self.try_claim_atomic(bytes))
+        {
             return Ok(());
         }
         Err(self
@@ -485,6 +493,19 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
     fn try_reclaim_for(&self, bytes: usize) -> bool {
         self.memory
             .try_reclaim_for_class(rizzdb_core::MemoryClass::MaintenanceRecovery, bytes as u64)
+    }
+
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.memory.with_reclaim_retry(
+            rizzdb_core::MemoryClass::MaintenanceRecovery,
+            bytes as u64,
+            retry,
+        )
+    }
+
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        self.memory.oom_failpoint_trips()
     }
 
     fn remaining_bytes(&self) -> Option<usize> {

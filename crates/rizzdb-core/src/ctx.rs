@@ -79,6 +79,20 @@ pub trait Resources {
         false
     }
 
+    /// Serializes cache/soft-limit reclamation and invokes `retry` while still holding
+    /// reclamation ownership and transient pressure (`ADR-0113`, `ADR-0121`), preventing
+    /// concurrent cache inserts from reclaiming headroom before `retry` runs.
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.try_reclaim_for(bytes) && retry()
+    }
+
+    /// Number of injected OOM failpoint trips observed by the backing `MemoryManager`, used by
+    /// fallible collections to avoid retrying past a non-sticky `OnIndexFailpoint`.
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        0
+    }
+
     /// Whether [`Resources::reserve`] counts against a limit, so a caller may skip measuring
     /// what it would reserve.
     fn metered(&self) -> bool {
@@ -619,6 +633,17 @@ impl Resources for OnIndexCancelResources {
         self.inner
             .as_ref()
             .is_some_and(|i| i.try_reclaim_for(bytes))
+    }
+
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|i| i.try_reclaim_and_retry(bytes, retry))
+    }
+
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        self.inner.as_ref().map_or(0, |i| i.oom_failpoint_trips())
     }
 
     fn metered(&self) -> bool {

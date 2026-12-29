@@ -614,20 +614,20 @@ fn kani_any_arbitrator_state() -> crate::memory::ArbitratorAccounting {
     kani::assume(total_used <= total_budget);
     kani::assume(high_water <= total_budget);
 
-    ArbitratorAccounting {
-        total_budget_bytes: total_budget,
+    ArbitratorAccounting::from_raw_for_kani(
+        total_budget,
         slab_bytes,
-        work_reserve_bytes: base.work_reserve_bytes,
-        release_delay_nanos: release_delay,
-        total_used_bytes: total_used,
-        cache_slab_bytes: cache_slab,
-        cache_meta_bytes: cache_meta,
-        cache_large_bytes: cache_large,
-        work_slab_bytes: work_slab,
-        write_buffer_bytes: write_buffer,
-        non_cache_high_water: high_water,
-        last_increase_nanos: last_inc,
-    }
+        base.work_reserve_bytes(),
+        release_delay,
+        total_used,
+        cache_slab,
+        cache_meta,
+        cache_large,
+        work_slab,
+        write_buffer,
+        high_water,
+        last_inc,
+    )
 }
 
 /// Symbolic `u64` spanning both general 16-bit byte counts and near-`u64::MAX` overflow edges.
@@ -658,47 +658,47 @@ fn kani_arbitrator_accounting_claims_and_returns() {
         u64::from(kani::any::<u16>()),
     );
     assert!(base.invariants_hold());
-    assert!(base.total_used_bytes == 0);
-    assert!(base.work_reserve_bytes <= (base_budget >> 1));
+    assert!(base.total_used_bytes() == 0);
+    assert!(base.work_reserve_bytes() <= (base_budget >> 1));
 
     // Inductive step over any reachable state.
     let mut st = kani_any_arbitrator_state();
     assert!(st.invariants_hold());
 
-    let slab_bytes = st.slab_bytes;
+    let slab_bytes = st.slab_bytes();
     let op: u8 = kani::any();
     kani::assume(op < 11);
     let arg = kani_any_bytes_or_overflow();
     let pressure = kani_any_bytes_or_overflow();
     let now = u64::from(kani::any::<u16>());
-    let before_total = st.total_used_bytes;
+    let before_total = st.total_used_bytes();
 
     match op {
         0 => {
             if st.try_claim_cache_slab(pressure).is_ok() {
                 assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
-                assert!(st.total_used_bytes == before_total + slab_bytes);
+                assert!(st.total_used_bytes() == before_total + slab_bytes);
             } else {
-                assert!(st.total_used_bytes == before_total);
+                assert!(st.total_used_bytes() == before_total);
             }
         }
         1 => {
-            if st.cache_slab_bytes >= slab_bytes {
+            if st.cache_slab_bytes() >= slab_bytes {
                 st.return_cache_slab();
-                assert!(st.total_used_bytes == before_total - slab_bytes);
+                assert!(st.total_used_bytes() == before_total - slab_bytes);
             }
         }
         2 => {
             if st.try_charge_cache_meta(arg).is_ok() {
-                assert!(st.total_used_bytes == before_total + arg);
+                assert!(st.total_used_bytes() == before_total + arg);
             } else {
-                assert!(st.total_used_bytes == before_total);
+                assert!(st.total_used_bytes() == before_total);
             }
         }
         3 => {
-            if arg <= st.cache_meta_bytes {
+            if arg <= st.cache_meta_bytes() {
                 st.release_cache_meta(arg);
-                assert!(st.total_used_bytes == before_total - arg);
+                assert!(st.total_used_bytes() == before_total - arg);
             }
         }
         4 => {
@@ -708,54 +708,54 @@ fn kani_arbitrator_accounting_claims_and_returns() {
                 if arg > 0 {
                     assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
                 }
-                assert!(st.total_used_bytes == before_total + arg);
+                assert!(st.total_used_bytes() == before_total + arg);
             } else {
-                assert!(st.total_used_bytes == before_total);
+                assert!(st.total_used_bytes() == before_total);
             }
         }
         5 => {
-            if arg <= st.cache_large_bytes {
+            if arg <= st.cache_large_bytes() {
                 st.release_cache_large(arg);
-                assert!(st.total_used_bytes == before_total - arg);
+                assert!(st.total_used_bytes() == before_total - arg);
             }
         }
         6 => {
             if st.try_claim_work_slab(SlabOwner::QueryWork, now).is_ok() {
-                assert!(st.total_used_bytes == before_total + slab_bytes);
+                assert!(st.total_used_bytes() == before_total + slab_bytes);
             } else {
-                assert!(st.total_used_bytes == before_total);
+                assert!(st.total_used_bytes() == before_total);
             }
         }
         7 => {
-            if st.work_slab_bytes >= slab_bytes {
+            if st.work_slab_bytes() >= slab_bytes {
                 st.return_work_slab(SlabOwner::QueryWork, now);
-                assert!(st.total_used_bytes == before_total - slab_bytes);
+                assert!(st.total_used_bytes() == before_total - slab_bytes);
             }
         }
         8 => {
             if st.try_claim_work_slab(SlabOwner::WriteBuffer, now).is_ok() {
-                assert!(st.total_used_bytes == before_total + slab_bytes);
+                assert!(st.total_used_bytes() == before_total + slab_bytes);
             } else {
-                assert!(st.total_used_bytes == before_total);
+                assert!(st.total_used_bytes() == before_total);
             }
         }
         9 => {
-            if st.write_buffer_bytes >= slab_bytes {
+            if st.write_buffer_bytes() >= slab_bytes {
                 st.return_work_slab(SlabOwner::WriteBuffer, now);
-                assert!(st.total_used_bytes == before_total - slab_bytes);
+                assert!(st.total_used_bytes() == before_total - slab_bytes);
             }
         }
         _ => {
-            let hw_before = st.non_cache_high_water;
-            let last_before = st.last_increase_nanos;
-            let clamped = arg.min(st.total_budget_bytes);
+            let hw_before = st.non_cache_high_water();
+            let last_before = st.last_increase_nanos();
+            let clamped = arg.min(st.total_budget_bytes());
             st.observe_non_cache(arg, now);
-            assert!(st.total_used_bytes == before_total);
+            assert!(st.total_used_bytes() == before_total);
             // Behavioral hysteresis: immediate rise on higher demand, hold before release delay.
             if clamped > hw_before {
-                assert!(st.non_cache_high_water == clamped);
-            } else if now.saturating_sub(last_before) < st.release_delay_nanos {
-                assert!(st.non_cache_high_water == hw_before);
+                assert!(st.non_cache_high_water() == clamped);
+            } else if now.saturating_sub(last_before) < st.release_delay_nanos() {
+                assert!(st.non_cache_high_water() == hw_before);
             }
         }
     }
@@ -787,17 +787,17 @@ fn kani_arbitrator_accounting_transfers() {
 
     let pressure = kani_any_bytes_or_overflow();
     let now = u64::from(kani::any::<u16>());
-    let before_total = st.total_used_bytes;
-    let hw_before = st.non_cache_high_water;
+    let before_total = st.total_used_bytes();
+    let hw_before = st.non_cache_high_water();
 
     let res = st.transfer_slab(from, to, pressure, now);
-    assert!(st.total_used_bytes == before_total);
+    assert!(st.total_used_bytes() == before_total);
     if res.is_ok() {
         if from != to && to == SlabOwner::CacheSlab {
             assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
         }
     } else {
-        assert!(st.non_cache_high_water == hw_before);
+        assert!(st.non_cache_high_water() == hw_before);
     }
     assert!(st.invariants_hold());
 }
@@ -827,7 +827,7 @@ fn kani_slab_slot_bitmap_and_pin_invariants() {
     assert!(fresh.has_free());
 
     // Inductive step: construct ANY reachable `SlabSlotBitmap` state satisfying `invariants_hold`.
-    let slots_total = fresh.slots_total;
+    let slots_total = fresh.slots_total();
     let valid = valid_slot_mask(slots_total);
     let free_mask: u32 = kani::any::<u32>() & valid;
     let live_count = slots_total - (free_mask.count_ones() as u8);
@@ -843,14 +843,14 @@ fn kani_slab_slot_bitmap_and_pin_invariants() {
         i += 1;
     }
 
-    let mut bm = SlabSlotBitmap {
-        class: class as u8,
+    let mut bm = SlabSlotBitmap::from_raw_for_kani(
+        class as u8,
         slots_total,
         free_mask,
         live_count,
         pin_count,
         occupants,
-    };
+    );
     assert!(bm.invariants_hold(slab_bytes));
 
     let op: u8 = kani::any();
@@ -859,49 +859,49 @@ fn kani_slab_slot_bitmap_and_pin_invariants() {
             // `alloc_slot`: returns an in-bounds, previously-free slot and increments `live_count`.
             let eid: u32 = kani::any();
             kani::assume(eid != SLAB_NONE_IDX);
-            let before_live = bm.live_count;
+            let before_live = bm.live_count();
             let had_free = bm.has_free();
             match bm.alloc_slot(eid) {
                 Some(slot_idx) => {
                     assert!(had_free);
-                    assert!(slot_idx < bm.slots_total);
+                    assert!(slot_idx < bm.slots_total());
                     assert!(bm.slot_offset(slot_idx) + bm.slot_bytes() <= slab_bytes);
-                    assert!(bm.live_count == before_live + 1);
-                    assert!(bm.occupants[slot_idx as usize] == eid);
+                    assert!(bm.live_count() == before_live + 1);
+                    assert!(bm.occupants()[slot_idx as usize] == eid);
                 }
                 None => {
                     assert!(!had_free);
-                    assert!(bm.live_count == before_live);
+                    assert!(bm.live_count() == before_live);
                 }
             }
         }
         1 => {
             // `free_slot` on an occupied slot restores the free bit and decrements `live_count`.
             let slot_idx: u8 = kani::any();
-            kani::assume(slot_idx < bm.slots_total);
-            if (bm.free_mask & (1u32 << slot_idx)) == 0 {
-                let expected_eid = bm.occupants[slot_idx as usize];
-                let before_live = bm.live_count;
+            kani::assume(slot_idx < bm.slots_total());
+            if (bm.free_mask() & (1u32 << slot_idx)) == 0 {
+                let expected_eid = bm.occupants()[slot_idx as usize];
+                let before_live = bm.live_count();
                 let prev = bm.free_slot(slot_idx);
                 assert!(prev == expected_eid);
-                assert!(bm.live_count == before_live - 1);
-                assert!((bm.free_mask & (1u32 << slot_idx)) != 0);
+                assert!(bm.live_count() == before_live - 1);
+                assert!((bm.free_mask() & (1u32 << slot_idx)) != 0);
             }
         }
         2 => {
             // `pin`: increments pin_count without overflow.
-            if bm.pin_count < u32::MAX {
-                let before = bm.pin_count;
+            if bm.pin_count() < u32::MAX {
+                let before = bm.pin_count();
                 bm.pin();
-                assert!(bm.pin_count == before + 1);
+                assert!(bm.pin_count() == before + 1);
             }
         }
         3 => {
             // `unpin`: decrements pin_count without underflow.
-            if bm.pin_count > 0 {
-                let before = bm.pin_count;
+            if bm.pin_count() > 0 {
+                let before = bm.pin_count();
                 bm.unpin();
-                assert!(bm.pin_count == before - 1);
+                assert!(bm.pin_count() == before - 1);
             }
         }
         _ => {
@@ -910,7 +910,7 @@ fn kani_slab_slot_bitmap_and_pin_invariants() {
             kani::assume(new_class < NUM_SIZE_CLASSES);
             if bm.is_empty_unpinned() {
                 bm.reformat(new_class, slab_bytes);
-                assert!(bm.class == new_class as u8);
+                assert!(bm.class() == new_class as u8);
                 assert!(bm.is_empty_unpinned());
                 assert!(bm.has_free());
             }

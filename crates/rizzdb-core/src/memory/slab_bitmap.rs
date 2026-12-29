@@ -59,17 +59,17 @@ pub const fn valid_slot_mask(slots_total: u8) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlabSlotBitmap {
     /// Size class index (`0..NUM_SIZE_CLASSES`).
-    pub class: u8,
+    class: u8,
     /// Number of fixed slots in this slab (`1..=MAX_SLAB_SLOTS`).
-    pub slots_total: u8,
+    slots_total: u8,
     /// Bit `i == 1` iff slot `i` (`0..slots_total`) is free.
-    pub free_mask: u32,
+    free_mask: u32,
     /// Number of currently occupied slots (`slots_total - free_mask.count_ones()`).
-    pub live_count: u8,
+    live_count: u8,
     /// Number of active reader pins referencing entries inside this slab.
-    pub pin_count: u32,
+    pin_count: u32,
     /// Entry identifier occupying each slot (`SLAB_NONE_IDX` when free).
-    pub occupants: [u32; MAX_SLAB_SLOTS],
+    occupants: [u32; MAX_SLAB_SLOTS],
 }
 
 impl SlabSlotBitmap {
@@ -97,6 +97,69 @@ impl SlabSlotBitmap {
             pin_count: 0,
             occupants: [SLAB_NONE_IDX; MAX_SLAB_SLOTS],
         }
+    }
+
+    /// Constructs a raw [`SlabSlotBitmap`] state for unbounded Kani induction proofs.
+    #[cfg(kani)]
+    #[must_use]
+    pub(crate) const fn from_raw_for_kani(
+        class: u8,
+        slots_total: u8,
+        free_mask: u32,
+        live_count: u8,
+        pin_count: u32,
+        occupants: [u32; MAX_SLAB_SLOTS],
+    ) -> Self {
+        Self {
+            class,
+            slots_total,
+            free_mask,
+            live_count,
+            pin_count,
+            occupants,
+        }
+    }
+
+    /// Size class index (`0..NUM_SIZE_CLASSES`).
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> u8 {
+        self.class
+    }
+
+    /// Number of fixed slots in this slab (`1..=MAX_SLAB_SLOTS`).
+    #[inline]
+    #[must_use]
+    pub const fn slots_total(&self) -> u8 {
+        self.slots_total
+    }
+
+    /// Bitmask where bit `i == 1` iff slot `i` (`0..slots_total`) is free.
+    #[inline]
+    #[must_use]
+    pub const fn free_mask(&self) -> u32 {
+        self.free_mask
+    }
+
+    /// Number of currently occupied slots.
+    #[inline]
+    #[must_use]
+    pub const fn live_count(&self) -> u8 {
+        self.live_count
+    }
+
+    /// Number of active reader pins referencing entries inside this slab.
+    #[inline]
+    #[must_use]
+    pub const fn pin_count(&self) -> u32 {
+        self.pin_count
+    }
+
+    /// Occupant entry identifiers across all slots (`SLAB_NONE_IDX` when free).
+    #[inline]
+    #[must_use]
+    pub const fn occupants(&self) -> [u32; MAX_SLAB_SLOTS] {
+        self.occupants
     }
 
     /// Reformats an empty, unpinned slab bitmap to a new `class` (`0..NUM_SIZE_CLASSES`).

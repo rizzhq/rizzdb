@@ -811,17 +811,41 @@ impl BoundedAlloc {
         }
     }
 
-    /// Triggers cache/soft-limit reclamation outside `Allocator::allocate` when a reservation
-    /// fails under a soft process limit or `MemoryClass::Cache` (`ADR-0113`).
-    fn try_reclaim_for(&self, requested: usize) -> bool {
+    /// Serializes cache/soft-limit reclamation and executes `retry` while still holding
+    /// `reclaim_owner` and transient pressure on the backing `MemoryManager` (`ADR-0113`,
+    /// `ADR-0121`), preventing concurrent cache inserts from stealing reclaimed headroom.
+    fn reclaim_and_retry<F>(&self, requested: usize, mut retry: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
         match &self.backing {
             BoundedBacking::Manager { manager, class } => {
-                manager.try_reclaim_for_class(*class, requested as u64)
+                manager.with_reclaim_retry(*class, requested as u64, retry)
             }
             BoundedBacking::Query(res) => {
                 res.is_some()
-                    && Self::no_unwind(|| res.get().try_reclaim_for(requested)) == Some(true)
+                    && Self::no_unwind(|| res.get().try_reclaim_and_retry(requested, &mut retry))
+                        == Some(true)
             }
+        }
+    }
+
+    #[inline]
+    fn oom_failpoint_trips(&self) -> u64 {
+        #[cfg(feature = "testing")]
+        match &self.backing {
+            BoundedBacking::Manager { manager, .. } => manager.oom_failpoint_trips(),
+            BoundedBacking::Query(res) => {
+                if res.is_some() {
+                    res.get().oom_failpoint_trips()
+                } else {
+                    0
+                }
+            }
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            0
         }
     }
 
@@ -1064,16 +1088,18 @@ impl<T> TrackedVec<T> {
     /// Returns [`Error::QueryCancelled`] or [`Error::MemoryBudgetExceeded`].
     pub fn try_reserve(&mut self, additional: usize) -> Result<()> {
         self.inner.allocator().check_cancel()?;
+        let trips_before = self.inner.allocator().oom_failpoint_trips();
         if self.inner.try_reserve(additional).is_ok() {
             return Ok(());
         }
         let delta = self.reserve_growth_bytes(additional, false);
-        if self.inner.allocator().try_reclaim_for(delta)
-            && self.inner.try_reserve(additional).is_ok()
+        let alloc = self.inner.allocator().clone();
+        if alloc.oom_failpoint_trips() == trips_before
+            && alloc.reclaim_and_retry(delta, || self.inner.try_reserve(additional).is_ok())
         {
             return Ok(());
         }
-        Err(self.inner.allocator().budget_error(delta))
+        Err(alloc.budget_error(delta))
     }
 
     /// Reserves the minimum capacity for `additional` more elements, failing cleanly on cap breach.
@@ -1083,16 +1109,18 @@ impl<T> TrackedVec<T> {
     /// Returns [`Error::QueryCancelled`] or [`Error::MemoryBudgetExceeded`].
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<()> {
         self.inner.allocator().check_cancel()?;
+        let trips_before = self.inner.allocator().oom_failpoint_trips();
         if self.inner.try_reserve_exact(additional).is_ok() {
             return Ok(());
         }
         let delta = self.reserve_growth_bytes(additional, true);
-        if self.inner.allocator().try_reclaim_for(delta)
-            && self.inner.try_reserve_exact(additional).is_ok()
+        let alloc = self.inner.allocator().clone();
+        if alloc.oom_failpoint_trips() == trips_before
+            && alloc.reclaim_and_retry(delta, || self.inner.try_reserve_exact(additional).is_ok())
         {
             return Ok(());
         }
-        Err(self.inner.allocator().budget_error(delta))
+        Err(alloc.budget_error(delta))
     }
 
     /// Attempts to reserve capacity for `additional` more elements: returns `Ok(true)` on success,
@@ -1104,16 +1132,18 @@ impl<T> TrackedVec<T> {
     /// Returns [`Error::QueryCancelled`] when the query was cancelled.
     pub fn try_reserve_or_full(&mut self, additional: usize) -> Result<bool> {
         self.inner.allocator().check_cancel()?;
+        let trips_before = self.inner.allocator().oom_failpoint_trips();
         if self.inner.try_reserve(additional).is_ok() {
             return Ok(true);
         }
         let delta = self.reserve_growth_bytes(additional, false);
-        if self.inner.allocator().try_reclaim_for(delta)
-            && self.inner.try_reserve(additional).is_ok()
+        let alloc = self.inner.allocator().clone();
+        if alloc.oom_failpoint_trips() == trips_before
+            && alloc.reclaim_and_retry(delta, || self.inner.try_reserve(additional).is_ok())
         {
             return Ok(true);
         }
-        self.inner.allocator().check_cancel()?;
+        alloc.check_cancel()?;
         Ok(false)
     }
 
@@ -2225,6 +2255,51 @@ mod tests {
         assert_eq!(buf.len(), 32 * 1024 + 1);
         drop(buf);
         assert_eq!(mgr.used(MemoryClass::Query), 0);
+    }
+
+    #[test]
+    fn tracked_vec_holds_pressure_across_reclaim_retry() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        let shares = MemoryShares::from_budget(64 * 1024)
+            .with_cache(48 * 1024)
+            .with_query(32 * 1024);
+        let mgr = MemoryManager::with_shares(64 * 1024, shares);
+        mgr.add_bytes(MemoryClass::Cache, 48 * 1024);
+        let observed_pressure = Arc::new(AtomicU64::new(0));
+        let cache_steal_succeeded = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        {
+            let m = Arc::clone(&mgr);
+            let obs = Arc::clone(&observed_pressure);
+            let steal = Arc::clone(&cache_steal_succeeded);
+            mgr.set_reclaim_hook(Arc::new(move || {
+                obs.store(m.arbitrator().pending_pressure_bytes(), Ordering::Release);
+                let target = m.cache_target(48 * 1024, 0);
+                let cur = m.used(MemoryClass::Cache);
+                if cur > target {
+                    m.sub_bytes(MemoryClass::Cache, cur - target);
+                }
+                // While pressure is held for a 24 KiB Query retry, a concurrent cache claim for
+                // the full dynamic ceiling must be rejected so it cannot steal the reclaimed room.
+                if m.try_claim_bounded(MemoryClass::Cache, 24 * 1024) {
+                    steal.store(true, Ordering::Release);
+                    m.sub_bytes(MemoryClass::Cache, 24 * 1024);
+                }
+            }));
+        }
+
+        let buf = TrackedBuf::try_with_capacity(24 * 1024, Arc::clone(&mgr), MemoryClass::Query)
+            .expect("TrackedBuf must succeed under held reclaim pressure");
+        assert!(observed_pressure.load(Ordering::Acquire) >= 24 * 1024);
+        assert!(
+            !cache_steal_succeeded.load(Ordering::Acquire),
+            "cache claim must not steal headroom while TrackedVec retry holds pressure"
+        );
+        assert_eq!(mgr.arbitrator().pending_pressure_bytes(), 0);
+        drop(buf);
+        let rem = mgr.used(MemoryClass::Cache);
+        mgr.sub_bytes(MemoryClass::Cache, rem);
+        assert_eq!(mgr.total_used(), 0);
     }
 }
 

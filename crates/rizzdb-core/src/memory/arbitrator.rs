@@ -300,29 +300,29 @@ impl HysteresisState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArbitratorAccounting {
     /// Hard total byte ceiling.
-    pub total_budget_bytes: u64,
+    total_budget_bytes: u64,
     /// Fixed slab size in bytes (`>= 4096`, power of two).
-    pub slab_bytes: u64,
+    slab_bytes: u64,
     /// Minimum non-cache working reserve (`<= total_budget_bytes / 2`).
-    pub work_reserve_bytes: u64,
+    work_reserve_bytes: u64,
     /// Monotonic release delay before lowering `non_cache_high_water`.
-    pub release_delay_nanos: u64,
+    release_delay_nanos: u64,
     /// Sum of all five live accounted buckets.
-    pub total_used_bytes: u64,
+    total_used_bytes: u64,
     /// Live cache physical slab bytes.
-    pub cache_slab_bytes: u64,
+    cache_slab_bytes: u64,
     /// Live cache metadata bytes.
-    pub cache_meta_bytes: u64,
+    cache_meta_bytes: u64,
     /// Live cache large-entry bytes.
-    pub cache_large_bytes: u64,
+    cache_large_bytes: u64,
     /// Live query working slab bytes.
-    pub work_slab_bytes: u64,
+    work_slab_bytes: u64,
     /// Live write-buffer slab bytes.
-    pub write_buffer_bytes: u64,
+    write_buffer_bytes: u64,
     /// Smoothed high-water mark of non-cache slab usage governing `cache_target_bytes`.
-    pub non_cache_high_water: u64,
+    non_cache_high_water: u64,
     /// Monotonic timestamp (ns) of the most recent rise in `non_cache_high_water`.
-    pub last_increase_nanos: u64,
+    last_increase_nanos: u64,
 }
 
 impl ArbitratorAccounting {
@@ -358,6 +358,124 @@ impl ArbitratorAccounting {
             non_cache_high_water: 0,
             last_increase_nanos: 0,
         }
+    }
+
+    /// Constructs a raw [`ArbitratorAccounting`] state for unbounded Kani induction proofs.
+    #[cfg(kani)]
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub(crate) const fn from_raw_for_kani(
+        total_budget_bytes: u64,
+        slab_bytes: u64,
+        work_reserve_bytes: u64,
+        release_delay_nanos: u64,
+        total_used_bytes: u64,
+        cache_slab_bytes: u64,
+        cache_meta_bytes: u64,
+        cache_large_bytes: u64,
+        work_slab_bytes: u64,
+        write_buffer_bytes: u64,
+        non_cache_high_water: u64,
+        last_increase_nanos: u64,
+    ) -> Self {
+        Self {
+            total_budget_bytes,
+            slab_bytes,
+            work_reserve_bytes,
+            release_delay_nanos,
+            total_used_bytes,
+            cache_slab_bytes,
+            cache_meta_bytes,
+            cache_large_bytes,
+            work_slab_bytes,
+            write_buffer_bytes,
+            non_cache_high_water,
+            last_increase_nanos,
+        }
+    }
+
+    /// Hard total byte ceiling.
+    #[inline]
+    #[must_use]
+    pub const fn total_budget_bytes(&self) -> u64 {
+        self.total_budget_bytes
+    }
+
+    /// Fixed slab size in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn slab_bytes(&self) -> u64 {
+        self.slab_bytes
+    }
+
+    /// Minimum non-cache working reserve in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn work_reserve_bytes(&self) -> u64 {
+        self.work_reserve_bytes
+    }
+
+    /// Configured monotonic release delay in nanoseconds.
+    #[inline]
+    #[must_use]
+    pub const fn release_delay_nanos(&self) -> u64 {
+        self.release_delay_nanos
+    }
+
+    /// Sum of all five live accounted buckets.
+    #[inline]
+    #[must_use]
+    pub const fn total_used_bytes(&self) -> u64 {
+        self.total_used_bytes
+    }
+
+    /// Live cache physical slab bytes.
+    #[inline]
+    #[must_use]
+    pub const fn cache_slab_bytes(&self) -> u64 {
+        self.cache_slab_bytes
+    }
+
+    /// Live cache metadata bytes.
+    #[inline]
+    #[must_use]
+    pub const fn cache_meta_bytes(&self) -> u64 {
+        self.cache_meta_bytes
+    }
+
+    /// Live cache large-entry bytes.
+    #[inline]
+    #[must_use]
+    pub const fn cache_large_bytes(&self) -> u64 {
+        self.cache_large_bytes
+    }
+
+    /// Live query working slab bytes.
+    #[inline]
+    #[must_use]
+    pub const fn work_slab_bytes(&self) -> u64 {
+        self.work_slab_bytes
+    }
+
+    /// Live write-buffer slab bytes.
+    #[inline]
+    #[must_use]
+    pub const fn write_buffer_bytes(&self) -> u64 {
+        self.write_buffer_bytes
+    }
+
+    /// Smoothed high-water mark of non-cache usage governing `cache_target_bytes`.
+    #[inline]
+    #[must_use]
+    pub const fn non_cache_high_water(&self) -> u64 {
+        self.non_cache_high_water
+    }
+
+    /// Monotonic timestamp (ns) of the most recent rise in `non_cache_high_water`.
+    #[inline]
+    #[must_use]
+    pub const fn last_increase_nanos(&self) -> u64 {
+        self.last_increase_nanos
     }
 
     /// Sum of all cache buckets (`cache_slab + cache_meta + cache_large`).
@@ -546,6 +664,17 @@ impl ArbitratorAccounting {
 
     /// Releases one physical slab from `owner` and updates hysteresis.
     pub fn return_work_slab(&mut self, owner: SlabOwner, now_nanos: u64) {
+        self.return_work_slab_with_floor(owner, 0, now_nanos);
+    }
+
+    /// Releases one physical slab from `owner` and updates hysteresis against
+    /// `max(non_cache_used_bytes, non_cache_floor)`.
+    pub(crate) fn return_work_slab_with_floor(
+        &mut self,
+        owner: SlabOwner,
+        non_cache_floor: u64,
+        now_nanos: u64,
+    ) {
         match owner {
             SlabOwner::CacheSlab => self.return_cache_slab(),
             SlabOwner::QueryWork => {
@@ -554,7 +683,8 @@ impl ArbitratorAccounting {
                 debug_assert!(self.total_used_bytes >= sz);
                 self.work_slab_bytes -= sz;
                 self.total_used_bytes -= sz;
-                self.observe_non_cache(self.non_cache_used_bytes(), now_nanos);
+                let observed = self.non_cache_used_bytes().max(non_cache_floor);
+                self.observe_non_cache(observed, now_nanos);
             }
             SlabOwner::WriteBuffer => {
                 let sz = self.slab_bytes;
@@ -562,7 +692,8 @@ impl ArbitratorAccounting {
                 debug_assert!(self.total_used_bytes >= sz);
                 self.write_buffer_bytes -= sz;
                 self.total_used_bytes -= sz;
-                self.observe_non_cache(self.non_cache_used_bytes(), now_nanos);
+                let observed = self.non_cache_used_bytes().max(non_cache_floor);
+                self.observe_non_cache(observed, now_nanos);
             }
         }
     }
@@ -575,6 +706,19 @@ impl ArbitratorAccounting {
         from: SlabOwner,
         to: SlabOwner,
         transient_pressure: u64,
+        now_nanos: u64,
+    ) -> Result<(), OutOfMemory> {
+        self.transfer_slab_with_floor(from, to, transient_pressure, 0, now_nanos)
+    }
+
+    /// Like [`Self::transfer_slab`], preserving an external non-cache usage floor (e.g.
+    /// `MemoryManager::non_cache_used()`) in both cache-target admission and hysteresis updates.
+    pub(crate) fn transfer_slab_with_floor(
+        &mut self,
+        from: SlabOwner,
+        to: SlabOwner,
+        transient_pressure: u64,
+        non_cache_floor: u64,
         now_nanos: u64,
     ) -> Result<(), OutOfMemory> {
         if from == to {
@@ -590,7 +734,10 @@ impl ArbitratorAccounting {
             return Err(OutOfMemory);
         }
         if to == SlabOwner::CacheSlab {
-            let next_non_cache = self.non_cache_used_bytes().saturating_sub(sz);
+            let next_non_cache = self
+                .non_cache_used_bytes()
+                .saturating_sub(sz)
+                .max(non_cache_floor);
             let mut next_hs = HysteresisState {
                 high_water: self.non_cache_high_water,
                 last_increase_nanos: self.last_increase_nanos,
@@ -626,7 +773,8 @@ impl ArbitratorAccounting {
             SlabOwner::QueryWork => self.work_slab_bytes += sz,
             SlabOwner::WriteBuffer => self.write_buffer_bytes += sz,
         }
-        self.observe_non_cache(self.non_cache_used_bytes(), now_nanos);
+        let observed = self.non_cache_used_bytes().max(non_cache_floor);
+        self.observe_non_cache(observed, now_nanos);
         Ok(())
     }
 
@@ -789,6 +937,7 @@ pub struct MemoryArbitrator {
     slabs_trimmed_to_os: AtomicU64,
     configured_release_delay_nanos: u64,
     clock_hook: OnceLock<MonotonicNanosHook>,
+    external_non_cache_hook: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 #[cfg(feature = "std")]
@@ -852,15 +1001,25 @@ impl MemoryArbitrator {
             slabs_trimmed_to_os: AtomicU64::new(0),
             configured_release_delay_nanos: release_delay_nanos,
             clock_hook: OnceLock::new(),
+            external_non_cache_hook: OnceLock::new(),
         })
     }
 
     #[inline]
-    fn publish_hw_locked(&self, st: &ArbitratorAccounting) {
-        let non_cache = st.non_cache_used_bytes();
-        let hw = st.non_cache_high_water.max(non_cache);
+    pub(crate) fn set_external_non_cache_hook(&self, hook: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        let _ = self.external_non_cache_hook.set(hook);
+    }
+
+    #[inline]
+    fn external_non_cache_bytes(&self) -> u64 {
+        self.external_non_cache_hook.get().map_or(0, |hook| hook())
+    }
+
+    #[inline]
+    fn publish_hw_locked(&self, st: &ArbitratorAccounting, observed_non_cache: u64) {
+        let hw = st.non_cache_high_water.max(observed_non_cache);
         self.cached_non_cache_hw.store(hw, Ordering::Release);
-        let pending = self.has_clock_hook() && st.non_cache_high_water > non_cache;
+        let pending = self.has_clock_hook() && st.non_cache_high_water > observed_non_cache;
         self.hysteresis_pending.store(pending, Ordering::Release);
     }
 
@@ -869,9 +1028,11 @@ impl MemoryArbitrator {
     /// calls are ignored.
     pub fn set_clock_hook(&self, hook: MonotonicNanosHook) {
         if self.clock_hook.set(hook).is_ok() {
+            let ext = self.external_non_cache_bytes();
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.release_delay_nanos = self.configured_release_delay_nanos;
-            self.publish_hw_locked(&st);
+            let non_cache = st.non_cache_used_bytes().max(ext);
+            self.publish_hw_locked(&st, non_cache);
         }
     }
 
@@ -883,6 +1044,25 @@ impl MemoryArbitrator {
     #[inline]
     pub(crate) fn now_nanos(&self) -> u64 {
         self.clock_hook.get().map_or(0, |hook| hook())
+    }
+
+    /// Current transient non-cache pressure advertised via [`Self::reserve_pressure`].
+    #[inline]
+    #[must_use]
+    pub fn pending_pressure_bytes(&self) -> u64 {
+        self.pending_pressure_bytes.load(Ordering::Acquire)
+    }
+
+    /// Observes `external_non_cache` (e.g. [`super::MemoryManager::non_cache_used`]) in this
+    /// arbitrator's single hysteresis state machine, returning the current smoothed high-water
+    /// mark (`max(non_cache_high_water, observed_non_cache)`).
+    pub(crate) fn observe_non_cache_high_water(&self, external_non_cache: u64) -> u64 {
+        let now = self.now_nanos();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let observed = st.non_cache_used_bytes().max(external_non_cache);
+        st.observe_non_cache(observed, now);
+        self.publish_hw_locked(&st, observed);
+        st.non_cache_high_water.max(observed)
     }
 
     /// Fixed slab size in bytes.
@@ -948,16 +1128,19 @@ impl MemoryArbitrator {
             return u64::MAX;
         }
         let pressure = self.pending_pressure_bytes.load(Ordering::Acquire);
+        let ext = self.external_non_cache_bytes();
         if !self.hysteresis_pending.load(Ordering::Acquire) {
             let hw = self.cached_non_cache_hw.load(Ordering::Acquire);
-            let reserved = hw.saturating_add(pressure).max(self.work_reserve_bytes);
-            return self.total_budget_bytes.saturating_sub(reserved);
+            if self.external_non_cache_hook.get().is_none() || ext == hw {
+                let reserved = hw.saturating_add(pressure).max(self.work_reserve_bytes);
+                return self.total_budget_bytes.saturating_sub(reserved);
+            }
         }
         let now = self.now_nanos();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let non_cache = st.non_cache_used_bytes();
+        let non_cache = st.non_cache_used_bytes().max(ext);
         st.observe_non_cache(non_cache, now);
-        self.publish_hw_locked(&st);
+        self.publish_hw_locked(&st, non_cache);
         st.cache_target_with_pressure(pressure)
     }
 
@@ -1046,12 +1229,13 @@ impl MemoryArbitrator {
     /// `total_budget_bytes` (zero TOCTOU).
     pub fn try_claim_cache_slab(&self) -> Result<Slab, OutOfMemory> {
         let now = self.now_nanos();
+        let ext = self.external_non_cache_bytes();
         let pressure = self.pending_pressure_bytes.load(Ordering::Acquire);
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let non_cache = st.non_cache_used_bytes();
+            let non_cache = st.non_cache_used_bytes().max(ext);
             st.observe_non_cache(non_cache, now);
-            self.publish_hw_locked(&st);
+            self.publish_hw_locked(&st, non_cache);
             st.try_claim_cache_slab(pressure)?;
         }
         match self.pop_or_alloc_slab() {
@@ -1097,11 +1281,12 @@ impl MemoryArbitrator {
             return Ok(());
         }
         let now = self.now_nanos();
+        let ext = self.external_non_cache_bytes();
         let pressure = self.pending_pressure_bytes.load(Ordering::Acquire);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let non_cache = st.non_cache_used_bytes();
+        let non_cache = st.non_cache_used_bytes().max(ext);
         st.observe_non_cache(non_cache, now);
-        self.publish_hw_locked(&st);
+        self.publish_hw_locked(&st, non_cache);
         st.try_claim_cache_large(bytes, pressure)
     }
 
@@ -1138,10 +1323,11 @@ impl MemoryArbitrator {
         match self.pop_or_alloc_slab() {
             Ok(slab) => {
                 let now = self.now_nanos();
+                let ext = self.external_non_cache_bytes();
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let non_cache = st.non_cache_used_bytes();
+                let non_cache = st.non_cache_used_bytes().max(ext);
                 st.observe_non_cache(non_cache, now);
-                self.publish_hw_locked(&st);
+                self.publish_hw_locked(&st, non_cache);
                 Ok(WorkSlab {
                     arb: Arc::clone(self),
                     slab: Some(slab),
@@ -1149,6 +1335,7 @@ impl MemoryArbitrator {
                 })
             }
             Err(oom) => {
+                let ext = self.external_non_cache_bytes();
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let sz = st.slab_bytes;
                 match owner {
@@ -1157,7 +1344,8 @@ impl MemoryArbitrator {
                     SlabOwner::CacheSlab => unreachable!(),
                 }
                 st.total_used_bytes -= sz;
-                self.publish_hw_locked(&st);
+                let non_cache = st.non_cache_used_bytes().max(ext);
+                self.publish_hw_locked(&st, non_cache);
                 Err(oom)
             }
         }
@@ -1188,11 +1376,13 @@ impl MemoryArbitrator {
         );
         assert_eq!(slab.len(), self.slab_bytes, "slab size mismatch");
         let now = self.now_nanos();
+        let ext = self.external_non_cache_bytes();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let res = st.transfer_slab(SlabOwner::CacheSlab, target, 0, now);
+            let res = st.transfer_slab_with_floor(SlabOwner::CacheSlab, target, 0, ext, now);
             assert!(res.is_ok(), "live cache slab transfer must succeed");
-            self.publish_hw_locked(&st);
+            let non_cache = st.non_cache_used_bytes().max(ext);
+            self.publish_hw_locked(&st, non_cache);
         }
         WorkSlab {
             arb: Arc::clone(self),
@@ -1234,12 +1424,13 @@ impl MemoryArbitrator {
     #[must_use]
     pub fn snapshot(&self) -> ArbitratorSnapshot {
         let now = self.now_nanos();
+        let ext = self.external_non_cache_bytes();
         let pressure = self.pending_pressure_bytes.load(Ordering::Acquire);
         let (acct, target) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let non_cache = st.non_cache_used_bytes();
+            let non_cache = st.non_cache_used_bytes().max(ext);
             st.observe_non_cache(non_cache, now);
-            self.publish_hw_locked(&st);
+            self.publish_hw_locked(&st, non_cache);
             let target = st.cache_target_with_pressure(pressure);
             (*st, target)
         };
@@ -1328,10 +1519,12 @@ impl WorkSlab {
             return;
         }
         let now = self.arb.now_nanos();
+        let ext = self.arb.external_non_cache_bytes();
         let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
-        let res = st.transfer_slab(self.owner, target, 0, now);
+        let res = st.transfer_slab_with_floor(self.owner, target, 0, ext, now);
         assert!(res.is_ok(), "work-to-work transfer must succeed");
-        self.arb.publish_hw_locked(&st);
+        let non_cache = st.non_cache_used_bytes().max(ext);
+        self.arb.publish_hw_locked(&st, non_cache);
         self.owner = target;
     }
 
@@ -1340,13 +1533,15 @@ impl WorkSlab {
     /// (`ADR-0121`).
     pub fn into_cache_slab(mut self) -> Result<Slab, Self> {
         let now = self.arb.now_nanos();
+        let ext = self.arb.external_non_cache_bytes();
         let pressure = self.arb.pending_pressure_bytes.load(Ordering::Acquire);
         let transferred = {
             let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
             let ok = st
-                .transfer_slab(self.owner, SlabOwner::CacheSlab, pressure, now)
+                .transfer_slab_with_floor(self.owner, SlabOwner::CacheSlab, pressure, ext, now)
                 .is_ok();
-            self.arb.publish_hw_locked(&st);
+            let non_cache = st.non_cache_used_bytes().max(ext);
+            self.arb.publish_hw_locked(&st, non_cache);
             ok
         };
         if !transferred {
@@ -1365,9 +1560,11 @@ impl Drop for WorkSlab {
         if let Some(slab) = self.slab.take() {
             self.arb.push_free_slab(slab);
             let now = self.arb.now_nanos();
+            let ext = self.arb.external_non_cache_bytes();
             let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.return_work_slab(self.owner, now);
-            self.arb.publish_hw_locked(&st);
+            st.return_work_slab_with_floor(self.owner, ext, now);
+            let non_cache = st.non_cache_used_bytes().max(ext);
+            self.arb.publish_hw_locked(&st, non_cache);
         }
     }
 }
@@ -1647,5 +1844,64 @@ mod tests {
         assert_eq!(arb.cache_target_bytes(), 0);
         drop(g1);
         assert_eq!(arb.cache_target_bytes(), 15 << 20);
+    }
+}
+
+#[cfg(all(test, feature = "std", loom))]
+mod loom_tests {
+    use super::*;
+
+    /// Verifies lock-free `cached_non_cache_hw` + `hysteresis_pending` release/acquire
+    /// publication ordering (`ADR-0121`): concurrent readers of `cache_target_bytes()` observe
+    /// only valid bounded targets while another thread claims/releases a `WorkSlab` and advances
+    /// the monotonic clock across the hysteresis release window.
+    #[test]
+    fn loom_cached_non_cache_hw_publication_ordering() {
+        loom::model(|| {
+            let slab = 4096usize;
+            let budget = (slab * 8) as u64;
+            let reserve = slab as u64;
+            let arb = MemoryArbitrator::with_release_delay(budget, slab, reserve, 100);
+            let clock = Arc::new(AtomicU64::new(0));
+            {
+                let c = Arc::clone(&clock);
+                arb.set_clock_hook(Arc::new(move || c.load(Ordering::Acquire)));
+            }
+
+            let a1 = Arc::clone(&arb);
+            let c1 = Arc::clone(&clock);
+            let writer = loom::thread::spawn(move || {
+                // Claim 2 work slabs (8 KiB, reserve = 4 KiB) so `non_cache_high_water` rises
+                // above `work_reserve`, drop them (`hysteresis_pending: false -> true`), advance
+                // clock past `release_delay_nanos`, and relax (`cached_non_cache_hw: 8K -> 0`,
+                // `hysteresis_pending: true -> false`) concurrently with the reader.
+                let w1 = a1.try_claim_work_slab().unwrap();
+                let w2 = a1.try_claim_work_slab().unwrap();
+                drop((w1, w2));
+                c1.store(200, Ordering::Release);
+                let _ = a1.cache_target_bytes();
+            });
+
+            let a2 = Arc::clone(&arb);
+            let reader = loom::thread::spawn(move || {
+                let t = a2.cache_target_bytes();
+                assert!(
+                    t <= budget - reserve,
+                    "cache target {t} exceeded idle ceiling {}",
+                    budget - reserve
+                );
+                assert!(t >= budget - (slab * 2) as u64);
+                t
+            });
+
+            writer.join().unwrap();
+            let _ = reader.join().unwrap();
+
+            // After writer completes and clock is past `release_delay_nanos`, reading
+            // `cache_target_bytes()` must relax hysteresis back to idle ceiling (`budget - reserve`).
+            assert_eq!(arb.cache_target_bytes(), budget - reserve);
+            assert_eq!(arb.snapshot().non_cache_high_water_bytes, 0);
+            assert_eq!(arb.snapshot().total_used_bytes, 0);
+        });
     }
 }

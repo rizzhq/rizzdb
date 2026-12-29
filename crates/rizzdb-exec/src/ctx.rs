@@ -153,6 +153,15 @@ impl Resources for QueryCtxBudget {
         self.statement.get().try_reclaim_for(bytes)
     }
 
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.statement.get().try_reclaim_and_retry(bytes, retry)
+    }
+
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        self.statement.get().oom_failpoint_trips()
+    }
+
     fn metered(&self) -> bool {
         self.limit != usize::MAX || self.statement.get().metered()
     }
@@ -305,6 +314,15 @@ impl Resources for QueryCtx {
         self.budget.try_reclaim_for(bytes)
     }
 
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.budget.try_reclaim_and_retry(bytes, retry)
+    }
+
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        self.budget.oom_failpoint_trips()
+    }
+
     fn metered(&self) -> bool {
         self.budget.metered()
     }
@@ -392,6 +410,15 @@ impl Resources for SoftResources<'_> {
 
     fn try_reclaim_for(&self, bytes: usize) -> bool {
         self.0.try_reclaim_for(bytes)
+    }
+
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.0.try_reclaim_and_retry(bytes, retry)
+    }
+
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        self.0.oom_failpoint_trips()
     }
 
     fn metered(&self) -> bool {

@@ -73,7 +73,11 @@ impl ClassedSlab {
 
     #[inline]
     fn write_slot(&mut self, entry_id: EntryId, payload: &[u8]) -> Option<u8> {
-        debug_assert_eq!(self.bitmap.pin_count, 0, "cannot write into a pinned slab");
+        debug_assert_eq!(
+            self.bitmap.pin_count(),
+            0,
+            "cannot write into a pinned slab"
+        );
         let slot_idx = self.bitmap.alloc_slot(entry_id.0)?;
         let off = self.bitmap.slot_offset(slot_idx);
         let slab = self
@@ -91,7 +95,7 @@ impl ClassedSlab {
         let slot_sz = self.bitmap.slot_bytes();
         let _ = self.bitmap.free_slot(slot_idx);
         #[cfg(debug_assertions)]
-        if self.bitmap.pin_count == 0
+        if self.bitmap.pin_count() == 0
             && let Some(slab) = self.slab.as_mut().and_then(Arc::get_mut)
         {
             slab.as_mut_slice()[off..off + slot_sz].fill(0xFF);
@@ -407,7 +411,7 @@ impl SlabShard {
                 return;
             }
             s.in_free_list = true;
-            s.bitmap.class as usize
+            s.bitmap.class() as usize
         };
         let old = self.class_free_head[class];
         {
@@ -431,7 +435,7 @@ impl SlabShard {
                 return;
             }
             s.in_free_list = false;
-            let triple = (s.bitmap.class as usize, s.free_prev, s.free_next);
+            let triple = (s.bitmap.class() as usize, s.free_prev, s.free_next);
             s.free_prev = SLAB_NONE_IDX;
             s.free_next = SLAB_NONE_IDX;
             triple
@@ -508,7 +512,8 @@ impl SlabShard {
         let (want_empty, want_free) = {
             let s = self.slabs[idx as usize].as_ref().expect("live slab");
             let empty = s.bitmap.is_empty_unpinned();
-            let free = s.bitmap.pin_count == 0 && s.bitmap.live_count > 0 && s.bitmap.has_free();
+            let free =
+                s.bitmap.pin_count() == 0 && s.bitmap.live_count() > 0 && s.bitmap.has_free();
             (empty, free)
         };
         if want_empty {
@@ -695,7 +700,7 @@ impl SlabShard {
                     .as_ref()
                     .expect("live slab")
                     .bitmap
-                    .pin_count
+                    .pin_count()
                     == 0
             {
                 victim = Some(slab_idx);
@@ -708,7 +713,7 @@ impl SlabShard {
             let mut s_cur = self.live_slab_head;
             while s_cur != SLAB_NONE_IDX {
                 let s = self.slabs[s_cur as usize].as_ref().expect("live slab");
-                if s.bitmap.pin_count == 0 {
+                if s.bitmap.pin_count() == 0 {
                     let live_bytes = s.bitmap.live_slot_bytes();
                     if victim.is_none() || live_bytes < best_bytes {
                         victim = Some(s_cur);
@@ -721,7 +726,7 @@ impl SlabShard {
         let slab_idx = victim?;
         let (occupants, total) = {
             let s = self.slabs[slab_idx as usize].as_ref().expect("live slab");
-            (s.bitmap.occupants, s.bitmap.slots_total as usize)
+            (s.bitmap.occupants(), s.bitmap.slots_total() as usize)
         };
         for &eid in &occupants[..total] {
             if eid != SLAB_NONE_IDX {
@@ -807,12 +812,12 @@ impl SlabShard {
                             .as_ref()
                             .expect("live slab")
                             .bitmap
-                            .pin_count
+                            .pin_count()
                             == 0 =>
                     {
                         let (occupants, total) = {
                             let s = self.slabs[s_idx as usize].as_ref().expect("live slab");
-                            (s.bitmap.occupants, s.bitmap.slots_total as usize)
+                            (s.bitmap.occupants(), s.bitmap.slots_total() as usize)
                         };
                         for &eid in &occupants[..total] {
                             if eid != SLAB_NONE_IDX {
@@ -907,7 +912,7 @@ impl SlabShard {
             self.unlink_empty(empty_idx);
             let slot_idx = {
                 let s = self.slabs[empty_idx as usize].as_mut().expect("empty slab");
-                if usize::from(s.bitmap.class) != class {
+                if usize::from(s.bitmap.class()) != class {
                     s.reformat(class);
                     counters.slab_reformats.fetch_add(1, Ordering::Relaxed);
                 }
@@ -961,7 +966,7 @@ impl SlabShard {
                             .as_ref()
                             .expect("live slab")
                             .bitmap
-                            .pin_count
+                            .pin_count()
                             == 0;
                         (
                             e.next,

@@ -726,6 +726,19 @@ impl Resources for Statement {
             .is_some_and(|account| account.pool.try_reclaim_for(bytes))
     }
 
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|account| account.pool.try_reclaim_and_retry(bytes, retry))
+    }
+
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        self.account
+            .as_ref()
+            .map_or(0, |account| account.pool.oom_failpoint_trips())
+    }
+
     fn metered(&self) -> bool {
         self.account.is_some()
     }
@@ -947,6 +960,18 @@ impl Resources for QueryMemoryPool {
                 .try_reclaim_for_class(rizzdb_core::MemoryClass::Query, bytes as u64)
     }
 
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.used.load(Ordering::Relaxed).saturating_add(bytes) <= self.limit
+            && self
+                .manager
+                .with_reclaim_retry(rizzdb_core::MemoryClass::Query, bytes as u64, retry)
+    }
+
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        self.manager.oom_failpoint_trips()
+    }
+
     fn metered(&self) -> bool {
         true
     }
@@ -1033,17 +1058,32 @@ impl QueryMemoryPool {
     }
 
     fn try_add_used(&self, bytes: usize) -> Result<()> {
+        #[cfg(feature = "testing")]
+        let trips_before = self.manager.oom_failpoint_trips();
         match self.try_add_used_no_reclaim(bytes) {
             Ok(()) => Ok(()),
             Err(err) => {
-                if self.used.load(Ordering::Relaxed).saturating_add(bytes) <= self.limit
-                    && self
-                        .manager
-                        .try_reclaim_for_class(rizzdb_core::MemoryClass::Query, bytes as u64)
-                {
-                    return self.try_add_used_no_reclaim(bytes);
+                #[cfg(feature = "testing")]
+                if self.manager.oom_failpoint_trips() > trips_before {
+                    return Err(err);
                 }
-                Err(err)
+                let mut last_err = err;
+                if self.used.load(Ordering::Relaxed).saturating_add(bytes) <= self.limit
+                    && self.manager.with_reclaim_retry(
+                        rizzdb_core::MemoryClass::Query,
+                        bytes as u64,
+                        || match self.try_add_used_no_reclaim(bytes) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                last_err = e;
+                                false
+                            }
+                        },
+                    )
+                {
+                    return Ok(());
+                }
+                Err(last_err)
             }
         }
     }
