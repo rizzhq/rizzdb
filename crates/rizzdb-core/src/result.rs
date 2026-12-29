@@ -116,6 +116,113 @@ impl ResultSet {
     }
 }
 
+/// Disagreement between a statement's declared output schema and an observed [`ResultSet`] or
+/// [`ResultBatch`] (`ADR-0124`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeAgreementError {
+    /// Declared and returned column counts differ.
+    ColumnCountMismatch {
+        /// Declared columns.
+        described: Vec<(String, DataType)>,
+        /// Returned columns.
+        returned: Vec<(String, DataType)>,
+    },
+    /// Column name or type at `index` differs from its declared description.
+    ColumnMismatch {
+        /// Zero-based column position.
+        index: usize,
+        /// Declared column name.
+        described_name: String,
+        /// Declared column type.
+        described_type: DataType,
+        /// Returned column name.
+        returned_name: String,
+        /// Returned column type.
+        returned_type: DataType,
+    },
+    /// Batch vector count differs from the result's column count.
+    BatchWidthMismatch {
+        /// Number of vectors in the batch.
+        vectors: usize,
+        /// Number of columns in the result.
+        columns: usize,
+    },
+    /// Batch vector data type disagrees with the column's declared type.
+    VectorTypeMismatch {
+        /// Zero-based column position.
+        index: usize,
+        /// Column name.
+        name: String,
+        /// Declared column type.
+        expected: DataType,
+        /// Actual vector data type.
+        actual: DataType,
+    },
+    /// A non-NULL value in the batch is not admitted by the column's declared type.
+    ValueNotAdmitted {
+        /// Zero-based row index in the result.
+        row: usize,
+        /// Zero-based column position.
+        column: usize,
+        /// Column name.
+        name: String,
+        /// Declared column type.
+        expected: DataType,
+        /// Offending value.
+        value: Value,
+    },
+}
+
+impl fmt::Display for TypeAgreementError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ColumnCountMismatch {
+                described,
+                returned,
+            } => write!(
+                f,
+                "described {} columns, returned {}: {described:?} vs {returned:?}",
+                described.len(),
+                returned.len(),
+            ),
+            Self::ColumnMismatch {
+                index,
+                described_name,
+                described_type,
+                returned_name,
+                returned_type,
+            } => write!(
+                f,
+                "column {index} described as {described_name:?} {described_type:?}, returned as {returned_name:?} {returned_type:?}"
+            ),
+            Self::BatchWidthMismatch { vectors, columns } => {
+                write!(f, "a batch of {vectors} vectors for {columns} columns")
+            }
+            Self::VectorTypeMismatch {
+                index,
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "column {index} ({name:?}) typed {expected:?} holds a {actual:?} vector"
+            ),
+            Self::ValueNotAdmitted {
+                row,
+                column,
+                name,
+                expected,
+                value,
+            } => write!(
+                f,
+                "row {row} column {column} ({name:?}) typed {expected:?} holds {value:?}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for TypeAgreementError {}
+
 /// Checks that a result agrees with its declared description (the type and value agreement
 /// oracle, target architecture section 7): when `declared` is given, the same number of output
 /// columns with the same names and types; and every value of every batch admitted by its
@@ -124,11 +231,11 @@ impl ResultSet {
 ///
 /// # Errors
 ///
-/// A message naming the column (and row) that disagrees.
+/// A [`TypeAgreementError`] naming the column (and row) that disagrees.
 pub fn check_type_agreement(
     declared: Option<&[(String, DataType)]>,
     result: &ResultSet,
-) -> Result<(), String> {
+) -> Result<(), TypeAgreementError> {
     if let Some(declared) = declared {
         check_declared_columns(declared, result.columns())?;
     }
@@ -144,23 +251,26 @@ pub fn check_type_agreement(
 ///
 /// # Errors
 ///
-/// A message naming the first differing column.
+/// A [`TypeAgreementError`] naming the first differing column.
 pub fn check_declared_columns(
     declared: &[(String, DataType)],
     returned: &[(String, DataType)],
-) -> Result<(), String> {
+) -> Result<(), TypeAgreementError> {
     if declared.len() != returned.len() {
-        return Err(format!(
-            "described {} columns, returned {}: {declared:?} vs {returned:?}",
-            declared.len(),
-            returned.len(),
-        ));
+        return Err(TypeAgreementError::ColumnCountMismatch {
+            described: declared.to_vec(),
+            returned: returned.to_vec(),
+        });
     }
     for (i, ((dn, dt), (rn, rt))) in declared.iter().zip(returned).enumerate() {
         if dt != rt || dn != rn {
-            return Err(format!(
-                "column {i} described as {dn:?} {dt:?}, returned as {rn:?} {rt:?}"
-            ));
+            return Err(TypeAgreementError::ColumnMismatch {
+                index: i,
+                described_name: dn.clone(),
+                described_type: *dt,
+                returned_name: rn.clone(),
+                returned_type: *rt,
+            });
         }
     }
     Ok(())
@@ -172,33 +282,37 @@ pub fn check_declared_columns(
 ///
 /// # Errors
 ///
-/// A message naming the first disagreeing column and row.
+/// A [`TypeAgreementError`] naming the first disagreeing column and row.
 pub fn check_batch_agreement(
     columns: &[(String, DataType)],
     batch: &ResultBatch,
     first_row: usize,
-) -> Result<(), String> {
+) -> Result<(), TypeAgreementError> {
     if batch.columns().len() != columns.len() {
-        return Err(format!(
-            "a batch of {} vectors for {} columns",
-            batch.columns().len(),
-            columns.len()
-        ));
+        return Err(TypeAgreementError::BatchWidthMismatch {
+            vectors: batch.columns().len(),
+            columns: columns.len(),
+        });
     }
     for (i, (column, (name, t))) in batch.columns().iter().zip(columns).enumerate() {
         if column.data_type() != *t {
-            return Err(format!(
-                "column {i} ({name:?}) typed {t:?} holds a {:?} vector",
-                column.data_type()
-            ));
+            return Err(TypeAgreementError::VectorTypeMismatch {
+                index: i,
+                name: name.clone(),
+                expected: *t,
+                actual: column.data_type(),
+            });
         }
         for r in 0..column.len() {
             let v = column.get(r);
             if v != Value::Null && !t.admits(&v) {
-                return Err(format!(
-                    "row {} column {i} ({name:?}) typed {t:?} holds {v:?}",
-                    first_row + r
-                ));
+                return Err(TypeAgreementError::ValueNotAdmitted {
+                    row: first_row + r,
+                    column: i,
+                    name: name.clone(),
+                    expected: *t,
+                    value: v,
+                });
             }
         }
     }
@@ -595,10 +709,14 @@ mod agreement_tests {
             ("d".to_owned(), DataType::decimal(5, 3).unwrap()),
             ("n".to_owned(), DataType::Int64),
         ];
-        let e = check_type_agreement(Some(&d3), &ok).unwrap_err();
+        let e = check_type_agreement(Some(&d3), &ok)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("column 0"), "{e}");
         let text = vec![("d".to_owned(), d2), ("n".to_owned(), DataType::Text)];
-        let e = check_type_agreement(Some(&text), &ok).unwrap_err();
+        let e = check_type_agreement(Some(&text), &ok)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("column 1"), "{e}");
         assert!(check_type_agreement(Some(&declared[..1]), &ok).is_err());
         // A value past its column's precision (units pushed at another scale).
@@ -608,7 +726,7 @@ mod agreement_tests {
             vec![("d".to_owned(), d2)],
             vec![ResultBatch::new(vec![wide])],
         );
-        let e = check_type_agreement(None, &bad).unwrap_err();
+        let e = check_type_agreement(None, &bad).unwrap_err().to_string();
         assert!(e.contains("row 0 column 0"), "{e}");
     }
 }

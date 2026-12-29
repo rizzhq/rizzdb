@@ -1131,10 +1131,45 @@ fn lease_has_room(manifest: &ManifestMutex) -> bool {
 }
 
 #[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentMonotonicityError {
+    BaseAfterExisting,
+    DeltaNotMonotonic {
+        next_min: Timestamp,
+        next_max: Timestamp,
+        prev_is_base: bool,
+        prev_min: Timestamp,
+        prev_max: Timestamp,
+    },
+}
+
+#[cfg(debug_assertions)]
+impl std::fmt::Display for SegmentMonotonicityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BaseAfterExisting => {
+                f.write_str("cannot install base segment after existing segments")
+            }
+            Self::DeltaNotMonotonic {
+                next_min,
+                next_max,
+                prev_is_base,
+                prev_min,
+                prev_max,
+            } => write!(
+                f,
+                "delta [{next_min}, {next_max}] violates monotonicity after {}[{prev_min}, {prev_max}]",
+                if *prev_is_base { "base" } else { "delta" }
+            ),
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
 fn check_next_segment_monotonic<F: SegmentFamily>(
     seg: &RecoveredSeg<F>,
     next: &IndexSegmentRef,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), SegmentMonotonicityError> {
     let prev = if let Some((last_ref, _)) = seg.spilled.last() {
         Some((last_ref.is_base, last_ref.min_ts, last_ref.max_ts))
     } else if let Some(last_delta) = seg.deltas.last() {
@@ -1148,7 +1183,7 @@ fn check_next_segment_monotonic<F: SegmentFamily>(
     };
     if next.is_base {
         if prev.is_some() {
-            return Err("cannot install base segment after existing segments".to_owned());
+            return Err(SegmentMonotonicityError::BaseAfterExisting);
         }
         return Ok(());
     }
@@ -1158,12 +1193,13 @@ fn check_next_segment_monotonic<F: SegmentFamily>(
             && next.min_ts == next.max_ts
             && next.min_ts == prev_max;
         if next.min_ts <= prev_max && !same_single_ts {
-            return Err(format!(
-                "delta [{}, {}] violates monotonicity after {}[{prev_min}, {prev_max}]",
-                next.min_ts,
-                next.max_ts,
-                if prev_is_base { "base" } else { "delta" }
-            ));
+            return Err(SegmentMonotonicityError::DeltaNotMonotonic {
+                next_min: next.min_ts,
+                next_max: next.max_ts,
+                prev_is_base,
+                prev_min,
+                prev_max,
+            });
         }
     }
     Ok(())

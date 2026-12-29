@@ -3,7 +3,7 @@ id: ADR-0124
 title: "Typed Copy error enums on low-level storage and wire decode boundaries"
 status: accepted
 created: 2026-12-29
-issues: [IS-zc06]
+issues: [IS-zc06, IS-ny2m]
 ---
 
 # ADR-0124 — Typed Copy error enums on low-level storage and wire decode boundaries
@@ -77,3 +77,16 @@ Adopt a three-tier error boundary across the workspace:
 ## References
 
 - `n/a` (internal workspace error-boundary standardization building on `ADR-0117` and `ADR-0118`).
+
+## Amendments
+
+### 2026-12-29, IS-ny2m
+
+Expanded the `result_string_errors` rule in `cargo xtask check-disallowed` from the four low-level
+storage/wire crates to **all production library code across the workspace** (`crates/*/src/`,
+excluding `rizzdb-bench`, `demo/shop`, CLI `src/bin/`, `testing.rs`/`testing/`, and
+`#[cfg(test)]`/`#[cfg(kani)]`/`#[cfg(feature = "testing")]` items). Replaced the last five
+production `Result<_, String>` helpers (`rizzdb_core::result::TypeAgreementError`,
+`rizzdb_query::sql::agreement::AgreementError`, and `rizzdb_seg::recovery::SegmentMonotonicityError`)
+so zero production library modules return `Result<_, String>`.
+

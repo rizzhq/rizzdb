@@ -1437,44 +1437,37 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0124: low-level storage and wire decoders must return typed `Copy` error enums, not
-    /// `Result<..., String>`, in production code.
+    /// ADR-0124 (amended): production library code across all workspace crates must return
+    /// typed error enums/structs (`Copy` on low-level storage/wire decoders, `rizzdb_core::Error`
+    /// or domain error enums elsewhere), never `Result<..., String>`.
     pub(super) fn result_string_errors(&self) -> Res<()> {
         let fixture = self.fixture_fallible(
             "result-string-errors",
             &["errors/result_string.rs"],
             &result_string_errors,
         )?;
-        let mut dirs = Vec::new();
-        for rel in [
-            "crates/rizzdb-lsm/src",
-            "crates/rizzdb-log/src",
-            "crates/rizzdb-wire/src",
-            "crates/rizzdb-server/src/wire",
-        ] {
-            let dir = self.root.join(rel);
-            if !dir.is_dir() {
-                return Err(format!(
-                    "the result-string-errors check's directory {rel} does not exist (moved? update its scope)"
-                ));
-            }
-            dirs.push(dir);
-        }
+        let bench = self.root.join("crates/rizzdb-bench");
+        let demo = self.root.join("demo/shop");
         let paths = self.non_empty(
             "result-string-errors",
-            files(&dirs, &|p| {
+            files(&crate_srcs(self.root)?, &|p| {
                 is_production_name(p)
+                    && !p.starts_with(&bench)
+                    && !p.starts_with(&demo)
                     && p.file_name().is_none_or(|n| n != "testing.rs")
-                    && !p.components().any(|c| c.as_os_str() == "testing")
+                    && !p.components().any(|c| {
+                        let s = c.as_os_str();
+                        s == "testing" || s == "bin"
+                    })
             })?,
         )?;
         self.scan_fallible(
             &paths,
-            "Result<..., String> in low-level storage/wire production code; use a Copy typed error enum instead (ADR-0124)",
+            "Result<..., String> in production library code; use a typed error enum or rizzdb_core::Error instead (ADR-0124)",
             &result_string_errors,
         )?;
         println!(
-            "check-disallowed: low-level typed errors ok ({} files; fixture: {fixture} flagged)",
+            "check-disallowed: typed errors ok ({} files; fixture: {fixture} flagged)",
             paths.len()
         );
         Ok(())
