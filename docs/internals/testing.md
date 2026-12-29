@@ -24,8 +24,8 @@ oracles alongside ordinary unit tests.
 | Tier | Where & When | Profile & Bounds | Scope |
 | --- | --- | --- | --- |
 | **Local fast** | `cargo nextest run -p <crate> --profile ci` | `dev`, `5 s` timeout | Unit tests (`src/`), `tests/fast/`, `tests/suite/`, `clippy`, `xtask`. |
-| **Push gate** | Every push (`ci.yml`, `records.yml`, `scripts.yml`; local: `check-closeout.py --pre-push`) | `dev`, `PROPTEST_CASES=32`, `RIZZDB_SEED_CAP=1`, `5 s` timeout | `fmt`, `clippy`, `xtask check-disallowed`, `xtask health --check`, `cargo doc`, `experimental/` check, `records.py check`, fast/suite/SLT, calibration & `alloc_telemetry`, `shuttle_`, `--cfg loom` check, live PG 19 + ORM smoke (`compat-smoke.py`). |
-| **Pre-nightly & diffs** | Local (`--pre-nightly`, `--differentials`) & daily `nightly.yml` | `release-checked` & `[profile.differentials]`, uncapped seeds | `tests/slow/`, `tests/diff/`, `RIZZDB_STORAGE=column`, `RIZZDB_LSM_TINY=1`, `drift_oracle`, `resource-cap` hostile SQL oracle. |
+| **Push gate** | Every push (`ci.yml`, `records.yml`, `scripts.yml`; local: `check-closeout.py --pre-push`) | `dev`, `PROPTEST_CASES=32`, `RIZZDB_SEED_CAP=1`, `5 s` timeout | `fmt`, `clippy`, `xtask check-disallowed`, `xtask health --check`, `cargo doc`, `records.py check`, fast/suite/SLT, calibration & `alloc_telemetry`, `slab_cache_bench`, `oom_drift_oracle`, `shuttle_`, `--cfg loom` check, live PG 19 + ORM smoke (`compat-smoke.py`). |
+| **Pre-nightly & diffs** | Local (`--pre-nightly`, `--differentials`) & daily `nightly.yml` | `release-checked` & `[profile.differentials]`, uncapped seeds | `tests/slow/`, `tests/diff/`, `RIZZDB_STORAGE=column`, `RIZZDB_LSM_TINY=1`, `drift_oracle`, `oom_drift_oracle`, `resource-cap` hostile SQL oracle. |
 | **Daily deep** | Scheduled daily (`nightly.yml`) | `release` / `release-checked`, uncapped seeds | Full matrix, `loom_`, `shuttle_`, `cargo-kani` CBMC proofs, `ltm-oracle`, `fuzz-smoke.py`, 1M-op `sim`, `real-fs-crash.py` (`SIGKILL` + `LazyFS`), `ASan`/`LSan`, `TSan`, `Miri`, full PG 19 (`verify-pg-compat.py`), `verify-blackbox.py`, drivers & ORMs. |
 | **Weekly & on-demand** | Weekly (`sim-weekly.yml`, `fuzz-weekly.yml`, `macos-smoke.yml`); manual (`test-strength-weekly.yml`) | Rotating non-overlapping seed windows | `>= 10M`-op `sim` + 300-run `crash-campaign`, sharded deep `cargo-fuzz`, macOS/BSD POSIX smoke; on-demand `llvm-cov --branch` & `cargo-mutants`. |
 
@@ -33,7 +33,8 @@ oracles alongside ordinary unit tests.
 
 ### Durability, Simulation & Crash Recovery
 - **`SimVfs` & `SimClock` (`rizzdb-log`):** In-memory VFS and deterministic clock injecting torn
-  writes, dropped unsynced writes, `ENOSPC`, `EIO`, and crash-at-every-operation faults.
+  writes, dropped unsynced writes, `ENOSPC`, `EIO`, `IoBatch` short-read/cancel/retry faults, and
+  crash-at-every-operation faults.
 - **Whole-engine `sim` & `crash-campaign` (`rizzdb-experiment`, `scripts/crash-campaign.py`):**
   Drives randomized multi-client DDL/DML, checkpoints, compactions, and crashes against the
   in-memory reference model (`tests/model`) to prove zero lost committed writes (`1M` ops daily,
@@ -52,9 +53,10 @@ oracles alongside ordinary unit tests.
 - **`cargo-kani` (`#[cfg(kani)]`, CBMC):** Bit-precise bounded model checking directly over
   production kernels (`rizzdb-wire` binary/filter/Roaring decoders & MVCC retention, `rizzdb-core`
   `Value`/`ArrayVal` `Eq`/`Ord`/`Hash` axioms, `TrackedVec` reclaim & `SpeculativeGuard`,
+  unbounded `ArbitratorAccounting` conservation induction & `SlabSlotBitmap` pin/slot invariants,
   `rizzdb-index` FTS WAND `u64::MAX`/BM25 monotonicity, `rizzdb-exec` window/LAG/LEAD/PreAggJoin
   boundary math, `rizzdb-query` 4-state `GucStack`, and `rizzdb-log` manifest edit/format gates;
-  `ADR-0118`).
+  `ADR-0118`, `ADR-0121`, `ADR-0122`).
 - **`ASan` / `LSan` / `TSan` & `Miri`:** Nightly sanitizers for bounds/leak/race detection, plus
   `Miri` abstract-machine UB/aliasing checks over low-level allocator code (`memory/alloc.rs`).
 
@@ -80,14 +82,20 @@ oracles alongside ordinary unit tests.
   Drizzle) plus black-box fault handling.
 
 ### Memory, Spill, Failpoints & Resource Bounds
-- **`CountingAlloc` & `QueryAllocScope` (`rizzdb-core`):** Exact live/peak heap accounting with
-  optional one-shot hard caps (`set_cap`) and per-query telemetry (`alloc_telemetry`).
-- **Drift & calibration oracles (`drift_oracle`, `roaring_calibration`, `tls_calibration`):**
-  `drift_oracle` runs `O(N)` workloads at `N` and `4N` across every `DataType`, SQL operators
-  (`FTS WAND`, `ARRAY` functions, `TopN`, `PreAggJoin`, spilled `Window`), and maintenance/wire
-  paths (`COPY`, `VERIFY`, `CREATE [UNIQUE/FTS/BITMAP/JSON] INDEX`, `SAVEPOINT`) under `CountingAlloc`
-  (`delta_tracked >= 0.75 * delta_actual`, zero post-drop leaks); calibration suites bound wrapped
-  third-party crates (`roaring`, `rustls`).
+- **`CountingAlloc`, `MemoryDriftTracker` & `QueryAllocScope` (`rizzdb-core`):** Exact live/peak
+  heap accounting with deterministic one-shot hard caps (`set_cap`), fail-at-*k*-th-alloc
+  (`set_fail_after`), lock-free `allocated - reserved` drift watermarks (`MemoryDriftTracker`), and
+  per-query telemetry (`alloc_telemetry`).
+- **Drift, OOM & calibration oracles (`drift_oracle`, `oom_drift_oracle`, `slab_cache_bench`,
+  `roaring_calibration`, `tls_calibration`):** `drift_oracle` runs `O(N)` workloads at `N` and `4N`
+  across every `DataType`, SQL operators (`FTS WAND`, `ARRAY` functions, `TopN`, `PreAggJoin`,
+  spilled `Window`), and maintenance/wire paths (`COPY`, `VERIFY`, `CREATE [UNIQUE/FTS/BITMAP/JSON]
+  INDEX`, `SAVEPOINT`) under `CountingAlloc` (`delta_tracked >= 0.75 * delta_actual`, zero
+  post-drop leaks); `oom_drift_oracle` exercises fail-at-*k* OS OOM, `RetryAfterReclaiming`, Row +
+  Column spill/DML/OOM, and real TCP `pgwire` SQLSTATE `53200` + `/metrics`
+  `rizzdb_memory_untracked_bytes` bounds; `slab_cache_bench` verifies `SizeClassSlabCache` churn,
+  phase-shift cap compliance, pin-stress P99, and `IoBatch` multi-file throughput; calibration
+  suites bound wrapped third-party crates (`roaring`, `rustls`).
 - **`OnIndex(k)` OOM & Cancel failpoints (`on_index_failpoints`, `on_index_pgwire`):** Deterministic
   step-by-step countdown failpoints on `MemoryManager` reservations and `Resources`/`Verify` cancel
   checks sweeping `k = 1..N` across `Spill`, `PreAggJoin`, `Window`, `CREATE INDEX`, `VERIFY`,

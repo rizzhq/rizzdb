@@ -66,12 +66,12 @@ flowchart TB
 | Crate | Responsibility |
 | --- | --- |
 | `rizzdb-wire` | Tier-1 pure `#![no_std]` (zero `alloc`, zero OS I/O, panic-free) zero-copy wire decoders (`.run`, `.seg`, WAL headers/frames, `BloomView`) and pure MVCC version-retention kernels. Minimal surface for `cargo-kani` formal verification. |
-| `rizzdb-core` | Tier-2 `#![no_std]` + `alloc` (`--no-default-features`, with `std` hooks gated behind `feature = "std"`): IDs (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), logical/physical types, schemas, key encoding, columnar `Batch`, pure-Rust streaming + flat-tape JSON, `Resources`, `MemoryManager`, and custom `Allocator` wrappers (`TrackedVec`/`TrackedBuf`/`CountingAlloc`/`QueryAllocScope`). Zero production dependencies. |
-| `rizzdb-log` | `Vfs`/`StdVfs`/`SimVfs`, CRC-32C framing, logical WAL, versioned manifest edit log, `Checkpointer`, file-id leases, crash recovery primitives. |
+| `rizzdb-core` | Tier-2 `#![no_std]` + `alloc` (`--no-default-features`, with `std` hooks gated behind `feature = "std"`): IDs (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), logical/physical types, schemas, key encoding, columnar `Batch`, pure-Rust streaming + flat-tape JSON, `Resources`, `MemoryManager`, dynamic physical slab `MemoryArbitrator` (`WorkSlab`/`SlabSlice`), lock-free `MemoryDriftTracker`, and custom `Allocator` wrappers (`TrackedVec`/`TrackedBuf`/`CountingAlloc`/`QueryAllocScope`). Zero production dependencies. |
+| `rizzdb-log` | `Vfs`/`StdVfs`/`SimVfs`, closure-scoped `IoBatch` (Linux `io_uring` over `WorkSlab`s with `pread` fallback and `SimVfs` parity), CRC-32C framing, logical WAL, versioned manifest edit log, `Checkpointer`, file-id leases, crash recovery primitives. |
 | `rizzdb-sync` | `loom`/`shuttle` sync switch, lock ranks, `Clock` seam, published-root cell, commit stream. |
-| `rizzdb-lsm` | Immutable row/key/ordered-index/columnar `.run` formats, typed encodings (RLE, LZ4, FSST, delta), Bloom filters, `BlockCache`, bounded `FilePool`, flush & leveled compaction. |
-| `rizzdb-store` | `LsmAuthority`, narrow `TableReader`/write/GC/durability traits, out-of-row `BlobCatalog` (`.blb` up to 1 GiB), and test-only `RefAuthority` oracle. |
-| `rizzdb-index` | Ordered-index keys and manifest-registered `.seg` segment formats, bounded signed deltas, merges, and evaluators for roaring-bitmap facets, JSON path bitmaps, and 64-bit BM25 FTS. |
+| `rizzdb-lsm` | Immutable row/key/ordered-index/columnar `.run` formats, typed encodings (RLE, LZ4, FSST, delta), Bloom filters, `SizeClassSlabCache` (`BlockCache`), batched `IoBatch` multi-run reads, bounded `FilePool`, flush & leveled compaction. |
+| `rizzdb-store` | `LsmAuthority`, narrow `TableReader`/write/GC/durability traits, `RowCache` on `SizeClassSlabCache`, out-of-row `BlobCatalog` (`.blb` up to 1 GiB), and test-only `RefAuthority` oracle. |
+| `rizzdb-index` | Ordered-index keys and manifest-registered `.seg` segment formats, batched `IoBatch` segment reads, bounded signed deltas, merges, and evaluators for roaring-bitmap facets, JSON path bitmaps, and 64-bit BM25 FTS. |
 | `rizzdb-seg` | Derived-segment orchestration (`SegmentedIndexStore<F>`, `SegmentFamily`, `DerivedIndexStore`, `BlockCacheAdapter`), parallel/spilling base segment builds, background flush/merge/GC lifecycle, checkpoint staging, and crash-recovery replay (`RecoveredSegMap`). |
 | `rizzdb-txn` | `Engine`, `Txn`, `ReadTxn`, `SnapshotRegistry`, `ConflictTable`, `RowLockTable`, group commit, unified `WriteOverlay`, staged transactional DDL, maintenance `Executor`, online backup, and bulk load. |
 | `rizzdb-sql` | Tier-2 `#![no_std]` + `alloc` pure SQL frontend (bounded parser, `SqlBinder`, `TypeCoercer`, `BindScope`, `SlotId` IR). AST stays private to this crate; types are final after binding. |
@@ -79,14 +79,16 @@ flowchart TB
 | `rizzdb-query` | Public SQL entry (`execute_sql*`, `PreparedSql`), `SqlSession` & 4-state `GucStack`, DDL/sequence execution, `COPY`, and virtual `pg_catalog`/`information_schema`. |
 | `rizzdb` / `rizzdb-server` | Minimal-dependency embedded Rust facade and standalone PostgreSQL v3.0 server (event-driven reactor, `SCRAM-SHA-256-PLUS`, TLS, streaming portals, `SIGTERM` drain, `/healthz`/`/readyz`/`/metrics`, offline `verify`). |
 
-Exploratory crates under `experimental/` (such as `experimental/rizzlang/`) are isolated in their
-own workspace and excluded from production builds (see
+Exploratory research prototypes under `experimental/` are isolated from production builds (see
 [`experimental/README.md`](../../experimental/README.md)). The interactive showcase app lives under
 `demo/{shop,web}` and connects to `rizzdb-server` strictly over `pgwire`.
 
 *Design rationale:* [ADR-0041](../records/adr/0041-foundation-crate-and-index-crate.md),
 [ADR-0050](../records/adr/0050-minimal-runtime-dependency-surface-and-optional.md),
-[ADR-0091](../records/adr/0091-move-lsm-authority-into-rizzdb-store-and-make.md).
+[ADR-0091](../records/adr/0091-move-lsm-authority-into-rizzdb-store-and-make.md),
+[ADR-0121](../records/adr/0121-dynamic-physical-slab-memoryarbitrator-and-cache.md),
+[ADR-0122](../records/adr/0122-sizeclassslabcache-and-unified-blockcache.md),
+[ADR-0123](../records/adr/0123-closure-scoped-io-uring-iobatch-over-workslabs.md).
 
 ## 3. Data Model, MVCC & Commit Path
 

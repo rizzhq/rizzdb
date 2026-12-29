@@ -60,7 +60,6 @@ class CheckCloseoutTests(unittest.TestCase):
                 "clippy (lib/bins)",
                 "rustdoc (all features)",
                 "cargo check (release demo-shop)",
-                "cargo check (experimental)",
                 "cargo check (no_std)",
                 "cargo check (loom)",
                 "cargo test (shuttle --no-run)",
@@ -130,7 +129,6 @@ class CheckCloseoutTests(unittest.TestCase):
         )
         self.assertIn(
             [
-                "cargo check (experimental)",
                 "cargo check (no_std)",
                 "cargo check (loom)",
                 "cargo test (shuttle --no-run)",
@@ -202,7 +200,6 @@ class CheckCloseoutTests(unittest.TestCase):
                 "clippy (lib/bins)",
                 "rustdoc (all features)",
                 "cargo check (release demo-shop)",
-                "cargo check (experimental)",
                 "cargo check (no_std)",
                 "cargo check (loom)",
                 "cargo test (shuttle --no-run)",
@@ -505,7 +502,6 @@ class CheckCloseoutTests(unittest.TestCase):
             self.assertIn(f"--test {target}", ci)
         self.assertNotIn("--exclude rizzdb-bench", ci)
         self.assertIn("--profile ci", ci)
-        self.assertIn("experimental", ci)
         # Every pre-push command runs in push CI (local-only build/xtask batching steps map 1:1).
         local_only = {
             "fmt",
@@ -745,7 +741,8 @@ class CheckCloseoutTests(unittest.TestCase):
             str(Path(m).parent)
             for m in re.findall(r"--manifest-path\s+([^\s]+Cargo\.toml)", fast_job)
         }
-        self.assertIn("experimental", checked_dirs)
+        if (ROOT / "experimental/Cargo.toml").is_file():
+            self.assertIn("experimental", checked_dirs)
         cache_match = re.search(
             r"Swatinem/rust-cache@[^\n]+\n\s+with:\n\s+workspaces:\s*\|\n((?:\s+[^\n]+\n)+)",
             fast_job,
@@ -762,7 +759,11 @@ class CheckCloseoutTests(unittest.TestCase):
     def test_experimental_deps_match_manifest(self) -> None:
         import re
 
-        exp_toml = (ROOT / "experimental/Cargo.toml").read_text(encoding="utf-8")
+        exp_path = ROOT / "experimental/Cargo.toml"
+        if not exp_path.is_file():
+            self.assertEqual(mod.closeout_scope.EXPERIMENTAL_WORKSPACE_DEPS, frozenset())
+            return
+        exp_toml = exp_path.read_text(encoding="utf-8")
         found = set(re.findall(r'path\s*=\s*"\.\./crates/([^"]+)"', exp_toml))
         self.assertEqual(mod.closeout_scope.EXPERIMENTAL_WORKSPACE_DEPS, frozenset(found))
 

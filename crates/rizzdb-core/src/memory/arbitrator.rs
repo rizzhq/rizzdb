@@ -26,9 +26,9 @@ use ::alloc::sync::Arc;
 #[cfg(feature = "std")]
 use ::alloc::vec::Vec;
 #[cfg(all(feature = "std", not(loom)))]
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(all(feature = "std", loom))]
-use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
@@ -773,6 +773,11 @@ pub struct MemoryArbitrator {
     work_reserve_bytes: u64,
     // lock: leaf mutex (O(1) integer transitions on ArbitratorAccounting; never allocates or calls out)
     state: StateMutex,
+    /// Published `max(non_cache_high_water, non_cache_used_bytes)` so `cache_target_bytes` is
+    /// lock-free on the common path when no monotonic release-delay timer is pending.
+    cached_non_cache_hw: AtomicU64,
+    /// `true` iff a clock hook is attached and `non_cache_high_water > non_cache_used_bytes`.
+    hysteresis_pending: AtomicBool,
     /// Transient pressure advertised by [`PressureGuard`] to lower [`Self::cache_target_bytes`]
     /// during eviction/handover without latching `non_cache_high_water` or skewing `total_used`.
     pending_pressure_bytes: AtomicU64,
@@ -836,6 +841,8 @@ impl MemoryArbitrator {
             slab_bytes,
             work_reserve_bytes: acct.work_reserve_bytes,
             state,
+            cached_non_cache_hw: AtomicU64::new(0),
+            hysteresis_pending: AtomicBool::new(false),
             pending_pressure_bytes: AtomicU64::new(0),
             free_pool: FreeSlabPool::new(),
             free_list_count: AtomicUsize::new(0),
@@ -847,6 +854,15 @@ impl MemoryArbitrator {
         })
     }
 
+    #[inline]
+    fn publish_hw_locked(&self, st: &ArbitratorAccounting) {
+        let non_cache = st.non_cache_used_bytes();
+        let hw = st.non_cache_high_water.max(non_cache);
+        self.cached_non_cache_hw.store(hw, Ordering::Release);
+        let pending = self.has_clock_hook() && st.non_cache_high_water > non_cache;
+        self.hysteresis_pending.store(pending, Ordering::Release);
+    }
+
     /// Registers an optional monotonic clock hook (e.g., `Clock` / `SimClock`; `ADR-0011`,
     /// `ADR-0017`, `ADR-0121`) and enables the configured hysteresis release delay. Subsequent
     /// calls are ignored.
@@ -854,6 +870,7 @@ impl MemoryArbitrator {
         if self.clock_hook.set(hook).is_ok() {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.release_delay_nanos = self.configured_release_delay_nanos;
+            self.publish_hw_locked(&st);
         }
     }
 
@@ -921,15 +938,25 @@ impl MemoryArbitrator {
     }
 
     /// Dynamic target for slab caches accounting for non-cache slabs, `3/4` hysteresis + release
-    /// delay, and any active [`PressureGuard`].
+    /// delay, and any active [`PressureGuard`]. Lock-free on the common path when no monotonic
+    /// release-delay timer is pending.
     #[inline]
     #[must_use]
     pub fn cache_target_bytes(&self) -> u64 {
-        let now = self.now_nanos();
+        if self.total_budget_bytes == u64::MAX {
+            return u64::MAX;
+        }
         let pressure = self.pending_pressure_bytes.load(Ordering::Acquire);
+        if !self.hysteresis_pending.load(Ordering::Acquire) {
+            let hw = self.cached_non_cache_hw.load(Ordering::Acquire);
+            let reserved = hw.saturating_add(pressure).max(self.work_reserve_bytes);
+            return self.total_budget_bytes.saturating_sub(reserved);
+        }
+        let now = self.now_nanos();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let non_cache = st.non_cache_used_bytes();
         st.observe_non_cache(non_cache, now);
+        self.publish_hw_locked(&st);
         st.cache_target_with_pressure(pressure)
     }
 
@@ -1082,6 +1109,7 @@ impl MemoryArbitrator {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.try_claim_work_slab(SlabOwner::QueryWork, now)?;
+            self.publish_hw_locked(&st);
         }
         match self.pop_or_alloc_slab() {
             Ok(slab) => Ok(WorkSlab {
@@ -1093,6 +1121,7 @@ impl MemoryArbitrator {
                 let rollback_now = self.now_nanos();
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.return_work_slab(SlabOwner::QueryWork, rollback_now);
+                self.publish_hw_locked(&st);
                 Err(oom)
             }
         }
@@ -1104,6 +1133,7 @@ impl MemoryArbitrator {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.try_claim_work_slab(SlabOwner::WriteBuffer, now)?;
+            self.publish_hw_locked(&st);
         }
         match self.pop_or_alloc_slab() {
             Ok(slab) => Ok(WorkSlab {
@@ -1115,6 +1145,7 @@ impl MemoryArbitrator {
                 let rollback_now = self.now_nanos();
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.return_work_slab(SlabOwner::WriteBuffer, rollback_now);
+                self.publish_hw_locked(&st);
                 Err(oom)
             }
         }
@@ -1139,6 +1170,7 @@ impl MemoryArbitrator {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let res = st.transfer_slab(SlabOwner::CacheSlab, target, 0, now);
             debug_assert!(res.is_ok(), "live cache slab transfer must succeed");
+            self.publish_hw_locked(&st);
         }
         WorkSlab {
             arb: Arc::clone(self),
@@ -1169,6 +1201,7 @@ impl MemoryArbitrator {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let non_cache = st.non_cache_used_bytes();
             st.observe_non_cache(non_cache, now);
+            self.publish_hw_locked(&st);
             let target = st.cache_target_with_pressure(pressure);
             (*st, target)
         };
@@ -1260,6 +1293,7 @@ impl WorkSlab {
         let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
         let res = st.transfer_slab(self.owner, target, 0, now);
         debug_assert!(res.is_ok(), "work-to-work transfer must succeed");
+        self.arb.publish_hw_locked(&st);
         self.owner = target;
     }
 
@@ -1271,8 +1305,11 @@ impl WorkSlab {
         let pressure = self.arb.pending_pressure_bytes.load(Ordering::Acquire);
         let transferred = {
             let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.transfer_slab(self.owner, SlabOwner::CacheSlab, pressure, now)
-                .is_ok()
+            let ok = st
+                .transfer_slab(self.owner, SlabOwner::CacheSlab, pressure, now)
+                .is_ok();
+            self.arb.publish_hw_locked(&st);
+            ok
         };
         if !transferred {
             return Err(self);
@@ -1292,6 +1329,7 @@ impl Drop for WorkSlab {
             let now = self.arb.now_nanos();
             let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
             st.return_work_slab(self.owner, now);
+            self.arb.publish_hw_locked(&st);
         }
     }
 }

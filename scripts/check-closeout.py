@@ -105,7 +105,6 @@ PARALLEL_GROUPS: tuple[tuple[frozenset[str], int | None], ...] = (
     (
         frozenset(
             {
-                "cargo check (experimental)",
                 "cargo check (no_std)",
                 "cargo check (loom)",
                 "cargo test (shuttle --no-run)",
@@ -370,11 +369,6 @@ def pre_push_steps(
             "cargo check (release demo-shop)",
             _cmd("cargo check --release -p rizzdb-demo-shop --bin rizzdb-demo-shop"),
             {"RUSTFLAGS": "-D warnings"},
-        ),
-        (
-            "cargo check (experimental)",
-            _cmd("cargo check --manifest-path experimental/Cargo.toml --all-targets"),
-            {},
         ),
         (
             "cargo check (no_std)",

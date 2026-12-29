@@ -17,13 +17,13 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use rizzdb_core::{
-    MemoryArbitrator, NUM_SIZE_CLASSES, SIZE_CLASS_BYTES, SlabSlice, size_class_for,
+    MemoryArbitrator, NUM_SIZE_CLASSES, SIZE_CLASS_BYTES, Slab, SlabSlice, size_class_for,
 };
 use rizzdb_log::files::FileId;
 
 use crate::memtable::sync::{AtomicU64, Mutex, Ordering, lock};
 
-use shard::{DeferredDrops, EntryId, ShardCounters, SlabShard};
+use shard::{DeferredDrops, EntryId, ShardCounters, ShardInsertOutcome, SlabShard};
 
 /// Default maximum shard count for [`SizeClassSlabCache`].
 pub const DEFAULT_SLAB_CACHE_SHARDS: usize = 32;
@@ -262,6 +262,9 @@ impl Drop for SlabPin {
                 &self.inner.counters[self.shard_idx],
                 &mut drops,
             );
+            self.inner.counters[self.shard_idx]
+                .resident_bytes
+                .store(g.resident_bytes(), Ordering::Relaxed);
         }
         drops.finish(&self.inner.arb);
     }
@@ -369,49 +372,56 @@ impl SizeClassSlabCache {
         };
 
         let idx = self.shard_idx(key);
-        let mut drops = DeferredDrops::default();
-        let res = {
-            let mut g = lock(&self.inner.shards[idx]);
-            // Re-read shard_cap under the shard lock to eliminate TOCTOU with set_effective_capacity.
-            let shard_cap = self.inner.shard_cap();
-            g.insert(
-                key,
-                tag,
-                payload,
-                &mut large_payload,
-                shard_cap,
-                &self.inner.counters[idx],
-                &mut drops,
-            )
-        };
-        let had_slabs = drops.has_slabs();
-        drops.finish(&self.inner.arb);
-
-        // If `insert` evicted physical slabs into `drops` and failed with `BudgetFull` (e.g., a
-        // `Large` insert waiting for `return_cache_slab` to credit `MemoryArbitrator`), retry once
-        // now that `drops.finish` has credited those slabs outside the shard lock.
-        if res == Err(SlabInsertSkip::BudgetFull) && had_slabs {
-            let mut retry_drops = DeferredDrops::default();
-            let retry_res = {
+        let mut fresh_slab: Option<Slab> = None;
+        let mut claim_failed = false;
+        let mut final_res = Err(SlabInsertSkip::BudgetFull);
+        for _ in 0..3 {
+            let mut drops = DeferredDrops::default();
+            let outcome = {
                 let mut g = lock(&self.inner.shards[idx]);
+                // Re-read shard_cap under the shard lock to eliminate TOCTOU with set_effective_capacity.
                 let shard_cap = self.inner.shard_cap();
-                g.insert(
+                let res = g.insert(
                     key,
                     tag,
                     payload,
                     &mut large_payload,
+                    &mut fresh_slab,
+                    claim_failed,
                     shard_cap,
                     &self.inner.counters[idx],
-                    &mut retry_drops,
-                )
+                    &mut drops,
+                );
+                self.inner.counters[idx]
+                    .resident_bytes
+                    .store(g.resident_bytes(), Ordering::Relaxed);
+                res
             };
-            retry_drops.finish(&self.inner.arb);
-            drop(large_payload);
-            return retry_res;
+            let had_slabs = drops.has_slabs();
+            drops.finish(&self.inner.arb);
+            match outcome {
+                ShardInsertOutcome::Ok => {
+                    final_res = Ok(());
+                    break;
+                }
+                ShardInsertOutcome::NeedFreshSlab => match self.inner.arb.try_claim_cache_slab() {
+                    Ok(raw) => fresh_slab = Some(raw),
+                    Err(_) => claim_failed = true,
+                },
+                ShardInsertOutcome::Skip(SlabInsertSkip::BudgetFull) if had_slabs => {
+                    // Retry now that `drops.finish` credited evicted slabs outside the shard lock.
+                }
+                ShardInsertOutcome::Skip(skip) => {
+                    final_res = Err(skip);
+                    break;
+                }
+            }
         }
-
+        if let Some(unused) = fresh_slab {
+            self.inner.arb.return_cache_slab(unused);
+        }
         drop(large_payload);
-        res
+        final_res
     }
 
     /// Looks up `key`, promotes it to MRU, and passes `(tag, &[u8])` to `f` under the shard lock
@@ -468,7 +478,11 @@ impl SizeClassSlabCache {
         let mut drops = DeferredDrops::default();
         let removed = {
             let mut g = lock(&self.inner.shards[idx]);
-            g.remove_key(key, &mut drops)
+            let r = g.remove_key(key, &mut drops);
+            self.inner.counters[idx]
+                .resident_bytes
+                .store(g.resident_bytes(), Ordering::Relaxed);
+            r
         };
         drops.finish(&self.inner.arb);
         removed
@@ -486,6 +500,9 @@ impl SizeClassSlabCache {
             {
                 let mut g = lock(shard);
                 total += g.evict_namespace(namespace, &self.inner.counters[idx], &mut drops);
+                self.inner.counters[idx]
+                    .resident_bytes
+                    .store(g.resident_bytes(), Ordering::Relaxed);
             }
             drops.finish(&self.inner.arb);
         }
@@ -510,16 +527,27 @@ impl SizeClassSlabCache {
         }
     }
 
-    /// Non-blocking best-effort shrink across shards (skips contended shards; unlock-before-free).
+    /// Non-blocking best-effort shrink across shards (skips shards already within target and
+    /// contended shards without taking locks; unlock-before-free).
     pub fn poll_shrink(&self) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
+        let target = self.inner.shard_cap();
         for (idx, shard) in self.inner.shards.iter().enumerate() {
+            if self.inner.counters[idx]
+                .resident_bytes
+                .load(Ordering::Relaxed)
+                <= target
+            {
+                continue;
+            }
             let mut drops = DeferredDrops::default();
-            if let Ok(mut g) = shard.try_lock() {
-                let target = self.inner.shard_cap();
-                if g.resident_bytes() > target {
-                    g.shrink_to_target(target, &self.inner.counters[idx], &mut drops);
-                }
+            if let Ok(mut g) = shard.try_lock()
+                && g.resident_bytes() > target
+            {
+                g.shrink_to_target(target, &self.inner.counters[idx], &mut drops);
+                self.inner.counters[idx]
+                    .resident_bytes
+                    .store(g.resident_bytes(), Ordering::Relaxed);
             }
             drops.finish(&self.inner.arb);
         }
@@ -529,13 +557,23 @@ impl SizeClassSlabCache {
     /// (unlock-before-free).
     pub fn shrink_to_watermark(&self) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
+        let target = self.inner.shard_cap();
         for (idx, shard) in self.inner.shards.iter().enumerate() {
+            if self.inner.counters[idx]
+                .resident_bytes
+                .load(Ordering::Relaxed)
+                <= target
+            {
+                continue;
+            }
             let mut drops = DeferredDrops::default();
             {
                 let mut g = lock(shard);
-                let target = self.inner.shard_cap();
                 if g.resident_bytes() > target {
                     g.shrink_to_target(target, &self.inner.counters[idx], &mut drops);
+                    self.inner.counters[idx]
+                        .resident_bytes
+                        .store(g.resident_bytes(), Ordering::Relaxed);
                 }
             }
             drops.finish(&self.inner.arb);

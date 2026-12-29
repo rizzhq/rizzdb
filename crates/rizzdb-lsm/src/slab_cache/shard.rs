@@ -213,6 +213,20 @@ impl Drop for DeferredDrops {
     }
 }
 
+/// Internal outcome of one locked [`SlabShard::insert`] pass so physical slab claims from
+/// `MemoryArbitrator` always run **outside** the shard mutex (zero OS allocation / page-fault
+/// stalls under lock; `ADR-0122`).
+pub(super) enum ShardInsertOutcome {
+    Ok,
+    NeedFreshSlab,
+    Skip(SlabInsertSkip),
+}
+
+enum AllocClassedErr {
+    NeedFreshSlab,
+    Skip(SlabInsertSkip),
+}
+
 #[repr(align(64))]
 #[derive(Default)]
 pub(super) struct ShardCounters {
@@ -223,6 +237,7 @@ pub(super) struct ShardCounters {
     pub(super) pinned_skips: AtomicU64,
     pub(super) slab_reformats: AtomicU64,
     pub(super) slabs_returned: AtomicU64,
+    pub(super) resident_bytes: AtomicU64,
 }
 
 // mem-bounded: accounted directly in MemoryArbitrator (cache_slab + cache_meta + cache_large)
@@ -845,23 +860,28 @@ impl SlabShard {
         self.reset_empty_metadata(target_bytes, drops);
     }
 
-    /// O(1) steady-state inline allocation with zero linear slab scans and zero compaction copies:
+    /// O(1) steady-state inline allocation with zero linear slab scans, zero compaction copies,
+    /// and zero `MemoryArbitrator::try_claim_cache_slab` calls under the shard lock:
     /// 1. Peek `class_free_head[class]` (O(1) unpinned partial slab of `class`).
     /// 2. Peek `empty_head` (O(1) instant cross-class reformat).
-    /// 3. Claim a fresh 128 KiB slab from `MemoryArbitrator` if under `shard_cap`.
+    /// 3. Consume a caller-provided `fresh_slab` (or request one via `NeedFreshSlab` when under
+    ///    `shard_cap` and `!claim_failed`).
     /// 4. Bounded LRU scan (`<= 128` entries): evict coldest unpinned `Large` entry or coldest
     ///    unpinned entry of the SAME `class` (whose slab is unpinned) for O(1) slot reuse.
     /// 5. Phase shift: evict coldest unpinned slab from any class and reformat in place.
-    /// 6. Last resort: shrink shard and claim a fresh slab strictly within `shard_cap`.
+    /// 6. Last resort: shrink shard and consume/request a fresh slab strictly within `shard_cap`.
+    #[allow(clippy::too_many_arguments)]
     fn try_alloc_classed(
         &mut self,
         entry_id: EntryId,
         class: usize,
         payload: &[u8],
+        fresh_slab: &mut Option<Slab>,
+        claim_failed: bool,
         shard_cap: u64,
         counters: &ShardCounters,
         drops: &mut DeferredDrops,
-    ) -> Result<SlotLoc, SlabInsertSkip> {
+    ) -> Result<SlotLoc, AllocClassedErr> {
         let class_u8 = class as u8;
 
         // 1. O(1) partial unpinned slab of the exact same size class.
@@ -903,12 +923,11 @@ impl SlabShard {
             });
         }
 
-        // 3. Claim a new 128 KiB slab from MemoryArbitrator if under `shard_cap`.
+        // 3. Install caller-claimed 128 KiB slab (or ask caller to claim outside shard lock) if
+        //    under `shard_cap`.
         let slab_sz = self.slab_bytes_u64();
-        let mut tried_claim = false;
         if self.resident_bytes().saturating_add(slab_sz) <= shard_cap {
-            tried_claim = true;
-            if let Ok(raw) = self.arb.try_claim_cache_slab() {
+            if let Some(raw) = fresh_slab.take() {
                 let mut cs = ClassedSlab::new(raw, class);
                 let slot_idx = cs
                     .write_slot(entry_id, payload)
@@ -920,6 +939,9 @@ impl SlabShard {
                     slot_idx,
                     len: payload.len() as u32,
                 });
+            }
+            if !claim_failed {
+                return Err(AllocClassedErr::NeedFreshSlab);
             }
         }
 
@@ -976,20 +998,23 @@ impl SlabShard {
             if is_large {
                 self.retire_entry(id, drops);
                 counters.evictions.fetch_add(1, Ordering::Relaxed);
-                if self.resident_bytes().saturating_add(slab_sz) <= shard_cap
-                    && let Ok(raw) = self.arb.try_claim_cache_slab()
-                {
-                    let mut cs = ClassedSlab::new(raw, class);
-                    let slot_idx = cs
-                        .write_slot(entry_id, payload)
-                        .expect("fresh slab must have a free slot");
-                    let idx = self.insert_new_slab(cs);
-                    return Ok(SlotLoc::Classed {
-                        slab_idx: idx,
-                        class: class_u8,
-                        slot_idx,
-                        len: payload.len() as u32,
-                    });
+                if self.resident_bytes().saturating_add(slab_sz) <= shard_cap {
+                    if let Some(raw) = fresh_slab.take() {
+                        let mut cs = ClassedSlab::new(raw, class);
+                        let slot_idx = cs
+                            .write_slot(entry_id, payload)
+                            .expect("fresh slab must have a free slot");
+                        let idx = self.insert_new_slab(cs);
+                        return Ok(SlotLoc::Classed {
+                            slab_idx: idx,
+                            class: class_u8,
+                            slot_idx,
+                            len: payload.len() as u32,
+                        });
+                    }
+                    if !claim_failed {
+                        return Err(AllocClassedErr::NeedFreshSlab);
+                    }
                 }
             }
         }
@@ -1013,32 +1038,33 @@ impl SlabShard {
             });
         }
 
-        // 6. Last resort: shrink large objects / other slabs and claim a fresh slab ONLY if
-        //    `resident_bytes + slab_sz <= shard_cap` and we either haven't tried claiming yet
-        //    or actually reclaimed bytes above.
+        // 6. Last resort: shrink large objects / other slabs and install or request a fresh slab
+        //    strictly within `shard_cap`.
         if slab_sz > shard_cap {
-            return Err(SlabInsertSkip::TooLargeForShard);
+            return Err(AllocClassedErr::Skip(SlabInsertSkip::TooLargeForShard));
         }
         let before_shrink = self.resident_bytes();
         self.shrink_to_target(shard_cap - slab_sz, counters, drops);
-        if (!tried_claim || self.resident_bytes() < before_shrink)
-            && self.resident_bytes().saturating_add(slab_sz) <= shard_cap
-            && let Ok(raw) = self.arb.try_claim_cache_slab()
-        {
-            let mut cs = ClassedSlab::new(raw, class);
-            let slot_idx = cs
-                .write_slot(entry_id, payload)
-                .expect("fresh slab must have a free slot");
-            let idx = self.insert_new_slab(cs);
-            return Ok(SlotLoc::Classed {
-                slab_idx: idx,
-                class: class_u8,
-                slot_idx,
-                len: payload.len() as u32,
-            });
+        if self.resident_bytes().saturating_add(slab_sz) <= shard_cap {
+            if let Some(raw) = fresh_slab.take() {
+                let mut cs = ClassedSlab::new(raw, class);
+                let slot_idx = cs
+                    .write_slot(entry_id, payload)
+                    .expect("fresh slab must have a free slot");
+                let idx = self.insert_new_slab(cs);
+                return Ok(SlotLoc::Classed {
+                    slab_idx: idx,
+                    class: class_u8,
+                    slot_idx,
+                    len: payload.len() as u32,
+                });
+            }
+            if !claim_failed || self.resident_bytes() < before_shrink {
+                return Err(AllocClassedErr::NeedFreshSlab);
+            }
         }
 
-        Err(SlabInsertSkip::BudgetFull)
+        Err(AllocClassedErr::Skip(SlabInsertSkip::BudgetFull))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1048,16 +1074,18 @@ impl SlabShard {
         tag: SlabEntryTag,
         payload: &[u8],
         large_payload: &mut Option<Arc<[u8]>>,
+        fresh_slab: &mut Option<Slab>,
+        claim_failed: bool,
         shard_cap: u64,
         counters: &ShardCounters,
         drops: &mut DeferredDrops,
-    ) -> Result<(), SlabInsertSkip> {
+    ) -> ShardInsertOutcome {
         if payload.is_empty() {
-            return Err(SlabInsertSkip::EmptyPayload);
+            return ShardInsertOutcome::Skip(SlabInsertSkip::EmptyPayload);
         }
         let needed = payload.len() as u64;
         if needed > shard_cap {
-            return Err(SlabInsertSkip::TooLargeForShard);
+            return ShardInsertOutcome::Skip(SlabInsertSkip::TooLargeForShard);
         }
         // Pre-reserve metadata collections fallibly (including free-list headroom for evicting up
         // to one full 1 KiB-class slab = 128 entries) so OS / CountingAlloc OOM during insert
@@ -1069,7 +1097,7 @@ impl SlabShard {
             || self.index.try_reserve(1).is_err()
         {
             let _ = self.sync_meta_charge();
-            return Err(SlabInsertSkip::MetadataFull);
+            return ShardInsertOutcome::Skip(SlabInsertSkip::MetadataFull);
         }
 
         if let Some(&old_id) = self.index.get(&key) {
@@ -1082,18 +1110,31 @@ impl SlabShard {
 
         let id = self.alloc_entry_id();
         let loc = if let Some(class) = size_class_for(payload.len(), self.max_inline_bytes) {
-            match self.try_alloc_classed(id, class, payload, shard_cap, counters, drops) {
+            match self.try_alloc_classed(
+                id,
+                class,
+                payload,
+                fresh_slab,
+                claim_failed,
+                shard_cap,
+                counters,
+                drops,
+            ) {
                 Ok(loc) => loc,
-                Err(e) => {
+                Err(AllocClassedErr::NeedFreshSlab) => {
                     self.free_entries.push(id.0);
-                    return Err(e);
+                    return ShardInsertOutcome::NeedFreshSlab;
+                }
+                Err(AllocClassedErr::Skip(e)) => {
+                    self.free_entries.push(id.0);
+                    return ShardInsertOutcome::Skip(e);
                 }
             }
         } else {
             let large_cap = Self::large_tier_cap(shard_cap, self.slab_bytes_u64());
             if needed > large_cap {
                 self.free_entries.push(id.0);
-                return Err(SlabInsertSkip::TooLargeForShard);
+                return ShardInsertOutcome::Skip(SlabInsertSkip::TooLargeForShard);
             }
             if self.large_bytes.saturating_add(needed) > large_cap {
                 self.evict_coldest_large(large_cap - needed, counters, drops);
@@ -1106,7 +1147,7 @@ impl SlabShard {
                 || self.resident_bytes().saturating_add(needed) > shard_cap
             {
                 self.free_entries.push(id.0);
-                return Err(SlabInsertSkip::BudgetFull);
+                return ShardInsertOutcome::Skip(SlabInsertSkip::BudgetFull);
             }
             if self.arb.try_claim_cache_large(needed).is_err() {
                 // Evict more local slabs if possible; caller will flush `drops` and retry once
@@ -1114,7 +1155,7 @@ impl SlabShard {
                 self.shrink_to_target(target, counters, drops);
                 if self.arb.try_claim_cache_large(needed).is_err() {
                     self.free_entries.push(id.0);
-                    return Err(SlabInsertSkip::BudgetFull);
+                    return ShardInsertOutcome::Skip(SlabInsertSkip::BudgetFull);
                 }
             }
             self.large_bytes += needed;
@@ -1142,11 +1183,11 @@ impl SlabShard {
         if self.sync_meta_charge().is_err() {
             self.retire_entry(id, drops);
             let _ = self.sync_meta_charge();
-            return Err(SlabInsertSkip::MetadataFull);
+            return ShardInsertOutcome::Skip(SlabInsertSkip::MetadataFull);
         }
 
         counters.inserts.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        ShardInsertOutcome::Ok
     }
 
     pub(super) fn get_with<R>(

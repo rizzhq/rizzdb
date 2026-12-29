@@ -73,7 +73,6 @@ jobs:
         with:
           workspaces: |
             .
-            experimental
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: cargo-nextest, mold
@@ -87,7 +86,6 @@ jobs:
       - run: cargo xtask count-lines
       - run: cargo xtask health --check
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-      - run: cargo check --manifest-path experimental/Cargo.toml --all-targets
       # Release type-check catches `#[cfg(debug_assertions)]` drift before downstream `Deploy demo`.
       - run: RUSTFLAGS="-D warnings" cargo check --release -p rizzdb-demo-shop --bin rizzdb-demo-shop
       - run: scripts/records.py check

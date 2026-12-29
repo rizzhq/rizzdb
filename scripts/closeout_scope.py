@@ -30,8 +30,8 @@ FULL_FALLBACK_FILES: frozenset[str] = frozenset(
 )
 FULL_FALLBACK_PREFIXES: tuple[str, ...] = (".cargo/",)
 
-# Workspace crates consumed via path dependencies by `experimental/Cargo.toml`.
-EXPERIMENTAL_WORKSPACE_DEPS: frozenset[str] = frozenset({"rizzdb-core", "rizzdb-log", "rizzdb-lsm"})
+# Workspace crates consumed via path dependencies by `experimental/Cargo.toml` (empty when absent).
+EXPERIMENTAL_WORKSPACE_DEPS: frozenset[str] = frozenset()
 
 # Cross-directory test inputs outside a crate's package directory (`include_str!`, fixtures, #[path]).
 TEST_ONLY_FILE_CRATES: Mapping[str, tuple[str, ...]] = {
