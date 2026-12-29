@@ -96,12 +96,17 @@ impl PortalChannel {
     #[allow(clippy::disallowed_methods)] // wall-clock deadline check at network boundary
     fn pull_next(
         &self,
-        portal_cancel: &AtomicBool,
+        portal_slot: &crate::CancelSlot,
         conn_cancel: &AtomicBool,
         shutdown: &AtomicBool,
         deadline: Option<Instant>,
     ) -> Result<ProducerItem> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if portal_slot.is_set() {
+            return Err(Error::QueryCancelled {
+                reason: portal_slot.reason().message().to_owned(),
+            });
+        }
         if let Some(item) = guard.item.take() {
             return Ok(item);
         }
@@ -111,6 +116,11 @@ impl PortalChannel {
         guard.demand = true;
         self.cvar.notify_all();
         loop {
+            if portal_slot.is_set() {
+                return Err(Error::QueryCancelled {
+                    reason: portal_slot.reason().message().to_owned(),
+                });
+            }
             if let Some(item) = guard.item.take() {
                 return Ok(item);
             }
@@ -118,7 +128,7 @@ impl PortalChannel {
                 return Ok(ProducerItem::Done);
             }
             if shutdown.load(Ordering::Acquire) {
-                portal_cancel.store(true, Ordering::Release);
+                portal_slot.flag().store(true, Ordering::Release);
                 guard.closed = true;
                 self.cvar.notify_all();
                 return Err(Error::QueryCancelled {
@@ -126,7 +136,7 @@ impl PortalChannel {
                 });
             }
             if conn_cancel.load(Ordering::Acquire) {
-                portal_cancel.store(true, Ordering::Release);
+                portal_slot.flag().store(true, Ordering::Release);
                 guard.closed = true;
                 self.cvar.notify_all();
                 return Err(Error::QueryCancelled {
@@ -136,7 +146,7 @@ impl PortalChannel {
             let wait_for = if let Some(dl) = deadline {
                 let now = Instant::now();
                 if now >= dl {
-                    portal_cancel.store(true, Ordering::Release);
+                    portal_slot.flag().store(true, Ordering::Release);
                     guard.closed = true;
                     self.cvar.notify_all();
                     return Err(Error::QueryCancelled {
@@ -166,7 +176,7 @@ impl PortalChannel {
 /// Demand-driven streaming state for a suspended `PORTAL_ONE_SELECT` portal (`ADR-0112`).
 pub(super) struct StreamingPortal {
     channel: Arc<PortalChannel>,
-    portal_cancel: Arc<AtomicBool>,
+    portal_slot: crate::CancelSlot,
     join: Option<std::thread::JoinHandle<()>>,
     global_counter: Arc<AtomicUsize>,
     formats: Vec<i16>,
@@ -189,6 +199,8 @@ impl StreamingPortal {
         search_path: Vec<String>,
         seq_state: Arc<Mutex<rizzdb_query::SessionSeqState>>,
         conn_cancel: &AtomicBool,
+        pressure: Arc<crate::MemoryPressureController>,
+        pid: u32,
         shutdown: &AtomicBool,
         deadline: Option<Instant>,
         disconnect_check: Option<rizzdb_query::DisconnectCheck>,
@@ -205,11 +217,11 @@ impl StreamingPortal {
         }
 
         let channel = Arc::new(PortalChannel::new());
-        let portal_cancel = Arc::new(AtomicBool::new(false));
+        let ch_hook = Arc::clone(&channel);
+        let portal_slot = crate::CancelSlot::with_on_cancel(Arc::new(move || ch_hook.close()));
         let ch_bg = Arc::clone(&channel);
-        let cancel_bg = Arc::clone(&portal_cancel);
+        let slot_bg = portal_slot.clone();
         let pool_bg = query_pool.clone();
-        let alloc_scope = rizzdb_core::QueryAllocScope::current();
 
         let builder = std::thread::Builder::new().name("rizzdb-portal".to_owned());
         #[cfg(debug_assertions)]
@@ -217,14 +229,14 @@ impl StreamingPortal {
 
         let join = match builder.spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _alloc_guard = alloc_scope.map(rizzdb_core::QueryAllocScope::enter);
                 let stmt = rizzdb_query::Statement::new()
                     .metered(pool_bg.as_ref())
-                    .with_cancel_flag(Arc::clone(&cancel_bg))
+                    .with_cancel_flag(Arc::clone(slot_bg.flag()))
                     .with_disconnect_check(disconnect_check)
                     .with_search_path(search_path)
                     .with_seq_state(seq_state)
                     .into_arc();
+                let _active_query = pressure.enter_query(pid, slot_bg, Arc::clone(&stmt), 0);
                 stmt.run(&owned_ro, || {
                     prepared.stream_query(&owned_ro, &params, |item| match item {
                         StreamItem::Columns(cols) => {
@@ -253,7 +265,7 @@ impl StreamingPortal {
 
         let mut portal = Self {
             channel,
-            portal_cancel,
+            portal_slot,
             join: Some(join),
             global_counter,
             formats: Vec::new(),
@@ -268,7 +280,7 @@ impl StreamingPortal {
         // validated before emitting any `DataRow`.
         match portal
             .channel
-            .pull_next(&portal.portal_cancel, conn_cancel, shutdown, deadline)?
+            .pull_next(&portal.portal_slot, conn_cancel, shutdown, deadline)?
         {
             ProducerItem::Columns(cols) => {
                 check_described_shape(described, &cols)?;
@@ -311,16 +323,43 @@ impl StreamingPortal {
         deadline: Option<Instant>,
         row_scratch: &mut Vec<u8>,
     ) -> Result<bool> {
+        if self.portal_slot.is_set() {
+            self.current_batch = None;
+            self.batch_mem = None;
+            self.suspended_mem = None;
+            self.finished = true;
+            return Err(Error::QueryCancelled {
+                reason: self.portal_slot.reason().message().to_owned(),
+            });
+        }
         let mut guarded = CancelFlagGuard::new(stream, Arc::clone(conn_cancel), deadline);
         let stream: &mut ClientStream = &mut guarded;
         let mut emitted = 0usize;
 
         while emitted < max_rows {
+            if self.portal_slot.is_set() {
+                self.current_batch = None;
+                self.batch_mem = None;
+                self.suspended_mem = None;
+                self.finished = true;
+                return Err(Error::QueryCancelled {
+                    reason: self.portal_slot.reason().message().to_owned(),
+                });
+            }
             if let Some(batch) = &self.current_batch {
                 let remaining = batch.len().saturating_sub(self.batch_row_idx);
                 if remaining > 0 {
                     let take = (max_rows - emitted).min(remaining);
                     for (i, row) in batch.rows().skip(self.batch_row_idx).take(take).enumerate() {
+                        if self.portal_slot.is_set() {
+                            self.current_batch = None;
+                            self.batch_mem = None;
+                            self.suspended_mem = None;
+                            self.finished = true;
+                            return Err(Error::QueryCancelled {
+                                reason: self.portal_slot.reason().message().to_owned(),
+                            });
+                        }
                         check_frame_cancel_or_timeout(conn_cancel, deadline, emitted + i)?;
                         write_row_view(stream, row, &self.formats, row_scratch)
                             .map_err(|e| crate::io_err("pgwire_write", e))?;
@@ -350,7 +389,7 @@ impl StreamingPortal {
 
             match self
                 .channel
-                .pull_next(&self.portal_cancel, conn_cancel, shutdown, deadline)?
+                .pull_next(&self.portal_slot, conn_cancel, shutdown, deadline)?
             {
                 ProducerItem::Batch(batch) => {
                     if batch.is_empty() {
@@ -411,7 +450,7 @@ impl StreamingPortal {
 
 impl Drop for StreamingPortal {
     fn drop(&mut self) {
-        self.portal_cancel.store(true, Ordering::Release);
+        self.portal_slot.flag().store(true, Ordering::Release);
         self.channel.close();
         if let Some(join) = self.join.take() {
             let _ = join.join();

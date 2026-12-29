@@ -31,8 +31,8 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 | `--shutdown-drain-secs <n>` | `30` | Maximum grace period to drain active transactions on `SIGTERM`/`SIGINT`. |
 | `--memory-budget-mb <n>` | *(`60%` of effective RAM)* | Engine memory budget in MiB (auto-sized from cgroup/host RAM when omitted; falls back to `256` MiB if unreadable). |
 | `--query-memory-limit-mb <n>` | *(`12.5%` of budget)* | Shared memory cap across active query operators (defaults to the engine query memory share). |
-| `--soft-memory-limit-mb <n>` | *(`80%` of effective RAM)* | Soft process heap ceiling in MiB that triggers cache eviction and rejects new allocations before OS OOM (auto-sized when both `--memory-budget-mb` and `--soft-memory-limit-*` are omitted). |
-| `--soft-memory-limit-bytes <n>` | *(auto-sized)* | Soft process heap ceiling in bytes (alternative to `--soft-memory-limit-mb`). |
+| `--soft-memory-limit-mb <n>` | *(`80%` of effective RAM)* | Soft process memory ceiling in MiB driving the background memory-pressure watchdog (cache eviction at `80%`, admission rejection at `90%`, heaviest-query cancellation with `53200` at `100%`; auto-sized when both `--memory-budget-mb` and `--soft-memory-limit-*` are omitted). |
+| `--soft-memory-limit-bytes <n>` | *(auto-sized)* | Soft process memory ceiling in bytes (alternative to `--soft-memory-limit-mb`). |
 | `--workers <n>` | *(`1..=4` by CPU quota)* | Background maintenance worker threads (`0..=64`; auto-sized from cgroup/host CPU limit when omitted). |
 | `--write-set-spill-bytes <n>` | *(default)* | Per-transaction write-buffer spill threshold in bytes. |
 | `--metrics-listen <addr>` | *(disabled)* | HTTP bind address for `/healthz`, `/readyz`, `/metrics`, and `/metrics.json`. |
@@ -63,8 +63,11 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 - **Connections & sessions:** active/total connections, auth failures, statement/idle timeouts.
 - **Transactions & MVCC:** commits, rollbacks, conflicts, active snapshots, GC horizon lag.
 - **Storage & durability:** WAL bytes/syncs, memtable flushes, LSM compactions, cache hit/miss,
-  memory pool utilization, and live heap drift (`rizzdb_memory_process_allocated_bytes`,
-  `rizzdb_memory_untracked_bytes`, `rizzdb_memory_soft_limit_bytes`).
+  memory pool utilization, live heap drift (`rizzdb_memory_process_allocated_bytes`,
+  `rizzdb_memory_untracked_bytes`, `rizzdb_memory_soft_limit_bytes`), and memory-pressure watchdog
+  state (`rizzdb_memory_working_set_bytes`, `rizzdb_memory_pressure_level`,
+  `rizzdb_memory_pressure_evictions_total`, `rizzdb_memory_pressure_rejections_total`,
+  `rizzdb_memory_pressure_cancellations_total`).
 - **Process & container runtime:** standard Prometheus `process_*` metrics (`process_start_time_seconds`,
   `process_cpu_seconds_total`, `process_cpu_user_seconds_total`, `process_cpu_system_seconds_total`,
   `process_resident_memory_bytes`, `process_resident_memory_peak_bytes`, `process_open_fds`,

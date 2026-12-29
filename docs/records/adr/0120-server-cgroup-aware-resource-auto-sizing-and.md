@@ -3,7 +3,7 @@ id: ADR-0120
 title: "Server cgroup-aware resource auto-sizing and Prometheus process/storage metrics"
 status: accepted
 created: 2026-12-28
-issues: [IS-f5ne]
+issues: [IS-f5ne, IS-gs4r]
 ---
 
 # ADR-0120 — Server cgroup-aware resource auto-sizing and Prometheus process/storage metrics
@@ -70,4 +70,44 @@ dependencies, and keep `/metrics` stateless so multiple scrapers never interfere
 - `refs/tikv/components/tikv_util/src/sys/disk.rs`
 - `refs/duckdb/src/common/cgroups.cpp`
 - `refs/clickhouse/base/base/cgroupsv2.cpp`
+
+## Amendments
+
+### 2026-12-29, IS-gs4r
+
+Extends `rizzdb-server` runtime telemetry and `soft_memory_limit_bytes` with a proactive
+background memory-pressure watchdog (`crates/rizzdb-server/src/pressure.rs`) and non-reclaimable
+working-set measurement (`crates/rizzdb-server/src/system.rs`):
+
+1. **Non-reclaimable working-set formula** (matching `refs/clickhouse/src/Common/MemoryWorker.cpp`
+   and Kubernetes cAdvisor; never raw `memory.current` or raw `VmRSS` that conflate reclaimable
+   kernel page cache):
+   - cgroup v2 (only when `MemorySource::Cgroup`): `memory.current - inactive_file` from
+     `memory.stat` (fallback: `anon + (kernel - slab_reclaimable)` when `memory.current` or
+     `inactive_file` is absent).
+   - cgroup v1 (only when `MemorySource::Cgroup`): `memory.usage_in_bytes - total_inactive_file`
+     (or `inactive_file`, fallback `total_rss`/`rss`).
+   - Non-cgroup Linux hosts (including systemd user slices without a container limit): `RssAnon`
+     from `/proc/self/status`.
+2. **Three-tier hysteresis + cooldown degradation** over
+   `effective_pressure = max(live_allocated_bytes, os_working_set_bytes)` anchored to
+   `soft_limit_bytes` (auto-wired from `soft_memory_limit_bytes`, with 5% downward hysteresis on
+   every boundary to prevent flapping):
+   - **Soft** (`>= 80%` enter / `< 75%` exit): `MemoryManager::reclaim()` +
+     `MemoryArbitrator::trim_free_list()` rate-limited by `evict_cooldown` (default 100 ms).
+   - **High** (`>= 90%` enter / `< 85%` exit): reject newly admitted non-control queries with
+     SQLSTATE `53200` while letting `COMMIT`, `ROLLBACK`, `ROLLBACK TO SAVEPOINT`,
+     `RELEASE SAVEPOINT`, `DEALLOCATE`, `DISCARD`, and `CLOSE ALL` proceed so sessions can release
+     locks and memory.
+   - **Critical** (`>= 100%` enter / `< 95%` exit): cancel the single heaviest active query whose
+     live attribution (`max(Statement::charged, QueryAllocStats::live_bytes)`) is at least
+     `min_cancel_bytes` (default `clamp(soft_limit / 16, 64 KiB, 1 MiB)`) with typed
+     `CancelReason::MemoryPressure` (SQLSTATE `53200`, distinguishing it from `CancelRequest` /
+     `statement_timeout` `57014`), rate-limited by `cancel_cooldown` (default 250 ms) so one victim
+     unwinds before another is selected and retained glibc arenas over idle/tiny queries cannot
+     cause a cancellation death spiral.
+3. **Prometheus `/metrics` & `/metrics.json` exports:** `rizzdb_memory_working_set_bytes`,
+   `rizzdb_memory_pressure_level` (`0=normal..3=critical`),
+   `rizzdb_memory_pressure_evictions_total`, `rizzdb_memory_pressure_rejections_total`, and
+   `rizzdb_memory_pressure_cancellations_total`.
 

@@ -12,7 +12,7 @@ use rizzdb_query::{
 };
 use rizzdb_txn::{Engine, Session};
 
-use crate::{SessionMemoryPool, SessionReservation};
+use crate::{CancelSlot, MemoryPressureController, SessionMemoryPool, SessionReservation};
 
 pub(super) const MAX_STATEMENTS_PER_CONN: usize = 256;
 /// Maximum estimated memory retained by cached prepared statements per connection (4 MiB).
@@ -53,6 +53,21 @@ impl ControlCommand {
         matches!(
             self,
             Self::Commit | Self::Rollback | Self::RollbackToSavepoint(_)
+        )
+    }
+
+    /// Returns `true` for session cleanup / transaction-ending control commands that MUST still
+    /// be admitted under High/Critical memory pressure so sessions can release locks and memory.
+    pub(super) fn bypasses_memory_pressure(&self) -> bool {
+        matches!(
+            self,
+            Self::Commit
+                | Self::Rollback
+                | Self::RollbackToSavepoint(_)
+                | Self::ReleaseSavepoint(_)
+                | Self::Deallocate(_)
+                | Self::Discard(_)
+                | Self::CloseAll
         )
     }
 }
@@ -186,10 +201,12 @@ pub(super) struct StoredPortal {
 }
 
 pub(super) struct SessionState {
+    pub(super) pid: u32,
     pub(super) session: Session,
     pub(super) engine: Arc<Engine>,
     pub(super) query_pool: Option<Arc<QueryMemoryPool>>,
     pub(super) session_pool: Arc<SessionMemoryPool>,
+    pub(super) pressure: Arc<MemoryPressureController>,
     pub(super) sql: SqlSession,
     pub(super) statements: FxMap<String, StoredStatement>,
     pub(super) statements_bytes: usize,
@@ -198,8 +215,10 @@ pub(super) struct SessionState {
     pub(super) row_scratch: Vec<u8>,
     /// Inside an Extended Query pipeline: ignore messages until `Sync` after an error.
     pub(super) skip_until_sync: bool,
-    /// Per-connection cancellation flag set by PostgreSQL `CancelRequest`.
+    /// Per-connection cancellation flag set by PostgreSQL `CancelRequest` or watchdog.
     pub(super) cancel_flag: Arc<AtomicBool>,
+    /// Typed cancellation slot pairing `cancel_flag` with [`crate::CancelReason`].
+    pub(super) cancel_slot: CancelSlot,
     /// Server shutdown flag.
     pub(super) shutdown: Arc<AtomicBool>,
     /// Server-enforced cooperative statement timeout ceiling (`ServerConfig::statement_timeout`).
@@ -282,7 +301,11 @@ impl SessionState {
             return Ok(());
         }
         let cancelled = self.cancel_flag.swap(false, Ordering::AcqRel);
-        self.sql.finish_implicit(cancelled)
+        let res = self.sql.finish_implicit(cancelled);
+        if res.is_ok() {
+            self.cancel_slot.reset();
+        }
+        res
     }
 
     pub(super) fn current_catalog_version(&self) -> CatalogVersion {

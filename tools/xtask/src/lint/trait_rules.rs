@@ -227,6 +227,10 @@ pub(super) const DISALLOWED_ALLOW_FILES: &[(&str, &str)] = &[
         "server socket/timeout boundary",
     ),
     (
+        "crates/rizzdb-server/src/pressure.rs",
+        "server background memory-pressure watchdog thread and wall-clock cooldown boundary",
+    ),
+    (
         "crates/rizzdb-server/src/protocol/control.rs",
         "server backup-root canonicalization boundary",
     ),

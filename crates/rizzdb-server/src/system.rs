@@ -263,6 +263,73 @@ impl SystemTelemetry {
         }
     }
 
+    /// Reads process-scoped non-reclaimable working-set memory (`RssAnon` from `/proc/self/status`).
+    #[allow(clippy::disallowed_methods)] // OS working-set probe outside deterministic core (ADR-0011)
+    #[must_use]
+    pub fn process_working_set_bytes(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            read_linux_proc_status().and_then(|st| st.rss_anon_bytes)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Reads cgroup-scoped non-reclaimable working-set memory when `MemorySource::Cgroup`:
+    /// - cgroup v2: `memory.current - inactive_file` (fallback `anon + (kernel - slab_reclaimable)`)
+    /// - cgroup v1: `memory.usage_in_bytes - total_inactive_file` (fallback `total_rss`/`rss`)
+    #[allow(clippy::disallowed_methods)] // OS working-set probe outside deterministic core (ADR-0011)
+    #[must_use]
+    pub fn cgroup_working_set_bytes(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.limits.memory_source == MemorySource::Cgroup {
+                read_linux_cgroup_working_set(
+                    self.limits.cgroup_v2_dir.as_deref(),
+                    self.limits.cgroup_v1_mem_dir.as_deref(),
+                )
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Reads non-reclaimable OS/cgroup working-set memory in bytes without running slow
+    /// directory scans (`ADR-0120`), preferring cgroup working set when `MemorySource::Cgroup` and
+    /// falling back to process-scoped `RssAnon`.
+    #[must_use]
+    pub fn working_set_bytes(&self) -> Option<u64> {
+        self.cgroup_working_set_bytes()
+            .or_else(|| self.process_working_set_bytes())
+    }
+
+    /// Computes effective OS working-set bytes normalized against `soft_limit_bytes` (`ADR-0120`).
+    ///
+    /// In a dedicated container (where `soft_limit_bytes >= 80%` of the cgroup ceiling, including
+    /// default auto-sizing), cgroup working set maps 1:1. When a server runs with a smaller
+    /// explicit `--soft-memory-limit-*` inside a much larger shared container/VM cgroup, process
+    /// `RssAnon` enforces the per-process soft limit while cgroup working set is scaled against
+    /// `80%` of the container ceiling so unrelated sibling processes cannot falsely wedge this
+    /// server yet genuine container-wide OOM pressure still triggers protection.
+    #[must_use]
+    pub fn effective_working_set_bytes(&self, soft_limit_bytes: u64) -> Option<u64> {
+        let proc_ws = self.process_working_set_bytes();
+        let cgroup_ws = self.cgroup_working_set_bytes();
+        normalize_working_set_bytes(
+            proc_ws,
+            cgroup_ws,
+            self.limits.memory_source,
+            self.limits.effective_memory_bytes,
+            soft_limit_bytes,
+        )
+    }
+
     /// Collects current process & runtime metrics along with cached slow counters (`open_fds`,
     /// `data_dir` disk/storage breakdown).
     #[allow(clippy::disallowed_methods)] // OS metrics sampling outside deterministic core (ADR-0011)
@@ -752,6 +819,7 @@ fn parse_proc_kb(s: &str) -> Option<u64> {
 #[derive(Default)]
 struct LinuxProcStatus {
     rss_bytes: Option<u64>,
+    rss_anon_bytes: Option<u64>,
     hwm_bytes: Option<u64>,
     threads: Option<u64>,
 }
@@ -769,6 +837,8 @@ fn parse_proc_status(text: &str) -> LinuxProcStatus {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
             out.rss_bytes = parse_proc_kb(rest);
+        } else if let Some(rest) = line.strip_prefix("RssAnon:") {
+            out.rss_anon_bytes = parse_proc_kb(rest);
         } else if let Some(rest) = line.strip_prefix("VmHWM:") {
             out.hwm_bytes = parse_proc_kb(rest);
         } else if let Some(rest) = line.strip_prefix("Threads:") {
@@ -891,6 +961,114 @@ fn read_linux_cgroup_memory_usage(
         return (cur, peak);
     }
     (None, None)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_stat_key(stat_text: &str, key: &str) -> Option<u64> {
+    for line in stat_text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some(key) {
+            return parts.next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Combines process-scoped `RssAnon` (`proc_ws`) with cgroup-scoped working set (`cgroup_ws`),
+/// scaling cgroup pressure against `max(soft_limit_bytes, 80% * cgroup_limit)` so dedicated
+/// containers map 1:1 while servers given a smaller explicit `--soft-memory-limit-*` inside a
+/// larger shared container/VM cgroup are not falsely wedged by sibling processes yet still shed
+/// load before a genuine container-wide OOM (`ADR-0120`).
+fn normalize_working_set_bytes(
+    proc_ws: Option<u64>,
+    cgroup_ws: Option<u64>,
+    source: MemorySource,
+    cgroup_limit: Option<u64>,
+    soft_limit_bytes: u64,
+) -> Option<u64> {
+    let scaled_cgroup = match (source, cgroup_ws) {
+        (MemorySource::Cgroup, Some(cg)) => {
+            if let Some(limit) = cgroup_limit
+                && limit > 0
+                && soft_limit_bytes > 0
+            {
+                let cgroup_soft = ((limit as u128 * 80) / 100).max(soft_limit_bytes as u128);
+                Some(((cg as u128 * soft_limit_bytes as u128) / cgroup_soft) as u64)
+            } else {
+                Some(cg)
+            }
+        }
+        _ => None,
+    };
+    match (proc_ws, scaled_cgroup) {
+        (Some(p), Some(c)) => Some(p.max(c)),
+        (Some(p), None) => Some(p),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+/// Computes non-reclaimable cgroup v2 working-set bytes (`ADR-0120`):
+/// prefers `memory.current - inactive_file`, falling back to
+/// `anon + (kernel - slab_reclaimable)` if `memory.current` or `inactive_file` is absent
+/// (`kernel` already includes socket buffers on Linux 5.18+).
+/// Never returns raw `memory.current` conflated with reclaimable page cache.
+#[cfg(any(target_os = "linux", test))]
+fn compute_cgroup_v2_working_set(current: Option<u64>, stat_text: &str) -> Option<u64> {
+    if let (Some(cur), Some(inactive_file)) =
+        (current, parse_cgroup_stat_key(stat_text, "inactive_file"))
+    {
+        return Some(cur.saturating_sub(inactive_file));
+    }
+    let anon = parse_cgroup_stat_key(stat_text, "anon")?;
+    let kernel = parse_cgroup_stat_key(stat_text, "kernel").unwrap_or(0);
+    let slab_reclaimable = parse_cgroup_stat_key(stat_text, "slab_reclaimable").unwrap_or(0);
+    Some(anon.saturating_add(kernel.saturating_sub(slab_reclaimable)))
+}
+
+/// Computes non-reclaimable cgroup v1 working-set bytes (`ADR-0120`):
+/// prefers `memory.usage_in_bytes - total_inactive_file` (or `inactive_file`), falling back to
+/// `total_rss`/`rss` if `inactive_file` keys are absent. Never returns raw `memory.usage_in_bytes`.
+#[cfg(any(target_os = "linux", test))]
+fn compute_cgroup_v1_working_set(usage: Option<u64>, stat_text: &str) -> Option<u64> {
+    if let Some(cur) = usage
+        && let Some(inactive) = parse_cgroup_stat_key(stat_text, "total_inactive_file")
+            .or_else(|| parse_cgroup_stat_key(stat_text, "inactive_file"))
+    {
+        return Some(cur.saturating_sub(inactive));
+    }
+    parse_cgroup_stat_key(stat_text, "total_rss")
+        .or_else(|| parse_cgroup_stat_key(stat_text, "rss"))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // OS cgroup working-set probe outside deterministic core (ADR-0011)
+fn read_cgroup_v2_dir_working_set(dir: &Path) -> Option<u64> {
+    let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
+    let cur = read_cgroup_u64(&dir.join("memory.current"));
+    compute_cgroup_v2_working_set(cur, &stat)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // OS cgroup working-set probe outside deterministic core (ADR-0011)
+fn read_cgroup_v1_dir_working_set(dir: &Path) -> Option<u64> {
+    let stat = fs::read_to_string(dir.join("memory.stat")).ok()?;
+    let cur = read_cgroup_u64(&dir.join("memory.usage_in_bytes"));
+    compute_cgroup_v1_working_set(cur, &stat)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)] // OS cgroup working-set probe outside deterministic core (ADR-0011)
+fn read_linux_cgroup_working_set(v2_dir: Option<&Path>, v1_mem_dir: Option<&Path>) -> Option<u64> {
+    if let Some(dir) = v2_dir {
+        return read_cgroup_v2_dir_working_set(dir)
+            .or_else(|| read_cgroup_v2_dir_working_set(Path::new("/sys/fs/cgroup")));
+    }
+    if let Some(dir) = v1_mem_dir {
+        return read_cgroup_v1_dir_working_set(dir)
+            .or_else(|| read_cgroup_v1_dir_working_set(Path::new("/sys/fs/cgroup/memory")));
+    }
+    None
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1287,5 +1465,116 @@ mod tests {
             assert!(snap.disk_total_bytes.unwrap_or(0) > 0);
             assert!(snap.disk_available_bytes.is_some());
         }
+    }
+
+    #[test]
+    fn working_set_parsers_exclude_reclaimable_page_cache() {
+        // 1. cgroup v2: 1 GiB memory.current with 900 MiB reclaimable inactive_file -> 124 MiB working set.
+        let v2_stat = "\
+anon 110000000
+file 960000000
+inactive_file 943718400
+active_file 16281600
+kernel 20000000
+slab_reclaimable 12000000
+sock 1000000
+";
+        let v2_ws = compute_cgroup_v2_working_set(Some(1024 * 1024 * 1024), v2_stat);
+        assert_eq!(
+            v2_ws,
+            Some(1024 * 1024 * 1024 - 943_718_400),
+            "cgroup v2 must subtract inactive_file so page cache never triggers false pressure"
+        );
+        // Without memory.current or inactive_file, falls back to anon + (kernel - slab_reclaimable).
+        assert_eq!(
+            compute_cgroup_v2_working_set(None, v2_stat),
+            Some(110_000_000 + (20_000_000 - 12_000_000))
+        );
+        // Raw memory.current with empty stat never leaks through as working set.
+        assert_eq!(compute_cgroup_v2_working_set(Some(1 << 30), ""), None);
+
+        // 2. cgroup v1: 1 GiB usage_in_bytes with 850 MiB total_inactive_file -> 174 MiB working set.
+        let v1_stat = "\
+cache 900000000
+rss 150000000
+inactive_file 400000000
+total_inactive_file 891289600
+total_rss 155000000
+";
+        let v1_ws = compute_cgroup_v1_working_set(Some(1024 * 1024 * 1024), v1_stat);
+        assert_eq!(
+            v1_ws,
+            Some(1024 * 1024 * 1024 - 891_289_600),
+            "cgroup v1 must prefer total_inactive_file subtraction"
+        );
+        assert_eq!(
+            compute_cgroup_v1_working_set(None, v1_stat),
+            Some(155_000_000)
+        );
+        assert_eq!(compute_cgroup_v1_working_set(Some(1 << 30), ""), None);
+
+        // 3. Non-cgroup /proc/self/status fallback reads RssAnon and ignores RssFile/VmRSS page cache.
+        let status = "\
+Name:\trizzdb-server
+VmHWM:\t  900000 kB
+VmRSS:\t  850000 kB
+RssAnon:\t   65536 kB
+RssFile:\t  784464 kB
+Threads:\t6
+";
+        let parsed = parse_proc_status(status);
+        assert_eq!(parsed.rss_bytes, Some(850_000 * 1024));
+        assert_eq!(parsed.rss_anon_bytes, Some(65_536 * 1024));
+
+        // 4. Dual-ceiling normalization:
+        //    - Dedicated 1 GiB container (auto soft limit = 80% = 819.2 MiB): cgroup working set maps 1:1.
+        let one_gib = 1024u64 << 20;
+        let auto_soft = (one_gib * 80) / 100;
+        assert_eq!(
+            normalize_working_set_bytes(
+                Some(50 << 20),
+                Some(700 << 20),
+                MemorySource::Cgroup,
+                Some(one_gib),
+                auto_soft,
+            ),
+            Some(700 << 20),
+        );
+        //    - Shared 16 GiB container with 512 MiB per-process soft limit: 4 GiB sibling usage
+        //      scales to 4 / 12.8 = 31.25% of 512 MiB (160 MiB), not falsely wedging the server,
+        //      while 12.8 GiB container usage still hits 100% (512 MiB) to protect against OOM.
+        let sixteen_gib = 16u64 << 30;
+        let small_soft = 512u64 << 20;
+        assert_eq!(
+            normalize_working_set_bytes(
+                Some(20 << 20),
+                Some(4u64 << 30),
+                MemorySource::Cgroup,
+                Some(sixteen_gib),
+                small_soft,
+            ),
+            Some(160 << 20),
+        );
+        assert_eq!(
+            normalize_working_set_bytes(
+                Some(20 << 20),
+                Some((sixteen_gib * 80) / 100),
+                MemorySource::Cgroup,
+                Some(sixteen_gib),
+                small_soft,
+            ),
+            Some(small_soft),
+        );
+        //    - Non-cgroup host ignores cgroup working set and uses process RssAnon only.
+        assert_eq!(
+            normalize_working_set_bytes(
+                Some(20 << 20),
+                Some(8u64 << 30),
+                MemorySource::Host,
+                Some(sixteen_gib),
+                small_soft,
+            ),
+            Some(20 << 20),
+        );
     }
 }

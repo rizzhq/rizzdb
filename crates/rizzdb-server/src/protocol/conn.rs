@@ -5,7 +5,7 @@ use rizzdb_core::FxMap;
 use std::io::{self, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use rizzdb_core::Error;
@@ -17,12 +17,16 @@ use crate::wire::{
     write_auth_ok, write_backend_key, write_bind_complete, write_close_complete, write_error,
     write_fatal, write_param_status, write_parse_complete, write_ready,
 };
-use crate::{DEFAULT_AUTH_TIMEOUT, PreAuthGuard, ServerRuntime, ShutdownPhase};
+use crate::{
+    CancelReason, CancelSlot, DEFAULT_AUTH_TIMEOUT, PreAuthGuard, ServerRuntime, ShutdownPhase,
+};
 
 use super::auth::authenticate;
 use super::extended::{handle_bind, handle_close, handle_describe, handle_execute, handle_parse};
 use super::session::{DEFAULT_FRAME_AND_WRITE_TIMEOUT, SessionState};
-use super::simple::{aborted_sqlstate, flush_param_statuses, handle_simple_query};
+use super::simple::{
+    aborted_sqlstate, flush_param_statuses, format_session_error, handle_simple_query,
+};
 
 /// Pre-authentication state handed off from the non-blocking reactor to a connection worker.
 pub(crate) enum PreAuthHandoff {
@@ -225,10 +229,10 @@ pub(crate) fn handle_cancel_request_inline(
     target_key: u32,
 ) {
     if let Ok(map) = runtime.active_cancels.lock()
-        && let Some((expected_key, flag)) = map.get(&target_pid)
+        && let Some((expected_key, slot)) = map.get(&target_pid)
         && constant_time_eq(&expected_key.to_be_bytes(), &target_key.to_be_bytes())
     {
-        flag.store(true, Ordering::Release);
+        slot.trigger(CancelReason::UserRequest);
     }
 }
 
@@ -345,9 +349,10 @@ fn handle_post_startup(
 
     // 3. Startup completion.
     let secret_key = random_cancel_key();
-    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_slot = CancelSlot::new();
+    let cancel_flag = Arc::clone(cancel_slot.flag());
     if let Ok(mut map) = runtime.active_cancels.lock() {
-        map.insert(pid, (secret_key, Arc::clone(&cancel_flag)));
+        map.insert(pid, (secret_key, cancel_slot.clone()));
     }
     struct CancelRegGuard {
         runtime: Arc<ServerRuntime>,
@@ -393,10 +398,12 @@ fn handle_post_startup(
 
     let disconnect_tcp = stream.try_clone_tcp().map(Arc::new);
     let state = SessionState {
+        pid,
         session: runtime.engine.session(),
         engine: Arc::clone(&runtime.engine),
         query_pool: runtime.query_pool.clone(),
         session_pool: Arc::clone(&runtime.session_pool),
+        pressure: Arc::clone(&runtime.pressure),
         sql: SqlSession::new(Arc::downgrade(&runtime.engine), gucs),
         statements: FxMap::new(),
         statements_bytes: 0,
@@ -404,6 +411,7 @@ fn handle_post_startup(
         row_scratch: Vec::with_capacity(256),
         skip_until_sync: false,
         cancel_flag,
+        cancel_slot,
         shutdown: Arc::clone(&runtime.shutdown),
         max_statement_timeout: runtime.statement_timeout,
         frame_timeout,
@@ -618,7 +626,7 @@ fn dispatch_message(
     if state.skip_until_sync {
         if tag == b'S' {
             state.skip_until_sync = false;
-            state.cancel_flag.store(false, Ordering::Release);
+            state.cancel_slot.reset();
             if !state.in_explicit_block() {
                 state.portals.clear();
             }
@@ -644,7 +652,7 @@ fn dispatch_message(
     }
 
     if !state.in_implicit_transaction() {
-        state.cancel_flag.store(false, Ordering::Release);
+        state.cancel_slot.reset();
     }
 
     match tag {
@@ -700,15 +708,16 @@ fn dispatch_message(
         b'H' => stream.flush()?,
         b'S' => match state.finish_implicit_txn() {
             Ok(()) => {
-                state.cancel_flag.store(false, Ordering::Release);
+                state.cancel_slot.reset();
                 flush_param_statuses(stream, state)?;
                 write_ready(stream, state.ready_status())?;
                 stream.flush()?;
             }
             Err(err) => {
                 let code = aborted_sqlstate(state, &err);
-                state.cancel_flag.store(false, Ordering::Release);
-                write_error(stream, code, &err.to_string())?;
+                let msg = format_session_error(state, &err);
+                state.cancel_slot.reset();
+                write_error(stream, code, &msg)?;
                 flush_param_statuses(stream, state)?;
                 write_ready(stream, state.ready_status())?;
                 stream.flush()?;
@@ -744,7 +753,7 @@ fn dispatch_simple_query(
     let raw_sql = body.strip_suffix(b"\0").unwrap_or(body);
     if raw_sql.contains(&0) {
         state.mark_error();
-        state.cancel_flag.store(false, Ordering::Release);
+        state.cancel_slot.reset();
         write_error(
             stream,
             "22021",
@@ -758,14 +767,14 @@ fn dispatch_simple_query(
     match std::str::from_utf8(raw_sql) {
         Ok(sql) => {
             handle_simple_query(stream, state, runtime, sql)?;
-            state.cancel_flag.store(false, Ordering::Release);
+            state.cancel_slot.reset();
             flush_param_statuses(stream, state)?;
             write_ready(stream, state.ready_status())?;
             stream.flush()?;
         }
         Err(e) => {
             state.mark_error();
-            state.cancel_flag.store(false, Ordering::Release);
+            state.cancel_slot.reset();
             write_error(
                 stream,
                 "22021",
@@ -785,9 +794,10 @@ fn send_extended_error(
     err: &Error,
 ) -> io::Result<()> {
     let code = aborted_sqlstate(state, err);
+    let msg = format_session_error(state, err);
     state.mark_error();
     state.skip_until_sync = true;
-    write_error(stream, code, &err.to_string())?;
+    write_error(stream, code, &msg)?;
     flush_param_statuses(stream, state)?;
     stream.flush()
 }

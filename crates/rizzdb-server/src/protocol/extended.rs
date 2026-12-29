@@ -80,45 +80,63 @@ pub(super) fn handle_parse(
         });
     }
 
+    let stripped = strip_leading_sql_comments(trimmed);
+    let parsed_control = if stripped.is_empty() {
+        None
+    } else {
+        parse_control_command(stripped)?
+    };
+    let is_unnamed_bypass = stmt_name.is_empty()
+        && matches!(&parsed_control, Some(cmd) if cmd.bypasses_memory_pressure());
+
     let max_prepared = state.session_pool.max_prepared_bytes_per_conn();
     let per_conn_cap = state.session_pool.per_conn_limit();
-    let base_approx_bytes = stmt_name
-        .len()
-        .saturating_add(trimmed.len().saturating_mul(8))
-        .saturating_add(declared_param_oids.len().saturating_mul(4))
-        .saturating_add(256);
     let old_bytes = state
         .statements
         .get(&stmt_name)
         .map_or(0, |s| s.approx_bytes);
-    let pre_next_bytes = state
-        .statements_bytes
-        .saturating_sub(old_bytes)
-        .saturating_add(base_approx_bytes);
-    if pre_next_bytes > max_prepared {
-        return Err(Error::MemoryBudgetExceeded {
-            used: pre_next_bytes,
-            budget: max_prepared,
-        });
-    }
-    let pre_conn_bytes = state
-        .total_session_bytes()
-        .saturating_sub(old_bytes)
-        .saturating_add(base_approx_bytes);
-    if pre_conn_bytes > per_conn_cap {
-        return Err(Error::MemoryBudgetExceeded {
-            used: pre_conn_bytes,
-            budget: per_conn_cap,
-        });
+    let base_approx_bytes = if is_unnamed_bypass {
+        0
+    } else {
+        stmt_name
+            .len()
+            .saturating_add(trimmed.len().saturating_mul(8))
+            .saturating_add(declared_param_oids.len().saturating_mul(4))
+            .saturating_add(256)
+    };
+    if !is_unnamed_bypass {
+        let pre_next_bytes = state
+            .statements_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(base_approx_bytes);
+        if pre_next_bytes > max_prepared {
+            return Err(Error::MemoryBudgetExceeded {
+                used: pre_next_bytes,
+                budget: max_prepared,
+            });
+        }
+        let pre_conn_bytes = state
+            .total_session_bytes()
+            .saturating_sub(old_bytes)
+            .saturating_add(base_approx_bytes);
+        if pre_conn_bytes > per_conn_cap {
+            return Err(Error::MemoryBudgetExceeded {
+                used: pre_conn_bytes,
+                budget: per_conn_cap,
+            });
+        }
     }
 
     let mut approx_bytes = base_approx_bytes;
-    let stripped = strip_leading_sql_comments(trimmed);
     let kind = if stripped.is_empty() {
         StatementKind::Empty
-    } else if let Some(cmd) = parse_control_command(stripped)? {
+    } else if let Some(cmd) = parsed_control {
+        if !cmd.bypasses_memory_pressure() {
+            state.pressure.admit_query()?;
+        }
         StatementKind::Control(cmd)
     } else {
+        state.pressure.admit_query()?;
         let prepared =
             rizzdb_query::prepare_sql_with(trimmed, &session_statement(state, deadline))?;
         let param_bytes = prepared
@@ -155,7 +173,9 @@ pub(super) fn handle_parse(
         }
     };
 
-    let stmt_mem = if let Some(prev) = state.statements.get_mut(&stmt_name) {
+    let stmt_mem = if is_unnamed_bypass {
+        None
+    } else if let Some(prev) = state.statements.get_mut(&stmt_name) {
         if let Some(mem) = prev.stmt_mem.as_mut() {
             mem.resize(approx_bytes)?;
             prev.stmt_mem.take()
@@ -562,10 +582,15 @@ pub(super) fn handle_bind(
         });
     }
 
-    let expected_params = match &state.statements[&stmt_name].kind {
-        StatementKind::Sql { prepared, .. } => prepared.param_count(),
-        StatementKind::Empty | StatementKind::Control(_) => 0,
-    };
+    let (expected_params, is_bypass_control, is_empty_stmt) =
+        match &state.statements[&stmt_name].kind {
+            StatementKind::Sql { prepared, .. } => (prepared.param_count(), false, false),
+            StatementKind::Control(cmd) => (0, cmd.bypasses_memory_pressure(), false),
+            StatementKind::Empty => (0, false, true),
+        };
+    if !is_bypass_control && !is_empty_stmt {
+        state.pressure.admit_query()?;
+    }
     if num_params != expected_params {
         return Err(Error::InvalidQuery {
             message: format!(
@@ -677,43 +702,50 @@ pub(super) fn handle_bind(
         StatementKind::Sql { result_shape, .. } => result_shape.clone(),
         _ => None,
     };
+    let is_unnamed_bypass_portal = is_bypass_control && portal_name.is_empty();
     let stmt_bytes = stored_stmt.approx_bytes;
-    let params_bytes: usize = params
-        .iter()
-        .map(crate::copy::estimate_value_bytes)
-        .sum::<usize>()
-        .saturating_add(stmt_bytes)
-        .saturating_add(portal_name.len())
-        .saturating_add(stmt_name.len())
-        .saturating_add(result_formats.len() * std::mem::size_of::<i16>());
-    let max_portal_params = state.session_pool.max_portal_params_bytes_per_conn();
-    let per_conn_cap = state.session_pool.per_conn_limit();
-    let existing_params_bytes: usize = state
-        .portals
-        .iter()
-        .filter(|(k, _)| k.as_str() != portal_name.as_str())
-        .map(|(_, p)| p.params_bytes)
-        .sum();
-    let total_params_bytes = existing_params_bytes.saturating_add(params_bytes);
-    if total_params_bytes > max_portal_params {
-        return Err(Error::MemoryBudgetExceeded {
-            used: total_params_bytes,
-            budget: max_portal_params,
-        });
-    }
-    let replaced_portal_bytes = state
-        .portals
-        .get(&portal_name)
-        .map_or(0, |p| p.params_bytes.saturating_add(p.result_bytes));
-    let total_conn_bytes = state
-        .total_session_bytes()
-        .saturating_sub(replaced_portal_bytes)
-        .saturating_add(params_bytes);
-    if total_conn_bytes > per_conn_cap {
-        return Err(Error::MemoryBudgetExceeded {
-            used: total_conn_bytes,
-            budget: per_conn_cap,
-        });
+    let params_bytes: usize = if is_unnamed_bypass_portal {
+        0
+    } else {
+        params
+            .iter()
+            .map(crate::copy::estimate_value_bytes)
+            .sum::<usize>()
+            .saturating_add(stmt_bytes)
+            .saturating_add(portal_name.len())
+            .saturating_add(stmt_name.len())
+            .saturating_add(result_formats.len() * std::mem::size_of::<i16>())
+    };
+    if !is_unnamed_bypass_portal {
+        let max_portal_params = state.session_pool.max_portal_params_bytes_per_conn();
+        let per_conn_cap = state.session_pool.per_conn_limit();
+        let existing_params_bytes: usize = state
+            .portals
+            .iter()
+            .filter(|(k, _)| k.as_str() != portal_name.as_str())
+            .map(|(_, p)| p.params_bytes)
+            .sum();
+        let total_params_bytes = existing_params_bytes.saturating_add(params_bytes);
+        if total_params_bytes > max_portal_params {
+            return Err(Error::MemoryBudgetExceeded {
+                used: total_params_bytes,
+                budget: max_portal_params,
+            });
+        }
+        let replaced_portal_bytes = state
+            .portals
+            .get(&portal_name)
+            .map_or(0, |p| p.params_bytes.saturating_add(p.result_bytes));
+        let total_conn_bytes = state
+            .total_session_bytes()
+            .saturating_sub(replaced_portal_bytes)
+            .saturating_add(params_bytes);
+        if total_conn_bytes > per_conn_cap {
+            return Err(Error::MemoryBudgetExceeded {
+                used: total_conn_bytes,
+                budget: per_conn_cap,
+            });
+        }
     }
     // Drop any previous portal with the same name and free the incoming wire-frame `TrackedBuf`
     // and its `SessionPoolSlot` before reserving for the replacement so Bind never double-charges
@@ -867,6 +899,8 @@ fn try_start_streaming_portal(
         search_path,
         Arc::clone(state.sql.seq_state()),
         &state.cancel_flag,
+        Arc::clone(&state.pressure),
+        state.pid,
         &state.shutdown,
         stmt_deadline,
         super::simple::build_disconnect_hook(state),
@@ -896,8 +930,9 @@ pub(super) fn handle_execute(
         .fetch_add(1, Ordering::Relaxed);
 
     if state.in_implicit_transaction() && state.cancel_flag.load(Ordering::Acquire) {
+        let reason = state.cancel_slot.reason();
         return Err(Error::QueryCancelled {
-            reason: "canceling statement due to user request".to_owned(),
+            reason: reason.message().to_owned(),
         });
     }
 
@@ -921,6 +956,14 @@ pub(super) fn handle_execute(
         .effective_statement_timeout()
         .map(|d| Instant::now() + d);
     if portal.executed.is_none() {
+        let bypasses = match &portal.bound_stmt {
+            BoundStatement::Empty => true,
+            BoundStatement::Control(cmd) => cmd.bypasses_memory_pressure(),
+            BoundStatement::Sql { .. } => false,
+        };
+        if !bypasses {
+            runtime.pressure.admit_query()?;
+        }
         // Fast streaming path: unbounded Execute (`max_rows == 0`) on a `SELECT` writes `DataRow`
         // batches directly to the wire without materializing the full result set in RAM.
         if max_rows == usize::MAX

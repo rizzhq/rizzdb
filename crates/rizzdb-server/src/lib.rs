@@ -8,6 +8,7 @@
 
 mod copy;
 mod poll_io;
+mod pressure;
 mod protocol;
 mod reactor;
 mod scram;
@@ -15,6 +16,11 @@ mod session_pool;
 mod system;
 mod wire;
 
+pub use pressure::{
+    CancelReason, MemoryPressureConfig, MemoryPressureSample, MemoryPressureSnapshot,
+    PressureLevel, PressureSampleProvider,
+};
+pub(crate) use pressure::{CancelSlot, MemoryPressureController, WatchdogThread};
 pub(crate) use session_pool::{SessionMemoryPool, SessionPoolSlot, SessionReservation};
 pub use system::{
     AutoSizedDefaults, MemorySource, ProcessSnapshot, ResourceLimits, StorageSnapshot,
@@ -238,8 +244,13 @@ pub struct ServerConfig {
     pub process_allocated_bytes: Option<rizzdb_core::ProcessAllocatedHook>,
     /// Optional soft admission-control ceiling on live process-wide allocated bytes (`ADR-0113`).
     /// When set alongside `process_allocated_bytes`, bounded reservations trigger cache reclaim
-    /// and then reject cleanly with SQLSTATE `53200` before crossing this ceiling.
+    /// and then reject cleanly with SQLSTATE `53200` before crossing this ceiling; also auto-wires
+    /// the background memory-pressure watchdog when `memory_pressure` is `None` (`ADR-0120`).
     pub soft_memory_limit_bytes: Option<u64>,
+    /// Optional explicit memory-pressure watchdog configuration (`ADR-0120`). When `None` and
+    /// `soft_memory_limit_bytes` is `Some(limit)`, defaults to
+    /// [`MemoryPressureConfig::from_soft_limit`].
+    pub memory_pressure: Option<MemoryPressureConfig>,
     /// Optional database directory path for disk headroom (`statvfs`) and DB file footprint
     /// metrics on `/metrics` and `/metrics.json` (`ADR-0120`).
     pub data_dir: Option<PathBuf>,
@@ -273,6 +284,7 @@ impl std::fmt::Debug for ServerConfig {
                 &self.process_allocated_bytes.is_some(),
             )
             .field("soft_memory_limit_bytes", &self.soft_memory_limit_bytes)
+            .field("memory_pressure", &self.memory_pressure)
             .field("data_dir", &self.data_dir)
             .field("resource_limits", &self.resource_limits)
             .finish()
@@ -298,6 +310,7 @@ impl Default for ServerConfig {
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
             process_allocated_bytes: None,
             soft_memory_limit_bytes: None,
+            memory_pressure: None,
             data_dir: None,
             resource_limits: None,
         }
@@ -458,10 +471,11 @@ pub(crate) struct ServerRuntime {
     pub(crate) max_pre_auth_connections: Option<usize>,
     pub(crate) backup_root: Option<PathBuf>,
     pub(crate) allow_maintenance: bool,
-    pub(crate) active_cancels: Mutex<rizzdb_core::FxMap<u32, (u32, Arc<AtomicBool>)>>,
+    pub(crate) active_cancels: Mutex<rizzdb_core::FxMap<u32, (u32, CancelSlot)>>,
     pub(crate) streaming_portals: Arc<AtomicUsize>,
     pub(crate) metrics: ServerMetrics,
-    pub(crate) system: system::SystemTelemetry,
+    pub(crate) pressure: Arc<MemoryPressureController>,
+    pub(crate) system: Arc<system::SystemTelemetry>,
 }
 
 impl ServerRuntime {
@@ -522,8 +536,8 @@ impl ServerRuntime {
             .store(ShutdownPhase::ShuttingDown as u8, Ordering::Release);
         self.shutdown.store(true, Ordering::Release);
         if let Ok(map) = self.active_cancels.lock() {
-            for (_, flag) in map.values() {
-                flag.store(true, Ordering::Release);
+            for (_, slot) in map.values() {
+                slot.trigger(CancelReason::UserRequest);
             }
         }
         self.drain_wake.signal();
@@ -651,6 +665,7 @@ impl ServerRuntime {
             "Budget-scaled global session memory cap across open connections.",
             self.session_pool.limit() as u64,
         );
+        self.pressure.write_prometheus(&mut out, &self.system);
         self.system.write_prometheus(&mut out);
         out
     }
@@ -658,11 +673,12 @@ impl ServerRuntime {
     fn render_json(&self) -> String {
         let db_json = self.db_metrics().to_json();
         let s = self.metrics.snapshot();
+        let pressure_field = self.pressure.render_json_field(&self.system);
         let sys_fields = self.system.render_json_fields();
-        // Inject `"server":{...}` plus process/runtime/storage objects before the final `}`.
+        // Inject `"server":{...}` plus memory_pressure/process/runtime/storage objects before the final `}`.
         let prefix = db_json.strip_suffix('}').unwrap_or(&db_json);
         format!(
-            "{prefix},\"server\":{{\"connections_active\":{},\"connections_total\":{},\"auth_failures\":{},\"connections_rejected\":{},\"connection_timeouts\":{},\"idle_txn_timeouts\":{},\"queries_total\":{},\"accept_errors\":{},\"session_memory_used_bytes\":{},\"session_memory_limit_bytes\":{}}}{sys_fields}}}",
+            "{prefix},\"server\":{{\"connections_active\":{},\"connections_total\":{},\"auth_failures\":{},\"connections_rejected\":{},\"connection_timeouts\":{},\"idle_txn_timeouts\":{},\"queries_total\":{},\"accept_errors\":{},\"session_memory_used_bytes\":{},\"session_memory_limit_bytes\":{}}}{pressure_field}{sys_fields}}}",
             s.connections_active,
             s.connections_total,
             s.auth_failures,
@@ -792,6 +808,18 @@ impl Server {
         let shutdown_wake = Arc::new(WakeLatch::new().map_err(|e| io_err("shutdown_pipe", e))?);
         let shutdown = Arc::new(AtomicBool::new(false));
         let next_pid = Arc::new(AtomicU32::new(1));
+        let pressure_cfg = config.memory_pressure.or_else(|| {
+            config
+                .soft_memory_limit_bytes
+                .map(MemoryPressureConfig::from_soft_limit)
+        });
+        let pressure = MemoryPressureController::new(pressure_cfg);
+        let system = Arc::new(system::SystemTelemetry::new(
+            config
+                .resource_limits
+                .unwrap_or_else(ResourceLimits::detect),
+            config.data_dir,
+        ));
         let runtime = Arc::new(ServerRuntime {
             engine: db.engine_arc(),
             query_pool,
@@ -819,13 +847,23 @@ impl Server {
             active_cancels: Mutex::new(rizzdb_core::FxMap::new()),
             streaming_portals: Arc::new(AtomicUsize::new(0)),
             metrics: ServerMetrics::default(),
-            system: system::SystemTelemetry::new(
-                config
-                    .resource_limits
-                    .unwrap_or_else(ResourceLimits::detect),
-                config.data_dir,
-            ),
+            pressure: Arc::clone(&pressure),
+            system: Arc::clone(&system),
         });
+
+        let watchdog_thread = if pressure.is_enabled() {
+            Some(
+                WatchdogThread::spawn(
+                    Arc::clone(&pressure),
+                    Arc::clone(&mem_mgr),
+                    Arc::clone(&system),
+                    Arc::clone(&shutdown),
+                )
+                .map_err(|e| io_err("spawn_watchdog", e))?,
+            )
+        } else {
+            None
+        };
 
         let reactor_rt = Arc::clone(&runtime);
         let reactor_thread = thread::Builder::new()
@@ -841,6 +879,7 @@ impl Server {
             metrics_addr,
             drain_timeout: config.shutdown_drain_timeout,
             runtime: Some(runtime),
+            watchdog_thread,
             reactor_thread: Some(reactor_thread),
         })
     }
@@ -874,6 +913,7 @@ pub struct ServerHandle {
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     runtime: Option<Arc<ServerRuntime>>,
+    watchdog_thread: Option<WatchdogThread>,
     reactor_thread: Option<JoinHandle<()>>,
 }
 
@@ -917,6 +957,15 @@ impl ServerHandle {
             .map_or(0, |r| r.session_pool.limit() as u64)
     }
 
+    /// Captures a live snapshot of the server memory-pressure watchdog state and counters.
+    pub fn memory_pressure_snapshot(&self) -> MemoryPressureSnapshot {
+        self.runtime
+            .as_ref()
+            .map_or_else(MemoryPressureSnapshot::default, |r| {
+                r.pressure.snapshot(&r.system)
+            })
+    }
+
     /// Captures a live snapshot of [`ServerMetricsSnapshot`].
     pub fn server_metrics(&self) -> ServerMetricsSnapshot {
         self.runtime
@@ -930,6 +979,9 @@ impl ServerHandle {
                 rt.drain_active(self.drain_timeout);
             }
             rt.escalate_fast_shutdown();
+        }
+        if let Some(mut w) = self.watchdog_thread.take() {
+            w.stop_and_join();
         }
         if let Some(t) = self.reactor_thread.take() {
             let _ = t.join();
@@ -1174,7 +1226,11 @@ pub fn fuzz_pgwire_bytes(
         active_cancels: Mutex::new(rizzdb_core::FxMap::new()),
         streaming_portals: Arc::new(AtomicUsize::new(0)),
         metrics: ServerMetrics::default(),
-        system: system::SystemTelemetry::new(ResourceLimits::unknown(), None),
+        pressure: MemoryPressureController::new(None),
+        system: Arc::new(system::SystemTelemetry::new(
+            ResourceLimits::unknown(),
+            None,
+        )),
     });
     let mut stream = wire::ClientStream::memory(data.to_vec());
     let _ = protocol::handle_client_stream(&mut stream, runtime, 42);

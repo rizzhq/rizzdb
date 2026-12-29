@@ -27,6 +27,12 @@ pub(super) fn check_not_aborted(state: &SessionState, is_rollback_or_commit: boo
 }
 
 pub(super) fn aborted_sqlstate(state: &SessionState, err: &Error) -> &'static str {
+    if let Error::QueryCancelled { reason } = err
+        && (state.cancel_slot.reason() == crate::CancelReason::MemoryPressure
+            || reason == crate::CancelReason::MemoryPressure.message())
+    {
+        return crate::CancelReason::MemoryPressure.sqlstate();
+    }
     let msg = err.to_string();
     if state.sql.is_aborted() && msg.contains("current transaction is aborted") {
         "25P02"
@@ -41,6 +47,16 @@ pub(super) fn aborted_sqlstate(state: &SessionState, err: &Error) -> &'static st
     } else {
         sqlstate(err)
     }
+}
+
+pub(super) fn format_session_error(state: &SessionState, err: &Error) -> String {
+    if let Error::QueryCancelled { reason } = err
+        && (state.cancel_slot.reason() == crate::CancelReason::MemoryPressure
+            || reason == crate::CancelReason::MemoryPressure.message())
+    {
+        return crate::CancelReason::MemoryPressure.message().to_owned();
+    }
+    err.to_string()
 }
 
 pub(super) fn flush_param_statuses(
@@ -73,7 +89,8 @@ pub(super) fn handle_simple_query(
             && let Err(err) = state.finish_implicit_txn()
         {
             let code = aborted_sqlstate(state, &err);
-            write_error(stream, code, &err.to_string())?;
+            let msg = format_session_error(state, &err);
+            write_error(stream, code, &msg)?;
             return Ok(());
         }
         write_empty_query(stream)?;
@@ -87,8 +104,9 @@ pub(super) fn handle_simple_query(
             .queries_total
             .fetch_add(1, Ordering::Relaxed);
         let step_res = if state.cancel_flag.load(Ordering::Acquire) {
+            let reason = state.cancel_slot.reason();
             Err(Error::QueryCancelled {
-                reason: "canceling statement due to user request".to_owned(),
+                reason: reason.message().to_owned(),
             })
         } else {
             execute_simple_statement(stream, state, runtime, stmt, is_multi)
@@ -116,8 +134,9 @@ pub(super) fn handle_simple_query(
             }
             log_statement_timeout(&err);
             let code = aborted_sqlstate(state, &err);
+            let msg = format_session_error(state, &err);
             state.mark_error();
-            write_error(stream, code, &err.to_string())?;
+            write_error(stream, code, &msg)?;
             failed = true;
             break;
         }
@@ -127,7 +146,8 @@ pub(super) fn handle_simple_query(
         && let Err(err) = state.finish_implicit_txn()
     {
         let code = aborted_sqlstate(state, &err);
-        write_error(stream, code, &err.to_string())?;
+        let msg = format_session_error(state, &err);
+        write_error(stream, code, &msg)?;
     }
     Ok(())
 }
@@ -141,6 +161,9 @@ fn execute_simple_statement(
 ) -> Result<()> {
     let trimmed = stmt.trim();
     if let Some(cmd) = parse_control_command(trimmed)? {
+        if !cmd.bypasses_memory_pressure() {
+            runtime.pressure.admit_query()?;
+        }
         if let ControlCommand::Copy(spec) = cmd {
             check_not_aborted(state, false)?;
             state.sql.ensure_implicit(is_multi)?;
@@ -164,6 +187,7 @@ fn execute_simple_statement(
         );
     }
     check_not_aborted(state, false)?;
+    runtime.pressure.admit_query()?;
     let pre_parse_bytes = trimmed.len();
     let _pre_parse_mem = match &state.query_pool {
         Some(pool) if pre_parse_bytes > 0 => Some(pool.reserve(pre_parse_bytes)?),
@@ -277,6 +301,12 @@ pub(super) fn stream_prepared_select(
         .map(|d| Instant::now() + d);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let statement = session_statement(state, deadline);
+    let _active_query = state.pressure.enter_query(
+        state.pid,
+        state.cancel_slot.clone(),
+        Arc::clone(&statement),
+        0,
+    );
 
     let SessionState {
         engine,
@@ -336,6 +366,12 @@ pub(super) fn run_copy_from_stdin(
     let session_pool = Arc::clone(&state.session_pool);
     let cancel_flag = Arc::clone(&state.cancel_flag);
     let statement = session_statement(state, deadline);
+    let _active_query = state.pressure.enter_query(
+        state.pid,
+        state.cancel_slot.clone(),
+        Arc::clone(&statement),
+        0,
+    );
     let shutdown = Arc::clone(&state.shutdown);
     let frame_timeout = state.frame_timeout;
     let statement_timeout = state.effective_statement_timeout();
@@ -439,13 +475,17 @@ pub(super) fn execute_prepared_sql(
     }
     let query_pool = state.query_pool.clone();
     let cancel_flag = Arc::clone(&state.cancel_flag);
+    let cancel_slot = state.cancel_slot.clone();
+    let pressure = Arc::clone(&state.pressure);
+    let pid = state.pid;
     let shutdown = Arc::clone(&state.shutdown);
     let disconnect_tcp = state.disconnect_tcp.clone();
+    let mut active_query: Option<crate::pressure::ActiveQueryGuard> = None;
     let (sql_res, winning_stmt) =
         state
             .sql
             .execute_prepared(prepared, params, implicit_eligible, |gucs, seq_state| {
-                rizzdb_query::Statement::new()
+                let stmt = rizzdb_query::Statement::new()
                     .metered(query_pool.as_ref())
                     .with_deadline(deadline)
                     .with_cancel_flag(Arc::clone(&cancel_flag))
@@ -455,8 +495,16 @@ pub(super) fn execute_prepared_sql(
                     ))
                     .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
                     .with_seq_state(Arc::clone(seq_state))
-                    .into_arc()
+                    .into_arc();
+                // Drop any guard from a prior WriteConflict attempt BEFORE entering a new
+                // `QueryAllocScope` so thread-local LIFO stack restoration never leaks or clears
+                // the retry's active attribution scope.
+                active_query = None;
+                active_query =
+                    Some(pressure.enter_query(pid, cancel_slot.clone(), Arc::clone(&stmt), 0));
+                stmt
             })?;
+    drop(active_query);
     let result_mem = winning_stmt.keep(sql_result_keep_bytes(&sql_res))?;
     Ok(match sql_res {
         SqlResult::Query(rs) => {
