@@ -1919,6 +1919,34 @@ mod diff {
         assert_eq!(f.lsm.effective_cluster_bytes(), 1 << 20);
     }
 
+    #[test]
+    fn column_cluster_headroom_preserves_maintenance_recovery_budget() {
+        let mut cfg = tiny();
+        cfg.memory_budget = 256 << 20; // MaintenanceRecovery share = 16 MiB
+        cfg.cluster_bytes = 8 << 20;
+        let f = Fixture::new(cfg);
+        let mm = &f.env.memory;
+        let share = mm.share(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        assert_eq!(share, 16 << 20);
+
+        // Simulate a concurrent 8 MiB column flush holding half the share: a second 8 MiB
+        // flush must shrink to leave 512 KiB headroom instead of draining the class to 0 B.
+        let _held = mm
+            .try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, 8 << 20)
+            .expect("first 8 MiB cluster fits");
+        let shrunk = f
+            .lsm
+            .shrink_column_cluster_for_headroom(8 << 20, 16 << 10, 0);
+        assert_eq!(shrunk, (8 << 20) - (512 << 10));
+        let _second = mm
+            .try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, shrunk as u64)
+            .expect("second shrunk cluster fits");
+        assert_eq!(
+            mm.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery),
+            512 << 10
+        );
+    }
+
     /// Columnar scan tests over run format 2 (`colscan_tests.rs`).
     #[path = "colscan_tests.rs"]
     mod colscan_tests;

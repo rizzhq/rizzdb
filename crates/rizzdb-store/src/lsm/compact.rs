@@ -137,6 +137,23 @@ impl LsmAuthority {
         let input_runs = plan.inputs.len().saturating_add(plan.overlaps.len());
         let cursor_bytes =
             (input_runs as u64).saturating_mul((self.config.block_bytes as u64).min(64 << 10));
+        let min_cluster = (self.config.block_bytes as u64).max(16 << 10);
+        if matches!(o.format, rizzdb_lsm::colblock::BlockFormat::Columns(_))
+            && plan.kind != CompactionKind::TrivialMove
+        {
+            let input_bytes = plan
+                .inputs
+                .iter()
+                .chain(plan.overlaps.iter())
+                .map(|r| r.run().file.len)
+                .fold(0u64, u64::saturating_add);
+            let input_bound = input_bytes.saturating_mul(2).max(min_cluster);
+            cluster_bytes = cluster_bytes
+                .min(usize::try_from(input_bound).unwrap_or(usize::MAX))
+                .max(1);
+            cluster_bytes =
+                self.shrink_column_cluster_for_headroom(cluster_bytes, min_cluster, cursor_bytes);
+        }
         let guard = if plan.kind == CompactionKind::TrivialMove {
             rizzdb_core::MemoryGuard::empty(
                 self.env.memory.clone(),
@@ -161,7 +178,24 @@ impl LsmAuthority {
                     .env
                     .memory
                     .remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
-                let shrunk_cluster = rem.saturating_sub(cursor_bytes).min(cluster_bytes as u64);
+                let share = self
+                    .env
+                    .memory
+                    .share(rizzdb_core::MemoryClass::MaintenanceRecovery);
+                let headroom = if share == u64::MAX {
+                    0
+                } else {
+                    (share / 8).min(512 << 10)
+                };
+                let avail_rem =
+                    if rem.saturating_sub(headroom) >= cursor_bytes.saturating_add(16 << 10) {
+                        rem.saturating_sub(headroom)
+                    } else {
+                        rem
+                    };
+                let shrunk_cluster = avail_rem
+                    .saturating_sub(cursor_bytes)
+                    .min(cluster_bytes as u64);
                 if matches!(o.format, rizzdb_lsm::colblock::BlockFormat::Columns(_))
                     && shrunk_cluster >= (16 << 10)
                     && let Some(g) = self.env.memory.try_reserve(

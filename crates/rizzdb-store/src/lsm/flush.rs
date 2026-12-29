@@ -129,6 +129,35 @@ impl LsmAuthority {
         }
     }
 
+    /// Shrinks an optional column-run `cluster_bytes` reservation so concurrent background flushes
+    /// and compactions leave shared `MaintenanceRecovery` headroom (`min(share / 8, 512 KiB)`)
+    /// for foreground derived-index builds and segment merges (`ADR-0113`).
+    pub(super) fn shrink_column_cluster_for_headroom(
+        &self,
+        cluster_bytes: usize,
+        min_cluster: u64,
+        fixed_bytes: u64,
+    ) -> usize {
+        let share = self
+            .env
+            .memory
+            .share(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        if share == u64::MAX {
+            return cluster_bytes;
+        }
+        let headroom = (share / 8).min(512 << 10);
+        let rem = self
+            .env
+            .memory
+            .remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
+        let avail = rem.saturating_sub(headroom).saturating_sub(fixed_bytes);
+        if avail >= min_cluster && (cluster_bytes as u64) > avail {
+            usize::try_from(avail).unwrap_or(cluster_bytes).max(1)
+        } else {
+            cluster_bytes
+        }
+    }
+
     /// After recovery's re-persist (or at creation): flush installs of a table with an entry
     /// are durable from now on. Before it (replay spills, the re-persist's own flushes) every
     /// flush is installed in memory and named by the re-persist (no manifest mid-replay).
@@ -340,6 +369,18 @@ impl LsmAuthority {
                 .memory
                 .register_consumer(rizzdb_core::MemoryClass::MaintenanceRecovery);
             let mut opts = self.tuning_options(origin, &f.schema.format);
+            let min_cluster = (self.config.block_bytes as u64).max(16 << 10);
+            if matches!(opts.format, BlockFormat::Columns(_)) {
+                let input_bound = (f.mem.bytes as u64).saturating_mul(2).max(min_cluster);
+                opts.cluster_bytes = opts
+                    .cluster_bytes
+                    .min(usize::try_from(input_bound).unwrap_or(usize::MAX))
+                    .max(1);
+                if origin != Origin::Spill {
+                    opts.cluster_bytes =
+                        self.shrink_column_cluster_for_headroom(opts.cluster_bytes, min_cluster, 0);
+                }
+            }
             let reserve_bytes = match opts.format {
                 BlockFormat::Columns(_) => opts.cluster_bytes as u64,
                 BlockFormat::Entries => (opts.block_bytes as u64).saturating_mul(4),
@@ -360,16 +401,29 @@ impl LsmAuthority {
                     .env
                     .memory
                     .remaining(rizzdb_core::MemoryClass::MaintenanceRecovery);
-                let min_cluster = (self.config.block_bytes as u64).max(16 << 10);
+                let share = self
+                    .env
+                    .memory
+                    .share(rizzdb_core::MemoryClass::MaintenanceRecovery);
+                let headroom = if share == u64::MAX {
+                    0
+                } else {
+                    (share / 8).min(512 << 10)
+                };
+                let target = if rem.saturating_sub(headroom) >= min_cluster {
+                    rem.saturating_sub(headroom)
+                } else {
+                    rem
+                };
                 if matches!(opts.format, BlockFormat::Columns(_))
-                    && rem >= min_cluster
-                    && rem < reserve_bytes
+                    && target >= min_cluster
+                    && target < reserve_bytes
                     && let Some(g) = self
                         .env
                         .memory
-                        .try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, rem)
+                        .try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, target)
                 {
-                    opts.cluster_bytes = usize::try_from(rem).unwrap_or(opts.cluster_bytes);
+                    opts.cluster_bytes = usize::try_from(target).unwrap_or(opts.cluster_bytes);
                     g
                 } else if !mandatory_progress && self.env.memory.fail_allocations() {
                     self.flush_failed(state);
