@@ -164,6 +164,9 @@ fn target_select(
         with_ordinality: false,
         column_aliases: Vec::new(),
         name_span: None,
+        // DML AST nodes carry only the flattened target string; keep dot-based stripping until
+        // catalog keys encode schema separation natively.
+        is_schema_qualified: table.contains('.'),
     };
     let (from, joins) = match extra_from {
         Some((first, extra_joins)) => {

@@ -415,14 +415,15 @@ fn exec_add_column(
     if let Some(auto) = &add.auto_sequence {
         let (tbl_schema, tbl_bare) = rizzdb_core::split_schema_name(&def.name);
         let base_bare = format!("{tbl_bare}_{}_seq", auto.column);
-        let mut cand_key = rizzdb_core::make_schema_key(tbl_schema, &base_bare);
+        let mut cand_bare = base_bare.clone();
+        let mut cand_key = rizzdb_core::make_schema_key(tbl_schema, &cand_bare);
         let mut suffix = 1usize;
         while txn.sequence_def(&cand_key).is_some()
             || txn.table(&cand_key).is_ok()
             || txn.view(&cand_key).is_some()
         {
-            let numbered = format!("{base_bare}_{suffix}");
-            cand_key = rizzdb_core::make_schema_key(tbl_schema, &numbered);
+            cand_bare = format!("{base_bare}_{suffix}");
+            cand_key = rizzdb_core::make_schema_key(tbl_schema, &cand_bare);
             suffix += 1;
         }
         let seq_def = build_sequence_def(
@@ -434,9 +435,10 @@ fn exec_add_column(
             auto.identity,
         )?;
         let _ = txn.create_sequence(seq_def, false)?;
+        let quoted_seq = rizzdb_core::quote_qualified_ident_if_needed(tbl_schema, &cand_bare);
         effective_default_sql = Some(format!(
             "nextval('{}'::regclass)",
-            cand_key.replace('\'', "''")
+            quoted_seq.replace('\'', "''")
         ));
         created_seq_name = Some(cand_key);
     }

@@ -9,14 +9,21 @@ pub(crate) const SCRAM_ITERATIONS: u32 = 4096;
 /// Constant-time byte-slice comparison iterating across `max(a.len(), b.len())` bytes so timing
 /// does not leak secret length or prefix matches.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
+    let mut diff = core::hint::black_box(a.len() ^ b.len());
     let max_len = a.len().max(b.len());
     for i in 0..max_len {
         let x = a.get(i).copied().unwrap_or(0);
         let y = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(x ^ y);
+        diff = core::hint::black_box(diff | usize::from(x ^ y));
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
+}
+
+/// Compares a variable-length client credential against a pre-computed 32-byte SHA-256 digest in
+/// constant time so timing leaks neither byte length nor expected hash block count.
+pub(crate) fn constant_time_eq_digest(client: &[u8], expected_digest: &[u8; 32]) -> bool {
+    let client_digest = sha256(client);
+    constant_time_eq(&client_digest, expected_digest)
 }
 
 /// Fills `buf` with cryptographically secure random bytes from the OS CSPRNG.
@@ -568,8 +575,9 @@ impl ScramChallenge {
             return None;
         }
         let msg_len = usize::try_from(msg_len).ok()?;
-        let msg_bytes = rest.get(4..4 + msg_len)?;
-        if rest.len() != 4 + msg_len {
+        let end = 4usize.checked_add(msg_len)?;
+        let msg_bytes = rest.get(4..end)?;
+        if rest.len() != end {
             return None;
         }
         let client_first = std::str::from_utf8(msg_bytes).ok()?;
@@ -596,6 +604,9 @@ impl ScramChallenge {
         let mut commas = client_first.match_indices(',');
         let (c1, _) = commas.next()?;
         let (c2, _) = commas.next()?;
+        if c2 != c1 + 1 {
+            return None;
+        }
         let gs2_flag = &client_first[..c1];
         let gs2_header = &client_first[..=c2];
 
@@ -625,11 +636,16 @@ impl ScramChallenge {
 
         let client_first_bare = client_first[c2 + 1..].to_owned();
 
-        // Extract `r=<client-nonce>` from client-first-message-bare.
+        // Extract `r=<client-nonce>` from client-first-message-bare, rejecting unsupported
+        // mandatory extensions (`m=`) and duplicate `r=` attributes (RFC 5802 §5.1).
         let mut client_nonce: Option<&str> = None;
         for attr in client_first_bare.split(',') {
+            if attr.starts_with("m=") {
+                return None;
+            }
             if let Some(nonce) = attr.strip_prefix("r=") {
-                if nonce.is_empty()
+                if client_nonce.is_some()
+                    || nonce.is_empty()
                     || !nonce
                         .bytes()
                         .all(|b| (0x21..=0x7e).contains(&b) && b != b',')
@@ -672,10 +688,20 @@ impl ScramChallenge {
         }
         let mut c_val: Option<&str> = None;
         let mut r_val: Option<&str> = None;
+        // Reject unsupported mandatory extensions (`m=`) and duplicate `c=`/`r=` attributes
+        // (RFC 5802 §5.1).
         for attr in without_proof.split(',') {
-            if let Some(v) = attr.strip_prefix("c=") {
+            if attr.starts_with("m=") {
+                return None;
+            } else if let Some(v) = attr.strip_prefix("c=") {
+                if c_val.is_some() {
+                    return None;
+                }
                 c_val = Some(v);
             } else if let Some(v) = attr.strip_prefix("r=") {
+                if r_val.is_some() {
+                    return None;
+                }
                 r_val = Some(v);
             }
         }
@@ -896,5 +922,95 @@ mod tests {
         assert_eq!(tls_server_end_point_hash(&rsa384), None);
         assert_eq!(tls_server_end_point_hash(&ecdsa384), None);
         assert_eq!(tls_server_end_point_hash(&rsa512), None);
+    }
+
+    #[test]
+    fn scram_rejects_authzid_mandatory_extensions_and_duplicates() {
+        let salt = [0x11u8; 16];
+        let verifier = ScramVerifier::from_password_with_salt("secret", salt, 4096, [0x22; 32]);
+        let server_nonce = "srvnonce";
+
+        for bad_first in [
+            "n,a=admin,n=user,r=abc",
+            "p=tls-server-end-point,a=admin,n=user,r=abc",
+            "n,x,n=user,r=abc",
+            "n,,m=ext,n=user,r=abc",
+            "n,,n=user,r=abc,m=ext",
+            "n,,n=user,r=abc,r=def",
+        ] {
+            let use_plus = bad_first.starts_with("p=");
+            let cert = use_plus.then_some(&b"cert"[..]);
+            assert!(
+                ScramChallenge::from_client_first(
+                    bad_first,
+                    &salt,
+                    server_nonce,
+                    4096,
+                    false,
+                    use_plus,
+                    cert,
+                )
+                .is_none(),
+                "expected rejection for client-first: {bad_first}"
+            );
+        }
+
+        // Valid baseline challenge for client-final checks.
+        let ch = ScramChallenge::from_client_first(
+            "n,,n=user,r=clnonce",
+            &salt,
+            server_nonce,
+            4096,
+            false,
+            false,
+            None,
+        )
+        .expect("valid client-first");
+        let proof_for = |without_proof: &str| {
+            let auth_msg = format!(
+                "{},{},{}",
+                ch.client_first_bare, ch.server_first, without_proof
+            );
+            let client_sig = hmac_sha256(&verifier.stored_key, auth_msg.as_bytes());
+            let client_key =
+                hmac_sha256(&pbkdf2_hmac_sha256(b"secret", &salt, 4096), b"Client Key");
+            let mut proof = [0u8; 32];
+            for i in 0..32 {
+                proof[i] = client_key[i] ^ client_sig[i];
+            }
+            format!("{without_proof},p={}", base64_encode(&proof))
+        };
+
+        for bad_without_proof in [
+            "c=biws,r=clnoncesrvnonce,m=ext",
+            "m=ext,c=biws,r=clnoncesrvnonce",
+            "c=biws,c=biws,r=clnoncesrvnonce",
+            "c=biws,r=clnoncesrvnonce,r=clnoncesrvnonce",
+        ] {
+            let msg = proof_for(bad_without_proof);
+            assert!(
+                ch.verify_client_final(msg.as_bytes(), &verifier).is_none(),
+                "expected rejection for client-final: {bad_without_proof}"
+            );
+        }
+
+        let good_msg = proof_for("c=biws,r=clnoncesrvnonce");
+        assert!(
+            ch.verify_client_final(good_msg.as_bytes(), &verifier)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_digest_matches_exact_bytes() {
+        let expected = sha256(b"expected-secret-value");
+        assert!(constant_time_eq_digest(b"expected-secret-value", &expected));
+        assert!(!constant_time_eq_digest(b"expected-secret-valu", &expected));
+        assert!(!constant_time_eq_digest(b"short", &expected));
+        assert!(!constant_time_eq_digest(b"", &expected));
+        assert!(!constant_time_eq_digest(
+            b"expected-secret-value-plus-extra-bytes-past-64-byte-sha256-block-boundary",
+            &expected
+        ));
     }
 }

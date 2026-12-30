@@ -328,4 +328,48 @@ mod tests {
         assert_eq!(r2.values(), &[Value::text("after")]);
         assert!(parser.next_row(&target, true).unwrap().is_none());
     }
+
+    #[test]
+    fn copy_null_option_rejects_framing_hazards_with_22023() {
+        for bad in [
+            "COPY t FROM STDIN (NULL '\n')",
+            "COPY t FROM STDIN (NULL '\r')",
+            "COPY t FROM STDIN WITH (NULL E'\\n')",
+            "COPY t FROM STDIN WITH (NULL E'\\r')",
+            "COPY t TO STDOUT WITH (NULL E'a\\nb')",
+            "COPY t FROM STDIN WITH (FORMAT csv, NULL E'\\r')",
+            "COPY t FROM STDIN NULL E'\\n'",
+            "COPY t FROM STDIN WITH (DELIMITER '|', NULL 'a|b')",
+            "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER ';', NULL ';')",
+            "COPY t FROM STDIN WITH (FORMAT csv, QUOTE '''', NULL 'x''y')",
+            "COPY t TO STDOUT WITH (FORMAT csv, NULL 'has\"quote')",
+        ] {
+            let err = parse_copy_command(bad).expect_err(&format!("expected error for: {bad}"));
+            assert!(
+                matches!(err, Error::InvalidParameterValue { .. }),
+                "expected InvalidParameterValue (22023) for `{bad}`, got {err:?}"
+            );
+            assert_eq!(crate::wire::sqlstate(&err), "22023", "cmd={bad}");
+        }
+
+        // Valid NULL specs continue to parse, including `"` in text mode (not a delimiter).
+        assert_eq!(
+            parse_copy_command("COPY t FROM STDIN WITH (FORMAT csv, NULL '')")
+                .unwrap()
+                .null_str,
+            ""
+        );
+        assert_eq!(
+            parse_copy_command("COPY t FROM STDIN WITH (NULL '\\N')")
+                .unwrap()
+                .null_str,
+            "\\N"
+        );
+        assert_eq!(
+            parse_copy_command("COPY t FROM STDIN WITH (NULL '\"')")
+                .unwrap()
+                .null_str,
+            "\""
+        );
+    }
 }

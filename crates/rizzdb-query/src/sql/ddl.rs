@@ -322,15 +322,16 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
         let mut used_keys: rizzdb_core::FxSet<String> = rizzdb_core::FxSet::new();
         for auto in &ct.auto_sequences {
             let base_bare = format!("{tbl_bare}_{}_seq", auto.column);
-            let mut cand_key = rizzdb_core::make_schema_key(tbl_schema, &base_bare);
+            let mut cand_bare = base_bare.clone();
+            let mut cand_key = rizzdb_core::make_schema_key(tbl_schema, &cand_bare);
             let mut suffix = 1usize;
             while used_keys.contains(&cand_key.to_ascii_lowercase())
                 || txn.sequence_def(&cand_key).is_some()
                 || txn.table(&cand_key).is_ok()
                 || txn.view(&cand_key).is_some()
             {
-                let numbered = format!("{base_bare}_{suffix}");
-                cand_key = rizzdb_core::make_schema_key(tbl_schema, &numbered);
+                cand_bare = format!("{base_bare}_{suffix}");
+                cand_key = rizzdb_core::make_schema_key(tbl_schema, &cand_bare);
                 suffix += 1;
             }
             used_keys.insert(cand_key.to_ascii_lowercase());
@@ -342,7 +343,8 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
                 Some((canonical_name.clone(), auto.column.clone())),
                 auto.identity,
             )?;
-            let nextval_sql = format!("nextval('{}'::regclass)", cand_key.replace('\'', "''"));
+            let quoted_seq = rizzdb_core::quote_qualified_ident_if_needed(tbl_schema, &cand_bare);
+            let nextval_sql = format!("nextval('{}'::regclass)", quoted_seq.replace('\'', "''"));
             if let Some(existing) = default_exprs.iter_mut().find(|(c, _)| c == &auto.column) {
                 existing.1 = nextval_sql;
             } else {
@@ -1229,23 +1231,14 @@ pub(super) fn exec_stmt_on_engine(
     }
 }
 
-fn quote_sql_rel_name(canonical: &str) -> String {
-    if let Some((sch, bare)) = canonical.split_once('.') {
-        format!(
-            "\"{}\".\"{}\"",
-            sch.replace('"', "\"\""),
-            bare.replace('"', "\"\"")
-        )
-    } else {
-        format!("\"{}\"", canonical.replace('"', "\"\""))
-    }
-}
-
 /// Stages `CREATE [OR REPLACE] VIEW` in `txn` and verifies that the resulting view graph is
 /// acyclic (catching self-referential or mutually recursive `OR REPLACE` definitions).
 fn exec_create_view_in_txn(txn: &mut Txn<'_>, cv: &CreateView) -> Result<()> {
     let def = prepare_create_view_ddl(txn, cv)?;
-    let check_sql = format!("SELECT * FROM {}", quote_sql_rel_name(&def.name));
+    let check_sql = format!(
+        "SELECT * FROM {}",
+        rizzdb_core::quote_sql_table_ref(&def.name)
+    );
     txn.create_view(def, cv.or_replace)?;
     if cv.or_replace {
         let parsed = rizzdb_sql::parse(&check_sql)?;

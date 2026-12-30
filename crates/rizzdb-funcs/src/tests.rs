@@ -1168,3 +1168,86 @@ fn review_regressions_json_escape_odd_cancel_and_decimal_float_parity() {
         );
     }
 }
+
+#[test]
+fn quote_ident_and_format_i_delegate_and_meter_before_alloc() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BudgetRes {
+        budget: usize,
+        used: AtomicUsize,
+    }
+    impl Resources for BudgetRes {
+        fn check_cancel(&self) -> Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, bytes: usize) -> Result<()> {
+            let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+            if prev.saturating_add(bytes) > self.budget {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: prev.saturating_add(bytes),
+                    budget: self.budget,
+                });
+            }
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        fn metered(&self) -> bool {
+            true
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    let rc = Unmetered { micros: 0 };
+    for (input, expected) in [
+        ("users", "users"),
+        ("select", "\"select\""),
+        ("column", "\"column\""),
+        ("system_user", "\"system_user\""),
+        ("a\"b", "\"a\"\"b\""),
+        ("a.b", "\"a.b\""),
+        ("a\nb", "\"a\nb\""),
+        ("café", "\"café\""),
+        ("", "\"\""),
+    ] {
+        assert_eq!(
+            eval_scalar("QUOTE_IDENT", &[Value::text(input)], &rc).unwrap(),
+            Value::text(expected),
+            "QUOTE_IDENT({input:?})"
+        );
+        assert_eq!(
+            eval_scalar("FORMAT", &[Value::text("%I"), Value::text(input)], &rc).unwrap(),
+            Value::text(expected),
+            "FORMAT('%I', {input:?})"
+        );
+    }
+    assert_eq!(
+        eval_scalar("QUOTE_IDENT", &[Value::Null], &rc).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        eval_scalar("QUOTE_IDENT", &[Value::Int64(123)], &rc).unwrap(),
+        Value::text("\"123\"")
+    );
+
+    let quotes_heavy = Value::text(&"\"".repeat(500));
+    let tight = BudgetRes {
+        budget: 600,
+        used: AtomicUsize::new(0),
+    };
+    assert!(matches!(
+        eval_scalar("QUOTE_IDENT", std::slice::from_ref(&quotes_heavy), &tight),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        eval_scalar("FORMAT", &[Value::text("%I"), quotes_heavy], &tight),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+}

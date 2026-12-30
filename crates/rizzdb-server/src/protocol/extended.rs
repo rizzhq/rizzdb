@@ -563,7 +563,10 @@ pub(super) fn handle_bind(
             raw_params.push(None);
         } else {
             let len = len as usize;
-            let end = off + len;
+            let end = off.checked_add(len).ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: "truncated parameter bytes in Bind".to_owned(),
+            })?;
             let slice = body.get(off..end).ok_or_else(|| Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "truncated parameter bytes in Bind".to_owned(),
@@ -1345,5 +1348,81 @@ pub(super) fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> 
             kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid Close target {}", format_wire_tag(other)),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    fn test_session_state() -> (SessionState, Arc<rizzdb_core::MemoryManager>) {
+        let vfs: Arc<dyn rizzdb_log::Vfs> = Arc::new(rizzdb_log::SimVfs::new(0));
+        let engine = Arc::new(
+            rizzdb_txn::Engine::create(vfs, rizzdb_txn::EngineConfig::default()).expect("engine"),
+        );
+        let mgr = engine.memory_manager();
+        let session_pool = crate::SessionMemoryPool::new(Arc::clone(&mgr), None, None, None);
+        let pressure = crate::MemoryPressureController::new(None);
+        let gucs = rizzdb_query::SessionGucs::try_from_startup_with_timeout(&[], None)
+            .expect("default gucs");
+        let cancel_slot = crate::CancelSlot::new();
+        let cancel_flag = Arc::clone(cancel_slot.flag());
+        let state = SessionState {
+            pid: 1,
+            session: engine.session(),
+            sql: rizzdb_query::SqlSession::new(Arc::downgrade(&engine), gucs),
+            engine,
+            query_pool: None,
+            session_pool,
+            pressure,
+            statements: rizzdb_core::FxMap::new(),
+            statements_bytes: 0,
+            portals: rizzdb_core::FxMap::new(),
+            row_scratch: Vec::new(),
+            skip_until_sync: false,
+            cancel_flag,
+            cancel_slot,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            max_statement_timeout: None,
+            frame_timeout: Duration::from_secs(1),
+            allow_maintenance: false,
+            disconnect_tcp: None,
+        };
+        (state, mgr)
+    }
+
+    fn bind_body_with_param_len(param_len: i32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(0); // portal name ""
+        body.push(0); // stmt name ""
+        body.extend_from_slice(&0i16.to_be_bytes()); // num_param_fmts
+        body.extend_from_slice(&1i16.to_be_bytes()); // num_params
+        body.extend_from_slice(&param_len.to_be_bytes()); // declared param byte length
+        body
+    }
+
+    #[test]
+    fn handle_bind_rejects_truncated_and_i32_max_param_len_without_panic() {
+        let (mut state, mgr) = test_session_state();
+        for param_len in [50, i32::MAX] {
+            let mut buf =
+                rizzdb_core::TrackedBuf::new(Arc::clone(&mgr), rizzdb_core::MemoryClass::Query);
+            buf.try_extend_from_slice(&bind_body_with_param_len(param_len))
+                .expect("buf");
+            let err = handle_bind(&mut state, buf, None)
+                .expect_err(&format!("expected syntax error for param_len={param_len}"));
+            assert!(
+                matches!(
+                    err,
+                    Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
+                        ..
+                    }
+                ),
+                "param_len={param_len}: got {err:?}"
+            );
+        }
     }
 }

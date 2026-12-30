@@ -3,7 +3,7 @@ id: ADR-0105
 title: "Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety"
 status: accepted
 created: 2026-12-23
-issues: [IS-1xwh, IS-haea, IS-8rwr]
+issues: [IS-1xwh, IS-haea, IS-8rwr, IS-c6yr]
 ---
 
 # ADR-0105 — Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety
@@ -123,3 +123,25 @@ unbounded execution:
    and `statement_timeout` through `EngineInner::backup_with_cancel`, checking cancellation before
    locking `dest`, around the WAL seal, between exports, before syncing, and before manifest
    creation while preserving manifest-barrier cleanup.
+
+### 2026-12-30, IS-c6yr
+
+Consolidated SQL identifier quoting and hardened framing, auth, and wire-offset boundaries:
+
+1. **Single `#![no_std]` SQL quoting authority:** Moved identifier quoting helpers and the
+   canonical reserved-keyword lists into `rizzdb-core::sql_ident` (re-exported by `rizzdb-sql` and
+   `rizzdb-query`), eliminating duplicates in `QUOTE_IDENT` (`rizzdb-funcs`), `FORMAT('%I', ...)`
+   (`rizzdb-funcs`), `CHECK` rewriting (`rizzdb-core`), and `CREATE OR REPLACE VIEW` validation
+   (`rizzdb-query`). `QUOTE_IDENT` and `FORMAT('%I', ...)` pre-reserve `quoted_sql_ident_len` bytes
+   against the active `MemoryBudget` before allocating. Added explicit `TableRef::is_schema_qualified`
+   and `parse_qualified_ident`-based sequence checks in view capture, and quoted `SERIAL` default
+   sequence names with `quote_qualified_ident_if_needed` before single-quote escaping.
+2. **`COPY NULL` framing validation:** `COPY ... WITH (NULL ...)` rejects `\r`, `\n`, the
+   `DELIMITER` byte (all formats), and the `QUOTE` byte (CSV format) with
+   `Error::InvalidParameterValue` (`22023`), matching PostgreSQL `copy.c`.
+3. **SCRAM & `Cleartext` auth hardening:** Added `core::hint::black_box` barriers in
+   `constant_time_eq`, pre-hashed expected usernames and `Cleartext` passwords into fixed 32-byte
+   SHA-256 digests in `RuntimeAuth::from_config` (dropping plaintext `Cleartext` passwords and
+   eliminating length/block-count timing leaks), rejected non-empty GS2 `authzid`, mandatory `m=`
+   extensions, and duplicate `r=`/`c=` attributes (RFC 5802 §5.1), and used `checked_add` for
+   SCRAM framing and `Bind` parameter offset bounds.

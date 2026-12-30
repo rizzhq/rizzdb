@@ -525,35 +525,30 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 match eval(&args[0])? {
                     Value::Null => Ok(Value::Null),
                     Value::Text(s) => {
-                        let simple = !s.is_empty()
-                            && s.bytes().enumerate().all(|(i, b)| {
-                                b.is_ascii_lowercase() || b == b'_' || (i > 0 && b.is_ascii_digit())
-                            });
-                        if simple {
+                        if !rizzdb_core::sql_ident_needs_quoting(&s) {
                             Ok(Value::Text(s))
                         } else {
-                            let quotes = s.bytes().filter(|&b| b == b'"').count();
-                            let out_len = s.len().saturating_add(quotes).saturating_add(2);
+                            let out_len = rizzdb_core::quoted_sql_ident_len(&s);
                             let _guard = reserve_scalar_bytes(rc, out_len)?;
                             // alloc-bounded: pre-reserved via reserve_scalar_bytes
-                            let mut out = String::with_capacity(out_len);
-                            out.push('"');
-                            for ch in s.chars() {
-                                if ch == '"' {
-                                    out.push_str("\"\"");
-                                } else {
-                                    out.push(ch);
-                                }
-                            }
-                            out.push('"');
-                            Ok(Value::text(&out))
+                            let quoted = rizzdb_core::quote_sql_ident(&s);
+                            Ok(Value::text(&quoted))
                         }
                     }
-                    other => Ok(Value::text(
-                        &other
+                    other => {
+                        let txt = other
                             .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
-                            .unwrap_or_default(),
-                    )),
+                            .unwrap_or_default();
+                        if !rizzdb_core::sql_ident_needs_quoting(&txt) {
+                            Ok(Value::text(&txt))
+                        } else {
+                            let out_len = rizzdb_core::quoted_sql_ident_len(&txt);
+                            let _guard = reserve_scalar_bytes(rc, out_len)?;
+                            // alloc-bounded: pre-reserved via reserve_scalar_bytes
+                            let quoted = rizzdb_core::quote_sql_ident(&txt);
+                            Ok(Value::text(&quoted))
+                        }
+                    }
                 }
             }
             "CURRENT_SETTING" => {

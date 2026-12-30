@@ -532,3 +532,112 @@ fn reserved_alias_keyword_deltas_match_contract() {
     assert!(!crate::parser::is_reserved_table_alias("WITHIN"));
     assert!(!crate::parser::is_reserved_table_alias("key"));
 }
+
+#[test]
+fn view_dot_in_ident_qualification_and_qualified_update_regression() {
+    struct DotCat {
+        dotted_tbl: Arc<TableDef>,
+        dotted_view: Arc<rizzdb_core::ViewDef>,
+        schema_tbl: Arc<TableDef>,
+    }
+    impl CatalogLookup for DotCat {
+        fn table_id(&self, name: &str) -> Result<TableId> {
+            match name {
+                "a.b" => Ok(TableId::new(10)),
+                "s.t" => Ok(TableId::new(11)),
+                _ => Err(Error::UnknownTableName {
+                    name: name.to_owned(),
+                }),
+            }
+        }
+        fn table_def(&self, table: TableId) -> Result<Arc<TableDef>> {
+            if table == TableId::new(10) {
+                Ok(self.dotted_tbl.clone())
+            } else if table == TableId::new(11) {
+                Ok(self.schema_tbl.clone())
+            } else {
+                Err(Error::UnknownTableName {
+                    name: format!("{table:?}"),
+                })
+            }
+        }
+        fn view_def(&self, name: &str) -> Option<Arc<rizzdb_core::ViewDef>> {
+            (name == "v.w").then(|| self.dotted_view.clone())
+        }
+        fn resolve_relation(&self, name: &str) -> Result<crate::ResolvedRelation> {
+            if name == "v.w" {
+                Ok(crate::ResolvedRelation::View {
+                    def: self.dotted_view.clone(),
+                    schema: "app".to_owned(),
+                })
+            } else {
+                let id = self.table_id(name)?;
+                let schema = if id == TableId::new(10) {
+                    "public"
+                } else {
+                    "s"
+                };
+                Ok(crate::ResolvedRelation::Table {
+                    id,
+                    schema: schema.to_owned(),
+                })
+            }
+        }
+        fn resolve_sequence(&self, name: &str) -> Option<(String, String)> {
+            match name {
+                "\"a.b\"" => Some(("public".to_owned(), "a.b".to_owned())),
+                "s.\"a.b\"" => Some(("s".to_owned(), "a.b".to_owned())),
+                _ => None,
+            }
+        }
+    }
+
+    let col = |name: &str, data_type| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable: true,
+    };
+    let cat = DotCat {
+        dotted_tbl: Arc::new(TableDef {
+            id: TableId::new(10),
+            name: "a.b".to_owned(),
+            columns: vec![col("id", DataType::Int64)],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: None,
+            storage: TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        }),
+        dotted_view: Arc::new(rizzdb_core::ViewDef {
+            name: "app.v.w".to_owned(),
+            sql: r#"SELECT id FROM "a.b""#.to_owned(),
+            columns: vec![("id".to_owned(), DataType::Int64)],
+            deps: Vec::new(),
+        }),
+        schema_tbl: Arc::new(TableDef {
+            id: TableId::new(11),
+            name: "s.t".to_owned(),
+            columns: vec![col("x", DataType::Int64)],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: None,
+            storage: TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        }),
+    };
+
+    let (_, expanded_tbl, _) = bind_view_definition(r#"SELECT id FROM "a.b""#, &cat).unwrap();
+    assert_eq!(expanded_tbl, r#"SELECT id FROM "public"."a.b""#);
+
+    let (_, expanded_view, _) = bind_view_definition(r#"SELECT id FROM "v.w""#, &cat).unwrap();
+    assert_eq!(expanded_view, r#"SELECT id FROM "app"."v.w""#);
+
+    let (_, expanded_seq, _) = bind_view_definition(r#"SELECT nextval('"a.b"')"#, &cat).unwrap();
+    assert_eq!(expanded_seq, r#"SELECT nextval('public."a.b"')"#);
+
+    let (_, expanded_qseq, _) = bind_view_definition(r#"SELECT nextval('s."a.b"')"#, &cat).unwrap();
+    assert_eq!(expanded_qseq, r#"SELECT nextval('s."a.b"')"#);
+
+    let parsed_upd = parse("UPDATE s.t SET x = 1 WHERE t.x = 1").unwrap();
+    assert!(bind(&parsed_upd, &cat, &[]).is_ok());
+}

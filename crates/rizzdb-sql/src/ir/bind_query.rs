@@ -1213,8 +1213,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     table_id: tid,
                     column_id: None,
                 });
-                if !tr.name.contains('.') {
-                    let (_, bare) = rizzdb_core::split_schema_name(&def.name);
+                if !tr.is_schema_qualified {
+                    let bare = strip_schema_prefix(&schema, &def.name, &tr.name);
                     let qualified = crate::quote_qualified_ident(&schema, bare);
                     self.record_star_expansion(tr.name_span, qualified);
                 }
@@ -1254,8 +1254,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 self.record_dep(ViewDep::View {
                     name: view.name.clone(),
                 });
-                if !tr.name.contains('.') {
-                    let (_, bare) = rizzdb_core::split_schema_name(&view.name);
+                if !tr.is_schema_qualified {
+                    let bare = strip_schema_prefix(&schema, &view.name, &tr.name);
                     let qualified = crate::quote_qualified_ident(&schema, bare);
                     self.record_star_expansion(tr.name_span, qualified);
                 }
@@ -1305,4 +1305,17 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             Err(e) => Err(e),
         }
     }
+}
+
+/// Strips `schema.` from `canonical` without splitting literal dots inside an unqualified relation
+/// name (e.g. `"a.b"` in schema `"public"` or `"public.foo"` written literally as `"public.foo"`).
+fn strip_schema_prefix<'a>(schema: &str, canonical: &'a str, written: &str) -> &'a str {
+    if canonical.eq_ignore_ascii_case(written) {
+        return canonical;
+    }
+    let expected = if schema.is_empty() { "public" } else { schema };
+    canonical
+        .split_once('.')
+        .filter(|(prefix, rest)| prefix.eq_ignore_ascii_case(expected) && !rest.is_empty())
+        .map_or(canonical, |(_, rest)| rest)
 }

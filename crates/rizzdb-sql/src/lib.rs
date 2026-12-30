@@ -58,6 +58,10 @@ pub use limits::Limit;
 pub use parser::SqlArithOp;
 /// A column name as written, and the value set of an `IN` list, as the typed IR holds them.
 pub use parser::{ColRef, InValueSet, OverridingKind};
+pub use rizzdb_core::{
+    quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
+    quote_sql_ident_if_needed, quote_sql_table_ref,
+};
 
 /// Result of resolving a relation name in `search_path` order across both base tables and views.
 #[derive(Clone, Debug)]
@@ -137,84 +141,6 @@ pub trait CatalogLookup {
         _id: rizzdb_core::EnumTypeId,
     ) -> Option<alloc::sync::Arc<rizzdb_core::EnumDef>> {
         None
-    }
-}
-
-/// Unconditionally double-quotes a SQL identifier, escaping embedded `"` as `""` (`ADR-0105`).
-#[must_use]
-pub fn quote_sql_ident(ident: &str) -> String {
-    let mut out = String::with_capacity(ident.len() + 2);
-    out.push('"');
-    for ch in ident.chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
-}
-
-/// Formats a SQL identifier using PostgreSQL `quote_identifier` rules: unquoted when non-empty,
-/// matching `[a-z_][a-z0-9_]*`, and not a reserved SQL keyword; otherwise double-quoted via
-/// [`quote_sql_ident`] (`ADR-0105`).
-#[must_use]
-pub fn quote_sql_ident_if_needed(ident: &str) -> String {
-    let bytes = ident.as_bytes();
-    let is_niladic_keyword = matches!(
-        ident,
-        "current_timestamp"
-            | "current_date"
-            | "current_time"
-            | "current_user"
-            | "session_user"
-            | "current_schema"
-            | "current_catalog"
-            | "current_role"
-            | "localtime"
-            | "localtimestamp"
-            | "user"
-    );
-    let simple = bytes
-        .first()
-        .is_some_and(|&b| b.is_ascii_lowercase() || b == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        && !is_niladic_keyword
-        && !parser::is_reserved_table_alias(ident);
-    if simple {
-        ident.to_owned()
-    } else {
-        quote_sql_ident(ident)
-    }
-}
-
-/// Formats an unconditionally double-quoted `schema.name` reference (`ADR-0105`).
-#[must_use]
-pub fn quote_qualified_ident(schema: &str, name: &str) -> String {
-    format!("{}.{}", quote_sql_ident(schema), quote_sql_ident(name))
-}
-
-/// Formats a `schema.name` reference quoting each component only when needed per PostgreSQL
-/// `quote_identifier` rules (`ADR-0105`).
-#[must_use]
-pub fn quote_qualified_ident_if_needed(schema: &str, name: &str) -> String {
-    format!(
-        "{}.{}",
-        quote_sql_ident_if_needed(schema),
-        quote_sql_ident_if_needed(name)
-    )
-}
-
-/// Formats a canonical table name (`"tbl"` or `"schema.tbl"`) as unconditionally double-quoted SQL
-/// (`ADR-0105`).
-#[must_use]
-pub fn quote_sql_table_ref(raw: &str) -> String {
-    if let Some((schema, table)) = raw.split_once('.') {
-        quote_qualified_ident(schema, table)
-    } else {
-        quote_sql_ident(raw)
     }
 }
 
@@ -568,48 +494,6 @@ mod tests {
     use super::*;
     use rizzdb_core::schema::{ColumnDef, Evolution, TableStorage};
     use rizzdb_core::{ColumnId, DataType, Error};
-
-    #[test]
-    fn quote_helpers_handle_simple_reserved_mixed_and_embedded_quotes() {
-        assert_eq!(quote_sql_ident("users"), "\"users\"");
-        assert_eq!(quote_sql_ident("a\"b"), "\"a\"\"b\"");
-        assert_eq!(quote_sql_ident_if_needed("users"), "users");
-        assert_eq!(quote_sql_ident_if_needed("user_id_1"), "user_id_1");
-        assert_eq!(quote_sql_ident_if_needed("MixedCase"), "\"MixedCase\"");
-        assert_eq!(quote_sql_ident_if_needed("select"), "\"select\"");
-        assert_eq!(
-            quote_sql_ident_if_needed("current_timestamp"),
-            "\"current_timestamp\""
-        );
-        assert_eq!(
-            quote_sql_ident_if_needed("current_date"),
-            "\"current_date\""
-        );
-        assert_eq!(
-            quote_sql_ident_if_needed("current_user"),
-            "\"current_user\""
-        );
-        assert_eq!(
-            quote_sql_ident_if_needed("session_user"),
-            "\"session_user\""
-        );
-        assert_eq!(
-            quote_sql_ident_if_needed("current_schema"),
-            "\"current_schema\""
-        );
-        assert_eq!(quote_sql_ident_if_needed("has space"), "\"has space\"");
-        assert_eq!(quote_sql_ident_if_needed("a\"b"), "\"a\"\"b\"");
-        assert_eq!(
-            quote_qualified_ident_if_needed("public", "users"),
-            "public.users"
-        );
-        assert_eq!(
-            quote_qualified_ident_if_needed("My Schema", "order"),
-            "\"My Schema\".\"order\""
-        );
-        assert_eq!(quote_sql_table_ref("public.users"), "\"public\".\"users\"");
-        assert_eq!(quote_sql_table_ref("plain"), "\"plain\"");
-    }
 
     #[test]
     fn binder_rejects_exponential_view_dag_and_respects_cancellation() {

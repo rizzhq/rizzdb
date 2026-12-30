@@ -512,3 +512,125 @@ fn review_edge_cases_derived_wildcards_owned_seq_cascades_and_serial_rename() {
         vec![vec![Value::Null]]
     );
 }
+
+#[test]
+fn serial_sequence_defaults_quote_identifiers_and_increment() {
+    let (_vfs, engine) = open_sim();
+    execute_sql(&engine, r#"CREATE SCHEMA "My Schema""#).unwrap();
+
+    let cases = [
+        (
+            r#"CREATE TABLE "MixedCase" ("Id" SERIAL PRIMARY KEY, v INT)"#,
+            r#"INSERT INTO "MixedCase" (v) VALUES (10), (20)"#,
+            r#"SELECT "Id", v FROM "MixedCase" ORDER BY "Id""#,
+            "MixedCase",
+            "public",
+            r#"public."MixedCase_Id_seq""#,
+        ),
+        (
+            r#"CREATE TABLE "a""b" ("select" SERIAL PRIMARY KEY, v INT)"#,
+            r#"INSERT INTO "a""b" (v) VALUES (10), (20)"#,
+            r#"SELECT "select", v FROM "a""b" ORDER BY "select""#,
+            "a\"b",
+            "public",
+            r#"public."a""b_select_seq""#,
+        ),
+        (
+            r#"CREATE TABLE "it's" ("order" SERIAL PRIMARY KEY, v INT)"#,
+            r#"INSERT INTO "it's" (v) VALUES (10), (20)"#,
+            r#"SELECT "order", v FROM "it's" ORDER BY "order""#,
+            "it's",
+            "public",
+            r#"public."it''s_order_seq""#,
+        ),
+        (
+            r#"CREATE TABLE "has space" ("col name" SERIAL PRIMARY KEY, v INT)"#,
+            r#"INSERT INTO "has space" (v) VALUES (10), (20)"#,
+            r#"SELECT "col name", v FROM "has space" ORDER BY "col name""#,
+            "has space",
+            "public",
+            r#"public."has space_col name_seq""#,
+        ),
+        (
+            r#"CREATE TABLE "My Schema"."select" ("order" SERIAL PRIMARY KEY, v INT)"#,
+            r#"INSERT INTO "My Schema"."select" (v) VALUES (10), (20)"#,
+            r#"SELECT "order", v FROM "My Schema"."select" ORDER BY "order""#,
+            "select",
+            "my schema",
+            r#""my schema".select_order_seq"#,
+        ),
+    ];
+
+    for (ddl, ins, sel, tbl_name, schema_name, expected_regclass) in cases {
+        execute_sql(&engine, ddl).unwrap();
+        execute_sql(&engine, ins).unwrap();
+        assert_eq!(
+            query_rows(&engine, sel),
+            vec![
+                vec![Value::Int32(1), Value::Int32(10)],
+                vec![Value::Int32(2), Value::Int32(20)],
+            ],
+            "ddl={ddl}"
+        );
+        let default_sql = query_rows(
+            &engine,
+            &format!(
+                "SELECT pg_get_expr(d.adbin, d.adrelid) \
+                 FROM pg_attrdef d \
+                 JOIN pg_class c ON c.oid = d.adrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = '{}' AND c.relname = '{}'",
+                schema_name.replace('\'', "''"),
+                tbl_name.replace('\'', "''"),
+            ),
+        );
+        assert_eq!(
+            default_sql,
+            vec![vec![Value::text(&format!(
+                "nextval('{expected_regclass}'::regclass)"
+            ))]],
+            "ddl={ddl}"
+        );
+    }
+
+    // ALTER TABLE ... ADD COLUMN ... SERIAL on a table with quotes and spaces.
+    execute_sql(&engine, r#"CREATE TABLE "My Schema"."tbl""s" (v INT)"#).unwrap();
+    execute_sql(
+        &engine,
+        r#"INSERT INTO "My Schema"."tbl""s" (v) VALUES (7)"#,
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        r#"ALTER TABLE "My Schema"."tbl""s" ADD COLUMN "from" SERIAL"#,
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        r#"INSERT INTO "My Schema"."tbl""s" (v) VALUES (8)"#,
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            r#"SELECT v, "from" FROM "My Schema"."tbl""s" ORDER BY v"#
+        ),
+        vec![
+            vec![Value::Int32(7), Value::Int32(1)],
+            vec![Value::Int32(8), Value::Int32(2)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            r#"SELECT pg_get_expr(d.adbin, d.adrelid)
+               FROM pg_attrdef d
+               JOIN pg_class c ON c.oid = d.adrelid
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = 'my schema' AND c.relname = 'tbl"s'"#
+        ),
+        vec![vec![Value::text(
+            r#"nextval('"my schema"."tbl""s_from_seq"'::regclass)"#
+        )]]
+    );
+}

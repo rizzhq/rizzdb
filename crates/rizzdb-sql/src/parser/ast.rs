@@ -323,6 +323,9 @@ pub(crate) struct TableRef {
     pub column_aliases: Vec<String>,
     /// Source byte span of the relation name token(s) for canonical view schema qualification.
     pub name_span: Option<(usize, usize)>,
+    /// Whether `name` was written with an explicit `schema.table` dot in SQL syntax (false for
+    /// unqualified names containing a literal dot such as `"a.b"`).
+    pub is_schema_qualified: bool,
 }
 
 impl TableRef {
@@ -331,9 +334,13 @@ impl TableRef {
     #[must_use]
     pub fn qualifier(&self) -> String {
         self.alias.clone().unwrap_or_else(|| {
-            self.name
-                .rsplit_once('.')
-                .map_or_else(|| self.name.clone(), |(_, bare)| bare.to_owned())
+            if self.is_schema_qualified {
+                self.name
+                    .rsplit_once('.')
+                    .map_or_else(|| self.name.clone(), |(_, bare)| bare.to_owned())
+            } else {
+                self.name.clone()
+            }
         })
     }
 }

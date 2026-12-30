@@ -360,6 +360,22 @@ fn finalize_copy_spec(
     });
     let quote = opts.quote.unwrap_or(b'"');
     let escape = opts.escape.unwrap_or(quote);
+    if null_str.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+        return Err(Error::InvalidParameterValue {
+            message: "COPY null representation cannot use newline or carriage return".to_owned(),
+        });
+    }
+    if null_str.as_bytes().contains(&delimiter) {
+        return Err(Error::InvalidParameterValue {
+            message: "COPY delimiter character must not appear in the NULL specification"
+                .to_owned(),
+        });
+    }
+    if opts.format == CopyFormat::Csv && null_str.as_bytes().contains(&quote) {
+        return Err(Error::InvalidParameterValue {
+            message: "CSV quote character must not appear in the NULL specification".to_owned(),
+        });
+    }
     if opts.format == CopyFormat::Csv && delimiter == quote {
         return Err(Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::Syntax,

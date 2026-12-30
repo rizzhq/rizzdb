@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::RuntimeAuth;
-use crate::scram::{ScramChallenge, constant_time_eq};
+use crate::scram::{ScramChallenge, constant_time_eq_digest};
 use crate::wire::{
     ClientStream, MAX_STARTUP_MESSAGE_LEN, try_read_message_poll, write_auth_cleartext,
     write_auth_sasl, write_auth_sasl_continue, write_auth_sasl_final, write_fatal,
@@ -70,13 +70,12 @@ pub(super) fn authenticate(
         .find(|(k, _)| k == "user")
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
-    let expected_user = match auth {
-        RuntimeAuth::ScramSha256 { user, .. } | RuntimeAuth::Cleartext { user, .. } => {
-            user.as_deref()
-        }
+    let expected_user_digest = match auth {
+        RuntimeAuth::ScramSha256 { user_digest, .. }
+        | RuntimeAuth::Cleartext { user_digest, .. } => user_digest.as_ref(),
     };
-    let user_ok = expected_user
-        .is_none_or(|expected| constant_time_eq(client_user.as_bytes(), expected.as_bytes()));
+    let user_ok = expected_user_digest
+        .is_none_or(|expected| constant_time_eq_digest(client_user.as_bytes(), expected));
 
     match auth {
         RuntimeAuth::ScramSha256 { verifier, .. } => {
@@ -122,7 +121,9 @@ pub(super) fn authenticate(
             write_auth_sasl_final(stream, server_final.as_bytes())?;
             Ok(true)
         }
-        RuntimeAuth::Cleartext { password, .. } => {
+        RuntimeAuth::Cleartext {
+            password_digest, ..
+        } => {
             write_auth_cleartext(stream)?;
             stream.flush()?;
 
@@ -136,11 +137,74 @@ pub(super) fn authenticate(
             }
             let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
             let pw = &body[..end];
-            let pw_ok = constant_time_eq(pw, password.as_bytes());
+            let pw_ok = constant_time_eq_digest(pw, password_digest);
             if user_ok & pw_ok {
                 return Ok(true);
             }
             fail_auth(stream, client_user)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AuthConfig, AuthMethod};
+
+    fn cleartext_msg(password: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(5 + password.len() + 1);
+        buf.push(b'p');
+        let len = i32::try_from(4 + password.len() + 1).expect("len fits i32");
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(password);
+        buf.push(0);
+        buf
+    }
+
+    #[test]
+    fn cleartext_auth_compares_prehashed_digests() {
+        let auth = RuntimeAuth::from_config(AuthConfig {
+            user: Some("alice".to_owned()),
+            password: "correct-horse-battery-staple".to_owned(),
+            method: AuthMethod::Cleartext,
+        });
+        let shutdown = AtomicBool::new(false);
+
+        let mut ok_stream = ClientStream::memory(cleartext_msg(b"correct-horse-battery-staple"));
+        let ok = authenticate(
+            &mut ok_stream,
+            &auth,
+            None,
+            &[("user".to_owned(), "alice".to_owned())],
+            &shutdown,
+            None,
+        )
+        .unwrap();
+        assert!(ok);
+
+        let mut bad_pw_stream = ClientStream::memory(cleartext_msg(b"short"));
+        let bad_pw = authenticate(
+            &mut bad_pw_stream,
+            &auth,
+            None,
+            &[("user".to_owned(), "alice".to_owned())],
+            &shutdown,
+            None,
+        )
+        .unwrap();
+        assert!(!bad_pw);
+
+        let mut bad_user_stream =
+            ClientStream::memory(cleartext_msg(b"correct-horse-battery-staple"));
+        let bad_user = authenticate(
+            &mut bad_user_stream,
+            &auth,
+            None,
+            &[("user".to_owned(), "al".to_owned())],
+            &shutdown,
+            None,
+        )
+        .unwrap();
+        assert!(!bad_user);
     }
 }

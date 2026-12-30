@@ -394,7 +394,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         {
             // Qualify unqualified sequence-name string literals at bind time so later
             // `search_path` changes cannot redirect view evaluation to a different schema.
-            if !seq_name.contains('.')
+            if rizzdb_core::parse_qualified_ident(&seq_name).0.is_none()
                 && let Some((schema, bare)) = self.catalog.resolve_sequence(&seq_name)
             {
                 let qualified_ident = crate::quote_qualified_ident_if_needed(&schema, &bare);

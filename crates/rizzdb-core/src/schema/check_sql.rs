@@ -322,7 +322,7 @@ fn format_check_ident(name: &str) -> String {
     if simple {
         name.to_owned()
     } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
+        crate::quote_sql_ident(name)
     }
 }
 

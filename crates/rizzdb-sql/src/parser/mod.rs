@@ -271,14 +271,21 @@ impl<'a> Parser<'a> {
 
     /// Parses `[schema.]table`, preserving explicit schema qualification (including `public.`)
     /// and the exact case of double-quoted identifiers (ADR-0057, ADR-0058 amendment).
-    pub(super) fn parse_table_name(&mut self) -> Result<String> {
+    /// Returns `(name, is_schema_qualified)` so callers can distinguish `s.t` from `"a.b"`.
+    pub(super) fn parse_table_name_parts(&mut self) -> Result<(String, bool)> {
         let first = self.parse_ident()?;
         if self.consume_if(&Token::Dot) {
             let second = self.parse_ident()?;
-            Ok(format!("{first}.{second}"))
+            Ok((format!("{first}.{second}"), true))
         } else {
-            Ok(first)
+            Ok((first, false))
         }
+    }
+
+    /// Parses `[schema.]table`, preserving explicit schema qualification (including `public.`)
+    /// and the exact case of double-quoted identifiers (ADR-0057, ADR-0058 amendment).
+    pub(super) fn parse_table_name(&mut self) -> Result<String> {
+        self.parse_table_name_parts().map(|(name, _)| name)
     }
 
     pub(super) fn parse_col_ref(&mut self) -> Result<ColRef> {
@@ -909,6 +916,7 @@ pub(super) fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
             with_ordinality: false,
             column_aliases: Vec::new(),
             name_span: None,
+            is_schema_qualified: false,
         }),
         joins: Vec::new(),
         filter: None,
@@ -925,128 +933,4 @@ pub(super) fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
     }
 }
 
-/// Core keywords disallowed as both bare table aliases and bare column aliases (`ADR-0099`).
-const RESERVED_ALIAS_COMMON: &[&str] = &[
-    "ALL",
-    "ANALYSE",
-    "ANALYZE",
-    "AND",
-    "ANY",
-    "ARRAY",
-    "AS",
-    "ASC",
-    "ASYMMETRIC",
-    "BETWEEN",
-    "BOTH",
-    "CASE",
-    "CAST",
-    "CHECK",
-    "COLLATE",
-    "CONSTRAINT",
-    "CREATE",
-    "CROSS",
-    "DEFAULT",
-    "DEFERRABLE",
-    "DESC",
-    "DISTINCT",
-    "DO",
-    "ELSE",
-    "END",
-    "EXCEPT",
-    "EXISTS",
-    "FALSE",
-    "FETCH",
-    "FOR",
-    "FOREIGN",
-    "FROM",
-    "FULL",
-    "GRANT",
-    "GROUP",
-    "HAVING",
-    "ILIKE",
-    "IN",
-    "INITIALLY",
-    "INNER",
-    "INTERSECT",
-    "INTO",
-    "IS",
-    "ISNULL",
-    "JOIN",
-    "LATERAL",
-    "LEADING",
-    "LEFT",
-    "LIKE",
-    "LIMIT",
-    "NATURAL",
-    "NOT",
-    "NOTNULL",
-    "NULL",
-    "OFFSET",
-    "ON",
-    "ONLY",
-    "OPERATOR",
-    "OR",
-    "ORDER",
-    "OUTER",
-    "OVER",
-    "PLACING",
-    "PRIMARY",
-    "REFERENCES",
-    "RETURNING",
-    "RIGHT",
-    "SELECT",
-    "SEMI",
-    "SET",
-    "SOME",
-    "SYMMETRIC",
-    "TABLE",
-    "THEN",
-    "TO",
-    "TRAILING",
-    "TRUE",
-    "UNION",
-    "UNIQUE",
-    "USING",
-    "VALUES",
-    "VARIADIC",
-    "WHEN",
-    "WHERE",
-    "WINDOW",
-    "WITH",
-];
-
-/// Additional keywords disallowed only as bare table aliases.
-const RESERVED_TABLE_ALIAS_EXTRA: &[&str] = &[
-    "ANTI",
-    "CONFLICT",
-    "DELETE",
-    "DROP",
-    "INSERT",
-    "TABLESAMPLE",
-    "UPDATE",
-];
-
-/// Additional keywords disallowed only as bare column aliases.
-const RESERVED_COLUMN_ALIAS_EXTRA: &[&str] = &["FILTER", "PRECISION", "WITHIN"];
-
-/// Keywords that cannot be used as bare (unquoted, `AS`-less) table aliases (PG / `sqlparser-rs`,
-/// `ADR-0099`): prevents clause starters like `FOR` (`SELECT * FROM t FOR UPDATE`), `USING`
-/// (`JOIN (...) USING (id)`), `FETCH`, `INTO`, `LATERAL`, `TABLESAMPLE`, `ISNULL`/`NOTNULL`, and
-/// core reserved keywords from being swallowed as table aliases.
-pub(crate) fn is_reserved_table_alias(s: &str) -> bool {
-    RESERVED_ALIAS_COMMON
-        .iter()
-        .chain(RESERVED_TABLE_ALIAS_EXTRA.iter())
-        .any(|kw| s.eq_ignore_ascii_case(kw))
-}
-
-/// Keywords that cannot be used as bare (unquoted, `AS`-less) column aliases (PG `AS_LABEL`,
-/// `ADR-0099`): permits common unquoted labels like `SELECT 1 key`, `SELECT 1 value`, `SELECT 1
-/// count`, while rejecting clause starters and operators (`FROM`, `WHERE`, `FOR`, `FETCH`,
-/// `ISNULL`, `NOTNULL`, `UNION`, `RETURNING`, `USING`, etc.).
-pub(super) fn is_reserved_column_alias(s: &str) -> bool {
-    RESERVED_ALIAS_COMMON
-        .iter()
-        .chain(RESERVED_COLUMN_ALIAS_EXTRA.iter())
-        .any(|kw| s.eq_ignore_ascii_case(kw))
-}
+pub(crate) use rizzdb_core::{is_reserved_column_alias, is_reserved_table_alias};

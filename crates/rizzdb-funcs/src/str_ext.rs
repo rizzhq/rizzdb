@@ -368,112 +368,6 @@ fn eval_chr(args: &[Value]) -> Result<Value> {
     Ok(Value::text(ch.encode_utf8(&mut buf)))
 }
 
-fn quote_ident_pg(s: &str) -> String {
-    let simple = !s.is_empty()
-        && s.bytes()
-            .enumerate()
-            .all(|(i, b)| b.is_ascii_lowercase() || b == b'_' || (i > 0 && b.is_ascii_digit()))
-        && !is_pg_reserved_keyword(s);
-    if simple {
-        return s.to_owned();
-    }
-    let mut out = String::new();
-    out.push('"');
-    for ch in s.chars() {
-        if ch == '"' {
-            out.push_str("\"\"");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn is_pg_reserved_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        "all"
-            | "analyse"
-            | "analyze"
-            | "and"
-            | "any"
-            | "array"
-            | "as"
-            | "asc"
-            | "asymmetric"
-            | "both"
-            | "case"
-            | "cast"
-            | "check"
-            | "collate"
-            | "column"
-            | "constraint"
-            | "create"
-            | "current_catalog"
-            | "current_date"
-            | "current_role"
-            | "current_time"
-            | "current_timestamp"
-            | "current_user"
-            | "default"
-            | "deferrable"
-            | "desc"
-            | "distinct"
-            | "do"
-            | "else"
-            | "end"
-            | "except"
-            | "false"
-            | "fetch"
-            | "for"
-            | "foreign"
-            | "from"
-            | "grant"
-            | "group"
-            | "having"
-            | "in"
-            | "initially"
-            | "intersect"
-            | "into"
-            | "lateral"
-            | "leading"
-            | "limit"
-            | "localtime"
-            | "localtimestamp"
-            | "not"
-            | "null"
-            | "offset"
-            | "on"
-            | "only"
-            | "or"
-            | "order"
-            | "placing"
-            | "primary"
-            | "references"
-            | "returning"
-            | "select"
-            | "session_user"
-            | "some"
-            | "symmetric"
-            | "system_user"
-            | "table"
-            | "then"
-            | "to"
-            | "trailing"
-            | "true"
-            | "union"
-            | "unique"
-            | "user"
-            | "using"
-            | "variadic"
-            | "when"
-            | "where"
-            | "window"
-            | "with"
-    )
-}
-
 fn quote_literal_pg(s: &str) -> String {
     let has_bs = s.contains('\\');
     let mut out = String::new();
@@ -671,6 +565,7 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
         let val = params
             .get(idx - 1)
             .ok_or_else(|| param_err("too few arguments for format()"))?;
+        let mut q_guard: Option<Reservation<'_>> = None;
         let rendered = match conv {
             b's' => match val {
                 Value::Null => String::new(),
@@ -685,11 +580,19 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
                         "null values cannot be formatted as an SQL identifier",
                     ));
                 }
-                other => quote_ident_pg(
-                    &other
+                other => {
+                    let s = other
                         .pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
-                        .unwrap_or_default(),
-                ),
+                        .unwrap_or_default();
+                    if !rizzdb_core::sql_ident_needs_quoting(&s) {
+                        s
+                    } else {
+                        let out_len = rizzdb_core::quoted_sql_ident_len(&s);
+                        q_guard = Some(reserve_scalar_bytes(rc, out_len)?);
+                        // alloc-bounded: pre-reserved via reserve_scalar_bytes
+                        rizzdb_core::quote_sql_ident(&s)
+                    }
+                }
             },
             b'L' => match val {
                 Value::Null => "NULL".to_owned(),
@@ -707,6 +610,8 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
             }
         };
         append_padded_metered(rc, &mut out, &rendered, width, left_align, &mut guard)?;
+        drop(rendered);
+        drop(q_guard);
     }
 
     drop(guard);

@@ -427,17 +427,17 @@ impl Drop for ActiveConnGuard {
 
 /// Runtime authentication state held by [`ServerRuntime`].
 ///
-/// For `SCRAM-SHA-256`, the plaintext password from [`AuthConfig`] is dropped immediately once
-/// [`scram::ScramVerifier`] is derived so it is never retained in long-lived server memory
-/// (`ADR-0111`).
+/// Plaintext passwords from [`AuthConfig`] are dropped immediately once derived into a
+/// [`scram::ScramVerifier`] or SHA-256 digest so they are never retained in long-lived server
+/// memory and per-request comparisons never leak expected credential length (`ADR-0111`).
 pub(crate) enum RuntimeAuth {
     ScramSha256 {
-        user: Option<String>,
+        user_digest: Option<[u8; 32]>,
         verifier: Arc<scram::ScramVerifier>,
     },
     Cleartext {
-        user: Option<String>,
-        password: String,
+        user_digest: Option<[u8; 32]>,
+        password_digest: [u8; 32],
     },
 }
 
@@ -448,13 +448,24 @@ impl RuntimeAuth {
             password,
             method,
         } = config;
+        let user_digest = user.as_deref().map(|u| scram::sha256(u.as_bytes()));
         match method {
             AuthMethod::ScramSha256 => {
                 let verifier = Arc::new(scram::ScramVerifier::from_password(&password));
                 drop(password);
-                Self::ScramSha256 { user, verifier }
+                Self::ScramSha256 {
+                    user_digest,
+                    verifier,
+                }
             }
-            AuthMethod::Cleartext => Self::Cleartext { user, password },
+            AuthMethod::Cleartext => {
+                let password_digest = scram::sha256(password.as_bytes());
+                drop(password);
+                Self::Cleartext {
+                    user_digest,
+                    password_digest,
+                }
+            }
         }
     }
 }

@@ -143,6 +143,7 @@ pub mod range;
 pub mod result;
 pub mod schema;
 pub mod semantics;
+pub mod sql_ident;
 pub mod types;
 pub mod value;
 #[cfg(kani)]
@@ -217,6 +218,11 @@ pub use semantics::{
     BinaryTypeCoercer, CastContext, CastRegistry, CastTarget, DEFAULT_MAX_CAST_STRING_BYTES,
     SqlSetKey, f64_rounding_i64_range, format_pg_array_element, i64_rounds_to_f64,
     parse_pg_array_elements, select_common_type, select_common_type_opt,
+};
+pub use sql_ident::{
+    is_reserved_column_alias, is_reserved_sql_ident, is_reserved_table_alias,
+    quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
+    quote_sql_ident_if_needed, quote_sql_table_ref, quoted_sql_ident_len, sql_ident_needs_quoting,
 };
 pub use types::{
     ArrayElemType, AvgAcc, CoercionContext, DataType, Date, Decimal, ENUM_OID_BASE, Interval,

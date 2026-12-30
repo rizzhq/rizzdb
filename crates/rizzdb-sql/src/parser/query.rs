@@ -701,10 +701,11 @@ impl<'a> Parser<'a> {
                 with_ordinality: false,
                 column_aliases,
                 name_span: None,
+                is_schema_qualified: false,
             });
         }
         let name_start = self.spans.get(self.pos).map(|(s, _)| *s);
-        let name = self.parse_table_name()?;
+        let (name, is_schema_qualified) = self.parse_table_name_parts()?;
         let name_end = self.spans.get(self.pos.saturating_sub(1)).map(|(_, e)| *e);
         if self.consume_if(&Token::LParen) {
             let mut args = Vec::new();
@@ -745,6 +746,7 @@ impl<'a> Parser<'a> {
                 with_ordinality,
                 column_aliases,
                 name_span: None,
+                is_schema_qualified: false,
             });
         }
         let alias = self.parse_optional_table_alias()?;
@@ -756,6 +758,7 @@ impl<'a> Parser<'a> {
             with_ordinality: false,
             column_aliases: Vec::new(),
             name_span: name_start.zip(name_end),
+            is_schema_qualified,
         })
     }
 }
