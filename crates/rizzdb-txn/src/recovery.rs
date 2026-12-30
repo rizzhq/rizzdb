@@ -312,8 +312,14 @@ impl<'a> EngineReplay<'a> {
         ));
         let max_delta_bytes =
             ((config.lsm.memtable_bytes() as u64) / 2).clamp(64 * 1024, DEFAULT_MAX_DELTA_BYTES);
-        let replay_spill_bytes =
-            max_delta_bytes.max((config.lsm.memory_budget / 2).min(128 * 1024 * 1024));
+        let derived_count = (plan.manifest.index_segments.len() as u64).max(1);
+        let replay_spill_bytes = if config.lsm.memory_budget == u64::MAX {
+            max_delta_bytes.max(128 * 1024 * 1024)
+        } else {
+            (config.lsm.memory_budget / 2 / derived_count)
+                .clamp(32 * 1024, 128 * 1024 * 1024)
+                .min(max_delta_bytes.max(config.lsm.memory_budget / 2))
+        };
         let mut derived = DerivedReport::default();
         let mut bitmap_segs = RecoveredSegMap::<crate::bitmap_segments::BitmapFamily>::default();
         let mut json_bitmap_segs =
@@ -1003,10 +1009,30 @@ pub(crate) fn open(
     };
     // Account for WAL replay's active segment buffer and replay working state against
     // `MemoryManager` (`MaintenanceRecovery`) so evictable caches shrink proportionally during
-    // replay and return to steady-state capacity once replay drops its guard.
-    let replay_work_bytes = segment_size
+    // replay and return to steady-state capacity once replay drops its guard. When `total_budget`
+    // is finite, cap the advisory reservation so `WriteBuffer`, `IndexDelta`, `Query`, and
+    // `ResidentMeta` shares remain available inside `total_budget` for memtables and segment/run
+    // metadata opens (`on_create_index`, `FtsSegmentReader::open`, `RunHandle`) during replay
+    // (`ADR-0113`).
+    let raw_replay_work_bytes = segment_size
         .saturating_mul(2)
         .saturating_add(config.lsm.write_buffer_bytes());
+    let replay_work_bytes = if env.memory.total_budget() == u64::MAX {
+        raw_replay_work_bytes
+    } else {
+        let reserved_replay_shares = env
+            .memory
+            .share(rizzdb_core::MemoryClass::WriteBuffer)
+            .saturating_add(env.memory.share(rizzdb_core::MemoryClass::IndexDelta))
+            .saturating_add(env.memory.share(rizzdb_core::MemoryClass::Query))
+            .saturating_add(env.memory.share(rizzdb_core::MemoryClass::ResidentMeta));
+        let max_replay_guard = env
+            .memory
+            .total_budget()
+            .saturating_sub(reserved_replay_shares)
+            .saturating_sub(env.memory.total_used());
+        raw_replay_work_bytes.min(max_replay_guard)
+    };
     // mem-mandatory: startup WAL replay working state cannot fail on budget exhaustion
     let replay_guard = env.memory.reserve_mandatory(
         rizzdb_core::MemoryClass::MaintenanceRecovery,

@@ -1055,3 +1055,120 @@ fn fts_close_flush_manifest_io_error_disarms_staged_segment_drop_bomb() {
         "expected Error::Io, got {err:?}"
     );
 }
+
+/// Deterministic regression test for recovery when `2 * segment_size + write_buffer_bytes` exceeds
+/// `memory_budget` and an index created in the WAL already flushed a `.seg` into the manifest
+/// (so `on_create_index` opens the parked segment reader while WAL replay's `replay_guard` is live).
+#[test]
+fn fts_open_replays_wal_created_index_with_flushed_segment_under_tight_budget() {
+    let vfs = SimVfs::new(0xE060);
+    let cfg = || EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        durable: rizzdb_log::DurableConfig {
+            segment_size: 512 << 10,
+            ..rizzdb_log::DurableConfig::default()
+        },
+        lsm: LsmConfig {
+            memory_budget: 1 << 20,
+            ..LsmConfig::standard()
+        },
+        ..EngineConfig::default()
+    };
+
+    let engine = Engine::create(Arc::new(vfs.clone()), cfg()).unwrap();
+    let (t, _) = engine
+        .create_table(TableDefInput {
+            name: "docs_tight".into(),
+            columns: vec![
+                col("id", DataType::Int64, false),
+                col("body", DataType::Text, false),
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (idx_id, _) = engine
+        .create_fulltext_index("ix_docs_tight", t, vec![ColumnId::new(1)])
+        .unwrap();
+
+    // Insert enough distinct tokens to freeze the FTS delta (derived_max_delta_bytes = 32 KiB
+    // under 1 MiB memory_budget), then flush the FTS segment into the manifest via `build_step`
+    // WITHOUT checkpointing the catalog so `CREATE FULLTEXT INDEX` remains WAL-only.
+    for batch in 0..40_i64 {
+        let mut tx = engine.begin();
+        let mut text = String::with_capacity(2048);
+        for k in 0..160 {
+            use std::fmt::Write as _;
+            let _ = write!(text, "w{batch}_{k} ");
+        }
+        let _ = std::fmt::Write::write_fmt(&mut text, format_args!("needle{batch}"));
+        tx.insert(t, Row::new(vec![Value::Int64(batch), Value::text(&text)]))
+            .unwrap();
+        tx.commit().unwrap();
+        // Drive any queued FTS flush step as soon as delta freezes.
+        let _ = engine.build_step(idx_id);
+    }
+    for _ in 0..16 {
+        if !matches!(engine.build_step(idx_id), rizzdb_txn::Step::Progress) {
+            break;
+        }
+    }
+    // Create a second table + FTS index after WAL rows have accumulated so `WriteBuffer` is
+    // actively populated during WAL replay when `on_create_index` opens the second parked `.seg`.
+    let (t2, _) = engine
+        .create_table(TableDefInput {
+            name: "docs_tight_2".into(),
+            columns: vec![
+                col("id", DataType::Int64, false),
+                col("body", DataType::Text, false),
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let (idx_id2, _) = engine
+        .create_fulltext_index("ix_docs_tight_2", t2, vec![ColumnId::new(1)])
+        .unwrap();
+    for batch in 0..25_i64 {
+        let mut tx = engine.begin();
+        let mut text = String::with_capacity(2048);
+        for k in 0..160 {
+            use std::fmt::Write as _;
+            let _ = write!(text, "z{batch}_{k} ");
+        }
+        let _ = std::fmt::Write::write_fmt(&mut text, format_args!("second{batch}"));
+        tx.insert(t2, Row::new(vec![Value::Int64(batch), Value::text(&text)]))
+            .unwrap();
+        tx.commit().unwrap();
+        let _ = engine.build_step(idx_id2);
+    }
+    for _ in 0..16 {
+        if !matches!(engine.build_step(idx_id2), rizzdb_txn::Step::Progress) {
+            break;
+        }
+    }
+    assert!(
+        vfs.list()
+            .unwrap()
+            .iter()
+            .filter(|n| n.ends_with(".seg"))
+            .count()
+            >= 2,
+        "expected flushed FTS segments for both WAL-created indexes before crash"
+    );
+
+    let crashed = vfs.crash(0xE061);
+    drop(engine);
+
+    // Must recover cleanly under the same 1 MiB memory_budget and 512 KiB WAL segment size.
+    let reopened = Engine::open(Arc::new(crashed), cfg())
+        .expect("Engine::open must not starve segment open under replay_guard");
+    let hits = reopened
+        .fts_search("ix_docs_tight", "needle17", 10)
+        .unwrap();
+    assert_eq!(hits.total_hits, 1);
+    let hits2 = reopened
+        .fts_search("ix_docs_tight_2", "second12", 10)
+        .unwrap();
+    assert_eq!(hits2.total_hits, 1);
+    reopened.close().unwrap();
+}
