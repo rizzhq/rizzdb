@@ -634,3 +634,138 @@ pub(crate) fn unbounded_dynamic_allocations(src: &Source) -> Res<BTreeSet<usize>
     visitor.visit_file(&file);
     Ok(visitor.hits)
 }
+
+struct UnmeteredDecodeVisitor<'a> {
+    src: &'a Source,
+    hits: BTreeSet<usize>,
+}
+
+impl UnmeteredDecodeVisitor<'_> {
+    fn is_annotated(&self, line: usize) -> bool {
+        has_header_marker(self.src, line, ALLOC_BOUNDED_MARKER)
+    }
+
+    fn record(&mut self, line: usize) {
+        if !self.is_annotated(line) {
+            self.hits.insert(line);
+        }
+    }
+
+    fn scan_macro_tokens(&mut self, tokens: proc_macro2::TokenStream) {
+        use proc_macro2::TokenTree;
+        let flat: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut i = 0;
+        while i < flat.len() {
+            match &flat[i] {
+                TokenTree::Group(g) => {
+                    self.scan_macro_tokens(g.stream());
+                }
+                TokenTree::Ident(id) if id == "decode_values" => {
+                    self.record(id.span().start().line);
+                }
+                TokenTree::Ident(ty) if ty == "JsonTape" => {
+                    if let (
+                        Some(TokenTree::Punct(p1)),
+                        Some(TokenTree::Punct(p2)),
+                        Some(TokenTree::Ident(f)),
+                    ) = (flat.get(i + 1), flat.get(i + 2), flat.get(i + 3))
+                        && p1.as_char() == ':'
+                        && p2.as_char() == ':'
+                        && f == "parse"
+                    {
+                        self.record(f.span().start().line);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+fn type_ends_with(ty: &syn::Type, name: &str) -> bool {
+    matches!(
+        ty,
+        syn::Type::Path(tp) if tp.path.segments.last().is_some_and(|s| s.ident == name)
+    )
+}
+
+impl<'ast> Visit<'ast> for UnmeteredDecodeVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(ep) = node.func.as_ref() {
+            let mut segs = ep.path.segments.iter().rev();
+            if let Some(func) = segs.next() {
+                let prev = segs.next();
+                let is_json_tape_parse = func.ident == "parse"
+                    && (prev.is_some_and(|s| s.ident == "JsonTape")
+                        || ep
+                            .qself
+                            .as_ref()
+                            .is_some_and(|qs| type_ends_with(&qs.ty, "JsonTape")));
+                let is_ufcs_decode_values = func.ident == "decode_values"
+                    && (prev.is_some_and(|s| s.ident == "ArrayVal")
+                        || ep
+                            .qself
+                            .as_ref()
+                            .is_some_and(|qs| type_ends_with(&qs.ty, "ArrayVal")));
+                if is_json_tape_parse || is_ufcs_decode_values {
+                    self.record(func.ident.span().start().line);
+                }
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if node.method == "decode_values" {
+            self.record(node.method.span().start().line);
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        self.scan_macro_tokens(node.mac.tokens.clone());
+        visit::visit_expr_macro(self, node);
+    }
+}
+
+/// `ADR-0105` / `ADR-0113`: forbids unmetered `JsonTape::parse(...)` and `.decode_values()` calls
+/// in production code (including `<T>::` qself, UFCS, and macro inputs) unless explicitly bounded
+/// and annotated with `// alloc-bounded: <reason>`. Fails closed on `syn` parse errors.
+pub(crate) fn unmetered_decode_calls(src: &Source) -> Res<BTreeSet<usize>> {
+    let file = parse_syn_file(src)?;
+    let mut visitor = UnmeteredDecodeVisitor {
+        src,
+        hits: BTreeSet::new(),
+    };
+    visitor.visit_file(&file);
+    Ok(visitor.hits)
+}

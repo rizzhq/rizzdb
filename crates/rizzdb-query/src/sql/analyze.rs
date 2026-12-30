@@ -106,7 +106,7 @@ pub(super) fn exec_analyze_in_txn(
                 let b = &mut builders[ci];
                 for r in 0..nrows {
                     match col.get(r) {
-                        Value::Json(j) => b.push_json(j.as_str()),
+                        Value::Json(j) => b.push_json(j.as_str(), rc)?,
                         Value::Null => b.push_null(),
                         _ => b.push_null(),
                     }

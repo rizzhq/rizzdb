@@ -71,7 +71,13 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 match eval(&args[0])? {
                     Value::Null => Ok(Value::Null),
                     Value::Text(s) => {
-                        let _guard = reserve_scalar_bytes(rc, s.len())?;
+                        let est = if s.is_ascii() {
+                            s.len()
+                        } else {
+                            let non_ascii = s.bytes().filter(|&b| b >= 0x80).count();
+                            s.len().saturating_add(non_ascii.saturating_mul(2))
+                        };
+                        let _guard = reserve_scalar_bytes(rc, est)?;
                         let out = match name {
                             "LOWER" => s.to_lowercase(),
                             _ => s.to_uppercase(),

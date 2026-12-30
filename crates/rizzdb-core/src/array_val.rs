@@ -426,6 +426,67 @@ impl ArrayVal {
         self.iter().collect()
     }
 
+    /// Decodes all leaf elements while reserving estimated element and variable-length heap
+    /// memory via `reserve_bytes` and polling `check_cancel` every 256 items.
+    ///
+    /// # Errors
+    ///
+    /// Returns any refusal from `check_cancel` or `reserve_bytes`.
+    pub fn decode_values_with_hooks(
+        &self,
+        check_cancel: &mut dyn FnMut() -> Result<()>,
+        reserve_bytes: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        check_cancel()?;
+        let card = self.cardinality();
+        let fixed = card.saturating_mul(core::mem::size_of::<Value>());
+        let is_var_arc = matches!(
+            self.elem_type(),
+            ArrayElemType::Text | ArrayElemType::Json | ArrayElemType::Bytes
+        );
+        let heap = if is_var_arc {
+            self.byte_len()
+                .saturating_add(card.saturating_mul(crate::query_memory::VALUE_OVERHEAD))
+        } else {
+            0
+        };
+        let total = fixed.saturating_add(heap);
+        if total > 0 {
+            reserve_bytes(total)?;
+        }
+        let mut out = Vec::with_capacity(card.min(4096));
+        for (idx, val) in self.iter().enumerate() {
+            if (idx & 0xff) == 0 {
+                check_cancel()?;
+            }
+            out.push(val);
+        }
+        Ok(out)
+    }
+
+    /// Decodes all leaf elements of this array while reserving estimated element and heap
+    /// payload bytes against `rc` and polling cooperative cancellation every 256 items.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MemoryBudgetExceeded`] or cancellation errors from `rc`.
+    pub fn decode_values_metered<'a>(
+        &self,
+        rc: &'a dyn crate::ctx::Resources,
+    ) -> Result<(Vec<Value>, crate::ctx::Reservation<'a>)> {
+        let mut guard = crate::ctx::Reservation::new(rc);
+        let metered = rc.metered();
+        let mut cancel = || rc.check_cancel();
+        let mut reserve = |bytes: usize| {
+            if metered {
+                guard.grow(bytes)?;
+            }
+            Ok(())
+        };
+        let vals = self.decode_values_with_hooks(&mut cancel, &mut reserve)?;
+        Ok((vals, guard))
+    }
+
     /// Converts back to a [`PgArray`] (canonical text element strings).
     #[must_use]
     pub fn to_pg_array(&self) -> PgArray {

@@ -125,8 +125,16 @@ pub trait Resources {
     /// A [`SharedResources`] handle for allocator-backed query collections (`TrackedVec`,
     /// `TrackedBuf`) that enforces both any local execution budget and the underlying statement
     /// pool (`ADR-0113`).
+    ///
+    /// Metered implementations must override either [`Resources::statement`] or this method;
+    /// falling back to `SharedResources::default()` would silently bypass tracking.
     fn tracked_resources(&self) -> SharedResources {
-        self.statement()
+        let sr = self.statement();
+        debug_assert!(
+            sr.is_some() || !self.metered(),
+            "metered Resources implementation must override statement() or tracked_resources()"
+        );
+        sr
     }
 
     /// These resources as [`std::any::Any`], so the layer that made them can reach its own

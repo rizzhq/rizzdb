@@ -385,12 +385,12 @@ fn eval_json_srf_vec(
     }
     let out: Vec<Value> = match name {
         "JSONB_ARRAY_ELEMENTS" | "JSON_ARRAY_ELEMENTS" => {
-            rizzdb_core::json::json_array_elements(j.as_str(), false)?
+            rizzdb_core::json::json_array_elements(j.as_str(), false, env.rc)?
         }
         "JSONB_ARRAY_ELEMENTS_TEXT" | "JSON_ARRAY_ELEMENTS_TEXT" => {
-            rizzdb_core::json::json_array_elements(j.as_str(), true)?
+            rizzdb_core::json::json_array_elements(j.as_str(), true, env.rc)?
         }
-        _ => rizzdb_core::json::json_object_keys(j.as_str())?
+        _ => rizzdb_core::json::json_object_keys(j.as_str(), env.rc)?
             .into_iter()
             .map(|k| Value::text(&k))
             .collect(),

@@ -495,7 +495,7 @@ impl TableFunc {
         self.run_json_single_col(
             values,
             out_ty,
-            |s| rizzdb_core::json::json_array_elements(s, as_text),
+            |s| rizzdb_core::json::json_array_elements(s, as_text, env.rc),
             env,
         )
     }
@@ -509,7 +509,7 @@ impl TableFunc {
             values,
             DataType::Text,
             |s| {
-                Ok(rizzdb_core::json::json_object_keys(s)?
+                Ok(rizzdb_core::json::json_object_keys(s, env.rc)?
                     .into_iter()
                     .map(|k| Value::text(&k))
                     .collect())
@@ -531,7 +531,7 @@ impl TableFunc {
         if env.rc.metered() {
             held.grow(src.len().saturating_mul(2))?;
         }
-        let pairs = rizzdb_core::json::json_each(src, as_text)?;
+        let pairs = rizzdb_core::json::json_each(src, as_text, env.rc)?;
         if env.rc.metered() {
             let bytes: usize = pairs
                 .iter()

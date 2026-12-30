@@ -68,6 +68,11 @@ fn every_rule_reports_exactly_its_fixture_lines() {
             &unbounded_dynamic_allocations,
         ),
         (
+            "unmetered-decodes",
+            &["memory/unmetered_decodes.rs"],
+            &unmetered_decode_calls,
+        ),
+        (
             "disallowed-allows",
             &["disallowed_allows/uses.rs"],
             &disallowed_allow_attrs,
@@ -111,6 +116,7 @@ fn syn_based_rules_fail_closed_on_parse_error() {
     let broken = Source::from_text("broken.rs", "fn unclosed( {");
     assert!(byte_estimator_wildcards(&broken).is_err());
     assert!(unbounded_dynamic_allocations(&broken).is_err());
+    assert!(unmetered_decode_calls(&broken).is_err());
     assert!(disallowed_allow_attrs(&broken).is_err());
     assert!(forbidden_prod_lint_attrs(&broken).is_err());
     assert!(check_trait_impls_in_source(&broken, "T", &[]).is_err());

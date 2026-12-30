@@ -92,9 +92,10 @@ impl<'a> JsonTape<'a> {
     /// Returns [`crate::Error::InvalidJson`] on malformed JSON or
     /// [`crate::Error::MemoryBudgetExceeded`] if the tape exceeds the query memory budget.
     pub fn parse_tracked(input: &'a str, resources: SharedResources) -> Result<Self> {
+        let cancel_rc = resources.clone();
         let cap = estimate_initial_nodes(input.len());
         let nodes = TrackedVec::try_with_capacity_query(cap, resources)?;
-        Self::parse_into(input, nodes)
+        Self::parse_into(input, nodes, cancel_rc.get())
     }
 
     /// Parses `input` into a [`TrackedVec`]-backed flat tape accounted directly against `manager`
@@ -111,15 +112,19 @@ impl<'a> JsonTape<'a> {
     ) -> Result<Self> {
         let cap = estimate_initial_nodes(input.len());
         let nodes = TrackedVec::try_with_capacity(cap, manager, class)?;
-        Self::parse_into(input, nodes)
+        Self::parse_into(input, nodes, &Unmetered { micros: 0 })
     }
 
-    fn parse_into(input: &'a str, mut nodes: TrackedVec<TapeNode>) -> Result<Self> {
+    fn parse_into(
+        input: &'a str,
+        mut nodes: TrackedVec<TapeNode>,
+        cancel_rc: &dyn Resources,
+    ) -> Result<Self> {
         if u32::try_from(input.len()).is_err() {
             return Err(invalid_json("JSON input exceeds 4 GiB tape offset limit"));
         }
         let mut sc = Scanner::new(input);
-        parse_value_into_tape(&mut sc, &mut nodes)?;
+        parse_value_into_tape(&mut sc, &mut nodes, cancel_rc)?;
         sc.skip_ws();
         if sc.pos != sc.bytes.len() {
             return Err(invalid_json("trailing characters after JSON value"));
@@ -194,20 +199,27 @@ struct OpenContainer {
     count: u32,
 }
 
-fn parse_value_into_tape(sc: &mut Scanner<'_>, nodes: &mut TrackedVec<TapeNode>) -> Result<()> {
+fn parse_value_into_tape(
+    sc: &mut Scanner<'_>,
+    nodes: &mut TrackedVec<TapeNode>,
+    cancel_rc: &dyn Resources,
+) -> Result<()> {
     let mut stack = [OpenContainer {
         node_idx: 0,
         is_object: false,
         count: 0,
     }; MAX_JSON_NESTING_DEPTH];
     let mut depth = 0usize;
+    let mut tokens = 0u64;
 
     sc.skip_ws();
     let push_scalar_or_open = |sc: &mut Scanner<'_>,
                                nodes: &mut TrackedVec<TapeNode>,
                                stack: &mut [OpenContainer; MAX_JSON_NESTING_DEPTH],
-                               depth: &mut usize|
+                               depth: &mut usize,
+                               tokens: &mut u64|
      -> Result<bool> {
+        poll_cancel(cancel_rc, tokens)?;
         let first = sc
             .peek()
             .ok_or_else(|| invalid_json("unexpected end of JSON input"))?;
@@ -288,8 +300,9 @@ fn parse_value_into_tape(sc: &mut Scanner<'_>, nodes: &mut TrackedVec<TapeNode>)
         }
     };
 
-    let mut expect_first = push_scalar_or_open(sc, nodes, &mut stack, &mut depth)?;
+    let mut expect_first = push_scalar_or_open(sc, nodes, &mut stack, &mut depth, &mut tokens)?;
     while depth > 0 {
+        poll_cancel(cancel_rc, &mut tokens)?;
         sc.skip_ws();
         let top = stack[depth - 1];
         let next = sc
@@ -335,7 +348,7 @@ fn parse_value_into_tape(sc: &mut Scanner<'_>, nodes: &mut TrackedVec<TapeNode>)
                 .count
                 .checked_add(1)
                 .ok_or_else(|| invalid_json("JSON container exceeds u32 member limit"))?;
-            expect_first = push_scalar_or_open(sc, nodes, &mut stack, &mut depth)?;
+            expect_first = push_scalar_or_open(sc, nodes, &mut stack, &mut depth, &mut tokens)?;
         } else {
             match next {
                 b',' => {
@@ -360,7 +373,8 @@ fn parse_value_into_tape(sc: &mut Scanner<'_>, nodes: &mut TrackedVec<TapeNode>)
                         .count
                         .checked_add(1)
                         .ok_or_else(|| invalid_json("JSON container exceeds u32 member limit"))?;
-                    expect_first = push_scalar_or_open(sc, nodes, &mut stack, &mut depth)?;
+                    expect_first =
+                        push_scalar_or_open(sc, nodes, &mut stack, &mut depth, &mut tokens)?;
                 }
                 b']' if !top.is_object => {
                     sc.pos += 1;
@@ -664,6 +678,28 @@ impl<'t, 'a> TapeValue<'t, 'a> {
             TapeNode::Null => None,
             TapeNode::Str { .. } => self.as_str().map(Cow::into_owned),
             _ => Some(self.to_canonical_string()),
+        }
+    }
+
+    /// Metered, cooperatively cancellable variant of [`Self::to_text_value`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates reservation and cancellation refusals from `scratch`.
+    pub(crate) fn to_text_value_metered(
+        self,
+        scratch: &mut crate::ctx::Reservation<'_>,
+        comparisons: &mut u64,
+    ) -> Result<Option<String>> {
+        poll_cancel(scratch.resources(), comparisons)?;
+        match self.node() {
+            TapeNode::Null => Ok(None),
+            TapeNode::Str { .. } => Ok(self.as_str().map(Cow::into_owned)),
+            _ => {
+                let mut buf = String::new();
+                self.write_canonical_metered(&mut buf, scratch, comparisons)?;
+                Ok(Some(buf))
+            }
         }
     }
 

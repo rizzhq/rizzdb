@@ -1372,3 +1372,64 @@ fn to_char_decimal_scaling_avoids_pow_overflow_and_saturation() {
     ));
     assert_eq!(tight.used.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn non_ascii_lower_upper_reserves_3x_expansion() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BudgetRes {
+        budget: usize,
+        used: AtomicUsize,
+    }
+    impl Resources for BudgetRes {
+        fn check_cancel(&self) -> Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, bytes: usize) -> Result<()> {
+            let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+            if prev.saturating_add(bytes) > self.budget {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: prev.saturating_add(bytes),
+                    budget: self.budget,
+                });
+            }
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        fn metered(&self) -> bool {
+            true
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    // "İ" is 2 UTF-8 bytes and lowercases to 3 bytes; "ß" is 2 bytes and uppercases to "SS" (2 bytes,
+    // still charged 3x worst-case UTF-8 expansion). Budget fits 1x (200) but rejects 3x (600).
+    let input = "İ".repeat(100);
+    assert_eq!(input.len(), 200);
+    let tight = BudgetRes {
+        budget: 250,
+        used: AtomicUsize::new(0),
+    };
+    assert!(matches!(
+        eval_scalar("LOWER", std::slice::from_ref(&Value::text(&input)), &tight),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+
+    let tight_upper = BudgetRes {
+        budget: 250,
+        used: AtomicUsize::new(0),
+    };
+    let input_upper = "ß".repeat(100);
+    assert_eq!(input_upper.len(), 200);
+    assert!(matches!(
+        eval_scalar("UPPER", &[Value::text(&input_upper)], &tight_upper),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(tight_upper.used.load(Ordering::Relaxed), 0);
+}

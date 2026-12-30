@@ -968,8 +968,8 @@ fn write_stripped_nulls(
 }
 
 /// PostgreSQL `jsonb_array_elements` / `jsonb_array_elements_text` (raises `22023` on non-array).
-pub fn json_array_elements(json: &str, as_text: bool) -> Result<Vec<Value>> {
-    let tape = JsonTape::parse(json)?;
+pub fn json_array_elements(json: &str, as_text: bool, rc: &dyn Resources) -> Result<Vec<Value>> {
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
     if !root.is_array() {
         return Err(invalid_param(format!(
@@ -977,17 +977,46 @@ pub fn json_array_elements(json: &str, as_text: bool) -> Result<Vec<Value>> {
             if root.is_object() { "object" } else { "scalar" }
         )));
     }
+    let mut scratch = Reservation::new(rc);
+    let mut steps = 0u64;
     let mut out = Vec::new();
+    let metered = rc.metered();
+    if metered {
+        scratch.grow(json.len())?;
+    }
     for elem in root.array_iter() {
+        poll_cancel(rc, &mut steps)?;
         if as_text {
-            out.push(match elem.to_text_value() {
-                Some(s) => Value::text(&s),
-                None => Value::Null,
-            });
+            let val = match elem.to_text_value_metered(&mut scratch, &mut steps)? {
+                Some(s) => {
+                    if metered {
+                        scratch.grow(
+                            s.len()
+                                .saturating_add(crate::query_memory::VALUE_OVERHEAD)
+                                .saturating_add(core::mem::size_of::<Value>()),
+                        )?;
+                    }
+                    Value::text(&s)
+                }
+                None => {
+                    if metered {
+                        scratch.grow(core::mem::size_of::<Value>())?;
+                    }
+                    Value::Null
+                }
+            };
+            out.push(val);
         } else {
-            out.push(Value::Json(Json::from_canonical_string(
-                elem.to_canonical_string(),
-            )));
+            let mut buf = String::new();
+            elem.write_canonical_metered(&mut buf, &mut scratch, &mut steps)?;
+            let j = Json::try_from_canonical_string(buf)?;
+            if metered {
+                scratch.grow(
+                    crate::query_memory::VALUE_OVERHEAD
+                        .saturating_add(core::mem::size_of::<Value>()),
+                )?;
+            }
+            out.push(Value::Json(j));
         }
     }
     Ok(out)
@@ -995,8 +1024,8 @@ pub fn json_array_elements(json: &str, as_text: bool) -> Result<Vec<Value>> {
 
 /// PostgreSQL `jsonb_object_keys` (raises `22023` on non-object; deduplicates keys in canonical
 /// sorted order matching `jsonb`).
-pub fn json_object_keys(json: &str) -> Result<Vec<String>> {
-    let tape = JsonTape::parse(json)?;
+pub fn json_object_keys(json: &str, rc: &dyn Resources) -> Result<Vec<String>> {
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
     if !root.is_object() {
         return Err(invalid_param(format!(
@@ -1004,16 +1033,25 @@ pub fn json_object_keys(json: &str) -> Result<Vec<String>> {
             if root.is_array() { "array" } else { "scalar" }
         )));
     }
-    let mut keys: BTreeMap<Cow<'_, str>, ()> = BTreeMap::new();
-    for (rk, _) in root.object_iter() {
-        keys.insert(rk.unescape()?, ());
+    let mut scratch = Reservation::new(rc);
+    let mut steps = 0u64;
+    let (keys, _held) = reserve_object_entries(root, &mut scratch, &mut steps)?;
+    let metered = rc.metered();
+    let mut out = Vec::with_capacity(keys.len().min(4096));
+    for k in keys.into_keys() {
+        poll_cancel(rc, &mut steps)?;
+        let owned = k.into_owned();
+        if metered {
+            scratch.grow(owned.len().saturating_add(core::mem::size_of::<String>()))?;
+        }
+        out.push(owned);
     }
-    Ok(keys.into_keys().map(Cow::into_owned).collect())
+    Ok(out)
 }
 
 /// PostgreSQL `jsonb_each` / `jsonb_each_text` (raises `22023` on non-object).
-pub fn json_each(json: &str, as_text: bool) -> Result<Vec<(String, Value)>> {
-    let tape = JsonTape::parse(json)?;
+pub fn json_each(json: &str, as_text: bool, rc: &dyn Resources) -> Result<Vec<(String, Value)>> {
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
     if !root.is_object() {
         return Err(invalid_param(format!(
@@ -1021,21 +1059,45 @@ pub fn json_each(json: &str, as_text: bool) -> Result<Vec<(String, Value)>> {
             if root.is_array() { "array" } else { "scalar" }
         )));
     }
-    let mut entries: BTreeMap<Cow<'_, str>, TapeValue<'_, '_>> = BTreeMap::new();
-    for (rk, v) in root.object_iter() {
-        entries.insert(rk.unescape()?, v);
+    let mut scratch = Reservation::new(rc);
+    let mut steps = 0u64;
+    let (entries, _held) = reserve_object_entries(root, &mut scratch, &mut steps)?;
+    let metered = rc.metered();
+    if metered {
+        scratch.grow(json.len())?;
     }
-    let mut out = Vec::with_capacity(entries.len());
+    let mut out = Vec::with_capacity(entries.len().min(4096));
     for (k, v) in entries {
+        poll_cancel(rc, &mut steps)?;
         let val = if as_text {
-            match v.to_text_value() {
-                Some(s) => Value::text(&s),
+            match v.to_text_value_metered(&mut scratch, &mut steps)? {
+                Some(s) => {
+                    if metered {
+                        scratch
+                            .grow(s.len().saturating_add(crate::query_memory::VALUE_OVERHEAD))?;
+                    }
+                    Value::text(&s)
+                }
                 None => Value::Null,
             }
         } else {
-            Value::Json(Json::from_canonical_string(v.to_canonical_string()))
+            let mut buf = String::new();
+            v.write_canonical_metered(&mut buf, &mut scratch, &mut steps)?;
+            let j = Json::try_from_canonical_string(buf)?;
+            if metered {
+                scratch.grow(crate::query_memory::VALUE_OVERHEAD)?;
+            }
+            Value::Json(j)
         };
-        out.push((k.into_owned(), val));
+        let key_owned = k.into_owned();
+        if metered {
+            scratch.grow(
+                key_owned
+                    .len()
+                    .saturating_add(core::mem::size_of::<(String, Value)>()),
+            )?;
+        }
+        out.push((key_owned, val));
     }
     Ok(out)
 }
@@ -2141,6 +2203,66 @@ mod tests {
         let rc_del = CancelAfter::new(2);
         assert!(matches!(
             json_delete_key_with_resources(&wide, "missing", &rc_del),
+            Err(Error::QueryCancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn metered_json_srfs_and_parse_token_cancel() {
+        // 1. Tight budget clears `JsonTape::parse_tracked` but refuses `json_array_elements`,
+        // `json_object_keys`, and `json_each` inside their output/entry metering with zero leak.
+        let arr = format!(
+            "[{}]",
+            (0..64)
+                .map(|i| format!(r#""item_{i}""#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let arr_tape_bytes = JsonTape::parse(&arr).unwrap().allocated_bytes();
+        let tight_arr = TrackedRes::new(arr_tape_bytes + 64);
+        assert!(matches!(
+            json_array_elements(&arr, true, &tight_arr),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight_arr.used(), 0);
+
+        let obj = format!(
+            "{{{}}}",
+            (0..64)
+                .map(|i| format!(r#""k_{i}":"v_{i}""#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let obj_tape_bytes = JsonTape::parse(&obj).unwrap().allocated_bytes();
+        let tight_keys = TrackedRes::new(obj_tape_bytes + 64);
+        assert!(matches!(
+            json_object_keys(&obj, &tight_keys),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight_keys.used(), 0);
+
+        let tight_each = TrackedRes::new(obj_tape_bytes + 64);
+        assert!(matches!(
+            json_each(&obj, false, &tight_each),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight_each.used(), 0);
+
+        // 2. Per-token cancel fires inside JsonTape::parse_tracked even without reallocation:
+        // 40-byte string elements ensure `input_len / 8 > token_count`, so `TrackedVec` never grows.
+        let pad = "x".repeat(40);
+        let no_realloc_arr = format!(
+            "[{}]",
+            (0..400)
+                .map(|_| format!(r#""{pad}""#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(no_realloc_arr.len() / 8 > 401);
+        let cancel_res = CancelAfter::new(2);
+        let sr = crate::ctx::SharedResources::new(alloc::sync::Arc::new(cancel_res));
+        assert!(matches!(
+            JsonTape::parse_tracked(&no_realloc_arr, sr),
             Err(Error::QueryCancelled { .. })
         ));
     }

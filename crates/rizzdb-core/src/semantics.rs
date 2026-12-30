@@ -707,7 +707,24 @@ impl CastRegistry {
         })?;
         ctx.check_cancel()?;
         let (dims, lbounds, raw_vals): (Vec<usize>, Vec<i32>, Vec<Value>) = match v {
-            Value::Array(arr) => (arr.dims(), arr.lbounds(), arr.decode_values()),
+            Value::Array(arr) => {
+                let mut noop_cancel = || Ok(());
+                let mut noop_reserve = |_b: usize| Ok(());
+                let vals = {
+                    let cancel_hook: &mut dyn FnMut() -> Result<()> =
+                        match ctx.check_cancel.as_deref_mut() {
+                            Some(f) => f,
+                            None => &mut noop_cancel,
+                        };
+                    let reserve_hook: &mut dyn FnMut(usize) -> Result<()> =
+                        match ctx.reserve_bytes.as_deref_mut() {
+                            Some(f) => f,
+                            None => &mut noop_reserve,
+                        };
+                    arr.decode_values_with_hooks(cancel_hook, reserve_hook)?
+                };
+                (arr.dims(), arr.lbounds(), vals)
+            }
             Value::Text(raw) => {
                 let parsed = crate::array::parse_pg_array(&raw)?;
                 let vals = parsed
@@ -1168,5 +1185,35 @@ mod tests {
         let mut reserve = |_: usize| Ok(());
         let mut tight = CastContext::with_hooks(6, &mut cancel, &mut reserve);
         assert!(CastRegistry::cast(Value::text("{100,200,300}"), &int_arr, &mut tight).is_err());
+
+        // Decoding an existing ArrayVal charges bytes via CastContext::reserve_bytes before casting.
+        let src_arr = Value::Array(
+            crate::array_val::ArrayVal::from_values(
+                crate::types::ArrayElemType::Int64,
+                &[10],
+                &[1],
+                &vec![Value::Int64(42); 10],
+            )
+            .unwrap(),
+        );
+        let mut charged = 0usize;
+        let mut cancel_ok = || Ok(());
+        let mut reject_small = |bytes: usize| {
+            charged += bytes;
+            if charged > 64 {
+                Err(Error::MemoryBudgetExceeded {
+                    used: charged,
+                    budget: 64,
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let mut budget_ctx = CastContext::with_hooks(1024, &mut cancel_ok, &mut reject_small);
+        assert!(matches!(
+            CastRegistry::cast(src_arr, &int_arr, &mut budget_ctx),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(charged > 64);
     }
 }

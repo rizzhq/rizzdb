@@ -356,9 +356,25 @@ enum ParsedFraction {
     },
 }
 
-fn decode_fraction(frac: Option<&Value>, n: usize) -> Result<ParsedFraction> {
+fn decode_fraction(
+    frac: Option<&Value>,
+    n: usize,
+    mem: &mut dyn Charge,
+    rc: Option<&dyn rizzdb_core::ctx::Resources>,
+) -> Result<ParsedFraction> {
     let Some(frac) = frac else {
         return Ok(ParsedFraction::Null);
+    };
+    let noop_cancel = || Ok(());
+    let mut cancel_fn = || match rc {
+        Some(r) => r.check_cancel(),
+        None => noop_cancel(),
+    };
+    let mut reserve_fn = |bytes: usize| {
+        if mem.metered() {
+            mem.charge(bytes)?;
+        }
+        Ok(())
     };
     match frac {
         Value::Null => Ok(ParsedFraction::Null),
@@ -366,8 +382,8 @@ fn decode_fraction(frac: Option<&Value>, n: usize) -> Result<ParsedFraction> {
             if n == 0 {
                 return Ok(ParsedFraction::Null);
             }
-            let raw = arr.decode_values();
-            let mut elems = Vec::with_capacity(raw.len());
+            let raw = arr.decode_values_with_hooks(&mut cancel_fn, &mut reserve_fn)?;
+            let mut elems = Vec::with_capacity(raw.len().min(4096));
             for v in raw {
                 if v == Value::Null {
                     elems.push(None);
@@ -385,9 +401,10 @@ fn decode_fraction(frac: Option<&Value>, n: usize) -> Result<ParsedFraction> {
             if n == 0 {
                 return Ok(ParsedFraction::Null);
             }
+            reserve_fn(s.len().saturating_mul(4))?;
             let arr = ArrayVal::parse_pg_text(ArrayElemType::Float64, s)?;
-            let raw = arr.decode_values();
-            let mut elems = Vec::with_capacity(raw.len());
+            let raw = arr.decode_values_with_hooks(&mut cancel_fn, &mut reserve_fn)?;
+            let mut elems = Vec::with_capacity(raw.len().min(4096));
             for v in raw {
                 if v == Value::Null {
                     elems.push(None);
@@ -457,7 +474,7 @@ fn eval_percentile_slice(
     mem: &mut dyn Charge,
 ) -> Result<Value> {
     let n = sorted.len();
-    match decode_fraction(fraction, n)? {
+    match decode_fraction(fraction, n, mem, None)? {
         ParsedFraction::Null => Ok(Value::Null),
         ParsedFraction::Scalar(p) => {
             if n == 0 {
@@ -508,7 +525,7 @@ pub(crate) fn finish_percentile_from_sorted_spill(
     rc: &dyn rizzdb_core::ctx::Resources,
     mem: &mut dyn Charge,
 ) -> Result<Value> {
-    let parsed = decode_fraction(fraction, n)?;
+    let parsed = decode_fraction(fraction, n, mem, Some(rc))?;
     let (is_array, dims, lbounds, mut targets) = match parsed {
         ParsedFraction::Null => return Ok(Value::Null),
         ParsedFraction::Scalar(p) => {
@@ -634,5 +651,62 @@ pub(crate) fn finish_percentile_from_sorted_spill(
         build_output_array(out_elem_type, continuous, &dims, &lbounds, &results, mem)
     } else {
         Ok(results.into_iter().next().unwrap_or(Value::Null))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CapCharge {
+        budget: usize,
+        used: usize,
+    }
+    impl Charge for CapCharge {
+        fn metered(&self) -> bool {
+            true
+        }
+        fn charge(&mut self, bytes: usize) -> Result<()> {
+            let next = self.used.saturating_add(bytes);
+            if next > self.budget {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next,
+                    budget: self.budget,
+                });
+            }
+            self.used = next;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn decode_fraction_charges_array_decoding() {
+        let arr = Value::Array(
+            ArrayVal::from_values(
+                ArrayElemType::Float64,
+                &[16],
+                &[1],
+                &vec![Value::Float64(rizzdb_core::F64::new(0.5)); 16],
+            )
+            .unwrap(),
+        );
+        let mut tight = CapCharge {
+            budget: 64,
+            used: 0,
+        };
+        assert!(matches!(
+            decode_fraction(Some(&arr), 10, &mut tight, None),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+
+        let text_arr = Value::text("{0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8}");
+        let mut tight_text = CapCharge {
+            budget: 64,
+            used: 0,
+        };
+        assert!(matches!(
+            decode_fraction(Some(&text_arr), 10, &mut tight_text, None),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
     }
 }

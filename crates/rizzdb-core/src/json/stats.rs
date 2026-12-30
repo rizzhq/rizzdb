@@ -11,9 +11,15 @@ use crate::alloc_prelude::*;
 use alloc::collections::BTreeMap;
 
 use crate::ast::CmpOp;
+use crate::ctx::Resources;
+use crate::error::{Error, Result};
 use crate::hash::FxMap;
 
 use super::tape::{JsonTape, TapeNode, TapeValue};
+
+/// Maximum UTF-8 byte length of a planner literal decoded during selectivity estimation without
+/// an active query `Resources` account (oversized literals bail out conservatively to `None`).
+pub const MAX_SELECTIVITY_LITERAL_BYTES: usize = 64 * 1024;
 
 /// Maximum distinct object paths tracked per `JSONB` column (`ADR-0129`).
 pub const MAX_STATS_TRACKED_PATHS: usize = 512;
@@ -316,9 +322,10 @@ impl JsonbPathStats {
     /// Selectivity for `col @> rhs_json` when `rhs_json` is a JSON object with scalar/nested fields.
     #[must_use]
     pub fn contains_selectivity(&self, rhs_json: &str) -> Option<f64> {
-        if self.analyzed_rows == 0 {
+        if self.analyzed_rows == 0 || rhs_json.len() > MAX_SELECTIVITY_LITERAL_BYTES {
             return None;
         }
+        // alloc-bounded: rhs_json.len() <= MAX_SELECTIVITY_LITERAL_BYTES checked above
         let tape = JsonTape::parse(rhs_json).ok()?;
         let root = tape.root();
         if !matches!(root.node(), TapeNode::Object { count, .. } if count > 0) {
@@ -575,17 +582,22 @@ impl JsonbPathStatsBuilder {
         }
     }
 
-    /// Records a non-NULL canonical JSON document string.
-    pub fn push_json(&mut self, raw: &str) {
+    /// Records a non-NULL canonical JSON document string, metering the parse tape against `rc`
+    /// and polling cooperative cancellation. Malformed JSON inputs are skipped; resource-bound
+    /// and cancellation errors propagate.
+    pub fn push_json(&mut self, raw: &str, rc: &dyn Resources) -> Result<()> {
+        rc.check_cancel()?;
         self.total_rows += 1;
         if self.analyzed_rows >= MAX_STATS_SAMPLE_ROWS {
             self.sampled_subset = true;
-            return;
+            return Ok(());
         }
         self.analyzed_rows += 1;
         self.nonnull_rows += 1;
-        let Ok(tape) = JsonTape::parse(raw) else {
-            return;
+        let tape = match JsonTape::parse_tracked(raw, rc.tracked_resources()) {
+            Ok(t) => t,
+            Err(Error::InvalidJson { .. }) => return Ok(()),
+            Err(err) => return Err(err),
         };
         let mut path = Vec::new();
         let mut doc_dropped = false;
@@ -594,6 +606,7 @@ impl JsonbPathStatsBuilder {
             self.dropped_any_path = true;
             self.dropped_docs += 1;
         }
+        Ok(())
     }
 
     // recursion-bounded: depth is strictly capped at `MAX_STATS_PATH_DEPTH`.
@@ -854,9 +867,11 @@ mod tests {
 
     #[test]
     fn complete_vs_incomplete_untracked_bounds() {
+        let rc = crate::ctx::Unmetered { micros: 0 };
         let mut b = JsonbPathStatsBuilder::with_max_paths(3); // root + 2 paths
         for i in 0..100 {
-            b.push_json(&alloc::format!(r#"{{"a":1,"b":2,"extra_{i}":3}}"#));
+            b.push_json(&alloc::format!(r#"{{"a":1,"b":2,"extra_{i}":3}}"#), &rc)
+                .unwrap();
         }
         let stats = b.finish();
         assert!(!stats.complete);
@@ -872,7 +887,7 @@ mod tests {
 
         let mut full = JsonbPathStatsBuilder::new();
         for _ in 0..100 {
-            full.push_json(r#"{"a":"hot","b":10}"#);
+            full.push_json(r#"{"a":"hot","b":10}"#, &rc).unwrap();
         }
         let full_stats = full.finish();
         assert!(full_stats.complete);
@@ -885,12 +900,13 @@ mod tests {
 
     #[test]
     fn arrow_vs_double_arrow_json_null_distinction() {
+        let rc = crate::ctx::Unmetered { micros: 0 };
         let mut b = JsonbPathStatsBuilder::new();
         for _ in 0..80 {
-            b.push_json(r#"{"k":null}"#);
+            b.push_json(r#"{"k":null}"#, &rc).unwrap();
         }
         for _ in 0..20 {
-            b.push_json(r#"{"k":"v"}"#);
+            b.push_json(r#"{"k":"v"}"#, &rc).unwrap();
         }
         let stats = b.finish();
         // `->` sees JSON null as non-SQL-NULL (100% present).
@@ -903,9 +919,11 @@ mod tests {
 
     #[test]
     fn array_index_and_exists_safety_bailouts() {
+        let rc = crate::ctx::Unmetered { micros: 0 };
         let mut b = JsonbPathStatsBuilder::new();
         for _ in 0..50 {
-            b.push_json(r#"{"items":[1,2,3],"meta":{"ok":true}}"#);
+            b.push_json(r#"{"items":[1,2,3],"meta":{"ok":true}}"#, &rc)
+                .unwrap();
         }
         let stats = b.finish();
         // Integer segment under a prefix that held an array must bail out (`None`).
@@ -935,15 +953,17 @@ mod tests {
 
     #[test]
     fn mcv_and_numeric_histogram_selectivity() {
+        let rc = crate::ctx::Unmetered { micros: 0 };
         let mut b = JsonbPathStatsBuilder::new();
         for _ in 0..90 {
-            b.push_json(r#"{"env":"prod","price":100}"#);
+            b.push_json(r#"{"env":"prod","price":100}"#, &rc).unwrap();
         }
         for i in 0..10 {
-            b.push_json(&alloc::format!(
-                r#"{{"env":"rare_{i}","price":{}}}"#,
-                i * 10
-            ));
+            b.push_json(
+                &alloc::format!(r#"{{"env":"rare_{i}","price":{}}}"#, i * 10),
+                &rc,
+            )
+            .unwrap();
         }
         let stats = b.finish();
         let hot = stats.eq_selectivity(&["env"], true, "prod", None).unwrap();
@@ -957,5 +977,78 @@ mod tests {
             .range_selectivity(&["price"], CmpOp::Gt, "50", Some(50.0))
             .unwrap();
         assert!(hi > 0.85, "hi={hi}");
+    }
+
+    #[test]
+    fn push_json_meters_and_contains_selectivity_caps_literals() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Inner {
+            budget: usize,
+            used: AtomicUsize,
+        }
+        impl Resources for Inner {
+            fn check_cancel(&self) -> Result<()> {
+                Ok(())
+            }
+            fn reserve(&self, bytes: usize) -> Result<()> {
+                let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+                if prev.saturating_add(bytes) > self.budget {
+                    self.used.fetch_sub(bytes, Ordering::Relaxed);
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: prev.saturating_add(bytes),
+                        budget: self.budget,
+                    });
+                }
+                Ok(())
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+        struct Tracked(alloc::sync::Arc<Inner>);
+        impl Resources for Tracked {
+            fn check_cancel(&self) -> Result<()> {
+                self.0.check_cancel()
+            }
+            fn reserve(&self, bytes: usize) -> Result<()> {
+                self.0.reserve(bytes)
+            }
+            fn release(&self, bytes: usize) {
+                self.0.release(bytes)
+            }
+            fn tracked_resources(&self) -> crate::ctx::SharedResources {
+                crate::ctx::SharedResources::new(alloc::sync::Arc::clone(&self.0)
+                    as alloc::sync::Arc<dyn Resources + Send + Sync>)
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
+        let rc = Tracked(alloc::sync::Arc::new(Inner {
+            budget: 64,
+            used: AtomicUsize::new(0),
+        }));
+        let big = alloc::format!(r#"{{"a":"{}"}}"#, "x".repeat(2048));
+        let mut b = JsonbPathStatsBuilder::new();
+        assert!(matches!(
+            b.push_json(&big, &rc),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(rc.0.used.load(Ordering::Relaxed), 0);
+
+        let mut ok_b = JsonbPathStatsBuilder::new();
+        ok_b.push_json(r#"{"a":"v"}"#, &crate::ctx::Unmetered { micros: 0 })
+            .unwrap();
+        let stats = ok_b.finish();
+        let huge = alloc::format!(
+            r#"{{"a":"{}"}}"#,
+            "x".repeat(MAX_SELECTIVITY_LITERAL_BYTES + 16)
+        );
+        assert_eq!(stats.contains_selectivity(&huge), None);
     }
 }

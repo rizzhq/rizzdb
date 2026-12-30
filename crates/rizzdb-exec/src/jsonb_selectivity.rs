@@ -183,9 +183,12 @@ fn literal_text(e: &TypedExpr) -> Option<&str> {
 fn literal_text_array(e: &TypedExpr) -> Option<Vec<String>> {
     match e {
         TypedExpr::Literal(Value::Array(arr), _) => {
-            let vals = arr.decode_values();
-            let mut out = Vec::with_capacity(vals.len());
-            for v in vals {
+            if arr.has_nulls() || arr.byte_len() > rizzdb_core::json::MAX_SELECTIVITY_LITERAL_BYTES
+            {
+                return None;
+            }
+            let mut out = Vec::with_capacity(arr.cardinality().min(4096));
+            for v in arr.iter() {
                 match v {
                     Value::Text(s) => out.push(s.to_string()),
                     _ => return None,
@@ -218,6 +221,10 @@ fn literal_scalar(e: &TypedExpr) -> Option<(String, Option<f64>)> {
     match e {
         TypedExpr::Literal(Value::Null, _) => None,
         TypedExpr::Literal(Value::Json(j), _) => {
+            if j.as_str().len() > rizzdb_core::json::MAX_SELECTIVITY_LITERAL_BYTES {
+                return None;
+            }
+            // alloc-bounded: j.as_str().len() <= MAX_SELECTIVITY_LITERAL_BYTES checked above
             let tape = rizzdb_core::JsonTape::parse(j.as_str()).ok()?;
             let text = tape.root().to_text_value()?;
             let num = match tape.root().node() {
@@ -484,5 +491,54 @@ fn flip_cmp(op: CmpOp) -> CmpOp {
         CmpOp::Le => CmpOp::Ge,
         CmpOp::Gt => CmpOp::Lt,
         CmpOp::Ge => CmpOp::Le,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_planner_literals_bail_out() {
+        let huge = format!(
+            r#""{}""#,
+            "a".repeat(rizzdb_core::json::MAX_SELECTIVITY_LITERAL_BYTES + 16)
+        );
+        let expr = TypedExpr::Literal(
+            Value::Json(rizzdb_core::Json::parse(&huge).unwrap()),
+            rizzdb_sql::ExprType::Known(DataType::Json),
+        );
+        assert_eq!(literal_scalar(&expr), None);
+
+        let big_elem = Value::text(&"b".repeat(1024));
+        let arr = rizzdb_core::ArrayVal::from_values(
+            rizzdb_core::ArrayElemType::Text,
+            &[80],
+            &[1],
+            &vec![big_elem; 80],
+        )
+        .unwrap();
+        let arr_expr = TypedExpr::Literal(
+            Value::Array(arr),
+            rizzdb_sql::ExprType::Known(DataType::array_of(DataType::Text).unwrap()),
+        );
+        assert_eq!(literal_text_array(&arr_expr), None);
+
+        // Even a compact all-null array below MAX_SELECTIVITY_LITERAL_BYTES bails out without
+        // allocating a Vec<Value> for every null bitmap bit.
+        let nulls = rizzdb_core::ArrayVal::from_values(
+            rizzdb_core::ArrayElemType::Text,
+            &[4_096],
+            &[1],
+            &vec![Value::Null; 4_096],
+        )
+        .unwrap();
+        assert!(nulls.has_nulls());
+        assert!(nulls.byte_len() < rizzdb_core::json::MAX_SELECTIVITY_LITERAL_BYTES);
+        let nulls_expr = TypedExpr::Literal(
+            Value::Array(nulls),
+            rizzdb_sql::ExprType::Known(DataType::array_of(DataType::Text).unwrap()),
+        );
+        assert_eq!(literal_text_array(&nulls_expr), None);
     }
 }

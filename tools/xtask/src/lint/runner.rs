@@ -20,8 +20,8 @@ use super::{
     hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
     memory_method_bans, model_uses, raw_parts_uses, result_string_errors, scope_rules, slot_reads,
     std_locks, test_feature_cfgs, testing_gates, thread_locals, tree_features,
-    unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads, unranked_sync_locks,
-    unsafe_words, user_doc_leaks, whole_reads,
+    unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads,
+    unmetered_decode_calls, unranked_sync_locks, unsafe_words, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -1246,11 +1246,24 @@ impl Lint<'_> {
             &unbounded_dynamic_allocations,
         )?;
 
+        // 4. Unmetered `JsonTape::parse(...)` and `.decode_values()` calls across production code.
+        let decode_fixture = self.fixture_fallible(
+            "unmetered-decodes",
+            &["memory/unmetered_decodes.rs"],
+            &unmetered_decode_calls,
+        )?;
+        self.scan_fallible(
+            &estimator_paths,
+            "unmetered `JsonTape::parse(...)` or `.decode_values()` in production code (use `parse_tracked` / `decode_values_metered` / `decode_values_with_hooks`, or bound and mark `// alloc-bounded: <reason>`; ADR-0105, ADR-0113)",
+            &unmetered_decode_calls,
+        )?;
+
         println!(
-            "check-disallowed: memory accounting ok (methods: {} files [fixture: {methods_fixture}]; wildcards: {} files [fixture: {wild_fixture}]; dynamic_alloc: {} files [fixture: {alloc_fixture}])",
+            "check-disallowed: memory accounting ok (methods: {} files [fixture: {methods_fixture}]; wildcards: {} files [fixture: {wild_fixture}]; dynamic_alloc: {} files [fixture: {alloc_fixture}]; unmetered_decodes: {} files [fixture: {decode_fixture}])",
             method_paths.len(),
             estimator_paths.len(),
             alloc_paths.len(),
+            estimator_paths.len(),
         );
         Ok(())
     }

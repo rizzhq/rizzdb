@@ -22,9 +22,10 @@ pub use ops::*;
 pub use parser::{MAX_JSON_NESTING_DEPTH, RawJsonStr, validate_json};
 pub(crate) use parser::{check_json_depth, is_already_canonical_json};
 pub use stats::{
-    JsonbMcv, JsonbPathRecord, JsonbPathStats, JsonbPathStatsBuilder, MAX_STATS_HIST_BOUNDS,
-    MAX_STATS_KEY_BYTES, MAX_STATS_MCVS, MAX_STATS_PATH_DEPTH, MAX_STATS_SAMPLE_ROWS,
-    MAX_STATS_SAMPLES_PER_PATH, MAX_STATS_TRACKED_PATHS, MAX_STATS_VAL_BYTES, looks_like_index,
+    JsonbMcv, JsonbPathRecord, JsonbPathStats, JsonbPathStatsBuilder,
+    MAX_SELECTIVITY_LITERAL_BYTES, MAX_STATS_HIST_BOUNDS, MAX_STATS_KEY_BYTES, MAX_STATS_MCVS,
+    MAX_STATS_PATH_DEPTH, MAX_STATS_SAMPLE_ROWS, MAX_STATS_SAMPLES_PER_PATH,
+    MAX_STATS_TRACKED_PATHS, MAX_STATS_VAL_BYTES, looks_like_index,
 };
 pub use tape::{
     JsonTape, TapeArrayIter, TapeNode, TapeObjectIter, TapeValue, normalize_json,

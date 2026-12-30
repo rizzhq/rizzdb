@@ -28,6 +28,7 @@ pub(crate) use error_rules::{
 };
 pub(crate) use memory_rules::{
     byte_estimator_wildcards, memory_method_bans, unbounded_dynamic_allocations,
+    unmetered_decode_calls,
 };
 pub(crate) use query_rules::{
     CODEC_FNS, canonical_semantics, dispatch_uses, limit_uses, scope_rules, slot_reads,

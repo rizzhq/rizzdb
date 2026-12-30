@@ -3,7 +3,7 @@ id: ADR-0105
 title: "Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety"
 status: accepted
 created: 2026-12-23
-issues: [IS-1xwh, IS-haea, IS-8rwr, IS-c6yr]
+issues: [IS-1xwh, IS-haea, IS-8rwr, IS-c6yr, IS-3vn1]
 ---
 
 # ADR-0105 — Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety
@@ -145,3 +145,24 @@ Consolidated SQL identifier quoting and hardened framing, auth, and wire-offset 
    eliminating length/block-count timing leaks), rejected non-empty GS2 `authzid`, mandatory `m=`
    extensions, and duplicate `r=`/`c=` attributes (RFC 5802 §5.1), and used `checked_add` for
    SCRAM framing and `Bind` parameter offset bounds.
+
+### 2026-12-30, IS-3vn1
+
+Closed remaining unmetered JSON/array/case-folding paths and locked the defect class in CI:
+
+1. **Metered decoding and per-token cancellation:** Added canonical
+   `ArrayVal::decode_values_with_hooks` / `decode_values_metered` in `rizzdb-core` (reused by
+   `rizzdb-funcs`, `cast_array`, and `agg_stats::decode_fraction`), threaded `Resources` into
+   `json_array_elements`, `json_object_keys`, `json_each` (with `TapeValue::to_text_value_metered`
+   and `json.len()` output pre-reservation), and `JsonbPathStatsBuilder::push_json`, polled
+   cancellation every 256 tokens inside `parse_value_into_tape`, bounded static planner literals
+   with `MAX_SELECTIVITY_LITERAL_BYTES` (64 KiB) plus lazy non-null iteration in
+   `jsonb_selectivity::literal_text_array`, and reserved `s.len() + 2 * non_ascii_bytes` for
+   `LOWER`/`UPPER` worst-case UTF-8 expansion.
+2. **Static ratchet & `tracked_resources()` guard:** Added the fail-closed `unmetered_decode_calls`
+   lint in `tools/xtask` (`cargo xtask check-disallowed`) forbidding unannotated production
+   `JsonTape::parse(...)` and `.decode_values()` calls (including `<T>::` qself, UFCS, and macro
+   inputs) unless explicitly bounded and annotated with `// alloc-bounded: <reason>`. Guarded the
+   default `Resources::tracked_resources()` implementation with
+   `debug_assert!(sr.is_some() || !self.metered())` so metered test stubs cannot silently fall
+   back to `SharedResources::default()`.
