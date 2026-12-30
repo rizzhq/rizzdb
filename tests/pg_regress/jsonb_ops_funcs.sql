@@ -332,4 +332,14 @@ SELECT * FROM jsonb_object_keys('[1,2]'::jsonb);
 -- @sqlstate
 SELECT * FROM jsonb_each('[1,2]'::jsonb);
 
+-- ANALYZE table / column / in-transaction / error cases
+ANALYZE pg_jsonb_items;
+ANALYZE pg_jsonb_items (doc);
+ANALYZE VERBOSE pg_jsonb_items;
+BEGIN;
+ANALYZE pg_jsonb_items;
+COMMIT;
+-- @sqlstate
+ANALYZE pg_jsonb_items (no_such_col);
+
 DROP TABLE pg_jsonb_items;

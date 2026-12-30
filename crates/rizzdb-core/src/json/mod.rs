@@ -7,6 +7,7 @@ use crate::alloc_prelude::*;
 
 mod ops;
 mod parser;
+pub mod stats;
 mod tape;
 
 use alloc::collections::BTreeMap;
@@ -20,6 +21,11 @@ use crate::value::{Json, Value};
 pub use ops::*;
 pub(crate) use parser::is_already_canonical_json;
 pub use parser::{MAX_JSON_NESTING_DEPTH, RawJsonStr, validate_json};
+pub use stats::{
+    JsonbMcv, JsonbPathRecord, JsonbPathStats, JsonbPathStatsBuilder, MAX_STATS_HIST_BOUNDS,
+    MAX_STATS_KEY_BYTES, MAX_STATS_MCVS, MAX_STATS_PATH_DEPTH, MAX_STATS_SAMPLE_ROWS,
+    MAX_STATS_SAMPLES_PER_PATH, MAX_STATS_TRACKED_PATHS, MAX_STATS_VAL_BYTES, looks_like_index,
+};
 pub use tape::{
     JsonTape, TapeArrayIter, TapeNode, TapeObjectIter, TapeValue, normalize_json,
     normalize_json_tracked,

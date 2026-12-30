@@ -530,6 +530,7 @@ impl EngineInner {
                 NEXT_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
             sql_caches: std::sync::OnceLock::new(),
+            jsonb_stats: rizzdb_sync::locks::RankedEngineMutex::new(rizzdb_core::FxMap::default()),
             close: crate::close::CloseState::default(),
             dir_lock: None,
         }

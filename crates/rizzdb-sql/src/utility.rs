@@ -97,6 +97,11 @@ pub enum Utility {
         /// The table.
         table: String,
     },
+    /// `ANALYZE [VERBOSE] [table [(col, ...)] [, ...]]` (`ADR-0129`).
+    Analyze {
+        /// Target `(table, optional_columns)` list; empty analyzes all tables.
+        targets: Vec<(String, Vec<String>)>,
+    },
 }
 
 /// Sequence parameters shared by `CREATE SEQUENCE`, `ALTER SEQUENCE`, and

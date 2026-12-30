@@ -750,6 +750,7 @@ pub(super) fn exec_stmt_in_txn(
             kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
             message: "CHECKPOINT and COMPACT cannot run inside a transaction block".to_owned(),
         }),
+        Utility::Analyze { targets } => super::analyze::exec_analyze_in_txn(txn, targets),
     }
 }
 
@@ -1198,6 +1199,7 @@ pub(super) fn exec_stmt_on_engine(
                 Err(e) => Err(e),
             }
         }
+        Utility::Analyze { targets } => super::analyze::exec_analyze(engine, targets, statement),
     }
 }
 

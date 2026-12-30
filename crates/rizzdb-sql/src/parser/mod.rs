@@ -343,6 +343,8 @@ impl<'a> Parser<'a> {
             Ok(Statement::Utility(Utility::Checkpoint))
         } else if self.eat_kw("COMPACT") {
             self.parse_compact()
+        } else if self.eat_kw("ANALYZE") || self.eat_kw("ANALYSE") {
+            self.parse_analyze()
         } else if self.eat_kw("BEGIN") {
             self.parse_begin(false)
         } else if self.eat_kw("START") {

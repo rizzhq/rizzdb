@@ -26,6 +26,7 @@ pub use fk::{check_row as check_row_foreign_keys, display_name as fk_display_nam
 mod fts;
 pub use rizzdb_funcs as funcs;
 mod join;
+pub(crate) mod jsonb_selectivity;
 #[doc(hidden)]
 pub mod kernels;
 mod keyset;

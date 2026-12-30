@@ -421,14 +421,32 @@ impl Leaf {
         self.carried.iter().map(|&s| self.types[s]).collect()
     }
 
-    /// The estimated rows of the table and of its plan.
+    /// The estimated rows of the table and of its plan (`ADR-0129`: uses native `JSONB`
+    /// path-level selectivity when available, falling back to `CONJUNCT_SELECTIVITY` per
+    /// unestimated conjunct).
     pub(super) fn rows(&self, storage: &dyn Storage) -> (Option<u64>, f64) {
         let rows = self
             .table
             .as_ref()
             .and_then(|(t, _)| storage.table_rows_estimate(*t));
         let all = rows.map_or(ASSUMED_ROWS, |r| r as f64);
-        let kept = all * CONJUNCT_SELECTIVITY.powi(self.pushed.len().min(4) as i32);
+        let mut sel = 1.0_f64;
+        let mut fallback = 0usize;
+        for c in &self.pushed {
+            if let Some((t, _)) = &self.table
+                && let Some(s) = crate::jsonb_selectivity::estimate_conjunct_selectivity(
+                    c,
+                    *t,
+                    &|slot| self.cols.get(slot).copied(),
+                    storage,
+                )
+            {
+                sel *= s.clamp(0.0, 1.0);
+            } else {
+                fallback += 1;
+            }
+        }
+        let kept = all * sel * CONJUNCT_SELECTIVITY.powi(fallback.min(4) as i32);
         (rows, kept.max(1.0))
     }
 

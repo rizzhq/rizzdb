@@ -170,15 +170,51 @@ pub(crate) fn choose_with_base(
             };
             Some((Prefilter::Bitmap(scan, exact), extra_answered, kept))
         };
+    // Native JSONB path-level selectivity for residual JSONB filter conjuncts (`ADR-0129`).
+    let (jsonb_est_count, jsonb_est_sel): (usize, f64) = {
+        let mut count = 0usize;
+        let mut sel = 1.0_f64;
+        for pred in &facts.jsonb_preds {
+            if let Some(s) = crate::jsonb_selectivity::estimate_conjunct_selectivity(
+                pred,
+                def.id,
+                &|slot| t.slots.get(slot).copied(),
+                storage,
+            ) {
+                count += 1;
+                sel *= s.clamp(0.0, 1.0);
+            }
+        }
+        (count, sel)
+    };
     // The cost of a read in order that runs the filter until `n` rows of each of `ranges`
     // ranges pass it, `entries` in them: walking the entries, and fetching the rows the
     // prefilter keeps of them.
     let stop_cost =
         |n: usize, ranges: usize, entries: u64, answered: usize, eqs: usize, pre: Option<f64>| {
             let residual = facts.conjuncts.saturating_sub(answered);
-            let fetched = stop_entries(n, residual, eqs, entries)
-                .saturating_mul(ranges as u64)
-                .min(entries);
+            let fetched = if pre.is_none() && jsonb_est_count > 0 && residual >= jsonb_est_count {
+                let other_res = residual.saturating_sub(jsonb_est_count);
+                let other_eqs = eqs.min(other_res);
+                let other_sel = 0.1_f64.powi(other_eqs.min(4) as i32)
+                    * 0.5_f64.powi((other_res - other_eqs).min(4) as i32);
+                let combined_sel = (jsonb_est_sel * other_sel).clamp(0.0, 1.0);
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss
+                )]
+                let need = if combined_sel <= 0.0 {
+                    entries
+                } else {
+                    ((n as f64) / combined_sel).ceil().min(entries as f64) as u64
+                };
+                need.saturating_mul(ranges as u64).min(entries)
+            } else {
+                stop_entries(n, residual, eqs, entries)
+                    .saturating_mul(ranges as u64)
+                    .min(entries)
+            };
             match pre {
                 None => price(fetched, answered).0,
                 Some(kept) => {

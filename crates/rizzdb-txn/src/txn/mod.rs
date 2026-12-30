@@ -408,6 +408,26 @@ impl<'e> Txn<'e> {
         self.engine.sql_caches(init)
     }
 
+    /// Returns cached native `JSONB` path-level statistics for `(table, col)` (`ADR-0129`).
+    #[must_use]
+    pub fn jsonb_path_stats(
+        &self,
+        table: TableId,
+        col: ColumnId,
+    ) -> Option<Arc<rizzdb_core::JsonbPathStats>> {
+        self.engine.jsonb_path_stats(table, col)
+    }
+
+    /// Installs refreshed native `JSONB` path-level statistics for `(table, col)` (`ADR-0129`).
+    pub fn set_jsonb_path_stats(
+        &self,
+        table: TableId,
+        col: ColumnId,
+        stats: Arc<rizzdb_core::JsonbPathStats>,
+    ) {
+        self.engine.set_jsonb_path_stats(table, col, stats);
+    }
+
     pub(crate) fn new(engine: EngineRef<'e>, pin: SnapshotPin, txn_id: TxnId) -> Self {
         let read_ts = pin.ts();
         let kind = match pin.kind() {

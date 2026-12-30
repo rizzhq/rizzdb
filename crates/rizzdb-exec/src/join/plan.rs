@@ -259,11 +259,30 @@ impl JoinPlan {
         }
         let est: Vec<(Option<u64>, f64)> = self.leaves.iter().map(|l| l.rows(storage)).collect();
         let distinct = |l: usize| est[l].0.map_or(ASSUMED_ROWS, |r| r as f64).max(1.0);
-        // The equality keys (columns or expressions) between two leaves.
-        let mut edges: Vec<(usize, usize)> = Vec::new();
+        let edge_ndistinct = |l: usize, expr: &TypedExpr| -> f64 {
+            let leaf = &self.leaves[l];
+            let Some((table, _)) = &leaf.table else {
+                return distinct(l);
+            };
+            crate::jsonb_selectivity::estimate_expr_ndistinct(
+                expr,
+                *table,
+                &|stmt_slot| {
+                    let (ol, local) = *self.owner.get(stmt_slot)?;
+                    (ol == l).then(|| leaf.cols.get(local).copied()).flatten()
+                },
+                storage,
+            )
+            .map_or_else(|| distinct(l), |nd| nd.max(1.0))
+        };
+        // The equality keys (columns or expressions) between two leaves, with their distinctness.
+        let mut edges: Vec<(usize, usize, f64)> = Vec::new();
         for e in self.joins.iter().flat_map(|j| &j.on) {
-            if let Some((la, lb)) = expr_eq_leaves(e, &self.owner) {
-                edges.push((la, lb));
+            if let Some((la, lb)) = expr_eq_leaves(e, &self.owner)
+                && let TypedExpr::Cmp { lhs, rhs, .. } = e
+            {
+                let d = edge_ndistinct(la, lhs).max(edge_ndistinct(lb, rhs));
+                edges.push((la, lb, d));
             }
         }
         let mut order = Vec::with_capacity(n);
@@ -279,16 +298,13 @@ impl JoinPlan {
             for l in (0..n).filter(|&l| !placed[l]) {
                 let link = edges
                     .iter()
-                    .filter_map(|&(a, b)| {
-                        if b == l && placed[a] {
-                            Some(a)
-                        } else if a == l && placed[b] {
-                            Some(b)
+                    .filter_map(|&(a, b, d)| {
+                        if (b == l && placed[a]) || (a == l && placed[b]) {
+                            Some(d)
                         } else {
                             None
                         }
                     })
-                    .map(|p| distinct(p).max(distinct(l)))
                     .max_by(f64::total_cmp);
                 let out = match link {
                     Some(d) => rows * est[l].1 / d,
@@ -410,54 +426,91 @@ impl JoinPlan {
             .map_or_else(|| format!("${i}"), |&raw| self.slot_name(raw))
     }
 
-    /// Pushes the `EXPLAIN` lines of the join, in the statement's order of its inputs, to
-    /// `out` (ADR-0086).
+    /// Pushes the `EXPLAIN` lines of the join, in the optimizer's chosen execution order
+    /// ([`Self::order`]), to `out` (ADR-0086, ADR-0129).
     pub(crate) fn explain(
         &self,
         env: &Env<'_>,
         storage: &dyn Storage,
         out: &mut crate::explain::Lines,
     ) -> Result<()> {
+        let order = self.order(storage);
         let window_want = self.window.as_ref().and_then(|(_, want)| {
-            let order = self.order(storage);
             self.steps(&order, env.params)
                 .ok()
                 .filter(|(steps, _)| self.window_keys(steps))
                 .map(|_| *want)
         });
-        self.explain_upto(self.leaves.len() - 1, window_want, env, storage, out)
+        let fixed = order.iter().enumerate().all(|(i, &l)| i == l);
+        let step_meta: Vec<(JoinKind, Vec<&TypedExpr>, Vec<&TypedExpr>)> = if fixed {
+            self.joins
+                .iter()
+                .map(|j| (j.kind, j.on.iter().collect(), j.after.iter().collect()))
+                .collect()
+        } else {
+            let mut placed = vec![false; self.leaves.len()];
+            placed[order[0]] = true;
+            let pool: Vec<&TypedExpr> = self.joins.iter().flat_map(|j| &j.on).collect();
+            let mut used = vec![false; pool.len()];
+            let mut meta = Vec::with_capacity(order.len() - 1);
+            for &l in &order[1..] {
+                placed[l] = true;
+                let mut on = Vec::new();
+                for (k, e) in pool.iter().enumerate() {
+                    let mut s = Vec::new();
+                    slots(e, &mut s);
+                    if !used[k] && s.iter().all(|&x| placed[self.owner[x].0]) {
+                        used[k] = true;
+                        on.push(*e);
+                    }
+                }
+                meta.push((JoinKind::Inner, on, Vec::new()));
+            }
+            meta
+        };
+        self.explain_upto(
+            &order,
+            &step_meta,
+            order.len() - 1,
+            window_want,
+            env,
+            storage,
+            out,
+        )
     }
 
-    /// The lines of the inputs up to leaf `last`, joined.
+    /// The lines of the inputs up to `pos` in `order`, joined.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn explain_upto(
         &self,
-        last: usize,
+        order: &[usize],
+        step_meta: &[(JoinKind, Vec<&TypedExpr>, Vec<&TypedExpr>)],
+        pos: usize,
         window_want: Option<usize>,
         env: &Env<'_>,
         storage: &dyn Storage,
         out: &mut crate::explain::Lines,
     ) -> Result<()> {
-        if last == 0 {
-            return self.explain_leaf(0, window_want, env, storage, out);
+        if pos == 0 {
+            return self.explain_leaf(order[0], window_want, env, storage, out);
         }
-        let join = &self.joins[last - 1];
+        let (kind, ref on_exprs, ref after_exprs) = step_meta[pos - 1];
         let name = |s: usize| self.slot_name(s);
-        let on: Vec<String> = join
-            .on
+        let on: Vec<String> = on_exprs
             .iter()
             .map(|e| crate::explain::expr(e, &name))
             .collect();
         let win = match window_want {
-            Some(want) if last == self.leaves.len() - 1 => format!(" window={want}"),
+            Some(want) if pos == order.len() - 1 => format!(" window={want}"),
             _ => String::new(),
         };
-        out.push(format!("Join {:?}{win} on=[{}]", join.kind, on.join(", ")));
+        out.push(format!("Join {kind:?}{win} on=[{}]", on.join(", ")));
         out.nest(|out| {
-            for e in &join.after {
+            for e in after_exprs {
                 out.push(format!("Filter {}", crate::explain::expr(e, &name)));
             }
-            self.explain_upto(last - 1, window_want, env, storage, out)?;
-            self.explain_leaf(last, None, env, storage, out)
+            self.explain_upto(order, step_meta, pos - 1, window_want, env, storage, out)?;
+            self.explain_leaf(order[pos], None, env, storage, out)
         })
     }
 

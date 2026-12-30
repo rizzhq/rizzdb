@@ -5,6 +5,7 @@
 #[cfg(feature = "testing")]
 mod agreement;
 mod alter;
+mod analyze;
 mod constraints;
 mod ddl;
 mod expr_eval;
@@ -329,6 +330,7 @@ impl PreparedSql {
                 Utility::Truncate { .. } => "TRUNCATE TABLE",
                 Utility::Checkpoint => "CHECKPOINT",
                 Utility::CompactTable { .. } => "COMPACT TABLE",
+                Utility::Analyze { .. } => "ANALYZE",
             }
             .to_owned();
         }

@@ -747,10 +747,18 @@ impl<'e> Txn<'e> {
             }
         }
         let mut had_dropped_tables = false;
+        let mut invalidated_stats_tables = Vec::new();
         for op in &staged.ops {
-            if let CatalogChange::DropTable { table } = op {
-                section.unfence_table_unique_builds(*table);
-                had_dropped_tables = true;
+            match op {
+                CatalogChange::DropTable { table } => {
+                    section.unfence_table_unique_builds(*table);
+                    had_dropped_tables = true;
+                    invalidated_stats_tables.push(*table);
+                }
+                CatalogChange::AlterTable { table, .. } => {
+                    invalidated_stats_tables.push(*table);
+                }
+                _ => {}
             }
         }
         for (idx, _) in &pending_ordered_builds {
@@ -769,6 +777,9 @@ impl<'e> Txn<'e> {
         drop(retired_bitmap_snaps);
         drop(retired_jbm_snaps);
         drop(retired_fts_snaps);
+        for table in invalidated_stats_tables {
+            engine.clear_table_jsonb_path_stats(table);
+        }
         // Release this transaction's own snapshot pin before reaping dropped tables so
         // `reap_dropped_tables()` sees the updated version horizon immediately (mirroring
         // `Txn::commit_traced`). FTS/JBM/Bitmap backfills hold `build_pin` at `final_ts`, and

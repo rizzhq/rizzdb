@@ -168,7 +168,8 @@ pub use ids::{
     CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,
 };
 pub use json::{
-    JsonIndexEvent, JsonPathFilter, JsonPathProj, JsonScalarRef, JsonTape, MAX_JSON_FLATTEN_DEPTH,
+    JsonIndexEvent, JsonPathFilter, JsonPathProj, JsonScalarRef, JsonTape, JsonbMcv,
+    JsonbPathRecord, JsonbPathStats, JsonbPathStatsBuilder, MAX_JSON_FLATTEN_DEPTH,
     MAX_JSON_NESTING_DEPTH, MAX_SHREDDED_PATH_LEN, MAX_SHREDDED_PATHS, RawJsonStr, ShreddedJson,
     ShreddedSubcolumn, TapeArrayIter, TapeNode, TapeObjectIter, TapeValue, coerce_shredded_scalar,
     json_extract_bool, json_extract_f64, json_extract_i64, json_extract_index_bool,

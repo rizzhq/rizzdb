@@ -238,6 +238,14 @@ pub struct EngineInner {
     engine_id: u64,
     /// Per-engine SQL plan and write-template caches owned by this engine instance (`ADR-0103`).
     sql_caches: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
+    /// Per-column native `JSONB` path-level planner statistics populated by `ANALYZE` (`ADR-0129`).
+    pub(crate) jsonb_stats: rizzdb_sync::locks::RankedEngineMutex<
+        rizzdb_core::FxMap<
+            (TableId, rizzdb_core::ColumnId),
+            std::sync::Arc<rizzdb_core::JsonbPathStats>,
+        >,
+        { locks::rank::LEAF },
+    >,
     /// The close's `closed` flag and storage gate (ADR-0039 decision 3; `crate::close`).
     pub(crate) close: close::CloseState,
     /// The directory's lock (ADR-0038 and ADR-0039 decision 4), taken before any other file
@@ -631,6 +639,31 @@ impl EngineInner {
         self.sql_caches
             .get_or_init(|| Box::new(init()))
             .downcast_ref::<T>()
+    }
+
+    /// Installs refreshed native `JSONB` path-level statistics for `(table, col)` (`ADR-0129`).
+    pub fn set_jsonb_path_stats(
+        &self,
+        table: TableId,
+        col: rizzdb_core::ColumnId,
+        stats: std::sync::Arc<rizzdb_core::JsonbPathStats>,
+    ) {
+        self.jsonb_stats.lock().insert((table, col), stats);
+    }
+
+    /// Removes all cached `JSONB` path-level statistics for `table` (`ADR-0129`).
+    pub fn clear_table_jsonb_path_stats(&self, table: TableId) {
+        self.jsonb_stats.lock().retain(|&(t, _), _| t != table);
+    }
+
+    /// Returns the most recently analyzed `JSONB` path-level statistics for `(table, col)`, if any.
+    #[must_use]
+    pub fn jsonb_path_stats(
+        &self,
+        table: TableId,
+        col: rizzdb_core::ColumnId,
+    ) -> Option<std::sync::Arc<rizzdb_core::JsonbPathStats>> {
+        self.jsonb_stats.lock().get(&(table, col)).cloned()
     }
 
     /// What the recovery that opened the engine found and did (default after `create`):

@@ -53,6 +53,17 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         self.txn.table_rows_estimate(t)
     }
 
+    fn jsonb_path_stats(
+        &self,
+        t: TableId,
+        col: ColumnId,
+    ) -> Option<std::sync::Arc<rizzdb_core::JsonbPathStats>> {
+        if CatalogView::is_view(t) {
+            return None;
+        }
+        self.txn.jsonb_path_stats(t, col)
+    }
+
     fn index_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {
         self.txn.index_range_estimate(i, range)
     }

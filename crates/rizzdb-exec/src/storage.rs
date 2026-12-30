@@ -68,6 +68,15 @@ pub trait Storage {
     /// About how many rows table `t` holds.
     fn table_rows_estimate(&self, t: TableId) -> Option<u64>;
 
+    /// Native `JSONB` path-level planner statistics for `(t, col)` populated by `ANALYZE` (`ADR-0129`).
+    fn jsonb_path_stats(
+        &self,
+        _t: TableId,
+        _col: ColumnId,
+    ) -> Option<Arc<rizzdb_core::JsonbPathStats>> {
+        None
+    }
+
     /// About how many entries of ordered index `i` fall in `range`.
     fn index_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64>;
 
@@ -443,6 +452,14 @@ impl Storage for Txn<'_> {
 
     fn table_rows_estimate(&self, t: TableId) -> Option<u64> {
         Txn::table_rows_estimate_with_memtables(self, t)
+    }
+
+    fn jsonb_path_stats(
+        &self,
+        t: TableId,
+        col: ColumnId,
+    ) -> Option<Arc<rizzdb_core::JsonbPathStats>> {
+        Txn::jsonb_path_stats(self, t, col)
     }
 
     fn index_range_estimate(&self, i: IndexId, range: &KeyRange) -> Option<u64> {

@@ -760,6 +760,7 @@ impl EngineInner {
         drop(previous);
         drop(_cell_prev);
         for table in reap {
+            self.clear_table_jsonb_path_stats(table);
             self.remove_storage_task(table);
         }
         self.reconcile_memory_budget();

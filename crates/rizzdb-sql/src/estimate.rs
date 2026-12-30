@@ -550,6 +550,16 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
         Statement::Utility(Utility::Truncate { table, .. } | Utility::CompactTable { table }) => {
             estimate_str_bytes(table).saturating_add(128)
         }
+        Statement::Utility(Utility::Analyze { targets }) => targets
+            .iter()
+            .map(|(t, cols)| {
+                estimate_str_bytes(t).saturating_add(
+                    cols.iter()
+                        .map(|c| estimate_str_bytes(c))
+                        .fold(0usize, usize::saturating_add),
+                )
+            })
+            .fold(64usize, usize::saturating_add),
         Statement::Utility(Utility::Checkpoint)
         | Statement::Begin { .. }
         | Statement::Commit

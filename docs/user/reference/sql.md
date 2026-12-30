@@ -80,7 +80,8 @@ For wire protocol compatibility and differences from PostgreSQL, see
   `INSERT`/`UPDATE`/`DELETE`.
 - **Bulk transfer:** `COPY table [(cols)] FROM STDIN [WITH (FORMAT text|csv, HEADER ...)]` and
   `COPY table | (SELECT ...) TO STDOUT [WITH (FORMAT text|csv, HEADER ...)]`.
-- **Query plans:** `EXPLAIN` and `EXPLAIN ANALYZE`.
+- **Query plans & statistics:** `EXPLAIN`, `EXPLAIN ANALYZE`, and
+  `ANALYZE [VERBOSE] [table [(col, ...)]]` (collects `JSONB` path-level selectivity statistics).
 
 ## Transactions & Locking
 

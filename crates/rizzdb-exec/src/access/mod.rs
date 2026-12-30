@@ -47,6 +47,8 @@ pub(crate) struct Facts {
     pub(super) ins: Vec<(usize, Vec<Member>)>,
     /// Conjuncts testing a scalar at a JSON path of a column.
     pub(super) json: Vec<JsonFact>,
+    /// Conjuncts eligible for native `JSONB` path-level selectivity estimation (`ADR-0129`).
+    pub(super) jsonb_preds: Vec<TypedExpr>,
     /// The other `OR` conjuncts (keyset bounds among them).
     pub(super) ors: Vec<TypedExpr>,
     /// Conjuncts `column [NOT] LIKE 'pattern'`: `(slot, pattern, negated)`.
@@ -705,6 +707,7 @@ impl Facts {
                 }
             } else if let Some(f) = json_fact(c) {
                 facts.json.push(f);
+                facts.jsonb_preds.push(c.clone());
             } else if let TypedExpr::Like {
                 expr,
                 pattern,
@@ -715,9 +718,40 @@ impl Facts {
                 && let TypedExpr::Literal(Value::Text(p), _) = &**pattern
             {
                 facts.likes.push((b.slot.0, p.to_string(), *negated));
+            } else if is_jsonb_stats_candidate(c) {
+                facts.jsonb_preds.push(c.clone());
             }
         }
         facts
+    }
+}
+
+// recursion-bounded: expression depth is capped at parse time (`MAX_EXPR_DEPTH`).
+fn is_jsonb_stats_candidate(c: &TypedExpr) -> bool {
+    match c {
+        TypedExpr::Cmp { lhs, rhs, .. } => {
+            crate::jsonb_selectivity::resolve_jsonb_chain(lhs).is_some()
+                || crate::jsonb_selectivity::resolve_jsonb_chain(rhs).is_some()
+        }
+        TypedExpr::IsNull(inner) => crate::jsonb_selectivity::resolve_jsonb_chain(inner).is_some(),
+        TypedExpr::Not(inner) => is_jsonb_stats_candidate(inner),
+        TypedExpr::InSet { expr, .. } => {
+            crate::jsonb_selectivity::resolve_jsonb_chain(expr).is_some()
+        }
+        TypedExpr::Func { name, args, .. } => {
+            matches!(
+                name.as_str(),
+                "JSONB_EXISTS"
+                    | "JSONB_EXISTS_ANY"
+                    | "JSONB_EXISTS_ALL"
+                    | "JSONB_CONTAINS"
+                    | "JSONB_CONTAINED"
+            ) || (name == "PG_IN_LIST"
+                && args
+                    .first()
+                    .is_some_and(|a| crate::jsonb_selectivity::resolve_jsonb_chain(a).is_some()))
+        }
+        _ => false,
     }
 }
 

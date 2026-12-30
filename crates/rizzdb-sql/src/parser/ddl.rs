@@ -1266,6 +1266,52 @@ impl<'a> Parser<'a> {
         Ok(Statement::Utility(Utility::CompactTable { table }))
     }
 
+    pub(super) fn parse_analyze(&mut self) -> Result<Statement> {
+        // Optional PostgreSQL `( option [, ...] )` or `VERBOSE` flag.
+        if self.consume_if(&Token::LParen) {
+            while self.peek().is_some() && self.peek() != Some(&Token::RParen) {
+                let opt = self.parse_ident()?;
+                let opt_upper = opt.to_ascii_uppercase();
+                match opt_upper.as_str() {
+                    "VERBOSE" | "SKIP_LOCKED" => {
+                        let _ = self.eat_kw("TRUE")
+                            || self.eat_kw("FALSE")
+                            || self.eat_kw("ON")
+                            || self.eat_kw("OFF");
+                    }
+                    _ => {
+                        return Err(self.err(format!("unsupported ANALYZE option {opt:?}")));
+                    }
+                }
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        } else {
+            let _ = self.eat_kw("VERBOSE");
+        }
+        let mut targets = Vec::new();
+        while !matches!(self.peek(), None | Some(Token::Semicolon)) {
+            let table = self.parse_table_name()?;
+            let mut cols = Vec::new();
+            if self.consume_if(&Token::LParen) {
+                loop {
+                    cols.push(self.parse_ident()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
+            targets.push((table, cols));
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::Utility(Utility::Analyze { targets }))
+    }
+
     pub(super) fn parse_data_type(&mut self) -> Result<DataType> {
         self.parse_column_data_type_with_bound().map(|(dt, _)| dt)
     }
