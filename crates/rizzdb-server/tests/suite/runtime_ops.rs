@@ -1228,3 +1228,219 @@ fn pgwire_backup_statement_timeout_cancel_and_shutdown() {
     }
     assert_no_manifest_or_data_files(&backup_root.path().join("shutdown_snap"));
 }
+
+#[test]
+fn pgwire_verify_statement_timeout_cancel_shutdown_and_tracking() {
+    use std::sync::mpsc;
+
+    fn extract_sqlstate_and_msg(body: &[u8]) -> (String, String) {
+        let mut code = String::new();
+        let mut msg = String::new();
+        let mut i = 0;
+        while i < body.len() && body[i] != 0 {
+            let field = body[i];
+            i += 1;
+            let end = body[i..].iter().position(|&b| b == 0).unwrap_or(0);
+            let val = String::from_utf8_lossy(&body[i..i + end]).into_owned();
+            i += end + 1;
+            if field == b'C' {
+                code = val;
+            } else if field == b'M' {
+                msg = val;
+            }
+        }
+        (code, msg)
+    }
+
+    fn read_error_details(stream: &mut TcpStream) -> (Vec<(String, String)>, bool) {
+        let mut errs = Vec::new();
+        let mut saw_command_complete = false;
+        while let Some((tag, body)) = read_frame(stream) {
+            match tag {
+                b'E' => errs.push(extract_sqlstate_and_msg(&body)),
+                b'C' => saw_command_complete = true,
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        (errs, saw_command_complete)
+    }
+
+    let data_dir = tempdir().unwrap();
+    let db = Database::create_with(data_dir.path(), DatabaseConfig::embedded()).unwrap();
+    db.execute("CREATE TABLE vf_t (id INT PRIMARY KEY, v TEXT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO vf_t VALUES (1, 'alpha'), (2, 'beta')")
+        .unwrap();
+    let engine = db.engine_arc();
+    engine.checkpoint_flushing().unwrap();
+
+    // 1. statement_timeout cancels VERIFY DATABASE with 57014.
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            allow_maintenance: true,
+            statement_timeout: Some(Duration::from_millis(80)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let slept = Arc::new(AtomicBool::new(false));
+    let slept_hook = Arc::clone(&slept);
+    engine.set_verify_hook(Some(Arc::new(move || {
+        if !slept_hook.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            thread::sleep(Duration::from_millis(250));
+        }
+    })));
+    let (mut c, _, _) = connect_pg(addr);
+    send_simple_query(&mut c, "VERIFY DATABASE");
+    let (errs, saw_complete) = read_error_details(&mut c);
+    engine.set_verify_hook(None);
+    drop(engine);
+    assert!(!saw_complete, "timeout must abort VERIFY DATABASE");
+    assert_eq!(errs.len(), 1, "expected timeout error, got {errs:?}");
+    assert_eq!(errs[0].0, "57014", "got {errs:?}");
+    assert!(
+        errs[0].1.to_lowercase().contains("timeout"),
+        "expected timeout message, got {errs:?}"
+    );
+    assert_eq!(handle.memory_pressure_snapshot().active_queries, 0);
+    c.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
+    drop(c);
+    handle.shutdown().unwrap();
+
+    // 2. CancelRequest cancels VERIFY DATABASE with 57014 while registered in active_queries.
+    let db = Database::open(data_dir.path()).unwrap();
+    let engine = db.engine_arc();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            allow_maintenance: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    engine.set_verify_hook(Some(Arc::new(move || {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    })));
+
+    let (mut c, pid, secret) = connect_pg(addr);
+    let q = thread::spawn(move || {
+        send_simple_query(&mut c, "VERIFY DATABASE");
+        let (errs, saw_complete) = read_error_details(&mut c);
+        (c, errs, saw_complete)
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        handle.memory_pressure_snapshot().active_queries,
+        1,
+        "VERIFY DATABASE must register via pressure.enter_query"
+    );
+    {
+        let mut cancel = TcpStream::connect(addr).unwrap();
+        let mut pkt = Vec::with_capacity(16);
+        pkt.extend_from_slice(&16_i32.to_be_bytes());
+        pkt.extend_from_slice(&80_877_102_i32.to_be_bytes());
+        pkt.extend_from_slice(&pid.to_be_bytes());
+        pkt.extend_from_slice(&secret.to_be_bytes());
+        cancel.write_all(&pkt).unwrap();
+        cancel.flush().unwrap();
+        let _ = cancel.read(&mut [0u8; 1]);
+    }
+    let _ = release_tx.send(());
+    let (mut c, errs, saw_complete) = q.join().unwrap();
+    engine.set_verify_hook(None);
+    drop(engine);
+    assert!(!saw_complete, "CancelRequest must abort VERIFY DATABASE");
+    assert_eq!(errs.len(), 1, "expected cancel error, got {errs:?}");
+    assert_eq!(errs[0].0, "57014", "got {errs:?}");
+    assert!(
+        errs[0].1.to_lowercase().contains("user request"),
+        "expected user request cancel message, got {errs:?}"
+    );
+    assert_eq!(handle.memory_pressure_snapshot().active_queries, 0);
+    c.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
+    drop(c);
+    handle.shutdown().unwrap();
+
+    // 3. Fast shutdown (SIGTERM escalation) aborts VERIFY DATABASE.
+    let db = Database::open(data_dir.path()).unwrap();
+    let engine = db.engine_arc();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            allow_maintenance: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    engine.set_verify_hook(Some(Arc::new(move || {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    })));
+
+    let (mut c, _, _) = connect_pg(addr);
+    let q = thread::spawn(move || {
+        send_simple_query(&mut c, "VERIFY DATABASE");
+        read_error_details(&mut c)
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        handle.memory_pressure_snapshot().active_queries,
+        1,
+        "VERIFY DATABASE must register via pressure.enter_query during shutdown"
+    );
+    handle
+        .shutdown_controller()
+        .unwrap()
+        .escalate_fast_shutdown();
+    let _ = release_tx.send(());
+    let (errs, saw_complete) = q.join().unwrap();
+    handle.shutdown_fast().unwrap();
+    engine.set_verify_hook(None);
+    drop(engine);
+    assert!(
+        !saw_complete,
+        "fast shutdown must abort VERIFY DATABASE instead of completing normally"
+    );
+    if !errs.is_empty() {
+        assert_eq!(
+            errs.len(),
+            1,
+            "expected single shutdown error, got {errs:?}"
+        );
+        assert_eq!(errs[0].0, "57014", "got {errs:?}");
+        assert!(
+            errs[0].1.contains("server shutdown"),
+            "expected shutdown cancel message, got {errs:?}"
+        );
+    }
+}

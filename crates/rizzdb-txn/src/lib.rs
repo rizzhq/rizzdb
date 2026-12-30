@@ -551,6 +551,8 @@ struct Hooks {
     drop_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// **Test only:** run at each point of a backup (`crate::backup`).
     backup_hook: std::sync::Mutex<Option<BackupHook>>,
+    /// **Test only:** run during online verification (`crate::verify`).
+    verify_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// **Test only:** called with `true` right after a checkpoint capture entered the commit
     /// section and with `false` right before it leaves it (`EngineInner::set_capture_probe`).
     capture_probe: CaptureProbeCell,

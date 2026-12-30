@@ -2900,6 +2900,122 @@ fn verify_and_scrub_isolate_seg_handles_from_file_pool_and_wire_cancel_arc() {
 }
 
 #[test]
+fn verify_with_cancel_propagates_exact_cancel_kinds() {
+    use rizzdb_core::{CancelKind, Error};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let vfs = SimVfs::new(0x50B0_7022);
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs), cfg).unwrap();
+    let (tid, _) = engine.create_table(docs_table()).unwrap();
+    let _ = engine
+        .create_index("docs_cat_bmp", tid, ColumnId::new(1))
+        .unwrap();
+    {
+        let mut tx = engine.begin();
+        for id in 1..=16i64 {
+            tx.insert(
+                tid,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(if id % 2 == 0 { "even" } else { "odd" }),
+                    Value::text(&format!("verify cancel kind doc {id}")),
+                    Value::Json(Json::parse(r#"{"k":1}"#).unwrap()),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    engine.checkpoint_flushing().unwrap();
+
+    // 1. Pre-tripped StatementTimeout / Shutdown / MemoryPressure propagate verbatim without
+    //    mutating the caller's atomic `cancel_flag`.
+    for kind in [
+        CancelKind::StatementTimeout,
+        CancelKind::Shutdown,
+        CancelKind::MemoryPressure,
+    ] {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let err = engine
+            .verify_with_cancel(
+                VerifyOptions::default(),
+                Some(Arc::clone(&cancel_flag)),
+                Arc::new(move || Err(Error::cancelled(kind))),
+            )
+            .expect_err("pre-tripped check_cancel must abort verify_with_cancel");
+        assert!(
+            matches!(err, Error::QueryCancelled { kind: got, .. } if got == kind),
+            "expected {kind:?}, got {err:?}"
+        );
+        assert!(
+            !cancel_flag.load(Ordering::Acquire),
+            "check_cancel failure must not mutate caller cancel_flag"
+        );
+    }
+
+    // 2. Trip mid-verify (first file phase, then later cross-structure phase) and confirm the
+    //    exact CancelKind survives VerifyCtx and VerifyResources.
+    let baseline_calls = {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let report = engine
+            .verify_with_cancel(
+                VerifyOptions::default(),
+                Some(Arc::new(AtomicBool::new(false))),
+                Arc::new(move || {
+                    calls_cb.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }),
+            )
+            .expect("baseline verify_with_cancel must pass");
+        assert!(report.is_ok(), "unexpected findings: {:?}", report.findings);
+        calls.load(Ordering::Relaxed)
+    };
+    assert!(
+        baseline_calls >= 6,
+        "expected multiple cancel checkpoints, saw {baseline_calls}"
+    );
+    for (trip_at, kind) in [
+        (3, CancelKind::StatementTimeout),
+        (4, CancelKind::MemoryPressure),
+        (5, CancelKind::UserRequest),
+        (baseline_calls - 1, CancelKind::Shutdown),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let err = engine
+            .verify_with_cancel(
+                VerifyOptions::default(),
+                Some(Arc::clone(&cancel_flag)),
+                Arc::new(move || {
+                    let n = calls_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n >= trip_at {
+                        return Err(Error::cancelled(kind));
+                    }
+                    Ok(())
+                }),
+            )
+            .expect_err("mid-verify check_cancel must abort");
+        assert!(
+            matches!(err, Error::QueryCancelled { kind: got, .. } if got == kind),
+            "trip_at={trip_at}: expected {kind:?}, got {err:?}"
+        );
+        assert!(
+            !cancel_flag.load(Ordering::Acquire),
+            "trip_at={trip_at}: must not mutate caller cancel_flag"
+        );
+    }
+
+    engine.close().expect("close");
+}
+
+#[test]
 fn verify_offline_respects_cooperative_cancel_flag() {
     use rizzdb_core::Error;
     use std::sync::atomic::AtomicBool;

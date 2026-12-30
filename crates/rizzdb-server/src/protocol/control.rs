@@ -700,47 +700,16 @@ pub(super) fn execute_control(
                     message: "BACKUP over pgwire is disabled (configure ServerConfig::backup_root or --backup-root to enable)".to_owned(),
                 });
             };
-            let stmt = super::simple::session_statement(state, deadline);
-            let _active_query =
-                state
-                    .pressure
-                    .enter_query(state.pid, state.cancel_slot.clone(), stmt, 0);
-            let shutdown = Arc::clone(&state.shutdown);
-            let cancel_flag = Arc::clone(&state.cancel_flag);
-            let cancel_slot = state.cancel_slot.clone();
-            let check_cancel = move || -> Result<()> {
-                // Check shutdown first: fast shutdown sets `shutdown` and also triggers
-                // `CancelReason::UserRequest` on active cancel slots.
-                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(Error::cancelled(rizzdb_core::CancelKind::Shutdown));
-                }
-                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(match cancel_slot.reason() {
-                        crate::CancelReason::MemoryPressure => Error::query_cancelled(
-                            rizzdb_core::CancelKind::MemoryPressure,
-                            crate::CancelReason::MemoryPressure.message(),
-                        ),
-                        crate::CancelReason::StatementTimeout => {
-                            Error::cancelled(rizzdb_core::CancelKind::StatementTimeout)
-                        }
-                        crate::CancelReason::None | crate::CancelReason::UserRequest => {
-                            Error::cancelled(rizzdb_core::CancelKind::UserRequest)
-                        }
-                    });
-                }
-                if deadline.is_some_and(|dl| crate::clock::now() >= dl) {
-                    return Err(Error::cancelled(rizzdb_core::CancelKind::StatementTimeout));
-                }
-                Ok(())
-            };
+            let (_active_query, check_cancel) = enter_maintenance_control_query(state, deadline);
             check_cancel()?;
             #[cfg(unix)]
             let report = {
                 let (vfs, mut cleanup) = StdVfs::open_confined_backup_dir(root, dest)?;
+                let check_cancel_ref = || check_cancel();
                 let report = runtime.engine.backup_with_cancel(
                     Arc::new(vfs),
                     BackupOptions::default(),
-                    &check_cancel,
+                    &check_cancel_ref,
                 )?;
                 cleanup.disarm();
                 report
@@ -786,9 +755,12 @@ pub(super) fn execute_control(
                     message: "VERIFY cannot run inside a transaction block".to_owned(),
                 });
             }
-            let report = runtime.engine.verify_cancellable_arc(
+            let (_active_query, check_cancel) = enter_maintenance_control_query(state, deadline);
+            check_cancel()?;
+            let report = runtime.engine.verify_with_cancel(
                 VerifyOptions::default(),
                 Some(Arc::clone(&state.cancel_flag)),
+                check_cancel,
             )?;
             let cols = verify_result_columns();
             let fmts = resolve_result_formats(&cols, result_formats);
@@ -844,4 +816,50 @@ pub(super) fn verify_result_columns() -> Vec<(String, DataType)> {
         ("findings_count".to_owned(), DataType::Int64),
         ("findings".to_owned(), DataType::Text),
     ]
+}
+
+fn enter_maintenance_control_query(
+    state: &SessionState,
+    deadline: Option<Instant>,
+) -> (
+    crate::pressure::ActiveQueryGuard,
+    Arc<dyn Fn() -> Result<()> + Send + Sync>,
+) {
+    let stmt = super::simple::session_statement(state, deadline);
+    let active_query = state
+        .pressure
+        .enter_query(state.pid, state.cancel_slot.clone(), stmt, 0);
+    let shutdown = Arc::clone(&state.shutdown);
+    let cancel_flag = Arc::clone(&state.cancel_flag);
+    let cancel_slot = state.cancel_slot.clone();
+    let check_cancel = Arc::new(move || -> Result<()> {
+        // Check shutdown first: fast shutdown sets `shutdown` and also triggers
+        // `CancelReason::UserRequest` on active cancel slots.
+        if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::cancelled(rizzdb_core::CancelKind::Shutdown));
+        }
+        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(match cancel_slot.reason() {
+                crate::CancelReason::MemoryPressure => Error::query_cancelled(
+                    rizzdb_core::CancelKind::MemoryPressure,
+                    crate::CancelReason::MemoryPressure.message(),
+                ),
+                crate::CancelReason::StatementTimeout => {
+                    Error::cancelled(rizzdb_core::CancelKind::StatementTimeout)
+                }
+                crate::CancelReason::None | crate::CancelReason::UserRequest => {
+                    if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                        Error::cancelled(rizzdb_core::CancelKind::Shutdown)
+                    } else {
+                        Error::cancelled(rizzdb_core::CancelKind::UserRequest)
+                    }
+                }
+            });
+        }
+        if deadline.is_some_and(|dl| crate::clock::now() >= dl) {
+            return Err(Error::cancelled(rizzdb_core::CancelKind::StatementTimeout));
+        }
+        Ok(())
+    });
+    (active_query, check_cancel)
 }

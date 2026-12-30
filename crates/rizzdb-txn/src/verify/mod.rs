@@ -276,6 +276,7 @@ pub(super) enum VerifiedBlob {
 pub(super) struct VerifyCtx<'a> {
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
     cancel_mirror: Option<&'a std::sync::atomic::AtomicBool>,
+    check_cancel: Option<&'a (dyn Fn() -> Result<()> + Send + Sync)>,
     close: Option<&'a crate::close::CloseState>,
     #[cfg(feature = "testing")]
     failpoint: Option<&'a rizzdb_core::ctx::OnIndexFailpoint>,
@@ -290,10 +291,19 @@ impl<'a> VerifyCtx<'a> {
         Self {
             cancel,
             cancel_mirror,
+            check_cancel: None,
             close: Some(close),
             #[cfg(feature = "testing")]
             failpoint: None,
         }
+    }
+
+    pub(super) fn with_check_cancel(
+        mut self,
+        check_cancel: Option<&'a (dyn Fn() -> Result<()> + Send + Sync)>,
+    ) -> Self {
+        self.check_cancel = check_cancel;
+        self
     }
 
     #[cfg(feature = "testing")]
@@ -316,6 +326,7 @@ impl<'a> VerifyCtx<'a> {
         Self {
             cancel,
             cancel_mirror: None,
+            check_cancel: None,
             close: None,
             #[cfg(feature = "testing")]
             failpoint: None,
@@ -336,10 +347,16 @@ impl<'a> VerifyCtx<'a> {
                 "verify cancelled",
             ));
         }
+        if let Some(check_cancel) = self.check_cancel {
+            check_cancel()?;
+        }
         if self
             .cancel
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
         {
+            if let Some(check_cancel) = self.check_cancel {
+                check_cancel()?;
+            }
             if let Some(mirror) = self.cancel_mirror {
                 mirror.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -356,6 +373,7 @@ struct VerifyResources {
     memory: std::sync::Arc<rizzdb_core::MemoryManager>,
     held: std::sync::atomic::AtomicU64,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    check_cancel: Option<std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     closed: Option<std::sync::Arc<rizzdb_sync::sync::AtomicBool>>,
     #[cfg(feature = "testing")]
     failpoint: Option<std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>>,
@@ -431,11 +449,17 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
                 "verify cancelled",
             ));
         }
+        if let Some(check_cancel) = self.check_cancel.as_deref() {
+            check_cancel()?;
+        }
         if self
             .cancel
             .as_ref()
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
         {
+            if let Some(check_cancel) = self.check_cancel.as_deref() {
+                check_cancel()?;
+            }
             return Err(Error::query_cancelled(
                 rizzdb_core::CancelKind::UserRequest,
                 "verify cancelled",
@@ -473,6 +497,8 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
     }
 
     fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        // Check only atomic flags here: callers require lock-freedom, while `check_cancel`
+        // may read a mutex-protected cancellation reason.
         if self
             .closed
             .as_ref()
@@ -549,6 +575,7 @@ pub(super) fn enter_verify_statement(
         txn,
         memory,
         cancel,
+        None,
         closed,
         #[cfg(feature = "testing")]
         None,
@@ -559,6 +586,7 @@ fn enter_verify_statement_inner(
     txn: &crate::Txn<'_>,
     memory: &std::sync::Arc<rizzdb_core::MemoryManager>,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    check_cancel: Option<std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     closed: Option<std::sync::Arc<rizzdb_sync::sync::AtomicBool>>,
     #[cfg(feature = "testing")] failpoint: Option<
         std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>,
@@ -569,6 +597,7 @@ fn enter_verify_statement_inner(
         memory: mem,
         held: std::sync::atomic::AtomicU64::new(0),
         cancel,
+        check_cancel,
         closed,
         #[cfg(feature = "testing")]
         failpoint,
@@ -581,6 +610,17 @@ impl EngineInner {
     /// Returns a snapshot of background scrubbing metrics.
     pub(crate) fn scrub_metrics(&self) -> ScrubMetrics {
         self.tasks.scrub.metrics()
+    }
+
+    /// **Test only:** sets a hook run during online verification after manifest inspection.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_verify_hook(&self, hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .hooks
+            .verify_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
     /// Runs a read-only online consistency check across the manifest, every referenced data/index/
@@ -608,6 +648,7 @@ impl EngineInner {
             options,
             cancel,
             None,
+            None,
             #[cfg(feature = "testing")]
             None,
         )
@@ -625,6 +666,31 @@ impl EngineInner {
             options,
             cancel_ref,
             cancel.clone(),
+            None,
+            #[cfg(feature = "testing")]
+            None,
+        )
+    }
+
+    /// Like [`Self::verify_cancellable_arc`], calling `check_cancel` cooperatively across every
+    /// verification phase, file, block, WAL, and cross-structure snapshot check so callers can
+    /// propagate exact [`rizzdb_core::CancelKind`] errors (shutdown, memory pressure, statement
+    /// timeout, or user request).
+    ///
+    /// `cancel_flag`, when supplied, is checked atomically on lock-free allocation paths where
+    /// `check_cancel` cannot run.
+    pub fn verify_with_cancel(
+        &self,
+        options: VerifyOptions,
+        cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        check_cancel: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<VerifyReport> {
+        let cancel_ref = cancel_flag.as_deref();
+        self.verify_cancellable_inner(
+            options,
+            cancel_ref,
+            cancel_flag.clone(),
+            Some(check_cancel),
             #[cfg(feature = "testing")]
             None,
         )
@@ -638,7 +704,7 @@ impl EngineInner {
         options: VerifyOptions,
         failpoint: std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>,
     ) -> Result<VerifyReport> {
-        self.verify_cancellable_inner(options, None, None, Some(failpoint))
+        self.verify_cancellable_inner(options, None, None, None, Some(failpoint))
     }
 
     fn verify_cancellable_inner(
@@ -646,10 +712,12 @@ impl EngineInner {
         options: VerifyOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         cancel_arc: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        check_cancel: Option<std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         #[cfg(feature = "testing")] failpoint: Option<
             std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>,
         >,
     ) -> Result<VerifyReport> {
+        let owns_mirror = cancel_arc.is_none() && cancel.is_some();
         let cancel_arc = cancel_arc.or_else(|| {
             cancel.map(|flag| {
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
@@ -657,7 +725,13 @@ impl EngineInner {
                 ))
             })
         });
-        let ctx = VerifyCtx::online(cancel, cancel_arc.as_deref(), &self.close);
+        let cancel_mirror = if owns_mirror {
+            cancel_arc.as_deref()
+        } else {
+            None
+        };
+        let ctx = VerifyCtx::online(cancel, cancel_mirror, &self.close)
+            .with_check_cancel(check_cancel.as_deref());
         #[cfg(feature = "testing")]
         let ctx = ctx.with_failpoint(failpoint.as_deref());
         let _gate = self.close.enter()?;
@@ -686,6 +760,7 @@ impl EngineInner {
                 txn,
                 &self.lsm_env.memory,
                 cancel_arc.clone(),
+                check_cancel.clone(),
                 Some(self.close.closed_flag()),
                 #[cfg(feature = "testing")]
                 failpoint.clone(),
@@ -698,6 +773,18 @@ impl EngineInner {
 
         // 1. Re-read and verify the active MANIFEST-<n> on disk.
         verify_manifest_on_vfs(self.vfs.as_ref(), held, &mut report)?;
+        #[cfg(feature = "testing")]
+        {
+            let hook = self
+                .hooks
+                .verify_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         ctx.check()?;
 
         // Build catalog lookup for table/index formats (row vs column, bitmap/JSON/FTS metadata).
@@ -1280,6 +1367,7 @@ mod verify_resources_tests {
             memory: std::sync::Arc::clone(&mgr),
             held: std::sync::atomic::AtomicU64::new(0),
             cancel: Some(std::sync::Arc::clone(&cancel)),
+            check_cancel: None,
             closed: Some(std::sync::Arc::clone(&closed)),
             #[cfg(feature = "testing")]
             failpoint: None,
@@ -1330,5 +1418,82 @@ mod verify_resources_tests {
         assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 512);
         drop(res);
         assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 0);
+    }
+
+    #[test]
+    fn verify_resources_check_cancel_keeps_try_claim_lock_free() {
+        use rizzdb_core::CancelKind;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let shares = MemoryShares::from_budget(64 * 1024).with_maintenance_recovery(4_096);
+        let mgr = MemoryManager::with_shares(64 * 1024, shares);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(rizzdb_sync::sync::AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let check_cancel: Arc<dyn Fn() -> Result<()> + Send + Sync> = Arc::new(move || {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+            Err(Error::cancelled(CancelKind::StatementTimeout))
+        });
+        let res = Arc::new_cyclic(|weak| VerifyResources {
+            memory: Arc::clone(&mgr),
+            held: std::sync::atomic::AtomicU64::new(0),
+            cancel: Some(Arc::clone(&cancel)),
+            check_cancel: Some(check_cancel),
+            closed: Some(Arc::clone(&closed)),
+            #[cfg(feature = "testing")]
+            failpoint: None,
+            weak: weak.clone(),
+        });
+
+        assert!(matches!(
+            res.check_cancel(),
+            Err(Error::QueryCancelled {
+                kind: CancelKind::StatementTimeout,
+                ..
+            })
+        ));
+        assert!(matches!(
+            res.statement().check_cancel(),
+            Err(Error::QueryCancelled {
+                kind: CancelKind::StatementTimeout,
+                ..
+            })
+        ));
+        assert!(matches!(
+            res.reserve(64),
+            Err(Error::QueryCancelled {
+                kind: CancelKind::StatementTimeout,
+                ..
+            })
+        ));
+        assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 0);
+
+        let calls_before = calls.load(Ordering::Relaxed);
+        assert!(
+            res.try_claim_lock_free(64),
+            "try_claim_lock_free must only inspect atomic flags and succeed when they are clear"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            calls_before,
+            "try_claim_lock_free must never invoke check_cancel"
+        );
+        assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 64);
+        res.release_lock_free(64);
+        assert_eq!(mgr.used(MemoryClass::MaintenanceRecovery), 0);
+
+        // Even when the atomic flag is also set, `check_cancel()` must preserve its exact kind
+        // rather than downgrading to `UserRequest`, while `try_claim_lock_free` stops atomically.
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            res.check_cancel(),
+            Err(Error::QueryCancelled {
+                kind: CancelKind::StatementTimeout,
+                ..
+            })
+        ));
+        assert!(!res.try_claim_lock_free(64));
     }
 }

@@ -3,7 +3,7 @@ id: ADR-0105
 title: "Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety"
 status: accepted
 created: 2026-12-23
-issues: [IS-1xwh, IS-haea, IS-8rwr, IS-c6yr, IS-3vn1]
+issues: [IS-1xwh, IS-haea, IS-8rwr, IS-c6yr, IS-3vn1, IS-csc3]
 ---
 
 # ADR-0105 — Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety
@@ -166,3 +166,20 @@ Closed remaining unmetered JSON/array/case-folding paths and locked the defect c
    default `Resources::tracked_resources()` implementation with
    `debug_assert!(sr.is_some() || !self.metered())` so metered test stubs cannot silently fall
    back to `SharedResources::default()`.
+
+### 2026-12-30, IS-csc3
+
+Unified maintenance control-command tracking and cooperative cancellation across `BACKUP TO` and
+`VERIFY DATABASE`:
+
+1. **Shared server harness:** Extracted `enter_maintenance_control_query` in
+   `crates/rizzdb-server/src/protocol/control.rs` so both `ControlCommand::Backup` and
+   `ControlCommand::Verify` register via `state.pressure.enter_query(...)` and share the same
+   cooperative cancellation closure checking `state.shutdown` (`Shutdown`), `state.cancel_flag`
+   paired with `cancel_slot.reason()` (`MemoryPressure` / `StatementTimeout` / `UserRequest`), and
+   `deadline` (`StatementTimeout`).
+2. **Engine propagation without breaking lock-freedom:** Added `EngineInner::verify_with_cancel`,
+   threading `check_cancel` through `VerifyCtx` and `VerifyResources` while leaving
+   `VerifyResources::try_claim_lock_free` strictly atomic (never invoking `check_cancel`, which may
+   read the mutex-guarded cancellation reason) and avoiding mutation of caller-owned
+   `cancel_flag` via `cancel_mirror` when `check_cancel` fails.

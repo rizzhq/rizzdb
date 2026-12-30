@@ -475,6 +475,7 @@ impl EngineInner {
                 create_index_hook: std::sync::Mutex::new(None),
                 drop_index_hook: std::sync::Mutex::new(None),
                 backup_hook: std::sync::Mutex::new(None),
+                verify_hook: std::sync::Mutex::new(None),
                 capture_probe: CaptureProbeCell::default(),
             },
             snapshots: crate::Snapshots {
