@@ -274,7 +274,7 @@ fn facet_histories_match_the_model_on_every_storage() {
                             table: FacetTable::LinesFacet,
                             ..
                         },
-                        OpResult::Failed(Error::NotCovered { .. }),
+                        OpResult::Failed(Error::NotCovered(_)),
                     ) => "facet index read after its drop",
                     (
                         Op::FacetCounts {
@@ -617,7 +617,7 @@ fn engine_recovers_after_crash_to_a_model_state() {
         for (i, r) in results.iter().enumerate() {
             if matches!(
                 r,
-                OpResult::Failed(Error::Io { .. }) | OpResult::CommitFailed(Error::Io { .. })
+                OpResult::Failed(Error::Io(_)) | OpResult::CommitFailed(Error::Io(_))
             ) {
                 assert!(
                     halted[i],
@@ -1305,7 +1305,7 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
                         "entries"
                     }
                     (Op::IndexRead { rows: true, .. }, OpResult::Rows(r)) if r.len() > 1 => "rows",
-                    (Op::IndexRead { .. }, OpResult::Failed(Error::NotCovered { .. })) => {
+                    (Op::IndexRead { .. }, OpResult::Failed(Error::NotCovered(_))) => {
                         "read of a dropped index"
                     }
                     (Op::GetByUnique { .. }, OpResult::Row(Some(_))) => "unique hit",

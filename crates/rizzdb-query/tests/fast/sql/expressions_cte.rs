@@ -3226,7 +3226,7 @@ fn pg_regress_scalar_string_math_and_composite_pk_compat() {
         ));
         assert!(matches!(
             execute_sql(&engine, "SELECT LN(CAST(0.0 AS DOUBLE PRECISION))"),
-            Err(Error::InvalidArgumentForLogarithm { .. })
+            Err(Error::InvalidArgumentForLogarithm)
         ));
 
         // Non-greedy regex quantifiers and default LIKE backslash escape + composite PK NOT NULL.
@@ -5438,7 +5438,7 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
         );
         let restrict_err = execute_sql(&engine, "DELETE FROM fk_p WHERE id = 1").unwrap_err();
         assert!(
-            matches!(restrict_err, rizzdb_core::Error::RestrictViolation { .. }),
+            matches!(restrict_err, rizzdb_core::Error::RestrictViolation(_)),
             "{storage:?}: expected RestrictViolation, got {restrict_err:?}"
         );
 

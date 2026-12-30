@@ -809,15 +809,15 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
             index: &[],
         }],
     );
-    let Err(Error::StorageCorrupted { file, reason, .. }) = f.lsm.index_get(ts(4), PK, &key, None)
-    else {
+    let Err(Error::StorageCorrupted(c)) = f.lsm.index_get(ts(4), PK, &key, None) else {
         panic!("a key without its row at or above the horizon is corruption");
     };
+    let (file, reason) = (c.file, c.reason);
     assert_eq!(file, "table t");
     assert!(reason.contains("has no row at 4"), "{reason}");
     assert!(matches!(
         crate::chunked::collect_index_range(&f.lsm, ts(4), PK, &KeyRange::all()),
-        Err(Error::StorageCorrupted { .. })
+        Err(Error::StorageCorrupted(_))
     ));
 }
 

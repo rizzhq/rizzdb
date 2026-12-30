@@ -741,7 +741,7 @@ impl Model {
                         table: *table,
                         target: ConflictTarget::IndexKey {
                             index: ix.id,
-                            key: ix.encoded(def, &p),
+                            key: Box::new(ix.encoded(def, &p)),
                         },
                     });
                 }
@@ -1179,11 +1179,7 @@ impl ModelTxn {
             .find(|i| i.id == index && i.created <= version)
             .ok_or(Error::UnknownIndex { index })?;
         if ix.ready.is_none_or(|r| r > version) || ix.dropped.is_some() {
-            return Err(Error::NotCovered {
-                table: ix.table,
-                requested: self.snapshot.read_ts,
-                coverage: None,
-            });
+            return Err(Error::not_covered(ix.table, self.snapshot.read_ts, None));
         }
         let def = m.table_def(version, ix.table)?;
         let mut entries: Vec<(Vec<Value>, RowId, Row)> = self
@@ -1216,11 +1212,7 @@ impl ModelTxn {
             return Err(Error::UnknownIndex { index: *id });
         }
         if dropped.is_some() {
-            return Err(Error::NotCovered {
-                table,
-                requested: self.snapshot.read_ts,
-                coverage: None,
-            });
+            return Err(Error::not_covered(table, self.snapshot.read_ts, None));
         }
         Ok(())
     }
@@ -1241,11 +1233,7 @@ impl ModelTxn {
             });
         };
         if dropped.is_some() {
-            return Err(Error::NotCovered {
-                table,
-                requested: self.snapshot.read_ts,
-                coverage: None,
-            });
+            return Err(Error::not_covered(table, self.snapshot.read_ts, None));
         }
         Ok(())
     }
@@ -1262,11 +1250,7 @@ impl ModelTxn {
             return Err(Error::UnknownIndex { index: *id });
         }
         if dropped.is_some() {
-            return Err(Error::NotCovered {
-                table,
-                requested: self.snapshot.read_ts,
-                coverage: None,
-            });
+            return Err(Error::not_covered(table, self.snapshot.read_ts, None));
         }
         Ok(())
     }

@@ -1033,10 +1033,7 @@ fn shuttle_row_lock_table_escalation_upgrades_timeouts_and_savepoints() {
     impl Resources for CancelFlag {
         fn check_cancel(&self) -> rizzdb_core::Result<()> {
             if self.0.load(Ordering::Acquire) {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "shuttle cancel".to_owned(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             } else {
                 Ok(())
             }

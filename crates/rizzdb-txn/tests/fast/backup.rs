@@ -510,11 +510,7 @@ impl FailingDest {
 }
 
 fn injected(op: &'static str, name: &str) -> Error {
-    Error::Io {
-        op,
-        file: name.to_owned(),
-        message: "injected".to_owned(),
-    }
+    Error::io(op, name.to_owned(), "injected".to_owned())
 }
 
 impl Vfs for FailingDest {
@@ -910,7 +906,7 @@ fn backup_verifies_sealed_wal_crcs_and_writes_empty_tail_segment() {
             .backup(shared(&dest), BackupOptions::default())
             .unwrap_err();
         assert!(
-            matches!(err, Error::WalCorrupted { .. }),
+            matches!(err, Error::WalCorrupted(_)),
             "corrupt_len_to_zero={corrupt_len_to_zero}: expected WalCorrupted, got {err:?}"
         );
     }
@@ -1210,7 +1206,7 @@ fn backup_pre_ack_verification_rejects_corrupt_dest_and_cleans_up() {
     });
     let err = e.backup(wrapper, BackupOptions::default()).unwrap_err();
     assert!(
-        matches!(err, Error::WalCorrupted { .. }),
+        matches!(err, Error::WalCorrupted(_)),
         "expected pre-ack WalCorrupted, got {err:?}"
     );
     assert!(

@@ -186,7 +186,7 @@ pub(super) fn classify_verify_err(err: Error) -> VerifyErrorClass {
         | Error::SnapshotTooOld { .. }
         | Error::Closed
         | Error::Poisoned) => VerifyErrorClass::Abort(e),
-        e @ Error::Io { .. } => VerifyErrorClass::Io(e),
+        e @ Error::Io(_) => VerifyErrorClass::Io(e),
         e => VerifyErrorClass::Corruption(e),
     }
 }
@@ -334,10 +334,10 @@ impl<'a> VerifyCtx<'a> {
             if let Some(mirror) = self.cancel_mirror {
                 mirror.store(true, std::sync::atomic::Ordering::Release);
             }
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "verify cancelled".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                rizzdb_core::CancelKind::UserRequest,
+                "verify cancelled",
+            ));
         }
         if self
             .cancel
@@ -346,10 +346,10 @@ impl<'a> VerifyCtx<'a> {
             if let Some(mirror) = self.cancel_mirror {
                 mirror.store(true, std::sync::atomic::Ordering::Release);
             }
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "verify cancelled".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                rizzdb_core::CancelKind::UserRequest,
+                "verify cancelled",
+            ));
         }
         Ok(())
     }
@@ -429,20 +429,20 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
         }
         #[cfg(feature = "testing")]
         if self.failpoint.as_ref().is_some_and(|fp| fp.step()) {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "verify cancelled".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                rizzdb_core::CancelKind::UserRequest,
+                "verify cancelled",
+            ));
         }
         if self
             .cancel
             .as_ref()
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
         {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "verify cancelled".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                rizzdb_core::CancelKind::UserRequest,
+                "verify cancelled",
+            ));
         }
         Ok(())
     }

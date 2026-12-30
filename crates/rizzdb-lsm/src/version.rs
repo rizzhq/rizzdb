@@ -269,11 +269,7 @@ impl Levels {
                 .flatten()
                 .find(|h| h.id() == id)
                 .map_or_else(|| format!("{}.run", id.0), |h| h.name().to_owned());
-            Error::StorageCorrupted {
-                file,
-                offset: 0,
-                reason,
-            }
+            Error::storage_corrupted(file, 0, reason)
         };
         if let Err(e) = check_shape(&refs) {
             let id = e.file_id().unwrap_or(FileId(0));

@@ -175,7 +175,7 @@ fn a_corrupt_value_fails_at_access_and_names_its_block() {
     );
     let key = row_key(7);
     let corrupt = |e: Error| match e {
-        Error::StorageCorrupted { file, offset, .. } => (file, offset),
+        Error::StorageCorrupted(c) => (c.file, c.offset),
         e => panic!("not StorageCorrupted: {e:?}"),
     };
     let (file, offset) = corrupt(h.get(&key, key_hash(&key), Timestamp::new(9)).unwrap_err());

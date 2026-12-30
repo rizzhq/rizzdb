@@ -647,11 +647,7 @@ struct FailIndexReads(SimVfs, String);
 
 impl FailIndexReads {
     fn fail(name: &str) -> rizzdb_core::Error {
-        rizzdb_core::Error::Io {
-            op: "read",
-            file: name.to_owned(),
-            message: "injected".to_owned(),
-        }
+        rizzdb_core::Error::io("read", name.to_owned(), "injected".to_owned())
     }
 }
 
@@ -973,7 +969,7 @@ fn synced_bit_rot_enospc_and_vfs_faults_surface_cleanly() {
         let rot = vfs.crash(101);
         assert!(rot.corrupt_synced_bit(&active_wal, after_first - 8, 0));
         match Engine::open(shared(&rot), cfg.clone()) {
-            Err(Error::WalCorrupted { .. }) => {}
+            Err(Error::WalCorrupted(_)) => {}
             Ok(_) => panic!("expected WalCorrupted on bit-rotted synced WAL frame"),
             Err(other) => panic!("expected WalCorrupted, got {other:?}"),
         }
@@ -992,7 +988,7 @@ fn synced_bit_rot_enospc_and_vfs_faults_surface_cleanly() {
         let mlen = rot.durable_content(&manifest_name).unwrap().len();
         assert!(rot.corrupt_synced_bit(&manifest_name, mlen / 2, 3));
         match Engine::open(shared(&rot), cfg.clone()) {
-            Err(Error::CheckpointCorrupted { .. }) => {}
+            Err(Error::CheckpointCorrupted(_)) => {}
             Ok(_) => panic!("expected CheckpointCorrupted on bit-rotted manifest"),
             Err(other) => panic!("expected CheckpointCorrupted, got {other:?}"),
         }
@@ -1014,11 +1010,11 @@ fn synced_bit_rot_enospc_and_vfs_faults_surface_cleanly() {
         let rlen = rot.durable_content(&run_name).unwrap().len();
         assert!(rot.corrupt_random_synced_bit(&run_name, 0..rlen).is_some());
         match Engine::open(shared(&rot), cfg.clone()) {
-            Err(Error::StorageCorrupted { .. }) => {}
+            Err(Error::StorageCorrupted(_)) => {}
             Ok(reopened) => {
                 let err = reopened.begin_read_only().scan(t).unwrap_err();
                 assert!(
-                    matches!(err, Error::StorageCorrupted { .. }),
+                    matches!(err, Error::StorageCorrupted(_)),
                     "expected StorageCorrupted on bit-rotted .run read, got {err:?}"
                 );
             }
@@ -1041,17 +1037,17 @@ fn synced_bit_rot_enospc_and_vfs_faults_surface_cleanly() {
     clean.fail_opens_matching("MANIFEST-");
     assert!(matches!(
         Engine::open(shared(&clean), cfg.clone()),
-        Err(Error::Io { .. })
+        Err(Error::Io(_))
     ));
 
     let clean_read = vfs.crash(105);
     clean_read.fail_reads_matching(&run_name);
     match Engine::open(shared(&clean_read), cfg.clone()) {
-        Err(Error::Io { .. }) => {}
+        Err(Error::Io(_)) => {}
         Ok(reopened) => {
             assert!(matches!(
                 reopened.begin_read_only().scan(t),
-                Err(Error::Io { .. })
+                Err(Error::Io(_))
             ));
         }
         Err(other) => panic!("expected Io error on .run read fault, got {other:?}"),

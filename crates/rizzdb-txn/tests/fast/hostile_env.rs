@@ -165,7 +165,7 @@ fn emfile_during_open_compaction_and_backup_fails_cleanly_and_recovers() {
         .backup(Arc::new(dest.clone()), BackupOptions {})
         .expect_err("backup with 0 dest fds must fail with EMFILE");
     assert!(
-        matches!(&backup_err, Error::Io { message, .. } if message.contains("EMFILE")),
+        matches!(&backup_err, Error::Io(io) if io.message.contains("EMFILE")),
         "expected EMFILE error, got {backup_err:?}"
     );
     assert!(
@@ -217,7 +217,7 @@ fn emfile_during_open_compaction_and_backup_fails_cleanly_and_recovers() {
         panic!("open with 0 fds must fail");
     };
     assert!(
-        matches!(&open_err, Error::Io { message, .. } if message.contains("EMFILE")),
+        matches!(&open_err, Error::Io(io) if io.message.contains("EMFILE")),
         "expected EMFILE on open, got {open_err:?}"
     );
     reopen_vfs.set_max_open_handles(None);
@@ -393,7 +393,7 @@ fn chunked_wal_chunk_failure_poisons_engine() {
         .commit()
         .expect_err("chunked commit must fail when WAL writes fail");
     assert!(
-        matches!(err, Error::CommitOutcomeUnknown | Error::Io { .. }),
+        matches!(err, Error::CommitOutcomeUnknown | Error::Io(_)),
         "unexpected error: {err:?}"
     );
     assert!(
@@ -516,7 +516,7 @@ fn blob_append_io_failure_never_corrupts_subsequent_staged_blob_reads() {
         let payload = format!("blob-{k:02}-{}", "x".repeat(96));
         match tx.insert(tid, make_row(k, &payload)) {
             Ok(_) => succeeded_keys.push(k),
-            Err(Error::Io { .. }) => {
+            Err(Error::Io(_)) => {
                 saw_err = true;
                 if !succeeded_keys.is_empty() {
                     break;
@@ -540,7 +540,7 @@ fn blob_append_io_failure_never_corrupts_subsequent_staged_blob_reads() {
             let report = engine.verify(rizzdb_txn::VerifyOptions::default()).unwrap();
             assert!(report.is_ok(), "verify findings: {:?}", report.findings);
         }
-        Err(Error::Io { .. }) => {
+        Err(Error::Io(_)) => {
             let report = engine.verify(rizzdb_txn::VerifyOptions::default()).unwrap();
             assert!(report.is_ok(), "verify findings: {:?}", report.findings);
         }
@@ -584,7 +584,7 @@ fn manual_maintenance_frozen_sim_clock_fails_write_stalled_without_hanging() {
         .commit()
         .expect_err("stalled manual-maintenance commit under frozen SimClock must fail");
     assert!(
-        matches!(err, Error::WriteStalled { table, .. } if table == tid),
+        matches!(&err, Error::WriteStalled(s) if s.table == tid),
         "expected WriteStalled for table {tid}, got {err:?}"
     );
     assert_eq!(engine.lsm_stats().stall_timeouts, 1);

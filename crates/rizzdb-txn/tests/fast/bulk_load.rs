@@ -757,7 +757,7 @@ fn bulk_load_manifest_sync_survived_poisons_and_prevents_lost_commit() {
                 .unwrap_err();
             if force_roll {
                 assert!(
-                    matches!(err, Error::Io { .. }),
+                    matches!(err, Error::Io(_)),
                     "[{storage:?}] expected definite manifest roll Io error, got {err:?}"
                 );
             } else {
@@ -961,10 +961,7 @@ fn bulk_load_fallback_paths_poll_cancel_hook() {
         let polls = AtomicUsize::new(0);
         let cancel = || {
             if polls.fetch_add(1, Ordering::Relaxed) >= 2 {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "cancelled in fallback".to_owned(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             } else {
                 Ok(())
             }

@@ -319,7 +319,7 @@ fn verify_row_ordered_indexes(
                             });
                         }
                     }
-                    Err(Error::NotCovered { .. }) => continue,
+                    Err(Error::NotCovered(_)) => continue,
                     Err(e) => record_cross_err(
                         report,
                         e,
@@ -353,7 +353,7 @@ fn verify_row_ordered_indexes(
                     target: format!("{}.{}", table_def.name, ix.name),
                     detail: format!("unique index count for row {:?} is {cnt}, expected 1", rid),
                 }),
-                Err(Error::NotCovered { .. }) => continue,
+                Err(Error::NotCovered(_)) => continue,
                 Err(e) => record_cross_err(
                     report,
                     e,
@@ -481,11 +481,10 @@ fn push_scan_error_finding(
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
     let corruption_kind = match &e {
-        Error::CheckpointCorrupted { file, .. } | Error::StorageCorrupted { file, .. }
-            if file.ends_with(".blb") =>
-        {
+        Error::CheckpointCorrupted(c) if c.file.ends_with(".blb") => {
             VerifyFindingKind::BlobCorrupted
         }
+        Error::StorageCorrupted(c) if c.file.ends_with(".blb") => VerifyFindingKind::BlobCorrupted,
         _ => VerifyFindingKind::FileCorrupted,
     };
     record_cross_err(report, e, corruption_kind, table_def.name.clone(), context)
@@ -512,7 +511,7 @@ fn verify_ordered_index_counts(
                     "ordered index entry count {got} != table row count {table_row_count}"
                 ),
             }),
-            Err(Error::NotCovered { .. }) => continue,
+            Err(Error::NotCovered(_)) => continue,
             Err(e) => record_cross_err(
                 report,
                 e,
@@ -549,7 +548,7 @@ fn verify_bitmap_indexes(
         // dirty rows in 1,024-row chunks.
         let snap = match ro.bitmap_capture(ix, true) {
             Ok(s) => s,
-            Err(Error::NotCovered { .. }) => continue,
+            Err(Error::NotCovered(_)) => continue,
             Err(e) => {
                 record_cross_err(
                     report,
@@ -650,7 +649,7 @@ fn verify_bitmap_indexes(
                         fc.matched
                     ),
                 }),
-                Err(Error::NotCovered { .. }) => break,
+                Err(Error::NotCovered(_)) => break,
                 Err(e) => record_cross_err(
                     report,
                     e,
@@ -748,7 +747,7 @@ fn verify_json_bitmap_indexes(
                     });
                 }
             }
-            Err(Error::NotCovered { .. }) => continue,
+            Err(Error::NotCovered(_)) => continue,
             Err(e) => record_cross_err(
                 report,
                 e,
@@ -774,7 +773,7 @@ fn verify_json_bitmap_indexes(
                             cands.len()
                         ),
                     }),
-                    Err(Error::NotCovered { .. }) => break,
+                    Err(Error::NotCovered(_)) => break,
                     Err(e) => record_cross_err(
                         report,
                         e,
@@ -811,7 +810,7 @@ fn verify_fts_indexes(
                         "FTS hit count for term {term:?} is {got_cnt}, expected {want_cnt}"
                     ),
                 }),
-                Err(Error::NotCovered { .. }) => break,
+                Err(Error::NotCovered(_)) => break,
                 Err(e) => record_cross_err(
                     report,
                     e,
@@ -1204,11 +1203,11 @@ mod tests {
         let mut rep = VerifyReport::default();
         record_cross_err(
             &mut rep,
-            Error::Io {
-                op: "read",
-                file: "seg.seg".to_owned(),
-                message: "simulated transient io".to_owned(),
-            },
+            Error::io(
+                "read",
+                "seg.seg".to_owned(),
+                "simulated transient io".to_owned(),
+            ),
             VerifyFindingKind::IndexMismatch,
             "t.ix".to_owned(),
             "probe",
@@ -1221,11 +1220,7 @@ mod tests {
         let mut rep_corrupt = VerifyReport::default();
         push_scan_error_finding(
             &table_def,
-            Error::StorageCorrupted {
-                file: "000001.run".to_owned(),
-                offset: 0,
-                reason: "bad crc".to_owned(),
-            },
+            Error::storage_corrupted("000001.run".to_owned(), 0, "bad crc".to_owned()),
             "JSON bitmap verification projection scan failed",
             &mut rep_corrupt,
         )
@@ -1240,10 +1235,7 @@ mod tests {
         let mut rep_blob = VerifyReport::default();
         push_scan_error_finding(
             &table_def,
-            Error::CheckpointCorrupted {
-                file: "000007.blb".to_owned(),
-                reason: "blob crc".to_owned(),
-            },
+            Error::checkpoint_corrupted("000007.blb".to_owned(), "blob crc".to_owned()),
             "table scan failed",
             &mut rep_blob,
         )

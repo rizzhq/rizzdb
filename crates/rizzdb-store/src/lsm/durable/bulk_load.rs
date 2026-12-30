@@ -431,12 +431,13 @@ impl LsmAuthority {
                         }
                     }
                 }
-                gb.push(seq, load_ts, Some(&row))
-                    .map_err(|reason| Error::StorageCorrupted {
-                        file: format!("table-{}", self.def.id.get()),
-                        offset: 0,
-                        reason: reason.to_string(),
-                    })?;
+                gb.push(seq, load_ts, Some(&row)).map_err(|reason| {
+                    Error::storage_corrupted(
+                        format!("table-{}", self.def.id.get()),
+                        0,
+                        reason.to_string(),
+                    )
+                })?;
                 group_data_bytes += rlen;
                 if let Some(key) = key {
                     key_sorter.push(key, seq)?;

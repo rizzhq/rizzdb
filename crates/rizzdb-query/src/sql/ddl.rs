@@ -1016,7 +1016,7 @@ pub(super) fn exec_stmt_on_engine(
                                 .wait_index_ready(idx_id, std::time::Duration::from_millis(50))
                             {
                                 Ok(_) => break Ok((idx_id, ts)),
-                                Err(Error::NotCovered { .. }) => continue,
+                                Err(Error::NotCovered(_)) => continue,
                                 Err(e) => {
                                     // Clean up any non-dropped failed index (for `UniqueViolation`
                                     // the builder already dropped it, so `drop_index` is a no-op).

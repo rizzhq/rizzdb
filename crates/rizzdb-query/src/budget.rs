@@ -291,7 +291,7 @@ pub struct Statement {
     cancelled: Option<Arc<AtomicBool>>,
     disconnected: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Why the statement was cancelled, once it was: every later check fails at once.
-    tripped: OnceLock<(rizzdb_core::CancelKind, &'static str)>,
+    tripped: OnceLock<(rizzdb_core::CancelKind, Option<&'static str>)>,
     /// Checks so far: the clock and the disconnect check are read every 16th.
     ticks: AtomicU32,
     micros: OnceLock<i64>,
@@ -570,11 +570,8 @@ impl Statement {
     ///
     /// `QueryCancelled` or `MemoryBudgetExceeded`.
     pub fn finish(&self) -> Result<()> {
-        if let Some(&(kind, reason)) = self.tripped.get() {
-            return Err(Error::QueryCancelled {
-                kind,
-                reason: reason.to_owned(),
-            });
+        if let Some(&(kind, detail)) = self.tripped.get() {
+            return Err(Self::cancel_error(kind, detail));
         }
         self.check_memory()
     }
@@ -639,32 +636,33 @@ impl Statement {
             .map_or(0, |a| a.peak_charged.load(Ordering::Relaxed))
     }
 
-    fn trip(&self, kind: rizzdb_core::CancelKind, reason: &'static str) -> Error {
-        let (kind, reason) = *self.tripped.get_or_init(|| (kind, reason));
-        Error::QueryCancelled {
-            kind,
-            reason: reason.to_owned(),
+    fn cancel_error(kind: rizzdb_core::CancelKind, detail: Option<&'static str>) -> Error {
+        match detail {
+            Some(msg) => Error::query_cancelled(kind, msg),
+            None => Error::cancelled(kind),
         }
+    }
+
+    fn trip(&self, kind: rizzdb_core::CancelKind, detail: Option<&'static str>) -> Error {
+        let (kind, detail) = *self.tripped.get_or_init(|| (kind, detail));
+        Self::cancel_error(kind, detail)
     }
 
     #[allow(clippy::disallowed_methods)] // cooperative wall-clock statement timeout outside engine core
     fn check(&self, immediate: bool) -> Result<()> {
-        if let Some(&(kind, reason)) = self.tripped.get() {
-            return Err(Error::QueryCancelled {
-                kind,
-                reason: reason.to_owned(),
-            });
+        if let Some(&(kind, detail)) = self.tripped.get() {
+            return Err(Self::cancel_error(kind, detail));
         }
         if self
             .cancelled
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
-            return Err(self.trip(rizzdb_core::CancelKind::UserRequest, "statement cancelled"));
+            return Err(self.trip(rizzdb_core::CancelKind::UserRequest, None));
         }
         #[cfg(feature = "testing")]
         if self.cancel_failpoint.step() {
-            return Err(self.trip(rizzdb_core::CancelKind::UserRequest, "statement cancelled"));
+            return Err(self.trip(rizzdb_core::CancelKind::UserRequest, None));
         }
         if self.deadline.is_none() && self.disconnected.is_none() {
             return Ok(());
@@ -673,13 +671,13 @@ impl Statement {
             return Ok(());
         }
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(self.trip(
-                rizzdb_core::CancelKind::StatementTimeout,
-                "statement timeout exceeded",
-            ));
+            return Err(self.trip(rizzdb_core::CancelKind::StatementTimeout, None));
         }
         if self.disconnected.as_ref().is_some_and(|check| check()) {
-            return Err(self.trip(rizzdb_core::CancelKind::Shutdown, "client disconnected"));
+            return Err(self.trip(
+                rizzdb_core::CancelKind::Shutdown,
+                Some("client disconnected"),
+            ));
         }
         Ok(())
     }

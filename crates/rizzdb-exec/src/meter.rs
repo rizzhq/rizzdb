@@ -186,10 +186,7 @@ mod tests {
     impl Resources for MockResources {
         fn check_cancel(&self) -> Result<()> {
             if self.cancelled.get() {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "cancelled".to_owned(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             } else {
                 Ok(())
             }

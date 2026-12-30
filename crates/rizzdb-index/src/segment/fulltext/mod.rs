@@ -1777,7 +1777,7 @@ mod tests {
         let err = decode_posting64_blob("corrupt.seg", &raw, &mem)
             .expect_err("chunk value >= 2^16 must be rejected without panic");
         assert!(
-            matches!(err, Error::CheckpointCorrupted { .. }),
+            matches!(err, Error::CheckpointCorrupted(_)),
             "expected CheckpointCorrupted, got {err:?}"
         );
     }
@@ -1793,13 +1793,13 @@ mod tests {
         let dup = build_posting_blob_from_chunks(&[(5, c0.clone()), (5, c1.clone())]);
         assert!(matches!(
             decode_posting64_blob("dup.seg", &dup, &mem),
-            Err(Error::CheckpointCorrupted { .. })
+            Err(Error::CheckpointCorrupted(_))
         ));
 
         let desc = build_posting_blob_from_chunks(&[(5, c0), (3, c1)]);
         assert!(matches!(
             decode_posting64_blob("desc.seg", &desc, &mem),
-            Err(Error::CheckpointCorrupted { .. })
+            Err(Error::CheckpointCorrupted(_))
         ));
     }
 
@@ -1871,7 +1871,7 @@ mod tests {
                 &MemoryManager::unlimited(),
                 MemoryClass::Query,
             ),
-            Err(Error::CheckpointCorrupted { .. })
+            Err(Error::CheckpointCorrupted(_))
         ));
     }
 
@@ -1889,7 +1889,7 @@ mod tests {
         let mem = rizzdb_core::MemoryManager::unlimited();
         assert!(matches!(
             format::decode_doc_len_block("overflow.seg", &dense_overflow, &mem),
-            Err(Error::StorageCorrupted { .. })
+            Err(Error::StorageCorrupted(_))
         ));
 
         // Dense block with count = 0 must be rejected.
@@ -1902,7 +1902,7 @@ mod tests {
         dense_zero.extend_from_slice(&crc0.to_le_bytes());
         assert!(matches!(
             format::decode_doc_len_block("zero.seg", &dense_zero, &mem),
-            Err(Error::StorageCorrupted { .. })
+            Err(Error::StorageCorrupted(_))
         ));
 
         // Sparse block with duplicate doc_id (delta == 0 for i == 1) must be rejected.
@@ -1917,7 +1917,7 @@ mod tests {
         sparse_dup.extend_from_slice(&crc_s.to_le_bytes());
         assert!(matches!(
             format::decode_doc_len_block("sparse_dup.seg", &sparse_dup, &mem),
-            Err(Error::StorageCorrupted { .. })
+            Err(Error::StorageCorrupted(_))
         ));
     }
 
@@ -2022,7 +2022,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                Error::StorageCorrupted { .. } | Error::CheckpointCorrupted { .. }
+                Error::StorageCorrupted(_) | Error::CheckpointCorrupted(_)
             ),
             "expected corruption error, got {err:?}"
         );
@@ -2069,10 +2069,7 @@ mod tests {
         impl Resources for BudgetRes {
             fn check_cancel(&self) -> Result<()> {
                 if self.cancelled.load(Ordering::Relaxed) {
-                    return Err(Error::QueryCancelled {
-                        kind: rizzdb_core::CancelKind::UserRequest,
-                        reason: "test cancel".into(),
-                    });
+                    return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
                 }
                 Ok(())
             }
@@ -2108,7 +2105,7 @@ mod tests {
         dense_over.extend_from_slice(&crc.to_le_bytes());
         assert!(matches!(
             format::decode_doc_len_block("over.seg", &dense_over, &unlimited),
-            Err(Error::StorageCorrupted { .. })
+            Err(Error::StorageCorrupted(_))
         ));
 
         let mut sparse_over = Vec::new();
@@ -2118,7 +2115,7 @@ mod tests {
         sparse_over.extend_from_slice(&crc_s.to_le_bytes());
         assert!(matches!(
             format::decode_doc_len_block("over_sparse.seg", &sparse_over, &unlimited),
-            Err(Error::StorageCorrupted { .. })
+            Err(Error::StorageCorrupted(_))
         ));
 
         // Valid dense block of 512 docs must fail under a tiny MemoryManager budget.
@@ -2179,10 +2176,7 @@ mod tests {
         // `verify_all_blocks_cancellable` aborts immediately on cancel.
         let err = reader
             .verify_all_blocks_cancellable(&|| {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "cancelled".into(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             })
             .expect_err("verify must cancel");
         assert!(matches!(err, Error::QueryCancelled { .. }));
@@ -2260,10 +2254,7 @@ mod tests {
         impl Resources for BudgetRes {
             fn check_cancel(&self) -> rizzdb_core::Result<()> {
                 if self.cancelled.load(Ordering::Relaxed) {
-                    return Err(Error::QueryCancelled {
-                        kind: rizzdb_core::CancelKind::UserRequest,
-                        reason: "cancelled".into(),
-                    });
+                    return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
                 }
                 Ok(())
             }

@@ -201,32 +201,20 @@ impl Txn<'_> {
     ) -> Result<std::sync::Arc<rizzdb_index::segment::eval::BitmapSnapshot>> {
         let ts = self.snapshot.read_ts;
         if self.is_staged_index(def.id) {
-            return Err(Error::NotCovered {
-                table: def.table,
-                requested: ts,
-                coverage: None,
-            });
+            return Err(Error::not_covered(def.table, ts, None));
         }
         if self
             .catalog_view()
             .catalog
             .index_dropped(self.effective_catalog_version(), def.id)
         {
-            return Err(Error::NotCovered {
-                table: def.table,
-                requested: ts,
-                coverage: None,
-            });
+            return Err(Error::not_covered(def.table, ts, None));
         }
         let live = self
             .engine
             .bitmap_segments
             .get(def.id)
-            .ok_or(Error::NotCovered {
-                table: def.table,
-                requested: ts,
-                coverage: None,
-            })?;
+            .ok_or(Error::not_covered(def.table, ts, None))?;
         let closed = || self.engine.close.is_closed();
         let snap = if wait {
             live.wait_ready(&*self.engine.config.clock, &closed)
@@ -236,23 +224,19 @@ impl Txn<'_> {
         if wait && snap.is_none() && closed() {
             return Err(Error::Closed);
         }
-        let snap = snap.ok_or(Error::NotCovered {
-            table: def.table,
-            requested: ts,
-            coverage: None,
-        })?;
+        let snap = snap.ok_or_else(|| Error::not_covered(def.table, ts, None))?;
         if snap.lower <= ts {
             Ok(snap)
         } else {
             let upper = self.engine.visible_ts().max(snap.upper);
-            Err(Error::NotCovered {
-                table: def.table,
-                requested: ts,
-                coverage: (snap.lower <= upper).then_some(rizzdb_core::SnapshotInterval {
+            Err(Error::not_covered(
+                def.table,
+                ts,
+                (snap.lower <= upper).then_some(rizzdb_core::SnapshotInterval {
                     lower: snap.lower,
                     upper,
                 }),
-            })
+            ))
         }
     }
 

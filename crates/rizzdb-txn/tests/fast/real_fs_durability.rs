@@ -109,11 +109,11 @@ impl SyncHandle for FsyncGateSyncHandle {
         if self.is_wal {
             self.wal_sync_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_next_wal_sync.swap(false, Ordering::SeqCst) {
-                return Err(Error::Io {
-                    op: "sync_data",
-                    file: "wal".to_owned(),
-                    message: "injected fsyncgate EIO".to_owned(),
-                });
+                return Err(Error::io(
+                    "sync_data",
+                    "wal".to_owned(),
+                    "injected fsyncgate EIO".to_owned(),
+                ));
             }
         }
         self.inner.sync_data()
@@ -141,11 +141,11 @@ impl VfsFile for FsyncGateFile {
         if self.is_wal {
             self.wal_sync_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_next_wal_sync.swap(false, Ordering::SeqCst) {
-                return Err(Error::Io {
-                    op: "sync",
-                    file: "wal".to_owned(),
-                    message: "injected fsyncgate EIO".to_owned(),
-                });
+                return Err(Error::io(
+                    "sync",
+                    "wal".to_owned(),
+                    "injected fsyncgate EIO".to_owned(),
+                ));
             }
         }
         self.inner.sync()
@@ -155,11 +155,11 @@ impl VfsFile for FsyncGateFile {
         if self.is_wal {
             self.wal_sync_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_next_wal_sync.swap(false, Ordering::SeqCst) {
-                return Err(Error::Io {
-                    op: "sync_data",
-                    file: "wal".to_owned(),
-                    message: "injected fsyncgate EIO".to_owned(),
-                });
+                return Err(Error::io(
+                    "sync_data",
+                    "wal".to_owned(),
+                    "injected fsyncgate EIO".to_owned(),
+                ));
             }
         }
         self.inner.sync_data()
@@ -213,11 +213,11 @@ impl Vfs for FsyncGateStdVfs {
 
     fn sync_dir(&self) -> Result<()> {
         if self.fail_next_sync_dir.swap(false, Ordering::SeqCst) {
-            return Err(Error::Io {
-                op: "sync_dir",
-                file: String::new(),
-                message: "injected directory fsync EIO".to_owned(),
-            });
+            return Err(Error::io(
+                "sync_dir",
+                String::new(),
+                "injected directory fsync EIO".to_owned(),
+            ));
         }
         self.inner.sync_dir()
     }

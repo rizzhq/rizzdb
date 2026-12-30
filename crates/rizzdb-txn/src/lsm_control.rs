@@ -117,10 +117,10 @@ impl EngineInner {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "compaction cancelled".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                rizzdb_core::CancelKind::UserRequest,
+                "compaction cancelled",
+            ));
         }
         let _gate = self.close.enter()?;
         let storage = self.lsm_storage(table)?;
@@ -130,10 +130,10 @@ impl EngineInner {
         for tree in storage.compaction_trees() {
             loop {
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(Error::QueryCancelled {
-                        kind: rizzdb_core::CancelKind::UserRequest,
-                        reason: "compaction cancelled".to_owned(),
-                    });
+                    return Err(Error::query_cancelled(
+                        rizzdb_core::CancelKind::UserRequest,
+                        "compaction cancelled",
+                    ));
                 }
                 match storage.compact_step(tree, &self.checkpoint.manifest, false)? {
                     rizzdb_store::lsm::CompactStep::Nothing => break,

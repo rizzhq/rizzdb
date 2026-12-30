@@ -430,7 +430,7 @@ fn a_failed_admission_writes_nothing_and_is_retryable() {
     s.faults.fail_admit(true);
     let before = e.visible_ts();
     match write(e) {
-        Err(Error::Io { op, .. }) => assert_eq!(op, "admit_write"),
+        Err(Error::Io(io)) => assert_eq!(io.op, "admit_write"),
         other => panic!("expected the admission's Io, got {other:?}"),
     }
     assert_eq!(e.visible_ts(), before, "no timestamp assigned");
@@ -890,7 +890,7 @@ fn sim_halt_clock_finishes_60s_stall_timeout_on_halted_device_immediately() {
     tx.insert(t, row(99_999, 1)).unwrap();
     let err = tx.commit().unwrap_err();
     assert!(
-        matches!(err, Error::WriteStalled { table, .. } if table == t),
+        matches!(&err, Error::WriteStalled(s) if s.table == t),
         "expected WriteStalled after simulated 60 s timeout, got {err:?}"
     );
     assert!(vfs.halted());
@@ -987,7 +987,7 @@ fn sim_vfs_enospc_bit_rot_spare_rename_and_vfs_faults_keep_engine_safe() {
     if let Ok(e3) = Engine::open(Arc::new(crashed.clone()), make_cfg()) {
         let err = e3.begin().scan(t).unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { .. }),
+            matches!(err, Error::StorageCorrupted(_)),
             "bit rot must surface StorageCorrupted, got {err:?}"
         );
     }

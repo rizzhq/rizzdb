@@ -1656,15 +1656,14 @@ pub(crate) fn bootstrap_with<T>(
     match newest_valid_manifest(vfs.as_ref(), &names) {
         Ok(Some(_)) => return Err(Error::DatabaseExists),
         Ok(None) => {}
-        Err(Error::UnsupportedFormat {
-            kind: rizzdb_core::FormatKind::Manifest,
-            found,
-            expected,
-            ..
-        }) if found < expected => return Err(Error::DatabaseExists),
+        Err(Error::UnsupportedFormat(u))
+            if u.kind == rizzdb_core::FormatKind::Manifest && u.found < u.expected =>
+        {
+            return Err(Error::DatabaseExists);
+        }
         // Per ADR-0036 decision 4, a CRC-valid snapshot whose file is corrupted is a
         // database too (`open` reports the corruption).
-        Err(Error::CheckpointCorrupted { .. }) => return Err(Error::DatabaseExists),
+        Err(Error::CheckpointCorrupted(_)) => return Err(Error::DatabaseExists),
         Err(e) => return Err(e),
     }
     if holds_data(vfs.as_ref(), &names)? {

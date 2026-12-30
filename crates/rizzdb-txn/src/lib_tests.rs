@@ -208,7 +208,7 @@ fn open_authority_rejects_a_component_of_another_storage() {
     };
     for (def, component) in [(&reference, &lsm_entry), (&column, &full)] {
         assert!(
-            matches!(open(def, component), Err(Error::CheckpointCorrupted { .. })),
+            matches!(open(def, component), Err(Error::CheckpointCorrupted(_))),
             "{:?} with {component:?}",
             def.storage
         );
@@ -296,10 +296,10 @@ fn open_authority_checks_the_component() {
     };
     let duplicate = write(5, &[7, 7]);
     let valid = write(6, &[7, 8]);
-    let Err(Error::CheckpointCorrupted { reason, .. }) = open(&config, &duplicate) else {
+    let Err(Error::CheckpointCorrupted(c)) = open(&config, &duplicate) else {
         panic!("a duplicate primary key must fail the open");
     };
-    assert!(reason.contains("duplicate"), "{reason}");
+    assert!(c.reason.contains("duplicate"), "{}", c.reason);
     let a = open(&config, &valid).unwrap();
     assert_eq!(
         rizzdb_core::SnapshotInterval {
@@ -344,7 +344,7 @@ fn the_install_assertion_rejects_entries_without_a_written_file() {
         check_full_state_file("MANIFEST-x", TableId::ZERO, c, &current, &created)
     };
     let reason = |r: Result<()>| match r {
-        Err(Error::CheckpointCorrupted { reason, .. }) => reason,
+        Err(Error::CheckpointCorrupted(c)) => c.reason,
         other => panic!("{other:?}"),
     };
     assert!(reason(check(&entry(None))).contains("without a file"));

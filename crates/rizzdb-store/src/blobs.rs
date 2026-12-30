@@ -376,9 +376,8 @@ mod tests {
             self.0
                 .get(&(bref.file_id, bref.offset))
                 .cloned()
-                .ok_or_else(|| Error::CheckpointCorrupted {
-                    file: "blob".to_owned(),
-                    reason: "missing test blob".to_owned(),
+                .ok_or_else(|| {
+                    Error::checkpoint_corrupted("blob".to_owned(), "missing test blob".to_owned())
                 })
         }
     }

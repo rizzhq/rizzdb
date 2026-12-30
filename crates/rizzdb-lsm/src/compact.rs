@@ -1136,15 +1136,15 @@ impl Compaction {
                 && let Some(prev) = self.last_written_ts
                 && e.ts >= prev
             {
-                return Err(rizzdb_core::Error::StorageCorrupted {
-                    file: "compaction".to_owned(),
-                    offset: 0,
-                    reason: format!(
+                return Err(rizzdb_core::Error::storage_corrupted(
+                    "compaction".to_owned(),
+                    0,
+                    format!(
                         "non-descending timestamp {} after {} for the same key",
                         e.ts.get(),
                         prev.get()
                     ),
-                });
+                ));
             }
             let entry_ts = e.ts;
             if self.writer.is_none() {

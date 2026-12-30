@@ -32,11 +32,11 @@ pub(super) enum AgreementError {
         columns: Vec<(String, DataType)>,
     },
     BatchBeforeColumns,
-    Type(TypeAgreementError),
+    Type(Box<TypeAgreementError>),
 }
 
-impl From<TypeAgreementError> for AgreementError {
-    fn from(err: TypeAgreementError) -> Self {
+impl From<Box<TypeAgreementError>> for AgreementError {
+    fn from(err: Box<TypeAgreementError>) -> Self {
         Self::Type(err)
     }
 }

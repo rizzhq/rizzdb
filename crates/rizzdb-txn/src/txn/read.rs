@@ -1176,10 +1176,12 @@ impl<'e> Txn<'e> {
                 return Ok(None);
             };
             key.decode(&def)
-                .ok_or_else(|| Error::StorageCorrupted {
-                    file: format!("table {t}"),
-                    offset: 0,
-                    reason: "an undecodable primary key in the key tree".to_owned(),
+                .ok_or_else(|| {
+                    Error::storage_corrupted(
+                        format!("table {t}"),
+                        0,
+                        "an undecodable primary key in the key tree".to_owned(),
+                    )
                 })
                 .map(Some)
         })
@@ -2238,22 +2240,24 @@ fn decode_pk_tie_prefix(
     tie: &std::ops::Range<usize>,
 ) -> Result<Vec<Value>> {
     let Some(tuple) = key.decode(def) else {
-        return Err(Error::StorageCorrupted {
-            file: format!("table {table} primary key"),
-            offset: 0,
-            reason: "an undecodable primary-key entry".to_owned(),
-        });
+        return Err(Error::storage_corrupted(
+            format!("table {table} primary key"),
+            0,
+            "an undecodable primary-key entry".to_owned(),
+        ));
     };
     tuple
         .get(tie.clone())
         .map(<[Value]>::to_vec)
-        .ok_or_else(|| Error::StorageCorrupted {
-            file: format!("table {table} primary key"),
-            offset: 0,
-            reason: format!(
-                "primary-key tie range {:?} out of bounds for tuple len {}",
-                tie,
-                tuple.len()
-            ),
+        .ok_or_else(|| {
+            Error::storage_corrupted(
+                format!("table {table} primary key"),
+                0,
+                format!(
+                    "primary-key tie range {:?} out of bounds for tuple len {}",
+                    tie,
+                    tuple.len()
+                ),
+            )
         })
 }

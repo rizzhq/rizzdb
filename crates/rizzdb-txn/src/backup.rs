@@ -127,10 +127,10 @@ impl EngineInner {
             return Err(Error::Poisoned);
         }
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "backup cancelled".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                rizzdb_core::CancelKind::UserRequest,
+                "backup cancelled",
+            ));
         }
         if dest.list()?.iter().any(|n| n != LOCK_FILE) {
             return Err(Error::DatabaseExists);
@@ -156,10 +156,10 @@ impl EngineInner {
     ) -> Result<BackupReport> {
         let check_cancel = || -> Result<()> {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                return Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "backup cancelled".to_owned(),
-                });
+                return Err(Error::query_cancelled(
+                    rizzdb_core::CancelKind::UserRequest,
+                    "backup cancelled",
+                ));
             }
             Ok(())
         };
@@ -248,15 +248,15 @@ impl EngineInner {
         if chosen.is_empty() {
             check_cancel()?;
             if hold.min_replay_from() < backup_ts {
-                return Err(Error::WalCorrupted {
-                    file: String::new(),
-                    offset: 0,
-                    reason: format!(
+                return Err(Error::wal_corrupted(
+                    String::new(),
+                    0,
+                    format!(
                         "missing WAL segments covering ({}, {}]",
                         hold.min_replay_from(),
                         backup_ts
                     ),
-                });
+                ));
             }
             let next_ts = backup_ts.next();
             created.push(rizzdb_log::wal::segment_name(next_ts));

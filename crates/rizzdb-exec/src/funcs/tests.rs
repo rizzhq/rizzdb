@@ -29,10 +29,7 @@ fn left_right_utf8_and_array_funcs_pre_reserve_and_cancel() {
     impl Resources for TightRes {
         fn check_cancel(&self) -> Result<()> {
             if self.cancelled.load(Ordering::Relaxed) {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "test".into(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             } else {
                 Ok(())
             }

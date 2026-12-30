@@ -754,7 +754,7 @@ mod tests {
 
     fn reason(e: Error) -> String {
         match e {
-            Error::CheckpointCorrupted { reason, .. } => reason,
+            Error::CheckpointCorrupted(c) => c.reason,
             other => panic!("expected CheckpointCorrupted, got {other:?}"),
         }
     }
@@ -954,11 +954,12 @@ mod tests {
                 .find_map(|c| w.push_chunk(c).err())
                 .unwrap_or_else(|| panic!("case {i} accepted"));
             match err {
-                Error::CheckpointCorrupted { file, reason } => {
-                    assert_eq!(file, file_name(id, FileKind::Table));
+                Error::CheckpointCorrupted(c) => {
+                    assert_eq!(c.file, file_name(id, FileKind::Table));
                     assert!(
-                        reason.contains(rule),
-                        "case {i}: {reason} does not name {rule}"
+                        c.reason.contains(rule),
+                        "case {i}: {} does not name {rule}",
+                        c.reason
                     );
                 }
                 other => panic!("case {i}: {other:?}"),
@@ -1107,14 +1108,14 @@ mod tests {
             let bytes = vfs.open(&name).unwrap().read_all().unwrap();
             for cut in 0..bytes.len() {
                 rewrite(&vfs, &name, &bytes[..cut]);
-                let detected = matches!(read_rows(&vfs, &e), Err(Error::CheckpointCorrupted { .. }));
+                let detected = matches!(read_rows(&vfs, &e), Err(Error::CheckpointCorrupted(_)));
                 prop_assert!(detected, "cut {} undetected", cut);
             }
             for bit in 0..bytes.len() * 8 {
                 let mut flipped = bytes.clone();
                 flipped[bit / 8] ^= 1 << (bit % 8);
                 rewrite(&vfs, &name, &flipped);
-                let detected = matches!(read_rows(&vfs, &e), Err(Error::CheckpointCorrupted { .. }));
+                let detected = matches!(read_rows(&vfs, &e), Err(Error::CheckpointCorrupted(_)));
                 prop_assert!(detected, "bit {} undetected", bit);
             }
         }
@@ -1139,7 +1140,7 @@ mod tests {
                 rewrite(&vfs, &name, &bytes[..cut]);
                 let detected = matches!(
                     read_system_file(&vfs, &names, &file, replay_from),
-                    Err(Error::CheckpointCorrupted { .. })
+                    Err(Error::CheckpointCorrupted(_))
                 );
                 prop_assert!(detected, "cut {} undetected", cut);
             }
@@ -1149,7 +1150,7 @@ mod tests {
                 rewrite(&vfs, &name, &flipped);
                 let detected = matches!(
                     read_system_file(&vfs, &names, &file, replay_from),
-                    Err(Error::CheckpointCorrupted { .. })
+                    Err(Error::CheckpointCorrupted(_))
                 );
                 prop_assert!(detected, "bit {} undetected", bit);
             }

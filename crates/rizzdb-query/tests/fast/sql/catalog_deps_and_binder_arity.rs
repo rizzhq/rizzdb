@@ -158,7 +158,7 @@ fn drop_table_cascade_truncate_cascade_and_cross_schema_drop_schema_cascade() {
     // TRUNCATE parent without CASCADE fails with ForeignKeyViolation.
     assert!(matches!(
         execute_sql(&engine, "TRUNCATE parent"),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
 
     // TRUNCATE parent RESTART IDENTITY CASCADE truncates the full transitive FK closure and
@@ -198,14 +198,14 @@ fn drop_table_cascade_truncate_cascade_and_cross_schema_drop_schema_cascade() {
     );
     assert!(matches!(
         execute_sql(&engine, "INSERT INTO child (pid) VALUES (999)"),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
 
     // DROP TABLE parent without CASCADE fails; with CASCADE drops parent and strips incoming FK
     // from child so child stays alive and accepts arbitrary pid values.
     assert!(matches!(
         execute_sql(&engine, "DROP TABLE parent"),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
     execute_sql(&engine, "DROP TABLE parent CASCADE").unwrap();
     drop(engine);

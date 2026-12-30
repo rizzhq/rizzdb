@@ -130,10 +130,10 @@ impl EngineInner {
     ) -> Result<()> {
         let check_cancel = || -> Result<()> {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                return Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "checkpoint cancelled".to_owned(),
-                });
+                return Err(Error::query_cancelled(
+                    rizzdb_core::CancelKind::UserRequest,
+                    "checkpoint cancelled",
+                ));
             }
             Ok(())
         };

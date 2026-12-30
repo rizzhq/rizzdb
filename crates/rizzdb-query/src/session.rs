@@ -1402,10 +1402,7 @@ impl SqlSession {
         if cancelled {
             drop(tx);
             let _ = self.gucs.at_eoxact(false, 1);
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "canceling statement due to user request".to_owned(),
-            });
+            return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
         }
         if let Some(tx) = tx
             && let Err(err) = tx.commit()

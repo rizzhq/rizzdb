@@ -1275,7 +1275,7 @@ fn chunk_results(
 /// The rule an error names (`StorageCorrupted`'s reason holds it).
 fn rule_of(r: &Result<usize>) -> String {
     match r {
-        Err(rizzdb_core::Error::StorageCorrupted { reason, .. }) => reason.clone(),
+        Err(rizzdb_core::Error::StorageCorrupted(c)) => c.reason.clone(),
         other => panic!("not a corruption: {other:?}"),
     }
 }
@@ -1537,9 +1537,10 @@ fn cache_insert_runs_the_full_check() {
     plant_low_base(&h);
     let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups().unwrap()[0].first_seq);
     let e = h.f.lsm.get(ts(h.now), id).unwrap_err();
-    let rizzdb_core::Error::StorageCorrupted { reason, .. } = &e else {
+    let rizzdb_core::Error::StorageCorrupted(c) = &e else {
         panic!("{e:?}")
     };
+    let reason = &c.reason;
     assert!(reason.contains("G7"), "{reason}");
     // A sound table reads.
     let h = checked_table();
@@ -2241,9 +2242,10 @@ fn a_fetch_reads_a_groups_missing_chunks_in_one_file_read() {
         h.f.lsm
             .multi_get(t, &ids, projection, ReadCache::Fill, None)
             .unwrap_err();
-    let rizzdb_core::Error::StorageCorrupted { reason, .. } = &e else {
+    let rizzdb_core::Error::StorageCorrupted(c) = &e else {
         panic!("{e:?}")
     };
+    let reason = &c.reason;
     assert!(reason.contains("G7"), "{reason}");
 }
 

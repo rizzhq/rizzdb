@@ -259,10 +259,10 @@ pub(super) fn check_drop_column_fks(
         if fk.columns.contains(&cid)
             || (fk.parent_table == table_id && fk.parent_columns.contains(&cid))
         {
-            return Err(Error::ForeignKeyViolation {
-                table: def.name.clone(),
-                constraint: fk_display_name(def, fk),
-            });
+            return Err(Error::foreign_key_violation(
+                def.name.clone(),
+                fk_display_name(def, fk),
+            ));
         }
     }
     for other in txn.live_tables() {
@@ -271,10 +271,10 @@ pub(super) fn check_drop_column_fks(
         }
         for fk in &other.constraints.foreign_keys {
             if fk.parent_table == table_id && fk.parent_columns.contains(&cid) {
-                return Err(Error::ForeignKeyViolation {
-                    table: other.name.clone(),
-                    constraint: fk_display_name(&other, fk),
-                });
+                return Err(Error::foreign_key_violation(
+                    other.name.clone(),
+                    fk_display_name(&other, fk),
+                ));
             }
         }
     }
@@ -318,10 +318,10 @@ pub(super) fn check_drop_index_fks(txn: &Txn<'_>, idx_id: IndexId) -> Result<()>
         for fk in &t.constraints.foreign_keys {
             if fk.parent_table == parent_def.id && sorted_cols(&fk.parent_columns) == target_sorted
             {
-                return Err(Error::ForeignKeyViolation {
-                    table: t.name.clone(),
-                    constraint: fk_display_name(t, fk),
-                });
+                return Err(Error::foreign_key_violation(
+                    t.name.clone(),
+                    fk_display_name(t, fk),
+                ));
             }
         }
     }
@@ -474,12 +474,11 @@ impl CompiledTableConstraints {
             match val {
                 Value::Bool(true) | Value::Null => {}
                 Value::Bool(false) => {
-                    return Err(Error::CheckViolation {
-                        table: def.name.clone(),
-                        constraint: name
-                            .clone()
+                    return Err(Error::check_violation(
+                        def.name.clone(),
+                        name.clone()
                             .unwrap_or_else(|| format!("{}_check", def.name)),
-                    });
+                    ));
                 }
                 other => {
                     return Err(Error::InvalidQuery {

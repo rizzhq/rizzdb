@@ -2002,7 +2002,7 @@ fn sql_parent_fk_non_fk_column_update_patch_and_indexes() {
     // Updating the referenced UNIQUE parent column `sku` MUST still enforce the FK constraint!
     let err = execute_sql(&engine, "UPDATE products SET sku = 'SKU-99' WHERE id = 1").unwrap_err();
     assert!(
-        matches!(err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+        matches!(err, rizzdb_core::Error::ForeignKeyViolation(_)),
         "expected ForeignKeyViolation when modifying referenced parent UNIQUE column, got: {err:?}"
     );
     // Updating the PK column `id` MUST still be rejected!
@@ -2019,7 +2019,7 @@ fn sql_parent_fk_non_fk_column_update_patch_and_indexes() {
     )
     .unwrap_err();
     assert!(
-        matches!(child_err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+        matches!(child_err, rizzdb_core::Error::ForeignKeyViolation(_)),
         "expected ForeignKeyViolation when modifying child FK column, got: {child_err:?}"
     );
     // Updating a non-FK column on child (`qty`) succeeds via Patch.

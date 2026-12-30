@@ -161,14 +161,14 @@ fn shuttle_seg_create_concurrent_writes_and_drop() {
                     }],
                 ) {
                     Ok(c) => assert!(c.len() as usize <= total),
-                    Err(Error::NotCovered { .. }) => {}
+                    Err(Error::NotCovered(_)) => {}
                     Err(e) => panic!("unexpected jbm error: {e:?}"),
                 }
             }
             if ro.index("fts_body").is_some() {
                 match ro.fts_search("fts_body", "sharedterm", None, 20) {
                     Ok(hits) => assert_eq!(hits.total_hits as usize, total),
-                    Err(Error::NotCovered { .. }) => {}
+                    Err(Error::NotCovered(_)) => {}
                     Err(e) => panic!("unexpected fts error: {e:?}"),
                 }
             }
@@ -186,7 +186,7 @@ fn shuttle_seg_create_concurrent_writes_and_drop() {
                 };
                 match ro.facet_counts_filtered(&req) {
                     Ok(fc) => assert_eq!(fc.matched, total),
-                    Err(Error::NotCovered { .. }) => {}
+                    Err(Error::NotCovered(_)) => {}
                     Err(e) => panic!("unexpected bm error: {e:?}"),
                 }
             }

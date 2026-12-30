@@ -548,14 +548,14 @@ impl MergeCursor {
                     // Equal (key, ts) in two sources breaks the source order invariant and would
                     // otherwise feed duplicate (key, ts) entries into compaction in release builds.
                     if order == Ordering::Equal {
-                        return Err(rizzdb_core::Error::StorageCorrupted {
-                            file: "merge".to_owned(),
-                            offset: 0,
-                            reason: format!(
+                        return Err(rizzdb_core::Error::storage_corrupted(
+                            "merge".to_owned(),
+                            0,
+                            format!(
                                 "duplicate (key, ts) at ts {} across overlapping sources",
                                 e.ts.get()
                             ),
-                        });
+                        ));
                     }
                     order == Ordering::Less
                 }
@@ -721,13 +721,13 @@ impl MergeCursor {
             if !decided && e.ts <= at {
                 decided = true;
                 if e.is_put() && pred(&e)? {
-                    let val =
-                        e.try_value()
-                            .map_err(|reason| rizzdb_core::Error::StorageCorrupted {
-                                file: "row scan".to_owned(),
-                                offset: 0,
-                                reason: reason.to_string(),
-                            })?;
+                    let val = e.try_value().map_err(|reason| {
+                        rizzdb_core::Error::storage_corrupted(
+                            "row scan".to_owned(),
+                            0,
+                            reason.to_string(),
+                        )
+                    })?;
                     if let Some(RunValue::Row(row)) = val {
                         matched = Some((e.ts, row.clone()));
                     }

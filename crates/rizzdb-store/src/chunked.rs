@@ -329,13 +329,15 @@ fn resolve_slot_opt<'a>(
         && !def.is_dropped(c)
         && let Some((_, bref)) = row.blob_at(c.index())
     {
-        let reader = blobs.ok_or_else(|| Error::StorageCorrupted {
-            file: format!("table {}", def.id),
-            offset: bref.offset,
-            reason: format!(
-                "out-of-row blob ref (file {}, offset {}) read without BlobReader",
-                bref.file_id, bref.offset
-            ),
+        let reader = blobs.ok_or_else(|| {
+            Error::storage_corrupted(
+                format!("table {}", def.id),
+                bref.offset,
+                format!(
+                    "out-of-row blob ref (file {}, offset {}) read without BlobReader",
+                    bref.file_id, bref.offset
+                ),
+            )
         })?;
         return crate::blobs::resolve_slot_cow_budgeted(row, def, c, reader, budget);
     }

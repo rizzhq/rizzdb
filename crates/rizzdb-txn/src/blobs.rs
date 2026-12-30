@@ -360,7 +360,7 @@ mod tests {
             .append_blob(t1, BlobKind::Bytes, b"second-blob-fails", manifest)
             .expect_err("injected write fault must fail");
         vfs.fail_writes(0.0);
-        assert!(matches!(err, Error::Io { .. }));
+        assert!(matches!(err, Error::Io(_)));
         assert!(staged.finish_and_sync().is_err(), "torn before rollback");
 
         staged.rollback_to(mark);

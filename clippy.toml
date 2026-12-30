@@ -1,5 +1,9 @@
 allow-unwrap-in-tests = true
 
+# ADR-0126: keep Result error types within one 64 B cache line across the workspace
+# (`clippy::result_large_err` flags Err >= threshold; `rizzdb_core::Error` is const-asserted <= 32 B).
+large-error-threshold = 65
+
 # ADR-0011: engine code does I/O only through Vfs and runs concurrency only through Executor;
 # ADR-0017 (amends ADR-0011): monotonic time only through the engine's Clock.
 disallowed-methods = [

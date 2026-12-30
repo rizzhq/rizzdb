@@ -835,15 +835,15 @@ fn estimates_are_none_for_an_uncovered_index() {
     assert_eq!(tx.facet_candidates_estimate(&request), None);
     assert!(matches!(
         tx.try_bitmap_scan(&scan, &[ColumnId::ZERO]),
-        Err(Error::NotCovered { .. })
+        Err(Error::NotCovered(_))
     ));
     assert!(matches!(
         tx.try_facet_counts_filtered(&request),
-        Err(Error::NotCovered { .. })
+        Err(Error::NotCovered(_))
     ));
     assert!(matches!(
         tx.try_facet_candidates(&request, &[ColumnId::ZERO]),
-        Err(Error::NotCovered { .. })
+        Err(Error::NotCovered(_))
     ));
 }
 
@@ -1037,12 +1037,12 @@ fn a_request_covered_for_one_index_only_is_not_covered() {
     };
     assert!(matches!(
         tx.facet_counts_filtered(&request),
-        Err(Error::NotCovered { .. })
+        Err(Error::NotCovered(_))
     ));
     assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
     assert!(matches!(
         tx.try_facet_counts_filtered(&request),
-        Err(Error::NotCovered { .. })
+        Err(Error::NotCovered(_))
     ));
     hook.set(None);
 }

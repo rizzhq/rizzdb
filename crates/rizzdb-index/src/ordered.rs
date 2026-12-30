@@ -77,12 +77,13 @@ impl OrderedIx {
         index: IndexId,
         key: &Key,
     ) -> rizzdb_core::Result<(Vec<Value>, RowId)> {
-        self.decode(key)
-            .ok_or_else(|| rizzdb_core::Error::StorageCorrupted {
-                file: format!("index {index}"),
-                offset: 0,
-                reason: "an undecodable ordered-index entry".to_owned(),
-            })
+        self.decode(key).ok_or_else(|| {
+            rizzdb_core::Error::storage_corrupted(
+                format!("index {index}"),
+                0,
+                "an undecodable ordered-index entry".to_owned(),
+            )
+        })
     }
 
     /// The table's columns the index is over, in the tuple's order.
@@ -747,7 +748,7 @@ mod tests {
         let corrupt = Key::from_bytes(&[0xff, 0xfe]);
         assert!(matches!(
             ix.decode_checked(idx_id, &corrupt),
-            Err(rizzdb_core::Error::StorageCorrupted { .. })
+            Err(rizzdb_core::Error::StorageCorrupted(_))
         ));
     }
 }

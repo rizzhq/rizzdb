@@ -171,11 +171,11 @@ impl LsmAuthority {
             let e = cursor.entry()?;
             let item = match e.value() {
                 Some(RunValue::Owner(o)) => Ok((Box::<[u8]>::from(e.key), *o)),
-                _ => Err(Error::StorageCorrupted {
-                    file: "backfill".to_owned(),
-                    offset: 0,
-                    reason: "a backfill entry without its owner".to_owned(),
-                }),
+                _ => Err(Error::storage_corrupted(
+                    "backfill".to_owned(),
+                    0,
+                    "a backfill entry without its owner".to_owned(),
+                )),
             };
             if let Err(err) = cursor.advance() {
                 return Some(Err(err));

@@ -550,11 +550,11 @@ impl ReadFaults {
 
     /// The error a faulted read returns.
     pub fn read_error(table: &str) -> rizzdb_core::Error {
-        rizzdb_core::Error::StorageCorrupted {
-            file: format!("fault:{table}"),
-            offset: 0,
-            reason: "injected read fault".to_owned(),
-        }
+        rizzdb_core::Error::storage_corrupted(
+            format!("fault:{table}"),
+            0,
+            "injected read fault".to_owned(),
+        )
     }
 
     fn should_fail_op(&self, op: ReadOp) -> bool {
@@ -831,11 +831,11 @@ mod faulty {
                 self.faults
                     .failures
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return Err(rizzdb_core::Error::Io {
-                    op: "admit_write",
-                    file: format!("fault:{}", self.faults.table),
-                    message: "injected I/O fault".to_owned(),
-                });
+                return Err(rizzdb_core::Error::io(
+                    "admit_write",
+                    format!("fault:{}", self.faults.table),
+                    "injected I/O fault".to_owned(),
+                ));
             }
             self.sink.admit_write()
         }
@@ -1023,11 +1023,7 @@ pub fn lsm_run_rows(vfs: &std::sync::Arc<dyn Vfs>, table: TableId) -> Result<Vec
 fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &rizzdb_core::TableDef) -> Result<TableRows> {
     use rizzdb_lsm::{Levels, MergeCursor, RunHandle, RunValue, Tree};
     let table = entry.table;
-    let bad = |reason: String| Error::StorageCorrupted {
-        file: format!("table {table}"),
-        offset: 0,
-        reason,
-    };
+    let bad = |reason: String| Error::storage_corrupted(format!("table {table}"), 0, reason);
     let at = entry.replay_from;
     let open = |tree: Tree, levels: &rizzdb_log::manifest::LsmTree| {
         Levels::from_tree(tree, table, levels, |run| {
@@ -1799,10 +1795,7 @@ mod tests {
         faults.fail_admit(true);
         assert!(matches!(
             crate::ApplySink::admit_write(&faulty),
-            Err(rizzdb_core::Error::Io {
-                op: "admit_write",
-                ..
-            })
+            Err(rizzdb_core::Error::Io(io)) if io.op == "admit_write"
         ));
     }
 }

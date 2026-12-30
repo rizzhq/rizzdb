@@ -1586,13 +1586,13 @@ fn shapes_and_stale_edits_are_rejected() {
     let b = h.keys_levels().level(2)[0].clone();
     // Overlapping runs in one level ≥ 1.
     let err = Levels::new(IDX_TREE, TABLE, vec![vec![], vec![a.clone(), b.clone()]]).unwrap_err();
-    assert!(matches!(err, Error::StorageCorrupted { .. }), "{err:?}");
+    assert!(matches!(err, Error::StorageCorrupted(_)), "{err:?}");
     // Level 0 out of timestamp order (the older run first).
     let err = Levels::new(IDX_TREE, TABLE, vec![vec![a.clone(), b.clone()]]).unwrap_err();
-    assert!(matches!(err, Error::StorageCorrupted { .. }), "{err:?}");
+    assert!(matches!(err, Error::StorageCorrupted(_)), "{err:?}");
     // A run of another tree.
     let err = Levels::new(Tree::Rows, TABLE, vec![vec![a.clone()]]).unwrap_err();
-    assert!(matches!(err, Error::StorageCorrupted { .. }), "{err:?}");
+    assert!(matches!(err, Error::StorageCorrupted(_)), "{err:?}");
     // A stale edit: an input left the tree.
     let edit = LevelEdit {
         removed: vec![(1, FileId(999))],

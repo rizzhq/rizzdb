@@ -690,10 +690,7 @@ mod tests {
         struct Cancelled;
         impl rizzdb_core::ctx::Resources for Cancelled {
             fn check_cancel(&self) -> Result<()> {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "cancelled".to_owned(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             }
             fn reserve(&self, _bytes: usize) -> Result<()> {
                 Ok(())

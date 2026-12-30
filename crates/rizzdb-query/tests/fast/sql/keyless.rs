@@ -53,7 +53,7 @@ fn keyless_sql_crud_subquery_dml_and_storage_modes() {
         );
         assert!(matches!(
             execute_sql(&engine, "INSERT INTO logs VALUES (-1, 'info', 'bad')"),
-            Err(Error::CheckViolation { .. })
+            Err(Error::CheckViolation(_))
         ));
         assert_eq!(
             query_rows(&engine, "SELECT COUNT(*) FROM logs"),
@@ -223,7 +223,7 @@ fn keyless_sql_unique_on_conflict_fk_and_pg_catalog() {
     );
     assert!(matches!(
         execute_sql(&engine, "INSERT INTO sessions VALUES ('s3', 'missing')"),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
 
     // pg_catalog & information_schema: no synthetic `_pkey` entries for keyless tables,

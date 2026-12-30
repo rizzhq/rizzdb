@@ -1201,18 +1201,11 @@ impl RunHandle {
         let n = keys.sequences.len();
         let (first, last) = (row_key(keys.sequences[0]), row_key(keys.sequences[n - 1]));
         self.check_bounds_with(&index, i, (&first, keys.ts[0]), (&last, keys.ts[n - 1]))
-            .map_err(|r| Error::StorageCorrupted {
-                file: self.name.clone(),
-                offset,
-                reason: format!("G4: {r}"),
-            })?;
+            .map_err(|r| Error::storage_corrupted(self.name.clone(), offset, format!("G4: {r}")))?;
         for &ts in &keys.ts {
-            self.check_ts_range(ts)
-                .map_err(|r| Error::StorageCorrupted {
-                    file: self.name.clone(),
-                    offset,
-                    reason: format!("G4: {r}"),
-                })?;
+            self.check_ts_range(ts).map_err(|r| {
+                Error::storage_corrupted(self.name.clone(), offset, format!("G4: {r}"))
+            })?;
         }
         Ok(())
     }
@@ -1290,11 +1283,7 @@ impl RunHandle {
             .peek_index()
             .filter(|idx| i < idx.count)
             .map_or(0, |idx| idx.entry(i).offset);
-        Error::StorageCorrupted {
-            file: self.name.clone(),
-            offset,
-            reason: reason.to_string(),
-        }
+        Error::storage_corrupted(self.name.clone(), offset, reason.to_string())
     }
 
     /// Maps a [`rizzdb_core::DecodeError`] on data block `i` into [`Error`], preserving

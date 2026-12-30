@@ -1083,11 +1083,7 @@ impl EngineInner {
             let table = def.table;
             drop(store);
             if self.clock().now() >= deadline {
-                return Err(Error::NotCovered {
-                    table,
-                    requested: self.visible_ts(),
-                    coverage: None,
-                });
+                return Err(Error::not_covered(table, self.visible_ts(), None));
             }
             // Sleep on the progress generation (bumped by builds, drops and `IndexReady` after
             // `visible_ts` advances) instead of spinning. When backed by a real concurrent worker
@@ -1134,7 +1130,7 @@ impl EngineInner {
 fn retryable(e: &Error) -> bool {
     matches!(
         e,
-        Error::Io { .. } | Error::SnapshotTooOld { .. } | Error::WriteStalled { .. }
+        Error::Io(_) | Error::SnapshotTooOld { .. } | Error::WriteStalled(_)
     )
 }
 

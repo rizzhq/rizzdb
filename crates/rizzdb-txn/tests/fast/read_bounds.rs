@@ -123,10 +123,7 @@ fn cancel_after_polls() -> Result<()> {
     POLLS_LEFT.with(|p| {
         let left = p.get();
         if left == 0 {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "test".to_owned(),
-            });
+            return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
         }
         p.set(left - 1);
         Ok(())

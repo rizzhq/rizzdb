@@ -63,11 +63,7 @@ impl CancelReason {
     /// User-facing PostgreSQL error message for this cancellation reason.
     #[must_use]
     pub const fn message(self) -> &'static str {
-        match self {
-            Self::MemoryPressure => "canceling statement due to server memory pressure",
-            Self::StatementTimeout => "canceling statement due to statement timeout",
-            Self::None | Self::UserRequest => "canceling statement due to user request",
-        }
+        self.to_cancel_kind().message()
     }
 
     /// Converts this server [`CancelReason`] into the shared [`rizzdb_core::CancelKind`].
@@ -80,13 +76,10 @@ impl CancelReason {
         }
     }
 
-    /// Builds a typed [`Error::QueryCancelled`] carrying both the kind and message.
+    /// Builds a zero-allocation typed [`Error::QueryCancelled`].
     #[must_use]
-    pub fn to_error(self) -> Error {
-        Error::QueryCancelled {
-            kind: self.to_cancel_kind(),
-            reason: self.message().to_owned(),
-        }
+    pub const fn to_error(self) -> Error {
+        Error::cancelled(self.to_cancel_kind())
     }
 }
 

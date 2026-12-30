@@ -138,7 +138,7 @@ fn step5a_to_step5b_crash_preserves_derived_index_preimages() {
         arm_buggify("recovery.fail_after_step5a", 1);
         let err = Engine::open(crashed.clone(), cfg.clone()).unwrap_err();
         assert!(
-            matches!(err, Error::Io { .. }),
+            matches!(err, Error::Io(_)),
             "[{storage:?}] expected injected Step 5a crash error, got {err:?}"
         );
         assert!(
@@ -300,7 +300,7 @@ fn wal_truncation_before_index_segment_replay_from_returns_wal_corrupted() {
 
     let err = Engine::open(snap, cfg).unwrap_err();
     assert!(
-        matches!(err, Error::WalCorrupted { .. }),
+        matches!(err, Error::WalCorrupted(_)),
         "expected WalCorrupted when WAL ends before index segment replay_from, got {err:?}"
     );
     assert!(
@@ -340,11 +340,11 @@ impl VfsFile for FailBlobSyncFile {
 
     fn sync(&mut self) -> rizzdb_core::Result<()> {
         if self.name.ends_with(".blb") && self.fail_next_blob_sync.swap(false, Ordering::SeqCst) {
-            return Err(Error::Io {
-                op: "sync",
-                file: self.name.clone(),
-                message: "injected blob rollover finish ENOSPC".to_owned(),
-            });
+            return Err(Error::io(
+                "sync",
+                self.name.clone(),
+                "injected blob rollover finish ENOSPC".to_owned(),
+            ));
         }
         self.inner.sync()
     }
@@ -440,7 +440,7 @@ fn blob_rollover_finish_error_poisons_txn_and_blocks_commit() {
     fail_blob_sync.store(true, Ordering::SeqCst);
     let err = tx.insert(tid, make_doc(2, "c", &big, "t")).unwrap_err();
     assert!(
-        matches!(err, Error::Io { .. }),
+        matches!(err, Error::Io(_)),
         "expected Io error, got {err:?}"
     );
     assert!(
@@ -451,7 +451,7 @@ fn blob_rollover_finish_error_poisons_txn_and_blocks_commit() {
     // Even after the transient disk error clears, committing the transaction MUST fail.
     let commit_err = tx.commit().unwrap_err();
     assert!(
-        matches!(commit_err, Error::Io { .. }),
+        matches!(commit_err, Error::Io(_)),
         "commit must reject torn blob staging, got {commit_err:?}"
     );
     clear_buggify();
@@ -502,11 +502,11 @@ impl VfsFile for FailManifestSyncFile {
         if self.name.starts_with("MANIFEST-")
             && self.fail_manifest_sync.swap(false, Ordering::SeqCst)
         {
-            return Err(Error::Io {
-                op: "sync",
-                file: self.name.clone(),
-                message: "injected ambiguous manifest sync failure".to_owned(),
-            });
+            return Err(Error::io(
+                "sync",
+                self.name.clone(),
+                "injected ambiguous manifest sync failure".to_owned(),
+            ));
         }
         self.inner.sync()
     }
@@ -515,11 +515,11 @@ impl VfsFile for FailManifestSyncFile {
         if self.name.starts_with("MANIFEST-")
             && self.fail_manifest_sync.swap(false, Ordering::SeqCst)
         {
-            return Err(Error::Io {
-                op: "sync_data",
-                file: self.name.clone(),
-                message: "injected ambiguous manifest sync_data failure".to_owned(),
-            });
+            return Err(Error::io(
+                "sync_data",
+                self.name.clone(),
+                "injected ambiguous manifest sync_data failure".to_owned(),
+            ));
         }
         self.inner.sync_data()
     }

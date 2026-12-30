@@ -807,7 +807,7 @@ impl<'e> Txn<'e> {
                 && let Some((table, constraint)) =
                     crate::ddl::unique_index_has_fk_dependent(&store.catalog, ver, def)
             {
-                return Err(Error::ForeignKeyViolation { table, constraint });
+                return Err(Error::foreign_key_violation(table, constraint));
             }
         }
         let record_undo = !self.state.savepoints.is_empty();
@@ -1059,10 +1059,10 @@ impl<'e> Txn<'e> {
                 });
             }
             if let Some((_, child_name, constraint)) = fk_children.first() {
-                return Err(Error::ForeignKeyViolation {
-                    table: child_name.clone(),
-                    constraint: constraint.clone(),
-                });
+                return Err(Error::foreign_key_violation(
+                    child_name.clone(),
+                    constraint.clone(),
+                ));
             }
             if let Some((_, _, other_tbl, other_col)) = seq_default_refs.first() {
                 return Err(Error::DependentObjectsStillExist {

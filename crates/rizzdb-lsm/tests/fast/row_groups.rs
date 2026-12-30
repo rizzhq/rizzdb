@@ -505,8 +505,8 @@ fn format_1_column_run_is_corrupt_under_v6() {
     vfs.remove(&name).unwrap();
     vfs.create(&name).unwrap().append(&bytes).unwrap();
     match open(&vfs, &run) {
-        Err(Error::StorageCorrupted { reason, .. }) => {
-            assert!(reason.starts_with("G0"), "{reason}")
+        Err(Error::StorageCorrupted(c)) => {
+            assert!(c.reason.starts_with("G0"), "{}", c.reason)
         }
         other => panic!("{:?}", other.map(|_| ())),
     }
@@ -577,7 +577,7 @@ fn run_header_crc_covers_formats_0_2_3_and_4() {
             .err()
             .unwrap();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("header CRC")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("header CRC")),
             "{label}: expected header CRC error on zeroed CRC, got {err:?}"
         );
 
@@ -596,7 +596,7 @@ fn run_header_crc_covers_formats_0_2_3_and_4() {
                 .err()
                 .unwrap();
             assert!(
-                matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("header CRC")),
+                matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("header CRC")),
                 "{label}: expected header CRC error on format flip, got {err:?}"
             );
         }
@@ -634,7 +634,7 @@ fn run_header_crc_covers_formats_0_2_3_and_4() {
 
 fn corrupt_reason(r: rizzdb_core::Result<impl Sized>) -> String {
     match r {
-        Err(Error::StorageCorrupted { reason, .. }) => reason,
+        Err(Error::StorageCorrupted(c)) => c.reason,
         Err(e) => panic!("{e:?}"),
         Ok(_) => panic!("accepted"),
     }
@@ -740,7 +740,7 @@ fn group_rules_reject() {
         let h = open(&vfs, &run).unwrap();
         let e = h.read_block(0).err().or_else(|| h.read_block(1).err());
         match e {
-            Some(Error::StorageCorrupted { reason, .. }) => reason,
+            Some(Error::StorageCorrupted(c)) => c.reason,
             other => panic!("{other:?}"),
         }
     };
@@ -813,8 +813,8 @@ fn group_rules_reject() {
         [1_000, 999, 998]
     );
     match h.read_block(1) {
-        Err(Error::StorageCorrupted { reason, .. }) => {
-            assert!(reason.contains("G7"), "{reason}");
+        Err(Error::StorageCorrupted(c)) => {
+            assert!(c.reason.contains("G7"), "{}", c.reason);
         }
         other => panic!("{:?}", other.map(|_| ())),
     }
@@ -2056,7 +2056,7 @@ fn group_directory_is_evictable_and_checks_crc_on_reload() {
 
     let err = h_arc.groups().unwrap_err();
     assert!(
-        matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("directory CRC")),
+        matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("directory CRC")),
         "expected directory CRC error on reload, got {err:?}"
     );
 }

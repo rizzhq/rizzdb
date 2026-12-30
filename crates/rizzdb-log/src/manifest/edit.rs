@@ -161,8 +161,8 @@ impl ManifestEdit {
     ///
     /// # Errors
     ///
-    /// [`EditDecodeError::Unsupported`] for a newer binary's payload,
-    /// [`EditDecodeError::Invalid`] for a malformed one.
+    /// [`super::EditDecodeErrorKind::Unsupported`] for a newer binary's payload,
+    /// [`super::EditDecodeErrorKind::Invalid`] for a malformed one.
     pub fn decode(payload: &[u8]) -> std::result::Result<Self, EditDecodeError> {
         let mut r = Reader::new(payload);
         let version = r.u8()?;
@@ -182,7 +182,7 @@ impl ManifestEdit {
             EditDecodeError::invalid(ManifestError::BodyNotConsumed {
                 entry: None,
                 err,
-                what: "payload",
+                is_payload: true,
             })
         })?;
         Ok(Self { ops })

@@ -287,11 +287,8 @@ impl crate::Txn<'_> {
             let cat = &store.catalog;
             let _ = cat.index_def(version, i)?;
             let dropped = self.is_ordered_index_dropped(i);
-            let not_covered = || rizzdb_core::Error::NotCovered {
-                table,
-                requested: self.snapshot.read_ts,
-                coverage: None,
-            };
+            let not_covered =
+                || rizzdb_core::Error::not_covered(table, self.snapshot.read_ts, None);
             if cat.index_ready(version, i).is_none() || dropped {
                 return Err(not_covered());
             }
@@ -435,11 +432,8 @@ impl crate::Txn<'_> {
             let cat = &self.catalog_view().catalog;
             let def = cat.index_def(version, i)?;
             let dropped = self.is_ordered_index_dropped(i);
-            let not_covered = || rizzdb_core::Error::NotCovered {
-                table,
-                requested: self.snapshot.read_ts,
-                coverage: None,
-            };
+            let not_covered =
+                || rizzdb_core::Error::not_covered(table, self.snapshot.read_ts, None);
             if cat.index_ready(version, i).is_none() || dropped {
                 return Err(not_covered());
             }
@@ -1444,17 +1438,16 @@ impl crate::Txn<'_> {
                     {
                         return Ok(None);
                     }
-                    let prefix =
-                        tuple
-                            .get(..tie)
-                            .ok_or_else(|| rizzdb_core::Error::StorageCorrupted {
-                                file: format!("index {i}"),
-                                offset: 0,
-                                reason: format!(
-                                    "decoded index tuple length {} < tie prefix length {tie}",
-                                    tuple.len()
-                                ),
-                            })?;
+                    let prefix = tuple.get(..tie).ok_or_else(|| {
+                        rizzdb_core::Error::storage_corrupted(
+                            format!("index {i}"),
+                            0,
+                            format!(
+                                "decoded index tuple length {} < tie prefix length {tie}",
+                                tuple.len()
+                            ),
+                        )
+                    })?;
                     match &cut {
                         Some(at) if prefix != at.as_slice() => return Ok(Some(out)),
                         Some(_) if !within => {}
@@ -1604,11 +1597,7 @@ impl crate::Txn<'_> {
         let def = cat.index_def(version, i)?;
         let table = def.table;
         let dropped = self.is_ordered_index_dropped(i);
-        let not_covered = || rizzdb_core::Error::NotCovered {
-            table,
-            requested: self.snapshot.read_ts,
-            coverage: None,
-        };
+        let not_covered = || rizzdb_core::Error::not_covered(table, self.snapshot.read_ts, None);
         if cat.index_ready(version, i).is_none() || dropped {
             return Err(not_covered());
         }
@@ -1709,11 +1698,7 @@ impl crate::Txn<'_> {
         budget: &mut rizzdb_core::ReadBudget,
         mut map_key: impl FnMut(Key) -> Key,
     ) -> rizzdb_core::Result<Vec<(Key, RowId, Option<Row>)>> {
-        let not_covered = || rizzdb_core::Error::NotCovered {
-            table,
-            requested: self.snapshot.read_ts,
-            coverage: None,
-        };
+        let not_covered = || rizzdb_core::Error::not_covered(table, self.snapshot.read_ts, None);
         let batch = self.engine.work_batch();
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
         let mut cursor: Option<Key> = None;
@@ -1809,11 +1794,7 @@ impl crate::Txn<'_> {
         // ADR-0030 decision 7: ready at the snapshot and not dropped in the latest catalog
         // (an older snapshot still lists a dropped index).
         let dropped = self.is_ordered_index_dropped(i);
-        let not_covered = || rizzdb_core::Error::NotCovered {
-            table,
-            requested: self.snapshot.read_ts,
-            coverage: None,
-        };
+        let not_covered = || rizzdb_core::Error::not_covered(table, self.snapshot.read_ts, None);
         if cat.index_ready(version, i).is_none() || dropped {
             return Err(not_covered());
         }
@@ -2015,14 +1996,16 @@ fn decode_ordered_tie_prefix(
     tuple
         .get(tie.clone())
         .map(<[Value]>::to_vec)
-        .ok_or_else(|| rizzdb_core::Error::StorageCorrupted {
-            file: format!("index {index}"),
-            offset: 0,
-            reason: format!(
-                "ordered-index tie range {:?} out of bounds for tuple len {}",
-                tie,
-                tuple.len()
-            ),
+        .ok_or_else(|| {
+            rizzdb_core::Error::storage_corrupted(
+                format!("index {index}"),
+                0,
+                format!(
+                    "ordered-index tie range {:?} out of bounds for tuple len {}",
+                    tie,
+                    tuple.len()
+                ),
+            )
         })
 }
 

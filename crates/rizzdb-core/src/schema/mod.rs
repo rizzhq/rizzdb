@@ -179,9 +179,8 @@ impl ColumnTypeBound {
                             Ok(Value::text(&s[..cut]))
                         } else {
                             Err(Error::StringDataRightTruncation {
-                                message: format!(
-                                    "value too long for type character varying({max})"
-                                ),
+                                kind: crate::CharTypeKind::Varchar,
+                                max_len: max,
                             })
                         }
                     } else {
@@ -211,7 +210,8 @@ impl ColumnTypeBound {
                             Ok(Value::text(&s[..byte_cut]))
                         } else {
                             Err(Error::StringDataRightTruncation {
-                                message: format!("value too long for type character({max})"),
+                                kind: crate::CharTypeKind::Char,
+                                max_len: max,
                             })
                         }
                     } else if count < limit {
@@ -293,7 +293,8 @@ impl ColumnTypeBound {
             (Self::Varchar(max), Value::Text(s)) => {
                 if s.chars().count() > max as usize {
                     Err(Error::StringDataRightTruncation {
-                        message: format!("value too long for type character varying({max})"),
+                        kind: crate::CharTypeKind::Varchar,
+                        max_len: max,
                     })
                 } else {
                     Ok(())
@@ -302,7 +303,8 @@ impl ColumnTypeBound {
             (Self::Char(max), Value::Text(s)) => {
                 if s.chars().count() > max as usize {
                     Err(Error::StringDataRightTruncation {
-                        message: format!("value too long for type character({max})"),
+                        kind: crate::CharTypeKind::Char,
+                        max_len: max,
                     })
                 } else {
                     Ok(())

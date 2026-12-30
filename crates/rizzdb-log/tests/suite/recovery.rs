@@ -186,7 +186,7 @@ fn corrupt_frame_in_non_last_segment_is_detected() {
     let segments = list_segments(&vfs).unwrap();
     assert!(segments.len() >= 3);
     corrupt(&vfs, &segments[1].1, |len| len - 5);
-    assert!(matches!(open(&vfs), Err(Error::WalCorrupted { .. })));
+    assert!(matches!(open(&vfs), Err(Error::WalCorrupted(_))));
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn corrupt_frame_before_a_valid_frame_in_last_segment_is_detected() {
     drop(database(&vfs, 1 << 20, 4));
     let (_, last) = list_segments(&vfs).unwrap().pop().unwrap();
     corrupt(&vfs, &last, |_| 16 + 12);
-    assert!(matches!(open(&vfs), Err(Error::WalCorrupted { .. })));
+    assert!(matches!(open(&vfs), Err(Error::WalCorrupted(_))));
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn missing_middle_segment_is_detected() {
     drop(database(&vfs, 256, 10));
     let segments = list_segments(&vfs).unwrap();
     vfs.remove(&segments[1].1).unwrap();
-    assert!(matches!(open(&vfs), Err(Error::WalCorrupted { .. })));
+    assert!(matches!(open(&vfs), Err(Error::WalCorrupted(_))));
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn corrupt_checkpoint_is_detected() {
     db.checkpoint().unwrap();
     drop(db);
     corrupt(&vfs, &table_file(&vfs), |len| len / 2);
-    assert!(matches!(open(&vfs), Err(Error::CheckpointCorrupted { .. })));
+    assert!(matches!(open(&vfs), Err(Error::CheckpointCorrupted(_))));
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn record_violating_state_rules_is_wal_corruption() {
         .unwrap();
     f.sync().unwrap();
     assert!(
-        matches!(open(&vfs), Err(Error::WalCorrupted { reason, .. }) if reason.contains("catalog version"))
+        matches!(open(&vfs), Err(Error::WalCorrupted(c)) if c.reason.contains("catalog version"))
     );
 }
 
@@ -449,7 +449,7 @@ fn checkpoint_crc_catches_corruption_that_decodes() {
         }
         vfs.overwrite(&name, data);
         assert!(
-            matches!(open(&vfs), Err(Error::CheckpointCorrupted { .. })),
+            matches!(open(&vfs), Err(Error::CheckpointCorrupted(_))),
             "{damage}"
         );
     }
@@ -502,7 +502,7 @@ fn missing_first_segment_is_detected() {
     drop(database(&vfs, 256, 10));
     let segments = list_segments(&vfs).unwrap();
     vfs.remove(&segments[0].1).unwrap();
-    assert!(matches!(open(&vfs), Err(Error::WalCorrupted { .. })));
+    assert!(matches!(open(&vfs), Err(Error::WalCorrupted(_))));
 }
 
 /// The legacy checkpointer's temporary file is removed; another `.tmp` name is not the
@@ -567,11 +567,10 @@ fn replaying_a_row_level_violation_names_the_record() {
         db.commit(&bad).unwrap();
         assert_eq!(db.meta().visible_ts, Timestamp::new(3), "acknowledged");
         drop(db);
-        let Err(Error::WalCorrupted { reason, .. }) =
-            MirroredDurable::open(Arc::new(vfs), config(256))
-        else {
+        let Err(Error::WalCorrupted(c)) = MirroredDurable::open(Arc::new(vfs), config(256)) else {
             panic!("recovery must fail on {bad:?}");
         };
+        let reason = c.reason;
         let named = [
             "commit record at commit_ts 3 (txn 3, 1 mutations)",
             "table 0 \"t\"",

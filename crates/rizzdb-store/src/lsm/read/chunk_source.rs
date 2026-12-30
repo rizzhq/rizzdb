@@ -478,11 +478,7 @@ pub fn clean_group_doc_ids(
     let seqs = chunk
         .keys()
         .to_vec()
-        .map_err(|reason| Error::StorageCorrupted {
-            file: run.name().to_owned(),
-            offset: 0,
-            reason: reason.to_string(),
-        })?;
+        .map_err(|reason| Error::storage_corrupted(run.name().to_owned(), 0, reason.to_string()))?;
     out.reserve(seqs.len());
     for s in seqs {
         out.push(s as u32);

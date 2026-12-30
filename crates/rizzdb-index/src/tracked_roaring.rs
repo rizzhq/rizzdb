@@ -96,21 +96,14 @@ pub fn validate_and_deserialize_roaring_metered(
     memory: Arc<MemoryManager>,
     class: MemoryClass,
 ) -> Result<TrackedRoaring> {
-    let estimated =
-        validate_roaring_and_estimate_heap(bytes).map_err(|msg| Error::StorageCorrupted {
-            file: "roaring".to_owned(),
-            offset: 0,
-            reason: msg.to_owned(),
-        })?;
+    let estimated = validate_roaring_and_estimate_heap(bytes)
+        .map_err(|msg| Error::storage_corrupted("roaring".to_owned(), 0, msg.to_owned()))?;
     let mut guard = MemoryGuard::empty(memory, class);
     if !guard.try_grow(estimated) {
         return Err(guard.budget_exceeded_error(estimated));
     }
-    let bitmap = RoaringBitmap::deserialize_from(bytes).map_err(|_| Error::StorageCorrupted {
-        file: "roaring".to_owned(),
-        offset: 0,
-        reason: "corrupt roaring bitmap".to_owned(),
-    })?;
+    let bitmap = RoaringBitmap::deserialize_from(bytes)
+        .map_err(|_| Error::storage_corrupted("roaring", 0, "corrupt roaring bitmap"))?;
     let actual_est = roaring_heap_bytes(&bitmap);
     if !guard.try_resize(actual_est) {
         return Err(guard.budget_exceeded_error(actual_est.saturating_sub(guard.bytes())));

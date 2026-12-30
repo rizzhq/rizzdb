@@ -321,10 +321,12 @@ impl DeltaRoot {
     ) -> Result<Value> {
         debug_assert!(self.put(entry as usize), "a value of a put");
         if let Some((kind, bref)) = self.blob_of(c, entry) {
-            let reader = blobs.ok_or_else(|| Error::StorageCorrupted {
-                file: format!("{:020}.blb", bref.file_id),
-                offset: bref.offset,
-                reason: "out-of-row memtable blob read without a BlobReader".to_owned(),
+            let reader = blobs.ok_or_else(|| {
+                Error::storage_corrupted(
+                    format!("{:020}.blb", bref.file_id),
+                    bref.offset,
+                    "out-of-row memtable blob read without a BlobReader",
+                )
             })?;
             // blob-budget: storage leaf delegates to caller-supplied BudgetedBlobReader
             return reader.read_blob(kind, bref);

@@ -1404,7 +1404,7 @@ impl<'e> Txn<'e> {
                 table: t.table,
                 target: ConflictTarget::IndexKey {
                     index: t.index,
-                    key: t.prefix.clone(),
+                    key: Box::new(t.prefix.clone()),
                 },
             });
         }
@@ -1416,7 +1416,7 @@ impl<'e> Txn<'e> {
                 } else {
                     ConflictTarget::IndexKey {
                         index: *index,
-                        key: key.clone(),
+                        key: Box::new(key.clone()),
                     }
                 };
                 return Err(Error::WriteConflict {
@@ -1442,7 +1442,7 @@ impl<'e> Txn<'e> {
                 } else {
                     ConflictTarget::IndexKey {
                         index: *index,
-                        key: key.clone(),
+                        key: Box::new(key.clone()),
                     }
                 };
                 return Err(Error::WriteConflict { table: *t, target });
@@ -1879,7 +1879,7 @@ impl<'e> Txn<'e> {
                     } else {
                         ConflictTarget::IndexKey {
                             index: *index,
-                            key: key.clone(),
+                            key: Box::new(key.clone()),
                         }
                     };
                 return abort_and_return(

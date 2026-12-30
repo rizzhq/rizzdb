@@ -275,11 +275,11 @@ impl RunWriter {
 
     fn check(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Io {
-                op: "append",
-                file: self.name.clone(),
-                message: "the run writer failed earlier".to_owned(),
-            });
+            return Err(Error::io(
+                "append",
+                self.name.clone(),
+                "the run writer failed earlier".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -526,11 +526,7 @@ impl RunWriter {
     /// Poisons the writer with a `StorageCorrupted` error (a row that does not fit the format).
     fn poison(&mut self, reason: String) -> Error {
         self.poisoned = true;
-        Error::StorageCorrupted {
-            file: self.name.clone(),
-            offset: self.written,
-            reason,
-        }
+        Error::storage_corrupted(self.name.clone(), self.written, reason)
     }
 
     /// Adds an entry to the entries block (Format 0 raw or Format 3 prefix + varint).

@@ -316,11 +316,11 @@ impl<'a> BulkKeySorter<'a> {
                 let owner = match entry.value() {
                     Some(rizzdb_lsm::RunValue::Owner(o)) => *o,
                     other => {
-                        return Err(Error::StorageCorrupted {
-                            file: format!("table-{}-spill", self.table_id.get()),
-                            offset: 0,
-                            reason: format!("unexpected key spill value: {other:?}"),
-                        });
+                        return Err(Error::storage_corrupted(
+                            format!("table-{}-spill", self.table_id.get()),
+                            0,
+                            format!("unexpected key spill value: {other:?}"),
+                        ));
                     }
                 };
                 heap.push(Reverse(SpillMergeItem {
@@ -382,11 +382,11 @@ impl<'a> BulkKeySorter<'a> {
                 let owner = match entry.value() {
                     Some(rizzdb_lsm::RunValue::Owner(o)) => *o,
                     other => {
-                        return Err(Error::StorageCorrupted {
-                            file: format!("table-{}-spill", self.table_id.get()),
-                            offset: 0,
-                            reason: format!("unexpected key spill value: {other:?}"),
-                        });
+                        return Err(Error::storage_corrupted(
+                            format!("table-{}-spill", self.table_id.get()),
+                            0,
+                            format!("unexpected key spill value: {other:?}"),
+                        ));
                     }
                 };
                 heap.push(Reverse(SpillMergeItem {

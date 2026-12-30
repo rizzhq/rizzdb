@@ -90,14 +90,14 @@ enum ReopenError {
 impl ReopenError {
     fn from_error(err: &Error) -> Self {
         match err {
-            Error::StorageCorrupted { file, reason, .. } => Self::Corrupted {
-                file: file.clone(),
-                reason: reason.clone(),
+            Error::StorageCorrupted(c) => Self::Corrupted {
+                file: c.file.clone(),
+                reason: c.reason.clone(),
             },
-            Error::Io { op, file, message } => Self::Io {
-                op,
-                file: file.clone(),
-                message: message.clone(),
+            Error::Io(io) => Self::Io {
+                op: io.op,
+                file: io.file.clone(),
+                message: io.message.clone(),
             },
             other => Self::Io {
                 op: "open_read",
@@ -109,12 +109,8 @@ impl ReopenError {
 
     fn into_error(self) -> Error {
         match self {
-            Self::Corrupted { file, reason } => Error::StorageCorrupted {
-                file,
-                offset: 0,
-                reason,
-            },
-            Self::Io { op, file, message } => Error::Io { op, file, message },
+            Self::Corrupted { file, reason } => Error::storage_corrupted(file, 0, reason),
+            Self::Io { op, file, message } => Error::io(op, file, message),
         }
     }
 }
@@ -575,11 +571,11 @@ impl FilePool {
         if let Some(expected_len) = expected_len {
             let found = file.len()?;
             if found != expected_len {
-                return Err(Error::StorageCorrupted {
-                    file: name,
-                    offset: 0,
-                    reason: format!("reopened with length {found}, manifest {expected_len}"),
-                });
+                return Err(Error::storage_corrupted(
+                    name,
+                    0,
+                    format!("reopened with length {found}, manifest {expected_len}"),
+                ));
             }
         }
         Ok(file)
@@ -685,7 +681,7 @@ mod tests {
         let (vfs, ids) = make_files(1, FileKind::IndexSegment);
         let pool = FilePool::new(vfs, 2);
         let err = pool.get(ids[0], FileKind::IndexSegment, 999).err().unwrap();
-        assert!(matches!(err, Error::StorageCorrupted { .. }));
+        assert!(matches!(err, Error::StorageCorrupted(_)));
         assert_eq!(pool.stats().open, 0);
     }
 

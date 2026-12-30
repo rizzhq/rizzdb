@@ -38,8 +38,8 @@ mod unit_tests {
             rizzdb_core::FormatKind::RecordPayload => u32::from(FORMAT_VERSION),
             rizzdb_core::FormatKind::Manifest => u32::from(crate::manifest::MANIFEST_V10_MAGIC[7]),
         };
-        matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected }
-            if f == file && *k == kind && *n == u32::from(found) && *expected == exp)
+        matches!(e, Error::UnsupportedFormat(u)
+            if u.file == file && u.kind == kind && u.found == u32::from(found) && u.expected == exp)
     }
 
     /// The sync histogram's quantiles are within one sub-bucket (about 6 %) of the true value
@@ -261,7 +261,7 @@ mod unit_tests {
         tear(&vfs, &name, 1);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
         // The frame after the tear carries the torn timestamp: not a torn group.
         let (vfs, name) = group(2, 1);
@@ -274,7 +274,7 @@ mod unit_tests {
         vfs.overwrite(&name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -324,7 +324,7 @@ mod unit_tests {
         damage(&vfs, &name);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -343,11 +343,7 @@ mod unit_tests {
             std::thread::sleep(Duration::from_millis(2));
             self.active.fetch_sub(1, Ordering::SeqCst);
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                Err(Error::Io {
-                    op: "sync_data",
-                    file: String::new(),
-                    message: "EIO".to_owned(),
-                })
+                Err(Error::io("sync_data", String::new(), "EIO".to_owned()))
             } else {
                 Ok(())
             }
@@ -704,7 +700,7 @@ mod unit_tests {
         w.append(&rec(4, 10)).unwrap();
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -894,8 +890,8 @@ mod unit_tests {
             (catalog(7), "invalid catalog change tag 7"),
         ] {
             match read_wal(&segment(&payload), Timestamp::ZERO) {
-                Err(Error::WalCorrupted { reason: r, .. }) => {
-                    assert!(r.contains(reason), "{r}");
+                Err(Error::WalCorrupted(c)) => {
+                    assert!(c.reason.contains(reason), "{}", c.reason);
                 }
                 other => panic!("{reason}: expected WalCorrupted, got {other:?}"),
             }
@@ -1069,7 +1065,7 @@ mod unit_tests {
         vfs.overwrite(&name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -1084,7 +1080,7 @@ mod unit_tests {
         vfs.overwrite(name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -1095,7 +1091,7 @@ mod unit_tests {
         vfs.remove(&segments[1].1).unwrap();
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -1107,7 +1103,7 @@ mod unit_tests {
         vfs.overwrite(&name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -1129,7 +1125,7 @@ mod unit_tests {
         vfs.overwrite(&segments[n - 1].1, SEGMENT_MAGIC[..3].to_vec());
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -1140,7 +1136,7 @@ mod unit_tests {
         vfs.remove(&segments[0].1).unwrap();
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -1151,7 +1147,7 @@ mod unit_tests {
         w.append(&rec(1, 10)).unwrap();
         w.append(&rec(1, 10)).unwrap(); // duplicate timestamp
         assert!(
-            matches!(read_wal(&vfs, Timestamp::ZERO), Err(Error::WalCorrupted { reason, .. }) if reason.contains("expected"))
+            matches!(read_wal(&vfs, Timestamp::ZERO), Err(Error::WalCorrupted(c)) if c.reason.contains("expected"))
         );
         let vfs = SimVfs::new(1);
         let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
@@ -1172,7 +1168,7 @@ mod unit_tests {
         vfs.overwrite(&name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -1216,7 +1212,7 @@ mod unit_tests {
         f.append(&[1, 2, 3]).unwrap();
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -1267,7 +1263,7 @@ mod unit_tests {
         embed_in_torn_tail(&vfs, |salt| SegmentHeader::new(Timestamp::new(1), salt));
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -1357,7 +1353,7 @@ mod unit_tests {
         vfs.overwrite(&name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { offset: 0, .. })
+            Err(Error::WalCorrupted(c)) if c.offset == 0
         ));
     }
 
@@ -1405,7 +1401,7 @@ mod unit_tests {
         vfs.overwrite(name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { offset: 0, .. })
+            Err(Error::WalCorrupted(c)) if c.offset == 0
         ));
     }
 
@@ -1886,11 +1882,11 @@ mod unit_tests {
         // Mismatched backup_ts (too high or too low) fails with WalCorrupted.
         assert!(matches!(
             verify_backup_wal(&vfs, Timestamp::new(2), Timestamp::new(4)),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
         assert!(matches!(
             verify_backup_wal(&vfs, Timestamp::new(1), Timestamp::new(2)),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
 
         // Dropping segment 1 (holding chunk 0) fails pre-ack verification.
@@ -1900,7 +1896,7 @@ mod unit_tests {
         vfs.remove(&segs[0].1).unwrap();
         assert!(matches!(
             verify_backup_wal(&vfs, Timestamp::new(2), Timestamp::new(3)),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -2158,7 +2154,7 @@ mod review_b4_tests {
         put_segment(&vfs, 3, &seg(&h2, 3, 4));
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
-            Err(Error::WalCorrupted { .. })
+            Err(Error::WalCorrupted(_))
         ));
     }
 
@@ -2192,10 +2188,7 @@ mod review_b4_tests {
             let vfs = SimVfs::new(1);
             put_segment(&vfs, 1, &b);
             assert!(
-                matches!(
-                    read_wal(&vfs, Timestamp::ZERO),
-                    Err(Error::WalCorrupted { .. })
-                ),
+                matches!(read_wal(&vfs, Timestamp::ZERO), Err(Error::WalCorrupted(_))),
                 "kind {kind} kind_version {kv}"
             );
         }
@@ -2229,17 +2222,13 @@ mod review_b4_tests {
             let vfs = SimVfs::new(1);
             let name = put_segment(&vfs, 1, &b);
             match (read_wal(&vfs, Timestamp::ZERO), unsupported) {
-                (
-                    Err(Error::UnsupportedFormat {
-                        file,
-                        kind: rizzdb_core::FormatKind::RecordPayload,
-                        found,
-                        expected: 8,
-                    }),
-                    Some(f),
-                ) => assert_eq!((file, found), (name, u32::from(f)), "{what}"),
-                (Err(Error::WalCorrupted { offset, .. }), None) => {
-                    assert_eq!(offset, base as u64, "{what}: at the torn frame");
+                (Err(Error::UnsupportedFormat(u)), Some(f))
+                    if u.kind == rizzdb_core::FormatKind::RecordPayload && u.expected == 8 =>
+                {
+                    assert_eq!((u.file, u.found), (name, u32::from(f)), "{what}");
+                }
+                (Err(Error::WalCorrupted(c)), None) => {
+                    assert_eq!(c.offset, base as u64, "{what}: at the torn frame");
                 }
                 (other, _) => panic!("{what}: {other:?}"),
             }
@@ -2383,11 +2372,11 @@ mod review_b4_tests {
             self.0.create(name)
         }
         fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
-            Err(Error::Io {
-                op: "open",
-                file: name.to_owned(),
-                message: "read-write open forbidden during read-only WAL inspection".to_owned(),
-            })
+            Err(Error::io(
+                "open",
+                name.to_owned(),
+                "read-write open forbidden during read-only WAL inspection".to_owned(),
+            ))
         }
         fn open_read(&self, name: &str) -> Result<Box<dyn crate::vfs::VfsReadFile>> {
             self.0.open_read(name)
@@ -2683,11 +2672,11 @@ mod loom_tests {
         fn sync_data(&self) -> Result<()> {
             let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
             if self.fail_on_call == Some(n) {
-                return Err(Error::Io {
-                    op: "sync_data",
-                    file: "wal-loom.log".to_owned(),
-                    message: "injected errseq sync error".to_owned(),
-                });
+                return Err(Error::io(
+                    "sync_data",
+                    "wal-loom.log".to_owned(),
+                    "injected errseq sync error".to_owned(),
+                ));
             }
             Ok(())
         }

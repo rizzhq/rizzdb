@@ -554,7 +554,7 @@ impl LsmAuthority {
                     self.compaction.lock().remove(&tree);
                     return Ok(CompactStep::Nothing);
                 }
-                if matches!(e, Error::StorageCorrupted { .. }) {
+                if matches!(e, Error::StorageCorrupted(_)) {
                     self.corrupt.lock().insert(tree, e.clone());
                     self.any_corrupt.store(true, Ordering::Release);
                     self.env

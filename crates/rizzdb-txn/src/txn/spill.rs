@@ -29,11 +29,7 @@ fn spill_filename(txn_id: TxnId, seq: u32) -> String {
 }
 
 fn spill_corrupt(file: &str, offset: u64, reason: impl std::fmt::Display) -> Error {
-    Error::StorageCorrupted {
-        file: file.to_owned(),
-        offset,
-        reason: reason.to_string(),
-    }
+    Error::storage_corrupted(file.to_owned(), offset, reason.to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,11 +235,11 @@ impl SpillFrameWriter {
 
     fn check_poisoned(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Io {
-                op: "write",
-                file: self.name.clone(),
-                message: "spill writer poisoned after an earlier write error".into(),
-            });
+            return Err(Error::io(
+                "write",
+                self.name.clone(),
+                "spill writer poisoned after an earlier write error",
+            ));
         }
         Ok(())
     }
@@ -1307,11 +1303,11 @@ impl IdSpillBuffer {
 
     fn check_poisoned(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Io {
-                op: "write",
-                file: self.file_name.clone(),
-                message: "spill buffer poisoned after an earlier write error".into(),
-            });
+            return Err(Error::io(
+                "write",
+                self.file_name.clone(),
+                "spill buffer poisoned after an earlier write error",
+            ));
         }
         Ok(())
     }
@@ -1551,11 +1547,11 @@ impl RowSpillBuffer {
 
     fn check_poisoned(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Io {
-                op: "write",
-                file: self.file_name.clone(),
-                message: "spill buffer poisoned after an earlier write error".into(),
-            });
+            return Err(Error::io(
+                "write",
+                self.file_name.clone(),
+                "spill buffer poisoned after an earlier write error",
+            ));
         }
         Ok(())
     }
@@ -1786,11 +1782,11 @@ impl SpillFile {
 
     fn check_poisoned(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Io {
-                op: "write",
-                file: self.file_name.clone(),
-                message: "spill file poisoned after an earlier write error".into(),
-            });
+            return Err(Error::io(
+                "write",
+                self.file_name.clone(),
+                "spill file poisoned after an earlier write error",
+            ));
         }
         Ok(())
     }
@@ -2411,7 +2407,7 @@ mod query_spill_tests {
         rewrite(&bad_magic);
         let err = sf.reader().unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("magic")),
             "expected magic error, got {err:?}"
         );
 
@@ -2422,7 +2418,7 @@ mod query_spill_tests {
         let mut r_rc = sf.reader().unwrap();
         let err = r_rc.next_row().unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("CRC")),
             "expected CRC error on row_count flip, got {err:?}"
         );
         drop(r_rc);
@@ -2434,7 +2430,7 @@ mod query_spill_tests {
         let mut r_bad = sf.reader().unwrap();
         let err = r_bad.next_row().unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("CRC")),
             "expected CRC error, got {err:?}"
         );
         drop(r_bad);
@@ -2482,7 +2478,7 @@ mod query_spill_tests {
         }
         let err = ids.for_each_chunk(64, |_| Ok(())).unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("CRC-32C")),
             "expected CRC-32C error for IdSpillBuffer, got {err:?}"
         );
 
@@ -2503,7 +2499,7 @@ mod query_spill_tests {
         }
         let err = rows.for_each_row(|_| Ok(())).unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("CRC-32C")),
             "expected CRC-32C error for RowSpillBuffer, got {err:?}"
         );
     }
@@ -2516,18 +2512,18 @@ mod query_spill_tests {
         sf.append_row(&wide).unwrap(); // creates file & flushes chunk 1
         vfs.fail_writes(1.0);
         let err = sf.append_row(&wide).unwrap_err();
-        assert!(matches!(err, Error::Io { .. }), "expected Io, got {err:?}");
+        assert!(matches!(err, Error::Io(_)), "expected Io, got {err:?}");
         vfs.clear_faults();
         // Subsequent writes, finish_write, and reader must remain poisoned.
         let err = sf.append_row(&[Value::Int64(2)]).unwrap_err();
         assert!(
-            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            matches!(err, Error::Io(ref io) if io.message.contains("poisoned")),
             "expected poisoned error, got {err:?}"
         );
         let err = sf.finish_write().unwrap_err();
-        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+        assert!(matches!(err, Error::Io(ref io) if io.message.contains("poisoned")));
         let err = sf.reader().unwrap_err();
-        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+        assert!(matches!(err, Error::Io(ref io) if io.message.contains("poisoned")));
 
         // SpillFrameWriter also poisons directly after a failed write_frame.
         let mut fw =
@@ -2537,7 +2533,7 @@ mod query_spill_tests {
         assert!(fw.write_frame(b"payload").is_err());
         vfs.clear_faults();
         let err = fw.write_frame(b"more").unwrap_err();
-        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+        assert!(matches!(err, Error::Io(ref io) if io.message.contains("poisoned")));
         drop(fw);
         let _ = vfs.remove("txn-spill-poison.tmp");
     }
@@ -2649,16 +2645,16 @@ mod query_spill_tests {
         let batch: Vec<RowId> = (0..1200u64).map(RowId::new).collect();
         ids.push_slice(&batch).unwrap(); // first flush creates file cleanly
         vfs.fail_writes(1.0);
-        assert!(matches!(ids.push_slice(&batch), Err(Error::Io { .. })));
+        assert!(matches!(ids.push_slice(&batch), Err(Error::Io(_))));
         vfs.clear_faults();
         let err = ids.push_slice(&[RowId::new(9999)]).unwrap_err();
         assert!(
-            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            matches!(err, Error::Io(ref io) if io.message.contains("poisoned")),
             "expected poisoned error on IdSpillBuffer::push_slice, got {err:?}"
         );
         let err = ids.for_each_chunk(64, |_| Ok(())).unwrap_err();
         assert!(
-            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            matches!(err, Error::Io(ref io) if io.message.contains("poisoned")),
             "expected poisoned error on IdSpillBuffer::for_each_chunk, got {err:?}"
         );
 
@@ -2681,12 +2677,12 @@ mod query_spill_tests {
         vfs.clear_faults();
         let err = rows.push(vec![Value::Int64(999)]).unwrap_err();
         assert!(
-            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            matches!(err, Error::Io(ref io) if io.message.contains("poisoned")),
             "expected poisoned error on RowSpillBuffer::push, got {err:?}"
         );
         let err = rows.for_each_row(|_| Ok(())).unwrap_err();
         assert!(
-            matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")),
+            matches!(err, Error::Io(ref io) if io.message.contains("poisoned")),
             "expected poisoned error on RowSpillBuffer::for_each_row, got {err:?}"
         );
     }
@@ -2753,12 +2749,12 @@ mod query_spill_tests {
             .next_item()
             .unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("magic")),
             "expected magic error on cursor_for_table(2), got {err:?}"
         );
         let err = run.get(&pool, TableId::new(2), RowId::new(1)).unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("magic")),
             "expected magic error on SpillRun::get, got {err:?}"
         );
 
@@ -2768,7 +2764,7 @@ mod query_spill_tests {
         rewrite(&run.file, &bad_len);
         let err = run.cursor(&pool).next_item().unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { .. }),
+            matches!(err, Error::StorageCorrupted(_)),
             "expected StorageCorrupted on length header flip, got {err:?}"
         );
 
@@ -2778,7 +2774,7 @@ mod query_spill_tests {
         rewrite(&run.file, &bad_payload);
         let err = run.cursor(&pool).next_item().unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("CRC-32C")),
             "expected CRC-32C error on SpillRun payload flip, got {err:?}"
         );
 
@@ -2801,14 +2797,14 @@ mod query_spill_tests {
         rewrite(&krun.file, &kbad_magic);
         let err = krun.cursor(&pool).next_item().unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("magic")),
             "expected magic error on KeySpillRun::cursor, got {err:?}"
         );
         let err = krun
             .get(&pool, TableId::new(1), &Key::from_bytes(b"a"))
             .unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("magic")),
             "expected magic error on KeySpillRun::get, got {err:?}"
         );
 
@@ -2817,7 +2813,7 @@ mod query_spill_tests {
         rewrite(&krun.file, &kbad_payload);
         let err = krun.cursor(&pool).next_item().unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("CRC-32C")),
             "expected CRC-32C error on KeySpillRun payload flip, got {err:?}"
         );
 

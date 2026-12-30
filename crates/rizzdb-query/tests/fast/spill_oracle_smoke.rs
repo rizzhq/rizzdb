@@ -323,7 +323,7 @@ fn sql_write_set_spill_metamorphic_read_your_writes_and_fk_oracle() {
         let fk_err = execute_sql_in_txn(&mut tx, "DELETE FROM parent WHERE id = 15")
             .expect_err("DELETE FROM parent must fail when spilled child references parent 15");
         assert!(
-            matches!(fk_err, Error::ForeignKeyViolation { .. }),
+            matches!(fk_err, Error::ForeignKeyViolation(_)),
             "expected ForeignKeyViolation (spill_bytes={spill_bytes}), got {fk_err:?}"
         );
         // Deleting parent 16 MUST succeed because its spilled child (cid=101) was deleted.

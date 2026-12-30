@@ -537,13 +537,12 @@ impl<'e> Txn<'e> {
                         fk.columns.contains(column)
                             || (fk.parent_table == table && fk.parent_columns.contains(column))
                     }) {
-                        return Err(Error::ForeignKeyViolation {
-                            table: current.name.clone(),
-                            constraint: fk
-                                .name
+                        return Err(Error::foreign_key_violation(
+                            current.name.clone(),
+                            fk.name
                                 .clone()
                                 .unwrap_or_else(|| format!("{}_fkey", current.name)),
-                        });
+                        ));
                     }
                     for other in store.catalog.live_tables(ver) {
                         if other.id == table {
@@ -552,13 +551,12 @@ impl<'e> Txn<'e> {
                         if let Some(fk) = other.constraints.foreign_keys.iter().find(|fk| {
                             fk.parent_table == table && fk.parent_columns.contains(column)
                         }) {
-                            return Err(Error::ForeignKeyViolation {
-                                table: other.name.clone(),
-                                constraint: fk
-                                    .name
+                            return Err(Error::foreign_key_violation(
+                                other.name.clone(),
+                                fk.name
                                     .clone()
                                     .unwrap_or_else(|| format!("{}_fkey", other.name)),
-                            });
+                            ));
                         }
                     }
                 }

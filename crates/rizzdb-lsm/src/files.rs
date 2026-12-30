@@ -163,7 +163,7 @@ mod tests {
         let (vfs, ids) = files(2);
         let cache = RunFiles::new(vfs, 1, rizzdb_core::MemoryManager::unlimited());
         let e = cache.get(ids[0], 99).err().unwrap();
-        assert!(matches!(e, Error::StorageCorrupted { .. }), "{e:?}");
+        assert!(matches!(e, Error::StorageCorrupted(_)), "{e:?}");
         assert_eq!(cache.stats().open, 0);
         cache.get(ids[0], 100).unwrap();
         // A file in use survives its eviction until the reader drops it.

@@ -707,7 +707,7 @@ fn index_queries_under_concurrency() {
                             };
                             match result {
                                 Ok(()) => answered += 1,
-                                Err(rizzdb_core::Error::NotCovered { .. }) => not_covered += 1,
+                                Err(rizzdb_core::Error::NotCovered(_)) => not_covered += 1,
                                 Err(e) => panic!("{e:?}"),
                             }
                         }

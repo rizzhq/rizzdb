@@ -337,10 +337,7 @@ mod tests {
     impl crate::ctx::Resources for TestRes {
         fn check_cancel(&self) -> Result<()> {
             if self.cancelled.load(Ordering::Relaxed) {
-                return Err(crate::Error::QueryCancelled {
-                    kind: crate::CancelKind::UserRequest,
-                    reason: "cancelled in test".to_owned(),
-                });
+                return Err(crate::Error::cancelled(crate::CancelKind::UserRequest));
             }
             Ok(())
         }

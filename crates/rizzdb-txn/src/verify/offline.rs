@@ -469,37 +469,51 @@ fn finding_from_recovery_error(err: &Error) -> VerifyFinding {
             target: "manifest".to_owned(),
             detail: err.to_string(),
         },
-        Error::WalCorrupted { file, .. } => VerifyFinding {
+        Error::WalCorrupted(c) => VerifyFinding {
             kind: VerifyFindingKind::WalCorrupted,
-            target: if file.is_empty() {
+            target: if c.file.is_empty() {
                 "wal".to_owned()
             } else {
-                file.clone()
+                c.file.clone()
             },
             detail: err.to_string(),
         },
-        Error::CheckpointCorrupted { file, .. } | Error::StorageCorrupted { file, .. } => {
-            let kind = if file.starts_with("MANIFEST-") {
+        Error::CheckpointCorrupted(c) => {
+            let kind = if c.file.starts_with("MANIFEST-") {
                 VerifyFindingKind::ManifestCorrupted
-            } else if file.ends_with(".blb") {
+            } else if c.file.ends_with(".blb") {
                 VerifyFindingKind::BlobCorrupted
             } else {
                 VerifyFindingKind::FileCorrupted
             };
             VerifyFinding {
                 kind,
-                target: file.clone(),
+                target: c.file.clone(),
                 detail: err.to_string(),
             }
         }
-        Error::UnsupportedFormat { file, .. } => VerifyFinding {
+        Error::StorageCorrupted(c) => {
+            let kind = if c.file.starts_with("MANIFEST-") {
+                VerifyFindingKind::ManifestCorrupted
+            } else if c.file.ends_with(".blb") {
+                VerifyFindingKind::BlobCorrupted
+            } else {
+                VerifyFindingKind::FileCorrupted
+            };
+            VerifyFinding {
+                kind,
+                target: c.file.clone(),
+                detail: err.to_string(),
+            }
+        }
+        Error::UnsupportedFormat(u) => VerifyFinding {
             kind: VerifyFindingKind::FileCorrupted,
-            target: file.clone(),
+            target: u.file.clone(),
             detail: err.to_string(),
         },
-        Error::Io { file, .. } => VerifyFinding {
+        Error::Io(io) => VerifyFinding {
             kind: VerifyFindingKind::IoError,
-            target: file.clone(),
+            target: io.file.clone(),
             detail: err.to_string(),
         },
         other => VerifyFinding {
@@ -761,19 +775,19 @@ pub(super) fn verify_index_segment_on_vfs(
                 BitmapSegmentReader::open(vfs, seg, &expect, uncached)
                     .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
             }
-            (IndexKind::Bitmap { .. }, None) => Err(Error::CheckpointCorrupted {
-                file: name.clone(),
-                reason: format!(
+            (IndexKind::Bitmap { .. }, None) => Err(Error::checkpoint_corrupted(
+                name.clone(),
+                format!(
                     "manifest bitmap index {} references missing table {}",
                     def.id, def.table
                 ),
-            }),
-            (other, _) => Err(Error::CheckpointCorrupted {
-                file: name.clone(),
-                reason: format!(
+            )),
+            (other, _) => Err(Error::checkpoint_corrupted(
+                name.clone(),
+                format!(
                     "manifest segment family {family:?} disagrees with catalog index kind {other:?}"
                 ),
-            }),
+            )),
         },
         (IndexSegmentFamily::JsonBitmap, Some(def)) => match &def.kind {
             IndexKind::JsonBitmap { column } => {
@@ -786,12 +800,12 @@ pub(super) fn verify_index_segment_on_vfs(
                 JsonBitmapSegmentReader::open(vfs, seg, &expect, uncached)
                     .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
             }
-            other => Err(Error::CheckpointCorrupted {
-                file: name.clone(),
-                reason: format!(
+            other => Err(Error::checkpoint_corrupted(
+                name.clone(),
+                format!(
                     "manifest segment family {family:?} disagrees with catalog index kind {other:?}"
                 ),
-            }),
+            )),
         },
         (IndexSegmentFamily::Fulltext, Some(def)) => match &def.kind {
             IndexKind::Fulltext { columns } => {
@@ -804,12 +818,12 @@ pub(super) fn verify_index_segment_on_vfs(
                 FtsSegmentReader::open(vfs, seg, &expect, uncached)
                     .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
             }
-            other => Err(Error::CheckpointCorrupted {
-                file: name.clone(),
-                reason: format!(
+            other => Err(Error::checkpoint_corrupted(
+                name.clone(),
+                format!(
                     "manifest segment family {family:?} disagrees with catalog index kind {other:?}"
                 ),
-            }),
+            )),
         },
         (_, None) => verify_seg_envelope_only_on_vfs(vfs, seg, family, uncached.as_ref()),
     };
@@ -908,7 +922,7 @@ pub(super) fn verify_wal_on_vfs(
             VerifyErrorClass::Abort(abort) => return Err(abort),
             VerifyErrorClass::Io(err) => {
                 let target = match &err {
-                    Error::Io { file, .. } if !file.is_empty() => file.clone(),
+                    Error::Io(io) if !io.file.is_empty() => io.file.clone(),
                     _ => "wal".to_owned(),
                 };
                 report.findings.push(VerifyFinding {
@@ -919,7 +933,7 @@ pub(super) fn verify_wal_on_vfs(
             }
             VerifyErrorClass::Corruption(err) => {
                 let target = match &err {
-                    Error::WalCorrupted { file, .. } if !file.is_empty() => file.clone(),
+                    Error::WalCorrupted(c) if !c.file.is_empty() => c.file.clone(),
                     _ => "wal".to_owned(),
                 };
                 report.findings.push(VerifyFinding {

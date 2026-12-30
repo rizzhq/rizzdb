@@ -1354,11 +1354,11 @@ fn slow_parallel_read_many_speeds_up_batched_cold_lookups_and_propagates_errors(
             self.max_inflight.fetch_max(cur, Ordering::AcqRel);
             std::thread::sleep(DELAY);
             let res = if self.fail_reads.load(Ordering::Acquire) {
-                Err(Error::Io {
-                    op: "read_at",
-                    file: self.name.clone(),
-                    message: "injected read failure".to_owned(),
-                })
+                Err(Error::io(
+                    "read_at",
+                    self.name.clone(),
+                    "injected read failure".to_owned(),
+                ))
             } else {
                 self.inner.read_at(offset, len)
             };
@@ -1652,7 +1652,7 @@ fn slow_parallel_read_many_speeds_up_batched_cold_lookups_and_propagates_errors(
                 .get_many_by_pk_batch(t, &keys, &cols)
                 .unwrap_err();
             assert!(
-                matches!(err, Error::Io { op: "read_at", .. }),
+                matches!(&err, Error::Io(io) if io.op == "read_at"),
                 "{label}/{storage:?}: expected Error::Io, got {err:?}"
             );
         }

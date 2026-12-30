@@ -288,12 +288,12 @@ impl FtsSegmentWriter {
             }
         }
         if u64::from(total_docs) != expected_docs {
-            return Err(Error::CheckpointCorrupted {
-                file: "fts_segment_merge".to_owned(),
-                reason: format!(
+            return Err(Error::checkpoint_corrupted(
+                "fts_segment_merge".to_owned(),
+                format!(
                     "fts merged positions doc count {total_docs} != posting list df {expected_docs}"
                 ),
-            });
+            ));
         }
 
         // Pass 2: k-way merge unique surviving docs in strictly ascending doc_id order straight to

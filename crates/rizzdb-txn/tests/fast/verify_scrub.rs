@@ -2403,10 +2403,7 @@ fn verify_and_scrub_cancel_mid_file_for_wal_run_and_blob_row_and_column() {
         let run_err = handle
             .verify_all_blocks_cancellable(&|| {
                 if run_calls.fetch_add(1, Ordering::AcqRel) >= 2 {
-                    Err(Error::QueryCancelled {
-                        kind: rizzdb_core::CancelKind::UserRequest,
-                        reason: "test run cancel".to_owned(),
-                    })
+                    Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
                 } else {
                     Ok(())
                 }
@@ -2428,10 +2425,7 @@ fn verify_and_scrub_cancel_mid_file_for_wal_run_and_blob_row_and_column() {
         let blob_calls = AtomicUsize::new(0);
         let blob_err = verify_blob_file_full_cancellable(&sim, blob_ref, &|| {
             if blob_calls.fetch_add(1, Ordering::AcqRel) >= 2 {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "test blob cancel".to_owned(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             } else {
                 Ok(())
             }
@@ -2449,10 +2443,7 @@ fn verify_and_scrub_cancel_mid_file_for_wal_run_and_blob_row_and_column() {
         let wal_err =
             verify_wal_segments_cancellable(&sim, plan.manifest.min_replay_from(), false, &|| {
                 if wal_calls.fetch_add(1, Ordering::AcqRel) >= 2 {
-                    Err(Error::QueryCancelled {
-                        kind: rizzdb_core::CancelKind::UserRequest,
-                        reason: "test wal segments cancel".to_owned(),
-                    })
+                    Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
                 } else {
                     Ok(())
                 }
@@ -2468,10 +2459,7 @@ fn verify_and_scrub_cancel_mid_file_for_wal_run_and_blob_row_and_column() {
         let seg_calls = AtomicUsize::new(0);
         let seg_err = verify_wal_segment_file_cancellable(&sim, seg_name, true, &|| {
             if seg_calls.fetch_add(1, Ordering::AcqRel) >= 2 {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "test wal file cancel".to_owned(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             } else {
                 Ok(())
             }

@@ -123,7 +123,7 @@ impl<F: SegmentFamily> Default for RecoveredSegMap<F> {
 fn classify_segment_load_err(err: Error) -> Result<(DerivedRebuildKind, Error)> {
     match err {
         e @ (Error::MemoryBudgetExceeded { .. } | Error::QueryCancelled { .. }) => Err(e),
-        e @ Error::Io { .. } => Ok((DerivedRebuildKind::IoError, e)),
+        e @ Error::Io(_) => Ok((DerivedRebuildKind::IoError, e)),
         e => Ok((DerivedRebuildKind::Corrupted, e)),
     }
 }
@@ -931,15 +931,13 @@ fn finalize_loaded_seg<F: SegmentFamily>(
                 },
             });
         }
-        Err(Error::Io { .. } | Error::MemoryBudgetExceeded { .. })
-            if same_ts_spilled.is_empty() =>
-        {
+        Err(Error::Io(_) | Error::MemoryBudgetExceeded { .. }) if same_ts_spilled.is_empty() => {
             // Tight-disk / tight-memory fallback (`ADR-0107`): safe prefix spills have
             // `max_ts < active_min_ts`, so staging them keeps `seg.replay_from` strictly below
             // `seg.active`'s earliest commit while retaining `seg.active` in RAM for a later flush.
             stage_spilled_items::<F>(idx_id, def.table, safe_spilled, &mut seg, acc);
         }
-        Err(Error::Io { .. } | Error::MemoryBudgetExceeded { .. }) => {
+        Err(Error::Io(_) | Error::MemoryBudgetExceeded { .. }) => {
             // A chunked commit at `active_min_ts` spilled earlier chunks to disk but its tail hit
             // `ENOSPC` or tight-memory budget (`ADR-0107`). Never advance `replay_from` past a
             // partial chunked commit, and record the stale manifest `replay_from` so LSM GC
@@ -1023,17 +1021,17 @@ where
     }
     let Some(table_def) = table_defs.get(&def.table) else {
         cleanup_file_ids(vfs, &acc.staged_seg_files);
-        return Err(Error::CheckpointCorrupted {
-            file: format!("index {}", def.id),
-            reason: format!("index references missing table def {}", def.table),
-        });
+        return Err(Error::checkpoint_corrupted(
+            format!("index {}", def.id),
+            format!("index references missing table def {}", def.table),
+        ));
     };
     let Some((reader, lsm)) = table_lookup(def.table) else {
         cleanup_file_ids(vfs, &acc.staged_seg_files);
-        return Err(Error::CheckpointCorrupted {
-            file: format!("index {}", def.id),
-            reason: format!("index references missing table {}", def.table),
-        });
+        return Err(Error::checkpoint_corrupted(
+            format!("index {}", def.id),
+            format!("index references missing table {}", def.table),
+        ));
     };
     let Some(spec) = F::spec_from_def(def, table_def) else {
         return Ok(None);
@@ -1095,7 +1093,7 @@ where
                 stale_manifest_replay_from: None,
             }))
         }
-        Err(Error::Io { .. }) => {
+        Err(Error::Io(_)) => {
             // Tight-disk fallback (`ADR-0107`): register in `PendingRetry` so reopen succeeds
             // cleanly, reads return `NotCovered`, and background maintenance retries. If an older
             // `manifest.index_segments` entry still exists on disk, preserve its `replay_from` so
@@ -1272,7 +1270,7 @@ fn try_spill_recovered_seg<F: SegmentFamily>(
         Ok(r) => r,
         Err(e) => {
             remove_seg_file(vfs, fid);
-            if matches!(e, Error::Io { .. } | Error::MemoryBudgetExceeded { .. }) {
+            if matches!(e, Error::Io(_) | Error::MemoryBudgetExceeded { .. }) {
                 return Ok(false);
             }
             return Err(e);
@@ -1298,7 +1296,7 @@ fn try_spill_recovered_seg<F: SegmentFamily>(
         }
         Err(e) => {
             remove_seg_file(vfs, fid);
-            if matches!(e, Error::Io { .. } | Error::MemoryBudgetExceeded { .. }) {
+            if matches!(e, Error::Io(_) | Error::MemoryBudgetExceeded { .. }) {
                 return Ok(false);
             }
             Err(e)
@@ -1333,9 +1331,11 @@ fn fetch_projected_rows(
                 None,
             )?
             .into_batch()
-            .ok_or_else(|| Error::CheckpointCorrupted {
-                file: format!("table {table_id}"),
-                reason: "projected multi_get did not return column batch".to_owned(),
+            .ok_or_else(|| {
+                Error::checkpoint_corrupted(
+                    format!("table {table_id}"),
+                    "projected multi_get did not return column batch".to_owned(),
+                )
             })?;
         let mut chunk_bytes = 0u64;
         let mut rows_out = Vec::with_capacity(batch.row_ids.len());

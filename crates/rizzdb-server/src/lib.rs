@@ -1156,11 +1156,7 @@ pub(crate) fn handle_metrics_http(
 }
 
 pub(crate) fn io_err(op: &'static str, err: io::Error) -> Error {
-    Error::Io {
-        op,
-        file: String::new(),
-        message: err.to_string(),
-    }
+    Error::io(op, String::new(), err.to_string())
 }
 
 /// Deterministic in-memory `pgwire` fuzz harness driving startup/SSL/Cancel framing,

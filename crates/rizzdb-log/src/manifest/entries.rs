@@ -546,12 +546,13 @@ fn check_tree(
         });
     }
     for (l, level) in tree.levels.iter().enumerate() {
+        let level_u8 = u8::try_from(l).expect("l < MAX_LSM_LEVELS fits u8");
         for run in level {
             if run.min_key > run.max_key {
                 return Err(E::LsmTreeRule {
                     table,
                     tree: kind,
-                    level: Some(l),
+                    level: Some(level_u8),
                     run_id: Some(run.file.id),
                     reason: "min_key above max_key",
                 });
@@ -560,7 +561,7 @@ fn check_tree(
                 return Err(E::LsmTreeRule {
                     table,
                     tree: kind,
-                    level: Some(l),
+                    level: Some(level_u8),
                     run_id: Some(run.file.id),
                     reason: "min_ts above max_ts",
                 });
@@ -569,7 +570,7 @@ fn check_tree(
                 return Err(E::LsmTreeRule {
                     table,
                     tree: kind,
-                    level: Some(l),
+                    level: Some(level_u8),
                     run_id: Some(run.file.id),
                     reason: "max_ts above replay_from",
                 });
@@ -590,7 +591,7 @@ fn check_tree(
                 return Err(E::LsmTreeRule {
                     table,
                     tree: kind,
-                    level: Some(l),
+                    level: Some(level_u8),
                     run_id: None,
                     reason: "runs not sorted by key or overlapping (max_key ≥ next min_key)",
                 });

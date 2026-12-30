@@ -504,12 +504,7 @@ fn bulk_load_external_key_spill_merge_and_duplicate_detection() {
                 dup_tid,
                 None,
                 Some(256 * 1024),
-                Some(&|| {
-                    Err(Error::QueryCancelled {
-                        kind: rizzdb_core::CancelKind::UserRequest,
-                        reason: "test cancel".to_owned(),
-                    })
-                }),
+                Some(&|| Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))),
                 (0..60_i64).map(|i| {
                     Ok(Row::new(vec![
                         Value::text(&format!("c_{i:04}_{pad}")),

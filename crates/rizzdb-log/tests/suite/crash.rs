@@ -371,7 +371,7 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
 /// A failure during a halted run must be the halt (an I/O error), nothing else.
 fn assert_halt(vfs: &SimVfs, e: &Error) {
     assert!(
-        vfs.halted() && matches!(e, Error::Io { .. }),
+        vfs.halted() && matches!(e, Error::Io(_)),
         "failed without a halt: {e:?}"
     );
 }
@@ -448,7 +448,7 @@ fn run_fault_seed(seed: u64) {
         if fault_at == 0 {
             assert_eq!(result, Ok(()), "nothing to checkpoint: no-op");
         } else {
-            assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+            assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
         }
         // The database stays usable after a failed checkpoint.
         if next < w.records.len() {

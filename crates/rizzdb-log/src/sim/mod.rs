@@ -972,11 +972,7 @@ impl SimVfs {
             held.halt_after = Some(held.ops - 1);
         }
         if held.halt_after.is_some_and(|h| held.ops > h) {
-            return Err(Error::Io {
-                op,
-                file: file.to_owned(),
-                message: "halted".to_owned(),
-            });
+            return Err(Error::io(op, file.to_owned(), "halted".to_owned()));
         }
         Ok(())
     }
@@ -985,11 +981,11 @@ impl SimVfs {
         if let Some(limit) = inner.extra.max_open_handles {
             let open: usize = inner.handles.values().sum();
             if open >= limit {
-                return Err(Error::Io {
+                return Err(Error::io(
                     op,
-                    file: file.to_owned(),
-                    message: format!("too many open files (EMFILE: {open}/{limit})"),
-                });
+                    file.to_owned(),
+                    format!("too many open files (EMFILE: {open}/{limit})"),
+                ));
             }
         }
         Ok(())
@@ -1005,11 +1001,11 @@ impl SimVfs {
                 Self::current_total_bytes(inner).saturating_add(add_bytes) > limit
             })
         {
-            return Err(Error::Io {
+            return Err(Error::io(
                 op,
-                file: file.to_owned(),
-                message: "no space left on device (ENOSPC)".to_owned(),
-            });
+                file.to_owned(),
+                "no space left on device (ENOSPC)".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -1024,11 +1020,7 @@ impl SimVfs {
     ) -> Result<()> {
         let matched = matcher.is_some_and(|m| match_names.iter().any(|n| m.matches(n)));
         if matched || (p > 0.0 && rng.random_bool(p)) {
-            return Err(Error::Io {
-                op,
-                file: file.to_owned(),
-                message: "injected".to_owned(),
-            });
+            return Err(Error::io(op, file.to_owned(), "injected".to_owned()));
         }
         Ok(())
     }
@@ -1142,11 +1134,7 @@ impl SimVfs {
         );
         Self::check_fault(&mut inner.rng, p, matcher.as_ref(), &[name], "create", name)?;
         if inner.current.contains_key(name) {
-            return Err(Error::Io {
-                op: "create",
-                file: name.to_owned(),
-                message: "exists".to_owned(),
-            });
+            return Err(Error::io("create", name.to_owned(), "exists".to_owned()));
         }
         let id = inner.next_id;
         inner.next_id += 1;
@@ -1179,11 +1167,8 @@ impl Vfs for SimVfs {
     }
 
     fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
-        let len_usize = usize::try_from(len).map_err(|_| Error::Io {
-            op: "preallocate",
-            file: name.to_owned(),
-            message: "preallocation size overflows usize".to_owned(),
-        })?;
+        let len_usize = usize::try_from(len)
+            .map_err(|_| Error::io("preallocate", name, "preallocation size overflows usize"))?;
         Self::check_space(&self.state(), "preallocate", name, len_usize)?;
         let mut file = self.create_sim_file(name, Some(0))?;
         let mut inner = self.state();
@@ -1211,11 +1196,10 @@ impl Vfs for SimVfs {
         Self::check_fd_limit(&inner, "open", name)?;
         let (p, matcher) = (inner.extra.fail_opens, inner.extra.fail_open_match.clone());
         Self::check_fault(&mut inner.rng, p, matcher.as_ref(), &[name], "open", name)?;
-        let id = *inner.current.get(name).ok_or_else(|| Error::Io {
-            op: "open",
-            file: name.to_owned(),
-            message: "not found".to_owned(),
-        })?;
+        let id = *inner
+            .current
+            .get(name)
+            .ok_or_else(|| Error::io("open", name, "not found"))?;
         *inner.handles.entry(id).or_default() += 1;
         Ok(Box::new(SimFile {
             vfs: self.clone(),
@@ -1237,11 +1221,10 @@ impl Vfs for SimVfs {
             "open_read",
             name,
         )?;
-        let id = *inner.current.get(name).ok_or_else(|| Error::Io {
-            op: "open_read",
-            file: name.to_owned(),
-            message: "not found".to_owned(),
-        })?;
+        let id = *inner
+            .current
+            .get(name)
+            .ok_or_else(|| Error::io("open_read", name, "not found"))?;
         *inner.handles.entry(id).or_default() += 1;
         Ok(Box::new(SimFile {
             vfs: self.clone(),
@@ -1271,11 +1254,10 @@ impl Vfs for SimVfs {
             "rename",
             from,
         )?;
-        let id = inner.current.remove(from).ok_or_else(|| Error::Io {
-            op: "rename",
-            file: from.to_owned(),
-            message: "not found".to_owned(),
-        })?;
+        let id = inner
+            .current
+            .remove(from)
+            .ok_or_else(|| Error::io("rename", from, "not found"))?;
         if let Some(obj) = inner.files.get_mut(&id) {
             obj.name = to.to_owned();
         }
@@ -1295,11 +1277,7 @@ impl Vfs for SimVfs {
         let mut inner = self.state();
         Self::begin(&mut inner, "remove", name)?;
         let Some(id) = inner.current.remove(name) else {
-            return Err(Error::Io {
-                op: "remove",
-                file: name.to_owned(),
-                message: "not found".to_owned(),
-            });
+            return Err(Error::io("remove", name.to_owned(), "not found".to_owned()));
         };
         inner.pending.push(DirOp::Remove {
             name: name.to_owned(),
@@ -1314,19 +1292,15 @@ impl Vfs for SimVfs {
         let p_survived = inner.extra.fail_syncs_survived;
         if p_survived > 0.0 && inner.rng.random_bool(p_survived) {
             inner.apply_pending();
-            return Err(Error::Io {
-                op: "sync_dir",
-                file: String::new(),
-                message: "injected (data survived)".to_owned(),
-            });
+            return Err(Error::io(
+                "sync_dir",
+                String::new(),
+                "injected (data survived)".to_owned(),
+            ));
         }
         let p = inner.fail_syncs;
         if p > 0.0 && inner.rng.random_bool(p) {
-            return Err(Error::Io {
-                op: "sync_dir",
-                file: String::new(),
-                message: "injected".to_owned(),
-            });
+            return Err(Error::io("sync_dir", String::new(), "injected".to_owned()));
         }
         inner.apply_pending();
         Ok(())
@@ -1371,20 +1345,19 @@ impl Vfs for SimVfs {
         let durable = {
             let mut inner = self.state();
             Self::begin(&mut inner, "export", name)?;
-            let id = *inner.current.get(name).ok_or_else(|| Error::Io {
-                op: "export",
-                file: name.to_owned(),
-                message: "not found".to_owned(),
-            })?;
+            let id = *inner
+                .current
+                .get(name)
+                .ok_or_else(|| Error::io("export", name, "not found"))?;
             inner.files[&id].durable.clone()
         };
         let want = usize::try_from(len).unwrap_or(usize::MAX);
         if durable.len() < want {
-            return Err(Error::Io {
-                op: "export",
-                file: name.to_owned(),
-                message: format!("{} durable bytes, {len} to export", durable.len()),
-            });
+            return Err(Error::io(
+                "export",
+                name.to_owned(),
+                format!("{} durable bytes, {len} to export", durable.len()),
+            ));
         }
         let mut out = dest.create(to)?;
         let mut at = 0;
@@ -1484,11 +1457,7 @@ impl VfsFile for SimFile {
         match written {
             Some(n) => {
                 file.write(&mut self.write_pos, &data[..n]);
-                Err(Error::Io {
-                    op: "append",
-                    file: name,
-                    message: "injected".to_owned(),
-                })
+                Err(Error::io("append", name, "injected".to_owned()))
             }
             None => {
                 file.write(&mut self.write_pos, data);
@@ -1616,11 +1585,7 @@ fn sync_file(vfs: &SimVfs, id: FileId, op: &'static str) -> Result<()> {
         }
         // The lost bytes now count as "durable" zeros for later syncs.
         file.durable = file.persistable();
-        return Err(Error::Io {
-            op,
-            file: name,
-            message: "injected".to_owned(),
-        });
+        return Err(Error::io(op, name, "injected".to_owned()));
     }
     let overwritten = file.dirty_from.take().is_some();
     if file.lost.is_empty() && !overwritten && file.durable.len() <= file.current.len() {
@@ -1636,11 +1601,7 @@ fn sync_file(vfs: &SimVfs, id: FileId, op: &'static str) -> Result<()> {
     let len = file.current.len();
     inner.holds.len = len;
     if fail_survived {
-        return Err(Error::Io {
-            op,
-            file: name,
-            message: "injected (data survived)".to_owned(),
-        });
+        return Err(Error::io(op, name, "injected (data survived)".to_owned()));
     }
     Ok(())
 }
@@ -2057,7 +2018,7 @@ mod tests {
         vfs.halt_after(1);
         f.append(b"ok").unwrap();
         assert!(vfs.halted());
-        assert!(matches!(f.sync(), Err(Error::Io { message, .. }) if message == "halted"));
+        assert!(matches!(f.sync(), Err(Error::Io(io)) if io.message == "halted"));
         assert!(vfs.list().is_err());
         assert_eq!(vfs.ops(), 4);
     }
@@ -2162,12 +2123,7 @@ mod tests {
         f.append(b"lost").unwrap();
         vfs.fail_syncs(1.0);
         assert!(matches!(
-            f.sync_data(),
-            Err(Error::Io {
-                op: "sync_data",
-                ..
-            })
-        ));
+            f.sync_data(), Err(Error::Io(io)) if io.op == "sync_data"));
         vfs.clear_faults();
         f.append(b"kept").unwrap();
         f.sync_data().unwrap();
@@ -2178,7 +2134,7 @@ mod tests {
         assert!(f.sync_data().is_err());
         vfs.clear_faults();
         vfs.halt_after(0);
-        assert!(matches!(f.sync_data(), Err(Error::Io { message, .. }) if message == "halted"));
+        assert!(matches!(f.sync_data(), Err(Error::Io(io)) if io.message == "halted"));
     }
 
     #[test]
@@ -2263,7 +2219,7 @@ mod tests {
         spare.append(b"more").unwrap();
         let err = syncer.sync_data().unwrap_err();
         assert!(
-            matches!(err, Error::Io { file, .. } if file == "wal-00000000000000000002.wal"),
+            matches!(err, Error::Io(io) if io.file == "wal-00000000000000000002.wal"),
             "expected post-rename WAL filename in sync error"
         );
         vfs.clear_faults();
@@ -2369,7 +2325,7 @@ mod tests {
         vfs.fail_syncs_survived_matching("MANIFEST-");
         f.append(b"-survived-frame").unwrap();
         let err = f.sync_data().unwrap_err();
-        assert!(matches!(err, Error::Io { .. }));
+        assert!(matches!(err, Error::Io(_)));
         drop(f);
 
         let crashed = vfs.crash(1);

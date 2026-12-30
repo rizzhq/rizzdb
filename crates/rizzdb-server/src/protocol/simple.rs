@@ -55,7 +55,7 @@ pub(super) fn copy_desync_response(state: &SessionState, cause: &Error) -> (&'st
             crate::CancelReason::MemoryPressure.message().to_owned(),
         );
     }
-    let code = if matches!(cause, Error::Io { .. }) && state.cancel_slot.is_set() {
+    let code = if matches!(cause, Error::Io(_)) && state.cancel_slot.is_set() {
         state.cancel_slot.reason().sqlstate()
     } else {
         aborted_sqlstate(state, cause)
@@ -130,13 +130,7 @@ pub(super) fn handle_simple_query(
                 }
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
             }
-            if matches!(
-                err,
-                Error::Io {
-                    op: "copy_read",
-                    ..
-                }
-            ) {
+            if matches!(&err, Error::Io(io) if io.op == "copy_read") {
                 let code = aborted_sqlstate(state, &err);
                 let msg = format_session_error(state, &err);
                 let _ = write_fatal(stream, code, &msg);
@@ -548,19 +542,13 @@ pub(super) fn check_frame_cancel_or_timeout(
     row_idx: usize,
 ) -> Result<()> {
     if cancel_flag.load(Ordering::Acquire) {
-        return Err(Error::QueryCancelled {
-            kind: rizzdb_core::CancelKind::UserRequest,
-            reason: "canceling statement due to user request".to_owned(),
-        });
+        return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
     }
     if row_idx & 63 == 0
         && let Some(dl) = deadline
         && crate::clock::now() >= dl
     {
-        return Err(Error::QueryCancelled {
-            kind: rizzdb_core::CancelKind::StatementTimeout,
-            reason: "canceling statement due to statement timeout".to_owned(),
-        });
+        return Err(Error::cancelled(rizzdb_core::CancelKind::StatementTimeout));
     }
     Ok(())
 }

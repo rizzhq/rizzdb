@@ -25,13 +25,13 @@ use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64};
 
 /// A manifest component that does not match the catalog's storage of its table.
 pub(crate) fn component_mismatch(def: &TableDef, kind: &str) -> Error {
-    Error::CheckpointCorrupted {
-        file: "manifest".to_owned(),
-        reason: format!(
+    Error::checkpoint_corrupted(
+        "manifest".to_owned(),
+        format!(
             "table {} of storage {:?} has {kind} component",
             def.name, def.storage
         ),
-    }
+    )
 }
 
 /// `Unsupported` for an LSM table (row- or column-primary) opened or created under

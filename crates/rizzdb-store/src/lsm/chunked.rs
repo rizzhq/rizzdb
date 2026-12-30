@@ -56,11 +56,7 @@ fn index_spill_frame_crc(len: u32, payload: &[u8]) -> u32 {
 }
 
 fn spill_corrupt(file: &str, offset: u64, reason: impl std::fmt::Display) -> Error {
-    Error::StorageCorrupted {
-        file: file.to_owned(),
-        offset,
-        reason: reason.to_string(),
-    }
+    Error::storage_corrupted(file.to_owned(), offset, reason.to_string())
 }
 
 /// Poison-on-error writer for a temporary `RZSPLI\0\x01` index spill file (`ADR-0053`).
@@ -89,11 +85,11 @@ impl IndexSpillWriter {
 
     fn write_block(&mut self, bytes: &[u8]) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Io {
-                op: "write",
-                file: self.name.clone(),
-                message: "index spill writer poisoned after an earlier write error".into(),
-            });
+            return Err(Error::io(
+                "write",
+                self.name.clone(),
+                "index spill writer poisoned after an earlier write error",
+            ));
         }
         let len = u32::try_from(bytes.len()).expect("index spill block fits u32");
         let crc = index_spill_frame_crc(len, bytes);
@@ -114,11 +110,11 @@ impl IndexSpillWriter {
 
     fn finish(self) -> Result<IndexSpillFile> {
         if self.poisoned {
-            return Err(Error::Io {
-                op: "write",
-                file: self.name,
-                message: "index spill writer poisoned after an earlier write error".into(),
-            });
+            return Err(Error::io(
+                "write",
+                self.name,
+                "index spill writer poisoned after an earlier write error",
+            ));
         }
         Ok(IndexSpillFile {
             file: self.name,
@@ -1074,7 +1070,7 @@ mod index_spill_tests {
         rewrite(&bad_magic);
         let err = IndexSpillCursor::open(&vfs, &spill).err().unwrap();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("magic")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("magic")),
             "expected magic error, got {err:?}"
         );
 
@@ -1091,7 +1087,7 @@ mod index_spill_tests {
         let mut cur_len = IndexSpillCursor::open(&vfs, &spill).unwrap();
         let err = cur_len.next_item().unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains("CRC-32C")),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("CRC-32C")),
             "expected CRC-32C error on length tamper, got {err:?}"
         );
 
@@ -1102,9 +1098,9 @@ mod index_spill_tests {
         assert!(w.write_block(b"block1").is_err());
         vfs.clear_faults();
         let err = w.write_block(b"block2").unwrap_err();
-        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+        assert!(matches!(err, Error::Io(ref io) if io.message.contains("poisoned")));
         let err = w.finish().err().unwrap();
-        assert!(matches!(err, Error::Io { ref message, .. } if message.contains("poisoned")));
+        assert!(matches!(err, Error::Io(ref io) if io.message.contains("poisoned")));
         let _ = vfs.remove(&poison_name);
     }
 }

@@ -207,20 +207,20 @@ impl LsmAuthority {
             return Ok(None);
         };
         if last_key.len() < 8 {
-            return Err(Error::StorageCorrupted {
-                file: format!("table {}", self.def.id),
-                offset: 0,
-                reason: format!("index {} entry shorter than 8-byte row suffix", index.get()),
-            });
+            return Err(Error::storage_corrupted(
+                format!("table {}", self.def.id),
+                0,
+                format!("index {} entry shorter than 8-byte row suffix", index.get()),
+            ));
         }
         if self.def.primary_key_index == Some(index) {
             let pk = Key::from_bytes(&last_key[..last_key.len() - 8]);
             if pk.decode(&self.def).is_none() {
-                return Err(Error::StorageCorrupted {
-                    file: format!("table {}", self.def.id),
-                    offset: 0,
-                    reason: "an undecodable primary key in the primary-key index".to_owned(),
-                });
+                return Err(Error::storage_corrupted(
+                    format!("table {}", self.def.id),
+                    0,
+                    "an undecodable primary key in the primary-key index".to_owned(),
+                ));
             }
         }
         Ok(Some(Key::from_bytes(&last_key)))
@@ -698,14 +698,14 @@ impl LsmAuthority {
                 horizon,
             };
         }
-        Error::StorageCorrupted {
-            file: format!("table {}", self.def.name),
-            offset: 0,
-            reason: format!(
+        Error::storage_corrupted(
+            format!("table {}", self.def.name),
+            0,
+            format!(
                 "key {} names row {seq}, which has no row at {ts}",
                 key.display(&self.def)
             ),
-        }
+        )
     }
 
     pub(super) fn missing_row_seq(&self, ts: Timestamp, seq: u64) -> Error {
@@ -716,10 +716,10 @@ impl LsmAuthority {
                 horizon,
             };
         }
-        Error::StorageCorrupted {
-            file: format!("table {}", self.def.name),
-            offset: 0,
-            reason: format!("index tree names row {seq}, which has no row at {ts}"),
-        }
+        Error::storage_corrupted(
+            format!("table {}", self.def.name),
+            0,
+            format!("index tree names row {seq}, which has no row at {ts}"),
+        )
     }
 }

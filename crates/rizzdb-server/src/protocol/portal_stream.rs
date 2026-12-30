@@ -62,10 +62,10 @@ impl PortalChannel {
             guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         if guard.closed {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "portal closed".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                rizzdb_core::CancelKind::UserRequest,
+                "portal closed",
+            ));
         }
         guard.item = Some(item);
         guard.demand = false;
@@ -75,10 +75,10 @@ impl PortalChannel {
             guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         if guard.closed {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "portal closed".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                rizzdb_core::CancelKind::UserRequest,
+                "portal closed",
+            ));
         }
         Ok(())
     }
@@ -128,19 +128,13 @@ impl PortalChannel {
                 portal_slot.flag().store(true, Ordering::Release);
                 guard.closed = true;
                 self.cvar.notify_all();
-                return Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::Shutdown,
-                    reason: "terminating connection due to server shutdown".to_owned(),
-                });
+                return Err(Error::cancelled(rizzdb_core::CancelKind::Shutdown));
             }
             if conn_cancel.load(Ordering::Acquire) {
                 portal_slot.flag().store(true, Ordering::Release);
                 guard.closed = true;
                 self.cvar.notify_all();
-                return Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "canceling statement due to user request".to_owned(),
-                });
+                return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
             }
             let wait_for = if let Some(dl) = deadline {
                 let now = crate::clock::now();
@@ -148,10 +142,7 @@ impl PortalChannel {
                     portal_slot.flag().store(true, Ordering::Release);
                     guard.closed = true;
                     self.cvar.notify_all();
-                    return Err(Error::QueryCancelled {
-                        kind: rizzdb_core::CancelKind::StatementTimeout,
-                        reason: "canceling statement due to statement timeout".to_owned(),
-                    });
+                    return Err(Error::cancelled(rizzdb_core::CancelKind::StatementTimeout));
                 }
                 (dl - now).min(Duration::from_millis(20))
             } else {
@@ -286,11 +277,11 @@ impl StreamingPortal {
             match outcome {
                 Ok(Ok(_)) => ch_bg.finish(ProducerItem::Done),
                 Ok(Err(err)) => ch_bg.finish(ProducerItem::Err(err)),
-                Err(_) => ch_bg.finish(ProducerItem::Err(Error::Io {
-                    op: "portal_worker",
-                    file: String::new(),
-                    message: "streaming portal worker panicked".to_owned(),
-                })),
+                Err(_) => ch_bg.finish(ProducerItem::Err(Error::io(
+                    "portal_worker",
+                    String::new(),
+                    "streaming portal worker panicked".to_owned(),
+                ))),
             }
         }) {
             Ok(j) => j,

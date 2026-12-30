@@ -696,10 +696,7 @@ mod tests {
         let res = pat_internal.matches_with_cancel(&hay_with_bc, &mut || {
             calls += 1;
             if calls >= 2 {
-                return Err(Error::QueryCancelled {
-                    kind: crate::CancelKind::UserRequest,
-                    reason: "test".to_owned(),
-                });
+                return Err(Error::cancelled(crate::CancelKind::UserRequest));
             }
             Ok(())
         });

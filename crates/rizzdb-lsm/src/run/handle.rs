@@ -409,11 +409,8 @@ impl RunHandle {
     ) -> Result<Self> {
         let name = file_name(run.file.id, FileKind::Run);
         let file = vfs.open_read(&name)?;
-        let corrupt = |offset: u64, reason: String| Error::StorageCorrupted {
-            file: name.clone(),
-            offset,
-            reason,
-        };
+        let corrupt =
+            |offset: u64, reason: String| Error::storage_corrupted(name.clone(), offset, reason);
         let len = file.len()?;
         if len != run.file.len {
             return Err(corrupt(
@@ -854,11 +851,7 @@ impl RunHandle {
     }
 
     pub(super) fn corrupt_at(&self, offset: u64, reason: impl std::fmt::Display) -> Error {
-        Error::StorageCorrupted {
-            file: self.name.clone(),
-            offset,
-            reason: reason.to_string(),
-        }
+        Error::storage_corrupted(self.name.clone(), offset, reason.to_string())
     }
 
     pub(super) fn decode_err_at(&self, offset: u64, err: rizzdb_core::DecodeError) -> Error {
@@ -1340,11 +1333,8 @@ fn decode_group_dir(
     props: &RunProps,
     index: &Index,
 ) -> Result<GroupDir> {
-    let corrupt = |offset: u64, reason: String| Error::StorageCorrupted {
-        file: name.to_owned(),
-        offset,
-        reason,
-    };
+    let corrupt =
+        |offset: u64, reason: String| Error::storage_corrupted(name.to_owned(), offset, reason);
     let cap = index.count.min(1 << 16);
     let mut last_seqs = Vec::with_capacity(cap);
     let mut lens = Vec::with_capacity(cap);

@@ -385,11 +385,7 @@ impl FaultVfs {
 }
 
 fn injected(op: &'static str, file: &str) -> rizzdb_core::Error {
-    rizzdb_core::Error::Io {
-        op,
-        file: file.to_owned(),
-        message: "injected".to_owned(),
-    }
+    rizzdb_core::Error::io(op, file.to_owned(), "injected".to_owned())
 }
 
 impl Vfs for FaultVfs {

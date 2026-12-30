@@ -1950,7 +1950,7 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
         let db = Database::open_with(dir.path(), cfg).unwrap();
         let err = db.fts_search("idx_items_fts", "laptop", 10).unwrap_err();
         assert!(
-            matches!(err, rizzdb::Error::StorageCorrupted { .. }),
+            matches!(err, rizzdb::Error::StorageCorrupted(_)),
             "corrupted dict block must return StorageCorrupted, got {err:?}"
         );
         db.close().unwrap();

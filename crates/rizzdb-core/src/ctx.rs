@@ -579,10 +579,10 @@ impl OnIndexCancelResources {
 impl Resources for OnIndexCancelResources {
     fn check_cancel(&self) -> Result<()> {
         if self.cancel.step() {
-            return Err(Error::QueryCancelled {
-                kind: crate::CancelKind::UserRequest,
-                reason: "on-index cancel failpoint".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                crate::CancelKind::UserRequest,
+                "on-index cancel failpoint",
+            ));
         }
         if let Some(inner) = &self.inner {
             inner.check_cancel()?;

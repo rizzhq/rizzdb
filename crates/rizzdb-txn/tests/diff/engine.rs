@@ -958,7 +958,7 @@ fn bit_rot_in_the_final_synced_group_is_reported_at_open() {
     damage(&vfs);
     assert!(matches!(
         Engine::open(Arc::new(vfs), config()),
-        Err(Error::WalCorrupted { .. })
+        Err(Error::WalCorrupted(_))
     ));
 }
 

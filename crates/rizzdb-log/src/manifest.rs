@@ -32,7 +32,7 @@ mod wire;
 pub use component_edit::*;
 pub use entries::*;
 pub use error::{
-    EditDecodeError, ManifestDecodeError, ManifestError, ManifestOpFailure,
+    EditDecodeError, EditDecodeErrorKind, ManifestDecodeError, ManifestError, ManifestOpFailure,
     UnsupportedManifestReason,
 };
 use wire::*;
@@ -234,20 +234,20 @@ impl ManifestV2 {
                 if check_crc(data).is_none() {
                     return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
                 }
-                return ManifestDecode::Unsupported(Error::UnsupportedFormat {
-                    file: name.to_owned(),
-                    kind: FormatKind::Manifest,
-                    found: 0,
-                    expected: u32::from(MANIFEST_V10_MAGIC[7]),
-                });
+                return ManifestDecode::Unsupported(Error::unsupported_format(
+                    name.to_owned(),
+                    FormatKind::Manifest,
+                    0,
+                    u32::from(MANIFEST_V10_MAGIC[7]),
+                ));
             }
             ManifestHeaderClass::UnsupportedFormat(found) => {
-                return ManifestDecode::Unsupported(Error::UnsupportedFormat {
-                    file: name.to_owned(),
-                    kind: FormatKind::Manifest,
-                    found: u32::from(found),
-                    expected: u32::from(MANIFEST_V10_MAGIC[7]),
-                });
+                return ManifestDecode::Unsupported(Error::unsupported_format(
+                    name.to_owned(),
+                    FormatKind::Manifest,
+                    u32::from(found),
+                    u32::from(MANIFEST_V10_MAGIC[7]),
+                ));
             }
             ManifestHeaderClass::CurrentV10 => {}
         }

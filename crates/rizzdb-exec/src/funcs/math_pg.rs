@@ -66,7 +66,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 };
                 if x < 0.0 {
                     return Err(Error::InvalidArgumentForPower {
-                        message: "cannot take square root of a negative number".to_owned(),
+                        kind: rizzdb_core::PowerErrorKind::NegativeSqrt,
                     });
                 }
                 Ok(Value::float(x.sqrt()))
@@ -83,15 +83,13 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 };
                 if base == 0.0 && exp < 0.0 {
                     return Err(Error::InvalidArgumentForPower {
-                        message: "zero raised to a negative power is undefined".to_owned(),
+                        kind: rizzdb_core::PowerErrorKind::ZeroToNegativePower,
                     });
                 }
                 if base < 0.0 && exp.is_finite() && exp.fract() != 0.0 {
                     return Err(Error::InvalidArgumentForPower {
-                    message:
-                        "a negative number raised to a non-integer power yields a complex result"
-                            .to_owned(),
-                });
+                        kind: rizzdb_core::PowerErrorKind::NegativeToNonIntegerPower,
+                    });
                 }
                 let out = base.powf(exp);
                 if base.is_finite() && exp.is_finite() && !out.is_finite() {
@@ -120,9 +118,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 };
                 if x <= 0.0 {
-                    return Err(Error::InvalidArgumentForLogarithm {
-                        message: "cannot take logarithm of zero or a negative number".to_owned(),
-                    });
+                    return Err(Error::InvalidArgumentForLogarithm);
                 }
                 Ok(Value::float(x.ln()))
             }

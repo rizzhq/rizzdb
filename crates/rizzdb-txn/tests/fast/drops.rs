@@ -63,7 +63,7 @@ fn all() -> KeyRange {
 }
 
 fn not_covered<T: std::fmt::Debug>(r: rizzdb_core::Result<T>) -> bool {
-    matches!(r, Err(Error::NotCovered { .. }))
+    matches!(r, Err(Error::NotCovered(_)))
 }
 
 fn load(e: &Engine, t: TableId, n: i64) {
@@ -364,7 +364,7 @@ fn dropping_table_is_atomic_and_reclaims_memory_and_runs() {
             assert!(not_covered(newer.index_entries(ord, &all(), None)));
             assert!(matches!(
                 newer.index_lookup(bmp, &Value::Int64(1)),
-                Err(Error::UnknownTable { .. } | Error::NotCovered { .. })
+                Err(Error::UnknownTable { .. } | Error::NotCovered(_))
             ));
             drop(newer);
 

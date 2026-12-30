@@ -3451,7 +3451,7 @@ fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
         )
         .unwrap_err();
     assert!(
-        matches!(err, rizzdb_core::Error::CheckViolation { .. }),
+        matches!(err, rizzdb_core::Error::CheckViolation(_)),
         "{err:?}"
     );
     assert_eq!(
@@ -3474,7 +3474,7 @@ fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
         )
         .unwrap_err();
     assert!(
-        matches!(err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+        matches!(err, rizzdb_core::Error::ForeignKeyViolation(_)),
         "{err:?}"
     );
     assert_eq!(
@@ -3498,7 +3498,7 @@ fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
         )
         .unwrap_err();
     assert!(
-        matches!(err, rizzdb_core::Error::CheckViolation { .. }),
+        matches!(err, rizzdb_core::Error::CheckViolation(_)),
         "{err:?}"
     );
     assert_eq!(
@@ -3530,7 +3530,7 @@ fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
         )
         .unwrap_err();
     assert!(
-        matches!(err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+        matches!(err, rizzdb_core::Error::ForeignKeyViolation(_)),
         "{err:?}"
     );
     let rep = db

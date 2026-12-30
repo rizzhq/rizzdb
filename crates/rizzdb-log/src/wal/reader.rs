@@ -142,11 +142,11 @@ pub fn verify_wal_segments_cancellable(
     }
     if require_clean_tail && reader.torn_tail() {
         let file = reader.last_segment_name().unwrap_or("wal").to_owned();
-        return Err(Error::WalCorrupted {
+        return Err(Error::wal_corrupted(
             file,
-            offset: 0,
-            reason: "WAL segment ended with a torn tail".to_owned(),
-        });
+            0,
+            "WAL segment ended with a torn tail".to_owned(),
+        ));
     }
     // Also verify header & length of any segment after `after` that contained zero post-`after`
     // records (e.g. a freshly sealed empty tail segment).
@@ -184,11 +184,11 @@ pub fn verify_wal_segment_file_cancellable(
 ) -> Result<u64> {
     check_cancel()?;
     let Some(name_ts) = parse_segment_name(name) else {
-        return Err(Error::WalCorrupted {
-            file: name.to_owned(),
-            offset: 0,
-            reason: "invalid WAL segment filename".to_owned(),
-        });
+        return Err(Error::wal_corrupted(
+            name.to_owned(),
+            0,
+            "invalid WAL segment filename".to_owned(),
+        ));
     };
     let rf = vfs.open_read(name)?;
     let mut win = OwnedSegmentWindow::open(rf, WAL_READ_WINDOW.max(HEADER_LEN))?;
@@ -197,43 +197,43 @@ pub fn verify_wal_segment_file_cancellable(
         if allow_torn_tail {
             return Ok(file_len);
         }
-        return Err(Error::WalCorrupted {
-            file: name.to_owned(),
-            offset: 0,
-            reason: "WAL segment header truncated".to_owned(),
-        });
+        return Err(Error::wal_corrupted(
+            name.to_owned(),
+            0,
+            "WAL segment header truncated".to_owned(),
+        ));
     }
     let head = win.with(|w| Ok(w.slice_at(0, HEADER_LEN)?.to_vec()))?;
     let header = match classify(&head) {
         SegmentClass::Current(h) => {
             if h.first_commit_ts != name_ts {
-                return Err(Error::WalCorrupted {
-                    file: name.to_owned(),
-                    offset: 0,
-                    reason: format!(
+                return Err(Error::wal_corrupted(
+                    name.to_owned(),
+                    0,
+                    format!(
                         "WAL segment header first_commit_ts {} != filename {}",
                         h.first_commit_ts.get(),
                         name_ts.get()
                     ),
-                });
+                ));
             }
             h
         }
         SegmentClass::Invalid if allow_torn_tail => return Ok(file_len),
         SegmentClass::Invalid => {
-            return Err(Error::WalCorrupted {
-                file: name.to_owned(),
-                offset: 0,
-                reason: "WAL segment header invalid or CRC mismatch".to_owned(),
-            });
+            return Err(Error::wal_corrupted(
+                name.to_owned(),
+                0,
+                "WAL segment header invalid or CRC mismatch".to_owned(),
+            ));
         }
         SegmentClass::Other(v) => {
-            return Err(Error::UnsupportedFormat {
-                kind: rizzdb_core::FormatKind::WalSegment,
-                file: name.to_owned(),
-                found: u32::from(v),
-                expected: u32::from(SEGMENT_FORMAT),
-            });
+            return Err(Error::unsupported_format(
+                name.to_owned(),
+                rizzdb_core::FormatKind::WalSegment,
+                u32::from(v),
+                u32::from(SEGMENT_FORMAT),
+            ));
         }
     };
     let mut pos = HEADER_LEN as u64;
@@ -253,11 +253,11 @@ pub fn verify_wal_segment_file_cancellable(
             Some(np) => pos = np,
             None if allow_torn_tail => break,
             None => {
-                return Err(Error::WalCorrupted {
-                    file: name.to_owned(),
-                    offset: pos,
-                    reason: "WAL frame CRC mismatch or truncated frame".to_owned(),
-                });
+                return Err(Error::wal_corrupted(
+                    name.to_owned(),
+                    pos,
+                    "WAL frame CRC mismatch or truncated frame".to_owned(),
+                ));
             }
         }
     }
@@ -359,11 +359,11 @@ impl<'a> WalReader<'a> {
         window_size: usize,
     ) -> Result<Self> {
         if after.get() == u64::MAX {
-            return Err(Error::WalCorrupted {
-                file: "wal".to_owned(),
-                offset: 0,
-                reason: "WAL replay point at u64::MAX cannot advance".to_owned(),
-            });
+            return Err(Error::wal_corrupted(
+                "wal".to_owned(),
+                0,
+                "WAL replay point at u64::MAX cannot advance".to_owned(),
+            ));
         }
         Ok(Self {
             vfs,

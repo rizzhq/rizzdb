@@ -57,11 +57,7 @@ const WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[inline]
 pub(crate) fn io_err(file: &str, msg: &str) -> Error {
-    Error::Io {
-        op: "write",
-        file: file.to_owned(),
-        message: msg.to_owned(),
-    }
+    Error::io("write", file.to_owned(), msg.to_owned())
 }
 
 #[inline]
@@ -476,8 +472,8 @@ pub(crate) fn decode_validated_roaring_chunk(
     *prev_hi = Some(hi);
     let chunk = validate_and_deserialize_roaring_metered(bytes, Arc::clone(memory), class)
         .map_err(|e| match e {
-            Error::StorageCorrupted { reason, .. } => {
-                corrupted(file, format!("invalid roaring chunk: {reason}"))
+            Error::StorageCorrupted(c) => {
+                corrupted(file, format!("invalid roaring chunk: {}", c.reason))
             }
             other => other,
         })?;

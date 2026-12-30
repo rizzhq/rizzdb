@@ -8,8 +8,8 @@ use rizzdb_core::{Error, IndexId, TableId, Timestamp};
 
 use super::*;
 use crate::manifest::{
-    DerivedEntry, FullStateEntry, IndexTreeEntry, LsmEntry, LsmTree, ManifestDecode, ManifestV2,
-    RunRef, TableComponent, manifest_name, newest_valid_manifest,
+    DerivedEntry, EditDecodeErrorKind, FullStateEntry, IndexTreeEntry, LsmEntry, LsmTree,
+    ManifestDecode, ManifestV2, RunRef, TableComponent, manifest_name, newest_valid_manifest,
 };
 use crate::sim::SimVfs;
 use crate::vfs::Vfs;
@@ -313,7 +313,10 @@ fn edit_decode_classifies_failures() {
         assert!(
             matches!(
                 ManifestEdit::decode(&bytes[..cut]),
-                Err(EditDecodeError::Invalid { .. })
+                Err(EditDecodeError {
+                    kind: EditDecodeErrorKind::Invalid(_),
+                    ..
+                })
             ),
             "cut {cut}"
         );
@@ -322,11 +325,18 @@ fn edit_decode_classifies_failures() {
     longer.push(0);
     assert!(matches!(
         ManifestEdit::decode(&longer),
-        Err(err @ EditDecodeError::Invalid { .. })
-            if err.to_string().contains("payload not consumed exactly")
+        Err(err @ EditDecodeError {
+            kind: EditDecodeErrorKind::Invalid(_),
+            ..
+        }) if err.to_string().contains("payload not consumed exactly")
     ));
     let unsupported = |bytes: &[u8], reason: &str| match ManifestEdit::decode(bytes) {
-        Err(err @ EditDecodeError::Unsupported { .. }) => assert_eq!(err.to_string(), reason),
+        Err(
+            err @ EditDecodeError {
+                kind: EditDecodeErrorKind::Unsupported(_),
+                ..
+            },
+        ) => assert_eq!(err.to_string(), reason),
         other => panic!("expected Unsupported({reason:?}), got {other:?}"),
     };
     let mut v = bytes.clone();
@@ -383,7 +393,12 @@ fn edit_decode_classifies_failures() {
     // Known but wrong: a system entry as a `Replace`, rep 1 (a retired projection), an unknown
     // tree tag or index state.
     let invalid = |bytes: &[u8], reason: &str| match ManifestEdit::decode(bytes) {
-        Err(err @ EditDecodeError::Invalid { .. }) => {
+        Err(
+            err @ EditDecodeError {
+                kind: EditDecodeErrorKind::Invalid(_),
+                ..
+            },
+        ) => {
             let msg = err.to_string();
             assert!(msg.contains(reason), "{msg:?}, {reason:?}");
         }
@@ -977,9 +992,13 @@ fn newest(vfs: &SimVfs) -> crate::Result<Option<ManifestV2>> {
 #[track_caller]
 fn corrupted_with(bytes: &[u8], reason: &str) {
     match newest(&dir_with(bytes)) {
-        Err(Error::CheckpointCorrupted { file, reason: r }) => {
-            assert_eq!(file, manifest_name(5));
-            assert!(r.contains(reason), "{r:?}, expected {reason:?}");
+        Err(Error::CheckpointCorrupted(c)) => {
+            assert_eq!(c.file, manifest_name(5));
+            assert!(
+                c.reason.contains(reason),
+                "{:?}, expected {reason:?}",
+                c.reason
+            );
         }
         other => panic!("expected CheckpointCorrupted ({reason}), got {other:?}"),
     }

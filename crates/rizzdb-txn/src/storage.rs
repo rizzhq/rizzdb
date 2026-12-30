@@ -983,11 +983,7 @@ impl EngineInner {
                 }
                 .or(help_error)
                 .map(Box::new);
-                return Err(Error::WriteStalled {
-                    table,
-                    reason,
-                    cause,
-                });
+                return Err(Error::write_stalled(table, reason, cause));
             }
             // Without an executor, or when the stalled table's/index's task died (it
             // panicked), the committer helps.
@@ -1007,7 +1003,7 @@ impl EngineInner {
                         record();
                         return Err(e);
                     }
-                    Err(e @ Error::StorageCorrupted { .. }) => {
+                    Err(e @ Error::StorageCorrupted(_)) => {
                         record();
                         return Err(e);
                     }

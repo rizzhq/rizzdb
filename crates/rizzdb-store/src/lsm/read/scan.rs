@@ -31,12 +31,13 @@ pub(super) fn walk_rows(
                 None => return Ok(chunk), // the end of the tree: `more` stays false
             },
         };
-        let seq =
-            rizzdb_lsm::key::row_sequence(&kv.key).ok_or_else(|| Error::StorageCorrupted {
-                file: "lsm-row-tree".to_owned(),
-                offset: 0,
-                reason: format!("row key length {} != 8", kv.key.len()),
-            })?;
+        let seq = rizzdb_lsm::key::row_sequence(&kv.key).ok_or_else(|| {
+            Error::storage_corrupted(
+                "lsm-row-tree".to_owned(),
+                0,
+                format!("row key length {} != 8", kv.key.len()),
+            )
+        })?;
         if until.is_some_and(|u| seq > u.sequence) {
             return Ok(chunk);
         }
@@ -163,10 +164,8 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
                     let is_put = e
                         .value_columns_into_with_blobs(slots, vals_buf, Some(blob_reader))
                         .map_err(|err| {
-                            err.into_error(|reason| Error::StorageCorrupted {
-                                file: format!("table {table_id}"),
-                                offset: 0,
-                                reason,
+                            err.into_error(|reason| {
+                                Error::storage_corrupted(format!("table {table_id}"), 0, reason)
                             })
                         })?;
                     if !is_put {
@@ -190,11 +189,11 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
                 });
             };
             let seq = rizzdb_lsm::key::row_sequence(&self.key_buf).ok_or_else(|| {
-                Error::StorageCorrupted {
-                    file: format!("table {table_id}"),
-                    offset: 0,
-                    reason: format!("row key length {} != 8", self.key_buf.len()),
-                }
+                Error::storage_corrupted(
+                    format!("table {table_id}"),
+                    0,
+                    format!("row key length {} != 8", self.key_buf.len()),
+                )
             })?;
             visited += 1;
             last = Some(row_id(seq));

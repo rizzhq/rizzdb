@@ -235,7 +235,7 @@ impl core::error::Error for TypeAgreementError {}
 pub fn check_type_agreement(
     declared: Option<&[(String, DataType)]>,
     result: &ResultSet,
-) -> Result<(), TypeAgreementError> {
+) -> Result<(), Box<TypeAgreementError>> {
     if let Some(declared) = declared {
         check_declared_columns(declared, result.columns())?;
     }
@@ -255,22 +255,22 @@ pub fn check_type_agreement(
 pub fn check_declared_columns(
     declared: &[(String, DataType)],
     returned: &[(String, DataType)],
-) -> Result<(), TypeAgreementError> {
+) -> Result<(), Box<TypeAgreementError>> {
     if declared.len() != returned.len() {
-        return Err(TypeAgreementError::ColumnCountMismatch {
+        return Err(Box::new(TypeAgreementError::ColumnCountMismatch {
             described: declared.to_vec(),
             returned: returned.to_vec(),
-        });
+        }));
     }
     for (i, ((dn, dt), (rn, rt))) in declared.iter().zip(returned).enumerate() {
         if dt != rt || dn != rn {
-            return Err(TypeAgreementError::ColumnMismatch {
+            return Err(Box::new(TypeAgreementError::ColumnMismatch {
                 index: i,
                 described_name: dn.clone(),
                 described_type: *dt,
                 returned_name: rn.clone(),
                 returned_type: *rt,
-            });
+            }));
         }
     }
     Ok(())
@@ -287,32 +287,32 @@ pub fn check_batch_agreement(
     columns: &[(String, DataType)],
     batch: &ResultBatch,
     first_row: usize,
-) -> Result<(), TypeAgreementError> {
+) -> Result<(), Box<TypeAgreementError>> {
     if batch.columns().len() != columns.len() {
-        return Err(TypeAgreementError::BatchWidthMismatch {
+        return Err(Box::new(TypeAgreementError::BatchWidthMismatch {
             vectors: batch.columns().len(),
             columns: columns.len(),
-        });
+        }));
     }
     for (i, (column, (name, t))) in batch.columns().iter().zip(columns).enumerate() {
         if column.data_type() != *t {
-            return Err(TypeAgreementError::VectorTypeMismatch {
+            return Err(Box::new(TypeAgreementError::VectorTypeMismatch {
                 index: i,
                 name: name.clone(),
                 expected: *t,
                 actual: column.data_type(),
-            });
+            }));
         }
         for r in 0..column.len() {
             let v = column.get(r);
             if v != Value::Null && !t.admits(&v) {
-                return Err(TypeAgreementError::ValueNotAdmitted {
+                return Err(Box::new(TypeAgreementError::ValueNotAdmitted {
                     row: first_row + r,
                     column: i,
                     name: name.clone(),
                     expected: *t,
                     value: v,
-                });
+                }));
             }
         }
     }

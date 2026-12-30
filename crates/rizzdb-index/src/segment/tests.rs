@@ -976,13 +976,13 @@ fn level_tree_range_union_sublinear_reads_exactness_and_corruption() {
     .unwrap();
     let err = bad_reader.read_level_node(&first_node).unwrap_err();
     assert!(
-        matches!(err, rizzdb_core::Error::CheckpointCorrupted { .. }),
+        matches!(err, rizzdb_core::Error::CheckpointCorrupted(_)),
         "expected CheckpointCorrupted on flipped level-node byte, got {err:?}"
     );
     let err_verify = bad_reader.verify_all_blocks().unwrap_err();
     assert!(matches!(
         err_verify,
-        rizzdb_core::Error::CheckpointCorrupted { .. }
+        rizzdb_core::Error::CheckpointCorrupted(_)
     ));
 }
 
@@ -998,10 +998,9 @@ fn bitmap_snapshot_clean_value_counts_enforces_budget_and_cancel() {
     impl rizzdb_core::ctx::Resources for TestRes {
         fn check_cancel(&self) -> rizzdb_core::Result<()> {
             if self.cancelled.load(Ordering::Relaxed) {
-                Err(rizzdb_core::Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "test cancel".to_owned(),
-                })
+                Err(rizzdb_core::Error::cancelled(
+                    rizzdb_core::CancelKind::UserRequest,
+                ))
             } else {
                 Ok(())
             }
@@ -1086,13 +1085,13 @@ fn seg_writer_poisons_after_write_error() {
     let big = vec![0xABu8; 70 * 1024];
     vfs.fail_writes(1.0);
     let err = writer.write_bytes(&big).unwrap_err();
-    assert!(matches!(err, rizzdb_core::Error::Io { .. }));
+    assert!(matches!(err, rizzdb_core::Error::Io(_)));
     vfs.clear_faults();
 
     // Writer must remain poisoned for subsequent writes and finish.
     let err = writer.write_bytes(b"trailing").unwrap_err();
     assert!(
-        matches!(err, rizzdb_core::Error::Io { ref message, .. } if message.contains("poisoned")),
+        matches!(err, rizzdb_core::Error::Io(ref io) if io.message.contains("poisoned")),
         "expected poisoned write_bytes error, got {err:?}"
     );
     let err = writer
@@ -1107,7 +1106,7 @@ fn seg_writer_poisons_after_write_error() {
         )
         .unwrap_err();
     assert!(
-        matches!(err, rizzdb_core::Error::Io { ref message, .. } if message.contains("poisoned")),
+        matches!(err, rizzdb_core::Error::Io(ref io) if io.message.contains("poisoned")),
         "expected poisoned finish error, got {err:?}"
     );
 }
@@ -1132,7 +1131,7 @@ fn seg_envelope_rejects_footer_flags_and_meta_header_mismatches() {
     let mut r = rizzdb_log::codec::Reader::new(&bytes);
     let err = get_seg_meta_ts_range(&mut r, "test.seg").unwrap_err();
     assert!(
-        matches!(err, rizzdb_core::Error::CheckpointCorrupted { ref reason, .. } if reason.contains("lower_ts > max_ts")),
+        matches!(err, rizzdb_core::Error::CheckpointCorrupted(ref c) if c.reason.contains("lower_ts > max_ts")),
         "expected lower_ts > max_ts error, got {err:?}"
     );
 
@@ -2176,7 +2175,7 @@ fn segment_prefetch_blocks_and_multi_file_batch_match_under_std_and_sim_faults()
         .prefetch_blocks(&cdir)
         .expect_err("corrupted block must fail prefetch_blocks");
     assert!(
-        matches!(err, rizzdb_core::Error::CheckpointCorrupted { .. }),
+        matches!(err, rizzdb_core::Error::CheckpointCorrupted(_)),
         "expected CheckpointCorrupted, got {err:?}"
     );
     assert!(

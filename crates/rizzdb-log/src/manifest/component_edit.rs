@@ -113,7 +113,7 @@ fn apply_level_edit(
         return Err(E::LevelEditRule {
             table,
             tree: kind,
-            level,
+            level: u16::try_from(level).unwrap_or(u16::MAX),
             run_id: None,
             reason: "output level beyond max",
         });
@@ -122,10 +122,11 @@ fn apply_level_edit(
     levels.resize_with(MAX_LSM_LEVELS, Vec::new);
     let mut l0_at: Option<usize> = None;
     for (l, id) in removed {
+        let level_u16 = u16::try_from(*l).unwrap_or(u16::MAX);
         let runs = levels.get_mut(*l).ok_or(E::LevelEditRule {
             table,
             tree: kind,
-            level: *l,
+            level: level_u16,
             run_id: Some(*id),
             reason: "stale edit: removed level beyond the tree",
         })?;
@@ -135,7 +136,7 @@ fn apply_level_edit(
             .ok_or(E::LevelEditRule {
                 table,
                 tree: kind,
-                level: *l,
+                level: level_u16,
                 run_id: Some(*id),
                 reason: "stale edit: run is not in level",
             })?;

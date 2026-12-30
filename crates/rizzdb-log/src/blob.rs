@@ -161,11 +161,11 @@ impl BlobFileWriter {
     /// whose offset cannot be reused safely (`ADR-0089`).
     pub fn append_blob(&mut self, kind: BlobKind, bytes: &[u8]) -> Result<BlobRef> {
         if self.poisoned {
-            return Err(Error::Io {
-                op: "append_blob",
-                file: self.name.clone(),
-                message: "blob writer poisoned after earlier write error".to_owned(),
-            });
+            return Err(Error::io(
+                "append_blob",
+                self.name.clone(),
+                "blob writer poisoned after earlier write error".to_owned(),
+            ));
         }
         if bytes.len() > MAX_VALUE_BYTES {
             return Err(Error::TransactionTooLarge { size: bytes.len() });
@@ -233,11 +233,11 @@ impl BlobFileWriter {
     /// VFS write or sync errors.
     pub fn finish(mut self) -> Result<FileRef> {
         if self.poisoned {
-            return Err(Error::Io {
-                op: "finish_blob",
-                file: self.name.clone(),
-                message: "blob writer poisoned after earlier write error".to_owned(),
-            });
+            return Err(Error::io(
+                "finish_blob",
+                self.name.clone(),
+                "blob writer poisoned after earlier write error".to_owned(),
+            ));
         }
         let footer = BlobFooter {
             blob_count: self.blob_count,
@@ -259,10 +259,7 @@ impl BlobFileWriter {
 }
 
 fn corrupt(file: &str, offset: u64, reason: impl std::fmt::Display) -> Error {
-    Error::CheckpointCorrupted {
-        file: file.to_owned(),
-        reason: format!("offset {offset}: {reason}"),
-    }
+    Error::checkpoint_corrupted(file.to_owned(), format!("offset {offset}: {reason}"))
 }
 
 fn read_exact_at(
@@ -737,7 +734,7 @@ pub fn read_blob_metered(
         ));
     }
     let rf = vfs.open_read(&name).map_err(|e| match e {
-        Error::Io { .. } if matches!(vfs.exists(&name), Ok(false)) => {
+        Error::Io(_) if matches!(vfs.exists(&name), Ok(false)) => {
             corrupt(&name, bref.offset, "referenced blob file missing")
         }
         other => other,
@@ -765,7 +762,7 @@ pub fn read_blob_pooled(
     let rf = pool
         .get_unverified_len(id, FileKind::Blob)
         .map_err(|e| match e {
-            Error::Io { .. } if matches!(pool.vfs().exists(&name), Ok(false)) => {
+            Error::Io(_) if matches!(pool.vfs().exists(&name), Ok(false)) => {
                 corrupt(&name, bref.offset, "referenced blob file missing")
             }
             other => other,
@@ -846,7 +843,7 @@ mod tests {
         assert!(vfs.corrupt_synced_bit(&name, (r_text.offset + 64) as usize, 0));
         let err = reader.read_blob(BlobKind::Text, r_text).unwrap_err();
         assert!(
-            matches!(err, Error::CheckpointCorrupted { .. }),
+            matches!(err, Error::CheckpointCorrupted(_)),
             "expected CheckpointCorrupted, got {err:?}"
         );
     }
@@ -957,7 +954,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, Error::CheckpointCorrupted { .. }),
+            matches!(err, Error::CheckpointCorrupted(_)),
             "expected CheckpointCorrupted on short read, got {err:?}"
         );
     }
@@ -995,7 +992,7 @@ mod tests {
         assert!(
             matches!(
                 reader.read_blob(BlobKind::Bytes, text_ref),
-                Err(Error::CheckpointCorrupted { .. })
+                Err(Error::CheckpointCorrupted(_))
             ),
             "{label}: kind mismatch must return CheckpointCorrupted"
         );
@@ -1003,7 +1000,7 @@ mod tests {
         assert!(
             matches!(
                 reader.read_blob(BlobKind::Text, missing_file_ref),
-                Err(Error::CheckpointCorrupted { .. })
+                Err(Error::CheckpointCorrupted(_))
             ),
             "{label}: missing referenced blob file must return CheckpointCorrupted"
         );
@@ -1011,7 +1008,7 @@ mod tests {
         assert!(
             matches!(
                 reader.read_blob(BlobKind::Text, oob_ref),
-                Err(Error::CheckpointCorrupted { .. })
+                Err(Error::CheckpointCorrupted(_))
             ),
             "{label}: OOB ref must return CheckpointCorrupted"
         );
@@ -1019,7 +1016,7 @@ mod tests {
         assert!(
             matches!(
                 reader.read_blob(BlobKind::Text, corrupt_ref),
-                Err(Error::CheckpointCorrupted { .. })
+                Err(Error::CheckpointCorrupted(_))
             ),
             "{label}: corrupt payload must return CheckpointCorrupted"
         );

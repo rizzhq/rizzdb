@@ -49,11 +49,7 @@ impl Txn<'_> {
         coverage: impl FnOnce(&F::Snapshot) -> Option<SnapshotInterval>,
     ) -> Result<Arc<F::Snapshot>> {
         let read_ts = self.snapshot.read_ts;
-        let not_covered = |cov| Error::NotCovered {
-            table,
-            requested: read_ts,
-            coverage: cov,
-        };
+        let not_covered = |cov| Error::not_covered(table, read_ts, cov);
         if staged_dropped || self.is_staged_index(index) {
             return Err(not_covered(None));
         }
@@ -132,10 +128,12 @@ impl Txn<'_> {
                     Some(&stmt),
                 )?
                 .into_batch()
-                .ok_or_else(|| Error::StorageCorrupted {
-                    file: format!("table {table}"),
-                    offset: 0,
-                    reason: "projected multi_get did not return column batch".to_owned(),
+                .ok_or_else(|| {
+                    Error::storage_corrupted(
+                        format!("table {table}"),
+                        0,
+                        "projected multi_get did not return column batch".to_owned(),
+                    )
                 })?;
             rows_fetched = rows_fetched.saturating_add(batch.row_ids.len());
             on_batch(batch)?;

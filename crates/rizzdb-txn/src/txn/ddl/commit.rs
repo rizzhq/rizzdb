@@ -851,7 +851,7 @@ impl<'e> Txn<'e> {
                 loop {
                     match engine.wait_index_ready(idx_def.id, Duration::from_millis(50)) {
                         Ok(_) => break,
-                        Err(Error::NotCovered { .. }) => continue,
+                        Err(Error::NotCovered(_)) => continue,
                         Err(_) => break,
                     }
                 }

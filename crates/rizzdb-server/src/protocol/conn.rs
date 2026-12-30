@@ -683,13 +683,7 @@ fn dispatch_message(
                     }
                     return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
                 }
-                if matches!(
-                    err,
-                    Error::Io {
-                        op: "copy_read",
-                        ..
-                    }
-                ) {
+                if matches!(&err, Error::Io(io) if io.op == "copy_read") {
                     let code = aborted_sqlstate(state, &err);
                     let msg = format_session_error(state, &err);
                     let _ = write_fatal(stream, code, &msg);
@@ -807,16 +801,17 @@ fn send_extended_error(
 pub(super) fn is_fatal_write_err(err: &Error) -> bool {
     matches!(
         err,
-        Error::Io { op, .. } if *op == "pgwire_write" || op.starts_with("copy_out_")
+        Error::Io(io) if io.op == "pgwire_write" || io.op.starts_with("copy_out_")
     )
 }
 
 pub(super) fn log_statement_timeout(err: &Error) {
     if let Error::QueryCancelled {
-        kind: rizzdb_core::CancelKind::StatementTimeout,
-        reason,
+        kind: kind @ rizzdb_core::CancelKind::StatementTimeout,
+        detail,
     } = err
     {
+        let reason = detail.as_deref().unwrap_or_else(|| kind.message());
         eprintln!("rizzdb-server event=statement_timeout reason={reason:?}");
     }
 }

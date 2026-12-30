@@ -211,7 +211,7 @@ fn held_storage_task_stalls(seed: u64) {
     clock.advance(Duration::from_secs(61));
     let err = committer.join().unwrap().unwrap_err();
     assert!(
-        matches!(err, Error::WriteStalled { table, .. } if table == t),
+        matches!(&err, Error::WriteStalled(s) if s.table == t),
         "{err:?}"
     );
     assert_eq!(e.visible_ts(), visible, "nothing was written");
@@ -606,7 +606,7 @@ fn a_corrupt_tree_fails_its_commits_fast() {
     let visible = e.visible_ts();
     let mut tx = e.begin();
     tx.insert(t, row(-5)).unwrap();
-    assert!(matches!(tx.commit(), Err(Error::StorageCorrupted { .. })));
+    assert!(matches!(tx.commit(), Err(Error::StorageCorrupted(_))));
     assert_eq!(e.visible_ts(), visible, "nothing written");
     assert!(
         e.begin_read_only()
@@ -1193,11 +1193,7 @@ impl Vfs for FailRuns {
         if name.ends_with(self.suffix) && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
             self.failed
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return Err(Error::Io {
-                op: "create",
-                file: name.to_owned(),
-                message: "injected".to_owned(),
-            });
+            return Err(Error::io("create", name.to_owned(), "injected".to_owned()));
         }
         self.inner.create(name)
     }
@@ -1271,20 +1267,13 @@ fn a_failing_help_flush_is_waited_out_until_the_timeout() {
     assert!(!committer.is_finished(), "the failure is waited out");
     clock.advance(Duration::from_secs(61));
     let err = committer.join().unwrap().unwrap_err();
-    let Error::WriteStalled {
-        table,
-        reason,
-        cause,
-    } = &err
-    else {
+    let Error::WriteStalled(s) = &err else {
         panic!("{err:?}");
     };
+    let (table, reason, cause) = (&s.table, &s.reason, &s.cause);
     assert_eq!(*table, t);
     // Without a task the cause is the last failed help step's error.
-    assert!(
-        matches!(cause.as_deref(), Some(Error::Io { .. })),
-        "{cause:?}"
-    );
+    assert!(matches!(cause.as_deref(), Some(Error::Io(_))), "{cause:?}");
     assert!(
         reason.starts_with(&format!("table {t} has the maximum of frozen memtables")),
         "{reason}"

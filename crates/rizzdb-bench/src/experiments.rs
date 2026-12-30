@@ -1155,7 +1155,7 @@ pub fn latency_with(
             let timed = move |name: &'static str, t: Instant, result: rizzdb_core::Result<_>| {
                 match result {
                     Ok(_) => record(name, t.elapsed()),
-                    Err(rizzdb_core::Error::NotCovered { .. }) => {
+                    Err(rizzdb_core::Error::NotCovered(_)) => {
                         *not_covered
                             .lock()
                             .expect("not covered")

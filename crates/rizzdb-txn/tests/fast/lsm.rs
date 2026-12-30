@@ -438,11 +438,7 @@ impl Vfs for FailRemove {
     }
     fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
         if name == self.name {
-            return Err(Error::Io {
-                op: "remove",
-                file: name.to_owned(),
-                message: "injected".to_owned(),
-            });
+            return Err(Error::io("remove", name.to_owned(), "injected".to_owned()));
         }
         self.sim.remove(name)
     }

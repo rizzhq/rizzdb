@@ -157,8 +157,9 @@ pub use blob::{
 };
 pub use chunk::RowChunk;
 pub use error::{
-    CancelKind, ConflictTarget, DecodeError, Error, FormatKind, QueryErrorKind, Result,
-    SchemaErrorKind,
+    CancelKind, CharTypeKind, CheckpointCorruptedError, ConflictTarget, ConstraintViolation,
+    CorruptedFileError, DecodeError, Error, FormatKind, IoError, NotCoveredError, PowerErrorKind,
+    QueryErrorKind, Result, SchemaErrorKind, UnsupportedFormatError, WriteStalledError,
 };
 pub use guard::{DEFAULT_RECURSION_DEPTH, DepthBudget, DropBomb};
 pub use hash::{FxEntry, FxHasher, FxMap, FxSet};

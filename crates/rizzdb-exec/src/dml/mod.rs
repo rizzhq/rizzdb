@@ -1117,12 +1117,11 @@ fn check_row(
         match check.eval_pure(values, env)? {
             Value::Bool(true) | Value::Null => {}
             Value::Bool(false) => {
-                return Err(Error::CheckViolation {
-                    table: def.name.clone(),
-                    constraint: name
-                        .clone()
+                return Err(Error::check_violation(
+                    def.name.clone(),
+                    name.clone()
                         .unwrap_or_else(|| format!("{}_check", def.name)),
-                });
+                ));
             }
             other => {
                 return Err(Error::InvalidQuery {

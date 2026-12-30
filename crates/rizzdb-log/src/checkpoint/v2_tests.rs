@@ -239,11 +239,7 @@ impl FaultVfs {
 }
 
 fn injected(op: &'static str, file: &str) -> Error {
-    Error::Io {
-        op,
-        file: file.to_owned(),
-        message: "injected".to_owned(),
-    }
+    Error::io(op, file.to_owned(), "injected".to_owned())
 }
 
 impl Vfs for FaultVfs {
@@ -665,9 +661,9 @@ fn install_checks_entries_and_files_before_writing() {
     let base = c.current().clone();
     let before = vfs.list().unwrap();
     let reason = |c: &mut Checkpointer, m: ManifestV2| match c.install(m) {
-        Err(Error::CheckpointCorrupted { file, reason }) => {
-            assert_eq!(file, manifest_name(3));
-            reason
+        Err(Error::CheckpointCorrupted(c)) => {
+            assert_eq!(c.file, manifest_name(3));
+            c.reason
         }
         other => panic!("{other:?}"),
     };
@@ -1130,7 +1126,7 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     bad.derived.insert(p0, persisted_at(4, foreign));
     assert!(matches!(
         c.install(bad),
-        Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("not allocated")
+        Err(Error::CheckpointCorrupted(c)) if c.reason.contains("not allocated")
     ));
     vfs.remove(&file_name(FileId(900), FileKind::Index))
         .unwrap();
@@ -1149,7 +1145,7 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     );
     assert!(matches!(
         c.install(bad),
-        Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("missing")
+        Err(Error::CheckpointCorrupted(c)) if c.reason.contains("missing")
     ));
 
     let before = *c.stats();
@@ -1177,8 +1173,7 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     bad.derived.insert(i0, persisted_at(12, table_file));
     assert!(matches!(
         c.install(bad),
-        Err(Error::CheckpointCorrupted { reason, .. })
-            if reason.contains(&format!("file {} referenced as idx", table_file.id.0))
+        Err(Error::CheckpointCorrupted(c)) if c.reason.contains(&format!("file {} referenced as idx", table_file.id.0))
     ));
 
     // Index 2 raised to 12 (same file): index 1 at 8 holds segment 9 only.
@@ -1643,7 +1638,7 @@ fn the_real_writer_rejects_a_broken_chunk_contract_before_the_manifest() {
         let mut c = bootstrap(shared(&vfs)).unwrap();
         let before = c.current().clone();
         let err = c.write_from(&header, &mut Scripted(script)).unwrap_err();
-        assert!(matches!(err, Error::CheckpointCorrupted { .. }), "{err}");
+        assert!(matches!(err, Error::CheckpointCorrupted(_)), "{err}");
         assert_eq!(c.current(), &before);
         assert!(!queued_ids(&c).is_empty(), "attempt's files retired");
         c.extend_lease(1).unwrap();
@@ -1901,10 +1896,7 @@ fn u64_max_manifest_file_id_and_mixed_wal_frame_rejected_without_panic() {
     let mut c_max_m = Checkpointer::recovered(shared(&sim), m.clone(), &names_max_m);
     let res_roll = c_max_m.install(m.clone());
     assert!(
-        matches!(
-            res_roll,
-            Err(rizzdb_core::Error::CheckpointCorrupted { .. })
-        ),
+        matches!(res_roll, Err(rizzdb_core::Error::CheckpointCorrupted(_))),
         "expected CheckpointCorrupted on u64::MAX manifest roll, got {res_roll:?}"
     );
 
@@ -1914,10 +1906,7 @@ fn u64_max_manifest_file_id_and_mixed_wal_frame_rejected_without_panic() {
     let mut c_max_f = Checkpointer::recovered(shared(&sim), m.clone(), &names_max_f);
     let res_alloc = c_max_f.allocate();
     assert!(
-        matches!(
-            res_alloc,
-            Err(rizzdb_core::Error::CheckpointCorrupted { .. })
-        ),
+        matches!(res_alloc, Err(rizzdb_core::Error::CheckpointCorrupted(_))),
         "expected CheckpointCorrupted on u64::MAX FileId allocate, got {res_alloc:?}"
     );
 

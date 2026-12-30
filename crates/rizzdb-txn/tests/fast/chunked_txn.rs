@@ -1951,12 +1951,12 @@ fn spilled_write_and_own_key_read_faults_propagate_without_resurrection_or_panic
     vfs.fail_reads_matching("txn-spill-");
     let err1 = tx.delete(tid, rids[0].1).unwrap_err();
     assert!(
-        matches!(err1, Error::Io { .. }),
+        matches!(err1, Error::Io(_)),
         "expected Io error when deleting mem+spilled row under spill read fault, got {err1:?}"
     );
     let err2 = tx.delete(tid, rids[1].1).unwrap_err();
     assert!(
-        matches!(err2, Error::Io { .. }),
+        matches!(err2, Error::Io(_)),
         "expected Io error when deleting spilled-only row under spill read fault, got {err2:?}"
     );
 
@@ -2015,10 +2015,7 @@ fn ordered_index_chunk_columns_meters_own_write_blobs_and_preserves_index_order(
     impl rizzdb_core::ctx::Resources for BudgetResources {
         fn check_cancel(&self) -> rizzdb_core::Result<()> {
             if self.cancel.load(Ordering::Acquire) {
-                return Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "test cancel".to_owned(),
-                });
+                return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
             }
             Ok(())
         }

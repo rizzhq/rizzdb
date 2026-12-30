@@ -281,14 +281,11 @@ fn seg_enospc_base_rebuild_pending_retry_all_three_families() {
                 position: 0,
             }],
         };
-        let bm_pending = matches!(
-            ro.facet_counts_filtered(&req),
-            Err(Error::NotCovered { .. })
-        );
-        let jbm_pending = matches!(ro.json_bitmap_eval(jbm, &[]), Err(Error::NotCovered { .. }));
+        let bm_pending = matches!(ro.facet_counts_filtered(&req), Err(Error::NotCovered(_)));
+        let jbm_pending = matches!(ro.json_bitmap_eval(jbm, &[]), Err(Error::NotCovered(_)));
         let fts_pending = matches!(
             ro.fts_search("fts_body", "commonterm", None, 10),
-            Err(Error::NotCovered { .. })
+            Err(Error::NotCovered(_))
         );
         assert!(
             bm_pending && jbm_pending && fts_pending,
@@ -499,7 +496,7 @@ fn run_step5b_enospc_nemesis(headrooms: &[usize]) {
             }
             Err(e) => {
                 assert!(
-                    matches!(e, Error::Io { .. }),
+                    matches!(e, Error::Io(_)),
                     "headroom={headroom}: expected clean Error::Io under ENOSPC, got {e:?}"
                 );
                 // Reopen after freeing space must recover cleanly with exact 180 rows.
@@ -791,14 +788,11 @@ fn run_stale_manifest_pending_retry_gc_case(row_storage: RowStorage) {
                 }],
             };
             (
-                matches!(
-                    ro.facet_counts_filtered(&req),
-                    Err(Error::NotCovered { .. })
-                ),
-                matches!(ro.json_bitmap_eval(jbm, &[]), Err(Error::NotCovered { .. })),
+                matches!(ro.facet_counts_filtered(&req), Err(Error::NotCovered(_))),
+                matches!(ro.json_bitmap_eval(jbm, &[]), Err(Error::NotCovered(_))),
                 matches!(
                     ro.fts_search("fts_body", "commonterm", None, 10),
-                    Err(Error::NotCovered { .. })
+                    Err(Error::NotCovered(_))
                 ),
             )
         };

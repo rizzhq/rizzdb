@@ -101,11 +101,7 @@ impl LoomVfs {
 }
 
 fn io_err(op: &'static str, name: &str, detail: impl Into<String>) -> Error {
-    Error::Io {
-        op,
-        file: name.to_owned(),
-        message: detail.into(),
-    }
+    Error::io(op, name.to_owned(), detail.into())
 }
 
 fn slice_range(data: &[u8], offset: u64, len: usize) -> Vec<u8> {

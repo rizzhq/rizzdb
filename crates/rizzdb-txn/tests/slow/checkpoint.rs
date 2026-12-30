@@ -482,7 +482,8 @@ fn shadow_validator_and_recovery_name_a_broken_commit() {
     drop(validator);
     drop(engine);
     match Engine::open(Arc::new(vfs.crash(1)), reference()) {
-        Err(Error::WalCorrupted { reason, .. }) => {
+        Err(Error::WalCorrupted(c)) => {
+            let reason = c.reason;
             eprintln!("{reason}");
             for part in [
                 "commit record at commit_ts 3",
@@ -663,7 +664,7 @@ fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>, sim: &SimVfs) 
     // An LSM run read or write check after the halt fails with `Io`.
     let rid = match tx.get_by_pk(t, &[Value::Int64(key)]) {
         Ok(found) => found.unwrap().0,
-        Err(Error::Io { .. }) if sim.halted() => {
+        Err(Error::Io(_)) if sim.halted() => {
             log.stopped = true;
             return;
         }
@@ -671,7 +672,7 @@ fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>, sim: &SimVfs) 
     };
     match tx.update(t, rid, row(key, value)) {
         Ok(()) => {}
-        Err(Error::Io { .. }) if sim.halted() => {
+        Err(Error::Io(_)) if sim.halted() => {
             log.stopped = true;
             return;
         }
@@ -686,9 +687,9 @@ fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>, sim: &SimVfs) 
             log.in_flight = Some((ts, key, value));
             log.stopped = true;
         }
-        Err(Error::Poisoned | Error::Io { .. }) if sim.halted() => log.stopped = true,
+        Err(Error::Poisoned | Error::Io(_)) if sim.halted() => log.stopped = true,
         // An LSM write stall whose help flushes failed after the halt.
-        Err(Error::WriteStalled { .. }) if sim.halted() => log.stopped = true,
+        Err(Error::WriteStalled(_)) if sim.halted() => log.stopped = true,
         other => panic!("commit: {other:?}"),
     }
 }

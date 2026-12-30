@@ -224,24 +224,17 @@ fn handle_copy_from_stdin_inner(
                 Ok(_key_buf_guard) => {
                     let check_cancel = || -> Result<()> {
                         if shutdown.load(Ordering::Acquire) {
-                            return Err(Error::QueryCancelled {
-                                kind: rizzdb_core::CancelKind::Shutdown,
-                                reason: "server shutting down".to_owned(),
-                            });
+                            return Err(Error::cancelled(rizzdb_core::CancelKind::Shutdown));
                         }
                         if cancel_flag.load(Ordering::Acquire) {
-                            return Err(Error::QueryCancelled {
-                                kind: rizzdb_core::CancelKind::UserRequest,
-                                reason: "canceling statement due to user request".to_owned(),
-                            });
+                            return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
                         }
                         if let Some(dl) = deadline
                             && crate::clock::now() >= dl
                         {
-                            return Err(Error::QueryCancelled {
-                                kind: rizzdb_core::CancelKind::StatementTimeout,
-                                reason: "canceling statement due to statement timeout".to_owned(),
-                            });
+                            return Err(Error::cancelled(
+                                rizzdb_core::CancelKind::StatementTimeout,
+                            ));
                         }
                         Ok(())
                     };
@@ -347,24 +340,18 @@ impl<'a> CopyWireIter<'a> {
 
     fn check_cancelled(&self) -> Result<()> {
         if self.shutdown.load(Ordering::Acquire) {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::Shutdown,
-                reason: "server shutting down during COPY".to_owned(),
-            });
+            return Err(Error::query_cancelled(
+                rizzdb_core::CancelKind::Shutdown,
+                "server shutting down during COPY",
+            ));
         }
         if self.cancel_flag.load(Ordering::Acquire) {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::UserRequest,
-                reason: "statement cancelled".to_owned(),
-            });
+            return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
         }
         if let Some(deadline) = self.deadline
             && crate::clock::now() >= deadline
         {
-            return Err(Error::QueryCancelled {
-                kind: rizzdb_core::CancelKind::StatementTimeout,
-                reason: "statement timeout exceeded".to_owned(),
-            });
+            return Err(Error::cancelled(rizzdb_core::CancelKind::StatementTimeout));
         }
         Ok(())
     }
@@ -510,14 +497,15 @@ impl Iterator for CopyWireIter<'_> {
                                         }));
                                     }
                                 };
-                                return Some(Err(Error::QueryCancelled {
-                                    kind: rizzdb_core::CancelKind::UserRequest,
-                                    reason: if reason.is_empty() {
-                                        "COPY from stdin failed".to_owned()
-                                    } else {
-                                        format!("COPY from stdin failed: {reason}")
-                                    },
-                                }));
+                                let detail = if reason.is_empty() {
+                                    "COPY from stdin failed".to_owned()
+                                } else {
+                                    format!("COPY from stdin failed: {reason}")
+                                };
+                                return Some(Err(Error::query_cancelled(
+                                    rizzdb_core::CancelKind::UserRequest,
+                                    detail,
+                                )));
                             }
                             b'H' | b'S' => continue,
                             tag => {
@@ -539,10 +527,10 @@ impl Iterator for CopyWireIter<'_> {
                         }
                         if wait_start.elapsed() >= self.frame_timeout {
                             self.emitted_error = true;
-                            return Some(Err(Error::QueryCancelled {
-                                kind: rizzdb_core::CancelKind::UserRequest,
-                                reason: "COPY FROM STDIN read timeout".to_owned(),
-                            }));
+                            return Some(Err(Error::query_cancelled(
+                                rizzdb_core::CancelKind::UserRequest,
+                                "COPY FROM STDIN read timeout",
+                            )));
                         }
                         continue;
                     }

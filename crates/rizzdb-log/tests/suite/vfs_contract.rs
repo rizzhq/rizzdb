@@ -53,22 +53,15 @@ fn contract(vfs: &dyn Vfs) {
     vfs.remove("b").unwrap();
     vfs.sync_dir().unwrap();
     assert!(vfs.list().unwrap().is_empty());
-    assert!(matches!(vfs.open("b"), Err(Error::Io { op: "open", .. })));
+    assert!(matches!(vfs.open("b"), Err(Error::Io(io)) if io.op == "open"));
     assert!(matches!(
-        vfs.open_read("b"),
-        Err(Error::Io {
-            op: "open_read",
-            ..
-        })
-    ));
+        vfs.open_read("b"), Err(Error::Io(io)) if io.op == "open_read"));
     assert!(matches!(
         vfs.rename("b", "d"),
-        Err(Error::Io { op: "rename", .. })
+        Err(Error::Io(io)) if io.op == "rename"
     ));
     assert!(matches!(
-        vfs.remove("b"),
-        Err(Error::Io { op: "remove", .. })
-    ));
+        vfs.remove("b"), Err(Error::Io(io)) if io.op == "remove"));
 
     // Preallocated handle isolation: creator writes sequentially from offset 0 without growing
     // length until past preallocated size, while a second opened handle appends at EOF without
@@ -154,12 +147,7 @@ fn contract(vfs: &dyn Vfs) {
 /// several threads at once, independent of other handles; missing names fail like `open`.
 fn read_handles(vfs: &dyn Vfs) {
     assert!(matches!(
-        vfs.open_read("r"),
-        Err(Error::Io {
-            op: "open_read",
-            ..
-        })
-    ));
+        vfs.open_read("r"), Err(Error::Io(io)) if io.op == "open_read"));
     let mut w = vfs.create("r").unwrap();
     let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
     w.append(&data).unwrap();
@@ -232,11 +220,11 @@ fn export_contract(src: &dyn Vfs, dest: &dyn Vfs, size: usize) {
     assert!(dest.open("empty").unwrap().is_empty().unwrap());
     assert!(matches!(
         src.export("missing", 1, dest, "m"),
-        Err(Error::Io { .. })
+        Err(Error::Io(_))
     ));
     assert!(matches!(
         src.export("e.run", len + 1, dest, "long"),
-        Err(Error::Io { .. })
+        Err(Error::Io(_))
     ));
     assert!(
         !dest.exists("long").unwrap(),
@@ -282,7 +270,10 @@ fn sim_export_requires_durable_bytes() {
     src.sync_dir().unwrap();
     let dest = SimVfs::new(7);
     let r = src.export("f", 150, &dest, "g");
-    assert!(matches!(r, Err(Error::Io { op: "export", .. })), "{r:?}");
+    assert!(
+        matches!(&r, Err(Error::Io(io)) if io.op == "export"),
+        "{r:?}"
+    );
     assert!(!dest.exists("g").unwrap());
     let before = src.ops();
     src.export("f", 100, &dest, "g").unwrap();
@@ -349,11 +340,10 @@ fn default_read_handles_meet_the_contract() {
         }
         fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
             self.0.open(name).map_err(|e| match e {
-                Error::Io { file, message, .. } => Error::Io {
-                    op: "open_read",
-                    file,
-                    message,
-                },
+                Error::Io(mut io) => {
+                    io.op = "open_read";
+                    Error::Io(io)
+                }
                 e => e,
             })
         }
@@ -470,12 +460,10 @@ fn read_only_overlay_vfs_meets_the_contract() {
         b"base-payload"
     );
     assert!(matches!(
-        overlay2.open("no-such-base"),
-        Err(Error::Io { op: "open", .. })
-    ));
+        overlay2.open("no-such-base"), Err(Error::Io(io)) if io.op == "open"));
     assert!(matches!(
         overlay2.rename("no-such-base", "dst"),
-        Err(Error::Io { op: "rename", .. })
+        Err(Error::Io(io)) if io.op == "rename"
     ));
     overlay2.remove("base.dat").unwrap();
     assert!(!overlay2.exists("base.dat").unwrap());

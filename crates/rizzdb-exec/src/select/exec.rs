@@ -1011,7 +1011,7 @@ impl SelectPlan {
                             match storage.index_range_count(i, r) {
                                 Ok(c) => n = n.saturating_add(c),
                                 // An index that stopped covering the snapshot: the rows are read instead.
-                                Err(Error::NotCovered { .. }) => return Ok(None),
+                                Err(Error::NotCovered(_)) => return Ok(None),
                                 Err(e) => return Err(e),
                             }
                         }

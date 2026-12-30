@@ -846,7 +846,7 @@ fn fts_segments_enospc_crash_and_recovery_tight_headroom_fast() {
     // which `close()` surfaces even after quota removal.
     match reopened_bg.close() {
         Ok(()) => {}
-        Err(rizzdb_core::Error::Io { message, .. }) if message.contains("ENOSPC") => {}
+        Err(rizzdb_core::Error::Io(io)) if io.message.contains("ENOSPC") => {}
         Err(e) => panic!("unexpected close error after ENOSPC recovery: {e:?}"),
     }
 }
@@ -1051,7 +1051,7 @@ fn fts_close_flush_manifest_io_error_disarms_staged_segment_drop_bomb() {
         .close()
         .expect_err("close with manifest creation failure must return Io error");
     assert!(
-        matches!(err, rizzdb_core::Error::Io { .. }),
+        matches!(err, rizzdb_core::Error::Io(_)),
         "expected Error::Io, got {err:?}"
     );
 }

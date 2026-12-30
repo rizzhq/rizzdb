@@ -40,11 +40,7 @@ const FLAG_TITLE_SAME_AS_ALL: u8 = 1 << 2;
 const FLAG_TITLE_SINGLETON: u8 = 1 << 3;
 
 fn corrupted(file: &str, reason: impl Into<String>) -> Error {
-    Error::StorageCorrupted {
-        file: file.to_owned(),
-        offset: 0,
-        reason: reason.into(),
-    }
+    Error::storage_corrupted(file.to_owned(), 0, reason.into())
 }
 
 /// Expected identity checked when opening an [`FtsSegmentReader`].

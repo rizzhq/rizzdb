@@ -229,7 +229,13 @@ fn is_error_variant_path(path: &syn::Path) -> bool {
     segs.len() >= 2 && segs[segs.len() - 2].ident == "Error"
 }
 
-fn collect_error_prose_bindings(pat: &syn::Pat, out: &mut BTreeSet<String>) {
+const PROSE_FIELD_NAMES: &[&str] = &["message", "reason", "detail"];
+
+fn collect_error_bindings(
+    pat: &syn::Pat,
+    prose: &mut BTreeSet<String>,
+    payloads: &mut BTreeSet<String>,
+) {
     match pat {
         syn::Pat::Struct(ps) => {
             if is_error_variant_path(&ps.path) {
@@ -238,42 +244,48 @@ fn collect_error_prose_bindings(pat: &syn::Pat, out: &mut BTreeSet<String>) {
                         syn::Member::Named(id) => id.to_string(),
                         syn::Member::Unnamed(_) => continue,
                     };
-                    if fname == "message" || fname == "reason" {
-                        collect_pat_idents(&field.pat, out);
+                    if PROSE_FIELD_NAMES.contains(&fname.as_str()) {
+                        collect_pat_idents(&field.pat, prose);
                     }
                 }
             } else {
                 for field in &ps.fields {
-                    collect_error_prose_bindings(&field.pat, out);
+                    collect_error_bindings(&field.pat, prose, payloads);
                 }
             }
         }
         syn::Pat::TupleStruct(pt) => {
-            for elem in &pt.elems {
-                collect_error_prose_bindings(elem, out);
+            if is_error_variant_path(&pt.path) {
+                for elem in &pt.elems {
+                    collect_pat_idents(elem, payloads);
+                }
+            } else {
+                for elem in &pt.elems {
+                    collect_error_bindings(elem, prose, payloads);
+                }
             }
         }
         syn::Pat::Tuple(pt) => {
             for elem in &pt.elems {
-                collect_error_prose_bindings(elem, out);
+                collect_error_bindings(elem, prose, payloads);
             }
         }
-        syn::Pat::Reference(pr) => collect_error_prose_bindings(&pr.pat, out),
+        syn::Pat::Reference(pr) => collect_error_bindings(&pr.pat, prose, payloads),
         syn::Pat::Or(po) => {
             for case in &po.cases {
-                collect_error_prose_bindings(case, out);
+                collect_error_bindings(case, prose, payloads);
             }
         }
         syn::Pat::Slice(ps) => {
             for elem in &ps.elems {
-                collect_error_prose_bindings(elem, out);
+                collect_error_bindings(elem, prose, payloads);
             }
         }
-        syn::Pat::Paren(pp) => collect_error_prose_bindings(&pp.pat, out),
-        syn::Pat::Type(pt) => collect_error_prose_bindings(&pt.pat, out),
+        syn::Pat::Paren(pp) => collect_error_bindings(&pp.pat, prose, payloads),
+        syn::Pat::Type(pt) => collect_error_bindings(&pt.pat, prose, payloads),
         syn::Pat::Ident(pi) => {
             if let Some((_, sub)) = &pi.subpat {
-                collect_error_prose_bindings(sub, out);
+                collect_error_bindings(sub, prose, payloads);
             }
         }
         _ => {}
@@ -310,6 +322,39 @@ fn expr_ident(expr: &syn::Expr) -> Option<String> {
     }
 }
 
+fn expr_payload_prose_field(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Field(ef) => {
+            let syn::Member::Named(member) = &ef.member else {
+                return None;
+            };
+            let fname = member.to_string();
+            if PROSE_FIELD_NAMES.contains(&fname.as_str()) {
+                expr_ident(&ef.base)
+            } else {
+                None
+            }
+        }
+        syn::Expr::Unary(syn::ExprUnary {
+            op: syn::UnOp::Deref(_),
+            expr,
+            ..
+        })
+        | syn::Expr::Reference(syn::ExprReference { expr, .. })
+        | syn::Expr::Paren(syn::ExprParen { expr, .. })
+        | syn::Expr::Group(syn::ExprGroup { expr, .. }) => expr_payload_prose_field(expr),
+        syn::Expr::MethodCall(mc)
+            if matches!(
+                mc.method.to_string().as_str(),
+                "as_deref" | "as_str" | "unwrap_or" | "unwrap_or_default"
+            ) =>
+        {
+            expr_payload_prose_field(&mc.receiver)
+        }
+        _ => None,
+    }
+}
+
 fn is_error_to_string_call(expr: &syn::Expr) -> bool {
     let syn::Expr::MethodCall(mc) = expr else {
         return false;
@@ -320,38 +365,64 @@ fn is_error_to_string_call(expr: &syn::Expr) -> bool {
     expr_ident(&mc.receiver).is_some_and(|id| ERROR_VAR_NAMES.contains(&id.as_str()))
 }
 
-fn collect_let_chain_bindings(expr: &syn::Expr, out: &mut BTreeSet<String>) {
+fn collect_let_chain_bindings(
+    expr: &syn::Expr,
+    prose: &mut BTreeSet<String>,
+    payloads: &mut BTreeSet<String>,
+) {
     match expr {
-        syn::Expr::Let(el) => collect_error_prose_bindings(&el.pat, out),
+        syn::Expr::Let(el) => collect_error_bindings(&el.pat, prose, payloads),
         syn::Expr::Binary(eb) if matches!(eb.op, syn::BinOp::And(_)) => {
-            collect_let_chain_bindings(&eb.left, out);
-            collect_let_chain_bindings(&eb.right, out);
+            collect_let_chain_bindings(&eb.left, prose, payloads);
+            collect_let_chain_bindings(&eb.right, prose, payloads);
         }
-        syn::Expr::Paren(ep) => collect_let_chain_bindings(&ep.expr, out),
+        syn::Expr::Paren(ep) => collect_let_chain_bindings(&ep.expr, prose, payloads),
         _ => {}
     }
 }
 
 struct ErrorStringMatchVisitor {
-    scopes: Vec<BTreeSet<String>>,
+    prose_scopes: Vec<BTreeSet<String>>,
+    payload_scopes: Vec<BTreeSet<String>>,
     hits: BTreeSet<usize>,
 }
 
 impl ErrorStringMatchVisitor {
-    fn is_tracked(&self, name: &str) -> bool {
-        self.scopes.iter().rev().any(|s| s.contains(name))
+    fn is_tracked_prose(&self, name: &str) -> bool {
+        self.prose_scopes.iter().rev().any(|s| s.contains(name))
     }
 
-    fn push_scope(&mut self, bindings: BTreeSet<String>) {
-        self.scopes.push(bindings);
+    fn is_tracked_payload(&self, name: &str) -> bool {
+        self.payload_scopes.iter().rev().any(|s| s.contains(name))
+    }
+
+    fn push_scope(&mut self, prose: BTreeSet<String>, payloads: BTreeSet<String>) {
+        self.prose_scopes.push(prose);
+        self.payload_scopes.push(payloads);
     }
 
     fn pop_scope(&mut self) {
-        self.scopes.pop();
+        self.prose_scopes.pop();
+        self.payload_scopes.pop();
     }
 
     fn is_tracked_expr(&self, expr: &syn::Expr) -> bool {
-        expr_ident(expr).is_some_and(|id| self.is_tracked(&id)) || is_error_to_string_call(expr)
+        if expr_ident(expr).is_some_and(|id| self.is_tracked_prose(&id)) {
+            return true;
+        }
+        if expr_payload_prose_field(expr).is_some_and(|id| self.is_tracked_payload(&id)) {
+            return true;
+        }
+        if let syn::Expr::MethodCall(mc) = expr
+            && matches!(
+                mc.method.to_string().as_str(),
+                "as_deref" | "as_str" | "unwrap_or" | "unwrap_or_default"
+            )
+            && self.is_tracked_expr(&mc.receiver)
+        {
+            return true;
+        }
+        is_error_to_string_call(expr)
     }
 }
 
@@ -392,17 +463,19 @@ impl<'ast> Visit<'ast> for ErrorStringMatchVisitor {
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        let mut bound = BTreeSet::new();
-        collect_error_prose_bindings(&arm.pat, &mut bound);
-        self.push_scope(bound);
+        let mut prose = BTreeSet::new();
+        let mut payloads = BTreeSet::new();
+        collect_error_bindings(&arm.pat, &mut prose, &mut payloads);
+        self.push_scope(prose, payloads);
         visit::visit_arm(self, arm);
         self.pop_scope();
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        let mut bound = BTreeSet::new();
-        collect_let_chain_bindings(&node.cond, &mut bound);
-        self.push_scope(bound);
+        let mut prose = BTreeSet::new();
+        let mut payloads = BTreeSet::new();
+        collect_let_chain_bindings(&node.cond, &mut prose, &mut payloads);
+        self.push_scope(prose, payloads);
         self.visit_expr(&node.cond);
         self.visit_block(&node.then_branch);
         self.pop_scope();
@@ -412,31 +485,36 @@ impl<'ast> Visit<'ast> for ErrorStringMatchVisitor {
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        let mut bound = BTreeSet::new();
-        collect_let_chain_bindings(&node.cond, &mut bound);
-        self.push_scope(bound);
+        let mut prose = BTreeSet::new();
+        let mut payloads = BTreeSet::new();
+        collect_let_chain_bindings(&node.cond, &mut prose, &mut payloads);
+        self.push_scope(prose, payloads);
         self.visit_expr(&node.cond);
         self.visit_block(&node.body);
         self.pop_scope();
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        self.push_scope(BTreeSet::new());
+        self.push_scope(BTreeSet::new(), BTreeSet::new());
         for stmt in &block.stmts {
             if let syn::Stmt::Local(local) = stmt {
-                let mut bound = BTreeSet::new();
-                collect_error_prose_bindings(&local.pat, &mut bound);
+                let mut prose = BTreeSet::new();
+                let mut payloads = BTreeSet::new();
+                collect_error_bindings(&local.pat, &mut prose, &mut payloads);
                 if let Some(init) = &local.init {
-                    if is_error_to_string_call(&init.expr) {
-                        collect_pat_idents(&local.pat, &mut bound);
+                    if self.is_tracked_expr(&init.expr) {
+                        collect_pat_idents(&local.pat, &mut prose);
                     }
                     self.visit_expr(&init.expr);
                     if let Some((_, diverge)) = &init.diverge {
                         self.visit_expr(diverge);
                     }
                 }
-                if let Some(top) = self.scopes.last_mut() {
-                    top.extend(bound);
+                if let Some(top) = self.prose_scopes.last_mut() {
+                    top.extend(prose);
+                }
+                if let Some(top) = self.payload_scopes.last_mut() {
+                    top.extend(payloads);
                 }
             } else {
                 self.visit_stmt(stmt);
@@ -483,14 +561,16 @@ impl<'ast> Visit<'ast> for ErrorStringMatchVisitor {
     }
 }
 
-/// `ADR-0125`: flags production code that branches on `Error` prose (`message` / `reason` fields
-/// destructured from `Error::*` or `<err>.to_string()`) via string matching (`.contains`,
-/// `.starts_with`, `.ends_with`, `.strip_prefix`, `.strip_suffix`, `.split_once`, `.find`,
-/// `.eq_ignore_ascii_case`, or equality against string literals).
+/// `ADR-0125` / `ADR-0126`: flags production code that branches on `Error` prose (`message` /
+/// `reason` / `detail` fields destructured from `Error::*`, accessed on boxed `Error::*(payload)`
+/// bindings, or `<err>.to_string()`) via string matching (`.contains`, `.starts_with`,
+/// `.ends_with`, `.strip_prefix`, `.strip_suffix`, `.split_once`, `.find`, `.eq_ignore_ascii_case`,
+/// or equality against string literals).
 pub(crate) fn error_string_matching(src: &Source) -> Res<BTreeSet<usize>> {
     let file = parse_syn_file(src)?;
     let mut visitor = ErrorStringMatchVisitor {
-        scopes: Vec::new(),
+        prose_scopes: Vec::new(),
+        payload_scopes: Vec::new(),
         hits: BTreeSet::new(),
     };
     visitor.visit_file(&file);

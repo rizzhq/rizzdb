@@ -298,10 +298,10 @@ proptest! {
             Ok(h) => {
                 let h = Arc::new(h);
                 if let Err(e) = scan(&h) {
-                    prop_assert!(matches!(e, Error::StorageCorrupted { .. }), "{:?}", e);
+                    prop_assert!(matches!(e, Error::StorageCorrupted(_)), "{:?}", e);
                 }
             }
-            Err(e) => prop_assert!(matches!(e, Error::StorageCorrupted { .. }), "{:?}", e),
+            Err(e) => prop_assert!(matches!(e, Error::StorageCorrupted(_)), "{:?}", e),
         }
     }
 }
@@ -373,7 +373,7 @@ fn fixture() -> (Vec<Entry>, Vec<u8>, RunRef) {
 
 fn reason(e: &Error) -> String {
     match e {
-        Error::StorageCorrupted { reason, .. } => reason.clone(),
+        Error::StorageCorrupted(c) => c.reason.clone(),
         e => panic!("not StorageCorrupted: {e:?}"),
     }
 }
@@ -423,10 +423,10 @@ fn slow_every_bit_flip_is_rejected() {
                         "byte {i} bit {bit} not caught at open"
                     );
                     let e = scan(&Arc::new(h)).unwrap_err();
-                    let Error::StorageCorrupted { offset, .. } = &e else {
+                    let Error::StorageCorrupted(c) = &e else {
                         panic!("{e:?}")
                     };
-                    assert!(*offset as usize <= i, "byte {i} reported at {offset}");
+                    assert!(c.offset as usize <= i, "byte {i} reported at {}", c.offset);
                     e
                 }
             };
@@ -549,10 +549,7 @@ fn run_ref_cross_check() {
     other.file.id = FileId(6);
     assert!(matches!(
         RunHandle::open(&vfs, &other, IDX, TABLE),
-        Err(Error::Io {
-            op: "open_read",
-            ..
-        })
+        Err(Error::Io(io)) if io.op == "open_read"
     ));
 }
 
@@ -1205,7 +1202,7 @@ fn run_rejects_forged_entry_timestamps_and_merge_rejects_duplicate_key_ts() {
     // Entry 0 is (k10, ts=60); advancing exposes duplicate (k10, ts=50) in both L0 and L1.
     let err = mc.advance().unwrap_err();
     assert!(
-        matches!(err, Error::StorageCorrupted { .. }),
+        matches!(err, Error::StorageCorrupted(_)),
         "expected StorageCorrupted from MergeCursor on duplicate (key, ts), got {err:?}"
     );
     let mut vecs: Vec<Vec<Arc<RunHandle>>> = vec![Vec::new(); rizzdb_lsm::LEVELS];
@@ -1223,7 +1220,7 @@ fn run_rejects_forged_entry_timestamps_and_merge_rejects_duplicate_key_ts() {
         .unwrap_err();
     let _ = comp.take_files();
     assert!(
-        matches!(err, Error::StorageCorrupted { .. }),
+        matches!(err, Error::StorageCorrupted(_)),
         "expected StorageCorrupted from Compaction on duplicate (key, ts), got {err:?}"
     );
 }
@@ -1380,7 +1377,7 @@ fn run_metadata_is_evictable_and_o1_pinned_and_checks_crc_on_reload() {
 
         let err = h_c.get(k0, h0, Timestamp::new(10)).unwrap_err();
         assert!(
-            matches!(err, Error::StorageCorrupted { ref reason, .. } if reason.contains(expected_substr)),
+            matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains(expected_substr)),
             "{label}: expected {expected_substr}, got {err:?}"
         );
     }

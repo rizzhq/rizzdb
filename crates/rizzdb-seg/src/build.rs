@@ -516,11 +516,7 @@ pub fn collect_clean_run_groups(
 /// Decodes one `ValueChunk` from `run`, mapping codec errors to `Error::StorageCorrupted`.
 pub fn decode_run_chunk(run: &RunHandle, vc: &ValueChunk) -> Result<Column> {
     vc.decode_all_column().map_err(|e| {
-        e.into_error(|reason| Error::StorageCorrupted {
-            file: run.name().to_owned(),
-            offset: 0,
-            reason,
-        })
+        e.into_error(|reason| Error::storage_corrupted(run.name().to_owned(), 0, reason))
     })
 }
 

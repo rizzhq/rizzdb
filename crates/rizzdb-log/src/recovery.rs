@@ -901,11 +901,11 @@ pub fn replay(
     }
     let mut reader = WalReader::new(vfs, from)?;
     if !reader.has_segments() && plan.pending.is_empty() {
-        return Err(Error::WalCorrupted {
-            file: String::new(),
-            offset: 0,
-            reason: "no WAL segments found".to_owned(),
-        });
+        return Err(Error::wal_corrupted(
+            String::new(),
+            0,
+            "no WAL segments found".to_owned(),
+        ));
     }
     let mut last = None::<Timestamp>;
     let mut replayed = 0usize;
@@ -913,11 +913,11 @@ pub fn replay(
     let mut chunk_segment_pins: Vec<(Timestamp, Timestamp)> = Vec::new();
     while let Some(entry) = reader.next_entry()? {
         let Some(segment_first_ts) = reader.current_segment_first_ts() else {
-            return Err(Error::WalCorrupted {
-                file: entry.file,
-                offset: entry.offset,
-                reason: "WAL entry returned without an active segment".to_owned(),
-            });
+            return Err(Error::wal_corrupted(
+                entry.file,
+                entry.offset,
+                "WAL entry returned without an active segment".to_owned(),
+            ));
         };
         let ts = entry.record.commit_ts();
         let replay_res = if entry.chunks.is_empty() {
@@ -949,11 +949,11 @@ pub fn replay(
             Err(RecordFailure::Rule(rule)) => {
                 let describe = entry.record.describe();
                 if policy == InvalidRecordPolicy::Fail || ts <= max_replay_from {
-                    return Err(Error::WalCorrupted {
-                        file: entry.file,
-                        offset: entry.offset,
-                        reason: format!("{describe}: {rule}"),
-                    });
+                    return Err(Error::wal_corrupted(
+                        entry.file,
+                        entry.offset,
+                        format!("{describe}: {rule}"),
+                    ));
                 }
                 // Stream the rest of the current segment frame-by-frame (preserving storage-fault
                 // checks), then scan later segments by frame headers only.
@@ -1010,13 +1010,13 @@ pub fn replay(
     for (component, replay_from) in components {
         if replay_from > end {
             crate::probe::code_probe("recovery.wal_end_before_component");
-            return Err(Error::WalCorrupted {
-                file: last_file.unwrap_or_default(),
-                offset: 0,
-                reason: format!(
+            return Err(Error::wal_corrupted(
+                last_file.unwrap_or_default(),
+                0,
+                format!(
                     "the WAL ends at {end} before component {component}'s replay point {replay_from}"
                 ),
-            });
+            ));
         }
     }
     meta.visible_ts = end;
@@ -1532,11 +1532,11 @@ pub fn finish(
         quarantine(fs, first, replayed.lost_segment.unwrap_or(first))?;
     }
     if replayed.visible_ts.get() == u64::MAX {
-        return Err(Error::WalCorrupted {
-            file: "wal".to_owned(),
-            offset: 0,
-            reason: "recovered visible_ts at u64::MAX cannot open next WAL segment".to_owned(),
-        });
+        return Err(Error::wal_corrupted(
+            "wal".to_owned(),
+            0,
+            "recovered visible_ts at u64::MAX cannot open next WAL segment".to_owned(),
+        ));
     }
     let wal = match WalWriter::create_with(
         vfs.clone(),
@@ -1545,7 +1545,7 @@ pub fn finish(
         preallocate,
     ) {
         Ok(wal) => wal,
-        Err(Error::Io { .. }) if preallocate && wrote_manifest && !newer_manifest_exists => {
+        Err(Error::Io(_)) if preallocate && wrote_manifest && !newer_manifest_exists => {
             // Tight-disk recovery (e.g. after ENOSPC): reclaim superseded manifests, retired
             // files, and earlier covered WAL segments (keeping the newest segment for
             // `previous_salt`), then open the initial segment un-preallocated if needed so the
@@ -1565,7 +1565,7 @@ pub fn finish(
                 true,
             ) {
                 Ok(wal) => wal,
-                Err(Error::Io { .. }) => WalWriter::create_with_initial_preallocate(
+                Err(Error::Io(_)) => WalWriter::create_with_initial_preallocate(
                     vfs.clone(),
                     replayed.visible_ts.next(),
                     segment_size,
@@ -1765,14 +1765,12 @@ impl ReplayTarget for FullStateTarget {
     }
 
     fn alter_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()> {
-        let t = self
-            .state
-            .tables
-            .get_mut(&def.id)
-            .ok_or_else(|| Error::CheckpointCorrupted {
-                file: "replay".to_owned(),
-                reason: format!("replayed AlterTable at {ts} for unknown table {}", def.id),
-            })?;
+        let t = self.state.tables.get_mut(&def.id).ok_or_else(|| {
+            Error::checkpoint_corrupted(
+                "replay".to_owned(),
+                format!("replayed AlterTable at {ts} for unknown table {}", def.id),
+            )
+        })?;
         t.def = def.clone();
         Ok(())
     }

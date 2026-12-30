@@ -110,15 +110,15 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::InvalidDatetimeFormat { .. } => "22007",
         Error::DatetimeFieldOverflow { .. } => "22008",
         Error::DivisionByZero => "22012",
-        Error::InvalidArgumentForLogarithm { .. } => "2201E",
+        Error::InvalidArgumentForLogarithm => "2201E",
         Error::InvalidArgumentForPower { .. } => "2201F",
         Error::InvalidParameterValue { .. } => "22023",
         Error::InvalidRegularExpression { .. } => "2201B",
         Error::NullViolation { .. } => "23502",
         Error::DuplicateKey { .. } | Error::UniqueViolation { .. } => "23505",
-        Error::CheckViolation { .. } => "23514",
-        Error::ForeignKeyViolation { .. } => "23503",
-        Error::RestrictViolation { .. } => "23001",
+        Error::CheckViolation(_) => "23514",
+        Error::ForeignKeyViolation(_) => "23503",
+        Error::RestrictViolation(_) => "23001",
         Error::CardinalityViolation { .. } => "21000",
         Error::InvalidSavepoint { .. } => "3B001",
         Error::NoActiveTransaction => "25P01",
@@ -133,7 +133,7 @@ pub(crate) fn sqlstate(err: &Error) -> &'static str {
         Error::LockNotAvailable { .. } => "55P03",
         Error::MemoryBudgetExceeded { .. } => "53200",
         Error::TransactionTooLarge { .. } => "54000",
-        Error::WriteStalled { .. } => "53000",
+        Error::WriteStalled(_) => "53000",
         Error::QueryCancelled { kind, .. } => kind.sqlstate(),
         Error::PermissionDenied { .. } => "42501",
         _ => "XX000",
@@ -224,10 +224,10 @@ mod tests {
             "21000"
         );
         assert_eq!(
-            sqlstate(&Error::RestrictViolation {
-                table: "child".to_owned(),
-                constraint: "child_fk".to_owned(),
-            }),
+            sqlstate(&Error::restrict_violation(
+                "child".to_owned(),
+                "child_fk".to_owned()
+            )),
             "23001"
         );
         assert_eq!(
@@ -242,21 +242,17 @@ mod tests {
             }),
             "22008"
         );
-        assert_eq!(
-            sqlstate(&Error::InvalidArgumentForLogarithm {
-                message: "ln(0)".to_owned()
-            }),
-            "2201E"
-        );
+        assert_eq!(sqlstate(&Error::InvalidArgumentForLogarithm), "2201E");
         assert_eq!(
             sqlstate(&Error::InvalidArgumentForPower {
-                message: "sqrt(-1)".to_owned()
+                kind: rizzdb_core::PowerErrorKind::NegativeSqrt,
             }),
             "2201F"
         );
         assert_eq!(
             sqlstate(&Error::StringDataRightTruncation {
-                message: "value too long for type character varying(3)".to_owned()
+                kind: rizzdb_core::CharTypeKind::Varchar,
+                max_len: 3,
             }),
             "22001"
         );
@@ -318,11 +314,11 @@ mod tests {
             "54000"
         );
         assert_eq!(
-            sqlstate(&Error::WriteStalled {
-                table: rizzdb_core::TableId::new(1),
-                reason: "l0".to_owned(),
-                cause: None,
-            }),
+            sqlstate(&Error::write_stalled(
+                rizzdb_core::TableId::new(1),
+                "l0".to_owned(),
+                None
+            )),
             "53000"
         );
     }

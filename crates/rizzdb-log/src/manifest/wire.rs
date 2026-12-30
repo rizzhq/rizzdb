@@ -96,10 +96,20 @@ pub(super) fn decode_v10(name: &str, data: &[u8]) -> ManifestDecode {
         }
         let edit = match ManifestEdit::decode(payload) {
             Ok(edit) => edit,
-            Err(err @ EditDecodeError::Unsupported { .. }) => {
+            Err(
+                err @ EditDecodeError {
+                    kind: super::EditDecodeErrorKind::Unsupported(_),
+                    ..
+                },
+            ) => {
                 return newer_binary(name, &format!("edit {frame_seq}: {err}"));
             }
-            Err(err @ EditDecodeError::Invalid { .. }) => {
+            Err(
+                err @ EditDecodeError {
+                    kind: super::EditDecodeErrorKind::Invalid(_),
+                    ..
+                },
+            ) => {
                 return ManifestDecode::Corrupted(format!("edit {frame_seq}: {err}"));
             }
         };
@@ -389,7 +399,7 @@ pub(super) fn get_component(
     b.finish().map_err(|err| ManifestError::BodyNotConsumed {
         entry: None,
         err,
-        what: "body",
+        is_payload: false,
     })?;
     Ok(c)
 }
@@ -440,7 +450,7 @@ pub(super) fn get_derived(
     b.finish().map_err(|err| ManifestError::BodyNotConsumed {
         entry: None,
         err,
-        what: "body",
+        is_payload: false,
     })?;
     Ok((RepKey::decode(rep, id)?, state))
 }
@@ -569,7 +579,7 @@ pub(super) fn get_index_segments(
     b.finish().map_err(|err| ManifestError::BodyNotConsumed {
         entry: None,
         err,
-        what: "body",
+        is_payload: false,
     })?;
     Ok(IndexSegmentsEntry {
         index,
@@ -643,7 +653,7 @@ fn get_blobs_section(
     b.finish().map_err(|err| ManifestError::BodyNotConsumed {
         entry: None,
         err,
-        what: "body",
+        is_payload: false,
     })?;
     Ok(out)
 }
@@ -775,7 +785,7 @@ impl ManifestV2 {
                     b.finish().map_err(|err| ManifestError::BodyNotConsumed {
                         entry: Some(i),
                         err,
-                        what: "body",
+                        is_payload: false,
                     })?;
                     system = Some(SystemEntry {
                         replay_from,

@@ -2405,14 +2405,14 @@ impl<'e> Txn<'e> {
     /// connection thread when an index points to a row invisible at `read_ts`).
     pub(crate) fn missing_index_row(&self, id: RowId) -> Result<Row> {
         self.pin.check_live()?;
-        Err(Error::StorageCorrupted {
-            file: "index".to_owned(),
-            offset: 0,
-            reason: format!(
+        Err(Error::storage_corrupted(
+            "index".to_owned(),
+            0,
+            format!(
                 "index references row {id:?} not visible at {}",
                 self.snapshot.read_ts
             ),
-        })
+        ))
     }
 }
 
@@ -2735,7 +2735,7 @@ mod unit_tests {
             .missing_index_row(RowId::new(999))
             .expect_err("missing_index_row must return Err");
         assert!(
-            matches!(err, Error::StorageCorrupted { .. }),
+            matches!(err, Error::StorageCorrupted(_)),
             "expected StorageCorrupted, got {err:?}"
         );
 
@@ -3016,10 +3016,7 @@ mod unit_tests {
         struct CancelledRes;
         impl rizzdb_core::ctx::Resources for CancelledRes {
             fn check_cancel(&self) -> Result<()> {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "test".into(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             }
             fn reserve(&self, _bytes: usize) -> Result<()> {
                 Ok(())

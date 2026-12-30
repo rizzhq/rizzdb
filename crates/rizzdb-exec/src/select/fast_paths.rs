@@ -470,7 +470,7 @@ impl SelectPlan {
                     storage.bitmap_scan_with_json(&scan, columns, projs)
                 };
                 match res {
-                    Err(Error::NotCovered { .. }) => {
+                    Err(Error::NotCovered(_)) => {
                         storage.scan(t.table, columns, t.scan_filters(env))?
                     }
                     other => Box::new(std::iter::once(other)),
@@ -536,9 +536,7 @@ impl SelectPlan {
             // An index that stopped covering the snapshot since the choice: the scan reads
             // the same rows.
             Read::Bitmap(scan) => match storage.bitmap_scan(&scan, columns) {
-                Err(Error::NotCovered { .. }) => {
-                    storage.scan(t.table, columns, t.scan_filters(env))?
-                }
+                Err(Error::NotCovered(_)) => storage.scan(t.table, columns, t.scan_filters(env))?,
                 other => Box::new(std::iter::once(other)),
             },
             Read::Rows(ids, _) => crate::storage::rows_by_ids(storage, t.table, columns, ids, None),
@@ -902,7 +900,7 @@ impl SelectPlan {
                     }
                     Read::Bitmap(scan) if !p1_projs.is_empty() => {
                         match storage.bitmap_scan_with_json(&scan, &p1_cols, &p1_projs) {
-                            Err(Error::NotCovered { .. }) => {
+                            Err(Error::NotCovered(_)) => {
                                 p1_scan.projs = p1_projs;
                                 storage.scan(t.table, &p1_cols, &p1_scan)?
                             }

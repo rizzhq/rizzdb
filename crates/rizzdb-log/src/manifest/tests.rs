@@ -803,9 +803,9 @@ fn newest_valid_manifest_skips_only_torn_files() {
     let found = |vfs: &SimVfs| newest_valid_manifest(vfs, &vfs.list().unwrap()).unwrap();
     // The CRC-valid broken snapshot is corruption, not a fallback.
     match newest_valid_manifest(&vfs, &vfs.list().unwrap()) {
-        Err(Error::CheckpointCorrupted { file, reason }) => {
-            assert_eq!(file, manifest_name(3));
-            assert!(reason.contains("not below next_file_id"), "{reason}");
+        Err(Error::CheckpointCorrupted(c)) => {
+            assert_eq!(c.file, manifest_name(3));
+            assert!(c.reason.contains("not below next_file_id"), "{}", c.reason);
         }
         other => panic!("expected CheckpointCorrupted, got {other:?}"),
     }
@@ -817,12 +817,11 @@ fn newest_valid_manifest_skips_only_torn_files() {
     vfs.remove(&manifest_name(2)).unwrap();
     // An older format is refused, never chosen or skipped.
     match newest_valid_manifest(&vfs, &vfs.list().unwrap()) {
-        Err(Error::UnsupportedFormat {
-            file,
-            kind: FormatKind::Manifest,
-            found: 1,
-            expected: 10,
-        }) => assert_eq!(file, manifest_name(1)),
+        Err(Error::UnsupportedFormat(u))
+            if u.kind == FormatKind::Manifest && u.found == 1 && u.expected == 10 =>
+        {
+            assert_eq!(u.file, manifest_name(1));
+        }
         other => panic!("expected UnsupportedFormat, got {other:?}"),
     }
     vfs.remove(&manifest_name(1)).unwrap();
@@ -868,8 +867,8 @@ fn slow_oversized_manifest_is_corruption_unread() {
     f.append(&bytes).unwrap();
     assert!(matches!(
         newest_valid_manifest(&vfs, &vfs.list().unwrap()),
-        Err(Error::CheckpointCorrupted { file, reason })
-            if file == manifest_name(6) && reason.contains("above 64 MiB")
+        Err(Error::CheckpointCorrupted(c))
+            if c.file == manifest_name(6) && c.reason.contains("above 64 MiB")
     ));
     assert!(matches!(
         ManifestV2::decode_outcome(&manifest_name(6), &bytes),
@@ -895,12 +894,8 @@ fn unknown_versions_are_unsupported_not_invalid() {
     let name = manifest_name(5);
     assert_eq!(good[..8], MANIFEST_V10_MAGIC);
     let mut cases: Vec<(Vec<u8>, Error)> = Vec::new();
-    let format = |f: u8| Error::UnsupportedFormat {
-        file: name.clone(),
-        kind: FormatKind::Manifest,
-        found: u32::from(f),
-        expected: 10,
-    };
+    let format =
+        |f: u8| Error::unsupported_format(name.clone(), FormatKind::Manifest, u32::from(f), 10);
     for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 200, 255] {
         let mut patched = good.clone();
         patched[7] = found;

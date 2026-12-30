@@ -42,11 +42,7 @@ impl TestVfs {
 }
 
 fn injected(op: &'static str, file: &str) -> Error {
-    Error::Io {
-        op,
-        file: file.to_owned(),
-        message: "injected".to_owned(),
-    }
+    Error::io(op, file.to_owned(), "injected".to_owned())
 }
 
 impl Vfs for TestVfs {
@@ -566,8 +562,12 @@ fn install_edit_checks_its_files() {
     );
     let refused =
         |c: &mut Checkpointer, edit: ManifestEdit, reason: &str| match c.install_edit(&edit) {
-            Err(Error::CheckpointCorrupted { reason: r, .. }) => {
-                assert!(r.contains(reason), "{r:?}, expected {reason:?}");
+            Err(Error::CheckpointCorrupted(c)) => {
+                assert!(
+                    c.reason.contains(reason),
+                    "{:?}, expected {reason:?}",
+                    c.reason
+                );
             }
             other => panic!("expected CheckpointCorrupted ({reason}), got {other:?}"),
         };

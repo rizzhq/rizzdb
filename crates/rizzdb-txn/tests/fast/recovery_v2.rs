@@ -235,7 +235,7 @@ fn fixture(builder: &FixtureBuilder, seed: u64) -> SimVfs {
 
 fn wal_corrupted(result: Result<Engine, Error>) -> String {
     match result {
-        Err(Error::WalCorrupted { reason, .. }) => reason,
+        Err(Error::WalCorrupted(c)) => c.reason,
         Err(e) => panic!("expected WalCorrupted, got {e:?}"),
         Ok(e) => panic!("expected WalCorrupted, opened at {}", e.visible_ts()),
     }
@@ -972,10 +972,11 @@ fn slow_stop_before_crash_at_every_operation_through_the_engine() {
             pending_seen += usize::from(pending);
             // `Fail` on one copy of the crashed directory.
             match open(&crashed.crash(seed)) {
-                Err(Error::WalCorrupted { reason, .. }) => {
+                Err(Error::WalCorrupted(c)) => {
                     assert!(
-                        reason.contains("delete of a missing row"),
-                        "op {k}: {reason}"
+                        c.reason.contains("delete of a missing row"),
+                        "op {k}: {}",
+                        c.reason
                     );
                     failed += 1;
                 }
@@ -1104,10 +1105,10 @@ fn a_planted_projection_change_is_corruption_and_an_older_payload_unsupported() 
                 unsupported(&e, &segment, FormatKind::RecordPayload, 5),
                 "{what}: {e:?}"
             ),
-            Err(Error::WalCorrupted { file, reason, .. }) => {
-                assert_eq!(file, segment, "{what}");
+            Err(Error::WalCorrupted(c)) => {
+                assert_eq!(c.file, segment, "{what}");
                 let expected = format!("invalid catalog change tag {}", tag.unwrap());
-                assert!(reason.contains(&expected), "{what}: {reason}");
+                assert!(c.reason.contains(&expected), "{what}: {}", c.reason);
             }
             Err(e) => panic!("{what}: expected WalCorrupted, got {e:?}"),
             Ok(_) => panic!("{what}: expected WalCorrupted, got an engine"),
@@ -1285,7 +1286,8 @@ fn invalid_edit_refuses_open_and_deletes_nothing() {
                 ..config(InvalidRecordPolicy::Fail)
             };
             match Engine::open(shared(&vfs), config) {
-                Err(Error::CheckpointCorrupted { file, reason }) => {
+                Err(Error::CheckpointCorrupted(c)) => {
+                    let (file, reason) = (c.file, c.reason);
                     assert_eq!(file, manifest);
                     assert!(
                         reason.contains("edit 1 does not apply")
@@ -1413,8 +1415,8 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
                 }
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 10 }
-                    if *file == name && *f == u32::from(found))
+                matches!(e, Error::UnsupportedFormat(u)
+                    if u.file == name && u.kind == FormatKind::Manifest && u.found == u32::from(found) && u.expected == 10)
             };
             assert_refused_through_the_engine(
                 &vfs,
@@ -1442,8 +1444,8 @@ fn a_manifest_of_another_format_is_refused_through_the_engine() {
                 rizzdb_log::testing::rewrite_manifest_legacy_nx(data, found);
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 10 }
-                    if *file == name && *f == u32::from(found))
+                matches!(e, Error::UnsupportedFormat(u)
+                    if u.file == name && u.kind == FormatKind::Manifest && u.found == u32::from(found) && u.expected == 10)
             };
             assert_refused_through_the_engine(
                 &vfs,
@@ -1630,8 +1632,8 @@ fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
         FormatKind::RecordPayload => u32::from(rizzdb_log::codec::FORMAT_VERSION),
         FormatKind::Manifest => u32::from(rizzdb_log::manifest::MANIFEST_V10_MAGIC[7]),
     };
-    matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected }
-        if f == file && *k == kind && *n == u32::from(found) && *expected == exp)
+    matches!(e, Error::UnsupportedFormat(u)
+        if u.file == file && u.kind == kind && u.found == u32::from(found) && u.expected == exp)
 }
 
 /// A database of this binary with no commit: its only WAL segment is header-only (frameless;

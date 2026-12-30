@@ -47,8 +47,9 @@ pub mod vfs {
 }
 pub use metrics::DatabaseMetrics;
 pub use rizzdb_core::{
-    CancelKind, DataType, Error, Json, JsonScalarRef, QueryErrorKind, Result, SchemaErrorKind,
-    Timestamp, Value,
+    CancelKind, CharTypeKind, CheckpointCorruptedError, ConstraintViolation, CorruptedFileError,
+    DataType, Error, IoError, Json, JsonScalarRef, NotCoveredError, PowerErrorKind, QueryErrorKind,
+    Result, SchemaErrorKind, Timestamp, UnsupportedFormatError, Value, WriteStalledError,
 };
 pub use rizzdb_log::RecoveryReport;
 pub use rizzdb_query::{
@@ -447,7 +448,7 @@ impl Database {
             }
             match self.engine.wait_index_ready(idx.id, timeout) {
                 Ok(_) => continue,
-                Err(Error::NotCovered { .. }) => return Ok(false),
+                Err(Error::NotCovered(_)) => return Ok(false),
                 Err(e) => return Err(e),
             }
         }

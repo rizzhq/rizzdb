@@ -716,7 +716,7 @@ impl Storage for Txn<'_> {
             Phase::FacetCandidates,
             || match Txn::try_facet_counts_filtered(self, r) {
                 Ok(fc) => Ok(Some(fc)),
-                Err(rizzdb_core::Error::NotCovered { .. }) => Ok(None),
+                Err(rizzdb_core::Error::NotCovered(_)) => Ok(None),
                 Err(e) => Err(e),
             },
         )

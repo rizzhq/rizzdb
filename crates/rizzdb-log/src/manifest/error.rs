@@ -97,8 +97,8 @@ pub enum ManifestError {
         entry: Option<u32>,
         /// Underlying trailing-bytes codec error.
         err: CodecError,
-        /// Label (`"body"` or `"payload"`).
-        what: &'static str,
+        /// Whether trailing bytes were on an entry body or an edit payload.
+        is_payload: bool,
     },
     /// Trailing bytes left after the last snapshot entry.
     TrailingAfterEntries(usize),
@@ -210,7 +210,7 @@ pub enum ManifestError {
         /// Tree kind (`Rows` or `Index`).
         tree: LsmTreeKind,
         /// Optional level index.
-        level: Option<usize>,
+        level: Option<u8>,
         /// Optional offending run file ID.
         run_id: Option<FileId>,
         /// Static rule message.
@@ -285,7 +285,7 @@ pub enum ManifestError {
         /// Tree kind.
         tree: LsmTreeKind,
         /// Level index.
-        level: usize,
+        level: u16,
         /// Optional missing run file ID.
         run_id: Option<FileId>,
         /// Static rule message.
@@ -308,7 +308,7 @@ pub enum ManifestError {
     /// `EditOp` failed at op index `op` while applying a `ManifestEdit`.
     OpFailed {
         /// Zero-based op index inside `ManifestEdit::ops`.
-        op: usize,
+        op: u32,
         /// Static or compact op failure summary.
         kind: ManifestOpFailure,
     },
@@ -379,7 +379,7 @@ pub enum ManifestOpFailure {
         /// Tree kind.
         tree: LsmTreeKind,
         /// Optional level index.
-        level: Option<usize>,
+        level: Option<u8>,
         /// Optional run file ID.
         run_id: Option<FileId>,
         /// Static rule message.
@@ -414,7 +414,7 @@ pub enum ManifestOpFailure {
         /// Tree kind.
         tree: LsmTreeKind,
         /// Level index.
-        level: usize,
+        level: u16,
         /// Optional missing run file ID.
         run_id: Option<FileId>,
         /// Static rule message.
@@ -437,10 +437,12 @@ impl ManifestError {
     /// Attaches snapshot entry index `index` to entry-scoped codec/trailing-byte errors.
     pub(super) fn at_entry(self, index: u32) -> Self {
         match self {
-            Self::BodyNotConsumed { err, what, .. } => Self::BodyNotConsumed {
+            Self::BodyNotConsumed {
+                err, is_payload, ..
+            } => Self::BodyNotConsumed {
                 entry: Some(index),
                 err,
-                what,
+                is_payload,
             },
             Self::Codec(err) => Self::EntryCodec { index, err },
             Self::RetiredProjectionRep => Self::EntryAt {
@@ -554,7 +556,10 @@ impl ManifestError {
             },
             _ => ManifestOpFailure::Static("manifest op failed"),
         };
-        Self::OpFailed { op, kind }
+        Self::OpFailed {
+            op: u32::try_from(op).unwrap_or(u32::MAX),
+            kind,
+        }
     }
 }
 
@@ -637,7 +642,7 @@ fn fmt_level_edit(
     f: &mut fmt::Formatter<'_>,
     table: TableId,
     tree: LsmTreeKind,
-    level: usize,
+    level: u16,
     run_id: Option<FileId>,
     reason: &'static str,
 ) -> fmt::Result {
@@ -789,13 +794,19 @@ impl fmt::Display for ManifestError {
             Self::BodyNotConsumed {
                 entry: Some(i),
                 err,
-                what,
-            } => write!(f, "entry {i}: {what} not consumed exactly ({err})"),
+                is_payload,
+            } => {
+                let what = if is_payload { "payload" } else { "body" };
+                write!(f, "entry {i}: {what} not consumed exactly ({err})")
+            }
             Self::BodyNotConsumed {
                 entry: None,
                 err,
-                what,
-            } => write!(f, "{what} not consumed exactly ({err})"),
+                is_payload,
+            } => {
+                let what = if is_payload { "payload" } else { "body" };
+                write!(f, "{what} not consumed exactly ({err})")
+            }
             Self::TrailingAfterEntries(n) => {
                 write!(
                     f,
@@ -973,91 +984,94 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// Why a [`super::ManifestEdit`] payload does not decode (`Copy`, zero-allocation, `ADR-0124`).
+/// Classification of an [`EditDecodeError`] (`Copy`, zero-allocation, `ADR-0124`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditDecodeError {
+pub enum EditDecodeErrorKind {
     /// A newer binary's: an unknown payload version, op tag or `Table` sub-tag, an unknown
     /// `Derived` sub-tag, or an entry with an unknown kind, `kind_version`, `rep` or state.
-    Unsupported {
-        /// Optional zero-based op index inside the edit payload.
-        op: Option<usize>,
-        /// Typed unsupported feature reason.
-        reason: UnsupportedManifestReason,
-    },
+    Unsupported(UnsupportedManifestReason),
     /// Malformed: truncated, not consumed exactly, an entry of the wrong kind for its op, an
     /// unknown tree tag or index state, or a broken entry body.
-    Invalid {
-        /// Optional zero-based op index inside the edit payload.
-        op: Option<usize>,
-        /// Typed structural error.
-        reason: ManifestError,
-    },
+    Invalid(ManifestError),
+}
+
+/// Why a [`super::ManifestEdit`] payload does not decode (`Copy`, zero-allocation, `ADR-0124`).
+///
+/// Hoisting `op_plus_one` out of [`EditDecodeErrorKind`] lets Rust reuse [`ManifestError`]'s enum
+/// tag niche and keeps `size_of::<EditDecodeError>() <= 64` (`ADR-0126`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditDecodeError {
+    /// Optional one-based op index (`op + 1`) inside the edit payload.
+    pub op_plus_one: Option<core::num::NonZeroU32>,
+    /// Typed decode failure kind.
+    pub kind: EditDecodeErrorKind,
 }
 
 impl EditDecodeError {
-    /// Constructs an [`EditDecodeError::Unsupported`] without an op index.
+    /// Constructs an [`EditDecodeErrorKind::Unsupported`] without an op index.
     #[inline]
     pub const fn unsupported(reason: UnsupportedManifestReason) -> Self {
-        Self::Unsupported { op: None, reason }
+        Self {
+            op_plus_one: None,
+            kind: EditDecodeErrorKind::Unsupported(reason),
+        }
     }
 
-    /// Constructs an [`EditDecodeError::Invalid`] without an op index.
+    /// Constructs an [`EditDecodeErrorKind::Invalid`] without an op index.
     #[inline]
     pub const fn invalid(reason: ManifestError) -> Self {
-        Self::Invalid { op: None, reason }
+        Self {
+            op_plus_one: None,
+            kind: EditDecodeErrorKind::Invalid(reason),
+        }
     }
 
     /// Attaches the zero-based op index `op`.
     #[inline]
-    pub const fn with_op(self, op: usize) -> Self {
-        match self {
-            Self::Unsupported { reason, .. } => Self::Unsupported {
-                op: Some(op),
-                reason,
-            },
-            Self::Invalid { reason, .. } => Self::Invalid {
-                op: Some(op),
-                reason,
-            },
-        }
+    pub const fn with_op(mut self, op: usize) -> Self {
+        let one_based = if op >= (u32::MAX as usize) {
+            u32::MAX
+        } else {
+            (op as u32) + 1
+        };
+        self.op_plus_one = core::num::NonZeroU32::new(one_based);
+        self
     }
 }
 
 impl From<CodecError> for EditDecodeError {
     #[inline]
     fn from(err: CodecError) -> Self {
-        Self::Invalid {
-            op: None,
-            reason: ManifestError::Codec(err),
-        }
+        Self::invalid(ManifestError::Codec(err))
     }
 }
 
 impl From<ManifestError> for EditDecodeError {
     #[inline]
     fn from(reason: ManifestError) -> Self {
-        Self::Invalid { op: None, reason }
+        Self::invalid(reason)
     }
 }
 
 impl fmt::Display for EditDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Unsupported {
-                op: Some(i),
-                reason,
-            } => write!(f, "op {i}: {reason}"),
-            Self::Unsupported { op: None, reason } => fmt::Display::fmt(&reason, f),
-            Self::Invalid {
-                op: Some(i),
-                reason,
-            } => write!(f, "op {i}: {reason}"),
-            Self::Invalid { op: None, reason } => fmt::Display::fmt(&reason, f),
+        if let Some(i) = self.op_plus_one {
+            write!(f, "op {}: ", i.get() - 1)?;
+        }
+        match &self.kind {
+            EditDecodeErrorKind::Unsupported(reason) => fmt::Display::fmt(reason, f),
+            EditDecodeErrorKind::Invalid(reason) => fmt::Display::fmt(reason, f),
         }
     }
 }
 
 impl std::error::Error for EditDecodeError {}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<ManifestError>() <= 56);
+    assert!(core::mem::size_of::<EditDecodeError>() <= 64);
+};
 
 /// Typed error returned by [`super::ManifestV2::decode_checked`] (`ADR-0124`).
 #[derive(Clone, Debug, PartialEq, Eq)]

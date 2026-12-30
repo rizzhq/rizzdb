@@ -641,7 +641,7 @@ fn recovery_preserves_wal_blobs_sweeps_orphan_blobs_and_detects_corrupt_blobs() 
     }
     let err = Engine::open(vfs, cfg).expect_err("corrupt blob must fail open");
     assert!(
-        matches!(err, Error::CheckpointCorrupted { .. }),
+        matches!(err, Error::CheckpointCorrupted(_)),
         "expected CheckpointCorrupted, got {err:?}"
     );
 }
@@ -1093,10 +1093,7 @@ fn committed_projected_blob_reads_enforce_pre_io_budget_and_cancel_across_storag
     impl Resources for BudgetRes {
         fn check_cancel(&self) -> rizzdb_core::Result<()> {
             if self.cancelled.load(Ordering::SeqCst) {
-                return Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "cancelled in test".to_owned(),
-                });
+                return Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest));
             }
             Ok(())
         }

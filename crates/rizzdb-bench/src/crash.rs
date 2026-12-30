@@ -1116,7 +1116,7 @@ fn interleaving_hook(
         let (rid, old) = match tx.get_by_pk(ITEMS, &[Value::Int64(key)]) {
             Ok(Some(found)) => found,
             Ok(None) => return,
-            Err(Error::Io { .. }) if vfs.halted() => return,
+            Err(Error::Io(_)) if vfs.halted() => return,
             Err(e) => panic!("interleaved read: {e:?}"),
         };
         let mut values = old.values().to_vec();
@@ -1125,7 +1125,7 @@ fn interleaving_hook(
         let changes = vec![change_of(&row)];
         match tx.update(ITEMS, rid, row) {
             Ok(()) => {}
-            Err(Error::Io { .. }) if vfs.halted() => return,
+            Err(Error::Io(_)) if vfs.halted() => return,
             Err(e) => panic!("interleaved update: {e:?}"),
         }
         let ts = engine.visible_ts().next();
@@ -1133,10 +1133,10 @@ fn interleaving_hook(
             Ok(Some(ts)) => out.acknowledged.push(Commit { ts, changes }),
             Ok(None) => unreachable!("a write was made"),
             Err(Error::CommitOutcomeUnknown) => out.in_flight = Some(Commit { ts, changes }),
-            Err(Error::Poisoned | Error::Io { .. }) if vfs.halted() => {}
+            Err(Error::Poisoned | Error::Io(_)) if vfs.halted() => {}
             // An LSM write stall whose help steps failed after the halt (waited out until the
             // stall timeout).
-            Err(Error::WriteStalled { .. }) if vfs.halted() => {}
+            Err(Error::WriteStalled(_)) if vfs.halted() => {}
             Err(e) => panic!("interleaved commit: {e:?}"),
         }
         // Only the checkpoint's maintenance pin keeps the versions its chunks read: a GC pass
@@ -1620,7 +1620,7 @@ fn crash_loop_inner(
                         });
                         break 'run;
                     }
-                    Err(Error::Io { .. } | Error::Poisoned) if vfs.halted() => break 'run,
+                    Err(Error::Io(_) | Error::Poisoned) if vfs.halted() => break 'run,
                     Err(e) => panic!("index DDL: {e:?}"),
                 }
             }
@@ -1704,7 +1704,7 @@ fn crash_loop_inner(
                     Ok(()) => {}
                     // Only the halt fails a checkpoint here (including through its drain's own
                     // WAL sync, which poisons).
-                    Err(Error::Io { .. } | Error::Poisoned) if vfs.halted() => break 'run,
+                    Err(Error::Io(_) | Error::Poisoned) if vfs.halted() => break 'run,
                     Err(e) => panic!("checkpoint: {e:?}"),
                 }
                 // The interleaved commits are drained: the validator answers at `ts`.
@@ -1831,7 +1831,7 @@ fn crash_loop_inner(
                         // An LSM table's run read after the halt (the reference authority
                         // reads memory): the run ends like a failed commit.
                         // An `Io` before the halt (a lost run file) is a bug.
-                        Err(Error::Io { .. }) if vfs.halted() => break 'run,
+                        Err(Error::Io(_)) if vfs.halted() => break 'run,
                         Err(e) => panic!("read: {e:?}"),
                         Ok(None) => Ok(()),
                         Ok(Some((rid, _)))
@@ -1900,7 +1900,7 @@ fn crash_loop_inner(
                 match result {
                     Ok(()) => {}
                     // A write check's read (LSM), after the halt only.
-                    Err(Error::Io { .. }) if vfs.halted() => break 'run,
+                    Err(Error::Io(_)) if vfs.halted() => break 'run,
                     Err(e) => panic!("single driver: no conflicts: {e:?}"),
                 }
             }
@@ -1991,7 +1991,7 @@ fn crash_loop_inner(
                         side_write = None;
                         stats.unique_refusals += 1;
                     }
-                    Err(Error::Io { .. }) if vfs.halted() => break 'run,
+                    Err(Error::Io(_)) if vfs.halted() => break 'run,
                     Err(e) => panic!("side write: {e:?}"),
                 }
             }
@@ -2043,7 +2043,7 @@ fn crash_loop_inner(
             };
             match written {
                 Ok(()) => {}
-                Err(Error::Io { .. }) if vfs.halted() => break 'run,
+                Err(Error::Io(_)) if vfs.halted() => break 'run,
                 Err(e) => panic!("lines write: {e:?}"),
             }
             let durability =
@@ -2151,10 +2151,10 @@ fn crash_loop_inner(
                     });
                     break 'run;
                 }
-                Err(Error::Poisoned | Error::Io { .. }) if vfs.halted() => break 'run,
+                Err(Error::Poisoned | Error::Io(_)) if vfs.halted() => break 'run,
                 // A stalled commit's help (LSM) does I/O: after the halt it fails and is
                 // waited out until the stall timeout.
-                Err(Error::WriteStalled { .. }) if vfs.halted() => break 'run,
+                Err(Error::WriteStalled(_)) if vfs.halted() => break 'run,
                 Err(e) => panic!("commit: {e:?}"),
             }
         }
@@ -2997,9 +2997,9 @@ pub fn multi_writer_crash_loop(
                             }
                             Err(
                                 Error::CommitOutcomeUnknown
-                                | Error::Io { .. }
+                                | Error::Io(_)
                                 | Error::Poisoned
-                                | Error::WriteStalled { .. }
+                                | Error::WriteStalled(_)
                                 | Error::SnapshotTooOld { .. }
                                 | Error::LockNotAvailable { .. },
                             ) if vfs_w.halted() => {
@@ -3059,9 +3059,9 @@ pub fn multi_writer_crash_loop(
                             ) => {}
                             Err(
                                 Error::CommitOutcomeUnknown
-                                | Error::Io { .. }
+                                | Error::Io(_)
                                 | Error::Poisoned
-                                | Error::WriteStalled { .. }
+                                | Error::WriteStalled(_)
                                 | Error::SnapshotTooOld { .. }
                                 | Error::LockNotAvailable { .. },
                             ) if vfs_w.halted() => {

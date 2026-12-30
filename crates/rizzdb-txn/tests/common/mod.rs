@@ -276,18 +276,8 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         match (&rows, &streamed) {
             (Ok(a), Ok(b)) => assert_eq!(b, a, "the row stream equals the scan"),
             (a, b) if a == b => {} // the same error
-            (
-                Err(Error::Io {
-                    file: f1,
-                    message: m1,
-                    ..
-                }),
-                Err(Error::Io {
-                    file: f2,
-                    message: m2,
-                    ..
-                }),
-            ) if f1 == f2 && m1 == m2 => {} // same VFS fault via cached vs freshly opened handle
+            (Err(Error::Io(a)), Err(Error::Io(b)))
+                if a.file == b.file && a.message == b.message => {} // same VFS fault via cached vs freshly opened handle
             _ => {
                 // A guarded read reports whether the pin is still live.
                 let live = !matches!(txn.table_def(table), Err(Error::SnapshotTooOld { .. }));
@@ -746,7 +736,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
                 let ids: Vec<RowId> = cands.iter().map(RowId::new).collect();
                 txn.get_many(items, &ids)
             }
-            Err(Error::NotCovered { .. }) if !dropped && txn.snapshot().read_ts >= created => {
+            Err(Error::NotCovered(_)) if !dropped && txn.snapshot().read_ts >= created => {
                 self.json_bitmap_fallbacks += 1;
                 Ok(txn
                     .scan(items)?

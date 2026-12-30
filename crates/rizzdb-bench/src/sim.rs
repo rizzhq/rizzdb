@@ -955,13 +955,12 @@ pub fn generate_ops(seed: u64, profile: &SwarmProfile, ops_len: usize) -> Vec<Si
 fn is_fault_error(err: &Error) -> bool {
     matches!(
         err,
-        Error::Io { .. }
+        Error::Io(_)
             | Error::CommitOutcomeUnknown
             | Error::MemoryBudgetExceeded { .. }
-            | Error::WriteStalled { cause: Some(_), .. }
             | Error::Poisoned
             | Error::Closed
-    )
+    ) || matches!(err, Error::WriteStalled(s) if s.cause.is_some())
 }
 
 fn scan_map(engine: &Engine, table: TableId) -> Result<BTreeMap<i64, Row>, String> {
@@ -1303,7 +1302,7 @@ impl SimHarness {
             self.stats.fault_errors += 1;
             return Ok(());
         }
-        if matches!(err, Error::Io { .. })
+        if matches!(err, Error::Io(_))
             && let Some(open) = self.slots[slot].as_mut()
         {
             open.io_fault_seen = true;
@@ -1546,7 +1545,7 @@ impl SimHarness {
                                 open.staged.remove(&key);
                             }
                         }
-                        Err(Error::ForeignKeyViolation { .. })
+                        Err(Error::ForeignKeyViolation(_))
                             if self.committed_children.values().any(|&pk| pk == key) =>
                         {
                             self.stats.conflicts += 1;
@@ -1702,7 +1701,7 @@ impl SimHarness {
                         }
                         self.stats.conflicts += 1;
                     }
-                    Err(Error::ForeignKeyViolation { .. })
+                    Err(Error::ForeignKeyViolation(_))
                         if staged.iter().any(|(k, v)| {
                             v.is_none() && self.committed_children.values().any(|pk| pk == k)
                         }) =>
@@ -1714,7 +1713,7 @@ impl SimHarness {
                         self.stats.fault_errors += 1;
                         self.model.abort(open.mod_tx);
                     }
-                    Err(Error::Io { .. }) if open.io_fault_seen => {
+                    Err(Error::Io(_)) if open.io_fault_seen => {
                         self.stats.fault_errors += 1;
                         self.model.abort(open.mod_tx);
                     }
@@ -2760,7 +2759,7 @@ where
 }
 
 /// Runs a single deterministic whole-engine simulation seed and minimizes any failure.
-pub fn run_seed(seed: u64, ops_per_seed: usize) -> Result<SeedStats, SimFailure> {
+pub fn run_seed(seed: u64, ops_per_seed: usize) -> Result<SeedStats, Box<SimFailure>> {
     let profile = SwarmProfile::from_seed(seed);
     let ops = generate_ops(seed, &profile, ops_per_seed);
     match execute_ops(seed, &profile, &ops) {
@@ -2768,13 +2767,13 @@ pub fn run_seed(seed: u64, ops_per_seed: usize) -> Result<SeedStats, SimFailure>
         Err(message) => {
             let minimized_ops =
                 minimize_ops(&ops, |cand| execute_ops(seed, &profile, cand).is_err());
-            Err(SimFailure {
+            Err(Box::new(SimFailure {
                 seed,
                 ops_per_seed,
                 message,
                 original_ops: ops.len(),
                 minimized_ops,
-            })
+            }))
         }
     }
 }
@@ -2883,7 +2882,7 @@ pub fn run_sweep(opts: &SimRunOptions) -> SimSweepReport {
             }
             Err(f) => {
                 if report.failure.is_none() {
-                    report.failure = Some(f);
+                    report.failure = Some(*f);
                 }
             }
         }

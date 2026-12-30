@@ -216,7 +216,7 @@ fn transactional_ddl_mixed_dml_updates_bitmap_fts_and_json_indexes() {
                 attached = true;
                 break;
             }
-            Err(Error::NotCovered { .. }) => {
+            Err(Error::NotCovered(_)) => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => panic!("bitmap index failed to attach: {e:?}"),
@@ -613,7 +613,7 @@ fn txn_drop_index_enforces_foreign_key_dependency_guard() {
     let mut tx = engine.begin();
     assert!(matches!(
         tx.drop_index(uidx),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
 }
 
@@ -1157,18 +1157,15 @@ fn staged_inline_unique_visible_to_ready_unique_indexes_and_dropped_bitmap_rejec
     dtx.drop_index(bmp).unwrap();
     assert!(matches!(
         dtx.index_lookup(bmp, &Value::text("books")),
-        Err(Error::NotCovered { .. })
+        Err(Error::NotCovered(_))
     ));
-    assert!(matches!(
-        dtx.facet_counts(bmp),
-        Err(Error::NotCovered { .. })
-    ));
+    assert!(matches!(dtx.facet_counts(bmp), Err(Error::NotCovered(_))));
 
     // 3. WalReader rejects Timestamp::new(u64::MAX) without panicking.
     let vfs2 = SimVfs::new(48);
     assert!(matches!(
         rizzdb_log::wal::WalReader::new(&vfs2, rizzdb_core::Timestamp::new(u64::MAX)),
-        Err(Error::WalCorrupted { .. })
+        Err(Error::WalCorrupted(_))
     ));
 }
 
@@ -1264,10 +1261,7 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
             "[{storage:?}] writer must be fenced while staged unique index builds under workers=0"
         );
         assert!(
-            matches!(
-                engine.drop_index(idx_u),
-                Err(Error::ForeignKeyViolation { .. })
-            ),
+            matches!(engine.drop_index(idx_u), Err(Error::ForeignKeyViolation(_))),
             "[{storage:?}] FK-referenced unique index must not be droppable"
         );
 
@@ -1284,7 +1278,7 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
         assert!(
             matches!(
                 reopened.drop_index(idx_u),
-                Err(Error::ForeignKeyViolation { .. })
+                Err(Error::ForeignKeyViolation(_))
             ),
             "[{storage:?}] FK-referenced unique index must not be droppable after reopen"
         );
@@ -1622,7 +1616,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
         assert!(
             matches!(
                 engine.fts_search("docs_fts", "quantum", 10),
-                Err(Error::NotCovered { .. })
+                Err(Error::NotCovered(_))
             ),
             "[{storage:?}] failed FTS backfill must return NotCovered until reopen"
         );
@@ -1630,7 +1624,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
             let ro = engine.begin_read_only();
             assert!(matches!(
                 ro.json_bitmap_facet_counts(jbm_id, None, None, &[], &[], &["$.$.x".to_owned()]),
-                Err(Error::NotCovered { .. })
+                Err(Error::NotCovered(_))
             ));
         }
 
@@ -2600,10 +2594,7 @@ fn staged_unique_index_enforces_txn_spill_budget_and_cancellation() {
         struct AlwaysCancelled;
         impl rizzdb_core::ctx::Resources for AlwaysCancelled {
             fn check_cancel(&self) -> rizzdb_core::Result<()> {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "cancelled".to_owned(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             }
             fn reserve(&self, _bytes: usize) -> rizzdb_core::Result<()> {
                 Ok(())

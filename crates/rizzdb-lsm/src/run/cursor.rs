@@ -445,14 +445,14 @@ impl RunCursor {
             && let Some(n) = self.scanned
             && n != self.run.props.entries
         {
-            return Err(Error::StorageCorrupted {
-                file: self.run.name.clone(),
-                offset: 0,
-                reason: format!(
+            return Err(Error::storage_corrupted(
+                self.run.name.clone(),
+                0,
+                format!(
                     "{n} entries in the blocks, properties {}",
                     self.run.props.entries
                 ),
-            });
+            ));
         }
         Ok(())
     }

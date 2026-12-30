@@ -476,7 +476,7 @@ fn slow_recovery_matrix_crash_at_every_operation() {
 
 fn wal_corrupted(result: Result<MirroredDurable, Error>) -> String {
     match result {
-        Err(Error::WalCorrupted { reason, .. }) => reason,
+        Err(Error::WalCorrupted(c)) => c.reason,
         Err(e) => panic!("expected WalCorrupted, got {e:?}"),
         Ok(db) => panic!("expected WalCorrupted, opened at {}", db.state().visible_ts),
     }
@@ -894,8 +894,8 @@ fn slow_stop_before_crash_at_every_operation() {
             pending_seen += usize::from(pending);
             // `Fail` on one copy.
             match open(&crashed.crash(seed)) {
-                Err(Error::WalCorrupted { reason, .. }) => {
-                    assert!(reason.contains("delete of a missing row"), "op {k}");
+                Err(Error::WalCorrupted(c)) => {
+                    assert!(c.reason.contains("delete of a missing row"), "op {k}");
                     failed += 1;
                 }
                 Ok(db) => {
@@ -1202,8 +1202,8 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
                 }
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 10 }
-                    if *file == name && *f == u32::from(found))
+                matches!(e, Error::UnsupportedFormat(u)
+                    if u.file == name && u.kind == FormatKind::Manifest && u.found == u32::from(found) && u.expected == 10)
             };
             assert_refused_by_both(
                 &vfs,
@@ -1230,8 +1230,8 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
                 rizzdb_log::testing::rewrite_manifest_legacy_nx(data, found);
             });
             let refused = |e: &Error| {
-                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 10 }
-                    if *file == name && *f == u32::from(found))
+                matches!(e, Error::UnsupportedFormat(u)
+                    if u.file == name && u.kind == FormatKind::Manifest && u.found == u32::from(found) && u.expected == 10)
             };
             assert_refused_by_both(
                 &vfs,
@@ -1443,8 +1443,8 @@ fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
         FormatKind::RecordPayload => u32::from(rizzdb_log::codec::FORMAT_VERSION),
         FormatKind::Manifest => u32::from(rizzdb_log::manifest::MANIFEST_V10_MAGIC[7]),
     };
-    matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected }
-        if f == file && *k == kind && *n == u32::from(found) && *expected == exp)
+    matches!(e, Error::UnsupportedFormat(u)
+        if u.file == file && u.kind == kind && u.found == u32::from(found) && u.expected == exp)
 }
 
 /// Format check (WAL segments under a current manifest): the only (frameless) segment,
@@ -1750,9 +1750,9 @@ fn plan_checks_and_counts_persisted_entries() {
         f.sync().unwrap();
         vfs.sync_dir().unwrap();
         match recovery::plan(&shared(&vfs)) {
-            Err(Error::CheckpointCorrupted { file, reason }) => {
-                assert_eq!(file, manifest_name(m.n));
-                reason
+            Err(Error::CheckpointCorrupted(c)) => {
+                assert_eq!(c.file, manifest_name(m.n));
+                c.reason
             }
             other => panic!("expected CheckpointCorrupted, got {:?}", other.map(|_| ())),
         }
@@ -2383,11 +2383,11 @@ fn tight_disk_recovery_preserves_pinned_chunk_segments() {
     impl Vfs for FailFirstWalCreate {
         fn create(&self, name: &str) -> Result<Box<dyn rizzdb_log::VfsFile>, Error> {
             if name == self.target && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return Err(Error::Io {
-                    file: name.to_owned(),
-                    op: "create",
-                    message: "simulated ENOSPC on preallocated WAL segment".to_owned(),
-                });
+                return Err(Error::io(
+                    "create",
+                    name.to_owned(),
+                    "simulated ENOSPC on preallocated WAL segment".to_owned(),
+                ));
             }
             self.inner.create(name)
         }

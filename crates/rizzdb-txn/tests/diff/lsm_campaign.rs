@@ -740,7 +740,7 @@ fn a_corrupt_run_block_fails_reads_compactions_and_builds() {
     let e = Engine::open(shared(&vfs), cfg).unwrap();
     let read = e.begin_read_only().get_by_pk(t, &[Value::Int64(0)]);
     assert!(
-        matches!(read, Err(Error::StorageCorrupted { ref file, .. }) if file.contains(&name)),
+        matches!(read, Err(Error::StorageCorrupted(ref c)) if c.file.contains(&name)),
         "{read:?}"
     );
     assert!(!e.poisoned());
@@ -751,7 +751,7 @@ fn a_corrupt_run_block_fails_reads_compactions_and_builds() {
     assert!(fresh.is_some(), "a key in another run reads");
     assert!(matches!(
         e.begin_read_only().scan(t),
-        Err(Error::StorageCorrupted { .. })
+        Err(Error::StorageCorrupted(_))
     ));
     assert_eq!(rows_of(&e, u).len(), 5, "the other table answers");
     insert(&e, u, 5..6, "u");
@@ -828,7 +828,7 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
     cfg.lsm.l0_trigger = 2;
     let e = Engine::open(shared(&vfs), cfg).unwrap();
     fn corrupt<T>(r: &Result<T, Error>, name: &str) -> bool {
-        matches!(r, Err(Error::StorageCorrupted { file, .. }) if file.contains(name))
+        matches!(r, Err(Error::StorageCorrupted(c)) if c.file.contains(name))
     }
     for _ in 0..2 {
         let read = e.begin_read_only().get_by_pk(t, &[Value::Int64(0)]);
@@ -855,7 +855,7 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
     assert!(e.lsm_status(t).unwrap().corrupt[0]);
     let mut tx = e.begin();
     tx.insert(t, row(-5, "x")).unwrap();
-    assert!(matches!(tx.commit(), Err(Error::StorageCorrupted { .. })));
+    assert!(matches!(tx.commit(), Err(Error::StorageCorrupted(_))));
     assert!(!e.poisoned());
     // No other run holds the value (it was never re-encoded under a fresh CRC).
     for f in vfs.list().unwrap() {

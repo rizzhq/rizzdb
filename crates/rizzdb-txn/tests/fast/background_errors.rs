@@ -146,16 +146,17 @@ fn a_failing_flush_is_recorded_returned_as_the_stall_cause_and_cleared() {
         assert!(pool.wait_idle(WAIT));
     }
     let (error, failures) = recorded(&e, task).expect("the flush failure is recorded");
-    assert!(matches!(error, Error::Io { .. }), "{error:?}");
+    assert!(matches!(error, Error::Io(_)), "{error:?}");
     assert!(failures >= 1);
     assert!(events.failed(task) >= 1, "the sink saw the failure");
     let err = stalled_commit(&e, &clock, t);
-    let Error::WriteStalled { table, cause, .. } = &err else {
+    let Error::WriteStalled(s) = &err else {
         panic!("{err:?}");
     };
+    let (table, cause) = (&s.table, &s.cause);
     assert_eq!(*table, t);
     assert!(
-        matches!(cause.as_deref(), Some(Error::Io { .. })),
+        matches!(cause.as_deref(), Some(Error::Io(_))),
         "the cause is the flush's error: {err}"
     );
     vfs.clear_faults();
@@ -205,7 +206,7 @@ fn a_failing_compaction_is_recorded_returned_as_the_stall_cause_and_cleared() {
     e.maintain_storage();
     let task = TaskName::Storage(t);
     let (error, _) = recorded(&e, task).expect("the compaction failure is recorded");
-    assert!(matches!(error, Error::Io { .. }), "{error:?}");
+    assert!(matches!(error, Error::Io(_)), "{error:?}");
     let compactions = e.lsm_stats().compactions;
     assert!(events.failed(task) >= 1);
     // Two frozen memtables stall the next commit; its help flush fails too.
@@ -217,7 +218,7 @@ fn a_failing_compaction_is_recorded_returned_as_the_stall_cause_and_cleared() {
     }
     let err = stalled_commit(&e, &clock, t);
     assert!(
-        matches!(&err, Error::WriteStalled { cause: Some(c), .. } if matches!(**c, Error::Io { .. })),
+        matches!(&err, Error::WriteStalled(s) if matches!(s.cause.as_deref(), Some(Error::Io(_)))),
         "{err:?}"
     );
     vfs.clear_faults();
@@ -252,7 +253,7 @@ fn a_failing_checkpoint_is_recorded_and_cleared() {
     e.maintain_storage();
     let task = TaskName::Checkpoint;
     let (error, failures) = recorded(&e, task).expect("the checkpoint failure is recorded");
-    assert!(matches!(error, Error::Io { .. }), "{error:?}");
+    assert!(matches!(error, Error::Io(_)), "{error:?}");
     assert_eq!(failures, 1);
     assert!(events.failed(task) >= 1);
     vfs.clear_faults();
@@ -279,7 +280,7 @@ fn a_failing_spare_is_recorded_and_cleared() {
     e.maintain_storage();
     let task = TaskName::WalSpare;
     let (error, _) = recorded(&e, task).expect("the spare's failure is recorded");
-    assert!(matches!(error, Error::Io { .. }), "{error:?}");
+    assert!(matches!(error, Error::Io(_)), "{error:?}");
     assert_eq!(events.failed(task), 1);
     vfs.clear_faults();
     e.maintain_storage(); // skipped by the backoff

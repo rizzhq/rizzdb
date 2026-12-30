@@ -676,13 +676,12 @@ impl<'e> Txn<'e> {
                         .iter()
                         .find(|fk| closure_set.contains(&fk.parent_table))
                     {
-                        return Err(Error::ForeignKeyViolation {
-                            table: other.name.clone(),
-                            constraint: fk
-                                .name
+                        return Err(Error::foreign_key_violation(
+                            other.name.clone(),
+                            fk.name
                                 .clone()
                                 .unwrap_or_else(|| format!("{}_fkey", other.name)),
-                        });
+                        ));
                     }
                 }
             }

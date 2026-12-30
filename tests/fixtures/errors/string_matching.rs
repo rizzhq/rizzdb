@@ -2,20 +2,24 @@
 //!
 //! Marked lines must be flagged; all other lines must be accepted.
 
+struct IoError {
+    op: &'static str,
+    message: String,
+}
+
 enum Error {
     InvalidQuery { message: String },
     Unsupported { message: String },
-    QueryCancelled { reason: String },
-    Io { op: &'static str, message: String },
+    QueryCancelled { detail: Option<Box<str>> },
+    Io(Box<IoError>),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidQuery { message }
-            | Self::Unsupported { message }
-            | Self::Io { message, .. } => f.write_str(message),
-            Self::QueryCancelled { reason } => f.write_str(reason),
+            Self::InvalidQuery { message } | Self::Unsupported { message } => f.write_str(message),
+            Self::Io(io) => f.write_str(&io.message),
+            Self::QueryCancelled { detail } => f.write_str(detail.as_deref().unwrap_or("")),
         }
     }
 }
@@ -34,14 +38,14 @@ fn bad_match_arm(err: &Error) -> &'static str {
             }
         }
         Error::Unsupported { message } if message.ends_with("is not an LSM table") => "0A000", // VIOLATION:
-        Error::QueryCancelled { reason } if reason.contains("timeout") => "57014", // VIOLATION:
+        Error::QueryCancelled { detail } if detail.as_deref().unwrap_or_default().contains("timeout") => "57014", // VIOLATION:
         _ => "XX000",
     }
 }
 
 fn bad_if_let_and_to_string(err: &Error) -> bool {
-    if let Error::Io { message, .. } = err {
-        if message.strip_prefix('[').is_some() { // VIOLATION:
+    if let Error::Io(io) = err {
+        if io.message.strip_prefix('[').is_some() { // VIOLATION:
             return true;
         }
     }
@@ -53,9 +57,9 @@ fn bad_if_let_and_to_string(err: &Error) -> bool {
 }
 
 fn allowed_patterns(err: &Error, col_name: &str) -> bool {
-    // Checking static `op` tag on `Error::Io` is allowed (not prose `message`/`reason`).
-    if let Error::Io { op, .. } = err {
-        if *op == "pgwire_write" || op.starts_with("copy_out_") {
+    // Checking static `op` tag on boxed `Error::Io` is allowed (not prose `message`/`reason`).
+    if let Error::Io(io) = err {
+        if io.op == "pgwire_write" || io.op.starts_with("copy_out_") {
             return true;
         }
     }

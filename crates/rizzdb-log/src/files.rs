@@ -215,10 +215,7 @@ impl SmallFooter {
 /// The error for a referenced file that is not what its manifest recorded (the name
 /// `CheckpointCorrupted` is kept for every component file).
 pub fn corrupted(file: &str, reason: impl std::fmt::Display) -> Error {
-    Error::CheckpointCorrupted {
-        file: file.to_owned(),
-        reason: reason.to_string(),
-    }
+    Error::checkpoint_corrupted(file.to_owned(), reason.to_string())
 }
 
 /// Writes a small id-named file (system or table) in place: header, body, footer, `sync`.
@@ -458,7 +455,7 @@ mod tests {
 
     fn reason(e: Error) -> String {
         match e {
-            Error::CheckpointCorrupted { reason, .. } => reason,
+            Error::CheckpointCorrupted(c) => c.reason,
             other => panic!("expected CheckpointCorrupted, got {other:?}"),
         }
     }
@@ -499,7 +496,7 @@ mod tests {
                 rewrite(&vfs, &name, &bytes[..cut]);
                 let detected = matches!(
                     open_and_read(&vfs, kind, &r),
-                    Err(Error::CheckpointCorrupted { .. })
+                    Err(Error::CheckpointCorrupted(_))
                 );
                 prop_assert!(detected, "cut {} undetected", cut);
             }
@@ -509,7 +506,7 @@ mod tests {
                 rewrite(&vfs, &name, &flipped);
                 let detected = matches!(
                     open_and_read(&vfs, kind, &r),
-                    Err(Error::CheckpointCorrupted { .. })
+                    Err(Error::CheckpointCorrupted(_))
                 );
                 prop_assert!(detected, "bit {} undetected", bit);
             }

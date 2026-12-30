@@ -105,10 +105,10 @@ pub fn check_row(txn: &mut Txn<'_>, def: &TableDef, row: &Row) -> Result<()> {
             continue;
         };
         if !parent_key_exists(txn, fk.parent_table, &fk.parent_columns, &vals)? {
-            return Err(Error::ForeignKeyViolation {
-                table: def.name.clone(),
-                constraint: display_name(def, fk),
-            });
+            return Err(Error::foreign_key_violation(
+                def.name.clone(),
+                display_name(def, fk),
+            ));
         }
     }
     Ok(())
@@ -206,10 +206,10 @@ fn checked_child(def: &TableDef, mut values: Vec<Value>, rc: &dyn Resources) -> 
         match crate::expr::eval_row(&check.expr, &input, &[], &env)? {
             Value::Bool(true) | Value::Null => {}
             Value::Bool(false) => {
-                return Err(Error::CheckViolation {
-                    table: def.name.clone(),
-                    constraint: name.unwrap_or_else(|| format!("{}_check", def.name)),
-                });
+                return Err(Error::check_violation(
+                    def.name.clone(),
+                    name.unwrap_or_else(|| format!("{}_check", def.name)),
+                ));
             }
             other => {
                 return Err(Error::InvalidQuery {
@@ -236,9 +236,9 @@ fn violation(fk: &ForeignKeyConstraint, child: &TableDef, action: ForeignKeyActi
     let table = child.name.clone();
     let constraint = display_name(child, fk);
     if action == ForeignKeyAction::Restrict {
-        Error::RestrictViolation { table, constraint }
+        Error::restrict_violation(table, constraint)
     } else {
-        Error::ForeignKeyViolation { table, constraint }
+        Error::foreign_key_violation(table, constraint)
     }
 }
 

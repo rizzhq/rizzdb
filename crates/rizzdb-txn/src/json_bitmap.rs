@@ -1071,7 +1071,7 @@ impl crate::Txn<'_> {
         self.guarded(Some(table), || {
             let snap = match self.load_covered_json_bitmap_snapshot(index, table, staged_dropped) {
                 Ok(s) => s,
-                Err(Error::NotCovered { .. }) => return Ok(None),
+                Err(Error::NotCovered(_)) => return Ok(None),
                 Err(e) => return Err(e),
             };
             // Avoid float text-formatting drift (`1.0` vs `1`) when grouping as text.

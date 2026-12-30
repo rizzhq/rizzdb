@@ -112,7 +112,7 @@ impl Txn<'_> {
             };
             let snap = match self.bitmap_capture(&def, false) {
                 Ok(s) => s,
-                Err(rizzdb_core::Error::NotCovered { .. }) => return Ok(None),
+                Err(rizzdb_core::Error::NotCovered(_)) => return Ok(None),
                 Err(e) => return Err(e),
             };
             if !snap.dirty_after(0, self.snapshot.read_ts).is_empty() {
@@ -493,9 +493,7 @@ impl Txn<'_> {
         let r = s.as_request();
         let (_, plan) = match self.facet_plan(&r) {
             Ok(p) => p,
-            Err(
-                rizzdb_core::Error::NotCovered { .. } | rizzdb_core::Error::UnknownIndex { .. },
-            ) => {
+            Err(rizzdb_core::Error::NotCovered(_) | rizzdb_core::Error::UnknownIndex { .. }) => {
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -503,9 +501,7 @@ impl Txn<'_> {
         let stmt = self.statement();
         let sets = match self.facet_sets(&plan, &r, false, stmt.get()) {
             Ok(s) => s,
-            Err(
-                rizzdb_core::Error::NotCovered { .. } | rizzdb_core::Error::UnknownIndex { .. },
-            ) => {
+            Err(rizzdb_core::Error::NotCovered(_) | rizzdb_core::Error::UnknownIndex { .. }) => {
                 return Ok(None);
             }
             Err(e) => return Err(e),

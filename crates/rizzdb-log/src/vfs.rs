@@ -342,11 +342,7 @@ impl VfsReadFile for LockedRead {
 }
 
 pub(crate) fn io_error(op: &'static str, file: &str, e: impl std::fmt::Display) -> Error {
-    Error::Io {
-        op,
-        file: file.to_owned(),
-        message: e.to_string(),
-    }
+    Error::io(op, file.to_owned(), e.to_string())
 }
 
 /// A [`Vfs`] over a real directory. Unix only: it syncs directories by opening them.
@@ -825,11 +821,11 @@ impl ReadBatch {
                 self.work.read_one(i)
             })) {
                 Ok(r) => r,
-                Err(_) => Err(Error::Io {
-                    op: "pread",
-                    file: String::new(),
-                    message: "read pool worker panicked during pread".to_owned(),
-                }),
+                Err(_) => Err(Error::io(
+                    "pread",
+                    String::new(),
+                    "read pool worker panicked during pread".to_owned(),
+                )),
             };
             {
                 let mut slot = self.results[i]
@@ -1416,7 +1412,10 @@ impl VfsReadFile for OverlayReadFile {
 
 fn remap_io_op(op: &'static str, err: Error) -> Error {
     match err {
-        Error::Io { file, message, .. } => Error::Io { op, file, message },
+        Error::Io(mut io) => {
+            io.op = op;
+            Error::Io(io)
+        }
         other => other,
     }
 }
@@ -1635,10 +1634,10 @@ mod tests {
         let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
         let e = create_dir_durable(&root.join("d"), &failing).unwrap_err();
         match e {
-            Error::Io { op, file, message } => {
-                assert_eq!(op, "sync_dir");
-                assert_eq!(file, root.display().to_string());
-                assert_eq!(message, "injected sync failure");
+            Error::Io(io) => {
+                assert_eq!(io.op, "sync_dir");
+                assert_eq!(io.file, root.display().to_string());
+                assert_eq!(io.message, "injected sync failure");
             }
             other => panic!("{other:?}"),
         }
@@ -1699,7 +1698,7 @@ mod tests {
         let dir = root.join("r").join("db");
         let other = || create_dir_durable(&dir, &ok).unwrap();
         let e = create_dir_durable_probed(&dir, &failing, &other).unwrap_err();
-        assert!(matches!(e, Error::Io { op: "sync_dir", .. }), "{e:?}");
+        assert!(matches!(&e, Error::Io(io) if io.op == "sync_dir"), "{e:?}");
         assert!(dir.is_dir(), "the other creator's directory is removed");
         // The failing creator made the levels; the other one found them and returned `Ok`
         // before the failure.
@@ -1747,13 +1746,7 @@ mod tests {
         let dir = root.join("a").join("x".repeat(300));
         let e = create_dir_durable(&dir, &ok).unwrap_err();
         assert!(
-            matches!(
-                e,
-                Error::Io {
-                    op: "create_dir",
-                    ..
-                }
-            ),
+            matches!(&e, Error::Io(io) if io.op == "create_dir"),
             "{e:?}"
         );
         assert!(root.join("a").is_dir(), "the level this call made stays");
@@ -1775,7 +1768,7 @@ mod tests {
             Err(std::io::Error::other("injected sync failure"))
         };
         let e = create_dir_durable(&dir, &foreign).unwrap_err();
-        assert!(matches!(e, Error::Io { op: "sync_dir", .. }), "{e:?}");
+        assert!(matches!(&e, Error::Io(io) if io.op == "sync_dir"), "{e:?}");
         assert!(dir.join("LOCK").is_file(), "the file stays");
         create_dir_durable(&dir, &record).unwrap();
         assert_eq!(*synced.lock().unwrap(), vec![root.join("b"), root.clone()]);
@@ -1892,7 +1885,7 @@ mod tests {
         assert!(data[5..].iter().all(|b| *b == 0));
         assert!(vfs.create_preallocated("p", 10).is_err(), "exists");
         vfs.remove("p").unwrap();
-        assert!(matches!(vfs.open("b"), Err(Error::Io { op: "open", .. })));
+        assert!(matches!(vfs.open("b"), Err(Error::Io(io)) if io.op == "open"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2186,7 +2179,7 @@ mod tests {
             .execute_work(ReadWork::MultiFile { requests: reqs })
             .unwrap_err();
         assert!(
-            matches!(err, Error::Io { op: "pread", .. }),
+            matches!(&err, Error::Io(io) if io.op == "pread"),
             "expected Io error from panicking worker, got {err:?}"
         );
 

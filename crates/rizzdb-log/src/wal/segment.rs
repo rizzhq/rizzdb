@@ -106,12 +106,12 @@ pub(super) fn classify(data: &[u8]) -> SegmentClass {
 /// or an invalid header.
 pub(crate) fn segment_format_error(name: &str, data: &[u8]) -> Option<Error> {
     match classify(data) {
-        SegmentClass::Other(found) => Some(Error::UnsupportedFormat {
-            file: name.to_owned(),
-            kind: rizzdb_core::FormatKind::WalSegment,
-            found: u32::from(found),
-            expected: u32::from(SEGMENT_FORMAT),
-        }),
+        SegmentClass::Other(found) => Some(Error::unsupported_format(
+            name.to_owned(),
+            rizzdb_core::FormatKind::WalSegment,
+            u32::from(found),
+            u32::from(SEGMENT_FORMAT),
+        )),
         SegmentClass::Current(_) | SegmentClass::Invalid => None,
     }
 }
@@ -120,11 +120,13 @@ pub(crate) fn segment_format_error(name: &str, data: &[u8]) -> Option<Error> {
 /// byte (its first) is not [`FORMAT_VERSION`], checked after the frame's CRC.
 pub(super) fn payload_format_error(name: &str, payload: &[u8]) -> Option<Error> {
     let found = *payload.first()?;
-    (found != FORMAT_VERSION).then(|| Error::UnsupportedFormat {
-        file: name.to_owned(),
-        kind: rizzdb_core::FormatKind::RecordPayload,
-        found: u32::from(found),
-        expected: u32::from(FORMAT_VERSION),
+    (found != FORMAT_VERSION).then(|| {
+        Error::unsupported_format(
+            name.to_owned(),
+            rizzdb_core::FormatKind::RecordPayload,
+            u32::from(found),
+            u32::from(FORMAT_VERSION),
+        )
     })
 }
 
@@ -923,11 +925,7 @@ pub(super) fn torn_header_window(
 }
 
 pub(super) fn corrupted_at(file: &str, offset: u64, reason: impl Into<String>) -> Error {
-    Error::WalCorrupted {
-        file: file.to_owned(),
-        offset,
-        reason: reason.into(),
-    }
+    Error::wal_corrupted(file.to_owned(), offset, reason.into())
 }
 
 #[cfg(all(test, not(loom)))]

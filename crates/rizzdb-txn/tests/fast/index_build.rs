@@ -148,7 +148,7 @@ fn a_build_with_writes_and_compactions_equals_a_fresh_build() {
         assert!(t0 > rizzdb_core::Timestamp::ZERO);
         assert!(matches!(
             e.begin_read_only().index_entries(i, &all_teams(), None),
-            Err(Error::NotCovered { .. })
+            Err(Error::NotCovered(_))
         ));
         // Half the scan, then writes to rows it has seen and not seen.
         for _ in 0..12 {
@@ -410,7 +410,7 @@ fn an_entry_missing_a_replayed_index_tree_is_corrupt() {
     vfs.sync_dir().unwrap();
     let err = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap_err();
     assert!(
-        matches!(err, Error::CheckpointCorrupted { ref reason, .. } if reason.contains("has no tree")),
+        matches!(err, Error::CheckpointCorrupted(ref c) if c.reason.contains("has no tree")),
         "{err:?}"
     );
 }
@@ -485,7 +485,7 @@ fn unique_builds_succeed_or_fail_on_existing_duplicates() {
 fn not_ready(e: &Engine, i: IndexId) -> bool {
     matches!(
         e.begin_read_only().index_entries(i, &all_teams(), None),
-        Err(Error::NotCovered { .. })
+        Err(Error::NotCovered(_))
     )
 }
 
@@ -728,7 +728,7 @@ fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
         vfs.sync_dir().unwrap();
         let err = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap_err();
         assert!(
-            matches!(err, Error::CheckpointCorrupted { ref reason, .. } if reason.contains(want)),
+            matches!(err, Error::CheckpointCorrupted(ref c) if c.reason.contains(want)),
             "{err:?}"
         );
     }
@@ -761,7 +761,7 @@ fn permanent_ordered_index_build_failure_persists_across_wal_and_checkpoint_reop
         faults.fail_reads(true);
         let in_session_err = e.wait_index_ready(failed_ix, WAIT).unwrap_err();
         assert!(
-            matches!(in_session_err, Error::StorageCorrupted { .. }),
+            matches!(in_session_err, Error::StorageCorrupted(_)),
             "expected StorageCorrupted in-session, got {in_session_err:?}"
         );
         faults.fail_reads(false);
@@ -804,7 +804,7 @@ fn permanent_ordered_index_build_failure_persists_across_wal_and_checkpoint_reop
         assert!(matches!(
             e.begin_read_only()
                 .index_range(failed_ix, &all_teams(), None),
-            Err(Error::NotCovered { .. })
+            Err(Error::NotCovered(_))
         ));
         let reopened_err = e.wait_index_ready(failed_ix, WAIT).unwrap_err();
         assert!(
@@ -868,7 +868,7 @@ fn permanent_ordered_index_build_failure_persists_across_wal_and_checkpoint_reop
     faults.fail_reads(true);
     assert!(matches!(
         e.wait_index_ready(ix, WAIT),
-        Err(Error::StorageCorrupted { .. })
+        Err(Error::StorageCorrupted(_))
     ));
     faults.fail_reads(false);
     e.drop_index(ix).unwrap();

@@ -1568,7 +1568,7 @@ fn ddl_defaults_and_check_constraints_persist_and_enforce() {
         )
         .unwrap_err();
         assert!(
-            matches!(err, rizzdb_core::Error::CheckViolation { .. }),
+            matches!(err, rizzdb_core::Error::CheckViolation(_)),
             "expected CheckViolation, got {err:?}"
         );
         assert_eq!(
@@ -1584,9 +1584,8 @@ fn ddl_defaults_and_check_constraints_persist_and_enforce() {
         .unwrap_err();
         assert!(
             matches!(
-                err,
-                rizzdb_core::Error::CheckViolation { ref constraint, .. }
-                if constraint == "chk_name_nonempty"
+                &err,
+                rizzdb_core::Error::CheckViolation(v) if v.constraint == "chk_name_nonempty"
             ),
             "expected chk_name_nonempty CheckViolation, got {err:?}"
         );
@@ -1611,7 +1610,7 @@ fn ddl_defaults_and_check_constraints_persist_and_enforce() {
 
     // CHECK enforced on UPDATE (non-PK batch path) with atomic rollback on partial failure.
     let err = execute_sql(&reopened, "UPDATE accounts SET balance = balance - 150").unwrap_err();
-    assert!(matches!(err, rizzdb_core::Error::CheckViolation { .. }));
+    assert!(matches!(err, rizzdb_core::Error::CheckViolation(_)));
     assert_eq!(
         query_rows(&reopened, "SELECT balance FROM accounts ORDER BY id ASC"),
         vec![vec![Value::Int64(100)], vec![Value::Int64(100)]]
@@ -1623,7 +1622,7 @@ fn ddl_defaults_and_check_constraints_persist_and_enforce() {
         "UPDATE accounts SET id = 99, balance = -1 WHERE id = 2",
     )
     .unwrap_err();
-    assert!(matches!(err, rizzdb_core::Error::CheckViolation { .. }));
+    assert!(matches!(err, rizzdb_core::Error::CheckViolation(_)));
     assert_eq!(
         query_rows(
             &reopened,
@@ -1800,7 +1799,7 @@ fn dml_insert_on_conflict_upsert_and_unique_constraints() {
          ON CONFLICT (id) DO UPDATE SET hits = -1",
     )
     .unwrap_err();
-    assert!(matches!(err, rizzdb_core::Error::CheckViolation { .. }));
+    assert!(matches!(err, rizzdb_core::Error::CheckViolation(_)));
     assert_eq!(
         query_rows(&engine, "SELECT COUNT(*) FROM users WHERE id = 7"),
         vec![vec![Value::Int64(0)]]
@@ -2107,7 +2106,7 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         )
         .unwrap_err();
         assert!(
-            matches!(err, rizzdb_core::Error::ForeignKeyViolation { .. }),
+            matches!(err, rizzdb_core::Error::ForeignKeyViolation(_)),
             "expected ForeignKeyViolation, got {err:?}"
         );
         assert_eq!(
@@ -2122,10 +2121,7 @@ fn dml_foreign_keys_enforcement_and_persistence() {
              ON CONFLICT (id) DO UPDATE SET org_id = EXCLUDED.org_id",
         )
         .unwrap_err();
-        assert!(matches!(
-            err,
-            rizzdb_core::Error::ForeignKeyViolation { .. }
-        ));
+        assert!(matches!(err, rizzdb_core::Error::ForeignKeyViolation(_)));
         assert_eq!(
             query_rows(&engine, "SELECT org_id FROM teams WHERE id = 10"),
             vec![vec![Value::Int64(1)]]
@@ -2152,7 +2148,7 @@ fn dml_foreign_keys_enforcement_and_persistence() {
 
         // Parent DELETE with RESTRICT fails with RestrictViolation (SQLSTATE 23001) and preserves parent row.
         let err = execute_sql(&engine, "DELETE FROM orgs WHERE id = 1").unwrap_err();
-        assert!(matches!(err, rizzdb_core::Error::RestrictViolation { .. }));
+        assert!(matches!(err, rizzdb_core::Error::RestrictViolation(_)));
         assert_eq!(
             query_rows(&engine, "SELECT COUNT(*) FROM orgs"),
             vec![vec![Value::Int64(2)]]
@@ -2189,9 +2185,8 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         let err = execute_sql(&engine, "INSERT INTO addresses VALUES (4, 'US', 99)").unwrap_err();
         assert!(
             matches!(
-                err,
-                rizzdb_core::Error::ForeignKeyViolation { ref constraint, .. }
-                if constraint == "fk_addr_region"
+                &err,
+                rizzdb_core::Error::ForeignKeyViolation(v) if v.constraint == "fk_addr_region"
             ),
             "expected named fk_addr_region violation, got {err:?}"
         );
@@ -2232,19 +2227,19 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         // DDL dependency guards: DROP TABLE, TRUNCATE, DROP COLUMN, DROP INDEX on referenced target fail.
         assert!(matches!(
             execute_sql(&engine, "DROP TABLE orgs"),
-            Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+            Err(rizzdb_core::Error::ForeignKeyViolation(_))
         ));
         assert!(matches!(
             execute_sql(&engine, "TRUNCATE orgs"),
-            Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+            Err(rizzdb_core::Error::ForeignKeyViolation(_))
         ));
         assert!(matches!(
             execute_sql(&engine, "ALTER TABLE orgs DROP COLUMN code"),
-            Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+            Err(rizzdb_core::Error::ForeignKeyViolation(_))
         ));
         assert!(matches!(
             execute_sql(&engine, "ALTER TABLE teams DROP COLUMN org_id"),
-            Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+            Err(rizzdb_core::Error::ForeignKeyViolation(_))
         ));
         // Self-referencing table CAN be truncated and dropped.
         execute_sql(&engine, "TRUNCATE nodes").unwrap();
@@ -2256,10 +2251,7 @@ fn dml_foreign_keys_enforcement_and_persistence() {
             execute_sql_in_txn(&mut tx, "INSERT INTO orgs VALUES (5, 'five', 'Five')").unwrap();
             let err = execute_sql_in_txn(&mut tx, "INSERT INTO teams VALUES (50, 9999, 'five')")
                 .unwrap_err();
-            assert!(matches!(
-                err,
-                rizzdb_core::Error::ForeignKeyViolation { .. }
-            ));
+            assert!(matches!(err, rizzdb_core::Error::ForeignKeyViolation(_)));
             // Valid insert referencing uncommitted parent row in the same txn succeeds!
             execute_sql_in_txn(&mut tx, "INSERT INTO teams VALUES (51, 5, 'five')").unwrap();
             tx.commit().unwrap();
@@ -2276,11 +2268,11 @@ fn dml_foreign_keys_enforcement_and_persistence() {
     let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
     assert!(matches!(
         execute_sql(&reopened, "INSERT INTO teams VALUES (99, 8888, NULL)"),
-        Err(rizzdb_core::Error::ForeignKeyViolation { .. })
+        Err(rizzdb_core::Error::ForeignKeyViolation(_))
     ));
     assert!(matches!(
         execute_sql(&reopened, "DELETE FROM orgs WHERE id = 5"),
-        Err(rizzdb_core::Error::RestrictViolation { .. })
+        Err(rizzdb_core::Error::RestrictViolation(_))
     ));
     execute_sql(&reopened, "UPDATE orgs SET code = 'five_new' WHERE id = 5").unwrap();
     assert_eq!(
@@ -3248,14 +3240,14 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
             assert!(
                 matches!(
                     execute_sql(eng, "INSERT INTO items (id, pid, qty) VALUES (12, 1, -1)"),
-                    Err(Error::CheckViolation { .. })
+                    Err(Error::CheckViolation(_))
                 ),
                 "[{storage:?} {stage}] CHECK must reject qty = -1"
             );
             assert!(
                 matches!(
                     execute_sql(eng, "INSERT INTO items (id, pid) VALUES (13, 999)"),
-                    Err(Error::ForeignKeyViolation { .. })
+                    Err(Error::ForeignKeyViolation(_))
                 ),
                 "[{storage:?} {stage}] external FK must reject missing parent"
             );
@@ -3265,7 +3257,7 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
                         eng,
                         "INSERT INTO items (id, pid, self_id) VALUES (14, 1, 999)"
                     ),
-                    Err(Error::ForeignKeyViolation { .. })
+                    Err(Error::ForeignKeyViolation(_))
                 ),
                 "[{storage:?} {stage}] self FK must reject missing self parent"
             );
@@ -3279,7 +3271,7 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
             assert!(
                 matches!(
                     execute_sql(eng, "DELETE FROM items WHERE id = 10"),
-                    Err(Error::ForeignKeyViolation { .. })
+                    Err(Error::ForeignKeyViolation(_))
                 ),
                 "[{storage:?} {stage}] self FK must reject deleting referenced row 10"
             );
@@ -3331,7 +3323,7 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
                         eng,
                         "INSERT INTO keyless_items (code, pcode, qty) VALUES ('k3', 'p1', 0)"
                     ),
-                    Err(Error::CheckViolation { .. })
+                    Err(Error::CheckViolation(_))
                 ),
                 "[{storage:?} {stage}] keyless CHECK must reject qty = 0"
             );
@@ -3341,7 +3333,7 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
                         eng,
                         "INSERT INTO keyless_items (code, pcode) VALUES ('k4', 'missing')"
                     ),
-                    Err(Error::ForeignKeyViolation { .. })
+                    Err(Error::ForeignKeyViolation(_))
                 ),
                 "[{storage:?} {stage}] keyless external FK must reject missing parent"
             );
@@ -3351,7 +3343,7 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
                         eng,
                         "INSERT INTO keyless_items (code, pcode, parent_code) VALUES ('k5', 'p1', 'nope')"
                     ),
-                    Err(Error::ForeignKeyViolation { .. })
+                    Err(Error::ForeignKeyViolation(_))
                 ),
                 "[{storage:?} {stage}] keyless self FK must reject missing self parent"
             );
@@ -3370,7 +3362,7 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
             assert!(
                 matches!(
                     execute_sql(eng, "TRUNCATE TABLE parents"),
-                    Err(Error::ForeignKeyViolation { .. })
+                    Err(Error::ForeignKeyViolation(_))
                 ),
                 "[{storage:?} {stage}] TRUNCATE parents must fail while referenced"
             );
@@ -3457,7 +3449,7 @@ fn upsert_proposed_row_validation_and_cardinality_matches_postgres() {
         ] {
             let err = execute_sql(&engine, bad_sql);
             assert!(
-                matches!(err, Err(Error::CheckViolation { .. })),
+                matches!(err, Err(Error::CheckViolation(_))),
                 "[{storage:?}] expected CheckViolation for `{bad_sql}`, got {err:?}"
             );
         }
@@ -3805,7 +3797,7 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
                             base_id + 1
                         )
                     ),
-                    Err(Error::CheckViolation { .. })
+                    Err(Error::CheckViolation(_))
                 ),
                 "[{storage:?} {stage}] string literal 'tag' must stay intact in CHECK"
             );
@@ -3819,7 +3811,7 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
                             base_id + 2
                         )
                     ),
-                    Err(Error::CheckViolation { .. })
+                    Err(Error::CheckViolation(_))
                 ),
                 "[{storage:?} {stage}] negative total must fail CHECK"
             );
@@ -3833,7 +3825,7 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
                             base_id + 3
                         )
                     ),
-                    Err(Error::CheckViolation { .. })
+                    Err(Error::CheckViolation(_))
                 ),
                 "[{storage:?} {stage}] multi-column CHECK must reject total > \"max cap\""
             );
@@ -3844,7 +3836,7 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
                         eng,
                         &format!("UPDATE ledger SET total = -1 WHERE id = {base_id}")
                     ),
-                    Err(Error::CheckViolation { .. })
+                    Err(Error::CheckViolation(_))
                 ),
                 "[{storage:?} {stage}] UPDATE total = -1 must fail CHECK"
             );
@@ -3927,7 +3919,7 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
                     &reopened_ckpt,
                     "INSERT INTO quote_ck (id, \"Cost\", cost) VALUES (1, -999, 10)"
                 ),
-                Err(Error::CheckViolation { .. })
+                Err(Error::CheckViolation(_))
             ),
             "[{storage:?}] CHECK on renamed mixed-case \"Cost\" must not bind to lowercase cost"
         );
@@ -3951,7 +3943,7 @@ fn check_constraints_stay_bound_across_rename_reuse_introspection_and_reopen() {
                     &reopened_ckpt,
                     "INSERT INTO quote_ck (id, \"select\", cost) VALUES (2, -1, 10)"
                 ),
-                Err(Error::CheckViolation { .. })
+                Err(Error::CheckViolation(_))
             ),
             "[{storage:?}] CHECK on renamed keyword \"select\" must still enforce"
         );
@@ -4591,7 +4583,7 @@ fn sql_round2_returning_reconciliation_and_fk_on_update_cascades() {
                 &engine,
                 "UPDATE p_res SET k = CASE WHEN k = 1 THEN 3 WHEN k = 2 THEN 1 END"
             ),
-            Err(Error::RestrictViolation { .. })
+            Err(Error::RestrictViolation(_))
         ),
         "RESTRICT must reject multi-row shift of referenced key 1"
     );

@@ -1416,11 +1416,11 @@ fn foreign_keys_check_children_and_act_on_deleted_parents() {
     write(&e, "INSERT INTO r VALUES (1, 5)", &[]).unwrap();
     assert!(matches!(
         write(&e, "INSERT INTO c VALUES (4, 42)", &[]),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
     assert!(matches!(
         write(&e, "UPDATE d SET p = 42 WHERE id = 1", &[]),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
     assert_eq!(
         write(&e, "DELETE FROM t WHERE k = 1", &[]).unwrap(),
@@ -1436,7 +1436,7 @@ fn foreign_keys_check_children_and_act_on_deleted_parents() {
     );
     assert!(matches!(
         write(&e, "DELETE FROM t WHERE k = 5", &[]),
-        Err(Error::RestrictViolation { .. })
+        Err(Error::RestrictViolation(_))
     ));
 }
 

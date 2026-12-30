@@ -1127,10 +1127,7 @@ mod tests {
         struct Cancelled;
         impl Resources for Cancelled {
             fn check_cancel(&self) -> Result<()> {
-                Err(Error::QueryCancelled {
-                    kind: rizzdb_core::CancelKind::UserRequest,
-                    reason: "cancelled".into(),
-                })
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
             }
             fn reserve(&self, _bytes: usize) -> Result<()> {
                 Ok(())

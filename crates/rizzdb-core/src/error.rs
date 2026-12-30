@@ -146,55 +146,21 @@ pub enum Error {
         /// Which rule failed.
         reason: String,
     },
-    /// A file system operation failed.
-    Io {
-        /// Operation name.
-        op: &'static str,
-        /// File name (empty for directory operations).
-        file: String,
-        /// Underlying error.
-        message: String,
-    },
-    /// The WAL is corrupt beyond a torn tail.
-    WalCorrupted {
-        /// Segment file.
-        file: String,
-        /// Byte offset of the problem.
-        offset: u64,
-        /// What is wrong.
-        reason: String,
-    },
-    /// A checkpoint file is corrupt.
-    CheckpointCorrupted {
-        /// Checkpoint file.
-        file: String,
-        /// What is wrong.
-        reason: String,
-    },
+    /// A file system operation failed (`ADR-0126`).
+    Io(Box<IoError>),
+    /// The WAL is corrupt beyond a torn tail (`ADR-0126`).
+    WalCorrupted(Box<CorruptedFileError>),
+    /// A checkpoint file is corrupt (`ADR-0126`).
+    CheckpointCorrupted(Box<CheckpointCorruptedError>),
     /// A block or meta region of an LSM run failed its CRC or decode, or a key-tree entry has
-    /// no row. Permanent: the same read fails again. It never poisons the engine.
-    StorageCorrupted {
-        /// The run file (or the table, for a missing row).
-        file: String,
-        /// Byte offset of the block or region (0 when the whole file is affected).
-        offset: u64,
-        /// What is wrong.
-        reason: String,
-    },
+    /// no row. Permanent: the same read fails again. It never poisons the engine (`ADR-0126`).
+    StorageCorrupted(Box<CorruptedFileError>),
     /// A commit waited `stall_timeout` for a write stall of an LSM table to clear (too many
     /// frozen memtables or L0 runs, or the write buffer full). Raised by `Txn::commit` before the
     /// commit section: nothing was written and nothing is poisoned; `commit` consumed the
-    /// transaction, so a retry runs the work again in a new transaction (as after `WriteConflict`).
-    WriteStalled {
-        /// The table whose stall did not clear.
-        table: TableId,
-        /// Which stall rule held.
-        reason: String,
-        /// The error of the background task that failed to clear the stall (the stalled table's
-        /// storage task, else the checkpoint task, else the committer's last failed help step;
-        /// ADR-0042 decision 4); `None` when the stall is plain load.
-        cause: Option<Box<Error>>,
-    },
+    /// transaction, so a retry runs the work again in a new transaction (as after `WriteConflict`;
+    /// `ADR-0126`).
+    WriteStalled(Box<WriteStalledError>),
     /// WAL segments with valid frames exist, but no valid manifest.
     ManifestMissing,
     /// The directory holds no database.
@@ -213,15 +179,8 @@ pub enum Error {
         /// Last published commit.
         visible: Timestamp,
     },
-    /// A representation cannot answer a read at this snapshot (README invariant 5).
-    NotCovered {
-        /// Table.
-        table: TableId,
-        /// Requested read timestamp.
-        requested: Timestamp,
-        /// What the representation covers, if it holds the table at all.
-        coverage: Option<SnapshotInterval>,
-    },
+    /// A representation cannot answer a read at this snapshot (README invariant 5, `ADR-0126`).
+    NotCovered(Box<NotCoveredError>),
     /// The directory already holds a database.
     DatabaseExists,
     /// `create` found a file that no interrupted `create` writes, or an entry that is no
@@ -264,17 +223,8 @@ pub enum Error {
     /// A file of a format this binary does not read, older or newer (ADR-0018 and ADR-0036 as
     /// amended: one check per kind, on the format byte; an older format is never a fallback and
     /// never a leftover). The file itself was not modified. (For [`FormatKind::RecordPayload`],
-    /// recovery may already have extended the manifest's lease.)
-    UnsupportedFormat {
-        /// The file.
-        file: String,
-        /// What kind of format.
-        kind: FormatKind,
-        /// The format byte found.
-        found: u32,
-        /// The format this binary reads.
-        expected: u32,
-    },
+    /// recovery may already have extended the manifest's lease; `ADR-0126`.)
+    UnsupportedFormat(Box<UnsupportedFormatError>),
     /// A write in a read-only transaction (ADR-0017: the kind is fixed at begin). Raised at
     /// operation time; nothing is buffered.
     ReadOnlyTransaction,
@@ -302,12 +252,12 @@ pub enum Error {
     },
     /// A query was cancelled because its statement deadline expired, the client disconnected,
     /// the memory-pressure watchdog selected it, or an explicit cancellation request was received
-    /// (`ADR-0125`).
+    /// (`ADR-0125`, `ADR-0126`).
     QueryCancelled {
-        /// Typed cancellation reason for SQLSTATE dispatch and observability.
+        /// Typed cancellation reason for SQLSTATE dispatch and canonical message generation.
         kind: CancelKind,
-        /// Why the query was cancelled.
-        reason: String,
+        /// Optional context overriding [`CancelKind::message`] (e.g. client `CopyFail` text).
+        detail: Option<Box<str>>,
     },
     /// The caller is not permitted to execute a gated administrative or maintenance statement
     /// over this interface (ADR-0054).
@@ -322,13 +272,9 @@ pub enum Error {
         /// Why the build failed.
         reason: String,
     },
-    /// A row write violated a table or column `CHECK` constraint (`ADR-0056`; SQLSTATE `23514`).
-    CheckViolation {
-        /// Table name.
-        table: String,
-        /// Constraint name or expression text.
-        constraint: String,
-    },
+    /// A row write violated a table or column `CHECK` constraint (`ADR-0056`, `ADR-0126`;
+    /// SQLSTATE `23514`).
+    CheckViolation(Box<ConstraintViolation>),
     /// A `RELEASE` or `ROLLBACK TO` referenced a savepoint name that does not exist (`ADR-0056`;
     /// SQLSTATE `3B001`).
     InvalidSavepoint {
@@ -338,21 +284,12 @@ pub enum Error {
     /// A savepoint or transaction-control command requires an active transaction (`ADR-0056`;
     /// SQLSTATE `25P01`).
     NoActiveTransaction,
-    /// A row write or DDL operation violated a `FOREIGN KEY` constraint (`ADR-0056`; SQLSTATE `23503`).
-    ForeignKeyViolation {
-        /// Table name.
-        table: String,
-        /// Constraint name.
-        constraint: String,
-    },
+    /// A row write or DDL operation violated a `FOREIGN KEY` constraint (`ADR-0056`, `ADR-0126`;
+    /// SQLSTATE `23503`).
+    ForeignKeyViolation(Box<ConstraintViolation>),
     /// A parent `DELETE` or `UPDATE` violated a `FOREIGN KEY ... RESTRICT` constraint
-    /// (PostgreSQL 19 SQL-standard SQLSTATE `23001`).
-    RestrictViolation {
-        /// Referencing table name.
-        table: String,
-        /// Constraint name.
-        constraint: String,
-    },
+    /// (PostgreSQL 19 SQL-standard SQLSTATE `23001`, `ADR-0126`).
+    RestrictViolation(Box<ConstraintViolation>),
     /// A SQL command violated a cardinality rule (e.g. `ON CONFLICT DO UPDATE` affecting the same
     /// target row twice in one statement; SQLSTATE `21000`).
     CardinalityViolation {
@@ -382,20 +319,20 @@ pub enum Error {
         /// What datetime field was out of range.
         message: String,
     },
-    /// Non-positive argument to a logarithm function (SQLSTATE `2201E`).
-    InvalidArgumentForLogarithm {
-        /// What argument was invalid.
-        message: String,
-    },
-    /// Invalid argument to `SQRT` or `POWER` (SQLSTATE `2201F`).
+    /// Non-positive argument to a logarithm function (SQLSTATE `2201E`, `ADR-0126`).
+    InvalidArgumentForLogarithm,
+    /// Invalid argument to `SQRT` or `POWER` (SQLSTATE `2201F`, `ADR-0126`).
     InvalidArgumentForPower {
-        /// What argument was invalid.
-        message: String,
+        /// Which domain rule was violated.
+        kind: PowerErrorKind,
     },
-    /// String value exceeds a `VARCHAR(n)` or `CHAR(n)` character length bound (SQLSTATE `22001`).
+    /// String value exceeds a `VARCHAR(n)` or `CHAR(n)` character length bound (SQLSTATE `22001`,
+    /// `ADR-0126`).
     StringDataRightTruncation {
-        /// Human-readable description of the violated length bound.
-        message: String,
+        /// Bounded string type kind (`VARCHAR` or `CHAR`).
+        kind: CharTypeKind,
+        /// Configured character length bound `n`.
+        max_len: u32,
     },
     /// A row or table lock could not be acquired (`NOWAIT` or `lock_timeout`; ADR-0082, SQLSTATE
     /// `55P03`).
@@ -440,12 +377,123 @@ impl Error {
         }
     }
 
-    /// Constructs a classified [`Error::QueryCancelled`] with an explicit [`CancelKind`].
-    pub fn query_cancelled(kind: CancelKind, reason: impl Into<String>) -> Self {
+    /// Constructs a zero-allocation [`Error::QueryCancelled`] whose display text comes from
+    /// [`CancelKind::message`].
+    #[must_use]
+    pub const fn cancelled(kind: CancelKind) -> Self {
+        Self::QueryCancelled { kind, detail: None }
+    }
+
+    /// Constructs a classified [`Error::QueryCancelled`] carrying custom override detail.
+    pub fn query_cancelled(kind: CancelKind, detail: impl Into<Box<str>>) -> Self {
         Self::QueryCancelled {
             kind,
-            reason: reason.into(),
+            detail: Some(detail.into()),
         }
+    }
+
+    /// Constructs a boxed [`Error::Io`].
+    pub fn io(op: &'static str, file: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Io(Box::new(IoError {
+            op,
+            file: file.into(),
+            message: message.into(),
+        }))
+    }
+
+    /// Constructs a boxed [`Error::WalCorrupted`].
+    pub fn wal_corrupted(file: impl Into<String>, offset: u64, reason: impl Into<String>) -> Self {
+        Self::WalCorrupted(Box::new(CorruptedFileError {
+            file: file.into(),
+            offset,
+            reason: reason.into(),
+        }))
+    }
+
+    /// Constructs a boxed [`Error::CheckpointCorrupted`].
+    pub fn checkpoint_corrupted(file: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::CheckpointCorrupted(Box::new(CheckpointCorruptedError {
+            file: file.into(),
+            reason: reason.into(),
+        }))
+    }
+
+    /// Constructs a boxed [`Error::StorageCorrupted`].
+    pub fn storage_corrupted(
+        file: impl Into<String>,
+        offset: u64,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::StorageCorrupted(Box::new(CorruptedFileError {
+            file: file.into(),
+            offset,
+            reason: reason.into(),
+        }))
+    }
+
+    /// Constructs a boxed [`Error::WriteStalled`].
+    pub fn write_stalled(
+        table: TableId,
+        reason: impl Into<String>,
+        cause: Option<Box<Error>>,
+    ) -> Self {
+        Self::WriteStalled(Box::new(WriteStalledError {
+            table,
+            reason: reason.into(),
+            cause,
+        }))
+    }
+
+    /// Constructs a boxed [`Error::NotCovered`].
+    pub fn not_covered(
+        table: TableId,
+        requested: Timestamp,
+        coverage: Option<SnapshotInterval>,
+    ) -> Self {
+        Self::NotCovered(Box::new(NotCoveredError {
+            table,
+            requested,
+            coverage,
+        }))
+    }
+
+    /// Constructs a boxed [`Error::UnsupportedFormat`].
+    pub fn unsupported_format(
+        file: impl Into<String>,
+        kind: FormatKind,
+        found: u32,
+        expected: u32,
+    ) -> Self {
+        Self::UnsupportedFormat(Box::new(UnsupportedFormatError {
+            file: file.into(),
+            kind,
+            found,
+            expected,
+        }))
+    }
+
+    /// Constructs a boxed [`Error::CheckViolation`].
+    pub fn check_violation(table: impl Into<String>, constraint: impl Into<String>) -> Self {
+        Self::CheckViolation(Box::new(ConstraintViolation {
+            table: table.into(),
+            constraint: constraint.into(),
+        }))
+    }
+
+    /// Constructs a boxed [`Error::ForeignKeyViolation`].
+    pub fn foreign_key_violation(table: impl Into<String>, constraint: impl Into<String>) -> Self {
+        Self::ForeignKeyViolation(Box::new(ConstraintViolation {
+            table: table.into(),
+            constraint: constraint.into(),
+        }))
+    }
+
+    /// Constructs a boxed [`Error::RestrictViolation`].
+    pub fn restrict_violation(table: impl Into<String>, constraint: impl Into<String>) -> Self {
+        Self::RestrictViolation(Box::new(ConstraintViolation {
+            table: table.into(),
+            constraint: constraint.into(),
+        }))
     }
 }
 
@@ -495,30 +543,21 @@ impl core::fmt::Display for Error {
             }
             Self::TransactionTooLarge { size } => write!(f, "transaction too large: {size} bytes"),
             Self::InvalidRecord { reason } => write!(f, "invalid record: {reason}"),
-            Self::Io { op, file, message } => write!(f, "I/O error in {op} on {file:?}: {message}"),
-            Self::WalCorrupted {
-                file,
-                offset,
-                reason,
-            } => write!(f, "WAL corrupted in {file} at offset {offset}: {reason}"),
-            Self::CheckpointCorrupted { file, reason } => {
-                write!(f, "checkpoint {file} corrupted: {reason}")
+            Self::Io(io) => write!(f, "I/O error in {} on {:?}: {}", io.op, io.file, io.message),
+            Self::WalCorrupted(c) => {
+                write!(f, "WAL corrupted in {} at offset {}: {}", c.file, c.offset, c.reason)
             }
-            Self::StorageCorrupted {
-                file,
-                offset,
-                reason,
-            } => write!(
+            Self::CheckpointCorrupted(c) => {
+                write!(f, "checkpoint {} corrupted: {}", c.file, c.reason)
+            }
+            Self::StorageCorrupted(c) => write!(
                 f,
-                "storage corrupted in {file} at offset {offset}: {reason}"
+                "storage corrupted in {} at offset {}: {}",
+                c.file, c.offset, c.reason
             ),
-            Self::WriteStalled {
-                table,
-                reason,
-                cause,
-            } => {
-                write!(f, "write stalled on table {table}: {reason}")?;
-                if let Some(c) = cause {
+            Self::WriteStalled(s) => {
+                write!(f, "write stalled on table {}: {}", s.table, s.reason)?;
+                if let Some(c) = &s.cause {
                     write!(f, "; cause: {c}")?;
                 }
                 Ok(())
@@ -537,13 +576,10 @@ impl core::fmt::Display for Error {
                     "snapshot {requested} is newer than the last commit {visible}"
                 )
             }
-            Self::NotCovered {
-                table,
-                requested,
-                coverage,
-            } => write!(
+            Self::NotCovered(nc) => write!(
                 f,
-                "table {table} not covered at {requested} (coverage {coverage:?})"
+                "table {} not covered at {} (coverage {:?})",
+                nc.table, nc.requested, nc.coverage
             ),
             Self::DatabaseExists => f.write_str("database already exists"),
             Self::DirectoryNotEmpty { name } => write!(
@@ -557,14 +593,10 @@ impl core::fmt::Display for Error {
             Self::MemoryBudgetExceeded { used, budget } => {
                 write!(f, "memory budget exceeded: {used} bytes > {budget} bytes")
             }
-            Self::UnsupportedFormat {
-                file,
-                kind,
-                found,
-                expected,
-            } => write!(
+            Self::UnsupportedFormat(u) => write!(
                 f,
-                "{file}: {kind} format {found}, this binary reads format {expected} only"
+                "{}: {} format {}, this binary reads format {} only",
+                u.file, u.kind, u.found, u.expected
             ),
             Self::ReadOnlyTransaction => f.write_str("write in a read-only transaction"),
             Self::SchemaChanged { table } => {
@@ -577,33 +609,33 @@ impl core::fmt::Display for Error {
                 write!(f, "column {column} of table {table} is used by an index")
             }
             Self::TaskPanicked { message } => write!(f, "a background task panicked: {message}"),
-            Self::QueryCancelled { reason, .. } => write!(f, "query cancelled: {reason}"),
+            Self::QueryCancelled { kind, detail } => {
+                let reason = detail.as_deref().unwrap_or_else(|| kind.message());
+                write!(f, "query cancelled: {reason}")
+            }
             Self::PermissionDenied { message } => write!(f, "permission denied: {message}"),
             Self::IndexBuildFailed { index, reason } => {
                 write!(f, "ordered index {index} build failed: {reason}")
             }
-            Self::CheckViolation { table, constraint } => {
-                write!(
-                    f,
-                    "new row for relation \"{table}\" violates check constraint \"{constraint}\""
-                )
-            }
+            Self::CheckViolation(v) => write!(
+                f,
+                "new row for relation \"{}\" violates check constraint \"{}\"",
+                v.table, v.constraint
+            ),
             Self::InvalidSavepoint { name } => {
                 write!(f, "savepoint \"{name}\" does not exist")
             }
             Self::NoActiveTransaction => f.write_str("no active transaction"),
-            Self::ForeignKeyViolation { table, constraint } => {
-                write!(
-                    f,
-                    "update or delete on or insert into \"{table}\" violates foreign key constraint \"{constraint}\""
-                )
-            }
-            Self::RestrictViolation { table, constraint } => {
-                write!(
-                    f,
-                    "update or delete on table referenced by \"{table}\" violates RESTRICT setting of foreign key constraint \"{constraint}\""
-                )
-            }
+            Self::ForeignKeyViolation(v) => write!(
+                f,
+                "update or delete on or insert into \"{}\" violates foreign key constraint \"{}\"",
+                v.table, v.constraint
+            ),
+            Self::RestrictViolation(v) => write!(
+                f,
+                "update or delete on table referenced by \"{}\" violates RESTRICT setting of foreign key constraint \"{}\"",
+                v.table, v.constraint
+            ),
             Self::CardinalityViolation { message } => f.write_str(message),
             Self::InvalidParameterValue { message } => {
                 write!(f, "invalid parameter value: {message}")
@@ -618,13 +650,15 @@ impl core::fmt::Display for Error {
             Self::DatetimeFieldOverflow { message } => {
                 write!(f, "datetime field overflow: {message}")
             }
-            Self::InvalidArgumentForLogarithm { message } => {
-                write!(f, "invalid argument for logarithm: {message}")
+            Self::InvalidArgumentForLogarithm => f.write_str(
+                "invalid argument for logarithm: cannot take logarithm of zero or a negative number",
+            ),
+            Self::InvalidArgumentForPower { kind } => {
+                write!(f, "invalid argument for power function: {kind}")
             }
-            Self::InvalidArgumentForPower { message } => {
-                write!(f, "invalid argument for power function: {message}")
+            Self::StringDataRightTruncation { kind, max_len } => {
+                write!(f, "value too long for type {kind}({max_len})")
             }
-            Self::StringDataRightTruncation { message } => f.write_str(message),
             Self::LockNotAvailable { table } => {
                 write!(f, "could not obtain lock on row in table {table}")
             }
@@ -634,6 +668,141 @@ impl core::fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+/// Boxed payload for [`Error::Io`] (`ADR-0126`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IoError {
+    /// Operation name.
+    pub op: &'static str,
+    /// File name (empty for directory operations).
+    pub file: String,
+    /// Underlying error.
+    pub message: String,
+}
+
+/// Boxed payload for [`Error::WalCorrupted`] and [`Error::StorageCorrupted`] (`ADR-0126`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorruptedFileError {
+    /// Segment, run, or table file.
+    pub file: String,
+    /// Byte offset of the problem (`0` when the whole file is affected).
+    pub offset: u64,
+    /// What is wrong.
+    pub reason: String,
+}
+
+/// Boxed payload for [`Error::CheckpointCorrupted`] (`ADR-0126`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointCorruptedError {
+    /// Checkpoint file.
+    pub file: String,
+    /// What is wrong.
+    pub reason: String,
+}
+
+/// Boxed payload for [`Error::WriteStalled`] (`ADR-0126`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteStalledError {
+    /// The table whose stall did not clear.
+    pub table: TableId,
+    /// Which stall rule held.
+    pub reason: String,
+    /// The error of the background task that failed to clear the stall (the stalled table's
+    /// storage task, else the checkpoint task, else the committer's last failed help step;
+    /// ADR-0042 decision 4); `None` when the stall is plain load.
+    pub cause: Option<Box<Error>>,
+}
+
+/// Boxed payload for [`Error::NotCovered`] (`ADR-0126`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotCoveredError {
+    /// Table.
+    pub table: TableId,
+    /// Requested read timestamp.
+    pub requested: Timestamp,
+    /// What the representation covers, if it holds the table at all.
+    pub coverage: Option<SnapshotInterval>,
+}
+
+/// Boxed payload for [`Error::UnsupportedFormat`] (`ADR-0126`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedFormatError {
+    /// The file.
+    pub file: String,
+    /// What kind of format.
+    pub kind: FormatKind,
+    /// The format byte found.
+    pub found: u32,
+    /// The format this binary reads.
+    pub expected: u32,
+}
+
+/// Boxed payload for [`Error::CheckViolation`], [`Error::ForeignKeyViolation`], and
+/// [`Error::RestrictViolation`] (`ADR-0126`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstraintViolation {
+    /// Table or referencing relation name.
+    pub table: String,
+    /// Constraint name or expression text.
+    pub constraint: String,
+}
+
+/// Domain violation kind for [`Error::InvalidArgumentForPower`] (`ADR-0126`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PowerErrorKind {
+    /// `SQRT(x)` where `x < 0`.
+    NegativeSqrt,
+    /// `POWER(0, y)` where `y < 0`.
+    ZeroToNegativePower,
+    /// `POWER(x, y)` where `x < 0` and `y` is finite and non-integer.
+    NegativeToNonIntegerPower,
+}
+
+impl PowerErrorKind {
+    /// Canonical PostgreSQL-compatible error description for this power/sqrt domain error.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::NegativeSqrt => "cannot take square root of a negative number",
+            Self::ZeroToNegativePower => "zero raised to a negative power is undefined",
+            Self::NegativeToNonIntegerPower => {
+                "a negative number raised to a non-integer power yields a complex result"
+            }
+        }
+    }
+}
+
+impl core::fmt::Display for PowerErrorKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// Bounded character column type kind for [`Error::StringDataRightTruncation`] (`ADR-0126`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CharTypeKind {
+    /// `VARCHAR(n)` / `character varying(n)`.
+    Varchar,
+    /// `CHAR(n)` / `character(n)`.
+    Char,
+}
+
+impl CharTypeKind {
+    /// Standard SQL type name for this bounded character type.
+    #[must_use]
+    pub const fn sql_name(self) -> &'static str {
+        match self {
+            Self::Varchar => "character varying",
+            Self::Char => "character",
+        }
+    }
+}
+
+impl core::fmt::Display for CharTypeKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.sql_name())
+    }
+}
 
 /// Structured classification for [`Error::InvalidQuery`], carrying the exact PostgreSQL SQLSTATE
 /// from the producer so callers and the wire layer never parse error prose (`ADR-0125`).
@@ -733,7 +902,7 @@ impl SchemaErrorKind {
     }
 }
 
-/// Typed cancellation reason carried by [`Error::QueryCancelled`] (`ADR-0125`).
+/// Typed cancellation reason carried by [`Error::QueryCancelled`] (`ADR-0125`, `ADR-0126`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CancelKind {
     /// Explicit cancellation request (`CancelRequest` or cooperative cancel flag; SQLSTATE `57014`).
@@ -754,6 +923,18 @@ impl CancelKind {
         match self {
             Self::MemoryPressure => "53200",
             Self::UserRequest | Self::StatementTimeout | Self::Shutdown => "57014",
+        }
+    }
+
+    /// Canonical PostgreSQL-compatible message generated when [`Error::QueryCancelled`] carries no
+    /// custom `detail` (`ADR-0126`).
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::UserRequest => "canceling statement due to user request",
+            Self::StatementTimeout => "canceling statement due to statement timeout",
+            Self::MemoryPressure => "canceling statement due to server memory pressure",
+            Self::Shutdown => "terminating connection due to server shutdown",
         }
     }
 }
@@ -804,12 +985,13 @@ pub enum ConflictTarget {
     /// encoded key; [`Key::display`] with the table's definition renders it, ADR-0025).
     Key(Key),
     /// A row holding a tuple of a unique index that this transaction takes has a newer
-    /// committed version (the tuple's encoded prefix; ADR-0029 decision 4).
+    /// committed version (the tuple's encoded prefix; ADR-0029 decision 4, `ADR-0126`).
     IndexKey {
         /// The unique index.
         index: crate::IndexId,
-        /// The tuple's encoding ([`Key::encode_index_prefix`]).
-        key: Key,
+        /// The tuple's encoding ([`Key::encode_index_prefix`]), boxed to keep
+        /// `size_of::<ConflictTarget>() <= 24`.
+        key: Box<Key>,
     },
 }
 
@@ -894,3 +1076,66 @@ impl From<crate::ColumnTypeMismatch> for DecodeError {
 
 /// Result alias using [`Error`].
 pub type Result<T, E = Error> = core::result::Result<T, E>;
+
+// ADR-0126: keep `Error`, `ConflictTarget`, `DecodeError`, and hot `Result<T, Error>` returns
+// compact on the stack. Box multi-field cold-path payloads rather than growing the enum.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<ConflictTarget>() <= 24);
+    assert!(core::mem::size_of::<Error>() <= 32);
+    assert!(core::mem::size_of::<Result<()>>() <= 32);
+    assert!(core::mem::size_of::<Result<crate::Value>>() <= 32);
+    assert!(core::mem::size_of::<DecodeError>() <= 32);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_display_and_sizes() {
+        assert_eq!(
+            Error::InvalidArgumentForLogarithm.to_string(),
+            "invalid argument for logarithm: cannot take logarithm of zero or a negative number"
+        );
+        assert_eq!(
+            Error::InvalidArgumentForPower {
+                kind: PowerErrorKind::NegativeSqrt
+            }
+            .to_string(),
+            "invalid argument for power function: cannot take square root of a negative number"
+        );
+        assert_eq!(
+            Error::StringDataRightTruncation {
+                kind: CharTypeKind::Varchar,
+                max_len: 10,
+            }
+            .to_string(),
+            "value too long for type character varying(10)"
+        );
+        assert_eq!(
+            Error::StringDataRightTruncation {
+                kind: CharTypeKind::Char,
+                max_len: 4,
+            }
+            .to_string(),
+            "value too long for type character(4)"
+        );
+        assert_eq!(
+            Error::cancelled(CancelKind::StatementTimeout).to_string(),
+            "query cancelled: canceling statement due to statement timeout"
+        );
+        assert_eq!(
+            Error::query_cancelled(CancelKind::UserRequest, "portal closed").to_string(),
+            "query cancelled: portal closed"
+        );
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(core::mem::size_of::<ConflictTarget>(), 24);
+            assert_eq!(core::mem::size_of::<Error>(), 32);
+            assert_eq!(core::mem::size_of::<Result<()>>(), 32);
+            assert_eq!(core::mem::size_of::<Result<crate::Value>>(), 32);
+            assert_eq!(core::mem::size_of::<DecodeError>(), 32);
+        }
+    }
+}

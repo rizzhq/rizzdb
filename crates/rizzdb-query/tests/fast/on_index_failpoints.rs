@@ -497,7 +497,7 @@ fn on_index_cancel_io_and_bitflip_classification_for_verify() {
     let io_res = engine.verify(VerifyOptions::default());
     vfs.set_max_open_handles(None);
     match io_res {
-        Err(Error::Io { .. }) => {}
+        Err(Error::Io(_)) => {}
         Ok(report) => {
             assert!(
                 !report.is_ok(),
@@ -540,9 +540,7 @@ fn on_index_cancel_io_and_bitflip_classification_for_verify() {
             );
         }
         Err(
-            Error::StorageCorrupted { .. }
-            | Error::CheckpointCorrupted { .. }
-            | Error::WalCorrupted { .. },
+            Error::StorageCorrupted(_) | Error::CheckpointCorrupted(_) | Error::WalCorrupted(_),
         ) => {}
         other => {
             panic!("verify after bit-flip returned unexpected non-corruption error: {other:?}")

@@ -869,15 +869,15 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
     // index, is rejected atomically.
     assert!(matches!(
         e.drop_table(parent_id),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
     assert!(matches!(
         e.truncate_table(parent_id),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
     assert!(matches!(
         e.drop_index(u_idx),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
 
     // A second unique index does not satisfy the FK until it is ready; once ready, dropping the
@@ -887,20 +887,20 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
         .unwrap();
     assert!(matches!(
         e.drop_index(u_idx),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
     while e.build_step(u_idx2) != rizzdb_txn::Step::Done {}
     e.drop_index(u_idx).unwrap();
     assert!(matches!(
         e.drop_index(u_idx2),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
 
     // Dropping an FK column on the child table is rejected atomically (so truncate_table can
     // never encounter a dangling dropped ColumnId in `constraints.foreign_keys`).
     assert!(matches!(
         e.drop_column(child_id, ColumnId::new(1)),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
 
     // Truncating the child preserves its outgoing FK and still blocks dropping the parent.
@@ -908,7 +908,7 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
     assert_ne!(new_child_id, child_id);
     assert!(matches!(
         e.drop_table(parent_id),
-        Err(Error::ForeignKeyViolation { .. })
+        Err(Error::ForeignKeyViolation(_))
     ));
 
     // Dropping the truncated child removes the dependency and allows dropping the parent table.

@@ -1162,11 +1162,11 @@ impl crate::Txn<'_> {
                 idx_id, table, &table_def, &columns, &quoted, None, 1, false, false,
             )?;
             if used_typo_fallback {
-                return Err(Error::StorageCorrupted {
-                    file: format!("index {name}"),
-                    offset: 0,
-                    reason: format!("quoted exact FTS query {quoted:?} triggered typo fallback"),
-                });
+                return Err(Error::storage_corrupted(
+                    format!("index {name}"),
+                    0,
+                    format!("quoted exact FTS query {quoted:?} triggered typo fallback"),
+                ));
             }
             Ok(total_hits)
         })

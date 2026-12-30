@@ -116,11 +116,11 @@ fn zone_of<'z>(specs: &[ColumnSpec], zones: Option<&'z [Zone]>, c: usize) -> Opt
 }
 
 fn corrupt(handle: &RunHandle, block: usize, reason: impl std::fmt::Display) -> rizzdb_core::Error {
-    rizzdb_core::Error::StorageCorrupted {
-        file: handle.name().to_owned(),
-        offset: 0,
-        reason: format!("block {block}: {reason}"),
-    }
+    rizzdb_core::Error::storage_corrupted(
+        handle.name().to_owned(),
+        0,
+        format!("block {block}: {reason}"),
+    )
 }
 
 /// What a scan reads: the sources of one published root, and what keeps its runs. The sources
@@ -1050,21 +1050,23 @@ impl LsmColumnScan {
                 out.count_values(&values[..self.columns]);
                 for (out_col, val) in out.columns.iter_mut().zip(&values[..self.columns]) {
                     out_col.try_push(val).map_err(|reason| {
-                        rizzdb_core::Error::StorageCorrupted {
-                            file: "rows".to_owned(),
-                            offset: 0,
-                            reason: reason.to_string(),
-                        }
+                        rizzdb_core::Error::storage_corrupted(
+                            "rows".to_owned(),
+                            0,
+                            reason.to_string(),
+                        )
                     })?;
                 }
                 for (p_idx, (sk, jp)) in self.json_projs.iter().enumerate() {
                     let v = jp.eval(&values[*sk])?;
                     out.columns[self.columns + p_idx]
                         .try_push(&v)
-                        .map_err(|reason| rizzdb_core::Error::StorageCorrupted {
-                            file: "rows".to_owned(),
-                            offset: 0,
-                            reason: reason.to_string(),
+                        .map_err(|reason| {
+                            rizzdb_core::Error::storage_corrupted(
+                                "rows".to_owned(),
+                                0,
+                                reason.to_string(),
+                            )
                         })?;
                 }
                 Ok(())

@@ -250,14 +250,13 @@ impl<'a> EngineReplay<'a> {
                     .map(|(d, _, c)| (d.id, *c))
                     .collect();
             }
-            let next_replay =
-                replay_from
-                    .checked_next()
-                    .ok_or_else(|| Error::StorageCorrupted {
-                        file: "MANIFEST".to_owned(),
-                        offset: 0,
-                        reason: format!("table {} replay_from at u64::MAX", table.def.id.get()),
-                    })?;
+            let next_replay = replay_from.checked_next().ok_or_else(|| {
+                Error::storage_corrupted(
+                    "MANIFEST".to_owned(),
+                    0,
+                    format!("table {} replay_from at u64::MAX", table.def.id.get()),
+                )
+            })?;
             table.attach_pending(Some(next_replay))?;
             // The tree of an index dropped or failed at or below the checkpoint leaves the table
             // (the entry may still list it: the detach came after its last edit). An index the
@@ -850,11 +849,11 @@ impl ReplayTarget for EngineReplay<'_> {
                     std::collections::btree_map::Entry::Vacant(e) => {
                         let Some(lsm) = self.tables.get(&table).and_then(|t| t.table.storage())
                         else {
-                            return Err(Error::WalCorrupted {
-                                file: "wal".to_owned(),
-                                offset: 0,
-                                reason: format!("chunked commit table {table} missing LSM storage"),
-                            });
+                            return Err(Error::wal_corrupted(
+                                "wal".to_owned(),
+                                0,
+                                format!("chunked commit table {table} missing LSM storage"),
+                            ));
                         };
                         e.insert(lsm.begin_chunked_l0(ts, true))
                     }
@@ -862,11 +861,11 @@ impl ReplayTarget for EngineReplay<'_> {
                 builder.push(&applied, cp)?;
             } else {
                 let Some(t) = self.tables.get(&table) else {
-                    return Err(Error::WalCorrupted {
-                        file: "wal".to_owned(),
-                        offset: 0,
-                        reason: format!("commit references missing table {table}"),
-                    });
+                    return Err(Error::wal_corrupted(
+                        "wal".to_owned(),
+                        0,
+                        format!("commit references missing table {table}"),
+                    ));
                 };
                 t.table.sink.apply(ts, &applied);
                 // A memtable apply froze at `memtable_bytes` is spilled to runs installed in
@@ -1173,11 +1172,11 @@ pub(crate) fn open(
             c.cleanup();
         }
         if rizzdb_log::probe::buggify("recovery.fail_after_step5a") {
-            return Err(Error::Io {
-                op: "step5a_buggify_crash",
-                file: "MANIFEST".to_owned(),
-                message: "injected crash between Step 5a and Step 5b".to_owned(),
-            });
+            return Err(Error::io(
+                "step5a_buggify_crash",
+                "MANIFEST".to_owned(),
+                "injected crash between Step 5a and Step 5b".to_owned(),
+            ));
         }
     }
 
@@ -1532,7 +1531,7 @@ mod tests {
         assert!(
             matches!(
                 target.alter_table(&def, Timestamp::new(1)),
-                Err(Error::CheckpointCorrupted { .. })
+                Err(Error::CheckpointCorrupted(_))
             ),
             "{label}: alter_table on unknown table must fail CheckpointCorrupted"
         );

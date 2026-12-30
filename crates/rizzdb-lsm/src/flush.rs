@@ -51,11 +51,11 @@ pub struct WriteStats {
 
 /// The error a step returns after an earlier step failed.
 pub(crate) fn failed_earlier(what: &str) -> Error {
-    Error::Io {
-        op: "append",
-        file: what.to_owned(),
-        message: "an earlier step failed; the outputs must be retired".to_owned(),
-    }
+    Error::io(
+        "append",
+        what.to_owned(),
+        "an earlier step failed; the outputs must be retired".to_owned(),
+    )
 }
 
 /// One tree of a flush.

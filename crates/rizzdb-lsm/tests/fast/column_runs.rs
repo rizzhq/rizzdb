@@ -246,7 +246,7 @@ fn with_content(data: &[u8]) -> SimVfs {
 
 fn reason(e: &Error) -> String {
     match e {
-        Error::StorageCorrupted { reason, .. } => reason.clone(),
+        Error::StorageCorrupted(c) => c.reason.clone(),
         e => panic!("not StorageCorrupted: {e:?}"),
     }
 }
@@ -398,7 +398,7 @@ fn a_row_that_does_not_fit_poisons_the_writer() {
             Some(&encode_row_value(&bad)),
         )
         .unwrap_err();
-    assert!(matches!(e, Error::StorageCorrupted { .. }), "{e:?}");
+    assert!(matches!(e, Error::StorageCorrupted(_)), "{e:?}");
     assert!(
         w.push(&row_key(2), Timestamp::new(1), None).is_err(),
         "poisoned"
