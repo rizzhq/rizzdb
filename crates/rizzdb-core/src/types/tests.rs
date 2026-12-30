@@ -1462,3 +1462,176 @@ fn interval_and_time_parse_format_wire_and_arithmetic() {
     assert!(Interval::date_bin(mon, before, origin).is_err());
     assert!(Interval::date_bin(Interval::ZERO, before, origin).is_err());
 }
+
+#[test]
+fn session_timezone_iana_posix_dst_and_casts() {
+    use crate::TimeZone;
+
+    // Case-insensitive IANA lookup, fixed abbreviations, POSIX sign, and ISO offsets.
+    let prague = TimeZone::parse("europe/prague").unwrap();
+    assert_eq!(prague.name(), "Europe/Prague");
+    let ny = TimeZone::parse("America/New_York").unwrap();
+    let kolkata = TimeZone::parse("Asia/Kolkata").unwrap();
+    let chatham = TimeZone::parse("Pacific/Chatham").unwrap();
+    let etc_plus5 = TimeZone::parse("Etc/GMT+5").unwrap();
+    let posix_plus5 = TimeZone::parse("UTC+5").unwrap();
+    let iso_minus5 = TimeZone::from_iso_offset_secs(-5 * 3600).unwrap();
+
+    // Winter vs summer offsets in Europe/Prague (+01:00 vs +02:00) and future POSIX year 2090.
+    let win2026 = TimestampMicros::parse_pg_tz("2026-01-15 12:00:00+00").unwrap();
+    let sum2026 = TimestampMicros::parse_pg_tz("2026-07-15 12:00:00+00").unwrap();
+    let win2090 = TimestampMicros::parse_pg_tz("2090-01-15 12:00:00+00").unwrap();
+    let sum2090 = TimestampMicros::parse_pg_tz("2090-07-15 12:00:00+00").unwrap();
+    assert_eq!(
+        prague.offset_at_utc(win2026.micros().div_euclid(1_000_000)),
+        (3600, false)
+    );
+    assert_eq!(
+        prague.offset_at_utc(sum2026.micros().div_euclid(1_000_000)),
+        (7200, true)
+    );
+    assert_eq!(
+        prague.offset_at_utc(win2090.micros().div_euclid(1_000_000)),
+        (3600, false)
+    );
+    assert_eq!(
+        prague.offset_at_utc(sum2090.micros().div_euclid(1_000_000)),
+        (7200, true)
+    );
+
+    // Sub-hour zones: Asia/Kolkata (+05:30), Pacific/Chatham (+13:45 summer / +12:45 winter).
+    assert_eq!(
+        kolkata
+            .offset_at_utc(sum2026.micros().div_euclid(1_000_000))
+            .0,
+        5 * 3600 + 1800
+    );
+    assert_eq!(
+        chatham
+            .offset_at_utc(win2026.micros().div_euclid(1_000_000))
+            .0,
+        13 * 3600 + 2700
+    );
+    assert_eq!(
+        chatham
+            .offset_at_utc(sum2026.micros().div_euclid(1_000_000))
+            .0,
+        12 * 3600 + 2700
+    );
+
+    // POSIX sign convention (+ is west of UTC) matches ISO -05:00.
+    assert_eq!(
+        etc_plus5
+            .offset_at_utc(sum2026.micros().div_euclid(1_000_000))
+            .0,
+        -5 * 3600
+    );
+    assert_eq!(
+        posix_plus5
+            .offset_at_utc(sum2026.micros().div_euclid(1_000_000))
+            .0,
+        -5 * 3600
+    );
+    assert_eq!(
+        iso_minus5
+            .offset_at_utc(sum2026.micros().div_euclid(1_000_000))
+            .0,
+        -5 * 3600
+    );
+
+    // Spring-forward gap (2026-03-08 02:30 in America/New_York -> 03:30 EDT = 07:30Z)
+    // and fall-back fold (2026-11-01 01:30 -> standard time EST = 06:30Z).
+    let gap = TimestampMicros::parse_pg_tz_in("2026-03-08 02:30:00", &ny).unwrap();
+    assert_eq!(gap.format_pg_tz_in(&ny), "2026-03-08 03:30:00-04");
+    let fold = TimestampMicros::parse_pg_tz_in("2026-11-01 01:30:00", &ny).unwrap();
+    assert_eq!(fold.format_pg_tz_in(&ny), "2026-11-01 01:30:00-05");
+
+    // DATE_TRUNC fold rule: hour preserves input instant's offset; day re-resolves midnight.
+    let first_0130 = TimestampMicros::parse_pg_tz("2026-11-01 05:30:00+00").unwrap(); // 01:30-04
+    let second_0130 = TimestampMicros::parse_pg_tz("2026-11-01 06:30:00+00").unwrap(); // 01:30-05
+    assert_eq!(
+        first_0130
+            .date_trunc_in_tz("hour", &ny)
+            .unwrap()
+            .format_pg_tz_in(&ny),
+        "2026-11-01 01:00:00-04"
+    );
+    assert_eq!(
+        second_0130
+            .date_trunc_in_tz("hour", &ny)
+            .unwrap()
+            .format_pg_tz_in(&ny),
+        "2026-11-01 01:00:00-05"
+    );
+    assert_eq!(
+        second_0130
+            .date_trunc_in_tz("day", &ny)
+            .unwrap()
+            .format_pg_tz_in(&ny),
+        "2026-11-01 00:00:00-04"
+    );
+
+    // DST wall-clock arithmetic: +1 day across spring-forward is 23h; +24 hours is 24h.
+    let spring_mid = TimestampMicros::parse_pg_tz("2026-03-08 00:00:00-05").unwrap();
+    let plus_1d =
+        super::timezone::add_interval_to_timestamptz(spring_mid, Interval::new(0, 1, 0), &ny)
+            .unwrap();
+    let plus_24h = super::timezone::add_interval_to_timestamptz(
+        spring_mid,
+        Interval::new(0, 0, 24 * 3_600_000_000),
+        &ny,
+    )
+    .unwrap();
+    assert_eq!(plus_1d.format_pg_tz_in(&ny), "2026-03-09 00:00:00-04");
+    assert_eq!(plus_24h.format_pg_tz_in(&ny), "2026-03-09 01:00:00-04");
+    assert_eq!(plus_1d.micros() - spring_mid.micros(), 23 * 3_600_000_000);
+
+    // AT TIME ZONE both directions.
+    let at_ts =
+        Value::eval_at_time_zone(&Value::Timestamptz(sum2026), &Value::text("Europe/Prague"))
+            .unwrap();
+    assert_eq!(
+        at_ts,
+        Value::Timestamp(TimestampMicros::parse("2026-07-15 14:00:00").unwrap())
+    );
+    let back_tstz = Value::eval_at_time_zone(&at_ts, &Value::text("Europe/Prague")).unwrap();
+    assert_eq!(back_tstz, Value::Timestamptz(sum2026));
+
+    // EXTRACT timezone/timezone_hour/timezone_minute/hour in Asia/Kolkata (+05:30).
+    assert_eq!(
+        sum2026.extract_field_in_tz("timezone", &kolkata).unwrap(),
+        (5 * 3600 + 1800) as f64
+    );
+    assert_eq!(
+        sum2026
+            .extract_field_in_tz("timezone_hour", &kolkata)
+            .unwrap(),
+        5.0
+    );
+    assert_eq!(
+        sum2026
+            .extract_field_in_tz("timezone_minute", &kolkata)
+            .unwrap(),
+        30.0
+    );
+
+    // Cast pushdown soundness: Date/Timestamp <-> Timestamptz are NOT session-invariant
+    // order-preserving casts; Date -> Timestamp remains order-preserving.
+    assert!(DataType::is_lossless_order_preserving_cast(
+        DataType::Date,
+        DataType::Timestamp
+    ));
+    assert!(!DataType::is_lossless_order_preserving_cast(
+        DataType::Date,
+        DataType::Timestamptz
+    ));
+    assert!(!DataType::is_lossless_order_preserving_cast(
+        DataType::Timestamp,
+        DataType::Timestamptz
+    ));
+    assert!(!DataType::is_lossless_order_preserving_cast(
+        DataType::Timestamptz,
+        DataType::Timestamp
+    ));
+    assert!(TimeZone::parse("Mars/Olympus_Mons").is_err());
+}

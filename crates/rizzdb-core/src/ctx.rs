@@ -136,6 +136,12 @@ pub trait Resources {
     /// (`now()`, `CURRENT_TIMESTAMP`).
     fn statement_micros(&self) -> i64;
 
+    /// The session's active PostgreSQL `TimeZone` (`ADR-0128`), defaulting to UTC for
+    /// non-session resources.
+    fn time_zone(&self) -> &crate::TimeZone {
+        &crate::TimeZone::UTC
+    }
+
     /// Generates a pseudo-random `u64` for SQL functions such as `gen_random_uuid()`.
     ///
     /// Production statements wire this to `Vfs::random_u64` (`StdVfs` OS entropy or `SimVfs`
@@ -683,6 +689,12 @@ impl Resources for OnIndexCancelResources {
 
     fn statement_micros(&self) -> i64 {
         self.inner.as_ref().map_or(0, |i| i.statement_micros())
+    }
+
+    fn time_zone(&self) -> &crate::TimeZone {
+        self.inner
+            .as_ref()
+            .map_or(&crate::TimeZone::UTC, |i| i.time_zone())
     }
 
     fn random_u64(&self) -> u64 {

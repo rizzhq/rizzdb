@@ -26,10 +26,15 @@ pub(super) struct CopyRecordParser {
     saw_eof_marker: bool,
     pub(super) scratch: rizzdb_core::TrackedBuf,
     line_num: usize,
+    tz: rizzdb_core::TimeZone,
 }
 
 impl CopyRecordParser {
-    pub(super) fn new(spec: &CopySpec, pool: Option<&Arc<QueryMemoryPool>>) -> Self {
+    pub(super) fn new(
+        spec: &CopySpec,
+        pool: Option<&Arc<QueryMemoryPool>>,
+        tz: rizzdb_core::TimeZone,
+    ) -> Self {
         let res = pool
             .map(QueryMemoryPool::shared_resources)
             .unwrap_or_default();
@@ -48,6 +53,7 @@ impl CopyRecordParser {
             saw_eof_marker: false,
             scratch: rizzdb_core::TrackedBuf::new_query(res),
             line_num: 0,
+            tz,
         }
     }
 
@@ -220,10 +226,10 @@ impl CopyRecordParser {
                     let raw_field = &self.buf[start..end];
                     unescape_pg_text(raw_field, &mut self.scratch)?;
                     let s = decode_copy_utf8(&self.scratch, self.line_num, "COPY")?;
-                    parse_copy_value(dt, s, self.line_num)?
+                    parse_copy_value(dt, s, self.line_num, &self.tz)?
                 } else {
                     let s = decode_copy_utf8(raw_field, self.line_num, "COPY")?;
-                    parse_copy_value(dt, s, self.line_num)?
+                    parse_copy_value(dt, s, self.line_num, &self.tz)?
                 };
                 full[slot.index()] = val;
                 field_idx += 1;
@@ -505,7 +511,7 @@ impl CopyRecordParser {
                 Value::Null
             } else {
                 let s = decode_copy_utf8(bytes, self.line_num, "COPY CSV")?;
-                parse_copy_value(dt, s, self.line_num)?
+                parse_copy_value(dt, s, self.line_num, &self.tz)?
             };
             full[slot.index()] = val;
             field_idx += 1;
@@ -652,7 +658,12 @@ fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-pub(super) fn parse_copy_value(dt: DataType, text: &str, line_num: usize) -> Result<Value> {
+pub(super) fn parse_copy_value(
+    dt: DataType,
+    text: &str,
+    line_num: usize,
+    tz: &rizzdb_core::TimeZone,
+) -> Result<Value> {
     match dt {
         DataType::Bool => {
             DataType::parse_pg_bool(text)
@@ -661,14 +672,16 @@ pub(super) fn parse_copy_value(dt: DataType, text: &str, line_num: usize) -> Res
                     message: format!("COPY line {line_num}: {text:?} is not a valid Bool"),
                 })
         }
-        other => other.parse_assignment_value(text).map_err(|e| match e {
-            Error::InvalidValue { message } => Error::InvalidValue {
-                message: format!("COPY line {line_num}: {message}"),
-            },
-            Error::InvalidJson { message } => Error::InvalidJson {
-                message: format!("COPY line {line_num}: {message}"),
-            },
-            other_err => other_err,
-        }),
+        other => other
+            .parse_assignment_value_in_tz(text, tz)
+            .map_err(|e| match e {
+                Error::InvalidValue { message } => Error::InvalidValue {
+                    message: format!("COPY line {line_num}: {message}"),
+                },
+                Error::InvalidJson { message } => Error::InvalidJson {
+                    message: format!("COPY line {line_num}: {message}"),
+                },
+                other_err => other_err,
+            }),
     }
 }

@@ -22,6 +22,7 @@ mod temporal;
 pub(crate) use temporal::{civil_from_days, days_from_civil, days_in_month, is_leap};
 #[cfg(test)]
 mod tests;
+mod timezone;
 mod value_wire;
 
 use core::fmt;
@@ -37,6 +38,7 @@ pub use temporal::{
     canonicalize_uuid, format_pg_f32, format_pg_f64, format_uuid_bytes, i128_to_uuid,
     parse_uuid_bytes, uuid_to_i128,
 };
+pub use timezone::{MAX_PG_TZ_OFFSET_SECS, TimeZone};
 
 /// The largest precision of a narrow [`DataType::Decimal`] stored physically as `i64` (18 digits;
 /// `ADR-0026`).

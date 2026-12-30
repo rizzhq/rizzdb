@@ -593,12 +593,16 @@ pub(super) fn exec_stmt_in_txn(
                     default,
                     type_bound,
                 } => {
+                    let stmt_res = txn.statement();
+                    let tz = stmt_res.get().time_zone();
                     let coerced_default = if let Value::Text(s) = default
                         && column.data_type != rizzdb_core::DataType::Text
                     {
-                        column.data_type.parse_assignment_value(s)?
+                        column.data_type.parse_assignment_value_in_tz(s, tz)?
                     } else {
-                        default.clone().coerce_for_assignment(column.data_type)?
+                        default
+                            .clone()
+                            .coerce_for_assignment_in_tz(column.data_type, tz)?
                     };
                     let _ = txn.add_column_with_bound(
                         table_id,

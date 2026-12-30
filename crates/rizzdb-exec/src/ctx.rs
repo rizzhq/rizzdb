@@ -196,6 +196,10 @@ impl Resources for QueryCtxBudget {
         }
     }
 
+    fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        self.statement.get().time_zone()
+    }
+
     fn random_u64(&self) -> u64 {
         self.statement.get().random_u64()
     }
@@ -352,6 +356,10 @@ impl Resources for QueryCtx {
         })
     }
 
+    fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        self.budget.time_zone()
+    }
+
     fn random_u64(&self) -> u64 {
         self.budget.random_u64()
     }
@@ -449,6 +457,10 @@ impl Resources for SoftResources<'_> {
 
     fn statement_micros(&self) -> i64 {
         self.0.statement_micros()
+    }
+
+    fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        self.0.time_zone()
     }
 
     fn random_u64(&self) -> u64 {

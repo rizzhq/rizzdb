@@ -2540,7 +2540,7 @@ fn decimal_arithmetic_numeric_coercion_operators_and_date_functions() {
     let cols = desc.columns.expect("SELECT columns");
     assert_eq!(cols[0].1, rizzdb_core::DataType::Text);
     assert_eq!(cols[1].1, rizzdb_core::DataType::decimal(38, 16).unwrap());
-    assert_eq!(cols[2].1, rizzdb_core::DataType::Timestamp);
+    assert_eq!(cols[2].1, rizzdb_core::DataType::Timestamptz);
     assert_eq!(cols[3].1, rizzdb_core::DataType::Date);
     assert_eq!(cols[4].1, rizzdb_core::DataType::Float64);
 }

@@ -1048,6 +1048,12 @@ impl DataType {
     ///
     /// `InvalidValue` (`InvalidJson` for JSON) for text that is not a value of the type.
     pub fn parse_value(self, text: &str) -> Result<Value> {
+        self.parse_value_in_tz(text, &super::TimeZone::UTC)
+    }
+
+    /// Parses `text` as a value of this type using `tz` for `TIMESTAMPTZ` and `TIMESTAMPTZ[]`
+    /// literals without an explicit offset (`ADR-0128`).
+    pub fn parse_value_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
         let bad = || invalid_value(format!("{text:?} is not a {self:?}"));
         Ok(match self {
             DataType::Int16 => Value::Int16(text.parse().map_err(|_| bad())?),
@@ -1071,7 +1077,7 @@ impl DataType {
             }
             DataType::Date => Value::Date(Date::parse(text)?),
             DataType::Timestamp => Value::Timestamp(TimestampMicros::parse(text)?),
-            DataType::Timestamptz => Value::Timestamptz(TimestampMicros::parse_pg_tz(text)?),
+            DataType::Timestamptz => Value::Timestamptz(TimestampMicros::parse_pg_tz_in(text, tz)?),
             DataType::Interval => Value::Interval(Interval::parse(text)?),
             DataType::Time => Value::Time(TimeMicros::parse(text)?),
             DataType::Uuid => Value::Uuid(parse_uuid_bytes(text)?),
@@ -1091,9 +1097,9 @@ impl DataType {
                 }
                 Value::bytes(out)
             }
-            DataType::Array(elem) => {
-                Value::Array(crate::array_val::ArrayVal::parse_pg_text(elem, text)?)
-            }
+            DataType::Array(elem) => Value::Array(crate::array_val::ArrayVal::parse_pg_text_in_tz(
+                elem, text, tz,
+            )?),
         })
     }
 
@@ -1282,6 +1288,12 @@ impl DataType {
     /// trimmed PG literals including `NaN`/`Infinity`/`-Infinity` and range-checks `Int16`/`Int32`;
     /// delegates to [`Self::parse_value`] for all other types.
     pub fn parse_assignment_value(self, text: &str) -> Result<Value> {
+        self.parse_assignment_value_in_tz(text, &super::TimeZone::UTC)
+    }
+
+    /// Parses `text` as a SQL assignment/cast value of this type using `tz` for `TIMESTAMPTZ`
+    /// and `TIMESTAMPTZ[]` literals (`ADR-0128`).
+    pub fn parse_assignment_value_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
         match self {
             DataType::Int16 => Self::parse_pg_int(text).and_then(|n| {
                 i16::try_from(n)
@@ -1302,9 +1314,11 @@ impl DataType {
             DataType::Bool => Self::parse_pg_bool(text).map(Value::Bool),
             DataType::Bytes => Self::parse_pg_bytea(text),
             DataType::Timestamp => TimestampMicros::parse_pg(text).map(Value::Timestamp),
-            DataType::Timestamptz => TimestampMicros::parse_pg_tz(text).map(Value::Timestamptz),
+            DataType::Timestamptz => {
+                TimestampMicros::parse_pg_tz_in(text, tz).map(Value::Timestamptz)
+            }
             DataType::Uuid => parse_uuid_bytes(text).map(Value::Uuid),
-            _ => self.parse_value(text),
+            _ => self.parse_value_in_tz(text, tz),
         }
     }
 
@@ -1323,14 +1337,19 @@ impl DataType {
         }
     }
 
+    /// Parses one PostgreSQL array element string according to `self` in `tz` (`ADR-0128`).
+    pub fn parse_array_element_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
+        match self {
+            DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
+            other => other.parse_assignment_value_in_tz(text, tz),
+        }
+    }
+
     /// Parses one PostgreSQL array element string according to `self`, preserving full natural
     /// precision and scale for `NUMERIC[]` elements instead of rounding to `Decimal(38, 6)`
     /// (`ADR-0026`).
     pub fn parse_array_element(self, text: &str) -> Result<Value> {
-        match self {
-            DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
-            other => other.parse_assignment_value(text),
-        }
+        self.parse_array_element_in_tz(text, &super::TimeZone::UTC)
     }
 
     /// Parses a SQL text literal for comparison against a value of this type (e.g. `= ANY(array)`),

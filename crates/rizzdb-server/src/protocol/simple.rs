@@ -180,6 +180,7 @@ fn execute_simple_statement(
         return emit_portal_result_all(
             stream,
             &mut state.row_scratch,
+            state.sql.gucs().time_zone(),
             Arc::clone(&state.cancel_flag),
             deadline,
             res,
@@ -210,6 +211,7 @@ fn execute_simple_statement(
     emit_portal_result_all(
         stream,
         &mut state.row_scratch,
+        state.sql.gucs().time_zone(),
         Arc::clone(&state.cancel_flag),
         deadline,
         res,
@@ -231,6 +233,7 @@ pub(super) fn session_statement(
         .with_search_path(rizzdb_query::parse_search_path(
             state.sql.gucs().search_path(),
         ))
+        .with_time_zone(state.sql.gucs().time_zone().clone())
         .with_seq_state(Arc::clone(state.sql.seq_state()))
         .into_arc()
 }
@@ -328,7 +331,7 @@ pub(super) fn stream_prepared_select(
                 rizzdb_query::StreamItem::Batch(batch) => {
                     for (idx, row) in batch.rows().enumerate() {
                         check_frame_cancel_or_timeout(&cancel_flag, deadline, idx)?;
-                        write_row_view(stream, row, &formats, row_scratch)
+                        write_row_view(stream, row, &formats, statement.time_zone(), row_scratch)
                             .map_err(|e| crate::io_err("pgwire_write", e))?;
                     }
                 }
@@ -489,6 +492,7 @@ pub(super) fn execute_prepared_sql(
                         disconnect_tcp.clone(),
                     ))
                     .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
+                    .with_time_zone(gucs.time_zone().clone())
                     .with_seq_state(Arc::clone(seq_state))
                     .into_arc();
                 // Drop any guard from a prior WriteConflict attempt BEFORE entering a new
@@ -556,6 +560,7 @@ pub(super) fn check_frame_cancel_or_timeout(
 pub(super) fn emit_portal_result_all(
     stream: &mut ClientStream,
     row_scratch: &mut Vec<u8>,
+    tz: &rizzdb_core::TimeZone,
     cancel_flag: Arc<AtomicBool>,
     deadline: Option<Instant>,
     res: PortalResult,
@@ -589,7 +594,7 @@ pub(super) fn emit_portal_result_all(
                 .map_err(|e| crate::io_err("pgwire_write", e))?;
             for (idx, row) in rs.rows().enumerate() {
                 check_frame_cancel_or_timeout(&cancel_flag, deadline, idx)?;
-                write_row_view(&mut *guarded, row, &formats, row_scratch)
+                write_row_view(&mut *guarded, row, &formats, tz, row_scratch)
                     .map_err(|e| crate::io_err("pgwire_write", e))?;
             }
             write_command_complete(&mut *guarded, &tag)

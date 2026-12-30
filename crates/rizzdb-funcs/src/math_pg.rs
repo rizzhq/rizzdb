@@ -168,14 +168,44 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 if !args.is_empty() {
                     return Err(invalid("CURRENT_DATE takes no arguments"));
                 }
-                Value::date_from_utc_micros(rc.statement_micros())
+                Value::date_from_utc_micros_in_tz(rc.statement_micros(), rc.time_zone())
+            }
+            "PG_AT_TIME_ZONE" => {
+                if args.len() != 2 {
+                    return Err(invalid("AT TIME ZONE requires exactly 2 arguments"));
+                }
+                let val = eval(&args[0])?;
+                let tz_spec = eval(&args[1])?;
+                Value::eval_at_time_zone(&val, &tz_spec)
             }
             "DATE_TRUNC" => {
-                if args.len() != 2 {
-                    return Err(invalid("DATE_TRUNC requires exactly 2 arguments"));
+                if !matches!(args.len(), 2 | 3) {
+                    return Err(invalid("DATE_TRUNC requires 2 or 3 arguments"));
                 }
                 let field = eval(&args[0])?;
                 let source = eval(&args[1])?;
+                if args.len() == 3 {
+                    let tz_val = eval(&args[2])?;
+                    if field == Value::Null || source == Value::Null || tz_val == Value::Null {
+                        return Ok(Value::Null);
+                    }
+                    let Value::Text(field_str) = field else {
+                        return Err(invalid(format!(
+                            "DATE_TRUNC field must be Text, found {:?}",
+                            value_data_type(&field)
+                        )));
+                    };
+                    let Value::Text(tz_str) = tz_val else {
+                        return Err(invalid(format!(
+                            "DATE_TRUNC time zone must be Text, found {:?}",
+                            value_data_type(&tz_val)
+                        )));
+                    };
+                    let tz = rizzdb_core::TimeZone::parse(&tz_str)?;
+                    let coerced =
+                        source.coerce_to_type_in_tz(DataType::Timestamptz, rc.time_zone())?;
+                    return coerced.eval_date_trunc_in_tz(&field_str, &tz);
+                }
                 if field == Value::Null || source == Value::Null {
                     return Ok(Value::Null);
                 }
@@ -185,7 +215,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         value_data_type(&field)
                     )));
                 };
-                source.eval_date_trunc(&field_str)
+                source.eval_date_trunc_in_tz(&field_str, rc.time_zone())
             }
             "EXTRACT" | "DATE_PART" => {
                 if args.len() != 2 {
@@ -202,7 +232,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         value_data_type(&field)
                     )));
                 };
-                source.eval_extract(&field_str)
+                source.eval_extract_in_tz(&field_str, rc.time_zone())
             }
             "DATE_BIN" => {
                 if args.len() != 3 {
@@ -522,7 +552,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     "server_version_num" => Some("190000"),
                     "server_encoding" | "client_encoding" => Some("UTF8"),
                     "standard_conforming_strings" => Some("on"),
-                    "timezone" => Some("UTC"),
+                    "timezone" => Some(rc.time_zone().name()),
                     "datestyle" => Some("ISO, MDY"),
                     "intervalstyle" => Some("postgres"),
                     "search_path" => Some("\"$user\", public"),

@@ -780,7 +780,7 @@ pub(super) fn handle_bind(
             };
             let oid = declared_oids.get(idx).copied().unwrap_or(0);
             let inferred = inferred_types.get(idx).copied().flatten();
-            let val = decode_param(*raw, fmt, oid, inferred)?;
+            let val = decode_param(*raw, fmt, oid, inferred, state.sql.gucs().time_zone())?;
             if !is_unnamed_bypass_portal {
                 decoded_params_bytes =
                     decoded_params_bytes.saturating_add(crate::copy::estimate_value_bytes(&val));
@@ -991,6 +991,7 @@ fn try_start_streaming_portal(
         &state.session_pool,
         state.engine.memory_manager(),
         search_path,
+        state.sql.gucs().time_zone().clone(),
         Arc::clone(state.sql.seq_state()),
         &state.cancel_flag,
         Arc::clone(&state.pressure),
@@ -1258,8 +1259,14 @@ pub(super) fn handle_execute(
                     );
                     for (idx, row) in rs.rows().skip(*cursor).take(take).enumerate() {
                         check_frame_cancel_or_timeout(&state.cancel_flag, write_deadline, idx)?;
-                        write_row_view(&mut *guarded, row, formats, &mut state.row_scratch)
-                            .map_err(|e| crate::io_err("pgwire_write", e))?;
+                        write_row_view(
+                            &mut *guarded,
+                            row,
+                            formats,
+                            state.sql.gucs().time_zone(),
+                            &mut state.row_scratch,
+                        )
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
                     }
                 }
                 *cursor += take;

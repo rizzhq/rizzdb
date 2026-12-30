@@ -227,7 +227,8 @@ mod tests {
         let mgr = rizzdb_core::MemoryManager::new(16 << 20);
         let pool = QueryMemoryPool::with_manager(2 << 20, Arc::clone(&mgr));
         {
-            let mut parser = CopyRecordParser::new(&test_copy_spec(), Some(&pool));
+            let mut parser =
+                CopyRecordParser::new(&test_copy_spec(), Some(&pool), rizzdb_core::TimeZone::Utc);
             assert_eq!(pool.used(), 0);
             assert_eq!(mgr.used(rizzdb_core::MemoryClass::Query), 0);
 
@@ -286,7 +287,7 @@ mod tests {
         let spec = parse_copy_command("COPY t FROM STDIN (FORMAT csv)").unwrap();
         let stmt = Arc::new(rizzdb_query::Statement::new());
         let target = resolve_copy_target(&engine, None, &spec, &stmt).unwrap();
-        let mut parser = CopyRecordParser::new(&spec, Some(&pool));
+        let mut parser = CopyRecordParser::new(&spec, Some(&pool), rizzdb_core::TimeZone::Utc);
         parser.push_chunk(exported.as_slice()).unwrap();
         let r1 = parser.next_row(&target, false).unwrap().expect("row 1");
         assert_eq!(r1.values(), &[Value::text("\\.")]);

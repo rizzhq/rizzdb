@@ -871,7 +871,7 @@ impl Update {
                             val
                         }
                     };
-                    let v = v.coerce_for_assignment(dt)?;
+                    let v = v.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?;
                     out[pos] = match def.constraints.type_bounds.get(cid) {
                         Some(&bound) => bound.enforce_assignment(v)?,
                         None => v,
@@ -960,7 +960,7 @@ impl Update {
                     Assign::Literal(v) => v.clone(),
                     Assign::Expr(e) => e.eval_pure(&values, &env)?,
                 };
-                let v = v.coerce_for_assignment(dt)?;
+                let v = v.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?;
                 out[pos] = match def.constraints.type_bounds.get(id) {
                     Some(&bound) => bound.enforce_assignment(v)?,
                     None => v,
@@ -1151,10 +1151,10 @@ fn default_value(
             } else if let TypedExpr::Literal(Value::Text(s), _) = e
                 && dt != DataType::Text
             {
-                dt.parse_assignment_value(s)?
+                dt.parse_assignment_value_in_tz(s, env.rc.time_zone())?
             } else {
                 let val = crate::expr::eval_row(e, &[], &[], env)?;
-                val.coerce_for_assignment(dt)?
+                val.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?
             }
         }
     };

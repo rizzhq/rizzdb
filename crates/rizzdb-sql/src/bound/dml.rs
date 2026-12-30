@@ -330,10 +330,14 @@ fn update_clauses(
                 check_assign_literal(id, ty, &v)?;
                 BoundAssign::Literal(v)
             }
-            SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text))) if ty != DataType::Text => {
+            SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text)))
+                if ty != DataType::Text && !is_tz_sensitive_target(ty) =>
+            {
                 BoundAssign::Literal(ty.parse_assignment_value(text)?)
             }
-            SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => {
+            SqlUpdateExpr::Expr(SqlExpr::Literal(v))
+                if !(matches!(v, Value::Text(_)) && is_tz_sensitive_target(ty)) =>
+            {
                 check_assign_literal(id, ty, v)?;
                 BoundAssign::Literal(v.clone())
             }
@@ -356,6 +360,13 @@ fn update_clauses(
         })
         .transpose()?;
     Ok((out, checks, returning))
+}
+
+const fn is_tz_sensitive_target(ty: DataType) -> bool {
+    matches!(
+        ty,
+        DataType::Timestamptz | DataType::Array(rizzdb_core::ArrayElemType::Timestamptz)
+    )
 }
 
 fn check_assign_literal(col_id: rizzdb_core::ColumnId, target: DataType, v: &Value) -> Result<()> {
@@ -382,7 +393,15 @@ fn check_assign_expr(
         && target != DataType::Text
     {
         let parsed = target.parse_assignment_value(s)?;
-        *expr = TypedExpr::Literal(parsed, ExprType::Known(target));
+        if is_tz_sensitive_target(target) {
+            let inner = core::mem::replace(expr, TypedExpr::Literal(Value::Null, ExprType::Null));
+            *expr = TypedExpr::Cast {
+                expr: Box::new(inner),
+                target: rizzdb_core::CastTarget::scalar(target),
+            };
+        } else {
+            *expr = TypedExpr::Literal(parsed, ExprType::Known(target));
+        }
         return Ok(());
     }
     if let Some(from) = expr.data_type()
@@ -503,7 +522,7 @@ pub(super) fn bind_insert(
                                 BoundAssign::Literal(v)
                             }
                             InsertValue::Expr(SqlExpr::Literal(Value::Text(text)))
-                                if ty != DataType::Text =>
+                                if ty != DataType::Text && !is_tz_sensitive_target(ty) =>
                             {
                                 BoundAssign::Literal(ty.parse_assignment_value(text)?)
                             }
@@ -713,10 +732,14 @@ fn bind_on_conflict(
                 check_assign_literal(id, ty, &v)?;
                 BoundAssign::Literal(v)
             }
-            SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text))) if ty != DataType::Text => {
+            SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text)))
+                if ty != DataType::Text && !is_tz_sensitive_target(ty) =>
+            {
                 BoundAssign::Literal(ty.parse_assignment_value(text)?)
             }
-            SqlUpdateExpr::Expr(SqlExpr::Literal(v)) => {
+            SqlUpdateExpr::Expr(SqlExpr::Literal(v))
+                if !(matches!(v, Value::Text(_)) && is_tz_sensitive_target(ty)) =>
+            {
                 check_assign_literal(id, ty, v)?;
                 BoundAssign::Literal(v.clone())
             }
@@ -821,7 +844,18 @@ fn coerce_insert_select_col(
             && target_ty != DataType::Text
         {
             let parsed = target_ty.parse_assignment_value(s)?;
-            proj.expr = TypedExpr::Literal(parsed, ExprType::Known(target_ty));
+            if is_tz_sensitive_target(target_ty) {
+                let inner = core::mem::replace(
+                    &mut proj.expr,
+                    TypedExpr::Literal(Value::Null, ExprType::Null),
+                );
+                proj.expr = TypedExpr::Cast {
+                    expr: Box::new(inner),
+                    target: rizzdb_core::CastTarget::scalar(target_ty),
+                };
+            } else {
+                proj.expr = TypedExpr::Literal(parsed, ExprType::Known(target_ty));
+            }
             proj.data_type = target_ty;
         }
     }

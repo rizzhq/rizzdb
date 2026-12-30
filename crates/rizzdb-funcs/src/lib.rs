@@ -43,7 +43,7 @@ pub(crate) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 117] = [
+pub const SCALAR_FUNCTIONS: [&str; 118] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
@@ -112,6 +112,7 @@ pub const SCALAR_FUNCTIONS: [&str; 117] = [
     "PG_ARRAY",
     "PG_ARRAY_INDEX",
     "PG_ARRAY_SUBQUERY",
+    "PG_AT_TIME_ZONE",
     "PG_BACKEND_PID",
     "PG_BETWEEN",
     "PG_CMP_ALL_ARRAY",

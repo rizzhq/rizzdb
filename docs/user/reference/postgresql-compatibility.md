@@ -38,7 +38,6 @@ complete syntax and RizzDB extensions):
 | --- | --- | --- |
 | Default isolation | `READ COMMITTED` | **Snapshot Isolation** (`repeatable read`) with First-Committer-Wins (`40001` on concurrent row write conflict unless locked with `FOR UPDATE`). `READ COMMITTED`, `SERIALIZABLE`, and `READ ONLY` fail with `0A000`. |
 | Read-write txn age | Unbounded | Default 15-minute pin limit; older read-write transactions may fail with `40001`. |
-| `TimeZone` | Any IANA timezone | Strictly **UTC**; non-UTC `SET TIME ZONE` or startup `TimeZone` fails with `0A000`. |
 | `PRIMARY KEY` updates | Allowed | Immutable; updating a PK column fails with `0A000`. |
 | Write assignment casts | Implicitly rounds `1.5 -> INT` or formats `123 -> TEXT` | Strict; rejects implicit lossy or cross-domain write casts with `42804`. |
 | `LIMIT` expression | Rounds fractional `LIMIT 1.5` | Requires integer `LIMIT` (`42804` otherwise). |
@@ -61,8 +60,7 @@ These constructs return parse or `0A000` (`feature_not_supported`) errors:
   `DISTINCT ON (...)`, `FETCH FIRST ... WITH TIES`.
 - **DML & CTEs:** `UPDATE ... FROM`, `DELETE ... USING`, `DELETE FROM tbl [AS] alias`,
   multi-column `SET (a, b) = (...)`, writable CTEs (`WITH ... INSERT/UPDATE/DELETE`), `MERGE`.
-- **Grouping & types:** `ROLLUP`, `CUBE`, `GROUPING SETS`, `INTERVAL` (and date/timestamp interval
-  arithmetic), `AT TIME ZONE`, `TIME`, `ENUM`, domain/range/composite types.
+- **Grouping & types:** `ROLLUP`, `CUBE`, `GROUPING SETS`, `ENUM`, domain/range/composite types.
 - **DDL & indexes:** `ALTER TABLE ... RENAME TO`, `ALTER TABLE ... ADD/DROP CONSTRAINT`,
   `ALTER TABLE ... ALTER COLUMN`, `ALTER TABLE ADD COLUMN ... SERIAL/IDENTITY`,
   `CREATE TABLE ... AS SELECT`, `CREATE TEMP TABLE`, partial indexes (`WHERE ...`), expression
@@ -83,7 +81,7 @@ Every code below is verified against a live `rizzdb-server`:
 | SQLSTATE | Meaning / Trigger |
 | --- | --- |
 | `08P01` | Wire protocol violation (e.g. malformed `Bind` parameters or format codes) |
-| `0A000` | Feature not supported (unsupported syntax, non-UTC timezone, immutable PK update, unsupported GUC/isolation) |
+| `0A000` | Feature not supported (unsupported syntax, immutable PK update, unsupported GUC/isolation) |
 | `21000` | Cardinality violation (scalar subquery returned >1 row; duplicate `ON CONFLICT DO UPDATE` target) |
 | `22003` | Numeric value out of range (integer or 38-digit `NUMERIC` overflow) |
 | `22007` | Invalid datetime format |
@@ -91,7 +89,7 @@ Every code below is verified against a live `rizzdb-server`:
 | `2201B` | Invalid regular expression |
 | `2201E` | Invalid argument for logarithm (`LN`) |
 | `2201F` | Invalid argument for power (`POWER` / `SQRT`) |
-| `22023` | Invalid parameter value (e.g. `generate_series` step `0`) |
+| `22023` | Invalid parameter value (e.g. unrecognized `TimeZone`, `generate_series` step `0`) |
 | `22P02` | Invalid text representation (malformed number, UUID, JSON, or boolean literal) |
 | `23001` | Foreign key `RESTRICT` violation |
 | `23502` | `NOT NULL` constraint violation |

@@ -87,13 +87,19 @@ impl Value {
         }
     }
 
+    /// Formats a timestamp value in PostgreSQL `timestamptz` text form in `tz` (`ADR-0128`).
+    #[inline]
+    pub fn format_pg_tz_str_in(&self, tz: &super::TimeZone) -> Option<String> {
+        match self {
+            Value::Timestamp(t) | Value::Timestamptz(t) => Some(t.format_pg_tz_in(tz)),
+            _ => None,
+        }
+    }
+
     /// Formats a timestamp value in PostgreSQL UTC `timestamptz` text form (`...+00`).
     #[inline]
     pub fn format_pg_tz_str(&self) -> Option<String> {
-        match self {
-            Value::Timestamp(t) | Value::Timestamptz(t) => Some(t.format_pg_tz()),
-            _ => None,
-        }
+        self.format_pg_tz_str_in(&super::TimeZone::UTC)
     }
 
     /// Converts a numeric value (`Int16`/`Int32`/`Int64`/`Float32`/`Float64`/`Decimal`) to `f64`.
@@ -110,8 +116,8 @@ impl Value {
         }
     }
 
-    /// Formats `self` in PostgreSQL v3 text wire format (`None` for SQL `NULL`).
-    pub fn pg_text(&self) -> Option<String> {
+    /// Formats `self` in PostgreSQL v3 text wire format in `tz` (`None` for SQL `NULL`; `ADR-0128`).
+    pub fn pg_text_in_tz(&self, tz: &super::TimeZone) -> Option<String> {
         match self {
             Value::Null => None,
             Value::Bool(true) => Some("t".to_owned()),
@@ -126,13 +132,18 @@ impl Value {
             Value::Decimal(d) => Some(d.to_string()),
             Value::Date(d) => Some(d.to_string()),
             Value::Timestamp(t) => Some(t.format_pg()),
-            Value::Timestamptz(t) => Some(t.format_pg_tz()),
+            Value::Timestamptz(t) => Some(t.format_pg_tz_in(tz)),
             Value::Interval(iv) => Some(iv.format_pg()),
             Value::Time(t) => Some(t.format_pg()),
             Value::Bytes(b) => Some(bytes_to_pg_hex(b)),
             Value::Uuid(b) => Some(format_uuid_bytes(b)),
-            Value::Array(a) => Some(a.format_pg_text()),
+            Value::Array(a) => Some(a.format_pg_text_in_tz(tz)),
         }
+    }
+
+    /// Formats `self` in PostgreSQL v3 text wire format (`None` for SQL `NULL`).
+    pub fn pg_text(&self) -> Option<String> {
+        self.pg_text_in_tz(&super::TimeZone::UTC)
     }
 
     /// Formats `self` as a SQL literal expression that evaluates back to the same value for its
@@ -230,8 +241,9 @@ impl Value {
         }
     }
 
-    /// Appends `self` in PostgreSQL v3 text wire format to `out`, returning `false` for SQL `NULL`.
-    pub fn write_pg_text(&self, out: &mut Vec<u8>) -> bool {
+    /// Appends `self` in PostgreSQL v3 text wire format in `tz` to `out`, returning `false` for
+    /// SQL `NULL` (`ADR-0128`).
+    pub fn write_pg_text_in_tz(&self, tz: &super::TimeZone, out: &mut Vec<u8>) -> bool {
         struct VecFmt<'a>(&'a mut Vec<u8>);
         impl core::fmt::Write for VecFmt<'_> {
             #[inline]
@@ -272,7 +284,7 @@ impl Value {
                 out.extend_from_slice(t.format_pg().as_bytes());
             }
             Value::Timestamptz(t) => {
-                out.extend_from_slice(t.format_pg_tz().as_bytes());
+                out.extend_from_slice(t.format_pg_tz_in(tz).as_bytes());
             }
             Value::Interval(iv) => {
                 out.extend_from_slice(iv.format_pg().as_bytes());
@@ -293,10 +305,15 @@ impl Value {
                 out.extend_from_slice(format_uuid_bytes(b).as_bytes());
             }
             Value::Array(a) => {
-                out.extend_from_slice(a.format_pg_text().as_bytes());
+                out.extend_from_slice(a.format_pg_text_in_tz(tz).as_bytes());
             }
         }
         true
+    }
+
+    /// Appends `self` in PostgreSQL v3 text wire format to `out`, returning `false` for SQL `NULL`.
+    pub fn write_pg_text(&self, out: &mut Vec<u8>) -> bool {
+        self.write_pg_text_in_tz(&super::TimeZone::UTC, out)
     }
 
     /// Appends `self` in PostgreSQL v3 binary wire format to `out`, returning `false` for SQL `NULL`.
@@ -556,6 +573,40 @@ impl Value {
     /// Parses an untyped SQL fixed-point decimal literal with optional negation (`ADR-0026`).
     pub fn parse_decimal_untyped_signed(text: &str, negate: bool) -> Result<Value> {
         Decimal::parse_untyped_signed(text, negate).map(Value::Decimal)
+    }
+
+    /// Type-checked SQL comparison in `tz` (`ADR-0026`, `ADR-0128`): promotes `Date` and
+    /// `Timestamp` values to `Timestamptz` using `tz` when compared with a `Timestamptz`.
+    pub fn sql_cmp_mixed_in_tz(
+        &self,
+        other: &Self,
+        tz: &super::TimeZone,
+    ) -> Result<Option<core::cmp::Ordering>> {
+        if *self == Value::Null || *other == Value::Null {
+            return Ok(None);
+        }
+        if !tz.is_utc() {
+            match (self, other) {
+                (Value::Date(d), Value::Timestamptz(t)) => {
+                    let dt = tz.local_to_utc(d.to_timestamp_micros())?;
+                    return Ok(Some(dt.cmp(t)));
+                }
+                (Value::Timestamptz(t), Value::Date(d)) => {
+                    let dt = tz.local_to_utc(d.to_timestamp_micros())?;
+                    return Ok(Some(t.cmp(&dt)));
+                }
+                (Value::Timestamp(a), Value::Timestamptz(b)) => {
+                    let ua = tz.local_to_utc(*a)?;
+                    return Ok(Some(ua.cmp(b)));
+                }
+                (Value::Timestamptz(a), Value::Timestamp(b)) => {
+                    let ub = tz.local_to_utc(*b)?;
+                    return Ok(Some(a.cmp(&ub)));
+                }
+                _ => {}
+            }
+        }
+        self.sql_cmp_mixed(other)
     }
 
     /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, mixed numeric values compare

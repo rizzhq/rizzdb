@@ -133,23 +133,43 @@ impl ArrayVal {
         Ok(Self(Arc::from(buf)))
     }
 
-    /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`].
-    pub fn from_pg_array(elem: ArrayElemType, arr: &PgArray) -> Result<Self> {
+    /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`], resolving `TIMESTAMPTZ` elements
+    /// in `tz` (`ADR-0128`).
+    pub fn from_pg_array_in_tz(
+        elem: ArrayElemType,
+        arr: &PgArray,
+        tz: &crate::TimeZone,
+    ) -> Result<Self> {
         let elem_dt = elem.to_data_type();
         let mut values = Vec::with_capacity(arr.elems.len());
         for e in &arr.elems {
             match e {
                 None => values.push(Value::Null),
-                Some(s) => values.push(elem_dt.parse_array_element(s)?),
+                Some(s) => values.push(elem_dt.parse_array_element_in_tz(s, tz)?),
             }
         }
         Self::from_values(elem, &arr.dims, &arr.lower_bounds, &values)
     }
 
+    /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`].
+    pub fn from_pg_array(elem: ArrayElemType, arr: &PgArray) -> Result<Self> {
+        Self::from_pg_array_in_tz(elem, arr, &crate::TimeZone::UTC)
+    }
+
+    /// Parses a canonical PostgreSQL `{...}` array literal into an [`ArrayVal`] in `tz`
+    /// (`ADR-0128`).
+    pub fn parse_pg_text_in_tz(
+        elem: ArrayElemType,
+        raw: &str,
+        tz: &crate::TimeZone,
+    ) -> Result<Self> {
+        let arr = parse_pg_array(raw)?;
+        Self::from_pg_array_in_tz(elem, &arr, tz)
+    }
+
     /// Parses a canonical PostgreSQL `{...}` array literal into an [`ArrayVal`].
     pub fn parse_pg_text(elem: ArrayElemType, raw: &str) -> Result<Self> {
-        let arr = parse_pg_array(raw)?;
-        Self::from_pg_array(elem, &arr)
+        Self::parse_pg_text_in_tz(elem, raw, &crate::TimeZone::UTC)
     }
 
     /// Validates raw binary bytes (from WAL, `.blb`, or fuzz input) without allocating.
@@ -336,9 +356,10 @@ impl ArrayVal {
         }
     }
 
-    /// Formats this array as canonical PostgreSQL array text (`{...}` or `[lb:ub]={...}`).
+    /// Formats this array as canonical PostgreSQL array text in `tz` (`{...}` or `[lb:ub]={...}`;
+    /// `ADR-0128`).
     #[must_use]
-    pub fn format_pg_text(&self) -> String {
+    pub fn format_pg_text_in_tz(&self, tz: &crate::TimeZone) -> String {
         let ndim = self.ndims();
         if ndim == 0 {
             return "{}".to_owned();
@@ -354,8 +375,14 @@ impl ArrayVal {
             out.push('=');
         }
         let mut it = self.iter();
-        format_dim_iter(&dims, 0, &mut it, &mut out);
+        format_dim_iter(&dims, 0, &mut it, tz, &mut out);
         out
+    }
+
+    /// Formats this array as canonical PostgreSQL array text (`{...}` or `[lb:ub]={...}`).
+    #[must_use]
+    pub fn format_pg_text(&self) -> String {
+        self.format_pg_text_in_tz(&crate::TimeZone::UTC)
     }
 
     /// Subscripts this array with one or more 1-based (or custom lower-bound) indices.
@@ -433,7 +460,13 @@ impl ArrayVal {
     }
 }
 
-fn format_dim_iter(dims: &[usize], depth: usize, it: &mut ArrayIter<'_>, out: &mut String) {
+fn format_dim_iter(
+    dims: &[usize],
+    depth: usize,
+    it: &mut ArrayIter<'_>,
+    tz: &crate::TimeZone,
+    out: &mut String,
+) {
     out.push('{');
     let len = dims[depth];
     for i in 0..len {
@@ -441,12 +474,12 @@ fn format_dim_iter(dims: &[usize], depth: usize, it: &mut ArrayIter<'_>, out: &m
             out.push(',');
         }
         if depth + 1 == dims.len() {
-            match it.next().and_then(|v| v.pg_text()) {
+            match it.next().and_then(|v| v.pg_text_in_tz(tz)) {
                 None => out.push_str("NULL"),
                 Some(s) => out.push_str(&format_pg_array_element(Some(&s))),
             }
         } else {
-            format_dim_iter(dims, depth + 1, it, out);
+            format_dim_iter(dims, depth + 1, it, tz, out);
         }
     }
     out.push('}');

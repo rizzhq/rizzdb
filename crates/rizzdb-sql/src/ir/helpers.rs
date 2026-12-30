@@ -242,6 +242,16 @@ pub(super) fn infer_func_params(
             {
                 param_as(a, ts, params);
             }
+            if name == "DATE_TRUNC"
+                && let Some(a) = args.get_mut(2)
+            {
+                param_as(a, DataType::Text, params);
+            }
+        }
+        "PG_AT_TIME_ZONE" => {
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Text, params);
+            }
         }
         "DATE_BIN" => {
             if let Some(a) = args.get_mut(0) {
@@ -334,7 +344,20 @@ pub(super) fn coerce_untyped_literal_to(lit: &mut TypedExpr, target: DataType) -
         return Ok(());
     };
     let parsed = target.parse_untyped_cmp_literal(s)?;
-    let ty = if target.is_array() || target == DataType::Timestamptz {
+    // Defer `TIMESTAMPTZ` / `TIMESTAMPTZ[]` conversion to execution so the active session
+    // `TimeZone` (including across prepared statement re-executions) is honored (`ADR-0128`).
+    if matches!(
+        target,
+        DataType::Timestamptz | DataType::Array(rizzdb_core::ArrayElemType::Timestamptz)
+    ) {
+        let inner = core::mem::replace(lit, TypedExpr::Literal(Value::Null, ExprType::Null));
+        *lit = TypedExpr::Cast {
+            expr: Box::new(inner),
+            target: rizzdb_core::CastTarget::scalar(target),
+        };
+        return Ok(());
+    }
+    let ty = if target.is_array() {
         ExprType::Known(target)
     } else {
         ExprType::of_value(&parsed)

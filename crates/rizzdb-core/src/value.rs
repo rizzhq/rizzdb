@@ -449,9 +449,9 @@ impl Value {
         Some(self.cmp(other))
     }
 
-    /// Formats a non-NULL, non-Bytes value as its canonical SQL text representation (`CAST(v AS TEXT)`).
-    /// Returns `None` for `Null` and `Bytes`.
-    pub fn format_text(&self) -> Option<String> {
+    /// Formats a non-NULL, non-Bytes value as its canonical SQL text representation in `tz`
+    /// (`CAST(v AS TEXT)`; `ADR-0128`). Returns `None` for `Null` and `Bytes`.
+    pub fn format_text_in_tz(&self, tz: &crate::TimeZone) -> Option<String> {
         Some(match self {
             Self::Null | Self::Bytes(_) => return None,
             Self::Int16(n) => n.to_string(),
@@ -465,12 +465,18 @@ impl Value {
             Self::Decimal(d) => d.to_string(),
             Self::Date(d) => d.to_string(),
             Self::Timestamp(t) => t.format_pg(),
-            Self::Timestamptz(t) => t.format_pg_tz(),
+            Self::Timestamptz(t) => t.format_pg_tz_in(tz),
             Self::Interval(iv) => iv.format_pg(),
             Self::Time(t) => t.format_pg(),
             Self::Uuid(b) => crate::types::format_uuid_bytes(b),
-            Self::Array(a) => a.format_pg_text(),
+            Self::Array(a) => a.format_pg_text_in_tz(tz),
         })
+    }
+
+    /// Formats a non-NULL, non-Bytes value as its canonical SQL text representation (`CAST(v AS TEXT)`).
+    /// Returns `None` for `Null` and `Bytes`.
+    pub fn format_text(&self) -> Option<String> {
+        self.format_text_in_tz(&crate::TimeZone::UTC)
     }
 }
 

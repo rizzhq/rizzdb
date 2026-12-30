@@ -47,6 +47,7 @@ tempfile = "3"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 arbitrary = { version = "1", features = ["derive"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+jiff-tzdb = { version = "1.0", default-features = false }
 
 [workspace.lints.rust]
 # ADR-0028 / ADR-0123: `deny`, so only the audited allocator (`rizzdb-core/src/memory/alloc.rs`)

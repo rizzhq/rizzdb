@@ -210,7 +210,8 @@ impl RangeKeyCursor {
             if self.pos.is_multiple_of(256) {
                 env.rc.check_cancel()?;
             }
-            let cmp = compare_cand_to_bound(cand, cur, off, preceding, is_desc)?;
+            let cmp =
+                compare_cand_to_bound(cand, cur, off, preceding, is_desc, env.rc.time_zone())?;
             let should_advance = if stop_on_ge {
                 cmp == Ordering::Less
             } else {

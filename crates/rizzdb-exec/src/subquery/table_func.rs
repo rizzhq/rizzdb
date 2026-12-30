@@ -220,7 +220,10 @@ impl TableFunc {
         env: Env<'a>,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         let col_type = self.col_type;
-        let Some((start, stop, step)) = Value::parse_temporal_series_args(values, col_type)? else {
+        let tz = env.rc.time_zone();
+        let Some((start, stop, step)) =
+            Value::parse_temporal_series_args_in_tz(values, col_type, tz)?
+        else {
             return Ok(Box::new(std::iter::empty()));
         };
         let step_pos = step.span_micros() > 0;
@@ -254,7 +257,7 @@ impl TableFunc {
                 if with_ordinality {
                     ord.push_i64(rows as i64);
                 }
-                match step.add_to_timestamp(cur) {
+                match Value::step_temporal_for(col_type, cur, step, env.rc.time_zone()) {
                     Ok(n) => cur = n,
                     Err(_) => {
                         next = None;

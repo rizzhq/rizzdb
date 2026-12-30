@@ -328,7 +328,7 @@ impl<'a> CopyWireIter<'a> {
             stream,
             shutdown,
             frame_timeout,
-            parser: CopyRecordParser::new(spec, query_pool),
+            parser: CopyRecordParser::new(spec, query_pool, target.statement.time_zone().clone()),
             target,
             session_pool,
             deadline,

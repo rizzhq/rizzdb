@@ -315,17 +315,19 @@ impl CastTarget {
 pub struct CastContext<'a> {
     /// Maximum output string length for array casts.
     pub max_string_bytes: usize,
+    /// Session time zone for `TIMESTAMPTZ` casts (`ADR-0128`).
+    pub time_zone: &'a crate::TimeZone,
     check_cancel: Option<&'a mut dyn FnMut() -> Result<()>>,
     reserve_bytes: Option<&'a mut dyn FnMut(usize) -> Result<()>>,
 }
 
 impl<'a> CastContext<'a> {
-    /// Creates an unbounded context using [`DEFAULT_MAX_CAST_STRING_BYTES`] and the core thread
-    /// cancel hook.
+    /// Creates an unbounded context using [`DEFAULT_MAX_CAST_STRING_BYTES`] and UTC.
     #[must_use]
     pub fn unbounded() -> Self {
         Self {
             max_string_bytes: DEFAULT_MAX_CAST_STRING_BYTES,
+            time_zone: &crate::TimeZone::UTC,
             check_cancel: None,
             reserve_bytes: None,
         }
@@ -340,9 +342,17 @@ impl<'a> CastContext<'a> {
     ) -> Self {
         Self {
             max_string_bytes,
+            time_zone: &crate::TimeZone::UTC,
             check_cancel: Some(check_cancel),
             reserve_bytes: Some(reserve_bytes),
         }
+    }
+
+    /// Attaches the session [`crate::TimeZone`] for `TIMESTAMPTZ` casts (`ADR-0128`).
+    #[must_use]
+    pub fn with_time_zone(mut self, tz: &'a crate::TimeZone) -> Self {
+        self.time_zone = tz;
+        self
     }
 
     #[inline]
@@ -394,7 +404,7 @@ impl CastRegistry {
                         message: "cannot cast type uuid to character varying/character".to_owned(),
                     });
                 }
-                let casted = Self::cast_scalar(value, *data_type)?;
+                let casted = Self::cast_scalar_in_tz(value, *data_type, ctx.time_zone)?;
                 if let Some(b) = bound {
                     b.enforce_cast(casted)
                 } else {
@@ -406,23 +416,34 @@ impl CastRegistry {
         }
     }
 
-    /// Casts a non-NULL scalar `value` to `target` [`DataType`].
+    /// Casts a non-NULL scalar `value` to `target` [`DataType`] in UTC.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], or [`Error::NumericOverflow`].
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn cast_scalar(v: Value, target: DataType) -> Result<Value> {
+        Self::cast_scalar_in_tz(v, target, &crate::TimeZone::UTC)
+    }
+
+    /// Casts a non-NULL scalar `value` to `target` [`DataType`] using `tz` for `TIMESTAMPTZ`
+    /// conversions (`ADR-0128`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], or [`Error::NumericOverflow`].
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub fn cast_scalar_in_tz(v: Value, target: DataType, tz: &crate::TimeZone) -> Result<Value> {
         if v == Value::Null {
             return Ok(Value::Null);
         }
-        if let Some(res) = v.try_cast_special(target) {
+        if let Some(res) = v.try_cast_special_in_tz(target, tz) {
             return res;
         }
         match target {
             DataType::Text => match v {
                 Value::Text(s) => Ok(Value::Text(s)),
-                other => match other.format_text() {
+                other => match other.format_text_in_tz(tz) {
                     Some(s) => Ok(Value::text(&s)),
                     None => Err(invalid_cast(&other, "Text")),
                 },
@@ -601,11 +622,11 @@ impl CastRegistry {
             },
             DataType::Array(elem) => {
                 let target = CastTarget::scalar(elem.to_data_type());
-                let mut ctx = CastContext::unbounded();
+                let mut ctx = CastContext::unbounded().with_time_zone(tz);
                 Self::cast_array(v, &target, &mut ctx)
             }
             other_ty => match v {
-                Value::Text(s) => other_ty.parse_assignment_value(s.trim()),
+                Value::Text(s) => other_ty.parse_assignment_value_in_tz(s.trim(), tz),
                 other if other_ty.admits(&other) => Ok(other),
                 other => Err(Error::InvalidQuery {
                     kind: crate::QueryErrorKind::Syntax,

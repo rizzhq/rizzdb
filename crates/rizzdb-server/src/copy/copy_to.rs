@@ -247,7 +247,11 @@ pub(crate) fn handle_copy_to_stdout(
                                         .get(col_idx)
                                         .copied()
                                         .unwrap_or_else(|| row.column_type(col_idx));
-                                    dt.write_pg_text_value(&val, &mut scalar_scratch);
+                                    dt.write_pg_text_value_in_tz(
+                                        &val,
+                                        statement.time_zone(),
+                                        &mut scalar_scratch,
+                                    );
                                     let cap = scalar_scratch.capacity();
                                     if cap > scalar_res.bytes() {
                                         scalar_res.grow(cap - scalar_res.bytes())?;

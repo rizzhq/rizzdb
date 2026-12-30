@@ -322,6 +322,10 @@ impl TimestampMicros {
             "doy" => doy as f64,
             "dow" => dow as f64,
             "isodow" => isodow as f64,
+            "isoyear" | "isoyears" => thu_year as f64,
+            "decade" | "decades" => f64::from(year / 10),
+            "century" | "centuries" => f64::from((year - 1) / 100 + 1),
+            "millennium" | "millennia" | "millenniums" => f64::from((year - 1) / 1000 + 1),
             "hour" | "hours" => hour as f64,
             "minute" | "minutes" => minute as f64,
             "second" | "seconds" => (second as f64) + (micro as f64) / 1_000_000.0,
@@ -335,6 +339,80 @@ impl TimestampMicros {
                 });
             }
         })
+    }
+
+    /// Truncates this UTC `TIMESTAMPTZ` instant to `field` in `tz`, matching PostgreSQL
+    /// `timestamptz_trunc_internal` (`ADR-0128`): sub-day units preserve the instant's offset
+    /// across fall-back folds, while `day` and coarser units re-resolve the offset at local
+    /// midnight.
+    pub fn date_trunc_in_tz(self, field: &str, tz: &super::TimeZone) -> Result<TimestampMicros> {
+        if tz.is_utc() {
+            return self.date_trunc(field);
+        }
+        let lower = field.to_ascii_lowercase();
+        let utc_secs = self.0.div_euclid(1_000_000);
+        let (off, _) = tz.offset_at_utc(utc_secs);
+        let off_us = i64::from(off) * 1_000_000;
+        let local_us = self
+            .0
+            .checked_add(off_us)
+            .ok_or_else(|| Error::DatetimeFieldOverflow {
+                message: "timestamp out of range".to_owned(),
+            })?;
+        let local = TimestampMicros::from_micros(local_us)?;
+        let trunc_local = local.date_trunc(&lower)?;
+        let redo_tz = !matches!(
+            lower.as_str(),
+            "microsecond"
+                | "microseconds"
+                | "millisecond"
+                | "milliseconds"
+                | "second"
+                | "seconds"
+                | "minute"
+                | "minutes"
+                | "hour"
+                | "hours"
+        );
+        if redo_tz {
+            tz.local_to_utc(trunc_local)
+        } else {
+            let utc = trunc_local.micros().checked_sub(off_us).ok_or_else(|| {
+                Error::DatetimeFieldOverflow {
+                    message: "timestamp out of range".to_owned(),
+                }
+            })?;
+            TimestampMicros::from_micros(utc)
+        }
+    }
+
+    /// Extracts a SQL `EXTRACT` / `DATE_PART` field from this UTC `TIMESTAMPTZ` in `tz`
+    /// (`ADR-0128`): `epoch` is always UTC seconds, `timezone`/`timezone_hour`/`timezone_minute`
+    /// report the active east-of-UTC displacement, and civil fields use the local wall clock.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn extract_field_in_tz(self, field: &str, tz: &super::TimeZone) -> Result<f64> {
+        let lower = field.to_ascii_lowercase();
+        match lower.as_str() {
+            "epoch" => return Ok((self.0 as f64) / 1_000_000.0),
+            "timezone" => {
+                let (off, _) = tz.offset_at_utc(self.0.div_euclid(1_000_000));
+                return Ok(f64::from(off));
+            }
+            "timezone_hour" => {
+                let (off, _) = tz.offset_at_utc(self.0.div_euclid(1_000_000));
+                return Ok(f64::from(off / 3600));
+            }
+            "timezone_minute" => {
+                let (off, _) = tz.offset_at_utc(self.0.div_euclid(1_000_000));
+                return Ok(f64::from((off % 3600) / 60));
+            }
+            _ => {}
+        }
+        if tz.is_utc() {
+            return self.extract_field(&lower);
+        }
+        let local = tz.utc_to_local(self)?;
+        local.extract_field(&lower)
     }
 }
 
@@ -374,17 +452,20 @@ impl TimestampMicros {
         }
     }
 
-    /// Parses a PostgreSQL `TIMESTAMPTZ` string with optional timezone offset (`Z`, `UTC`, `GMT`,
-    /// `±HH`, `±HH:MM`, `±HHMM`, `±HH:MM:SS`, `±HHMMSS`), normalizing to UTC microseconds.
-    pub fn parse_pg_tz(text: &str) -> Result<TimestampMicros> {
+    /// Parses a PostgreSQL `TIMESTAMPTZ` string with optional explicit offset/abbreviation,
+    /// falling back to `tz` when the literal omits an explicit timezone suffix (`ADR-0128`).
+    pub fn parse_pg_tz_in(text: &str, tz: &super::TimeZone) -> Result<TimestampMicros> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(Error::InvalidDatetimeFormat {
                 message: "invalid input syntax for type timestamp with time zone: \"\"".to_owned(),
             });
         }
-        let (ts_part, offset_secs) = split_tz_suffix(trimmed)?;
+        let (ts_part, explicit_offset) = split_tz_suffix(trimmed)?;
         let base = Self::parse_pg(ts_part.trim_end())?;
+        let Some(offset_secs) = explicit_offset else {
+            return tz.local_to_utc(base);
+        };
         let offset_us =
             offset_secs
                 .checked_mul(1_000_000)
@@ -398,6 +479,41 @@ impl TimestampMicros {
                     message: "timestamp with time zone out of range".to_owned(),
                 })?;
         Self::from_micros(utc)
+    }
+
+    /// Parses a PostgreSQL `TIMESTAMPTZ` string assuming UTC when no explicit offset is present.
+    pub fn parse_pg_tz(text: &str) -> Result<TimestampMicros> {
+        Self::parse_pg_tz_in(text, &super::TimeZone::UTC)
+    }
+
+    /// Formats this UTC timestamp in PostgreSQL `ISO, MDY` `TIMESTAMPTZ` text format in `tz`
+    /// (`YYYY-MM-DD HH:MM:SS[.frac]±HH[:MM[:SS]]` with trailing fractional zeros trimmed;
+    /// `ADR-0128`).
+    pub fn format_pg_tz_in(&self, tz: &super::TimeZone) -> String {
+        if tz.is_utc() {
+            return self.format_pg_tz();
+        }
+        let (y, m, d, of_day, off) = super::timezone::decompose_timestamptz_in_tz(*self, tz);
+        let (secs, us) = (of_day / 1_000_000, of_day % 1_000_000);
+        let mut out = if us != 0 {
+            let frac = format!("{us:06}");
+            let trimmed = frac.trim_end_matches('0');
+            format!(
+                "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}.{trimmed}",
+                secs / 3600,
+                secs / 60 % 60,
+                secs % 60
+            )
+        } else {
+            format!(
+                "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+                secs / 3600,
+                secs / 60 % 60,
+                secs % 60
+            )
+        };
+        super::TimeZone::format_offset_pg(off, &mut out);
+        out
     }
 
     /// Formats this UTC timestamp in PostgreSQL `ISO, MDY` `TIMESTAMPTZ` text format
@@ -427,31 +543,34 @@ impl TimestampMicros {
     }
 }
 
-fn split_tz_suffix(s: &str) -> Result<(&str, i64)> {
-    // Strip trailing `Z`/`z` or ` UTC`/` GMT`.
+fn split_tz_suffix(s: &str) -> Result<(&str, Option<i64>)> {
+    // Strip trailing `Z`/`z`.
     if let Some(prefix) = s.strip_suffix(['Z', 'z'])
         && !prefix.is_empty()
     {
-        return Ok((prefix, 0));
+        return Ok((prefix, Some(0)));
     }
-    let raw_bytes = s.as_bytes();
-    if raw_bytes.len() > 3
-        && (raw_bytes[raw_bytes.len() - 3..].eq_ignore_ascii_case(b"UTC")
-            || raw_bytes[raw_bytes.len() - 3..].eq_ignore_ascii_case(b"GMT"))
-        && raw_bytes[raw_bytes.len() - 4].is_ascii_whitespace()
-    {
-        return Ok((&s[..raw_bytes.len() - 3], 0));
+    // Strip trailing whitespace + PostgreSQL fixed-offset abbreviation (`UTC`, `GMT`, `EST`,
+    // `CET`, `CEST`, `PST`, `IST`, ...).
+    if let Some(ws_idx) = s.rfind(|c: char| c.is_ascii_whitespace()) {
+        let tail = &s[ws_idx + 1..];
+        if !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+            && let Some(off) = super::timezone::lookup_pg_fixed_abbrev(tail)
+        {
+            return Ok((&s[..ws_idx], Some(i64::from(off))));
+        }
     }
     // Look for `+` or `-` ONLY after the date/time separator (`T`, `t`, or space preceded by a digit).
     let bytes = s.as_bytes();
     let Some(sep_idx) = (1..bytes.len())
         .find(|&i| matches!(bytes[i], b'T' | b't' | b' ') && bytes[i - 1].is_ascii_digit())
     else {
-        return Ok((s, 0));
+        return Ok((s, None));
     };
     let time_and_tz = &s[sep_idx + 1..];
     let Some(sign_rel) = time_and_tz.rfind(['+', '-']) else {
-        return Ok((s, 0));
+        return Ok((s, None));
     };
     let sign = if time_and_tz.as_bytes()[sign_rel] == b'+' {
         1i64
@@ -502,7 +621,7 @@ fn split_tz_suffix(s: &str) -> Result<(&str, i64)> {
             message: format!("time zone displacement out of range: {s:?}"),
         });
     }
-    Ok((prefix, sign * (h * 3600 + m * 60 + sec)))
+    Ok((prefix, Some(sign * (h * 3600 + m * 60 + sec))))
 }
 
 /// Parses a PostgreSQL UUID string (hyphenated, 32-hex, `{...}`, or `urn:uuid:...`) into 16 raw

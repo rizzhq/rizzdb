@@ -1075,6 +1075,7 @@ impl Connection {
             .with_search_path(rizzdb_query::parse_search_path(
                 self.sql.gucs().search_path(),
             ))
+            .with_time_zone(self.sql.gucs().time_zone().clone())
             .with_seq_state(Arc::clone(self.sql.seq_state()));
         #[allow(clippy::disallowed_methods)]
         if let Some(d) = self.sql.gucs().statement_timeout() {
@@ -1200,6 +1201,7 @@ impl Connection {
                         .with_deadline(deadline)
                         .with_cancel_flag(Arc::clone(&cancel_flag))
                         .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
+                        .with_time_zone(gucs.time_zone().clone())
                         .with_seq_state(Arc::clone(seq_state))
                         .into_arc()
                 })?;

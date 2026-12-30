@@ -362,10 +362,13 @@ impl DataType {
         }
     }
 
-    /// Decodes a PostgreSQL v3 text parameter cell from an explicit wire type `oid` when the
-    /// SQL statement did not constrain the parameter's exact [`DataType`]. Preserves the literal's
-    /// fractional scale for `NUMERICOID` (1700). Returns `None` if `oid` is `0` or unrecognized.
-    pub fn decode_pg_text_oid(oid: i32, text: &str) -> Option<Result<Value>> {
+    /// Decodes a PostgreSQL v3 text parameter cell from an explicit wire type `oid` in `tz`
+    /// (`ADR-0128`).
+    pub fn decode_pg_text_oid_in_tz(
+        oid: i32,
+        text: &str,
+        tz: &super::TimeZone,
+    ) -> Option<Result<Value>> {
         if oid == 1700 {
             return Some(Decimal::parse_untyped(text).map(Value::Decimal));
         }
@@ -378,7 +381,24 @@ impl DataType {
         if oid == 30 {
             return Some(crate::array::parse_pg_oidvector(text).map(Value::Array));
         }
-        Self::from_pg_oid(oid).map(|dt| dt.parse_value(text))
+        Self::from_pg_oid(oid).map(|dt| dt.parse_value_in_tz(text, tz))
+    }
+
+    /// Decodes a PostgreSQL v3 text parameter cell from an explicit wire type `oid` when the
+    /// SQL statement did not constrain the parameter's exact [`DataType`]. Preserves the literal's
+    /// fractional scale for `NUMERICOID` (1700). Returns `None` if `oid` is `0` or unrecognized.
+    pub fn decode_pg_text_oid(oid: i32, text: &str) -> Option<Result<Value>> {
+        Self::decode_pg_text_oid_in_tz(oid, text, &super::TimeZone::UTC)
+    }
+
+    /// Parses a PostgreSQL text-format bound parameter against an inferred column type in `tz`
+    /// (`ADR-0128`).
+    pub fn parse_pg_text_param_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
+        match self {
+            DataType::Decimal { .. } => Decimal::parse_untyped(text).map(Value::Decimal),
+            DataType::Bytes => Self::parse_pg_bytea(text),
+            _ => self.parse_value_in_tz(text, tz),
+        }
     }
 
     /// Parses a PostgreSQL text-format bound parameter against an inferred column type.
@@ -387,11 +407,7 @@ impl DataType {
     /// predicates remain lossless, and `INSERT`/`UPDATE` coerce to target `(precision, scale)`
     /// (`ADR-0026`).
     pub fn parse_pg_text_param(self, text: &str) -> Result<Value> {
-        match self {
-            DataType::Decimal { .. } => Decimal::parse_untyped(text).map(Value::Decimal),
-            DataType::Bytes => Self::parse_pg_bytea(text),
-            _ => self.parse_value(text),
-        }
+        self.parse_pg_text_param_in_tz(text, &super::TimeZone::UTC)
     }
 
     /// Fixed PostgreSQL `RowDescription` type size (`-1` for variable-length types).
@@ -411,17 +427,28 @@ impl DataType {
         true
     }
 
-    /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`], returning `false`
-    /// for `Value::Null`.
-    pub fn write_pg_text_value(self, val: &Value, out: &mut Vec<u8>) -> bool {
+    /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`] in `tz`, returning
+    /// `false` for `Value::Null` (`ADR-0128`).
+    pub fn write_pg_text_value_in_tz(
+        self,
+        val: &Value,
+        tz: &super::TimeZone,
+        out: &mut Vec<u8>,
+    ) -> bool {
         if *val == Value::Null {
             return false;
         }
         if let (Self::Timestamptz, Value::Timestamp(ts)) = (self, val) {
-            out.extend_from_slice(ts.format_pg_tz().as_bytes());
+            out.extend_from_slice(ts.format_pg_tz_in(tz).as_bytes());
             return true;
         }
-        val.write_pg_text(out)
+        val.write_pg_text_in_tz(tz, out)
+    }
+
+    /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`], returning `false`
+    /// for `Value::Null`.
+    pub fn write_pg_text_value(self, val: &Value, out: &mut Vec<u8>) -> bool {
+        self.write_pg_text_value_in_tz(val, &super::TimeZone::UTC, out)
     }
 
     /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`], returning
@@ -833,9 +860,9 @@ impl DataType {
                 },
             ) => s2 >= s1 && p2.saturating_sub(s2) >= p1.saturating_sub(s1),
             (DataType::Float32, DataType::Float64) => true,
-            (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
-            | (DataType::Timestamp, DataType::Timestamptz)
-            | (DataType::Timestamptz, DataType::Timestamp) => true,
+            // Only `DATE -> TIMESTAMP` is timezone-independent and strictly order-preserving;
+            // conversions crossing `TIMESTAMPTZ` depend on session `TimeZone` (`ADR-0128`).
+            (DataType::Date, DataType::Timestamp) => true,
             _ => false,
         }
     }
@@ -1029,7 +1056,7 @@ impl DataType {
                 }
             }
             DataType::Date => match val {
-                Value::Timestamp(ts) | Value::Timestamptz(ts) => {
+                Value::Timestamp(ts) => {
                     let days = i128::from(ts.micros().div_euclid(MICROS_PER_DAY));
                     let rem = ts.micros().rem_euclid(MICROS_PER_DAY);
                     let make =
@@ -1046,12 +1073,6 @@ impl DataType {
             },
             DataType::Timestamp => match val {
                 Value::Date(d) => TargetCmp::Exact(Value::Timestamp(d.to_timestamp_micros())),
-                Value::Timestamptz(t) => TargetCmp::Exact(Value::Timestamp(*t)),
-                _ => TargetCmp::Unusable,
-            },
-            DataType::Timestamptz => match val {
-                Value::Date(d) => TargetCmp::Exact(Value::Timestamptz(d.to_timestamp_micros())),
-                Value::Timestamp(t) => TargetCmp::Exact(Value::Timestamptz(*t)),
                 _ => TargetCmp::Unusable,
             },
             _ => TargetCmp::Unusable,

@@ -20,6 +20,7 @@ type-oracle = []
 testing = []
 
 [dependencies]
+jiff-tzdb.workspace = true
 
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true

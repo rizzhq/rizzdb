@@ -259,7 +259,12 @@ fn parse_set_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
         (p_raw.trim().trim_matches('"').to_owned(), tail)
     };
 
-    let value = unquote_guc_value(val_raw);
+    let value = if param.eq_ignore_ascii_case("timezone") || param.eq_ignore_ascii_case("time zone")
+    {
+        parse_set_timezone_value(val_raw)?
+    } else {
+        unquote_guc_value(val_raw)
+    };
     let mut probe = SessionGucs::default();
     probe.set_param(&param, value.as_deref())?;
     Ok(GucSqlCommand::Set {
@@ -267,6 +272,84 @@ fn parse_set_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
         value,
         local,
     })
+}
+
+/// Parses the value part of `SET [LOCAL|SESSION] TIME ZONE <val>` or `SET timezone = <val>`
+/// (`ADR-0128`):
+/// - `LOCAL` / `DEFAULT` → `Ok(None)`
+/// - `INTERVAL '<spec>' [HOUR TO MINUTE | ...]` → ISO east-of-UTC offset normalized to PG POSIX
+///   `<-05>+05` / `<+05:30>-05:30`
+/// - unquoted number (`-5`, `5.5`, `+2`) → ISO east-of-UTC hours normalized to PG POSIX spelling
+/// - quoted string or identifier → POSIX/IANA string passed through to [`rizzdb_core::TimeZone::parse`].
+fn parse_set_timezone_value(val_raw: &str) -> Result<Option<String>> {
+    let v = val_raw.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("DEFAULT") || v.eq_ignore_ascii_case("LOCAL") {
+        return Ok(None);
+    }
+    if let Some(after_iv) = strip_leading_keyword(v, "INTERVAL") {
+        // Extract the single-quoted interval string (allowing optional SQL trailing qualifiers
+        // like `HOUR TO MINUTE` / `HOUR TO SECOND`).
+        let bytes = after_iv.as_bytes();
+        if bytes.first() != Some(&b'\'') {
+            return Err(Error::InvalidParameterValue {
+                message: format!("invalid value for parameter \"TimeZone\": {v:?}"),
+            });
+        }
+        let mut end = 1usize;
+        let mut raw_str = String::new();
+        let mut closed = false;
+        while end < bytes.len() {
+            if bytes[end] == b'\'' {
+                if end + 1 < bytes.len() && bytes[end + 1] == b'\'' {
+                    raw_str.push('\'');
+                    end += 2;
+                    continue;
+                }
+                closed = true;
+                break;
+            }
+            let ch = after_iv[end..].chars().next().expect("valid utf8");
+            raw_str.push(ch);
+            end += ch.len_utf8();
+        }
+        if !closed {
+            return Err(Error::InvalidParameterValue {
+                message: format!("invalid value for parameter \"TimeZone\": {v:?}"),
+            });
+        }
+        let iv =
+            rizzdb_core::Interval::parse(&raw_str).map_err(|_| Error::InvalidParameterValue {
+                message: format!("invalid value for parameter \"TimeZone\": {v:?}"),
+            })?;
+        if iv.months() != 0 || iv.days() != 0 {
+            return Err(Error::InvalidParameterValue {
+                message: format!("invalid value for parameter \"TimeZone\": {v:?}"),
+            });
+        }
+        let secs =
+            i32::try_from(iv.micros() / 1_000_000).map_err(|_| Error::InvalidParameterValue {
+                message: format!("time zone displacement out of range: {v:?}"),
+            })?;
+        let tz = rizzdb_core::TimeZone::from_iso_offset_secs(secs)?;
+        return Ok(Some(tz.name().to_owned()));
+    }
+    if !v.starts_with('\'')
+        && !v.starts_with('"')
+        && let Ok(hours) = v.parse::<f64>()
+        && hours.is_finite()
+    {
+        let secs_f = (hours * 3600.0).round();
+        if secs_f.abs() > f64::from(rizzdb_core::MAX_PG_TZ_OFFSET_SECS) {
+            return Err(Error::InvalidParameterValue {
+                message: format!("time zone displacement out of range: {v:?}"),
+            });
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let secs = secs_f as i32;
+        let tz = rizzdb_core::TimeZone::from_iso_offset_secs(secs)?;
+        return Ok(Some(tz.name().to_owned()));
+    }
+    Ok(unquote_guc_value(v))
 }
 
 fn parse_reset_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {

@@ -197,17 +197,18 @@ fn range_bounds(
     let m = o_keys.len();
     let (ps, pe) = peer_groups[row_peer[i]];
     let is_desc = order_by.first().is_some_and(|o| o.order.is_desc());
+    let tz = env.rc.time_zone();
     let start = match &frame.start {
         WindowFrameBound::UnboundedPreceding => 0,
         WindowFrameBound::CurrentRow => ps as isize,
         WindowFrameBound::UnboundedFollowing => (m as isize) - 1,
         WindowFrameBound::Preceding(e) => {
             let off = eval_range_offset(e, cur_row, env)?;
-            range_lower_bound(o_keys, i, ps, &off, true, is_desc, non_null)?
+            range_lower_bound(o_keys, i, ps, &off, true, is_desc, non_null, tz)?
         }
         WindowFrameBound::Following(e) => {
             let off = eval_range_offset(e, cur_row, env)?;
-            range_lower_bound(o_keys, i, ps, &off, false, is_desc, non_null)?
+            range_lower_bound(o_keys, i, ps, &off, false, is_desc, non_null, tz)?
         }
     };
     let end = match &frame.end {
@@ -216,11 +217,11 @@ fn range_bounds(
         WindowFrameBound::UnboundedFollowing => (m as isize) - 1,
         WindowFrameBound::Preceding(e) => {
             let off = eval_range_offset(e, cur_row, env)?;
-            range_upper_bound(o_keys, i, pe, &off, true, is_desc, non_null)?
+            range_upper_bound(o_keys, i, pe, &off, true, is_desc, non_null, tz)?
         }
         WindowFrameBound::Following(e) => {
             let off = eval_range_offset(e, cur_row, env)?;
-            range_upper_bound(o_keys, i, pe, &off, false, is_desc, non_null)?
+            range_upper_bound(o_keys, i, pe, &off, false, is_desc, non_null, tz)?
         }
     };
     Ok((start, end))
@@ -337,7 +338,7 @@ pub(crate) fn validate_range_key_offset(key: &Value, off: &Value) -> Result<()> 
     if *key == Value::Null {
         return Ok(());
     }
-    let _ = compare_cand_to_bound(key, key, off, true, false)?;
+    let _ = compare_cand_to_bound(key, key, off, true, false, &rizzdb_core::TimeZone::UTC)?;
     Ok(())
 }
 
@@ -410,6 +411,7 @@ fn validate_nonneg_range_offset(v: &Value) -> Result<()> {
 }
 
 /// First index `j` in `o_keys` satisfying `cand >= bound` in sort order ($O(\log m)$).
+#[allow(clippy::too_many_arguments)]
 fn range_lower_bound(
     o_keys: &[Vec<Value>],
     i: usize,
@@ -418,6 +420,7 @@ fn range_lower_bound(
     preceding: bool,
     is_desc: bool,
     non_null: NonNullRange,
+    tz: &rizzdb_core::TimeZone,
 ) -> Result<isize> {
     let cur = &o_keys[i][0];
     if *cur == Value::Null {
@@ -428,7 +431,7 @@ fn range_lower_bound(
     let mut hi = slice.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let cmp = compare_cand_to_bound(&slice[mid][0], cur, off, preceding, is_desc)?;
+        let cmp = compare_cand_to_bound(&slice[mid][0], cur, off, preceding, is_desc, tz)?;
         if cmp == Ordering::Less {
             lo = mid + 1;
         } else {
@@ -440,6 +443,7 @@ fn range_lower_bound(
 }
 
 /// Last index `j` in `o_keys` satisfying `cand <= bound` in sort order ($O(\log m)$).
+#[allow(clippy::too_many_arguments)]
 fn range_upper_bound(
     o_keys: &[Vec<Value>],
     i: usize,
@@ -448,6 +452,7 @@ fn range_upper_bound(
     preceding: bool,
     is_desc: bool,
     non_null: NonNullRange,
+    tz: &rizzdb_core::TimeZone,
 ) -> Result<isize> {
     let cur = &o_keys[i][0];
     if *cur == Value::Null {
@@ -458,7 +463,7 @@ fn range_upper_bound(
     let mut hi = slice.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let cmp = compare_cand_to_bound(&slice[mid][0], cur, off, preceding, is_desc)?;
+        let cmp = compare_cand_to_bound(&slice[mid][0], cur, off, preceding, is_desc, tz)?;
         if cmp == Ordering::Greater {
             hi = mid;
         } else {
@@ -489,12 +494,13 @@ pub(crate) fn compare_cand_to_bound(
     off: &Value,
     preceding: bool,
     is_desc: bool,
+    tz: &rizzdb_core::TimeZone,
 ) -> Result<Ordering> {
     let add = preceding == is_desc;
     let raw_cmp = match (cand, cur) {
         _ if cand.is_calendar_temporal() && cur.is_calendar_temporal() => {
             let iv = range_offset_interval(off)?;
-            Value::cmp_temporal_range_bound(cand, cur, iv, add)?
+            Value::cmp_temporal_range_bound_in_tz(cand, cur, iv, add, tz)?
         }
         (Value::Time(ct), Value::Time(kt)) => {
             let iv = range_offset_interval(off)?;

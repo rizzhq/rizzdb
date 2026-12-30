@@ -612,7 +612,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 ],
                 vec![
                     Value::text("TimeZone"),
-                    Value::text("UTC"),
+                    Value::text(stmt.get().time_zone().name()),
                     Value::Null,
                     Value::text("Client Connection Defaults / Locale and Formatting"),
                     Value::text("Sets the time zone for displaying and interpreting time stamps."),

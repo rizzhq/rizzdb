@@ -793,9 +793,11 @@ impl TypedExpr {
                 }
             }
             "GEN_RANDOM_UUID" => ExprType::Known(DataType::Uuid),
-            "CURRENT_TIMESTAMP" | "NOW" => {
-                DataType::from_sql_name("TIMESTAMP").map_or(ExprType::Unknown, ExprType::Known)
-            }
+            "CURRENT_TIMESTAMP" | "NOW" => ExprType::Known(DataType::Timestamptz),
+            "PG_AT_TIME_ZONE" => match args.first().and_then(Self::describe_data_type) {
+                Some(DataType::Timestamptz) => ExprType::Known(DataType::timestamp_type()),
+                _ => ExprType::Known(DataType::Timestamptz),
+            },
             "DATE_TRUNC" => match args.get(1).and_then(Self::describe_data_type) {
                 Some(DataType::Timestamptz) => ExprType::Known(DataType::Timestamptz),
                 Some(DataType::Interval) => ExprType::Known(DataType::Interval),

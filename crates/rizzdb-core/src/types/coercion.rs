@@ -16,6 +16,32 @@ use super::{
 };
 
 impl Value {
+    /// Coerces `self` to `target` using `tz` for `TIMESTAMPTZ` conversions (`ADR-0026`,
+    /// `ADR-0128`).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn coerce_to_type_in_tz(self, target: DataType, tz: &super::TimeZone) -> Result<Value> {
+        if self == Value::Null || target.admits(&self) {
+            return Ok(self);
+        }
+        if !tz.is_utc() {
+            match (&self, target) {
+                (Value::Date(d), DataType::Timestamptz) => {
+                    return tz
+                        .local_to_utc(d.to_timestamp_micros())
+                        .map(Value::Timestamptz);
+                }
+                (Value::Timestamp(t), DataType::Timestamptz) => {
+                    return tz.local_to_utc(*t).map(Value::Timestamptz);
+                }
+                (Value::Timestamptz(t), DataType::Timestamp) => {
+                    return tz.utc_to_local(*t).map(Value::Timestamp);
+                }
+                _ => {}
+            }
+        }
+        self.coerce_to_type(target)
+    }
+
     /// Coerces `self` to `target` along the numeric promotion lattice (`Int16 -> Int32 -> Int64
     /// -> Decimal -> Float32/Float64`, plus `Decimal` scale widening and `Date -> Timestamp`
     /// midnight promotion; ADR-0026). `Value::Null` and already-admitted values pass through
@@ -193,20 +219,19 @@ impl Value {
     }
 
     /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and
-    /// `ALTER TABLE ADD COLUMN` (`ADR-0026`, `ADR-0098`).
-    ///
-    /// Coerces compatible numeric widths/scales, widens `Date` to `Timestamp`/`Timestamptz`, and
-    /// validates/canonicalizes array values (e.g., `ARRAY[1, 2]` assigned to `INT[]`). Never
-    /// implicitly parses arbitrary `Text` into `Uuid`, `Date`, `Timestamp`, `Int*`, etc. (untyped
-    /// string literals are parsed at bind time before evaluation).
-    pub fn coerce_for_assignment(self, target: DataType) -> Result<Value> {
+    /// `ALTER TABLE ADD COLUMN` in `tz` (`ADR-0026`, `ADR-0098`, `ADR-0128`).
+    pub fn coerce_for_assignment_in_tz(
+        self,
+        target: DataType,
+        tz: &super::TimeZone,
+    ) -> Result<Value> {
         if self == Value::Null {
             return Ok(self);
         }
         if let (Value::Text(raw), DataType::Array(elem)) = (&self, target) {
-            return Ok(Value::Array(crate::array_val::ArrayVal::parse_pg_text(
-                elem, raw,
-            )?));
+            return Ok(Value::Array(
+                crate::array_val::ArrayVal::parse_pg_text_in_tz(elem, raw, tz)?,
+            ));
         }
         if let (Value::Array(arr), DataType::Array(elem)) = (&self, target) {
             let elem_dt = elem.to_data_type();
@@ -215,7 +240,7 @@ impl Value {
             }
             let mut coerced = Vec::with_capacity(arr.cardinality());
             for v in arr.iter() {
-                coerced.push(v.coerce_for_assignment(elem_dt)?);
+                coerced.push(v.coerce_for_assignment_in_tz(elem_dt, tz)?);
             }
             return Ok(Value::Array(crate::array_val::ArrayVal::from_values(
                 elem,
@@ -229,13 +254,19 @@ impl Value {
         }
         match (self, target) {
             (Value::Date(d), DataType::Timestamp) => Ok(Value::Timestamp(d.to_timestamp_micros())),
-            (Value::Date(d), DataType::Timestamptz) => {
-                Ok(Value::Timestamptz(d.to_timestamp_micros()))
+            (Value::Date(d), DataType::Timestamptz) => tz
+                .local_to_utc(d.to_timestamp_micros())
+                .map(Value::Timestamptz),
+            (Value::Timestamp(t), DataType::Timestamptz) => {
+                tz.local_to_utc(t).map(Value::Timestamptz)
             }
-            (Value::Timestamp(t), DataType::Timestamptz) => Ok(Value::Timestamptz(t)),
-            (Value::Timestamptz(t), DataType::Timestamp) => Ok(Value::Timestamp(t)),
-            (Value::Timestamp(t) | Value::Timestamptz(t), DataType::Time) => {
-                Ok(Value::Time(TimeMicros::from_timestamp(t)))
+            (Value::Timestamptz(t), DataType::Timestamp) => {
+                tz.utc_to_local(t).map(Value::Timestamp)
+            }
+            (Value::Timestamp(t), DataType::Time) => Ok(Value::Time(TimeMicros::from_timestamp(t))),
+            (Value::Timestamptz(t), DataType::Time) => {
+                let local = tz.utc_to_local(t)?;
+                Ok(Value::Time(TimeMicros::from_timestamp(local)))
             }
             (Value::Time(t), DataType::Interval) => Ok(Value::Interval(t.to_interval())),
             (Value::Interval(iv), DataType::Time) => {
@@ -243,6 +274,12 @@ impl Value {
             }
             (other, _) => other.coerce_numeric_literal(target),
         }
+    }
+
+    /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and
+    /// `ALTER TABLE ADD COLUMN` (`ADR-0026`, `ADR-0098`).
+    pub fn coerce_for_assignment(self, target: DataType) -> Result<Value> {
+        self.coerce_for_assignment_in_tz(target, &super::TimeZone::UTC)
     }
 
     /// Losslessly coerces a comparison literal `self` to a column's `col_dt` so index and
@@ -302,11 +339,6 @@ impl Value {
             (Value::Date(d), DataType::Timestamp) => {
                 Some(Value::Timestamp(d.to_timestamp_micros()))
             }
-            (Value::Date(d), DataType::Timestamptz) => {
-                Some(Value::Timestamptz(d.to_timestamp_micros()))
-            }
-            (Value::Timestamp(t), DataType::Timestamptz) => Some(Value::Timestamptz(*t)),
-            (Value::Timestamptz(t), DataType::Timestamp) => Some(Value::Timestamp(*t)),
             (Value::Float32(f), DataType::Float64) => Some(Value::float(f64::from(f.get()))),
             (Value::Float64(f), DataType::Float32) => {
                 let x = f.get();
@@ -343,6 +375,17 @@ impl Value {
         }
     }
 
+    /// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) in `tz` (`ADR-0026`, `ADR-0128`).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn eval_numeric_arith_in_tz(
+        op: NumericOp,
+        lhs: Value,
+        rhs: Value,
+        tz: &super::TimeZone,
+    ) -> Result<Value> {
+        Self::eval_numeric_arith_to_in_tz(op, lhs, rhs, None, tz)
+    }
+
     /// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) across `Int64`, `Float64`, and
     /// `Decimal` with SQL `NULL` propagation and implicit numeric promotion (`Int64 -> Decimal ->
     /// Float64`; ADR-0026).
@@ -354,7 +397,7 @@ impl Value {
     /// for non-finite floats.
     #[allow(clippy::cast_precision_loss)]
     pub fn eval_numeric_arith(op: NumericOp, lhs: Value, rhs: Value) -> Result<Value> {
-        Self::eval_numeric_arith_to(op, lhs, rhs, None)
+        Self::eval_numeric_arith_to_in_tz(op, lhs, rhs, None, &super::TimeZone::UTC)
     }
 
     /// [`Self::eval_numeric_arith`] for an operation whose static type is `result`
@@ -372,6 +415,19 @@ impl Value {
         rhs: Value,
         result: Option<DataType>,
     ) -> Result<Value> {
+        Self::eval_numeric_arith_to_in_tz(op, lhs, rhs, result, &super::TimeZone::UTC)
+    }
+
+    /// [`Self::eval_numeric_arith_to`] using `tz` for `TIMESTAMPTZ ± INTERVAL` calendar DST
+    /// shifts and mixed `Date`/`Timestamp` vs `Timestamptz` subtraction (`ADR-0128`).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn eval_numeric_arith_to_in_tz(
+        op: NumericOp,
+        lhs: Value,
+        rhs: Value,
+        result: Option<DataType>,
+        tz: &super::TimeZone,
+    ) -> Result<Value> {
         let scale = match result {
             Some(DataType::Decimal { scale, .. }) => Some(scale),
             _ => None,
@@ -384,7 +440,7 @@ impl Value {
             message: msg,
         };
         match (lhs, rhs) {
-            // Temporal & interval arithmetic (ADR-0127).
+            // Temporal & interval arithmetic (ADR-0127, ADR-0128).
             (Value::Date(d), Value::Interval(iv)) => match op {
                 NumericOp::Add => iv
                     .add_to_timestamp(d.to_timestamp_micros())
@@ -422,28 +478,47 @@ impl Value {
                 iv.add_to_timestamp(ts).map(Value::Timestamp)
             }
             (Value::Timestamptz(ts), Value::Interval(iv)) => match op {
-                NumericOp::Add => iv.add_to_timestamp(ts).map(Value::Timestamptz),
-                NumericOp::Sub => iv.sub_from_timestamp(ts).map(Value::Timestamptz),
+                NumericOp::Add => {
+                    super::timezone::add_interval_to_timestamptz(ts, iv, tz).map(Value::Timestamptz)
+                }
+                NumericOp::Sub => {
+                    super::timezone::add_interval_to_timestamptz(ts, iv.checked_neg()?, tz)
+                        .map(Value::Timestamptz)
+                }
                 _ => Err(inv(format!(
                     "unsupported operator {op:?} on timestamptz and interval"
                 ))),
             },
             (Value::Interval(iv), Value::Timestamptz(ts)) if op == NumericOp::Add => {
-                iv.add_to_timestamp(ts).map(Value::Timestamptz)
+                super::timezone::add_interval_to_timestamptz(ts, iv, tz).map(Value::Timestamptz)
             }
-            (
-                Value::Timestamp(a) | Value::Timestamptz(a),
-                Value::Timestamp(b) | Value::Timestamptz(b),
-            ) if op == NumericOp::Sub => Interval::between_timestamps(a, b).map(Value::Interval),
-            (Value::Date(d), Value::Timestamp(b) | Value::Timestamptz(b))
+            (Value::Timestamp(a), Value::Timestamp(b))
+            | (Value::Timestamptz(a), Value::Timestamptz(b))
                 if op == NumericOp::Sub =>
             {
+                Interval::between_timestamps(a, b).map(Value::Interval)
+            }
+            (Value::Timestamp(a), Value::Timestamptz(b)) if op == NumericOp::Sub => {
+                let ua = tz.local_to_utc(a)?;
+                Interval::between_timestamps(ua, b).map(Value::Interval)
+            }
+            (Value::Timestamptz(a), Value::Timestamp(b)) if op == NumericOp::Sub => {
+                let ub = tz.local_to_utc(b)?;
+                Interval::between_timestamps(a, ub).map(Value::Interval)
+            }
+            (Value::Date(d), Value::Timestamp(b)) if op == NumericOp::Sub => {
                 Interval::between_timestamps(d.to_timestamp_micros(), b).map(Value::Interval)
             }
-            (Value::Timestamp(a) | Value::Timestamptz(a), Value::Date(d))
-                if op == NumericOp::Sub =>
-            {
+            (Value::Timestamp(a), Value::Date(d)) if op == NumericOp::Sub => {
                 Interval::between_timestamps(a, d.to_timestamp_micros()).map(Value::Interval)
+            }
+            (Value::Date(d), Value::Timestamptz(b)) if op == NumericOp::Sub => {
+                let ud = tz.local_to_utc(d.to_timestamp_micros())?;
+                Interval::between_timestamps(ud, b).map(Value::Interval)
+            }
+            (Value::Timestamptz(a), Value::Date(d)) if op == NumericOp::Sub => {
+                let ud = tz.local_to_utc(d.to_timestamp_micros())?;
+                Interval::between_timestamps(a, ud).map(Value::Interval)
             }
             (Value::Time(t), Value::Interval(iv)) => match op {
                 NumericOp::Add => Ok(Value::Time(t.add_interval(iv))),
@@ -760,64 +835,131 @@ impl Value {
         }
     }
 
+    /// Evaluates SQL `DATE_TRUNC(field, self)` in `tz` (`ADR-0026`, `ADR-0127`, `ADR-0128`).
+    pub fn eval_date_trunc_in_tz(&self, field: &str, tz: &super::TimeZone) -> Result<Value> {
+        match self {
+            Value::Null => Ok(Value::Null),
+            Value::Interval(iv) => iv.date_trunc(field).map(Value::Interval),
+            Value::Timestamp(t) => t.date_trunc(field).map(Value::Timestamp),
+            Value::Timestamptz(t) => t.date_trunc_in_tz(field, tz).map(Value::Timestamptz),
+            Value::Date(d) => TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?
+                .date_trunc(field)
+                .map(Value::Timestamp),
+            other => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
+                message: format!(
+                    "DATE_TRUNC requires Date, Timestamp, or Interval argument, found {:?}",
+                    DataType::of_literal(other)
+                ),
+            }),
+        }
+    }
+
     /// Evaluates SQL `DATE_TRUNC(field, self)` on `Timestamp`, `Timestamptz`, `Date`, and
     /// `Interval` values (`Value::Null` propagates; ADR-0026, ADR-0127).
     pub fn eval_date_trunc(&self, field: &str) -> Result<Value> {
-        let (ts, is_tz) = match self {
-            Value::Null => return Ok(Value::Null),
-            Value::Interval(iv) => return iv.date_trunc(field).map(Value::Interval),
-            Value::Timestamp(t) => (*t, false),
-            Value::Timestamptz(t) => (*t, true),
-            Value::Date(d) => (
-                TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
-                false,
-            ),
-            other => {
-                return Err(Error::InvalidQuery {
-                    kind: crate::QueryErrorKind::Syntax,
-                    message: format!(
-                        "DATE_TRUNC requires Date, Timestamp, or Interval argument, found {:?}",
-                        DataType::of_literal(other)
-                    ),
-                });
-            }
-        };
-        ts.date_trunc(field).map(|t| {
-            if is_tz {
-                Value::Timestamptz(t)
-            } else {
-                Value::Timestamp(t)
-            }
-        })
+        self.eval_date_trunc_in_tz(field, &super::TimeZone::UTC)
+    }
+
+    /// Evaluates SQL `EXTRACT(field FROM self)` / `DATE_PART(field, self)` in `tz` (`ADR-0026`,
+    /// `ADR-0127`, `ADR-0128`).
+    pub fn eval_extract_in_tz(&self, field: &str, tz: &super::TimeZone) -> Result<Value> {
+        match self {
+            Value::Null => Ok(Value::Null),
+            Value::Interval(iv) => iv.extract_field(field).map(Value::float),
+            Value::Time(t) => t.extract_field(field).map(Value::float),
+            Value::Timestamptz(t) => t.extract_field_in_tz(field, tz).map(Value::float),
+            Value::Timestamp(t) => t.extract_field(field).map(Value::float),
+            Value::Date(d) => TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?
+                .extract_field(field)
+                .map(Value::float),
+            other => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
+                message: format!(
+                    "EXTRACT/DATE_PART requires Date, Timestamp, Time, or Interval argument, found {:?}",
+                    DataType::of_literal(other)
+                ),
+            }),
+        }
     }
 
     /// Evaluates SQL `EXTRACT(field FROM self)` / `DATE_PART(field, self)` on `Timestamp`,
     /// `Timestamptz`, `Date`, `Time`, and `Interval` values, returning `Float64` (`Value::Null`
     /// propagates; ADR-0026, ADR-0127).
     pub fn eval_extract(&self, field: &str) -> Result<Value> {
-        let ts = match self {
-            Value::Null => return Ok(Value::Null),
-            Value::Interval(iv) => return iv.extract_field(field).map(Value::float),
-            Value::Time(t) => return t.extract_field(field).map(Value::float),
-            Value::Timestamp(t) | Value::Timestamptz(t) => *t,
-            Value::Date(d) => TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
+        self.eval_extract_in_tz(field, &super::TimeZone::UTC)
+    }
+
+    /// Evaluates SQL `<expr> AT TIME ZONE <tz_spec>` (`ADR-0128`):
+    /// - `TIMESTAMPTZ AT TIME ZONE z` → local wall-clock `TIMESTAMP` in `z`.
+    /// - `TIMESTAMP AT TIME ZONE z` / `DATE AT TIME ZONE z` → UTC instant `TIMESTAMPTZ` treating
+    ///   the input as local wall-clock time in `z`.
+    pub fn eval_at_time_zone(val: &Value, tz_spec: &Value) -> Result<Value> {
+        if *val == Value::Null || *tz_spec == Value::Null {
+            return Ok(Value::Null);
+        }
+        let tz = match tz_spec {
+            Value::Text(s) => super::TimeZone::parse(s)?,
+            Value::Interval(iv) => {
+                if iv.months() != 0 || iv.days() != 0 {
+                    return Err(Error::InvalidParameterValue {
+                        message: "interval time zone cannot include months or days".to_owned(),
+                    });
+                }
+                let secs = i32::try_from(iv.micros() / 1_000_000).map_err(|_| {
+                    Error::InvalidParameterValue {
+                        message: "time zone displacement out of range".to_owned(),
+                    }
+                })?;
+                super::TimeZone::from_iso_offset_secs(secs)?
+            }
             other => {
                 return Err(Error::InvalidQuery {
-                    kind: crate::QueryErrorKind::Syntax,
+                    kind: crate::QueryErrorKind::DatatypeMismatch,
                     message: format!(
-                        "EXTRACT/DATE_PART requires Date, Timestamp, Time, or Interval argument, found {:?}",
-                        DataType::of_literal(other)
+                        "AT TIME ZONE requires text or interval zone, found {:?}",
+                        other.kind()
                     ),
                 });
             }
         };
-        ts.extract_field(field).map(Value::float)
+        match val {
+            Value::Timestamptz(t) => tz.utc_to_local(*t).map(Value::Timestamp),
+            Value::Timestamp(t) => tz.local_to_utc(*t).map(Value::Timestamptz),
+            Value::Date(d) => tz
+                .local_to_utc(d.to_timestamp_micros())
+                .map(Value::Timestamptz),
+            Value::Text(s) => {
+                let ts = TimestampMicros::parse_pg(s)?;
+                tz.local_to_utc(ts).map(Value::Timestamptz)
+            }
+            other => Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::DatatypeMismatch,
+                message: format!(
+                    "AT TIME ZONE requires timestamp or timestamptz, found {:?}",
+                    other.kind()
+                ),
+            }),
+        }
     }
 
     /// Builds a UTC `Timestamptz` value from microseconds since Unix epoch (`CURRENT_TIMESTAMP` /
     /// `NOW()`).
     pub fn from_utc_micros(micros: i64) -> Result<Value> {
         TimestampMicros::from_micros(micros).map(Value::Timestamptz)
+    }
+
+    /// Builds a `Date` value for `micros` (UTC epoch microseconds) in `tz` (`CURRENT_DATE`;
+    /// `ADR-0128`).
+    pub fn date_from_utc_micros_in_tz(micros: i64, tz: &super::TimeZone) -> Result<Value> {
+        if tz.is_utc() {
+            return Self::date_from_utc_micros(micros);
+        }
+        let local = tz.utc_to_local(TimestampMicros::from_micros(micros)?)?;
+        let days = local.micros().div_euclid(MICROS_PER_DAY);
+        let days = i32::try_from(days)
+            .map_err(|_| invalid_value(format!("local date {days} days out of range")))?;
+        Date::from_days(days).map(Value::Date)
     }
 
     /// Builds a UTC `Date` value from microseconds since Unix epoch (`CURRENT_DATE`).
@@ -974,6 +1116,48 @@ impl Value {
         }
     }
 
+    /// Timezone-aware [`Self::try_cast_special`] (`ADR-0128`): interprets `Date`/`Timestamp` ->
+    /// `Timestamptz` and `Timestamptz` -> `Timestamp`/`Date`/`Time`/`Text` in `tz`.
+    pub fn try_cast_special_in_tz(
+        &self,
+        target: DataType,
+        tz: &super::TimeZone,
+    ) -> Option<Result<Value>> {
+        if !tz.is_utc() {
+            match (self, target) {
+                (Value::Date(d), DataType::Timestamptz) => {
+                    return Some(
+                        tz.local_to_utc(d.to_timestamp_micros())
+                            .map(Value::Timestamptz),
+                    );
+                }
+                (Value::Timestamp(t), DataType::Timestamptz) => {
+                    return Some(tz.local_to_utc(*t).map(Value::Timestamptz));
+                }
+                (Value::Timestamptz(t), DataType::Timestamp) => {
+                    return Some(tz.utc_to_local(*t).map(Value::Timestamp));
+                }
+                (Value::Timestamptz(t), DataType::Date) => {
+                    return Some(tz.utc_to_local(*t).and_then(|local| {
+                        let days = local.micros().div_euclid(MICROS_PER_DAY);
+                        i32::try_from(days)
+                            .map_err(|_| invalid_value("timestamp date out of range"))
+                            .and_then(Date::from_days)
+                            .map(Value::Date)
+                    }));
+                }
+                (Value::Timestamptz(t), DataType::Time) => {
+                    return Some(
+                        tz.utc_to_local(*t)
+                            .map(|local| Value::Time(TimeMicros::from_timestamp(local))),
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.try_cast_special(target)
+    }
+
     /// Formats a non-null value as PostgreSQL text for the given [`DataType`], preserving
     /// timezone suffixes for `DataType::Timestamptz`.
     pub fn format_text_for(&self, dt: DataType) -> String {
@@ -1000,6 +1184,19 @@ impl Value {
         match dt {
             DataType::Timestamptz => Value::Timestamptz(ts),
             _ => Value::Timestamp(ts),
+        }
+    }
+
+    /// Advances a `Timestamp` or `Timestamptz` value by `iv` according to `dt` and `tz` (`ADR-0128`).
+    pub fn step_temporal_for(
+        dt: DataType,
+        ts: TimestampMicros,
+        iv: Interval,
+        tz: &super::TimeZone,
+    ) -> Result<TimestampMicros> {
+        match dt {
+            DataType::Timestamptz => super::timezone::add_interval_to_timestamptz(ts, iv, tz),
+            _ => iv.add_to_timestamp(ts),
         }
     }
 
@@ -1065,13 +1262,15 @@ impl Value {
     }
 
     /// Compares calendar temporal `cand` against `cur ± iv` for window `RANGE` bounds (`ADR-0026`,
-    /// `ADR-0127`), saturating if `cur ± iv` overflows the timestamp range.
-    pub fn cmp_temporal_range_bound(
+    /// `ADR-0127`, `ADR-0128`), honoring DST in `tz` for `Timestamptz`.
+    pub fn cmp_temporal_range_bound_in_tz(
         cand: &Value,
         cur: &Value,
         iv: Interval,
         add: bool,
+        tz: &super::TimeZone,
     ) -> Result<core::cmp::Ordering> {
+        let is_tz = matches!(cur, Value::Timestamptz(_));
         let to_ts = |v: &Value| -> Result<TimestampMicros> {
             match *v {
                 Value::Date(d) => {
@@ -1086,7 +1285,10 @@ impl Value {
         };
         let c_ts = to_ts(cand)?;
         let k_ts = to_ts(cur)?;
-        let bound = if add {
+        let bound = if is_tz && !tz.is_utc() {
+            let eff = if add { iv } else { iv.checked_neg()? };
+            super::timezone::add_interval_to_timestamptz(k_ts, eff, tz)
+        } else if add {
             iv.add_to_timestamp(k_ts)
         } else {
             iv.sub_from_timestamp(k_ts)
@@ -1104,12 +1306,24 @@ impl Value {
         })
     }
 
+    /// Compares calendar temporal `cand` against `cur ± iv` for window `RANGE` bounds (`ADR-0026`,
+    /// `ADR-0127`), saturating if `cur ± iv` overflows the timestamp range.
+    pub fn cmp_temporal_range_bound(
+        cand: &Value,
+        cur: &Value,
+        iv: Interval,
+        add: bool,
+    ) -> Result<core::cmp::Ordering> {
+        Self::cmp_temporal_range_bound_in_tz(cand, cur, iv, add, &super::TimeZone::UTC)
+    }
+
     /// Parses and validates `(start, stop, step)` arguments for temporal
-    /// `generate_series(timestamp|timestamptz|date, stop, interval)` (`ADR-0026`, `ADR-0127`).
-    /// Returns `Ok(None)` when any argument is `NULL`.
-    pub fn parse_temporal_series_args(
+    /// `generate_series(timestamp|timestamptz|date, stop, interval)` in `tz` (`ADR-0026`,
+    /// `ADR-0127`, `ADR-0128`).
+    pub fn parse_temporal_series_args_in_tz(
         values: &[Value],
         col_type: DataType,
+        tz: &super::TimeZone,
     ) -> Result<Option<(TimestampMicros, TimestampMicros, Interval)>> {
         if values.len() != 3 {
             return Err(Error::InvalidQuery {
@@ -1121,13 +1335,22 @@ impl Value {
         if values[0] == Value::Null || values[1] == Value::Null || values[2] == Value::Null {
             return Ok(None);
         }
+        let is_tz = col_type == DataType::Timestamptz;
         let to_ts = |v: &Value| -> Result<TimestampMicros> {
             match v {
-                Value::Timestamp(t) | Value::Timestamptz(t) => Ok(*t),
-                Value::Date(d) => {
-                    TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)
+                Value::Timestamptz(t) => Ok(*t),
+                Value::Timestamp(t) => {
+                    if is_tz {
+                        tz.local_to_utc(*t)
+                    } else {
+                        Ok(*t)
+                    }
                 }
-                Value::Text(s) => match col_type.parse_value(s)? {
+                Value::Date(d) => {
+                    let mid = TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?;
+                    if is_tz { tz.local_to_utc(mid) } else { Ok(mid) }
+                }
+                Value::Text(s) => match col_type.parse_value_in_tz(s, tz)? {
                     Value::Timestamp(t) | Value::Timestamptz(t) => Ok(t),
                     _ => unreachable!(),
                 },
@@ -1155,6 +1378,16 @@ impl Value {
             });
         }
         Ok(Some((start, stop, step)))
+    }
+
+    /// Parses and validates `(start, stop, step)` arguments for temporal
+    /// `generate_series(timestamp|timestamptz|date, stop, interval)` (`ADR-0026`, `ADR-0127`).
+    /// Returns `Ok(None)` when any argument is `NULL`.
+    pub fn parse_temporal_series_args(
+        values: &[Value],
+        col_type: DataType,
+    ) -> Result<Option<(TimestampMicros, TimestampMicros, Interval)>> {
+        Self::parse_temporal_series_args_in_tz(values, col_type, &super::TimeZone::UTC)
     }
 
     /// The result of an integer `SUM` folded with [`Value::sum_accum`]: an accumulator that

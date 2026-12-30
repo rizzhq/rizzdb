@@ -37,8 +37,10 @@ pub struct GucValues {
     pub date_style: String,
     /// `IntervalStyle` setting.
     pub interval_style: String,
-    /// `TimeZone` setting.
+    /// `TimeZone` display setting (`SHOW TimeZone`).
     pub time_zone: String,
+    /// Parsed active session [`rizzdb_core::TimeZone`] (`ADR-0128`).
+    pub tz: rizzdb_core::TimeZone,
     /// Schema `search_path` setting.
     pub search_path: String,
     /// `extra_float_digits` setting.
@@ -61,6 +63,7 @@ impl Default for GucValues {
             date_style: "ISO, MDY".to_owned(),
             interval_style: "postgres".to_owned(),
             time_zone: "UTC".to_owned(),
+            tz: rizzdb_core::TimeZone::Utc,
             search_path: "\"$user\", public".to_owned(),
             extra_float_digits: "1".to_owned(),
             client_min_messages: "notice".to_owned(),
@@ -132,6 +135,7 @@ impl GucKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GucValue {
     Str(String),
+    TimeZone(rizzdb_core::TimeZone),
     Timeout(Option<Duration>),
 }
 
@@ -325,8 +329,8 @@ impl SessionGucs {
         gucs
     }
 
-    /// Builds session GUCs from PostgreSQL startup parameters, failing with [`Error::Unsupported`]
-    /// if the client explicitly requests a non-UTC `TimeZone` or non-UTF8 `client_encoding`
+    /// Builds session GUCs from PostgreSQL startup parameters, failing if the client explicitly
+    /// requests an unrecognized `TimeZone`, non-UTF8 `client_encoding`, or invalid strict GUC
     /// (directly or via `options=-c ...`), and failing with [`Error::InvalidEncoding`] if any
     /// parameter contains an embedded NUL byte.
     pub fn try_from_startup(params: &[(String, String)]) -> Result<Self> {
@@ -461,6 +465,12 @@ impl SessionGucs {
         &self.cur.search_path
     }
 
+    /// Effective parsed session [`rizzdb_core::TimeZone`] (`ADR-0128`).
+    #[must_use]
+    pub fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        &self.cur.tz
+    }
+
     /// Updates a supported session GUC (`value == None` resets to startup default). Returns
     fn get_val(&self, key: GucKey) -> GucValue {
         match key {
@@ -468,7 +478,7 @@ impl SessionGucs {
             GucKey::ClientEncoding => GucValue::Str(self.cur.client_encoding.clone()),
             GucKey::DateStyle => GucValue::Str(self.cur.date_style.clone()),
             GucKey::IntervalStyle => GucValue::Str(self.cur.interval_style.clone()),
-            GucKey::TimeZone => GucValue::Str(self.cur.time_zone.clone()),
+            GucKey::TimeZone => GucValue::TimeZone(self.cur.tz.clone()),
             GucKey::SearchPath => GucValue::Str(self.cur.search_path.clone()),
             GucKey::ExtraFloatDigits => GucValue::Str(self.cur.extra_float_digits.clone()),
             GucKey::ClientMinMessages => GucValue::Str(self.cur.client_min_messages.clone()),
@@ -484,7 +494,7 @@ impl SessionGucs {
             GucKey::ClientEncoding => GucValue::Str(self.defaults.client_encoding.clone()),
             GucKey::DateStyle => GucValue::Str(self.defaults.date_style.clone()),
             GucKey::IntervalStyle => GucValue::Str(self.defaults.interval_style.clone()),
-            GucKey::TimeZone => GucValue::Str(self.defaults.time_zone.clone()),
+            GucKey::TimeZone => GucValue::TimeZone(self.defaults.tz.clone()),
             GucKey::SearchPath => GucValue::Str(self.defaults.search_path.clone()),
             GucKey::ExtraFloatDigits => GucValue::Str(self.defaults.extra_float_digits.clone()),
             GucKey::ClientMinMessages => GucValue::Str(self.defaults.client_min_messages.clone()),
@@ -503,7 +513,10 @@ impl SessionGucs {
             (GucKey::ClientEncoding, GucValue::Str(s)) => self.cur.client_encoding = s,
             (GucKey::DateStyle, GucValue::Str(s)) => self.cur.date_style = s,
             (GucKey::IntervalStyle, GucValue::Str(s)) => self.cur.interval_style = s,
-            (GucKey::TimeZone, GucValue::Str(s)) => self.cur.time_zone = s,
+            (GucKey::TimeZone, GucValue::TimeZone(tz)) => {
+                self.cur.time_zone = tz.name().to_owned();
+                self.cur.tz = tz;
+            }
             (GucKey::SearchPath, GucValue::Str(s)) => self.cur.search_path = s,
             (GucKey::ExtraFloatDigits, GucValue::Str(s)) => self.cur.extra_float_digits = s,
             (GucKey::ClientMinMessages, GucValue::Str(s)) => self.cur.client_min_messages = s,
@@ -512,11 +525,12 @@ impl SessionGucs {
             (GucKey::StatementTimeout, GucValue::Timeout(t)) => self.cur.statement_timeout = t,
             _ => unreachable!("GucKey/GucValue type mismatch"),
         }
-        if changed
-            && let Some(name) = key.report_name()
-            && let GucValue::Str(s) = self.get_val(key)
-        {
-            return Some((name, s));
+        if changed && let Some(name) = key.report_name() {
+            match self.get_val(key) {
+                GucValue::Str(s) => return Some((name, s)),
+                GucValue::TimeZone(tz) => return Some((name, tz.name().to_owned())),
+                GucValue::Timeout(_) => {}
+            }
         }
         None
     }
@@ -692,17 +706,16 @@ impl SessionGucs {
             }
             "timezone" | "time zone" => {
                 let next = match value {
-                    None => self.defaults.time_zone.clone(),
-                    Some(v) if Self::is_utc_timezone(v) => "UTC".to_owned(),
-                    Some(other) => {
-                        return Err(Error::Unsupported {
-                            message: format!(
-                                "unsupported TimeZone {other:?}: RizzDB operates in UTC only"
-                            ),
-                        });
+                    None => self.defaults.tz.clone(),
+                    Some(v)
+                        if v.trim().eq_ignore_ascii_case("LOCAL")
+                            || v.trim().eq_ignore_ascii_case("DEFAULT") =>
+                    {
+                        self.defaults.tz.clone()
                     }
+                    Some(v) => rizzdb_core::TimeZone::parse(v)?,
                 };
-                (GucKey::TimeZone, GucValue::Str(next), true)
+                (GucKey::TimeZone, GucValue::TimeZone(next), true)
             }
             "search_path" => {
                 let next = value
@@ -795,7 +808,10 @@ impl SessionGucs {
         self.push_old_value(guc_key, action);
         let report_str = match &new_val {
             GucValue::Str(s) if report_always => guc_key.report_name().map(|n| (n, s.clone())),
-            _ => None,
+            GucValue::TimeZone(tz) if report_always => {
+                guc_key.report_name().map(|n| (n, tz.name().to_owned()))
+            }
+            GucValue::Str(_) | GucValue::TimeZone(_) | GucValue::Timeout(_) => None,
         };
         let _ = self.apply_val(guc_key, new_val);
         Ok(report_str)

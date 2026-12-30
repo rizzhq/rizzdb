@@ -199,6 +199,7 @@ impl StreamingPortal {
         session_pool: &Arc<crate::SessionMemoryPool>,
         mem_mgr: Arc<rizzdb_core::MemoryManager>,
         search_path: Vec<String>,
+        time_zone: rizzdb_core::TimeZone,
         seq_state: Arc<Mutex<rizzdb_query::SessionSeqState>>,
         conn_cancel: &AtomicBool,
         pressure: Arc<crate::MemoryPressureController>,
@@ -244,6 +245,7 @@ impl StreamingPortal {
             .with_cancel_flag(Arc::clone(slot_bg.flag()))
             .with_disconnect_check(disconnect_check)
             .with_search_path(search_path)
+            .with_time_zone(time_zone)
             .with_seq_state(seq_state)
             .into_arc();
         let stmt_bg = Arc::clone(&worker_stmt);
@@ -399,8 +401,14 @@ impl StreamingPortal {
                             return Err(self.portal_slot.reason().to_error());
                         }
                         check_frame_cancel_or_timeout(conn_cancel, deadline, emitted + i)?;
-                        write_row_view(stream, row, &self.formats, row_scratch)
-                            .map_err(|e| crate::io_err("pgwire_write", e))?;
+                        write_row_view(
+                            stream,
+                            row,
+                            &self.formats,
+                            self.worker_stmt.time_zone(),
+                            row_scratch,
+                        )
+                        .map_err(|e| crate::io_err("pgwire_write", e))?;
                     }
                     self.batch_row_idx += take;
                     emitted += take;

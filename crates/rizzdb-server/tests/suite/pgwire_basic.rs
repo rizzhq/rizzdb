@@ -1521,7 +1521,7 @@ fn pgwire_pooler_session_gucs_reset_discard_deallocate_and_listen() {
             "SHOW search_path",
             "app, public",
         ),
-        ("SET TIME ZONE 'Etc/UTC'", "SHOW TIME ZONE", "UTC"),
+        ("SET TIME ZONE 'Etc/UTC'", "SHOW TIME ZONE", "Etc/UTC"),
         ("SET DateStyle = 'ISO, YMD'", "SHOW DateStyle", "ISO, YMD"),
         (
             "SET IntervalStyle = 'iso_8601'",
@@ -1542,14 +1542,23 @@ fn pgwire_pooler_session_gucs_reset_discard_deallocate_and_listen() {
         assert!(sh.errors.is_empty(), "{show_sql}: {sh:?}");
         assert_eq!(sh.rows, vec![vec![Some(expected.to_owned())]], "{show_sql}");
     }
-    let bad_tz = c.query("SET TIME ZONE 'Europe/Prague'");
+    let prague_tz = c.query("SET TIME ZONE 'Europe/Prague'");
     assert!(
-        bad_tz.errors.iter().any(|(code, _)| code == "0A000"),
-        "non-UTC SET TIME ZONE must fail with 0A000: {bad_tz:?}"
+        prague_tz.errors.is_empty(),
+        "SET TIME ZONE 'Europe/Prague' should succeed: {prague_tz:?}"
     );
     assert_eq!(
         c.query("SHOW TIME ZONE").rows,
-        vec![vec![Some("UTC".to_owned())]]
+        vec![vec![Some("Europe/Prague".to_owned())]]
+    );
+    let bad_tz = c.query("SET TIME ZONE 'Mars/Olympus_Mons'");
+    assert!(
+        bad_tz.errors.iter().any(|(code, _)| code == "22023"),
+        "invalid SET TIME ZONE must fail with 22023: {bad_tz:?}"
+    );
+    assert_eq!(
+        c.query("SHOW TIME ZONE").rows,
+        vec![vec![Some("Europe/Prague".to_owned())]]
     );
 
     // SHOW server_version / server_version_num, SHOW ALL, and unrecognized SHOW parameter -> 42704.

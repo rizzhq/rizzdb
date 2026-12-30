@@ -215,12 +215,14 @@ pub(crate) mod decode {
     }
 
     /// Decodes a bound parameter from PostgreSQL text (`format == 0`) or binary (`format == 1`)
-    /// wire representation into a RizzDB [`Value`].
+    /// wire representation into a RizzDB [`Value`], resolving text `TIMESTAMPTZ` values in `tz`
+    /// (`ADR-0128`).
     pub(crate) fn decode_param(
         raw: Option<&[u8]>,
         format: i16,
         declared_oid: i32,
         inferred_ty: Option<DataType>,
+        tz: &rizzdb_core::TimeZone,
     ) -> Result<Value> {
         let Some(bytes) = raw else {
             return Ok(Value::Null);
@@ -234,7 +236,7 @@ pub(crate) mod decode {
                 message: format!("unsupported parameter format code {format}"),
             });
         }
-        decode_text_param(bytes, declared_oid, inferred_ty)
+        decode_text_param(bytes, declared_oid, inferred_ty, tz)
     }
 
     fn decode_binary_param(
@@ -288,6 +290,7 @@ pub(crate) mod decode {
         bytes: &[u8],
         declared_oid: i32,
         inferred_ty: Option<DataType>,
+        tz: &rizzdb_core::TimeZone,
     ) -> Result<Value> {
         if bytes.contains(&0) {
             return Err(Error::InvalidEncoding {
@@ -306,9 +309,9 @@ pub(crate) mod decode {
         };
         match inferred_ty {
             Some(DataType::Bool) => parse_bool(text),
-            Some(dt) => dt.parse_pg_text_param(text),
+            Some(dt) => dt.parse_pg_text_param_in_tz(text, tz),
             None if declared_oid == 16 => parse_bool(text),
-            None => match DataType::decode_pg_text_oid(declared_oid, text) {
+            None => match DataType::decode_pg_text_oid_in_tz(declared_oid, text, tz) {
                 Some(res) => res,
                 None => Ok(Value::text(text)),
             },
@@ -1005,6 +1008,7 @@ pub(crate) fn write_row_view(
     stream: &mut impl Write,
     row: rizzdb_core::result::RowView<'_>,
     formats: &[i16],
+    tz: &rizzdb_core::TimeZone,
     scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     scratch.clear();
@@ -1021,7 +1025,8 @@ pub(crate) fn write_row_view(
         let len_at = scratch.len();
         scratch.extend_from_slice(&0_i32.to_be_bytes());
         let present = if fmt == 0 {
-            row.column_type(idx).write_pg_text_value(&val, scratch)
+            row.column_type(idx)
+                .write_pg_text_value_in_tz(&val, tz, scratch)
         } else {
             row.column_type(idx)
                 .write_pg_binary_value(&val, scratch)
@@ -1082,7 +1087,7 @@ mod decode_tests {
                 2 => 16,
                 _ => 25,
             };
-            let _ = decode_param(Some(slice), fmt, oid, None);
+            let _ = decode_param(Some(slice), fmt, oid, None, &rizzdb_core::TimeZone::UTC);
         }
     }
 }

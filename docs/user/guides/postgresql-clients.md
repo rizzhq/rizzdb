@@ -49,8 +49,6 @@ differences worth knowing up front:
   `READ COMMITTED`, `SERIALIZABLE`, or `READ ONLY` returns `0A000`.
 - **15-minute read-write transaction limit:** Read-write transactions held open longer than 15
   minutes may be aborted so old versions can be garbage-collected (raising `40001`).
-- **UTC-only `TimeZone`:** `TIMESTAMPTZ` operates strictly in UTC; setting a non-UTC `TimeZone`
-  returns `0A000`.
 - **Immutable primary keys:** Updating a `PRIMARY KEY` column in place returns `0A000` (delete and
   re-insert instead).
 - **Strict write types:** `INSERT` and `UPDATE` reject implicit lossy casts (such as `1.5` into an

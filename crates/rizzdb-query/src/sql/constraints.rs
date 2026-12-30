@@ -438,13 +438,13 @@ impl CompiledTableConstraints {
             } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &expr.expr
                 && dt != rizzdb_core::DataType::Text
             {
-                dt.parse_assignment_value(s)?
+                dt.parse_assignment_value_in_tz(s, res.time_zone())?
             } else {
                 let raw = match catalog_funcs {
                     Some(cf) => expr.eval_constant_with_catalog(res, cf)?,
                     None => expr.eval_constant(res)?,
                 };
-                raw.coerce_for_assignment(dt)?
+                raw.coerce_for_assignment_in_tz(dt, res.time_zone())?
             };
             if let Some(&bound) = def.constraints.type_bounds.get(&cid) {
                 return bound.enforce_assignment(raw_val);
@@ -694,7 +694,8 @@ pub(super) fn build_table_constraints(
             } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &bound.expr
                 && col.data_type != rizzdb_core::DataType::Text
             {
-                col.data_type.parse_assignment_value(s)?
+                col.data_type
+                    .parse_assignment_value_in_tz(s, statement.time_zone())?
             } else {
                 if let Some(inferred) = bound.expr.data_type()
                     && !matches!(bound.expr, rizzdb_sql::TypedExpr::Literal(Value::Null, _))
@@ -713,7 +714,7 @@ pub(super) fn build_table_constraints(
                 }
                 bound
                     .eval_constant(statement)?
-                    .coerce_for_assignment(col.data_type)?
+                    .coerce_for_assignment_in_tz(col.data_type, statement.time_zone())?
             };
             if sample != Value::Null && !col.data_type.admits(&sample) {
                 return Err(Error::InvalidValue {

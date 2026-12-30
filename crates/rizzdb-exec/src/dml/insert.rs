@@ -116,8 +116,10 @@ impl Insert {
                     Assign::Literal(v) => v.clone(),
                     Assign::Expr(e) => e.eval_with(&old, row.values(), &env, writer)?,
                 };
-                upd_vals[id.index()] =
-                    v.coerce_for_assignment(def.columns[id.index()].data_type)?;
+                upd_vals[id.index()] = v.coerce_for_assignment_in_tz(
+                    def.columns[id.index()].data_type,
+                    env.rc.time_zone(),
+                )?;
             }
             let updated = self.finish_row(upd_vals, &env)?;
             Ok(Resolved::Update {
@@ -264,10 +266,12 @@ impl Insert {
                                 Assign::Default(_) => {
                                     default_value(def, *id, self.defaults.get(id), &env)?
                                 }
-                                Assign::Literal(v) => v.clone().coerce_for_assignment(dt)?,
+                                Assign::Literal(v) => v
+                                    .clone()
+                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
                                 Assign::Expr(e) => e
                                     .eval_with(&[], &[], &env, &*writer)?
-                                    .coerce_for_assignment(dt)?,
+                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
                             };
                         }
                         vals_held.grow(
@@ -292,13 +296,15 @@ impl Insert {
                                 Assign::Default(_) => {
                                     default_value(def, *id, self.defaults.get(id), &env)?
                                 }
-                                Assign::Literal(v) => v.clone().coerce_for_assignment(dt)?,
+                                Assign::Literal(v) => v
+                                    .clone()
+                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
                                 Assign::Expr(e) if values_have_sub => e
                                     .eval_with(&[], &[], &env, &*writer)?
-                                    .coerce_for_assignment(dt)?,
-                                Assign::Expr(e) => {
-                                    e.eval_pure(&[], &env)?.coerce_for_assignment(dt)?
-                                }
+                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
+                                Assign::Expr(e) => e
+                                    .eval_pure(&[], &env)?
+                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
                             };
                         }
                         enqueue(values, writer)?;
@@ -342,8 +348,10 @@ impl Insert {
                     let mut values = self.defaults_row(&provided_slots, &env)?;
                     for (id, v) in self.slots[..arity].iter().zip(row) {
                         if !self.overridden_slots.contains(id) {
-                            values[id.index()] =
-                                v.coerce_for_assignment(def.columns[id.index()].data_type)?;
+                            values[id.index()] = v.coerce_for_assignment_in_tz(
+                                def.columns[id.index()].data_type,
+                                env.rc.time_zone(),
+                            )?;
                         }
                     }
                     enqueue(values, writer)

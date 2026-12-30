@@ -140,9 +140,49 @@ pub(crate) fn unwrap_lossless_column(e: &TypedExpr) -> Option<usize> {
     }
 }
 
+/// Returns `true` if `e` involves a `TIMESTAMPTZ` cast or session-timezone-dependent function
+/// that must not be folded at plan time under a dummy UTC context (`ADR-0128`).
+fn is_tz_dependent_expr(e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::Cast { expr, target } => {
+            let out = target.output_data_type();
+            let src = expr.describe_data_type();
+            matches!(
+                out,
+                DataType::Timestamptz | DataType::Array(rizzdb_core::ArrayElemType::Timestamptz)
+            ) || matches!(
+                src,
+                Some(
+                    DataType::Timestamptz
+                        | DataType::Array(rizzdb_core::ArrayElemType::Timestamptz)
+                )
+            ) || is_tz_dependent_expr(expr)
+        }
+        TypedExpr::Neg { expr, .. } | TypedExpr::Not(expr) | TypedExpr::IsNull(expr) => {
+            is_tz_dependent_expr(expr)
+        }
+        TypedExpr::BinOp { lhs, rhs, .. }
+        | TypedExpr::Cmp { lhs, rhs, .. }
+        | TypedExpr::And(lhs, rhs)
+        | TypedExpr::Or(lhs, rhs) => is_tz_dependent_expr(lhs) || is_tz_dependent_expr(rhs),
+        TypedExpr::Func { name, args, .. } => {
+            matches!(
+                name.as_str(),
+                "DATE_TRUNC"
+                    | "EXTRACT"
+                    | "DATE_PART"
+                    | "CURRENT_DATE"
+                    | "NOW"
+                    | "CURRENT_TIMESTAMP"
+            ) || args.iter().any(is_tz_dependent_expr)
+        }
+        _ => false,
+    }
+}
+
 /// Evaluates a parameter-free constant expression (`Literal`, `Cast`, `Neg`) at plan time.
 pub(super) fn eval_const_expr(e: &TypedExpr) -> Option<Value> {
-    if has_param(e) || !is_const_or_param(e) {
+    if has_param(e) || !is_const_or_param(e) || is_tz_dependent_expr(e) {
         return None;
     }
     let ctx = crate::QueryCtx::new(usize::MAX, 0);

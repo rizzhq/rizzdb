@@ -723,7 +723,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_multiplicative(&mut self) -> Result<SqlExpr> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_at_time_zone()?;
         let mut lhs_h = self.last_height;
         let mut chain = 0usize;
         loop {
@@ -739,10 +739,42 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             chain += 1;
             self.enter_chain_step(chain)?;
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_at_time_zone()?;
             lhs_h = lhs_h.max(self.last_height) + 1;
             self.check_height(lhs_h)?;
             lhs = SqlExpr::BinOp(op, Box::new(lhs), Box::new(rhs));
+        }
+        self.last_height = lhs_h;
+        Ok(lhs)
+    }
+
+    /// Parses left-associative `<expr> AT TIME ZONE <tz>` (`ADR-0128`), positioned directly
+    /// between multiplicative operators and unary/postfix operators to match PostgreSQL `gram.y`.
+    pub(super) fn parse_at_time_zone(&mut self) -> Result<SqlExpr> {
+        let mut lhs = self.parse_unary()?;
+        let mut lhs_h = self.last_height;
+        let mut chain = 0usize;
+        while self.is_kw("AT")
+            && matches!(
+                self.tokens.get(self.pos + 1),
+                Some(Token::Ident(t)) if t.eq_ignore_ascii_case("TIME")
+            )
+            && matches!(
+                self.tokens.get(self.pos + 2),
+                Some(Token::Ident(z)) if z.eq_ignore_ascii_case("ZONE")
+            )
+        {
+            self.pos += 3;
+            chain += 1;
+            self.enter_chain_step(chain)?;
+            let rhs = self.parse_unary()?;
+            lhs_h = lhs_h.max(self.last_height) + 1;
+            self.check_height(lhs_h)?;
+            lhs = SqlExpr::Func {
+                name: "PG_AT_TIME_ZONE".to_owned(),
+                args: vec![lhs, rhs],
+                arg0_str_span: None,
+            };
         }
         self.last_height = lhs_h;
         Ok(lhs)

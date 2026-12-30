@@ -299,6 +299,8 @@ pub struct Statement {
     capture: Mutex<Option<PlanCapture>>,
     /// Session `search_path` schema resolution order (default: `["public"]`).
     search_path: Vec<String>,
+    /// Session PostgreSQL `TimeZone` (`ADR-0128`, default: `UTC`).
+    time_zone: rizzdb_core::TimeZone,
     /// Per-session `currval`/`lastval` state shared across statements in one session.
     seq_state: Arc<Mutex<SessionSeqState>>,
     /// Nesting depth of active [`rizzdb_core::ctx::SpeculativeGuard`]s. While `> 0`,
@@ -358,6 +360,7 @@ impl Statement {
             // lock: leaf (held only to swap or append a captured plan)
             capture: Mutex::new(None),
             search_path: vec!["public".to_owned()],
+            time_zone: rizzdb_core::TimeZone::Utc,
             // lock: leaf (held only to read/update per-session currval/lastval map)
             seq_state: Arc::new(Mutex::new(SessionSeqState::default())),
             speculative_depth: AtomicUsize::new(0),
@@ -421,6 +424,13 @@ impl Statement {
         self
     }
 
+    /// Sets the session PostgreSQL `TimeZone` for this statement (`ADR-0128`).
+    #[must_use]
+    pub fn with_time_zone(mut self, time_zone: rizzdb_core::TimeZone) -> Self {
+        self.time_zone = time_zone;
+        self
+    }
+
     /// Attaches shared per-session sequence state (`currval`/`lastval`).
     #[must_use]
     pub fn with_seq_state(mut self, seq_state: Arc<Mutex<SessionSeqState>>) -> Self {
@@ -432,6 +442,12 @@ impl Statement {
     #[must_use]
     pub fn search_path(&self) -> &[String] {
         &self.search_path
+    }
+
+    /// The statement's active PostgreSQL [`rizzdb_core::TimeZone`] (`ADR-0128`).
+    #[must_use]
+    pub fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        &self.time_zone
     }
 
     /// Shared per-session `currval`/`lastval` sequence state.
@@ -502,6 +518,7 @@ impl Statement {
             // lock: leaf (held only to swap or append a captured plan)
             capture: Mutex::new(None),
             search_path: self.search_path.clone(),
+            time_zone: self.time_zone.clone(),
             seq_state: Arc::clone(&self.seq_state),
             speculative_depth: AtomicUsize::new(0),
             self_weak: OnceLock::new(),
@@ -838,6 +855,10 @@ impl Resources for Statement {
 
     fn statement_micros(&self) -> i64 {
         *self.micros.get_or_init(system_utc_micros)
+    }
+
+    fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        &self.time_zone
     }
 
     fn random_u64(&self) -> u64 {

@@ -3679,36 +3679,50 @@ fn pgwire_utc_only_timezone_startup_and_set() {
         }
     };
 
-    // Non-UTC startup TimeZone or options=-c timezone=... must fail with FATAL 0A000.
+    // Valid startup TimeZone and options=-c timezone=... succeed for IANA, UTC, and fixed offsets.
     for (label, pairs) in [
-        ("startup TimeZone", &[("TimeZone", "America/New_York")][..]),
+        ("startup UTC", &[("TimeZone", "UTC")][..]),
         (
-            "startup options -c timezone",
+            "startup options -c timezone=Etc/UTC",
+            &[("options", "-c timezone=Etc/UTC")][..],
+        ),
+        (
+            "startup TimeZone=America/New_York",
+            &[("TimeZone", "America/New_York")][..],
+        ),
+        (
+            "startup options -c timezone=Europe/Prague",
             &[("options", "-c timezone=Europe/Prague")][..],
         ),
         (
-            "startup options --timezone",
+            "startup options --timezone=+02:00",
             &[("options", "--timezone=+02:00")][..],
+        ),
+    ] {
+        let (err, ok) = send_startup(pairs);
+        assert!(ok && err.is_none(), "{label} failed: {err:?}");
+    }
+
+    // Invalid startup TimeZone fails with FATAL 22023.
+    for (label, pairs) in [
+        (
+            "invalid startup TimeZone",
+            &[("TimeZone", "Mars/Invalid")][..],
+        ),
+        (
+            "invalid startup options -c timezone",
+            &[("options", "-c timezone=NoSuch/Zone")][..],
         ),
     ] {
         let (err, ok) = send_startup(pairs);
         assert!(!ok, "{label} should fail startup");
         assert!(
-            err.as_deref().is_some_and(|e| e.contains("0A000")),
-            "{label} expected 0A000, got {err:?}"
+            err.as_deref().is_some_and(|e| e.contains("22023")),
+            "{label} expected 22023, got {err:?}"
         );
     }
 
-    // UTC aliases in startup succeed.
-    for pairs in [
-        &[("TimeZone", "UTC")][..],
-        &[("options", "-c timezone=Etc/UTC")][..],
-    ] {
-        let (err, ok) = send_startup(pairs);
-        assert!(ok && err.is_none(), "UTC startup {pairs:?} failed: {err:?}");
-    }
-
-    // Session SET timezone / SET TIME ZONE: accept UTC aliases, reject non-UTC with 0A000.
+    // Session SET timezone / SET TIME ZONE: accept UTC, IANA, POSIX, numeric, and INTERVAL offsets.
     let mut c = ExtClient::connect_plain(addr, "postgres", None).expect("connect");
     for ok_sql in [
         "SET timezone = 'UTC'",
@@ -3717,6 +3731,10 @@ fn pgwire_utc_only_timezone_startup_and_set() {
         "SET timezone = '+00:00'",
         "SET TIME ZONE LOCAL",
         "SET TIME ZONE DEFAULT",
+        "SET timezone = 'Europe/Prague'",
+        "SET TIME ZONE 'America/New_York'",
+        "SET timezone = '+02:00'",
+        "SET TIME ZONE INTERVAL '+02:00'",
     ] {
         let mut q = ok_sql.as_bytes().to_vec();
         q.push(0);
@@ -3727,11 +3745,11 @@ fn pgwire_utc_only_timezone_startup_and_set() {
         assert!(!msgs.iter().any(|m| m.tag == b'E'), "{ok_sql}: {msgs:?}");
     }
 
+    // Unrecognized timezone strings fail with 22023 and leave the session timezone unchanged.
     for bad_sql in [
-        "SET timezone = 'Europe/Prague'",
-        "SET TIME ZONE 'America/New_York'",
-        "SET timezone = '+02:00'",
-        "SET TIME ZONE INTERVAL '+02:00'",
+        "SET timezone = 'Mars/Olympus_Mons'",
+        "SET TIME ZONE 'Not/A_Real_Zone'",
+        "SET TIME ZONE INTERVAL '200 hours'",
     ] {
         let mut q = bad_sql.as_bytes().to_vec();
         q.push(0);
@@ -3743,14 +3761,27 @@ fn pgwire_utc_only_timezone_startup_and_set() {
             .iter()
             .find(|m| m.tag == b'E')
             .map(|m| parse_error_code_and_msg(&m.body))
-            .unwrap_or_else(|| panic!("expected 0A000 for `{bad_sql}`"));
+            .unwrap_or_else(|| panic!("expected 22023 for `{bad_sql}`"));
         assert!(
-            err.contains("0A000"),
-            "expected 0A000 for `{bad_sql}`, got {err}"
+            err.contains("22023"),
+            "expected 22023 for `{bad_sql}`, got {err}"
         );
     }
 
-    // SHOW timezone and current_setting('timezone') must still report 'UTC'.
+    // SET TIME ZONE 'Europe/Prague' updates SHOW timezone, current_setting('timezone'), and ParameterStatus.
+    let mut set_p = b"SET TIME ZONE 'Europe/Prague'\0".to_vec();
+    c.send_msg(b'Q', &set_p);
+    c.flush();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(!msgs.iter().any(|m| m.tag == b'E'), "{msgs:?}");
+    assert!(
+        msgs.iter()
+            .any(|m| m.tag == b'S' && m.body == b"TimeZone\0Europe/Prague\0"),
+        "expected ParameterStatus TimeZone=Europe/Prague, got {msgs:?}"
+    );
+    set_p.clear();
+
     for qsql in ["SHOW timezone", "SELECT current_setting('timezone')"] {
         let mut q = qsql.as_bytes().to_vec();
         q.push(0);
@@ -3762,7 +3793,97 @@ fn pgwire_utc_only_timezone_startup_and_set() {
             .find(|m| m.tag == b'D')
             .map(|m| String::from_utf8(parse_data_row(&m.body)[0].clone().unwrap()).unwrap())
             .expect(qsql);
-        assert_eq!(val, "UTC", "{qsql}");
+        assert_eq!(val, "Europe/Prague", "{qsql}");
+    }
+
+    // COPY FROM/TO under Europe/Prague interprets zone-less TIMESTAMPTZ in Prague time and formats
+    // output in the active session timezone.
+    {
+        let mut q =
+            b"CREATE TABLE tz_wire (id INT PRIMARY KEY, ts TIMESTAMPTZ NOT NULL)\0".to_vec();
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let (msgs, _) = c.read_until_ready();
+        assert!(!msgs.iter().any(|m| m.tag == b'E'), "{msgs:?}");
+
+        q = b"COPY tz_wire FROM STDIN\0".to_vec();
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let msg = c.read_msg().expect("CopyInResponse");
+        assert_eq!(msg.tag, b'G', "expected CopyInResponse, got {msg:?}");
+        c.send_msg(b'd', b"1\t2026-07-15 14:00:00\n");
+        c.send_msg(b'c', &[]);
+        c.flush();
+        let (msgs, _) = c.read_until_ready();
+        assert!(!msgs.iter().any(|m| m.tag == b'E'), "COPY FROM: {msgs:?}");
+
+        q = b"COPY tz_wire TO STDOUT\0".to_vec();
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let (msgs, _) = c.read_until_ready();
+        assert!(!msgs.iter().any(|m| m.tag == b'E'), "COPY TO: {msgs:?}");
+        let copy_prague: String = msgs
+            .iter()
+            .filter(|m| m.tag == b'd')
+            .map(|m| String::from_utf8(m.body.clone()).unwrap())
+            .collect();
+        assert_eq!(copy_prague, "1\t2026-07-15 14:00:00+02\n");
+
+        // Parse once with an untyped TIMESTAMPTZ literal and execute under Prague vs UTC.
+        let mut parse = Vec::new();
+        parse
+            .extend_from_slice(b"ps_tz\0SELECT id FROM tz_wire WHERE ts = '2026-07-15 14:00:00'\0");
+        parse.extend_from_slice(&0_i16.to_be_bytes());
+        c.send_msg(b'P', &parse);
+        c.send_msg(b'S', &[]);
+        c.flush();
+        let (msgs, _) = c.read_until_ready();
+        assert!(!msgs.iter().any(|m| m.tag == b'E'), "Parse ps_tz: {msgs:?}");
+
+        let exec_ps = |cli: &mut ExtClient| -> Vec<String> {
+            let mut bind = Vec::new();
+            bind.extend_from_slice(b"\0ps_tz\0");
+            bind.extend_from_slice(&0_i16.to_be_bytes());
+            bind.extend_from_slice(&0_i16.to_be_bytes());
+            bind.extend_from_slice(&0_i16.to_be_bytes());
+            cli.send_msg(b'B', &bind);
+            let mut ex = Vec::new();
+            ex.extend_from_slice(b"\0");
+            ex.extend_from_slice(&0_i32.to_be_bytes());
+            cli.send_msg(b'E', &ex);
+            cli.send_msg(b'S', &[]);
+            cli.flush();
+            let (msgs, _) = cli.read_until_ready();
+            assert!(!msgs.iter().any(|m| m.tag == b'E'), "Exec ps_tz: {msgs:?}");
+            msgs.iter()
+                .filter(|m| m.tag == b'D')
+                .map(|m| String::from_utf8(parse_data_row(&m.body)[0].clone().unwrap()).unwrap())
+                .collect()
+        };
+
+        assert_eq!(exec_ps(&mut c), vec!["1".to_owned()]);
+
+        q = b"SET TIME ZONE 'UTC'\0".to_vec();
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let (msgs, _) = c.read_until_ready();
+        assert!(!msgs.iter().any(|m| m.tag == b'E'), "{msgs:?}");
+
+        assert!(
+            exec_ps(&mut c).is_empty(),
+            "prepared statement must honor new UTC session TimeZone"
+        );
+
+        q = b"COPY tz_wire TO STDOUT\0".to_vec();
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let (msgs, _) = c.read_until_ready();
+        let copy_utc: String = msgs
+            .iter()
+            .filter(|m| m.tag == b'd')
+            .map(|m| String::from_utf8(m.body.clone()).unwrap())
+            .collect();
+        assert_eq!(copy_utc, "1\t2026-07-15 12:00:00+00\n");
     }
 
     c.terminate();

@@ -3,7 +3,7 @@ id: ADR-0050
 title: "Minimal runtime dependency surface and optional TLS feature"
 status: accepted
 created: 2026-12-08
-issues: [IS-bkrf, IS-92d3, IS-sybs]
+issues: [IS-bkrf, IS-92d3, IS-sybs, IS-n7qq]
 ---
 
 # ADR-0050 — Minimal runtime dependency surface and optional TLS feature
@@ -91,3 +91,11 @@ Removed `rizzdb-events` and the `events` Cargo feature from `crates/rizzdb` enti
 `rizzdb-events`, `rizzdb-otel`, and `rizzdb-http` into the standalone `experimental/` workspace.
 Both `rizzdb` and `rizzdb-server` now compile with zero experimental or HTTP transport
 dependencies in their default configuration.
+
+### 2026-12-30, IS-n7qq
+
+Added `jiff-tzdb` (`1.0`, `#![no_std]`, zero proc-macros, zero transitive dependencies) to
+`rizzdb-core` as a pure static IANA TZif data table so `SET TIME ZONE` and `AT TIME ZONE` work
+deterministically across `#![no_std]`, `SimVfs`, and `FROM scratch` static containers without
+reading host `/usr/share/zoneinfo` or adding a heavyweight datetime library (`ADR-0128`).
+

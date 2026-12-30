@@ -213,6 +213,7 @@ pub use semantics::{
 };
 pub use types::{
     ArrayElemType, AvgAcc, CoercionContext, DataType, Date, Decimal, Interval, IntervalFields,
-    NumericOp, Physical, PhysicalType, TargetCmp, TimeMicros, TimestampMicros, TypeKind, make_date,
+    MAX_PG_TZ_OFFSET_SECS, NumericOp, Physical, PhysicalType, TargetCmp, TimeMicros, TimeZone,
+    TimestampMicros, TypeKind, make_date,
 };
 pub use value::{F32, F64, Json, Value};

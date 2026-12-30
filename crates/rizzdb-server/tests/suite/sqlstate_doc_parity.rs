@@ -262,11 +262,6 @@ fn documented_postgresql_sqlstates_match_live_server() {
         "NOTIFY unsupported",
         c.query_sqlstate("NOTIFY ch, 'hi'"),
     );
-    check_code(
-        "0A000",
-        "non-UTC SET TIME ZONE unsupported",
-        c.query_sqlstate("SET TIME ZONE 'America/New_York'"),
-    );
 
     // Data & expression errors: `21000`, `22003`, `22007`, `22008`, `2201B`, `2201E`, `2201F`,
     // `22023`, `22P02`.
@@ -308,6 +303,11 @@ fn documented_postgresql_sqlstates_match_live_server() {
         "22023",
         "generate_series step 0",
         c.query_sqlstate("SELECT * FROM generate_series(1, 5, 0)"),
+    );
+    check_code(
+        "22023",
+        "unrecognized TimeZone",
+        c.query_sqlstate("SET TIME ZONE 'Not/A_Real_Zone'"),
     );
     check_code(
         "22P02",

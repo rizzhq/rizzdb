@@ -43,10 +43,6 @@ fn value_data_type(v: &Value) -> Option<DataType> {
     rizzdb_core::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
-fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
-    a.sql_cmp_mixed(b)
-}
-
 /// The truth of a `WHERE`, `HAVING` or `CASE WHEN` condition: `NULL` is false, and a value
 /// that is not boolean is an error naming `clause`.
 ///
@@ -77,7 +73,8 @@ pub fn cast(v: Value, target: &CastTarget, rc: &dyn Resources) -> Result<Value> 
     let metered = rc.metered();
     let mut cancel = || rc.check_cancel();
     let mut reserve = |bytes: usize| if metered { held.grow(bytes) } else { Ok(()) };
-    let mut ctx = CastContext::with_hooks(MAX_SCALAR_STRING_BYTES, &mut cancel, &mut reserve);
+    let mut ctx = CastContext::with_hooks(MAX_SCALAR_STRING_BYTES, &mut cancel, &mut reserve)
+        .with_time_zone(rc.time_zone());
     CastRegistry::cast(v, target, &mut ctx)
 }
 
@@ -163,7 +160,7 @@ pub fn eval_row_with_budget(
                         ..
                     }
                 )
-                && let Some(tz) = v.format_pg_tz_str()
+                && let Some(tz) = v.format_pg_tz_str_in(env.rc.time_zone())
             {
                 return cast(Value::text(&tz), target, env.rc);
             }
@@ -206,7 +203,7 @@ pub fn eval_row_with_budget(
             {
                 return Err(invalid("Json supports only = and <>"));
             }
-            Ok(match safe_sql_cmp(&lv, &rv)? {
+            Ok(match lv.sql_cmp_mixed_in_tz(&rv, env.rc.time_zone())? {
                 None => Value::Null,
                 Some(ord) => Value::Bool(op.holds(ord)),
             })
@@ -293,7 +290,8 @@ pub fn eval_row_with_budget(
                 if ov != Value::Null {
                     for (when_expr, then_expr) in branches {
                         let wv = eval_row_with_budget(when_expr, row, outer_rows, env, budget)?;
-                        if safe_sql_cmp(&ov, &wv)? == Some(Ordering::Equal) {
+                        if ov.sql_cmp_mixed_in_tz(&wv, env.rc.time_zone())? == Some(Ordering::Equal)
+                        {
                             return eval_row_with_budget(then_expr, row, outer_rows, env, budget);
                         }
                     }
@@ -447,7 +445,13 @@ fn eval_arith_chain(
     let mut acc = eval_row_with_budget(node, row, outer_rows, env, budget)?;
     for (op, rhs, ty) in spine.into_iter().rev() {
         let rv = eval_row_with_budget(rhs, row, outer_rows, env, budget)?;
-        acc = Value::eval_numeric_arith_to(op.numeric_op(), acc, rv, ty.as_data_type())?;
+        acc = Value::eval_numeric_arith_to_in_tz(
+            op.numeric_op(),
+            acc,
+            rv,
+            ty.as_data_type(),
+            env.rc.time_zone(),
+        )?;
     }
     Ok(acc)
 }

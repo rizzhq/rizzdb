@@ -475,7 +475,10 @@ fn eval_generate_series_vec(
         });
     }
     if col_type.is_timestamp_like() {
-        let Some((start, stop, step)) = Value::parse_temporal_series_args(values, col_type)? else {
+        let tz = env.rc.time_zone();
+        let Some((start, stop, step)) =
+            Value::parse_temporal_series_args_in_tz(values, col_type, tz)?
+        else {
             return Ok(Vec::new());
         };
         let step_pos = step.span_micros() > 0;
@@ -498,7 +501,7 @@ fn eval_generate_series_vec(
                 held.grow(24)?;
             }
             out.push(Value::from_timestamp_for(col_type, cur));
-            match step.add_to_timestamp(cur) {
+            match Value::step_temporal_for(col_type, cur, step, tz) {
                 Ok(n) => cur = n,
                 Err(_) => break,
             }
