@@ -11,9 +11,9 @@ use super::avg::avg_scale;
 use super::decimal::MAX_UNITS_U128;
 use super::value_wire::hex_nibble;
 use super::{
-    ArrayElemType, DataType, Date, Decimal, MAX_DECIMAL_PRECISION, MAX_NARROW_DECIMAL_PRECISION,
-    MAX_NARROW_UNITS, MIN_DIV_SCALE, NumericOp, POW10, PhysicalType, TimestampMicros, TypeKind,
-    invalid_value, max_units, parse_uuid_bytes,
+    ArrayElemType, DataType, Date, Decimal, Interval, MAX_DECIMAL_PRECISION,
+    MAX_NARROW_DECIMAL_PRECISION, MAX_NARROW_UNITS, MIN_DIV_SCALE, NumericOp, POW10, PhysicalType,
+    TimeMicros, TimestampMicros, TypeKind, invalid_value, max_units, parse_uuid_bytes,
 };
 
 const fn widened_decimal_precision(p: u8) -> u8 {
@@ -53,18 +53,24 @@ impl DataType {
         matches!(self, DataType::Array(_))
     }
 
-    /// Whether this type is a calendar/clock temporal type (`Date`, `Timestamp`, or `Timestamptz`).
+    /// Whether this type is a calendar/clock temporal type (`Date`, `Timestamp`, `Timestamptz`, or `Time`).
     #[inline]
     pub const fn is_temporal(self) -> bool {
         matches!(
             self,
-            DataType::Date | DataType::Timestamp | DataType::Timestamptz
+            DataType::Date | DataType::Timestamp | DataType::Timestamptz | DataType::Time
         )
+    }
+
+    /// Whether this type can participate in SQL arithmetic operators (`+`, `-`, `*`, `/`, `%`).
+    #[inline]
+    pub const fn is_arith_operand(self) -> bool {
+        self.is_numeric() || self.is_temporal() || matches!(self, DataType::Interval)
     }
 
     /// The physical type (ADR-0026 decision 2): narrow decimals (`p ≤ 18`) use `I64`, wide
     /// decimals (`19 ≤ p ≤ 38`) and `Uuid` use `I128`, narrow integers use `I16`/`I32`, `Float32`
-    /// uses `F32`.
+    /// uses `F32`, `Interval` uses `Interval` (`ADR-0127`).
     #[inline]
     pub const fn physical(self) -> PhysicalType {
         match self {
@@ -78,7 +84,9 @@ impl DataType {
             | DataType::Decimal { .. }
             | DataType::Date
             | DataType::Timestamp
-            | DataType::Timestamptz => PhysicalType::I64,
+            | DataType::Timestamptz
+            | DataType::Time => PhysicalType::I64,
+            DataType::Interval => PhysicalType::Interval,
             DataType::Float32 => PhysicalType::F32,
             DataType::Float64 => PhysicalType::F64,
             DataType::Bool => PhysicalType::Bool,
@@ -92,9 +100,9 @@ impl DataType {
     /// For an integer-backed type (`I16`, `I32`, `I64`), the integers that are values of it,
     /// inclusive: `i16::MIN..=i16::MAX` for `Int16`, `i32::MIN..=i32::MAX` for `Int32`, all of
     /// `i64` for `Int64`, `±(10^p − 1)` units for narrow `Decimal(p, s)` (`p ≤ 18`), the day and
-    /// microsecond numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`. `None` for
-    /// other types (including wide `Decimal`s with `p > 18`) and for an invalid `Decimal`
-    /// ([`DataType::is_valid`]).
+    /// microsecond numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`, and
+    /// `0..=86_400_000_000` for `Time`. `None` for other types (including wide `Decimal`s with
+    /// `p > 18`) and for an invalid `Decimal` ([`DataType::is_valid`]).
     pub const fn i64_range(self) -> Option<(i64, i64)> {
         match self {
             DataType::Int16 => Some((i16::MIN as i64, i16::MAX as i64)),
@@ -110,6 +118,7 @@ impl DataType {
             DataType::Timestamp | DataType::Timestamptz => {
                 Some((TimestampMicros::MIN.0, TimestampMicros::MAX.0))
             }
+            DataType::Time => Some((TimeMicros::MIN.0, TimeMicros::MAX.0)),
             _ => None,
         }
     }
@@ -147,6 +156,8 @@ impl DataType {
             DataType::Date => TypeKind::Date,
             DataType::Timestamp => TypeKind::Timestamp,
             DataType::Timestamptz => TypeKind::Timestamptz,
+            DataType::Interval => TypeKind::Interval,
+            DataType::Time => TypeKind::Time,
             DataType::Bytes => TypeKind::Bytes,
         }
     }
@@ -170,6 +181,8 @@ impl DataType {
             DataType::Timestamp => "timestamp",
             DataType::Uuid => "uuid",
             DataType::Timestamptz => "timestamptz",
+            DataType::Interval => "interval",
+            DataType::Time => "time",
             DataType::Array(elem) => match elem {
                 ArrayElemType::Bool => "_bool",
                 ArrayElemType::Int16 => "_int2",
@@ -185,6 +198,8 @@ impl DataType {
                 ArrayElemType::Timestamp => "_timestamp",
                 ArrayElemType::Uuid => "_uuid",
                 ArrayElemType::Timestamptz => "_timestamptz",
+                ArrayElemType::Interval => "_interval",
+                ArrayElemType::Time => "_time",
             },
         }
     }
@@ -220,9 +235,9 @@ impl DataType {
 
     /// Whether a non-NULL `v` is a value of this type: same kind, for decimals the column's
     /// scale and at most its precision in digits, for arrays valid PostgreSQL array syntax whose
-    /// elements parse as the declared element type (dates, timestamps, and UUIDs are validated at
-    /// construction). NULL: `false` (nullability is the column's rule); an invalid `Decimal`
-    /// type ([`DataType::is_valid`]) admits nothing.
+    /// elements parse as the declared element type (dates, timestamps, times, intervals, and UUIDs
+    /// are validated at construction). NULL: `false` (nullability is the column's rule); an
+    /// invalid `Decimal` type ([`DataType::is_valid`]) admits nothing.
     #[inline]
     pub fn admits(self, v: &Value) -> bool {
         match (self, v) {
@@ -238,6 +253,8 @@ impl DataType {
             | (DataType::Date, Value::Date(_))
             | (DataType::Timestamp, Value::Timestamp(_))
             | (DataType::Timestamptz, Value::Timestamptz(_))
+            | (DataType::Interval, Value::Interval(_))
+            | (DataType::Time, Value::Time(_))
             | (DataType::Bytes, Value::Bytes(_)) => true,
             (DataType::Array(elem), Value::Array(arr)) => arr.matches_elem_type(elem),
             (DataType::Decimal { precision, scale }, Value::Decimal(d)) => {
@@ -249,8 +266,8 @@ impl DataType {
         }
     }
 
-    /// Whether the type can be a primary-key column (ADR-0025): `Int16`, `Int32`, `Int64`,
-    /// `Bool`, `Text`, `Decimal`, `Date`, `Timestamp`, `Uuid`, `Timestamptz`.
+    /// Whether the type can be a primary-key column (ADR-0025, ADR-0127): `Int16`, `Int32`,
+    /// `Int64`, `Bool`, `Text`, `Decimal`, `Date`, `Timestamp`, `Time`, `Uuid`, `Timestamptz`.
     pub fn is_key_type(self) -> bool {
         !matches!(
             self,
@@ -258,6 +275,7 @@ impl DataType {
                 | DataType::Float64
                 | DataType::Json
                 | DataType::Bytes
+                | DataType::Interval
                 | DataType::Array(_)
         )
     }
@@ -268,7 +286,7 @@ impl DataType {
     }
 
     /// Whether a bitmap-index position on a column of the type can be banded (ADR-0033 decision
-    /// 3): `Int16`, `Int32`, `Int64`, `Decimal`, `Date`, `Timestamp`, `Timestamptz`.
+    /// 3): `Int16`, `Int32`, `Int64`, `Decimal`, `Date`, `Timestamp`, `Timestamptz`, `Time`.
     pub fn is_bandable(self) -> bool {
         matches!(
             self,
@@ -279,14 +297,18 @@ impl DataType {
                 | DataType::Date
                 | DataType::Timestamp
                 | DataType::Timestamptz
+                | DataType::Time
         )
     }
 
-    /// Whether the type can be a column of an ordered index (`ADR-0029`, `ADR-0104`): the key
-    /// types, `Float32`/`Float64`, and `Array(T)` where `T != Json`.
+    /// Whether the type can be a column of an ordered index (`ADR-0029`, `ADR-0104`, `ADR-0127`):
+    /// the key types, `Float32`/`Float64`, `Interval`, and `Array(T)` where `T != Json`.
     pub fn is_ordered_index_type(self) -> bool {
         self.is_key_type()
-            || matches!(self, DataType::Float32 | DataType::Float64)
+            || matches!(
+                self,
+                DataType::Float32 | DataType::Float64 | DataType::Interval
+            )
             || matches!(self, DataType::Array(elem) if !matches!(elem, ArrayElemType::Json))
     }
 
@@ -497,6 +519,24 @@ impl DataType {
         }
     }
 
+    /// Whether `self` is `Timestamp` or `Timestamptz` (`ADR-0026`).
+    #[must_use]
+    pub const fn is_timestamp_like(self) -> bool {
+        matches!(self, DataType::Timestamp | DataType::Timestamptz)
+    }
+
+    /// Canonical `TIMESTAMP` (without time zone) [`DataType`] (`ADR-0026`).
+    #[must_use]
+    pub const fn timestamp_type() -> Self {
+        DataType::Timestamp
+    }
+
+    /// Canonical `DATE` [`DataType`] (`ADR-0026`).
+    #[must_use]
+    pub const fn date_type() -> Self {
+        DataType::Date
+    }
+
     /// Result column [`DataType`] of `generate_series(start, stop [, step])` (`ADR-0026`).
     ///
     /// Integer-only arguments return `Int64` if any argument is `Int64`, else `Int32`. When any
@@ -504,6 +544,27 @@ impl DataType {
     /// so intermediate stepping preserves every argument's scale without premature precision loss.
     #[must_use]
     pub fn generate_series_type(args: &[Option<DataType>]) -> DataType {
+        // Temporal generate_series: `(timestamp|timestamptz|date, stop, interval)`.
+        if args.len() == 3
+            && (matches!(args[2], Some(DataType::Interval))
+                || matches!(
+                    args[0],
+                    Some(DataType::Timestamp | DataType::Timestamptz | DataType::Date)
+                )
+                || matches!(
+                    args[1],
+                    Some(DataType::Timestamp | DataType::Timestamptz | DataType::Date)
+                ))
+        {
+            if matches!(args[0], Some(DataType::Timestamptz))
+                || matches!(args[1], Some(DataType::Timestamptz))
+                || (matches!(args[0], Some(DataType::Date))
+                    && matches!(args[1], Some(DataType::Date)))
+            {
+                return DataType::Timestamptz;
+            }
+            return DataType::Timestamp;
+        }
         let mut max_dec_scale: Option<u8> = None;
         let mut all_int_or_dec = true;
         let mut has_i64 = false;
@@ -545,53 +606,95 @@ impl DataType {
         first.unwrap_or(DataType::Int64)
     }
 
-    /// Output [`DataType`] of `self op other` (`ADR-0026`, `ADR-0058`). Integer arithmetic
-    /// preserves the wider operand width (`int2 op int2 -> int2`, `int4 op int4 -> int4`,
+    /// Output [`DataType`] of `self op other` (`ADR-0026`, `ADR-0058`, `ADR-0127`). Integer
+    /// arithmetic preserves the wider operand width (`int2 op int2 -> int2`, `int4 op int4 -> int4`,
     /// `int8 op int8 -> int8`); `float4 op float4 -> float4`, while mixed `int*`/`numeric` with
-    /// `float4` widens to `float8` (matching PostgreSQL). A decimal result states the scale every
-    /// value of the operation has ([`Value::eval_numeric_arith`]).
+    /// `float4` widens to `float8` (matching PostgreSQL). Also handles PostgreSQL temporal and
+    /// interval arithmetic. A decimal result states the scale every value of the operation has
+    /// ([`Value::eval_numeric_arith`]).
     pub fn arith_result(self, other: DataType, op: NumericOp) -> Option<DataType> {
-        // PostgreSQL widens mixed integer/numeric + float4 arithmetic to float8.
-        if (self == DataType::Float32 && other != DataType::Float32 && other.is_numeric())
-            || (other == DataType::Float32 && self != DataType::Float32 && self.is_numeric())
-        {
-            return Some(DataType::Float64);
-        }
-        let common = self.common_type(other)?;
-        let DataType::Decimal { .. } = common else {
-            return common.is_numeric().then_some(common);
-        };
-        let ps = |t: DataType| match t {
-            DataType::Decimal { precision, scale } => (precision, scale),
-            DataType::Int16 => (5, 0),
-            DataType::Int32 => (10, 0),
-            _ => (19, 0),
-        };
-        let ((p1, s1), (p2, s2)) = (ps(self), ps(other));
-        match op {
-            NumericOp::Add | NumericOp::Sub | NumericOp::Rem => Some(common),
-            NumericOp::Mul => {
-                // Keep exact `s1 + s2` through `MIN_DIV_SCALE` (16), then cap at
-                // `max(s1, s2, MIN_DIV_SCALE)` so chained divisions/multiplications like
-                // `(10.0/4)^3` or `numeric(38,20) * numeric(38,20)` keep integer headroom
-                // instead of collapsing to `Decimal(38, 38)` (ADR-0026, ADR-0099).
-                let scale = s1.saturating_add(s2).min(s1.max(s2).max(MIN_DIV_SCALE));
-                let precision = p1
-                    .saturating_add(p2)
-                    .clamp(scale.max(1), MAX_DECIMAL_PRECISION);
-                Some(DataType::Decimal {
-                    precision: widened_decimal_precision(precision),
-                    scale,
-                })
+        match (self, other, op) {
+            // Date / Timestamp / Timestamptz / Time / Interval arithmetic (ADR-0127).
+            (DataType::Date, DataType::Interval, NumericOp::Add | NumericOp::Sub)
+            | (DataType::Interval, DataType::Date, NumericOp::Add)
+            | (DataType::Date, DataType::Time, NumericOp::Add)
+            | (DataType::Time, DataType::Date, NumericOp::Add)
+            | (DataType::Timestamp, DataType::Interval, NumericOp::Add | NumericOp::Sub)
+            | (DataType::Interval, DataType::Timestamp, NumericOp::Add) => {
+                Some(DataType::Timestamp)
             }
-            // `max(s1, s2, 16)` places whatever the precisions: a quotient whose integer part
-            // needs more than the remaining digits overflows (ADR-0026).
-            NumericOp::Div => {
-                let scale = s1.max(s2).clamp(MIN_DIV_SCALE, MAX_DECIMAL_PRECISION);
-                Some(DataType::Decimal {
-                    precision: MAX_DECIMAL_PRECISION,
-                    scale,
-                })
+            (DataType::Timestamptz, DataType::Interval, NumericOp::Add | NumericOp::Sub)
+            | (DataType::Interval, DataType::Timestamptz, NumericOp::Add) => {
+                Some(DataType::Timestamptz)
+            }
+            (
+                DataType::Timestamp | DataType::Timestamptz,
+                DataType::Timestamp | DataType::Timestamptz,
+                NumericOp::Sub,
+            )
+            | (DataType::Date, DataType::Timestamp | DataType::Timestamptz, NumericOp::Sub)
+            | (DataType::Timestamp | DataType::Timestamptz, DataType::Date, NumericOp::Sub)
+            | (DataType::Time, DataType::Time, NumericOp::Sub)
+            | (DataType::Interval, DataType::Interval, NumericOp::Add | NumericOp::Sub) => {
+                Some(DataType::Interval)
+            }
+            (DataType::Time, DataType::Interval, NumericOp::Add | NumericOp::Sub)
+            | (DataType::Interval, DataType::Time, NumericOp::Add) => Some(DataType::Time),
+            (DataType::Interval, rhs, NumericOp::Mul | NumericOp::Div) if rhs.is_numeric() => {
+                Some(DataType::Interval)
+            }
+            (lhs, DataType::Interval, NumericOp::Mul) if lhs.is_numeric() => {
+                Some(DataType::Interval)
+            }
+            (
+                DataType::Date,
+                DataType::Int16 | DataType::Int32,
+                NumericOp::Add | NumericOp::Sub,
+            )
+            | (DataType::Int16 | DataType::Int32, DataType::Date, NumericOp::Add) => {
+                Some(DataType::Date)
+            }
+            (DataType::Date, DataType::Date, NumericOp::Sub) => Some(DataType::Int32),
+            _ => {
+                // PostgreSQL widens mixed integer/numeric + float4 arithmetic to float8.
+                if (self == DataType::Float32 && other != DataType::Float32 && other.is_numeric())
+                    || (other == DataType::Float32
+                        && self != DataType::Float32
+                        && self.is_numeric())
+                {
+                    return Some(DataType::Float64);
+                }
+                let common = self.common_type(other)?;
+                let DataType::Decimal { .. } = common else {
+                    return common.is_numeric().then_some(common);
+                };
+                let ps = |t: DataType| match t {
+                    DataType::Decimal { precision, scale } => (precision, scale),
+                    DataType::Int16 => (5, 0),
+                    DataType::Int32 => (10, 0),
+                    _ => (19, 0),
+                };
+                let ((p1, s1), (p2, s2)) = (ps(self), ps(other));
+                match op {
+                    NumericOp::Add | NumericOp::Sub | NumericOp::Rem => Some(common),
+                    NumericOp::Mul => {
+                        let scale = s1.saturating_add(s2).min(s1.max(s2).max(MIN_DIV_SCALE));
+                        let precision = p1
+                            .saturating_add(p2)
+                            .clamp(scale.max(1), MAX_DECIMAL_PRECISION);
+                        Some(DataType::Decimal {
+                            precision: widened_decimal_precision(precision),
+                            scale,
+                        })
+                    }
+                    NumericOp::Div => {
+                        let scale = s1.max(s2).clamp(MIN_DIV_SCALE, MAX_DECIMAL_PRECISION);
+                        Some(DataType::Decimal {
+                            precision: MAX_DECIMAL_PRECISION,
+                            scale,
+                        })
+                    }
+                }
             }
         }
     }
@@ -644,20 +747,22 @@ impl DataType {
             Value::Date(_) => DataType::Date,
             Value::Timestamp(_) => DataType::Timestamp,
             Value::Timestamptz(_) => DataType::Timestamptz,
+            Value::Interval(_) => DataType::Interval,
+            Value::Time(_) => DataType::Time,
             Value::Bytes(_) => DataType::Bytes,
             Value::Uuid(_) => DataType::Uuid,
             Value::Array(a) => DataType::Array(a.elem_type()),
         })
     }
 
-    /// The result type of `SUM` over the type (`ADR-0026`, `ADR-0058`): `Int16`/`Int32`/`Int64`
-    /// → `Int64`, `Float32` → `Float32`, `Float64` → `Float64`, narrow `Decimal(p ≤ 18, s)` →
-    /// `Decimal(18, s)`, wide `Decimal(p > 18, s)` → `Decimal(38, s)`; `None` where `SUM` is
-    /// rejected.
+    /// The result type of `SUM` over the type (`ADR-0026`, `ADR-0058`, `ADR-0127`):
+    /// `Int16`/`Int32`/`Int64` → `Int64`, `Float32` → `Float32`, `Float64` → `Float64`,
+    /// narrow `Decimal(p ≤ 18, s)` → `Decimal(18, s)`, wide `Decimal(p > 18, s)` → `Decimal(38, s)`,
+    /// `Interval` → `Interval`; `None` where `SUM` is rejected.
     pub fn sum_type(self) -> Option<DataType> {
         match self {
             DataType::Int16 | DataType::Int32 | DataType::Int64 => Some(DataType::Int64),
-            DataType::Float32 | DataType::Float64 => Some(self),
+            DataType::Float32 | DataType::Float64 | DataType::Interval => Some(self),
             DataType::Decimal { precision, scale } => Some(DataType::Decimal {
                 precision: widened_decimal_precision(precision),
                 scale,
@@ -667,8 +772,8 @@ impl DataType {
     }
 
     /// The result type of `AVG` over the type: `Decimal(38, avg_scale(p, s))` for
-    /// `Decimal(p, s)`, `Float64` for all integer and floating-point types; `None` where `AVG`
-    /// is rejected (`ADR-0026`, `ADR-0058`).
+    /// `Decimal(p, s)`, `Float64` for all integer and floating-point types, `Interval` for
+    /// `Interval`; `None` where `AVG` is rejected (`ADR-0026`, `ADR-0058`, `ADR-0127`).
     pub fn avg_type(self) -> Option<DataType> {
         match self {
             DataType::Int16
@@ -676,6 +781,7 @@ impl DataType {
             | DataType::Int64
             | DataType::Float32
             | DataType::Float64 => Some(DataType::Float64),
+            DataType::Interval => Some(DataType::Interval),
             DataType::Decimal { precision, scale } => Some(DataType::Decimal {
                 precision: MAX_DECIMAL_PRECISION,
                 scale: avg_scale(precision, scale),
@@ -966,6 +1072,8 @@ impl DataType {
             DataType::Date => Value::Date(Date::parse(text)?),
             DataType::Timestamp => Value::Timestamp(TimestampMicros::parse(text)?),
             DataType::Timestamptz => Value::Timestamptz(TimestampMicros::parse_pg_tz(text)?),
+            DataType::Interval => Value::Interval(Interval::parse(text)?),
+            DataType::Time => Value::Time(TimeMicros::parse(text)?),
             DataType::Uuid => Value::Uuid(parse_uuid_bytes(text)?),
             DataType::Bytes => {
                 let hex = text

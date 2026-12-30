@@ -105,6 +105,7 @@ fn value_heap_bytes(value: &RunValue) -> usize {
                         | Physical::I32(_)
                         | Physical::I64(_)
                         | Physical::I128(_)
+                        | Physical::Interval(_)
                         | Physical::F32(_)
                         | Physical::F64(_) => 0,
                     })

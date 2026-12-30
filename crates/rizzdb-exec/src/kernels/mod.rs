@@ -55,6 +55,7 @@ pub fn cmp_slots(col: &Column, i: usize, j: usize) -> Ordering {
         ColumnVec::Int32(v) => v[i].cmp(&v[j]),
         ColumnVec::Int64(v) => v[i].cmp(&v[j]),
         ColumnVec::Int128(v) => v[i].cmp(&v[j]),
+        ColumnVec::Interval(v) => v[i].cmp(&v[j]),
         ColumnVec::Float32(v) => v[i].cmp(&v[j]),
         ColumnVec::Float64(v) => v[i].cmp(&v[j]),
         ColumnVec::Bool(v) => v[i].cmp(&v[j]),

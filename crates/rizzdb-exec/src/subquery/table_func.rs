@@ -36,9 +36,13 @@ pub(crate) fn table_func(f: &BoundFrom) -> Option<super::Statement> {
     let col_type = columns.first().map_or(DataType::Int64, |c| c.1);
     let ok = match name.as_str() {
         "GENERATE_SERIES" => {
-            (2..=3).contains(&args.len())
-                && (matches!(col_type, DataType::Int32 | DataType::Int64)
-                    || col_type.decimal_scale().is_some())
+            if col_type.is_timestamp_like() {
+                args.len() == 3
+            } else {
+                (2..=3).contains(&args.len())
+                    && (matches!(col_type, DataType::Int32 | DataType::Int64)
+                        || col_type.decimal_scale().is_some())
+            }
         }
         "UNNEST" => args.len() == 1,
         "GENERATE_SUBSCRIPTS" => (2..=3).contains(&args.len()),
@@ -75,7 +79,9 @@ impl TableFunc {
             "UNNEST" => self.run_unnest(&values, env),
             "GENERATE_SUBSCRIPTS" => self.run_generate_subscripts(&values, env),
             "GENERATE_SERIES" => {
-                if let Some(scale) = self.col_type.decimal_scale() {
+                if self.col_type.is_timestamp_like() {
+                    self.run_generate_series_temporal(&values, env)
+                } else if let Some(scale) = self.col_type.decimal_scale() {
                     self.run_generate_series_decimal(&values, scale, env)
                 } else {
                     self.run_generate_series_int(&values, env)
@@ -206,6 +212,59 @@ impl TableFunc {
             env,
             held,
         ))
+    }
+
+    fn run_generate_series_temporal<'a>(
+        &self,
+        values: &[Value],
+        env: Env<'a>,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let col_type = self.col_type;
+        let Some((start, stop, step)) = Value::parse_temporal_series_args(values, col_type)? else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        let step_pos = step.span_micros() > 0;
+        let with_ordinality = self.with_ordinality;
+        let in_bounds = move |cur: rizzdb_core::TimestampMicros| {
+            (step_pos && cur <= stop) || (!step_pos && cur >= stop)
+        };
+        let mut next = Some(start);
+        let mut rows = 0usize;
+        Ok(Box::new(std::iter::from_fn(move || {
+            let mut cur = next?;
+            if !in_bounds(cur) {
+                return None;
+            }
+            if let Err(e) = env.rc.check_cancel() {
+                next = None;
+                return Some(Err(e));
+            }
+            let mut col = Column::with_capacity(col_type, TABLE_FUNC_BATCH);
+            let mut ord = Column::with_capacity(DataType::Int64, TABLE_FUNC_BATCH);
+            while col.len() < TABLE_FUNC_BATCH && in_bounds(cur) {
+                if rows >= SERIES_MAX_ROWS {
+                    next = None;
+                    return Some(Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
+                        message: "generate_series exceeded row limit".into(),
+                    }));
+                }
+                rows += 1;
+                col.push(&Value::from_timestamp_for(col_type, cur));
+                if with_ordinality {
+                    ord.push_i64(rows as i64);
+                }
+                match step.add_to_timestamp(cur) {
+                    Ok(n) => cur = n,
+                    Err(_) => {
+                        next = None;
+                        return Some(Ok(finish_tf_batch(col, ord, with_ordinality)));
+                    }
+                }
+            }
+            next = Some(cur);
+            Some(Ok(finish_tf_batch(col, ord, with_ordinality)))
+        })))
     }
 
     fn run_generate_series_decimal<'a>(

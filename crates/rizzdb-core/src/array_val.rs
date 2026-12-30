@@ -27,7 +27,7 @@ use core::hash::{Hash, Hasher};
 use crate::array::{MAX_ARRAY_DIMS, PgArray, parse_pg_array};
 use crate::error::{Error, Result};
 use crate::semantics::format_pg_array_element;
-use crate::types::{ArrayElemType, DataType, Date, Decimal, TimestampMicros};
+use crate::types::{ArrayElemType, DataType, Date, Decimal, Interval, TimeMicros, TimestampMicros};
 use crate::value::{F32, F64, Json, Value};
 
 const FLAG_HAS_NULLS: u8 = 1;
@@ -665,7 +665,10 @@ impl PartialEq for ArrayVal {
         // canonical byte representations for equal values.
         if matches!(
             self.elem_tag(),
-            ArrayElemType::TAG_DECIMAL | ArrayElemType::TAG_FLOAT32 | ArrayElemType::TAG_FLOAT64
+            ArrayElemType::TAG_DECIMAL
+                | ArrayElemType::TAG_FLOAT32
+                | ArrayElemType::TAG_FLOAT64
+                | ArrayElemType::TAG_INTERVAL
         ) {
             self.cmp(other) == Ordering::Equal
         } else {
@@ -772,6 +775,14 @@ impl Hash for ArrayVal {
                     1u8.hash(state);
                     t.hash(state);
                 }
+                Value::Interval(iv) => {
+                    1u8.hash(state);
+                    iv.hash(state);
+                }
+                Value::Time(t) => {
+                    1u8.hash(state);
+                    t.hash(state);
+                }
                 Value::Bytes(b) => {
                     1u8.hash(state);
                     b.hash(state);
@@ -807,6 +818,8 @@ fn cmp_array_elem(a: &Value, b: &Value) -> Ordering {
         (Value::Date(x), Value::Date(y)) => x.cmp(y),
         (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
         (Value::Timestamptz(x), Value::Timestamptz(y)) => x.cmp(y),
+        (Value::Interval(x), Value::Interval(y)) => x.cmp(y),
+        (Value::Time(x), Value::Time(y)) => x.cmp(y),
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
         _ => unreachable!("ArrayVal::cmp compares arrays of identical elem_tag"),
@@ -850,6 +863,12 @@ fn encode_elem(out: &mut Vec<u8>, elem: ArrayElemType, v: &Value) -> Result<()> 
             out.extend_from_slice(&t.micros().to_le_bytes());
         }
         (ArrayElemType::Timestamptz, Value::Timestamptz(t)) => {
+            out.extend_from_slice(&t.micros().to_le_bytes());
+        }
+        (ArrayElemType::Interval, Value::Interval(iv)) => {
+            out.extend_from_slice(&iv.to_le_bytes());
+        }
+        (ArrayElemType::Time, Value::Time(t)) => {
             out.extend_from_slice(&t.micros().to_le_bytes());
         }
         (ArrayElemType::Bytes, Value::Bytes(b)) => {
@@ -920,6 +939,14 @@ fn decode_elem_unchecked(bytes: &[u8], cursor: &mut usize, elem_tag: u8) -> Valu
         ArrayElemType::TAG_TIMESTAMPTZ => {
             let micros = i64::from_le_bytes(take(cursor, 8).try_into().expect("8B"));
             Value::Timestamptz(TimestampMicros::from_micros_raw(micros))
+        }
+        ArrayElemType::TAG_INTERVAL => {
+            let raw: [u8; 16] = take(cursor, 16).try_into().expect("16B");
+            Value::Interval(Interval::from_le_bytes(raw))
+        }
+        ArrayElemType::TAG_TIME => {
+            let micros = i64::from_le_bytes(take(cursor, 8).try_into().expect("8B"));
+            Value::Time(TimeMicros::from_micros_raw(micros))
         }
         ArrayElemType::TAG_BYTES => {
             let len = u32::from_le_bytes(take(cursor, 4).try_into().expect("4B")) as usize;
@@ -1089,6 +1116,13 @@ fn validate_one_elem(bytes: &[u8], cursor: &mut usize, elem_tag: u8) -> Result<(
             TimestampMicros::from_micros(micros)
                 .map_err(|_| bad("out-of-range timestamp element"))?;
         }
+        ArrayElemType::TAG_INTERVAL => {
+            let _ = take(cursor, 16)?;
+        }
+        ArrayElemType::TAG_TIME => {
+            let micros = i64::from_le_bytes(take(cursor, 8)?.try_into().expect("8B"));
+            TimeMicros::from_micros(micros).map_err(|_| bad("out-of-range time element"))?;
+        }
         ArrayElemType::TAG_BYTES => {
             let len = u32::from_le_bytes(take(cursor, 4)?.try_into().expect("4B")) as usize;
             let _ = take(cursor, len)?;
@@ -1114,6 +1148,7 @@ const TEXT_ESCAPE: u8 = 0xFF;
 const SIGN16: u16 = 1 << 15;
 const SIGN32: u32 = 1 << 31;
 const SIGN64: u64 = 1 << 63;
+const SIGN128: u128 = 1 << 127;
 
 const DEC_NEG_TAG: u8 = 0x40;
 const DEC_ZERO_TAG: u8 = 0x80;
@@ -1340,6 +1375,16 @@ fn encode_key_elem(out: &mut Vec<u8>, v: &Value) {
             let m = t.micros();
             out.extend_from_slice(&(u64::from_ne_bytes(m.to_ne_bytes()) ^ SIGN64).to_be_bytes());
         }
+        Value::Time(t) => {
+            let m = t.micros();
+            out.extend_from_slice(&(u64::from_ne_bytes(m.to_ne_bytes()) ^ SIGN64).to_be_bytes());
+        }
+        Value::Interval(iv) => {
+            let span = iv.span_micros();
+            out.extend_from_slice(
+                &(u128::from_ne_bytes(span.to_ne_bytes()) ^ SIGN128).to_be_bytes(),
+            );
+        }
         Value::Uuid(u) => out.extend_from_slice(u),
         Value::Null | Value::Json(_) | Value::Array(_) => {
             panic!("{v:?} cannot be an ordered array key element (ADR-0104)")
@@ -1431,6 +1476,12 @@ fn decode_key_elem_xor(bytes: &[u8], elem: ArrayElemType, flip: u8) -> Option<(V
             let t = TimestampMicros::from_micros(i64::from_ne_bytes(raw.to_ne_bytes())).ok()?;
             Some((Value::Timestamptz(t), rest))
         }
+        ArrayElemType::Time => {
+            let (head, rest) = bytes.split_first_chunk::<8>()?;
+            let raw = (u64::from_be_bytes(*head) ^ mask64) ^ SIGN64;
+            let t = TimeMicros::from_micros(i64::from_ne_bytes(raw.to_ne_bytes())).ok()?;
+            Some((Value::Time(t), rest))
+        }
         ArrayElemType::Uuid => {
             let (head, rest) = bytes.split_first_chunk::<16>()?;
             let mut u = *head;
@@ -1441,7 +1492,7 @@ fn decode_key_elem_xor(bytes: &[u8], elem: ArrayElemType, flip: u8) -> Option<(V
             }
             Some((Value::Uuid(u), rest))
         }
-        ArrayElemType::Json => None,
+        ArrayElemType::Json | ArrayElemType::Interval => None,
     }
 }
 

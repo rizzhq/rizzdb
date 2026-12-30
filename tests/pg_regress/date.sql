@@ -2,7 +2,6 @@
 -- Covers DATE literals, leap years, comparisons, EXTRACT, DATE_TRUNC, casts, and invalid dates.
 
 -- @skip[non-goal:pg-special-datetime]: PG special date strings (infinity, -infinity, today, yesterday, tomorrow, BC dates, Julian/non-ISO DateStyle)
--- @skip[planned:IS-0023]: INTERVAL arithmetic, generate_series(date, ...), make_date, date_bin
 
 DROP TABLE IF EXISTS pg_date_tbl;
 CREATE TABLE pg_date_tbl (id BIGINT PRIMARY KEY, f1 DATE);
@@ -53,6 +52,20 @@ SELECT id,
 SELECT CAST(DATE '2024-02-29' AS TEXT);
 SELECT CAST('2024-02-29' AS DATE);
 SELECT CAST(DATE '2024-02-29' AS TIMESTAMP);
+
+-- DATE arithmetic and MAKE_DATE
+SELECT DATE '2024-02-28' + 1,
+       1 + DATE '2024-02-28',
+       DATE '2024-03-01' - 1,
+       DATE '2024-03-01' - DATE '2024-02-28',
+       DATE '2024-01-31' + INTERVAL '1 month',
+       DATE '2024-03-01' - INTERVAL '1 day',
+       MAKE_DATE(2024, 2, 29),
+       MAKE_DATE(2026, 12, 30);
+
+-- Invalid MAKE_DATE
+-- @sqlstate
+SELECT MAKE_DATE(2023, 2, 29);
 
 -- Aggregates on DATE
 SELECT COUNT(*), COUNT(f1), MIN(f1), MAX(f1) FROM pg_date_tbl;

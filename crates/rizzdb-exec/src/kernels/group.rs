@@ -207,6 +207,7 @@ pub(super) fn slot_physical(col: &Column, r: usize) -> Option<Physical<'_>> {
         ColumnVec::Int32(v) => Physical::I32(v[r]),
         ColumnVec::Int64(v) => Physical::I64(v[r]),
         ColumnVec::Int128(v) => Physical::I128(v[r]),
+        ColumnVec::Interval(v) => Physical::Interval(v[r]),
         ColumnVec::Float32(v) => Physical::F32(v[r]),
         ColumnVec::Float64(v) => Physical::F64(v[r]),
         ColumnVec::Bool(v) => Physical::Bool(v[r]),
@@ -234,6 +235,7 @@ pub(super) fn value_hash(p: Physical<'_>) -> u64 {
             }
             x.hash(&mut h);
         }
+        Physical::Interval(iv) => iv.hash(&mut h),
         Physical::Bool(b) => return u64::from(b) + 2,
         Physical::F32(x) => x.hash(&mut h),
         Physical::F64(x) => x.hash(&mut h),

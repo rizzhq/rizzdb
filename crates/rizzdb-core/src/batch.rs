@@ -47,6 +47,8 @@ pub enum ColumnVec {
     Int64(Vec<i64>),
     /// `Int128` values (wide `Decimal` units; ADR-0026).
     Int128(Vec<i128>),
+    /// 16-byte calendar + time `Interval` values (`ADR-0127`).
+    Interval(Vec<crate::types::Interval>),
     /// `Float32` values.
     Float32(Vec<F32>),
     /// `Float64` values.
@@ -86,6 +88,8 @@ impl ColumnVec {
             (ColumnVec::Int128(v), Physical::I128(x)) => v.push(x),
             (ColumnVec::Int128(v), Physical::I64(x)) => v.push(i128::from(x)),
             (ColumnVec::Int128(v), Physical::Null) => v.push(0),
+            (ColumnVec::Interval(v), Physical::Interval(x)) => v.push(x),
+            (ColumnVec::Interval(v), Physical::Null) => v.push(crate::types::Interval::ZERO),
             (ColumnVec::Float32(v), Physical::F32(x)) => v.push(x),
             (ColumnVec::Float32(v), Physical::Null) => v.push(F32::new(0.0)),
             (ColumnVec::Float64(v), Physical::F64(x)) => v.push(x),
@@ -311,6 +315,7 @@ fn variant_name(data: &ColumnVec) -> &'static str {
         ColumnVec::Int32(_) => "Int32",
         ColumnVec::Int64(_) => "Int64",
         ColumnVec::Int128(_) => "Int128",
+        ColumnVec::Interval(_) => "Interval",
         ColumnVec::Float32(_) => "Float32",
         ColumnVec::Float64(_) => "Float64",
         ColumnVec::Bool(_) => "Bool",
@@ -330,6 +335,7 @@ fn holds(data: &ColumnVec, p: PhysicalType) -> bool {
             | (ColumnVec::Int32(_), PhysicalType::I32)
             | (ColumnVec::Int64(_), PhysicalType::I64)
             | (ColumnVec::Int128(_), PhysicalType::I128)
+            | (ColumnVec::Interval(_), PhysicalType::Interval)
             | (ColumnVec::Float32(_), PhysicalType::F32)
             | (ColumnVec::Float64(_), PhysicalType::F64)
             | (ColumnVec::Bool(_), PhysicalType::Bool)
@@ -347,6 +353,7 @@ fn data_len(data: &ColumnVec) -> usize {
         ColumnVec::Int32(v) => v.len(),
         ColumnVec::Int64(v) => v.len(),
         ColumnVec::Int128(v) => v.len(),
+        ColumnVec::Interval(v) => v.len(),
         ColumnVec::Float32(v) => v.len(),
         ColumnVec::Float64(v) => v.len(),
         ColumnVec::Bool(v) => v.len(),
@@ -393,6 +400,7 @@ impl Column {
             ColumnVec::Int128(_) => {
                 panic!("Int128 columns have no P0 type; use Column::typed")
             }
+            ColumnVec::Interval(_) => DataType::Interval,
             ColumnVec::Float32(_) => DataType::Float32,
             ColumnVec::Float64(_) => DataType::Float64,
             ColumnVec::Bool(_) => DataType::Bool,
@@ -487,6 +495,7 @@ impl Column {
             PhysicalType::I32 => ColumnVec::Int32(Vec::with_capacity(n)),
             PhysicalType::I64 => ColumnVec::Int64(Vec::with_capacity(n)),
             PhysicalType::I128 => ColumnVec::Int128(Vec::with_capacity(n)),
+            PhysicalType::Interval => ColumnVec::Interval(Vec::with_capacity(n)),
             PhysicalType::F32 => ColumnVec::Float32(Vec::with_capacity(n)),
             PhysicalType::F64 => ColumnVec::Float64(Vec::with_capacity(n)),
             PhysicalType::Bool => ColumnVec::Bool(Vec::with_capacity(n)),
@@ -556,6 +565,7 @@ impl Column {
             ColumnVec::Int32(v) => v.push(0),
             ColumnVec::Int64(v) => v.push(0),
             ColumnVec::Int128(v) => v.push(0),
+            ColumnVec::Interval(v) => v.push(crate::types::Interval::ZERO),
             ColumnVec::Float32(v) => v.push(F32::new(0.0)),
             ColumnVec::Float64(v) => v.push(F64::new(0.0)),
             ColumnVec::Bool(v) => v.push(false),
@@ -714,6 +724,7 @@ impl Column {
             ColumnVec::Int32(v) => v.truncate(n),
             ColumnVec::Int64(v) => v.truncate(n),
             ColumnVec::Int128(v) => v.truncate(n),
+            ColumnVec::Interval(v) => v.truncate(n),
             ColumnVec::Float32(v) => v.truncate(n),
             ColumnVec::Float64(v) => v.truncate(n),
             ColumnVec::Bool(v) => v.truncate(n),
@@ -739,6 +750,7 @@ impl Column {
             ColumnVec::Int32(v) => Value::from_physical(t, Physical::I32(v[i])),
             ColumnVec::Int64(v) => Value::from_physical(t, Physical::I64(v[i])),
             ColumnVec::Int128(v) => Value::from_physical(t, Physical::I128(v[i])),
+            ColumnVec::Interval(v) => Value::from_physical(t, Physical::Interval(v[i])),
             ColumnVec::Float32(v) => Value::from_physical(t, Physical::F32(v[i])),
             ColumnVec::Float64(v) => Value::from_physical(t, Physical::F64(v[i])),
             ColumnVec::Bool(v) => Value::from_physical(t, Physical::Bool(v[i])),
@@ -765,6 +777,7 @@ impl Column {
             (ColumnVec::Int32(v), ColumnVec::Int32(s)) => v.push(s[i]),
             (ColumnVec::Int64(v), ColumnVec::Int64(s)) => v.push(s[i]),
             (ColumnVec::Int128(v), ColumnVec::Int128(s)) => v.push(s[i]),
+            (ColumnVec::Interval(v), ColumnVec::Interval(s)) => v.push(s[i]),
             (ColumnVec::Float32(v), ColumnVec::Float32(s)) => v.push(s[i]),
             (ColumnVec::Float64(v), ColumnVec::Float64(s)) => v.push(s[i]),
             (ColumnVec::Bool(v), ColumnVec::Bool(s)) => v.push(s[i]),
@@ -807,6 +820,7 @@ impl Column {
             (ColumnVec::Int32(v), ColumnVec::Int32(s)) => v[i] = s[j],
             (ColumnVec::Int64(v), ColumnVec::Int64(s)) => v[i] = s[j],
             (ColumnVec::Int128(v), ColumnVec::Int128(s)) => v[i] = s[j],
+            (ColumnVec::Interval(v), ColumnVec::Interval(s)) => v[i] = s[j],
             (ColumnVec::Float32(v), ColumnVec::Float32(s)) => v[i] = s[j],
             (ColumnVec::Float64(v), ColumnVec::Float64(s)) => v[i] = s[j],
             (ColumnVec::Bool(v), ColumnVec::Bool(s)) => v[i] = s[j],
@@ -879,6 +893,10 @@ impl Column {
                 true
             }
             (ColumnVec::Int128(v), ColumnVec::Int128(s)) => {
+                v.extend_from_slice(&s[r.clone()]);
+                true
+            }
+            (ColumnVec::Interval(v), ColumnVec::Interval(s)) => {
                 v.extend_from_slice(&s[r.clone()]);
                 true
             }
@@ -970,7 +988,7 @@ impl Column {
     }
 
     /// A new column with the values at `rows`, in that order (repeats allowed). Typed copy:
-    /// `Int16`/`Int32`/`Int64`/`Int128`/`Float32`/`Float64`/`Bool` copy values, `Text`/`Json`/
+    /// `Int16`/`Int32`/`Int64`/`Int128`/`Interval`/`Float32`/`Float64`/`Bool` copy values, `Text`/`Json`/
     /// `Bytes` clone `Arc`s, `Dict` gathers codes and shares `dict` (the `Arc`), with `extra`/
     /// `extra_codes` cloned. Logically equal to pushing `self.get(r)` for each `r`. Known cost:
     /// O(distinct extras) per gather of a `Dict` column (the extras are cloned whole, also when
@@ -989,6 +1007,7 @@ impl Column {
             ColumnVec::Int32(v) => ColumnVec::Int32(pick(v, rows)),
             ColumnVec::Int64(v) => ColumnVec::Int64(pick(v, rows)),
             ColumnVec::Int128(v) => ColumnVec::Int128(pick(v, rows)),
+            ColumnVec::Interval(v) => ColumnVec::Interval(pick(v, rows)),
             ColumnVec::Float32(v) => ColumnVec::Float32(pick(v, rows)),
             ColumnVec::Float64(v) => ColumnVec::Float64(pick(v, rows)),
             ColumnVec::Bool(v) => ColumnVec::Bool(pick(v, rows)),
@@ -1028,6 +1047,7 @@ impl PartialEq for Column {
             (ColumnVec::Int32(a), ColumnVec::Int32(b)) => valid_eq(a, b, v),
             (ColumnVec::Int64(a), ColumnVec::Int64(b)) => valid_eq(a, b, v),
             (ColumnVec::Int128(a), ColumnVec::Int128(b)) => valid_eq(a, b, v),
+            (ColumnVec::Interval(a), ColumnVec::Interval(b)) => valid_eq(a, b, v),
             (ColumnVec::Float32(a), ColumnVec::Float32(b)) => valid_eq(a, b, v),
             (ColumnVec::Float64(a), ColumnVec::Float64(b)) => valid_eq(a, b, v),
             (ColumnVec::Bool(a), ColumnVec::Bool(b)) => valid_eq(a, b, v),
@@ -1549,6 +1569,13 @@ pub(crate) mod testing {
                 ColumnVec::Int32(v) => v[i] = i32::from(junk),
                 ColumnVec::Int64(v) => v[i] = i64::from(junk),
                 ColumnVec::Int128(v) => v[i] = i128::from(junk),
+                ColumnVec::Interval(v) => {
+                    v[i] = crate::types::Interval::new(
+                        i32::from(junk),
+                        i32::from(junk),
+                        i64::from(junk),
+                    );
+                }
                 ColumnVec::Float32(v) => v[i] = F32::new(f32::from(junk)),
                 ColumnVec::Float64(v) => v[i] = F64::new(f64::from(junk)),
                 ColumnVec::Bool(v) => v[i] = junk % 2 == 1,

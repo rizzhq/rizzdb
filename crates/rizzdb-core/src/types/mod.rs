@@ -15,6 +15,7 @@ mod avg;
 mod coercion;
 mod datatype;
 mod decimal;
+mod interval_time;
 mod pg_wire;
 mod temporal;
 #[cfg(kani)]
@@ -31,6 +32,7 @@ use crate::value::{F32, F64, Json, Value};
 pub use avg::AvgAcc;
 #[cfg(kani)]
 pub(crate) use avg::cmp_i64_f64;
+pub use interval_time::{Interval, IntervalFields, TimeMicros, make_date};
 pub use temporal::{
     canonicalize_uuid, format_pg_f32, format_pg_f64, format_uuid_bytes, i128_to_uuid,
     parse_uuid_bytes, uuid_to_i128,
@@ -111,6 +113,10 @@ pub enum DataType {
     Uuid,
     /// UTC-normalized microseconds since 1970-01-01T00:00:00Z (`TIMESTAMPTZ`, OID 1184).
     Timestamptz,
+    /// Calendar + time duration (`INTERVAL`, OID 1186; `ADR-0127`).
+    Interval,
+    /// Time of day without time zone, `00:00:00`..=`24:00:00` (`TIME`, OID 1083; `ADR-0127`).
+    Time,
     /// PostgreSQL-compatible array (1D or multi-dimensional; dimensions stored in value/wire
     /// representation, matching PostgreSQL's single array type OID per element type).
     Array(ArrayElemType),
@@ -153,6 +159,10 @@ pub enum ArrayElemType {
     Uuid,
     /// `timestamptz[]`
     Timestamptz,
+    /// `interval[]`
+    Interval,
+    /// `time[]`
+    Time,
 }
 
 impl ArrayElemType {
@@ -184,6 +194,10 @@ impl ArrayElemType {
     pub const TAG_BYTES: u8 = 13;
     /// Binary `ArrayVal` element tag for `Uuid`.
     pub const TAG_UUID: u8 = 14;
+    /// Binary `ArrayVal` element tag for `Interval` (`ADR-0127`).
+    pub const TAG_INTERVAL: u8 = 15;
+    /// Binary `ArrayVal` element tag for `Time` (`ADR-0127`).
+    pub const TAG_TIME: u8 = 16;
 
     /// Returns the compact 1-byte element tag stored in [`crate::ArrayVal`] headers (`ADR-0104`).
     #[inline]
@@ -204,6 +218,8 @@ impl ArrayElemType {
             Self::Timestamptz => Self::TAG_TIMESTAMPTZ,
             Self::Bytes => Self::TAG_BYTES,
             Self::Uuid => Self::TAG_UUID,
+            Self::Interval => Self::TAG_INTERVAL,
+            Self::Time => Self::TAG_TIME,
         }
     }
 
@@ -229,6 +245,8 @@ impl ArrayElemType {
             Self::TAG_TIMESTAMPTZ => Self::Timestamptz,
             Self::TAG_BYTES => Self::Bytes,
             Self::TAG_UUID => Self::Uuid,
+            Self::TAG_INTERVAL => Self::Interval,
+            Self::TAG_TIME => Self::Time,
             _ => return None,
         })
     }
@@ -251,6 +269,8 @@ impl ArrayElemType {
             DataType::Bytes => Some(Self::Bytes),
             DataType::Uuid => Some(Self::Uuid),
             DataType::Timestamptz => Some(Self::Timestamptz),
+            DataType::Interval => Some(Self::Interval),
+            DataType::Time => Some(Self::Time),
             DataType::Array(_) => None,
         }
     }
@@ -273,6 +293,8 @@ impl ArrayElemType {
             Self::Bytes => DataType::Bytes,
             Self::Uuid => DataType::Uuid,
             Self::Timestamptz => DataType::Timestamptz,
+            Self::Interval => DataType::Interval,
+            Self::Time => DataType::Time,
         }
     }
 }
@@ -285,10 +307,12 @@ pub enum PhysicalType {
     I16,
     /// `i32`: `Int32`.
     I32,
-    /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp`/`Timestamptz` (microseconds).
+    /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp`/`Timestamptz`/`Time` (microseconds).
     I64,
     /// `i128`: wide `Decimal` (`19 ≤ p ≤ 38` units), `Uuid`.
     I128,
+    /// 16-byte calendar + time [`Interval`] (`ADR-0127`).
+    Interval,
     /// Canonical `f32`.
     F32,
     /// Canonical `f64`.
@@ -332,6 +356,10 @@ pub enum TypeKind {
     Timestamp,
     /// [`DataType::Timestamptz`].
     Timestamptz,
+    /// [`DataType::Interval`].
+    Interval,
+    /// [`DataType::Time`].
+    Time,
     /// [`DataType::Bytes`].
     Bytes,
     /// [`DataType::Uuid`].
@@ -353,6 +381,8 @@ pub enum Physical<'a> {
     I64(i64),
     /// The integer of a [`PhysicalType::I128`] type.
     I128(i128),
+    /// A 16-byte calendar + time interval ([`PhysicalType::Interval`]; `ADR-0127`).
+    Interval(Interval),
     /// A 32-bit float.
     F32(F32),
     /// A 64-bit float.

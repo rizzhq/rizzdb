@@ -80,6 +80,8 @@ pub enum Encoding {
     BlobMixed = 13,
     /// Canonical `f32` bits (`q × u32`).
     Float32 = 14,
+    /// Fixed-width 16-byte calendar + time `Interval` (`micros LE | days LE | months LE`; `ADR-0127`).
+    Interval = 15,
 }
 
 /// Out-of-row `(put_index, BlobKind, BlobRef)` positions extracted from a `BlobMixed` chunk.
@@ -102,6 +104,7 @@ impl Encoding {
             12 => Encoding::Int128,
             13 => Encoding::BlobMixed,
             14 => Encoding::Float32,
+            15 => Encoding::Interval,
             _ => return None,
         })
     }
@@ -111,6 +114,7 @@ impl Encoding {
         match t {
             PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64 => Encoding::For,
             PhysicalType::I128 => Encoding::Int128,
+            PhysicalType::Interval => Encoding::Interval,
             PhysicalType::F32 => Encoding::Float32,
             PhysicalType::F64 => Encoding::Float,
             PhysicalType::Bool => Encoding::Bool,
@@ -128,6 +132,7 @@ impl Encoding {
                 Encoding::For | Encoding::Delta2,
                 PhysicalType::I16 | PhysicalType::I32 | PhysicalType::I64
             ) | (Encoding::Int128, PhysicalType::I128)
+                | (Encoding::Interval, PhysicalType::Interval)
                 | (Encoding::Float32, PhysicalType::F32)
                 | (Encoding::Float | Encoding::FloatXor, PhysicalType::F64)
                 | (Encoding::Bool, PhysicalType::Bool)
@@ -251,6 +256,8 @@ enum Data {
     For(ForHdr),
     /// Byte offset of `q` little-endian `i128`s.
     Int128(usize),
+    /// Byte offset of `q` 16-byte little-endian `Interval`s (`ADR-0127`).
+    Interval(usize),
     /// Byte offset of `q` canonical `u32`s (`f32`).
     Float32(usize),
     /// Byte offset of `q` canonical `u64`s.
@@ -448,6 +455,16 @@ impl ValueChunk {
                     .checked_add(len)
                     .ok_or(ColumnDecodeError::Rule("G7: INT128 length overflow"))?;
                 Data::Int128(start)
+            }
+            Encoding::Interval => {
+                let start = at;
+                let len = q
+                    .checked_mul(16)
+                    .ok_or(ColumnDecodeError::Rule("G7: INTERVAL length overflow"))?;
+                at = at
+                    .checked_add(len)
+                    .ok_or(ColumnDecodeError::Rule("G7: INTERVAL length overflow"))?;
+                Data::Interval(start)
             }
             Encoding::Float32 => {
                 let start = at;
@@ -977,6 +994,24 @@ impl ValueChunk {
                         }
                         if x > imax {
                             imax = x;
+                        }
+                    }
+                    fused.i128_min = Some(imin);
+                    fused.i128_max = Some(imax);
+                }
+                fused.finish(self, fold_zone)?;
+            }
+            Data::Interval(at) => {
+                if self.q > 0 {
+                    let mut imin = i128::MAX;
+                    let mut imax = i128::MIN;
+                    for word in b[*at..*at + 16 * self.q].as_chunks::<16>().0 {
+                        let span = rizzdb_core::Interval::from_le_bytes(*word).span_micros();
+                        if span < imin {
+                            imin = span;
+                        }
+                        if span > imax {
+                            imax = span;
                         }
                     }
                     fused.i128_min = Some(imin);
@@ -1868,6 +1903,7 @@ impl ValueChunk {
             Data::BlobMixed { blob_rank, .. } => blob_rank.len() * 4,
             Data::For(_)
             | Data::Int128(_)
+            | Data::Interval(_)
             | Data::Float32(_)
             | Data::Float(_)
             | Data::Bool(_)
@@ -2138,6 +2174,12 @@ impl ValueChunk {
                 Value::try_from_physical(t, Physical::I128(x))
                     .ok_or_else(|| format!("G12: {x} is not a value of {t:?}").into())
             }
+            Data::Interval(at) => {
+                let iv = rizzdb_core::Interval::from_le_bytes(
+                    b[at + 16 * j..at + 16 * j + 16].try_into().expect("16"),
+                );
+                Ok(Value::Interval(iv))
+            }
             Data::Float32(at) => {
                 let bits = u32::from_le_bytes(b[at + 4 * j..at + 4 * j + 4].try_into().expect("4"));
                 let x = F32::new(f32::from_bits(bits));
@@ -2339,6 +2381,17 @@ impl ValueChunk {
                     f.i128_max = Some(f.i128_max.map_or(x, |m| m.max(x)));
                 }
                 v.push(x);
+            }
+            (Data::Interval(at), ColumnVec::Interval(v)) => {
+                let iv = rizzdb_core::Interval::from_le_bytes(
+                    b[at + 16 * j..at + 16 * j + 16].try_into().expect("16"),
+                );
+                if let Some(f) = fused {
+                    let span = iv.span_micros();
+                    f.i128_min = Some(f.i128_min.map_or(span, |m| m.min(span)));
+                    f.i128_max = Some(f.i128_max.map_or(span, |m| m.max(span)));
+                }
+                v.push(iv);
             }
             (Data::Float32(at), ColumnVec::Float32(v)) => {
                 let bits = u32::from_le_bytes(b[at + 4 * j..at + 4 * j + 4].try_into().expect("4"));

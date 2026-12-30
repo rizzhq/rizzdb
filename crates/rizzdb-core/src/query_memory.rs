@@ -156,6 +156,7 @@ pub fn columns_bytes(cols: &[Column], rows: usize) -> usize {
             ColumnVec::Int64(_) => (core::mem::size_of::<i64>(), 0),
             ColumnVec::Float64(_) => (core::mem::size_of::<crate::F64>(), 0),
             ColumnVec::Int128(_) => (core::mem::size_of::<i128>(), 0),
+            ColumnVec::Interval(_) => (core::mem::size_of::<crate::Interval>(), 0),
             ColumnVec::Text(v) => (
                 0,
                 v.iter()

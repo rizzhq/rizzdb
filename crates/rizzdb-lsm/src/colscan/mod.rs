@@ -356,6 +356,7 @@ fn appended_bytes(columns: &[Column], from: usize) -> usize {
             | ColumnVec::Int32(_)
             | ColumnVec::Int64(_)
             | ColumnVec::Int128(_)
+            | ColumnVec::Interval(_)
             | ColumnVec::Float32(_)
             | ColumnVec::Float64(_)
             | ColumnVec::Bool(_)

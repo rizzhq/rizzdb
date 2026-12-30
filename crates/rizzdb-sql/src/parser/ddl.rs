@@ -1012,6 +1012,38 @@ impl<'a> Parser<'a> {
             let _ = self.parse_optional_type_len("timestamp")?;
             return Ok((DataType::Timestamptz, None));
         }
+        if name.eq_ignore_ascii_case("TIME") {
+            let _ = self.parse_optional_type_len("time")?;
+            if self.eat_kw("WITH") {
+                self.expect_kw("TIME")?;
+                self.expect_kw("ZONE")?;
+                return Err(Error::Unsupported {
+                    message: "TIME WITH TIME ZONE (timetz) is not supported; use TIME WITHOUT TIME ZONE or TIMESTAMPTZ".to_owned(),
+                });
+            }
+            if self.eat_kw("WITHOUT") {
+                self.expect_kw("TIME")?;
+                self.expect_kw("ZONE")?;
+            }
+            return Ok((DataType::Time, None));
+        }
+        if name.eq_ignore_ascii_case("TIMETZ") {
+            let _ = self.parse_optional_type_len("time")?;
+            return Err(Error::Unsupported {
+                message: "TIME WITH TIME ZONE (timetz) is not supported; use TIME WITHOUT TIME ZONE or TIMESTAMPTZ".to_owned(),
+            });
+        }
+        if name.eq_ignore_ascii_case("INTERVAL") {
+            if self.peek() == Some(&Token::LParen) {
+                let _ = self.parse_optional_type_len("interval")?;
+            } else {
+                let _ = self.parse_optional_interval_fields()?;
+                if self.peek() == Some(&Token::LParen) {
+                    let _ = self.parse_optional_type_len("interval")?;
+                }
+            }
+            return Ok((DataType::Interval, None));
+        }
         if let Some(dt) = DataType::from_sql_name(&name) {
             return Ok((dt, None));
         }
@@ -1056,6 +1088,62 @@ impl<'a> Parser<'a> {
         Err(self.err(format!("unknown data type {name:?}")))
     }
 
+    /// Parses an optional PostgreSQL `INTERVAL` field qualifier (`YEAR`, `YEAR TO MONTH`,
+    /// `DAY TO SECOND`, etc.), returning `None` if no qualifier keyword is present.
+    pub(super) fn parse_optional_interval_fields(
+        &mut self,
+    ) -> Result<Option<rizzdb_core::IntervalFields>> {
+        use rizzdb_core::IntervalFields;
+        if self.eat_kw("YEAR") {
+            if self.eat_kw("TO") {
+                self.expect_kw("MONTH")?;
+                return Ok(Some(IntervalFields::YearToMonth));
+            }
+            return Ok(Some(IntervalFields::Year));
+        }
+        if self.eat_kw("MONTH") {
+            return Ok(Some(IntervalFields::Month));
+        }
+        if self.eat_kw("DAY") {
+            if self.eat_kw("TO") {
+                if self.eat_kw("HOUR") {
+                    return Ok(Some(IntervalFields::DayToHour));
+                }
+                if self.eat_kw("MINUTE") {
+                    return Ok(Some(IntervalFields::DayToMinute));
+                }
+                if self.eat_kw("SECOND") {
+                    return Ok(Some(IntervalFields::DayToSecond));
+                }
+                return Err(self.err("expected HOUR, MINUTE, or SECOND after DAY TO"));
+            }
+            return Ok(Some(IntervalFields::Day));
+        }
+        if self.eat_kw("HOUR") {
+            if self.eat_kw("TO") {
+                if self.eat_kw("MINUTE") {
+                    return Ok(Some(IntervalFields::HourToMinute));
+                }
+                if self.eat_kw("SECOND") {
+                    return Ok(Some(IntervalFields::HourToSecond));
+                }
+                return Err(self.err("expected MINUTE or SECOND after HOUR TO"));
+            }
+            return Ok(Some(IntervalFields::Hour));
+        }
+        if self.eat_kw("MINUTE") {
+            if self.eat_kw("TO") {
+                self.expect_kw("SECOND")?;
+                return Ok(Some(IntervalFields::MinuteToSecond));
+            }
+            return Ok(Some(IntervalFields::Minute));
+        }
+        if self.eat_kw("SECOND") {
+            return Ok(Some(IntervalFields::Second));
+        }
+        Ok(None)
+    }
+
     pub(super) fn parse_optional_type_len(&mut self, type_label: &str) -> Result<Option<u32>> {
         if !self.consume_if(&Token::LParen) {
             return Ok(None);
@@ -1071,11 +1159,12 @@ impl<'a> Parser<'a> {
             }
         };
         self.expect(&Token::RParen)?;
-        if type_label == "timestamp" {
+        if matches!(type_label, "timestamp" | "time" | "interval") {
             if neg || mag > 6 {
                 return Err(Error::InvalidParameterValue {
                     message: format!(
-                        "TIMESTAMP({}{mag}): precision must be 0..=6",
+                        "{}({}{mag}): precision must be 0..=6",
+                        type_label.to_ascii_uppercase(),
                         if neg { "-" } else { "" }
                     ),
                 });

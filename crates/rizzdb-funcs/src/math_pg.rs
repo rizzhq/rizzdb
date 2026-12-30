@@ -204,6 +204,126 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 };
                 source.eval_extract(&field_str)
             }
+            "DATE_BIN" => {
+                if args.len() != 3 {
+                    return Err(invalid("DATE_BIN requires exactly 3 arguments"));
+                }
+                let stride_val = eval(&args[0])?;
+                let source_val = eval(&args[1])?;
+                let origin_val = eval(&args[2])?;
+                Value::eval_date_bin(&stride_val, &source_val, &origin_val)
+            }
+            "MAKE_DATE" => {
+                if args.len() != 3 {
+                    return Err(invalid("MAKE_DATE requires exactly 3 arguments"));
+                }
+                let (yv, mv, dv) = (eval(&args[0])?, eval(&args[1])?, eval(&args[2])?);
+                if yv == Value::Null || mv == Value::Null || dv == Value::Null {
+                    return Ok(Value::Null);
+                }
+                let as_i32 = |v: &Value, label: &str| -> Result<i32> {
+                    let n = v.as_i64().ok_or_else(|| {
+                        invalid(format!(
+                            "MAKE_DATE {label} must be integer, found {:?}",
+                            value_data_type(v)
+                        ))
+                    })?;
+                    i32::try_from(n).map_err(|_| Error::InvalidParameterValue {
+                        message: format!("MAKE_DATE {label} out of range: {n}"),
+                    })
+                };
+                Value::eval_make_date(
+                    as_i32(&yv, "year")?,
+                    as_i32(&mv, "month")?,
+                    as_i32(&dv, "day")?,
+                )
+            }
+            "MAKE_TIME" => {
+                if args.len() != 3 {
+                    return Err(invalid("MAKE_TIME requires exactly 3 arguments"));
+                }
+                let (hv, mv, sv) = (eval(&args[0])?, eval(&args[1])?, eval(&args[2])?);
+                if hv == Value::Null || mv == Value::Null || sv == Value::Null {
+                    return Ok(Value::Null);
+                }
+                let as_i32 = |v: &Value, label: &str| -> Result<i32> {
+                    let n = v.as_i64().ok_or_else(|| {
+                        invalid(format!(
+                            "MAKE_TIME {label} must be integer, found {:?}",
+                            value_data_type(v)
+                        ))
+                    })?;
+                    i32::try_from(n).map_err(|_| Error::InvalidParameterValue {
+                        message: format!("MAKE_TIME {label} out of range: {n}"),
+                    })
+                };
+                let sec = eval_math_f64(sv)?.expect("non-null checked");
+                let t = rizzdb_core::TimeMicros::from_hms_f64(
+                    as_i32(&hv, "hour")?,
+                    as_i32(&mv, "min")?,
+                    sec,
+                )?;
+                Ok(Value::Time(t))
+            }
+            "MAKE_INTERVAL" => {
+                if args.len() > 7 {
+                    return Err(invalid("MAKE_INTERVAL accepts at most 7 arguments"));
+                }
+                let mut ints = [0i32; 6];
+                for (idx, a) in args.iter().take(6).enumerate() {
+                    let v = eval(a)?;
+                    if v == Value::Null {
+                        return Ok(Value::Null);
+                    }
+                    let n = v.as_i64().ok_or_else(|| {
+                        invalid(format!(
+                            "MAKE_INTERVAL argument {} must be integer, found {:?}",
+                            idx + 1,
+                            value_data_type(&v)
+                        ))
+                    })?;
+                    ints[idx] = i32::try_from(n).map_err(|_| Error::InvalidParameterValue {
+                        message: format!("MAKE_INTERVAL argument out of range: {n}"),
+                    })?;
+                }
+                let secs = if let Some(a) = args.get(6) {
+                    let Some(f) = eval_math_f64(eval(a)?)? else {
+                        return Ok(Value::Null);
+                    };
+                    f
+                } else {
+                    0.0
+                };
+                let iv = rizzdb_core::Interval::make(
+                    ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], secs,
+                )?;
+                Ok(Value::Interval(iv))
+            }
+            "JUSTIFY_DAYS" | "JUSTIFY_HOURS" | "JUSTIFY_INTERVAL" => {
+                if args.len() != 1 {
+                    return Err(invalid(format!("{name} requires exactly 1 argument")));
+                }
+                let v = eval(&args[0])?;
+                if v == Value::Null {
+                    return Ok(Value::Null);
+                }
+                let iv = match v {
+                    Value::Interval(iv) => iv,
+                    Value::Text(s) => rizzdb_core::Interval::parse(&s)?,
+                    other => {
+                        return Err(invalid(format!(
+                            "{name} requires Interval argument, found {:?}",
+                            value_data_type(&other)
+                        )));
+                    }
+                };
+                let out = match name {
+                    "JUSTIFY_DAYS" => iv.justify_days()?,
+                    "JUSTIFY_HOURS" => iv.justify_hours()?,
+                    _ => iv.justify_interval()?,
+                };
+                Ok(Value::Interval(out))
+            }
             "VERSION" => {
                 if !args.is_empty() {
                     return Err(invalid("VERSION takes no arguments"));

@@ -615,6 +615,7 @@ fn orderable_column(kind: usize, seeds: &[Option<u8>]) -> Column {
                 ColumnVec::Int32(v) => v[i] = 42,
                 ColumnVec::Int64(v) => v[i] = 42,
                 ColumnVec::Int128(v) => v[i] = 42,
+                ColumnVec::Interval(v) => v[i] = rizzdb_core::Interval::new(1, 2, 3),
                 ColumnVec::Float32(v) => v[i] = rizzdb_core::F32::new(f32::NAN),
                 ColumnVec::Float64(v) => v[i] = rizzdb_core::F64::new(f64::NAN),
                 ColumnVec::Bool(v) => v[i] = true,

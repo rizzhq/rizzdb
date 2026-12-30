@@ -152,10 +152,21 @@ pub enum AvgAcc {
         /// Non-null value count.
         count: u64,
     },
+    /// Calendar + time [`super::Interval`] sum and count (finishes as `Interval`; `ADR-0127`).
+    Interval {
+        /// Running months total.
+        months: i64,
+        /// Running days total.
+        days: i64,
+        /// Running microseconds total.
+        micros: i128,
+        /// Non-null value count.
+        count: u64,
+    },
 }
 
 impl AvgAcc {
-    /// Accumulates a non-null numeric [`Value`] into this `AVG` accumulator.
+    /// Accumulates a non-null numeric or interval [`Value`] into this `AVG` accumulator.
     ///
     /// # Errors
     ///
@@ -186,6 +197,36 @@ impl AvgAcc {
                     sum: v.as_f64().expect("float"),
                     count: 1,
                 };
+                Ok(())
+            }
+            (Self::Empty, Value::Interval(iv)) => {
+                *self = Self::Interval {
+                    months: i64::from(iv.months()),
+                    days: i64::from(iv.days()),
+                    micros: i128::from(iv.micros()),
+                    count: 1,
+                };
+                Ok(())
+            }
+            (
+                Self::Interval {
+                    months,
+                    days,
+                    micros,
+                    count,
+                },
+                Value::Interval(iv),
+            ) => {
+                *months = months
+                    .checked_add(i64::from(iv.months()))
+                    .ok_or(Error::NumericOverflow)?;
+                *days = days
+                    .checked_add(i64::from(iv.days()))
+                    .ok_or(Error::NumericOverflow)?;
+                *micros = micros
+                    .checked_add(i128::from(iv.micros()))
+                    .ok_or(Error::NumericOverflow)?;
+                *count += 1;
                 Ok(())
             }
             (Self::Int { sum, count }, v) if v.as_i64().is_some() => {
@@ -357,7 +398,8 @@ impl AvgAcc {
                 Self::Empty => unreachable!("push transitioned Empty"),
                 Self::Int { count, .. }
                 | Self::Decimal { count, .. }
-                | Self::Float { count, .. } => {
+                | Self::Float { count, .. }
+                | Self::Interval { count, .. } => {
                     *count = count.checked_add(extra).ok_or(Error::NumericOverflow)?;
                 }
             }
@@ -368,7 +410,7 @@ impl AvgAcc {
     /// Finalizes the accumulated `AVG` into a [`Value`] (`Value::Null` if empty), a decimal
     /// average at the scale `AVG` of `input` states ([`DataType::avg_type`]); without the input
     /// type, as for a `Decimal(38, s)` input.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn finish(self, input: Option<DataType>) -> Result<Value> {
         match self {
             Self::Empty => Ok(Value::Null),
@@ -387,6 +429,64 @@ impl AvgAcc {
                 Decimal::div_i192_by_u64(lo, hi, scale, count, out).map(Value::Decimal)
             }
             Self::Float { sum, count } => Ok(Value::float(sum / count as f64)),
+            Self::Interval {
+                months,
+                days,
+                micros,
+                count,
+            } => {
+                let factor = count as f64;
+                let ts_round =
+                    |x: f64| crate::f64_math::round_ties_even(x * 1_000_000.0) / 1_000_000.0;
+                let m_q = months as f64 / factor;
+                let m_res = i32::try_from(crate::f64_math::trunc(m_q) as i64).map_err(|_| {
+                    Error::DatetimeFieldOverflow {
+                        message: "interval out of range".to_owned(),
+                    }
+                })?;
+                let d_q = days as f64 / factor;
+                let mut d_res =
+                    i32::try_from(crate::f64_math::trunc(d_q) as i64).map_err(|_| {
+                        Error::DatetimeFieldOverflow {
+                            message: "interval out of range".to_owned(),
+                        }
+                    })?;
+                let month_rem_days = ts_round((m_q - f64::from(m_res)) * 30.0);
+                let month_rem_whole = crate::f64_math::trunc(month_rem_days);
+                let mut sec_rem = ts_round(
+                    ((d_q - f64::from(d_res)) + (month_rem_days - month_rem_whole)) * 86_400.0,
+                );
+                let sec_abs = f64::from_bits(sec_rem.to_bits() & !(1u64 << 63));
+                if sec_abs >= 86_400.0 {
+                    let extra_days = crate::f64_math::trunc(sec_rem / 86_400.0);
+                    let extra_i32 = i32::try_from(extra_days as i64).map_err(|_| {
+                        Error::DatetimeFieldOverflow {
+                            message: "interval out of range".to_owned(),
+                        }
+                    })?;
+                    d_res = d_res.checked_add(extra_i32).ok_or_else(|| {
+                        Error::DatetimeFieldOverflow {
+                            message: "interval out of range".to_owned(),
+                        }
+                    })?;
+                    sec_rem -= extra_days * 86_400.0;
+                }
+                let month_rem_i32 = i32::try_from(month_rem_whole as i64).map_err(|_| {
+                    Error::DatetimeFieldOverflow {
+                        message: "interval out of range".to_owned(),
+                    }
+                })?;
+                d_res = d_res.checked_add(month_rem_i32).ok_or_else(|| {
+                    Error::DatetimeFieldOverflow {
+                        message: "interval out of range".to_owned(),
+                    }
+                })?;
+                let us_d = crate::f64_math::round_ties_even(
+                    micros as f64 / factor + sec_rem * 1_000_000.0,
+                );
+                let us_res = us_d as i64;
+                Ok(Value::Interval(super::Interval::new(m_res, d_res, us_res)))
+            }
         }
     }
 }

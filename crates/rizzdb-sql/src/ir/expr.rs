@@ -798,12 +798,17 @@ impl TypedExpr {
             }
             "DATE_TRUNC" => match args.get(1).and_then(Self::describe_data_type) {
                 Some(DataType::Timestamptz) => ExprType::Known(DataType::Timestamptz),
-                _ => {
-                    DataType::from_sql_name("TIMESTAMP").map_or(ExprType::Unknown, ExprType::Known)
-                }
+                Some(DataType::Interval) => ExprType::Known(DataType::Interval),
+                _ => ExprType::Known(DataType::timestamp_type()),
             },
-            "CURRENT_DATE" => {
-                DataType::from_sql_name("DATE").map_or(ExprType::Unknown, ExprType::Known)
+            "DATE_BIN" => match args.get(1).and_then(Self::describe_data_type) {
+                Some(DataType::Timestamptz) => ExprType::Known(DataType::Timestamptz),
+                _ => ExprType::Known(DataType::timestamp_type()),
+            },
+            "MAKE_DATE" | "CURRENT_DATE" => ExprType::Known(DataType::date_type()),
+            "MAKE_TIME" => ExprType::Known(DataType::Time),
+            "MAKE_INTERVAL" | "JUSTIFY_DAYS" | "JUSTIFY_HOURS" | "JUSTIFY_INTERVAL" => {
+                ExprType::Known(DataType::Interval)
             }
             "COALESCE" | "MOD" | "GREATEST" | "LEAST" => {
                 ExprType::fold_common(args.iter().map(Self::expr_type))

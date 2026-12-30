@@ -159,6 +159,9 @@ impl DeltaRoot {
             #[allow(clippy::cast_possible_wrap)]
             PhysicalType::I64 => Value::from_physical(t, Physical::I64(raw as i64)),
             PhysicalType::I128 => Value::from_physical(t, Physical::I128(self.i128_value(raw))),
+            PhysicalType::Interval => Value::Interval(rizzdb_core::Interval::from_le_bytes(
+                self.i128_value(raw).to_le_bytes(),
+            )),
             #[allow(clippy::cast_possible_truncation)]
             PhysicalType::F32 => Value::Float32(rizzdb_core::F32::new(f32::from_bits(raw as u32))),
             PhysicalType::F64 => Value::Float64(float_of(raw)),

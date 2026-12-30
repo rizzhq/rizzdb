@@ -142,6 +142,23 @@ impl FusedCheck {
                 self.i128_max
                     .map(|x| Value::from_physical(t, Physical::I128(x))),
             ),
+            Data::Interval(_) => {
+                if let Some(z) = zone {
+                    let want = Zone {
+                        nulls: self.nulls,
+                        min: self.i128_min.map(crate::colblock::ZoneValue::Int128),
+                        max: self.i128_max.map(crate::colblock::ZoneValue::Int128),
+                        rounded: false,
+                    };
+                    if &want != z {
+                        return Err(ColumnDecodeError::ZoneMismatch {
+                            what: "zone does not match",
+                            data_type: t,
+                        });
+                    }
+                }
+                return Ok(());
+            }
             Data::Float32(_) => (
                 self.fmin.map(|f| Value::float32(f.get() as f32)),
                 self.fmax.map(|f| Value::float32(f.get() as f32)),

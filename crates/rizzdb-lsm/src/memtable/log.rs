@@ -535,6 +535,10 @@ impl DeltaWriter {
                 self.value_bytes += 16;
                 Some(self.i128s.push(x) as u64)
             }
+            (PhysicalType::Interval, Physical::Interval(iv)) => {
+                self.value_bytes += 16;
+                Some(self.i128s.push(i128::from_le_bytes(iv.to_le_bytes())) as u64)
+            }
             (PhysicalType::F32, Physical::F32(x)) => Some(u64::from(x.get().to_bits())),
             (PhysicalType::F64, Physical::F64(x)) => Some(x.get().to_bits()),
             (PhysicalType::Bool, Physical::Bool(x)) => Some(u64::from(x)),

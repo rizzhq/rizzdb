@@ -644,7 +644,7 @@ fn encoded_component_len(t: DataType, v: &Value) -> usize {
         Physical::I16(_) => 2,
         Physical::I32(_) | Physical::F32(_) => 4,
         Physical::I64(_) | Physical::F64(_) => 8,
-        Physical::I128(_) => 16,
+        Physical::I128(_) | Physical::Interval(_) => 16,
         Physical::Bool(_) => 1,
         Physical::Text(s) => {
             let bytes = s.as_bytes();
@@ -747,6 +747,7 @@ fn push_component(out: &mut KeyBuf, t: DataType, v: &Value) {
         Physical::Bool(b) => out.push(u8::from(b)),
         Physical::Text(s) => push_text_bytes(out, s.as_bytes()),
         Physical::Null
+        | Physical::Interval(_)
         | Physical::F32(_)
         | Physical::F64(_)
         | Physical::Json(_)
@@ -781,6 +782,10 @@ fn push_index_tuple(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) -> 
         match v.physical_for(c.data_type) {
             Physical::F32(f) => out.extend_from_slice(&float32_bits(f.get()).to_be_bytes()),
             Physical::F64(f) => out.extend_from_slice(&float_bits(f.get()).to_be_bytes()),
+            Physical::Interval(iv) => {
+                let raw = u128::from_ne_bytes(iv.span_micros().to_ne_bytes()) ^ SIGN128;
+                out.extend_from_slice(&raw.to_be_bytes());
+            }
             Physical::Array(arr) => {
                 let mut tmp = Vec::with_capacity(arr.byte_len().saturating_add(16));
                 crate::array_val::encode_array_key(&mut tmp, arr);
@@ -938,7 +943,8 @@ fn decode_component_xor(bytes: &[u8], t: DataType, flip: u8) -> Option<(Value, &
             let s = core::str::from_utf8(&text).ok()?;
             Some((Value::text(s), &bytes[i + 2..]))
         }
-        PhysicalType::F32
+        PhysicalType::Interval
+        | PhysicalType::F32
         | PhysicalType::F64
         | PhysicalType::Json
         | PhysicalType::Bytes

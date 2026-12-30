@@ -291,6 +291,10 @@ def norm_val(v: Any) -> Any:
         return ("TS", v.isoformat(sep=" ", timespec="microseconds"))
     if isinstance(v, datetime.date):
         return ("DATE", v.isoformat())
+    if isinstance(v, datetime.time):
+        return ("TIME", v.isoformat(timespec="microseconds"))
+    if isinstance(v, datetime.timedelta):
+        return ("INTERVAL", v.days, v.seconds, v.microseconds)
     if isinstance(v, list):
         return ("LIST", tuple(norm_val(x) for x in v))
     if isinstance(v, dict):

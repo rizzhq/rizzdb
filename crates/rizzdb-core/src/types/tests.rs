@@ -1385,3 +1385,80 @@ fn decimal_f64_exact_set_eq_transitivity_and_hash_consistency() {
         assert_ne!(w[0].sql_order_cmp(&w[1]), Ordering::Greater);
     }
 }
+
+#[test]
+fn interval_and_time_parse_format_wire_and_arithmetic() {
+    use crate::{ArrayElemType, ArrayVal, Interval, IntervalFields, TimeMicros};
+
+    // TimeMicros parsing, boundaries (including 24:00:00), formatting, binary wire roundtrip.
+    let t0 = TimeMicros::parse("00:00:00").unwrap();
+    let t1 = TimeMicros::parse("15:36:39.123456").unwrap();
+    let t24 = TimeMicros::parse("24:00:00").unwrap();
+    assert_eq!(t0.format_pg(), "00:00:00");
+    assert_eq!(t1.format_pg(), "15:36:39.123456");
+    assert_eq!(t24.format_pg(), "24:00:00");
+    assert!(TimeMicros::parse("24:00:00.000001").is_err());
+    assert!(TimeMicros::parse("25:00:00").is_err());
+    let mut buf = Vec::new();
+    Value::Time(t1).write_pg_binary(&mut buf);
+    assert_eq!(
+        DataType::Time.decode_pg_binary(&buf).unwrap(),
+        Value::Time(t1)
+    );
+
+    // Interval parsing (PG verbose, SQL standard, ISO-8601), PG INTSTYLE_POSTGRES formatting.
+    let iv = Interval::parse("1 year 2 mons 3 days 04:05:06.5").unwrap();
+    assert_eq!(iv.format_pg(), "1 year 2 mons 3 days 04:05:06.5");
+    let iv_neg1 = Interval::parse("-1 year -1 mon -1 day -01:02:03").unwrap();
+    assert_eq!(iv_neg1.format_pg(), "-1 years -1 mons -1 days -01:02:03");
+    let iv_mixed = Interval::parse("-1 day 02:00:00").unwrap();
+    assert_eq!(iv_mixed.format_pg(), "-1 days +02:00:00");
+    assert_eq!(
+        Interval::parse("P1Y2M3DT4H5M6.5S").unwrap().format_pg(),
+        "1 year 2 mons 3 days 04:05:06.5"
+    );
+    assert_eq!(
+        Interval::parse_with_fields("5", Some(IntervalFields::Day)).unwrap(),
+        Interval::new(0, 5, 0)
+    );
+    assert_eq!(
+        Interval::parse_with_fields("1-2", Some(IntervalFields::YearToMonth)).unwrap(),
+        Interval::new(14, 0, 0)
+    );
+
+    // Binary wire roundtrip (micros BE i64, days BE i32, months BE i32).
+    buf.clear();
+    Value::Interval(iv).write_pg_binary(&mut buf);
+    assert_eq!(buf.len(), 16);
+    assert_eq!(
+        DataType::Interval.decode_pg_binary(&buf).unwrap(),
+        Value::Interval(iv)
+    );
+
+    // Non-injective equality and hashing: 1 month == 30 days == 720 hours.
+    let mon = Interval::new(1, 0, 0);
+    let d30 = Interval::new(0, 30, 0);
+    let h720 = Interval::new(0, 0, 720 * 3_600_000_000);
+    assert_eq!(mon, d30);
+    assert_eq!(d30, h720);
+    assert!(!mon.exact_eq(d30));
+    let a1 = ArrayVal::from_1d(ArrayElemType::Interval, &[Value::Interval(mon)]).unwrap();
+    let a2 = ArrayVal::from_1d(ArrayElemType::Interval, &[Value::Interval(d30)]).unwrap();
+    assert_eq!(a1, a2);
+
+    // Calendar clamping and date_bin pre-origin flooring.
+    let jan31 = TimestampMicros::parse("2024-01-31 12:00:00").unwrap();
+    assert_eq!(
+        mon.add_to_timestamp(jan31).unwrap(),
+        TimestampMicros::parse("2024-02-29 12:00:00").unwrap()
+    );
+    let stride = Interval::parse("15 minutes").unwrap();
+    let origin = TimestampMicros::parse("2026-06-15 00:00:00").unwrap();
+    let before = TimestampMicros::parse("2026-06-14 23:55:00").unwrap();
+    assert_eq!(
+        Interval::date_bin(stride, before, origin).unwrap(),
+        TimestampMicros::parse("2026-06-14 23:45:00").unwrap()
+    );
+    assert!(Interval::date_bin(mon, before, origin).is_err());
+    assert!(Interval::date_bin(Interval::ZERO, before, origin).is_err());
+}

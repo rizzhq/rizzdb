@@ -357,6 +357,7 @@ fn absent_sentinel(ty: DataType) -> Value {
             .unwrap_or_else(|| Value::from_physical(ty, Physical::I64(0))),
         PhysicalType::I128 => Value::try_from_physical(ty, Physical::I128(-999_999))
             .unwrap_or_else(|| Value::from_physical(ty, Physical::I128(0))),
+        PhysicalType::Interval => Value::Interval(rizzdb_core::Interval::new(-999_999, 0, 0)),
         PhysicalType::F32 => Value::float32(-9.876_543e20),
         PhysicalType::F64 => Value::float(-9.876_543_21e30),
         PhysicalType::Bool | PhysicalType::Json => Value::Null,

@@ -474,6 +474,37 @@ fn eval_generate_series_vec(
             message: "GENERATE_SERIES requires 2 or 3 arguments".into(),
         });
     }
+    if col_type.is_timestamp_like() {
+        let Some((start, stop, step)) = Value::parse_temporal_series_args(values, col_type)? else {
+            return Ok(Vec::new());
+        };
+        let step_pos = step.span_micros() > 0;
+        let mut out = Vec::new();
+        let mut cur = start;
+        loop {
+            if (step_pos && cur > stop) || (!step_pos && cur < stop) {
+                break;
+            }
+            if out.len() >= SERIES_MAX_ROWS {
+                return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
+                    message: "generate_series exceeded row limit".into(),
+                });
+            }
+            if (out.len() & 255) == 0 {
+                env.rc.check_cancel()?;
+            }
+            if env.rc.metered() {
+                held.grow(24)?;
+            }
+            out.push(Value::from_timestamp_for(col_type, cur));
+            match step.add_to_timestamp(cur) {
+                Ok(n) => cur = n,
+                Err(_) => break,
+            }
+        }
+        return Ok(out);
+    }
     if let Some(scale) = col_type.decimal_scale() {
         let step_val = values.get(2).cloned().unwrap_or(Value::Int64(1));
         let (Some(start), Some(stop), Some(step)) = (

@@ -54,6 +54,8 @@ fn datatype_sql_type(dt: DataType) -> &'static str {
         DataType::Bytes => "BYTEA",
         DataType::Uuid => "UUID",
         DataType::Timestamptz => "TIMESTAMPTZ",
+        DataType::Interval => "INTERVAL",
+        DataType::Time => "TIME",
         DataType::Array(elem) => match elem {
             ArrayElemType::Int16 => "SMALLINT[]",
             ArrayElemType::Int32 => "INT[]",
@@ -69,6 +71,8 @@ fn datatype_sql_type(dt: DataType) -> &'static str {
             ArrayElemType::Bytes => "BYTEA[]",
             ArrayElemType::Uuid => "UUID[]",
             ArrayElemType::Timestamptz => "TIMESTAMPTZ[]",
+            ArrayElemType::Interval => "INTERVAL[]",
+            ArrayElemType::Time => "TIME[]",
         },
     }
 }
@@ -117,6 +121,15 @@ fn datatype_sample_value(dt: DataType, i: usize) -> Value {
         DataType::Timestamptz => Value::Timestamptz(
             TimestampMicros::from_micros(1_700_000_000_000_000 + i as i64 * 500).unwrap(),
         ),
+        DataType::Interval => Value::Interval(rizzdb_core::Interval::new(
+            (i % 24) as i32,
+            (i % 30) as i32,
+            (i as i64) * 1_000_000,
+        )),
+        DataType::Time => Value::Time(
+            rizzdb_core::TimeMicros::from_micros(((i as i64) * 1_000_000) % 86_400_000_000)
+                .unwrap(),
+        ),
         DataType::Array(elem) => match elem {
             ArrayElemType::Text => {
                 let s1 = format!("arr-{i:05}-{}", ch.to_string().repeat(64));
@@ -163,6 +176,8 @@ fn datatype_sample_value(dt: DataType, i: usize) -> Value {
                     ArrayElemType::Bytes => DataType::Bytes,
                     ArrayElemType::Uuid => DataType::Uuid,
                     ArrayElemType::Timestamptz => DataType::Timestamptz,
+                    ArrayElemType::Interval => DataType::Interval,
+                    ArrayElemType::Time => DataType::Time,
                 };
                 let v = datatype_sample_value(scalar_dt, i);
                 Value::Array(ArrayVal::from_values(other, &[1], &[1], &[v]).unwrap())
@@ -195,6 +210,8 @@ const ALL_DATA_TYPES: &[DataType] = &[
     DataType::Bytes,
     DataType::Uuid,
     DataType::Timestamptz,
+    DataType::Interval,
+    DataType::Time,
     DataType::Array(ArrayElemType::Text),
     DataType::Array(ArrayElemType::Int64),
 ];
@@ -520,10 +537,11 @@ fn exhaustive_datatype_and_query_operators_n_vs_4n_drift_oracle() {
                 | DataType::Float64
                 | DataType::Timestamp
                 | DataType::Timestamptz
+                | DataType::Time
                 | DataType::Decimal {
                     precision: 1..=18, ..
                 } => 12,
-                DataType::Decimal { .. } | DataType::Uuid => 8,
+                DataType::Decimal { .. } | DataType::Uuid | DataType::Interval => 8,
                 DataType::Array(_) => 2,
                 DataType::Text | DataType::Json | DataType::Bytes => unreachable!(),
             };

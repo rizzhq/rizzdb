@@ -243,6 +243,56 @@ pub(super) fn infer_func_params(
                 param_as(a, ts, params);
             }
         }
+        "DATE_BIN" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Interval, params);
+            }
+            let ts_ty = args
+                .get(1)
+                .and_then(TypedExpr::data_type)
+                .or_else(|| args.get(2).and_then(TypedExpr::data_type))
+                .unwrap_or_else(DataType::timestamp_type);
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, ts_ty, params);
+            }
+            if let Some(a) = args.get_mut(2) {
+                param_as(a, ts_ty, params);
+            }
+        }
+        "MAKE_DATE" => {
+            for a in args.iter_mut() {
+                param_as(a, DataType::Int32, params);
+            }
+        }
+        "MAKE_TIME" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Int32, params);
+            }
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Int32, params);
+            }
+            if let Some(a) = args.get_mut(2) {
+                param_as(a, DataType::Float64, params);
+            }
+        }
+        "MAKE_INTERVAL" => {
+            for (idx, a) in args.iter_mut().enumerate() {
+                param_as(
+                    a,
+                    if idx == 6 {
+                        DataType::Float64
+                    } else {
+                        DataType::Int32
+                    },
+                    params,
+                );
+            }
+        }
+        "JUSTIFY_DAYS" | "JUSTIFY_HOURS" | "JUSTIFY_INTERVAL" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Interval, params);
+            }
+        }
         "PG_REGCLASS" | "TO_REGCLASS" | "TO_REGNAMESPACE" | "TO_REGTYPE" | "NEXTVAL"
         | "CURRVAL" => {
             if let Some(a) = args.first_mut() {
@@ -338,7 +388,7 @@ pub(super) fn finish_neg(mode: BindMode, bound: TypedExpr) -> Result<TypedExpr> 
     let ty = bound.expr_type();
     if mode == BindMode::Strict
         && let ExprType::Known(dt) = ty
-        && !dt.is_numeric()
+        && !(dt.is_numeric() || dt == DataType::Interval)
     {
         return Err(Error::query_error(
             rizzdb_core::QueryErrorKind::UndefinedFunction,
@@ -365,12 +415,12 @@ pub(super) fn finish_binop(
     if mode == BindMode::Strict {
         for operand in [lty, rty] {
             if let ExprType::Known(dt) = operand
-                && !dt.is_numeric()
+                && !dt.is_arith_operand()
             {
                 return Err(Error::query_error(
                     rizzdb_core::QueryErrorKind::UndefinedFunction,
                     format!(
-                        "operator does not exist: arithmetic {op:?} requires numeric operands, found {}",
+                        "operator does not exist: arithmetic {op:?} does not support {}",
                         dt.pg_type_name()
                     ),
                 ));

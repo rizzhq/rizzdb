@@ -828,7 +828,7 @@ impl GroupBuilder {
                     });
                     (q * w).div_ceil(8) + 9
                 }
-                PhysicalType::I128 => 16 * q,
+                PhysicalType::I128 | PhysicalType::Interval => 16 * q,
                 PhysicalType::F32 => 4 * q,
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
@@ -870,7 +870,7 @@ impl GroupBuilder {
                     });
                     (q * w).div_ceil(8)
                 }
-                PhysicalType::I128 => 16 * q,
+                PhysicalType::I128 | PhysicalType::Interval => 16 * q,
                 PhysicalType::F32 => 4 * q,
                 PhysicalType::F64 => 8 * q,
                 PhysicalType::Bool => q.div_ceil(8),
@@ -958,7 +958,7 @@ impl GroupBuilder {
                 Physical::I16(x) => self.i64_widening_bytes(c, i64::from(x)),
                 Physical::I32(x) => self.i64_widening_bytes(c, i64::from(x)),
                 Physical::I64(x) => self.i64_widening_bytes(c, x),
-                Physical::I128(_) => 17,
+                Physical::I128(_) | Physical::Interval(_) => 17,
                 Physical::F32(_) => 5,
                 Physical::F64(_) => 9,
                 Physical::Bool(_) => 2,
@@ -993,7 +993,7 @@ impl GroupBuilder {
                 ColumnVec::Int16(v) => self.i64_widening_bytes(c, i64::from(v[j])),
                 ColumnVec::Int32(v) => self.i64_widening_bytes(c, i64::from(v[j])),
                 ColumnVec::Int64(v) => self.i64_widening_bytes(c, v[j]),
-                ColumnVec::Int128(_) => 17,
+                ColumnVec::Int128(_) | ColumnVec::Interval(_) => 17,
                 ColumnVec::Float32(_) => 5,
                 ColumnVec::Float64(_) => 9,
                 ColumnVec::Bool(_) => 2,
@@ -1234,6 +1234,7 @@ impl GroupBuilder {
             ColumnVec::Array(v) => self.text_bytes[c] += v[j].byte_len(),
             ColumnVec::Dict(d) => self.text_bytes[c] += d.string(d.codes[j]).len(),
             ColumnVec::Int128(_)
+            | ColumnVec::Interval(_)
             | ColumnVec::Float32(_)
             | ColumnVec::Float64(_)
             | ColumnVec::Bool(_) => {}
@@ -1280,7 +1281,11 @@ impl GroupBuilder {
             Physical::Json(j) => self.text_bytes[c] += j.as_str().len(),
             Physical::Bytes(b) => self.text_bytes[c] += b.len(),
             Physical::Array(a) => self.text_bytes[c] += a.byte_len(),
-            Physical::I128(_) | Physical::F32(_) | Physical::F64(_) | Physical::Bool(_) => {}
+            Physical::I128(_)
+            | Physical::Interval(_)
+            | Physical::F32(_)
+            | Physical::F64(_)
+            | Physical::Bool(_) => {}
         }
         self.nonnull[c] += 1;
     }
@@ -1812,6 +1817,7 @@ impl CheckedGroup {
                 ColumnVec::Int32(v) => 4 * v.len(),
                 ColumnVec::Int64(v) => 8 * v.len(),
                 ColumnVec::Int128(v) => 16 * v.len(),
+                ColumnVec::Interval(v) => 16 * v.len(),
                 ColumnVec::Float32(v) => 4 * v.len(),
                 ColumnVec::Float64(v) => 8 * v.len(),
                 ColumnVec::Bool(v) => v.len(),

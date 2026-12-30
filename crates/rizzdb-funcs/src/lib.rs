@@ -43,7 +43,7 @@ pub(crate) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 110] = [
+pub const SCALAR_FUNCTIONS: [&str; 117] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
@@ -71,6 +71,7 @@ pub const SCALAR_FUNCTIONS: [&str; 110] = [
     "CURRENT_SETTING",
     "CURRENT_TIMESTAMP",
     "CURRENT_USER",
+    "DATE_BIN",
     "DATE_PART",
     "DATE_TRUNC",
     "EXP",
@@ -90,12 +91,18 @@ pub const SCALAR_FUNCTIONS: [&str; 110] = [
     "JSON_FLOAT",
     "JSON_INT",
     "JSON_TEXT",
+    "JUSTIFY_DAYS",
+    "JUSTIFY_HOURS",
+    "JUSTIFY_INTERVAL",
     "LEAST",
     "LEFT",
     "LENGTH",
     "LN",
     "LOWER",
     "LTRIM",
+    "MAKE_DATE",
+    "MAKE_INTERVAL",
+    "MAKE_TIME",
     "MOD",
     "NOW",
     "NULLIF",

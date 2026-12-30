@@ -228,6 +228,10 @@ pub enum Value {
     Timestamp(TimestampMicros),
     /// A UTC timestamp with time zone in microseconds (`ADR-0104`).
     Timestamptz(TimestampMicros),
+    /// A 16-byte calendar + time interval (`ADR-0127`).
+    Interval(crate::types::Interval),
+    /// A time of day without time zone (`ADR-0127`).
+    Time(crate::types::TimeMicros),
     /// Raw binary bytes (`BLOB` / `BYTEA`).
     Bytes(Arc<[u8]>),
     /// 128-bit RFC 4122 UUID (`UUID`).
@@ -235,6 +239,8 @@ pub enum Value {
     /// Compact binary PostgreSQL array (`ADR-0104`).
     Array(crate::array_val::ArrayVal),
 }
+
+const _: () = assert!(core::mem::size_of::<Value>() == 24);
 
 impl Value {
     /// Creates a 32-bit float value, canonicalizing it.
@@ -267,6 +273,16 @@ impl Value {
         Self::Array(arr)
     }
 
+    /// Creates an [`crate::types::Interval`] value (`ADR-0127`).
+    pub const fn interval(months: i32, days: i32, micros: i64) -> Self {
+        Self::Interval(crate::types::Interval::new(months, days, micros))
+    }
+
+    /// Creates a [`crate::types::TimeMicros`] value from microseconds since midnight (`ADR-0127`).
+    pub fn time_micros(micros: i64) -> Result<Self> {
+        crate::types::TimeMicros::from_micros(micros).map(Self::Time)
+    }
+
     /// Estimated heap bytes owned by this value beyond `size_of::<Value>()` (`ADR-0113`).
     ///
     /// Kept exhaustive inside `value.rs` (`ADR-0026`) so adding a new `Value` variant forces its
@@ -290,6 +306,8 @@ impl Value {
             | Self::Date(_)
             | Self::Timestamp(_)
             | Self::Timestamptz(_)
+            | Self::Interval(_)
+            | Self::Time(_)
             | Self::Uuid(_) => 0,
         }
     }
@@ -302,8 +320,12 @@ impl Value {
             Self::Bool(_) => 1,
             Self::Int16(_) => 2,
             Self::Int32(_) | Self::Float32(_) | Self::Date(_) => 4,
-            Self::Int64(_) | Self::Float64(_) | Self::Timestamp(_) | Self::Timestamptz(_) => 8,
-            Self::Decimal(_) | Self::Uuid(_) => 16,
+            Self::Int64(_)
+            | Self::Float64(_)
+            | Self::Timestamp(_)
+            | Self::Timestamptz(_)
+            | Self::Time(_) => 8,
+            Self::Decimal(_) | Self::Uuid(_) | Self::Interval(_) => 16,
             Self::Text(s) => s.len(),
             Self::Json(j) => j.as_str().len(),
             Self::Bytes(b) => b.len(),
@@ -362,6 +384,8 @@ impl Value {
             Self::Date(_) => TypeKind::Date,
             Self::Timestamp(_) => TypeKind::Timestamp,
             Self::Timestamptz(_) => TypeKind::Timestamptz,
+            Self::Interval(_) => TypeKind::Interval,
+            Self::Time(_) => TypeKind::Time,
             Self::Bytes(_) => TypeKind::Bytes,
             Self::Uuid(_) => TypeKind::Uuid,
             Self::Array(_) => TypeKind::Array,
@@ -442,6 +466,8 @@ impl Value {
             Self::Date(d) => d.to_string(),
             Self::Timestamp(t) => t.format_pg(),
             Self::Timestamptz(t) => t.format_pg_tz(),
+            Self::Interval(iv) => iv.format_pg(),
+            Self::Time(t) => t.format_pg(),
             Self::Uuid(b) => crate::types::format_uuid_bytes(b),
             Self::Array(a) => a.format_pg_text(),
         })

@@ -2,7 +2,7 @@
 -- Covers TIMESTAMP literals, microseconds, comparisons, EXTRACT, DATE_TRUNC, casts, and aggregates.
 
 -- @skip[non-goal:pg-special-datetime]: PG special timestamps (infinity, -infinity, epoch, now(), BC dates, timezone/AT TIME ZONE)
--- @skip[planned:IS-0023]: INTERVAL arithmetic, generate_series(timestamp, ...), date_bin, to_char
+-- @skip[planned:IS-tc2k]: to_char formatting
 
 DROP TABLE IF EXISTS pg_timestamp_tbl;
 CREATE TABLE pg_timestamp_tbl (id BIGINT PRIMARY KEY, d1 TIMESTAMP);
@@ -53,6 +53,34 @@ SELECT id,
 -- Casts between TIMESTAMP, DATE, and TEXT
 SELECT CAST(TIMESTAMP '2026-12-12 08:30:45' AS DATE);
 SELECT CAST('2026-12-12 08:30:45' AS TIMESTAMP);
+
+-- TIMESTAMP + INTERVAL, TIMESTAMP - INTERVAL, TIMESTAMP - TIMESTAMP (calendar month clamping)
+SELECT TIMESTAMP '2024-01-31 12:00:00' + INTERVAL '1 month',
+       TIMESTAMP '2023-01-31 12:00:00' + INTERVAL '1 month',
+       TIMESTAMP '2024-03-31 08:30:00' - INTERVAL '1 month',
+       TIMESTAMP '2024-03-01 14:30:00' - TIMESTAMP '2024-02-28 12:00:00',
+       INTERVAL '2 hours' + TIMESTAMP '2026-06-15 10:00:00';
+
+-- DATE_BIN (positive and pre-origin flooring toward -infinity)
+SELECT DATE_BIN(INTERVAL '15 minutes', TIMESTAMP '2026-06-15 10:23:45', TIMESTAMP '2026-06-15 00:00:00'),
+       DATE_BIN(INTERVAL '15 minutes', TIMESTAMP '2026-06-14 23:55:00', TIMESTAMP '2026-06-15 00:00:00'),
+       DATE_BIN(INTERVAL '1 day', TIMESTAMP '2026-06-15 12:00:00', TIMESTAMP '2026-06-01 00:00:00');
+
+-- DATE_BIN rejects month-bearing or non-positive stride
+-- @sqlstate
+SELECT DATE_BIN(INTERVAL '1 month', TIMESTAMP '2026-06-15 10:00:00', TIMESTAMP '2026-01-01 00:00:00');
+-- @sqlstate
+SELECT DATE_BIN(INTERVAL '0 seconds', TIMESTAMP '2026-06-15 10:00:00', TIMESTAMP '2026-01-01 00:00:00');
+
+-- Temporal generate_series (FROM clause and SELECT-list SRF, ascending, descending, monthly)
+SELECT g FROM generate_series(TIMESTAMP '2026-01-01 00:00:00', TIMESTAMP '2026-01-01 06:00:00', INTERVAL '2 hours') AS g ORDER BY g;
+SELECT g FROM generate_series(TIMESTAMP '2026-01-05 00:00:00', TIMESTAMP '2026-01-01 00:00:00', INTERVAL '-2 days') AS g ORDER BY g DESC;
+SELECT g FROM generate_series(TIMESTAMP '2024-01-31 00:00:00', TIMESTAMP '2024-04-30 00:00:00', INTERVAL '1 month') AS g ORDER BY g;
+SELECT generate_series(DATE '2026-06-01', DATE '2026-06-03', INTERVAL '1 day') AS d;
+
+-- Zero step rejected
+-- @sqlstate
+SELECT g FROM generate_series(TIMESTAMP '2026-01-01 00:00:00', TIMESTAMP '2026-01-02 00:00:00', INTERVAL '0 seconds') AS g;
 
 -- Aggregates on TIMESTAMP
 SELECT COUNT(*), COUNT(d1), MIN(d1), MAX(d1) FROM pg_timestamp_tbl;

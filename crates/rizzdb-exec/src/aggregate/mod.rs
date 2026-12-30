@@ -266,6 +266,14 @@ fn kernel_query(
             },
             Some(i) => {
                 let input = inputs[i].1;
+                if input == DataType::Interval
+                    && matches!(
+                        func,
+                        AggFunc::Sum | AggFunc::SumDistinct | AggFunc::Avg | AggFunc::AvgDistinct
+                    )
+                {
+                    return None;
+                }
                 let widened_sum =
                     *func == AggFunc::Sum && input.pre_agg_widened_sum_type() == Some(*ty);
                 if !widened_sum && func.output_type(input) != Some(*ty) {

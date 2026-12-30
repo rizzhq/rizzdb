@@ -213,7 +213,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
         # Excluded upstream classes have documented causes:
         # - HasTableTest, QuotedNameArgumentTest: temporary tables / quoted reflection
         # - ComponentReflectionTest: expression indexes, comments, view reflection details
-        # - IntervalTest, EnumTest, Time*Test: unimplemented PostgreSQL types
+        # - EnumTest, TimeTZTest: unimplemented PostgreSQL types
         upstream_classes = [
             "ArrayTest",
             "BinaryTest",
@@ -238,6 +238,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "IdentityReflectionTest",
             "InsertBehaviorTest",
             "IntegerTest",
+            "IntervalTest",
             "IsOrIsNotDistinctFromTest",
             "JSONTest",
             "JoinTest",
@@ -259,6 +260,8 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "StringTest",
             "TableDDLTest",
             "TextTest",
+            "TimeMicrosecondsTest",
+            "TimeTest",
             "TrueDivTest",
             "UnicodeTextTest",
             "UnicodeVarcharTest",

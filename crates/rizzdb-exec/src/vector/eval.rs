@@ -165,6 +165,7 @@ pub(super) fn null_column(dt: DataType, n: usize) -> Column {
         PhysicalType::I32 => ColumnVec::Int32(repeat_batch(0, n)),
         PhysicalType::I64 => ColumnVec::Int64(repeat_batch(0, n)),
         PhysicalType::I128 => ColumnVec::Int128(repeat_batch(0, n)),
+        PhysicalType::Interval => ColumnVec::Interval(repeat_batch(rizzdb_core::Interval::ZERO, n)),
         PhysicalType::F32 => ColumnVec::Float32(repeat_batch(F32::new(0.0), n)),
         PhysicalType::F64 => ColumnVec::Float64(repeat_batch(F64::new(0.0), n)),
         PhysicalType::Bool => ColumnVec::Bool(repeat_batch(false, n)),

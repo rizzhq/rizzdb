@@ -11,8 +11,8 @@ use crate::value::{Json, Value};
 
 use super::temporal::MICROS_PER_DAY;
 use super::{
-    ArrayElemType, CoercionContext, DataType, Date, Decimal, MAX_DECIMAL_PRECISION, POW10,
-    TargetCmp, TimestampMicros, decode_utf8_no_nul, invalid_value, max_units,
+    ArrayElemType, CoercionContext, DataType, Date, Decimal, Interval, MAX_DECIMAL_PRECISION,
+    POW10, TargetCmp, TimeMicros, TimestampMicros, decode_utf8_no_nul, invalid_value, max_units,
 };
 
 impl DataType {
@@ -33,6 +33,8 @@ impl DataType {
             "DATE" => Some(Self::Date),
             "TIMESTAMP" => Some(Self::Timestamp),
             "TIMESTAMPTZ" => Some(Self::Timestamptz),
+            "INTERVAL" => Some(Self::Interval),
+            "TIME" => Some(Self::Time),
             "BYTES" | "BLOB" | "BYTEA" | "BINARY" | "VARBINARY" => Some(Self::Bytes),
             _ => None,
         }
@@ -51,8 +53,10 @@ impl DataType {
             Self::Float32 => 700,         // FLOAT4OID
             Self::Float64 => 701,         // FLOAT8OID
             Self::Date => 1082,           // DATEOID
+            Self::Time => 1083,           // TIMEOID
             Self::Timestamp => 1114,      // TIMESTAMPOID
             Self::Timestamptz => 1184,    // TIMESTAMPTZOID
+            Self::Interval => 1186,       // INTERVALOID
             Self::Decimal { .. } => 1700, // NUMERICOID
             Self::Uuid => 2950,           // UUIDOID
             Self::Array(elem) => match elem {
@@ -66,7 +70,9 @@ impl DataType {
                 ArrayElemType::Float64 => 1022,        // _float8
                 ArrayElemType::Timestamp => 1115,      // _timestamp
                 ArrayElemType::Date => 1182,           // _date
+                ArrayElemType::Time => 1183,           // _time
                 ArrayElemType::Timestamptz => 1185,    // _timestamptz
+                ArrayElemType::Interval => 1187,       // _interval
                 ArrayElemType::Decimal { .. } => 1231, // _numeric
                 ArrayElemType::Uuid => 2951,           // _uuid
                 ArrayElemType::Json => 199,            // _json
@@ -98,11 +104,15 @@ impl DataType {
             1021 => Some(Self::Array(ArrayElemType::Float32)),
             1022 => Some(Self::Array(ArrayElemType::Float64)),
             1082 => Some(Self::Date),
+            1083 => Some(Self::Time),
             1114 => Some(Self::Timestamp),
             1115 => Some(Self::Array(ArrayElemType::Timestamp)),
             1182 => Some(Self::Array(ArrayElemType::Date)),
+            1183 => Some(Self::Array(ArrayElemType::Time)),
             1184 => Some(Self::Timestamptz),
             1185 => Some(Self::Array(ArrayElemType::Timestamptz)),
+            1186 => Some(Self::Interval),
+            1187 => Some(Self::Array(ArrayElemType::Interval)),
             1231 => Some(Self::Array(ArrayElemType::Decimal {
                 precision: MAX_DECIMAL_PRECISION,
                 scale: 6,
@@ -164,6 +174,8 @@ impl DataType {
             Self::Date => "date",
             Self::Timestamp => "timestamp",
             Self::Timestamptz => "timestamptz",
+            Self::Interval => "interval",
+            Self::Time => "time",
             Self::Uuid => "uuid",
             Self::Decimal { .. } => "numeric",
             Self::Array(_) => self.pg_short_name(),
@@ -185,6 +197,8 @@ impl DataType {
             Self::Date => "date",
             Self::Timestamp => "timestamp without time zone",
             Self::Timestamptz => "timestamp with time zone",
+            Self::Interval => "interval",
+            Self::Time => "time without time zone",
             Self::Uuid => "uuid",
             Self::Decimal { .. } => "numeric",
             Self::Array(_) => "ARRAY",
@@ -228,6 +242,7 @@ impl DataType {
                 | Self::Float32
                 | Self::Float64
                 | Self::Date
+                | Self::Time
                 | Self::Timestamp
                 | Self::Timestamptz
         )
@@ -243,8 +258,10 @@ impl DataType {
             | Self::Float32
             | Self::Float64
             | Self::Date
+            | Self::Time
             | Self::Timestamp
             | Self::Timestamptz
+            | Self::Interval
             | Self::Uuid => "p",
             Self::Decimal { .. } => "m",
             Self::Text | Self::Json | Self::Bytes | Self::Array(_) => "x",
@@ -264,7 +281,12 @@ impl DataType {
             | Self::Bytes
             | Self::Array(_)
             | Self::Decimal { .. } => "i",
-            Self::Int64 | Self::Float64 | Self::Timestamp | Self::Timestamptz => "d",
+            Self::Int64
+            | Self::Float64
+            | Self::Time
+            | Self::Timestamp
+            | Self::Timestamptz
+            | Self::Interval => "d",
         }
     }
 
@@ -311,11 +333,15 @@ impl DataType {
                 }
             }
             1082 => "date".to_owned(),
+            1083 => "time without time zone".to_owned(),
             1114 => "timestamp without time zone".to_owned(),
             1115 => "timestamp without time zone[]".to_owned(),
             1182 => "date[]".to_owned(),
+            1183 => "time without time zone[]".to_owned(),
             1184 => "timestamp with time zone".to_owned(),
             1185 => "timestamp with time zone[]".to_owned(),
+            1186 => "interval".to_owned(),
+            1187 => "interval[]".to_owned(),
             1231 => "numeric[]".to_owned(),
             1700 => {
                 if typmod >= 4 {
@@ -374,8 +400,8 @@ impl DataType {
             Self::Bool => 1,
             Self::Int16 => 2,
             Self::Int32 | Self::Float32 | Self::Date => 4,
-            Self::Int64 | Self::Float64 | Self::Timestamp | Self::Timestamptz => 8,
-            Self::Uuid => 16,
+            Self::Int64 | Self::Float64 | Self::Time | Self::Timestamp | Self::Timestamptz => 8,
+            Self::Uuid | Self::Interval => 16,
             Self::Text | Self::Json | Self::Bytes | Self::Decimal { .. } | Self::Array(_) => -1,
         }
     }
@@ -482,6 +508,10 @@ impl DataType {
                 .and_then(|arr: [u8; 4]| {
                     Value::date_days(i32::from_be_bytes(arr).saturating_add(PG_EPOCH_DAYS_OFFSET))
                 }),
+            1083 => bytes
+                .try_into()
+                .map_err(|_| invalid_value("binary TIME expects 8 bytes"))
+                .and_then(|arr: [u8; 8]| Value::time_micros(i64::from_be_bytes(arr))),
             1114 => bytes
                 .try_into()
                 .map_err(|_| invalid_value("binary TIMESTAMP expects 8 bytes"))
@@ -498,6 +528,10 @@ impl DataType {
                         i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
                     )
                 }),
+            1186 => bytes
+                .try_into()
+                .map(|arr: [u8; 16]| Value::Interval(Interval::from_pg_binary(arr)))
+                .map_err(|_| invalid_value("binary INTERVAL expects 16 bytes")),
             2950 => bytes
                 .try_into()
                 .map(Value::Uuid)
@@ -555,6 +589,10 @@ impl DataType {
                 let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
                 Value::date_days(i32::from_be_bytes(arr).saturating_add(PG_EPOCH_DAYS_OFFSET))
             }
+            Self::Time if bytes.len() == 8 => {
+                let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
+                Value::time_micros(i64::from_be_bytes(arr))
+            }
             Self::Timestamp if bytes.len() == 8 => {
                 let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
                 Value::timestamp_micros(
@@ -566,6 +604,10 @@ impl DataType {
                 Value::timestamptz_micros(
                     i64::from_be_bytes(arr).saturating_add(PG_EPOCH_MICROS_OFFSET),
                 )
+            }
+            Self::Interval if bytes.len() == 16 => {
+                let arr: [u8; 16] = bytes.try_into().expect("16 bytes");
+                Ok(Value::Interval(Interval::from_pg_binary(arr)))
             }
             Self::Uuid if bytes.len() == 16 => {
                 let arr: [u8; 16] = bytes.try_into().expect("16 bytes");
@@ -601,7 +643,8 @@ impl DataType {
                 (DataType::Array(a), DataType::Array(b)) => a == b,
                 (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
                 | (DataType::Timestamp, DataType::Timestamptz)
-                | (DataType::Timestamptz, DataType::Timestamp) => true,
+                | (DataType::Timestamptz, DataType::Timestamp)
+                | (DataType::Time, DataType::Interval) => true,
                 (a, b) if a.is_numeric() && b.is_numeric() => a.common_type(b) == Some(b),
                 _ => false,
             },
@@ -625,8 +668,10 @@ impl DataType {
                     DataType::Decimal { .. } | DataType::Float32 | DataType::Float64,
                 )
                 | (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
-                | (DataType::Timestamp, DataType::Timestamptz)
-                | (DataType::Timestamptz, DataType::Timestamp) => true,
+                | (DataType::Timestamp, DataType::Timestamptz | DataType::Time)
+                | (DataType::Timestamptz, DataType::Timestamp | DataType::Time)
+                | (DataType::Time, DataType::Interval)
+                | (DataType::Interval, DataType::Time) => true,
                 _ => false,
             },
             CoercionContext::Explicit => match (from, to) {
@@ -644,9 +689,11 @@ impl DataType {
                 (DataType::Bool, b) if b.is_integer() => true,
                 (a, DataType::Bool) if a.is_integer() => true,
                 (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
-                | (DataType::Timestamp | DataType::Timestamptz, DataType::Date)
+                | (DataType::Timestamp | DataType::Timestamptz, DataType::Date | DataType::Time)
                 | (DataType::Timestamp, DataType::Timestamptz)
-                | (DataType::Timestamptz, DataType::Timestamp) => true,
+                | (DataType::Timestamptz, DataType::Timestamp)
+                | (DataType::Time, DataType::Interval)
+                | (DataType::Interval, DataType::Time) => true,
                 (DataType::Json, _) | (_, DataType::Json) => true,
                 _ => false,
             },
@@ -692,6 +739,8 @@ impl DataType {
             DataType::Date => Value::Date(Date(0)),
             DataType::Timestamp => Value::Timestamp(TimestampMicros(0)),
             DataType::Timestamptz => Value::Timestamptz(TimestampMicros(0)),
+            DataType::Interval => Value::Interval(Interval::ZERO),
+            DataType::Time => Value::Time(TimeMicros::MIN),
             DataType::Uuid => Value::Uuid([0u8; 16]),
             DataType::Array(elem) => Value::Array(crate::array_val::ArrayVal::empty(elem)),
         }
@@ -745,6 +794,8 @@ impl DataType {
             DataType::Date => "DATE".to_owned(),
             DataType::Timestamp => "TIMESTAMP".to_owned(),
             DataType::Timestamptz => "TIMESTAMPTZ".to_owned(),
+            DataType::Interval => "INTERVAL".to_owned(),
+            DataType::Time => "TIME".to_owned(),
             DataType::Uuid => "UUID".to_owned(),
             DataType::Array(elem) => format!("{}[]", elem.to_data_type().display_sql()),
         }
@@ -803,6 +854,8 @@ impl DataType {
             | (DataType::Date, DataType::Date)
             | (DataType::Timestamp, DataType::Timestamp)
             | (DataType::Timestamptz, DataType::Timestamptz)
+            | (DataType::Interval, DataType::Interval)
+            | (DataType::Time, DataType::Time)
             | (DataType::Uuid, DataType::Uuid) => true,
             (
                 DataType::Decimal {

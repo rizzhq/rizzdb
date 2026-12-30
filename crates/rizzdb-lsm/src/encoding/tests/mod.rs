@@ -49,13 +49,15 @@ fn resealed(bytes: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Arc<[u8]> {
 
 /// The types the property tests cover, with a value generator each (`k`: a small seed, so
 /// repeats give dictionaries).
-const TYPES: [DataType; 7] = [
+const TYPES: [DataType; 9] = [
     DataType::Int64,
     DataType::Decimal {
         precision: 9,
         scale: 2,
     },
     DataType::Date,
+    DataType::Time,
+    DataType::Interval,
     DataType::Float64,
     DataType::Bool,
     DataType::Text,
@@ -78,6 +80,14 @@ fn value_of(t: DataType, k: u32, wide: bool) -> Value {
             Value::Decimal(Decimal::new(i128::from(n % 999_999_999), scale).unwrap())
         }
         DataType::Date => Value::date_days(i32::try_from(n % 100_000).unwrap()).unwrap(),
+        DataType::Time => {
+            Value::Time(rizzdb_core::TimeMicros::from_micros(n.rem_euclid(86_400_000_001)).unwrap())
+        }
+        DataType::Interval => Value::Interval(rizzdb_core::Interval::new(
+            (n % 24) as i32,
+            (n % 60) as i32,
+            n.saturating_mul(1_000),
+        )),
         DataType::Float64 => Value::Float64(F64::new(n as f64 / 3.0)),
         DataType::Bool => Value::Bool(k.is_multiple_of(3)),
         DataType::Text => Value::text(&format!("v{}{}", n, "é".repeat((k % 3) as usize))),
@@ -219,7 +229,8 @@ proptest! {
             | Encoding::Float32
             | Encoding::Float
             | Encoding::Bool
-            | Encoding::Int128 => 0,
+            | Encoding::Int128
+            | Encoding::Interval => 0,
             Encoding::Rle | Encoding::JsonShredded => 1,
             Encoding::Delta2 | Encoding::FloatXor => 2,
             Encoding::Dict => 3,

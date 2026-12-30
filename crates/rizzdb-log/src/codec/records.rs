@@ -86,6 +86,8 @@ pub fn put_data_type(w: &mut Writer, t: DataType) {
         }
         DataType::Uuid => w.u8(13),
         DataType::Timestamptz => w.u8(14),
+        DataType::Interval => w.u8(15),
+        DataType::Time => w.u8(16),
     }
 }
 
@@ -117,6 +119,8 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
         }
         13 => DataType::Uuid,
         14 => DataType::Timestamptz,
+        15 => DataType::Interval,
+        16 => DataType::Time,
         t => {
             return Err(CodecError::InvalidTag {
                 what: "data type tag",

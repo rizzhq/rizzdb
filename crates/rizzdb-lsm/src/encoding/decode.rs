@@ -197,6 +197,29 @@ impl ValueChunk {
                     out.debug_assert_parts();
                     return result.map_err(rizzdb_core::DecodeError::from);
                 }
+                (Data::Interval(at), ColumnVec::Interval(v)) => {
+                    let bytes = &b[at + 16 * r.start..at + 16 * r.end];
+                    let mut extremes: Option<(i128, i128)> = None;
+                    v.reserve(r.len());
+                    for word in bytes.as_chunks::<16>().0 {
+                        let iv = rizzdb_core::Interval::from_le_bytes(*word);
+                        let span = iv.span_micros();
+                        extremes = Some(
+                            extremes.map_or((span, span), |(lo, hi)| (lo.min(span), hi.max(span))),
+                        );
+                        v.push(iv);
+                    }
+                    validity.extend(std::iter::repeat_n(true, r.len()));
+                    if folding && let Some(f) = fused {
+                        if let Some((lo, hi)) = extremes {
+                            f.i128_min = Some(f.i128_min.map_or(lo, |m| m.min(lo)));
+                            f.i128_max = Some(f.i128_max.map_or(hi, |m| m.max(hi)));
+                        }
+                        f.folded(end, true);
+                    }
+                    out.debug_assert_parts();
+                    return Ok(());
+                }
                 (Data::Float32(at), ColumnVec::Float32(v)) => {
                     let before = v.len();
                     let bytes = &b[at + 4 * r.start..at + 4 * r.end];

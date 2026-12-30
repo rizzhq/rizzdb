@@ -284,6 +284,16 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             w.len(bytes.len());
             w.raw(bytes);
         }
+        Value::Time(t) => {
+            w.u8(TAG_TIME);
+            w.i64(t.micros());
+        }
+        Value::Interval(iv) => {
+            w.u8(TAG_INTERVAL);
+            w.i64(iv.micros());
+            w.i32(iv.days());
+            w.i32(iv.months());
+        }
     }
 }
 
@@ -355,6 +365,13 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
                 .map_err(|_| CodecError::InvalidArray)?;
             Value::Array(arr)
         }
+        TAG_TIME => Value::time_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?,
+        TAG_INTERVAL => {
+            let micros = r.i64()?;
+            let days = r.i32()?;
+            let months = r.i32()?;
+            Value::interval(months, days, micros)
+        }
         t => {
             return Err(CodecError::InvalidTag {
                 what: "value tag",
@@ -372,6 +389,26 @@ pub const TAG_BLOB_JSON: u8 = 12;
 pub const TAG_BLOB_BYTES: u8 = 13;
 /// Value tag for an out-of-row [`Value::Array`] [`BlobRef`] (`ADR-0089`, `ADR-0104`).
 pub const TAG_BLOB_ARRAY: u8 = 20;
+/// Value tag for [`Value::Time`] (`ADR-0127`).
+const TAG_TIME: u8 = 21;
+/// Value tag for [`Value::Interval`] (`ADR-0127`).
+const TAG_INTERVAL: u8 = 22;
+
+const _: () = {
+    assert!(
+        TAG_TIME != TAG_BLOB_TEXT
+            && TAG_TIME != TAG_BLOB_JSON
+            && TAG_TIME != TAG_BLOB_BYTES
+            && TAG_TIME != TAG_BLOB_ARRAY
+    );
+    assert!(
+        TAG_INTERVAL != TAG_BLOB_TEXT
+            && TAG_INTERVAL != TAG_BLOB_JSON
+            && TAG_INTERVAL != TAG_BLOB_BYTES
+            && TAG_INTERVAL != TAG_BLOB_ARRAY
+    );
+    assert!(TAG_TIME != TAG_INTERVAL);
+};
 
 /// Encodes an out-of-row blob reference (`1 + 24` bytes, `ADR-0089`).
 pub fn put_blob_ref(w: &mut Writer, kind: BlobKind, bref: BlobRef) {
@@ -470,7 +507,8 @@ pub fn value_len(v: &Value) -> usize {
             }
         }
         Value::Date(_) => 4,
-        Value::Timestamp(_) | Value::Timestamptz(_) => 8,
+        Value::Timestamp(_) | Value::Timestamptz(_) | Value::Time(_) => 8,
+        Value::Interval(_) => 16,
         Value::Bytes(b) => 4 + b.len(),
         Value::Uuid(_) => 16,
         Value::Array(a) => 4 + a.byte_len(),
@@ -616,6 +654,15 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
             let _ = rizzdb_core::ArrayVal::from_bytes(Arc::from(raw))
                 .map_err(|_| CodecError::InvalidArray)?;
             arc_str_heap(n)
+        }
+        TAG_TIME => {
+            rizzdb_core::TimeMicros::from_micros(r.i64()?)
+                .map_err(|_| CodecError::InvalidTimestamp)?;
+            0
+        }
+        TAG_INTERVAL => {
+            r.bytes(16)?;
+            0
         }
         t => {
             return Err(CodecError::InvalidTag {
@@ -767,11 +814,11 @@ pub(super) fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
             r.pos = p + 10;
             return Ok(());
         }
-        Some(17) if rest >= 17 => {
+        Some(&(17 | TAG_INTERVAL)) if rest >= 17 => {
             r.pos = p + 17;
             return Ok(());
         }
-        Some(18) if rest >= 9 => {
+        Some(&(18 | TAG_TIME)) if rest >= 9 => {
             r.pos = p + 9;
             return Ok(());
         }
@@ -799,10 +846,10 @@ pub(super) fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
         1 => 1,
         14 => 2,
         7 | 15 | 16 => 4,
-        2 | 3 | 8 | 18 => 8,
+        2 | 3 | 8 | 18 | TAG_TIME => 8,
         4 | 5 | 9 | 19 => r.count(1)?,
         6 => 9,
-        17 => 16,
+        17 | TAG_INTERVAL => 16,
         10 => 17,
         TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY => BLOB_REF_LEN,
         t => {

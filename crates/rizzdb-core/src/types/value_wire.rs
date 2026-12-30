@@ -12,8 +12,8 @@ use super::TypeKind;
 use super::avg::{canonical_dec_to_f64, cmp_decimal_f64, cmp_i64_f64};
 use super::temporal::MICROS_PER_DAY;
 use super::{
-    DataType, Date, Decimal, MAX_NARROW_DECIMAL_PRECISION, Physical, PhysicalType, TimestampMicros,
-    format_pg_f32, format_pg_f64, format_uuid_bytes, i128_to_uuid, uuid_to_i128,
+    DataType, Date, Decimal, MAX_NARROW_DECIMAL_PRECISION, Physical, PhysicalType, TimeMicros,
+    TimestampMicros, format_pg_f32, format_pg_f64, format_uuid_bytes, i128_to_uuid, uuid_to_i128,
 };
 
 pub(super) fn hex_nibble(b: u8) -> Option<u8> {
@@ -57,6 +57,8 @@ impl Value {
             Value::Date(_) => "Date",
             Value::Timestamp(_) => "Timestamp",
             Value::Timestamptz(_) => "Timestamptz",
+            Value::Interval(_) => "Interval",
+            Value::Time(_) => "Time",
             Value::Array(_) => "Array",
         }
     }
@@ -125,6 +127,8 @@ impl Value {
             Value::Date(d) => Some(d.to_string()),
             Value::Timestamp(t) => Some(t.format_pg()),
             Value::Timestamptz(t) => Some(t.format_pg_tz()),
+            Value::Interval(iv) => Some(iv.format_pg()),
+            Value::Time(t) => Some(t.format_pg()),
             Value::Bytes(b) => Some(bytes_to_pg_hex(b)),
             Value::Uuid(b) => Some(format_uuid_bytes(b)),
             Value::Array(a) => Some(a.format_pg_text()),
@@ -173,6 +177,8 @@ impl Value {
             Value::Date(d) => format!("'{d}'"),
             Value::Timestamp(t) => format!("'{t}'"),
             Value::Timestamptz(t) => format!("'{}'", t.format_pg_tz()),
+            Value::Interval(iv) => format!("INTERVAL '{}'", iv.format_pg()),
+            Value::Time(t) => format!("TIME '{}'", t.format_pg()),
             Value::Bytes(b) => format!("'{}'", bytes_to_pg_hex(b)),
             Value::Uuid(b) => format!("'{}'::uuid", format_uuid_bytes(b)),
             Value::Array(a) => format!("'{}'", a.format_pg_text().replace('\'', "''")),
@@ -208,6 +214,8 @@ impl Value {
                     .to_be_bytes()
                     .to_vec(),
             ),
+            Value::Time(t) => Some(t.micros().to_be_bytes().to_vec()),
+            Value::Interval(iv) => Some(iv.to_pg_binary().to_vec()),
             Value::Decimal(d) => {
                 let mut buf = Vec::with_capacity(28);
                 d.write_pg_binary(&mut buf);
@@ -266,6 +274,12 @@ impl Value {
             Value::Timestamptz(t) => {
                 out.extend_from_slice(t.format_pg_tz().as_bytes());
             }
+            Value::Interval(iv) => {
+                out.extend_from_slice(iv.format_pg().as_bytes());
+            }
+            Value::Time(t) => {
+                out.extend_from_slice(t.format_pg().as_bytes());
+            }
             Value::Bytes(b) => {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 out.extend_from_slice(b"\\x");
@@ -310,6 +324,8 @@ impl Value {
                     .saturating_sub(PG_EPOCH_MICROS_OFFSET)
                     .to_be_bytes(),
             ),
+            Value::Time(t) => out.extend_from_slice(&t.micros().to_be_bytes()),
+            Value::Interval(iv) => out.extend_from_slice(&iv.to_pg_binary()),
             Value::Decimal(d) => d.write_pg_binary(out),
             Value::Array(a) => {
                 let start = out.len();
@@ -348,6 +364,8 @@ impl Value {
             }
             Value::Date(d) => Physical::I64(i64::from(d.0)),
             Value::Timestamp(t) | Value::Timestamptz(t) => Physical::I64(t.0),
+            Value::Time(t) => Physical::I64(t.0),
+            Value::Interval(iv) => Physical::Interval(*iv),
             Value::Bytes(b) => Physical::Bytes(b),
             Value::Uuid(b) => Physical::I128(uuid_to_i128(*b)),
             Value::Array(a) => Physical::Array(a),
@@ -415,6 +433,11 @@ impl Value {
                 );
                 Value::Timestamptz(TimestampMicros(us))
             }
+            (DataType::Time, Physical::I64(us)) => {
+                debug_assert!(TimeMicros::from_micros(us).is_ok(), "time in range");
+                Value::Time(TimeMicros(us))
+            }
+            (DataType::Interval, Physical::Interval(iv)) => Value::Interval(iv),
             (DataType::Float32, Physical::F32(x)) => Value::Float32(x),
             (DataType::Float64, Physical::F64(x)) => Value::Float64(x),
             (DataType::Bool, Physical::Bool(b)) => Value::Bool(b),
@@ -453,6 +476,8 @@ impl Value {
             (DataType::Timestamptz, Physical::I64(us)) => {
                 Value::Timestamptz(TimestampMicros::from_micros(us).ok()?)
             }
+            (DataType::Time, Physical::I64(us)) => Value::Time(TimeMicros::from_micros(us).ok()?),
+            (DataType::Interval, Physical::Interval(iv)) => Value::Interval(iv),
             (DataType::Int16, Physical::I16(_))
             | (DataType::Int32, Physical::I32(_))
             | (DataType::Int64, Physical::I64(_))
@@ -471,8 +496,8 @@ impl Value {
 
     /// The value as a literal in a plan's text (`EXPLAIN`): `NULL`, `true`, `3`, the float's
     /// `Debug` form, `'text'`, `json'…'`, `decimal'12.50'`, `date'2024-10-04'`,
-    /// `timestamp'2024-10-04T12:00:00'`, `timestamptz'2024-10-04 12:00:00+00'`, `bytes'\x...'`,
-    /// `uuid'...'`, `array'{...}'`.
+    /// `timestamp'2024-10-04T12:00:00'`, `timestamptz'2024-10-04 12:00:00+00'`,
+    /// `interval'1 day'`, `time'12:00:00'`, `bytes'\x...'`, `uuid'...'`, `array'{...}'`.
     pub fn literal_text(&self) -> String {
         match self {
             Value::Null => "NULL".to_owned(),
@@ -488,6 +513,8 @@ impl Value {
             Value::Date(d) => format!("date'{d}'"),
             Value::Timestamp(t) => format!("timestamp'{t}'"),
             Value::Timestamptz(t) => format!("timestamptz'{}'", t.format_pg_tz()),
+            Value::Interval(iv) => format!("interval'{}'", iv.format_pg()),
+            Value::Time(t) => format!("time'{}'", t.format_pg()),
             Value::Bytes(b) => format!("bytes'{}'", bytes_to_pg_hex(b)),
             Value::Uuid(b) => format!("uuid'{}'", format_uuid_bytes(b)),
             Value::Array(a) => format!("array'{}'", a.format_pg_text()),
@@ -709,6 +736,8 @@ impl Value {
                 Value::Timestamp(a) | Value::Timestamptz(a),
                 Value::Timestamp(b) | Value::Timestamptz(b),
             ) => a == b,
+            (Value::Interval(a), Value::Interval(b)) => a == b,
+            (Value::Time(a), Value::Time(b)) => a == b,
             _ => false,
         }
     }
@@ -773,6 +802,14 @@ impl Value {
             }
             Value::Timestamp(t) | Value::Timestamptz(t) => {
                 0xDF_u8.hash(state);
+                t.hash(state);
+            }
+            Value::Interval(iv) => {
+                15u8.hash(state);
+                iv.hash(state);
+            }
+            Value::Time(t) => {
+                16u8.hash(state);
                 t.hash(state);
             }
             Value::Bytes(b) => {

@@ -212,6 +212,11 @@ impl Zone {
                 Some(ZoneValue::Int128(i128::from(b))),
                 false,
             ),
+            (Physical::Interval(a), Physical::Interval(b)) => (
+                ZoneValue::Int128(a.span_micros()),
+                Some(ZoneValue::Int128(b.span_micros())),
+                false,
+            ),
             (Physical::F32(a), Physical::F32(b)) => (
                 ZoneValue::Float(F64::new(f64::from(a.get()))),
                 Some(ZoneValue::Float(F64::new(f64::from(b.get())))),
@@ -253,7 +258,7 @@ impl Zone {
     pub fn unbounded_text(nulls: u32) -> Self {
         Self {
             nulls,
-            min: Some(ZoneValue::Bytes(Box::from([]))),
+            min: Some(ZoneValue::Bytes(Box::from(&[][..]))),
             max: None,
             rounded: false,
         }
@@ -353,6 +358,34 @@ impl Zone {
                         nulls += 1;
                         continue;
                     }
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(x), hi.max(x)),
+                        None => (x, x),
+                    });
+                }
+                match bounds {
+                    Some((lo, hi)) => Zone {
+                        nulls,
+                        min: Some(ZoneValue::Int128(lo)),
+                        max: Some(ZoneValue::Int128(hi)),
+                        rounded: false,
+                    },
+                    None => Zone {
+                        nulls,
+                        min: None,
+                        max: None,
+                        rounded: false,
+                    },
+                }
+            }
+            ColumnVec::Interval(v) => {
+                let mut bounds: Option<(i128, i128)> = None;
+                for (&iv, &ok) in v.iter().zip(validity.iter()) {
+                    if !ok {
+                        nulls += 1;
+                        continue;
+                    }
+                    let x = iv.span_micros();
                     bounds = Some(match bounds {
                         Some((lo, hi)) => (lo.min(x), hi.max(x)),
                         None => (x, x),
@@ -574,6 +607,7 @@ impl Zone {
                 (ZoneValue::Int(a), Physical::I64(b)) => Some(a.cmp(&b)),
                 (ZoneValue::Int128(a), Physical::I128(b)) => Some(a.cmp(&b)),
                 (ZoneValue::Int128(a), Physical::I64(b)) => Some(a.cmp(&i128::from(b))),
+                (ZoneValue::Int128(a), Physical::Interval(b)) => Some(a.cmp(&b.span_micros())),
                 (ZoneValue::Float(a), Physical::F32(b)) => {
                     Some(a.cmp(&F64::new(f64::from(b.get()))))
                 }
@@ -833,6 +867,10 @@ impl Zone {
                             data_type: t,
                         });
                     }
+                    ZoneValue::Int128(i)
+                }
+                PhysicalType::Interval => {
+                    let i = i128::from_le_bytes(take(at, 16)?.try_into().expect("16"));
                     ZoneValue::Int128(i)
                 }
                 PhysicalType::F32 | PhysicalType::F64 => {

@@ -74,7 +74,7 @@ pub(crate) fn merge_batch_with_json(
                 rizzdb_core::ColumnVec::Int16(_) => std::mem::size_of::<i16>(),
                 rizzdb_core::ColumnVec::Int32(_) | rizzdb_core::ColumnVec::Float32(_) => 4,
                 rizzdb_core::ColumnVec::Int64(_) | rizzdb_core::ColumnVec::Float64(_) => 8,
-                rizzdb_core::ColumnVec::Int128(_) => 16,
+                rizzdb_core::ColumnVec::Int128(_) | rizzdb_core::ColumnVec::Interval(_) => 16,
                 rizzdb_core::ColumnVec::Dict(_) => std::mem::size_of::<u32>(),
                 rizzdb_core::ColumnVec::Text(_)
                 | rizzdb_core::ColumnVec::Json(_)

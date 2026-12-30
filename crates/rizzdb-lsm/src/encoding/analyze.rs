@@ -93,6 +93,13 @@ fn candidates(
             }
             out.push((Encoding::Int128, data));
         }
+        (ColumnVec::Interval(v), PhysicalType::Interval) => {
+            let mut data = Vec::with_capacity(16 * q);
+            for i in present {
+                data.extend_from_slice(&v[i].to_le_bytes());
+            }
+            out.push((Encoding::Interval, data));
+        }
         (ColumnVec::Float32(v), PhysicalType::F32) => {
             let mut data = Vec::with_capacity(4 * q);
             for i in present {
@@ -227,9 +234,12 @@ fn candidates(
 #[inline]
 const fn encoding_rank(e: Encoding) -> u8 {
     match e {
-        Encoding::For | Encoding::Float32 | Encoding::Float | Encoding::Bool | Encoding::Int128 => {
-            0
-        }
+        Encoding::For
+        | Encoding::Float32
+        | Encoding::Float
+        | Encoding::Bool
+        | Encoding::Int128
+        | Encoding::Interval => 0,
         Encoding::Rle | Encoding::JsonShredded => 1,
         Encoding::Delta2 | Encoding::FloatXor => 2,
         Encoding::Dict => 3,
@@ -397,6 +407,15 @@ fn choose_best_encoding(
                 }
             }
             (Encoding::Int128, data)
+        }
+        (ColumnVec::Interval(v), PhysicalType::Interval) => {
+            let mut data = Vec::new();
+            for (&x, &ok) in v.iter().zip(validity.iter()) {
+                if ok {
+                    data.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            (Encoding::Interval, data)
         }
         (ColumnVec::Float32(v), PhysicalType::F32) => {
             let mut data = Vec::new();

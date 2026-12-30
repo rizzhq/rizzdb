@@ -11,7 +11,8 @@ use super::avg::{eval_decimal_op, eval_i32_op, round_int};
 use super::decimal::MAX_UNITS_U128;
 use super::temporal::MICROS_PER_DAY;
 use super::{
-    ArrayElemType, DataType, Date, Decimal, NumericOp, POW10, TimestampMicros, invalid_value,
+    ArrayElemType, DataType, Date, Decimal, Interval, NumericOp, POW10, TimeMicros,
+    TimestampMicros, invalid_value,
 };
 
 impl Value {
@@ -87,6 +88,7 @@ impl Value {
             }
             (Value::Timestamp(t), DataType::Timestamptz) => Ok(Value::Timestamptz(t)),
             (Value::Timestamptz(t), DataType::Timestamp) => Ok(Value::Timestamp(t)),
+            (Value::Time(t), DataType::Interval) => Ok(Value::Interval(t.to_interval())),
             (other, target) => Err(invalid_value(format!(
                 "cannot coerce {other:?} to {target:?}"
             ))),
@@ -232,6 +234,13 @@ impl Value {
             }
             (Value::Timestamp(t), DataType::Timestamptz) => Ok(Value::Timestamptz(t)),
             (Value::Timestamptz(t), DataType::Timestamp) => Ok(Value::Timestamp(t)),
+            (Value::Timestamp(t) | Value::Timestamptz(t), DataType::Time) => {
+                Ok(Value::Time(TimeMicros::from_timestamp(t)))
+            }
+            (Value::Time(t), DataType::Interval) => Ok(Value::Interval(t.to_interval())),
+            (Value::Interval(iv), DataType::Time) => {
+                Ok(Value::Time(TimeMicros::MIN.add_interval(iv)))
+            }
             (other, _) => other.coerce_numeric_literal(target),
         }
     }
@@ -375,6 +384,148 @@ impl Value {
             message: msg,
         };
         match (lhs, rhs) {
+            // Temporal & interval arithmetic (ADR-0127).
+            (Value::Date(d), Value::Interval(iv)) => match op {
+                NumericOp::Add => iv
+                    .add_to_timestamp(d.to_timestamp_micros())
+                    .map(Value::Timestamp),
+                NumericOp::Sub => iv
+                    .sub_from_timestamp(d.to_timestamp_micros())
+                    .map(Value::Timestamp),
+                _ => Err(inv(format!(
+                    "unsupported operator {op:?} on date and interval"
+                ))),
+            },
+            (Value::Interval(iv), Value::Date(d)) if op == NumericOp::Add => iv
+                .add_to_timestamp(d.to_timestamp_micros())
+                .map(Value::Timestamp),
+            (Value::Date(d), Value::Time(t)) | (Value::Time(t), Value::Date(d))
+                if op == NumericOp::Add =>
+            {
+                let us = d
+                    .to_timestamp_micros()
+                    .micros()
+                    .checked_add(t.micros())
+                    .ok_or_else(|| Error::DatetimeFieldOverflow {
+                        message: "timestamp out of range".to_owned(),
+                    })?;
+                TimestampMicros::from_micros(us).map(Value::Timestamp)
+            }
+            (Value::Timestamp(ts), Value::Interval(iv)) => match op {
+                NumericOp::Add => iv.add_to_timestamp(ts).map(Value::Timestamp),
+                NumericOp::Sub => iv.sub_from_timestamp(ts).map(Value::Timestamp),
+                _ => Err(inv(format!(
+                    "unsupported operator {op:?} on timestamp and interval"
+                ))),
+            },
+            (Value::Interval(iv), Value::Timestamp(ts)) if op == NumericOp::Add => {
+                iv.add_to_timestamp(ts).map(Value::Timestamp)
+            }
+            (Value::Timestamptz(ts), Value::Interval(iv)) => match op {
+                NumericOp::Add => iv.add_to_timestamp(ts).map(Value::Timestamptz),
+                NumericOp::Sub => iv.sub_from_timestamp(ts).map(Value::Timestamptz),
+                _ => Err(inv(format!(
+                    "unsupported operator {op:?} on timestamptz and interval"
+                ))),
+            },
+            (Value::Interval(iv), Value::Timestamptz(ts)) if op == NumericOp::Add => {
+                iv.add_to_timestamp(ts).map(Value::Timestamptz)
+            }
+            (
+                Value::Timestamp(a) | Value::Timestamptz(a),
+                Value::Timestamp(b) | Value::Timestamptz(b),
+            ) if op == NumericOp::Sub => Interval::between_timestamps(a, b).map(Value::Interval),
+            (Value::Date(d), Value::Timestamp(b) | Value::Timestamptz(b))
+                if op == NumericOp::Sub =>
+            {
+                Interval::between_timestamps(d.to_timestamp_micros(), b).map(Value::Interval)
+            }
+            (Value::Timestamp(a) | Value::Timestamptz(a), Value::Date(d))
+                if op == NumericOp::Sub =>
+            {
+                Interval::between_timestamps(a, d.to_timestamp_micros()).map(Value::Interval)
+            }
+            (Value::Time(t), Value::Interval(iv)) => match op {
+                NumericOp::Add => Ok(Value::Time(t.add_interval(iv))),
+                NumericOp::Sub => Ok(Value::Time(t.sub_interval(iv))),
+                _ => Err(inv(format!(
+                    "unsupported operator {op:?} on time and interval"
+                ))),
+            },
+            (Value::Interval(iv), Value::Time(t)) if op == NumericOp::Add => {
+                Ok(Value::Time(t.add_interval(iv)))
+            }
+            (Value::Time(a), Value::Time(b)) if op == NumericOp::Sub => {
+                Ok(Value::Interval(a.sub_time(b)))
+            }
+            (Value::Interval(a), Value::Interval(b)) => match op {
+                NumericOp::Add => a.checked_add(b).map(Value::Interval),
+                NumericOp::Sub => a.checked_sub(b).map(Value::Interval),
+                _ => Err(inv(format!(
+                    "unsupported operator {op:?} on interval and interval"
+                ))),
+            },
+            (Value::Interval(iv), r) if r.as_numeric_f64().is_some() => {
+                let factor = r.as_numeric_f64().expect("numeric");
+                match op {
+                    NumericOp::Mul => iv.checked_mul_f64(factor).map(Value::Interval),
+                    NumericOp::Div => iv.checked_div_f64(factor).map(Value::Interval),
+                    _ => Err(inv(format!(
+                        "unsupported operator {op:?} on interval and numeric"
+                    ))),
+                }
+            }
+            (l, Value::Interval(iv)) if op == NumericOp::Mul && l.as_numeric_f64().is_some() => {
+                let factor = l.as_numeric_f64().expect("numeric");
+                iv.checked_mul_f64(factor).map(Value::Interval)
+            }
+            (Value::Date(d), Value::Int16(n)) => {
+                let delta = i32::from(n);
+                let days = match op {
+                    NumericOp::Add => d.days().checked_add(delta),
+                    NumericOp::Sub => d.days().checked_sub(delta),
+                    _ => return Err(inv(format!("unsupported operator {op:?} on date and int2"))),
+                }
+                .ok_or_else(|| Error::DatetimeFieldOverflow {
+                    message: "date out of range".to_owned(),
+                })?;
+                Date::from_days(days).map(Value::Date)
+            }
+            (Value::Date(d), Value::Int32(n)) => {
+                let days = match op {
+                    NumericOp::Add => d.days().checked_add(n),
+                    NumericOp::Sub => d.days().checked_sub(n),
+                    _ => return Err(inv(format!("unsupported operator {op:?} on date and int4"))),
+                }
+                .ok_or_else(|| Error::DatetimeFieldOverflow {
+                    message: "date out of range".to_owned(),
+                })?;
+                Date::from_days(days).map(Value::Date)
+            }
+            (Value::Int16(n), Value::Date(d)) if op == NumericOp::Add => {
+                let days = d.days().checked_add(i32::from(n)).ok_or_else(|| {
+                    Error::DatetimeFieldOverflow {
+                        message: "date out of range".to_owned(),
+                    }
+                })?;
+                Date::from_days(days).map(Value::Date)
+            }
+            (Value::Int32(n), Value::Date(d)) if op == NumericOp::Add => {
+                let days = d
+                    .days()
+                    .checked_add(n)
+                    .ok_or_else(|| Error::DatetimeFieldOverflow {
+                        message: "date out of range".to_owned(),
+                    })?;
+                Date::from_days(days).map(Value::Date)
+            }
+            (Value::Date(a), Value::Date(b)) if op == NumericOp::Sub => {
+                let diff = a
+                    .days()
+                    .checked_sub(b.days())
+                    .ok_or(Error::NumericOverflow)?;
+                Ok(Value::Int32(diff))
+            }
             (Value::Int16(a), Value::Int16(b)) => {
                 let res = match op {
                     NumericOp::Add => a.checked_add(b),
@@ -609,11 +760,12 @@ impl Value {
         }
     }
 
-    /// Evaluates SQL `DATE_TRUNC(field, self)` on `Timestamp` and `Date` values, returning
-    /// `Timestamp` (`Value::Null` propagates; ADR-0026).
+    /// Evaluates SQL `DATE_TRUNC(field, self)` on `Timestamp`, `Timestamptz`, `Date`, and
+    /// `Interval` values (`Value::Null` propagates; ADR-0026, ADR-0127).
     pub fn eval_date_trunc(&self, field: &str) -> Result<Value> {
         let (ts, is_tz) = match self {
             Value::Null => return Ok(Value::Null),
+            Value::Interval(iv) => return iv.date_trunc(field).map(Value::Interval),
             Value::Timestamp(t) => (*t, false),
             Value::Timestamptz(t) => (*t, true),
             Value::Date(d) => (
@@ -624,7 +776,7 @@ impl Value {
                 return Err(Error::InvalidQuery {
                     kind: crate::QueryErrorKind::Syntax,
                     message: format!(
-                        "DATE_TRUNC requires Date or Timestamp argument, found {:?}",
+                        "DATE_TRUNC requires Date, Timestamp, or Interval argument, found {:?}",
                         DataType::of_literal(other)
                     ),
                 });
@@ -640,17 +792,20 @@ impl Value {
     }
 
     /// Evaluates SQL `EXTRACT(field FROM self)` / `DATE_PART(field, self)` on `Timestamp`,
-    /// `Timestamptz`, and `Date` values, returning `Float64` (`Value::Null` propagates; ADR-0026).
+    /// `Timestamptz`, `Date`, `Time`, and `Interval` values, returning `Float64` (`Value::Null`
+    /// propagates; ADR-0026, ADR-0127).
     pub fn eval_extract(&self, field: &str) -> Result<Value> {
         let ts = match self {
             Value::Null => return Ok(Value::Null),
+            Value::Interval(iv) => return iv.extract_field(field).map(Value::float),
+            Value::Time(t) => return t.extract_field(field).map(Value::float),
             Value::Timestamp(t) | Value::Timestamptz(t) => *t,
             Value::Date(d) => TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
             other => {
                 return Err(Error::InvalidQuery {
                     kind: crate::QueryErrorKind::Syntax,
                     message: format!(
-                        "EXTRACT/DATE_PART requires Date or Timestamp argument, found {:?}",
+                        "EXTRACT/DATE_PART requires Date, Timestamp, Time, or Interval argument, found {:?}",
                         DataType::of_literal(other)
                     ),
                 });
@@ -808,6 +963,13 @@ impl Value {
                         .map(Value::Date),
                 )
             }
+            (Value::Timestamp(t) | Value::Timestamptz(t), DataType::Time) => {
+                Some(Ok(Value::Time(TimeMicros::from_timestamp(*t))))
+            }
+            (Value::Time(t), DataType::Interval) => Some(Ok(Value::Interval(t.to_interval()))),
+            (Value::Interval(iv), DataType::Time) => {
+                Some(Ok(Value::Time(TimeMicros::MIN.add_interval(*iv))))
+            }
             _ => None,
         }
     }
@@ -821,6 +983,178 @@ impl Value {
         } else {
             String::new()
         }
+    }
+
+    /// Whether `self` is a calendar date/timestamp (`Date`, `Timestamp`, or `Timestamptz`; `ADR-0026`).
+    #[must_use]
+    pub const fn is_calendar_temporal(&self) -> bool {
+        matches!(
+            self,
+            Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_)
+        )
+    }
+
+    /// Constructs a `Timestamp` or `Timestamptz` [`Value`] matching `dt` (`ADR-0026`).
+    #[must_use]
+    pub const fn from_timestamp_for(dt: DataType, ts: TimestampMicros) -> Self {
+        match dt {
+            DataType::Timestamptz => Value::Timestamptz(ts),
+            _ => Value::Timestamp(ts),
+        }
+    }
+
+    /// Evaluates SQL `MAKE_DATE(year, month, day)` (`ADR-0026`, `ADR-0127`).
+    pub fn eval_make_date(year: i32, month: i32, day: i32) -> Result<Value> {
+        super::make_date(year, month, day).map(Value::Date)
+    }
+
+    /// Evaluates SQL `DATE_BIN(stride, source, origin)` (`ADR-0026`, `ADR-0127`).
+    pub fn eval_date_bin(
+        stride_val: &Value,
+        source_val: &Value,
+        origin_val: &Value,
+    ) -> Result<Value> {
+        if *stride_val == Value::Null || *source_val == Value::Null || *origin_val == Value::Null {
+            return Ok(Value::Null);
+        }
+        let stride = match stride_val {
+            Value::Interval(iv) => *iv,
+            Value::Text(s) => Interval::parse(s)?,
+            other => {
+                return Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::DatatypeMismatch,
+                    message: format!("DATE_BIN stride must be Interval, found {:?}", other.kind()),
+                });
+            }
+        };
+        let to_ts = |v: &Value, label: &str| -> Result<(TimestampMicros, bool)> {
+            match v {
+                Value::Timestamp(t) => Ok((*t, false)),
+                Value::Timestamptz(t) => Ok((*t, true)),
+                Value::Date(d) => Ok((
+                    TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)?,
+                    false,
+                )),
+                Value::Text(s) => {
+                    if let Ok(Value::Timestamptz(t)) = DataType::Timestamptz.parse_value(s) {
+                        Ok((t, true))
+                    } else {
+                        let Value::Timestamp(t) = DataType::Timestamp.parse_value(s)? else {
+                            unreachable!()
+                        };
+                        Ok((t, false))
+                    }
+                }
+                other => Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::DatatypeMismatch,
+                    message: format!(
+                        "DATE_BIN {label} must be Timestamp/Timestamptz, found {:?}",
+                        other.kind()
+                    ),
+                }),
+            }
+        };
+        let (source_ts, src_tz) = to_ts(source_val, "source")?;
+        let (origin_ts, orig_tz) = to_ts(origin_val, "origin")?;
+        let binned = Interval::date_bin(stride, source_ts, origin_ts)?;
+        Ok(if src_tz || orig_tz {
+            Value::Timestamptz(binned)
+        } else {
+            Value::Timestamp(binned)
+        })
+    }
+
+    /// Compares calendar temporal `cand` against `cur ± iv` for window `RANGE` bounds (`ADR-0026`,
+    /// `ADR-0127`), saturating if `cur ± iv` overflows the timestamp range.
+    pub fn cmp_temporal_range_bound(
+        cand: &Value,
+        cur: &Value,
+        iv: Interval,
+        add: bool,
+    ) -> Result<core::cmp::Ordering> {
+        let to_ts = |v: &Value| -> Result<TimestampMicros> {
+            match *v {
+                Value::Date(d) => {
+                    TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)
+                }
+                Value::Timestamp(t) | Value::Timestamptz(t) => Ok(t),
+                _ => Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::DatatypeMismatch,
+                    message: "expected calendar temporal value for RANGE offset".into(),
+                }),
+            }
+        };
+        let c_ts = to_ts(cand)?;
+        let k_ts = to_ts(cur)?;
+        let bound = if add {
+            iv.add_to_timestamp(k_ts)
+        } else {
+            iv.sub_from_timestamp(k_ts)
+        };
+        Ok(match bound {
+            Ok(b) => c_ts.cmp(&b),
+            Err(_) => {
+                let positive_shift = (iv.span_micros() >= 0) == add;
+                if positive_shift {
+                    core::cmp::Ordering::Less
+                } else {
+                    core::cmp::Ordering::Greater
+                }
+            }
+        })
+    }
+
+    /// Parses and validates `(start, stop, step)` arguments for temporal
+    /// `generate_series(timestamp|timestamptz|date, stop, interval)` (`ADR-0026`, `ADR-0127`).
+    /// Returns `Ok(None)` when any argument is `NULL`.
+    pub fn parse_temporal_series_args(
+        values: &[Value],
+        col_type: DataType,
+    ) -> Result<Option<(TimestampMicros, TimestampMicros, Interval)>> {
+        if values.len() != 3 {
+            return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
+                message: "GENERATE_SERIES for timestamp requires 3 arguments (start, stop, step)"
+                    .into(),
+            });
+        }
+        if values[0] == Value::Null || values[1] == Value::Null || values[2] == Value::Null {
+            return Ok(None);
+        }
+        let to_ts = |v: &Value| -> Result<TimestampMicros> {
+            match v {
+                Value::Timestamp(t) | Value::Timestamptz(t) => Ok(*t),
+                Value::Date(d) => {
+                    TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY)
+                }
+                Value::Text(s) => match col_type.parse_value(s)? {
+                    Value::Timestamp(t) | Value::Timestamptz(t) => Ok(t),
+                    _ => unreachable!(),
+                },
+                other => Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::DatatypeMismatch,
+                    message: format!("GENERATE_SERIES expected timestamp bound, found {other:?}"),
+                }),
+            }
+        };
+        let start = to_ts(&values[0])?;
+        let stop = to_ts(&values[1])?;
+        let step = match &values[2] {
+            Value::Interval(iv) => *iv,
+            Value::Text(s) => Interval::parse(s)?,
+            other => {
+                return Err(Error::InvalidQuery {
+                    kind: crate::QueryErrorKind::DatatypeMismatch,
+                    message: format!("GENERATE_SERIES step must be interval, found {other:?}"),
+                });
+            }
+        };
+        if step.span_micros() == 0 {
+            return Err(Error::InvalidParameterValue {
+                message: "step size cannot equal zero in generate_series".into(),
+            });
+        }
+        Ok(Some((start, stop, step)))
     }
 
     /// The result of an integer `SUM` folded with [`Value::sum_accum`]: an accumulator that
@@ -838,10 +1172,10 @@ impl Value {
         }
     }
 
-    /// Accumulates a non-null numeric value into a running `SUM` accumulator (`ADR-0026` type
+    /// Accumulates a non-null numeric or interval value into a running `SUM` accumulator (`ADR-0026` type
     /// dispatch): integers widen to `Int64` (with temporary `Decimal` overflow tracking finished
-    /// by [`Self::finish_int_sum`]), `Float32` sums in `Float32`, `Float64` in `Float64`, and
-    /// `Decimal` in `Decimal`.
+    /// by [`Self::finish_int_sum`]), `Float32` sums in `Float32`, `Float64` in `Float64`,
+    /// `Decimal` in `Decimal`, and `Interval` in `Interval` (`ADR-0127`).
     ///
     /// # Errors
     ///
@@ -871,6 +1205,10 @@ impl Value {
             (None, Value::Decimal(d)) => Ok(Value::Decimal(*d)),
             (Some(Value::Decimal(a)), Value::Decimal(b)) => {
                 a.checked_add_mixed(*b).map(Value::Decimal)
+            }
+            (None, Value::Interval(iv)) => Ok(Value::Interval(*iv)),
+            (Some(Value::Interval(a)), Value::Interval(b)) => {
+                a.checked_add(*b).map(Value::Interval)
             }
             (Some(Value::Decimal(a)), v) if v.as_i64().is_some() => {
                 let b = v.as_i64().expect("int");
@@ -922,7 +1260,7 @@ impl Value {
         }
     }
 
-    /// Negates a `Decimal` value if `self` is `Value::Decimal`, else returns `None`.
+    /// Negates a `Decimal` or `Interval` value if `self` is one, else returns `None`.
     pub fn try_neg_decimal(&self) -> Option<Result<Value>> {
         match self {
             Value::Decimal(d) => Some(
@@ -935,6 +1273,7 @@ impl Value {
                         message: "decimal negation overflow".to_owned(),
                     }),
             ),
+            Value::Interval(iv) => Some(iv.checked_neg().map(Value::Interval)),
             _ => None,
         }
     }

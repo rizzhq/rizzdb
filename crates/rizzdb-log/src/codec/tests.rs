@@ -1677,6 +1677,43 @@ mod unit_tests {
     }
 
     #[test]
+    fn time_and_interval_value_and_row_codec_roundtrip() {
+        let t0 = Value::Time(rizzdb_core::TimeMicros::parse("14:30:45.123456").unwrap());
+        let t24 = Value::Time(rizzdb_core::TimeMicros::parse("24:00:00").unwrap());
+        let iv = Value::Interval(rizzdb_core::Interval::new(14, -3, 1_234_567));
+        for (v, expected_tag, expected_len) in [(&t0, 21u8, 9usize), (&t24, 21, 9), (&iv, 22, 17)] {
+            let mut w = Writer::new();
+            put_value(&mut w, v);
+            let bytes = w.into_bytes();
+            assert_eq!(bytes[0], expected_tag);
+            assert_eq!(bytes.len(), expected_len);
+            assert_eq!(bytes.len(), value_len(v));
+            let mut r = Reader::new(&bytes);
+            assert_eq!(get_value(&mut r).unwrap(), *v);
+            assert!(r.finish().is_ok());
+            let mut r_skip = Reader::new(&bytes);
+            skip_value(&mut r_skip).unwrap();
+            assert!(r_skip.finish().is_ok());
+        }
+        // Row roundtrip + skip_row + check_row covering tags 21 & 22 alongside other types.
+        let row = Row::new(vec![Value::Int64(7), t0, iv, Value::Null]);
+        let mut w = Writer::new();
+        put_row(&mut w, &row);
+        let row_bytes = w.into_bytes();
+        assert_eq!(row_bytes.len(), row_len(&row));
+        let mut r = Reader::new(&row_bytes);
+        assert_eq!(get_row(&mut r).unwrap(), row);
+        assert!(r.finish().is_ok());
+        let mut r_skip = Reader::new(&row_bytes);
+        let (cols, _) = skip_row(&mut r_skip).unwrap();
+        assert_eq!(cols, 4);
+        assert!(r_skip.finish().is_ok());
+        let mut r_chk = Reader::new(&row_bytes);
+        check_row(&mut r_chk).unwrap();
+        assert!(r_chk.finish().is_ok());
+    }
+
+    #[test]
     fn catalog_v8_type_bounds_and_add_column_bounded_roundtrip() {
         use rizzdb_core::{ColumnTypeBound, TableConstraints};
         use std::collections::BTreeMap;

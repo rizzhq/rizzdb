@@ -286,7 +286,66 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         let mut max_h = 0usize;
         let mut arg0_str_span = None;
-        if self.peek() != Some(&Token::RParen) {
+        if upper == "MAKE_INTERVAL" && self.peek() != Some(&Token::RParen) {
+            let mut slots: [Option<SqlExpr>; 7] = [None, None, None, None, None, None, None];
+            let mut pos_idx = 0usize;
+            let mut seen_named = false;
+            loop {
+                let is_named = matches!(self.peek(), Some(Token::Ident(_)))
+                    && self.tokens.get(self.pos + 1) == Some(&Token::Eq)
+                    && self.tokens.get(self.pos + 2) == Some(&Token::Gt);
+                if is_named {
+                    let param = self.parse_ident()?;
+                    self.pos += 2; // consume '=' and '>'
+                    seen_named = true;
+                    let slot = match param.to_ascii_lowercase().as_str() {
+                        "years" => 0,
+                        "months" => 1,
+                        "weeks" => 2,
+                        "days" => 3,
+                        "hours" => 4,
+                        "mins" => 5,
+                        "secs" => 6,
+                        other => {
+                            return Err(
+                                self.err(format!("MAKE_INTERVAL has no parameter named {other:?}"))
+                            );
+                        }
+                    };
+                    if slots[slot].is_some() {
+                        return Err(self.err(format!(
+                            "parameter {param:?} specified more than once in MAKE_INTERVAL"
+                        )));
+                    }
+                    slots[slot] = Some(self.parse_expr()?);
+                    max_h = max_h.max(self.last_height);
+                } else {
+                    if seen_named {
+                        return Err(self.err(
+                            "positional argument cannot follow named argument in MAKE_INTERVAL",
+                        ));
+                    }
+                    if pos_idx >= 7 {
+                        return Err(self.err("MAKE_INTERVAL accepts at most 7 arguments"));
+                    }
+                    slots[pos_idx] = Some(self.parse_expr()?);
+                    pos_idx += 1;
+                    max_h = max_h.max(self.last_height);
+                }
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            for (idx, slot) in slots.into_iter().enumerate() {
+                args.push(slot.unwrap_or_else(|| {
+                    if idx == 6 {
+                        SqlExpr::Literal(Value::float(0.0))
+                    } else {
+                        SqlExpr::Literal(Value::Int32(0))
+                    }
+                }));
+            }
+        } else if self.peek() != Some(&Token::RParen) {
             loop {
                 let arg_start = self.pos;
                 args.push(self.parse_expr()?);
@@ -483,28 +542,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("ROW")?;
             return Ok(SqlWindowFrameBound::CurrentRow);
         }
-        let offset = if self.eat_kw("INTERVAL") {
-            let Some(Token::Str(s)) = self.bump() else {
-                return Err(self.err("expected string literal after INTERVAL"));
-            };
-            let mut text = s;
-            if let Some(Token::Ident(unit)) = self.peek()
-                && matches!(
-                    unit.to_ascii_uppercase().as_str(),
-                    "DAY" | "DAYS" | "HOUR" | "HOURS" | "MINUTE" | "MINUTES" | "SECOND" | "SECONDS"
-                )
-            {
-                let Some(Token::Ident(u)) = self.bump() else {
-                    unreachable!()
-                };
-                text.push(' ');
-                text.push_str(&u);
-            }
-            self.last_height = 1;
-            SqlExpr::Literal(Value::text(&text))
-        } else {
-            self.with_depth(Self::parse_concat)?
-        };
+        let offset = self.with_depth(Self::parse_concat)?;
         *max_h = (*max_h).max(self.last_height + 1);
         if self.eat_kw("PRECEDING") {
             Ok(SqlWindowFrameBound::Preceding(Box::new(offset)))
@@ -713,7 +751,7 @@ impl<'a> Parser<'a> {
         }
         if ((self.is_kw("TEXT") || self.is_kw("UUID") || self.is_kw("TIMESTAMPTZ"))
             && matches!(self.peek_next(), Some(Token::Str(_))))
-            || (self.is_kw("TIMESTAMP")
+            || ((self.is_kw("TIMESTAMP") || self.is_kw("TIME"))
                 && matches!(
                     self.tokens.get(self.pos + 1),
                     Some(Token::Ident(w))
@@ -760,6 +798,20 @@ impl<'a> Parser<'a> {
             } else {
                 DataType::from_sql_name("TIMESTAMP").expect("TIMESTAMP is a core type")
             }
+        } else if self.is_kw("TIME") {
+            self.pos += 1;
+            let with_tz = self.eat_kw("WITH");
+            if !with_tz {
+                self.expect_kw("WITHOUT")?;
+            }
+            self.expect_kw("TIME")?;
+            self.expect_kw("ZONE")?;
+            if with_tz {
+                return Err(Error::Unsupported {
+                    message: "TIME WITH TIME ZONE (timetz) is not supported; use TIME WITHOUT TIME ZONE or TIMESTAMPTZ".to_owned(),
+                });
+            }
+            DataType::Time
         } else {
             let Some(Token::Ident(kw)) = self.bump() else {
                 unreachable!()
@@ -820,11 +872,18 @@ impl<'a> Parser<'a> {
                         || s.eq_ignore_ascii_case("NUMERIC")
                         || s.eq_ignore_ascii_case("DATE")
                         || s.eq_ignore_ascii_case("TIMESTAMP")
+                        || s.eq_ignore_ascii_case("TIME")
+                        || s.eq_ignore_ascii_case("INTERVAL")
                         || s.eq_ignore_ascii_case("BOOL")
                         || s.eq_ignore_ascii_case("BOOLEAN")
                         || s.eq_ignore_ascii_case("TEXT")
                         || s.eq_ignore_ascii_case("JSON"))
                         && matches!(self.peek_next(), Some(Token::Str(_))))
+                    || (s.eq_ignore_ascii_case("INTERVAL")
+                        && self.peek_next() == Some(&Token::LParen)
+                        && matches!(self.tokens.get(self.pos + 2), Some(Token::Int(_)))
+                        && self.tokens.get(self.pos + 3) == Some(&Token::RParen)
+                        && matches!(self.tokens.get(self.pos + 4), Some(Token::Str(_))))
             }
             _ => false,
         }
@@ -872,7 +931,7 @@ impl<'a> Parser<'a> {
             };
             return Value::parse_decimal_untyped(&s);
         }
-        if (self.is_kw("DATE") || self.is_kw("TIMESTAMP"))
+        if (self.is_kw("DATE") || self.is_kw("TIMESTAMP") || self.is_kw("TIME"))
             && matches!(self.peek_next(), Some(Token::Str(_)))
         {
             let Some(Token::Ident(kw)) = self.bump() else {
@@ -881,8 +940,28 @@ impl<'a> Parser<'a> {
             let Some(Token::Str(s)) = self.bump() else {
                 unreachable!()
             };
-            let dt = DataType::from_sql_name(&kw).expect("DATE or TIMESTAMP");
+            let dt = DataType::from_sql_name(&kw).expect("DATE, TIMESTAMP, or TIME");
             return dt.parse_value(&s);
+        }
+        if self.is_kw("INTERVAL")
+            && (matches!(self.peek_next(), Some(Token::Str(_)))
+                || (self.peek_next() == Some(&Token::LParen)
+                    && matches!(self.tokens.get(self.pos + 2), Some(Token::Int(_)))
+                    && self.tokens.get(self.pos + 3) == Some(&Token::RParen)
+                    && matches!(self.tokens.get(self.pos + 4), Some(Token::Str(_)))))
+        {
+            self.pos += 1;
+            if self.peek() == Some(&Token::LParen) {
+                let _ = self.parse_optional_type_len("interval")?;
+            }
+            let Some(Token::Str(s)) = self.bump() else {
+                unreachable!()
+            };
+            let fields = self.parse_optional_interval_fields()?;
+            if fields.is_some() && self.peek() == Some(&Token::LParen) {
+                let _ = self.parse_optional_type_len("interval")?;
+            }
+            return rizzdb_core::Interval::parse_with_fields(&s, fields).map(Value::Interval);
         }
         if (self.is_kw("BOOL") || self.is_kw("BOOLEAN"))
             && matches!(self.peek_next(), Some(Token::Str(_)))
