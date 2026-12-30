@@ -3,7 +3,7 @@ id: ADR-0126
 title: "Compact 32-byte Error layout, enum-generated small-domain messages, and Result size gates"
 status: accepted
 created: 2026-12-30
-issues: [IS-sng6]
+issues: [IS-sng6, IS-ejsn]
 ---
 
 # ADR-0126 — Compact 32-byte Error layout, enum-generated small-domain messages, and Result size gates
@@ -71,3 +71,17 @@ for fixed PostgreSQL prose instead of generating messages from typed enums.
 - `refs/datafusion/clippy.toml` (`large-error-threshold` workspace clippy gate)
 - `refs/turso/core/vdbe/insn.rs` (`assert!(size_of::<LimboError>() <= 40)`)
 - `refs/tikv/components/codec/src/error.rs` (compile-time `const_assert!` on `size_of::<Result<()>>()`)
+
+## Amendments
+
+### 2026-12-30, IS-ejsn
+
+Because `rizzdb_core::Error` is `#[non_exhaustive]` for downstream crates, error classifiers
+defined outside `rizzdb-core` (`sqlstate`, `classify_verify_err`, `classify_segment_load_err`)
+previously required wildcard arms (`_ => "XX000"`, `e => Corruption(e)`), allowing new variants to
+silently fall through. Moved single-authority exhaustive classification onto `rizzdb_core::Error`
+itself (`Error::sqlstate(&self)` and `Error::recovery_class(&self) -> ErrorRecoveryClass`) where
+`rustc` enforces exhaustiveness with zero wildcards (also mapping `SnapshotTooOld` to `72000`,
+`Closed` to `57P01`, `Io` to `58030`, and corruption variants to `XX001`), and added
+`error_classifier_wildcards` in `tools/xtask/src/lint/error_rules.rs` to reject wildcard/catch-all
+arms in `sqlstate`, `recovery_class`, and `classify_*_err`/`*_error` functions.

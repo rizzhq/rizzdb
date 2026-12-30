@@ -2,7 +2,7 @@
 //! updates to bitmap/FTS/JSON-bitmap indexes, snapshot isolation against concurrent future DDL,
 //! and savepoint rollback across interleaved DDL and DML.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -3,7 +3,7 @@ id: ADR-0119
 title: "Automated trait conformance registry, wrapper-forwarding enforcement, and fail-closed static protocol gates"
 status: accepted
 created: 2026-12-28
-issues: [IS-b9t6]
+issues: [IS-b9t6, IS-ejsn]
 ---
 
 # ADR-0119 — Automated trait conformance registry, wrapper-forwarding enforcement, and fail-closed static protocol gates
@@ -79,3 +79,22 @@ memory bounds, and storage invariants intact. Prior to this decision:
 - `refs/pebble/internal/devtools/roachvet/forbidden_imports.go`
 - `refs/pebble/vfs/errorfs/errorfs.go`
 - `refs/tikv/components/engine_traits_tests/src/lib.rs`
+
+## Amendments
+
+### 2026-12-30, IS-ejsn
+
+Hardened attribute governance and OS-seam coverage in `tools/xtask/src/lint/trait_rules.rs`,
+`clippy.toml`, and root `Cargo.toml`:
+- `disallowed_allow_attrs` now catches `allow`, `expect`, and non-test `cfg_attr(..., allow|expect)`
+  forms (closing `#[expect(clippy::disallowed_methods)]` and `#[cfg_attr(all(), allow(...))]`
+  bypasses).
+- Added zero-allowlist `forbidden_prod_lint_attrs` blocking production suppressions of
+  `result_large_err`, `unwrap_used`, `todo`, `unimplemented`, `dbg_macro`, and
+  `undocumented_unsafe_blocks`.
+- Expanded `clippy.toml` `disallowed-methods` with `std::fs::{File::create_new, hard_link,
+  remove_dir, symlink_metadata, set_permissions, exists}`, `std::path::Path::{try_exists, is_file,
+  is_dir, metadata, symlink_metadata, canonicalize, read_dir}`, `std::thread::{sleep, park,
+  park_timeout}`, and `std::process::Command::new` (50/50 paths verified by the disallowed fixture),
+  and added workspace Clippy denials `exit`, `mem_forget`, `undocumented_unsafe_blocks`, and
+  `unimplemented` plus crate-wide `#![deny(clippy::expect_used)]` on `rizzdb-server`.

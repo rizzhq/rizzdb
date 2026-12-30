@@ -11,6 +11,8 @@
 //! classifies the death from its stderr, records the case it was running and starts a new child
 //! at the next case.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;

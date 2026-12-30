@@ -6,7 +6,7 @@
 //! storage steps of a delete-heavy level 0 terminate within the work bound. An explicit
 //! `checkpoint_flushing` marks quiet trees idle once (spec note 70).
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

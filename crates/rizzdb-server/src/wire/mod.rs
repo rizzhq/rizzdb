@@ -95,59 +95,30 @@ pub(crate) const MAX_STARTUP_MESSAGE_LEN: usize = 64 * 1024;
 pub(crate) const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 
 pub(crate) fn sqlstate(err: &Error) -> &'static str {
-    match err {
-        Error::UnknownTableName { .. } | Error::UnknownTable { .. } => "42P01",
-        Error::UnknownColumnName { .. } => "42703",
-        Error::UnknownIndex { .. } => "42704",
-        Error::TableExists { .. } => "42P07",
-        Error::InvalidQuery { kind, .. } => kind.sqlstate(),
-        Error::ArityMismatch { .. } => "42601",
-        Error::TypeMismatch { .. } => "42804",
-        Error::StringDataRightTruncation { .. } => "22001",
-        Error::InvalidValue { .. } | Error::InvalidJson { .. } => "22P02",
-        Error::InvalidEncoding { .. } => "22021",
-        Error::NumericOverflow => "22003",
-        Error::InvalidDatetimeFormat { .. } => "22007",
-        Error::DatetimeFieldOverflow { .. } => "22008",
-        Error::DivisionByZero => "22012",
-        Error::InvalidArgumentForLogarithm => "2201E",
-        Error::InvalidArgumentForPower { .. } => "2201F",
-        Error::InvalidParameterValue { .. } => "22023",
-        Error::InvalidRegularExpression { .. } => "2201B",
-        Error::NullViolation { .. } => "23502",
-        Error::DuplicateKey { .. } | Error::UniqueViolation { .. } => "23505",
-        Error::CheckViolation(_) => "23514",
-        Error::ForeignKeyViolation(_) => "23503",
-        Error::RestrictViolation(_) => "23001",
-        Error::CardinalityViolation { .. } => "21000",
-        Error::InvalidSavepoint { .. } => "3B001",
-        Error::NoActiveTransaction => "25P01",
-        Error::ReadOnlyTransaction => "25006",
-        Error::ColumnInUse { .. } | Error::DependentObjectsStillExist { .. } => "2BP01",
-        Error::InvalidSchema { kind, .. } => kind.sqlstate(),
-        Error::PrimaryKeyChanged { .. }
-        | Error::Unsupported { .. }
-        | Error::NotAnLsmTable { .. } => "0A000",
-        Error::WriteConflict { .. } | Error::SchemaChanged { .. } => "40001",
-        Error::DeadlockDetected => "40P01",
-        Error::LockNotAvailable { .. } => "55P03",
-        Error::MemoryBudgetExceeded { .. } => "53200",
-        Error::TransactionTooLarge { .. } => "54000",
-        Error::WriteStalled(_) => "53000",
-        Error::QueryCancelled { kind, .. } => kind.sqlstate(),
-        Error::PermissionDenied { .. } => "42501",
-        _ => "XX000",
-    }
+    err.sqlstate()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rizzdb_core::{CancelKind, QueryErrorKind, SchemaErrorKind};
+    use rizzdb_core::{CancelKind, QueryErrorKind, SchemaErrorKind, Timestamp};
 
     #[test]
     fn sqlstate_maps_regex_and_data_errors() {
         assert_eq!(sqlstate(&Error::DivisionByZero), "22012");
+        assert_eq!(
+            sqlstate(&Error::SnapshotTooOld {
+                requested: Timestamp::new(1),
+                horizon: Timestamp::new(2),
+            }),
+            "72000"
+        );
+        assert_eq!(sqlstate(&Error::Closed), "57P01");
+        assert_eq!(sqlstate(&Error::io("read", "f", "eio")), "58030");
+        assert_eq!(
+            sqlstate(&Error::storage_corrupted("f", 0, "bad crc")),
+            "XX001"
+        );
         assert_eq!(
             sqlstate(&Error::InvalidRegularExpression {
                 message: "brackets [] not balanced".to_owned()

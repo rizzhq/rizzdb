@@ -34,37 +34,64 @@ pub use case::*;
 pub use eval::*;
 
 /// A compiled expression bound to positional column indices of an incoming [`ResultBatch`].
-/// Built by [`compile_typed_expr`] and read by [`eval_column`]; each variant's doc describes
-/// its fields.
-#[allow(missing_docs)]
+/// Built by [`compile_typed_expr`] and read by [`eval_column`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum CompiledExpr {
     /// Direct column reference.
-    Col { idx: usize, dt: DataType },
+    Col {
+        /// Positional column index in the input batch.
+        idx: usize,
+        /// Static column data type.
+        dt: DataType,
+    },
     /// Scalar literal (typed, may be `Value::Null` when unified with a sibling branch).
-    Lit { val: Value, dt: DataType },
+    Lit {
+        /// Literal value.
+        val: Value,
+        /// Static expression data type.
+        dt: DataType,
+    },
     /// Checked `Int64` or `Float64` binary arithmetic.
     BinOp {
+        /// Arithmetic operator.
         op: SqlArithOp,
+        /// Left operand.
         lhs: Box<CompiledExpr>,
+        /// Right operand.
         rhs: Box<CompiledExpr>,
+        /// Result data type.
         dt: DataType,
     },
     /// Unary negation on `Int64` or `Float64`.
     Neg {
+        /// Operand expression.
         expr: Box<CompiledExpr>,
+        /// Result data type.
         dt: DataType,
     },
     /// Typed comparison producing `Bool`.
     Cmp {
+        /// Comparison operator.
         op: CmpOp,
+        /// Left operand.
         lhs: Box<CompiledExpr>,
+        /// Right operand.
         rhs: Box<CompiledExpr>,
     },
     /// `col = lit1 OR col = lit2 ...` (from `IN (...)` or explicit `OR` chains) on a `Text` column.
-    InTextLits { col: usize, lits: Vec<Arc<str>> },
+    InTextLits {
+        /// Target column index.
+        col: usize,
+        /// Constant text literals to match against.
+        lits: Vec<Arc<str>>,
+    },
     /// `col = lit1 OR col = lit2 ...` on an integer (`Int16`/`Int32`/`Int64`) column (sorted, deduplicated).
-    InIntLits { col: usize, lits: Vec<i64> },
+    InIntLits {
+        /// Target column index.
+        col: usize,
+        /// Sorted, deduplicated integer literals to match against.
+        lits: Vec<i64>,
+    },
     /// Three-valued SQL `AND`.
     And(Box<CompiledExpr>, Box<CompiledExpr>),
     /// Three-valued SQL `OR`.
@@ -75,35 +102,51 @@ pub enum CompiledExpr {
     IsNull(Box<CompiledExpr>),
     /// `LIKE` / `NOT LIKE` with a constant non-null pattern on a `Text` expression.
     LikeConst {
+        /// Input text expression.
         expr: Box<CompiledExpr>,
+        /// Constant `LIKE` pattern.
         pattern: Arc<str>,
+        /// `true` for `NOT LIKE`.
         negated: bool,
     },
     /// `CASE col WHEN 'a' THEN 0 WHEN 'b' THEN 1 ... ELSE <opt> END` over a `Text` column.
     CaseTextToIntLut {
+        /// Target text column index.
         col: usize,
+        /// `(pattern, output)` lookup entries.
         entries: Vec<(Arc<str>, i64)>,
+        /// Optional `ELSE` fallback value.
         else_val: Option<i64>,
     },
     /// `CASE WHEN int_col < k0 THEN v0 WHEN int_col < k1 THEN v1 ... [ELSE ve] END` (and `<=`)
     /// with strictly ascending thresholds `k0 < k1 < ...`, evaluated via binary search in one pass
     /// without intermediate batch gathers.
     CaseIntBands {
+        /// Target integer column index.
         col: usize,
+        /// Ascending `(threshold, inclusive, output)` band definitions.
         bands: Vec<(i64, bool, i64)>,
+        /// Optional `ELSE` fallback value.
         else_val: Option<i64>,
     },
     /// Searched `CASE WHEN cond_i THEN then_i ... [ELSE else_expr] END`.
     CaseCond {
+        /// `(condition, result)` branches in evaluation order.
         branches: Vec<(CompiledExpr, CompiledExpr)>,
+        /// Optional `ELSE` expression.
         else_expr: Option<Box<CompiledExpr>>,
+        /// Unified result data type.
         dt: DataType,
     },
     /// Simple `CASE operand WHEN w_i THEN t_i ... [ELSE else_expr] END`.
     CaseSimple {
+        /// Operand evaluated once and compared to each `WHEN` expression.
         operand: Box<CompiledExpr>,
+        /// `(when, then)` branches in evaluation order.
         branches: Vec<(CompiledExpr, CompiledExpr)>,
+        /// Optional `ELSE` expression.
         else_expr: Option<Box<CompiledExpr>>,
+        /// Unified result data type.
         dt: DataType,
     },
     /// `CAST(expr AS DOUBLE PRECISION)` of an `Int64` expression.
@@ -111,7 +154,9 @@ pub enum CompiledExpr {
     /// A bound expression no vector kernel covers, evaluated row by row inside the batch
     /// (`eval_typed_expr`) and collected into a column of its static type.
     Row {
+        /// Bound scalar expression evaluated row by row.
         expr: Box<rizzdb_sql::TypedExpr>,
+        /// Static result data type.
         dt: DataType,
     },
 }

@@ -72,6 +72,11 @@ fn every_rule_reports_exactly_its_fixture_lines() {
             &["disallowed_allows/uses.rs"],
             &disallowed_allow_attrs,
         ),
+        (
+            "forbidden-prod-lints",
+            &["disallowed_allows/forbidden.rs"],
+            &forbidden_prod_lint_attrs,
+        ),
         ("trait-conformance", &["traits/conformance.rs"], &|src| {
             check_trait_impls_in_source(src, "RegulatedTrait", &["EnrolledImpl"])
         }),
@@ -84,6 +89,11 @@ fn every_rule_reports_exactly_its_fixture_lines() {
             "error-string-matching",
             &["errors/string_matching.rs"],
             &error_string_matching,
+        ),
+        (
+            "error-classifier-wildcards",
+            &["errors/classifier_wildcards.rs"],
+            &error_classifier_wildcards,
         ),
         (
             "unranked-sync-locks",
@@ -102,9 +112,11 @@ fn syn_based_rules_fail_closed_on_parse_error() {
     assert!(byte_estimator_wildcards(&broken).is_err());
     assert!(unbounded_dynamic_allocations(&broken).is_err());
     assert!(disallowed_allow_attrs(&broken).is_err());
+    assert!(forbidden_prod_lint_attrs(&broken).is_err());
     assert!(check_trait_impls_in_source(&broken, "T", &[]).is_err());
     assert!(result_string_errors(&broken).is_err());
     assert!(error_string_matching(&broken).is_err());
+    assert!(error_classifier_wildcards(&broken).is_err());
     assert!(unranked_sync_locks(&broken).is_err());
 }
 

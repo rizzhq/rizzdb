@@ -9,6 +9,10 @@
     clippy::disallowed_methods,
     clippy::disallowed_types
 )]
+#![expect(
+    clippy::exit,
+    reason = "CLI benchmark entrypoint exits with explicit status codes"
+)]
 
 #[cfg(feature = "verify")]
 use std::sync::Arc;

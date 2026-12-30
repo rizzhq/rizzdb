@@ -576,3 +576,136 @@ pub(crate) fn error_string_matching(src: &Source) -> Res<BTreeSet<usize>> {
     visitor.visit_file(&file);
     Ok(visitor.hits)
 }
+
+// ---------------------------------------------------------------------------
+// 3. Exhaustive `Error` classifiers (`sqlstate`, `classify_*_err` / `*_error`)
+// ---------------------------------------------------------------------------
+
+fn is_error_classifier_fn_name(name: &str) -> bool {
+    name == "sqlstate"
+        || name == "recovery_class"
+        || (name.starts_with("classify_") && (name.ends_with("_err") || name.ends_with("_error")))
+}
+
+fn pat_mentions_error_variant(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Path(p) => path_is_error_variant(&p.path),
+        syn::Pat::Struct(p) => path_is_error_variant(&p.path),
+        syn::Pat::TupleStruct(p) => path_is_error_variant(&p.path),
+        syn::Pat::Ident(pi) => pi
+            .subpat
+            .as_ref()
+            .is_some_and(|(_, sub)| pat_mentions_error_variant(sub)),
+        syn::Pat::Or(o) => o.cases.iter().any(pat_mentions_error_variant),
+        syn::Pat::Reference(r) => pat_mentions_error_variant(&r.pat),
+        syn::Pat::Paren(p) => pat_mentions_error_variant(&p.pat),
+        syn::Pat::Tuple(t) => t.elems.iter().any(pat_mentions_error_variant),
+        _ => false,
+    }
+}
+
+fn path_is_error_variant(path: &syn::Path) -> bool {
+    let mut segs = path.segments.iter().rev();
+    let Some(_variant) = segs.next() else {
+        return false;
+    };
+    segs.next().is_some_and(|ty| {
+        ty.ident == "Error" || ty.ident == "Self" || ty.ident == "ErrorRecoveryClass"
+    })
+}
+
+fn collect_catchall_pat_lines(pat: &syn::Pat, hits: &mut BTreeSet<usize>) {
+    match pat {
+        syn::Pat::Wild(w) => {
+            hits.insert(w.underscore_token.span.start().line);
+        }
+        syn::Pat::Ident(pi) if pi.subpat.is_none() => {
+            let s = pi.ident.to_string();
+            if s.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            {
+                hits.insert(pi.ident.span().start().line);
+            }
+        }
+        syn::Pat::Or(o) => {
+            for case in &o.cases {
+                collect_catchall_pat_lines(case, hits);
+            }
+        }
+        syn::Pat::Reference(r) => collect_catchall_pat_lines(&r.pat, hits),
+        syn::Pat::Paren(p) => collect_catchall_pat_lines(&p.pat, hits),
+        _ => {}
+    }
+}
+
+struct ErrorClassifierWildcardVisitor {
+    in_classifier: bool,
+    hits: BTreeSet<usize>,
+}
+
+impl<'ast> Visit<'ast> for ErrorClassifierWildcardVisitor {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        let prev = self.in_classifier;
+        self.in_classifier = is_error_classifier_fn_name(&node.sig.ident.to_string());
+        visit::visit_block(self, &node.block);
+        self.in_classifier = prev;
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        let prev = self.in_classifier;
+        self.in_classifier = is_error_classifier_fn_name(&node.sig.ident.to_string());
+        visit::visit_block(self, &node.block);
+        self.in_classifier = prev;
+    }
+
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        if self.in_classifier
+            && node
+                .arms
+                .iter()
+                .any(|arm| pat_mentions_error_variant(&arm.pat))
+        {
+            for arm in &node.arms {
+                if arm.guard.is_none() {
+                    collect_catchall_pat_lines(&arm.pat, &mut self.hits);
+                }
+            }
+        }
+        visit::visit_expr_match(self, node);
+    }
+}
+
+/// `ADR-0125` / `ADR-0126`: forbids wildcard (`_ =>`) and bare catch-all (`e =>`) match arms
+/// over `Error` inside `sqlstate` and `classify_*_err` / `classify_*_error` functions so every
+/// newly added `Error` variant must be classified explicitly at compile time. Fails closed on
+/// `syn` parse errors.
+pub(crate) fn error_classifier_wildcards(src: &Source) -> Res<BTreeSet<usize>> {
+    let file = parse_syn_file(src)?;
+    let mut visitor = ErrorClassifierWildcardVisitor {
+        in_classifier: false,
+        hits: BTreeSet::new(),
+    };
+    visitor.visit_file(&file);
+    Ok(visitor.hits)
+}

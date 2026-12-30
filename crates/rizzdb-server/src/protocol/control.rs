@@ -66,7 +66,9 @@ fn parse_deallocate_command(clean: &str) -> Result<ControlCommand> {
                     break;
                 }
             } else {
-                let ch = target[i..].chars().next().expect("valid utf8");
+                let Some(ch) = target[i..].chars().next() else {
+                    break;
+                };
                 out.push(ch);
                 i += ch.len_utf8();
             }

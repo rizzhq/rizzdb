@@ -185,7 +185,10 @@ pub(super) fn resolve_copy_target(
     let row_defaults: Vec<Value> = {
         let mut vals = Vec::with_capacity(def.columns.len());
         for (i, &is_spec) in specified.iter().enumerate() {
-            let cid = ColumnId::new(u16::try_from(i).expect("columns fit in u16"));
+            let cid = ColumnId::new(u16::try_from(i).map_err(|_| Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                message: "table column count exceeds u16::MAX".to_owned(),
+            })?);
             if def.is_dropped(cid) || is_spec {
                 vals.push(Value::Null);
             } else if compiled.is_volatile_default(cid) {

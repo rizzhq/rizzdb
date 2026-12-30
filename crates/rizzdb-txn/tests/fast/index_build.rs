@@ -5,7 +5,7 @@
 //! build (a filtered, sorted scan) after writes during the build, compactions of the building
 //! tree, spills of the sort buffer and restarts from each persisted build state.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use std::sync::Arc;
 use std::time::Duration;

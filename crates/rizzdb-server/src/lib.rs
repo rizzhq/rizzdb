@@ -6,6 +6,8 @@
 //! idle-in-transaction timeout rolls back any open transaction and releases its MVCC snapshot pin
 //! immediately.
 
+#![deny(clippy::expect_used)]
+
 mod clock;
 mod copy;
 mod poll_io;

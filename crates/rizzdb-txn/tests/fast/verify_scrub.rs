@@ -1,7 +1,7 @@
 //! Tests for online read-only consistency checking (`Engine::verify`) and rate-limited
 //! background checksum scrubbing (`Engine::scrub_step` / `TaskName::Scrub`).
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

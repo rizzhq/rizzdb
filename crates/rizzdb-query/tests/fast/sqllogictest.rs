@@ -2,6 +2,8 @@
 //! three storage authorities (`Reference`, `Lsm`, `Column`), randomized SQL differential testing
 //! against `rizzdb-model`, and cross-engine SQL differential verification against SQLite 3.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::ops::Not;
 use std::process::Command;
 use std::sync::Arc;

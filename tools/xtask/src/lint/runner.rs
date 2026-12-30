@@ -10,17 +10,18 @@ use super::deps_rules::is_workspace_crate;
 use super::query_rules::THREAD_LOCAL_CRATES;
 use super::trait_rules::{
     DISALLOWED_ALLOW_FILES, FORWARDING_WRAPPERS, check_trait_impls_in_source,
-    check_wrapper_forwarding_in_source, disallowed_allow_attrs, verify_regulated_traits,
+    check_wrapper_forwarding_in_source, disallowed_allow_attrs, forbidden_prod_lint_attrs,
+    verify_regulated_traits,
 };
 use super::{
     CODEC_FNS, FallibleRule, Lint, Res, Rule, Source, bare_cargo_bin_exe, broken_links,
     byte_estimator_wildcards, canonical_semantics, crate_srcs, dispatch_uses, edge_lines,
-    edge_violates, error_string_matching, files, has_word, hidden_calls, index_gates,
-    is_production_name, is_rust, limit_uses, lock_reexports, loom_names, memory_method_bans,
-    model_uses, raw_parts_uses, result_string_errors, scope_rules, slot_reads, std_locks,
-    test_feature_cfgs, testing_gates, thread_locals, tree_features, unbounded_dynamic_allocations,
-    unbounded_recursion, unbudgeted_blob_reads, unranked_sync_locks, unsafe_words, user_doc_leaks,
-    whole_reads,
+    edge_violates, error_classifier_wildcards, error_string_matching, files, has_word,
+    hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
+    memory_method_bans, model_uses, raw_parts_uses, result_string_errors, scope_rules, slot_reads,
+    std_locks, test_feature_cfgs, testing_gates, thread_locals, tree_features,
+    unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads, unranked_sync_locks,
+    unsafe_words, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -1289,13 +1290,20 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0119: govern production `#[allow(clippy::disallowed_methods | disallowed_types)]`
-    /// escape hatches via an explicit per-file allowlist (matching `unsafe_code`).
+    /// ADR-0119 / ADR-0126: govern production `allow|expect|cfg_attr(..., allow|expect)`
+    /// for `disallowed_methods`/`disallowed_types` via an explicit per-file allowlist, and
+    /// forbid production suppressions of `result_large_err`/`unwrap_used`/`todo`/`unimplemented`/
+    /// `dbg_macro`/`undocumented_unsafe_blocks` with zero allowlist.
     pub(super) fn disallowed_allows(&self) -> Res<()> {
         let fixture = self.fixture_fallible(
             "disallowed-allows",
             &["disallowed_allows/uses.rs"],
             &disallowed_allow_attrs,
+        )?;
+        let forbidden_fixture = self.fixture_fallible(
+            "forbidden-prod-lints",
+            &["disallowed_allows/forbidden.rs"],
+            &forbidden_prod_lint_attrs,
         )?;
         let bench = self.root.join("crates/rizzdb-bench");
         let demo = self.root.join("demo/shop");
@@ -1306,25 +1314,31 @@ impl Lint<'_> {
                     && !p.starts_with(&bench)
                     && !p.starts_with(&demo)
                     && p.file_name().is_none_or(|n| n != "testing.rs")
-                    && !p.components().any(|c| c.as_os_str() == "testing")
+                    && !p
+                        .components()
+                        .any(|c| c.as_os_str() == "testing" || c.as_os_str() == "loom_read_guard")
             })?,
         )?;
 
         let mut violations = Vec::new();
+        let mut forbidden_violations = Vec::new();
         let mut active_allowlist = BTreeSet::new();
         for path in &all_paths {
             let src = self.rust(path)?;
             let hits = disallowed_allow_attrs(&src)?;
-            if hits.is_empty() {
-                continue;
+            if !hits.is_empty() {
+                if DISALLOWED_ALLOW_FILES
+                    .iter()
+                    .any(|&(rel, _)| rel == src.rel.as_str())
+                {
+                    active_allowlist.insert(src.rel.clone());
+                } else {
+                    violations.extend(hits.into_iter().map(|l| src.report(l)));
+                }
             }
-            if DISALLOWED_ALLOW_FILES
-                .iter()
-                .any(|&(rel, _)| rel == src.rel.as_str())
-            {
-                active_allowlist.insert(src.rel.clone());
-            } else {
-                violations.extend(hits.into_iter().map(|l| src.report(l)));
+            let fhits = forbidden_prod_lint_attrs(&src)?;
+            if !fhits.is_empty() {
+                forbidden_violations.extend(fhits.into_iter().map(|l| src.report(l)));
             }
         }
         let stale: Vec<&str> = DISALLOWED_ALLOW_FILES
@@ -1334,8 +1348,14 @@ impl Lint<'_> {
             .collect();
         if !violations.is_empty() {
             return Err(format!(
-                "unallowlisted #[allow(clippy::disallowed_methods|disallowed_types)] in production code (ADR-0119):\n{}",
+                "unallowlisted allow/expect(clippy::disallowed_methods|disallowed_types) in production code (ADR-0119):\n{}",
                 violations.join("\n")
+            ));
+        }
+        if !forbidden_violations.is_empty() {
+            return Err(format!(
+                "forbidden production lint suppression (result_large_err|unwrap_used|todo|unimplemented|dbg_macro|undocumented_unsafe_blocks):\n{}",
+                forbidden_violations.join("\n")
             ));
         }
         if !stale.is_empty() {
@@ -1345,7 +1365,7 @@ impl Lint<'_> {
             ));
         }
         println!(
-            "check-disallowed: disallowed-methods/types allows ok ({} files, {} allowlisted; fixture: {fixture} flagged)",
+            "check-disallowed: disallowed-methods/types & forbidden prod lints ok ({} files, {} allowlisted; fixtures: {fixture}, {forbidden_fixture} flagged)",
             all_paths.len(),
             active_allowlist.len()
         );
@@ -1494,6 +1514,27 @@ impl Lint<'_> {
         )?;
         println!(
             "check-disallowed: error string matching ok ({} files; fixture: {fixture} flagged)",
+            paths.len()
+        );
+        Ok(())
+    }
+
+    /// ADR-0125 / ADR-0126: error classifiers (`sqlstate`, `classify_*_err`, `classify_*_error`)
+    /// must match `Error` variants exhaustively without `_ =>` or catch-all ident arms.
+    pub(super) fn error_classifier_wildcards(&self) -> Res<()> {
+        let fixture = self.fixture_fallible(
+            "error-classifier-wildcards",
+            &["errors/classifier_wildcards.rs"],
+            &error_classifier_wildcards,
+        )?;
+        let paths = self.prod_lib_files("error-classifier-wildcards")?;
+        self.scan_fallible(
+            &paths,
+            "wildcard or catch-all match arm over Error in error classifier; match all Error variants exhaustively",
+            &error_classifier_wildcards,
+        )?;
+        println!(
+            "check-disallowed: exhaustive error classifiers ok ({} files; fixture: {fixture} flagged)",
             paths.len()
         );
         Ok(())

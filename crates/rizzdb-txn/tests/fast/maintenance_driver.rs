@@ -3,7 +3,7 @@
 //! tables after tasks end. Time is a `SimClock` shared by the engine and the pool, so what runs
 //! is decided by the clock's moves; real time only bounds the waits for the workers.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use std::sync::Arc;
 use std::time::Duration;

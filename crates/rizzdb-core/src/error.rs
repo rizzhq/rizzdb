@@ -939,6 +939,172 @@ impl CancelKind {
     }
 }
 
+/// Exhaustive recovery/verification classification of [`Error`] (`ADR-0125`, `ADR-0126`).
+///
+/// Defined inside `rizzdb-core` so `rustc` enforces exhaustive handling of every [`Error`] variant
+/// even though [`Error`] is `#[non_exhaustive]` for downstream crates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorRecoveryClass {
+    /// Explicit cancellation or memory-budget abort (never corruption).
+    CancelledOrBudget,
+    /// Historical snapshot GC'd or engine closed/poisoned (abort verify; never silent corruption).
+    SnapshotOrClosed,
+    /// Underlying VFS/OS I/O error.
+    Io,
+    /// Structural, checksum, format, or non-I/O error treated as corruption during verify/load.
+    Other,
+}
+
+impl Error {
+    /// Single-authority PostgreSQL SQLSTATE mapping across every [`Error`] variant (`ADR-0125`).
+    ///
+    /// Matched exhaustively inside `rizzdb-core` (no wildcard arm) so every newly added variant
+    /// must be assigned an explicit SQLSTATE at compile time.
+    #[must_use]
+    pub const fn sqlstate(&self) -> &'static str {
+        match self {
+            Self::UnknownTableName { .. } | Self::UnknownTable { .. } => "42P01",
+            Self::UnknownColumnName { .. } => "42703",
+            Self::UnknownIndex { .. } => "42704",
+            Self::TableExists { .. } => "42P07",
+            Self::InvalidQuery { kind, .. } => kind.sqlstate(),
+            Self::ArityMismatch { .. } => "42601",
+            Self::TypeMismatch { .. } => "42804",
+            Self::StringDataRightTruncation { .. } => "22001",
+            Self::InvalidValue { .. } | Self::InvalidJson { .. } => "22P02",
+            Self::InvalidEncoding { .. } => "22021",
+            Self::NumericOverflow => "22003",
+            Self::InvalidDatetimeFormat { .. } => "22007",
+            Self::DatetimeFieldOverflow { .. } => "22008",
+            Self::DivisionByZero => "22012",
+            Self::InvalidArgumentForLogarithm => "2201E",
+            Self::InvalidArgumentForPower { .. } => "2201F",
+            Self::InvalidParameterValue { .. } => "22023",
+            Self::InvalidRegularExpression { .. } => "2201B",
+            Self::NullViolation { .. } => "23502",
+            Self::DuplicateKey { .. } | Self::UniqueViolation { .. } => "23505",
+            Self::CheckViolation(_) => "23514",
+            Self::ForeignKeyViolation(_) => "23503",
+            Self::RestrictViolation(_) => "23001",
+            Self::CardinalityViolation { .. } => "21000",
+            Self::InvalidSavepoint { .. } => "3B001",
+            Self::NoActiveTransaction => "25P01",
+            Self::ReadOnlyTransaction => "25006",
+            Self::ColumnInUse { .. } | Self::DependentObjectsStillExist { .. } => "2BP01",
+            Self::InvalidSchema { kind, .. } => kind.sqlstate(),
+            Self::PrimaryKeyChanged { .. }
+            | Self::Unsupported { .. }
+            | Self::NotAnLsmTable { .. } => "0A000",
+            Self::WriteConflict { .. } | Self::SchemaChanged { .. } => "40001",
+            Self::DeadlockDetected => "40P01",
+            Self::LockNotAvailable { .. } => "55P03",
+            Self::MemoryBudgetExceeded { .. } => "53200",
+            Self::TransactionTooLarge { .. } => "54000",
+            Self::WriteStalled(_) => "53000",
+            Self::QueryCancelled { kind, .. } => kind.sqlstate(),
+            Self::PermissionDenied { .. } => "42501",
+            Self::SnapshotTooOld { .. } => "72000",
+            Self::Closed => "57P01",
+            Self::Io(_) => "58030",
+            Self::WalCorrupted(_) | Self::CheckpointCorrupted(_) | Self::StorageCorrupted(_) => {
+                "XX001"
+            }
+            Self::RowNotFound { .. }
+            | Self::AccessPathUnavailable { .. }
+            | Self::CommitOutcomeUnknown
+            | Self::Poisoned
+            | Self::InvalidRecord { .. }
+            | Self::ManifestMissing
+            | Self::NotADatabase
+            | Self::SnapshotInFuture { .. }
+            | Self::NotCovered(_)
+            | Self::DatabaseExists
+            | Self::DirectoryNotEmpty { .. }
+            | Self::DatabaseLocked { .. }
+            | Self::UnsupportedFormat(_)
+            | Self::TaskPanicked { .. }
+            | Self::IndexBuildFailed { .. } => "XX000",
+        }
+    }
+
+    /// Single-authority recovery/verification classification across every [`Error`] variant.
+    ///
+    /// Matched exhaustively inside `rizzdb-core` (no wildcard arm) so every newly added variant
+    /// must be classified explicitly at compile time.
+    #[must_use]
+    pub const fn recovery_class(&self) -> ErrorRecoveryClass {
+        match self {
+            Self::QueryCancelled { .. } | Self::MemoryBudgetExceeded { .. } => {
+                ErrorRecoveryClass::CancelledOrBudget
+            }
+            Self::SnapshotTooOld { .. } | Self::Closed | Self::Poisoned => {
+                ErrorRecoveryClass::SnapshotOrClosed
+            }
+            Self::Io(_) => ErrorRecoveryClass::Io,
+            Self::WriteConflict { .. }
+            | Self::DuplicateKey { .. }
+            | Self::UniqueViolation { .. }
+            | Self::RowNotFound { .. }
+            | Self::PrimaryKeyChanged { .. }
+            | Self::UnknownTableName { .. }
+            | Self::UnknownTable { .. }
+            | Self::UnknownIndex { .. }
+            | Self::UnknownColumnName { .. }
+            | Self::InvalidQuery { .. }
+            | Self::NumericOverflow
+            | Self::AccessPathUnavailable { .. }
+            | Self::TableExists { .. }
+            | Self::TypeMismatch { .. }
+            | Self::NullViolation { .. }
+            | Self::ArityMismatch { .. }
+            | Self::InvalidJson { .. }
+            | Self::InvalidValue { .. }
+            | Self::InvalidEncoding { .. }
+            | Self::InvalidSchema { .. }
+            | Self::DependentObjectsStillExist { .. }
+            | Self::CommitOutcomeUnknown
+            | Self::TransactionTooLarge { .. }
+            | Self::InvalidRecord { .. }
+            | Self::WalCorrupted(_)
+            | Self::CheckpointCorrupted(_)
+            | Self::StorageCorrupted(_)
+            | Self::WriteStalled(_)
+            | Self::ManifestMissing
+            | Self::NotADatabase
+            | Self::SnapshotInFuture { .. }
+            | Self::NotCovered(_)
+            | Self::DatabaseExists
+            | Self::DirectoryNotEmpty { .. }
+            | Self::DatabaseLocked { .. }
+            | Self::Unsupported { .. }
+            | Self::NotAnLsmTable { .. }
+            | Self::UnsupportedFormat(_)
+            | Self::ReadOnlyTransaction
+            | Self::SchemaChanged { .. }
+            | Self::ColumnInUse { .. }
+            | Self::TaskPanicked { .. }
+            | Self::PermissionDenied { .. }
+            | Self::IndexBuildFailed { .. }
+            | Self::CheckViolation(_)
+            | Self::InvalidSavepoint { .. }
+            | Self::NoActiveTransaction
+            | Self::ForeignKeyViolation(_)
+            | Self::RestrictViolation(_)
+            | Self::CardinalityViolation { .. }
+            | Self::InvalidParameterValue { .. }
+            | Self::InvalidRegularExpression { .. }
+            | Self::DivisionByZero
+            | Self::InvalidDatetimeFormat { .. }
+            | Self::DatetimeFieldOverflow { .. }
+            | Self::InvalidArgumentForLogarithm
+            | Self::InvalidArgumentForPower { .. }
+            | Self::StringDataRightTruncation { .. }
+            | Self::LockNotAvailable { .. }
+            | Self::DeadlockDetected => ErrorRecoveryClass::Other,
+        }
+    }
+}
+
 /// A physical access path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AccessPath {

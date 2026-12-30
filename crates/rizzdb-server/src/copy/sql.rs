@@ -540,7 +540,9 @@ impl<'a> CopySqlParser<'a> {
                         return Ok(out);
                     }
                 } else {
-                    let ch = self.src[self.pos..].chars().next().expect("valid utf8");
+                    let Some(ch) = self.src[self.pos..].chars().next() else {
+                        break;
+                    };
                     out.push(ch);
                     self.pos += ch.len_utf8();
                 }
@@ -601,7 +603,9 @@ impl<'a> CopySqlParser<'a> {
                     other => out.push(other),
                 }
             } else {
-                let ch = self.src[self.pos..].chars().next().expect("valid utf8");
+                let Some(ch) = self.src[self.pos..].chars().next() else {
+                    break;
+                };
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }

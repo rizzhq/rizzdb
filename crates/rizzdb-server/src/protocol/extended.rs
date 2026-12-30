@@ -1142,7 +1142,14 @@ pub(super) fn handle_execute(
             params_bytes,
             ..
         } = &mut portal;
-        match executed.as_mut().expect("populated above") {
+        let Some(exec) = executed.as_mut() else {
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::ObjectNotInPrerequisiteState,
+                message: format!("portal \"{portal_name}\" has no execution state"),
+            }
+            .into());
+        };
+        match exec {
             PortalResult::Completed { is_query: true } => {
                 write_command_complete(stream, "SELECT 0")
                     .map_err(|e| crate::io_err("pgwire_write", e))?;

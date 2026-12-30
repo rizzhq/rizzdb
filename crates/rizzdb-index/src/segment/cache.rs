@@ -242,7 +242,7 @@ impl SegmentFile {
 
     /// Reads `(segment_file, offset, len)` spans across one or more `.seg` files via
     /// closure-scoped `IoBatch` over pre-reserved `WorkSlab`s (`ADR-0123`).
-    #[allow(dead_code)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn read_many_files_into_slabs<F>(
         requests: &[(&SegmentFile, u64, usize)],
         mem: &Arc<MemoryManager>,

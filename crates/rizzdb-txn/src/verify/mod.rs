@@ -180,14 +180,11 @@ pub(super) enum VerifyErrorClass {
 }
 
 pub(super) fn classify_verify_err(err: Error) -> VerifyErrorClass {
-    match err {
-        e @ (Error::QueryCancelled { .. }
-        | Error::MemoryBudgetExceeded { .. }
-        | Error::SnapshotTooOld { .. }
-        | Error::Closed
-        | Error::Poisoned) => VerifyErrorClass::Abort(e),
-        e @ Error::Io(_) => VerifyErrorClass::Io(e),
-        e => VerifyErrorClass::Corruption(e),
+    match err.recovery_class() {
+        rizzdb_core::ErrorRecoveryClass::CancelledOrBudget
+        | rizzdb_core::ErrorRecoveryClass::SnapshotOrClosed => VerifyErrorClass::Abort(err),
+        rizzdb_core::ErrorRecoveryClass::Io => VerifyErrorClass::Io(err),
+        rizzdb_core::ErrorRecoveryClass::Other => VerifyErrorClass::Corruption(err),
     }
 }
 

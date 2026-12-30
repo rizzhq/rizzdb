@@ -297,7 +297,15 @@ pub fn run_load_and_crash(dir: &Path, opts: &IndexRecoveryOpts) -> ! {
 
     // Unclean shutdown: skip Engine::close() / Drop completely so no segment flush or
     // post-tail checkpoint occurs; the OS releases the file lock on process exit.
+    #[expect(
+        clippy::mem_forget,
+        reason = "intentional crash-recovery child skips Engine::drop"
+    )]
     std::mem::forget(engine);
+    #[expect(
+        clippy::exit,
+        reason = "intentional crash-recovery child exits without close"
+    )]
     std::process::exit(0);
 }
 

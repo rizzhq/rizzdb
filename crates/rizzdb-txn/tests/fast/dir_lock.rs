@@ -170,6 +170,10 @@ fn child(dir: &Path) -> ! {
         Err(e) => format!("error {e:?}"),
     };
     println!("child-outcome: {outcome}");
+    #[expect(
+        clippy::exit,
+        reason = "subprocess lock test exits immediately after reporting outcome"
+    )]
     std::process::exit(0);
 }
 

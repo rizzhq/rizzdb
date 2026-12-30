@@ -6,7 +6,10 @@ use rizzdb_core::{
 
 /// One WAL record: a committed transaction or a DDL statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "WAL Record is transient per-frame decode/encode; Commit is the hot inline variant"
+)]
 pub enum Record {
     /// Row mutations of one transaction.
     Commit(CommitRecord),

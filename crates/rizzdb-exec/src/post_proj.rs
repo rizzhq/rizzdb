@@ -3,7 +3,7 @@
 //! canonical base-plan construction path.
 
 use rizzdb_core::ast::Order;
-use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, Value};
+use rizzdb_core::{DataType, Value};
 use rizzdb_sql::{
     BoundOrderTarget, BoundProjection, BoundSelect, ColumnBinding, ExprType, SlotId, TypedExpr,
 };
@@ -128,28 +128,4 @@ pub(crate) fn build_order_sort(s: &BoundSelect, visible: usize) -> Vec<(usize, O
         }
     }
     sort
-}
-
-/// Allocates typed output columns for `capacity` rows.
-pub(crate) fn empty_columns(types: &[DataType], capacity: usize) -> Vec<Column> {
-    types
-        .iter()
-        .map(|t| Column::with_capacity(*t, capacity))
-        .collect()
-}
-
-/// Packs `rows` (where each row already has `types.len()` values) into a [`ResultBatch`] using
-/// checked [`Column::try_push`].
-#[allow(dead_code)]
-pub(crate) fn pack_rows(rows: &[Vec<Value>], types: &[DataType]) -> Result<ResultBatch> {
-    let mut cols = empty_columns(types, rows.len());
-    for row in rows {
-        for (c, v) in cols.iter_mut().zip(row) {
-            c.try_push(v).map_err(|e| Error::InvalidQuery {
-                kind: rizzdb_core::QueryErrorKind::Syntax,
-                message: e.to_string(),
-            })?;
-        }
-    }
-    Ok(ResultBatch::new(cols))
 }

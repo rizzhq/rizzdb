@@ -609,7 +609,7 @@ impl FilePool {
 }
 
 #[cfg(all(test, not(loom)))]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::disallowed_methods)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
 

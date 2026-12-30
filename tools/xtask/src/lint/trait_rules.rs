@@ -37,44 +37,182 @@ fn is_unit_test_attr(attrs: &[syn::Attribute]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Governed `#[allow(clippy::disallowed_methods | disallowed_types)]`
+// 1. Governed `#[allow|expect(clippy::disallowed_methods | disallowed_types)]`
+//    and forbidden production lint suppressions (`ADR-0119`, `ADR-0126`).
 // ---------------------------------------------------------------------------
 
-fn attr_allows_disallowed(attr: &syn::Attribute) -> Option<usize> {
-    if !attr.path().is_ident("allow") {
-        return None;
+const DISALLOWED_OS_LINTS: &[&str] = &["disallowed_methods", "disallowed_types"];
+
+const FORBIDDEN_PROD_LINTS: &[&str] = &[
+    "result_large_err",
+    "unwrap_used",
+    "todo",
+    "unimplemented",
+    "dbg_macro",
+    "undocumented_unsafe_blocks",
+];
+
+fn is_test_cfg_compact(compact: &str) -> bool {
+    compact == "test"
+        || compact == "kani"
+        || compact == "loom"
+        || compact == "shuttle"
+        || compact == "feature=\"testing\""
+        || (compact.contains("test") && !compact.contains("not(test)"))
+        || (compact.contains("feature=\"testing\"")
+            && !compact.contains("not(feature=\"testing\")"))
+        || (compact.contains("loom") && !compact.contains("not(loom)"))
+        || (compact.contains("shuttle") && !compact.contains("not(shuttle)"))
+        || (compact.contains("kani") && !compact.contains("not(kani)"))
+}
+
+fn is_test_or_concurrency_test_attr(attrs: &[syn::Attribute]) -> bool {
+    if is_test_or_testing_attr(attrs) {
+        return true;
     }
-    let list = attr.meta.require_list().ok()?;
+    for attr in attrs {
+        if !attr.path().is_ident("cfg") {
+            continue;
+        }
+        let tokens = attr
+            .meta
+            .require_list()
+            .map(|l| l.tokens.to_string())
+            .unwrap_or_default();
+        let compact: String = tokens.chars().filter(|c| !c.is_whitespace()).collect();
+        if is_test_cfg_compact(&compact) {
+            return true;
+        }
+    }
+    false
+}
+
+fn lint_list_mentions(list: &syn::MetaList, targets: &[&str]) -> bool {
+    let mut matched = false;
+    let parsed = list.parse_nested_meta(|meta| {
+        if meta.path.is_ident("reason") {
+            let _ = meta.value()?.parse::<syn::LitStr>()?;
+            return Ok(());
+        }
+        if let Some(seg) = meta.path.segments.last() {
+            let name = seg.ident.to_string();
+            if targets.contains(&name.as_str()) {
+                matched = true;
+            }
+        }
+        if meta.input.peek(syn::token::Paren) {
+            let _content;
+            syn::parenthesized!(_content in meta.input);
+        } else if meta.input.peek(syn::Token![=]) {
+            let _ = meta.value()?.parse::<syn::Expr>()?;
+        }
+        Ok(())
+    });
+    if parsed.is_ok() {
+        return matched;
+    }
+    // Fail-closed fallback on unusual token shapes inside allow/expect lists.
     let tokens = list.tokens.to_string();
-    if tokens.contains("disallowed_methods") || tokens.contains("disallowed_types") {
+    targets.iter().any(|t| tokens.contains(t))
+}
+
+fn meta_suppresses_any(meta: &syn::Meta, targets: &[&str]) -> bool {
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    if list.path.is_ident("allow") || list.path.is_ident("expect") {
+        return lint_list_mentions(list, targets);
+    }
+    if list.path.is_ident("cfg_attr") {
+        let Ok(nested) = list.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        ) else {
+            let tokens = list.tokens.to_string();
+            return targets.iter().any(|t| tokens.contains(t));
+        };
+        let mut iter = nested.iter();
+        let Some(pred) = iter.next() else {
+            return false;
+        };
+        let pred_tokens = quote_meta_compact(pred);
+        if is_test_cfg_compact(&pred_tokens) {
+            return false;
+        }
+        return iter.any(|item| meta_suppresses_any(item, targets));
+    }
+    false
+}
+
+fn quote_meta_compact(meta: &syn::Meta) -> String {
+    let raw = match meta {
+        syn::Meta::Path(p) => p
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::"),
+        syn::Meta::List(l) => format!(
+            "{}({})",
+            l.path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::"),
+            l.tokens
+        ),
+        syn::Meta::NameValue(nv) => {
+            let path = nv
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            let val = match &nv.value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) => format!("\"{}\"", s.value()),
+                _ => String::new(),
+            };
+            format!("{path}={val}")
+        }
+    };
+    raw.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn attr_suppresses_any(attr: &syn::Attribute, targets: &[&str]) -> Option<usize> {
+    if meta_suppresses_any(&attr.meta, targets) {
         Some(attr.pound_token.span.start().line)
     } else {
         None
     }
 }
 
-struct DisallowedAllowVisitor {
+struct LintSuppressionVisitor<'a> {
+    targets: &'a [&'a str],
     hits: BTreeSet<usize>,
 }
 
-impl DisallowedAllowVisitor {
+impl LintSuppressionVisitor<'_> {
     fn check_attrs(&mut self, attrs: &[syn::Attribute]) {
         for attr in attrs {
-            if let Some(line) = attr_allows_disallowed(attr) {
+            if let Some(line) = attr_suppresses_any(attr, self.targets) {
                 self.hits.insert(line);
             }
         }
     }
 }
 
-impl<'ast> Visit<'ast> for DisallowedAllowVisitor {
+impl<'ast> Visit<'ast> for LintSuppressionVisitor<'_> {
     fn visit_file(&mut self, node: &'ast syn::File) {
         self.check_attrs(&node.attrs);
         visit::visit_file(self, node);
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if is_test_or_testing_attr(&node.attrs) {
+        if is_test_or_concurrency_test_attr(&node.attrs) {
             return;
         }
         self.check_attrs(&node.attrs);
@@ -82,7 +220,7 @@ impl<'ast> Visit<'ast> for DisallowedAllowVisitor {
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        if is_test_or_testing_attr(&node.attrs) {
+        if is_test_or_concurrency_test_attr(&node.attrs) {
             return;
         }
         self.check_attrs(&node.attrs);
@@ -90,7 +228,7 @@ impl<'ast> Visit<'ast> for DisallowedAllowVisitor {
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if is_test_or_testing_attr(&node.attrs) {
+        if is_test_or_concurrency_test_attr(&node.attrs) {
             return;
         }
         self.check_attrs(&node.attrs);
@@ -98,7 +236,7 @@ impl<'ast> Visit<'ast> for DisallowedAllowVisitor {
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if is_test_or_testing_attr(&node.attrs) {
+        if is_test_or_concurrency_test_attr(&node.attrs) {
             return;
         }
         self.check_attrs(&node.attrs);
@@ -106,7 +244,7 @@ impl<'ast> Visit<'ast> for DisallowedAllowVisitor {
     }
 
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
-        if is_test_or_testing_attr(&node.attrs) {
+        if is_test_or_concurrency_test_attr(&node.attrs) {
             return;
         }
         self.check_attrs(&node.attrs);
@@ -114,7 +252,7 @@ impl<'ast> Visit<'ast> for DisallowedAllowVisitor {
     }
 
     fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
-        if is_test_or_testing_attr(&node.attrs) {
+        if is_test_or_concurrency_test_attr(&node.attrs) {
             return;
         }
         self.check_attrs(&node.attrs);
@@ -122,7 +260,7 @@ impl<'ast> Visit<'ast> for DisallowedAllowVisitor {
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-        if is_test_or_testing_attr(&node.attrs) {
+        if is_test_or_concurrency_test_attr(&node.attrs) {
             return;
         }
         self.check_attrs(&node.attrs);
@@ -130,18 +268,33 @@ impl<'ast> Visit<'ast> for DisallowedAllowVisitor {
     }
 
     fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
-        if let Some(line) = attr_allows_disallowed(node) {
+        if let Some(line) = attr_suppresses_any(node, self.targets) {
             self.hits.insert(line);
         }
     }
 }
 
-/// `ADR-0119`: flags any production `#![allow(...)]` or `#[allow(...)]` referencing
-/// `disallowed_methods` or `disallowed_types` outside `#[cfg(test)]` / `#[cfg(feature = "testing")]`.
-/// Fails closed on `syn` parse errors.
+/// `ADR-0119`: flags any production `allow`, `expect`, or non-test `cfg_attr(..., allow|expect)`
+/// referencing `disallowed_methods` or `disallowed_types` outside test/testing/loom/shuttle/kani
+/// items. Fails closed on `syn` parse errors.
 pub(crate) fn disallowed_allow_attrs(src: &Source) -> Res<BTreeSet<usize>> {
     let file = parse_syn_file(src)?;
-    let mut visitor = DisallowedAllowVisitor {
+    let mut visitor = LintSuppressionVisitor {
+        targets: DISALLOWED_OS_LINTS,
+        hits: BTreeSet::new(),
+    };
+    visitor.visit_file(&file);
+    Ok(visitor.hits)
+}
+
+/// `ADR-0119` / `ADR-0126`: flags any production `allow`, `expect`, or non-test
+/// `cfg_attr(..., allow|expect)` suppressing workspace safety/size invariants
+/// (`result_large_err`, `unwrap_used`, `todo`, `unimplemented`, `dbg_macro`,
+/// `undocumented_unsafe_blocks`). Zero production allowlist. Fails closed on `syn` parse errors.
+pub(crate) fn forbidden_prod_lint_attrs(src: &Source) -> Res<BTreeSet<usize>> {
+    let file = parse_syn_file(src)?;
+    let mut visitor = LintSuppressionVisitor {
+        targets: FORBIDDEN_PROD_LINTS,
         hits: BTreeSet::new(),
     };
     visitor.visit_file(&file);

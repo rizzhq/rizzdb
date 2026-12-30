@@ -14,6 +14,11 @@
 //! Environment variable `RIZZDB_PASSWORD` is used when `--password-file` and `--password` are
 //! omitted, avoiding plaintext passwords in process argument lists.
 
+#![expect(
+    clippy::exit,
+    reason = "CLI server binary exits with explicit status codes"
+)]
+
 use std::env;
 use std::path::PathBuf;
 use std::process;

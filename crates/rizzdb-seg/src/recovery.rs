@@ -121,10 +121,11 @@ impl<F: SegmentFamily> Default for RecoveredSegMap<F> {
 }
 
 fn classify_segment_load_err(err: Error) -> Result<(DerivedRebuildKind, Error)> {
-    match err {
-        e @ (Error::MemoryBudgetExceeded { .. } | Error::QueryCancelled { .. }) => Err(e),
-        e @ Error::Io(_) => Ok((DerivedRebuildKind::IoError, e)),
-        e => Ok((DerivedRebuildKind::Corrupted, e)),
+    match err.recovery_class() {
+        rizzdb_core::ErrorRecoveryClass::CancelledOrBudget => Err(err),
+        rizzdb_core::ErrorRecoveryClass::Io => Ok((DerivedRebuildKind::IoError, err)),
+        rizzdb_core::ErrorRecoveryClass::SnapshotOrClosed
+        | rizzdb_core::ErrorRecoveryClass::Other => Ok((DerivedRebuildKind::Corrupted, err)),
     }
 }
 

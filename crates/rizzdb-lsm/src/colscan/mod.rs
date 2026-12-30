@@ -235,7 +235,6 @@ fn check_chunk_max(max: usize) -> Result<()> {
 // Sources
 
 /// One source of the scan. A scan holds at most 21 (memtables, level-0 runs, one per level).
-#[allow(clippy::large_enum_variant)]
 enum Source {
     /// A memtable (active or frozen): always merged per entry.
     Mem(Box<MemSource>),

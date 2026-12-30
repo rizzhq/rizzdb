@@ -337,13 +337,11 @@ impl RowCache {
     }
 
     /// Total bytes currently charged across all shards of this shared cache.
-    #[allow(dead_code)]
     pub fn used_bytes(&self) -> u64 {
         self.used_bytes.load(Ordering::Relaxed)
     }
 
     /// Current effective total capacity in bytes across all shards.
-    #[allow(dead_code)]
     pub fn effective_capacity(&self) -> u64 {
         self.shard_capacity
             .load(Ordering::Relaxed)

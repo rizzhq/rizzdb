@@ -1,6 +1,6 @@
 //! Engine unit tests.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use crate::common;
 

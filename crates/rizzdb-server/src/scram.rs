@@ -24,6 +24,10 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Server network security (cancel keys, SCRAM salts/nonces) sits outside the deterministic
 /// engine core (ADR-0011).
 #[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::expect_used,
+    reason = "OS CSPRNG failure is fatal; server must never emit zero-entropy auth secrets"
+)]
 pub(crate) fn fill_csprng(buf: &mut [u8]) {
     let mut sys = rand::rngs::SysRng;
     sys.try_fill_bytes(buf)
