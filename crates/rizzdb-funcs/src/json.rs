@@ -2,9 +2,11 @@
 
 use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::json::{
-    json_array_length, json_concat, json_contains, json_delete_index, json_delete_key,
-    json_delete_keys, json_delete_path, json_extract_path_raw, json_extract_path_text,
-    json_has_all_keys, json_has_any_key, json_has_key, json_set, json_strip_nulls, json_typeof,
+    MAX_JSON_NESTING_DEPTH, json_array_length, json_concat, json_contains_with_resources,
+    json_delete_index, json_delete_key, json_delete_keys_with_resources, json_delete_path,
+    json_extract_path_raw, json_extract_path_text, json_has_all_keys_with_resources,
+    json_has_any_key_with_resources, json_has_key, json_set, json_strip_nulls, json_typeof,
+    value_to_json_string_with_enums_max_depth,
 };
 use rizzdb_core::{Error, Json, QueryErrorKind, Result, Value};
 
@@ -141,9 +143,9 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 let b = require_json_str(&args[1], name)?;
                 let _guard = reserve_scalar_bytes(rc, a.len().saturating_add(b.len()))?;
                 let ok = if name == "JSONB_CONTAINS" {
-                    json_contains(a, b)?
+                    json_contains_with_resources(a, b, rc)?
                 } else {
-                    json_contains(b, a)?
+                    json_contains_with_resources(b, a, rc)?
                 };
                 Ok(Value::Bool(ok))
             }
@@ -168,9 +170,9 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 let j = require_json_str(&args[0], name)?;
                 let keys = extract_text_array(&args[1], name)?;
                 let ok = if name == "JSONB_EXISTS_ANY" {
-                    json_has_any_key(j, &keys)?
+                    json_has_any_key_with_resources(j, &keys, rc)?
                 } else {
-                    json_has_all_keys(j, &keys)?
+                    json_has_all_keys_with_resources(j, &keys, rc)?
                 };
                 Ok(Value::Bool(ok))
             }
@@ -208,7 +210,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 let j = require_json_str(&args[0], name)?;
                 let keys = extract_text_array(&args[1], name)?;
                 let _guard = reserve_scalar_bytes(rc, j.len())?;
-                Ok(Value::Json(json_delete_keys(j, &keys)?))
+                Ok(Value::Json(json_delete_keys_with_resources(j, &keys, rc)?))
             }
             "JSONB_DELETE_IDX" => {
                 if args.len() != 2 {
@@ -352,10 +354,12 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     };
                     push_json_quoted_checked(rc, &mut out, k_str, &mut guard)?;
                     out.push(':');
-                    let encoded =
-                        rizzdb_core::json::value_to_json_string_with_enums(v, tz, &|id| {
-                            rc.enum_def(id)
-                        })?;
+                    let encoded = value_to_json_string_with_enums_max_depth(
+                        v,
+                        tz,
+                        &|id| rc.enum_def(id),
+                        MAX_JSON_NESTING_DEPTH - 1,
+                    )?;
                     push_scalar_str_checked(&mut out, &encoded, &mut guard)?;
                 }
                 out.push('}');
@@ -372,10 +376,12 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     if i > 0 {
                         out.push(',');
                     }
-                    let encoded =
-                        rizzdb_core::json::value_to_json_string_with_enums(v, tz, &|id| {
-                            rc.enum_def(id)
-                        })?;
+                    let encoded = value_to_json_string_with_enums_max_depth(
+                        v,
+                        tz,
+                        &|id| rc.enum_def(id),
+                        MAX_JSON_NESTING_DEPTH - 1,
+                    )?;
                     push_scalar_str_checked(&mut out, &encoded, &mut guard)?;
                 }
                 out.push(']');

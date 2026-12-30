@@ -10,12 +10,13 @@ use crate::alloc_prelude::*;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 
+use crate::ctx::{Resources, Unmetered};
 use crate::error::{Error, QueryErrorKind, Result};
 use crate::types::TimeZone;
 use crate::value::{Json, Value};
 
-use super::parser::write_json_str;
-use super::tape::{JsonTape, TapeNode, TapeValue};
+use super::parser::{MAX_JSON_NESTING_DEPTH, invalid_json, write_json_str};
+use super::tape::{JsonTape, TapeNode, TapeValue, poll_cancel};
 
 fn invalid_param(msg: impl Into<String>) -> Error {
     Error::InvalidParameterValue {
@@ -74,9 +75,15 @@ pub fn json_extract_path_text(json: &str, path: &[Option<String>]) -> Result<Opt
 
 /// JSONB `@>` containment operator.
 pub fn json_contains(lhs: &str, rhs: &str) -> Result<bool> {
+    json_contains_with_resources(lhs, rhs, &Unmetered { micros: 0 })
+}
+
+/// JSONB `@>` containment operator with cooperative cancellation polling.
+pub fn json_contains_with_resources(lhs: &str, rhs: &str, rc: &dyn Resources) -> Result<bool> {
+    rc.check_cancel()?;
     let lt = JsonTape::parse(lhs)?;
     let rt = JsonTape::parse(rhs)?;
-    Ok(lt.root().contains(rt.root()))
+    lt.root().contains_cancellable(rt.root(), rc)
 }
 
 /// JSONB `?` key/element/string-scalar existence operator.
@@ -87,22 +94,56 @@ pub fn json_has_key(json: &str, key: &str) -> Result<bool> {
 
 /// JSONB `?|` operator: `true` if any non-`NULL` key in `keys` exists at top level.
 pub fn json_has_any_key(json: &str, keys: &[Option<String>]) -> Result<bool> {
+    json_has_any_key_with_resources(json, keys, &Unmetered { micros: 0 })
+}
+
+/// JSONB `?|` operator with cooperative cancellation polling.
+pub fn json_has_any_key_with_resources(
+    json: &str,
+    keys: &[Option<String>],
+    rc: &dyn Resources,
+) -> Result<bool> {
+    rc.check_cancel()?;
     let tape = JsonTape::parse(json)?;
     let root = tape.root();
-    Ok(keys
-        .iter()
-        .filter_map(Option::as_deref)
-        .any(|k| root.has_key(k)))
+    let mut comparisons = 0u64;
+    for opt in keys {
+        let Some(k) = opt.as_deref() else {
+            poll_cancel(rc, &mut comparisons)?;
+            continue;
+        };
+        if root.has_key_cancellable(k, rc, &mut comparisons)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// JSONB `?&` operator: `true` if every non-`NULL` key in `keys` exists at top level.
 pub fn json_has_all_keys(json: &str, keys: &[Option<String>]) -> Result<bool> {
+    json_has_all_keys_with_resources(json, keys, &Unmetered { micros: 0 })
+}
+
+/// JSONB `?&` operator with cooperative cancellation polling.
+pub fn json_has_all_keys_with_resources(
+    json: &str,
+    keys: &[Option<String>],
+    rc: &dyn Resources,
+) -> Result<bool> {
+    rc.check_cancel()?;
     let tape = JsonTape::parse(json)?;
     let root = tape.root();
-    Ok(keys
-        .iter()
-        .filter_map(Option::as_deref)
-        .all(|k| root.has_key(k)))
+    let mut comparisons = 0u64;
+    for opt in keys {
+        let Some(k) = opt.as_deref() else {
+            poll_cancel(rc, &mut comparisons)?;
+            continue;
+        };
+        if !root.has_key_cancellable(k, rc, &mut comparisons)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// JSONB `||` concatenation operator following PostgreSQL `jsonb_concat` semantics:
@@ -116,6 +157,27 @@ pub fn json_concat(lhs: &str, rhs: &str) -> Result<Json> {
     let rt = JsonTape::parse(rhs)?;
     let l = lt.root();
     let r = rt.root();
+    // Pre-check arms that wrap an operand in a new outer array so depth > MAX_JSON_NESTING_DEPTH
+    // fails before allocating the output buffer.
+    match (l.node(), r.node()) {
+        (TapeNode::Object { .. }, TapeNode::Object { .. })
+        | (TapeNode::Array { .. }, TapeNode::Array { .. }) => {}
+        (TapeNode::Array { .. }, _) => {
+            if r.max_depth() >= MAX_JSON_NESTING_DEPTH {
+                return Err(invalid_json("recursion limit exceeded"));
+            }
+        }
+        (_, TapeNode::Array { .. }) => {
+            if l.max_depth() >= MAX_JSON_NESTING_DEPTH {
+                return Err(invalid_json("recursion limit exceeded"));
+            }
+        }
+        _ => {
+            if l.max_depth() >= MAX_JSON_NESTING_DEPTH || r.max_depth() >= MAX_JSON_NESTING_DEPTH {
+                return Err(invalid_json("recursion limit exceeded"));
+            }
+        }
+    }
     let mut out = String::with_capacity(lhs.len().saturating_add(rhs.len()).min(1_048_576));
     match (l.node(), r.node()) {
         (TapeNode::Object { .. }, TapeNode::Object { .. }) => {
@@ -182,7 +244,7 @@ pub fn json_concat(lhs: &str, rhs: &str) -> Result<Json> {
             out.push(']');
         }
     }
-    Ok(Json::from_canonical_string(out))
+    Json::try_from_canonical_string(out)
 }
 
 /// JSONB `jsonb - text` operator: removes `key` from an object or all matching string elements
@@ -193,7 +255,7 @@ pub fn json_delete_key(json: &str, key: &str) -> Result<Json> {
     let mut out = String::with_capacity(json.len().min(1_048_576));
     match root.node() {
         TapeNode::Object { .. } => {
-            write_object_filtered(root, |k| k != key, &mut out)?;
+            write_object_filtered(root, |k| Ok(k != key), &mut out)?;
         }
         TapeNode::Array { .. } => {
             out.push('[');
@@ -218,24 +280,57 @@ pub fn json_delete_key(json: &str, key: &str) -> Result<Json> {
 /// JSONB `jsonb - text[]` operator: removes all non-`NULL` keys/string elements; raises `22023`
 /// on a root scalar.
 pub fn json_delete_keys(json: &str, keys: &[Option<String>]) -> Result<Json> {
+    json_delete_keys_with_resources(json, keys, &Unmetered { micros: 0 })
+}
+
+/// JSONB `jsonb - text[]` operator with cooperative cancellation polling.
+pub fn json_delete_keys_with_resources(
+    json: &str,
+    keys: &[Option<String>],
+    rc: &dyn Resources,
+) -> Result<Json> {
+    rc.check_cancel()?;
     let tape = JsonTape::parse(json)?;
     let root = tape.root();
-    let has_match = |target: &str| {
-        keys.iter()
-            .filter_map(Option::as_deref)
-            .any(|k| k == target)
-    };
+    fn key_matches(
+        target: &str,
+        keys: &[Option<String>],
+        rc: &dyn Resources,
+        comparisons: &mut u64,
+    ) -> Result<bool> {
+        poll_cancel(rc, comparisons)?;
+        for opt in keys {
+            let Some(k) = opt.as_deref() else {
+                poll_cancel(rc, comparisons)?;
+                continue;
+            };
+            poll_cancel(rc, comparisons)?;
+            if k == target {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    let mut comparisons = 0u64;
     let mut out = String::with_capacity(json.len().min(1_048_576));
     match root.node() {
         TapeNode::Object { .. } => {
-            write_object_filtered(root, |k| !has_match(k), &mut out)?;
+            write_object_filtered(
+                root,
+                |k| Ok(!key_matches(k, keys, rc, &mut comparisons)?),
+                &mut out,
+            )?;
         }
         TapeNode::Array { .. } => {
             out.push('[');
             let mut first = true;
             for elem in root.array_iter() {
-                if elem.as_str().is_some_and(|s| has_match(s.as_ref())) {
-                    continue;
+                if let Some(s) = elem.as_str() {
+                    if key_matches(s.as_ref(), keys, rc, &mut comparisons)? {
+                        continue;
+                    }
+                } else {
+                    poll_cancel(rc, &mut comparisons)?;
                 }
                 if !first {
                     out.push(',');
@@ -247,7 +342,7 @@ pub fn json_delete_keys(json: &str, keys: &[Option<String>]) -> Result<Json> {
         }
         _ => return Err(invalid_param("cannot delete from scalar")),
     }
-    Ok(Json::from_canonical_string(out))
+    Json::try_from_canonical_string(out)
 }
 
 /// JSONB `jsonb - int` operator: deletes element at signed index `idx` from an array; raises
@@ -320,7 +415,7 @@ pub fn json_set(
         return Err(invalid_param("cannot set path in scalar"));
     }
     if path.is_empty() {
-        return Ok(Json::from_canonical_string(root.to_canonical_string()));
+        return Json::try_from_canonical_string(root.to_canonical_string());
     }
     let mut out = String::with_capacity(target.len().saturating_add(new_val.len()).min(1_048_576));
     rewrite_path(
@@ -333,7 +428,7 @@ pub fn json_set(
         },
         &mut out,
     )?;
-    Ok(Json::from_canonical_string(out))
+    Json::try_from_canonical_string(out)
 }
 
 #[derive(Clone, Copy)]
@@ -343,6 +438,15 @@ enum PathOp<'t, 'a> {
         new_val: TapeValue<'t, 'a>,
         create: bool,
     },
+}
+
+fn write_set_value(level: usize, new_val: TapeValue<'_, '_>, out: &mut String) -> Result<()> {
+    let inserted_depth = level.saturating_add(1).saturating_add(new_val.max_depth());
+    if inserted_depth > MAX_JSON_NESTING_DEPTH {
+        return Err(invalid_json("recursion limit exceeded"));
+    }
+    new_val.write_canonical(out);
+    Ok(())
 }
 
 // recursion-bounded: TapeValue comes from JsonTape::parse (<= MAX_JSON_NESTING_DEPTH)
@@ -389,7 +493,7 @@ fn rewrite_path(
                     first = false;
                     write_json_str(out, step);
                     out.push(':');
-                    new_val.write_canonical(out);
+                    write_set_value(level, new_val, out)?;
                     emitted_new = true;
                 }
                 if k.as_ref() == step {
@@ -403,7 +507,7 @@ fn rewrite_path(
                                 first = false;
                                 write_json_str(out, k.as_ref());
                                 out.push(':');
-                                new_val.write_canonical(out);
+                                write_set_value(level, new_val, out)?;
                             }
                         }
                     } else {
@@ -434,7 +538,7 @@ fn rewrite_path(
                 }
                 write_json_str(out, step);
                 out.push(':');
-                new_val.write_canonical(out);
+                write_set_value(level, new_val, out)?;
             }
             out.push('}');
             Ok(())
@@ -468,7 +572,7 @@ fn rewrite_path(
                     create: true,
                 } = op
             {
-                new_val.write_canonical(out);
+                write_set_value(level, new_val, out)?;
                 first = false;
             }
             for (i, elem) in cur.array_iter().enumerate() {
@@ -481,7 +585,7 @@ fn rewrite_path(
                                     out.push(',');
                                 }
                                 first = false;
-                                new_val.write_canonical(out);
+                                write_set_value(level, new_val, out)?;
                             }
                         }
                     } else {
@@ -509,7 +613,7 @@ fn rewrite_path(
                 if !first {
                     out.push(',');
                 }
-                new_val.write_canonical(out);
+                write_set_value(level, new_val, out)?;
             }
             out.push(']');
             Ok(())
@@ -671,7 +775,7 @@ pub fn json_each(json: &str, as_text: bool) -> Result<Vec<(String, Value)>> {
 
 fn write_object_filtered(
     obj: TapeValue<'_, '_>,
-    mut keep: impl FnMut(&str) -> bool,
+    mut keep: impl FnMut(&str) -> Result<bool>,
     out: &mut String,
 ) -> Result<()> {
     let mut entries: BTreeMap<Cow<'_, str>, TapeValue<'_, '_>> = BTreeMap::new();
@@ -681,7 +785,7 @@ fn write_object_filtered(
     out.push('{');
     let mut first = true;
     for (k, v) in entries {
-        if !keep(k.as_ref()) {
+        if !keep(k.as_ref())? {
             continue;
         }
         if !first {
@@ -699,8 +803,18 @@ fn write_object_filtered(
 /// Converts any SQL [`Value`] to its PostgreSQL `to_jsonb` / `jsonb_build_*` canonical JSON
 /// representation (`Value::Null` encodes as JSON `null`).
 pub fn value_to_json_string(val: &Value, tz: &TimeZone) -> Result<String> {
+    value_to_json_string_max_depth(val, tz, MAX_JSON_NESTING_DEPTH)
+}
+
+/// Converts any SQL [`Value`] to its canonical JSON representation, rejecting outputs nested
+/// deeper than `max_depth`.
+pub fn value_to_json_string_max_depth(
+    val: &Value,
+    tz: &TimeZone,
+    max_depth: usize,
+) -> Result<String> {
     let mut out = String::new();
-    write_value_as_json(val, tz, &mut out)?;
+    write_value_as_json_max_depth(val, tz, max_depth, &mut out)?;
     Ok(out)
 }
 
@@ -711,14 +825,25 @@ pub fn value_to_json_string_with_enums(
     tz: &TimeZone,
     enums: crate::ctx::EnumLookup<'_>,
 ) -> Result<String> {
+    value_to_json_string_with_enums_max_depth(val, tz, enums, MAX_JSON_NESTING_DEPTH)
+}
+
+/// Converts any SQL [`Value`] to a canonical JSON string using `enums` to resolve `Value::Enum`
+/// labels (`ADR-0130`), rejecting outputs nested deeper than `max_depth`.
+pub fn value_to_json_string_with_enums_max_depth(
+    val: &Value,
+    tz: &TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+    max_depth: usize,
+) -> Result<String> {
     let mut out = String::new();
-    write_value_as_json_with_enums(val, tz, enums, &mut out)?;
+    write_value_as_json_with_enums_max_depth(val, tz, enums, max_depth, &mut out)?;
     Ok(out)
 }
 
 /// Converts any SQL [`Value`] to a canonical [`Json`] value (`Value::Null` encodes as JSON `null`).
 pub fn value_to_json(val: &Value, tz: &TimeZone) -> Result<Json> {
-    Ok(Json::from_canonical_string(value_to_json_string(val, tz)?))
+    Json::try_from_canonical_string(value_to_json_string(val, tz)?)
 }
 
 /// Converts any SQL [`Value`] to a canonical [`Json`] value using `enums` to resolve `Value::Enum`
@@ -728,15 +853,23 @@ pub fn value_to_json_with_enums(
     tz: &TimeZone,
     enums: crate::ctx::EnumLookup<'_>,
 ) -> Result<Json> {
-    Ok(Json::from_canonical_string(
-        value_to_json_string_with_enums(val, tz, enums)?,
-    ))
+    Json::try_from_canonical_string(value_to_json_string_with_enums(val, tz, enums)?)
 }
 
 /// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`.
-// recursion-bounded: RizzDB arrays only hold scalar elements (no nested Value::Array), so recursion depth is at most 1.
 pub fn write_value_as_json(val: &Value, tz: &TimeZone, out: &mut String) -> Result<()> {
-    write_value_as_json_opt_enums(val, tz, None, out)
+    write_value_as_json_max_depth(val, tz, MAX_JSON_NESTING_DEPTH, out)
+}
+
+/// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`, rejecting
+/// outputs nested deeper than `max_depth`.
+pub fn write_value_as_json_max_depth(
+    val: &Value,
+    tz: &TimeZone,
+    max_depth: usize,
+    out: &mut String,
+) -> Result<()> {
+    write_value_as_json_opt_enums(val, tz, None, max_depth, out)
 }
 
 /// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`, resolving
@@ -747,7 +880,20 @@ pub fn write_value_as_json_with_enums(
     enums: crate::ctx::EnumLookup<'_>,
     out: &mut String,
 ) -> Result<()> {
-    write_value_as_json_opt_enums(val, tz, Some(enums), out)
+    write_value_as_json_with_enums_max_depth(val, tz, enums, MAX_JSON_NESTING_DEPTH, out)
+}
+
+/// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`, resolving
+/// `Value::Enum` labels via `enums` (`ADR-0130`) and rejecting outputs nested deeper than
+/// `max_depth`.
+pub fn write_value_as_json_with_enums_max_depth(
+    val: &Value,
+    tz: &TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+    max_depth: usize,
+    out: &mut String,
+) -> Result<()> {
+    write_value_as_json_opt_enums(val, tz, Some(enums), max_depth, out)
 }
 
 // recursion-bounded: RizzDB arrays only hold scalar elements (no nested Value::Array), so recursion depth is at most 1.
@@ -755,6 +901,7 @@ fn write_value_as_json_opt_enums(
     val: &Value,
     tz: &TimeZone,
     enums: Option<crate::ctx::EnumLookup<'_>>,
+    max_depth: usize,
     out: &mut String,
 ) -> Result<()> {
     if let Value::Enum(ev) = val {
@@ -776,23 +923,30 @@ fn write_value_as_json_opt_enums(
     match val {
         Value::Json(j) => {
             let tape = JsonTape::parse(j.as_str())?;
+            if tape.root().max_depth() > max_depth {
+                return Err(invalid_json("recursion limit exceeded"));
+            }
             tape.root().write_canonical(out);
         }
         Value::Array(arr) => {
             let vals = arr.decode_values();
             let dims = arr.dims();
+            let nesting = dims.len().max(1);
+            let remaining = max_depth
+                .checked_sub(nesting)
+                .ok_or_else(|| invalid_json("recursion limit exceeded"))?;
             if dims.len() <= 1 {
                 out.push('[');
                 for (i, v) in vals.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    write_value_as_json_opt_enums(v, tz, enums, out)?;
+                    write_value_as_json_opt_enums(v, tz, enums, remaining, out)?;
                 }
                 out.push(']');
             } else {
                 let mut cursor = 0usize;
-                write_nd_array_as_json(&vals, &dims, &mut cursor, tz, enums, out)?;
+                write_nd_array_as_json(&vals, &dims, &mut cursor, tz, enums, remaining, out)?;
             }
         }
         _ => unreachable!("scalar values are handled by write_json_scalar_in_tz"),
@@ -807,6 +961,7 @@ fn write_nd_array_as_json(
     cursor: &mut usize,
     tz: &TimeZone,
     enums: Option<crate::ctx::EnumLookup<'_>>,
+    max_depth: usize,
     out: &mut String,
 ) -> Result<()> {
     out.push('[');
@@ -816,7 +971,7 @@ fn write_nd_array_as_json(
                 out.push(',');
             }
             if let Some(v) = vals.get(*cursor) {
-                write_value_as_json_opt_enums(v, tz, enums, out)?;
+                write_value_as_json_opt_enums(v, tz, enums, max_depth, out)?;
             } else {
                 out.push_str("null");
             }
@@ -827,7 +982,7 @@ fn write_nd_array_as_json(
             if i > 0 {
                 out.push(',');
             }
-            write_nd_array_as_json(vals, &dims[1..], cursor, tz, enums, out)?;
+            write_nd_array_as_json(vals, &dims[1..], cursor, tz, enums, max_depth, out)?;
         }
     }
     out.push(']');
@@ -917,5 +1072,335 @@ mod tests {
                 .as_str(),
             r#"{"b":[1,null,{"d":2}]}"#
         );
+    }
+
+    fn nested_obj(depth: usize) -> String {
+        let mut s = String::with_capacity(depth * 6 + 1);
+        for _ in 0..depth {
+            s.push_str(r#"{"a":"#);
+        }
+        s.push('1');
+        for _ in 0..depth {
+            s.push('}');
+        }
+        s
+    }
+
+    fn path_a(len: usize) -> Vec<Option<String>> {
+        (0..len).map(|_| Some("a".to_owned())).collect()
+    }
+
+    struct CancelAfter {
+        limit: u64,
+        polls: core::sync::atomic::AtomicU64,
+    }
+
+    impl CancelAfter {
+        fn new(limit: u64) -> Self {
+            Self {
+                limit,
+                polls: core::sync::atomic::AtomicU64::new(0),
+            }
+        }
+
+        fn polls(&self) -> u64 {
+            self.polls.load(core::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Resources for CancelAfter {
+        fn check_cancel(&self) -> Result<()> {
+            let n = self
+                .polls
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if n > self.limit {
+                Err(Error::cancelled(crate::CancelKind::UserRequest))
+            } else {
+                Ok(())
+            }
+        }
+        fn reserve(&self, _bytes: usize) -> Result<()> {
+            Ok(())
+        }
+        fn release(&self, _bytes: usize) {}
+        fn metered(&self) -> bool {
+            false
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    #[test]
+    fn check_json_depth_ignores_brackets_in_strings() {
+        use super::super::parser::check_json_depth;
+
+        let tricky = r#"{"k":"[[[{{{]}\\\"\\\\[[["}"#;
+        assert!(check_json_depth(tricky, 1).is_ok());
+
+        let d127 = nested_obj(MAX_JSON_NESTING_DEPTH);
+        let d128 = nested_obj(MAX_JSON_NESTING_DEPTH + 1);
+        assert!(check_json_depth(&d127, MAX_JSON_NESTING_DEPTH).is_ok());
+        assert!(matches!(
+            check_json_depth(&d128, MAX_JSON_NESTING_DEPTH),
+            Err(Error::InvalidJson { .. })
+        ));
+
+        let tape = JsonTape::parse(&d127).unwrap();
+        assert_eq!(tape.root().max_depth(), MAX_JSON_NESTING_DEPTH);
+        assert_eq!(JsonTape::parse("42").unwrap().root().max_depth(), 0);
+        assert_eq!(JsonTape::parse("[]").unwrap().root().max_depth(), 1);
+        assert_eq!(
+            JsonTape::parse(r#"[{"a":[]}]"#).unwrap().root().max_depth(),
+            3
+        );
+    }
+
+    #[test]
+    fn depth_limit_127_accepted_and_128_rejected() {
+        use crate::array_val::ArrayVal;
+        use crate::types::ArrayElemType;
+
+        let d125 = nested_obj(MAX_JSON_NESTING_DEPTH - 2);
+        let d126 = nested_obj(MAX_JSON_NESTING_DEPTH - 1);
+        let d127 = nested_obj(MAX_JSON_NESTING_DEPTH);
+
+        // json_set: object replace, object insert (before and after existing key).
+        assert!(json_set(r#"{"b":1}"#, &[Some("b".into())], &d126, true).is_ok());
+        assert!(matches!(
+            json_set(r#"{"b":1}"#, &[Some("b".into())], &d127, true),
+            Err(Error::InvalidJson { .. })
+        ));
+        assert!(json_set(r#"{"b":1}"#, &[Some("a".into())], &d126, true).is_ok());
+        assert!(matches!(
+            json_set(r#"{"b":1}"#, &[Some("a".into())], &d127, true),
+            Err(Error::InvalidJson { .. })
+        ));
+        assert!(json_set(r#"{"b":1}"#, &[Some("z".into())], &d126, true).is_ok());
+        assert!(matches!(
+            json_set(r#"{"b":1}"#, &[Some("z".into())], &d127, true),
+            Err(Error::InvalidJson { .. })
+        ));
+
+        // json_set: deep path at level 126 allows scalar (127), rejects container (128).
+        let deep_path = path_a(MAX_JSON_NESTING_DEPTH);
+        assert!(json_set(&d127, &deep_path, "2", true).is_ok());
+        assert!(matches!(
+            json_set(&d127, &deep_path, "{}", true),
+            Err(Error::InvalidJson { .. })
+        ));
+
+        // json_set: lazy depth check does not reject when create_if_missing is false or path hits scalar.
+        assert!(json_set(r#"{"b":1}"#, &[Some("missing".into())], &d127, false).is_ok());
+        assert!(
+            json_set(
+                r#"{"b":1}"#,
+                &[Some("b".into()), Some("c".into())],
+                &d127,
+                true
+            )
+            .is_ok()
+        );
+
+        // json_set: array prepend, replace, append.
+        assert!(json_set("[1]", &[Some("-10".into())], &d126, true).is_ok());
+        assert!(matches!(
+            json_set("[1]", &[Some("-10".into())], &d127, true),
+            Err(Error::InvalidJson { .. })
+        ));
+        assert!(json_set("[1]", &[Some("0".into())], &d126, true).is_ok());
+        assert!(matches!(
+            json_set("[1]", &[Some("0".into())], &d127, true),
+            Err(Error::InvalidJson { .. })
+        ));
+        assert!(json_set("[1]", &[Some("10".into())], &d126, true).is_ok());
+        assert!(matches!(
+            json_set("[1]", &[Some("10".into())], &d127, true),
+            Err(Error::InvalidJson { .. })
+        ));
+
+        // json_concat: all 5 arms.
+        assert!(json_concat(&d127, r#"{"b":2}"#).is_ok());
+        assert!(json_concat("[1]", "[2]").is_ok());
+        let arr127 = format!("{}1{}", "[".repeat(127), "]".repeat(127));
+        assert!(json_concat(&arr127, "[2]").is_ok());
+        assert!(json_concat("[]", &d126).is_ok());
+        assert!(matches!(
+            json_concat("[]", &d127),
+            Err(Error::InvalidJson { .. })
+        ));
+        assert!(json_concat(&d126, "[]").is_ok());
+        assert!(matches!(
+            json_concat(&d127, "[]"),
+            Err(Error::InvalidJson { .. })
+        ));
+        assert!(json_concat(&d126, "1").is_ok());
+        assert!(matches!(
+            json_concat(&d127, "1"),
+            Err(Error::InvalidJson { .. })
+        ));
+        assert!(matches!(
+            json_concat("1", &d127),
+            Err(Error::InvalidJson { .. })
+        ));
+
+        // value_to_json: 1D and 2D jsonb arrays.
+        let tz = TimeZone::Utc;
+        let ok_1d = ArrayVal::from_1d(
+            ArrayElemType::Json,
+            &[Value::Json(Json::parse(&d126).unwrap())],
+        )
+        .unwrap();
+        let err_1d = ArrayVal::from_1d(
+            ArrayElemType::Json,
+            &[Value::Json(Json::parse(&d127).unwrap())],
+        )
+        .unwrap();
+        assert!(value_to_json(&Value::Array(ok_1d), &tz).is_ok());
+        assert!(matches!(
+            value_to_json(&Value::Array(err_1d), &tz),
+            Err(Error::InvalidJson { .. })
+        ));
+
+        let ok_2d = ArrayVal::from_values(
+            ArrayElemType::Json,
+            &[1, 1],
+            &[1, 1],
+            &[Value::Json(Json::parse(&d125).unwrap())],
+        )
+        .unwrap();
+        let err_2d = ArrayVal::from_values(
+            ArrayElemType::Json,
+            &[1, 1],
+            &[1, 1],
+            &[Value::Json(Json::parse(&d126).unwrap())],
+        )
+        .unwrap();
+        assert!(value_to_json(&Value::Array(ok_2d), &tz).is_ok());
+        assert!(matches!(
+            value_to_json(&Value::Array(err_2d), &tz),
+            Err(Error::InvalidJson { .. })
+        ));
+    }
+
+    #[test]
+    fn contains_cancellable_and_key_ops_poll_cancel() {
+        // Pre-cancelled Resources aborts immediately even on mismatched scalar/object operands.
+        let pre = CancelAfter::new(0);
+        assert!(matches!(
+            json_contains_with_resources("1", "{}", &pre),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            json_has_any_key_with_resources(
+                r#"{"a":1}"#,
+                &[Some("a".into())],
+                &CancelAfter::new(0)
+            ),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            json_has_all_keys_with_resources(
+                r#"{"a":1}"#,
+                &[Some("a".into())],
+                &CancelAfter::new(0)
+            ),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            json_delete_keys_with_resources(
+                r#"{"a":1}"#,
+                &[Some("a".into())],
+                &CancelAfter::new(0)
+            ),
+            Err(Error::QueryCancelled { .. })
+        ));
+
+        // Nested arrays: poll cadence is every 256 comparisons.
+        let mut h_inner = String::from("[");
+        let mut n_inner = String::from("[");
+        for i in 0..24 {
+            if i > 0 {
+                h_inner.push(',');
+                n_inner.push(',');
+            }
+            h_inner.push('2');
+            n_inner.push('1');
+        }
+        let h_bad = format!("{h_inner},1,3]");
+        let h_ok = format!("{h_inner},1,9]");
+        let n_sub = format!("{n_inner},9]");
+        let mut h = String::from("[");
+        let mut n = String::from("[");
+        for i in 0..20 {
+            if i > 0 {
+                h.push(',');
+                n.push(',');
+            }
+            h.push_str(if i == 19 { &h_ok } else { &h_bad });
+            n.push_str(&n_sub);
+        }
+        h.push(']');
+        n.push(']');
+
+        let rc = CancelAfter::new(4);
+        assert!(matches!(
+            json_contains_with_resources(&h, &n, &rc),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert_eq!(rc.polls(), 5);
+
+        // Wide object key lookup and delete polling.
+        let mut obj = String::from("{");
+        for i in 0..600 {
+            if i > 0 {
+                obj.push(',');
+            }
+            obj.push_str(&format!(r#""k{i}":1"#));
+        }
+        obj.push('}');
+        let missing_keys: Vec<Option<String>> = (0..600).map(|i| Some(format!("m{i}"))).collect();
+        let rc_any = CancelAfter::new(3);
+        assert!(matches!(
+            json_has_any_key_with_resources(&obj, &missing_keys, &rc_any),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert!(rc_any.polls() > 3);
+
+        let present_keys: Vec<Option<String>> = (0..600).map(|i| Some(format!("k{i}"))).collect();
+        let rc_all = CancelAfter::new(3);
+        assert!(matches!(
+            json_has_all_keys_with_resources(&obj, &present_keys, &rc_all),
+            Err(Error::QueryCancelled { .. })
+        ));
+
+        let rc_del_obj = CancelAfter::new(3);
+        assert!(matches!(
+            json_delete_keys_with_resources(&obj, &missing_keys, &rc_del_obj),
+            Err(Error::QueryCancelled { .. })
+        ));
+
+        let mut arr = String::from("[");
+        for i in 0..600 {
+            if i > 0 {
+                arr.push(',');
+            }
+            arr.push_str(&format!(r#""s{i}""#));
+        }
+        arr.push(']');
+        let rc_del_arr = CancelAfter::new(3);
+        assert!(matches!(
+            json_delete_keys_with_resources(&arr, &missing_keys, &rc_del_arr),
+            Err(Error::QueryCancelled { .. })
+        ));
+
+        // All-None keys slice also polls cancellation.
+        let nulls = vec![None; 600];
+        let rc_nulls = CancelAfter::new(2);
+        assert!(matches!(
+            json_has_any_key_with_resources("{}", &nulls, &rc_nulls),
+            Err(Error::QueryCancelled { .. })
+        ));
     }
 }

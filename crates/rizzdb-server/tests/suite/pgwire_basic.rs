@@ -3432,6 +3432,212 @@ fn pgwire_ast_blowup_scalar_memory_and_per_row_cancellation() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // spawns concurrent client thread for CancelRequest test
+fn pgwire_jsonb_contains_cancels_on_timeout_and_cancel_request() {
+    use std::time::Instant;
+
+    // Small (~66 KB) valid depth-2 JSONB documents whose uncancelled `@>` performs >1e9 comparisons.
+    let k = 180;
+    let mut h_inner = String::from("[");
+    let mut n_inner = String::from("[");
+    for i in 0..k {
+        if i > 0 {
+            h_inner.push(',');
+            n_inner.push(',');
+        }
+        h_inner.push('2');
+        n_inner.push('1');
+    }
+    let h_bad = format!("{h_inner},1,3]");
+    let h_ok = format!("{h_inner},1,9]");
+    let n_sub = format!("{n_inner},9]");
+    let mut h = String::from("[");
+    let mut n = String::from("[");
+    for i in 0..k {
+        if i > 0 {
+            h.push(',');
+            n.push(',');
+        }
+        h.push_str(if i + 1 == k { &h_ok } else { &h_bad });
+        n.push_str(&n_sub);
+    }
+    h.push(']');
+    n.push(']');
+
+    let contains_sql = format!("SELECT '{h}'::jsonb @> '{n}'::jsonb");
+    let contained_sql = format!("SELECT '{n}'::jsonb <@ '{h}'::jsonb");
+
+    // 1. Cancelled promptly by statement_timeout (both @> and <@).
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(64 * 1024 * 1024),
+            statement_timeout: Some(Duration::from_millis(50)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+    for sql in [&contains_sql, &contained_sql] {
+        let t0 = Instant::now();
+        let resp = c.query(sql);
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "statement_timeout should cancel promptly, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(resp.errors.len(), 1, "{resp:?}");
+        assert_eq!(resp.errors[0].0, "57014", "{resp:?}");
+    }
+    let ok = c.query("SELECT 1");
+    assert!(ok.errors.is_empty(), "{ok:?}");
+    assert_eq!(ok.rows, vec![vec![Some("1".to_owned())]]);
+    c.terminate();
+    handle.shutdown().unwrap();
+
+    // 2. Cancelled promptly by out-of-band CancelRequest.
+    let db2 = Database::in_memory().unwrap();
+    let handle2 = Server::start(
+        db2,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            query_memory_limit: Some(64 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle2.local_addr();
+    let mut c2 = PgClient::connect(addr, false);
+    let (pid, secret_key) = c2.backend_key.expect("BackendKeyData");
+    let q_thread = thread::spawn(move || {
+        let resp = c2.query(&contains_sql);
+        (c2, resp)
+    });
+    thread::sleep(Duration::from_millis(60));
+    let t0 = Instant::now();
+    let mut cancel_sock = TcpStream::connect(addr).unwrap();
+    let mut cancel_pkt = Vec::with_capacity(16);
+    cancel_pkt.extend_from_slice(&16_i32.to_be_bytes());
+    cancel_pkt.extend_from_slice(&80_877_102_i32.to_be_bytes());
+    cancel_pkt.extend_from_slice(&pid.to_be_bytes());
+    cancel_pkt.extend_from_slice(&secret_key.to_be_bytes());
+    cancel_sock.write_all(&cancel_pkt).unwrap();
+    cancel_sock.flush().unwrap();
+    drop(cancel_sock);
+
+    let (mut c2, cancelled) = q_thread.join().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "CancelRequest should cancel promptly, took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(cancelled.errors.len(), 1, "{cancelled:?}");
+    assert_eq!(cancelled.errors[0].0, "57014", "{cancelled:?}");
+    let ok2 = c2.query("SELECT 1");
+    assert!(ok2.errors.is_empty(), "{ok2:?}");
+    assert_eq!(ok2.rows, vec![vec![Some("1".to_owned())]]);
+    c2.terminate();
+    handle2.shutdown().unwrap();
+}
+
+#[test]
+fn pgwire_jsonb_depth_limit_127_enforced_across_ops() {
+    let nested_obj = |d: usize| {
+        let mut s = String::with_capacity(d * 6 + 1);
+        for _ in 0..d {
+            s.push_str(r#"{"a":"#);
+        }
+        s.push('1');
+        for _ in 0..d {
+            s.push('}');
+        }
+        s
+    };
+
+    let d126 = nested_obj(126);
+    let d127 = nested_obj(127);
+
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+
+    // Store depth-126 and depth-127 values so queries stay well below expression recursion limit.
+    assert!(
+        c.query("CREATE TABLE docs (id INT PRIMARY KEY, doc JSONB)")
+            .errors
+            .is_empty()
+    );
+    assert!(
+        c.query(&format!(
+            "INSERT INTO docs VALUES (1, '{d126}'::jsonb), (2, '{d127}'::jsonb)"
+        ))
+        .errors
+        .is_empty()
+    );
+
+    // Depth 127 succeeds across jsonb_set, ||, jsonb_build_array, jsonb_build_object, jsonb_agg,
+    // and jsonb_object_agg.
+    for ok_sql in [
+        "SELECT jsonb_set('{\"b\":1}'::jsonb, '{b}', doc) FROM docs WHERE id = 1",
+        "SELECT '[]'::jsonb || doc FROM docs WHERE id = 1",
+        "SELECT doc || '1'::jsonb FROM docs WHERE id = 1",
+        "SELECT jsonb_build_array(doc) FROM docs WHERE id = 1",
+        "SELECT jsonb_build_object('k', doc) FROM docs WHERE id = 1",
+        "SELECT jsonb_agg(doc) FROM docs WHERE id = 1",
+        "SELECT jsonb_object_agg('k', doc) FROM docs WHERE id = 1",
+    ] {
+        let resp = c.query(ok_sql);
+        assert!(resp.errors.is_empty(), "{ok_sql} failed: {resp:?}");
+        assert_eq!(resp.rows.len(), 1, "{ok_sql}: {resp:?}");
+    }
+
+    // Depth 128 fails cleanly with SQLSTATE 22P02 across every op.
+    for err_sql in [
+        "SELECT jsonb_set('{\"b\":1}'::jsonb, '{b}', doc) FROM docs WHERE id = 2",
+        "SELECT '[]'::jsonb || doc FROM docs WHERE id = 2",
+        "SELECT doc || '[]'::jsonb FROM docs WHERE id = 2",
+        "SELECT doc || '1'::jsonb FROM docs WHERE id = 2",
+        "SELECT '1'::jsonb || doc FROM docs WHERE id = 2",
+        "SELECT jsonb_build_array(doc) FROM docs WHERE id = 2",
+        "SELECT jsonb_build_object('k', doc) FROM docs WHERE id = 2",
+        "SELECT jsonb_agg(doc) FROM docs WHERE id = 2",
+        "SELECT jsonb_object_agg('k', doc) FROM docs WHERE id = 2",
+    ] {
+        let resp = c.query(err_sql);
+        assert_eq!(resp.errors.len(), 1, "{err_sql}: {resp:?}");
+        assert_eq!(resp.errors[0].0, "22P02", "{err_sql}: {resp:?}");
+    }
+
+    // UPDATE chaining past depth 127 fails with 22P02 and leaves the original row intact.
+    for bad_update in [
+        "UPDATE docs SET doc = jsonb_set('{\"b\":1}'::jsonb, '{b}', doc) WHERE id = 2",
+        "UPDATE docs SET doc = '[]'::jsonb || doc WHERE id = 2",
+    ] {
+        let resp = c.query(bad_update);
+        assert_eq!(resp.errors.len(), 1, "{bad_update}: {resp:?}");
+        assert_eq!(resp.errors[0].0, "22P02", "{bad_update}: {resp:?}");
+    }
+    let check = c.query("SELECT doc::text, jsonb_typeof(doc) FROM docs WHERE id = 2");
+    assert!(check.errors.is_empty(), "{check:?}");
+    assert_eq!(
+        check.rows,
+        vec![vec![Some(d127), Some("object".to_owned())]]
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}
+
+#[test]
 #[allow(clippy::disallowed_methods)] // spawns concurrent client writer for COPY fallback race
 fn pgwire_copy_atomicity_bounded_buffer_and_constraint_parity() {
     use rizzdb::Value;

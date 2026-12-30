@@ -812,7 +812,7 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// Validates RFC 8259 JSON syntax (including UTF-16 surrogate pairs and 128-level nesting cap)
+/// Validates RFC 8259 JSON syntax (including UTF-16 surrogate pairs and 127-level nesting cap)
 /// with **zero heap allocations**.
 ///
 /// # Errors
@@ -824,6 +824,44 @@ pub fn validate_json(input: &str) -> Result<()> {
     sc.skip_ws();
     if sc.pos != sc.bytes.len() {
         return Err(invalid_json("trailing characters after JSON value"));
+    }
+    Ok(())
+}
+
+/// Checks that container nesting (`[` / `{`) outside JSON string literals does not exceed
+/// `max_depth`, with zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidJson`] if nesting depth exceeds `max_depth`.
+pub(crate) fn check_json_depth(input: &str, max_depth: usize) -> Result<()> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for &b in input.as_bytes() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                if depth >= max_depth {
+                    return Err(invalid_json("recursion limit exceeded"));
+                }
+                depth += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
     }
     Ok(())
 }

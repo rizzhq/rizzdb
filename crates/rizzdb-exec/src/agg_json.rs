@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use rizzdb_core::ast::Order;
-use rizzdb_core::json::value_to_json_string;
+use rizzdb_core::json::{
+    MAX_JSON_NESTING_DEPTH, value_to_json_string, write_value_as_json_with_enums_max_depth,
+};
 use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{Error, FoldSet, Json, Result, SqlSetKey, Value};
 
@@ -161,10 +163,11 @@ fn encode_json_array_items<'a>(
         if i > 0 {
             out.push(',');
         }
-        rizzdb_core::json::write_value_as_json_with_enums(
+        write_value_as_json_with_enums_max_depth(
             v,
             &tz,
             &|id| mem.enum_def(id),
+            MAX_JSON_NESTING_DEPTH - 1,
             &mut out,
         )?;
         if out.len() > MAX_SCALAR_STRING_BYTES {
@@ -343,10 +346,11 @@ fn encode_json_object_entries<'a>(
         let k_json = value_to_json_string(&Value::text(k), &tz)?;
         out.push_str(&k_json);
         out.push(':');
-        rizzdb_core::json::write_value_as_json_with_enums(
+        write_value_as_json_with_enums_max_depth(
             v,
             &tz,
             &|id| mem.enum_def(id),
+            MAX_JSON_NESTING_DEPTH - 1,
             &mut out,
         )?;
         if out.len() > MAX_SCALAR_STRING_BYTES {

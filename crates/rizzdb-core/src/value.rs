@@ -196,6 +196,18 @@ impl Json {
         Self(Arc::from(text))
     }
 
+    /// Wraps already-canonical normalized JSON text produced by internal encoders, enforcing
+    /// [`crate::json::MAX_JSON_NESTING_DEPTH`] before constructing `Json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::InvalidJson`] if container nesting exceeds
+    /// [`crate::json::MAX_JSON_NESTING_DEPTH`].
+    pub(crate) fn try_from_canonical_string(text: String) -> Result<Self> {
+        crate::json::check_json_depth(&text, crate::json::MAX_JSON_NESTING_DEPTH)?;
+        Ok(Self(Arc::from(text)))
+    }
+
     /// Wraps an already-canonical normalized JSON slice produced by internal encoders.
     pub(crate) fn from_canonical_str(text: &str) -> Self {
         Self(Arc::from(text))

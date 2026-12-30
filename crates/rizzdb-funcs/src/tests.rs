@@ -225,3 +225,147 @@ fn pure_infallible_scalars_match_registry_and_never_error_on_typed_inputs() {
     ));
     assert!(!is_pure_infallible_call("SQRT", &[Some(DataType::Float64)]));
 }
+
+#[test]
+fn jsonb_cancellable_ops_and_build_depth_limit() {
+    use rizzdb_core::Json;
+    use rizzdb_core::array_val::ArrayVal;
+    use rizzdb_core::json::MAX_JSON_NESTING_DEPTH;
+    use rizzdb_core::types::ArrayElemType;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct CancelAfter {
+        limit: u64,
+        polls: AtomicU64,
+    }
+
+    impl Resources for CancelAfter {
+        fn check_cancel(&self) -> Result<()> {
+            let n = self.polls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n > self.limit {
+                Err(Error::cancelled(rizzdb_core::CancelKind::UserRequest))
+            } else {
+                Ok(())
+            }
+        }
+        fn reserve(&self, _bytes: usize) -> Result<()> {
+            Ok(())
+        }
+        fn release(&self, _bytes: usize) {}
+        fn metered(&self) -> bool {
+            false
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    let nested_obj = |d: usize| {
+        let mut s = String::new();
+        for _ in 0..d {
+            s.push_str(r#"{"a":"#);
+        }
+        s.push('1');
+        for _ in 0..d {
+            s.push('}');
+        }
+        Value::Json(Json::parse(&s).unwrap())
+    };
+
+    // Wide JSON object and missing text[] keys force >256 comparisons so mid-op polling triggers.
+    let mut obj = String::from("{");
+    for i in 0..600 {
+        if i > 0 {
+            obj.push(',');
+        }
+        obj.push_str(&format!(r#""k{i}":1"#));
+    }
+    obj.push('}');
+    let j_obj = Value::Json(Json::parse(&obj).unwrap());
+    let key_vals: Vec<Value> = (0..600).map(|i| Value::text(&format!("m{i}"))).collect();
+    let keys_arr = Value::Array(ArrayVal::from_1d(ArrayElemType::Text, &key_vals).unwrap());
+
+    let mut h_inner = String::from("[");
+    let mut n_inner = String::from("[");
+    for i in 0..24 {
+        if i > 0 {
+            h_inner.push(',');
+            n_inner.push(',');
+        }
+        h_inner.push('2');
+        n_inner.push('1');
+    }
+    let h_bad = format!("{h_inner},1,3]");
+    let h_ok = format!("{h_inner},1,9]");
+    let n_sub = format!("{n_inner},9]");
+    let mut h = String::from("[");
+    let mut n = String::from("[");
+    for i in 0..20 {
+        if i > 0 {
+            h.push(',');
+            n.push(',');
+        }
+        h.push_str(if i == 19 { &h_ok } else { &h_bad });
+        n.push_str(&n_sub);
+    }
+    h.push(']');
+    n.push(']');
+    let j_h = Value::Json(Json::parse(&h).unwrap());
+    let j_n = Value::Json(Json::parse(&n).unwrap());
+
+    for (func, args) in [
+        ("JSONB_CONTAINS", vec![j_h.clone(), j_n.clone()]),
+        ("JSONB_CONTAINED", vec![j_n, j_h]),
+        ("JSONB_EXISTS_ANY", vec![j_obj.clone(), keys_arr.clone()]),
+        (
+            "JSONB_EXISTS_ALL",
+            vec![
+                j_obj.clone(),
+                Value::Array(
+                    ArrayVal::from_1d(
+                        ArrayElemType::Text,
+                        &(0..600)
+                            .map(|i| Value::text(&format!("k{i}")))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                ),
+            ],
+        ),
+        ("JSONB_DELETE_ARRAY", vec![j_obj, keys_arr]),
+    ] {
+        let rc = CancelAfter {
+            limit: 4,
+            polls: AtomicU64::new(0),
+        };
+        assert!(
+            matches!(
+                eval_scalar(func, &args, &rc),
+                Err(Error::QueryCancelled { .. })
+            ),
+            "{func} should propagate QueryCancelled mid-evaluation"
+        );
+    }
+
+    let rc = Unmetered { micros: 0 };
+    let d126 = nested_obj(MAX_JSON_NESTING_DEPTH - 1);
+    let d127 = nested_obj(MAX_JSON_NESTING_DEPTH);
+
+    assert!(eval_scalar("JSONB_BUILD_OBJECT", &[Value::text("k"), d126.clone()], &rc).is_ok());
+    assert!(matches!(
+        eval_scalar("JSONB_BUILD_OBJECT", &[Value::text("k"), d127.clone()], &rc),
+        Err(Error::InvalidJson { .. })
+    ));
+    assert!(eval_scalar("JSONB_BUILD_ARRAY", std::slice::from_ref(&d126), &rc).is_ok());
+    assert!(matches!(
+        eval_scalar("JSONB_BUILD_ARRAY", std::slice::from_ref(&d127), &rc),
+        Err(Error::InvalidJson { .. })
+    ));
+    let arr126 = Value::Array(ArrayVal::from_1d(ArrayElemType::Json, &[d126]).unwrap());
+    let arr127 = Value::Array(ArrayVal::from_1d(ArrayElemType::Json, &[d127]).unwrap());
+    assert!(eval_scalar("TO_JSONB", &[arr126], &rc).is_ok());
+    assert!(matches!(
+        eval_scalar("TO_JSONB", &[arr127], &rc),
+        Err(Error::InvalidJson { .. })
+    ));
+}

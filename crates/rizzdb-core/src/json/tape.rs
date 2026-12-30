@@ -13,7 +13,7 @@ use crate::alloc_prelude::*;
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
 
-use crate::ctx::SharedResources;
+use crate::ctx::{Resources, SharedResources, Unmetered};
 use crate::error::Result;
 use crate::memory::{MemoryClass, MemoryManager, TrackedVec};
 
@@ -398,6 +398,18 @@ pub struct TapeValue<'t, 'a> {
     idx: usize,
 }
 
+/// Polls cooperative cancellation every 256 comparisons (including comparison 0 so an
+/// already-cancelled `Resources` handle aborts immediately even on small operands).
+#[inline]
+pub(crate) fn poll_cancel(rc: &dyn Resources, comparisons: &mut u64) -> Result<()> {
+    let prev = *comparisons;
+    *comparisons = prev.wrapping_add(1);
+    if (prev & 0xff) == 0 {
+        rc.check_cancel()?;
+    }
+    Ok(())
+}
+
 impl<'t, 'a> TapeValue<'t, 'a> {
     /// Underlying [`TapeNode`] at this cursor.
     #[inline]
@@ -515,17 +527,68 @@ impl<'t, 'a> TapeValue<'t, 'a> {
         }
     }
 
+    /// Computes the maximum container nesting depth of this subtree (`0` for scalars, `1` for an
+    /// empty or flat array/object, `d` for `d` nested containers).
+    #[must_use]
+    pub fn max_depth(self) -> usize {
+        let nodes = self.tape.nodes.as_slice();
+        let end = match self.node() {
+            TapeNode::Array { end_idx, .. } | TapeNode::Object { end_idx, .. } => {
+                (end_idx as usize).min(nodes.len())
+            }
+            _ => return 0,
+        };
+        let mut ends = [0usize; MAX_JSON_NESTING_DEPTH];
+        let mut depth = 0usize;
+        let mut max_d = 0usize;
+        let mut i = self.idx;
+        while i < end {
+            while depth > 0 && i == ends[depth - 1] {
+                depth -= 1;
+            }
+            if let TapeNode::Array { end_idx, .. } | TapeNode::Object { end_idx, .. } = nodes[i] {
+                if depth >= MAX_JSON_NESTING_DEPTH {
+                    return MAX_JSON_NESTING_DEPTH + 1;
+                }
+                ends[depth] = end_idx as usize;
+                depth += 1;
+                if depth > max_d {
+                    max_d = depth;
+                }
+            }
+            i += 1;
+        }
+        max_d
+    }
+
     /// Looks up exact key `target` inside a JSON object, keeping the **last** matching entry on
     /// duplicate keys (`O(1)` subtree skip per non-matching sibling).
     #[must_use]
     pub fn get_key(self, target: &str) -> Option<Self> {
+        self.get_key_cancellable(target, &Unmetered { micros: 0 }, &mut 0)
+            .unwrap_or(None)
+    }
+
+    /// Like [`Self::get_key`], polling cooperative cancellation every 256 comparisons.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation errors from `rc.check_cancel()`.
+    pub(crate) fn get_key_cancellable(
+        self,
+        target: &str,
+        rc: &dyn Resources,
+        comparisons: &mut u64,
+    ) -> Result<Option<Self>> {
+        poll_cancel(rc, comparisons)?;
         let mut found = None;
         for (raw_k, v) in self.object_iter() {
+            poll_cancel(rc, comparisons)?;
             if raw_k.eq_unescaped(target).unwrap_or(false) {
                 found = Some(v);
             }
         }
-        found
+        Ok(found)
     }
 
     /// Walks a dot-separated path (stripping at most one leading `"$."`) using `O(1)` subtree
@@ -608,13 +671,43 @@ impl<'t, 'a> TapeValue<'t, 'a> {
     /// element `key`, or this value is a top-level JSON string scalar equal to `key`.
     #[must_use]
     pub fn has_key(self, key: &str) -> bool {
+        self.has_key_cancellable(key, &Unmetered { micros: 0 }, &mut 0)
+            .unwrap_or(false)
+    }
+
+    /// Like [`Self::has_key`], polling cooperative cancellation every 256 comparisons.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation errors from `rc.check_cancel()`.
+    pub(crate) fn has_key_cancellable(
+        self,
+        key: &str,
+        rc: &dyn Resources,
+        comparisons: &mut u64,
+    ) -> Result<bool> {
         match self.node() {
-            TapeNode::Object { .. } => self.get_key(key).is_some(),
-            TapeNode::Array { .. } => self
-                .array_iter()
-                .any(|elem| elem.as_str().is_some_and(|s| s == key)),
-            TapeNode::Str { .. } => self.as_str().is_some_and(|s| s == key),
-            _ => false,
+            TapeNode::Object { .. } => {
+                Ok(self.get_key_cancellable(key, rc, comparisons)?.is_some())
+            }
+            TapeNode::Array { .. } => {
+                poll_cancel(rc, comparisons)?;
+                for elem in self.array_iter() {
+                    poll_cancel(rc, comparisons)?;
+                    if elem.as_str().is_some_and(|s| s == key) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            TapeNode::Str { .. } => {
+                poll_cancel(rc, comparisons)?;
+                Ok(self.as_str().is_some_and(|s| s == key))
+            }
+            _ => {
+                poll_cancel(rc, comparisons)?;
+                Ok(false)
+            }
         }
     }
 
@@ -623,56 +716,100 @@ impl<'t, 'a> TapeValue<'t, 'a> {
     /// while nested container types must match strictly and numbers compare as exact decimals).
     #[must_use]
     pub fn contains(self, needle: TapeValue<'_, '_>) -> bool {
+        self.contains_cancellable(needle, &Unmetered { micros: 0 })
+            .unwrap_or(false)
+    }
+
+    /// Like [`Self::contains`], polling `rc.check_cancel()` every 256 comparisons so deeply
+    /// nested arrays or wide objects respond promptly to cooperative cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation errors from `rc.check_cancel()`.
+    pub fn contains_cancellable(
+        self,
+        needle: TapeValue<'_, '_>,
+        rc: &dyn Resources,
+    ) -> Result<bool> {
+        let mut comparisons = 0u64;
         match (self.node(), needle.node()) {
-            (TapeNode::Object { .. }, TapeNode::Object { .. }) => self.contains_nested(needle),
-            (TapeNode::Array { .. }, TapeNode::Array { .. }) => self.contains_nested(needle),
+            (TapeNode::Object { .. }, TapeNode::Object { .. }) => {
+                self.contains_nested_cancellable(needle, rc, &mut comparisons)
+            }
+            (TapeNode::Array { .. }, TapeNode::Array { .. }) => {
+                self.contains_nested_cancellable(needle, rc, &mut comparisons)
+            }
             (
                 TapeNode::Array { .. },
                 TapeNode::Null | TapeNode::Bool(_) | TapeNode::Number { .. } | TapeNode::Str { .. },
-            ) => self.array_iter().any(|he| he.contains_nested(needle)),
+            ) => {
+                poll_cancel(rc, &mut comparisons)?;
+                for he in self.array_iter() {
+                    if he.contains_nested_cancellable(needle, rc, &mut comparisons)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             (
                 TapeNode::Null | TapeNode::Bool(_) | TapeNode::Number { .. } | TapeNode::Str { .. },
                 TapeNode::Null | TapeNode::Bool(_) | TapeNode::Number { .. } | TapeNode::Str { .. },
-            ) => self.contains_nested(needle),
-            _ => false,
+            ) => self.contains_nested_cancellable(needle, rc, &mut comparisons),
+            _ => {
+                rc.check_cancel()?;
+                Ok(false)
+            }
         }
     }
 
     // recursion-bounded: TapeValue comes from parse_tape which enforces MAX_JSON_NESTING_DEPTH
-    fn contains_nested(self, needle: TapeValue<'_, '_>) -> bool {
+    fn contains_nested_cancellable(
+        self,
+        needle: TapeValue<'_, '_>,
+        rc: &dyn Resources,
+        comparisons: &mut u64,
+    ) -> Result<bool> {
+        poll_cancel(rc, comparisons)?;
         match (self.node(), needle.node()) {
-            (TapeNode::Null, TapeNode::Null) => true,
-            (TapeNode::Bool(a), TapeNode::Bool(b)) => a == b,
+            (TapeNode::Null, TapeNode::Null) => Ok(true),
+            (TapeNode::Bool(a), TapeNode::Bool(b)) => Ok(a == b),
             (TapeNode::Number { .. }, TapeNode::Number { .. }) => {
                 match (self.as_number_str(), needle.as_number_str()) {
-                    (Some(a), Some(b)) => json_numbers_equal(a, b),
-                    _ => false,
+                    (Some(a), Some(b)) => Ok(json_numbers_equal(a, b)),
+                    _ => Ok(false),
                 }
             }
-            (TapeNode::Str { .. }, TapeNode::Str { .. }) => self.as_str() == needle.as_str(),
+            (TapeNode::Str { .. }, TapeNode::Str { .. }) => Ok(self.as_str() == needle.as_str()),
             (TapeNode::Object { .. }, TapeNode::Object { .. }) => {
                 for (nk, nv) in needle.object_iter() {
                     let Ok(k) = nk.unescape() else {
-                        return false;
+                        return Ok(false);
                     };
-                    let Some(hv) = self.get_key(k.as_ref()) else {
-                        return false;
+                    let Some(hv) = self.get_key_cancellable(k.as_ref(), rc, comparisons)? else {
+                        return Ok(false);
                     };
-                    if !hv.contains_nested(nv) {
-                        return false;
+                    if !hv.contains_nested_cancellable(nv, rc, comparisons)? {
+                        return Ok(false);
                     }
                 }
-                true
+                Ok(true)
             }
             (TapeNode::Array { .. }, TapeNode::Array { .. }) => {
                 for ne in needle.array_iter() {
-                    if !self.array_iter().any(|he| he.contains_nested(ne)) {
-                        return false;
+                    let mut matched = false;
+                    for he in self.array_iter() {
+                        if he.contains_nested_cancellable(ne, rc, comparisons)? {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        return Ok(false);
                     }
                 }
-                true
+                Ok(true)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
