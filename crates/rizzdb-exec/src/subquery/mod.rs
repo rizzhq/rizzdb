@@ -976,6 +976,7 @@ fn try_rewrite_uncorrelated_in_to_semi(
                 rewritten_join = Some(rizzdb_sql::BoundJoin {
                     kind: rizzdb_sql::JoinKind::Semi,
                     natural: false,
+                    using: Vec::new(),
                     right: BoundFrom::Subquery {
                         query: subquery.clone(),
                         qualifier: format!("\u{0}insemi{idx}"),

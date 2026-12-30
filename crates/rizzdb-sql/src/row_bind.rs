@@ -112,24 +112,22 @@ impl<'a> RowBinder<'a> {
     pub fn new(scope: RowScope<'a>) -> Result<Self> {
         let (bind_scope, ids) = match scope {
             RowScope::Constant => (BindScope::new(ScopeId(0)), Vec::new()),
-            RowScope::Table(def) => (
-                BindScope::from_table_def(
-                    ScopeId(0),
-                    rizzdb_core::split_schema_name(&def.name).1.to_owned(),
-                    def,
-                ),
-                def.live_columns().map(|(id, _)| id).collect(),
-            ),
+            RowScope::Table(def) => {
+                let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                let mut s = BindScope::from_table_def(ScopeId(0), bare.to_owned(), def);
+                let n = s.entries.len();
+                s.stamp_schema(0..n, sch);
+                (s, def.live_columns().map(|(id, _)| id).collect())
+            }
             RowScope::TableWithAlias(def, alias) => (
                 BindScope::from_table_def(ScopeId(0), alias.to_owned(), def),
                 def.live_columns().map(|(id, _)| id).collect(),
             ),
             RowScope::Conflict(def) => {
-                let mut s = BindScope::from_table_def(
-                    ScopeId(0),
-                    rizzdb_core::split_schema_name(&def.name).1.to_owned(),
-                    def,
-                );
+                let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                let mut s = BindScope::from_table_def(ScopeId(0), bare.to_owned(), def);
+                let n = s.entries.len();
+                s.stamp_schema(0..n, sch);
                 // As a `NATURAL` right side, every `EXCLUDED` column shares its name with a
                 // target column and is reachable only qualified.
                 s.push_join(
@@ -138,18 +136,21 @@ impl<'a> RowBinder<'a> {
                         .map(|(_, c)| (c.name.clone(), c.data_type))
                         .collect(),
                     true,
+                    &[],
                 )?;
                 (s, def.live_columns().map(|(id, _)| id).collect())
             }
             RowScope::Columns { table, columns } => {
+                let (sch, bare) = rizzdb_core::split_schema_name(table);
                 let mut s = BindScope::new(ScopeId(0));
-                s.push_item(
-                    Some(rizzdb_core::split_schema_name(table).1.to_owned()),
+                let slots = s.push_item(
+                    Some(bare.to_owned()),
                     columns
                         .iter()
                         .map(|c| (c.name.clone(), c.data_type))
                         .collect(),
                 )?;
+                s.stamp_schema(slots, sch);
                 let ids = (0..columns.len())
                     .map(|i| {
                         u16::try_from(i)

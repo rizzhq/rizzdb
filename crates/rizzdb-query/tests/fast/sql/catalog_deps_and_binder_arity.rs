@@ -349,10 +349,11 @@ fn bind_time_arity_case_boolean_aliases_isnull_decimal_mul_and_add_serial() {
         ]
     );
 
-    // JOIN ... USING must fail cleanly instead of silently misparsing USING as alias + CROSS JOIN.
-    assert!(
-        execute_sql(&engine, "SELECT * FROM t JOIN (SELECT 1 AS id) USING (id)").is_err(),
-        "JOIN (...) USING (id) must not silently parse as a CROSS JOIN with alias USING"
+    // JOIN (...) USING (id) equijoins on `id` and coalesces the common column (never misparsing
+    // USING as a subquery alias + CROSS JOIN).
+    assert_eq!(
+        query_rows(&engine, "SELECT * FROM t JOIN (SELECT 1 AS id) USING (id)"),
+        vec![vec![Value::Int32(1), Value::Int32(10)]]
     );
 
     // Chained Decimal division * multiplication retains integer headroom without overflow.

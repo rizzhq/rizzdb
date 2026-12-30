@@ -121,22 +121,25 @@ pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
 /// One column entry inside a [`BindScope`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeEntry {
+    /// Resolved schema name for unaliased catalog relations (`None` for aliased relations, CTEs,
+    /// derived tables, and synthetic scopes) so 3-part `schema.table.col` checks match PostgreSQL.
+    pub schema: Option<String>,
     /// Table name or alias qualifying this column (`None` for unqualified synthetic scopes).
     pub qualifier: Option<String>,
     /// Column name.
     pub name: String,
     /// Integer slot coordinate and static type.
     pub binding: ColumnBinding,
-    /// `true` for the shadowed side of a `NATURAL JOIN` common column, hidden from `SELECT *` and
-    /// unqualified column lookups (still reachable when table-qualified).
+    /// `true` for the shadowed side of a `NATURAL`/`USING` join common column, hidden from
+    /// `SELECT *` and unqualified column lookups (still reachable when table-qualified).
     pub natural_shadow: bool,
     /// Extra common-column bindings merged via `COALESCE` for unqualified and `*` references to a
-    /// `NATURAL FULL JOIN` common column.
+    /// `NATURAL FULL JOIN` or `FULL JOIN ... USING` common column.
     pub coalesce_with: Vec<ColumnBinding>,
     /// Base catalog `(TableId, ColumnId)` when this slot originates directly from a base table
     /// (`ADR-0099`).
     pub origin: Option<(TableId, ColumnId)>,
-    /// Base catalog origins of merged `NATURAL FULL JOIN` partner columns (`ADR-0099`).
+    /// Base catalog origins of merged `NATURAL`/`USING` `FULL JOIN` partner columns (`ADR-0099`).
     pub coalesce_origins: Vec<(TableId, ColumnId)>,
 }
 
@@ -149,7 +152,7 @@ impl ScopeEntry {
     }
 
     /// Builds the typed expression for this entry at lexical `depth` (`COALESCE` when merged by a
-    /// `NATURAL FULL JOIN`, otherwise a direct column reference).
+    /// `NATURAL`/`USING` `FULL JOIN`, otherwise a direct column reference).
     #[must_use]
     pub fn to_expr(&self, depth: u16) -> TypedExpr {
         let mut first = self.binding;
@@ -184,8 +187,9 @@ pub struct BindScope {
     pub scope_id: ScopeId,
     /// Columns in positional slot order (`slot == SlotId(index)`).
     pub entries: Vec<ScopeEntry>,
-    /// Visible column slot indices in PostgreSQL `*` expansion order (`NATURAL JOIN` places
-    /// common columns first, followed by remaining left columns, then remaining right columns).
+    /// Visible column slot indices in PostgreSQL `*` expansion order (`NATURAL`/`USING` joins
+    /// place common columns first, followed by remaining left columns, then remaining right
+    /// columns).
     star_order: Vec<usize>,
 }
 
@@ -208,6 +212,7 @@ impl BindScope {
             .iter()
             .enumerate()
             .map(|(slot, (name, dt))| ScopeEntry {
+                schema: None,
                 qualifier: quals.get(slot).filter(|q| !q.is_empty()).cloned(),
                 name: name.clone(),
                 binding: ColumnBinding {
@@ -237,6 +242,7 @@ impl BindScope {
             .live_columns()
             .enumerate()
             .map(|(slot, (cid, col))| ScopeEntry {
+                schema: None,
                 qualifier: Some(qualifier.clone()),
                 name: col.name.clone(),
                 binding: ColumnBinding {
@@ -278,6 +284,42 @@ impl BindScope {
         Ok(found.map(|i| &self.entries[i]))
     }
 
+    /// Resolves a 3-part `schema.table.col` reference within this scope frame.
+    ///
+    /// Returns `Ok(Some(Some(entry)))` when both relation and column match, `Ok(Some(None))` when
+    /// an unaliased relation matches `(schema, table)` without column `col`, and `Ok(None)` when
+    /// no relation matches `(schema, table)`.
+    pub(crate) fn resolve_schema_local_entry(
+        &self,
+        schema: &str,
+        table: &str,
+        col: &str,
+    ) -> Result<Option<Option<&ScopeEntry>>> {
+        let mut has_rel = false;
+        let mut found: Option<usize> = None;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let rel_matches = entry
+                .schema
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(schema))
+                && entry.qualifier.as_deref() == Some(table);
+            if !rel_matches {
+                continue;
+            }
+            has_rel = true;
+            if entry.name == col {
+                if found.is_some() {
+                    return Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                        format!("ambiguous column {col:?}"),
+                    ));
+                }
+                found = Some(i);
+            }
+        }
+        Ok(has_rel.then(|| found.map(|i| &self.entries[i])))
+    }
+
     /// Returns the `(name, DataType)` output schema for all slots in this scope.
     #[must_use]
     pub fn schema(&self) -> Vec<(String, DataType)> {
@@ -314,78 +356,35 @@ impl BindScope {
         Ok(slots)
     }
 
-    /// Appends the right-hand item of a join. For `NATURAL`, each column whose name is also a
-    /// visible column on the left is a common column: the pair is returned and the right one is
-    /// shadowed (reachable only qualified, left out of `*`).
+    /// Appends the right-hand item of a join with optional `NATURAL` or `USING (col, ...)`
+    /// common-column coalescing. Common columns are returned as `(left_slot, right_slot)` pairs
+    /// and the right-side column is shadowed (reachable only qualified, omitted from `*`).
     ///
     /// # Errors
     ///
-    /// `InvalidQuery` past the column limit, for a common name that appears more than once
-    /// on either side, or for a common pair whose types do not compare.
+    /// `InvalidQuery` past the column limit, for duplicate `USING` names (`42701`), missing
+    /// `USING` columns (`42703`), ambiguous common columns on either side (`42702`), or
+    /// incompatible common-column types (`42804`).
     pub fn push_join(
         &mut self,
         qualifier: Option<String>,
         cols: Vec<(String, DataType)>,
         natural: bool,
+        using: &[String],
     ) -> Result<JoinedItem> {
-        let mut pairs = Vec::new();
-        if natural {
-            for (r_idx, (name, dt)) in cols.iter().enumerate() {
-                let mut left = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| !e.natural_shadow && e.name == *name);
-                let Some((l_slot, l)) = left.next() else {
-                    continue;
-                };
-                if left.next().is_some() {
-                    return Err(Error::query_error(
-                        rizzdb_core::QueryErrorKind::AmbiguousColumn,
-                        format!("NATURAL JOIN column {name:?} is ambiguous on left side"),
-                    ));
-                }
-                if cols.iter().filter(|(n, _)| n == name).count() > 1 {
-                    return Err(Error::query_error(
-                        rizzdb_core::QueryErrorKind::AmbiguousColumn,
-                        format!("NATURAL JOIN column {name:?} is ambiguous on right side"),
-                    ));
-                }
-                if rizzdb_core::BinaryTypeCoercer::comparison_type(l.binding.data_type, *dt)
-                    .is_none()
-                {
-                    return Err(invalid(format!(
-                        "NATURAL JOIN column {name:?} has incompatible types {:?} and {dt:?}",
-                        l.binding.data_type
-                    )));
-                }
-                pairs.push((l_slot, self.entries.len() + r_idx));
-            }
-        }
+        let pairs = if !using.is_empty() {
+            self.match_using_pairs(&cols, using)?
+        } else if natural {
+            self.match_natural_pairs(&cols)?
+        } else {
+            Vec::new()
+        };
         let start = self.entries.len();
         let slots = self.push_cols(qualifier, cols, |i| {
             pairs.iter().any(|&(_, r)| r == start + i)
         })?;
-        if natural {
-            let mut next_star = Vec::with_capacity(self.star_order.len() + slots.len());
-            // PostgreSQL rule: common columns first (in left-hand order), then non-common left
-            // columns, then non-common right columns.
-            for &s in &self.star_order {
-                if pairs.iter().any(|&(l, _)| l == s) {
-                    next_star.push(s);
-                }
-            }
-            for &s in &self.star_order {
-                if !pairs.iter().any(|&(l, _)| l == s) {
-                    next_star.push(s);
-                }
-            }
-            for s in slots.clone() {
-                if !self.entries[s].natural_shadow {
-                    next_star.push(s);
-                }
-            }
-            self.star_order = next_star;
+        if !using.is_empty() || natural {
+            self.reorder_star_for_common(slots.clone(), &pairs, !using.is_empty());
         } else {
             self.star_order.extend(slots.clone());
         }
@@ -395,9 +394,120 @@ impl BindScope {
         })
     }
 
+    fn match_using_pairs(
+        &self,
+        cols: &[(String, DataType)],
+        using: &[String],
+    ) -> Result<Vec<(usize, usize)>> {
+        let mut pairs = Vec::with_capacity(using.len());
+        let mut seen: Vec<&str> = Vec::with_capacity(using.len());
+        for name in using {
+            if seen.contains(&name.as_str()) {
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::DuplicateColumn,
+                    format!("column name {name:?} appears more than once in USING clause"),
+                ));
+            }
+            seen.push(name.as_str());
+            let mut right = cols.iter().enumerate().filter(|(_, (n, _))| n == name);
+            let Some((r_idx, (_, dt))) = right.next() else {
+                return Err(Error::UnknownColumnName { name: name.clone() });
+            };
+            if right.next().is_some() {
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                    format!("common column name {name:?} appears more than once in right table"),
+                ));
+            }
+            let Some(l_slot) = self.match_left_common(name, *dt, "JOIN USING")? else {
+                return Err(Error::UnknownColumnName { name: name.clone() });
+            };
+            pairs.push((l_slot, self.entries.len() + r_idx));
+        }
+        Ok(pairs)
+    }
+
+    fn match_natural_pairs(&self, cols: &[(String, DataType)]) -> Result<Vec<(usize, usize)>> {
+        let mut pairs = Vec::new();
+        for (r_idx, (name, dt)) in cols.iter().enumerate() {
+            let Some(l_slot) = self.match_left_common(name, *dt, "NATURAL JOIN")? else {
+                continue;
+            };
+            if cols.iter().filter(|(n, _)| n == name).count() > 1 {
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                    format!("NATURAL JOIN column {name:?} is ambiguous on right side"),
+                ));
+            }
+            pairs.push((l_slot, self.entries.len() + r_idx));
+        }
+        Ok(pairs)
+    }
+
+    fn match_left_common(&self, name: &str, r_dt: DataType, kind: &str) -> Result<Option<usize>> {
+        let mut left = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.natural_shadow && e.name == name);
+        let Some((l_slot, l)) = left.next() else {
+            return Ok(None);
+        };
+        if left.next().is_some() {
+            return Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                format!("{kind} column {name:?} is ambiguous on left side"),
+            ));
+        }
+        if rizzdb_core::BinaryTypeCoercer::comparison_type(l.binding.data_type, r_dt).is_none() {
+            return Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                format!(
+                    "{kind} column {name:?} has incompatible types {:?} and {r_dt:?}",
+                    l.binding.data_type
+                ),
+            ));
+        }
+        Ok(Some(l_slot))
+    }
+
+    fn reorder_star_for_common(
+        &mut self,
+        slots: core::ops::Range<usize>,
+        pairs: &[(usize, usize)],
+        in_pair_order: bool,
+    ) {
+        let mut next_star = Vec::with_capacity(self.star_order.len() + slots.len());
+        // PostgreSQL rule: common columns first (in USING list order for USING, or left-hand
+        // order for NATURAL), then remaining left columns, then remaining right columns.
+        if in_pair_order {
+            for &(l, _) in pairs {
+                next_star.push(l);
+            }
+        } else {
+            for &s in &self.star_order {
+                if pairs.iter().any(|&(l, _)| l == s) {
+                    next_star.push(s);
+                }
+            }
+        }
+        for &s in &self.star_order {
+            if !pairs.iter().any(|&(l, _)| l == s) {
+                next_star.push(s);
+            }
+        }
+        for s in slots {
+            if !self.entries[s].natural_shadow {
+                next_star.push(s);
+            }
+        }
+        self.star_order = next_star;
+    }
+
     /// Ends a join after its `ON` condition was bound (the right-hand columns are visible to
-    /// `ON`): a `SEMI` or `ANTI` join keeps only the left columns; a `NATURAL RIGHT JOIN` exposes
-    /// the right common column; a `NATURAL FULL JOIN` merges common columns via `COALESCE`.
+    /// `ON`): a `SEMI` or `ANTI` join keeps only the left columns; a `NATURAL`/`USING` `RIGHT
+    /// JOIN` exposes the right common column; a `NATURAL`/`USING` `FULL JOIN` merges common
+    /// columns via `COALESCE`.
     pub fn close_join(&mut self, kind: crate::JoinKind, item: &JoinedItem) {
         if matches!(kind, crate::JoinKind::Semi | crate::JoinKind::Anti) {
             self.entries.truncate(item.slots.start);
@@ -436,8 +546,18 @@ impl BindScope {
         }
     }
 
-    /// The columns of `*`: every column but the shadowed `NATURAL` ones, in PostgreSQL expansion
-    /// order.
+    /// Stamps the resolved catalog schema onto unaliased relation slots so 3-part
+    /// `schema.table.col` references validate their schema prefix.
+    pub(crate) fn stamp_schema(&mut self, slots: core::ops::Range<usize>, schema: &str) {
+        for slot in slots {
+            if let Some(entry) = self.entries.get_mut(slot) {
+                entry.schema = Some(schema.to_owned());
+            }
+        }
+    }
+
+    /// The columns of `*`: every column but the shadowed `NATURAL`/`USING` ones, in PostgreSQL
+    /// expansion order.
     pub fn star(&self) -> impl Iterator<Item = &ScopeEntry> {
         self.star_order.iter().map(|&i| &self.entries[i])
     }
@@ -463,6 +583,7 @@ impl BindScope {
         self.entries.reserve(cols.len());
         for (i, (name, dt)) in cols.into_iter().enumerate() {
             self.entries.push(ScopeEntry {
+                schema: None,
                 qualifier: qualifier.clone(),
                 name,
                 binding: ColumnBinding {

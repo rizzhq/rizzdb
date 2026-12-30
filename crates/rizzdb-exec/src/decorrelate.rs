@@ -271,6 +271,7 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
     Some(BoundJoin {
         kind,
         natural: false,
+        using: Vec::new(),
         right: BoundFrom::Subquery {
             query: Box::new(query),
             qualifier: format!("\u{0}exists{k}"),

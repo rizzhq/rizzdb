@@ -68,10 +68,12 @@ pub enum BoundFrom {
 /// A bound `JOIN` clause.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundJoin {
-    /// Join kind (`Inner`, `Left`, `Semi`, `Anti`).
+    /// Join kind (`Inner`, `Left`, `Right`, `Full`, `Semi`, `Anti`).
     pub kind: JoinKind,
     /// Whether `NATURAL` was specified.
     pub natural: bool,
+    /// Column names from `USING (col, ...)` (empty when `ON`, `NATURAL`, or `CROSS`).
+    pub using: Vec<String>,
     /// Right-hand relation source.
     pub right: BoundFrom,
     /// Bound `ON` predicate (with `SlotId` coordinates into the combined join scope).

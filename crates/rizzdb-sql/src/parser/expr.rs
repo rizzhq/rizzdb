@@ -436,7 +436,7 @@ impl<'a> Parser<'a> {
         is_all: bool,
     ) -> Result<SqlExpr> {
         self.expect(&Token::LParen)?;
-        if self.is_kw("SELECT") || self.is_kw("WITH") {
+        if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
             self.check_height(lhs_h.max(self.last_height).saturating_add(1))?;
@@ -624,7 +624,7 @@ impl<'a> Parser<'a> {
         negated: bool,
     ) -> Result<SqlExpr> {
         self.expect(&Token::LParen)?;
-        if self.is_kw("SELECT") || self.is_kw("WITH") {
+        if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
             self.check_height(lhs_h.max(self.last_height).saturating_add(1))?;

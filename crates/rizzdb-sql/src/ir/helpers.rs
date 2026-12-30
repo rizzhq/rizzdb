@@ -1064,10 +1064,19 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
                 | "PG_IN_LIST"
                 | "CONCAT_OP"
                 | "JSON_EXTRACT"
-                | "JSON_TEXT"
                 | "JSON_FIELD"
                 | "JSON_FIELD_TEXT"
                 | "FTS_MATCH_COLS" => ColName::None,
+                "JSON_TEXT" => {
+                    if matches!(bound, Some(TypedExpr::Column(_)))
+                        && let [SqlExpr::Column(_), SqlExpr::Literal(Value::Text(col))] =
+                            args.as_slice()
+                    {
+                        ColName::Strong(col.to_string())
+                    } else {
+                        ColName::None
+                    }
+                }
                 other => ColName::Strong(other.to_ascii_lowercase()),
             }
         }

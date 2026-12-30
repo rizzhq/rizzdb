@@ -234,3 +234,45 @@ fn bulk_insert_values_flat_literals_and_limits() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn dot_edge_decimals_values_subqueries_and_join_using_parse() {
+    let toks: Vec<_> = crate::lexer::tokenize_spanned(".5 1. .5e2 1.e-2")
+        .expect("dot-edge decimals lex")
+        .into_iter()
+        .map(|(t, _, _)| t)
+        .collect();
+    assert_eq!(
+        toks,
+        vec![
+            crate::lexer::Token::Decimal("0.5".to_owned()),
+            crate::lexer::Token::Decimal("1".to_owned()),
+            crate::lexer::Token::Decimal("0.5e2".to_owned()),
+            crate::lexer::Token::Decimal("1e-2".to_owned()),
+        ]
+    );
+    assert!(crate::lexer::tokenize_spanned("1.abc").is_err());
+    assert!(crate::lexer::tokenize_spanned(".5abc").is_err());
+
+    // `(VALUES ...)` subqueries in scalar, IN, ANY, and ALL positions.
+    assert!(parse_sql("SELECT (VALUES (1))").is_ok());
+    assert!(parse_sql("SELECT 1 IN (VALUES (1), (2))").is_ok());
+    assert!(parse_sql("SELECT 1 = ANY (VALUES (1), (2))").is_ok());
+    assert!(parse_sql("SELECT 1 <> ALL (VALUES (2), (3))").is_ok());
+
+    // `JOIN ... USING (...)` parsing and invalid combinations.
+    let Statement::Select(sel) =
+        parse_sql("SELECT * FROM a FULL JOIN b USING (k2, k1)").expect("FULL JOIN USING parses")
+    else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(sel.joins.len(), 1);
+    assert_eq!(sel.joins[0].kind, crate::JoinKind::Full);
+    assert!(!sel.joins[0].natural);
+    assert_eq!(sel.joins[0].using, vec!["k2".to_owned(), "k1".to_owned()]);
+    assert!(sel.joins[0].on.is_none());
+
+    assert!(parse_sql("SELECT * FROM a NATURAL JOIN b USING (k1)").is_err());
+    assert!(parse_sql("SELECT * FROM a CROSS JOIN b USING (k1)").is_err());
+    assert!(parse_sql("SELECT * FROM a JOIN b USING ()").is_err());
+}

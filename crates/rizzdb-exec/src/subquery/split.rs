@@ -164,8 +164,10 @@ fn split_join_prefix(
     columns: &[(String, DataType)],
     split_len: usize,
 ) -> Option<(BoundSelect, Vec<(String, DataType)>)> {
-    // scope: planner bail-out, not a scoping rule (derived prefix renames slots to c0..).
-    if s.joins[split_len..].iter().any(|j| j.natural) {
+    if s.joins[split_len..].iter().any(|j| {
+        // scope: planner bail-out, not a scoping rule (derived prefix renames slots to c0..).
+        j.natural || !j.using.is_empty()
+    }) {
         return None;
     }
     let mut s0 = s.clone();

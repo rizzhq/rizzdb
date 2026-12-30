@@ -171,6 +171,7 @@ fn target_select(
             all_joins.push(crate::parser::JoinClause {
                 kind: crate::JoinKind::Inner,
                 natural: false,
+                using: Vec::new(),
                 table: target_ref,
                 on: None,
             });

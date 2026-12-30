@@ -212,6 +212,11 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
             .saturating_add(core::mem::size_of::<JoinClause>())
             .saturating_add(estimate_table_ref_bytes(&jc.table))
             .saturating_add(jc.on.as_ref().map_or(0, estimate_expr_bytes));
+        for col in &jc.using {
+            b = b
+                .saturating_add(core::mem::size_of::<String>())
+                .saturating_add(estimate_str_bytes(col));
+        }
     }
     if let Some(f) = &select.filter {
         b = b.saturating_add(estimate_expr_bytes(f));

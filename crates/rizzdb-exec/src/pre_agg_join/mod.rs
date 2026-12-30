@@ -225,7 +225,10 @@ impl PreAggJoin {
         {
             return None;
         }
-        if !s.joins.iter().all(|j| j.kind == JoinKind::Inner) {
+        if !s.joins.iter().all(|j| {
+            // scope: planner bail-out, not a scoping rule (star pre-agg reads explicit ON only).
+            j.kind == JoinKind::Inner && !j.natural && j.using.is_empty()
+        }) {
             return None;
         }
 

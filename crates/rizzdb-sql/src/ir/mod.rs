@@ -96,7 +96,12 @@ pub enum BindMode {
     Permissive,
 }
 
-pub(super) type BoundTableRef = (BoundFrom, Vec<(String, DataType)>, String);
+pub(super) struct BoundTableRef {
+    pub(super) from: BoundFrom,
+    pub(super) cols: Vec<(String, DataType)>,
+    pub(super) qualifier: String,
+    pub(super) schema: Option<String>,
+}
 
 /// Maximum total view expansions permitted while binding a single statement (bounds exponential
 /// view-DAG fanout even below the 16-level nesting depth cap).
@@ -309,7 +314,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         }
     }
 
-    /// A function call, or a multi-key JSON dot path (see [`Self::json_dot_path_call`]).
+    /// A function call, a 3-part `schema.table.col` reference, or a multi-key JSON dot path (see
+    /// [`Self::json_dot_path_call`]).
     #[inline(never)]
     pub(super) fn bind_func_or_dot_path(
         &mut self,
@@ -318,14 +324,76 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         arg0_str_span: Option<(u32, u32)>,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
+        if let Some(expr) = self.resolve_schema_qualified_col_call(name, args)? {
+            return Ok(expr);
+        }
         match self.json_dot_path_call(name, args)? {
             Some(call) => self.bind_expr_inner(&call, params),
             None => self.bind_func_expr(name, args, arg0_str_span, params),
         }
     }
 
-    /// `json_col.key1.key2...` or `schema.table.col`, which the parser reads as
-    /// `JSON_TEXT(first.second, 'rest')`.
+    /// Resolves `schema.table.col` (parsed as `JSON_TEXT(schema.table, 'col')`) only when an
+    /// unaliased catalog relation in scope matches both `schema` and `table`.
+    fn resolve_schema_qualified_col_call(
+        &mut self,
+        name: &str,
+        args: &[SqlExpr],
+    ) -> Result<Option<TypedExpr>> {
+        let [SqlExpr::Column(c), SqlExpr::Literal(Value::Text(rest))] = args else {
+            return Ok(None);
+        };
+        if name != "JSON_TEXT" || rest.contains('.') {
+            return Ok(None);
+        }
+        let Some(want_schema) = c.table.as_deref() else {
+            return Ok(None);
+        };
+        if matches!(self.resolve_col(c), Ok(Some(_))) {
+            return Ok(None);
+        }
+        let capture = self.capturing_view();
+        let mut matched: Option<(ColumnBinding, Vec<(TableId, ColumnId)>)> = None;
+        for (rev_idx, scope) in self.scope_stack.iter().rev().enumerate() {
+            let Some(found) =
+                scope.resolve_schema_local_entry(want_schema, &c.column, rest.as_ref())?
+            else {
+                continue;
+            };
+            let Some(entry) = found else {
+                if self.mode == BindMode::Permissive {
+                    return Ok(None);
+                }
+                return Err(Error::UnknownColumnName {
+                    name: format!("{}.{rest}", c.column),
+                });
+            };
+            let mut binding = entry.binding;
+            binding.depth = u16::try_from(rev_idx).unwrap_or(u16::MAX);
+            let origins = if capture {
+                entry.origins().collect()
+            } else {
+                Vec::new()
+            };
+            matched = Some((binding, origins));
+            break;
+        }
+        if let Some((binding, origins)) = matched {
+            if binding.depth > 0
+                && let Some(outer_refs) = self.outer_ref_stack.last_mut()
+                && !outer_refs.contains(&binding)
+            {
+                outer_refs.push(binding);
+            }
+            if !origins.is_empty() {
+                self.record_origins(origins);
+            }
+            return Ok(Some(TypedExpr::Column(binding)));
+        }
+        Ok(None)
+    }
+
+    /// `json_col.key1.key2...`, which the parser reads as `JSON_TEXT(first.second, 'rest')`.
     pub(super) fn json_dot_path_call(
         &mut self,
         name: &str,
@@ -336,17 +404,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         };
         if name != "JSON_TEXT" || c.table.is_none() || matches!(self.resolve_col(c), Ok(Some(_))) {
             return Ok(None);
-        }
-        // Check `schema.table.col` against in-scope relations (whose default qualifier is the
-        // bare table name) before falling back to JSON dot-path extraction.
-        if !rest.contains('.') {
-            let schema_qualified = ColRef {
-                table: Some(c.column.clone()),
-                column: rest.to_string(),
-            };
-            if matches!(self.resolve_col(&schema_qualified), Ok(Some(_))) {
-                return Ok(Some(SqlExpr::Column(schema_qualified)));
-            }
         }
         Ok(self.json_dot_path(c)?.map(|_| {
             SqlExpr::func(

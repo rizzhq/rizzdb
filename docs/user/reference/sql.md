@@ -67,12 +67,13 @@ For wire protocol compatibility and differences from PostgreSQL, see
 
 ## Queries, DML & `COPY`
 
-- **Queries:** `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`NATURAL` joins, `GROUP BY`,
-  `HAVING`, `FILTER (WHERE ...)`, `ORDER BY` (`ASC`/`DESC`, `NULLS FIRST`/`LAST`), `DISTINCT`,
-  `LIMIT`/`OFFSET`, `WITH [RECURSIVE]` CTEs, `UNION`/`INTERSECT`/`EXCEPT` (`[ALL]`), derived
-  tables, scalar/`IN`/`EXISTS` correlated subqueries, `FROM (VALUES ...)`, and window functions
-  (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE` frames, named `WINDOW`, `ROW_NUMBER`,
-  `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`).
+- **Queries:** `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`NATURAL` joins (`ON`/`USING`),
+  `GROUP BY`, `HAVING`, `FILTER (WHERE ...)`, `ORDER BY` (`ASC`/`DESC`, `NULLS FIRST`/`LAST`),
+  `DISTINCT`, `LIMIT`/`OFFSET`, `WITH [RECURSIVE]` CTEs, `UNION`/`INTERSECT`/`EXCEPT` (`[ALL]`),
+  derived tables, scalar/`IN`/`EXISTS`/`ANY`/`ALL` correlated and `(VALUES ...)` subqueries,
+  `FROM (VALUES ...)`, and window functions (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE`
+  frames, named `WINDOW`, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`,
+  `LAST_VALUE`, `NTH_VALUE`).
 - **DML:** `INSERT ... VALUES` / `DEFAULT VALUES` / `SELECT`, `INSERT ... ON CONFLICT DO NOTHING |
   DO UPDATE`, `UPDATE [ONLY] tbl [AS alias] SET ... [FROM ...]` (including multi-column
   `SET (c1, c2) = [ROW](...)` and `SET (c1, c2) = (SELECT ...)`), `DELETE FROM [ONLY] tbl [AS alias]

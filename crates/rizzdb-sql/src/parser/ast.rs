@@ -317,6 +317,8 @@ pub(crate) struct JoinClause {
     pub kind: JoinKind,
     /// Whether `NATURAL` was specified (equijoins on all common column names).
     pub natural: bool,
+    /// Column names from `USING (col, ...)` (empty when `ON`, `NATURAL`, or `CROSS`).
+    pub using: Vec<String>,
     /// Right table reference.
     pub table: TableRef,
     /// Join predicate (`ON expr`).

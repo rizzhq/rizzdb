@@ -210,8 +210,15 @@ pub(crate) fn tokenize_spanned_with_limit(
                 Token::Comma
             }
             b'.' => {
-                i = i.saturating_add(1);
-                Token::Dot
+                if bytes
+                    .get(i.saturating_add(1))
+                    .is_some_and(u8::is_ascii_digit)
+                {
+                    lex_number(sql, bytes, &mut i)?
+                } else {
+                    i = i.saturating_add(1);
+                    Token::Dot
+                }
             }
             b';' => {
                 i = i.saturating_add(1);
@@ -537,18 +544,24 @@ fn lex_number(sql: &str, bytes: &[u8], i: &mut usize) -> Result<Token> {
     }
 
     let mut clean = String::new();
-    let _ = scan_digits_with_sep(bytes, i, |c| c.is_ascii_digit(), &mut clean)?;
     let mut has_dot = false;
     let mut has_exp = false;
-    if bytes.get(*i) == Some(&b'.')
-        && bytes
-            .get(i.saturating_add(1))
-            .is_some_and(u8::is_ascii_digit)
-    {
+    if bytes.get(*i) == Some(&b'.') {
+        // Leading-dot decimal literal (`.5`, `.5e2`): normalize to `0.<frac>` for numeric parsing.
         has_dot = true;
-        clean.push('.');
+        clean.push_str("0.");
         *i = i.saturating_add(1);
         let _ = scan_digits_with_sep(bytes, i, |c| c.is_ascii_digit(), &mut clean)?;
+    } else {
+        let _ = scan_digits_with_sep(bytes, i, |c| c.is_ascii_digit(), &mut clean)?;
+        if bytes.get(*i) == Some(&b'.') && bytes.get(i.saturating_add(1)) != Some(&b'.') {
+            has_dot = true;
+            *i = i.saturating_add(1);
+            if bytes.get(*i).is_some_and(u8::is_ascii_digit) {
+                clean.push('.');
+                let _ = scan_digits_with_sep(bytes, i, |c| c.is_ascii_digit(), &mut clean)?;
+            }
+        }
     }
     if matches!(bytes.get(*i), Some(b'e' | b'E')) {
         has_exp = true;

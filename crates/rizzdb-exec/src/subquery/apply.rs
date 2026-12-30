@@ -795,8 +795,9 @@ pub(crate) fn left_join_apply_shaped(s: &BoundSelect) -> bool {
         return false;
     };
     if last.kind != JoinKind::Left
-        // scope: planner bail-out, not a scoping rule (SQL forbids NATURAL JOIN with ON).
+        // scope: planner bail-out, not a scoping rule (SQL forbids NATURAL/USING JOIN with ON).
         || last.natural
+        || !last.using.is_empty()
         || !last.on.as_ref().is_some_and(needs_apply_eval)
         || earlier
             .iter()

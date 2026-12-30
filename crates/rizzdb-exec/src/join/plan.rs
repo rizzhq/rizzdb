@@ -42,15 +42,15 @@ impl JoinPlan {
             let width = stmt.len();
             let base = owner.len();
             let joined = ns
-                .push_join(Some(qualifier), leaf.schema(), bj.natural)
+                .push_join(Some(qualifier), leaf.schema(), bj.natural, &bj.using)
                 .ok()?;
             let at = |x: usize| if x < width { stmt[x] } else { base + x - width };
             let mut on = Vec::new();
             for &(l, r) in &joined.natural_pairs {
-                let (ll, ls) = owner[stmt[l]];
+                let lhs = map_slots(&ns.entries[l].to_expr(0), &at);
                 on.push(TypeCoercer::coerce_expr(TypedExpr::Cmp {
                     op: CmpOp::Eq,
-                    lhs: Box::new(column(stmt[l], leaves[ll].types[ls])),
+                    lhs: Box::new(lhs),
                     rhs: Box::new(column(at(r), leaf.types[r - width])),
                 }));
             }

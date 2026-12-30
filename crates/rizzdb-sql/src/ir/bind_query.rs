@@ -115,13 +115,16 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let mut seen_quals: Vec<String> = Vec::new();
         let bound_from = match &select.from {
             Some(tr) => {
-                let (bf, cols, qual) = self.bind_table_ref(tr, params)?;
-                seen_quals.push(qual.clone());
-                let slots = scope.push_item(Some(qual), cols)?;
-                if let BoundFrom::Table { table_id, def, .. } = &bf {
+                let bound = self.bind_table_ref(tr, params)?;
+                seen_quals.push(bound.qualifier.clone());
+                let slots = scope.push_item(Some(bound.qualifier), bound.cols)?;
+                if let Some(schema) = &bound.schema {
+                    scope.stamp_schema(slots.clone(), schema);
+                }
+                if let BoundFrom::Table { table_id, def, .. } = &bound.from {
                     scope.stamp_origins(slots, *table_id, def);
                 }
-                Some(bf)
+                Some(bound.from)
             }
             None => None,
         };
@@ -133,18 +136,22 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             if let Some(top) = self.scope_stack.last_mut() {
                 *top = BindScope::new(scope_id);
             }
-            let (right, cols, qual) = self.bind_table_ref(&join.table, params)?;
+            let bound = self.bind_table_ref(&join.table, params)?;
             if !matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
-                if self.mode == BindMode::Strict && seen_quals.contains(&qual) {
+                if self.mode == BindMode::Strict && seen_quals.contains(&bound.qualifier) {
                     return Err(Error::query_error(
                         rizzdb_core::QueryErrorKind::DuplicateAlias,
-                        format!("table name {qual:?} specified more than once"),
+                        format!("table name {:?} specified more than once", bound.qualifier),
                     ));
                 }
-                seen_quals.push(qual.clone());
+                seen_quals.push(bound.qualifier.clone());
             }
-            let joined = scope.push_join(Some(qual), cols, join.natural)?;
-            if let BoundFrom::Table { table_id, def, .. } = &right {
+            let joined =
+                scope.push_join(Some(bound.qualifier), bound.cols, join.natural, &join.using)?;
+            if let Some(schema) = &bound.schema {
+                scope.stamp_schema(joined.slots.clone(), schema);
+            }
+            if let BoundFrom::Table { table_id, def, .. } = &bound.from {
                 scope.stamp_origins(joined.slots.clone(), *table_id, def);
             }
             if !joined.natural_pairs.is_empty() && self.capturing_view() {
@@ -174,7 +181,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             bound_joins.push(BoundJoin {
                 kind: join.kind,
                 natural: join.natural,
-                right,
+                using: join.using.clone(),
+                right: bound.from,
                 on: bound_on,
             });
         }
@@ -471,10 +479,13 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                                     }
                                 }
                             }
+                            let expr = entry.to_expr(0);
+                            let data_type =
+                                expr.describe_data_type().unwrap_or(entry.binding.data_type);
                             projections.push(BoundProjection {
                                 name: entry.name.clone(),
-                                expr: entry.to_expr(0),
-                                data_type: entry.binding.data_type,
+                                expr,
+                                data_type,
                             });
                         }
                     }
@@ -1106,15 +1117,16 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let bound = self.bind_select_boxed(sub, params)?;
             let mut cols = bound.output_schema.clone();
             apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
-            return Ok((
-                BoundFrom::Subquery {
+            return Ok(BoundTableRef {
+                from: BoundFrom::Subquery {
                     query: bound,
                     qualifier: qualifier.clone(),
                     columns: cols.clone(),
                 },
                 cols,
                 qualifier,
-            ));
+                schema: None,
+            });
         }
         if let Some((func_name, args)) = &tr.table_func {
             let mut bound_args: Vec<TypedExpr> = args
@@ -1143,8 +1155,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 cols[0].0.clone_from(&tr.name);
             }
             apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
-            return Ok((
-                BoundFrom::TableFunc {
+            return Ok(BoundTableRef {
+                from: BoundFrom::TableFunc {
                     name: func_name.clone(),
                     args: bound_args,
                     qualifier: qualifier.clone(),
@@ -1153,20 +1165,22 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 },
                 cols,
                 qualifier,
-            ));
+                schema: None,
+            });
         }
         if let Some(cte_cols) = self.cte_schemas.get(&tr.name) {
             let mut cols = cte_cols.to_vec();
             apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
-            return Ok((
-                BoundFrom::CteRef {
+            return Ok(BoundTableRef {
+                from: BoundFrom::CteRef {
                     cte_name: tr.name.clone(),
                     qualifier: qualifier.clone(),
                     columns: cols.clone(),
                 },
                 cols,
                 qualifier,
-            ));
+                schema: None,
+            });
         }
         match self.catalog.resolve_relation(&tr.name) {
             Ok(crate::ResolvedRelation::Table { id: tid, schema }) => {
@@ -1185,8 +1199,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     .map(|(_, c)| (c.name.clone(), c.data_type))
                     .collect();
                 apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
-                Ok((
-                    BoundFrom::Table {
+                Ok(BoundTableRef {
+                    from: BoundFrom::Table {
                         table_id: tid,
                         def,
                         qualifier: qualifier.clone(),
@@ -1194,7 +1208,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     },
                     cols,
                     qualifier,
-                ))
+                    schema: tr.alias.is_none().then_some(schema),
+                })
             }
             Ok(crate::ResolvedRelation::View { def: view, schema }) => {
                 self.check_bind_budget()?;
@@ -1242,25 +1257,27 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     }
                 }
                 apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
-                Ok((
-                    BoundFrom::Subquery {
+                Ok(BoundTableRef {
+                    from: BoundFrom::Subquery {
                         query: Box::new(bound),
                         qualifier: qualifier.clone(),
                         columns: cols.clone(),
                     },
                     cols,
                     qualifier,
-                ))
+                    schema: tr.alias.is_none().then_some(schema),
+                })
             }
-            Err(_e) if self.mode == BindMode::Permissive => Ok((
-                BoundFrom::Virtual {
+            Err(_e) if self.mode == BindMode::Permissive => Ok(BoundTableRef {
+                from: BoundFrom::Virtual {
                     name: tr.name.clone(),
                     qualifier: qualifier.clone(),
                     columns: Vec::new(),
                 },
-                Vec::new(),
+                cols: Vec::new(),
                 qualifier,
-            )),
+                schema: None,
+            }),
             Err(e) => Err(e),
         }
     }

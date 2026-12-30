@@ -555,21 +555,7 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     pub(super) fn parse_column_primary(&mut self) -> Result<SqlExpr> {
-        let mut col_ref = self.parse_col_ref()?;
-        if self.peek() == Some(&Token::Dot)
-            && col_ref.table.as_deref().is_some_and(|s| {
-                s.eq_ignore_ascii_case("pg_catalog")
-                    || s.eq_ignore_ascii_case("public")
-                    || s.eq_ignore_ascii_case("information_schema")
-            })
-        {
-            self.pos += 1;
-            let col_name = self.parse_ident()?;
-            col_ref = ColRef {
-                table: Some(col_ref.column),
-                column: col_name,
-            };
-        }
+        let col_ref = self.parse_col_ref()?;
         if self.consume_if(&Token::Dot) {
             // 3+ part dot path: `alias.json_col.key1[.key2...]` (ADR-0049).
             let mut segs = vec![self.parse_ident()?];
@@ -690,7 +676,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_primary(&mut self) -> Result<SqlExpr> {
         self.bump_nodes(1)?;
         if self.consume_if(&Token::LParen) {
-            if self.is_kw("SELECT") || self.is_kw("WITH") {
+            if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
                 return self.parse_paren_subquery();
             }
             let inner = self.parse_expr()?;

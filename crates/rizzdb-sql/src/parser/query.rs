@@ -562,6 +562,7 @@ impl<'a> Parser<'a> {
                 joins.push(JoinClause {
                     kind: JoinKind::Inner,
                     natural: false,
+                    using: Vec::new(),
                     table,
                     on: None,
                 });
@@ -612,6 +613,7 @@ impl<'a> Parser<'a> {
             };
             self.bump_nodes(1)?;
             let table = self.parse_table_ref()?;
+            let mut using = Vec::new();
             let on = if self.eat_kw("ON") {
                 if natural {
                     return Err(self.err("NATURAL JOIN cannot also specify an ON clause"));
@@ -620,15 +622,36 @@ impl<'a> Parser<'a> {
                     return Err(self.err("CROSS JOIN cannot specify an ON clause"));
                 }
                 Some(self.parse_expr()?)
+            } else if self.eat_kw("USING") {
+                if natural {
+                    return Err(self.err("NATURAL JOIN cannot also specify a USING clause"));
+                }
+                if is_cross {
+                    return Err(self.err("CROSS JOIN cannot specify a USING clause"));
+                }
+                self.expect(&Token::LParen)?;
+                if self.peek() == Some(&Token::RParen) {
+                    return Err(self.err("USING clause requires at least one column name"));
+                }
+                loop {
+                    Limit::Columns.check(using.len() + 1, || "JOIN USING".into())?;
+                    using.push(self.parse_ident()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                None
             } else {
                 if !natural && !is_cross {
-                    return Err(self.err("JOIN requires an ON clause"));
+                    return Err(self.err("JOIN requires an ON or USING clause"));
                 }
                 None
             };
             joins.push(JoinClause {
                 kind,
                 natural,
+                using,
                 table,
                 on,
             });
