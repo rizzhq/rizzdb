@@ -85,6 +85,16 @@ pub fn describe(
             columns: Some(vec![("QUERY PLAN".to_owned(), DataType::Text)]),
         });
     }
+    if let Statement::Utility(crate::utility::Utility::CreateTableAs(ctas)) = parsed.stmt()
+        && param_count > 0
+    {
+        let query = crate::parser::parse_select_only(&ctas.query_sql)?;
+        let bound = crate::bound::bind_select_query(&query, param_count, reader, param_hints)?;
+        return Ok(PreparedDescription {
+            param_types: format_param_types(bound.params, param_count),
+            columns: None,
+        });
+    }
     match crate::bound::bind(parsed, reader, param_hints)? {
         BoundStatement::Query(q) => Ok(PreparedDescription {
             param_types: format_param_types(q.params, param_count),

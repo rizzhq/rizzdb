@@ -3,7 +3,7 @@ id: ADR-0056
 title: "Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints"
 status: accepted
 created: 2026-12-11
-issues: [IS-fwmy, IS-47m6, IS-xymt, IS-hdcn, IS-6v2t]
+issues: [IS-fwmy, IS-47m6, IS-xymt, IS-hdcn, IS-6v2t, IS-s6na]
 ---
 
 # ADR-0056 — Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints
@@ -99,4 +99,20 @@ type bounds remain byte-identical on `v1`–`v7`). Bounds are enforced across `I
 `ON CONFLICT DO UPDATE`, `COPY FROM STDIN`, `DEFAULT` validation, `ALTER TABLE ADD COLUMN`,
 `CAST`, `Database::bulk_load`/`insert_rows`, `TRUNCATE TABLE`, WAL replay, and checkpoints,
 failing with `Error::NumericOverflow` (`22003`) or `Error::StringDataRightTruncation` (`22001`).
+
+### 2026-12-30, IS-s6na
+
+Extended `CheckConstraint` and `ForeignKeyConstraint` with `validated: bool` (default `true`;
+exposed via `pg_catalog.pg_constraint.convalidated`) and added additive `CATALOG_KIND_VERSION_12 = 12`
+in `crates/rizzdb-log/src/codec/records.rs` supporting migration-grade `ALTER TABLE` `SchemaChange`
+variants: `RenameTable` (tag `24`), `SetColumnDefault` (tag `25`), `AddCheck` (tag `26`),
+`AddForeignKey` (tag `27`), `DropCheck` (tag `28`), `DropForeignKey` (tag `29`),
+`RenameConstraint` (tag `30`), `ValidateConstraint` (tag `31`), and `CatalogChange::RenameIndex`
+(tag `32`). Existing `v1`–`v11` catalog records remain readable without migration (legacy `CHECK`
+and `FOREIGN KEY` constraints decode with `validated: true`). Structural column/PK mutations that
+change a column's physical `DataType`, `nullable` bit, or `primary_key` (`ALTER COLUMN TYPE`,
+`SET`/`DROP NOT NULL`, `ADD`/`DROP PRIMARY KEY`) execute as an atomic transactional table rewrite
+onto a fresh `TableId` (same `DropTable` + `CreateTableWithIndexes` + FK/sequence-ownership remap
+mechanism as `TRUNCATE`), preserving the `columns_extend` (`ADR-0020`) and `Column` storage `G2`
+nullability invariants across historical MVCC snapshots and crash recovery.
 

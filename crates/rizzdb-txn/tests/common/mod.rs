@@ -414,8 +414,16 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             }
             SchemaChange::DropColumn { column } => self.engine.drop_column(table, *column),
             SchemaChange::DropForeignKeysReferencing { .. }
-            | SchemaChange::DropColumnDefault { .. } => {
-                unreachable!("cascade schema changes are only staged via Txn DDL")
+            | SchemaChange::DropColumnDefault { .. }
+            | SchemaChange::RenameTable { .. }
+            | SchemaChange::SetColumnDefault { .. }
+            | SchemaChange::AddCheck { .. }
+            | SchemaChange::AddForeignKey { .. }
+            | SchemaChange::DropCheck { .. }
+            | SchemaChange::DropForeignKey { .. }
+            | SchemaChange::RenameConstraint { .. }
+            | SchemaChange::ValidateConstraint { .. } => {
+                unreachable!("cascade/migration schema changes are only staged via Txn DDL")
             }
         }
     }

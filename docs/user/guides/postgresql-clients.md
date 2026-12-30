@@ -46,7 +46,8 @@ differences worth knowing up front:
   (Snapshot Isolation with First-Committer-Wins). Two concurrent transactions updating the same row
   without locking raise `40001` (`serialization_failure`) for the second committer. Either retry on
   `40001` or lock rows explicitly with `SELECT ... FOR UPDATE [NOWAIT | SKIP LOCKED]`. Requesting
-  `READ COMMITTED`, `SERIALIZABLE`, or `READ ONLY` returns `0A000`.
+  `READ COMMITTED` or `SERIALIZABLE` returns `0A000`; `READ ONLY` transactions are supported and
+  reject writes with `25006`.
 - **15-minute read-write transaction limit:** Read-write transactions held open longer than 15
   minutes may be aborted so old versions can be garbage-collected (raising `40001`).
 - **Immutable primary keys:** Updating a `PRIMARY KEY` column in place returns `0A000` (delete and

@@ -80,6 +80,55 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.parse_table_name()?;
+            let is_ctas_col_list = self.peek() == Some(&Token::LParen)
+                && matches!(
+                    self.pos.checked_add(1).and_then(|i| self.tokens.get(i)),
+                    Some(Token::Ident(_) | Token::QuotedIdent(_))
+                )
+                && matches!(
+                    self.pos.checked_add(2).and_then(|i| self.tokens.get(i)),
+                    Some(Token::Comma | Token::RParen)
+                );
+            if is_ctas_col_list || self.is_kw("AS") || self.is_kw("WITH") {
+                let mut ctas_cols = Vec::new();
+                if is_ctas_col_list {
+                    self.expect(&Token::LParen)?;
+                    loop {
+                        self.bump_nodes(1)?;
+                        Limit::Columns.check(ctas_cols.len() + 1, || "CREATE TABLE AS".into())?;
+                        ctas_cols.push(self.parse_ident()?);
+                        if !self.consume_if(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                }
+                let storage = self.parse_table_with_options()?;
+                self.expect_kw("AS")?;
+                let query_start = self.pos;
+                let _query = self.parse_select()?;
+                let query_end = self.pos;
+                let query_sql = self.slice_tokens(query_start, query_end);
+                let with_data = if self.eat_kw("WITH") {
+                    if self.eat_kw("NO") {
+                        self.expect_kw("DATA")?;
+                        false
+                    } else {
+                        self.expect_kw("DATA")?;
+                        true
+                    }
+                } else {
+                    true
+                };
+                return Ok(Statement::Utility(Utility::CreateTableAs(CreateTableAs {
+                    name,
+                    if_not_exists,
+                    columns: ctas_cols,
+                    storage,
+                    query_sql,
+                    with_data,
+                })));
+            }
             self.expect(&Token::LParen)?;
             let mut columns: Vec<ColumnDef> = Vec::new();
             let mut primary_key = Vec::new();
@@ -156,10 +205,10 @@ impl<'a> Parser<'a> {
                     let _ = self.parse_expr()?;
                     let end = self.pos;
                     self.expect(&Token::RParen)?;
-                    checks.push(CheckConstraint {
-                        name: constraint_name,
-                        expr: self.slice_tokens(start, end),
-                    });
+                    checks.push(CheckConstraint::new(
+                        constraint_name,
+                        self.slice_tokens(start, end),
+                    ));
                 } else if constraint_name.is_some() {
                     return Err(self.err(format!(
                         "expected PRIMARY KEY, UNIQUE, FOREIGN KEY, or CHECK after CONSTRAINT, found {:?}",
@@ -282,10 +331,10 @@ impl<'a> Parser<'a> {
                             let _ = self.parse_expr()?;
                             let end = self.pos;
                             self.expect(&Token::RParen)?;
-                            checks.push(CheckConstraint {
-                                name: col_constraint_name,
-                                expr: self.slice_tokens(start, end),
-                            });
+                            checks.push(CheckConstraint::new(
+                                col_constraint_name,
+                                self.slice_tokens(start, end),
+                            ));
                         } else if col_constraint_name.is_some() {
                             return Err(self.err(format!(
                                 "expected column constraint after CONSTRAINT, found {:?}",
@@ -311,41 +360,7 @@ impl<'a> Parser<'a> {
                     col.nullable = false;
                 }
             }
-            let mut storage = None;
-            if self.eat_kw("WITH") {
-                self.expect(&Token::LParen)?;
-                loop {
-                    self.bump_nodes(1)?;
-                    let opt = self.parse_ident()?;
-                    self.expect(&Token::Eq)?;
-                    let val = match self.bump() {
-                        Some(Token::Str(s)) => s,
-                        Some(Token::Ident(s)) => s,
-                        other => {
-                            return Err(self.err(format!(
-                                "expected option value for '{opt}', found {other:?}"
-                            )));
-                        }
-                    };
-                    if opt.eq_ignore_ascii_case("storage") {
-                        storage = match val.to_ascii_lowercase().as_str() {
-                            "row" | "lsm" => Some(rizzdb_core::TableStorage::Lsm),
-                            "column" | "col" => Some(rizzdb_core::TableStorage::Column),
-                            _ => {
-                                return Err(self.err(format!(
-                                    "unknown storage '{val}' (expected 'row' or 'column')"
-                                )));
-                            }
-                        };
-                    } else {
-                        return Err(self.err(format!("unknown table option '{opt}'")));
-                    }
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
-                }
-                self.expect(&Token::RParen)?;
-            }
+            let storage = self.parse_table_with_options()?;
             return Ok(Statement::Utility(Utility::CreateTable(CreateTable {
                 name,
                 if_not_exists,
@@ -767,6 +782,45 @@ impl<'a> Parser<'a> {
         Ok(opts)
     }
 
+    pub(super) fn parse_table_with_options(&mut self) -> Result<Option<rizzdb_core::TableStorage>> {
+        let mut storage = None;
+        if self.eat_kw("WITH") {
+            self.expect(&Token::LParen)?;
+            loop {
+                self.bump_nodes(1)?;
+                let opt = self.parse_ident()?;
+                self.expect(&Token::Eq)?;
+                let val = match self.bump() {
+                    Some(Token::Str(s)) => s,
+                    Some(Token::Ident(s)) => s,
+                    other => {
+                        return Err(self.err(format!(
+                            "expected option value for '{opt}', found {other:?}"
+                        )));
+                    }
+                };
+                if opt.eq_ignore_ascii_case("storage") {
+                    storage = match val.to_ascii_lowercase().as_str() {
+                        "row" | "lsm" => Some(rizzdb_core::TableStorage::Lsm),
+                        "column" | "col" => Some(rizzdb_core::TableStorage::Column),
+                        _ => {
+                            return Err(self.err(format!(
+                                "unknown storage '{val}' (expected 'row' or 'column')"
+                            )));
+                        }
+                    };
+                } else {
+                    return Err(self.err(format!("unknown table option '{opt}'")));
+                }
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        Ok(storage)
+    }
+
     pub(super) fn parse_alter(&mut self) -> Result<Statement> {
         if self.eat_kw("SEQUENCE") {
             let if_exists = if self.eat_kw("IF") {
@@ -784,91 +838,403 @@ impl<'a> Parser<'a> {
             })));
         }
         self.expect_kw("TABLE")?;
+        let if_exists = if self.eat_kw("IF") {
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let _ = self.eat_kw("ONLY");
         let table = self.parse_table_name()?;
-        if self.eat_kw("ADD") {
-            let _ = self.eat_kw("COLUMN");
-            let name = self.parse_ident()?;
-            if let Some(Token::Ident(s)) = self.peek()
-                && (s.eq_ignore_ascii_case("SERIAL")
-                    || s.eq_ignore_ascii_case("BIGSERIAL")
-                    || s.eq_ignore_ascii_case("SMALLSERIAL"))
-            {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "ALTER TABLE ADD COLUMN with {} is not supported; add an integer column with an explicit sequence instead",
-                        s.to_ascii_uppercase()
-                    ),
-                });
-            }
-            let (data_type, type_bound) = self.parse_column_data_type_with_bound()?;
-            let mut nullable = true;
-            let mut default = Value::Null;
-            loop {
-                if self.eat_kw("NOT") {
-                    self.expect_kw("NULL")?;
-                    nullable = false;
-                } else if self.eat_kw("NULL") {
-                    nullable = true;
-                } else if self.eat_kw("GENERATED") {
-                    return Err(Error::Unsupported {
-                        message:
-                            "ALTER TABLE ADD COLUMN ... GENERATED AS IDENTITY is not supported"
-                                .to_owned(),
-                    });
-                } else if self.eat_kw("DEFAULT") {
-                    default = if let Some(dec) = self.try_take_decimal_text() {
-                        match data_type.parse_decimal_literal(&dec)? {
-                            Some(val) => val,
-                            None => Value::float(self.parse_finite_f64(&dec)?),
-                        }
-                    } else {
-                        self.parse_literal()?
-                    };
-                } else {
-                    break;
-                }
-            }
-            return Ok(Statement::Utility(Utility::AlterTable {
-                table,
-                op: AlterTableOp::AddColumn {
-                    column: ColumnDef {
-                        name,
-                        data_type,
-                        nullable,
-                    },
-                    default,
-                    type_bound,
-                },
-            }));
-        }
-        if self.eat_kw("DROP") {
-            let _ = self.eat_kw("COLUMN");
-            let name = self.parse_ident()?;
-            let cascade = if self.eat_kw("CASCADE") {
-                true
+        // PostgreSQL `RENAME` forms are single-action statements (not comma-chained).
+        if self.eat_kw("RENAME") {
+            let op = if self.eat_kw("COLUMN") {
+                let old_name = self.parse_ident()?;
+                self.expect_kw("TO")?;
+                let new_name = self.parse_ident()?;
+                AlterTableOp::RenameColumn { old_name, new_name }
+            } else if self.eat_kw("CONSTRAINT") {
+                let old_name = self.parse_ident()?;
+                self.expect_kw("TO")?;
+                let new_name = self.parse_ident()?;
+                AlterTableOp::RenameConstraint { old_name, new_name }
+            } else if self.eat_kw("TO") {
+                let new_name = self.parse_ident()?;
+                AlterTableOp::RenameTable { new_name }
             } else {
-                let _ = self.eat_kw("RESTRICT");
-                false
+                let old_name = self.parse_ident()?;
+                self.expect_kw("TO")?;
+                let new_name = self.parse_ident()?;
+                AlterTableOp::RenameColumn { old_name, new_name }
             };
             return Ok(Statement::Utility(Utility::AlterTable {
                 table,
-                op: AlterTableOp::DropColumn { name, cascade },
+                if_exists,
+                ops: vec![op],
             }));
         }
-        if self.eat_kw("RENAME") {
+        let mut ops = Vec::new();
+        loop {
+            self.bump_nodes(1)?;
+            Limit::TableConstraints.check(ops.len() + 1, || "ALTER TABLE".into())?;
+            ops.push(self.parse_alter_table_action(&table)?);
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::Utility(Utility::AlterTable {
+            table,
+            if_exists,
+            ops,
+        }))
+    }
+
+    fn parse_alter_table_action(&mut self, table: &str) -> Result<AlterTableOp> {
+        if self.eat_kw("ADD") {
+            if self.eat_kw("COLUMN") {
+                return self.parse_alter_add_column();
+            }
+            if self.eat_kw("CONSTRAINT") {
+                let name = Some(self.parse_ident()?);
+                return self.parse_alter_add_constraint(name);
+            }
+            if (self.is_kw("PRIMARY") && self.peek_next_is_kw("KEY"))
+                || (self.is_kw("FOREIGN") && self.peek_next_is_kw("KEY"))
+                || (self.is_kw("UNIQUE") && self.peek_next() == Some(&Token::LParen))
+                || (self.is_kw("CHECK") && self.peek_next() == Some(&Token::LParen))
+            {
+                return self.parse_alter_add_constraint(None);
+            }
+            return self.parse_alter_add_column();
+        }
+        if self.eat_kw("DROP") {
+            if self.eat_kw("COLUMN") {
+                return self.parse_alter_drop_column();
+            }
+            if self.eat_kw("CONSTRAINT") {
+                let if_exists = if self.eat_kw("IF") {
+                    self.expect_kw("EXISTS")?;
+                    true
+                } else {
+                    false
+                };
+                let name = self.parse_ident()?;
+                let cascade = if self.eat_kw("CASCADE") {
+                    true
+                } else {
+                    let _ = self.eat_kw("RESTRICT");
+                    false
+                };
+                return Ok(AlterTableOp::DropConstraint {
+                    if_exists,
+                    name,
+                    cascade,
+                });
+            }
+            return self.parse_alter_drop_column();
+        }
+        if self.eat_kw("ALTER") {
             let _ = self.eat_kw("COLUMN");
-            let old_name = self.parse_ident()?;
-            self.expect_kw("TO")?;
-            let new_name = self.parse_ident()?;
-            return Ok(Statement::Utility(Utility::AlterTable {
-                table,
-                op: AlterTableOp::RenameColumn { old_name, new_name },
-            }));
+            let name = self.parse_ident()?;
+            if self.eat_kw("SET") {
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                    return Ok(AlterTableOp::AlterColumnSetNotNull { name });
+                }
+                if self.eat_kw("DEFAULT") {
+                    let start = self.pos;
+                    let _ = self.parse_expr()?;
+                    let end = self.pos;
+                    return Ok(AlterTableOp::AlterColumnSetDefault {
+                        name,
+                        expr: self.slice_tokens(start, end),
+                    });
+                }
+                if self.eat_kw("DATA") {
+                    self.expect_kw("TYPE")?;
+                    return self.parse_alter_column_type(name);
+                }
+                return Err(self.err(format!(
+                    "expected NOT NULL, DEFAULT, or DATA TYPE after ALTER COLUMN {name:?} SET, found {:?}",
+                    self.peek()
+                )));
+            }
+            if self.eat_kw("DROP") {
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                    return Ok(AlterTableOp::AlterColumnDropNotNull { name });
+                }
+                if self.eat_kw("DEFAULT") {
+                    return Ok(AlterTableOp::AlterColumnDropDefault { name });
+                }
+                return Err(self.err(format!(
+                    "expected NOT NULL or DEFAULT after ALTER COLUMN {name:?} DROP, found {:?}",
+                    self.peek()
+                )));
+            }
+            if self.eat_kw("TYPE") {
+                return self.parse_alter_column_type(name);
+            }
+            return Err(self.err(format!(
+                "expected SET, DROP, or TYPE after ALTER COLUMN {name:?}, found {:?}",
+                self.peek()
+            )));
+        }
+        if self.eat_kw("VALIDATE") {
+            self.expect_kw("CONSTRAINT")?;
+            let name = self.parse_ident()?;
+            return Ok(AlterTableOp::ValidateConstraint { name });
         }
         Err(self.err(format!(
-            "expected ADD, DROP, or RENAME after ALTER TABLE {table:?}, found {:?}",
+            "expected ADD, DROP, ALTER, RENAME, or VALIDATE after ALTER TABLE {table:?}, found {:?}",
             self.peek()
         )))
+    }
+
+    fn parse_alter_drop_column(&mut self) -> Result<AlterTableOp> {
+        let if_exists = if self.eat_kw("IF") {
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let name = self.parse_ident()?;
+        let cascade = if self.eat_kw("CASCADE") {
+            true
+        } else {
+            let _ = self.eat_kw("RESTRICT");
+            false
+        };
+        Ok(AlterTableOp::DropColumn {
+            if_exists,
+            name,
+            cascade,
+        })
+    }
+
+    fn parse_alter_column_type(&mut self, name: String) -> Result<AlterTableOp> {
+        let (data_type, type_bound) = self.parse_column_data_type_with_bound()?;
+        let using_expr = if self.eat_kw("USING") {
+            let start = self.pos;
+            let _ = self.parse_expr()?;
+            let end = self.pos;
+            Some(self.slice_tokens(start, end))
+        } else {
+            None
+        };
+        Ok(AlterTableOp::AlterColumnType {
+            name,
+            data_type,
+            type_bound,
+            using_expr,
+        })
+    }
+
+    fn parse_optional_not_valid(&mut self) -> Result<bool> {
+        if self.eat_kw("NOT") {
+            self.expect_kw("VALID")?;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn parse_alter_add_constraint(&mut self, name: Option<String>) -> Result<AlterTableOp> {
+        if self.eat_kw("PRIMARY") {
+            self.expect_kw("KEY")?;
+            self.expect(&Token::LParen)?;
+            let mut columns = Vec::new();
+            loop {
+                self.bump_nodes(1)?;
+                Limit::Columns.check(columns.len() + 1, || "PRIMARY KEY".into())?;
+                columns.push(self.parse_ident()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(AlterTableOp::AddPrimaryKey { name, columns });
+        }
+        if self.eat_kw("UNIQUE") {
+            self.expect(&Token::LParen)?;
+            let mut columns = Vec::new();
+            loop {
+                self.bump_nodes(1)?;
+                Limit::Columns.check(columns.len() + 1, || "UNIQUE constraint".into())?;
+                columns.push(self.parse_ident()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(AlterTableOp::AddUnique { name, columns });
+        }
+        if self.eat_kw("CHECK") {
+            self.expect(&Token::LParen)?;
+            let start = self.pos;
+            let _ = self.parse_expr()?;
+            let end = self.pos;
+            self.expect(&Token::RParen)?;
+            let validated = self.parse_optional_not_valid()?;
+            return Ok(AlterTableOp::AddCheck {
+                check: CheckConstraint {
+                    name,
+                    expr: self.slice_tokens(start, end),
+                    validated,
+                },
+            });
+        }
+        if self.eat_kw("FOREIGN") {
+            self.expect_kw("KEY")?;
+            self.expect(&Token::LParen)?;
+            let mut columns = Vec::new();
+            loop {
+                self.bump_nodes(1)?;
+                Limit::Columns.check(columns.len() + 1, || "FOREIGN KEY".into())?;
+                columns.push(self.parse_ident()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            self.expect_kw("REFERENCES")?;
+            let fk = self.parse_references_clause(name, columns)?;
+            let validated = self.parse_optional_not_valid()?;
+            return Ok(AlterTableOp::AddForeignKey { fk, validated });
+        }
+        Err(self.err(format!(
+            "expected PRIMARY KEY, UNIQUE, FOREIGN KEY, or CHECK after ADD CONSTRAINT, found {:?}",
+            self.peek()
+        )))
+    }
+
+    fn parse_alter_add_column(&mut self) -> Result<AlterTableOp> {
+        let if_not_exists = if self.eat_kw("IF") {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let col_name = self.parse_ident()?;
+        let is_serial = matches!(
+            self.peek(),
+            Some(Token::Ident(s))
+                if s.eq_ignore_ascii_case("SERIAL")
+                    || s.eq_ignore_ascii_case("BIGSERIAL")
+                    || s.eq_ignore_ascii_case("SMALLSERIAL")
+        );
+        let (data_type, type_bound) = self.parse_column_data_type_with_bound()?;
+        let mut nullable = !is_serial;
+        let mut default_expr: Option<String> = None;
+        let mut auto_sequence = if is_serial {
+            Some(AutoSequenceCol {
+                column: col_name.clone(),
+                data_type,
+                identity: None,
+                options: SequenceOptions::default(),
+            })
+        } else {
+            None
+        };
+        let mut inline_primary_key = false;
+        let mut inline_uniques = Vec::new();
+        let mut inline_checks = Vec::new();
+        let mut inline_foreign_keys = Vec::new();
+        loop {
+            self.bump_nodes(1)?;
+            let col_constraint_name = if self.eat_kw("CONSTRAINT") {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            if self.eat_kw("NOT") {
+                self.expect_kw("NULL")?;
+                nullable = false;
+            } else if self.eat_kw("NULL") {
+                nullable = true;
+            } else if self.eat_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                nullable = false;
+                inline_primary_key = true;
+            } else if self.eat_kw("UNIQUE") {
+                inline_uniques.push(col_constraint_name);
+            } else if self.eat_kw("REFERENCES") {
+                inline_foreign_keys.push(
+                    self.parse_references_clause(col_constraint_name, vec![col_name.clone()])?,
+                );
+            } else if self.eat_kw("GENERATED") {
+                if default_expr.is_some() || auto_sequence.is_some() {
+                    return Err(self.err(format!(
+                        "column {col_name:?} cannot combine DEFAULT/SERIAL with GENERATED AS IDENTITY"
+                    )));
+                }
+                let kind = if self.eat_kw("ALWAYS") {
+                    rizzdb_core::IdentityKind::Always
+                } else if self.eat_kw("BY") {
+                    self.expect_kw("DEFAULT")?;
+                    rizzdb_core::IdentityKind::ByDefault
+                } else {
+                    return Err(self.err("expected ALWAYS or BY DEFAULT after GENERATED"));
+                };
+                self.expect_kw("AS")?;
+                self.expect_kw("IDENTITY")?;
+                let mut seq_opts = SequenceOptions::default();
+                if self.consume_if(&Token::LParen) {
+                    seq_opts = self.parse_sequence_options(false)?;
+                    self.expect(&Token::RParen)?;
+                }
+                nullable = false;
+                auto_sequence = Some(AutoSequenceCol {
+                    column: col_name.clone(),
+                    data_type,
+                    identity: Some(kind),
+                    options: seq_opts,
+                });
+            } else if self.eat_kw("DEFAULT") {
+                if default_expr.is_some() || auto_sequence.is_some() {
+                    return Err(self.err(format!(
+                        "column {col_name:?} has multiple DEFAULT/IDENTITY clauses"
+                    )));
+                }
+                let start = self.pos;
+                let _ = self.parse_expr()?;
+                let end = self.pos;
+                default_expr = Some(self.slice_tokens(start, end));
+            } else if self.eat_kw("CHECK") {
+                self.expect(&Token::LParen)?;
+                let start = self.pos;
+                let _ = self.parse_expr()?;
+                let end = self.pos;
+                self.expect(&Token::RParen)?;
+                inline_checks.push(CheckConstraint::new(
+                    col_constraint_name,
+                    self.slice_tokens(start, end),
+                ));
+            } else if col_constraint_name.is_some() {
+                return Err(self.err(format!(
+                    "expected column constraint after CONSTRAINT, found {:?}",
+                    self.peek()
+                )));
+            } else {
+                break;
+            }
+        }
+        Ok(AlterTableOp::AddColumn(Box::new(AlterAddColumn {
+            if_not_exists,
+            column: ColumnDef {
+                name: col_name,
+                data_type,
+                nullable,
+            },
+            default_expr,
+            type_bound,
+            auto_sequence,
+            inline_primary_key,
+            inline_uniques,
+            inline_checks,
+            inline_foreign_keys,
+        })))
     }
 
     pub(super) fn parse_truncate(&mut self) -> Result<Statement> {

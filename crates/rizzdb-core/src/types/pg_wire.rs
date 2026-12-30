@@ -727,6 +727,29 @@ impl DataType {
         }
     }
 
+    /// Returns whether `ALTER TABLE ... ALTER COLUMN col TYPE target` is accepted without an
+    /// explicit `USING` clause (PostgreSQL assignment coercion plus narrowing numeric and
+    /// temporal conversions checked per-row during table rewrite).
+    #[must_use]
+    pub fn can_alter_type_implicitly(self, target: DataType) -> bool {
+        if self == target || target == DataType::Text {
+            return true;
+        }
+        if Self::can_coerce(self, target, CoercionContext::Assignment) {
+            return true;
+        }
+        if self.is_numeric() && target.is_numeric() {
+            return true;
+        }
+        matches!(
+            (self, target),
+            (
+                DataType::Date | DataType::Timestamp | DataType::Timestamptz,
+                DataType::Date | DataType::Timestamp | DataType::Timestamptz | DataType::Time
+            )
+        )
+    }
+
     /// Checks whether an explicit `CAST(from AS target)` is legal at bind time (`ADR-0098`).
     #[must_use]
     pub fn can_cast_to(from: DataType, target: &crate::semantics::CastTarget) -> bool {

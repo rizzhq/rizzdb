@@ -151,7 +151,10 @@ pub(crate) enum Statement {
     /// DDL and maintenance (`CREATE`, `DROP`, `ALTER`, `TRUNCATE`, `CHECKPOINT`, `COMPACT`).
     Utility(Utility),
     /// `BEGIN [WORK | TRANSACTION] ...` / `START TRANSACTION ...`.
-    Begin,
+    Begin {
+        /// `Some(true)` for `READ ONLY`, `Some(false)` for `READ WRITE`, `None` for session default.
+        read_only: Option<bool>,
+    },
     /// `COMMIT [WORK | TRANSACTION]` / `END [WORK | TRANSACTION]`.
     Commit,
     /// `ROLLBACK [WORK | TRANSACTION]` / `ABORT [WORK | TRANSACTION]`.

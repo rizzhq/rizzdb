@@ -26,7 +26,9 @@ pub(super) const DEFAULT_FRAME_AND_WRITE_TIMEOUT: Duration = Duration::from_secs
 
 #[derive(Clone, Debug)]
 pub(super) enum ControlCommand {
-    Begin,
+    Begin {
+        read_only: Option<bool>,
+    },
     Commit,
     Rollback,
     Savepoint(String),

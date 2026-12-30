@@ -298,6 +298,11 @@ impl DurableState {
                         CatalogChange::DropSequence { name } => {
                             self.sequences.remove(&name.to_ascii_lowercase());
                         }
+                        CatalogChange::RenameIndex { index, name } => {
+                            if let Some((def, _)) = self.indexes.get_mut(index) {
+                                def.name.clone_from(name);
+                            }
+                        }
                         CatalogChange::Batch(_) => {
                             unreachable!("nested CatalogChange::Batch rejected by validate_meta")
                         }

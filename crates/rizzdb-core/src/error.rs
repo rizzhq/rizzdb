@@ -889,6 +889,8 @@ pub enum SchemaErrorKind {
     InvalidDefinition,
     /// Duplicate column name in a table definition or `ALTER TABLE` (SQLSTATE `42701`).
     DuplicateColumn,
+    /// Duplicate constraint or object name in `ALTER TABLE` (SQLSTATE `42710`).
+    DuplicateObject,
 }
 
 impl SchemaErrorKind {
@@ -898,6 +900,7 @@ impl SchemaErrorKind {
         match self {
             Self::InvalidDefinition => "42P16",
             Self::DuplicateColumn => "42701",
+            Self::DuplicateObject => "42710",
         }
     }
 }

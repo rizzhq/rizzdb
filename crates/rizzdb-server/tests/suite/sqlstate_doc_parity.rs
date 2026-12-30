@@ -491,6 +491,12 @@ fn documented_postgresql_sqlstates_match_live_server() {
     }
     check_code("57014", "COPY CopyFail query canceled", copy_cancel_code);
 
+    // Read-only SQL transaction: `25006`.
+    assert_eq!(c.query_sqlstate("BEGIN READ ONLY"), None);
+    let ro_code = c.query_sqlstate("INSERT INTO lock_t VALUES (999, 1)");
+    check_code("25006", "INSERT inside BEGIN READ ONLY", ro_code);
+    assert_eq!(c.query_sqlstate("ROLLBACK"), None);
+
     drop(c);
     drop(c2);
     drop(handle);

@@ -14,6 +14,8 @@ use rizzdb_core::{
 pub enum Utility {
     /// `CREATE TABLE`.
     CreateTable(CreateTable),
+    /// `CREATE TABLE [IF NOT EXISTS] name [(cols)] [WITH (...)] AS <select> [WITH [NO] DATA]`.
+    CreateTableAs(CreateTableAs),
     /// `CREATE [UNIQUE | BITMAP | FULLTEXT] INDEX`.
     CreateIndex(CreateIndex),
     /// `DROP INDEX name`.
@@ -30,12 +32,14 @@ pub enum Utility {
         /// Whether dependent views/constraints should be dropped (`CASCADE`).
         cascade: bool,
     },
-    /// `ALTER TABLE table <op>`.
+    /// `ALTER TABLE [IF EXISTS] table <op1> [, <op2>, ...]`.
     AlterTable {
         /// The table.
         table: String,
-        /// The change.
-        op: AlterTableOp,
+        /// Whether a missing table is not an error.
+        if_exists: bool,
+        /// The ordered list of alterations to apply atomically.
+        ops: Vec<AlterTableOp>,
     },
     /// `TRUNCATE [TABLE] table [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate {
@@ -219,20 +223,55 @@ pub struct CreateIndex {
     pub fulltext: bool,
 }
 
-/// The change of an `ALTER TABLE`.
+/// `CREATE TABLE [IF NOT EXISTS] name [(cols)] [WITH (...)] AS <select> [WITH [NO] DATA]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateTableAs {
+    /// The target table name (optionally schema-qualified).
+    pub name: String,
+    /// Whether `IF NOT EXISTS` was specified.
+    pub if_not_exists: bool,
+    /// Optional explicit output column names.
+    pub columns: Vec<String>,
+    /// The storage layout, when given.
+    pub storage: Option<TableStorage>,
+    /// The verbatim SQL `SELECT` / `WITH` / `VALUES` query after `AS`.
+    pub query_sql: String,
+    /// `true` for `WITH DATA` (default); `false` for `WITH NO DATA`.
+    pub with_data: bool,
+}
+
+/// Column specification for `ALTER TABLE ... ADD [COLUMN] [IF NOT EXISTS] ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlterAddColumn {
+    /// Whether `IF NOT EXISTS` was specified.
+    pub if_not_exists: bool,
+    /// The new column definition.
+    pub column: ColumnDef,
+    /// Optional `DEFAULT <expr>` SQL text (evaluated to backfill existing rows and persisted).
+    pub default_expr: Option<String>,
+    /// Its length or precision bound.
+    pub type_bound: Option<ColumnTypeBound>,
+    /// Optional implicit sequence for `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` or `GENERATED AS IDENTITY`.
+    pub auto_sequence: Option<AutoSequenceCol>,
+    /// Inline `PRIMARY KEY` constraint on the added column, if any.
+    pub inline_primary_key: bool,
+    /// Inline `UNIQUE` constraints on the added column (optional constraint name).
+    pub inline_uniques: Vec<Option<String>>,
+    /// Inline `CHECK` constraints on the added column.
+    pub inline_checks: Vec<CheckConstraint>,
+    /// Inline `REFERENCES` foreign key constraints on the added column.
+    pub inline_foreign_keys: Vec<ParsedForeignKey>,
+}
+
+/// One alteration action of an `ALTER TABLE`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlterTableOp {
-    /// `ADD [COLUMN] name type [NOT NULL] [DEFAULT literal]`.
-    AddColumn {
-        /// The new column.
-        column: ColumnDef,
-        /// Its value in the existing rows.
-        default: Value,
-        /// Its length or precision bound.
-        type_bound: Option<ColumnTypeBound>,
-    },
-    /// `DROP [COLUMN] name [CASCADE | RESTRICT]`.
+    /// `ADD [COLUMN] [IF NOT EXISTS] name type [NOT NULL] [DEFAULT expr] [...]`.
+    AddColumn(Box<AlterAddColumn>),
+    /// `DROP [COLUMN] [IF EXISTS] name [CASCADE | RESTRICT]`.
     DropColumn {
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
         /// The column.
         name: String,
         /// Whether dependent views/constraints should be dropped (`CASCADE`).
@@ -244,6 +283,91 @@ pub enum AlterTableOp {
         old_name: String,
         /// The new name.
         new_name: String,
+    },
+    /// `RENAME TO new_name`.
+    RenameTable {
+        /// The new unqualified table name (within the table's current schema).
+        new_name: String,
+    },
+    /// `RENAME CONSTRAINT old TO new`.
+    RenameConstraint {
+        /// The current constraint name.
+        old_name: String,
+        /// The new constraint name.
+        new_name: String,
+    },
+    /// `ALTER [COLUMN] name SET NOT NULL`.
+    AlterColumnSetNotNull {
+        /// The column name.
+        name: String,
+    },
+    /// `ALTER [COLUMN] name DROP NOT NULL`.
+    AlterColumnDropNotNull {
+        /// The column name.
+        name: String,
+    },
+    /// `ALTER [COLUMN] name SET DEFAULT expr`.
+    AlterColumnSetDefault {
+        /// The column name.
+        name: String,
+        /// Verbatim SQL expression for the new default.
+        expr: String,
+    },
+    /// `ALTER [COLUMN] name DROP DEFAULT`.
+    AlterColumnDropDefault {
+        /// The column name.
+        name: String,
+    },
+    /// `ALTER [COLUMN] name [SET DATA] TYPE data_type [USING expr]`.
+    AlterColumnType {
+        /// The column name.
+        name: String,
+        /// Target column data type.
+        data_type: rizzdb_core::DataType,
+        /// Target length/precision bound, if any.
+        type_bound: Option<ColumnTypeBound>,
+        /// Optional `USING <expr>` SQL text evaluated against the old row.
+        using_expr: Option<String>,
+    },
+    /// `ADD [CONSTRAINT name] CHECK (expr) [NOT VALID]`.
+    AddCheck {
+        /// The check constraint (carries `validated`).
+        check: CheckConstraint,
+    },
+    /// `ADD [CONSTRAINT name] UNIQUE (cols...)`.
+    AddUnique {
+        /// Optional constraint name.
+        name: Option<String>,
+        /// Constrained column names.
+        columns: Vec<String>,
+    },
+    /// `ADD [CONSTRAINT name] PRIMARY KEY (cols...)`.
+    AddPrimaryKey {
+        /// Optional constraint name.
+        name: Option<String>,
+        /// Primary key column names.
+        columns: Vec<String>,
+    },
+    /// `ADD [CONSTRAINT name] FOREIGN KEY (cols...) REFERENCES ... [NOT VALID]`.
+    AddForeignKey {
+        /// Parsed foreign key specification.
+        fk: ParsedForeignKey,
+        /// `true` unless `NOT VALID` was specified.
+        validated: bool,
+    },
+    /// `DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]`.
+    DropConstraint {
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+        /// The constraint name.
+        name: String,
+        /// Whether dependent constraints/objects should be dropped (`CASCADE`).
+        cascade: bool,
+    },
+    /// `VALIDATE CONSTRAINT name`.
+    ValidateConstraint {
+        /// The constraint name to validate.
+        name: String,
     },
 }
 

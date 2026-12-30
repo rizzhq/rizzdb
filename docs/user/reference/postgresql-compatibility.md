@@ -36,7 +36,7 @@ complete syntax and RizzDB extensions):
 
 | Area | PostgreSQL | RizzDB |
 | --- | --- | --- |
-| Default isolation | `READ COMMITTED` | **Snapshot Isolation** (`repeatable read`) with First-Committer-Wins (`40001` on concurrent row write conflict unless locked with `FOR UPDATE`). `READ COMMITTED`, `SERIALIZABLE`, and `READ ONLY` fail with `0A000`. |
+| Default isolation | `READ COMMITTED` | **Snapshot Isolation** (`repeatable read`) with First-Committer-Wins (`40001` on concurrent row write conflict unless locked with `FOR UPDATE`). `READ COMMITTED` and `SERIALIZABLE` fail with `0A000`; `READ ONLY` transactions are supported (`25006` on writes). |
 | Read-write txn age | Unbounded | Default 15-minute pin limit; older read-write transactions may fail with `40001`. |
 | `PRIMARY KEY` updates | Allowed | Immutable; updating a PK column fails with `0A000`. |
 | Write assignment casts | Implicitly rounds `1.5 -> INT` or formats `123 -> TEXT` | Strict; rejects implicit lossy or cross-domain write casts with `42804`. |
@@ -61,10 +61,8 @@ These constructs return parse or `0A000` (`feature_not_supported`) errors:
 - **DML & CTEs:** `UPDATE ... FROM`, `DELETE ... USING`, `DELETE FROM tbl [AS] alias`,
   multi-column `SET (a, b) = (...)`, writable CTEs (`WITH ... INSERT/UPDATE/DELETE`), `MERGE`.
 - **Grouping & types:** `ROLLUP`, `CUBE`, `GROUPING SETS`, `ENUM`, domain/range/composite types.
-- **DDL & indexes:** `ALTER TABLE ... RENAME TO`, `ALTER TABLE ... ADD/DROP CONSTRAINT`,
-  `ALTER TABLE ... ALTER COLUMN`, `ALTER TABLE ADD COLUMN ... SERIAL/IDENTITY`,
-  `CREATE TABLE ... AS SELECT`, `CREATE TEMP TABLE`, partial indexes (`WHERE ...`), expression
-  indexes, `TRUNCATE ... CASCADE`, `ON DELETE/UPDATE SET DEFAULT`, `COMMENT ON`.
+- **DDL & indexes:** `CREATE TEMP TABLE`, partial indexes (`WHERE ...`), expression indexes,
+  `TRUNCATE ... CASCADE`, `ON DELETE/UPDATE SET DEFAULT`, `COMMENT ON`.
 - **JSON & functions:** `JSONB` operators beyond `->`/`->>` (`#>`, `#>>`, `@>`, `<@`, `?`, `?|`,
   `?&`, `||`, `-`, `#-`) and `jsonb_*` functions (`jsonb_typeof`, `jsonb_array_length`,
   `jsonb_array_elements`, `jsonb_each`, `jsonb_object_keys`, `jsonb_set`, `jsonb_agg`, `to_jsonb`),

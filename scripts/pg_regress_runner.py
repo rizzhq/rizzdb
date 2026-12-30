@@ -93,6 +93,83 @@ def validate_skip_tags(tags: list[SkipTag], repo_root: Path) -> None:
                 )
 
 
+def _find_top_level_as_offset(sql: str) -> int | None:
+    """Return the character offset of the first top-level `AS` keyword in `sql`, or `None`."""
+    depth = 0
+    in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_single:
+            if ch == "'" and nxt == "'":
+                i += 2
+            elif ch == "'":
+                in_single = False
+                i += 1
+            else:
+                i += 1
+            continue
+        if in_double:
+            if ch == '"' and nxt == '"':
+                i += 2
+            elif ch == '"':
+                in_double = False
+                i += 1
+            else:
+                i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (ch.isalpha() or ch == "_"):
+            start = i
+            while i < n and (sql[i].isalnum() or sql[i] == "_"):
+                i += 1
+            if sql[start:i].upper() == "AS":
+                return start
+            continue
+        i += 1
+    return None
+
+
 def rewrite_create_table_column(sql: str) -> str:
     """Inject `WITH (storage = 'column')` into a `CREATE TABLE` statement if not already set."""
     if not CREATE_TABLE_RE.match(sql) or HAS_WITH_STORAGE_RE.search(sql):
@@ -100,6 +177,9 @@ def rewrite_create_table_column(sql: str) -> str:
     stripped = sql.rstrip()
     semi = ";" if stripped.endswith(";") else ""
     body = stripped[:-1].rstrip() if semi else stripped
+    as_pos = _find_top_level_as_offset(body)
+    if as_pos is not None:
+        return f"{body[:as_pos].rstrip()} WITH (storage = 'column') {body[as_pos:]}{semi}"
     return f"{body} WITH (storage = 'column'){semi}"
 
 

@@ -96,7 +96,7 @@ impl Parsed {
             Statement::Insert { .. } => StatementKind::Insert,
             Statement::Update { .. } => StatementKind::Update,
             Statement::Delete { .. } => StatementKind::Delete,
-            Statement::Begin => StatementKind::Begin,
+            Statement::Begin { .. } => StatementKind::Begin,
             Statement::Commit => StatementKind::Commit,
             Statement::Rollback => StatementKind::Rollback,
             Statement::Savepoint { name } => StatementKind::Savepoint(name.clone()),
@@ -105,6 +105,16 @@ impl Parsed {
                 StatementKind::RollbackToSavepoint(name.clone())
             }
             Statement::Utility(_) => StatementKind::Utility,
+        }
+    }
+
+    /// For `BEGIN` / `START TRANSACTION`: explicit `READ ONLY` (`Some(true)`), `READ WRITE`
+    /// (`Some(false)`), or `None` (inherit `default_transaction_read_only`).
+    #[must_use]
+    pub fn begin_read_only(&self) -> Option<bool> {
+        match &self.stmt {
+            Statement::Begin { read_only } => *read_only,
+            _ => None,
         }
     }
 

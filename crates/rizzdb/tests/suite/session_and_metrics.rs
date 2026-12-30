@@ -692,17 +692,21 @@ fn embedded_facade_gucs_search_path_cancel_and_resource_bounds_parity() -> rizzd
         "expected MemoryBudgetExceeded on fts_search, got {err:?}"
     );
 
-    // 4. Embedded Connection accepts REPEATABLE READ / READ WRITE and rejects SERIALIZABLE / READ ONLY.
+    // 4. Embedded Connection accepts REPEATABLE READ / READ ONLY / READ WRITE and rejects SERIALIZABLE.
     conn.execute("SET default_transaction_isolation = 'repeatable read'")?;
+    conn.execute("SET default_transaction_read_only = on")?;
+    assert_eq!(conn.show_guc("default_transaction_read_only")?, "on");
     conn.execute("SET default_transaction_read_only = off")?;
     conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
-    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE")?;
+    conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")?;
+    conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")?;
+    conn.execute("BEGIN")?;
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")?;
+    assert_eq!(conn.show_guc("transaction_read_only")?, "on");
+    conn.execute("ROLLBACK")?;
     for bad_sql in [
         "SET default_transaction_isolation = 'serializable'",
-        "SET default_transaction_read_only = on",
         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-        "SET TRANSACTION READ ONLY",
-        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
     ] {
         let err = conn.execute(bad_sql).unwrap_err();
         assert!(

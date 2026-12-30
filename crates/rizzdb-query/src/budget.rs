@@ -301,6 +301,8 @@ pub struct Statement {
     search_path: Vec<String>,
     /// Session PostgreSQL `TimeZone` (`ADR-0128`, default: `UTC`).
     time_zone: rizzdb_core::TimeZone,
+    /// Effective read-only transaction mode (`transaction_read_only` / `default_transaction_read_only`).
+    read_only: bool,
     /// Per-session `currval`/`lastval` state shared across statements in one session.
     seq_state: Arc<Mutex<SessionSeqState>>,
     /// Nesting depth of active [`rizzdb_core::ctx::SpeculativeGuard`]s. While `> 0`,
@@ -361,6 +363,7 @@ impl Statement {
             capture: Mutex::new(None),
             search_path: vec!["public".to_owned()],
             time_zone: rizzdb_core::TimeZone::Utc,
+            read_only: false,
             // lock: leaf (held only to read/update per-session currval/lastval map)
             seq_state: Arc::new(Mutex::new(SessionSeqState::default())),
             speculative_depth: AtomicUsize::new(0),
@@ -431,6 +434,13 @@ impl Statement {
         self
     }
 
+    /// Sets the effective read-only transaction flag for this statement.
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
     /// Attaches shared per-session sequence state (`currval`/`lastval`).
     #[must_use]
     pub fn with_seq_state(mut self, seq_state: Arc<Mutex<SessionSeqState>>) -> Self {
@@ -448,6 +458,12 @@ impl Statement {
     #[must_use]
     pub fn time_zone(&self) -> &rizzdb_core::TimeZone {
         &self.time_zone
+    }
+
+    /// Whether this statement executes under a read-only transaction / session setting.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Shared per-session `currval`/`lastval` sequence state.
@@ -519,6 +535,7 @@ impl Statement {
             capture: Mutex::new(None),
             search_path: self.search_path.clone(),
             time_zone: self.time_zone.clone(),
+            read_only: self.read_only,
             seq_state: Arc::clone(&self.seq_state),
             speculative_depth: AtomicUsize::new(0),
             self_weak: OnceLock::new(),
@@ -859,6 +876,10 @@ impl Resources for Statement {
 
     fn time_zone(&self) -> &rizzdb_core::TimeZone {
         &self.time_zone
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     fn random_u64(&self) -> u64 {

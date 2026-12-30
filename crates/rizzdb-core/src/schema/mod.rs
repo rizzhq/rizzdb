@@ -55,6 +55,21 @@ pub struct CheckConstraint {
     pub name: Option<String>,
     /// SQL boolean expression text evaluated on every inserted or updated row.
     pub expr: String,
+    /// Whether existing rows have been validated against this constraint (`pg_constraint.convalidated`).
+    /// `false` when added with `NOT VALID` until `VALIDATE CONSTRAINT` succeeds.
+    pub validated: bool,
+}
+
+impl CheckConstraint {
+    /// Creates a validated `CHECK` constraint.
+    #[must_use]
+    pub fn new(name: Option<String>, expr: String) -> Self {
+        Self {
+            name,
+            expr,
+            validated: true,
+        }
+    }
 }
 
 /// Referential action taken on `ON DELETE` or `ON UPDATE` for a `FOREIGN KEY` constraint
@@ -113,6 +128,9 @@ pub struct ForeignKeyConstraint {
     pub on_delete: ForeignKeyAction,
     /// Action taken when a referenced parent key is updated.
     pub on_update: ForeignKeyAction,
+    /// Whether existing rows have been validated against this foreign key (`pg_constraint.convalidated`).
+    /// `false` when added with `NOT VALID` until `VALIDATE CONSTRAINT` succeeds.
+    pub validated: bool,
 }
 
 impl ForeignKeyConstraint {
@@ -326,6 +344,9 @@ pub struct TableConstraints {
     pub foreign_keys: Vec<ForeignKeyConstraint>,
     /// Per-column persisted range or length bounds (`SMALLINT`, `INT`, `VARCHAR(n)`, `CHAR(n)`).
     pub type_bounds: BTreeMap<ColumnId, ColumnTypeBound>,
+    /// Columns whose `DEFAULT` was explicitly dropped via `ALTER TABLE ... DROP DEFAULT`
+    /// (suppresses fallback to historical `ADD COLUMN` backfill values in `evolution.defaults`).
+    pub dropped_defaults: BTreeSet<ColumnId>,
 }
 
 impl TableConstraints {
@@ -335,6 +356,13 @@ impl TableConstraints {
             && self.checks.is_empty()
             && self.foreign_keys.is_empty()
             && self.type_bounds.is_empty()
+            && self.dropped_defaults.is_empty()
+    }
+
+    /// Whether any `CHECK` or `FOREIGN KEY` constraint is marked `NOT VALID` (`validated == false`).
+    #[must_use]
+    pub fn has_unvalidated(&self) -> bool {
+        self.checks.iter().any(|c| !c.validated) || self.foreign_keys.iter().any(|fk| !fk.validated)
     }
 }
 
@@ -415,10 +443,54 @@ pub enum SchemaChange {
         /// Referenced parent table whose incoming FKs are removed.
         parent_table: TableId,
     },
-    /// Clears the `DEFAULT` expression on `column` (`DROP SEQUENCE ... CASCADE`; `ADR-0099`).
+    /// Clears the `DEFAULT` expression on `column` (`DROP SEQUENCE ... CASCADE` / `ALTER COLUMN DROP DEFAULT`; `ADR-0099`, `ADR-0056`).
     DropColumnDefault {
         /// Column whose default is cleared.
         column: ColumnId,
+    },
+    /// `ALTER TABLE ... RENAME TO new_name` (ADR-0056 amendment).
+    RenameTable {
+        /// New qualified/canonical table name in the same schema.
+        name: String,
+    },
+    /// `ALTER TABLE ... ALTER COLUMN col SET DEFAULT expr` (ADR-0056 amendment).
+    SetColumnDefault {
+        /// Target column slot.
+        column: ColumnId,
+        /// Persisted SQL default expression text.
+        expr: String,
+    },
+    /// `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) [NOT VALID]` (ADR-0056 amendment).
+    AddCheck {
+        /// New `CHECK` constraint definition.
+        check: CheckConstraint,
+    },
+    /// `ALTER TABLE ... ADD [CONSTRAINT name] FOREIGN KEY (...) [NOT VALID]` (ADR-0056 amendment).
+    AddForeignKey {
+        /// New `FOREIGN KEY` constraint definition.
+        fk: ForeignKeyConstraint,
+    },
+    /// `ALTER TABLE ... DROP CONSTRAINT name` for a `CHECK` constraint (ADR-0056 amendment).
+    DropCheck {
+        /// Effective constraint name to drop (case-insensitive match).
+        name: String,
+    },
+    /// `ALTER TABLE ... DROP CONSTRAINT name` for a `FOREIGN KEY` constraint (ADR-0056 amendment).
+    DropForeignKey {
+        /// Effective constraint name to drop (case-insensitive match).
+        name: String,
+    },
+    /// `ALTER TABLE ... RENAME CONSTRAINT old_name TO new_name` for `CHECK`/`FOREIGN KEY` (ADR-0056 amendment).
+    RenameConstraint {
+        /// Current constraint name (case-insensitive match).
+        old_name: String,
+        /// New constraint name.
+        new_name: String,
+    },
+    /// `ALTER TABLE ... VALIDATE CONSTRAINT name` (marks a `NOT VALID` `CHECK`/`FK` validated; ADR-0056 amendment).
+    ValidateConstraint {
+        /// Constraint name to mark validated (case-insensitive match).
+        name: String,
     },
 }
 
@@ -431,6 +503,14 @@ impl SchemaChange {
             SchemaChange::RenameColumn { .. }
                 | SchemaChange::DropForeignKeysReferencing { .. }
                 | SchemaChange::DropColumnDefault { .. }
+                | SchemaChange::RenameTable { .. }
+                | SchemaChange::SetColumnDefault { .. }
+                | SchemaChange::AddCheck { .. }
+                | SchemaChange::AddForeignKey { .. }
+                | SchemaChange::DropCheck { .. }
+                | SchemaChange::DropForeignKey { .. }
+                | SchemaChange::RenameConstraint { .. }
+                | SchemaChange::ValidateConstraint { .. }
         )
     }
 }
@@ -487,6 +567,45 @@ impl TableDef {
     pub fn default_of(&self, c: ColumnId) -> &Value {
         static NULL: Value = Value::Null;
         self.evolution.defaults.get(&c).unwrap_or(&NULL)
+    }
+
+    /// Fallback literal default for new `INSERT`s when `constraints.default_exprs` has no entry
+    /// for `c`. Returns `Value::Null` when `c`'s default was explicitly dropped via `ALTER TABLE
+    /// ... DROP DEFAULT`, while preserving `default_of(c)` for historical row conformation.
+    pub fn insert_default_fallback(&self, c: ColumnId) -> &Value {
+        static NULL: Value = Value::Null;
+        if self.constraints.dropped_defaults.contains(&c) {
+            &NULL
+        } else {
+            self.default_of(c)
+        }
+    }
+
+    /// Effective PostgreSQL constraint name for `self.constraints.checks[idx]`.
+    #[must_use]
+    pub fn effective_check_name(&self, idx: usize) -> String {
+        if let Some(name) = self.constraints.checks[idx].name.as_ref() {
+            return name.clone();
+        }
+        format!("{}_check_{}", self.name, idx + 1)
+    }
+
+    /// Effective PostgreSQL constraint name for `fk`.
+    #[must_use]
+    pub fn effective_fk_name(&self, fk: &ForeignKeyConstraint) -> String {
+        if let Some(name) = fk.name.as_ref() {
+            return name.clone();
+        }
+        let (_, base) = crate::split_schema_name(&self.name);
+        let mut s = String::from(base);
+        for &cid in &fk.columns {
+            if let Some(col) = self.columns.get(cid.index()) {
+                s.push('_');
+                s.push_str(&col.name);
+            }
+        }
+        s.push_str("_fkey");
+        s
     }
 
     /// `row` as a row of this definition: missing trailing slots padded with their defaults,
@@ -666,6 +785,7 @@ impl TableDef {
                 }
                 next.evolution.dropped.insert(*column, ts);
                 next.constraints.default_exprs.remove(column);
+                next.constraints.dropped_defaults.remove(column);
                 next.constraints.type_bounds.remove(column);
             }
             SchemaChange::DropForeignKeysReferencing { parent_table } => {
@@ -678,6 +798,195 @@ impl TableDef {
                     return invalid(format!("no live column {column}"));
                 }
                 next.constraints.default_exprs.remove(column);
+                next.constraints.dropped_defaults.insert(*column);
+            }
+            SchemaChange::RenameTable { name } => {
+                if name.is_empty() {
+                    return invalid("empty table name".into());
+                }
+                next.name.clone_from(name);
+            }
+            SchemaChange::SetColumnDefault { column, expr } => {
+                if !live(*column) {
+                    return invalid(format!("no live column {column}"));
+                }
+                next.constraints.dropped_defaults.remove(column);
+                next.constraints.default_exprs.insert(*column, expr.clone());
+                check_total_constraint_expr_bytes(&next)?;
+            }
+            SchemaChange::AddCheck { check } => {
+                if let Some(cname) = &check.name {
+                    if cname.is_empty() {
+                        return invalid("empty constraint name".into());
+                    }
+                    let dup = self
+                        .constraints
+                        .checks
+                        .iter()
+                        .enumerate()
+                        .any(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(cname))
+                        || self
+                            .constraints
+                            .foreign_keys
+                            .iter()
+                            .any(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(cname));
+                    if dup {
+                        return Err(Error::schema_error(
+                            crate::SchemaErrorKind::DuplicateObject,
+                            format!(
+                                "constraint {cname:?} for relation {:?} already exists",
+                                self.name
+                            ),
+                        ));
+                    }
+                }
+                next.constraints.checks.push(check.clone());
+                check_total_constraint_expr_bytes(&next)?;
+            }
+            SchemaChange::AddForeignKey { fk } => {
+                if fk.columns.is_empty() || fk.columns.len() != fk.parent_columns.len() {
+                    return invalid("invalid foreign key column list".into());
+                }
+                for &cid in &fk.columns {
+                    if !live(cid) {
+                        return invalid(format!("foreign key references non-live column {cid}"));
+                    }
+                }
+                if let Some(cname) = &fk.name {
+                    if cname.is_empty() {
+                        return invalid("empty constraint name".into());
+                    }
+                    let dup = self
+                        .constraints
+                        .checks
+                        .iter()
+                        .enumerate()
+                        .any(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(cname))
+                        || self
+                            .constraints
+                            .foreign_keys
+                            .iter()
+                            .any(|f| self.effective_fk_name(f).eq_ignore_ascii_case(cname));
+                    if dup {
+                        return Err(Error::schema_error(
+                            crate::SchemaErrorKind::DuplicateObject,
+                            format!(
+                                "constraint {cname:?} for relation {:?} already exists",
+                                self.name
+                            ),
+                        ));
+                    }
+                }
+                next.constraints.foreign_keys.push(fk.clone());
+            }
+            SchemaChange::DropCheck { name } => {
+                let pos = self
+                    .constraints
+                    .checks
+                    .iter()
+                    .enumerate()
+                    .position(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        Error::query_error(
+                            crate::QueryErrorKind::UndefinedObject,
+                            format!(
+                                "constraint {name:?} of relation {:?} does not exist",
+                                self.name
+                            ),
+                        )
+                    })?;
+                next.constraints.checks.remove(pos);
+            }
+            SchemaChange::DropForeignKey { name } => {
+                let pos = self
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .position(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        Error::query_error(
+                            crate::QueryErrorKind::UndefinedObject,
+                            format!(
+                                "constraint {name:?} of relation {:?} does not exist",
+                                self.name
+                            ),
+                        )
+                    })?;
+                next.constraints.foreign_keys.remove(pos);
+            }
+            SchemaChange::RenameConstraint { old_name, new_name } => {
+                if new_name.is_empty() {
+                    return invalid("empty constraint name".into());
+                }
+                if !old_name.eq_ignore_ascii_case(new_name) {
+                    let dup =
+                        self.constraints.checks.iter().enumerate().any(|(i, _)| {
+                            self.effective_check_name(i).eq_ignore_ascii_case(new_name)
+                        }) || self
+                            .constraints
+                            .foreign_keys
+                            .iter()
+                            .any(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(new_name));
+                    if dup {
+                        return Err(Error::schema_error(
+                            crate::SchemaErrorKind::DuplicateObject,
+                            format!(
+                                "constraint {new_name:?} for relation {:?} already exists",
+                                self.name
+                            ),
+                        ));
+                    }
+                }
+                if let Some(pos) = self
+                    .constraints
+                    .checks
+                    .iter()
+                    .enumerate()
+                    .position(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(old_name))
+                {
+                    next.constraints.checks[pos].name = Some(new_name.clone());
+                } else if let Some(pos) = self
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .position(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(old_name))
+                {
+                    next.constraints.foreign_keys[pos].name = Some(new_name.clone());
+                } else {
+                    return Err(Error::query_error(
+                        crate::QueryErrorKind::UndefinedObject,
+                        format!(
+                            "constraint {old_name:?} of relation {:?} does not exist",
+                            self.name
+                        ),
+                    ));
+                }
+            }
+            SchemaChange::ValidateConstraint { name } => {
+                if let Some(pos) = self
+                    .constraints
+                    .checks
+                    .iter()
+                    .enumerate()
+                    .position(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(name))
+                {
+                    next.constraints.checks[pos].validated = true;
+                } else if let Some(pos) = self
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .position(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(name))
+                {
+                    next.constraints.foreign_keys[pos].validated = true;
+                } else {
+                    return Err(Error::query_error(
+                        crate::QueryErrorKind::UndefinedObject,
+                        format!(
+                            "constraint {name:?} of relation {:?} does not exist",
+                            self.name
+                        ),
+                    ));
+                }
             }
         }
         if change.changes_shape() {

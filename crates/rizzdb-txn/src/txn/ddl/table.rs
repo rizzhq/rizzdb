@@ -336,11 +336,7 @@ impl<'e> Txn<'e> {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
             let table_def = store.catalog.table_def(ver, table)?.clone();
-            let name_taken = store.catalog.indexes.iter().any(|e| {
-                e.version <= ver
-                    && e.def.name == name
-                    && !store.catalog.index_dropped(ver, e.def.id)
-            });
+            let name_taken = store.catalog.index_by_name(ver, name).is_some();
             if name_taken && if_not_exists {
                 return Ok(None);
             }

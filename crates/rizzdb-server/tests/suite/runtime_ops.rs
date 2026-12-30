@@ -788,21 +788,23 @@ fn isolation_level_and_read_only_enforced_across_startup_options_and_set() {
         }
     };
 
-    // 1. Startup parameters and `options` reject unsupported isolation levels and READ ONLY with 0A000.
+    // 1. Startup parameters and `options` reject unsupported isolation levels with 0A000.
     for bad in [
         ("default_transaction_isolation", "serializable"),
         ("default_transaction_isolation", "read committed"),
         ("transaction_isolation", "read uncommitted"),
-        ("default_transaction_read_only", "on"),
-        ("transaction_read_only", "true"),
         ("options", "-c default_transaction_isolation=serializable"),
-        ("options", "--default_transaction_read_only=on"),
     ] {
         let err = try_startup(&[bad]).unwrap_err();
         assert_eq!(err, "0A000", "expected 0A000 for startup param {bad:?}");
     }
 
-    // 2. Startup parameters and `options` accept REPEATABLE READ and READ WRITE / off.
+    // 2. Startup parameters and `options` accept REPEATABLE READ and default_transaction_read_only=on/off.
+    let _ro_startup = try_startup(&[
+        ("default_transaction_read_only", "on"),
+        ("options", "--default_transaction_read_only=on"),
+    ])
+    .expect("default_transaction_read_only=on startup should succeed");
     let mut s = try_startup(&[
         ("default_transaction_isolation", "repeatable read"),
         ("default_transaction_read_only", "off"),
@@ -813,12 +815,17 @@ fn isolation_level_and_read_only_enforced_across_startup_options_and_set() {
     ])
     .expect("repeatable read + read_only=off startup should succeed");
 
-    // 3. SET / SET TRANSACTION / SET SESSION CHARACTERISTICS / BEGIN accept REPEATABLE READ & READ WRITE.
+    // 3. SET / SET TRANSACTION / SET SESSION CHARACTERISTICS / BEGIN accept REPEATABLE READ, READ ONLY & READ WRITE.
     for ok_sql in [
         "SET default_transaction_isolation = 'repeatable read'",
+        "SET default_transaction_read_only = on",
         "SET default_transaction_read_only = off",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
         "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE",
+        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        "COMMIT",
         "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE",
         "COMMIT",
     ] {
@@ -827,17 +834,13 @@ fn isolation_level_and_read_only_enforced_across_startup_options_and_set() {
         assert!(errs.is_empty(), "{ok_sql} failed unexpectedly: {errs:?}");
     }
 
-    // 4. Unsupported isolation levels and READ ONLY fail with 0A000.
+    // 4. Unsupported isolation levels still fail with 0A000.
     for bad_sql in [
         "SET default_transaction_isolation = 'serializable'",
         "SET default_transaction_isolation = 'read committed'",
-        "SET default_transaction_read_only = on",
         "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-        "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-        "SET TRANSACTION READ ONLY",
         "BEGIN ISOLATION LEVEL SERIALIZABLE",
-        "BEGIN READ ONLY",
     ] {
         send_simple_query(&mut s, bad_sql);
         let errs = read_query_errors(&mut s);

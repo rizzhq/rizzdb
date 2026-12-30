@@ -25,6 +25,14 @@ pub(super) trait RowEval {
         row: &Row,
         excluded: Option<&Row>,
     ) -> Result<Value>;
+    /// Evaluates over `row` of `def` with a transaction-scoped catalog-function dispatcher.
+    fn eval_row_with_catalog(
+        &self,
+        res: &dyn rizzdb_core::ctx::Resources,
+        def: &TableDef,
+        row: &Row,
+        catalog_funcs: &rizzdb_exec::ctx::CatalogFuncs,
+    ) -> Result<Value>;
 }
 
 impl RowEval for RowExpr {
@@ -65,6 +73,23 @@ impl RowEval for RowExpr {
             vals.push(src.slot(def, cid).clone());
         }
         eval_typed_expr(res, &self.expr, &vals, &[])
+    }
+
+    fn eval_row_with_catalog(
+        &self,
+        res: &dyn rizzdb_core::ctx::Resources,
+        def: &TableDef,
+        row: &Row,
+        catalog_funcs: &rizzdb_exec::ctx::CatalogFuncs,
+    ) -> Result<Value> {
+        if self.inputs.is_empty() {
+            return eval_typed_expr_with_catalog(res, &self.expr, &[], &[], catalog_funcs);
+        }
+        let mut vals = Vec::with_capacity(self.inputs.len());
+        for &(_, cid) in &self.inputs {
+            vals.push(row.slot(def, cid).clone());
+        }
+        eval_typed_expr_with_catalog(res, &self.expr, &vals, &[], catalog_funcs)
     }
 }
 

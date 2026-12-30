@@ -418,6 +418,16 @@ class PgRegressRunnerTest(unittest.TestCase):
             runner.rewrite_create_table_column("SELECT 1"),
             "SELECT 1",
         )
+        self.assertEqual(
+            runner.rewrite_create_table_column("CREATE TABLE foo (a, b) AS SELECT 1, 2;"),
+            "CREATE TABLE foo (a, b) WITH (storage = 'column') AS SELECT 1, 2;",
+        )
+        self.assertEqual(
+            runner.rewrite_create_table_column(
+                "CREATE TABLE IF NOT EXISTS foo AS SELECT 1 AS x WITH NO DATA;"
+            ),
+            "CREATE TABLE IF NOT EXISTS foo WITH (storage = 'column') AS SELECT 1 AS x WITH NO DATA;",
+        )
 
         # Every checked-in tests/pg_regress/*.sql file must parse cleanly and pass skip validation.
         regress_dir = REPO_ROOT / "tests" / "pg_regress"

@@ -1,14 +1,12 @@
 //! SQL DDL and transactional/autocommit statement dispatch (`ADR-0061`, `ADR-0062`).
 
 use rizzdb_sql::utility::{
-    AlterSequence, AlterTableOp, CreateIndex, CreateSequence, CreateTable, CreateView,
+    AlterSequence, CreateIndex, CreateSequence, CreateTable, CreateTableAs, CreateView,
     ParsedForeignKey, SequenceOptions, Utility,
 };
 
-use super::constraints::{
-    build_table_constraints, check_drop_column_fks, check_drop_index_fks, resolve_create_table_fks,
-    validate_table_checks,
-};
+use super::alter::exec_alter_table_in_txn;
+use super::constraints::{build_table_constraints, check_drop_index_fks, resolve_create_table_fks};
 use super::*;
 
 fn transaction_control() -> Error {
@@ -157,7 +155,7 @@ fn resolve_owned_by(
     }
 }
 
-fn build_sequence_def(
+pub(super) fn build_sequence_def(
     txn: &Txn<'_>,
     canonical_name: String,
     default_type: DataType,
@@ -209,6 +207,98 @@ fn build_sequence_def(
     };
     def.validate()?;
     Ok(def)
+}
+
+fn exec_create_table_as_in_txn(
+    txn: &mut Txn<'_>,
+    ctas: &CreateTableAs,
+    params: &[Value],
+) -> Result<SqlResult> {
+    let canonical_name = resolve_create_name(txn, &ctas.name)?;
+    if txn.table(&canonical_name).is_ok()
+        || txn.view(&canonical_name).is_some()
+        || txn.sequence_def(&canonical_name).is_some()
+    {
+        if ctas.if_not_exists {
+            return Ok(SqlResult::Ddl);
+        }
+        return Err(Error::TableExists {
+            name: canonical_name,
+        });
+    }
+    let query_parsed = rizzdb_sql::parse(&ctas.query_sql)?;
+    let param_hints = super::routed::param_hints(params);
+    let mut output_schema = {
+        let cat = pg_catalog::CatalogReader::new(&*txn);
+        match rizzdb_sql::bind(&query_parsed, &ReaderCatalog(&cat), &param_hints)? {
+            rizzdb_sql::BoundStatement::Query(bq) => bq.columns,
+            _ => {
+                return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
+                    message: "CREATE TABLE AS requires a SELECT query".to_owned(),
+                });
+            }
+        }
+    };
+    if ctas.columns.len() > output_schema.len() {
+        return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
+            message: format!(
+                "CREATE TABLE AS specifies more column names ({}) than columns ({})",
+                ctas.columns.len(),
+                output_schema.len()
+            ),
+        });
+    }
+    for (dst, name) in output_schema.iter_mut().zip(&ctas.columns) {
+        dst.0.clone_from(name);
+    }
+    let mut seen = rizzdb_core::FxSet::with_capacity(output_schema.len());
+    for (cname, _) in &output_schema {
+        if !seen.insert(cname.clone()) {
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::DuplicateColumn,
+                message: format!("column {cname:?} specified more than once"),
+            });
+        }
+    }
+    let columns: Vec<rizzdb_core::ColumnDef> = output_schema
+        .iter()
+        .map(|(name, data_type)| rizzdb_core::ColumnDef {
+            name: name.clone(),
+            data_type: *data_type,
+            nullable: true,
+        })
+        .collect();
+    let (input, constraints, resolved_uniques) =
+        prepare_create_table_ddl(txn, &canonical_name, &columns, &[], &[], &[], &[], &[], &[])?;
+    let Some(table_id) = txn.create_table_with_unique_indexes(
+        input,
+        ctas.storage,
+        constraints,
+        resolved_uniques,
+        false,
+    )?
+    else {
+        return Ok(SqlResult::Ddl);
+    };
+    if !ctas.with_data {
+        return Ok(SqlResult::Ddl);
+    }
+    let query_text: std::sync::Arc<str> = std::sync::Arc::from(ctas.query_sql.as_str());
+    let rs = super::routed::select(&*txn, None, &query_text, &query_parsed, params)?;
+    let stmt_res = txn.statement();
+    let res = stmt_res.get();
+    let mut inserted = 0usize;
+    for batch in rs.batches() {
+        for row_view in batch.rows() {
+            res.check_cancel()?;
+            let row = rizzdb_core::Row::new(row_view.to_vec());
+            let _ = txn.insert(table_id, row)?;
+            inserted += 1;
+        }
+    }
+    Ok(SqlResult::Affected(inserted))
 }
 
 fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
@@ -430,22 +520,35 @@ pub(super) fn exec_stmt_in_txn(
     memo: Option<(&super::routed::Memo, &super::routed::WriteMemo)>,
     params: &[Value],
 ) -> Result<SqlResult> {
+    let is_read_only =
+        txn.kind() == rizzdb_txn::TxnKind::ReadOnly || txn.statement().get().is_read_only();
     let Some(utility) = stmt.utility() else {
         return match stmt.kind() {
-            StatementKind::Query => Ok(SqlResult::Query(super::routed::select(
-                &*txn,
-                memo.map(|m| m.0),
-                text,
-                stmt,
-                params,
-            )?)),
+            StatementKind::Query => {
+                if is_read_only && stmt.is_locking_select() {
+                    return Err(Error::ReadOnlyTransaction);
+                }
+                Ok(SqlResult::Query(super::routed::select(
+                    &*txn,
+                    memo.map(|m| m.0),
+                    text,
+                    stmt,
+                    params,
+                )?))
+            }
             StatementKind::Explain => {
+                if is_read_only && stmt.is_locking_select() {
+                    return Err(Error::ReadOnlyTransaction);
+                }
                 let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
                 Ok(SqlResult::Explain(exec_explain(
                     &*txn, &query, params, analyze,
                 )?))
             }
             StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
+                if is_read_only {
+                    return Err(Error::ReadOnlyTransaction);
+                }
                 with_stmt_savepoint(txn, |txn| {
                     super::routed::write(txn, stmt, params, memo.map(|m| m.1))
                 })
@@ -453,6 +556,9 @@ pub(super) fn exec_stmt_in_txn(
             _ => Err(transaction_control()),
         };
     };
+    if is_read_only && !matches!(utility, Utility::Checkpoint | Utility::CompactTable { .. }) {
+        return Err(Error::ReadOnlyTransaction);
+    }
     match utility {
         Utility::Truncate {
             table,
@@ -493,6 +599,9 @@ pub(super) fn exec_stmt_in_txn(
             exec_create_table_in_txn(txn, ct)?;
             Ok(SqlResult::Ddl)
         }),
+        Utility::CreateTableAs(ctas) => {
+            with_stmt_savepoint(txn, |txn| exec_create_table_as_in_txn(txn, ctas, params))
+        }
         Utility::CreateIndex(CreateIndex {
             name,
             if_not_exists,
@@ -584,66 +693,12 @@ pub(super) fn exec_stmt_in_txn(
                 Err(e) => Err(e),
             }
         }),
-        Utility::AlterTable { table, op } => with_stmt_savepoint(txn, |txn| {
-            let table_id = resolve_table(txn, table)?;
-            let def = txn.table_def(table_id)?;
-            match op {
-                AlterTableOp::AddColumn {
-                    column,
-                    default,
-                    type_bound,
-                } => {
-                    let stmt_res = txn.statement();
-                    let tz = stmt_res.get().time_zone();
-                    let coerced_default = if let Value::Text(s) = default
-                        && column.data_type != rizzdb_core::DataType::Text
-                    {
-                        column.data_type.parse_assignment_value_in_tz(s, tz)?
-                    } else {
-                        default
-                            .clone()
-                            .coerce_for_assignment_in_tz(column.data_type, tz)?
-                    };
-                    let _ = txn.add_column_with_bound(
-                        table_id,
-                        column.clone(),
-                        coerced_default,
-                        *type_bound,
-                    )?;
-                }
-                AlterTableOp::DropColumn { name, cascade } => {
-                    let cid = live_col_ci(&def, name)
-                        .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-                    let col_name = &def.columns[cid.index()].name;
-                    for chk in &def.constraints.checks {
-                        if check_reads_column(&def, &chk.expr, cid) {
-                            return Err(Error::DependentObjectsStillExist {
-                                message: format!(
-                                    "cannot drop column {col_name:?} because a CHECK constraint depends on it"
-                                ),
-                            });
-                        }
-                    }
-                    check_drop_column_fks(txn, table_id, &def, cid)?;
-                    txn.drop_column_with_options(table_id, cid, *cascade)?;
-                }
-                AlterTableOp::RenameColumn { old_name, new_name } => {
-                    let cid =
-                        live_col_ci(&def, old_name).ok_or_else(|| Error::UnknownColumnName {
-                            name: old_name.clone(),
-                        })?;
-                    let preview = def.evolve(
-                        &rizzdb_core::SchemaChange::RenameColumn {
-                            column: cid,
-                            name: new_name.clone(),
-                        },
-                        rizzdb_core::Timestamp::new(1),
-                        1,
-                    )?;
-                    validate_table_checks(&preview)?;
-                    txn.rename_column(table_id, cid, new_name)?;
-                }
-            }
+        Utility::AlterTable {
+            table,
+            if_exists,
+            ops,
+        } => with_stmt_savepoint(txn, |txn| {
+            exec_alter_table_in_txn(txn, table, *if_exists, ops)?;
             Ok(SqlResult::Ddl)
         }),
         Utility::CreateView(cv) => with_stmt_savepoint(txn, |txn| {
@@ -819,9 +874,13 @@ pub(super) fn exec_stmt_on_engine(
     params: &[Value],
     statement: &std::sync::Arc<crate::Statement>,
 ) -> Result<SqlResult> {
+    let is_read_only = statement.is_read_only();
     let Some(utility) = stmt.utility() else {
         return match stmt.kind() {
             StatementKind::Query if stmt.is_locking_select() => {
+                if is_read_only {
+                    return Err(Error::ReadOnlyTransaction);
+                }
                 let mut attempt = 0usize;
                 loop {
                     let tx = engine.begin();
@@ -866,6 +925,9 @@ pub(super) fn exec_stmt_on_engine(
                 )?))
             }
             StatementKind::Explain if stmt.is_locking_select() => {
+                if is_read_only {
+                    return Err(Error::ReadOnlyTransaction);
+                }
                 let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
                 let mut attempt = 0usize;
                 loop {
@@ -908,6 +970,9 @@ pub(super) fn exec_stmt_on_engine(
                 )?))
             }
             StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
+                if is_read_only {
+                    return Err(Error::ReadOnlyTransaction);
+                }
                 let mut attempt = 0usize;
                 loop {
                     let mut tx = engine.begin();
@@ -943,6 +1008,9 @@ pub(super) fn exec_stmt_on_engine(
             _ => Err(transaction_control()),
         };
     };
+    if is_read_only && !matches!(utility, Utility::Checkpoint | Utility::CompactTable { .. }) {
+        return Err(Error::ReadOnlyTransaction);
+    }
     match utility {
         Utility::CreateIndex(CreateIndex {
             name,
@@ -1045,6 +1113,7 @@ pub(super) fn exec_stmt_on_engine(
         // catalog version). Explicit user transactions still call `exec_stmt_in_txn` directly
         // without retrying.
         Utility::CreateTable(..)
+        | Utility::CreateTableAs(..)
         | Utility::DropTable { .. }
         | Utility::DropIndex { .. }
         | Utility::AlterTable { .. }
@@ -1295,7 +1364,7 @@ fn exec_drop_views_in_txn(
 
 /// Whether the stored `CHECK` expression `sql` of `def` reads column `cid`, by the binder's
 /// name rule.
-fn check_reads_column(def: &TableDef, sql: &str, cid: ColumnId) -> bool {
+pub(super) fn check_reads_column(def: &TableDef, sql: &str, cid: ColumnId) -> bool {
     rizzdb_sql::row_bind::BoundRowExpr::bind_sql(
         sql,
         rizzdb_sql::row_bind::RowScope::Table(def),

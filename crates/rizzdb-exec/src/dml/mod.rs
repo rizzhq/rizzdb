@@ -1144,7 +1144,7 @@ fn default_value(
 ) -> Result<Value> {
     let dt = def.columns[id.index()].data_type;
     let v = match expr {
-        None => def.default_of(id).clone(),
+        None => def.insert_default_fallback(id).clone(),
         Some((sql, e)) => {
             if let Ok(Some(v)) = dt.parse_decimal_literal(sql.trim()) {
                 v

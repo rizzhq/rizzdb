@@ -364,20 +364,34 @@ fn bind_time_arity_case_boolean_aliases_isnull_decimal_mul_and_add_serial() {
         vec![vec![Value::text("15.6250000000000000")]]
     );
 
-    // ALTER TABLE ADD COLUMN SERIAL / BIGSERIAL / SMALLSERIAL / GENERATED AS IDENTITY returns 0A000.
-    for bad_add in [
+    // ALTER TABLE ADD COLUMN SERIAL / BIGSERIAL / SMALLSERIAL / GENERATED AS IDENTITY succeeds
+    // and backfills existing rows via owned sequences.
+    for add_col in [
         "ALTER TABLE t ADD COLUMN s SERIAL",
         "ALTER TABLE t ADD COLUMN bs BIGSERIAL",
         "ALTER TABLE t ADD COLUMN ss SMALLSERIAL",
         "ALTER TABLE t ADD COLUMN gi INT GENERATED ALWAYS AS IDENTITY",
     ] {
-        let err = execute_sql(&engine, bad_add)
-            .expect_err(&format!("expected Unsupported for `{bad_add}`"));
-        assert!(
-            matches!(err, Error::Unsupported { .. }),
-            "expected Error::Unsupported (0A000) for `{bad_add}`, got {err:?}"
-        );
+        execute_sql(&engine, add_col)
+            .unwrap_or_else(|e| panic!("expected `{add_col}` to succeed: {e}"));
     }
+    assert_eq!(
+        query_rows(&engine, "SELECT s, bs, ss, gi FROM t ORDER BY s"),
+        vec![
+            vec![
+                Value::Int32(1),
+                Value::Int64(1),
+                Value::Int16(1),
+                Value::Int32(1)
+            ],
+            vec![
+                Value::Int32(2),
+                Value::Int64(2),
+                Value::Int16(2),
+                Value::Int32(2)
+            ],
+        ]
+    );
 }
 
 #[test]

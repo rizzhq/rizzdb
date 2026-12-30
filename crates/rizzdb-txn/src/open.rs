@@ -284,6 +284,19 @@ impl EngineInner {
                             value_only: false,
                         });
                     }
+                    CatalogChange::RenameIndex { index, name } => {
+                        let mut def = store
+                            .catalog
+                            .index_def(r.catalog_version, *index)
+                            .expect("engine bug: renamed index missing from catalog")
+                            .clone();
+                        def.name.clone_from(name);
+                        store.catalog.add_index(IndexEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            def,
+                        });
+                    }
                     // The format of a history with a projection's change (payload 5) is refused at
                     // its manifest (v6), and payload 6 has no such change.
                     other => {

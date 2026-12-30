@@ -992,6 +992,7 @@ fn try_start_streaming_portal(
         state.engine.memory_manager(),
         search_path,
         state.sql.gucs().time_zone().clone(),
+        state.sql.gucs().effective_transaction_read_only(),
         Arc::clone(state.sql.seq_state()),
         &state.cancel_flag,
         Arc::clone(&state.pressure),

@@ -467,12 +467,9 @@ fn pgwire_rejects_unsupported_txn_and_set_with_0a000() {
     // Unsupported BEGIN modes and SETs rejected with 0A000 (not silently downgraded to SI RW).
     for sql in [
         "BEGIN ISOLATION LEVEL SERIALIZABLE",
-        "BEGIN TRANSACTION READ ONLY",
         "BEGIN ISOLATION LEVEL READ COMMITTED",
-        "START TRANSACTION READ ONLY",
         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
         "SET work_mem = '64MB'",
-        "SET default_transaction_read_only = on",
     ] {
         let r = c.query(sql);
         assert_eq!(r.errors.len(), 1, "expected error for {sql:?}, got {r:?}");
@@ -483,6 +480,12 @@ fn pgwire_rejects_unsupported_txn_and_set_with_0a000() {
         );
         assert_eq!(r.ready_status, b'I');
     }
+    // BEGIN READ ONLY enforces 25006 on writes.
+    assert!(c.query("BEGIN TRANSACTION READ ONLY").errors.is_empty());
+    let ro_err = c.query("INSERT INTO s VALUES (1, 10)");
+    assert_eq!(ro_err.errors.len(), 1);
+    assert_eq!(ro_err.errors[0].0, "25006");
+    assert!(c.query("ROLLBACK").errors.is_empty());
 
     // Savepoint commands outside a transaction return 25P01 (no active SQL transaction).
     for sql in [

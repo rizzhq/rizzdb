@@ -242,6 +242,7 @@ pub(super) fn resolve_create_table_fks(
             parent_columns: parent_cols,
             on_delete: pfk.on_delete,
             on_update: pfk.on_update,
+            validated: true,
         });
     }
     Ok(out)
@@ -451,7 +452,7 @@ impl CompiledTableConstraints {
             }
             return Ok(raw_val);
         }
-        let stored = def.default_of(cid).clone();
+        let stored = def.insert_default_fallback(cid).clone();
         if let Some(&bound) = def.constraints.type_bounds.get(&cid) {
             return bound.enforce_assignment(stored);
         }
@@ -621,6 +622,86 @@ impl InsertFkValidator {
     }
 }
 
+pub(super) fn validate_default_expr(
+    col: &ColumnDef,
+    type_bound: Option<rizzdb_core::ColumnTypeBound>,
+    expr_sql: &str,
+    statement: &dyn rizzdb_core::ctx::Resources,
+) -> Result<()> {
+    let bound = RowExpr::bind_sql(expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;
+    let calls_catalog =
+        rizzdb_exec::expr_calls_any(&bound.expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS);
+    if calls_catalog {
+        // Catalog functions (e.g. `nextval(...)`) are evaluated per row at INSERT/COPY time,
+        // never during DDL, so check type compatibility against a representative value of the
+        // expression's inferred return type without advancing sequences.
+        if let Some(inferred) = bound.expr.data_type() {
+            if !DataType::can_coerce(
+                inferred,
+                col.data_type,
+                rizzdb_core::CoercionContext::Assignment,
+            ) {
+                return Err(Error::InvalidValue {
+                    message: format!(
+                        "DEFAULT expression for column {:?} produced value incompatible with {:?}",
+                        col.name, col.data_type
+                    ),
+                });
+            }
+            let sample = inferred.sample_value();
+            let coerced = sample.coerce_for_assignment(col.data_type)?;
+            if coerced != Value::Null && !col.data_type.admits(&coerced) {
+                return Err(Error::InvalidValue {
+                    message: format!(
+                        "DEFAULT expression for column {:?} produced value incompatible with {:?}",
+                        col.name, col.data_type
+                    ),
+                });
+            }
+        }
+    } else {
+        let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
+            v
+        } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &bound.expr
+            && col.data_type != rizzdb_core::DataType::Text
+        {
+            col.data_type
+                .parse_assignment_value_in_tz(s, statement.time_zone())?
+        } else {
+            if let Some(inferred) = bound.expr.data_type()
+                && !matches!(bound.expr, rizzdb_sql::TypedExpr::Literal(Value::Null, _))
+                && !DataType::can_coerce(
+                    inferred,
+                    col.data_type,
+                    rizzdb_core::CoercionContext::Assignment,
+                )
+            {
+                return Err(Error::InvalidValue {
+                    message: format!(
+                        "DEFAULT expression for column {:?} has type {:?}, incompatible with {:?}",
+                        col.name, inferred, col.data_type
+                    ),
+                });
+            }
+            bound
+                .eval_constant(statement)?
+                .coerce_for_assignment_in_tz(col.data_type, statement.time_zone())?
+        };
+        if sample != Value::Null && !col.data_type.admits(&sample) {
+            return Err(Error::InvalidValue {
+                message: format!(
+                    "DEFAULT expression for column {:?} produced value incompatible with {:?}",
+                    col.name, col.data_type
+                ),
+            });
+        }
+        if let Some(tb) = type_bound {
+            let _ = tb.enforce_assignment(sample)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build_table_constraints(
     table_name: &str,
     columns: &[ColumnDef],
@@ -656,78 +737,12 @@ pub(super) fn build_table_constraints(
             kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
             message: format!("table {table_name:?} has too many columns"),
         })?);
-        let col = &columns[pos];
-        let bound = RowExpr::bind_sql(expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;
-        let calls_catalog =
-            rizzdb_exec::expr_calls_any(&bound.expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS);
-        if calls_catalog {
-            // Catalog functions (e.g. `nextval(...)`) are evaluated per row at INSERT/COPY time,
-            // never during `CREATE TABLE`, so check type compatibility against a representative
-            // value of the expression's inferred return type without advancing sequences.
-            if let Some(inferred) = bound.expr.data_type() {
-                if !DataType::can_coerce(
-                    inferred,
-                    col.data_type,
-                    rizzdb_core::CoercionContext::Assignment,
-                ) {
-                    return Err(Error::InvalidValue {
-                        message: format!(
-                            "DEFAULT expression for column {:?} produced value incompatible with {:?}",
-                            col.name, col.data_type
-                        ),
-                    });
-                }
-                let sample = inferred.sample_value();
-                let coerced = sample.coerce_for_assignment(col.data_type)?;
-                if coerced != Value::Null && !col.data_type.admits(&coerced) {
-                    return Err(Error::InvalidValue {
-                        message: format!(
-                            "DEFAULT expression for column {:?} produced value incompatible with {:?}",
-                            col.name, col.data_type
-                        ),
-                    });
-                }
-            }
-        } else {
-            let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
-                v
-            } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &bound.expr
-                && col.data_type != rizzdb_core::DataType::Text
-            {
-                col.data_type
-                    .parse_assignment_value_in_tz(s, statement.time_zone())?
-            } else {
-                if let Some(inferred) = bound.expr.data_type()
-                    && !matches!(bound.expr, rizzdb_sql::TypedExpr::Literal(Value::Null, _))
-                    && !DataType::can_coerce(
-                        inferred,
-                        col.data_type,
-                        rizzdb_core::CoercionContext::Assignment,
-                    )
-                {
-                    return Err(Error::InvalidValue {
-                        message: format!(
-                            "DEFAULT expression for column {:?} has type {:?}, incompatible with {:?}",
-                            col.name, inferred, col.data_type
-                        ),
-                    });
-                }
-                bound
-                    .eval_constant(statement)?
-                    .coerce_for_assignment_in_tz(col.data_type, statement.time_zone())?
-            };
-            if sample != Value::Null && !col.data_type.admits(&sample) {
-                return Err(Error::InvalidValue {
-                    message: format!(
-                        "DEFAULT expression for column {:?} produced value incompatible with {:?}",
-                        col.name, col.data_type
-                    ),
-                });
-            }
-            if let Some(&bound) = bounds_map.get(&cid) {
-                let _ = bound.enforce_assignment(sample)?;
-            }
-        }
+        validate_default_expr(
+            &columns[pos],
+            bounds_map.get(&cid).copied(),
+            expr_sql,
+            statement,
+        )?;
         map.insert(cid, expr_sql.clone());
     }
     let mut validated_checks = Vec::with_capacity(checks.len());
@@ -747,6 +762,7 @@ pub(super) fn build_table_constraints(
         checks: validated_checks,
         foreign_keys,
         type_bounds: bounds_map,
+        dropped_defaults: Default::default(),
     })
 }
 

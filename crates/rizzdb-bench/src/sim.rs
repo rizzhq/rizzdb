@@ -1075,6 +1075,7 @@ impl SimHarness {
                 parent_columns: vec![ColumnId::ZERO],
                 on_delete: ForeignKeyAction::Restrict,
                 on_update: ForeignKeyAction::Restrict,
+                validated: true,
             }],
             ..TableConstraints::default()
         };

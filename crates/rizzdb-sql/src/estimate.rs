@@ -478,13 +478,22 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
         Statement::Utility(Utility::AlterSequence(al)) => {
             estimate_str_bytes(&al.name).saturating_add(128)
         }
-        Statement::Utility(
-            Utility::AlterTable { table, .. }
-            | Utility::Truncate { table, .. }
-            | Utility::CompactTable { table },
-        ) => estimate_str_bytes(table).saturating_add(128),
+        Statement::Utility(Utility::CreateTableAs(ctas)) => estimate_str_bytes(&ctas.name)
+            .saturating_add(estimate_str_bytes(&ctas.query_sql))
+            .saturating_add(
+                ctas.columns
+                    .iter()
+                    .map(|c| estimate_str_bytes(c))
+                    .fold(0usize, usize::saturating_add),
+            ),
+        Statement::Utility(Utility::AlterTable { table, ops, .. }) => estimate_str_bytes(table)
+            .saturating_add(ops.len().saturating_mul(128))
+            .saturating_add(64),
+        Statement::Utility(Utility::Truncate { table, .. } | Utility::CompactTable { table }) => {
+            estimate_str_bytes(table).saturating_add(128)
+        }
         Statement::Utility(Utility::Checkpoint)
-        | Statement::Begin
+        | Statement::Begin { .. }
         | Statement::Commit
         | Statement::Rollback => 0,
     }

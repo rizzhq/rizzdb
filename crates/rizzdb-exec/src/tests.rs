@@ -1397,6 +1397,7 @@ fn child(e: &Engine, name: &str, on_delete: rizzdb_core::ForeignKeyAction) {
                 parent_columns: vec![ColumnId::ZERO],
                 on_delete,
                 on_update: rizzdb_core::ForeignKeyAction::NoAction,
+                validated: true,
             }],
             ..Default::default()
         },

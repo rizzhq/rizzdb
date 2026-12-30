@@ -4,6 +4,7 @@
 
 #[cfg(feature = "testing")]
 mod agreement;
+mod alter;
 mod constraints;
 mod ddl;
 mod expr_eval;
@@ -281,6 +282,7 @@ impl PreparedSql {
             self.stmt.utility(),
             Some(
                 Utility::CreateTable(_)
+                    | Utility::CreateTableAs(_)
                     | Utility::CreateIndex(_)
                     | Utility::DropTable { .. }
                     | Utility::DropIndex { .. }
@@ -304,8 +306,15 @@ impl PreparedSql {
     /// Formats the PostgreSQL `CommandComplete` tag for this statement and its execution result.
     pub fn command_tag(&self, affected: Option<usize>) -> String {
         if let Some(u) = self.stmt.utility() {
+            if let Utility::CreateTableAs(_) = u {
+                return match affected {
+                    Some(n) => format!("SELECT {n}"),
+                    None => "CREATE TABLE AS".to_owned(),
+                };
+            }
             return match u {
                 Utility::CreateTable(_) => "CREATE TABLE",
+                Utility::CreateTableAs(_) => unreachable!("handled above"),
                 Utility::CreateIndex(_) => "CREATE INDEX",
                 Utility::DropTable { .. } => "DROP TABLE",
                 Utility::DropIndex { .. } => "DROP INDEX",

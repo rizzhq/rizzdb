@@ -331,6 +331,11 @@ impl DurableMeta {
             CatalogChange::DropSequence { name } => {
                 self.sequences.remove(&name.to_ascii_lowercase());
             }
+            CatalogChange::RenameIndex { index, name } => {
+                if let Some((def, _)) = self.indexes.get_mut(index) {
+                    def.name.clone_from(name);
+                }
+            }
             CatalogChange::Batch(_) => {
                 unreachable!("nested CatalogChange::Batch rejected by validate_meta")
             }
@@ -786,6 +791,13 @@ pub(crate) fn validate_lifecycle(
             if name.is_empty() {
                 return Err(E::Static("sequence name must be non-empty"));
             }
+            Ok(())
+        }
+        CatalogChange::RenameIndex { index, name } => {
+            if name.is_empty() {
+                return Err(E::Static("index name must be non-empty"));
+            }
+            let _ = live_index(view, *index)?;
             Ok(())
         }
         other => Err(E::Detail(format!("{other:?} is not a lifecycle change"))),

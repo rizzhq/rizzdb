@@ -331,16 +331,17 @@ impl Catalog {
     /// Table `table`'s ordered indexes at `version` that are neither dropped nor durably failed
     /// there, in id order.
     pub fn ordered_indexes_of(&self, version: CatalogVersion, table: TableId) -> Vec<&IndexDef> {
-        self.indexes
-            .iter()
-            .take_while(|e| e.version <= version)
-            .filter(|e| e.def.table == table && e.def.is_ordered())
-            .filter(|e| {
-                !self.index_dropped(version, e.def.id)
-                    && self.index_failed(version, e.def.id).is_none()
-            })
-            .map(|e| &e.def)
-            .collect()
+        let mut latest = std::collections::BTreeMap::new();
+        for e in self.indexes.iter().take_while(|e| e.version <= version) {
+            if e.def.table == table
+                && e.def.is_ordered()
+                && !self.index_dropped(version, e.def.id)
+                && self.index_failed(version, e.def.id).is_none()
+            {
+                latest.insert(e.def.id, &e.def);
+            }
+        }
+        latest.into_values().collect()
     }
 
     /// The catalog version of table `table`'s last `CreateIndex`, `IndexFailed` or `DropIndex` of
@@ -352,11 +353,12 @@ impl Catalog {
                 .iter()
                 .any(|e| e.def.id == i && e.def.table == table && e.def.is_ordered())
         };
+        let mut first_seen = std::collections::BTreeSet::new();
         let created = self
             .indexes
             .iter()
             .take_while(|e| e.version <= version)
-            .filter(|e| e.def.table == table && e.def.is_ordered())
+            .filter(|e| e.def.table == table && e.def.is_ordered() && first_seen.insert(e.def.id))
             .map(|e| e.version);
         let detached = self
             .lifecycle
@@ -407,19 +409,27 @@ impl Catalog {
     }
 
     pub fn index_def(&self, version: CatalogVersion, index: IndexId) -> Result<&IndexDef> {
-        self.indexes
+        let n = self.indexes.partition_point(|e| e.version <= version);
+        self.indexes[..n]
             .iter()
-            .take_while(|e| e.version <= version)
+            .rev()
             .map(|e| &e.def)
             .find(|d| d.id == index)
             .ok_or(Error::UnknownIndex { index })
     }
 
     pub fn index_by_name(&self, version: CatalogVersion, name: &str) -> Option<IndexId> {
-        self.indexes
+        let n = self.indexes.partition_point(|e| e.version <= version);
+        self.indexes[..n]
             .iter()
-            .take_while(|e| e.version <= version)
-            .find(|e| e.def.name == name && !self.index_dropped(version, e.def.id))
+            .rev()
+            .find(|e| {
+                e.def.name == name
+                    && !self.index_dropped(version, e.def.id)
+                    && self
+                        .index_def(version, e.def.id)
+                        .is_ok_and(|cur| cur.name == name)
+            })
             .map(|e| e.def.id)
     }
 
@@ -436,12 +446,13 @@ impl Catalog {
 
     /// All live (not dropped) indexes belonging to `table` at `version`.
     pub fn live_indexes_of(&self, version: CatalogVersion, table: TableId) -> Vec<IndexId> {
-        self.indexes
-            .iter()
-            .take_while(|e| e.version <= version)
-            .filter(|e| e.def.table == table && !self.index_dropped(version, e.def.id))
-            .map(|e| e.def.id)
-            .collect()
+        let mut seen = std::collections::BTreeSet::new();
+        for e in self.indexes.iter().take_while(|e| e.version <= version) {
+            if e.def.table == table && !self.index_dropped(version, e.def.id) {
+                seen.insert(e.def.id);
+            }
+        }
+        seen.into_iter().collect()
     }
 
     /// Table `table`'s newest definition at or below `version` (a table has one
@@ -523,13 +534,20 @@ impl Catalog {
         self.table_def(to_ver, table).is_ok()
     }
 
-    /// The live table named `name` at `version` (ignores tables dropped at or below `version`).
+    /// The live table named `name` at `version` (ignores tables dropped at or below `version` and
+    /// stale pre-rename entries).
     pub fn table_by_name(&self, version: CatalogVersion, name: &str) -> Result<TableId> {
         let n = self.tables.partition_point(|e| e.version <= version);
         self.tables[..n]
             .iter()
             .rev()
-            .find(|e| e.def.name == name && !self.table_dropped(version, e.def.id))
+            .find(|e| {
+                e.def.name == name
+                    && !self.table_dropped(version, e.def.id)
+                    && self
+                        .table_def(version, e.def.id)
+                        .is_ok_and(|cur| cur.name == name)
+            })
             .map(|e| e.def.id)
             .ok_or_else(|| Error::UnknownTableName {
                 name: name.to_owned(),

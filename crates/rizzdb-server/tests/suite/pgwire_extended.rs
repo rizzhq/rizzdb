@@ -4089,9 +4089,25 @@ fn pgwire_catalog_dependency_and_binder_sqlstates() {
 
     run_expect_sqlstate(&mut c, "DROP TABLE dep_t", "2BP01");
     run_expect_sqlstate(&mut c, "ALTER TABLE dep_t DROP COLUMN v", "2BP01");
+    run_expect_sqlstate(
+        &mut c,
+        "ALTER TABLE dep_t ALTER COLUMN v TYPE TEXT",
+        "0A000",
+    );
     run_expect_sqlstate(&mut c, "DROP SEQUENCE dep_t_id_seq", "2BP01");
     run_expect_sqlstate(&mut c, "DROP SCHEMA dep_s", "2BP01");
-    run_expect_sqlstate(&mut c, "ALTER TABLE dep_t ADD COLUMN s SERIAL", "0A000");
+    {
+        let mut q = b"ALTER TABLE dep_t ADD COLUMN s SERIAL\0".to_vec();
+        c.send_msg(b'Q', &q);
+        c.flush();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        assert!(
+            msgs.iter().all(|m| m.tag != b'E'),
+            "ADD COLUMN s SERIAL should succeed: {msgs:?}"
+        );
+        q.clear();
+    }
     run_expect_sqlstate(&mut c, "VALUES (1), (2, 3)", "42601");
 
     c.terminate();

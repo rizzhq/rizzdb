@@ -197,6 +197,9 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                 return Err(invalid("NEXTVAL requires 1 argument"));
             }
             let sn = snap.ok_or_else(|| invalid("NEXTVAL requires an active catalog snapshot"))?;
+            if sn.is_read_only() {
+                return Err(rizzdb_core::Error::ReadOnlyTransaction);
+            }
             let seq_key = match eval(&args[0])? {
                 Value::Null => return Ok(Value::Null),
                 Value::Text(s) => sn.resolve_sequence_key(&s).ok_or_else(|| {
@@ -286,6 +289,9 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                 return Err(invalid("SETVAL requires 2 or 3 arguments"));
             }
             let sn = snap.ok_or_else(|| invalid("SETVAL requires an active catalog snapshot"))?;
+            if sn.is_read_only() {
+                return Err(rizzdb_core::Error::ReadOnlyTransaction);
+            }
             let seq_key = match eval(&args[0])? {
                 Value::Null => return Ok(Value::Null),
                 Value::Text(s) => sn.resolve_sequence_key(&s).ok_or_else(|| {

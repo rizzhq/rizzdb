@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 use super::*;
 use crate::bands::Bands;
@@ -673,27 +672,25 @@ fn check_constraint_rewrites_on_rename_and_blocks_drop() {
         storage: TableStorage::Lsm,
         evolution: Default::default(),
         constraints: TableConstraints {
-            default_exprs: BTreeMap::new(),
-            type_bounds: BTreeMap::new(),
             checks: vec![
-                CheckConstraint {
-                    name: Some("ck_amount".to_owned()),
-                    expr: "amount > 0 AND orders.amount < 1000".to_owned(),
-                },
-                CheckConstraint {
-                    name: Some("ck_status".to_owned()),
-                    expr: "status <> 'status' AND status <> 'a''status' -- status\n AND /* status */ \"status\" <> ''".to_owned(),
-                },
-                CheckConstraint {
-                    name: Some("ck_lower".to_owned()),
-                    expr: "lower(lower) <> 'lower' AND CAST(amount AS INT) > 0 AND amount::INT > 0".to_owned(),
-                },
-                CheckConstraint {
-                    name: Some("ck_quoted".to_owned()),
-                    expr: "\"order\" >= 0".to_owned(),
-                },
+                CheckConstraint::new(
+                    Some("ck_amount".to_owned()),
+                    "amount > 0 AND orders.amount < 1000".to_owned(),
+                ),
+                CheckConstraint::new(
+                    Some("ck_status".to_owned()),
+                    "status <> 'status' AND status <> 'a''status' -- status\n AND /* status */ \"status\" <> ''".to_owned(),
+                ),
+                CheckConstraint::new(
+                    Some("ck_lower".to_owned()),
+                    "lower(lower) <> 'lower' AND CAST(amount AS INT) > 0 AND amount::INT > 0".to_owned(),
+                ),
+                CheckConstraint::new(
+                    Some("ck_quoted".to_owned()),
+                    "\"order\" >= 0".to_owned(),
+                ),
             ],
-            foreign_keys: Vec::new(),
+            ..TableConstraints::default()
         },
     };
 

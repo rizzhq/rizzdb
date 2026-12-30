@@ -1045,6 +1045,19 @@ impl Connection {
             let _ = scratch.set_param_with_action(param, value, action)?;
             return Ok(());
         }
+        if param.eq_ignore_ascii_case("transaction_read_only") {
+            let ro = match value {
+                None => self.sql.gucs().default_transaction_read_only(),
+                Some(v) if v.trim().trim_matches('\'').eq_ignore_ascii_case("default") => {
+                    self.sql.gucs().default_transaction_read_only()
+                }
+                Some(v) => rizzdb_query::SessionGucs::parse_bool_guc("transaction_read_only", v)?,
+            };
+            if self.sql.in_transaction() {
+                self.sql.set_transaction_read_only(ro)?;
+            }
+            return Ok(());
+        }
         let _ = self
             .sql
             .gucs_mut()
@@ -1076,6 +1089,7 @@ impl Connection {
                 self.sql.gucs().search_path(),
             ))
             .with_time_zone(self.sql.gucs().time_zone().clone())
+            .with_read_only(self.sql.gucs().effective_transaction_read_only())
             .with_seq_state(Arc::clone(self.sql.seq_state()));
         #[allow(clippy::disallowed_methods)]
         if let Some(d) = self.sql.gucs().statement_timeout() {
@@ -1202,6 +1216,7 @@ impl Connection {
                         .with_cancel_flag(Arc::clone(&cancel_flag))
                         .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
                         .with_time_zone(gucs.time_zone().clone())
+                        .with_read_only(gucs.effective_transaction_read_only())
                         .with_seq_state(Arc::clone(seq_state))
                         .into_arc()
                 })?;
@@ -1236,9 +1251,11 @@ impl Connection {
             || first_word.eq_ignore_ascii_case("SAVEPOINT")
             || first_word.eq_ignore_ascii_case("RELEASE")
         {
-            match rizzdb_query::parse(sql)?.kind() {
+            let parsed = rizzdb_query::parse(sql)?;
+            match parsed.kind() {
                 rizzdb_query::StatementKind::Begin => {
-                    self.begin()?;
+                    self.sql
+                        .begin_explicit_strict_with_mode(parsed.begin_read_only())?;
                     return Ok(SqlResult::Ddl);
                 }
                 rizzdb_query::StatementKind::Commit => {

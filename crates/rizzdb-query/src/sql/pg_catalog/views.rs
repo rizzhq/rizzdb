@@ -257,7 +257,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                             .map_or("", rizzdb_core::IdentityKind::pg_code);
                         let has_def = identity_code.is_empty()
                             && (def.constraints.default_exprs.contains_key(&cid)
-                                || def.default_of(cid) != &Value::Null);
+                                || def.insert_default_fallback(cid) != &Value::Null);
                         let dt = col.data_type;
                         rows.push(vec![
                             Value::Int64(relid),
@@ -416,10 +416,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                     }
                     // CHECK constraints (`contype = 'c'`).
                     for (k, chk) in def.constraints.checks.iter().enumerate() {
-                        let cname = chk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_check_{}", def.name, k + 1));
+                        let cname = def.effective_check_name(k);
                         rows.push(vec![
                             Value::Int64(check_con_oid(def.id, k)),
                             Value::text(&cname),
@@ -427,7 +424,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                             Value::text("c"),
                             Value::Bool(false),
                             Value::Bool(false),
-                            Value::Bool(true),
+                            Value::Bool(chk.validated),
                             Value::Int64(relid),
                             Value::Int64(0),
                             Value::Int64(0),
@@ -486,7 +483,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                             Value::text("f"),
                             Value::Bool(false),
                             Value::Bool(false),
-                            Value::Bool(true),
+                            Value::Bool(fk.validated),
                             Value::Int64(relid),
                             Value::Int64(0),
                             Value::Int64(fk_indid),
@@ -525,7 +522,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                         let expr_sql = if let Some(sql) = def.constraints.default_exprs.get(&cid) {
                             Some(sql.clone())
                         } else {
-                            def.default_of(cid).format_text()
+                            def.insert_default_fallback(cid).format_text()
                         };
                         if let Some(sql) = expr_sql {
                             rows.push(vec![
@@ -618,6 +615,17 @@ impl<R: Reader> CatalogReader<'_, R> {
                     Value::text("Sets the time zone for displaying and interpreting time stamps."),
                 ],
                 vec![
+                    Value::text("transaction_read_only"),
+                    Value::text(if stmt.get().is_read_only() {
+                        "on"
+                    } else {
+                        "off"
+                    }),
+                    Value::Null,
+                    Value::text("Client Connection Defaults / Statement Behavior"),
+                    Value::text("Sets the current transaction's read-only status."),
+                ],
+                vec![
                     Value::text("search_path"),
                     Value::text("\"$user\", public"),
                     Value::Null,
@@ -693,7 +701,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                         } else if let Some(sql) = def.constraints.default_exprs.get(&cid) {
                             Value::text(sql)
                         } else {
-                            def.default_of(cid)
+                            def.insert_default_fallback(cid)
                                 .format_text()
                                 .map_or(Value::Null, |s| Value::text(&s))
                         };

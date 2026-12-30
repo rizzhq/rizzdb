@@ -138,6 +138,9 @@ pub(super) fn format_fk_constraintdef(
     if fk.on_delete != ForeignKeyAction::NoAction {
         s.push_str(&format!(" ON DELETE {}", fk_action_rule(fk.on_delete)));
     }
+    if !fk.validated {
+        s.push_str(" NOT VALID");
+    }
     s
 }
 
@@ -156,6 +159,8 @@ pub(in crate::sql) struct CatalogFnSnapshot {
     schemas: Vec<String>,
     /// Session `search_path` list.
     search_path: Vec<String>,
+    /// Effective read-only transaction mode of the active statement.
+    read_only: bool,
     /// `(table_key_lower, col_lower)` -> canonical sequence key for `pg_get_serial_sequence`.
     serial_sequences: FxMap<(String, String), String>,
     /// Live sequence keys (lowercased) for name resolution.
@@ -176,6 +181,7 @@ impl Default for CatalogFnSnapshot {
             rel_schemas: FxMap::new(),
             schemas: Vec::new(),
             search_path: vec!["public".to_owned()],
+            read_only: false,
             serial_sequences: FxMap::new(),
             seq_keys: std::collections::BTreeSet::new(),
             seq_accessor: None,
@@ -201,6 +207,7 @@ impl CatalogFnSnapshot {
             ..CatalogFnSnapshot::default()
         };
         let shared = reader.statement();
+        snap.read_only = shared.get().is_read_only();
         if let Some(stmt) = crate::Statement::of(&shared) {
             snap.search_path = stmt.search_path().to_vec();
             snap.seq_state = std::sync::Arc::clone(stmt.seq_state());
@@ -236,8 +243,13 @@ impl CatalogFnSnapshot {
                 }
             }
             for (k, chk) in def.constraints.checks.iter().enumerate() {
+                let def_str = if chk.validated {
+                    format!("CHECK ({})", chk.expr)
+                } else {
+                    format!("CHECK ({}) NOT VALID", chk.expr)
+                };
                 snap.constraint_defs
-                    .insert(check_con_oid(def.id, k), format!("CHECK ({})", chk.expr));
+                    .insert(check_con_oid(def.id, k), def_str);
             }
             for (k, fk) in def.constraints.foreign_keys.iter().enumerate() {
                 let pdef = by_id.get(&fk.parent_table).copied();
@@ -278,6 +290,10 @@ impl CatalogFnSnapshot {
             }
         }
         snap
+    }
+
+    pub(in crate::sql) fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub(in crate::sql) fn constraintdef(&self, oid: i64) -> Option<String> {

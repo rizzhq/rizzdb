@@ -819,6 +819,7 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
             parent_columns: vec![ColumnId::new(0)],
             on_delete: ForeignKeyAction::Restrict,
             on_update: ForeignKeyAction::Restrict,
+            validated: true,
         }],
         ..TableConstraints::default()
     };
@@ -853,6 +854,7 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
             parent_columns: vec![ColumnId::new(1)],
             on_delete: ForeignKeyAction::Restrict,
             on_update: ForeignKeyAction::Restrict,
+            validated: true,
         }],
         ..TableConstraints::default()
     };
@@ -925,6 +927,7 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
             parent_columns: vec![ColumnId::new(1)],
             on_delete: ForeignKeyAction::Restrict,
             on_update: ForeignKeyAction::Restrict,
+            validated: true,
         }],
         ..TableConstraints::default()
     };

@@ -199,6 +199,7 @@ fn parse_begin_command(words: &[&str]) -> Result<ControlCommand> {
     } else if matches!(words.get(idx).copied(), Some("WORK" | "TRANSACTION")) {
         idx += 1;
     }
+    let mut read_only = None;
     while idx < words.len() {
         let tok = words[idx].trim_end_matches(',');
         if tok.is_empty() {
@@ -212,11 +213,38 @@ fn parse_begin_command(words: &[&str]) -> Result<ControlCommand> {
                 .unwrap_or("")
                 .trim_end_matches(',');
             if next == "WRITE" {
+                read_only = Some(false);
                 idx += 2;
                 continue;
             }
+            if next == "ONLY" {
+                read_only = Some(true);
+                idx += 2;
+                continue;
+            }
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: format!("expected ONLY or WRITE after READ, found {next:?}"),
+            });
+        }
+        if tok == "NOT" {
+            let next = words
+                .get(idx + 1)
+                .copied()
+                .unwrap_or("")
+                .trim_end_matches(',');
+            if next == "DEFERRABLE" {
+                idx += 2;
+                continue;
+            }
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: format!("expected DEFERRABLE after NOT, found {next:?}"),
+            });
+        }
+        if tok == "DEFERRABLE" {
             return Err(Error::Unsupported {
-                message: "READ ONLY transactions are not supported (RizzDB executes Snapshot Isolation read-write transactions)".to_owned(),
+                message: "DEFERRABLE transactions are not supported".to_owned(),
             });
         }
         if tok == "ISOLATION" {
@@ -243,7 +271,7 @@ fn parse_begin_command(words: &[&str]) -> Result<ControlCommand> {
             message: format!("unsupported BEGIN/START TRANSACTION option {tok:?}"),
         });
     }
-    Ok(ControlCommand::Begin)
+    Ok(ControlCommand::Begin { read_only })
 }
 
 fn parse_commit_command(words: &[&str]) -> Result<ControlCommand> {
@@ -512,14 +540,18 @@ pub(super) fn execute_control(
     check_not_aborted(state, cmd.is_txn_end())?;
 
     match cmd {
-        ControlCommand::Begin => match state.sql.begin_explicit()? {
-            BeginOutcome::AlreadyInTransaction => Ok(PortalResult::NoticeAndCommand {
-                code: "25001",
-                notice: "there is already a transaction in progress",
-                tag: "BEGIN".to_owned(),
-            }),
-            BeginOutcome::Promoted | BeginOutcome::Started => Ok(PortalResult::command("BEGIN")),
-        },
+        ControlCommand::Begin { read_only } => {
+            match state.sql.begin_explicit_with_mode(*read_only)? {
+                BeginOutcome::AlreadyInTransaction => Ok(PortalResult::NoticeAndCommand {
+                    code: "25001",
+                    notice: "there is already a transaction in progress",
+                    tag: "BEGIN".to_owned(),
+                }),
+                BeginOutcome::Promoted | BeginOutcome::Started => {
+                    Ok(PortalResult::command("BEGIN"))
+                }
+            }
+        }
         ControlCommand::Commit => {
             state.portals.clear();
             let outcome = state.sql.commit_explicit()?;
@@ -576,6 +608,24 @@ pub(super) fn execute_control(
                 });
             }
             state.sql.ensure_implicit(implicit_eligible)?;
+            if param.eq_ignore_ascii_case("transaction_read_only") {
+                let ro = match value.as_deref() {
+                    None => state.sql.gucs().default_transaction_read_only(),
+                    Some(v) if v.trim().trim_matches('\'').eq_ignore_ascii_case("default") => {
+                        state.sql.gucs().default_transaction_read_only()
+                    }
+                    Some(v) => {
+                        rizzdb_query::SessionGucs::parse_bool_guc("transaction_read_only", v)?
+                    }
+                };
+                if state.sql.in_transaction() {
+                    state.sql.set_transaction_read_only(ro)?;
+                }
+                return Ok(PortalResult::Command {
+                    tag: "SET".to_owned(),
+                    param_statuses: Vec::new(),
+                });
+            }
             let action = if *local {
                 GucAction::Local
             } else {

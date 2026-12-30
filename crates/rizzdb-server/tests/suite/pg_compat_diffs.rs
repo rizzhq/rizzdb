@@ -319,12 +319,15 @@ fn pg_compat_catalogue_differences_are_pinned_over_pgwire() {
     assert_eq!(cell(&r, 0, 3), "real");
     assert_eq!(cell(&r, 0, 4), "double precision");
 
-    // DIFF-31 (keep, ADR-0058): default isolation is repeatable read (SI); other levels & READ ONLY -> 0A000.
+    // DIFF-31 (keep, ADR-0058): default isolation is repeatable read (SI); other levels -> 0A000,
+    // while BEGIN READ ONLY runs read-only and rejects writes with 25006.
     let r = c.exec_ok("SHOW transaction_isolation");
     assert_eq!(cell(&r, 0, 0), "repeatable read");
     c.exec_err("BEGIN ISOLATION LEVEL READ COMMITTED", "0A000");
     c.exec_err("BEGIN ISOLATION LEVEL SERIALIZABLE", "0A000");
-    c.exec_err("BEGIN READ ONLY", "0A000");
+    c.exec_ok("BEGIN READ ONLY");
+    c.exec_err("UPDATE d_num SET i = 0 WHERE id = 1", "25006");
+    c.exec_ok("ROLLBACK");
 
     // DIFF-32 (keep, ADR-0058): unsupported or unknown SET GUCs fail with 0A000.
     c.exec_err("SET work_mem = '64MB'", "0A000");

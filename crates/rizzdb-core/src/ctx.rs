@@ -142,6 +142,12 @@ pub trait Resources {
         &crate::TimeZone::UTC
     }
 
+    /// Whether the active transaction/session is in PostgreSQL `READ ONLY` mode (`25006` on
+    /// write or sequence mutation).
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
     /// Generates a pseudo-random `u64` for SQL functions such as `gen_random_uuid()`.
     ///
     /// Production statements wire this to `Vfs::random_u64` (`StdVfs` OS entropy or `SimVfs`
@@ -695,6 +701,10 @@ impl Resources for OnIndexCancelResources {
         self.inner
             .as_ref()
             .map_or(&crate::TimeZone::UTC, |i| i.time_zone())
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.as_ref().is_some_and(|i| i.is_read_only())
     }
 
     fn random_u64(&self) -> u64 {

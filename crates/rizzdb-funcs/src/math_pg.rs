@@ -559,7 +559,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     "transaction_isolation" | "default_transaction_isolation" => {
                         Some("repeatable read")
                     }
-                    "transaction_read_only" | "default_transaction_read_only" => Some("off"),
+                    "transaction_read_only" => Some(if rc.is_read_only() { "on" } else { "off" }),
+                    "default_transaction_read_only" => Some("off"),
                     _ => None,
                 };
                 match val {

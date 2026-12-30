@@ -587,4 +587,696 @@ impl<'e> Txn<'e> {
         }
         Ok(next_def)
     }
+
+    /// Stages `ALTER TABLE ... RENAME TO new_name` inside this transaction (`ADR-0056`).
+    pub fn rename_table(&mut self, table: TableId, new_name: &str) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        if new_name.is_empty() {
+            return Err(Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                message: "empty table name".to_owned(),
+            });
+        }
+        let old_name = {
+            let def = self.table_def_unguarded(table)?;
+            if def.name == new_name {
+                return Ok(());
+            }
+            def.name.clone()
+        };
+        let dep_views = self.dependent_views_for_table(table, None);
+        if let Some(vname) = dep_views.first() {
+            return Err(Error::DependentObjectsStillExist {
+                message: format!(
+                    "cannot rename table \"{old_name}\" because view \"{vname}\" depends on it"
+                ),
+            });
+        }
+        let collision = {
+            let store = self.catalog_view();
+            let ver = self.effective_catalog_version();
+            store.catalog.table_by_name(ver, new_name).is_ok()
+                || store.catalog.view_by_name(ver, new_name).is_some()
+                || store.catalog.sequence_by_name(ver, new_name).is_some()
+        };
+        if collision {
+            return Err(Error::TableExists {
+                name: new_name.to_owned(),
+            });
+        }
+        let owned_seqs: Vec<rizzdb_core::SequenceDef> = self
+            .live_sequences()
+            .into_iter()
+            .filter(|seq| seq.is_owned_by_table(table, &old_name))
+            .map(|seq| {
+                let mut updated = (*seq).clone();
+                if let Some((_, col_name)) = updated.owned_by.take() {
+                    updated.owned_by = Some((new_name.to_owned(), col_name));
+                }
+                updated
+            })
+            .collect();
+        let sp = self.savepoint();
+        let res = (|| -> Result<()> {
+            let _ = self.stage_alter_table(
+                table,
+                SchemaChange::RenameTable {
+                    name: new_name.to_owned(),
+                },
+            )?;
+            for seq in owned_seqs {
+                self.alter_sequence(seq)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.release_savepoint(sp);
+                Ok(())
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
+    }
+
+    /// Stages `ALTER TABLE ... ALTER COLUMN col SET DEFAULT expr` (`ADR-0056`).
+    pub fn set_column_default(
+        &mut self,
+        table: TableId,
+        column: ColumnId,
+        expr: String,
+    ) -> Result<()> {
+        let _ = self.stage_alter_table(table, SchemaChange::SetColumnDefault { column, expr })?;
+        Ok(())
+    }
+
+    /// Stages `ALTER TABLE ... ALTER COLUMN col DROP DEFAULT` (`ADR-0056`).
+    pub fn drop_column_default(&mut self, table: TableId, column: ColumnId) -> Result<()> {
+        let _ = self.stage_alter_table(table, SchemaChange::DropColumnDefault { column })?;
+        Ok(())
+    }
+
+    /// Stages `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) [NOT VALID]` (`ADR-0056`).
+    pub fn add_check_constraint(
+        &mut self,
+        table: TableId,
+        check: rizzdb_core::CheckConstraint,
+    ) -> Result<()> {
+        let _ = self.stage_alter_table(table, SchemaChange::AddCheck { check })?;
+        Ok(())
+    }
+
+    /// Stages `ALTER TABLE ... ADD [CONSTRAINT name] FOREIGN KEY (...) [NOT VALID]` (`ADR-0056`).
+    pub fn add_foreign_key_constraint(
+        &mut self,
+        table: TableId,
+        fk: rizzdb_core::ForeignKeyConstraint,
+    ) -> Result<()> {
+        let _ = self.stage_alter_table(table, SchemaChange::AddForeignKey { fk })?;
+        Ok(())
+    }
+
+    /// Stages `ALTER TABLE ... DROP CONSTRAINT name` for a `CHECK` constraint (`ADR-0056`).
+    pub fn drop_check_constraint(&mut self, table: TableId, name: &str) -> Result<()> {
+        let _ = self.stage_alter_table(
+            table,
+            SchemaChange::DropCheck {
+                name: name.to_owned(),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Stages `ALTER TABLE ... DROP CONSTRAINT name` for a `FOREIGN KEY` constraint (`ADR-0056`).
+    pub fn drop_foreign_key_constraint(&mut self, table: TableId, name: &str) -> Result<()> {
+        let _ = self.stage_alter_table(
+            table,
+            SchemaChange::DropForeignKey {
+                name: name.to_owned(),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Stages `ALTER TABLE ... RENAME CONSTRAINT old TO new` for `CHECK`/`FOREIGN KEY` (`ADR-0056`).
+    pub fn rename_constraint(
+        &mut self,
+        table: TableId,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        let _ = self.stage_alter_table(
+            table,
+            SchemaChange::RenameConstraint {
+                old_name: old_name.to_owned(),
+                new_name: new_name.to_owned(),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Stages `ALTER TABLE ... VALIDATE CONSTRAINT name` (`ADR-0056`).
+    pub fn validate_constraint(&mut self, table: TableId, name: &str) -> Result<()> {
+        let _ = self.stage_alter_table(
+            table,
+            SchemaChange::ValidateConstraint {
+                name: name.to_owned(),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Stages `CatalogChange::RenameIndex` inside this transaction (`ADR-0056`).
+    pub fn rename_index(&mut self, index: IndexId, new_name: &str) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        if new_name.is_empty() {
+            return Err(Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                message: "empty index name".to_owned(),
+            });
+        }
+        let updated_def = {
+            let store = self.catalog_view();
+            let ver = self.effective_catalog_version();
+            if store.catalog.index_dropped(ver, index) {
+                return Err(Error::UnknownIndex { index });
+            }
+            let cur = store.catalog.index_def(ver, index)?;
+            if cur.name == new_name {
+                return Ok(());
+            }
+            if store.catalog.index_by_name(ver, new_name).is_some() {
+                return Err(Error::schema_error(
+                    rizzdb_core::SchemaErrorKind::DuplicateObject,
+                    format!("index or constraint {new_name:?} already exists"),
+                ));
+            }
+            let mut next = cur.clone();
+            next.name = new_name.to_owned();
+            next
+        };
+        let record_undo = !self.state.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl()?;
+        let mark = record_undo.then(|| self.capture_ddl_mark());
+        let s = self
+            .state
+            .staged_ddl
+            .as_deref_mut()
+            .expect("staged initialized");
+        let next_ver = s.version.next();
+        s.version = next_ver;
+        s.overlay.catalog.add_index(IndexEntry {
+            commit_ts: read_ts,
+            version: next_ver,
+            def: updated_def,
+        });
+        s.ops.push(CatalogChange::RenameIndex {
+            index,
+            name: new_name.to_owned(),
+        });
+        if let Some(m) = mark {
+            self.state.undo.push(UndoEntry::Ddl(m));
+        }
+        Ok(())
+    }
+
+    /// Atomically rewrites `table` onto a fresh [`TableId`] with updated live columns, primary key,
+    /// constraints, and converted row images (`ALTER COLUMN TYPE`, `SET`/`DROP NOT NULL`,
+    /// `ADD`/`DROP PRIMARY KEY`; `ADR-0056` amendment).
+    ///
+    /// Preserves the `columns_extend` (`ADR-0020`) and `Column` storage `G2` nullability
+    /// invariants by dropping the old `TableId`, creating the replacement table with rebuilt
+    /// primary and secondary indexes, inserting `new_rows`, and remapping incoming foreign keys,
+    /// view dependencies, and owned sequences atomically inside a savepoint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rewrite_table(
+        &mut self,
+        table: TableId,
+        new_columns: Vec<ColumnDef>,
+        new_primary_key: Vec<ColumnId>,
+        new_constraints: TableConstraints,
+        new_rows: Vec<Row>,
+        slot_map: &rizzdb_core::FxMap<ColumnId, ColumnId>,
+        pk_index_name: Option<String>,
+    ) -> Result<TableId> {
+        self.writable()?;
+        self.enter()?;
+        self.prepare_for_staged_ddl()?;
+        let sp = self.savepoint();
+        match self.rewrite_table_inner(
+            table,
+            new_columns,
+            new_primary_key,
+            new_constraints,
+            new_rows,
+            slot_map,
+            pk_index_name,
+        ) {
+            Ok(new_tid) => {
+                self.release_savepoint(sp);
+                Ok(new_tid)
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_table_inner(
+        &mut self,
+        old_tid: TableId,
+        new_columns: Vec<ColumnDef>,
+        new_primary_key: Vec<ColumnId>,
+        mut new_constraints: TableConstraints,
+        new_rows: Vec<Row>,
+        slot_map: &rizzdb_core::FxMap<ColumnId, ColumnId>,
+        pk_index_name: Option<String>,
+    ) -> Result<TableId> {
+        let (
+            old_def,
+            old_idx_defs,
+            new_def,
+            new_indexes,
+            next_table_after,
+            next_index_after,
+            incoming_fks,
+        ) = {
+            let store = self.catalog_view();
+            let ver = self.effective_catalog_version();
+            let old_def = store.catalog.table_def(ver, old_tid)?.clone();
+            let mut next_tid = self.state.staged_ddl.as_deref().map_or_else(
+                || {
+                    store
+                        .catalog
+                        .tables
+                        .iter()
+                        .take_while(|e| e.version <= ver)
+                        .map(|e| e.def.id.get().saturating_add(1))
+                        .max()
+                        .unwrap_or(0)
+                },
+                |s| s.next_table_id,
+            );
+            let new_table_id = TableId::new(next_tid);
+            next_tid = next_tid
+                .checked_add(1)
+                .ok_or_else(|| Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: "table id overflow".to_owned(),
+                })?;
+            let mut next_idx = self.state.staged_ddl.as_deref().map_or_else(
+                || {
+                    store
+                        .catalog
+                        .indexes
+                        .iter()
+                        .take_while(|e| e.version <= ver)
+                        .map(|e| e.def.id.get().saturating_add(1))
+                        .max()
+                        .unwrap_or(0) as usize
+                },
+                |s| s.next_index_id as usize,
+            );
+
+            let old_idx_ids = store.catalog.live_indexes_of(ver, old_tid);
+            let old_idx_defs: Vec<IndexDef> = old_idx_ids
+                .iter()
+                .map(|&id| {
+                    store
+                        .catalog
+                        .index_def(ver, id)
+                        .expect("live index exists")
+                        .clone()
+                })
+                .collect();
+
+            // Remap self-referencing FKs on this table from old_tid -> new_table_id.
+            for fk in &mut new_constraints.foreign_keys {
+                if fk.parent_table == old_tid {
+                    fk.parent_table = new_table_id;
+                    fk.parent_columns = fk
+                        .parent_columns
+                        .iter()
+                        .map(|c| *slot_map.get(c).expect("FK parent column is live"))
+                        .collect();
+                }
+            }
+
+            // Collect incoming FKs from other tables referencing `old_tid`.
+            let mut incoming_fks: Vec<(TableId, Vec<rizzdb_core::ForeignKeyConstraint>)> =
+                Vec::new();
+            for other in store.catalog.live_tables(ver) {
+                if other.id == old_tid {
+                    continue;
+                }
+                let remapped: Vec<rizzdb_core::ForeignKeyConstraint> = other
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| fk.parent_table == old_tid)
+                    .map(|fk| {
+                        let mut c = fk.clone();
+                        c.parent_table = new_table_id;
+                        c.parent_columns = fk
+                            .parent_columns
+                            .iter()
+                            .map(|pc| *slot_map.get(pc).expect("FK parent column is live"))
+                            .collect();
+                        c
+                    })
+                    .collect();
+                if !remapped.is_empty() {
+                    incoming_fks.push((other.id, remapped));
+                }
+            }
+
+            let new_pk_index_id = if new_primary_key.is_empty() {
+                None
+            } else {
+                let id =
+                    IndexId::new(u32::try_from(next_idx).map_err(|_| Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                        message: "too many indexes".to_owned(),
+                    })?);
+                next_idx += 1;
+                Some(id)
+            };
+
+            let new_def = TableDef {
+                id: new_table_id,
+                name: old_def.name.clone(),
+                columns: new_columns,
+                primary_key: new_primary_key.clone(),
+                primary_key_index: new_pk_index_id,
+                storage: old_def.storage,
+                evolution: rizzdb_core::Evolution::default(),
+                constraints: new_constraints,
+            };
+            new_def.validate()?;
+
+            let mut new_indexes: Vec<IndexDef> = Vec::new();
+            if let Some(pk_idx_id) = new_pk_index_id {
+                let pk_name = pk_index_name.unwrap_or_else(|| {
+                    old_def
+                        .primary_key_index
+                        .and_then(|old_pk| {
+                            old_idx_defs
+                                .iter()
+                                .find(|ix| ix.id == old_pk)
+                                .map(|ix| ix.name.clone())
+                        })
+                        .unwrap_or_else(|| format!("{}_pkey", old_def.name))
+                });
+                let pk_idx = IndexDef {
+                    id: pk_idx_id,
+                    name: pk_name,
+                    table: new_table_id,
+                    kind: IndexKind::Ordered {
+                        columns: new_primary_key.clone(),
+                        desc: vec![false; new_primary_key.len()],
+                        unique: true,
+                    },
+                };
+                pk_idx.validate(&new_def)?;
+                new_indexes.push(pk_idx);
+            }
+
+            // Rebuild all non-PK live secondary indexes mapped to the new column slots.
+            for old_idx in &old_idx_defs {
+                if old_def.primary_key_index == Some(old_idx.id) {
+                    continue;
+                }
+                if store.catalog.index_failed(ver, old_idx.id).is_some() {
+                    continue;
+                }
+                let remap = |c: ColumnId| *slot_map.get(&c).expect("index column is live");
+                let new_idx_id =
+                    IndexId::new(u32::try_from(next_idx).map_err(|_| Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                        message: "too many indexes".to_owned(),
+                    })?);
+                next_idx += 1;
+                let kind = match &old_idx.kind {
+                    IndexKind::Bitmap { columns } => IndexKind::Bitmap {
+                        columns: columns
+                            .iter()
+                            .map(|bc| rizzdb_core::BitmapColumn {
+                                column: remap(bc.column),
+                                bands: bc.bands.clone(),
+                            })
+                            .collect(),
+                    },
+                    IndexKind::Ordered {
+                        columns,
+                        desc,
+                        unique,
+                    } => IndexKind::Ordered {
+                        columns: columns.iter().map(|&c| remap(c)).collect(),
+                        desc: desc.clone(),
+                        unique: *unique,
+                    },
+                    IndexKind::Fulltext { columns } => IndexKind::Fulltext {
+                        columns: columns.iter().map(|&c| remap(c)).collect(),
+                    },
+                    IndexKind::JsonBitmap { column } => IndexKind::JsonBitmap {
+                        column: remap(*column),
+                    },
+                };
+                let new_idx = IndexDef {
+                    id: new_idx_id,
+                    name: old_idx.name.clone(),
+                    table: new_table_id,
+                    kind,
+                };
+                new_idx.validate(&new_def)?;
+                new_indexes.push(new_idx);
+            }
+
+            (
+                old_def,
+                old_idx_defs,
+                new_def,
+                new_indexes,
+                next_tid,
+                u32::try_from(next_idx).map_err(|_| Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: "too many indexes".to_owned(),
+                })?,
+                incoming_fks,
+            )
+        };
+
+        // Discard any uncommitted writes / own_keys / indexes buffered for `old_tid`.
+        let table_rows: Vec<(RowId, Option<Key>)> = {
+            self.state
+                .overlay
+                .unspilled_writes()
+                .range((old_tid, RowId::new(0))..)
+                .take_while(|((wt, _), _)| *wt == old_tid)
+                .map(|((_, rid), op)| {
+                    let key = match op {
+                        WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
+                            old_def.key_of(r)
+                        }
+                        WriteOp::Delete(..) | WriteOp::Cancelled => None,
+                    };
+                    (*rid, key)
+                })
+                .collect()
+        };
+        for (rid, key) in table_rows {
+            self.remove_write_and_own_key(old_tid, rid, key.as_ref())?;
+            self.state
+                .indexes
+                .forget_with_undo(old_tid, rid, !self.state.savepoints.is_empty());
+        }
+
+        // Build ephemeral replacement table with all ordered indexes ready before staging DDL.
+        let new_table_id = new_def.id;
+        let ephemeral = Arc::new(Table::new(
+            new_table_id,
+            Arc::new(crate::table::EphemeralTable::new(
+                &new_def,
+                self.snapshot.read_ts,
+            )),
+            None,
+        ));
+        for idx_def in &new_indexes {
+            if idx_def.is_ordered() {
+                ephemeral
+                    .sink
+                    .index_added(idx_def, &new_def, self.snapshot.read_ts)?;
+                ephemeral.sink.index_backfilled(idx_def.id);
+                ephemeral.sink.set_index_complete(idx_def.id);
+            }
+        }
+
+        let record_undo = !self.state.savepoints.is_empty();
+        let read_ts = self.snapshot.read_ts;
+        self.check_staged_ddl_op_limit()?;
+        let _ = self.ensure_staged_ddl()?;
+        let mut mark = record_undo.then(|| self.capture_ddl_mark());
+        {
+            let s = self
+                .state
+                .staged_ddl
+                .as_deref_mut()
+                .expect("staged initialized");
+            let next_ver = s.version.next();
+            s.version = next_ver;
+            s.next_table_id = next_table_after;
+            s.next_index_id = next_index_after;
+
+            for old_idx in &old_idx_defs {
+                s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                    commit_ts: read_ts,
+                    version: next_ver,
+                    change: Lifecycle::DropIndex(old_idx.id),
+                });
+                s.ops.push(CatalogChange::DropIndex { index: old_idx.id });
+            }
+            s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                commit_ts: read_ts,
+                version: next_ver,
+                change: Lifecycle::DropTable(old_tid),
+            });
+            s.ops.push(CatalogChange::DropTable { table: old_tid });
+
+            s.created_tables.insert(new_table_id);
+            if let Some(m) = mark.as_mut() {
+                m.added_created_tables.push(new_table_id);
+            }
+            s.overlay.add_table(
+                CatalogEntry {
+                    commit_ts: read_ts,
+                    version: next_ver,
+                    def: Arc::new(new_def.clone()),
+                },
+                ephemeral,
+            );
+            let mut new_indexes_iter = new_indexes.into_iter();
+            if new_def.primary_key_index.is_some() {
+                let pk_idx = new_indexes_iter
+                    .next()
+                    .expect("keyed table remaps its primary key index first");
+                let pk_idx_id = pk_idx.id;
+                s.overlay.catalog.add_index(IndexEntry {
+                    commit_ts: read_ts,
+                    version: next_ver,
+                    def: pk_idx.clone(),
+                });
+                s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                    commit_ts: read_ts,
+                    version: next_ver,
+                    change: Lifecycle::IndexReady(pk_idx_id),
+                });
+                s.ops.push(CatalogChange::CreateTableWithIndexes {
+                    table: new_def,
+                    indexes: vec![pk_idx],
+                });
+            } else {
+                s.ops.push(CatalogChange::CreateTable(new_def));
+            }
+            for new_idx in new_indexes_iter {
+                let new_idx_id = new_idx.id;
+                let is_ordered = new_idx.is_ordered();
+                s.overlay.catalog.add_index(IndexEntry {
+                    commit_ts: read_ts,
+                    version: next_ver,
+                    def: new_idx.clone(),
+                });
+                s.ops.push(CatalogChange::CreateIndex(new_idx));
+                if is_ordered {
+                    s.overlay.catalog.add_lifecycle(LifecycleEntry {
+                        commit_ts: read_ts,
+                        version: next_ver,
+                        change: Lifecycle::IndexReady(new_idx_id),
+                    });
+                    s.ops.push(CatalogChange::IndexReady { index: new_idx_id });
+                }
+            }
+        }
+        if let Some(m) = mark {
+            self.state.undo.push(UndoEntry::Ddl(m));
+        }
+
+        // Remap incoming FKs on other tables from `old_tid` to `new_table_id`.
+        for (child_tid, remapped_fks) in incoming_fks {
+            let _ = self.stage_alter_table(
+                child_tid,
+                SchemaChange::DropForeignKeysReferencing {
+                    parent_table: old_tid,
+                },
+            )?;
+            for fk in remapped_fks {
+                let _ = self.stage_alter_table(child_tid, SchemaChange::AddForeignKey { fk })?;
+            }
+        }
+
+        // Remap ViewDef.deps referencing (old_tid, old_cid) -> (new_table_id, new_cid).
+        let views_to_remap: Vec<rizzdb_core::ViewDef> = self
+            .live_views()
+            .into_iter()
+            .filter_map(|v| {
+                let mut changed = false;
+                let mut updated = (*v).clone();
+                for dep in &mut updated.deps {
+                    if let rizzdb_core::ViewDep::Table {
+                        table_id,
+                        column_id,
+                    } = dep
+                        && *table_id == old_tid
+                    {
+                        *table_id = new_table_id;
+                        if let Some(cid) = column_id
+                            && let Some(&new_cid) = slot_map.get(cid)
+                        {
+                            *cid = new_cid;
+                        }
+                        changed = true;
+                    }
+                }
+                changed.then_some(updated)
+            })
+            .collect();
+        for updated_view in views_to_remap {
+            self.create_view(updated_view, true)?;
+        }
+
+        // Remap SequenceDef.owned_by_id referencing (old_tid, old_cid) -> (new_table_id, new_cid).
+        let seqs_to_remap: Vec<rizzdb_core::SequenceDef> = self
+            .live_sequences()
+            .into_iter()
+            .filter_map(|seq| {
+                if let Some((tid, old_cid)) = seq.owned_by_id
+                    && tid == old_tid
+                {
+                    let mut updated = (*seq).clone();
+                    updated.owned_by_id = slot_map
+                        .get(&old_cid)
+                        .map(|&new_cid| (new_table_id, new_cid));
+                    return Some(updated);
+                }
+                None
+            })
+            .collect();
+        for updated_seq in seqs_to_remap {
+            self.alter_sequence(updated_seq)?;
+        }
+
+        // Re-insert all converted rows into the new table (enforces PK/UNIQUE and populates indexes).
+        for row in new_rows {
+            let _ = self.insert(new_table_id, row)?;
+        }
+
+        Ok(new_table_id)
+    }
 }

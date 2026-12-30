@@ -594,6 +594,7 @@ fn txn_drop_index_enforces_foreign_key_dependency_guard() {
             parent_columns: vec![ColumnId::new(1)],
             on_delete: rizzdb_core::ForeignKeyAction::Restrict,
             on_update: rizzdb_core::ForeignKeyAction::Restrict,
+            validated: true,
         });
     engine
         .create_table_with_options(
@@ -1231,6 +1232,7 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
                 parent_columns: vec![ColumnId::new(1)],
                 on_delete: ForeignKeyAction::Restrict,
                 on_update: ForeignKeyAction::Restrict,
+                validated: true,
             }],
             ..TableConstraints::default()
         };

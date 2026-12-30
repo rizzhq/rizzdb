@@ -234,6 +234,7 @@ pub(super) fn session_statement(
             state.sql.gucs().search_path(),
         ))
         .with_time_zone(state.sql.gucs().time_zone().clone())
+        .with_read_only(state.sql.gucs().effective_transaction_read_only())
         .with_seq_state(Arc::clone(state.sql.seq_state()))
         .into_arc()
 }
@@ -384,6 +385,9 @@ pub(super) fn run_copy_from_stdin(
     statement.check_now()?;
     match spec.direction {
         crate::copy::CopyDirection::FromStdin => {
+            if statement.is_read_only() {
+                return Err(Error::ReadOnlyTransaction.into());
+            }
             crate::copy::handle_copy_from_stdin(
                 stream,
                 engine,
@@ -493,6 +497,7 @@ pub(super) fn execute_prepared_sql(
                     ))
                     .with_search_path(rizzdb_query::parse_search_path(gucs.search_path()))
                     .with_time_zone(gucs.time_zone().clone())
+                    .with_read_only(gucs.effective_transaction_read_only())
                     .with_seq_state(Arc::clone(seq_state))
                     .into_arc();
                 // Drop any guard from a prior WriteConflict attempt BEFORE entering a new

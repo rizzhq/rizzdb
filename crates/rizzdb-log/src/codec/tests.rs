@@ -1270,14 +1270,13 @@ mod unit_tests {
         constraints
             .default_exprs
             .insert(ColumnId::new(1), "CURRENT_TIMESTAMP".to_owned());
-        constraints.checks.push(CheckConstraint {
-            name: Some("ck_pos".to_owned()),
-            expr: "id > 0".to_owned(),
-        });
-        constraints.checks.push(CheckConstraint {
-            name: None,
-            expr: "val >= 0".to_owned(),
-        });
+        constraints.checks.push(CheckConstraint::new(
+            Some("ck_pos".to_owned()),
+            "id > 0".to_owned(),
+        ));
+        constraints
+            .checks
+            .push(CheckConstraint::new(None, "val >= 0".to_owned()));
         let def = TableDef {
             id: TableId::new(0),
             name: "events".to_owned(),
@@ -1330,6 +1329,7 @@ mod unit_tests {
                 parent_columns: vec![ColumnId::ZERO],
                 on_delete: rizzdb_core::ForeignKeyAction::Cascade,
                 on_update: rizzdb_core::ForeignKeyAction::SetNull,
+                validated: true,
             });
         constraints
             .foreign_keys
@@ -1340,6 +1340,7 @@ mod unit_tests {
                 parent_columns: vec![ColumnId::ZERO, ColumnId::new(1)],
                 on_delete: rizzdb_core::ForeignKeyAction::Restrict,
                 on_update: rizzdb_core::ForeignKeyAction::Restrict,
+                validated: true,
             });
         let def = TableDef {
             id: TableId::new(1),
@@ -1430,10 +1431,10 @@ mod unit_tests {
         constraints
             .default_exprs
             .insert(ColumnId::new(1), "'u'".to_owned());
-        constraints.checks.push(CheckConstraint {
-            name: Some("c_pos".to_owned()),
-            expr: "id > 0".to_owned(),
-        });
+        constraints.checks.push(CheckConstraint::new(
+            Some("c_pos".to_owned()),
+            "id > 0".to_owned(),
+        ));
         constraints
             .foreign_keys
             .push(rizzdb_core::ForeignKeyConstraint {
@@ -1443,6 +1444,7 @@ mod unit_tests {
                 parent_columns: vec![ColumnId::new(0)],
                 on_delete: rizzdb_core::ForeignKeyAction::Restrict,
                 on_update: rizzdb_core::ForeignKeyAction::Cascade,
+                validated: true,
             });
         let table = TableDef {
             id: TableId::new(2),
@@ -1752,10 +1754,8 @@ mod unit_tests {
             storage: TableStorage::Lsm,
             evolution: Default::default(),
             constraints: TableConstraints {
-                default_exprs: BTreeMap::new(),
-                checks: Vec::new(),
-                foreign_keys: Vec::new(),
                 type_bounds,
+                ..TableConstraints::default()
             },
         };
 
@@ -2167,6 +2167,126 @@ mod unit_tests {
         let filters = [(0usize, RowSlotFilter::Text(&tf), false, &Value::Null)];
         let mut evals = 0u64;
         assert!(eval_walked_row_filters(&mut r, &filters, &mut evals).is_err());
+    }
+
+    #[test]
+    fn catalog_v12_alter_table_and_unvalidated_roundtrip() {
+        let mut unval_constraints = TableConstraints::default();
+        unval_constraints.checks.push(CheckConstraint {
+            name: Some("ck_unval".to_owned()),
+            expr: "id > 0".to_owned(),
+            validated: false,
+        });
+        unval_constraints
+            .foreign_keys
+            .push(rizzdb_core::ForeignKeyConstraint {
+                name: Some("fk_unval".to_owned()),
+                columns: vec![ColumnId::new(0)],
+                parent_table: TableId::new(1),
+                parent_columns: vec![ColumnId::new(0)],
+                on_delete: rizzdb_core::ForeignKeyAction::NoAction,
+                on_update: rizzdb_core::ForeignKeyAction::Cascade,
+                validated: false,
+            });
+        let unval_table = TableDef {
+            id: TableId::new(2),
+            name: "items".to_owned(),
+            columns: vec![ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::ZERO),
+            storage: TableStorage::Lsm,
+            evolution: Default::default(),
+            constraints: unval_constraints,
+        };
+        let cases = vec![
+            CatalogChange::CreateTable(unval_table),
+            CatalogChange::AlterTable {
+                table: TableId::new(2),
+                change: SchemaChange::RenameTable {
+                    name: "items_v2".to_owned(),
+                },
+            },
+            CatalogChange::AlterTable {
+                table: TableId::new(2),
+                change: SchemaChange::SetColumnDefault {
+                    column: ColumnId::new(0),
+                    expr: "42".to_owned(),
+                },
+            },
+            CatalogChange::AlterTable {
+                table: TableId::new(2),
+                change: SchemaChange::AddCheck {
+                    check: CheckConstraint {
+                        name: Some("ck_pos".to_owned()),
+                        expr: "id > 0".to_owned(),
+                        validated: false,
+                    },
+                },
+            },
+            CatalogChange::AlterTable {
+                table: TableId::new(2),
+                change: SchemaChange::AddForeignKey {
+                    fk: rizzdb_core::ForeignKeyConstraint {
+                        name: Some("fk_p".to_owned()),
+                        columns: vec![ColumnId::ZERO],
+                        parent_table: TableId::new(1),
+                        parent_columns: vec![ColumnId::ZERO],
+                        on_delete: rizzdb_core::ForeignKeyAction::Restrict,
+                        on_update: rizzdb_core::ForeignKeyAction::NoAction,
+                        validated: false,
+                    },
+                },
+            },
+            CatalogChange::AlterTable {
+                table: TableId::new(2),
+                change: SchemaChange::DropCheck {
+                    name: "ck_pos".to_owned(),
+                },
+            },
+            CatalogChange::AlterTable {
+                table: TableId::new(2),
+                change: SchemaChange::DropForeignKey {
+                    name: "fk_p".to_owned(),
+                },
+            },
+            CatalogChange::AlterTable {
+                table: TableId::new(2),
+                change: SchemaChange::RenameConstraint {
+                    old_name: "ck_a".to_owned(),
+                    new_name: "ck_b".to_owned(),
+                },
+            },
+            CatalogChange::AlterTable {
+                table: TableId::new(2),
+                change: SchemaChange::ValidateConstraint {
+                    name: "ck_b".to_owned(),
+                },
+            },
+            CatalogChange::RenameIndex {
+                index: IndexId::new(3),
+                name: "items_code_uq".to_owned(),
+            },
+        ];
+        for (i, change) in cases.into_iter().enumerate() {
+            let rec = Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(100 + i as u64),
+                catalog_version: CatalogVersion::new(50 + i as u64),
+                change,
+            });
+            let bytes = encode_record(&rec);
+            assert_eq!(bytes[2], CATALOG_KIND_VERSION_12, "case {i}");
+            assert_eq!(decode_record(&bytes).unwrap(), rec, "case {i}");
+            let mut downgraded = bytes.clone();
+            downgraded[2] = CATALOG_KIND_VERSION_11;
+            assert!(decode_record(&downgraded).is_err(), "downgrade case {i}");
+            let mut truncated = bytes;
+            truncated.pop();
+            assert!(decode_record(&truncated).is_err(), "truncate case {i}");
+        }
     }
 
     proptest! {

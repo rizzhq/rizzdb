@@ -45,9 +45,12 @@ For wire protocol compatibility and differences from PostgreSQL, see
 
 ## DDL & Constraints
 
-- **Tables:** `CREATE TABLE [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, `ALTER TABLE ADD / DROP /
-  RENAME COLUMN`, `TRUNCATE [TABLE] ... [RESTART | CONTINUE IDENTITY]`. Tables with or without a
-  `PRIMARY KEY` (single or composite, up to 16 columns) are supported.
+- **Tables:** `CREATE TABLE [IF NOT EXISTS]`, `CREATE TABLE [IF NOT EXISTS] ... AS SELECT ... [WITH [NO] DATA]`,
+  `DROP TABLE [IF EXISTS]`, `ALTER TABLE [IF EXISTS]` (`ADD`/`DROP`/`RENAME COLUMN`, `RENAME TO`,
+  `ALTER COLUMN SET/DROP NOT NULL`, `SET/DROP DEFAULT`, `[SET DATA] TYPE ... [USING ...]`,
+  `ADD`/`DROP`/`RENAME`/`VALIDATE CONSTRAINT` including `NOT VALID`, and `ADD COLUMN ... SERIAL/IDENTITY`),
+  `TRUNCATE [TABLE] ... [RESTART | CONTINUE IDENTITY]`. Tables with or without a `PRIMARY KEY`
+  (single or composite, up to 16 columns) are supported.
 - **Constraints:** `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `FOREIGN KEY`
   (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` on `DELETE`/`UPDATE`).
 - **Schemas, views & sequences:** `CREATE` / `DROP SCHEMA [RESTRICT | CASCADE]` with
@@ -71,7 +74,9 @@ For wire protocol compatibility and differences from PostgreSQL, see
 
 ## Transactions & Locking
 
-- `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`.
+- `BEGIN [READ ONLY | READ WRITE]`, `START TRANSACTION`, `SET TRANSACTION [READ ONLY | READ WRITE]`,
+  `SET default_transaction_read_only`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`,
+  `ROLLBACK TO SAVEPOINT`.
 - Transactional DDL (including interleaved DDL and DML inside `BEGIN ... COMMIT`).
 - Row locking: `SELECT ... FOR UPDATE | FOR NO KEY UPDATE | FOR SHARE | FOR KEY SHARE [NOWAIT |
   SKIP LOCKED]`.

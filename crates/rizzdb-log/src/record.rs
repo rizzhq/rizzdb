@@ -64,6 +64,9 @@ impl Record {
                     CatalogChange::CreateSequence(s) => format!("create sequence {:?}", s.name),
                     CatalogChange::AlterSequence(s) => format!("alter sequence {:?}", s.name),
                     CatalogChange::DropSequence { name } => format!("drop sequence {name:?}"),
+                    CatalogChange::RenameIndex { index, name } => {
+                        format!("rename index {index} to {name:?}")
+                    }
                     CatalogChange::Batch(ops) => {
                         format!("catalog batch ({} op(s))", ops.len())
                     }
@@ -254,6 +257,13 @@ pub enum CatalogChange {
     /// Drop a persisted SQL sequence by canonical key (change tag 20, catalog record version 10).
     DropSequence {
         /// The canonical sequence key (matched ASCII case-insensitively).
+        name: String,
+    },
+    /// Rename an index (change tag 32, catalog record version 12; `ALTER TABLE ... RENAME CONSTRAINT`).
+    RenameIndex {
+        /// The index to rename.
+        index: rizzdb_core::IndexId,
+        /// The new index/constraint name.
         name: String,
     },
     /// An ordered, non-empty sequence of atomic catalog changes committed together in one WAL

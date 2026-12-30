@@ -780,6 +780,7 @@ impl<'e> Txn<'e> {
                 }
                 for (&old_cid, default_val) in &old_def.evolution.defaults {
                     if *default_val != Value::Null
+                        && !old_def.constraints.dropped_defaults.contains(&old_cid)
                         && let Some(&new_cid) = slot_map.get(&old_cid)
                     {
                         new_default_exprs
@@ -816,6 +817,7 @@ impl<'e> Txn<'e> {
                             parent_columns,
                             on_delete: fk.on_delete,
                             on_update: fk.on_update,
+                            validated: fk.validated,
                         }
                     })
                     .collect();
@@ -830,6 +832,7 @@ impl<'e> Txn<'e> {
                     checks: old_def.constraints.checks.clone(),
                     foreign_keys: new_foreign_keys,
                     type_bounds: new_type_bounds,
+                    dropped_defaults: std::collections::BTreeSet::new(),
                 };
                 let live_old_idxs: Vec<&IndexDef> = old_idx_defs
                     .iter()

@@ -4,6 +4,7 @@
 //! reading and rejects trailing garbage, invalid UTF-8, and counts that claim more elements
 //! than the input length allows.
 
+mod catalog;
 mod error;
 mod filter;
 mod primitives;
@@ -78,6 +79,13 @@ pub const CATALOG_KIND_VERSION_10: u8 = 10;
 /// (`ADR-0099`). Written only when a record carries v11 metadata, keeping v1–v10 records
 /// byte-identical.
 pub const CATALOG_KIND_VERSION_11: u8 = 11;
+/// Version 12 of the catalog record kind (`ADR-0056` amendment): adds change tags 24–32
+/// (`RenameTable`, `SetColumnDefault`, `AddCheck`, `AddForeignKey`, `DropCheck`,
+/// `DropForeignKey`, `RenameConstraint`, `ValidateConstraint`, `RenameIndex`) and persists
+/// `CheckConstraint::validated` / `ForeignKeyConstraint::validated` flags on `CreateTable` /
+/// `CreateTableWithIndexes`. Written only when a record carries v12 metadata, keeping v1–v11
+/// records byte-identical.
+pub const CATALOG_KIND_VERSION_12: u8 = 12;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -112,6 +120,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_9
                     | CATALOG_KIND_VERSION_10
                     | CATALOG_KIND_VERSION_11
+                    | CATALOG_KIND_VERSION_12
             ))
         || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
 }

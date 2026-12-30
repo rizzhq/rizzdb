@@ -24,8 +24,8 @@ use crate::ir::{JoinKind, SetOp};
 use crate::lexer::{Token, tokenize_spanned};
 use crate::limits::Limit;
 pub(crate) use crate::utility::{
-    AlterSequence, AlterTableOp, AutoSequenceCol, CreateIndex, CreateSequence, CreateTable,
-    CreateView, ParsedForeignKey, SequenceOptions, Utility,
+    AlterAddColumn, AlterSequence, AlterTableOp, AutoSequenceCol, CreateIndex, CreateSequence,
+    CreateTable, CreateTableAs, CreateView, ParsedForeignKey, SequenceOptions, Utility,
 };
 
 /// Parses a single SQL statement (trailing `;` optional) with the default [`Limit::Tokens`]
@@ -204,6 +204,10 @@ impl<'a> Parser<'a> {
         matches!(self.peek(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case(kw))
     }
 
+    pub(super) fn peek_next_is_kw(&self, kw: &str) -> bool {
+        matches!(self.peek_next(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case(kw))
+    }
+
     /// Whether the next token starts a join clause (`[NATURAL] [INNER|LEFT|RIGHT|FULL|CROSS] JOIN`).
     pub(super) fn peek_join_keyword(&self) -> bool {
         ["NATURAL", "INNER", "JOIN", "LEFT", "RIGHT", "FULL", "CROSS"]
@@ -376,14 +380,27 @@ impl<'a> Parser<'a> {
         } else {
             let _ = self.eat_kw("WORK") || self.eat_kw("TRANSACTION");
         }
+        let mut read_only = None;
         loop {
             let _ = self.consume_if(&Token::Comma);
             if self.eat_kw("READ") {
                 if self.eat_kw("WRITE") {
+                    read_only = Some(false);
                     continue;
                 }
+                if self.eat_kw("ONLY") {
+                    read_only = Some(true);
+                    continue;
+                }
+                return Err(self.err("expected ONLY or WRITE after READ"));
+            }
+            if self.eat_kw("NOT") {
+                self.expect_kw("DEFERRABLE")?;
+                continue;
+            }
+            if self.eat_kw("DEFERRABLE") {
                 return Err(Error::Unsupported {
-                    message: "READ ONLY transactions are not supported (RizzDB executes Snapshot Isolation read-write transactions)".to_owned(),
+                    message: "DEFERRABLE transactions are not supported".to_owned(),
                 });
             }
             if self.eat_kw("ISOLATION") {
@@ -397,7 +414,7 @@ impl<'a> Parser<'a> {
             }
             break;
         }
-        Ok(Statement::Begin)
+        Ok(Statement::Begin { read_only })
     }
 
     pub(super) fn parse_insert(&mut self) -> Result<Statement> {

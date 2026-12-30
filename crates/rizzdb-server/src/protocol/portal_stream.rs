@@ -200,6 +200,7 @@ impl StreamingPortal {
         mem_mgr: Arc<rizzdb_core::MemoryManager>,
         search_path: Vec<String>,
         time_zone: rizzdb_core::TimeZone,
+        read_only: bool,
         seq_state: Arc<Mutex<rizzdb_query::SessionSeqState>>,
         conn_cancel: &AtomicBool,
         pressure: Arc<crate::MemoryPressureController>,
@@ -246,6 +247,7 @@ impl StreamingPortal {
             .with_disconnect_check(disconnect_check)
             .with_search_path(search_path)
             .with_time_zone(time_zone)
+            .with_read_only(read_only)
             .with_seq_state(seq_state)
             .into_arc();
         let stmt_bg = Arc::clone(&worker_stmt);

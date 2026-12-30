@@ -183,7 +183,14 @@ fn parse_set_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
         let rest = strip_leading_keyword(raw, "SET")
             .and_then(|s| strip_leading_keyword(s, "TRANSACTION"))
             .unwrap_or("");
-        validate_transaction_modes(rest)?;
+        let modes = validate_transaction_modes(rest)?;
+        if let Some(ro) = modes.read_only {
+            return Ok(GucSqlCommand::Set {
+                param: "transaction_read_only".to_owned(),
+                value: Some(if ro { "on" } else { "off" }.to_owned()),
+                local: true,
+            });
+        }
         return Ok(GucSqlCommand::Set {
             param: "transaction_isolation".to_owned(),
             value: Some("repeatable read".to_owned()),
@@ -200,7 +207,14 @@ fn parse_set_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
                 kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("invalid SET SESSION CHARACTERISTICS statement: {raw}"),
             })?;
-        validate_transaction_modes(rest)?;
+        let modes = validate_transaction_modes(rest)?;
+        if let Some(ro) = modes.read_only {
+            return Ok(GucSqlCommand::Set {
+                param: "default_transaction_read_only".to_owned(),
+                value: Some(if ro { "on" } else { "off" }.to_owned()),
+                local: false,
+            });
+        }
         return Ok(GucSqlCommand::Set {
             param: "default_transaction_isolation".to_owned(),
             value: Some("repeatable read".to_owned()),
@@ -465,11 +479,19 @@ pub(crate) fn parse_pg_startup_options(raw: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Parsed transaction mode options from `SET TRANSACTION ...` /
+/// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParsedTxnModes {
+    /// `Some(true)` for `READ ONLY`, `Some(false)` for `READ WRITE`, `None` if unspecified.
+    pub read_only: Option<bool>,
+}
+
 /// Validates a comma-separated list of PostgreSQL transaction modes (from `SET TRANSACTION ...` or
 /// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`), accepting `ISOLATION LEVEL REPEATABLE READ`,
-/// `READ WRITE`, and `NOT DEFERRABLE`, and rejecting all other isolation levels or `READ ONLY`
-/// with [`Error::Unsupported`] (`0A000`).
-pub fn validate_transaction_modes(raw: &str) -> Result<()> {
+/// `READ ONLY`, `READ WRITE`, and `NOT DEFERRABLE`, and rejecting all other isolation levels or
+/// `DEFERRABLE` with [`Error::Unsupported`] (`0A000`).
+pub fn validate_transaction_modes(raw: &str) -> Result<ParsedTxnModes> {
     let trimmed = raw.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidQuery {
@@ -477,6 +499,7 @@ pub fn validate_transaction_modes(raw: &str) -> Result<()> {
             message: "expected transaction mode after TRANSACTION".to_owned(),
         });
     }
+    let mut modes = ParsedTxnModes::default();
     for part in trimmed.split(',') {
         let words: Vec<String> = part
             .split_whitespace()
@@ -484,13 +507,17 @@ pub fn validate_transaction_modes(raw: &str) -> Result<()> {
             .collect();
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         match refs.as_slice() {
-            ["ISOLATION", "LEVEL", "REPEATABLE", "READ"]
-            | ["READ", "WRITE"]
-            | ["NOT", "DEFERRABLE"] => {}
-            ["ISOLATION", "LEVEL", ..] | ["READ", "ONLY"] | ["DEFERRABLE"] => {
+            ["ISOLATION", "LEVEL", "REPEATABLE", "READ"] | ["NOT", "DEFERRABLE"] => {}
+            ["READ", "WRITE"] => {
+                modes.read_only = Some(false);
+            }
+            ["READ", "ONLY"] => {
+                modes.read_only = Some(true);
+            }
+            ["ISOLATION", "LEVEL", ..] | ["DEFERRABLE"] => {
                 return Err(Error::Unsupported {
                     message: format!(
-                        "unsupported transaction mode {part:?} (only REPEATABLE READ / READ WRITE is supported)"
+                        "unsupported transaction mode {part:?} (only REPEATABLE READ / READ ONLY / READ WRITE is supported)"
                     ),
                 });
             }
@@ -502,5 +529,5 @@ pub fn validate_transaction_modes(raw: &str) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(modes)
 }

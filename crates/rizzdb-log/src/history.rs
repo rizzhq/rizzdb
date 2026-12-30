@@ -210,14 +210,26 @@ impl CatalogHistory {
                 t.def = def.clone();
             }
         }
-        let mut indexes = self.current.indexes.clone();
-        indexes.retain(|_, (_, created)| *created <= ts);
+        let mut indexes = BTreeMap::new();
         let mut views = BTreeMap::new();
         let mut schemas = std::collections::BTreeSet::new();
         let mut sequences = BTreeMap::new();
         for rec in self.records_through(ts) {
             for op in rec.change.ops() {
                 match op {
+                    CatalogChange::CreateTableWithIndexes { indexes: idxs, .. } => {
+                        for idx in idxs {
+                            indexes.insert(idx.id, (idx.clone(), rec.commit_ts));
+                        }
+                    }
+                    CatalogChange::CreateIndex(def) => {
+                        indexes.insert(def.id, (def.clone(), rec.commit_ts));
+                    }
+                    CatalogChange::RenameIndex { index, name } => {
+                        if let Some((def, _)) = indexes.get_mut(index) {
+                            def.name.clone_from(name);
+                        }
+                    }
                     CatalogChange::CreateView(def) => {
                         views.insert(def.name.to_ascii_lowercase(), def.clone());
                     }

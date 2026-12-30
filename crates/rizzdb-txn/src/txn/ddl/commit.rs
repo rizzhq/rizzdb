@@ -631,6 +631,19 @@ impl<'e> Txn<'e> {
                             value_only: false,
                         });
                 }
+                CatalogChange::RenameIndex { index, name } => {
+                    let mut def = next_snap
+                        .catalog
+                        .index_def(cat_version, *index)
+                        .expect("validated index exists")
+                        .clone();
+                    def.name.clone_from(name);
+                    next_snap.catalog.add_index(IndexEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        def,
+                    });
+                }
                 _ => {}
             }
         }
