@@ -196,6 +196,68 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_call_expr(&mut self, name: String) -> Result<SqlExpr> {
         if let Some(base_func) = parse_agg_func_name(&name) {
             self.pos += 2; // consume func name and '('
+            if matches!(base_func, AggFunc::PercentileCont | AggFunc::PercentileDisc) {
+                if self.eat_kw("DISTINCT") {
+                    return Err(self.err(format!(
+                        "DISTINCT is not supported with ordered-set aggregate {}",
+                        base_func.name()
+                    )));
+                }
+                let frac = self.parse_expr()?;
+                let mut h = self.last_height + 1;
+                self.expect(&Token::RParen)?;
+                self.expect_kw("WITHIN")?;
+                self.expect_kw("GROUP")?;
+                self.expect(&Token::LParen)?;
+                self.expect_kw("ORDER")?;
+                self.expect_kw("BY")?;
+                let order_expr = self.parse_expr()?;
+                h = h.max(self.last_height + 1);
+                let is_desc = if self.eat_kw("DESC") {
+                    true
+                } else {
+                    let _ = self.eat_kw("ASC");
+                    false
+                };
+                let nulls_first = if self.eat_kw("NULLS") {
+                    if self.eat_kw("FIRST") {
+                        true
+                    } else if self.eat_kw("LAST") {
+                        false
+                    } else {
+                        return Err(self.err("expected FIRST or LAST after NULLS"));
+                    }
+                } else {
+                    is_desc
+                };
+                if self.consume_if(&Token::Comma) {
+                    return Err(self.err(format!(
+                        "{} WITHIN GROUP accepts exactly one ORDER BY expression",
+                        base_func.name()
+                    )));
+                }
+                self.expect(&Token::RParen)?;
+                let filter = self.parse_optional_filter(&mut h)?;
+                if self.eat_kw("OVER") {
+                    return Err(Error::Unsupported {
+                        message: format!(
+                            "ordered-set aggregate {} cannot be used with OVER",
+                            base_func.name()
+                        ),
+                    });
+                }
+                self.check_height(h)?;
+                return Ok(SqlExpr::Agg {
+                    func: base_func,
+                    arg: Some(Box::new(order_expr.clone())),
+                    delim: Some(Box::new(frac)),
+                    filter,
+                    order_by: Some(Box::new(vec![(
+                        order_expr,
+                        Order::new(is_desc, nulls_first),
+                    )])),
+                });
+            }
             let distinct = self.eat_kw("DISTINCT");
             let func = if distinct {
                 base_func.distinct()

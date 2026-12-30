@@ -115,6 +115,36 @@ pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
             .unwrap_or(DataType::Array(rizzdb_core::ArrayElemType::Text)),
         AggFunc::StringAgg | AggFunc::StringAggDistinct => DataType::Text,
         AggFunc::JsonbAgg | AggFunc::JsonbAggDistinct | AggFunc::JsonbObjectAgg => DataType::Json,
+        AggFunc::StddevSamp
+        | AggFunc::StddevSampDistinct
+        | AggFunc::StddevPop
+        | AggFunc::StddevPopDistinct
+        | AggFunc::VarSamp
+        | AggFunc::VarSampDistinct
+        | AggFunc::VarPop
+        | AggFunc::VarPopDistinct => DataType::Float64,
+        AggFunc::PercentileCont => match input {
+            Some(DataType::Interval) => DataType::Interval,
+            _ => DataType::Float64,
+        },
+        AggFunc::PercentileDisc => input.unwrap_or(DataType::Float64),
+    }
+}
+
+/// Output type of an aggregate call accounting for array-fraction ordered-set aggregates
+/// (`PERCENTILE_CONT(float8[])` / `PERCENTILE_DISC(float8[])`).
+pub(crate) fn agg_expr_output_type(
+    func: AggFunc,
+    input: Option<DataType>,
+    delim: Option<DataType>,
+) -> DataType {
+    let elem = agg_output_type(func, input);
+    if matches!(func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
+        && delim.is_some_and(DataType::is_array)
+    {
+        DataType::array_of(elem).unwrap_or(DataType::Array(rizzdb_core::ArrayElemType::Float64))
+    } else {
+        elem
     }
 }
 

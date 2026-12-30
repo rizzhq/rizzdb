@@ -652,6 +652,41 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     ),
                 ))
             }
+            AggFunc::StddevSamp
+            | AggFunc::StddevSampDistinct
+            | AggFunc::StddevPop
+            | AggFunc::StddevPopDistinct
+            | AggFunc::VarSamp
+            | AggFunc::VarSampDistinct
+            | AggFunc::VarPop
+            | AggFunc::VarPopDistinct
+                if !dt.is_numeric() =>
+            {
+                Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedFunction,
+                    format!(
+                        "function {}({}) does not exist",
+                        func.name(),
+                        dt.pg_type_name()
+                    ),
+                ))
+            }
+            AggFunc::PercentileCont if !dt.is_numeric() && dt != DataType::Interval => {
+                Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedFunction,
+                    format!(
+                        "function percentile_cont(double precision, {}) does not exist",
+                        dt.pg_type_name()
+                    ),
+                ))
+            }
+            AggFunc::PercentileDisc if !dt.is_orderable() => Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::UndefinedFunction,
+                format!(
+                    "function percentile_disc(double precision, {}) does not exist",
+                    dt.pg_type_name()
+                ),
+            )),
             AggFunc::Min | AggFunc::Max
                 if matches!(
                     dt,
@@ -686,6 +721,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let mut bd = self.bind_expr_inner(d, params)?;
                 if matches!(func, AggFunc::StringAgg | AggFunc::StringAggDistinct) {
                     param_as(&mut bd, DataType::Text, params);
+                } else if matches!(func, AggFunc::PercentileCont | AggFunc::PercentileDisc) {
+                    param_as(&mut bd, DataType::Float64, params);
                 }
                 Ok::<_, Error>(bd)
             })
@@ -707,9 +744,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
             _ => None,
         };
-        let ty = agg_output_type(
+        let ty = agg_expr_output_type(
             func,
             bound_arg.as_ref().and_then(TypedExpr::describe_data_type),
+            bound_delim.as_ref().and_then(TypedExpr::describe_data_type),
         );
         Ok(TypedExpr::Agg {
             func,

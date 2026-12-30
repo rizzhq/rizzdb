@@ -257,9 +257,10 @@ impl TypeCoercer {
                         Self::coerce_in_place::<RECURSE>(&mut o.expr);
                     }
                 }
-                *ty = agg_output_type(
+                *ty = crate::ir::agg_expr_output_type(
                     *func,
                     arg.as_deref().and_then(TypedExpr::describe_data_type),
+                    delim.as_deref().and_then(TypedExpr::describe_data_type),
                 );
             }
             TypedExpr::Window {

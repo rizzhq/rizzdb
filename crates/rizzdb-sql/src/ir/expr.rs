@@ -665,6 +665,30 @@ impl TypedExpr {
                     ExprType::Known(DataType::Text)
                 }
             }
+            "ASCII" => ExprType::Known(DataType::Int32),
+            "DECODE" => ExprType::Known(DataType::Bytes),
+            "TO_DATE" => ExprType::Known(DataType::date_type()),
+            "TO_TIMESTAMP" => ExprType::Known(DataType::Timestamptz),
+            "BIT_NOT" | "BIT_SHL" | "BIT_SHR" => match args.first().and_then(Self::data_type) {
+                Some(dt @ (DataType::Int16 | DataType::Int32 | DataType::Int64)) => {
+                    ExprType::Known(dt)
+                }
+                _ => ExprType::Known(DataType::Int32),
+            },
+            "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
+                let a = args.first().and_then(Self::data_type);
+                let b = args.get(1).and_then(Self::data_type);
+                let dt = match (a, b) {
+                    (Some(DataType::Int64), _) | (_, Some(DataType::Int64)) => DataType::Int64,
+                    (Some(DataType::Int32), _) | (_, Some(DataType::Int32)) => DataType::Int32,
+                    (Some(DataType::Int16), Some(DataType::Int16)) => DataType::Int16,
+                    (Some(DataType::Int16), None) | (None, Some(DataType::Int16)) => {
+                        DataType::Int16
+                    }
+                    _ => DataType::Int32,
+                };
+                ExprType::Known(dt)
+            }
             "LOWER"
             | "UPPER"
             | "TRIM"
@@ -678,6 +702,15 @@ impl TypedExpr {
             | "RIGHT"
             | "LPAD"
             | "RPAD"
+            | "SPLIT_PART"
+            | "INITCAP"
+            | "TRANSLATE"
+            | "CHR"
+            | "FORMAT"
+            | "MD5"
+            | "ENCODE"
+            | "TO_CHAR"
+            | "REGEXP_REPLACE"
             | "REVERSE"
             | "REPLACE"
             | "CONCAT_WS"
@@ -716,7 +749,9 @@ impl TypedExpr {
             | "PG_TYPEOF"
             | "STRING_AGG"
             | "STRING_AGG_DISTINCT" => ExprType::Known(DataType::Text),
-            "CURRENT_SCHEMAS" => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
+            "CURRENT_SCHEMAS" | "REGEXP_MATCH" | "REGEXP_MATCHES" => {
+                ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text))
+            }
             "PG_ARRAY" => {
                 if args.is_empty() {
                     ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text))

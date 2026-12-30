@@ -114,7 +114,7 @@ impl AggState {
         Self(Kind::for_plan(agg))
     }
 
-    /// Whether `agg` is a `DISTINCT` aggregate (`COUNT/SUM/AVG/ARRAY_AGG/STRING_AGG(DISTINCT ...)`).
+    /// Whether `agg` is a `DISTINCT` aggregate (`COUNT/SUM/AVG/ARRAY_AGG/STRING_AGG/STDDEV/VAR(DISTINCT ...)`).
     #[must_use]
     pub(crate) fn is_distinct_plan(agg: &rizzdb_sql::PlanAgg) -> bool {
         matches!(
@@ -124,12 +124,29 @@ impl AggState {
                     | AggFunc::SumDistinct
                     | AggFunc::AvgDistinct
                     | AggFunc::ArrayAggDistinct
-                    | AggFunc::JsonbAggDistinct,
+                    | AggFunc::JsonbAggDistinct
+                    | AggFunc::StddevSampDistinct
+                    | AggFunc::StddevPopDistinct
+                    | AggFunc::VarSampDistinct
+                    | AggFunc::VarPopDistinct,
                 _,
                 _,
                 _
             ) | rizzdb_sql::PlanAgg::StringAgg { distinct: true, .. }
         )
+    }
+
+    /// Whether `agg` is an ordered-set aggregate (`PERCENTILE_CONT`/`PERCENTILE_DISC`).
+    #[must_use]
+    pub(crate) fn is_ordered_set_plan(agg: &rizzdb_sql::PlanAgg) -> bool {
+        matches!(agg, rizzdb_sql::PlanAgg::OrderedSet { .. })
+    }
+
+    /// Sets the direct fraction argument on an ordered-set aggregate state if not already set.
+    pub(crate) fn set_ordered_set_fraction_if_unset(&mut self, frac: Value) {
+        if let Kind::OrderedSet(st) = &mut self.0 {
+            st.set_fraction_if_unset(frac);
+        }
     }
 
     /// The non-distinct equivalent of `agg`, used after external sort-deduplication has already
@@ -143,6 +160,18 @@ impl AggState {
             }
             rizzdb_sql::PlanAgg::Std(AggFunc::AvgDistinct, arg, _, _) => {
                 Self::new(AggFunc::Avg).with_input(arg.as_ref().and_then(|a| a.data_type()))
+            }
+            rizzdb_sql::PlanAgg::Std(AggFunc::StddevSampDistinct, _, _, _) => {
+                Self::new(AggFunc::StddevSamp)
+            }
+            rizzdb_sql::PlanAgg::Std(AggFunc::StddevPopDistinct, _, _, _) => {
+                Self::new(AggFunc::StddevPop)
+            }
+            rizzdb_sql::PlanAgg::Std(AggFunc::VarSampDistinct, _, _, _) => {
+                Self::new(AggFunc::VarSamp)
+            }
+            rizzdb_sql::PlanAgg::Std(AggFunc::VarPopDistinct, _, _, _) => {
+                Self::new(AggFunc::VarPop)
             }
             rizzdb_sql::PlanAgg::Std(AggFunc::ArrayAggDistinct, arg, _, order_by) => {
                 let input_ty = arg.as_ref().and_then(|a| a.data_type());
@@ -334,6 +363,8 @@ enum Kind {
     },
     JsonbAgg(crate::agg_json::JsonbAggState),
     JsonbObjectAgg(crate::agg_json::JsonbObjectAggState),
+    Stats(crate::agg_stats::StatsAggState),
+    OrderedSet(crate::agg_stats::PercentileAggState),
 }
 
 fn array_elem_from_input(dt: DataType) -> Option<rizzdb_core::ArrayElemType> {
@@ -346,6 +377,7 @@ fn array_elem_from_input(dt: DataType) -> Option<rizzdb_core::ArrayElemType> {
 impl Kind {
     /// The empty state of the standard aggregate `func`.
     fn new(func: AggFunc) -> Self {
+        use crate::agg_stats::{PercentileAggState, StatsAggState, StatsKind};
         match func {
             AggFunc::Count => Self::Count(0),
             AggFunc::CountDistinct => Self::CountDistinct(FxSet::new()),
@@ -416,6 +448,28 @@ impl Kind {
             AggFunc::JsonbObjectAgg => {
                 Self::JsonbObjectAgg(crate::agg_json::JsonbObjectAggState::new(Vec::new()))
             }
+            AggFunc::StddevSamp => Self::Stats(StatsAggState::new(StatsKind::StddevSamp, false)),
+            AggFunc::StddevSampDistinct => {
+                Self::Stats(StatsAggState::new(StatsKind::StddevSamp, true))
+            }
+            AggFunc::StddevPop => Self::Stats(StatsAggState::new(StatsKind::StddevPop, false)),
+            AggFunc::StddevPopDistinct => {
+                Self::Stats(StatsAggState::new(StatsKind::StddevPop, true))
+            }
+            AggFunc::VarSamp => Self::Stats(StatsAggState::new(StatsKind::VarSamp, false)),
+            AggFunc::VarSampDistinct => Self::Stats(StatsAggState::new(StatsKind::VarSamp, true)),
+            AggFunc::VarPop => Self::Stats(StatsAggState::new(StatsKind::VarPop, false)),
+            AggFunc::VarPopDistinct => Self::Stats(StatsAggState::new(StatsKind::VarPop, true)),
+            AggFunc::PercentileCont => Self::OrderedSet(PercentileAggState::new(
+                true,
+                rizzdb_core::ast::Order::Asc,
+                None,
+            )),
+            AggFunc::PercentileDisc => Self::OrderedSet(PercentileAggState::new(
+                false,
+                rizzdb_core::ast::Order::Asc,
+                None,
+            )),
         }
     }
 
@@ -446,6 +500,27 @@ impl Kind {
             rizzdb_sql::PlanAgg::JsonbObjectAgg { order_by, .. } => {
                 Self::JsonbObjectAgg(crate::agg_json::JsonbObjectAggState::new(
                     order_by.iter().map(|o| o.order).collect(),
+                ))
+            }
+            rizzdb_sql::PlanAgg::OrderedSet {
+                func,
+                order_expr,
+                order,
+                ..
+            } => {
+                let continuous = *func == AggFunc::PercentileCont;
+                let input_ty = order_expr.data_type();
+                let out_elem = if continuous {
+                    if input_ty == Some(DataType::Interval) {
+                        Some(DataType::Interval)
+                    } else {
+                        Some(DataType::Float64)
+                    }
+                } else {
+                    input_ty
+                };
+                Self::OrderedSet(crate::agg_stats::PercentileAggState::new(
+                    continuous, *order, out_elem,
                 ))
             }
         }
@@ -617,6 +692,12 @@ impl Kind {
             Self::StringAgg { .. } => {
                 return Err(invalid("STRING_AGG requires value and delimiter arguments"));
             }
+            Self::Stats(st) => {
+                st.push(val, mem)?;
+            }
+            Self::OrderedSet(_) => {
+                return Err(invalid("ordered-set aggregate requires fraction and value"));
+            }
             Self::JsonbObjectAgg(_) => {
                 return Err(invalid("JSONB_OBJECT_AGG requires key and value arguments"));
             }
@@ -633,6 +714,9 @@ impl Kind {
     ) -> Result<()> {
         if let Self::JsonbObjectAgg(st) = self {
             return st.push_ordered(val, delim, keys, mem);
+        }
+        if let Self::OrderedSet(st) = self {
+            return st.push(val, delim, mem);
         }
         let Self::StringAgg {
             distinct,
@@ -943,12 +1027,18 @@ impl Kind {
             }
             Self::JsonbAgg(st) => st.prepare_finish(),
             Self::JsonbObjectAgg(st) => st.prepare_finish(),
+            Self::Stats(st) => st.prepare_finish(),
+            Self::OrderedSet(st) => st.prepare_finish(),
         }
     }
 
     fn pre_finish_free_bytes(&self) -> usize {
         match self {
-            Self::Count(_) | Self::Extreme { .. } | Self::BoolAnd(_) | Self::BoolOr(_) => 0,
+            Self::Count(_)
+            | Self::Extreme { .. }
+            | Self::BoolAnd(_)
+            | Self::BoolOr(_)
+            | Self::OrderedSet(_) => 0,
             Self::CountDistinct(set) => set
                 .iter()
                 .map(|k| value_bytes(&k.0).saturating_add(16))
@@ -1000,6 +1090,7 @@ impl Kind {
             }
             Self::JsonbAgg(st) => st.pre_finish_free_bytes(),
             Self::JsonbObjectAgg(st) => st.pre_finish_free_bytes(),
+            Self::Stats(st) => st.pre_finish_free_bytes(),
         }
     }
 
@@ -1059,6 +1150,8 @@ impl Kind {
             }
             Self::JsonbAgg(st) => st.held_bytes(),
             Self::JsonbObjectAgg(st) => st.held_bytes(),
+            Self::Stats(st) => st.held_bytes(),
+            Self::OrderedSet(st) => st.held_bytes(),
         }
     }
 
@@ -1070,7 +1163,8 @@ impl Kind {
             | Self::Avg { .. }
             | Self::Extreme { .. }
             | Self::BoolAnd(_)
-            | Self::BoolOr(_) => 0,
+            | Self::BoolOr(_)
+            | Self::Stats(_) => 0,
             Self::ArrayAgg {
                 items,
                 elem_is_array,
@@ -1113,6 +1207,7 @@ impl Kind {
             }
             Self::JsonbAgg(st) => st.finish_charge_bytes(),
             Self::JsonbObjectAgg(st) => st.finish_charge_bytes(),
+            Self::OrderedSet(st) => st.finish_charge_bytes(),
         }
     }
 
@@ -1204,6 +1299,8 @@ impl Kind {
             }
             Self::JsonbAgg(st) => st.finish(mem),
             Self::JsonbObjectAgg(st) => st.finish(mem),
+            Self::Stats(st) => st.finish_value(),
+            Self::OrderedSet(st) => st.finish(mem),
         }
     }
 
@@ -1346,6 +1443,8 @@ impl Kind {
             }
             Self::JsonbAgg(st) => st.finish_cloned(mem),
             Self::JsonbObjectAgg(st) => st.finish_cloned(mem),
+            Self::Stats(st) => st.finish_value(),
+            Self::OrderedSet(st) => st.finish_cloned(mem),
         }
     }
 }

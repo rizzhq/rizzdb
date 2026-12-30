@@ -446,7 +446,9 @@ pub(super) fn try_plan_star(
 /// wide-decimal `AVG` when Stage-2 re-aggregation decomposes `AVG` into Stage-1 `SUM` + `COUNT`.
 fn agg_is_stage1_safe(agg: &PlanAgg, all_pks_covered: bool) -> bool {
     match agg {
-        PlanAgg::StringAgg { .. } | PlanAgg::JsonbObjectAgg { .. } => false,
+        PlanAgg::StringAgg { .. } | PlanAgg::JsonbObjectAgg { .. } | PlanAgg::OrderedSet { .. } => {
+            false
+        }
         PlanAgg::Std(
             AggFunc::StringAgg
             | AggFunc::StringAggDistinct
@@ -454,7 +456,17 @@ fn agg_is_stage1_safe(agg: &PlanAgg, all_pks_covered: bool) -> bool {
             | AggFunc::ArrayAggDistinct
             | AggFunc::JsonbAgg
             | AggFunc::JsonbAggDistinct
-            | AggFunc::JsonbObjectAgg,
+            | AggFunc::JsonbObjectAgg
+            | AggFunc::StddevSamp
+            | AggFunc::StddevSampDistinct
+            | AggFunc::StddevPop
+            | AggFunc::StddevPopDistinct
+            | AggFunc::VarSamp
+            | AggFunc::VarSampDistinct
+            | AggFunc::VarPop
+            | AggFunc::VarPopDistinct
+            | AggFunc::PercentileCont
+            | AggFunc::PercentileDisc,
             ..,
         ) => false,
         PlanAgg::Std(AggFunc::Sum | AggFunc::SumDistinct, Some(arg), _, _)
@@ -715,6 +727,12 @@ fn agg_refs_only_fact(agg: &PlanAgg, in_fact: &dyn Fn(usize) -> bool) -> bool {
                 && filter.as_ref().is_none_or(check)
                 && order_by.iter().all(|o| check(&o.expr))
         }
+        PlanAgg::OrderedSet {
+            fraction,
+            order_expr,
+            filter,
+            ..
+        } => check(fraction) && check(order_expr) && filter.as_ref().is_none_or(check),
     }
 }
 
@@ -780,6 +798,19 @@ fn remap_agg(agg: &PlanAgg, fact_base: usize) -> PlanAgg {
                     order: o.order,
                 })
                 .collect(),
+        },
+        PlanAgg::OrderedSet {
+            func,
+            fraction,
+            order_expr,
+            order,
+            filter,
+        } => PlanAgg::OrderedSet {
+            func: *func,
+            fraction: shift_slots(fraction.clone(), fact_base),
+            order_expr: shift_slots(order_expr.clone(), fact_base),
+            order: *order,
+            filter: filter.clone().map(|e| shift_slots(e, fact_base)),
         },
     }
 }

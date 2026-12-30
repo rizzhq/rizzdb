@@ -3,11 +3,16 @@
 use std::cmp::Ordering;
 
 mod array;
+mod bitwise;
 mod core_str;
+mod datetime_fmt;
 mod helpers;
 mod json;
 mod math_pg;
+mod num_fmt;
 mod regex;
+mod regex_ext;
+mod str_ext;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +28,7 @@ pub use self::array::{
 pub use self::helpers::format_pg_array_element;
 #[doc(hidden)]
 pub use self::helpers::parse_pg_array_metered;
+pub use self::regex_ext::pg_regexp_matches;
 
 #[inline(never)]
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {
@@ -44,7 +50,7 @@ pub(crate) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 148] = [
+pub const SCALAR_FUNCTIONS: [&str; 170] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
@@ -57,12 +63,20 @@ pub const SCALAR_FUNCTIONS: [&str; 148] = [
     "ARRAY_PREPEND",
     "ARRAY_TO_STRING",
     "ARRAY_UPPER",
+    "ASCII",
+    "BIT_AND",
+    "BIT_NOT",
+    "BIT_OR",
+    "BIT_SHL",
+    "BIT_SHR",
+    "BIT_XOR",
     "BTRIM",
     "CARDINALITY",
     "CEIL",
     "CEILING",
     "CHARACTER_LENGTH",
     "CHAR_LENGTH",
+    "CHR",
     "COL_DESCRIPTION",
     "CONCAT",
     "CONCAT_OP",
@@ -77,12 +91,16 @@ pub const SCALAR_FUNCTIONS: [&str; 148] = [
     "DATE_BIN",
     "DATE_PART",
     "DATE_TRUNC",
+    "DECODE",
+    "ENCODE",
     "EXP",
     "EXTRACT",
     "FLOOR",
+    "FORMAT",
     "FORMAT_TYPE",
     "GEN_RANDOM_UUID",
     "GREATEST",
+    "INITCAP",
     "IS_DISTINCT_FROM",
     "IS_NOT_DISTINCT_FROM",
     "JSONB_ARRAY_LENGTH",
@@ -127,10 +145,12 @@ pub const SCALAR_FUNCTIONS: [&str; 148] = [
     "LENGTH",
     "LN",
     "LOWER",
+    "LPAD",
     "LTRIM",
     "MAKE_DATE",
     "MAKE_INTERVAL",
     "MAKE_TIME",
+    "MD5",
     "MOD",
     "NOW",
     "NULLIF",
@@ -174,22 +194,30 @@ pub const SCALAR_FUNCTIONS: [&str; 148] = [
     "POW",
     "POWER",
     "QUOTE_IDENT",
+    "REGEXP_MATCH",
+    "REGEXP_REPLACE",
     "REPEAT",
     "REPLACE",
     "REVERSE",
     "RIGHT",
     "ROUND",
     "ROW_TO_JSON",
+    "RPAD",
     "RTRIM",
     "SESSION_USER",
+    "SPLIT_PART",
     "SQRT",
     "STRING_TO_ARRAY",
     "STRPOS",
     "SUBSTR",
     "SUBSTRING",
+    "TO_CHAR",
+    "TO_DATE",
     "TO_JSON",
     "TO_JSONB",
     "TO_REGTYPE",
+    "TO_TIMESTAMP",
+    "TRANSLATE",
     "TRIM",
     "UPPER",
     "VERSION",
@@ -281,6 +309,18 @@ pub const CATALOG_FUNCTIONS: [&str; 14] = [
 /// The function's SQL error, `MemoryBudgetExceeded` or the cancel reason.
 pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Value> {
     if let Some(res) = core_str::try_eval(name, args, rc) {
+        return res;
+    }
+    if let Some(res) = str_ext::try_eval(name, args, rc) {
+        return res;
+    }
+    if let Some(res) = datetime_fmt::try_eval(name, args, rc) {
+        return res;
+    }
+    if let Some(res) = regex_ext::try_eval(name, args, rc) {
+        return res;
+    }
+    if let Some(res) = bitwise::try_eval(name, args) {
         return res;
     }
     if let Some(res) = json::try_eval(name, args, rc) {

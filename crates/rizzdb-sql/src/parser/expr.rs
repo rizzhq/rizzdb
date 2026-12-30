@@ -677,13 +677,31 @@ impl<'a> Parser<'a> {
         })
     }
 
+    pub(super) fn parse_concat_operand(&mut self) -> Result<SqlExpr> {
+        if self.consume_if(&Token::Tilde) {
+            let inner = self.with_depth(Self::parse_concat_operand)?;
+            self.check_height(self.last_height + 1)?;
+            return Ok(SqlExpr::Func {
+                name: "BIT_NOT".to_owned(),
+                args: vec![inner],
+                arg0_str_span: None,
+            });
+        }
+        self.parse_additive()
+    }
+
     pub(super) fn parse_concat(&mut self) -> Result<SqlExpr> {
-        let mut lhs = self.parse_additive()?;
+        let mut lhs = self.parse_concat_operand()?;
         let mut lhs_h = self.last_height;
         let mut chain = 0usize;
         loop {
             let fn_name = match self.peek() {
                 Some(Token::Concat) => "CONCAT_OP",
+                Some(Token::Amp) => "BIT_AND",
+                Some(Token::Pipe) => "BIT_OR",
+                Some(Token::Hash) => "BIT_XOR",
+                Some(Token::Shl) => "BIT_SHL",
+                Some(Token::Shr) => "BIT_SHR",
                 Some(Token::HashArrow) => "JSONB_PATH_EXTRACT",
                 Some(Token::HashArrowText) => "JSONB_PATH_EXTRACT_TEXT",
                 Some(Token::HashMinus) => "JSONB_DELETE_PATH",
@@ -697,7 +715,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             chain += 1;
             self.enter_chain_step(chain)?;
-            let rhs = self.parse_additive()?;
+            let rhs = self.parse_concat_operand()?;
             lhs_h = lhs_h.max(self.last_height) + 1;
             self.check_height(lhs_h)?;
             lhs = SqlExpr::Func {

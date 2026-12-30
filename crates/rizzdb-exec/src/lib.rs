@@ -9,6 +9,7 @@
 mod access;
 pub mod agg;
 mod agg_json;
+mod agg_stats;
 mod aggregate;
 #[doc(hidden)]
 pub mod aggregator;

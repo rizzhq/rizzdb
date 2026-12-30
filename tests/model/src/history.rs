@@ -2023,6 +2023,16 @@ fn agg_name(agg: &Agg) -> &'static str {
         AggFunc::JsonbAgg => "jsonb_agg",
         AggFunc::JsonbAggDistinct => "jsonb_agg(distinct",
         AggFunc::JsonbObjectAgg => "jsonb_object_agg",
+        AggFunc::StddevSamp => "stddev_samp",
+        AggFunc::StddevSampDistinct => "stddev_samp(distinct",
+        AggFunc::StddevPop => "stddev_pop",
+        AggFunc::StddevPopDistinct => "stddev_pop(distinct",
+        AggFunc::VarSamp => "var_samp",
+        AggFunc::VarSampDistinct => "var_samp(distinct",
+        AggFunc::VarPop => "var_pop",
+        AggFunc::VarPopDistinct => "var_pop(distinct",
+        AggFunc::PercentileCont => "percentile_cont",
+        AggFunc::PercentileDisc => "percentile_disc",
     }
 }
 

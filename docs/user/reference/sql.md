@@ -29,12 +29,16 @@ For wire protocol compatibility and differences from PostgreSQL, see
 - **Comparison & logic:** `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `BETWEEN`,
   `IN`, `LIKE` / `ILIKE` (with `ESCAPE`), POSIX regex (`~`, `!~`, `~*`, `!~*`), `CASE`,
   `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`.
-- **String:** `||`, `TRIM`, `SUBSTRING(... FROM ... FOR ...)`, `CHARACTER_LENGTH`, `OCTET_LENGTH`,
-  `STRPOS`, `LEFT`, `RIGHT`, `REVERSE`, `REPLACE`, `REPEAT`, `CONCAT`, `CONCAT_WS`, `LOWER`,
-  `UPPER`.
-- **Math:** `+`, `-`, `*`, `/`, `%`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `SQRT`, `POWER`, `EXP`, `LN`.
+- **String, regex & encoding:** `||`, `TRIM`, `SUBSTRING(... FROM ... FOR ...)`, `CHARACTER_LENGTH`,
+  `OCTET_LENGTH`, `STRPOS`, `LEFT`, `RIGHT`, `REVERSE`, `REPLACE`, `REPEAT`, `CONCAT`, `CONCAT_WS`,
+  `LOWER`, `UPPER`, `SPLIT_PART`, `LPAD`, `RPAD`, `INITCAP`, `TRANSLATE`, `ASCII`, `CHR`, `FORMAT`,
+  `MD5`, `ENCODE` / `DECODE` (`hex`, `base64`, `base64url`, `escape`), `REGEXP_REPLACE`,
+  `REGEXP_MATCH`, and set-returning `REGEXP_MATCHES`.
+- **Math & bitwise:** `+`, `-`, `*`, `/`, `%`, bitwise `&`, `|`, `#`, `~`, `<<`, `>>` on
+  `SMALLINT`/`INTEGER`/`BIGINT`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `SQRT`, `POWER`, `EXP`, `LN`,
+  and `TO_CHAR` numeric templates.
 - **Date & time:** `NOW()`, `CURRENT_DATE`, `EXTRACT(...)`, `DATE_TRUNC(...)`, `AT TIME ZONE`,
-  `SET TIME ZONE` / `SHOW TIME ZONE`.
+  `SET TIME ZONE` / `SHOW TIME ZONE`, `TO_CHAR`, `TO_DATE`, `TO_TIMESTAMP`.
 - **JSON / JSONB:** `->`, `->>`, `#>`, `#>>` (including negative array indexes), `@>`, `<@`,
   `?`, `?|`, `?&`, `||`, `-`, `#-`, `json_extract`, `jsonb_extract_path` / `jsonb_extract_path_text`,
   `jsonb_typeof`, `jsonb_array_length`, `jsonb_set`, `jsonb_strip_nulls`, `jsonb_build_object` /
@@ -42,11 +46,14 @@ For wire protocol compatibility and differences from PostgreSQL, see
   (with `ORDER BY` and `FILTER`), `jsonb_array_elements` / `jsonb_array_elements_text`,
   `jsonb_object_keys`, `jsonb_each` / `jsonb_each_text` (and `json_*` aliases), plus dot-path
   expressions (`col.key`).
-- **Arrays & set-returning functions:** `array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)`,
-  `@>`, `<@`, `array_length`, `array_ndims`, `array_lower`, `array_upper`, `cardinality`,
-  `array_position`, `array_append`/`array_prepend`/`array_cat`, `array_to_string`,
-  `string_to_array`, standalone `unnest(...)`, `generate_subscripts(...)`, and
-  `generate_series(...)` (including `WITH ORDINALITY`).
+- **Aggregates, arrays & set-returning functions:** `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_AND`,
+  `BOOL_OR`, `STDDEV` / `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE` / `VAR_SAMP`, `VAR_POP`,
+  `PERCENTILE_CONT` / `PERCENTILE_DISC` (`WITHIN GROUP (ORDER BY ...)` with scalar or array
+  fractions), `array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)`, `@>`, `<@`,
+  `array_length`, `array_ndims`, `array_lower`, `array_upper`, `cardinality`, `array_position`,
+  `array_append`/`array_prepend`/`array_cat`, `array_to_string`, `string_to_array`, standalone
+  `unnest(...)`, `generate_subscripts(...)`, `generate_series(...)`, and `regexp_matches(...)`
+  (including `WITH ORDINALITY`).
 - **Introspection:** `pg_typeof`, `current_schema`, `current_schemas`, `to_regclass`, `to_regtype`,
   `pg_table_is_visible`, `pg_get_serial_sequence`, plus `pg_catalog` and `information_schema`.
 

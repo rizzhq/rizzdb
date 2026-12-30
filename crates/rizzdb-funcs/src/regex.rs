@@ -43,19 +43,29 @@ pub(crate) fn pg_regex_match(
     compiled.is_match(rc, text)
 }
 
+pub(super) const MAX_CAPTURE_GROUPS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RegexOpts {
+    pub(super) case_insensitive: bool,
+    pub(super) dot_no_newline: bool,
+    pub(super) line_anchors: bool,
+    pub(super) expanded: bool,
+}
+
 #[derive(Clone, Debug)]
-struct CharClass {
-    negated: bool,
-    ranges: Vec<(char, char)>,
+pub(super) struct CharClass {
+    pub(super) negated: bool,
+    pub(super) ranges: Vec<(char, char)>,
 }
 
 impl CharClass {
-    fn matches(&self, ch: char) -> bool {
+    pub(super) fn matches(&self, ch: char) -> bool {
         let hit = self.ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
         hit != self.negated
     }
 
-    fn matches_case_insensitive(&self, ch: char) -> bool {
+    pub(super) fn matches_case_insensitive(&self, ch: char) -> bool {
         let hit = if ch.is_ascii() {
             let lc = ch.to_ascii_lowercase();
             let uc = ch.to_ascii_uppercase();
@@ -85,22 +95,26 @@ impl CharClass {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Inst {
+pub(super) enum Inst {
     Char(char),
     Any,
     Class(u32),
     StartAnchor,
     EndAnchor,
+    Save(u16),
     Split(u32, u32),
     Jump(u32),
     Match,
 }
 
 #[derive(Debug)]
-struct CompiledRegex {
-    insts: Vec<Inst>,
-    classes: Vec<CharClass>,
-    case_insensitive: bool,
+pub(super) struct CompiledRegex {
+    pub(super) insts: Vec<Inst>,
+    pub(super) classes: Vec<CharClass>,
+    pub(super) case_insensitive: bool,
+    pub(super) dot_no_newline: bool,
+    pub(super) line_anchors: bool,
+    pub(super) num_captures: u16,
     anchored_start: bool,
     /// Optional required ASCII literal prefix at the start of any match (case-sensitive only).
     literal_prefix: Option<String>,
@@ -191,6 +205,7 @@ impl CompiledRegex {
                     }
                     Inst::StartAnchor
                     | Inst::EndAnchor
+                    | Inst::Save(_)
                     | Inst::Split(_, _)
                     | Inst::Jump(_)
                     | Inst::Match => false,
@@ -235,6 +250,7 @@ impl CompiledRegex {
             match self.insts[idx] {
                 Inst::Match => return true,
                 Inst::Jump(target) => scratch.eps_stack.push(target),
+                Inst::Save(_) => scratch.eps_stack.push(pc + 1),
                 Inst::Split(a, b) => {
                     scratch.eps_stack.push(b);
                     scratch.eps_stack.push(a);
@@ -371,10 +387,15 @@ enum AstNode {
     Class(u32),
     Seq(Vec<u32>),
     Alt(Vec<u32>),
+    Capture {
+        group: u16,
+        inner: u32,
+    },
     Repeat {
         inner: u32,
         min: usize,
         max: Option<usize>,
+        lazy: bool,
     },
 }
 
@@ -383,14 +404,17 @@ struct GroupFrame {
     seq: Vec<u32>,
     /// Whether the most recently pushed item in `seq` can take a quantifier.
     last_quantifiable: bool,
+    /// Optional 1-based capture group index (`None` for root or `(?:...)`).
+    capture_group: Option<u16>,
 }
 
 impl GroupFrame {
-    fn new() -> Self {
+    fn new(capture_group: Option<u16>) -> Self {
         Self {
             branches: Vec::new(),
             seq: Vec::new(),
             last_quantifiable: false,
+            capture_group,
         }
     }
 }
@@ -399,6 +423,9 @@ struct Parser<'a> {
     pat: &'a [char],
     pos: usize,
     case_insensitive: bool,
+    expanded: bool,
+    capture: bool,
+    next_capture: u16,
     nodes: Vec<AstNode>,
     classes: Vec<CharClass>,
 }
@@ -425,11 +452,49 @@ impl<'a> Parser<'a> {
         matches!(self.nodes[id as usize], AstNode::Empty)
     }
 
-    fn push_repeat(&mut self, inner: u32, min: usize, max: Option<usize>) -> Result<u32> {
+    /// Returns `true` when `id` can only ever match the empty string without consuming characters
+    /// (e.g. `()`, `(())`, `()()`), so repeating it more than once adds no matchable states.
+    fn is_zero_width_only(&self, id: u32) -> bool {
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            match &self.nodes[cur as usize] {
+                AstNode::Empty => {}
+                AstNode::Capture { inner, .. } => stack.push(*inner),
+                AstNode::Seq(items) | AstNode::Alt(items) => stack.extend(items.iter().copied()),
+                AstNode::Repeat { inner, .. } => stack.push(*inner),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn push_repeat(
+        &mut self,
+        inner: u32,
+        min: usize,
+        max: Option<usize>,
+        lazy: bool,
+    ) -> Result<u32> {
         if self.is_empty(inner) || (min == 0 && max == Some(0)) {
             return self.push_node(AstNode::Empty);
         }
-        self.push_node(AstNode::Repeat { inner, min, max })
+        if self.is_zero_width_only(inner) {
+            if min >= 1 {
+                return Ok(inner);
+            }
+            return self.push_node(AstNode::Repeat {
+                inner,
+                min: 0,
+                max: Some(1),
+                lazy,
+            });
+        }
+        self.push_node(AstNode::Repeat {
+            inner,
+            min,
+            max,
+            lazy,
+        })
     }
 
     fn fold_seq(&mut self, mut seq: Vec<u32>) -> Result<u32> {
@@ -444,22 +509,40 @@ impl<'a> Parser<'a> {
     fn fold_frame(&mut self, mut frame: GroupFrame) -> Result<u32> {
         let last = self.fold_seq(frame.seq)?;
         frame.branches.push(last);
-        if frame.branches.len() == 1 {
-            Ok(frame.branches.pop().expect("len 1"))
+        let body = if frame.branches.len() == 1 {
+            frame.branches.pop().expect("len 1")
         } else if frame.branches.iter().all(|&id| self.is_empty(id)) {
-            self.push_node(AstNode::Empty)
+            self.push_node(AstNode::Empty)?
         } else {
-            self.push_node(AstNode::Alt(frame.branches))
+            self.push_node(AstNode::Alt(frame.branches))?
+        };
+        if let Some(group) = frame.capture_group {
+            self.push_node(AstNode::Capture { group, inner: body })
+        } else {
+            Ok(body)
         }
     }
 
     fn parse(&mut self, rc: &dyn Resources) -> Result<u32> {
-        let mut stack = vec![GroupFrame::new()];
+        let mut stack = vec![GroupFrame::new(None)];
         while self.pos < self.pat.len() {
             if self.pos & 0xff == 0 {
                 rc.check_cancel()?;
             }
             let c = self.pat[self.pos];
+            if self.expanded {
+                if c.is_whitespace() {
+                    self.pos += 1;
+                    continue;
+                }
+                if c == '#' {
+                    self.pos += 1;
+                    while self.pos < self.pat.len() && self.pat[self.pos] != '\n' {
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+            }
             match c {
                 '|' => {
                     self.pos += 1;
@@ -481,13 +564,24 @@ impl<'a> Parser<'a> {
                         )));
                     }
                     // Accept non-capturing group prefix `(?:...)`.
-                    if self.pos + 1 < self.pat.len()
+                    let capture_group = if self.pos + 1 < self.pat.len()
                         && self.pat[self.pos] == '?'
                         && self.pat[self.pos + 1] == ':'
                     {
                         self.pos += 2;
-                    }
-                    stack.push(GroupFrame::new());
+                        None
+                    } else if !self.capture {
+                        None
+                    } else {
+                        if usize::from(self.next_capture) >= MAX_CAPTURE_GROUPS {
+                            return Err(regex_err(format!(
+                                "regular expression exceeds maximum capture groups ({MAX_CAPTURE_GROUPS})"
+                            )));
+                        }
+                        self.next_capture += 1;
+                        Some(self.next_capture)
+                    };
+                    stack.push(GroupFrame::new(capture_group));
                 }
                 ')' => {
                     self.pos += 1;
@@ -509,16 +603,19 @@ impl<'a> Parser<'a> {
                     frame.last_quantifiable = false;
                     self.pos += 1;
                     // Consume optional non-greedy modifier (`*?`, `+?`, `??`).
-                    if self.pos < self.pat.len() && self.pat[self.pos] == '?' {
+                    let lazy = if self.pos < self.pat.len() && self.pat[self.pos] == '?' {
                         self.pos += 1;
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     let (min, max) = match c {
                         '*' => (0, None),
                         '+' => (1, None),
                         '?' => (0, Some(1)),
                         _ => unreachable!(),
                     };
-                    let rep = self.push_repeat(inner, min, max)?;
+                    let rep = self.push_repeat(inner, min, max, lazy)?;
                     stack
                         .last_mut()
                         .expect("non-empty frame stack")
@@ -534,10 +631,13 @@ impl<'a> Parser<'a> {
                         let inner = frame.seq.pop().expect("quantifiable implies non-empty seq");
                         frame.last_quantifiable = false;
                         self.pos = next_pos;
-                        if self.pos < self.pat.len() && self.pat[self.pos] == '?' {
+                        let lazy = if self.pos < self.pat.len() && self.pat[self.pos] == '?' {
                             self.pos += 1;
-                        }
-                        let rep = self.push_repeat(inner, min, max)?;
+                            true
+                        } else {
+                            false
+                        };
+                        let rep = self.push_repeat(inner, min, max, lazy)?;
                         stack
                             .last_mut()
                             .expect("non-empty frame stack")
@@ -835,12 +935,20 @@ impl<'a> Parser<'a> {
 /// Explicit-stack compiler from Arena AST (`nodes`) to Thompson NFA bytecode (`Vec<Inst>`).
 enum CompileTask {
     Emit(u32),
+    /// Emit `Inst::Save(slot)`.
+    EmitSave(u16),
     /// Patch `insts[slot]` from `Split(a, 0)` to `Split(a, current_pc)`.
     PatchSplitSecond(u32),
+    /// Patch `insts[slot]` from `Split(0, b)` to `Split(current_pc, b)` (lazy quantifier).
+    PatchSplitFirst(u32),
     /// Emit `Jump(loop_split_pc)` at end of `*` body.
     EmitJump(u32),
-    /// Emit `Split(body_pc, current_pc + 1)` at end of `+` body.
-    EmitSplitBack(u32),
+    /// Emit `Split(body_pc, current_pc + 1)` (greedy) or `Split(current_pc + 1, body_pc)` (lazy)
+    /// at end of `+` body.
+    EmitSplitBack {
+        target: u32,
+        lazy: bool,
+    },
     /// Emit `Jump(end_placeholder)` and push its slot onto `alt_ends` top vec.
     RecordAltEnd,
     /// Finish an `Alt` by popping `alt_ends` and patching every branch end `Jump` to `current_pc`.
@@ -858,6 +966,31 @@ fn compile_regex(
     pattern: &str,
     case_insensitive: bool,
 ) -> Result<CompiledRegex> {
+    compile_regex_inner(
+        rc,
+        pattern,
+        RegexOpts {
+            case_insensitive,
+            ..RegexOpts::default()
+        },
+        false,
+    )
+}
+
+pub(super) fn compile_regex_with_opts(
+    rc: &dyn Resources,
+    pattern: &str,
+    opts: RegexOpts,
+) -> Result<CompiledRegex> {
+    compile_regex_inner(rc, pattern, opts, true)
+}
+
+fn compile_regex_inner(
+    rc: &dyn Resources,
+    pattern: &str,
+    opts: RegexOpts,
+    capture: bool,
+) -> Result<CompiledRegex> {
     if pattern.len() > MAX_REGEX_PATTERN_BYTES {
         return Err(regex_err(format!(
             "regular expression exceeds maximum length ({MAX_REGEX_PATTERN_BYTES} bytes)"
@@ -867,17 +1000,29 @@ fn compile_regex(
     let mut parser = Parser {
         pat: &pat_chars,
         pos: 0,
-        case_insensitive,
+        case_insensitive: opts.case_insensitive,
+        expanded: opts.expanded,
+        capture,
+        next_capture: 0,
         nodes: Vec::new(),
         classes: Vec::new(),
     };
     let root = parser.parse(rc)?;
 
     // Extract start-anchoring and optional literal prefix before compiling.
-    let (anchored_start, literal_prefix) = extract_prefix(&parser.nodes, root, case_insensitive);
+    let (anchored_start, literal_prefix) =
+        extract_prefix(&parser.nodes, root, opts.case_insensitive);
 
     let mut insts: Vec<Inst> = Vec::new();
-    let mut tasks: Vec<CompileTask> = vec![CompileTask::Emit(root)];
+    let mut tasks: Vec<CompileTask> = if capture {
+        vec![
+            CompileTask::EmitSave(1),
+            CompileTask::Emit(root),
+            CompileTask::EmitSave(0),
+        ]
+    } else {
+        vec![CompileTask::Emit(root)]
+    };
     let mut alt_ends: Vec<Vec<u32>> = Vec::new();
     let mut alt_splits: Vec<u32> = Vec::new();
 
@@ -906,6 +1051,9 @@ fn compile_regex(
             rc.check_cancel()?;
         }
         match task {
+            CompileTask::EmitSave(slot) => {
+                emit(&mut insts, Inst::Save(slot))?;
+            }
             CompileTask::Emit(node_id) => match &parser.nodes[node_id as usize] {
                 AstNode::Empty => {}
                 AstNode::StartAnchor => {
@@ -922,6 +1070,13 @@ fn compile_regex(
                 }
                 AstNode::Class(cid) => {
                     emit(&mut insts, Inst::Class(*cid))?;
+                }
+                AstNode::Capture { group, inner } => {
+                    let g = *group;
+                    let inner = *inner;
+                    tasks.push(CompileTask::EmitSave(g * 2 + 1));
+                    tasks.push(CompileTask::Emit(inner));
+                    tasks.push(CompileTask::EmitSave(g * 2));
                 }
                 AstNode::Seq(items) => {
                     for &item in items.iter().rev() {
@@ -943,44 +1098,60 @@ fn compile_regex(
                         }
                     }
                 }
-                AstNode::Repeat { inner, min, max } => {
+                AstNode::Repeat {
+                    inner,
+                    min,
+                    max,
+                    lazy,
+                } => {
                     let inner = *inner;
                     let min = *min;
                     let max = *max;
+                    let lazy = *lazy;
                     if matches!(parser.nodes[inner as usize], AstNode::Empty) {
                         continue;
                     }
                     match (min, max) {
                         (0, Some(0)) => {}
                         (0, Some(1)) => {
-                            // `e?` => Split(e, after); e; after:
                             let split_pc = emit(&mut insts, Inst::Split(0, 0))?;
                             let body_pc = insts.len() as u32;
-                            insts[split_pc as usize] = Inst::Split(body_pc, 0);
-                            tasks.push(CompileTask::PatchSplitSecond(split_pc));
+                            if lazy {
+                                insts[split_pc as usize] = Inst::Split(0, body_pc);
+                                tasks.push(CompileTask::PatchSplitFirst(split_pc));
+                            } else {
+                                insts[split_pc as usize] = Inst::Split(body_pc, 0);
+                                tasks.push(CompileTask::PatchSplitSecond(split_pc));
+                            }
                             tasks.push(CompileTask::Emit(inner));
                         }
                         (0, None) => {
-                            // `e*` => loop: Split(body, after); body; Jump(loop); after:
                             let split_pc = emit(&mut insts, Inst::Split(0, 0))?;
                             let body_pc = insts.len() as u32;
-                            insts[split_pc as usize] = Inst::Split(body_pc, 0);
-                            tasks.push(CompileTask::PatchSplitSecond(split_pc));
+                            if lazy {
+                                insts[split_pc as usize] = Inst::Split(0, body_pc);
+                                tasks.push(CompileTask::PatchSplitFirst(split_pc));
+                            } else {
+                                insts[split_pc as usize] = Inst::Split(body_pc, 0);
+                                tasks.push(CompileTask::PatchSplitSecond(split_pc));
+                            }
                             tasks.push(CompileTask::EmitJump(split_pc));
                             tasks.push(CompileTask::Emit(inner));
                         }
                         (1, None) => {
-                            // `e+` => body: e; Split(body, after); after:
                             let body_pc = insts.len() as u32;
-                            tasks.push(CompileTask::EmitSplitBack(body_pc));
+                            tasks.push(CompileTask::EmitSplitBack {
+                                target: body_pc,
+                                lazy,
+                            });
                             tasks.push(CompileTask::Emit(inner));
                         }
                         (m, None) => {
-                            // `e{m,}` => e * (m - 1) followed by `e+`
                             let plus_node = parser.push_node(AstNode::Repeat {
                                 inner,
                                 min: 1,
                                 max: None,
+                                lazy,
                             })?;
                             tasks.push(CompileTask::Emit(plus_node));
                             for _ in 0..(m - 1) {
@@ -988,13 +1159,13 @@ fn compile_regex(
                             }
                         }
                         (m, Some(n)) => {
-                            // `e{m,n}` => `e` repeated `m` times, then `e?` repeated `n - m` times.
                             let opt_count = n - m;
                             if opt_count > 0 {
                                 let opt_node = parser.push_node(AstNode::Repeat {
                                     inner,
                                     min: 0,
                                     max: Some(1),
+                                    lazy,
                                 })?;
                                 for _ in 0..opt_count {
                                     tasks.push(CompileTask::Emit(opt_node));
@@ -1013,12 +1184,22 @@ fn compile_regex(
                     insts[slot as usize] = Inst::Split(a, target);
                 }
             }
+            CompileTask::PatchSplitFirst(slot) => {
+                let target = insts.len() as u32;
+                if let Inst::Split(_, b) = insts[slot as usize] {
+                    insts[slot as usize] = Inst::Split(target, b);
+                }
+            }
             CompileTask::EmitJump(target) => {
                 emit(&mut insts, Inst::Jump(target))?;
             }
-            CompileTask::EmitSplitBack(target) => {
+            CompileTask::EmitSplitBack { target, lazy } => {
                 let next_pc = (insts.len() + 1) as u32;
-                emit(&mut insts, Inst::Split(target, next_pc))?;
+                if lazy {
+                    emit(&mut insts, Inst::Split(next_pc, target))?;
+                } else {
+                    emit(&mut insts, Inst::Split(target, next_pc))?;
+                }
             }
             CompileTask::StartAltBranch { has_more } => {
                 if has_more {
@@ -1053,7 +1234,10 @@ fn compile_regex(
     Ok(CompiledRegex {
         insts,
         classes: parser.classes,
-        case_insensitive,
+        case_insensitive: opts.case_insensitive,
+        dot_no_newline: opts.dot_no_newline,
+        line_anchors: opts.line_anchors,
+        num_captures: parser.next_capture,
         anchored_start,
         literal_prefix,
     })

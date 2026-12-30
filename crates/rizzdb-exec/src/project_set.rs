@@ -105,6 +105,7 @@ fn extract_srfs(
             "GENERATE_SUBSCRIPTS" => DataType::Int32,
             "GENERATE_SERIES" => DataType::Int64,
             "JSONB_ARRAY_ELEMENTS" | "JSON_ARRAY_ELEMENTS" => DataType::Json,
+            "REGEXP_MATCHES" => DataType::Array(rizzdb_core::ArrayElemType::Text),
             _ => DataType::Text,
         });
         let call = SrfCall {
@@ -326,183 +327,23 @@ fn eval_srf_call(
     }
     match call.name.as_str() {
         "UNNEST" => {
-            if vals.len() != 1 {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: "UNNEST requires 1 argument".into(),
-                });
-            }
             let elem_dt = call
                 .args
                 .first()
                 .and_then(|a| a.describe_data_type())
                 .and_then(DataType::array_elem)
                 .unwrap_or(call.out_type);
-            let metered = env.rc.metered();
-            let items = match &vals[0] {
-                Value::Array(a) => {
-                    let card = a.cardinality();
-                    let est = a.byte_len().saturating_add(card.saturating_mul(24));
-                    if metered {
-                        held.grow(est)?;
-                    }
-                    let mut out = Vec::with_capacity(card.min(1 << 16));
-                    for (idx, v) in a.iter().enumerate() {
-                        if (idx & 0x3ff) == 0 {
-                            env.rc.check_cancel()?;
-                        }
-                        out.push(v);
-                    }
-                    if metered {
-                        let actual: usize = out.iter().map(|v| value_bytes(v) + 16).sum();
-                        if actual > est {
-                            held.grow(actual - est)?;
-                        }
-                    }
-                    out
-                }
-                Value::Text(raw) => {
-                    env.rc.check_cancel()?;
-                    let pre = raw.len().saturating_mul(2).saturating_add(64);
-                    if metered {
-                        held.grow(pre)?;
-                    }
-                    let out = rizzdb_core::array::parse_pg_array_values(raw, elem_dt)?;
-                    if metered {
-                        let actual: usize = out.iter().map(|v| value_bytes(v) + 16).sum();
-                        if actual > pre {
-                            held.grow(actual - pre)?;
-                        }
-                    }
-                    out
-                }
-                _ => return Ok(Vec::new()),
-            };
-            Ok(items)
+            crate::subquery::eval_unnest_values(&vals, elem_dt, env.rc, held)
         }
         "JSONB_ARRAY_ELEMENTS"
         | "JSON_ARRAY_ELEMENTS"
         | "JSONB_ARRAY_ELEMENTS_TEXT"
         | "JSON_ARRAY_ELEMENTS_TEXT"
         | "JSONB_OBJECT_KEYS"
-        | "JSON_OBJECT_KEYS" => {
-            if vals.len() != 1 {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: format!("{} requires 1 argument", call.name),
-                });
-            }
-            let Value::Json(j) = &vals[0] else {
-                return match &vals[0] {
-                    Value::Null => Ok(Vec::new()),
-                    other => Err(Error::query_error(
-                        rizzdb_core::QueryErrorKind::DatatypeMismatch,
-                        format!(
-                            "{} expects jsonb argument, found {:?}",
-                            call.name,
-                            DataType::of_literal(other)
-                        ),
-                    )),
-                };
-            };
-            let metered = env.rc.metered();
-            if metered {
-                held.grow(j.as_str().len().saturating_mul(2))?;
-            }
-            let out: Vec<Value> = match call.name.as_str() {
-                "JSONB_ARRAY_ELEMENTS" | "JSON_ARRAY_ELEMENTS" => {
-                    rizzdb_core::json::json_array_elements(j.as_str(), false)?
-                }
-                "JSONB_ARRAY_ELEMENTS_TEXT" | "JSON_ARRAY_ELEMENTS_TEXT" => {
-                    rizzdb_core::json::json_array_elements(j.as_str(), true)?
-                }
-                _ => rizzdb_core::json::json_object_keys(j.as_str())?
-                    .into_iter()
-                    .map(|k| Value::text(&k))
-                    .collect(),
-            };
-            if metered {
-                let actual: usize = out.iter().map(|v| value_bytes(v) + 16).sum();
-                if actual > j.as_str().len().saturating_mul(2) {
-                    held.grow(actual - j.as_str().len().saturating_mul(2))?;
-                }
-            }
-            Ok(out)
-        }
+        | "JSON_OBJECT_KEYS" => eval_json_srf_vec(&call.name, &vals, env, held),
+        "REGEXP_MATCHES" => crate::subquery::eval_regexp_matches_values(&vals, env.rc, held),
         "GENERATE_SUBSCRIPTS" => {
-            if !(2..=3).contains(&vals.len()) {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: "GENERATE_SUBSCRIPTS requires 2 or 3 arguments".into(),
-                });
-            }
-            let Some(dim) = vals[1].as_i64() else {
-                return Ok(Vec::new());
-            };
-            let reverse = match vals.get(2) {
-                None => false,
-                Some(Value::Bool(b)) => *b,
-                Some(Value::Null) => return Ok(Vec::new()),
-                Some(_) => {
-                    return Err(Error::InvalidQuery {
-                        kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
-                        message: "GENERATE_SUBSCRIPTS reverse argument must be boolean".into(),
-                    });
-                }
-            };
-            let Ok(dim_i32) = i32::try_from(dim) else {
-                return Ok(Vec::new());
-            };
-            let metered = env.rc.metered();
-            match &vals[0] {
-                Value::Array(a) => match (a.dim_lower(dim_i32), a.dim_upper(dim_i32)) {
-                    (Some(lo), Some(hi)) if lo <= hi => {
-                        let count = usize::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap_or(0);
-                        if metered {
-                            held.grow(count.saturating_mul(24))?;
-                        }
-                        let mut out = Vec::with_capacity(count.min(1 << 16));
-                        if reverse {
-                            for (idx, v) in (lo..=hi).rev().enumerate() {
-                                if (idx & 0x3ff) == 0 {
-                                    env.rc.check_cancel()?;
-                                }
-                                out.push(Value::Int32(v));
-                            }
-                        } else {
-                            for (idx, v) in (lo..=hi).enumerate() {
-                                if (idx & 0x3ff) == 0 {
-                                    env.rc.check_cancel()?;
-                                }
-                                out.push(Value::Int32(v));
-                            }
-                        }
-                        Ok(out)
-                    }
-                    _ => Ok(Vec::new()),
-                },
-                Value::Text(raw) => {
-                    env.rc.check_cancel()?;
-                    let pre = raw.len().saturating_add(64);
-                    if metered {
-                        held.grow(pre)?;
-                    }
-                    let subs = rizzdb_core::array::array_subscripts(raw, dim_i32, reverse)?;
-                    let actual = subs.len().saturating_mul(24);
-                    if metered && actual > pre {
-                        held.grow(actual - pre)?;
-                    }
-                    let mut out = Vec::with_capacity(subs.len().min(1 << 16));
-                    for (idx, v) in subs.into_iter().enumerate() {
-                        if (idx & 0x3ff) == 0 {
-                            env.rc.check_cancel()?;
-                        }
-                        out.push(Value::Int32(v));
-                    }
-                    Ok(out)
-                }
-                _ => Ok(Vec::new()),
-            }
+            crate::subquery::eval_generate_subscripts_values(&vals, env.rc, held)
         }
         "GENERATE_SERIES" => eval_generate_series_vec(&vals, call.out_type, env, held),
         other => Err(Error::InvalidQuery {
@@ -510,6 +351,56 @@ fn eval_srf_call(
             message: format!("unsupported set-returning function {other:?}"),
         }),
     }
+}
+
+fn eval_json_srf_vec(
+    name: &str,
+    vals: &[Value],
+    env: &Env<'_>,
+    held: &mut Reservation<'_>,
+) -> Result<Vec<Value>> {
+    if vals.len() != 1 {
+        return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
+            message: format!("{name} requires 1 argument"),
+        });
+    }
+    let Value::Json(j) = &vals[0] else {
+        return match &vals[0] {
+            Value::Null => Ok(Vec::new()),
+            other => Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                format!(
+                    "{name} expects jsonb argument, found {:?}",
+                    DataType::of_literal(other)
+                ),
+            )),
+        };
+    };
+    let metered = env.rc.metered();
+    let pre = j.as_str().len().saturating_mul(2);
+    if metered {
+        held.grow(pre)?;
+    }
+    let out: Vec<Value> = match name {
+        "JSONB_ARRAY_ELEMENTS" | "JSON_ARRAY_ELEMENTS" => {
+            rizzdb_core::json::json_array_elements(j.as_str(), false)?
+        }
+        "JSONB_ARRAY_ELEMENTS_TEXT" | "JSON_ARRAY_ELEMENTS_TEXT" => {
+            rizzdb_core::json::json_array_elements(j.as_str(), true)?
+        }
+        _ => rizzdb_core::json::json_object_keys(j.as_str())?
+            .into_iter()
+            .map(|k| Value::text(&k))
+            .collect(),
+    };
+    if metered {
+        let actual: usize = out.iter().map(|v| value_bytes(v) + 16).sum();
+        if actual > pre {
+            held.grow(actual - pre)?;
+        }
+    }
+    Ok(out)
 }
 
 fn eval_generate_series_vec(

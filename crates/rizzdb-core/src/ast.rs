@@ -215,6 +215,26 @@ pub enum AggFunc {
     JsonbAggDistinct,
     /// `JSONB_OBJECT_AGG(key, value [ORDER BY ...])` / `JSON_OBJECT_AGG(key, value [ORDER BY ...])`
     JsonbObjectAgg,
+    /// `STDDEV(column)` / `STDDEV_SAMP(column)`
+    StddevSamp,
+    /// `STDDEV(DISTINCT column)` / `STDDEV_SAMP(DISTINCT column)`
+    StddevSampDistinct,
+    /// `STDDEV_POP(column)`
+    StddevPop,
+    /// `STDDEV_POP(DISTINCT column)`
+    StddevPopDistinct,
+    /// `VARIANCE(column)` / `VAR_SAMP(column)`
+    VarSamp,
+    /// `VARIANCE(DISTINCT column)` / `VAR_SAMP(DISTINCT column)`
+    VarSampDistinct,
+    /// `VAR_POP(column)`
+    VarPop,
+    /// `VAR_POP(DISTINCT column)`
+    VarPopDistinct,
+    /// `PERCENTILE_CONT(f) WITHIN GROUP (ORDER BY expr [ASC|DESC])`
+    PercentileCont,
+    /// `PERCENTILE_DISC(f) WITHIN GROUP (ORDER BY expr [ASC|DESC])`
+    PercentileDisc,
 }
 
 impl AggFunc {
@@ -232,6 +252,12 @@ impl AggFunc {
             Self::StringAgg | Self::StringAggDistinct => "string_agg",
             Self::JsonbAgg | Self::JsonbAggDistinct => "jsonb_agg",
             Self::JsonbObjectAgg => "jsonb_object_agg",
+            Self::StddevSamp | Self::StddevSampDistinct => "stddev_samp",
+            Self::StddevPop | Self::StddevPopDistinct => "stddev_pop",
+            Self::VarSamp | Self::VarSampDistinct => "var_samp",
+            Self::VarPop | Self::VarPopDistinct => "var_pop",
+            Self::PercentileCont => "percentile_cont",
+            Self::PercentileDisc => "percentile_disc",
         }
     }
 
@@ -246,7 +272,17 @@ impl AggFunc {
             Self::ArrayAgg | Self::ArrayAggDistinct => Self::ArrayAggDistinct,
             Self::StringAgg | Self::StringAggDistinct => Self::StringAggDistinct,
             Self::JsonbAgg | Self::JsonbAggDistinct => Self::JsonbAggDistinct,
-            Self::Min | Self::Max | Self::BoolAnd | Self::BoolOr | Self::JsonbObjectAgg => self,
+            Self::StddevSamp | Self::StddevSampDistinct => Self::StddevSampDistinct,
+            Self::StddevPop | Self::StddevPopDistinct => Self::StddevPopDistinct,
+            Self::VarSamp | Self::VarSampDistinct => Self::VarSampDistinct,
+            Self::VarPop | Self::VarPopDistinct => Self::VarPopDistinct,
+            Self::Min
+            | Self::Max
+            | Self::BoolAnd
+            | Self::BoolOr
+            | Self::JsonbObjectAgg
+            | Self::PercentileCont
+            | Self::PercentileDisc => self,
         }
     }
 
@@ -260,6 +296,10 @@ impl AggFunc {
             Self::ArrayAggDistinct => (Self::ArrayAgg, true),
             Self::StringAggDistinct => (Self::StringAgg, true),
             Self::JsonbAggDistinct => (Self::JsonbAgg, true),
+            Self::StddevSampDistinct => (Self::StddevSamp, true),
+            Self::StddevPopDistinct => (Self::StddevPop, true),
+            Self::VarSampDistinct => (Self::VarSamp, true),
+            Self::VarPopDistinct => (Self::VarPop, true),
             f => (f, false),
         }
     }
@@ -276,10 +316,24 @@ impl AggFunc {
         match self.plain().0 {
             Self::Sum => input.sum_type(),
             Self::Avg => input.avg_type(),
+            Self::StddevSamp | Self::StddevPop | Self::VarSamp | Self::VarPop => {
+                input.is_numeric().then_some(DataType::Float64)
+            }
+            Self::PercentileCont => {
+                if input == DataType::Interval {
+                    Some(DataType::Interval)
+                } else if input.is_numeric() {
+                    Some(DataType::Float64)
+                } else {
+                    None
+                }
+            }
+            Self::PercentileDisc => input.is_orderable().then_some(input),
             Self::Min | Self::Max => input.is_orderable().then_some(input),
             Self::BoolAnd | Self::BoolOr => (input == DataType::Bool).then_some(DataType::Bool),
             Self::ArrayAgg => DataType::array_of(input),
             Self::StringAgg => Some(DataType::Text),
+            Self::JsonbAgg | Self::JsonbObjectAgg => Some(DataType::Json),
             _ => Some(DataType::Int64),
         }
     }

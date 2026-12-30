@@ -127,6 +127,7 @@ pub(super) enum ActiveAggPart<'a> {
 
 pub(super) struct SpilledAggregateIter<'a> {
     pub(super) agg: &'a Aggregate,
+    pub(super) const_fracs: Vec<Option<Value>>,
     pub(super) pending: Vec<(rizzdb_txn::SpillFile, usize)>,
     pub(super) current: Option<ActiveAggPart<'a>>,
     pub(super) rc: &'a dyn rizzdb_core::ctx::Resources,
@@ -138,7 +139,13 @@ impl<'a> SpilledAggregateIter<'a> {
         while let Some((sf, depth)) = self.pending.pop() {
             self.rc.check_cancel()?;
             if depth >= crate::spill::MAX_PARTITION_DEPTH {
-                let iter = SortedAggIter::new(self.agg, sf, self.rc, self.storage)?;
+                let iter = SortedAggIter::new(
+                    self.agg,
+                    sf,
+                    self.const_fracs.clone(),
+                    self.rc,
+                    self.storage,
+                )?;
                 self.current = Some(ActiveAggPart::Sorted(Box::new(iter)));
                 return Ok(true);
             }
@@ -216,7 +223,7 @@ impl<'a> SpilledAggregateIter<'a> {
                         }
                     }
                     index.insert(set, groups.len());
-                    groups.push((key, self.agg.make_agg_states()));
+                    groups.push((key, self.agg.make_agg_states(&self.const_fracs)));
                     groups.len() - 1
                 }
             };
@@ -224,7 +231,18 @@ impl<'a> SpilledAggregateIter<'a> {
                 held: &mut held,
                 hit: false,
             };
-            for (state, ap) in groups[gid].1.iter_mut().zip(&self.agg.args) {
+            for ((plan_agg, state), ap) in self
+                .agg
+                .aggs
+                .iter()
+                .zip(groups[gid].1.iter_mut())
+                .zip(&self.agg.args)
+            {
+                if AggState::is_ordered_set_plan(plan_agg)
+                    && let Some(d) = ap.delim
+                {
+                    state.set_ordered_set_fraction_if_unset(row[d].clone());
+                }
                 if let Some(fp) = ap.filter
                     && row[fp] != Value::Bool(true)
                 {
@@ -261,7 +279,14 @@ impl<'a> SpilledAggregateIter<'a> {
                 return Ok(None);
             }
         }
-        if metered && (groups.len() > 1 || self.agg.aggs.iter().any(AggState::is_distinct_plan)) {
+        if metered
+            && (groups.len() > 1
+                || self
+                    .agg
+                    .aggs
+                    .iter()
+                    .any(|a| AggState::is_distinct_plan(a) || AggState::is_ordered_set_plan(a)))
+        {
             let finish_extra = max_group_finish_extra(&groups);
             if finish_extra > 0
                 && self
@@ -313,18 +338,23 @@ impl Iterator for SpilledAggregateIter<'_> {
 /// streaming `O(1)` memory without any `HashSet`.
 pub(super) struct SortedAggIter<'a> {
     agg: &'a Aggregate,
+    const_fracs: Vec<Option<Value>>,
     /// Sorted raw rows stream (for group discovery and all non-distinct aggregates).
     base: std::iter::Peekable<crate::spill::SortedRowIter<'a>>,
     /// One sorted `(group_key..., arg_val[, delim_val][, order_keys...])` stream per `DISTINCT` aggregate index.
     distinct_streams: Vec<(usize, std::iter::Peekable<crate::spill::SortedRowIter<'a>>)>,
+    /// One externally sorted `(group_key..., order_val)` stream per `PlanAgg::OrderedSet` index.
+    ordered_streams: Vec<(usize, std::iter::Peekable<crate::spill::SortedRowIter<'a>>)>,
     pending: Option<Vec<Value>>,
     rc: &'a dyn rizzdb_core::ctx::Resources,
+    storage: &'a dyn Storage,
 }
 
 impl<'a> SortedAggIter<'a> {
     pub(super) fn new(
         agg: &'a Aggregate,
         sf: rizzdb_txn::SpillFile,
+        const_fracs: Vec<Option<Value>>,
         rc: &'a dyn rizzdb_core::ctx::Resources,
         storage: &'a dyn Storage,
     ) -> Result<Self> {
@@ -332,7 +362,7 @@ impl<'a> SortedAggIter<'a> {
         let key_sort: Vec<(usize, Order)> = (0..agg.groups).map(|i| (i, Order::Asc)).collect();
 
         // 1. Sort base raw rows by `group_key` alone, flushing to disk so subsequent DISTINCT
-        //    sorters get the full query memory budget.
+        //    and ordered-set sorters get the full query memory budget.
         let mut base_sorter = crate::spill::RunSorter::new(key_sort.clone(), rc, storage);
         {
             let mut reader = sf.reader()?;
@@ -417,13 +447,57 @@ impl<'a> SortedAggIter<'a> {
             }
             distinct_streams.push((agg_idx, dsorter.finish_on_disk()?.peekable()));
         }
+
+        // 3. For each OrderedSet aggregate (`percentile_cont`/`percentile_disc`), externally sort
+        //    `(group_key..., order_val)` by `(group_key ASC..., order_val <order>)` on disk so
+        //    arbitrarily large groups evaluate in O(1) RAM (`ADR-0080`).
+        let mut ordered_streams = Vec::new();
+        for (agg_idx, (plan_agg, ap)) in agg.aggs.iter().zip(&agg.args).enumerate() {
+            let PlanAgg::OrderedSet { order, .. } = plan_agg else {
+                continue;
+            };
+            let Some(arg_col) = ap.arg else {
+                continue;
+            };
+            let mut osort = key_sort.clone();
+            osort.push((agg.groups, *order));
+            let mut osorter = crate::spill::RunSorter::new(osort, rc, storage);
+            {
+                let mut reader = sf.reader()?;
+                let mut seen = 0u64;
+                while let Some(row) = reader.next_row()? {
+                    if seen.is_multiple_of(256) {
+                        rc.check_cancel()?;
+                    }
+                    seen += 1;
+                    if let Some(fp) = ap.filter
+                        && row[fp] != Value::Bool(true)
+                    {
+                        continue;
+                    }
+                    let val = &row[arg_col];
+                    if *val == Value::Null {
+                        continue;
+                    }
+                    let mut orow = Vec::with_capacity((agg.groups + 1).min(4096));
+                    orow.extend_from_slice(&row[..agg.groups]);
+                    orow.push(val.clone());
+                    osorter.push(orow)?;
+                }
+            }
+            ordered_streams.push((agg_idx, osorter.finish_on_disk()?.peekable()));
+        }
+
         drop(sf);
         Ok(Self {
             agg,
+            const_fracs,
             base,
             distinct_streams,
+            ordered_streams,
             pending: None,
             rc,
+            storage,
         })
     }
 
@@ -435,18 +509,33 @@ impl<'a> SortedAggIter<'a> {
         let g = self.agg.groups;
         let key: Vec<Value> = first[..g].to_vec();
         let key_set: Vec<SqlSetKey> = key.iter().cloned().map(SqlSetKey).collect();
-        let mut states: Vec<AggState> = self.agg.make_agg_states_non_distinct();
+        let mut states: Vec<AggState> = self.agg.make_agg_states_non_distinct(&self.const_fracs);
+        let mut group_fracs: Vec<Option<Value>> = self.const_fracs.clone();
         let mut held = Reservation::new(self.rc);
 
         // Helper closure to fold non-distinct aggregates from one raw row.
-        let mut fold_non_distinct = |row: &[Value], states: &mut [AggState]| -> Result<()> {
-            for ((plan_agg, state), ap) in self
+        let mut fold_non_distinct = |row: &[Value],
+                                     states: &mut [AggState],
+                                     group_fracs: &mut [Option<Value>]|
+         -> Result<()> {
+            for (agg_idx, ((plan_agg, state), ap)) in self
                 .agg
                 .aggs
                 .iter()
                 .zip(states.iter_mut())
                 .zip(&self.agg.args)
+                .enumerate()
             {
+                if AggState::is_ordered_set_plan(plan_agg) {
+                    if group_fracs[agg_idx].is_none()
+                        && let Some(d) = ap.delim
+                    {
+                        let f = row[d].clone();
+                        state.set_ordered_set_fraction_if_unset(f.clone());
+                        group_fracs[agg_idx] = Some(f);
+                    }
+                    continue;
+                }
                 if AggState::is_distinct_plan(plan_agg) {
                     continue;
                 }
@@ -472,7 +561,7 @@ impl<'a> SortedAggIter<'a> {
             Ok(())
         };
 
-        fold_non_distinct(&first, &mut states)?;
+        fold_non_distinct(&first, &mut states, &mut group_fracs)?;
         while let Some(peeked) = self.base.peek() {
             match peeked {
                 Ok(r)
@@ -483,7 +572,7 @@ impl<'a> SortedAggIter<'a> {
                         .eq(key_set.iter().cloned()) =>
                 {
                     let row = self.base.next().expect("peeked")?;
-                    fold_non_distinct(&row, &mut states)?;
+                    fold_non_distinct(&row, &mut states, &mut group_fracs)?;
                 }
                 Ok(_) => break,
                 Err(_) => {
@@ -539,13 +628,77 @@ impl<'a> SortedAggIter<'a> {
             }
         }
 
+        // Advance each OrderedSet stream for this group into a single-column sorted SpillFile
+        // and evaluate `percentile_cont`/`percentile_disc` in O(1) RAM (`ADR-0080`).
+        let mut ordered_results: Vec<Option<Value>> = vec![None; self.agg.aggs.len()];
+        for (agg_idx, stream) in &mut self.ordered_streams {
+            let mut group_sf = self
+                .storage
+                .create_spill_file()
+                .expect("spill support checked");
+            let mut count = 0usize;
+            while let Some(peeked) = stream.peek() {
+                match peeked {
+                    Ok(r)
+                        if r[..g]
+                            .iter()
+                            .cloned()
+                            .map(SqlSetKey)
+                            .eq(key_set.iter().cloned()) =>
+                    {
+                        let row = stream.next().expect("peeked")?;
+                        group_sf.append_row(&row[g..=g])?;
+                        count += 1;
+                    }
+                    Ok(_) => break,
+                    Err(_) => {
+                        let _ = stream.next().expect("peeked")?;
+                    }
+                }
+            }
+            group_sf.finish_write()?;
+            let PlanAgg::OrderedSet {
+                func, order_expr, ..
+            } = &self.agg.aggs[*agg_idx]
+            else {
+                continue;
+            };
+            let continuous = *func == rizzdb_core::ast::AggFunc::PercentileCont;
+            let input_ty = order_expr.data_type();
+            let out_elem = if continuous {
+                if input_ty == Some(DataType::Interval) {
+                    Some(DataType::Interval)
+                } else {
+                    Some(DataType::Float64)
+                }
+            } else {
+                input_ty
+            };
+            let mut finish_mem = Reservation::new(self.rc);
+            let v = crate::agg_stats::finish_percentile_from_sorted_spill(
+                &group_sf,
+                count,
+                group_fracs[*agg_idx].as_ref(),
+                continuous,
+                out_elem,
+                self.rc,
+                &mut finish_mem,
+            )?;
+            drop(finish_mem);
+            ordered_results[*agg_idx] = Some(v);
+        }
+
         let mut pre_freed = 0usize;
         for s in &mut states {
             pre_freed = pre_freed.saturating_add(s.prepare_finish());
         }
         held.shrink(pre_freed);
         let mut out = key;
-        for s in states {
+        for (agg_idx, s) in states.into_iter().enumerate() {
+            if let Some(v) = ordered_results[agg_idx].take() {
+                out.push(v);
+                continue;
+            }
             let rem = s.held_bytes();
             let mut finish_mem = Reservation::new(self.rc);
             let v = s.finish(&mut finish_mem)?;

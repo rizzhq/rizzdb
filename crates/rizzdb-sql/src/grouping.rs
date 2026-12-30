@@ -255,6 +255,19 @@ pub enum PlanAgg {
         /// Optional intra-aggregate `ORDER BY` items.
         order_by: Vec<crate::ir::BoundWindowOrder>,
     },
+    /// `PERCENTILE_CONT(f)` / `PERCENTILE_DISC(f)` `WITHIN GROUP (ORDER BY expr [ASC|DESC])`.
+    OrderedSet {
+        /// `AggFunc::PercentileCont` or `AggFunc::PercentileDisc`.
+        func: AggFunc,
+        /// Direct fraction expression (scalar float/numeric or array of fractions).
+        fraction: TypedExpr,
+        /// Aggregated `ORDER BY` expression.
+        order_expr: TypedExpr,
+        /// Sort direction (`ASC`/`DESC`, `NULLS FIRST`/`LAST`).
+        order: rizzdb_core::ast::Order,
+        /// Optional `FILTER (WHERE ...)` boolean predicate.
+        filter: Option<TypedExpr>,
+    },
 }
 
 impl PlanAgg {
@@ -268,6 +281,16 @@ impl PlanAgg {
             ),
             Self::StringAgg { .. } => DataType::Text,
             Self::JsonbObjectAgg { .. } => DataType::Json,
+            Self::OrderedSet {
+                func,
+                fraction,
+                order_expr,
+                ..
+            } => crate::ir::agg_expr_output_type(
+                *func,
+                order_expr.describe_data_type(),
+                fraction.describe_data_type(),
+            ),
         }
     }
 }
@@ -414,6 +437,25 @@ impl PlanBuilder<'_> {
                         val: val.clone(),
                         filter: filter.as_deref().cloned(),
                         order_by: order_by.as_deref().cloned().unwrap_or_default(),
+                    }
+                } else if matches!(func, AggFunc::PercentileCont | AggFunc::PercentileDisc) {
+                    let (Some(order_expr), Some(fraction)) = (arg.as_deref(), delim.as_deref())
+                    else {
+                        return Err(invalid(format!(
+                            "{} requires a fraction and WITHIN GROUP (ORDER BY ...)",
+                            func.name()
+                        )));
+                    };
+                    let order = order_by
+                        .as_deref()
+                        .and_then(|v| v.first())
+                        .map_or(rizzdb_core::ast::Order::Asc, |o| o.order);
+                    PlanAgg::OrderedSet {
+                        func: *func,
+                        fraction: fraction.clone(),
+                        order_expr: order_expr.clone(),
+                        order,
+                        filter: filter.as_deref().cloned(),
                     }
                 } else {
                     PlanAgg::Std(

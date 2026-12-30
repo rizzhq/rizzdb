@@ -80,6 +80,16 @@ pub(crate) enum Token {
     Percent,
     /// `||` (string/array/jsonb concatenation)
     Concat,
+    /// `&` (bitwise AND)
+    Amp,
+    /// `|` (bitwise OR)
+    Pipe,
+    /// `#` (bitwise XOR)
+    Hash,
+    /// `<<` (bitwise shift left)
+    Shl,
+    /// `>>` (bitwise shift right)
+    Shr,
     /// `=`
     Eq,
     /// `<>` or `!=`
@@ -258,9 +268,18 @@ pub(crate) fn tokenize_spanned_with_limit(
                 i = i.saturating_add(1);
                 Token::Percent
             }
-            b'|' if bytes.get(i.saturating_add(1)) == Some(&b'|') => {
-                i = i.saturating_add(2);
-                Token::Concat
+            b'&' => {
+                i = i.saturating_add(1);
+                Token::Amp
+            }
+            b'|' => {
+                if bytes.get(i.saturating_add(1)) == Some(&b'|') {
+                    i = i.saturating_add(2);
+                    Token::Concat
+                } else {
+                    i = i.saturating_add(1);
+                    Token::Pipe
+                }
             }
             b'=' => {
                 i = i.saturating_add(1);
@@ -279,7 +298,8 @@ pub(crate) fn tokenize_spanned_with_limit(
                     i = i.saturating_add(2);
                     Token::HashMinus
                 } else {
-                    return Err(lex_err("unexpected '#' operator"));
+                    i = i.saturating_add(1);
+                    Token::Hash
                 }
             }
             b'@' if bytes.get(i.saturating_add(1)) == Some(&b'>') => {
@@ -308,6 +328,9 @@ pub(crate) fn tokenize_spanned_with_limit(
                 } else if bytes.get(i.saturating_add(1)) == Some(&b'@') {
                     i = i.saturating_add(2);
                     Token::LtAt
+                } else if bytes.get(i.saturating_add(1)) == Some(&b'<') {
+                    i = i.saturating_add(2);
+                    Token::Shl
                 } else {
                     i = i.saturating_add(1);
                     Token::Lt
@@ -317,6 +340,9 @@ pub(crate) fn tokenize_spanned_with_limit(
                 if bytes.get(i.saturating_add(1)) == Some(&b'=') {
                     i = i.saturating_add(2);
                     Token::Ge
+                } else if bytes.get(i.saturating_add(1)) == Some(&b'>') {
+                    i = i.saturating_add(2);
+                    Token::Shr
                 } else {
                     i = i.saturating_add(1);
                     Token::Gt

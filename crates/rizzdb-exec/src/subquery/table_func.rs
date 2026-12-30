@@ -57,6 +57,7 @@ pub(crate) fn table_func(f: &BoundFrom) -> Option<super::Statement> {
         | "JSON_EACH"
         | "JSONB_EACH_TEXT"
         | "JSON_EACH_TEXT" => args.len() == 1,
+        "REGEXP_MATCHES" => (2..=3).contains(&args.len()),
         _ => false,
     };
     if !ok || !args.iter().all(select::covered) || args.iter().any(reads_row) {
@@ -106,6 +107,7 @@ impl TableFunc {
             "JSONB_OBJECT_KEYS" | "JSON_OBJECT_KEYS" => self.run_json_object_keys(&values, env),
             "JSONB_EACH" | "JSON_EACH" => self.run_json_each(&values, false, env),
             "JSONB_EACH_TEXT" | "JSON_EACH_TEXT" => self.run_json_each(&values, true, env),
+            "REGEXP_MATCHES" => self.run_regexp_matches(&values, env),
             _ => Ok(Box::new(std::iter::empty())),
         }
     }
@@ -122,42 +124,7 @@ impl TableFunc {
             .and_then(DataType::array_elem)
             .unwrap_or(self.col_type);
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
-        let items = match &values[0] {
-            Value::Array(a) => {
-                let vals = a.decode_values();
-                if env.rc.metered() {
-                    let bytes: usize = vals
-                        .iter()
-                        .map(|v| {
-                            std::mem::size_of::<Value>()
-                                .saturating_add(rizzdb_core::query_memory::value_bytes(v))
-                        })
-                        .fold(0usize, usize::saturating_add);
-                    held.grow(bytes)?;
-                }
-                vals
-            }
-            Value::Text(raw) => {
-                let (parsed, _parse_guard) = crate::funcs::parse_pg_array_metered(env.rc, raw)?;
-                let mut vals = Vec::with_capacity(parsed.elems.len().min(TABLE_FUNC_BATCH));
-                for elem in parsed.elems {
-                    env.rc.check_cancel()?;
-                    let v = match elem {
-                        None => Value::Null,
-                        Some(s) => rizzdb_core::array::parse_pg_array_elem(elem_dt, &s)?,
-                    };
-                    if env.rc.metered() {
-                        held.grow(
-                            std::mem::size_of::<Value>()
-                                .saturating_add(rizzdb_core::query_memory::value_bytes(&v)),
-                        )?;
-                    }
-                    vals.push(v);
-                }
-                vals
-            }
-            _ => return Ok(Box::new(std::iter::empty())),
-        };
+        let items = eval_unnest_values(values, elem_dt, env.rc, &mut held)?;
         Ok(stream_table_func_values(
             items,
             self.col_type,
@@ -172,58 +139,8 @@ impl TableFunc {
         values: &[Value],
         env: Env<'a>,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        let Some(dim) = values[1].as_i64() else {
-            return Ok(Box::new(std::iter::empty()));
-        };
-        let reverse = match values.get(2) {
-            None => false,
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Null) => return Ok(Box::new(std::iter::empty())),
-            Some(_) => {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
-                    message: "GENERATE_SUBSCRIPTS reverse argument must be boolean".into(),
-                });
-            }
-        };
-        let Ok(dim_i32) = i32::try_from(dim) else {
-            return Ok(Box::new(std::iter::empty()));
-        };
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
-        let subs: Vec<Value> = match &values[0] {
-            Value::Array(a) => match (a.dim_lower(dim_i32), a.dim_upper(dim_i32)) {
-                (Some(lo), Some(hi)) => {
-                    let count = hi.saturating_sub(lo).saturating_add(1).max(0) as usize;
-                    if env.rc.metered() {
-                        held.grow(count.saturating_mul(std::mem::size_of::<Value>()))?;
-                    }
-                    if reverse {
-                        (lo..=hi).rev().map(Value::Int32).collect()
-                    } else {
-                        (lo..=hi).map(Value::Int32).collect()
-                    }
-                }
-                _ => Vec::new(),
-            },
-            Value::Text(raw) => {
-                let (parsed, _parse_guard) = crate::funcs::parse_pg_array_metered(env.rc, raw)?;
-                match (parsed.dim_lower(dim_i32), parsed.dim_upper(dim_i32)) {
-                    (Some(lo), Some(hi)) => {
-                        let count = hi.saturating_sub(lo).saturating_add(1).max(0) as usize;
-                        if env.rc.metered() {
-                            held.grow(count.saturating_mul(std::mem::size_of::<Value>()))?;
-                        }
-                        if reverse {
-                            (lo..=hi).rev().map(Value::Int32).collect()
-                        } else {
-                            (lo..=hi).map(Value::Int32).collect()
-                        }
-                    }
-                    _ => Vec::new(),
-                }
-            }
-            _ => return Ok(Box::new(std::iter::empty())),
-        };
+        let subs = eval_generate_subscripts_values(values, env.rc, &mut held)?;
         Ok(stream_table_func_values(
             subs,
             DataType::Int32,
@@ -637,4 +554,210 @@ impl TableFunc {
             Some(Ok(ResultBatch::new(cols)))
         })))
     }
+
+    fn run_regexp_matches<'a>(
+        &self,
+        values: &[Value],
+        env: Env<'a>,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
+        let items = eval_regexp_matches_values(values, env.rc, &mut held)?;
+        Ok(stream_table_func_values(
+            items,
+            DataType::Array(rizzdb_core::ArrayElemType::Text),
+            self.with_ordinality,
+            env,
+            held,
+        ))
+    }
+}
+
+fn require_text_arg<'a>(val: &'a Value, role: &str) -> Result<Option<&'a str>> {
+    match val {
+        Value::Null => Ok(None),
+        Value::Text(s) => Ok(Some(s.as_ref())),
+        other => Err(Error::query_error(
+            rizzdb_core::QueryErrorKind::DatatypeMismatch,
+            format!(
+                "REGEXP_MATCHES {role} must be text, got {:?}",
+                DataType::of_literal(other)
+            ),
+        )),
+    }
+}
+
+/// Evaluates `REGEXP_MATCHES(source, pattern [, flags])` into a metered list of `TEXT[]` values,
+/// shared by `FROM regexp_matches(...)` and target-list `ProjectSet`.
+pub(crate) fn eval_regexp_matches_values(
+    values: &[Value],
+    rc: &dyn rizzdb_core::ctx::Resources,
+    held: &mut rizzdb_core::ctx::Reservation<'_>,
+) -> Result<Vec<Value>> {
+    if !(2..=3).contains(&values.len()) {
+        return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
+            message: "REGEXP_MATCHES requires 2 or 3 arguments".into(),
+        });
+    }
+    let (Some(src), Some(pat)) = (
+        require_text_arg(&values[0], "source")?,
+        require_text_arg(&values[1], "pattern")?,
+    ) else {
+        return Ok(Vec::new());
+    };
+    let flags = match values.get(2) {
+        None => None,
+        Some(v) => match require_text_arg(v, "flags")? {
+            Some(s) => Some(s),
+            None => return Ok(Vec::new()),
+        },
+    };
+    let rows = crate::funcs::pg_regexp_matches(rc, src, pat, flags)?;
+    let metered = rc.metered();
+    let mut items = Vec::with_capacity(rows.len().min(TABLE_FUNC_BATCH));
+    for caps in rows {
+        rc.check_cancel()?;
+        let elems: Vec<Value> = caps
+            .into_iter()
+            .map(|c| c.map_or(Value::Null, |s| Value::text(&s)))
+            .collect();
+        let arr = rizzdb_core::ArrayVal::from_1d(rizzdb_core::ArrayElemType::Text, &elems)?;
+        let v = Value::Array(arr);
+        if metered {
+            held.grow(
+                std::mem::size_of::<Value>()
+                    .saturating_add(rizzdb_core::query_memory::value_bytes(&v)),
+            )?;
+        }
+        items.push(v);
+    }
+    Ok(items)
+}
+
+/// Evaluates `UNNEST(array)` into a metered list of element values.
+pub(crate) fn eval_unnest_values(
+    values: &[Value],
+    elem_dt: DataType,
+    rc: &dyn rizzdb_core::ctx::Resources,
+    held: &mut rizzdb_core::ctx::Reservation<'_>,
+) -> Result<Vec<Value>> {
+    if values.len() != 1 {
+        return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
+            message: "UNNEST requires 1 argument".into(),
+        });
+    }
+    let metered = rc.metered();
+    match &values[0] {
+        Value::Array(a) => {
+            let card = a.cardinality();
+            let est = a.byte_len().saturating_add(card.saturating_mul(24));
+            if metered {
+                held.grow(est)?;
+            }
+            let mut out = Vec::with_capacity(card.min(1 << 16));
+            for (idx, v) in a.iter().enumerate() {
+                if (idx & 0x3ff) == 0 {
+                    rc.check_cancel()?;
+                }
+                out.push(v);
+            }
+            if metered {
+                let actual: usize = out
+                    .iter()
+                    .map(|v| rizzdb_core::query_memory::value_bytes(v) + 16)
+                    .sum();
+                if actual > est {
+                    held.grow(actual - est)?;
+                }
+            }
+            Ok(out)
+        }
+        Value::Text(raw) => {
+            let (parsed, _parse_guard) = crate::funcs::parse_pg_array_metered(rc, raw)?;
+            let mut vals = Vec::with_capacity(parsed.elems.len().min(TABLE_FUNC_BATCH));
+            for elem in parsed.elems {
+                rc.check_cancel()?;
+                let v = match elem {
+                    None => Value::Null,
+                    Some(s) => rizzdb_core::array::parse_pg_array_elem(elem_dt, &s)?,
+                };
+                if metered {
+                    held.grow(
+                        std::mem::size_of::<Value>()
+                            .saturating_add(rizzdb_core::query_memory::value_bytes(&v)),
+                    )?;
+                }
+                vals.push(v);
+            }
+            Ok(vals)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Evaluates `GENERATE_SUBSCRIPTS(array, dim [, reverse])` into a metered list of `INT4` values.
+pub(crate) fn eval_generate_subscripts_values(
+    values: &[Value],
+    rc: &dyn rizzdb_core::ctx::Resources,
+    held: &mut rizzdb_core::ctx::Reservation<'_>,
+) -> Result<Vec<Value>> {
+    if !(2..=3).contains(&values.len()) {
+        return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
+            message: "GENERATE_SUBSCRIPTS requires 2 or 3 arguments".into(),
+        });
+    }
+    let Some(dim) = values[1].as_i64() else {
+        return Ok(Vec::new());
+    };
+    let reverse = match values.get(2) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Null) => return Ok(Vec::new()),
+        Some(_) => {
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                message: "GENERATE_SUBSCRIPTS reverse argument must be boolean".into(),
+            });
+        }
+    };
+    let Ok(dim_i32) = i32::try_from(dim) else {
+        return Ok(Vec::new());
+    };
+    let bounds = match &values[0] {
+        Value::Array(a) => (a.dim_lower(dim_i32), a.dim_upper(dim_i32)),
+        Value::Text(raw) => {
+            let (parsed, _parse_guard) = crate::funcs::parse_pg_array_metered(rc, raw)?;
+            (parsed.dim_lower(dim_i32), parsed.dim_upper(dim_i32))
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let (Some(lo), Some(hi)) = bounds else {
+        return Ok(Vec::new());
+    };
+    if lo > hi {
+        return Ok(Vec::new());
+    }
+    let count = usize::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap_or(0);
+    if rc.metered() {
+        held.grow(count.saturating_mul(std::mem::size_of::<Value>()))?;
+    }
+    let mut out = Vec::with_capacity(count.min(1 << 16));
+    if reverse {
+        for (idx, v) in (lo..=hi).rev().enumerate() {
+            if (idx & 0x3ff) == 0 {
+                rc.check_cancel()?;
+            }
+            out.push(Value::Int32(v));
+        }
+    } else {
+        for (idx, v) in (lo..=hi).enumerate() {
+            if (idx & 0x3ff) == 0 {
+                rc.check_cancel()?;
+            }
+            out.push(Value::Int32(v));
+        }
+    }
+    Ok(out)
 }

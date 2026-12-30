@@ -27,7 +27,10 @@ pub(crate) use cte::{flatten_derived, for_each_expr_mut, inline_ctes};
 pub use cte_spool::CteSpool;
 pub(crate) use row_subs::{RowExprMemos, RowExprPlan};
 pub(crate) use split::{expr_is_pure_infallible, from_is_pure_infallible};
-pub(crate) use table_func::{TableFunc, table_func};
+pub(crate) use table_func::{
+    TableFunc, eval_generate_subscripts_values, eval_regexp_matches_values, eval_unnest_values,
+    table_func,
+};
 
 use apply::{apply_of, apply_shaped, left_join_apply_of, left_join_apply_shaped};
 use cte::{arms_derived, for_each_expr, subquery_of};

@@ -517,7 +517,17 @@ fn window_func_spill_exprs(func: WindowFunc) -> Vec<(WindowSpecGroup, &'static s
             | AggFunc::StringAggDistinct
             | AggFunc::JsonbAgg
             | AggFunc::JsonbAggDistinct
-            | AggFunc::JsonbObjectAgg,
+            | AggFunc::JsonbObjectAgg
+            | AggFunc::StddevSamp
+            | AggFunc::StddevSampDistinct
+            | AggFunc::StddevPop
+            | AggFunc::StddevPopDistinct
+            | AggFunc::VarSamp
+            | AggFunc::VarSampDistinct
+            | AggFunc::VarPop
+            | AggFunc::VarPopDistinct
+            | AggFunc::PercentileCont
+            | AggFunc::PercentileDisc,
         ) => vec![],
     }
 }

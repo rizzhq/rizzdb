@@ -160,6 +160,22 @@ pub(crate) fn plan_from_parts_with_widened(
                     order,
                 }
             }
+            PlanAgg::OrderedSet {
+                fraction,
+                order_expr,
+                filter,
+                ..
+            } => {
+                let arg_pos = Some(push(order_expr, &mut inputs));
+                let delim_pos = Some(push(fraction, &mut inputs));
+                let flt_pos = filter.as_ref().map(|f| push(f, &mut inputs));
+                AggArgs {
+                    arg: arg_pos,
+                    delim: delim_pos,
+                    filter: flt_pos,
+                    order: Vec::new(),
+                }
+            }
         });
     }
     // A plan reads at least one output: `COUNT(*)` alone reads a typed constant so the
@@ -386,6 +402,17 @@ impl Aggregate {
                             " ORDER BY ..."
                         };
                         let base = format!("JSONB_OBJECT_AGG({arg}{ord})");
+                        if filter.is_some() {
+                            format!("{base} FILTER")
+                        } else {
+                            base
+                        }
+                    }
+                    PlanAgg::OrderedSet { func, filter, .. } => {
+                        let base = format!(
+                            "{}(...) WITHIN GROUP (ORDER BY {arg})",
+                            func.name().to_ascii_uppercase()
+                        );
                         if filter.is_some() {
                             format!("{base} FILTER")
                         } else {
@@ -858,14 +885,40 @@ impl Aggregate {
         Ok(KernelOutcome::Done(out.into_iter().collect(), held))
     }
 
+    /// Pre-evaluates direct fraction expressions for [`PlanAgg::OrderedSet`] aggregates that do
+    /// not reference row-local (`depth == 0`) columns so empty tables and `FILTER (WHERE false)`
+    /// groups still validate out-of-range scalar fractions matching PostgreSQL.
+    fn eval_const_ordered_set_fractions(&self, env: &Env<'_>) -> Result<Vec<Option<Value>>> {
+        let mut out = Vec::with_capacity(self.aggs.len());
+        for a in &self.aggs {
+            if let PlanAgg::OrderedSet { fraction, .. } = a {
+                let mut has_local = false;
+                walk(fraction, |n| {
+                    if let TypedExpr::Column(c) = n
+                        && c.depth == 0
+                    {
+                        has_local = true;
+                    }
+                });
+                if !has_local {
+                    out.push(Some(crate::expr::eval_row(fraction, &[], &[], env)?));
+                    continue;
+                }
+            }
+            out.push(None);
+        }
+        Ok(out)
+    }
+
     /// Creates fresh [`AggState`]s for one group, configuring each `SUM` state with its planned
-    /// output type (widened `Decimal(38, s)` or narrow `Decimal(18, s)` / `Int64`).
-    fn make_agg_states(&self) -> Vec<AggState> {
+    /// output type (widened `Decimal(38, s)` or narrow `Decimal(18, s)` / `Int64`) and attaching
+    /// pre-evaluated ordered-set fractions.
+    fn make_agg_states(&self, const_fracs: &[Option<Value>]) -> Vec<AggState> {
         self.aggs
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                let st = AggState::for_plan(a);
+                let mut st = AggState::for_plan(a);
                 if matches!(
                     a,
                     PlanAgg::Std(
@@ -873,21 +926,23 @@ impl Aggregate {
                         ..
                     )
                 ) {
-                    st.with_sum_output(Some(self.types[self.groups + i]))
-                } else {
-                    st
+                    st = st.with_sum_output(Some(self.types[self.groups + i]));
                 }
+                if let Some(Some(frac)) = const_fracs.get(i) {
+                    st.set_ordered_set_fraction_if_unset(frac.clone());
+                }
+                st
             })
             .collect()
     }
 
     /// Non-distinct equivalent of [`Self::make_agg_states`] for external sort-aggregation.
-    fn make_agg_states_non_distinct(&self) -> Vec<AggState> {
+    fn make_agg_states_non_distinct(&self, const_fracs: &[Option<Value>]) -> Vec<AggState> {
         self.aggs
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                let st = AggState::for_plan_non_distinct(a);
+                let mut st = AggState::for_plan_non_distinct(a);
                 if matches!(
                     a,
                     PlanAgg::Std(
@@ -895,10 +950,12 @@ impl Aggregate {
                         ..
                     )
                 ) {
-                    st.with_sum_output(Some(self.types[self.groups + i]))
-                } else {
-                    st
+                    st = st.with_sum_output(Some(self.types[self.groups + i]));
                 }
+                if let Some(Some(frac)) = const_fracs.get(i) {
+                    st.set_ordered_set_fraction_if_unset(frac.clone());
+                }
+                st
             })
             .collect()
     }
@@ -911,6 +968,7 @@ impl Aggregate {
         keys: Option<&(usize, Vec<Value>)>,
     ) -> Result<RowsOutcome<'a>> {
         let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+        let const_fracs = self.eval_const_ordered_set_fractions(&env)?;
         let mut held = Reservation::new(env.rc);
         let metered = env.rc.metered();
         let mut index: FxMap<Vec<SqlSetKey>, usize> = FxMap::new();
@@ -959,7 +1017,7 @@ impl Aggregate {
                             }
                         }
                         index.insert(set, groups.len());
-                        groups.push((key, self.make_agg_states()));
+                        groups.push((key, self.make_agg_states(&const_fracs)));
                         groups.len() - 1
                     }
                 };
@@ -968,7 +1026,17 @@ impl Aggregate {
                         held: &mut held,
                         hit: false,
                     };
-                    for (state, ap) in groups[gid].1.iter_mut().zip(&self.args) {
+                    for ((plan_agg, state), ap) in self
+                        .aggs
+                        .iter()
+                        .zip(groups[gid].1.iter_mut())
+                        .zip(&self.args)
+                    {
+                        if AggState::is_ordered_set_plan(plan_agg)
+                            && let Some(d) = ap.delim
+                        {
+                            state.set_ordered_set_fraction_if_unset(cols[d].get(i));
+                        }
                         if let Some(fp) = ap.filter
                             && cols[fp].get(i) != Value::Bool(true)
                         {
@@ -996,7 +1064,17 @@ impl Aggregate {
                         }
                     }
                 } else {
-                    for (state, ap) in groups[gid].1.iter_mut().zip(&self.args) {
+                    for ((plan_agg, state), ap) in self
+                        .aggs
+                        .iter()
+                        .zip(groups[gid].1.iter_mut())
+                        .zip(&self.args)
+                    {
+                        if AggState::is_ordered_set_plan(plan_agg)
+                            && let Some(d) = ap.delim
+                        {
+                            state.set_ordered_set_fraction_if_unset(cols[d].get(i));
+                        }
                         if let Some(fp) = ap.filter
                             && cols[fp].get(i) != Value::Bool(true)
                         {
@@ -1033,9 +1111,15 @@ impl Aggregate {
             }
         }
         if groups.is_empty() && self.groups == 0 {
-            groups.push((Vec::new(), self.make_agg_states()));
+            groups.push((Vec::new(), self.make_agg_states(&const_fracs)));
         }
-        if can_spill && (groups.len() > 1 || self.aggs.iter().any(AggState::is_distinct_plan)) {
+        if can_spill
+            && (groups.len() > 1
+                || self
+                    .aggs
+                    .iter()
+                    .any(|a| AggState::is_distinct_plan(a) || AggState::is_ordered_set_plan(a)))
+        {
             let finish_extra = max_group_finish_extra(&groups);
             if finish_extra > 0
                 && env
@@ -1056,17 +1140,18 @@ impl Aggregate {
     }
 
     /// Spilling aggregation: partitions raw input rows across [`SPILL_PARTITIONS`] VFS spill
-    /// files (or goes directly to external sort-aggregation for ungrouped `DISTINCT` queries),
-    /// then streams output batches partition by partition (`ADR-0080`).
+    /// files (or goes directly to external sort-aggregation for ungrouped `DISTINCT`/ordered-set
+    /// queries), then streams output batches partition by partition (`ADR-0080`).
     fn fold_spilled<'a>(
         &'a self,
         env: Env<'a>,
         storage: &'a dyn Storage,
         keys: Option<&(usize, Vec<Value>)>,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let const_fracs = self.eval_const_ordered_set_fractions(&env)?;
         if self.groups == 0 {
-            // Ungrouped query that exceeded budget (e.g. `COUNT(DISTINCT x)` over many values):
-            // spill raw rows to one file and run external sort-distinct aggregation in O(1) RAM.
+            // Ungrouped query that exceeded budget (e.g. `COUNT(DISTINCT x)` or `percentile_cont`
+            // over many values): spill raw rows to one file and run external sort-aggregation.
             let mut sf = storage
                 .create_spill_file()
                 .expect("spill support checked by caller");
@@ -1085,7 +1170,7 @@ impl Aggregate {
             }
             sf.finish_write()?;
             if !saw_any {
-                let empty_states: Vec<AggState> = self.make_agg_states();
+                let empty_states: Vec<AggState> = self.make_agg_states(&const_fracs);
                 return Ok(Box::new(FinishedGroupsIter {
                     groups: vec![(Vec::new(), empty_states)].into_iter(),
                     types: &self.types,
@@ -1094,7 +1179,7 @@ impl Aggregate {
                     _held: Reservation::new(env.rc),
                 }));
             }
-            let sorted = SortedAggIter::new(self, sf, env.rc, storage)?;
+            let sorted = SortedAggIter::new(self, sf, const_fracs, env.rc, storage)?;
             return Ok(Box::new(sorted));
         }
 
@@ -1137,6 +1222,7 @@ impl Aggregate {
         pending.reverse();
         Ok(Box::new(SpilledAggregateIter {
             agg: self,
+            const_fracs,
             pending,
             current: None,
             rc: env.rc,

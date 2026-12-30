@@ -813,6 +813,18 @@ pub(super) fn parse_agg_func_name(name: &str) -> Option<AggFunc> {
         || name.eq_ignore_ascii_case("JSON_OBJECT_AGG")
     {
         Some(AggFunc::JsonbObjectAgg)
+    } else if name.eq_ignore_ascii_case("STDDEV") || name.eq_ignore_ascii_case("STDDEV_SAMP") {
+        Some(AggFunc::StddevSamp)
+    } else if name.eq_ignore_ascii_case("STDDEV_POP") {
+        Some(AggFunc::StddevPop)
+    } else if name.eq_ignore_ascii_case("VARIANCE") || name.eq_ignore_ascii_case("VAR_SAMP") {
+        Some(AggFunc::VarSamp)
+    } else if name.eq_ignore_ascii_case("VAR_POP") {
+        Some(AggFunc::VarPop)
+    } else if name.eq_ignore_ascii_case("PERCENTILE_CONT") {
+        Some(AggFunc::PercentileCont)
+    } else if name.eq_ignore_ascii_case("PERCENTILE_DISC") {
+        Some(AggFunc::PercentileDisc)
     } else {
         None
     }

@@ -438,7 +438,17 @@ impl<'q> Aggregator<'q> {
                 | AggFunc::StringAggDistinct
                 | AggFunc::JsonbAgg
                 | AggFunc::JsonbAggDistinct
-                | AggFunc::JsonbObjectAgg => {}
+                | AggFunc::JsonbObjectAgg
+                | AggFunc::StddevSamp
+                | AggFunc::StddevSampDistinct
+                | AggFunc::StddevPop
+                | AggFunc::StddevPopDistinct
+                | AggFunc::VarSamp
+                | AggFunc::VarSampDistinct
+                | AggFunc::VarPop
+                | AggFunc::VarPopDistinct
+                | AggFunc::PercentileCont
+                | AggFunc::PercentileDisc => {}
             }
         }
     }
@@ -493,7 +503,17 @@ impl<'q> Aggregator<'q> {
                 | AggFunc::StringAggDistinct
                 | AggFunc::JsonbAgg
                 | AggFunc::JsonbAggDistinct
-                | AggFunc::JsonbObjectAgg => {}
+                | AggFunc::JsonbObjectAgg
+                | AggFunc::StddevSamp
+                | AggFunc::StddevSampDistinct
+                | AggFunc::StddevPop
+                | AggFunc::StddevPopDistinct
+                | AggFunc::VarSamp
+                | AggFunc::VarSampDistinct
+                | AggFunc::VarPop
+                | AggFunc::VarPopDistinct
+                | AggFunc::PercentileCont
+                | AggFunc::PercentileDisc => {}
             }
         }
         self.group_buf = group_of;

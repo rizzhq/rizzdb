@@ -13,7 +13,7 @@ complete syntax and RizzDB extensions):
 | --- | --- |
 | **Wire & clients** | PostgreSQL v3.0 (`Simple` & `Extended` query, text/binary codecs, `CancelRequest`), `SCRAM-SHA-256` & `SCRAM-SHA-256-PLUS` over TLS, `COPY FROM STDIN` / `COPY TO STDOUT` (`text` & `csv`), pooler commands (`SET`, `SHOW`, `RESET ALL`, `DISCARD ALL`, `DEALLOCATE`). |
 | **Data types** | `SMALLINT`/`INT2`, `INT`/`INTEGER`/`INT4`, `BIGINT`/`INT8`, `REAL`/`FLOAT4`, `DOUBLE PRECISION`/`FLOAT8`, `DECIMAL(p, s)`/`NUMERIC(p, s)` (up to 38 digits), `BOOL`, `TEXT`/`VARCHAR(n)`/`CHAR(n)`, `BYTEA`, `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ` (session `TimeZone`), `INTERVAL`, `UUID` (`gen_random_uuid()`), `JSON`/`JSONB`, and native `T[]` arrays (1D and multi-dimensional). |
-| **Syntax & expressions** | `$1` parameters, `::` casts, `CAST(...)`, dollar-quoted strings (`$$...$$`), `E'...'` escapes, `0x`/`0o`/`0b` & `_` literals, `||`, `LIKE`/`ILIKE`, POSIX regex (`~`, `~*`), `JSONB` operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-`) and `jsonb_*` functions/aggregates/SRFs, array `@>`/`<@`, `IS [NOT] DISTINCT FROM`, `COALESCE`/`NULLIF`/`GREATEST`/`LEAST`/`CASE`, `EXTRACT`/`DATE_TRUNC`/`AT TIME ZONE`, `array_agg`/`string_agg`/`jsonb_agg`/`jsonb_object_agg` (`ORDER BY`), `unnest`/`generate_series`/`generate_subscripts` (`WITH ORDINALITY`). |
+| **Syntax & expressions** | `$1` parameters, `::` casts, `CAST(...)`, dollar-quoted strings (`$$...$$`), `E'...'` escapes, `0x`/`0o`/`0b` & `_` literals, `||`, bitwise integer operators (`&`, `|`, `#`, `~`, `<<`, `>>`), `LIKE`/`ILIKE`, POSIX regex (`~`, `~*`, `regexp_replace`, `regexp_match`, `regexp_matches`), string/format/hash/encoding built-ins (`split_part`, `lpad`/`rpad`, `initcap`, `translate`, `ascii`/`chr`, `format`, `md5`, `encode`/`decode`), `JSONB` operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-`) and `jsonb_*` functions/aggregates/SRFs, array `@>`/`<@`, `IS [NOT] DISTINCT FROM`, `COALESCE`/`NULLIF`/`GREATEST`/`LEAST`/`CASE`, `EXTRACT`/`DATE_TRUNC`/`AT TIME ZONE`/`to_char`/`to_date`/`to_timestamp`, `array_agg`/`string_agg`/`jsonb_agg`/`jsonb_object_agg` (`ORDER BY`), statistical aggregates (`stddev`/`stddev_samp`/`stddev_pop`/`variance`/`var_samp`/`var_pop`), ordered-set aggregates (`percentile_cont`/`percentile_disc` `WITHIN GROUP`), `unnest`/`generate_series`/`generate_subscripts`/`regexp_matches` (`WITH ORDINALITY`). |
 | **DDL & constraints** | `CREATE`/`ALTER`/`DROP TABLE`, `PRIMARY KEY` (single/composite, or PK-less tables), `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `FOREIGN KEY` (`RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), `CREATE [OR REPLACE] VIEW`, `CREATE SCHEMA` + `search_path`, `SEQUENCE`/`SERIAL`/`GENERATED ... AS IDENTITY`, `TRUNCATE ... RESTART/CONTINUE IDENTITY`. |
 | **Queries & DML** | `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`NATURAL` joins (`ON`/`USING`), `GROUP BY`/`HAVING`, `FILTER (WHERE ...)`, window functions (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE` frames, `WINDOW`), `WITH [RECURSIVE]` CTEs (on `SELECT`, `UPDATE`, and `DELETE`), `UNION`/`INTERSECT`/`EXCEPT`, correlated and `(VALUES ...)` subqueries, `INSERT ... ON CONFLICT DO NOTHING \| DO UPDATE`, `UPDATE ... FROM`, `DELETE ... USING`, aliased `UPDATE`/`DELETE`, multi-column `SET (a, b) = (...)`, `RETURNING`, `EXPLAIN [ANALYZE]`, `ANALYZE [table [(col, ...)]]`. |
 | **Transactions & locks** | `BEGIN`/`COMMIT`/`ROLLBACK`, `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`, transactional DDL, and `SELECT ... FOR UPDATE / FOR NO KEY UPDATE / FOR SHARE / FOR KEY SHARE [NOWAIT \| SKIP LOCKED]`. |
@@ -42,7 +42,7 @@ complete syntax and RizzDB extensions):
 | Write assignment casts | Implicitly rounds `1.5 -> INT` or formats `123 -> TEXT` | Strict; rejects implicit lossy or cross-domain write casts with `42804`. |
 | `LIMIT` expression | Rounds fractional `LIMIT 1.5` | Requires integer `LIMIT` (`42804` otherwise). |
 | `NUMERIC` scale | Per-value dynamic scale; arbitrary digits + `NaN`/`Infinity` | Exact 128-bit up to 38 digits (`22003` past 38); no `NaN`/`Infinity` (`22P02`); static expression scale (`max(s1, s2, 16)` on division, 16 places on bare `::numeric`). |
-| `SUM(BIGINT)` / `AVG(INT)` | Returns `NUMERIC` | `SUM(BIGINT)` returns `BIGINT` (`22003` on overflow); `AVG(INT)` returns `DOUBLE PRECISION` (`AVG(NUMERIC)` stays `NUMERIC`). |
+| `SUM(BIGINT)` / `AVG(INT)` | Returns `NUMERIC` | `SUM(BIGINT)` returns `BIGINT` (`22003` on overflow); `AVG(INT)` and `STDDEV`/`VARIANCE` return `DOUBLE PRECISION` (`AVG(NUMERIC)` stays `NUMERIC`). |
 | `FLOAT` signed zero | Preserves `-0` | Normalizes `-0.0` to `0.0`. |
 | Mixed `BIGINT = FLOAT8` | Promotes `BIGINT` to `FLOAT8` (lossy above $2^{53}$) | Exact comparison without precision loss. |
 | `CHAR(n)` & `VARCHAR(n)` | `CHAR(n)` ignores trailing spaces; `VARCHAR` has OID `1043` | `CHAR(n)` treats padding spaces as significant; both report `text` wire OID (`25`). |
@@ -62,9 +62,8 @@ These constructs return parse or `0A000` (`feature_not_supported`) errors:
 - **Grouping & types:** `ROLLUP`, `CUBE`, `GROUPING SETS`, `ENUM`, domain/range/composite types.
 - **DDL & indexes:** `CREATE TEMP TABLE`, partial indexes (`WHERE ...`), expression indexes,
   `TRUNCATE ... CASCADE`, `ON DELETE/UPDATE SET DEFAULT`, `COMMENT ON`.
-- **Functions:** `split_part`, `to_char`, `to_date`, `to_timestamp`, `format`, `regexp_replace`,
-  `regexp_match`, `lpad`/`rpad`, `percentile_cont`/`percentile_disc` (`WITHIN GROUP`), bitwise
-  operators, `json_populate_record` / `json_to_record`, and SQL/JSON `JSON_TABLE` / `JSON_QUERY`.
+- **Functions:** `json_populate_record` / `json_to_record`, and SQL/JSON `JSON_TABLE` /
+  `JSON_QUERY`.
 - **SQL & server features:** SQL `PREPARE`/`EXECUTE` (protocol-level Extended Query is supported),
   `PL/pgSQL`, triggers, `CREATE EXTENSION`, advisory locks, `LOCK TABLE`, `VACUUM`, `EXPLAIN` for
   DML statements.

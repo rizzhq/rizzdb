@@ -94,6 +94,7 @@ pub fn is_srf_func(name: &str) -> bool {
             | "JSON_ARRAY_ELEMENTS_TEXT"
             | "JSONB_OBJECT_KEYS"
             | "JSON_OBJECT_KEYS"
+            | "REGEXP_MATCHES"
     )
 }
 
@@ -152,6 +153,10 @@ pub(super) fn table_func_columns(
             ("key".to_owned(), DataType::Text),
             ("value".to_owned(), DataType::Text),
         ],
+        "REGEXP_MATCHES" => vec![(
+            "regexp_matches".to_owned(),
+            DataType::Array(rizzdb_core::ArrayElemType::Text),
+        )],
         _ => vec![(name.to_ascii_lowercase(), DataType::Text)],
     };
     if with_ordinality {
@@ -179,6 +184,13 @@ pub(super) fn param_as(expr: &mut TypedExpr, dt: DataType, params: &mut [Option<
     }
 }
 
+/// Assigns positional parameter types from `dts` to the corresponding elements of `args`.
+fn param_slice(args: &mut [TypedExpr], dts: &[DataType], params: &mut [Option<DataType>]) {
+    for (a, &dt) in args.iter_mut().zip(dts) {
+        param_as(a, dt, params);
+    }
+}
+
 /// The parameter types a scalar function's signature implies for its bare `$n` arguments.
 pub(super) fn infer_func_params(
     name: &str,
@@ -191,9 +203,11 @@ pub(super) fn infer_func_params(
             .find_map(TypedExpr::data_type)
             .or_else(|| args.iter().find_map(TypedExpr::data_type))
     };
+    const TEXT_ARR: DataType = DataType::Array(rizzdb_core::ArrayElemType::Text);
     match name {
         "LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "BTRIM" | "LENGTH" | "CHAR_LENGTH"
-        | "POSITION" | "FTS_MATCH" | "BM25" => {
+        | "POSITION" | "FTS_MATCH" | "BM25" | "INITCAP" | "TRANSLATE" | "ASCII" | "MD5"
+        | "TO_DATE" | "DECODE" | "REGEXP_MATCH" | "REGEXP_MATCHES" => {
             for a in args.iter_mut() {
                 param_as(a, DataType::Text, params);
             }
@@ -203,11 +217,7 @@ pub(super) fn infer_func_params(
             propagate_binary_param_types(&mut l[0], &mut r[0], params);
         }
         "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE" | "PG_IS_UNKNOWN"
-        | "PG_IS_NOT_UNKNOWN" => {
-            if let Some(a) = args.first_mut() {
-                param_as(a, DataType::Bool, params);
-            }
-        }
+        | "PG_IS_NOT_UNKNOWN" => param_slice(args, &[DataType::Bool], params),
         "PG_BETWEEN" | "PG_IN_LIST" if args.len() >= 2 => {
             if let Some(dt) = first_known(args) {
                 for a in args.iter_mut() {
@@ -223,11 +233,8 @@ pub(super) fn infer_func_params(
             }
         }
         "GENERATE_SUBSCRIPTS" | "ARRAY_LENGTH" | "ARRAY_LOWER" | "ARRAY_UPPER" => {
-            if let Some(a) = args.get_mut(1) {
-                param_as(a, DataType::Int32, params);
-            }
-            if let Some(a) = args.get_mut(2) {
-                param_as(a, DataType::Bool, params);
+            if let Some(rest) = args.get_mut(1..) {
+                param_slice(rest, &[DataType::Int32, DataType::Bool], params);
             }
         }
         "PG_ARRAY_INDEX" => {
@@ -236,69 +243,39 @@ pub(super) fn infer_func_params(
             }
         }
         "PG_GET_INDEXDEF" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Int64, params);
-            }
-            if let Some(a) = args.get_mut(1) {
-                param_as(a, DataType::Int32, params);
-            }
-            if let Some(a) = args.get_mut(2) {
-                param_as(a, DataType::Bool, params);
-            }
+            param_slice(
+                args,
+                &[DataType::Int64, DataType::Int32, DataType::Bool],
+                params,
+            );
         }
         "JSON_EXTRACT" | "JSON_TEXT" | "JSON_FIELD" | "JSON_FIELD_TEXT" | "JSON_INT"
         | "JSON_FLOAT" | "JSON_BOOL" | "JSONB_EXISTS" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Json, params);
-            }
-            if let Some(a) = args.get_mut(1) {
-                param_as(a, DataType::Text, params);
-            }
+            param_slice(args, &[DataType::Json, DataType::Text], params);
         }
         "JSONB_PATH_EXTRACT"
         | "JSONB_PATH_EXTRACT_TEXT"
         | "JSONB_DELETE_PATH"
         | "JSONB_EXISTS_ANY"
-        | "JSONB_EXISTS_ALL" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Json, params);
-            }
-            if let Some(a) = args.get_mut(1) {
-                param_as(a, DataType::Array(rizzdb_core::ArrayElemType::Text), params);
-            }
-        }
+        | "JSONB_EXISTS_ALL" => param_slice(args, &[DataType::Json, TEXT_ARR], params),
         "JSONB_EXTRACT_PATH"
         | "JSON_EXTRACT_PATH"
         | "JSONB_EXTRACT_PATH_TEXT"
         | "JSON_EXTRACT_PATH_TEXT" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Json, params);
-            }
+            param_slice(args, &[DataType::Json], params);
             for a in args.iter_mut().skip(1) {
                 param_as(a, DataType::Text, params);
             }
         }
         "JSONB_SET" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Json, params);
-            }
-            if let Some(a) = args.get_mut(1) {
-                param_as(a, DataType::Array(rizzdb_core::ArrayElemType::Text), params);
-            }
-            if let Some(a) = args.get_mut(2) {
-                param_as(a, DataType::Json, params);
-            }
-            if let Some(a) = args.get_mut(3) {
-                param_as(a, DataType::Bool, params);
-            }
+            param_slice(
+                args,
+                &[DataType::Json, TEXT_ARR, DataType::Json, DataType::Bool],
+                params,
+            );
         }
         "JSONB_STRIP_NULLS" | "JSON_STRIP_NULLS" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Json, params);
-            }
-            if let Some(a) = args.get_mut(1) {
-                param_as(a, DataType::Bool, params);
-            }
+            param_slice(args, &[DataType::Json, DataType::Bool], params);
         }
         "JSONB_TYPEOF"
         | "JSON_TYPEOF"
@@ -313,20 +290,14 @@ pub(super) fn infer_func_params(
         | "JSONB_EACH"
         | "JSON_EACH"
         | "JSONB_EACH_TEXT"
-        | "JSON_EACH_TEXT" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Json, params);
-            }
-        }
+        | "JSON_EACH_TEXT" => param_slice(args, &[DataType::Json], params),
         "FTS_MATCH_COLS" => {
             if let Some(a) = args.last_mut() {
                 param_as(a, DataType::Text, params);
             }
         }
         "DATE_TRUNC" | "EXTRACT" | "DATE_PART" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Text, params);
-            }
+            param_slice(args, &[DataType::Text], params);
             if let Some(a) = args.get_mut(1)
                 && let Some(ts) = DataType::from_sql_name("TIMESTAMP")
             {
@@ -338,26 +309,18 @@ pub(super) fn infer_func_params(
                 param_as(a, DataType::Text, params);
             }
         }
-        "PG_AT_TIME_ZONE" => {
+        "PG_AT_TIME_ZONE" | "TO_CHAR" => {
             if let Some(a) = args.get_mut(1) {
                 param_as(a, DataType::Text, params);
             }
         }
         "DATE_BIN" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Interval, params);
-            }
             let ts_ty = args
                 .get(1)
                 .and_then(TypedExpr::data_type)
                 .or_else(|| args.get(2).and_then(TypedExpr::data_type))
                 .unwrap_or_else(DataType::timestamp_type);
-            if let Some(a) = args.get_mut(1) {
-                param_as(a, ts_ty, params);
-            }
-            if let Some(a) = args.get_mut(2) {
-                param_as(a, ts_ty, params);
-            }
+            param_slice(args, &[DataType::Interval, ts_ty, ts_ty], params);
         }
         "MAKE_DATE" => {
             for a in args.iter_mut() {
@@ -365,51 +328,97 @@ pub(super) fn infer_func_params(
             }
         }
         "MAKE_TIME" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Int32, params);
-            }
-            if let Some(a) = args.get_mut(1) {
-                param_as(a, DataType::Int32, params);
-            }
-            if let Some(a) = args.get_mut(2) {
-                param_as(a, DataType::Float64, params);
-            }
+            param_slice(
+                args,
+                &[DataType::Int32, DataType::Int32, DataType::Float64],
+                params,
+            );
         }
         "MAKE_INTERVAL" => {
-            for (idx, a) in args.iter_mut().enumerate() {
-                param_as(
-                    a,
-                    if idx == 6 {
-                        DataType::Float64
-                    } else {
-                        DataType::Int32
-                    },
-                    params,
-                );
-            }
+            param_slice(
+                args,
+                &[
+                    DataType::Int32,
+                    DataType::Int32,
+                    DataType::Int32,
+                    DataType::Int32,
+                    DataType::Int32,
+                    DataType::Int32,
+                    DataType::Float64,
+                ],
+                params,
+            );
         }
         "JUSTIFY_DAYS" | "JUSTIFY_HOURS" | "JUSTIFY_INTERVAL" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Interval, params);
-            }
+            param_slice(args, &[DataType::Interval], params);
         }
         "PG_REGCLASS" | "TO_REGCLASS" | "TO_REGNAMESPACE" | "TO_REGTYPE" | "NEXTVAL"
-        | "CURRVAL" => {
-            if let Some(a) = args.first_mut() {
-                param_as(a, DataType::Text, params);
-            }
-        }
+        | "CURRVAL" | "FORMAT" => param_slice(args, &[DataType::Text], params),
         "SETVAL" => {
-            if let Some(a) = args.get_mut(0) {
-                param_as(a, DataType::Text, params);
-            }
-            if let Some(a) = args.get_mut(1) {
-                param_as(a, DataType::Int64, params);
-            }
-            if let Some(a) = args.get_mut(2) {
-                param_as(a, DataType::Bool, params);
+            param_slice(
+                args,
+                &[DataType::Text, DataType::Int64, DataType::Bool],
+                params,
+            );
+        }
+        "SPLIT_PART" => {
+            param_slice(
+                args,
+                &[DataType::Text, DataType::Text, DataType::Int32],
+                params,
+            );
+        }
+        "LPAD" | "RPAD" => {
+            param_slice(
+                args,
+                &[DataType::Text, DataType::Int32, DataType::Text],
+                params,
+            );
+        }
+        "CHR" => param_slice(args, &[DataType::Int32], params),
+        "ENCODE" => param_slice(args, &[DataType::Bytes, DataType::Text], params),
+        "TO_TIMESTAMP" => {
+            let sig: &[DataType] = if args.len() == 1 {
+                &[DataType::Float64]
+            } else {
+                &[DataType::Text, DataType::Text]
+            };
+            param_slice(args, sig, params);
+        }
+        "REGEXP_REPLACE" => {
+            let sig: &[DataType] = match args.len() {
+                0..=4 => &[
+                    DataType::Text,
+                    DataType::Text,
+                    DataType::Text,
+                    DataType::Text,
+                ],
+                5 => &[
+                    DataType::Text,
+                    DataType::Text,
+                    DataType::Text,
+                    DataType::Int32,
+                    DataType::Text,
+                ],
+                _ => &[
+                    DataType::Text,
+                    DataType::Text,
+                    DataType::Text,
+                    DataType::Int32,
+                    DataType::Int32,
+                    DataType::Text,
+                ],
+            };
+            param_slice(args, sig, params);
+        }
+        "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
+            let dt = first_known(args).unwrap_or(DataType::Int64);
+            for a in args.iter_mut() {
+                param_as(a, dt, params);
             }
         }
+        "BIT_NOT" => param_slice(args, &[DataType::Int64], params),
+        "BIT_SHL" | "BIT_SHR" => param_slice(args, &[DataType::Int64, DataType::Int32], params),
         // A `$n` among the values takes their common type, as in PostgreSQL.
         "COALESCE" | "GREATEST" | "LEAST" | "NULLIF" | "MOD" => {
             params_as_common(args.iter_mut().collect(), params);
@@ -1066,6 +1075,12 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
                 | "JSON_EXTRACT"
                 | "JSON_FIELD"
                 | "JSON_FIELD_TEXT"
+                | "BIT_AND"
+                | "BIT_OR"
+                | "BIT_XOR"
+                | "BIT_NOT"
+                | "BIT_SHL"
+                | "BIT_SHR"
                 | "FTS_MATCH_COLS" => ColName::None,
                 "JSON_TEXT" => {
                     if matches!(bound, Some(TypedExpr::Column(_)))

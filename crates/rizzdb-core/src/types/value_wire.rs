@@ -87,6 +87,69 @@ impl Value {
         }
     }
 
+    /// Returns the inner [`Date`] when `self` is a `DATE` value (`ADR-0026`).
+    #[inline]
+    pub const fn as_date(&self) -> Option<super::Date> {
+        match self {
+            Value::Date(d) => Some(*d),
+            _ => None,
+        }
+    }
+
+    /// Returns `(micros, with_time_zone)` when `self` is a `TIMESTAMP` or `TIMESTAMPTZ` value
+    /// (`ADR-0026`).
+    #[inline]
+    pub const fn as_timestamp_micros(&self) -> Option<(super::TimestampMicros, bool)> {
+        match self {
+            Value::Timestamp(t) => Some((*t, false)),
+            Value::Timestamptz(t) => Some((*t, true)),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner [`super::TimeMicros`] when `self` is a `TIME` value (`ADR-0026`).
+    #[inline]
+    pub const fn as_time_micros(&self) -> Option<super::TimeMicros> {
+        match self {
+            Value::Time(t) => Some(*t),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner [`super::Interval`] when `self` is an `INTERVAL` value (`ADR-0026`).
+    #[inline]
+    pub const fn as_interval(&self) -> Option<super::Interval> {
+        match self {
+            Value::Interval(iv) => Some(*iv),
+            _ => None,
+        }
+    }
+
+    /// Constructs a `DATE` [`Value`] (`ADR-0026`).
+    #[inline]
+    #[must_use]
+    pub const fn from_date(d: super::Date) -> Self {
+        Self::Date(d)
+    }
+
+    /// Constructs a `TIMESTAMP` or `TIMESTAMPTZ` [`Value`] (`ADR-0026`).
+    #[inline]
+    #[must_use]
+    pub const fn from_timestamp(t: super::TimestampMicros, with_tz: bool) -> Self {
+        if with_tz {
+            Self::Timestamptz(t)
+        } else {
+            Self::Timestamp(t)
+        }
+    }
+
+    /// Constructs an `INTERVAL` [`Value`] (`ADR-0026`).
+    #[inline]
+    #[must_use]
+    pub const fn from_interval(iv: super::Interval) -> Self {
+        Self::Interval(iv)
+    }
+
     /// Formats a timestamp value in PostgreSQL `timestamptz` text form in `tz` (`ADR-0128`).
     #[inline]
     pub fn format_pg_tz_str_in(&self, tz: &super::TimeZone) -> Option<String> {

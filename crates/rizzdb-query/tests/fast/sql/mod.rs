@@ -21,6 +21,7 @@ mod jsonb_agg_spill;
 mod jsonb_stats;
 mod keyless;
 mod ordered_index;
+mod ordered_set_spill;
 mod pk_pushdown;
 mod pre_agg_join_and_blob_oracle;
 mod scope_limits;
