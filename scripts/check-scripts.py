@@ -29,11 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALL = "pip install ruff shellcheck-py"
 # The only shell files the repository may track: entry points something outside the repository
 # executes by path. Each only starts a program and stays short.
-SHELL_SHIMS = {
-    # A Claude Code permission hook (.claude/settings.json). Not a shim: it is left as written
-    # because an agent does not rewrite its own permission checks; porting it is the user's call.
-    ".claude/hooks/gcp-bench-allow.sh",
-}
+SHELL_SHIMS: set[str] = set()
 SHIM_MAX_LINES = 40
 SLOW_SCRIPT_TEST_SECONDS = 1.0
 HEREDOC_START_RE = re.compile(r"\bpython3\b[^\n]*<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*$")
