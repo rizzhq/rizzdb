@@ -191,7 +191,7 @@ fn all_values(def: &TableDef, row: &Row) -> Vec<Value> {
 fn checked_child(def: &TableDef, mut values: Vec<Value>, rc: &dyn Resources) -> Result<Row> {
     def.apply_type_bounds(&mut values)?;
     let env = Env {
-        params: &[],
+        params: crate::expr::EnvRef::Borrowed(&[]),
         rc,
         catalog_funcs: None,
         scans: &[],

@@ -83,15 +83,16 @@ pub(crate) fn open_set_op_rows<'a>(
     env: Env<'a>,
     storage: &'a dyn Storage,
 ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-    let mut acc: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = arms[0].run(env, storage)?;
+    let mut acc: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> =
+        arms[0].run(env.clone(), storage)?;
     for (&(op, all), arm) in ops.iter().zip(&arms[1..]) {
         match op {
             SetOp::Union if all => {
-                let right = LazyArmIter::new(arm, env, storage);
+                let right = LazyArmIter::new(arm, env.clone(), storage);
                 acc = Box::new(acc.chain(right));
             }
             SetOp::Union => {
-                let right = LazyArmIter::new(arm, env, storage);
+                let right = LazyArmIter::new(arm, env.clone(), storage);
                 acc = Box::new(UnionDistinctIter::new(
                     Box::new(acc.chain(right)),
                     env.rc,
@@ -99,7 +100,14 @@ pub(crate) fn open_set_op_rows<'a>(
                 ));
             }
             SetOp::Intersect | SetOp::Except => {
-                acc = Box::new(SortedSetOpIter::open(acc, arm, env, op, all, storage)?);
+                acc = Box::new(SortedSetOpIter::open(
+                    acc,
+                    arm,
+                    env.clone(),
+                    op,
+                    all,
+                    storage,
+                )?);
             }
         }
     }

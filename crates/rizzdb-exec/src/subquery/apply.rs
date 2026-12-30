@@ -301,7 +301,7 @@ pub(crate) fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
 }
 
 /// The largest parameter index `s` reads, at any depth.
-fn max_param(s: &BoundSelect) -> usize {
+pub(super) fn max_param(s: &BoundSelect) -> usize {
     let mut s = s.clone();
     let mut max = 0;
     visit_selects(&mut s, &mut |q, _| {
@@ -355,7 +355,13 @@ fn nested_selects(e: &mut TypedExpr, n: u16, f: &mut dyn FnMut(&mut BoundSelect,
 /// Replaces each read of the applying statement's row in `s` (nesting `n` below the
 /// subquery) by a parameter after `own`; `outer` collects the slots read. Clears `ok` on a read
 /// further out.
-fn bind_outer(s: &mut BoundSelect, n: u16, own: usize, outer: &mut Vec<usize>, ok: &mut bool) {
+pub(super) fn bind_outer(
+    s: &mut BoundSelect,
+    n: u16,
+    own: usize,
+    outer: &mut Vec<usize>,
+    ok: &mut bool,
+) {
     visit_at(s, n, &mut |q, n| {
         for_each_expr_mut(q, &mut |e| bind_expr(e, n, own, outer, ok));
         q.outer_refs.retain(|b| b.depth != n + 1);
@@ -467,7 +473,21 @@ impl ApplyStep {
     }
 }
 
-fn explain_steps(
+pub(super) fn explain_inner_params(
+    outer_params: &[Value],
+    own_params: usize,
+    outer_count: usize,
+) -> Vec<Value> {
+    let total = own_params + outer_count;
+    let mut params = Vec::with_capacity(total.min(4096));
+    let keep = outer_params.len().min(own_params);
+    params.extend_from_slice(&outer_params[..keep]);
+    // alloc-bounded: O(schema) query param count (<= Limit::ParamIndex)
+    params.resize(total, Value::Null);
+    params
+}
+
+pub(super) fn explain_steps(
     steps: &[ApplyStep],
     env: &Env<'_>,
     storage: &dyn Storage,
@@ -478,7 +498,14 @@ fn explain_steps(
         if let ApplyStep::Sub(c) = s {
             out.push(format!("SubPlan #{sub_idx}"));
             sub_idx += 1;
-            out.nest(|o| c.sub.plan.explain(env, storage, None, o))?;
+            let params = explain_inner_params(&env.params, c.own_params, c.outer.len());
+            let scans = crate::scan_cells(c.sub_scans);
+            let inner_env = Env {
+                params: crate::expr::EnvRef::Borrowed(&params),
+                scans: &scans,
+                ..env.clone()
+            };
+            out.nest(|o| c.sub.plan.explain(&inner_env, storage, None, o))?;
         }
     }
     Ok(())
@@ -550,13 +577,13 @@ impl Apply {
             let mut row: Vec<Value> = Vec::with_capacity(self.steps.len());
             for (s, memo) in self.steps.iter().zip(memo.iter_mut()) {
                 env.rc.check_cancel()?;
-                let v = s.eval_row(memo, &row, env, storage, &mut held)?;
+                let v = s.eval_row(memo, &row, env.clone(), storage, &mut held)?;
                 row.push(v);
             }
             push_first_metered_row(&mut builder, &row)?;
             return Ok(Box::new(builder.finish().into_iter().map(Ok)));
         };
-        let mut input = input.run(env, storage)?;
+        let mut input = input.run(env.clone(), storage)?;
         let mut cur_batch: Option<ResultBatch> = None;
         let mut cur_idx = 0usize;
         let mut out_types: Option<Vec<DataType>> = None;
@@ -653,7 +680,7 @@ impl Apply {
                 // Evaluate steps row-by-row left-to-right so volatile steps (`nextval`, `random`)
                 // advance in row order while still feeding each step's value into later guards.
                 for (s, memo) in self.steps.iter().zip(memo.iter_mut()) {
-                    match s.eval_row(memo, &row, env, storage, &mut held) {
+                    match s.eval_row(memo, &row, env.clone(), storage, &mut held) {
                         Ok(v) => row.push(v),
                         Err(e) => {
                             done = true;
@@ -726,9 +753,9 @@ impl Correlated {
         params.extend(key.iter().cloned());
         let scans = crate::scan_cells(self.sub_scans);
         let inner = Env {
-            params: &params,
+            params: crate::expr::EnvRef::Borrowed(&params),
             scans: &scans,
-            ..env
+            ..env.clone()
         };
         let (v, set, sub_res) = self.sub.value(inner, storage)?;
         let m = match (&self.lhs, &self.sub.kind) {
@@ -827,7 +854,9 @@ pub(crate) fn left_join_apply_shaped(s: &BoundSelect) -> bool {
             .all(|(i, p)| matches!(&p.expr, TypedExpr::Column(b) if b.depth == 0 && b.slot.0 == i))
 }
 
-fn identity_projections(types: &[DataType]) -> (Vec<BoundProjection>, Vec<(String, DataType)>) {
+pub(super) fn identity_projections(
+    types: &[DataType],
+) -> (Vec<BoundProjection>, Vec<(String, DataType)>) {
     let projections: Vec<BoundProjection> = types
         .iter()
         .enumerate()
@@ -980,216 +1009,316 @@ impl CorrelatedLeftJoin {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        let mut right_builder = super::cte_spool::CteSpoolBuilder::new(env.rc, storage);
-        for b in self.right.run(env, storage)? {
-            env.rc.check_cancel()?;
+        let rc = env.rc;
+        let mut right_builder = super::cte_spool::CteSpoolBuilder::new(rc, storage);
+        for b in self.right.run(env.clone(), storage)? {
+            rc.check_cancel()?;
             right_builder.push(&b?)?;
         }
-        let (right_spool, _right_held) = right_builder.finish_spool()?;
-        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
-        let mut left_iter = self.left.run(env, storage)?;
-        let mut memo: Vec<FoldMap<Vec<Value>, Memo>> =
-            vec![FoldMap::with_seed(env.rc.hash_seed()); self.steps.len()];
-        let mut done = false;
-        let mut cur_batch: Option<ResultBatch> = None;
-        let mut left_idx = 0usize;
-        let mut right_iter: Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> = None;
-        let mut right_batch: Option<ResultBatch> = None;
-        let mut right_idx = 0usize;
-        let mut matched = false;
-        let mut pending_row: Option<Vec<Value>> = None;
-        let mut combined =
-            Vec::with_capacity((self.left_width + self.right_width + self.steps.len()).min(4096));
-        Ok(Box::new(std::iter::from_fn(move || {
-            let _keep_right = &_right_held;
-            if done {
-                return None;
-            }
-            let mut builder = crate::spill::MeteredBatchBuilder::new(&self.types, env.rc);
-            if let Some(pending) = pending_row.take()
-                && let Err(e) = push_first_metered_row(&mut builder, &pending)
-            {
-                done = true;
-                return Some(Err(e));
-            }
-            let mut probes = 0usize;
-            loop {
-                if builder.is_full() {
-                    return builder.finish().map(Ok);
-                }
-                if cur_batch.as_ref().is_none_or(|b| left_idx >= b.len()) {
-                    if !builder.can_pull_upstream() {
-                        return builder.finish().map(Ok);
-                    }
-                    cur_batch = None;
-                    match left_iter.next() {
-                        Some(Ok(b)) => {
-                            cur_batch = Some(b);
-                            left_idx = 0;
-                            right_iter = None;
-                            right_batch = None;
-                            right_idx = 0;
-                            matched = false;
-                            continue;
-                        }
-                        Some(Err(e)) => {
-                            done = true;
-                            return Some(Err(e));
-                        }
-                        None => {
-                            done = true;
-                            return builder.finish().map(Ok);
-                        }
-                    }
-                }
-                let Some(batch) = cur_batch.as_ref() else {
-                    continue;
-                };
-                let lcols = batch.columns();
-                if right_iter.is_none() {
-                    if let Err(e) = env.rc.check_cancel() {
-                        done = true;
-                        return Some(Err(e));
-                    }
-                    match std::sync::Arc::clone(&right_spool).scan(env.rc) {
-                        Ok(it) => {
-                            right_iter = Some(it);
-                            right_batch = None;
-                            right_idx = 0;
-                        }
-                        Err(e) => {
-                            done = true;
-                            return Some(Err(e));
-                        }
-                    }
-                }
-                if right_batch.as_ref().is_none_or(|rb| right_idx >= rb.len()) {
-                    match right_iter.as_mut().and_then(Iterator::next) {
-                        Some(Ok(rb)) if !rb.is_empty() => {
-                            right_batch = Some(rb);
-                            right_idx = 0;
-                        }
-                        Some(Ok(_)) => continue,
-                        Some(Err(e)) => {
-                            done = true;
-                            return Some(Err(e));
-                        }
-                        None => {
-                            let emit_null = !matched;
-                            let unmatched = emit_null.then(|| {
-                                build_unmatched_left_row(
-                                    lcols,
-                                    left_idx,
-                                    self.left_width + self.right_width,
-                                )
-                            });
-                            left_idx += 1;
-                            right_iter = None;
-                            right_batch = None;
-                            right_idx = 0;
-                            matched = false;
-                            if let Some(r) = unmatched {
-                                match builder.try_push_row(&r) {
-                                    Ok(true) => {}
-                                    Ok(false) => {
-                                        pending_row = Some(r);
-                                        return builder.finish().map(Ok);
-                                    }
-                                    Err(e) => {
-                                        done = true;
-                                        return Some(Err(e));
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-                if builder.len() > 0 && !builder.can_pull_upstream() {
-                    return builder.finish().map(Ok);
-                }
-                evict_memo_if_tight(&mut memo, &mut held, env.rc);
-                probes += 1;
-                if probes.is_multiple_of(64)
-                    && let Err(e) = env.rc.check_cancel()
-                {
-                    done = true;
-                    return Some(Err(e));
-                }
-                let Some(rbatch) = right_batch.as_ref() else {
-                    continue;
-                };
-                let rcols = rbatch.columns();
-                let r_idx = right_idx;
-                right_idx += 1;
-                match self.eval_probe_pair(
-                    lcols,
-                    left_idx,
-                    rcols,
-                    r_idx,
-                    &mut combined,
-                    &mut memo,
-                    &mut held,
-                    env,
-                    storage,
-                ) {
-                    Ok(true) => {
-                        matched = true;
-                        let out_slice = &combined[..self.left_width + self.right_width];
-                        match builder.try_push_row(out_slice) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                pending_row = Some(out_slice.to_vec());
-                                return builder.finish().map(Ok);
-                            }
-                            Err(e) => {
-                                done = true;
-                                return Some(Err(e));
-                            }
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        done = true;
-                        return Some(Err(e));
-                    }
-                }
-            }
-        })))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_probe_pair(
-        &self,
-        lcols: &[Column],
-        left_idx: usize,
-        rcols: &[Column],
-        right_idx: usize,
-        combined: &mut Vec<Value>,
-        memo: &mut [FoldMap<Vec<Value>, Memo>],
-        held: &mut rizzdb_core::ctx::Reservation<'_>,
-        env: Env<'_>,
-        storage: &dyn Storage,
-    ) -> Result<bool> {
-        combined.clear();
-        for lc in lcols {
-            combined.push(lc.get(left_idx));
-        }
-        for rc in rcols {
-            combined.push(rc.get(right_idx));
-        }
-        if !eval_join_on_preds(&self.plain_on, combined, &env)? {
-            return Ok(false);
-        }
-        for (s, m) in self.steps.iter().zip(memo.iter_mut()) {
-            let v = s.eval_row(m, combined, env, storage, held)?;
-            combined.push(v);
-        }
-        eval_join_on_preds(&self.corr_on, combined, &env)
+        let (right_spool, right_held) = right_builder.finish_spool()?;
+        let left_iter = self.left.run(env.clone(), storage)?;
+        let spec = NestedJoinSpec {
+            plain_on: &self.plain_on,
+            steps: &self.steps,
+            corr_on: &self.corr_on,
+            types: &self.types,
+            out_width: self.left_width + self.right_width,
+            emit_unmatched_left: true,
+        };
+        Ok(Box::new(MeteredNestedJoinIter::new(
+            spec,
+            env,
+            storage,
+            left_iter,
+            move |_, _| {
+                let _keep_right = &right_held;
+                std::sync::Arc::clone(&right_spool).scan(rc)
+            },
+        )))
     }
 }
 
-fn evict_memo_if_tight(
+pub(super) struct NestedJoinSpec<'a> {
+    pub(super) plain_on: &'a [TypedExpr],
+    pub(super) steps: &'a [ApplyStep],
+    pub(super) corr_on: &'a [TypedExpr],
+    pub(super) types: &'a [DataType],
+    pub(super) out_width: usize,
+    pub(super) emit_unmatched_left: bool,
+}
+
+enum JoinPull {
+    Ready,
+    Continue,
+    Flush,
+    Done,
+}
+
+/// Shared metered streaming nested-loop join iterator used by both [`CorrelatedLeftJoin`] and
+/// [`super::LateralJoin`].
+pub(super) struct MeteredNestedJoinIter<'a, F> {
+    spec: NestedJoinSpec<'a>,
+    env: Env<'a>,
+    storage: &'a dyn Storage,
+    left_iter: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
+    open_right: F,
+    on_memo: Vec<FoldMap<Vec<Value>, Memo>>,
+    on_held: rizzdb_core::ctx::Reservation<'a>,
+    cur_batch: Option<ResultBatch>,
+    left_idx: usize,
+    right_iter: Option<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>>,
+    right_batch: Option<ResultBatch>,
+    right_idx: usize,
+    matched: bool,
+    pending_row: Option<Vec<Value>>,
+    combined: Vec<Value>,
+    done: bool,
+}
+
+impl<'a, F> MeteredNestedJoinIter<'a, F>
+where
+    F: FnMut(&[Column], usize) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> + 'a,
+{
+    pub(super) fn new(
+        spec: NestedJoinSpec<'a>,
+        env: Env<'a>,
+        storage: &'a dyn Storage,
+        left_iter: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
+        open_right: F,
+    ) -> Self {
+        let rc = env.rc;
+        let on_memo = vec![FoldMap::with_seed(rc.hash_seed()); spec.steps.len()];
+        let cap = (spec.out_width + spec.steps.len()).min(4096);
+        Self {
+            spec,
+            env,
+            storage,
+            left_iter,
+            open_right,
+            on_memo,
+            on_held: rizzdb_core::ctx::Reservation::new(rc),
+            cur_batch: None,
+            left_idx: 0,
+            right_iter: None,
+            right_batch: None,
+            right_idx: 0,
+            matched: false,
+            pending_row: None,
+            combined: Vec::with_capacity(cap),
+            done: false,
+        }
+    }
+
+    fn ensure_left(&mut self, builder: &crate::spill::MeteredBatchBuilder<'_>) -> Result<JoinPull> {
+        if self
+            .cur_batch
+            .as_ref()
+            .is_some_and(|b| self.left_idx < b.len())
+        {
+            return Ok(JoinPull::Ready);
+        }
+        if !builder.can_pull_upstream() {
+            return Ok(JoinPull::Flush);
+        }
+        self.cur_batch = None;
+        match self.left_iter.next().transpose()? {
+            Some(b) => {
+                self.cur_batch = Some(b);
+                self.left_idx = 0;
+                self.reset_right();
+                Ok(JoinPull::Continue)
+            }
+            None => Ok(JoinPull::Done),
+        }
+    }
+
+    fn reset_right(&mut self) {
+        self.right_iter = None;
+        self.right_batch = None;
+        self.right_idx = 0;
+        self.matched = false;
+    }
+
+    fn ensure_right(
+        &mut self,
+        builder: &mut crate::spill::MeteredBatchBuilder<'_>,
+    ) -> Result<JoinPull> {
+        if self.right_iter.is_none() {
+            if builder.len() > 0 && !builder.can_pull_upstream() {
+                return Ok(JoinPull::Flush);
+            }
+            self.env.rc.check_cancel()?;
+            let Some(batch) = self.cur_batch.as_ref() else {
+                return Ok(JoinPull::Continue);
+            };
+            self.right_iter = Some((self.open_right)(batch.columns(), self.left_idx)?);
+            self.right_batch = None;
+            self.right_idx = 0;
+        }
+        if self
+            .right_batch
+            .as_ref()
+            .is_some_and(|rb| self.right_idx < rb.len())
+        {
+            return Ok(JoinPull::Ready);
+        }
+        match self
+            .right_iter
+            .as_mut()
+            .and_then(Iterator::next)
+            .transpose()?
+        {
+            Some(rb) if !rb.is_empty() => {
+                self.right_batch = Some(rb);
+                self.right_idx = 0;
+                Ok(JoinPull::Ready)
+            }
+            Some(_) => Ok(JoinPull::Continue),
+            None => self.finish_left_row(builder),
+        }
+    }
+
+    fn finish_left_row(
+        &mut self,
+        builder: &mut crate::spill::MeteredBatchBuilder<'_>,
+    ) -> Result<JoinPull> {
+        let unmatched = (!self.matched && self.spec.emit_unmatched_left).then(|| {
+            self.cur_batch
+                .as_ref()
+                .map(|b| build_unmatched_left_row(b.columns(), self.left_idx, self.spec.out_width))
+        });
+        self.left_idx += 1;
+        self.reset_right();
+        if let Some(Some(row)) = unmatched
+            && !builder.try_push_row(&row)?
+        {
+            self.pending_row = Some(row);
+            return Ok(JoinPull::Flush);
+        }
+        Ok(JoinPull::Continue)
+    }
+
+    fn probe_one(&mut self, builder: &mut crate::spill::MeteredBatchBuilder<'_>) -> Result<bool> {
+        let (Some(lbatch), Some(rbatch)) = (self.cur_batch.as_ref(), self.right_batch.as_ref())
+        else {
+            return Ok(false);
+        };
+        let lcols = lbatch.columns();
+        let rcols = rbatch.columns();
+        let r_idx = self.right_idx;
+        self.right_idx += 1;
+        self.combined.clear();
+        for lc in lcols {
+            self.combined.push(lc.get(self.left_idx));
+        }
+        for rc in rcols {
+            self.combined.push(rc.get(r_idx));
+        }
+        if !eval_join_on_row(
+            self.spec.plain_on,
+            self.spec.steps,
+            self.spec.corr_on,
+            &mut self.combined,
+            &mut self.on_memo,
+            &mut self.on_held,
+            self.env.clone(),
+            self.storage,
+        )? {
+            return Ok(false);
+        }
+        self.matched = true;
+        let out_slice = &self.combined[..self.spec.out_width];
+        if !builder.try_push_row(out_slice)? {
+            self.pending_row = Some(out_slice.to_vec());
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn next_batch(&mut self) -> Result<Option<ResultBatch>> {
+        let mut builder = crate::spill::MeteredBatchBuilder::new(self.spec.types, self.env.rc);
+        if let Some(pending) = self.pending_row.take() {
+            push_first_metered_row(&mut builder, &pending)?;
+        }
+        let mut probes = 0usize;
+        while !builder.is_full() {
+            match self.ensure_left(&builder)? {
+                JoinPull::Ready => {}
+                JoinPull::Continue => continue,
+                JoinPull::Flush => return Ok(builder.finish()),
+                JoinPull::Done => {
+                    self.done = true;
+                    return Ok(builder.finish());
+                }
+            }
+            match self.ensure_right(&mut builder)? {
+                JoinPull::Ready => {}
+                JoinPull::Continue => continue,
+                JoinPull::Flush => return Ok(builder.finish()),
+                JoinPull::Done => break,
+            }
+            if builder.len() > 0 && !builder.can_pull_upstream() {
+                return Ok(builder.finish());
+            }
+            evict_memo_if_tight(&mut self.on_memo, &mut self.on_held, self.env.rc);
+            probes += 1;
+            if probes.is_multiple_of(64) {
+                self.env.rc.check_cancel()?;
+            }
+            if self.probe_one(&mut builder)? {
+                return Ok(builder.finish());
+            }
+        }
+        Ok(builder.finish())
+    }
+}
+
+impl<'a, F> Iterator for MeteredNestedJoinIter<'a, F>
+where
+    F: FnMut(&[Column], usize) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> + 'a,
+{
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.next_batch() {
+            Ok(Some(b)) => Some(Ok(b)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_join_on_row(
+    plain_on: &[TypedExpr],
+    steps: &[ApplyStep],
+    corr_on: &[TypedExpr],
+    combined: &mut Vec<Value>,
+    memo: &mut [FoldMap<Vec<Value>, Memo>],
+    held: &mut rizzdb_core::ctx::Reservation<'_>,
+    env: Env<'_>,
+    storage: &dyn Storage,
+) -> Result<bool> {
+    if !eval_join_on_preds(plain_on, combined, &env)? {
+        return Ok(false);
+    }
+    for (s, m) in steps.iter().zip(memo.iter_mut()) {
+        let v = s.eval_row(m, combined, env.clone(), storage, held)?;
+        combined.push(v);
+    }
+    eval_join_on_preds(corr_on, combined, &env)
+}
+
+pub(super) fn evict_memo_if_tight(
     memo: &mut [FoldMap<Vec<Value>, Memo>],
     held: &mut rizzdb_core::ctx::Reservation<'_>,
     rc: &dyn rizzdb_core::ctx::Resources,
@@ -1206,7 +1335,7 @@ fn evict_memo_if_tight(
     }
 }
 
-fn push_first_metered_row(
+pub(super) fn push_first_metered_row(
     builder: &mut crate::spill::MeteredBatchBuilder<'_>,
     row: &[Value],
 ) -> Result<()> {
@@ -1218,7 +1347,11 @@ fn push_first_metered_row(
     Ok(())
 }
 
-fn build_unmatched_left_row(lcols: &[Column], left_idx: usize, width: usize) -> Vec<Value> {
+pub(super) fn build_unmatched_left_row(
+    lcols: &[Column],
+    left_idx: usize,
+    width: usize,
+) -> Vec<Value> {
     let mut r = Vec::with_capacity(width.min(4096));
     for lc in lcols {
         r.push(lc.get(left_idx));
@@ -1228,7 +1361,11 @@ fn build_unmatched_left_row(lcols: &[Column], left_idx: usize, width: usize) -> 
     r
 }
 
-fn eval_join_on_preds(preds: &[TypedExpr], combined: &[Value], env: &Env<'_>) -> Result<bool> {
+pub(super) fn eval_join_on_preds(
+    preds: &[TypedExpr],
+    combined: &[Value],
+    env: &Env<'_>,
+) -> Result<bool> {
     for p in preds {
         let v = crate::expr::eval_row(p, combined, &[], env)?;
         if !crate::expr::expect_bool_condition(v, "JOIN ON")? {
@@ -1311,7 +1448,7 @@ impl CorrelatedMultiSub {
         }
         let scans = crate::scan_cells(self.sub_scans);
         let inner = Env {
-            params: &params,
+            params: crate::expr::EnvRef::Borrowed(&params),
             scans: &scans,
             ..env
         };

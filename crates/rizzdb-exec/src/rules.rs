@@ -40,23 +40,18 @@ pub fn check_outer_aggregates(b: &BoundSelect) -> Result<()> {
             _ => e.for_each_child(|c| reads(c, local, outer)),
         }
     }
-    fn walk(e: &TypedExpr, in_sub: bool) -> Result<()> {
+    fn walk_expr(e: &TypedExpr, in_sub: bool) -> Result<()> {
         if let Some(sub) = subquery_of(e) {
             if let TypedExpr::InSubquery { expr, .. } = e {
-                walk(expr, in_sub)?;
+                walk_expr(expr, in_sub)?;
             }
-            return statement_exprs(sub).try_for_each(|x| walk(x, true));
+            return walk_select(sub, true);
         }
-        let arg = match e {
-            TypedExpr::Agg { arg: Some(arg), .. } => Some(&**arg),
-            TypedExpr::Func { name, args, .. } if rizzdb_sql::grouping::is_agg_func(name) => {
-                args.first()
-            }
-            _ => None,
-        };
-        if in_sub && let Some(arg) = arg {
+        let is_agg = matches!(e, TypedExpr::Agg { .. })
+            || matches!(e, TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name));
+        if in_sub && is_agg {
             let (mut local, mut outer) = (false, false);
-            reads(arg, &mut local, &mut outer);
+            e.for_each_child(|c| reads(c, &mut local, &mut outer));
             if outer && !local {
                 return Err(Error::Unsupported {
                     message: "aggregate function over outer query columns in correlated \
@@ -68,12 +63,42 @@ pub fn check_outer_aggregates(b: &BoundSelect) -> Result<()> {
         let mut res = Ok(());
         e.for_each_child(|c| {
             if res.is_ok() {
-                res = walk(c, in_sub);
+                res = walk_expr(c, in_sub);
             }
         });
         res
     }
-    statement_exprs(b).try_for_each(|e| walk(e, false))
+    fn walk_from(from: &rizzdb_sql::BoundFrom, in_sub: bool) -> Result<()> {
+        match from {
+            rizzdb_sql::BoundFrom::Subquery { query, .. } => walk_select(query, true),
+            rizzdb_sql::BoundFrom::TableFunc { args, .. } => {
+                args.iter().try_for_each(|a| walk_expr(a, in_sub))
+            }
+            _ => Ok(()),
+        }
+    }
+    fn walk_select(s: &BoundSelect, in_sub: bool) -> Result<()> {
+        for cte in &s.ctes {
+            walk_select(&cte.query, true)?;
+            if let Some(rec) = &cte.recursive_term {
+                walk_select(rec, true)?;
+            }
+        }
+        if let Some(from) = &s.from {
+            walk_from(from, in_sub)?;
+        }
+        for j in &s.joins {
+            walk_from(&j.right, in_sub)?;
+            if let Some(on) = &j.on {
+                walk_expr(on, in_sub)?;
+            }
+        }
+        for u in &s.unions {
+            walk_select(&u.select, in_sub)?;
+        }
+        statement_exprs(s).try_for_each(|e| walk_expr(e, in_sub))
+    }
+    walk_select(b, false)
 }
 
 /// The error a statement the planner does not cover raises: a full-text call over a join, a

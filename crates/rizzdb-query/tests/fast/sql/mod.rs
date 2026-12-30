@@ -20,6 +20,7 @@ mod json_facets;
 mod jsonb_agg_spill;
 mod jsonb_stats;
 mod keyless;
+mod lateral;
 mod ordered_index;
 mod ordered_set_spill;
 mod pk_pushdown;

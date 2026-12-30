@@ -305,8 +305,10 @@ impl SelectPlan {
         let t = match &self.source {
             Source::Table(t) => t,
             Source::OneRow => return Ok((Input::OneRow(true), false)),
-            Source::Join(j) => return Ok((Input::Join(Box::new(j.open(*env, storage)?)), false)),
-            Source::Derived(d) => return Ok((Input::Derived(d.run(*env, storage)?), false)),
+            Source::Join(j) => {
+                return Ok((Input::Join(Box::new(j.open(env.clone(), storage)?)), false));
+            }
+            Source::Derived(d) => return Ok((Input::Derived(d.run(env.clone(), storage)?), false)),
             Source::Union(u) => {
                 if u.ops.iter().all(|(op, _)| *op == rizzdb_sql::SetOp::Union) {
                     let rows = UnionRows {
@@ -314,7 +316,7 @@ impl SelectPlan {
                         distinct_arms: u.distinct_arms,
                         next: 0,
                         current: None,
-                        env: *env,
+                        env: env.clone(),
                         storage,
                         seen: FoldSet::with_seed(env.rc.hash_seed()),
                         held: Reservation::new(env.rc),
@@ -323,17 +325,17 @@ impl SelectPlan {
                     };
                     return Ok((Input::Derived(Box::new(rows)), false));
                 }
-                let rows = open_set_op_rows(&u.arms, &u.ops, *env, storage)?;
+                let rows = open_set_op_rows(&u.arms, &u.ops, env.clone(), storage)?;
                 return Ok((Input::Derived(rows), false));
             }
             Source::Aggregate(a) => {
-                return Ok((Input::Derived(a.fold(*env, storage)?), false));
+                return Ok((Input::Derived(a.fold(env.clone(), storage)?), false));
             }
             Source::Window(w) => {
-                return Ok((Input::Derived(w.run(*env, storage)?), false));
+                return Ok((Input::Derived(w.run(env.clone(), storage)?), false));
             }
             Source::ProjectSet(p) => {
-                return Ok((Input::Derived(p.run(*env, storage)?), false));
+                return Ok((Input::Derived(p.run(env.clone(), storage)?), false));
             }
         };
         let columns: &'a [ColumnId] = &t.columns;
@@ -608,7 +610,8 @@ impl SelectPlan {
             && let Some(tk) = &f.top_k
             && tk.ties
             && self.sort.len() >= 2
-            && let Some(iter) = self.try_late_fts_top_k_ties(t, f, offset, k, env, storage)?
+            && let Some(iter) =
+                self.try_late_fts_top_k_ties(t, f, offset, k, env.clone(), storage)?
         {
             return Ok(Some(iter));
         }
@@ -692,7 +695,7 @@ impl SelectPlan {
                     storage,
                 )? {
                     return self
-                        .finish_fts_stop_batches(t, f, batches, offset, k, env, storage)
+                        .finish_fts_stop_batches(t, f, batches, offset, k, env.clone(), storage)
                         .map(Some);
                 }
                 let ids = crate::access::RowIds::from_candidates(&matched, env.rc)?;
@@ -732,10 +735,11 @@ impl SelectPlan {
                     )?;
                     let table = t.table;
                     let def = &t.def;
+                    let dec_env = env.clone();
                     let decorated = charged(batches, env.rc).filter_map(move |b| match b {
                         Err(e) => Some(Err(e)),
                         Ok(b) if b.row_ids.is_empty() => None,
-                        Ok(b) => Some(fts::decorate_batch(f, table, def, b, &env, storage)),
+                        Ok(b) => Some(fts::decorate_batch(f, table, def, b, &dec_env, storage)),
                     });
                     let input = Input::Table(Box::new(decorated));
                     let compiled = self.compiled_for(&env, false)?;
@@ -743,7 +747,7 @@ impl SelectPlan {
                         visible: self.visible,
                         distinct: self.distinct,
                         compiled,
-                        env,
+                        env: env.clone(),
                         storage,
                         input,
                         pending_proj: None,
@@ -772,7 +776,7 @@ impl SelectPlan {
                     visible: self.visible,
                     distinct: self.distinct,
                     compiled,
-                    env,
+                    env: env.clone(),
                     storage,
                     input: Input::Table(charged(batches, env.rc)),
                     pending_proj: None,
@@ -860,7 +864,7 @@ impl SelectPlan {
         let compile_p1 = |expr: &TypedExpr, as_filter: bool| -> Result<Arc<CompiledExpr>> {
             let mut e = expr.clone();
             remap_slot_map(&mut e, &slot_map);
-            bind_params(&mut e, Some(env.params))?;
+            bind_params(&mut e, Some(&env.params))?;
             let compiled = if as_filter {
                 crate::vector::compile_typed_filter(&e)
             } else {
@@ -1046,9 +1050,10 @@ impl SelectPlan {
             return Ok(Some(Box::new(std::iter::empty())));
         }
         let compiled = self.compiled_for(&env, true)?;
+        let rc = env.rc;
         let mut iter = LateMaterializeIter::new(self, t, compiled, env, storage, order, order_held);
         let prime_res = {
-            let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
+            let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(rc));
             iter.prime_first_batch()
         };
         match prime_res {
@@ -1195,7 +1200,7 @@ impl SelectPlan {
                             for &(out_pos, _) in tie_sort {
                                 let mut e = self.outputs[out_pos].clone();
                                 remap_slot_map(&mut e, &slot_map);
-                                bind_params(&mut e, Some(env.params))?;
+                                bind_params(&mut e, Some(&env.params))?;
                                 let compiled =
                                     compile_typed_expr(&e).ok_or_else(|| Error::InvalidQuery {
                                         kind: rizzdb_core::QueryErrorKind::Syntax,
@@ -1370,6 +1375,7 @@ impl SelectPlan {
         }
         let input = Input::Table(charged(Box::new(decorated.into_iter()), env.rc));
         let compiled = self.compiled_for(&env, true)?;
+        let rc = env.rc;
         let rows = Rows {
             visible: self.visible,
             distinct: self.distinct,
@@ -1378,8 +1384,8 @@ impl SelectPlan {
             storage,
             input,
             pending_proj: None,
-            seen: FoldSet::with_seed(env.rc.hash_seed()),
-            held: Reservation::new(env.rc),
+            seen: FoldSet::with_seed(rc.hash_seed()),
+            held: Reservation::new(rc),
             max_batch_bytes: 0,
             spilled: None,
         };

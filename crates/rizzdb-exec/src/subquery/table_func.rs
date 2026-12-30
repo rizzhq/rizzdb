@@ -1,16 +1,20 @@
 //! Table-valued function execution (`GENERATE_SERIES`, `UNNEST`, `GENERATE_SUBSCRIPTS`,
+//! `JSONB_ARRAY_ELEMENTS*`, `JSONB_OBJECT_KEYS`, `JSONB_EACH*`, `REGEXP_MATCHES`,
 //! `PG_PARTITION_ANCESTORS`) in `FROM` clauses.
 
-use rizzdb_core::{Column, DataType, Error, Result, ResultBatch, Value};
+use rizzdb_core::{DataType, Error, Result, ResultBatch, Value};
 use rizzdb_sql::{BoundFrom, TypedExpr};
 
 use crate::expr::Env;
 use crate::select;
+use crate::spill::MeteredBatchBuilder;
+
+use super::apply::push_first_metered_row;
 
 /// The most rows `generate_series` yields.
 const SERIES_MAX_ROWS: usize = 1_000_000;
 
-/// Rows per output batch of a table function.
+/// Cap for pre-allocating small scratch vectors.
 const TABLE_FUNC_BATCH: usize = 1024;
 
 #[derive(Clone, Debug)]
@@ -21,8 +25,17 @@ pub(crate) struct TableFunc {
     col_type: DataType,
 }
 
-/// Plans `f` as a [`super::Statement::TableFunc`] when covered by the engine.
+/// Plans `f` as a [`super::Statement::TableFunc`] when uncorrelated and covered by the engine.
 pub(crate) fn table_func(f: &BoundFrom) -> Option<super::Statement> {
+    table_func_inner(f, false).map(|tf| super::Statement::TableFunc(Box::new(tf)))
+}
+
+/// Plans a correlated `FROM` table-valued function for execution inside [`super::LateralJoin`].
+pub(crate) fn table_func_correlated(f: &BoundFrom) -> Option<TableFunc> {
+    table_func_inner(f, true)
+}
+
+fn table_func_inner(f: &BoundFrom, allow_row_refs: bool) -> Option<TableFunc> {
     let BoundFrom::TableFunc {
         name,
         args,
@@ -60,15 +73,15 @@ pub(crate) fn table_func(f: &BoundFrom) -> Option<super::Statement> {
         "REGEXP_MATCHES" => (2..=3).contains(&args.len()),
         _ => false,
     };
-    if !ok || !args.iter().all(select::covered) || args.iter().any(reads_row) {
+    if !ok || !args.iter().all(select::covered) || (!allow_row_refs && args.iter().any(reads_row)) {
         return None;
     }
-    Some(super::Statement::TableFunc(Box::new(TableFunc {
+    Some(TableFunc {
         name: name.clone(),
         args: args.clone(),
         with_ordinality: *with_ordinality,
         col_type,
-    })))
+    })
 }
 
 fn reads_row(e: &TypedExpr) -> bool {
@@ -82,9 +95,20 @@ impl TableFunc {
         &self,
         env: Env<'a>,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        self.run_for_row(&[], env)
+    }
+
+    /// Evaluates this table function's arguments against `row` (empty for uncorrelated `FROM`
+    /// items, or the left-hand row + evaluated arg steps for `LateralJoin`) and returns a
+    /// streaming metered batch iterator.
+    pub(crate) fn run_for_row<'a>(
+        &self,
+        row: &[Value],
+        env: Env<'a>,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         let mut values = Vec::with_capacity(self.args.len());
         for a in &self.args {
-            values.push(crate::expr::eval_row(a, &[], &[], &env)?);
+            values.push(crate::expr::eval_row(a, row, &[], &env)?);
         }
         match self.name.as_str() {
             "UNNEST" => self.run_unnest(&values, env),
@@ -163,47 +187,30 @@ impl TableFunc {
             return Ok(Box::new(std::iter::empty()));
         };
         let step_pos = step.span_micros() > 0;
-        let with_ordinality = self.with_ordinality;
-        let in_bounds = move |cur: rizzdb_core::TimestampMicros| {
-            (step_pos && cur <= stop) || (!step_pos && cur >= stop)
-        };
         let mut next = Some(start);
-        let mut rows = 0usize;
-        Ok(Box::new(std::iter::from_fn(move || {
-            let mut cur = next?;
-            if !in_bounds(cur) {
-                return None;
-            }
-            if let Err(e) = env.rc.check_cancel() {
-                next = None;
-                return Some(Err(e));
-            }
-            let mut col = Column::with_capacity(col_type, TABLE_FUNC_BATCH);
-            let mut ord = Column::with_capacity(DataType::Int64, TABLE_FUNC_BATCH);
-            while col.len() < TABLE_FUNC_BATCH && in_bounds(cur) {
+        Ok(stream_generated_rows(
+            col_type,
+            self.with_ordinality,
+            env,
+            move |rows| {
+                let Some(cur) = next else {
+                    return Ok(None);
+                };
+                if !((step_pos && cur <= stop) || (!step_pos && cur >= stop)) {
+                    next = None;
+                    return Ok(None);
+                }
                 if rows >= SERIES_MAX_ROWS {
                     next = None;
-                    return Some(Err(Error::InvalidQuery {
+                    return Err(Error::InvalidQuery {
                         kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "generate_series exceeded row limit".into(),
-                    }));
+                    });
                 }
-                rows += 1;
-                col.push(&Value::from_timestamp_for(col_type, cur));
-                if with_ordinality {
-                    ord.push_i64(rows as i64);
-                }
-                match Value::step_temporal_for(col_type, cur, step, env.rc.time_zone()) {
-                    Ok(n) => cur = n,
-                    Err(_) => {
-                        next = None;
-                        return Some(Ok(finish_tf_batch(col, ord, with_ordinality)));
-                    }
-                }
-            }
-            next = Some(cur);
-            Some(Ok(finish_tf_batch(col, ord, with_ordinality)))
-        })))
+                next = Value::step_temporal_for(col_type, cur, step, tz).ok();
+                Ok(Some(Value::from_timestamp_for(col_type, cur)))
+            },
+        ))
     }
 
     fn run_generate_series_decimal<'a>(
@@ -225,61 +232,38 @@ impl TableFunc {
                 message: "step size cannot equal zero in generate_series".into(),
             });
         }
-        let col_type = self.col_type;
-        let with_ordinality = self.with_ordinality;
         let step_pos = step.units() > 0;
-        let in_bounds = move |cur: rizzdb_core::Decimal| {
-            let ord = cur.cmp_mixed(stop);
-            if step_pos {
-                ord != std::cmp::Ordering::Greater
-            } else {
-                ord != std::cmp::Ordering::Less
-            }
-        };
         let mut next = Some(start);
-        let mut rows = 0usize;
-        Ok(Box::new(std::iter::from_fn(move || {
-            let mut cur = next?;
-            if !in_bounds(cur) {
-                return None;
-            }
-            if let Err(e) = env.rc.check_cancel() {
-                next = None;
-                return Some(Err(e));
-            }
-            let mut col = Column::with_capacity(col_type, TABLE_FUNC_BATCH);
-            let mut ord = Column::with_capacity(DataType::Int64, TABLE_FUNC_BATCH);
-            while col.len() < TABLE_FUNC_BATCH && in_bounds(cur) {
+        Ok(stream_generated_rows(
+            self.col_type,
+            self.with_ordinality,
+            env,
+            move |rows| {
+                let Some(cur) = next else {
+                    return Ok(None);
+                };
+                let ord = cur.cmp_mixed(stop);
+                let ok = if step_pos {
+                    ord != std::cmp::Ordering::Greater
+                } else {
+                    ord != std::cmp::Ordering::Less
+                };
+                if !ok {
+                    next = None;
+                    return Ok(None);
+                }
                 if rows >= SERIES_MAX_ROWS {
                     next = None;
-                    return Some(Err(Error::InvalidQuery {
+                    return Err(Error::InvalidQuery {
                         kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "generate_series exceeded row limit".into(),
-                    }));
+                    });
                 }
-                rows += 1;
-                let scaled = match cur.rescale(scale) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        next = None;
-                        return Some(Err(e));
-                    }
-                };
-                col.push(&Value::from_decimal(scaled));
-                if with_ordinality {
-                    ord.push_i64(rows as i64);
-                }
-                match cur.checked_add_mixed(step) {
-                    Ok(n) => cur = n,
-                    Err(_) => {
-                        next = None;
-                        return Some(Ok(finish_tf_batch(col, ord, with_ordinality)));
-                    }
-                }
-            }
-            next = Some(cur);
-            Some(Ok(finish_tf_batch(col, ord, with_ordinality)))
-        })))
+                let scaled = cur.rescale(scale)?;
+                next = cur.checked_add_mixed(step).ok();
+                Ok(Some(Value::from_decimal(scaled)))
+            },
+        ))
     }
 
     fn run_generate_series_int<'a>(
@@ -299,62 +283,109 @@ impl TableFunc {
             });
         }
         let col_type = self.col_type;
-        let with_ordinality = self.with_ordinality;
-        let in_bounds = move |cur: i64| (step > 0 && cur <= stop) || (step < 0 && cur >= stop);
         let mut next = Some(start);
-        let mut rows = 0usize;
-        Ok(Box::new(std::iter::from_fn(move || {
-            let mut cur = next?;
-            if !in_bounds(cur) {
-                return None;
-            }
-            if let Err(e) = env.rc.check_cancel() {
-                next = None;
-                return Some(Err(e));
-            }
-            let mut col = Column::with_capacity(col_type, TABLE_FUNC_BATCH);
-            let mut ord = Column::with_capacity(DataType::Int64, TABLE_FUNC_BATCH);
-            while col.len() < TABLE_FUNC_BATCH && in_bounds(cur) {
+        Ok(stream_generated_rows(
+            col_type,
+            self.with_ordinality,
+            env,
+            move |rows| {
+                let Some(cur) = next else {
+                    return Ok(None);
+                };
+                if !((step > 0 && cur <= stop) || (step < 0 && cur >= stop)) {
+                    next = None;
+                    return Ok(None);
+                }
                 if rows >= SERIES_MAX_ROWS {
                     next = None;
-                    return Some(Err(Error::InvalidQuery {
+                    return Err(Error::InvalidQuery {
                         kind: rizzdb_core::QueryErrorKind::Syntax,
                         message: "generate_series exceeded row limit".into(),
-                    }));
+                    });
                 }
-                rows += 1;
-                if col_type == DataType::Int32 {
-                    let Ok(v) = i32::try_from(cur) else {
-                        next = None;
-                        return Some(Err(Error::NumericOverflow));
-                    };
-                    col.push_i32(v);
+                let val = if col_type == DataType::Int32 {
+                    Value::Int32(i32::try_from(cur).map_err(|_| Error::NumericOverflow)?)
                 } else {
-                    col.push_i64(cur);
-                }
-                if with_ordinality {
-                    ord.push_i64(rows as i64);
-                }
-                match cur.checked_add(step) {
-                    Some(n) => cur = n,
-                    None => {
-                        next = None;
-                        return Some(Ok(finish_tf_batch(col, ord, with_ordinality)));
-                    }
-                }
-            }
-            next = Some(cur);
-            Some(Ok(finish_tf_batch(col, ord, with_ordinality)))
-        })))
+                    Value::Int64(cur)
+                };
+                next = cur.checked_add(step);
+                Ok(Some(val))
+            },
+        ))
     }
 }
 
-fn finish_tf_batch(col: Column, ord: Column, with_ordinality: bool) -> ResultBatch {
+fn single_col_types(col_type: DataType, with_ordinality: bool) -> Vec<DataType> {
     if with_ordinality {
-        ResultBatch::new(vec![col, ord])
+        vec![col_type, DataType::Int64]
     } else {
-        ResultBatch::new(vec![col])
+        vec![col_type]
     }
+}
+
+fn stream_generated_rows<'a>(
+    col_type: DataType,
+    with_ordinality: bool,
+    env: Env<'a>,
+    mut produce: impl FnMut(usize) -> Result<Option<Value>> + 'a,
+) -> Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> {
+    let types = single_col_types(col_type, with_ordinality);
+    let mut rows = 0usize;
+    let mut done = false;
+    let mut pending: Option<Vec<Value>> = None;
+    let mut row_buf = Vec::with_capacity(types.len());
+    Box::new(std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let mut builder = MeteredBatchBuilder::new(&types, env.rc);
+        if let Some(p) = pending.take()
+            && let Err(e) = push_first_metered_row(&mut builder, &p)
+        {
+            done = true;
+            return Some(Err(e));
+        }
+        let mut step_count = 0usize;
+        while !builder.is_full() {
+            if step_count.is_multiple_of(64)
+                && let Err(e) = env.rc.check_cancel()
+            {
+                done = true;
+                return Some(Err(e));
+            }
+            step_count += 1;
+            match produce(rows) {
+                Ok(Some(v)) => {
+                    rows += 1;
+                    row_buf.clear();
+                    row_buf.push(v);
+                    if with_ordinality {
+                        row_buf.push(Value::Int64(rows as i64));
+                    }
+                    match builder.try_push_row(&row_buf) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            pending = Some(row_buf.clone());
+                            return builder.finish().map(Ok);
+                        }
+                        Err(e) => {
+                            done = true;
+                            return Some(Err(e));
+                        }
+                    }
+                }
+                Ok(None) => {
+                    done = true;
+                    break;
+                }
+                Err(e) => {
+                    done = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+        builder.finish().map(Ok)
+    }))
 }
 
 fn stream_table_func_values<'a>(
@@ -364,33 +395,37 @@ fn stream_table_func_values<'a>(
     env: Env<'a>,
     _held: rizzdb_core::ctx::Reservation<'a>,
 ) -> Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> {
+    let types = single_col_types(col_type, with_ordinality);
     let mut pos = 0usize;
+    let mut row_buf = Vec::with_capacity(types.len());
     Box::new(std::iter::from_fn(move || {
         let _keep_held = &_held;
         if pos >= items.len() {
             return None;
         }
-        if let Err(e) = env.rc.check_cancel() {
-            pos = items.len();
-            return Some(Err(e));
-        }
-        let end = (pos + TABLE_FUNC_BATCH).min(items.len());
-        let mut col = Column::with_capacity(col_type, end - pos);
-        let mut ord = Column::with_capacity(DataType::Int64, end - pos);
-        for (offset, v) in items[pos..end].iter().enumerate() {
-            if let Err(e) = col.try_push(v) {
+        let mut builder = MeteredBatchBuilder::new(&types, env.rc);
+        while pos < items.len() && !builder.is_full() {
+            if (pos & 0x3f) == 0
+                && let Err(e) = env.rc.check_cancel()
+            {
                 pos = items.len();
-                return Some(Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: e.to_string(),
-                }));
+                return Some(Err(e));
             }
+            row_buf.clear();
+            row_buf.push(items[pos].clone());
             if with_ordinality {
-                ord.push_i64((pos + offset + 1) as i64);
+                row_buf.push(Value::Int64((pos + 1) as i64));
+            }
+            match builder.try_push_row(&row_buf) {
+                Ok(true) => pos += 1,
+                Ok(false) => return builder.finish().map(Ok),
+                Err(e) => {
+                    pos = items.len();
+                    return Some(Err(e));
+                }
             }
         }
-        pos = end;
-        Some(Ok(finish_tf_batch(col, ord, with_ordinality)))
+        builder.finish().map(Ok)
     }))
 }
 
@@ -516,42 +551,43 @@ impl TableFunc {
             DataType::Json
         };
         let with_ordinality = self.with_ordinality;
+        let types = if with_ordinality {
+            vec![DataType::Text, val_ty, DataType::Int64]
+        } else {
+            vec![DataType::Text, val_ty]
+        };
         let mut pos = 0usize;
+        let mut row_buf = Vec::with_capacity(types.len());
         Ok(Box::new(std::iter::from_fn(move || {
             let _keep_held = &held;
             if pos >= pairs.len() {
                 return None;
             }
-            if let Err(e) = env.rc.check_cancel() {
-                pos = pairs.len();
-                return Some(Err(e));
-            }
-            let end = (pos + TABLE_FUNC_BATCH).min(pairs.len());
-            let mut kcol = Column::with_capacity(DataType::Text, end - pos);
-            let mut vcol = Column::with_capacity(val_ty, end - pos);
-            let mut ord = Column::with_capacity(DataType::Int64, end - pos);
-            for (offset, (k, v)) in pairs[pos..end].iter().enumerate() {
-                if let Err(e) = kcol
-                    .try_push(&Value::text(k))
-                    .and_then(|()| vcol.try_push(v))
+            let mut builder = MeteredBatchBuilder::new(&types, env.rc);
+            while pos < pairs.len() && !builder.is_full() {
+                if (pos & 0x3f) == 0
+                    && let Err(e) = env.rc.check_cancel()
                 {
                     pos = pairs.len();
-                    return Some(Err(Error::InvalidQuery {
-                        kind: rizzdb_core::QueryErrorKind::Syntax,
-                        message: e.to_string(),
-                    }));
+                    return Some(Err(e));
                 }
+                let (k, v) = &pairs[pos];
+                row_buf.clear();
+                row_buf.push(Value::text(k));
+                row_buf.push(v.clone());
                 if with_ordinality {
-                    ord.push_i64((pos + offset + 1) as i64);
+                    row_buf.push(Value::Int64((pos + 1) as i64));
+                }
+                match builder.try_push_row(&row_buf) {
+                    Ok(true) => pos += 1,
+                    Ok(false) => return builder.finish().map(Ok),
+                    Err(e) => {
+                        pos = pairs.len();
+                        return Some(Err(e));
+                    }
                 }
             }
-            pos = end;
-            let cols = if with_ordinality {
-                vec![kcol, vcol, ord]
-            } else {
-                vec![kcol, vcol]
-            };
-            Some(Ok(ResultBatch::new(cols)))
+            builder.finish().map(Ok)
         })))
     }
 
@@ -612,9 +648,14 @@ pub(crate) fn eval_regexp_matches_values(
             None => return Ok(Vec::new()),
         },
     };
-    let rows = crate::funcs::pg_regexp_matches(rc, src, pat, flags)?;
     let metered = rc.metered();
+    let base_bytes = held.bytes();
+    if metered {
+        held.grow(src.len().saturating_mul(2))?;
+    }
+    let rows = crate::funcs::pg_regexp_matches(rc, src, pat, flags)?;
     let mut items = Vec::with_capacity(rows.len().min(TABLE_FUNC_BATCH));
+    let mut total_bytes = 0usize;
     for caps in rows {
         rc.check_cancel()?;
         let elems: Vec<Value> = caps
@@ -624,10 +665,14 @@ pub(crate) fn eval_regexp_matches_values(
         let arr = rizzdb_core::ArrayVal::from_1d(rizzdb_core::ArrayElemType::Text, &elems)?;
         let v = Value::Array(arr);
         if metered {
-            held.grow(
+            total_bytes = total_bytes.saturating_add(
                 std::mem::size_of::<Value>()
                     .saturating_add(rizzdb_core::query_memory::value_bytes(&v)),
-            )?;
+            );
+            let target = base_bytes.saturating_add(total_bytes);
+            if target > held.bytes() {
+                held.grow(target - held.bytes())?;
+            }
         }
         items.push(v);
     }

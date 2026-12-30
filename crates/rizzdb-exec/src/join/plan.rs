@@ -436,7 +436,7 @@ impl JoinPlan {
     ) -> Result<()> {
         let order = self.order(storage);
         let window_want = self.window.as_ref().and_then(|(_, want)| {
-            self.steps(&order, env.params)
+            self.steps(&order, &env.params)
                 .ok()
                 .filter(|(steps, _)| self.window_keys(steps))
                 .map(|_| *want)
@@ -539,7 +539,7 @@ impl JoinPlan {
 
     pub(crate) fn open<'a>(&'a self, env: Env<'a>, storage: &'a dyn Storage) -> Result<Joined<'a>> {
         let order = self.order(storage);
-        let (mut steps, base) = self.steps(&order, env.params)?;
+        let (mut steps, base) = self.steps(&order, &env.params)?;
         let mut held = Reservation::new(env.rc);
         let mut out_pos: Vec<usize> = Vec::with_capacity(self.read.len());
         for &s in &self.read {
@@ -548,7 +548,7 @@ impl JoinPlan {
         }
         let mut joined = Joined {
             plan: self,
-            env,
+            env: env.clone(),
             storage,
             order,
             hashed: Vec::new(),
@@ -610,8 +610,14 @@ impl JoinPlan {
         if !spill_needed {
             let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
             let in_mem: Result<()> = (|| {
-                let first_res =
-                    first_join(env, storage, &leaves, &mut steps[0], &mut held, can_spill)?;
+                let first_res = first_join(
+                    env.clone(),
+                    storage,
+                    &leaves,
+                    &mut steps[0],
+                    &mut held,
+                    can_spill,
+                )?;
                 if let Some((src, build0, swapped)) = first_res {
                     source = if empty(steps[0].kind, &build0) {
                         SourceRows::Empty
@@ -633,7 +639,7 @@ impl JoinPlan {
                                 .collect();
                             let maybe = if can_spill {
                                 try_build_leaf(
-                                    env,
+                                    env.clone(),
                                     storage,
                                     leaves[j + 1],
                                     &bkeys,
@@ -642,7 +648,7 @@ impl JoinPlan {
                                 )?
                             } else {
                                 Some(build_leaf(
-                                    env,
+                                    env.clone(),
                                     storage,
                                     leaves[j + 1],
                                     &bkeys,
@@ -706,7 +712,7 @@ impl JoinPlan {
             steps[0].probe_keys = orig_probe_keys0;
             let mut probe_types = leaves[0].carried_types();
             let mut stream: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> =
-                Box::new(leaves[0].plan().rows(env, storage)?);
+                Box::new(leaves[0].plan().rows(env.clone(), storage)?);
             for (j, step) in steps.into_iter().enumerate() {
                 let build_leaf_ref = leaves[j + 1];
                 let build_types = build_leaf_ref.carried_types();
@@ -721,7 +727,7 @@ impl JoinPlan {
                     .chain(build_types.iter().copied())
                     .collect();
                 let step_iter = GraceJoinStep::new(
-                    env,
+                    env.clone(),
                     storage,
                     stream,
                     probe_types,
@@ -798,10 +804,10 @@ pub(super) fn build_leaf(
             if values.is_empty() {
                 Vec::new()
             } else {
-                leaf.collect(env, storage, Some((raw_slot, values)), held)?
+                leaf.collect(env.clone(), storage, Some((raw_slot, values)), held)?
             }
         }
-        None => leaf.collect(env, storage, None, held)?,
+        None => leaf.collect(env.clone(), storage, None, held)?,
     };
     let (cols, len) = concat(batches, &leaf.carried_types());
     Build::new(&env, cols, len, keys_of, held)
@@ -823,13 +829,13 @@ pub(super) fn try_build_leaf(
             if values.is_empty() {
                 Vec::new()
             } else {
-                match leaf.try_collect(env, storage, Some((raw_slot, values)), held)? {
+                match leaf.try_collect(env.clone(), storage, Some((raw_slot, values)), held)? {
                     Some(b) => b,
                     None => return Ok(None),
                 }
             }
         }
-        None => match leaf.try_collect(env, storage, None, held)? {
+        None => match leaf.try_collect(env.clone(), storage, None, held)? {
             Some(b) => b,
             None => return Ok(None),
         },
@@ -903,7 +909,9 @@ pub(super) fn first_join<'a>(
         first
     };
     let stream = |leaf: &'a Leaf| -> Result<SourceRows<'a>> {
-        Ok(SourceRows::Rows(Box::new(leaf.plan().rows(env, storage)?)))
+        Ok(SourceRows::Rows(Box::new(
+            leaf.plan().rows(env.clone(), storage)?,
+        )))
     };
     let build_one = |leaf: &Leaf,
                      keys_of: &[JoinKey],
@@ -911,9 +919,9 @@ pub(super) fn first_join<'a>(
                      held: &mut Reservation<'_>|
      -> Result<Option<Build>> {
         if soft {
-            try_build_leaf(env, storage, leaf, keys_of, lookup, held)
+            try_build_leaf(env.clone(), storage, leaf, keys_of, lookup, held)
         } else {
-            build_leaf(env, storage, leaf, keys_of, lookup, held).map(Some)
+            build_leaf(env.clone(), storage, leaf, keys_of, lookup, held).map(Some)
         }
     };
     let (source, build, swapped) = match first {
@@ -932,7 +940,7 @@ pub(super) fn first_join<'a>(
         First::DriveLeft if leaf0.table.is_none() => {
             let (p0, _, r0) = drive_slots.expect("DriveLeft has slot keys");
             let Some(collected) =
-                collect_upto(leaf0, env, storage, KEY_LOOKUP_MAX_KEYS, held, soft)?
+                collect_upto(leaf0, env.clone(), storage, KEY_LOOKUP_MAX_KEYS, held, soft)?
             else {
                 return Ok(None);
             };
@@ -960,12 +968,12 @@ pub(super) fn first_join<'a>(
         First::DriveLeft => {
             let (p0, _, r0) = drive_slots.expect("DriveLeft has slot keys");
             let buf = if soft {
-                let Some(b) = leaf0.try_collect(env, storage, None, held)? else {
+                let Some(b) = leaf0.try_collect(env.clone(), storage, None, held)? else {
                     return Ok(None);
                 };
                 b
             } else {
-                leaf0.collect(env, storage, None, held)?
+                leaf0.collect(env.clone(), storage, None, held)?
             };
             let rows: usize = buf.iter().map(ResultBatch::len).sum();
             if rows <= KEY_LOOKUP_MAX_KEYS {

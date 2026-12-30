@@ -107,9 +107,7 @@ fn from_types(f: &BoundFrom) -> Option<Vec<DataType>> {
             }
             Some(tys)
         }
-        BoundFrom::Subquery { query, columns, .. } if query.outer_refs.is_empty() => {
-            Some(columns.iter().map(|c| c.1).collect())
-        }
+        BoundFrom::Subquery { columns, .. } => Some(columns.iter().map(|c| c.1).collect()),
         BoundFrom::TableFunc { columns, .. } | BoundFrom::CteRef { columns, .. } => {
             Some(columns.iter().map(|c| c.1).collect())
         }
@@ -174,7 +172,7 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
         || sub
             .joins
             .iter()
-            .any(|j| j.on.as_ref().is_some_and(|e| escapes(e, 0)))
+            .any(|j| j.lateral || j.on.as_ref().is_some_and(|e| escapes(e, 0)))
         || std::iter::once(sub.from.as_ref())
             .flatten()
             .chain(sub.joins.iter().map(|j| &j.right))
@@ -278,6 +276,7 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
             columns,
         },
         on: rizzdb_sql::combine_typed_conjuncts(on),
+        lateral: false,
     })
 }
 

@@ -816,7 +816,8 @@ impl Delete {
         if let Some(target_base) = self.target_slot_base {
             return joined::run_joined_delete(self, target_base, env, writer, cap);
         }
-        let (rows, ids, mut _held) = targets(&self.target, &self.key, &self.def, env, &*writer)?;
+        let (rows, ids, mut _held) =
+            targets(&self.target, &self.key, &self.def, env.clone(), &*writer)?;
         for row in &rows {
             cap.key(|| {
                 (!self.key.is_empty()).then(|| self.key.iter().map(|&i| row[i].clone()).collect())
@@ -901,7 +902,7 @@ impl Update {
             // and `UPDATE t ... RETURNING (SELECT ...)`.
             let ids = {
                 let (rows, ids, _held) =
-                    targets(&self.target, &self.key, &self.def, env, &*writer)?;
+                    targets(&self.target, &self.key, &self.def, env.clone(), &*writer)?;
                 for row in &rows {
                     cap.key(|| {
                         (!self.key.is_empty())
@@ -1081,7 +1082,7 @@ impl Update {
             && let Statement::Plan(p) = &self.target
         {
             let mut id_buf = writer.id_spill_buffer();
-            let streamed = p.for_each_id(env, &*writer, |chunk| id_buf.push_slice(chunk));
+            let streamed = p.for_each_id(env.clone(), &*writer, |chunk| id_buf.push_slice(chunk));
             if let Some(res) = streamed {
                 res?;
                 let mut affected = 0usize;
@@ -1106,7 +1107,8 @@ impl Update {
         }
 
         let ids = {
-            let (rows, ids, _held) = targets(&self.target, &self.key, &self.def, env, &*writer)?;
+            let (rows, ids, _held) =
+                targets(&self.target, &self.key, &self.def, env.clone(), &*writer)?;
             for row in &rows {
                 cap.key(|| {
                     (!self.key.is_empty())
@@ -1301,7 +1303,7 @@ fn targets<'a>(
     let storage: &dyn crate::storage::Storage = writer;
     let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
     if let Statement::Plan(p) = plan
-        && let Some(read) = p.rows_with_ids(env, storage, &mut held)
+        && let Some(read) = p.rows_with_ids(env.clone(), storage, &mut held)
     {
         // The batches stay reserved while their rows are copied out: the rows count again.
         let (batches, ids) = read?;
@@ -1317,7 +1319,7 @@ fn targets<'a>(
         }
         return Ok((rows, ids, held));
     }
-    let (rows, held) = collect(plan, env, writer)?;
+    let (rows, held) = collect(plan, env.clone(), writer)?;
     let ids = row_ids(&rows, key, def, &env, writer)?;
     Ok((rows, ids, held))
 }

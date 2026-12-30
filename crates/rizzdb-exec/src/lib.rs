@@ -256,7 +256,7 @@ impl PreparedWrite {
         let params = bind_param_values(&self.params, params)?;
         let scans = scan_cells(self.scans);
         let env = Env {
-            params: &params,
+            params: expr::EnvRef::Borrowed(&params),
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
             scans: &scans,
@@ -386,7 +386,7 @@ impl Prepared {
             bind_param_values(&self.params, params)?
         };
         let env = Env {
-            params: &bound,
+            params: expr::EnvRef::Borrowed(&bound),
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
             scans: &[],
@@ -411,7 +411,7 @@ impl Prepared {
         storage: &'a dyn Storage,
     ) -> Result<Output<'a>> {
         let env = Env {
-            params: &params.values,
+            params: expr::EnvRef::Borrowed(&params.values),
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
             scans: &params.scans,

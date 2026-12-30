@@ -323,7 +323,8 @@ pub(crate) fn flatten_derived(s: &mut BoundSelect) {
         && q.projections
             .iter()
             .all(|p| matches!(&p.expr, TypedExpr::Column(b) if b.depth == 0));
-    let mut plain = s.joins.is_empty() && s.outer_refs.is_empty();
+    let mut plain =
+        s.joins.is_empty() && s.joins.iter().all(|j| !j.lateral) && s.outer_refs.is_empty();
     for_each_expr_mut(s, &mut |e| plain &= !reads_subquery(e));
     if !renames || !plain {
         return;

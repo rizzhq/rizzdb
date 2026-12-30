@@ -382,7 +382,7 @@ impl PreAggJoin {
         let _spec = can_spill.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
         if let Some(tn) = &self.top_n {
             debug_assert_eq!(self.dims.len(), 1);
-            match self.run_top_n(tn, env, storage) {
+            match self.run_top_n(tn, env.clone(), storage) {
                 Ok(Some(iter)) => return Ok(Some(iter)),
                 Ok(None) => {}
                 Err(Error::MemoryBudgetExceeded { .. }) if can_spill => return Ok(None),
@@ -456,7 +456,7 @@ impl PreAggJoin {
                 storage,
             );
         }
-        let iter = self.fact_agg.fold_keyed(env, storage, push_keys)?;
+        let iter = self.fact_agg.fold_keyed(env.clone(), storage, push_keys)?;
         let mut lookup =
             StreamingDimLookup::new(self, prescanned, prescan_held, env, storage, iter);
         lookup.prime_first_batch()?;
@@ -487,15 +487,15 @@ impl PreAggJoin {
         let match_env = if can_spill {
             Env {
                 rc: &soft_rc,
-                ..env
+                ..env.clone()
             }
         } else {
-            env
+            env.clone()
         };
 
         let mut max_batch_bytes = 0usize;
         let mut observed_dim_row_bytes = 0usize;
-        let stage1_iter = self.fact_agg.fold_keyed(env, storage, push_keys)?;
+        let stage1_iter = self.fact_agg.fold_keyed(env.clone(), storage, push_keys)?;
         for batch in stage1_iter {
             env.rc.check_cancel()?;
             let batch = batch?;
@@ -672,7 +672,7 @@ impl PreAggJoin {
             Vec::new()
         };
 
-        for batch in self.fact_agg.fold(env, storage)? {
+        for batch in self.fact_agg.fold(env.clone(), storage)? {
             env.rc.check_cancel()?;
             let batch = batch?;
             let len = batch.len();

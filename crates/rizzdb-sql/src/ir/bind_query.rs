@@ -115,7 +115,16 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         let mut seen_quals: Vec<String> = Vec::new();
         let bound_from = match &select.from {
             Some(tr) => {
-                let bound = self.bind_table_ref(tr, params)?;
+                let allow_lateral = tr.lateral || tr.table_func.is_some();
+                let prev_dml_lat = self.in_dml_lateral;
+                self.in_dml_lateral = if self.scope_stack.len() == 1 {
+                    self.dml_target_qualifier.is_some() && allow_lateral
+                } else {
+                    prev_dml_lat && allow_lateral
+                };
+                let bound = self.bind_table_ref(tr, params);
+                self.in_dml_lateral = prev_dml_lat;
+                let bound = bound?;
                 seen_quals.push(bound.qualifier.clone());
                 let slots = scope.push_item(Some(bound.qualifier), bound.cols)?;
                 if let Some(schema) = &bound.schema {
@@ -130,13 +139,38 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         };
 
         // Bind JOINs incrementally so each ON predicate sees the left+right tables joined so
-        // far, while right-hand derived tables/table functions still see an empty inner scope.
+        // far; LATERAL subqueries and table functions (implicitly lateral) see left siblings.
         let mut bound_joins = Vec::with_capacity(select.joins.len());
         for join in &select.joins {
+            let allow_lateral = join.table.lateral || join.table.table_func.is_some();
             if let Some(top) = self.scope_stack.last_mut() {
-                *top = BindScope::new(scope_id);
+                *top = if allow_lateral {
+                    scope.clone()
+                } else {
+                    BindScope::new(scope_id)
+                };
             }
-            let bound = self.bind_table_ref(&join.table, params)?;
+            let prev_dml_lat = self.in_dml_lateral;
+            self.in_dml_lateral = if self.scope_stack.len() == 1 {
+                self.dml_target_qualifier.is_some() && allow_lateral
+            } else {
+                prev_dml_lat && allow_lateral
+            };
+            let bound = self.bind_table_ref(&join.table, params);
+            self.in_dml_lateral = prev_dml_lat;
+            let bound = bound?;
+            let lateral = allow_lateral && super::select::from_has_lateral_ref(&bound.from);
+            if lateral {
+                if !matches!(join.kind, JoinKind::Inner | JoinKind::Left) {
+                    return Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                        "invalid reference to FROM-clause entry: the combining JOIN type must be INNER or LEFT for a LATERAL reference",
+                    ));
+                }
+                if let BoundFrom::Subquery { query, .. } = &bound.from {
+                    super::select::check_lateral_outer_aggregates(query)?;
+                }
+            }
             if !matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
                 if self.mode == BindMode::Strict && seen_quals.contains(&bound.qualifier) {
                     return Err(Error::query_error(
@@ -184,6 +218,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 using: join.using.clone(),
                 right: bound.from,
                 on: bound_on,
+                lateral,
             });
         }
 
@@ -1157,6 +1192,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 .iter()
                 .map(|a| self.bind_expr_inner(a, params))
                 .collect::<Result<_>>()?;
+            for arg in &bound_args {
+                super::select::check_table_func_aggregates(arg)?;
+            }
             infer_func_params(func_name, &mut bound_args, params);
             coerce_untyped_func_cmp_literals(func_name, &mut bound_args, self.catalog)?;
             let mut cols = table_func_columns(func_name, &bound_args, tr.with_ordinality);

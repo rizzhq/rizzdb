@@ -326,6 +326,8 @@ pub(crate) struct TableRef {
     /// Whether `name` was written with an explicit `schema.table` dot in SQL syntax (false for
     /// unqualified names containing a literal dot such as `"a.b"`).
     pub is_schema_qualified: bool,
+    /// Whether `LATERAL` preceded this subquery or table function.
+    pub lateral: bool,
 }
 
 impl TableRef {

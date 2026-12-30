@@ -189,7 +189,7 @@ pub(super) fn eval_const_expr(e: &TypedExpr) -> Option<Value> {
     }
     let ctx = crate::QueryCtx::new(usize::MAX, 0);
     let env = Env {
-        params: &[],
+        params: crate::expr::EnvRef::Borrowed(&[]),
         rc: &ctx,
         catalog_funcs: None,
         scans: &[],

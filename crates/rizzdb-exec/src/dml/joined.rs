@@ -26,7 +26,7 @@ fn eval_multi_subquery(
     env: &Env<'_>,
     writer: &dyn Writer,
 ) -> Result<Vec<Value>> {
-    ma.plan.eval_single_row(outer, *env, writer)
+    ma.plan.eval_single_row(outer, env.clone(), writer)
 }
 
 /// Decodes the trailing `Int64` target `RowId` column emitted by a joined DML plan.
@@ -59,7 +59,7 @@ fn collect_joined_first_matches<'a>(
     let mut ids: Vec<RowId> = Vec::new();
     let mut rows: Vec<Vec<Value>> = Vec::new();
 
-    for batch in plan.run(env, storage)? {
+    for batch in plan.run(env.clone(), storage)? {
         let batch = batch?;
         let ncols = batch.columns().len();
         if ncols == 0 || batch.is_empty() {
@@ -108,7 +108,7 @@ pub(super) fn run_joined_delete(
         let mut seen: FxSet<RowId> = FxSet::new();
         let mut id_buf = writer.id_spill_buffer();
         let mut chunk = Vec::with_capacity(1024);
-        for batch in del.target.run(env, storage)? {
+        for batch in del.target.run(env.clone(), storage)? {
             let batch = batch?;
             let ncols = batch.columns().len();
             if ncols == 0 || batch.is_empty() {
@@ -148,7 +148,8 @@ pub(super) fn run_joined_delete(
         });
     }
 
-    let (ids, joined_rows, mut held) = collect_joined_first_matches(&del.target, env, &*writer)?;
+    let (ids, joined_rows, mut held) =
+        collect_joined_first_matches(&del.target, env.clone(), &*writer)?;
     for row in &joined_rows {
         cap.key(|| {
             (!del.key.is_empty()).then(|| {
@@ -231,7 +232,8 @@ pub(super) fn run_joined_or_multi_update(
         Option<Vec<Vec<Value>>>,
         rizzdb_core::ctx::Reservation<'_>,
     ) = if let Some(target_base) = upd.target_slot_base {
-        let (ids, rows, scan_held) = collect_joined_first_matches(&upd.target, env, &*writer)?;
+        let (ids, rows, scan_held) =
+            collect_joined_first_matches(&upd.target, env.clone(), &*writer)?;
         for row in &rows {
             cap.key(|| {
                 (!upd.key.is_empty()).then(|| {
@@ -244,7 +246,8 @@ pub(super) fn run_joined_or_multi_update(
         }
         (ids, Some(rows), scan_held)
     } else {
-        let (rows, ids, scan_held) = targets(&upd.target, &upd.key, &upd.def, env, &*writer)?;
+        let (rows, ids, scan_held) =
+            targets(&upd.target, &upd.key, &upd.def, env.clone(), &*writer)?;
         for row in &rows {
             cap.key(|| {
                 (!upd.key.is_empty()).then(|| upd.key.iter().map(|&i| row[i].clone()).collect())

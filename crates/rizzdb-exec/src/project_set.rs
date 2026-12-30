@@ -174,7 +174,8 @@ impl ProjectSet {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        let input = self.input.run(env, storage)?;
+        let rc = env.rc;
+        let input = self.input.run(env.clone(), storage)?;
         Ok(Box::new(ProjectSetIter {
             plan: self,
             env,
@@ -185,7 +186,7 @@ impl ProjectSet {
             cur_expanded: Vec::new(),
             cur_pos: 0,
             cur_len: 0,
-            cur_held: Reservation::new(env.rc),
+            cur_held: Reservation::new(rc),
         }))
     }
 }

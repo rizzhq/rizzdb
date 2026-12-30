@@ -92,10 +92,10 @@ pub(super) fn prescan_dim(
     let flt_env = if can_spill {
         Env {
             rc: &soft_rc,
-            ..*env
+            ..env.clone()
         }
     } else {
-        *env
+        env.clone()
     };
     let mut dim_bytes = 0usize;
     for batch in storage.scan(dim.table, &dim.cols, &empty_filters)? {
@@ -293,18 +293,19 @@ impl<'a> StreamingDimLookup<'a> {
         storage: &'a dyn Storage,
         inner: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
     ) -> Self {
-        let chunker = AdaptiveChunker::new(16, OUT_BATCH_ROWS, TOPN_STAGE2_BATCH_BYTES, env.rc);
+        let rc = env.rc;
+        let chunker = AdaptiveChunker::new(16, OUT_BATCH_ROWS, TOPN_STAGE2_BATCH_BYTES, rc);
         Self {
             plan,
             prescanned,
             _prescan_held: prescan_held,
-            cur_batch_held: Reservation::new(env.rc),
+            cur_batch_held: Reservation::new(rc),
             env,
             storage,
             inner,
             pending_batch: None,
             pending_pos: 0,
-            scratch_rows: rizzdb_core::TrackedVec::new_query(env.rc.tracked_resources()),
+            scratch_rows: rizzdb_core::TrackedVec::new_query(rc.tracked_resources()),
             chunker,
             first_batch: None,
             done: false,
@@ -504,9 +505,9 @@ impl<'a> TopNStage2Iter<'a> {
         storage: &'a dyn Storage,
         source: TopNStage2Source<'a>,
     ) -> Result<Self> {
+        let rc = env.rc;
         let base_chunk = keep.clamp(1, 16);
-        let chunker =
-            AdaptiveChunker::new(base_chunk, OUT_BATCH_ROWS, TOPN_STAGE2_BATCH_BYTES, env.rc);
+        let chunker = AdaptiveChunker::new(base_chunk, OUT_BATCH_ROWS, TOPN_STAGE2_BATCH_BYTES, rc);
         let mut iter = Self {
             plan,
             stage1_cols,
@@ -516,10 +517,10 @@ impl<'a> TopNStage2Iter<'a> {
             env,
             storage,
             source,
-            pending_rows: rizzdb_core::TrackedVec::new_query(env.rc.tracked_resources()),
+            pending_rows: rizzdb_core::TrackedVec::new_query(rc.tracked_resources()),
             pending_pos: 0,
             first_batch: None,
-            cur_batch_held: Reservation::new(env.rc),
+            cur_batch_held: Reservation::new(rc),
             done: false,
         };
         if let Some(batch) = iter.next_inner()? {

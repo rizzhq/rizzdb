@@ -78,6 +78,8 @@ pub struct BoundJoin {
     pub right: BoundFrom,
     /// Bound `ON` predicate (with `SlotId` coordinates into the combined join scope).
     pub on: Option<TypedExpr>,
+    /// Whether `right` references left-hand sibling columns (`LATERAL` subquery or correlated SRF).
+    pub lateral: bool,
 }
 
 /// One projected output column of a [`BoundSelect`].
@@ -456,7 +458,7 @@ impl BoundSelect {
         let mut has_virtual = false;
         let mut expected_types: Vec<DataType> = Vec::new();
         if let Some(from) = &self.from {
-            verify_from_invariants(from, outer_widths, &child_from_outer)?;
+            verify_from_invariants(from, Some(0), outer_widths, &child_from_outer)?;
             match from.output_columns() {
                 Some(cols) => expected_types.extend(cols.into_iter().map(|(_, dt)| dt)),
                 None => has_virtual = true,
@@ -464,7 +466,26 @@ impl BoundSelect {
         }
         let mut running_width = expected_types.len();
         for j in &self.joins {
-            verify_from_invariants(&j.right, outer_widths, &child_from_outer)?;
+            if j.lateral {
+                if !matches!(j.kind, JoinKind::Inner | JoinKind::Left) {
+                    return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                        message:
+                            "BoundSelect invariant violation: LATERAL join must be INNER or LEFT"
+                                .into(),
+                    });
+                }
+                let lat_local = if has_virtual {
+                    None
+                } else {
+                    Some(running_width)
+                };
+                let mut lat_outer = outer_widths.to_vec();
+                lat_outer.push(lat_local);
+                verify_from_invariants(&j.right, lat_local, outer_widths, &lat_outer)?;
+            } else {
+                verify_from_invariants(&j.right, Some(0), outer_widths, &child_from_outer)?;
+            }
             let right_cols = j.right.output_columns();
             let right_width = match &right_cols {
                 Some(cols) => cols.len(),
@@ -579,9 +600,185 @@ impl BoundSelect {
     }
 }
 
+/// Whether `from` actually references a left-hand sibling column (`depth == 1` in a derived
+/// subquery, or a depth-0 column / depth-1 subquery ref in a `TableFunc` argument).
+pub(super) fn from_has_lateral_ref(from: &BoundFrom) -> bool {
+    match from {
+        BoundFrom::Subquery { query, .. } => query.outer_refs.iter().any(|b| b.depth == 1),
+        BoundFrom::TableFunc { args, .. } => args.iter().any(expr_reads_local_scope),
+        _ => false,
+    }
+}
+
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
+fn expr_reads_local_scope(expr: &TypedExpr) -> bool {
+    match expr {
+        TypedExpr::Column(b) => b.depth == 0,
+        TypedExpr::Exists { subquery, .. }
+        | TypedExpr::ScalarSubquery { subquery, .. }
+        | TypedExpr::ArraySubquery { subquery, .. } => {
+            subquery.outer_refs.iter().any(|b| b.depth == 1)
+        }
+        TypedExpr::InSubquery { expr, subquery, .. } => {
+            expr_reads_local_scope(expr) || subquery.outer_refs.iter().any(|b| b.depth == 1)
+        }
+        _ => {
+            let mut found = false;
+            expr.for_each_child(|c| found |= expr_reads_local_scope(c));
+            found
+        }
+    }
+}
+
+/// Rejects aggregates inside a `LATERAL` subquery whose arguments reference only the lateral
+/// left-sibling query level (`depth == target_depth`, no closer column), matching PostgreSQL
+/// `42803` (`aggregate functions are not allowed in FROM clause of their own query level`).
+pub(super) fn check_lateral_outer_aggregates(query: &BoundSelect) -> Result<()> {
+    check_lateral_aggs_at(query, 1)
+}
+
+/// Rejects aggregates belonging to the current query level (`depth == 0`, including zero-column
+/// aggregates such as `COUNT(*)`) inside a `FROM` table-valued function argument, and checks
+/// nested subqueries inside the argument for lateral outer aggregates (`42803`).
+pub(super) fn check_table_func_aggregates(expr: &TypedExpr) -> Result<()> {
+    check_lateral_aggs_in_expr(expr, 0)
+}
+
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
+fn check_lateral_aggs_at(s: &BoundSelect, target_depth: u16) -> Result<()> {
+    for cte in &s.ctes {
+        check_lateral_aggs_at(&cte.query, target_depth + 1)?;
+        if let Some(rec) = &cte.recursive_term {
+            check_lateral_aggs_at(rec, target_depth + 1)?;
+        }
+    }
+    if let Some(from) = &s.from {
+        check_lateral_aggs_in_from(from, target_depth)?;
+    }
+    for j in &s.joins {
+        check_lateral_aggs_in_from(&j.right, target_depth)?;
+        if let Some(on) = &j.on {
+            check_lateral_aggs_in_expr(on, target_depth)?;
+        }
+    }
+    for u in &s.unions {
+        check_lateral_aggs_at(&u.select, target_depth)?;
+    }
+    for e in s
+        .filter
+        .iter()
+        .chain(&s.group_by)
+        .chain(&s.having)
+        .chain(s.projections.iter().map(|p| &p.expr))
+        .chain(s.order_by.iter().filter_map(|o| match &o.target {
+            BoundOrderTarget::Expr(e) => Some(e),
+            BoundOrderTarget::OutputSlot(_) => None,
+        }))
+        .chain(&s.limit_expr)
+        .chain(&s.offset_expr)
+    {
+        check_lateral_aggs_in_expr(e, target_depth)?;
+    }
+    Ok(())
+}
+
+// recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
+fn check_lateral_aggs_in_from(from: &BoundFrom, target_depth: u16) -> Result<()> {
+    match from {
+        BoundFrom::Subquery { query, .. } => check_lateral_aggs_at(query, target_depth + 1),
+        BoundFrom::TableFunc { args, .. } => {
+            for a in args {
+                check_lateral_aggs_in_expr(a, target_depth)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
+fn check_lateral_aggs_in_expr(expr: &TypedExpr, target_depth: u16) -> Result<()> {
+    let is_agg = matches!(expr, TypedExpr::Agg { .. })
+        || matches!(expr, TypedExpr::Func { name, .. } if crate::grouping::is_agg_func(name));
+    if is_agg {
+        let (mut closer, mut hits_target, mut further) = (false, false, false);
+        scan_agg_depths(
+            expr,
+            target_depth,
+            &mut closer,
+            &mut hits_target,
+            &mut further,
+        );
+        if target_depth == 0 {
+            if hits_target || !further {
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::GroupingError,
+                    "aggregate functions are not allowed in functions in FROM",
+                ));
+            }
+        } else if hits_target && !closer {
+            return Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::GroupingError,
+                "aggregate functions are not allowed in FROM clause of their own query level",
+            ));
+        }
+    }
+    match expr {
+        TypedExpr::Exists { subquery, .. }
+        | TypedExpr::ScalarSubquery { subquery, .. }
+        | TypedExpr::ArraySubquery { subquery, .. } => {
+            check_lateral_aggs_at(subquery, target_depth + 1)
+        }
+        TypedExpr::InSubquery { expr, subquery, .. } => {
+            check_lateral_aggs_in_expr(expr, target_depth)?;
+            check_lateral_aggs_at(subquery, target_depth + 1)
+        }
+        _ => {
+            let mut err: Option<Error> = None;
+            expr.for_each_child(|c| {
+                if err.is_none()
+                    && let Err(e) = check_lateral_aggs_in_expr(c, target_depth)
+                {
+                    err = Some(e);
+                }
+            });
+            err.map_or(Ok(()), Err)
+        }
+    }
+}
+
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
+fn scan_agg_depths(
+    expr: &TypedExpr,
+    target_depth: u16,
+    closer: &mut bool,
+    hits_target: &mut bool,
+    further: &mut bool,
+) {
+    match expr {
+        TypedExpr::Column(b) => {
+            if b.depth < target_depth {
+                *closer = true;
+            } else if b.depth == target_depth {
+                *hits_target = true;
+            } else {
+                *further = true;
+            }
+        }
+        TypedExpr::Exists { .. }
+        | TypedExpr::InSubquery { .. }
+        | TypedExpr::ScalarSubquery { .. }
+        | TypedExpr::ArraySubquery { .. } => {}
+        _ => {
+            expr.for_each_child(|c| scan_agg_depths(c, target_depth, closer, hits_target, further))
+        }
+    }
+}
+
 // recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
 fn verify_from_invariants(
     from: &BoundFrom,
+    tf_local_width: Option<usize>,
     outer_widths: &[Option<usize>],
     subquery_outer_widths: &[Option<usize>],
 ) -> Result<()> {
@@ -611,7 +808,7 @@ fn verify_from_invariants(
         }
         BoundFrom::TableFunc { args, .. } => {
             for a in args {
-                verify_expr_invariants(a, Some(0), outer_widths)?;
+                verify_expr_invariants(a, tf_local_width, outer_widths)?;
             }
             Ok(())
         }

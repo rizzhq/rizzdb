@@ -138,6 +138,12 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     /// When enabled for `CREATE VIEW` (`ADR-0099`), collects `(start, end, expanded_sql)` byte
     /// spans replacing `*` / `qual.*` with explicit qualified column references.
     star_expansions: Option<Vec<(usize, usize, String)>>,
+    /// Qualifier of an `UPDATE`/`DELETE` target table while binding its `FROM`/`USING` clause,
+    /// so illegal `LATERAL` references to the target table report `42P10` instead of `42P01`.
+    dml_target_qualifier: Option<String>,
+    /// True while binding a `LATERAL` (or implicitly lateral `TableFunc`) item in a DML
+    /// `FROM`/`USING` clause.
+    in_dml_lateral: bool,
 }
 
 impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
@@ -160,7 +166,17 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             in_window: false,
             dep_sink: None,
             star_expansions: None,
+            dml_target_qualifier: None,
+            in_dml_lateral: false,
         }
+    }
+
+    /// Marks the DML target table's qualifier while binding an `UPDATE ... FROM` / `DELETE ...
+    /// USING` select so `LATERAL` references to the target raise `42P10`.
+    #[must_use]
+    pub(crate) fn with_dml_target_qualifier(mut self, qualifier: String) -> Self {
+        self.dml_target_qualifier = Some(qualifier);
+        self
     }
 
     /// Attaches a cooperative cancellation [`rizzdb_core::ctx::Resources`] hook to this binder.
@@ -429,6 +445,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     .any(|e| e.qualifier.as_deref() == Some(t.as_str()))
             });
             if !has_table {
+                if self.in_dml_lateral && self.dml_target_qualifier.as_deref() == Some(t.as_str()) {
+                    return Error::query_error(
+                        rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                        format!("invalid reference to FROM-clause entry for table {t:?}"),
+                    );
+                }
                 return Error::query_error(
                     rizzdb_core::QueryErrorKind::UndefinedTable,
                     format!("missing FROM-clause entry for table {t:?}"),

@@ -359,7 +359,7 @@ impl Iterator for UnionRows<'_> {
             if self.current.is_none() {
                 let arm = self.arms.get(self.next)?;
                 self.next += 1;
-                match arm.run(self.env, self.storage) {
+                match arm.run(self.env.clone(), self.storage) {
                     Ok(rows) => self.current = Some(rows),
                     Err(e) => return Some(Err(e)),
                 }
@@ -398,7 +398,7 @@ impl UnionRows<'_> {
         // intact for normal streaming once `spilled` finishes).
         let arms = self.arms;
         let distinct_arms = self.distinct_arms;
-        let env = self.env;
+        let env = self.env.clone();
         let storage = self.storage;
         let next_arm = &mut self.next;
         let current_arm = &mut self.current;
@@ -410,7 +410,7 @@ impl UnionRows<'_> {
                     }
                     let arm = &arms[*next_arm];
                     *next_arm += 1;
-                    match arm.run(env, storage) {
+                    match arm.run(env.clone(), storage) {
                         Ok(rows) => *current_arm = Some(rows),
                         Err(e) => return Some(Err(e)),
                     }
@@ -838,7 +838,7 @@ impl Rows<'_> {
         self.held.clear();
 
         let compiled = Arc::clone(&self.compiled);
-        let env = self.env;
+        let env = self.env.clone();
         let input_iter = &mut self.input;
         let mut pending = self.pending_proj.take();
         let may_amplify = env.rc.metered() && compiled_may_amplify(&compiled);
@@ -1431,8 +1431,9 @@ impl<'a> LateMaterializeIter<'a> {
         order: Vec<RowId>,
         order_held: Reservation<'a>,
     ) -> Self {
+        let rc = env.rc;
         let chunker =
-            crate::spill::AdaptiveChunker::new(16, 256, crate::spill::OUT_BATCH_BYTES, env.rc);
+            crate::spill::AdaptiveChunker::new(16, 256, crate::spill::OUT_BATCH_BYTES, rc);
         Self {
             plan,
             table,
@@ -1443,7 +1444,7 @@ impl<'a> LateMaterializeIter<'a> {
             pos: 0,
             chunker,
             first_batch: None,
-            cur_batch_held: Reservation::new(env.rc),
+            cur_batch_held: Reservation::new(rc),
             _order_held: order_held,
             done: false,
         }

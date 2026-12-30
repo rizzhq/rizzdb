@@ -342,7 +342,7 @@ impl Insert {
                 let mut row_buf = writer.row_spill_buffer();
                 {
                     let storage: &dyn crate::storage::Storage = &*writer;
-                    for b in plan.run(env, storage)? {
+                    for b in plan.run(env.clone(), storage)? {
                         let b = b?;
                         for i in 0..b.len() {
                             env.rc.check_cancel()?;

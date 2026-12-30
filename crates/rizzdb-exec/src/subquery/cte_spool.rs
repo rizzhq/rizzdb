@@ -463,15 +463,16 @@ pub(crate) fn eval_ctes<'a>(
     env: Env<'a>,
     storage: &'a dyn Storage,
 ) -> Result<(CteTables, Vec<Reservation<'a>>)> {
-    let mut tables: FxMap<String, Arc<CteSpool>> = env.cte_tables.cloned().unwrap_or_default();
+    let mut tables: FxMap<String, Arc<CteSpool>> =
+        env.cte_tables.as_deref().cloned().unwrap_or_default();
     let mut reservations: Vec<Reservation<'a>> = Vec::new();
 
     for cte in ctes {
         match cte {
             PlannedCte::Materialized { name, query } => {
                 let cte_env = Env {
-                    cte_tables: Some(&tables),
-                    ..env
+                    cte_tables: Some(crate::expr::EnvRef::Borrowed(&tables)),
+                    ..env.clone()
                 };
                 let mut builder = CteSpoolBuilder::new(env.rc, storage);
                 query.for_each(cte_env, storage, &mut |b| {
@@ -489,8 +490,15 @@ pub(crate) fn eval_ctes<'a>(
                 anchor,
                 step,
             } => {
-                let (spool, held) =
-                    eval_one_recursive(name, *union_all, anchor, step, &mut tables, env, storage)?;
+                let (spool, held) = eval_one_recursive(
+                    name,
+                    *union_all,
+                    anchor,
+                    step,
+                    &mut tables,
+                    env.clone(),
+                    storage,
+                )?;
                 tables.insert(name.clone(), spool);
                 reservations.push(held);
             }
@@ -523,8 +531,8 @@ fn eval_one_recursive<'a>(
     let mut seen_spill_sorted = false;
 
     let anchor_env = Env {
-        cte_tables: Some(tables),
-        ..env
+        cte_tables: Some(crate::expr::EnvRef::Borrowed(tables)),
+        ..env.clone()
     };
     let (mut working, mut working_held) = collect_recursive_step(
         anchor,
@@ -565,8 +573,8 @@ fn eval_one_recursive<'a>(
         }
         tables.insert(name.to_owned(), Arc::clone(&working));
         let step_env = Env {
-            cte_tables: Some(tables),
-            ..env
+            cte_tables: Some(crate::expr::EnvRef::Borrowed(tables)),
+            ..env.clone()
         };
         let (next_working, next_held) = collect_recursive_step(
             step,

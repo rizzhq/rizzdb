@@ -234,7 +234,7 @@ impl Window {
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         let groups = group_by_spec(&self.calls);
         let mut stream: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> =
-            self.input.run(env, storage)?;
+            self.input.run(env.clone(), storage)?;
         let mut cur_types = self.base_types.clone();
         let mut emitted_order: Vec<usize> = Vec::with_capacity(self.calls.len());
 
@@ -251,7 +251,7 @@ impl Window {
                 stage_base_width,
                 stage_calls,
                 cur_types.clone(),
-                env,
+                env.clone(),
                 storage,
             )?;
             stream = Box::new(stage);
@@ -380,7 +380,7 @@ mod tests {
             seed_calls: AtomicUsize::new(0),
         };
         let env = Env {
-            params: &[],
+            params: crate::expr::EnvRef::Borrowed(&[]),
             rc: &spy,
             catalog_funcs: None,
             scans: &[],

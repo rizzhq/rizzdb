@@ -173,7 +173,7 @@ impl Joined<'_> {
         let Some((_, want)) = self.window else {
             return Ok(());
         };
-        let (env, storage) = (self.env, self.storage);
+        let (env, storage) = (self.env.clone(), self.storage);
         let leaves = &self.plan.leaves;
         let first = leaves[0]
             .ordered
@@ -183,7 +183,7 @@ impl Joined<'_> {
         loop {
             let mut held = Reservation::new(env.rc);
             let mut read_batches = Vec::new();
-            for rb in first.run_limited(env, storage, window)? {
+            for rb in first.run_limited(env.clone(), storage, window)? {
                 let rb = rb?;
                 held.grow(columns_bytes(rb.columns(), rb.len()))?;
                 read_batches.push(rb);
@@ -208,7 +208,7 @@ impl Joined<'_> {
                     .map(|k| k.to_join_key(&leaves[j + 1]))
                     .collect();
                 let build = build_leaf(
-                    env,
+                    env.clone(),
                     storage,
                     &leaves[j + 1],
                     &build_keys,
@@ -536,7 +536,7 @@ fn try_build_in_memory_or_handoff<'a>(
     held: &mut Reservation<'a>,
 ) -> Result<BuildAttempt<'a>> {
     let initial_rem = env.rc.remaining_bytes();
-    let mut rows = build_leaf_ref.plan().rows(env, storage)?;
+    let mut rows = build_leaf_ref.plan().rows(env.clone(), storage)?;
     let mut buffered: Vec<ResultBatch> = Vec::new();
     let mut max_batch_bytes = 0usize;
     let mut need_spill = false;
@@ -695,7 +695,7 @@ impl<'a> GraceJoinStep<'a> {
         let mut held = Reservation::new(env.rc);
         let (buffered_build, remaining_build): (Vec<ResultBatch>, Option<crate::select::Rows<'a>>) =
             match try_build_in_memory_or_handoff(
-                env,
+                env.clone(),
                 storage,
                 build_leaf_ref,
                 &build_types,
@@ -752,7 +752,7 @@ impl<'a> GraceJoinStep<'a> {
             drop(held);
             let remaining = match remaining_build {
                 Some(r) => r,
-                None => build_leaf_ref.plan().rows(env, storage)?,
+                None => build_leaf_ref.plan().rows(env.clone(), storage)?,
             };
             for batch in remaining {
                 let batch = batch?;
@@ -809,7 +809,7 @@ impl<'a> GraceJoinStep<'a> {
             drop(held);
             let remaining = match remaining_build {
                 Some(r) => r,
-                None => build_leaf_ref.plan().rows(env, storage)?,
+                None => build_leaf_ref.plan().rows(env.clone(), storage)?,
             };
             for batch in remaining {
                 let batch = batch?;

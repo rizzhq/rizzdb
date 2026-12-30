@@ -917,6 +917,7 @@ pub(super) fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
             column_aliases: Vec::new(),
             name_span: None,
             is_schema_qualified: false,
+            lateral: false,
         }),
         joins: Vec::new(),
         filter: None,

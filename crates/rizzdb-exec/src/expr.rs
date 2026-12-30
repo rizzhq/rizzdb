@@ -14,12 +14,42 @@ use crate::funcs::MAX_SCALAR_STRING_BYTES;
 /// other name.
 pub type CatalogFuncs = dyn Fn(&str, &[Value]) -> Option<Result<Value>>;
 
+/// Borrowed or reference-counted reference carried by [`Env`], letting streaming pull iterators
+/// (such as `LateralJoin` and `WithCtes`) own per-row parameter, scan-filter, or CTE bindings
+/// without eager spooling while keeping borrowed frames zero-allocation.
+pub enum EnvRef<'a, T: ?Sized> {
+    /// Zero-allocation borrow from an enclosing frame.
+    Borrowed(&'a T),
+    /// Reference-counted ownership for streaming iterators that outlive a local frame.
+    Shared(std::rc::Rc<T>),
+}
+
+impl<T: ?Sized> Clone for EnvRef<'_, T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Borrowed(r) => Self::Borrowed(r),
+            Self::Shared(rc) => Self::Shared(std::rc::Rc::clone(rc)),
+        }
+    }
+}
+
+impl<T: ?Sized> std::ops::Deref for EnvRef<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Shared(rc) => rc,
+        }
+    }
+}
+
 /// What an evaluation reads besides the row: parameter values (`$1` is `params[0]`), the
 /// statement's resources and, for the old engine, its catalog functions.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Env<'a> {
     /// Parameter values.
-    pub params: &'a [Value],
+    pub params: EnvRef<'a, [Value]>,
     /// Memory, cancellation and statement time.
     pub rc: &'a dyn Resources,
     /// The old engine's catalog functions.
@@ -29,7 +59,7 @@ pub struct Env<'a> {
     pub scans: &'a [std::cell::OnceCell<crate::storage::ScanFilters>],
     /// Materialized and recursive CTE spools keyed by CTE name.
     pub cte_tables:
-        Option<&'a rizzdb_core::FxMap<String, std::sync::Arc<crate::subquery::CteSpool>>>,
+        Option<EnvRef<'a, rizzdb_core::FxMap<String, std::sync::Arc<crate::subquery::CteSpool>>>>,
 }
 
 fn invalid(msg: impl Into<String>) -> Error {

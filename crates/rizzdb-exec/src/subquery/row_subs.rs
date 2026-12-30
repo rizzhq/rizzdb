@@ -103,7 +103,7 @@ impl RowExprPlan {
         let mut row = Vec::with_capacity(input.len() + self.steps.len());
         row.extend_from_slice(input);
         for (step, memo) in self.steps.iter().zip(memos.iter_mut()) {
-            let v = step.eval_row(memo, &row, *env, storage, held)?;
+            let v = step.eval_row(memo, &row, env.clone(), storage, held)?;
             row.push(v);
         }
         crate::expr::eval_row(&self.expr, &row, &[], env)

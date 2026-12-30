@@ -43,7 +43,7 @@ pub(super) fn eval_typed_expr_with_catalog(
     catalog_funcs: &rizzdb_exec::ctx::CatalogFuncs,
 ) -> Result<Value> {
     let env = rizzdb_exec::expr::Env {
-        params: &[],
+        params: rizzdb_exec::expr::EnvRef::Borrowed(&[]),
         rc: res,
         catalog_funcs: Some(catalog_funcs),
         scans: &[],

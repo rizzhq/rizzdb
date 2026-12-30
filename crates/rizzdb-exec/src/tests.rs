@@ -1796,3 +1796,59 @@ fn int16_int32_aggregates_and_fts_late_top_k_ties() {
         vec![Value::Int32(9), Value::Int32(12), Value::Int32(15)]
     );
 }
+
+#[test]
+fn lateral_flatten_derived_guard_and_plan_routing() {
+    let e = engine();
+    let txn = e.begin_read_only();
+
+    // Correlated LATERAL derived table that only renames+filters a base table must NOT be
+    // flattened across the join boundary by `flatten_derived`, and must preserve `j.lateral`.
+    let sql_corr = "SELECT a.k, s.k2 FROM t a CROSS JOIN LATERAL (SELECT b.k AS k2 FROM t b WHERE b.k = a.k) s ORDER BY a.k";
+    let rizzdb_sql::BoundStatement::Query(q_corr) =
+        rizzdb_sql::bind(&rizzdb_sql::parse(sql_corr).unwrap(), &Cat(&txn), &[]).unwrap()
+    else {
+        panic!("expected Query");
+    };
+    assert!(q_corr.select.joins[0].lateral);
+    let mut after_flatten = q_corr.select.clone();
+    subquery::flatten_derived(&mut after_flatten);
+    assert_eq!(after_flatten.joins.len(), 1);
+    assert!(after_flatten.joins[0].lateral);
+    assert!(
+        matches!(
+            after_flatten.joins[0].right,
+            rizzdb_sql::BoundFrom::Subquery { .. }
+        ),
+        "flatten_derived must never flatten a lateral derived table across a join boundary"
+    );
+    after_flatten
+        .verify_invariants()
+        .expect("invariants hold after flatten_derived");
+
+    // Uncorrelated LATERAL derived table must have `j.lateral == false`.
+    let sql_uncorr = "SELECT a.k, s.k2 FROM t a JOIN LATERAL (SELECT b.k AS k2 FROM t b) s ON s.k2 = a.k ORDER BY a.k";
+    let rizzdb_sql::BoundStatement::Query(q_uncorr) =
+        rizzdb_sql::bind(&rizzdb_sql::parse(sql_uncorr).unwrap(), &Cat(&txn), &[]).unwrap()
+    else {
+        panic!("expected Query");
+    };
+    assert!(
+        !q_uncorr.select.joins[0].lateral,
+        "uncorrelated LATERAL must clear BoundJoin::lateral"
+    );
+
+    // End-to-end execution matches expected 10 rows and respects early LIMIT.
+    let rows = run(&e, sql_corr, &[]).unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[0], vec![Value::Int64(0), Value::Int64(0)]);
+    assert_eq!(rows[9], vec![Value::Int64(9), Value::Int64(9)]);
+
+    let lim_rows = run(
+        &e,
+        "SELECT a.k, g.x FROM t a CROSS JOIN LATERAL generate_series(1, a.k) AS g(x) LIMIT 3",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(lim_rows.len(), 3);
+}

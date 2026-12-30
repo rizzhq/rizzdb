@@ -535,7 +535,7 @@ impl Aggregate {
                 let row = self.read_extremes(t, &ends, env, storage)?;
                 return Ok(Box::new(std::iter::once(Ok(row))));
             }
-            if let Some(n) = self.count_only(env, storage)? {
+            if let Some(n) = self.count_only(env.clone(), storage)? {
                 let mut cols: Vec<Column> = self
                     .types
                     .iter()
@@ -550,21 +550,21 @@ impl Aggregate {
                 }
                 return Ok(Box::new(std::iter::once(Ok(ResultBatch::new(cols)))));
             }
-            if let Some(batches) = self.bitmap_group_count(env, storage)? {
+            if let Some(batches) = self.bitmap_group_count(env.clone(), storage)? {
                 return Ok(Box::new(batches.into_iter().map(Ok)));
             }
-            if let Some(row) = self.bitmap_conditional_row(env, storage)? {
+            if let Some(row) = self.bitmap_conditional_row(env.clone(), storage)? {
                 return Ok(Box::new(std::iter::once(Ok(row))));
             }
             if let Some(paj) = &self.pre_agg_join
                 && paj.should_use(storage, &env)
-                && let Some(iter) = paj.try_run(env, storage)?
+                && let Some(iter) = paj.try_run(env.clone(), storage)?
             {
                 return Ok(iter);
             }
         }
         if let Some(q) = &self.kernel {
-            match self.fold_kernel(q, env, storage, can_spill, keys.as_ref())? {
+            match self.fold_kernel(q, env.clone(), storage, can_spill, keys.as_ref())? {
                 KernelOutcome::Done(batches, held) => {
                     return Ok(Box::new(HeldBatches {
                         rows: batches.into_iter(),
@@ -577,7 +577,7 @@ impl Aggregate {
                 }
             }
         }
-        match self.fold_rows(env, storage, can_spill, keys.as_ref())? {
+        match self.fold_rows(env.clone(), storage, can_spill, keys.as_ref())? {
             RowsOutcome::Done(iter) => Ok(iter),
             RowsOutcome::Spill => self.fold_spilled(env, storage, keys.as_ref()),
         }
@@ -809,7 +809,7 @@ impl Aggregate {
         // from the last one's.
         let mut row_ids: Vec<RowId> = Vec::new();
         let mut max_batch_bytes = 0usize;
-        let input = match self.open_input(env, storage, keys) {
+        let input = match self.open_input(env.clone(), storage, keys) {
             Ok(it) => it,
             Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
                 return Ok(KernelOutcome::Spill);
@@ -975,7 +975,7 @@ impl Aggregate {
         let mut index: FoldMap<Vec<SqlSetKey>, usize> = FoldMap::with_seed(seed);
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
         let mut max_batch_bytes = 0usize;
-        let input = match self.open_input(env, storage, keys) {
+        let input = match self.open_input(env.clone(), storage, keys) {
             Ok(it) => it,
             Err(Error::MemoryBudgetExceeded { .. }) if can_spill => {
                 return Ok(RowsOutcome::Spill);
@@ -1163,7 +1163,7 @@ impl Aggregate {
                 .create_spill_file()
                 .expect("spill support checked by caller");
             let mut saw_any = false;
-            for batch in self.open_input(env, storage, keys)? {
+            for batch in self.open_input(env.clone(), storage, keys)? {
                 let batch = batch?;
                 let _t = profile::timer(Phase::Aggregate);
                 profile::count(Counter::AggregateRows, batch.len() as u64);
@@ -1194,7 +1194,7 @@ impl Aggregate {
         let mut parts =
             crate::spill::create_partition_files(storage, crate::spill::SPILL_PARTITIONS)
                 .expect("spill support checked by caller");
-        for batch in self.open_input(env, storage, keys)? {
+        for batch in self.open_input(env.clone(), storage, keys)? {
             let batch = batch?;
             let _t = profile::timer(Phase::Aggregate);
             profile::count(Counter::AggregateRows, batch.len() as u64);

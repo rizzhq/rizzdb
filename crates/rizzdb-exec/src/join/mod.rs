@@ -486,8 +486,8 @@ impl Leaf {
         held: &mut Reservation<'_>,
     ) -> Result<Option<Vec<ResultBatch>>> {
         let rows = match keys {
-            Some((slot, values)) => self.plan().rows_keyed(env, storage, slot, values)?,
-            None => self.plan().rows(env, storage)?,
+            Some((slot, values)) => self.plan().rows_keyed(env.clone(), storage, slot, values)?,
+            None => self.plan().rows(env.clone(), storage)?,
         };
         let mut out = Vec::new();
         let mut max_batch_bytes = 0usize;
@@ -521,7 +521,7 @@ pub(super) fn collect_upto<'a>(
     held: &mut Reservation<'_>,
     soft: bool,
 ) -> Result<Option<(Vec<ResultBatch>, Option<select::Rows<'a>>)>> {
-    let mut rows = leaf.plan().rows(env, storage)?;
+    let mut rows = leaf.plan().rows(env.clone(), storage)?;
     let (mut out, mut len) = (Vec::new(), 0);
     let mut max_batch_bytes = 0usize;
     while len <= cap {

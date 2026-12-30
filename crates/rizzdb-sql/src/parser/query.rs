@@ -671,11 +671,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_table_ref(&mut self) -> Result<TableRef> {
-        if self.eat_kw("LATERAL") {
-            return Err(Error::Unsupported {
-                message: "LATERAL is not supported".into(),
-            });
-        }
+        let lateral = self.eat_kw("LATERAL");
         if self.consume_if(&Token::LParen) {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
@@ -702,6 +698,7 @@ impl<'a> Parser<'a> {
                 column_aliases,
                 name_span: None,
                 is_schema_qualified: false,
+                lateral,
             });
         }
         let name_start = self.spans.get(self.pos).map(|(s, _)| *s);
@@ -747,7 +744,11 @@ impl<'a> Parser<'a> {
                 column_aliases,
                 name_span: None,
                 is_schema_qualified: false,
+                lateral,
             });
+        }
+        if lateral {
+            return Err(self.err("LATERAL may only precede a subquery or table function"));
         }
         let alias = self.parse_optional_table_alias()?;
         Ok(TableRef {
@@ -759,6 +760,7 @@ impl<'a> Parser<'a> {
             column_aliases: Vec::new(),
             name_span: name_start.zip(name_end),
             is_schema_qualified,
+            lateral: false,
         })
     }
 }

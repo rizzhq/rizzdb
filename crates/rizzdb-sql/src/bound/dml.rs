@@ -167,6 +167,7 @@ fn target_select(
         // DML AST nodes carry only the flattened target string; keep dot-based stripping until
         // catalog keys encode schema separation natively.
         is_schema_qualified: table.contains('.'),
+        lateral: false,
     };
     let (from, joins) = match extra_from {
         Some((first, extra_joins)) => {
@@ -201,6 +202,22 @@ fn target_select(
         unions: Vec::new(),
         locking: Vec::new(),
     }
+}
+
+fn bind_dml_target_select(
+    catalog: &impl CatalogLookup,
+    select: &crate::parser::SelectStmt,
+    table: &str,
+    alias: Option<&str>,
+    has_extra_from: bool,
+    params: &mut [Option<DataType>],
+) -> Result<BoundSelect> {
+    let mut binder = crate::ir::SqlBinder::new(catalog, BindMode::Strict);
+    if has_extra_from {
+        let qual = alias.unwrap_or_else(|| table.rsplit_once('.').map_or(table, |(_, b)| b));
+        binder = binder.with_dml_target_qualifier(qual.to_owned());
+    }
+    binder.bind_select(select, params)
 }
 
 fn resolve_writable_table_id(
@@ -343,7 +360,8 @@ pub(super) fn bind_delete(
             let target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
             return Ok((target, None, ret));
         }
-        let mut target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
+        let mut target =
+            bind_dml_target_select(catalog, &select, table, alias, using.is_some(), params)?;
         let target_base = target.input_scope.entries.len().saturating_sub(live_count);
         let mut scope = target.input_scope.clone();
         let ret = returning
@@ -429,7 +447,8 @@ pub(super) fn bind_update(
             let target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
             return Ok((target, None, clauses));
         }
-        let mut target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
+        let mut target =
+            bind_dml_target_select(catalog, &select, table, alias, from.is_some(), params)?;
         let target_base = target.input_scope.entries.len().saturating_sub(live_count);
         let mut scope = target.input_scope.clone();
         let clauses = update_clauses_joined(

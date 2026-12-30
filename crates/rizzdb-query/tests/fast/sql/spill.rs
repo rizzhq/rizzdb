@@ -1675,12 +1675,44 @@ fn sql_recursive_cte_order_limit_and_binder_fixes() {
         "expected bind-time error on bad date literal"
     );
 
-    // 6. LATERAL must be rejected with Unsupported instead of silently ignored.
-    let lat_err = execute_sql(&engine, "SELECT * FROM nf1, LATERAL (SELECT nf1.id) s")
-        .expect_err("LATERAL must fail with Unsupported");
+    // 6. LATERAL derived tables execute and invalid LATERAL forms return PG-compatible errors.
+    let lat_rows = query_rows(
+        &engine,
+        "SELECT nf1.id, nf1.a, s.id FROM nf1, LATERAL (SELECT nf1.id) s ORDER BY nf1.id",
+    );
+    assert_eq!(
+        lat_rows,
+        vec![
+            vec![Value::Int32(2), Value::text("l2"), Value::Int32(2)],
+            vec![Value::Int32(4), Value::text("l4"), Value::Int32(4)],
+        ]
+    );
+    let right_lat_err = execute_sql(
+        &engine,
+        "SELECT * FROM nf1 RIGHT JOIN LATERAL (SELECT nf1.id) s ON true",
+    )
+    .expect_err("RIGHT JOIN LATERAL referencing left side must fail");
     assert!(
-        matches!(lat_err, Error::Unsupported { .. }),
-        "expected Unsupported for LATERAL, got {lat_err:?}"
+        matches!(
+            right_lat_err,
+            Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                ..
+            }
+        ),
+        "expected InvalidColumnReference (42P10) for RIGHT JOIN LATERAL, got {right_lat_err:?}"
+    );
+    let base_lat_err = execute_sql(&engine, "SELECT * FROM LATERAL nf1")
+        .expect_err("LATERAL on base table must fail");
+    assert!(
+        matches!(
+            base_lat_err,
+            Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                ..
+            }
+        ),
+        "expected Syntax (42601) for LATERAL base table, got {base_lat_err:?}"
     );
 }
 

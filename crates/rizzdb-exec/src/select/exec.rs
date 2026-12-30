@@ -128,7 +128,7 @@ impl SelectPlan {
         };
         let keep = limit.map(|n| n.saturating_add(offset));
         if let Some(k) = keep
-            && let Some(rows) = self.try_run_late_top_n(env, storage, offset, k, limit)?
+            && let Some(rows) = self.try_run_late_top_n(env.clone(), storage, offset, k, limit)?
         {
             return Ok(rows);
         }
@@ -411,6 +411,7 @@ impl SelectPlan {
     ) -> Result<Rows<'a>> {
         let (input, exact) = self.open(&env, storage, keep, keys)?;
         let compiled = self.compiled_for(&env, exact)?;
+        let rc = env.rc;
         Ok(Rows {
             visible: self.visible,
             distinct: self.distinct,
@@ -419,8 +420,8 @@ impl SelectPlan {
             storage,
             input,
             pending_proj: None,
-            seen: FoldSet::with_seed(env.rc.hash_seed()),
-            held: Reservation::new(env.rc),
+            seen: FoldSet::with_seed(rc.hash_seed()),
+            held: Reservation::new(rc),
             max_batch_bytes: 0,
             spilled: None,
         })
@@ -432,7 +433,7 @@ impl SelectPlan {
         let filter = self.filter.is_some() && !exact;
         Ok(
             if self.with_params.contains(&true) || (self.filter.is_some() && exact) {
-                Arc::new(self.bind(env.params, filter)?)
+                Arc::new(self.bind(&env.params, filter)?)
             } else {
                 Arc::clone(&self.compiled)
             },

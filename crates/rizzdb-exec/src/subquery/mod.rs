@@ -11,6 +11,7 @@
 mod apply;
 mod cte;
 mod cte_spool;
+mod lateral;
 mod row_subs;
 mod split;
 mod table_func;
@@ -25,6 +26,7 @@ use crate::storage::Storage;
 pub(crate) use apply::{Apply, CorrelatedLeftJoin, CorrelatedMultiSub};
 pub(crate) use cte::{flatten_derived, for_each_expr_mut, inline_ctes};
 pub use cte_spool::CteSpool;
+pub(crate) use lateral::LateralJoin;
 pub(crate) use row_subs::{RowExprMemos, RowExprPlan};
 pub(crate) use split::{expr_is_pure_infallible, from_is_pure_infallible};
 pub(crate) use table_func::{
@@ -35,6 +37,7 @@ pub(crate) use table_func::{
 use apply::{apply_of, apply_shaped, left_join_apply_of, left_join_apply_shaped};
 use cte::{arms_derived, for_each_expr, subquery_of};
 use cte_spool::{CteSpoolBuilder, eval_ctes};
+use lateral::{has_lateral_join, lateral_join_of, lateral_join_shaped, split_lateral_join};
 use split::{correlated_in, has_lazy_uncorrelated, split_correlated};
 
 /// Whether `s` has no `WITH` items, derived tables, `UNION` arms or subqueries: a statement
@@ -52,7 +55,7 @@ pub(crate) fn plain(s: &BoundSelect) -> bool {
     let mut ok = s.ctes.is_empty()
         && s.unions.is_empty()
         && s.from.as_ref().is_none_or(from_plain)
-        && s.joins.iter().all(|j| from_plain(&j.right));
+        && s.joins.iter().all(|j| !j.lateral && from_plain(&j.right));
     for_each_expr(s, &mut |e| ok = ok && no_subquery(e));
     ok
 }
@@ -207,6 +210,7 @@ pub(crate) enum Statement {
     },
     Apply(Box<Apply>),
     CorrelatedLeftJoin(Box<CorrelatedLeftJoin>),
+    LateralJoin(Box<LateralJoin>),
     TableFunc(Box<TableFunc>),
     /// Reads a materialized or recursive CTE's [`CteSpool`] from [`Env::cte_tables`].
     CteScan {
@@ -305,13 +309,25 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
         return select::plan(s, columns).map(|p| Statement::Plan(Box::new(p)));
     }
     if !s.unions.is_empty()
-        && (correlated_in(s)
+        && (has_lateral_join(s)
+            || correlated_in(s)
             || has_lazy_uncorrelated(s)
-            || s.unions
-                .iter()
-                .any(|u| correlated_in(&u.select) || has_lazy_uncorrelated(&u.select)))
+            || s.unions.iter().any(|u| {
+                has_lateral_join(&u.select)
+                    || correlated_in(&u.select)
+                    || has_lazy_uncorrelated(&u.select)
+            }))
     {
         return plan(&arms_derived(s), columns);
+    }
+    if has_lateral_join(s) {
+        if lateral_join_shaped(s) {
+            return lateral_join_of(s).map(|j| Statement::LateralJoin(Box::new(j)));
+        }
+        if let Some((s1, columns1)) = split_lateral_join(s, columns) {
+            return plan(&s1, &columns1);
+        }
+        return None;
     }
     if correlated_in(s) || has_lazy_uncorrelated(s) {
         if apply_shaped(s) {
@@ -499,7 +515,7 @@ impl Sub {
             Kind::In(_) => self.eval_in_set(env, storage, soft_in, held),
             Kind::Array => {
                 let mut vals = Vec::new();
-                self.plan.for_each(env, storage, &mut |b| {
+                self.plan.for_each(env.clone(), storage, &mut |b| {
                     env.rc.check_cancel()?;
                     let col = &b.columns()[0];
                     for r in 0..b.len() {
@@ -538,7 +554,7 @@ impl Sub {
         let mut has_null = false;
         let mut spill_oom: Option<Option<Error>> = None;
         let mut max_batch_bytes = 0usize;
-        self.plan.for_each(env, storage, &mut |b| {
+        self.plan.for_each(env.clone(), storage, &mut |b| {
             env.rc.check_cancel()?;
             let b_bytes = rizzdb_core::query_memory::columns_bytes(b.columns(), b.len());
             max_batch_bytes = max_batch_bytes.max(b_bytes);
@@ -595,6 +611,7 @@ impl Statement {
             }
             Self::Apply(a) => a.calls(names),
             Self::CorrelatedLeftJoin(j) => j.calls(names),
+            Self::LateralJoin(j) => j.calls(names),
             Self::TableFunc(f) => {
                 names.iter().any(|n| f.name.eq_ignore_ascii_case(n))
                     || f.args.iter().any(|a| select::calls_expr(a, names))
@@ -623,6 +640,7 @@ impl Statement {
             }
             Self::Apply(a) => a.number_scans(next),
             Self::CorrelatedLeftJoin(j) => j.number_scans(next),
+            Self::LateralJoin(j) => j.number_scans(next),
             Self::TableFunc(_) | Self::CteScan { .. } => {}
             Self::WithCtes { ctes, body } => {
                 for c in ctes {
@@ -645,6 +663,7 @@ impl Statement {
             Self::WithSubqueries { probe, .. } => probe.limit_without_order(),
             Self::Apply(a) => a.limit_without_order(),
             Self::CorrelatedLeftJoin(j) => j.limit_without_order(),
+            Self::LateralJoin(j) => j.limit_without_order(),
             Self::TableFunc(_) | Self::CteScan { .. } => false,
             Self::WithCtes { body, .. } => body.limit_without_order(),
         }
@@ -660,6 +679,7 @@ impl Statement {
             ),
             Self::Apply(a) => a.tables(),
             Self::CorrelatedLeftJoin(j) => j.tables(),
+            Self::LateralJoin(j) => j.tables(),
             Self::TableFunc(_) | Self::CteScan { .. } => Box::new(std::iter::empty()),
             Self::WithCtes { ctes, body } => {
                 Box::new(body.tables().chain(ctes.iter().flat_map(|c| match c {
@@ -688,10 +708,11 @@ impl Statement {
                 }
                 Ok(())
             }
+            Self::LateralJoin(j) => j.for_each(env, storage, emit),
             Self::WithCtes { ctes, body } => {
-                let (tables, _cte_held) = eval_ctes(ctes, env, storage)?;
+                let (tables, _cte_held) = eval_ctes(ctes, env.clone(), storage)?;
                 let body_env = Env {
-                    cte_tables: Some(&tables),
+                    cte_tables: Some(crate::expr::EnvRef::Borrowed(&tables)),
                     ..env
                 };
                 body.for_each(body_env, storage, emit)
@@ -702,7 +723,8 @@ impl Statement {
                 subs,
                 ..
             } => {
-                let (stmt, _sub_held) = eval_with_subqueries(select, columns, subs, env, storage)?;
+                let (stmt, _sub_held) =
+                    eval_with_subqueries(select, columns, subs, env.clone(), storage)?;
                 for_each_with_fresh_scans(stmt, env, storage, emit)
             }
             _ => {
@@ -727,6 +749,7 @@ impl Statement {
             Self::Plan(p) => p.explain(env, storage, names, out),
             Self::Apply(a) => a.explain(env, storage, out),
             Self::CorrelatedLeftJoin(j) => j.explain(env, storage, out),
+            Self::LateralJoin(j) => j.explain(env, storage, out),
             Self::TableFunc(f) => {
                 out.push(format!("FunctionScan {}", f.name.to_lowercase()));
                 Ok(())
@@ -787,26 +810,26 @@ impl Statement {
             Self::Plan(p) => p.run(env, storage),
             Self::Apply(a) => a.run(env, storage),
             Self::CorrelatedLeftJoin(j) => j.run(env, storage),
+            Self::LateralJoin(j) => j.run(env, storage),
             Self::TableFunc(f) => f.run(env),
             Self::CteScan { name } => {
-                let Some(spool) = env.cte_tables.and_then(|m| m.get(name)).cloned() else {
+                let Some(spool) = env.cte_tables.as_deref().and_then(|m| m.get(name)).cloned()
+                else {
                     return Ok(Box::new(std::iter::empty()));
                 };
                 spool.scan(env.rc)
             }
             Self::WithCtes { ctes, body } => {
-                let (tables, _cte_held) = eval_ctes(ctes, env, storage)?;
+                let (tables, cte_held) = eval_ctes(ctes, env.clone(), storage)?;
                 let body_env = Env {
-                    cte_tables: Some(&tables),
+                    cte_tables: Some(crate::expr::EnvRef::Shared(std::rc::Rc::new(tables))),
                     ..env
                 };
-                let mut builder = CteSpoolBuilder::new(env.rc, storage);
-                body.for_each(body_env, storage, &mut |b| {
-                    env.rc.check_cancel()?;
-                    builder.push(&b)?;
-                    Ok(true)
-                })?;
-                Ok(Box::new(builder.finish_iter(env.rc)?))
+                let inner = body.run(body_env, storage)?;
+                Ok(Box::new(HoldIter {
+                    inner,
+                    _held: cte_held,
+                }))
             }
             Self::WithSubqueries {
                 select,
@@ -814,9 +837,10 @@ impl Statement {
                 subs,
                 ..
             } => {
-                let (stmt, _sub_held) = eval_with_subqueries(select, columns, subs, env, storage)?;
+                let (stmt, _sub_held) =
+                    eval_with_subqueries(select, columns, subs, env.clone(), storage)?;
                 let mut builder = CteSpoolBuilder::new(env.rc, storage);
-                for_each_with_fresh_scans(stmt, env, storage, &mut |b| {
+                for_each_with_fresh_scans(stmt, env.clone(), storage, &mut |b| {
                     env.rc.check_cancel()?;
                     builder.push(&b)?;
                     Ok(true)
@@ -824,6 +848,19 @@ impl Statement {
                 Ok(Box::new(builder.finish_iter(env.rc)?))
             }
         }
+    }
+}
+
+struct HoldIter<'a, H> {
+    inner: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>,
+    _held: H,
+}
+
+impl<H> Iterator for HoldIter<'_, H> {
+    type Item = Result<ResultBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
     }
 }
 
@@ -994,6 +1031,7 @@ fn try_rewrite_uncorrelated_in_to_semi(
                         columns: subquery.output_schema.clone(),
                     },
                     on: Some(on),
+                    lateral: false,
                 });
             }
         }
@@ -1031,7 +1069,7 @@ fn eval_with_subqueries<'a>(
             && storage.create_spill_file().is_some();
         let eval_res = {
             let _spec = soft_in.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
-            sub.value_inner(env, storage, soft_in)
+            sub.value_inner(env.clone(), storage, soft_in)
         };
         match eval_res {
             Ok(SubEval::Done(v, set, res)) => {
@@ -1049,7 +1087,7 @@ fn eval_with_subqueries<'a>(
                     return Err(err);
                 }
                 drop(held);
-                let (v, set, res) = sub.value(env, storage)?;
+                let (v, set, res) = sub.value(env.clone(), storage)?;
                 values.push(v);
                 sets.push(set);
                 sub_held.push(res);
@@ -1072,8 +1110,15 @@ fn eval_with_subqueries<'a>(
                     EmptySkip::OnEmptyFrom => match empty_from_cache {
                         Some(v) => v,
                         None => {
-                            let v =
-                                probe_is_empty(select, false, subs, &values, &sets, env, storage)?;
+                            let v = probe_is_empty(
+                                select,
+                                false,
+                                subs,
+                                &values,
+                                &sets,
+                                env.clone(),
+                                storage,
+                            )?;
                             empty_from_cache = Some(v);
                             v
                         }
@@ -1081,8 +1126,15 @@ fn eval_with_subqueries<'a>(
                     EmptySkip::OnEmptyFiltered => match empty_filtered_cache {
                         Some(v) => v,
                         None => {
-                            let v =
-                                probe_is_empty(select, true, subs, &values, &sets, env, storage)?;
+                            let v = probe_is_empty(
+                                select,
+                                true,
+                                subs,
+                                &values,
+                                &sets,
+                                env.clone(),
+                                storage,
+                            )?;
                             empty_filtered_cache = Some(v);
                             v
                         }
