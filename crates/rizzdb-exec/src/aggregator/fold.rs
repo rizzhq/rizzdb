@@ -16,7 +16,7 @@ impl<'q> Aggregator<'q> {
             mem,
             table: crate::kernels::GroupTable::new(mem.tracked_resources()),
             direct: false,
-            strings: Default::default(),
+            strings: rizzdb_core::FoldSet::with_seed(mem.hash_seed()),
             code_texts: vec![None; q.group_by.len()],
             code_texts_charged: vec![0; q.group_by.len()],
             dense: DenseGroups::None,
@@ -34,7 +34,11 @@ impl<'q> Aggregator<'q> {
                 .iter()
                 .map(|agg| Extremes::new(agg.input, agg.func == AggFunc::Min))
                 .collect(),
-            distinct: q.aggs.iter().map(|_| Distinct::default()).collect(),
+            distinct: q
+                .aggs
+                .iter()
+                .map(|_| Distinct::with_seed(mem.hash_seed()))
+                .collect(),
             kernel: None,
             summed: Vec::new(),
             summed_columns: Vec::new(),
@@ -110,7 +114,7 @@ impl<'q> Aggregator<'q> {
     }
 
     pub(super) fn group_index(&mut self, key: Vec<Value>) -> u32 {
-        let hash = crate::kernels::key_hash(&key);
+        let hash = crate::kernels::key_hash(&key, self.mem.hash_seed());
         let found = self.find_group(hash, |keys, g| {
             keys.iter()
                 .zip(&key)
@@ -130,7 +134,7 @@ impl<'q> Aggregator<'q> {
     /// The group of row `r` of the key `columns`, found by the row's stored values: no key
     /// of values is built.
     pub(super) fn group_index_at(&mut self, columns: &[&Column], r: usize) -> u32 {
-        let hash = crate::kernels::slots_hash(columns, r);
+        let hash = crate::kernels::slots_hash(columns, r, self.mem.hash_seed());
         let found = self.find_group(hash, |keys, g| {
             keys.iter()
                 .zip(columns)
@@ -150,6 +154,7 @@ impl<'q> Aggregator<'q> {
     /// The group of each of `rows` by one lookup a row, the rows' hashes computed a column
     /// at a time: for batches whose rows are mostly groups of their own.
     pub(super) fn groups_by_hash(&mut self, columns: &[&Column], rows: &[usize]) -> Vec<u32> {
+        let seed = self.mem.hash_seed();
         // Per key column of dictionary codes without strings outside the dictionary: each
         // code's hash and one string, filled for the codes of this batch's rows.
         for (k, col) in columns.iter().enumerate() {
@@ -187,7 +192,7 @@ impl<'q> Aggregator<'q> {
                             s.clone()
                         }
                     };
-                    texts.hashes[code] = crate::kernels::text_hash(&one);
+                    texts.hashes[code] = crate::kernels::text_hash(&one, seed);
                     texts.strings[code] = Some(one);
                 }
             }
@@ -197,7 +202,7 @@ impl<'q> Aggregator<'q> {
             .iter()
             .map(|t| t.as_ref().map(|t| &t.hashes[..]))
             .collect();
-        let hashes = crate::kernels::rows_hash(columns, rows, &of_code);
+        let hashes = crate::kernels::rows_hash(columns, rows, &of_code, seed);
         // The row's text of a column of codes (`None`: NULL, or another column).
         let text_at = |k: usize, r: usize| -> Option<&std::sync::Arc<str>> {
             let t = texts[k].as_ref()?;
@@ -659,7 +664,7 @@ impl<'q> Aggregator<'q> {
     /// Finds or inserts the single-column `NULL` group without allocating a `Vec<Value>`.
     #[inline]
     pub(super) fn find_or_insert_null(&mut self) -> u32 {
-        let hash = crate::kernels::single_null_key_hash();
+        let hash = crate::kernels::single_null_key_hash(self.mem.hash_seed());
         match self.table.find(hash, |g| !self.keys[0].validity()[g]) {
             Some(g) => g,
             None => {
@@ -681,6 +686,7 @@ impl<'q> Aggregator<'q> {
         if !matches!(self.keys[0].data(), ColumnVec::Text(_)) {
             return false;
         }
+        let seed = self.mem.hash_seed();
         out.clear();
         out.reserve(xs.len());
         let valid = col.validity();
@@ -705,7 +711,7 @@ impl<'q> Aggregator<'q> {
                     prev_str.is_some_and(|prev| std::sync::Arc::ptr_eq(s, prev) || **s == **prev);
                 *rep = same_as_prev;
                 if !same_as_prev {
-                    hashes[nh] = crate::kernels::single_text_key_hash(s);
+                    hashes[nh] = crate::kernels::single_text_key_hash(s, seed);
                     nh += 1;
                     prev_str = Some(s);
                 }
@@ -749,6 +755,7 @@ impl<'q> Aggregator<'q> {
         if !is_int_col(&self.keys[0]) {
             return false;
         }
+        let seed = self.mem.hash_seed();
         out.clear();
         out.reserve(xs.len());
         let valid = col.validity();
@@ -772,7 +779,7 @@ impl<'q> Aggregator<'q> {
                 let same_as_prev = prev_x == Some(x);
                 *rep = same_as_prev;
                 if !same_as_prev {
-                    hashes[nh] = crate::kernels::single_i64_key_hash(x);
+                    hashes[nh] = crate::kernels::single_i64_key_hash(x, seed);
                     nh += 1;
                     prev_x = Some(x);
                 }
@@ -835,6 +842,7 @@ impl<'q> Aggregator<'q> {
         if !d.extra().is_empty() || !matches!(self.keys[0].data(), ColumnVec::Text(_)) {
             return false;
         }
+        let seed = self.mem.hash_seed();
         let mut groups = self.take_dict_groups(&d.dict);
         out.clear();
         out.reserve(d.codes.len());
@@ -843,7 +851,7 @@ impl<'q> Aggregator<'q> {
                 let code = code as usize;
                 if groups[code] == u32::MAX {
                     let s = &d.dict[code];
-                    let h = crate::kernels::single_text_key_hash(s);
+                    let h = crate::kernels::single_text_key_hash(s, seed);
                     groups[code] = self.find_or_insert_text(s, h);
                 }
                 out.push(groups[code]);
@@ -855,7 +863,7 @@ impl<'q> Aggregator<'q> {
                     let code = code as usize;
                     if groups[code] == u32::MAX {
                         let s = &d.dict[code];
-                        let h = crate::kernels::single_text_key_hash(s);
+                        let h = crate::kernels::single_text_key_hash(s, seed);
                         groups[code] = self.find_or_insert_text(s, h);
                     }
                     groups[code]
@@ -882,6 +890,7 @@ impl<'q> Aggregator<'q> {
         if !crate::kernels::all_valid(col.validity()) || !is_int_col(&self.keys[0]) {
             return false;
         }
+        let seed = self.mem.hash_seed();
         let mut cache = match std::mem::take(&mut self.dense) {
             DenseGroups::Int(c) => c,
             _ => {
@@ -927,7 +936,7 @@ impl<'q> Aggregator<'q> {
             let slot = off as usize;
             let mut g = cache.groups[slot];
             if g == u32::MAX {
-                let h = crate::kernels::single_i64_key_hash(x);
+                let h = crate::kernels::single_i64_key_hash(x, seed);
                 g = self.find_or_insert_i64(x, h);
                 cache.groups[slot] = g;
             }
@@ -1078,10 +1087,11 @@ impl<'q> Aggregator<'q> {
         {
             return false;
         }
+        let seed = self.mem.hash_seed();
         let dict_hashes: Vec<u64> = d
             .dict
             .iter()
-            .map(|s| crate::kernels::text_hash(s))
+            .map(|s| crate::kernels::text_hash(s, seed))
             .collect();
         out.clear();
         out.reserve(xs.len());
@@ -1104,6 +1114,7 @@ impl<'q> Aggregator<'q> {
                         dict_hashes[code as usize],
                         x,
                         dict_first,
+                        seed,
                     );
                     nh += 1;
                     prev = Some((code, x));

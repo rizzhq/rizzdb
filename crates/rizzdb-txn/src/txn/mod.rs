@@ -403,6 +403,18 @@ impl<'e> Txn<'e> {
         self.engine.engine_id()
     }
 
+    /// Returns the engine's 128-bit `Vfs::random_u64()` hash seed (`ADR-0011`, `ADR-0105`).
+    #[must_use]
+    pub fn engine_hash_seed(&self) -> (u64, u64) {
+        self.engine.hash_seed()
+    }
+
+    /// Derives the next deterministic per-statement 128-bit hash seed (`ADR-0011`, `ADR-0105`).
+    #[must_use]
+    pub fn next_stmt_hash_seed(&self) -> (u64, u64) {
+        self.engine.next_stmt_hash_seed()
+    }
+
     /// Lazily initializes and returns the engine-owned SQL cache container (`ADR-0103`).
     pub fn sql_caches<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Option<&T> {
         self.engine.sql_caches(init)
@@ -801,6 +813,10 @@ impl rizzdb_core::ctx::Resources for EnumOverlayResources {
 
     fn random_u64(&self) -> u64 {
         self.inner.get().random_u64()
+    }
+
+    fn hash_seed(&self) -> (u64, u64) {
+        self.inner.get().hash_seed()
     }
 
     fn enter_speculative_raw(&self) {

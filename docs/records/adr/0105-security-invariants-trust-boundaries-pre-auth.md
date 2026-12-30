@@ -3,7 +3,7 @@ id: ADR-0105
 title: "Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety"
 status: accepted
 created: 2026-12-23
-issues: [IS-1xwh]
+issues: [IS-1xwh, IS-haea]
 ---
 
 # ADR-0105 — Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety
@@ -83,3 +83,22 @@ or hardcoded seed `1`, while keeping `SimVfs::new(seed)` deterministic for simul
 All production statement entry sites now route through `Statement::enter_in_txn` /
 `Statement::attach_engine` so `COPY FROM STDIN` and utility snapshots never fall back to the
 deterministic `default_random_u64()` counter.
+
+### 2026-12-30, IS-haea
+
+Established a three-tier hybrid hashing invariant against algorithmic-complexity HashDoS while
+preserving `ADR-0011` simulation determinism and zero new dependencies:
+
+1. **Shared cross-session `PlanCache`:** Uses pure-Rust `#![no_std]` keyed SipHash-1-3 (`SipMap`)
+   seeded from the engine's 128-bit `Vfs::random_u64()` seed and skips caching SQL texts longer
+   than 64 KiB (`65_536` bytes). Unseeded `PlanCache::new` is removed in favor of
+   `PlanCache::with_seed`.
+2. **Per-query untrusted-data operators:** `TrackedHashMap::new_query` / `TrackedHashSet` and
+   operator tables over user data (`HashJoin`, `GROUP BY` incl. `GroupTable` and `SparseGroups`,
+   `COUNT(DISTINCT)` and other `DISTINCT` aggregates, `PreAggJoin`, `DISTINCT`, `UNION`, recursive
+   CTE dedup, correlated subquery memos, `InValueSet`, and spill partitioning) use per-statement
+   keyed `FoldHasher` (`FoldMap` / `FoldSet`, non-invertible `u128` folded multiply, non-zero odd
+   multiplier guard, length mixing) derived via `sip_hash_13(engine_seed, stmt_nonce)`, with
+   periodic cooperative cancellation polling in rehash and grouping loops.
+3. **Internal trusted ID maps:** Maps keyed strictly by internal identifiers (`TableId`,
+   `ColumnId`, `RowId`, catalog metadata) retain zero-overhead unkeyed `FxMap`.

@@ -344,7 +344,7 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
     let mut values: Vec<Value> = subs.iter().map(|_| Value::Null).collect();
     let mut empty_sets: Vec<Vec<Value>> = Vec::new();
     let probe = select::plan(
-        &substitute(&select, &subs, &mut values, &mut empty_sets).ok()?,
+        &substitute(&select, &subs, &mut values, &mut empty_sets, (0, 0)).ok()?,
         columns,
     )?;
     Some(Statement::WithSubqueries {
@@ -379,7 +379,13 @@ fn sub_of(e: &TypedExpr, empty_skip: EmptySkip) -> Option<Sub> {
     })
 }
 
-fn replace_sub_expr(e: &mut TypedExpr, sub: &Sub, val: Value, set: Vec<Value>) {
+fn replace_sub_expr(
+    e: &mut TypedExpr,
+    sub: &Sub,
+    val: Value,
+    set: Vec<Value>,
+    hash_seed: (u64, u64),
+) {
     let replacement = match sub.kind {
         Kind::Scalar(ty) => TypedExpr::Literal(val, ty),
         Kind::Exists(_) => TypedExpr::Literal(val, ExprType::Known(DataType::Bool)),
@@ -396,7 +402,7 @@ fn replace_sub_expr(e: &mut TypedExpr, sub: &Sub, val: Value, set: Vec<Value>) {
                 expr.as_mut(),
                 TypedExpr::Literal(Value::Null, ExprType::Null),
             );
-            TypedExpr::in_values(lhs, set, sub.column, negated)
+            TypedExpr::in_values_with_seed(lhs, set, sub.column, negated, hash_seed)
         }
     };
     *e = replacement;
@@ -407,13 +413,14 @@ fn substitute(
     subs: &[Sub],
     values: &mut [Value],
     sets: &mut [Vec<Value>],
+    hash_seed: (u64, u64),
 ) -> Result<BoundSelect> {
     let mut out = select.clone();
     let mut k = 0;
     for_each_uncorrelated(&mut out, &mut |e| {
         let val = std::mem::replace(&mut values[k], Value::Null);
         let set = sets.get_mut(k).map(std::mem::take).unwrap_or_default();
-        replace_sub_expr(e, &subs[k], val, set);
+        replace_sub_expr(e, &subs[k], val, set, hash_seed);
         k += 1;
         Ok(())
     })?;
@@ -526,7 +533,8 @@ impl Sub {
         mut held: rizzdb_core::ctx::Reservation<'a>,
     ) -> Result<SubEval<'a>> {
         let mut vals = Vec::new();
-        let mut seen: rizzdb_core::FxSet<rizzdb_core::SqlSetKey> = rizzdb_core::FxSet::new();
+        let mut seen: rizzdb_core::FoldSet<rizzdb_core::SqlSetKey> =
+            rizzdb_core::FoldSet::with_seed(env.rc.hash_seed());
         let mut has_null = false;
         let mut spill_oom: Option<Option<Error>> = None;
         let mut max_batch_bytes = 0usize;
@@ -870,7 +878,7 @@ fn probe_is_empty(
         let _ = for_each_uncorrelated_with_scope(&mut probe, &mut |e, _| {
             if k < values.len() {
                 let set = sets.get(k).cloned().unwrap_or_default();
-                replace_sub_expr(e, &subs[k], values[k].clone(), set);
+                replace_sub_expr(e, &subs[k], values[k].clone(), set, env.rc.hash_seed());
             }
             k += 1;
             Ok(())
@@ -1092,7 +1100,7 @@ fn eval_with_subqueries<'a>(
             Err(e) => return Err(e),
         }
     }
-    let bound = substitute(select, subs, &mut values, &mut sets)?;
+    let bound = substitute(select, subs, &mut values, &mut sets, env.rc.hash_seed())?;
     let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
         kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "a statement with its subqueries' values did not plan".into(),

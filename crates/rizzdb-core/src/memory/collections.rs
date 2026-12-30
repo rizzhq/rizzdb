@@ -387,14 +387,20 @@ pub use crate::open_table::{
     TableIterMut as TrackedHashMapIterMut,
 };
 
-/// Deterministic open-addressing hash map backed by [`TrackedVec`] (`ADR-0113`, `ADR-0011`).
+type TrackedOpenTable<K, V> =
+    OpenTable<TrackedVec<u8>, TrackedVec<Option<(K, V)>>, crate::hash::FoldHash>;
+
+/// Deterministic open-addressing hash map backed by [`TrackedVec`] (`ADR-0113`, `ADR-0011`,
+/// `ADR-0105`).
 ///
-/// Uses fixed-seed [`crate::hash::FxHasher`] (zero OS entropy, identical iteration order across
-/// runs), stores a 1-byte H2 control tag per slot for fast probing, accounts 100% of both control
-/// and slot buffers through the underlying [`MemoryManager`] or [`SharedResources`], and leaves
-/// the map completely untouched with zero leaked bytes if a growth allocation fails.
+/// Uses per-statement keyed [`crate::hash::FoldHasher`] (zero OS entropy in simulation, keyed from
+/// `Resources::hash_seed` for query-scoped maps and deterministic `(0, 0)` for manager-backed maps),
+/// stores a 1-byte H2 control tag per slot for fast probing, accounts 100% of both control and slot
+/// buffers through the underlying [`MemoryManager`] or [`SharedResources`], polls cooperative
+/// cancellation during rehashing (clearing remaining slots and returning empty state on cancel),
+/// and leaves the map untouched with zero leaked bytes if a growth allocation fails.
 pub struct TrackedHashMap<K, V> {
-    table: OpenTable<TrackedVec<u8>, TrackedVec<Option<(K, V)>>>,
+    table: TrackedOpenTable<K, V>,
 }
 
 impl<K, V> TrackedHashMap<K, V> {
@@ -405,17 +411,27 @@ impl<K, V> TrackedHashMap<K, V> {
             table: OpenTable::from_empty_parts(
                 TrackedVec::new(Arc::clone(&manager), class),
                 TrackedVec::new(manager, class),
+                crate::hash::FoldHash::new((0, 0)),
             ),
         }
     }
 
-    /// Creates an empty map bounded by a statement's [`SharedResources`].
+    /// Creates an empty map bounded by a statement's [`SharedResources`], keyed with
+    /// `res.get().hash_seed()`.
     #[must_use]
     pub fn new_query(res: SharedResources) -> Self {
+        let seed = res.get().hash_seed();
+        Self::new_query_with_seed(res, seed)
+    }
+
+    /// Creates an empty map bounded by `res` and keyed with an explicit 128-bit `seed`.
+    #[must_use]
+    pub fn new_query_with_seed(res: SharedResources, seed: (u64, u64)) -> Self {
         Self {
             table: OpenTable::from_empty_parts(
                 TrackedVec::new_query(res.clone()),
                 TrackedVec::new_query(res),
+                crate::hash::FoldHash::new(seed),
             ),
         }
     }
@@ -488,8 +504,7 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
         new_slots.try_reserve_exact(new_cap)?;
         new_slots.try_resize_with(new_cap, || None)?;
 
-        self.table.install_rehashed(new_ctrl, new_slots);
-        Ok(())
+        self.table.install_rehashed_cancellable(new_ctrl, new_slots)
     }
 
     fn try_rehash_or_full(&mut self, new_cap: usize) -> Result<bool> {
@@ -506,7 +521,8 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
         }
         new_slots.try_resize_with(new_cap, || None)?;
 
-        self.table.install_rehashed(new_ctrl, new_slots);
+        self.table
+            .install_rehashed_cancellable(new_ctrl, new_slots)?;
         Ok(true)
     }
 
@@ -616,6 +632,7 @@ impl<K: Hash + Eq, V> TrackedHashMap<K, V> {
                 slots,
                 len: self.table.len,
                 tombstones: self.table.tombstones,
+                hasher: self.table.hasher,
             },
         })
     }
@@ -645,11 +662,20 @@ impl<K> TrackedHashSet<K> {
         }
     }
 
-    /// Creates an empty set bounded by a statement's [`SharedResources`].
+    /// Creates an empty set bounded by a statement's [`SharedResources`], keyed with
+    /// `res.get().hash_seed()`.
     #[must_use]
     pub fn new_query(res: SharedResources) -> Self {
         Self {
             map: TrackedHashMap::new_query(res),
+        }
+    }
+
+    /// Creates an empty set bounded by `res` and keyed with an explicit 128-bit `seed`.
+    #[must_use]
+    pub fn new_query_with_seed(res: SharedResources, seed: (u64, u64)) -> Self {
+        Self {
+            map: TrackedHashMap::new_query_with_seed(res, seed),
         }
     }
 
@@ -1211,50 +1237,132 @@ mod tests {
     }
 
     #[test]
-    fn fx_map_and_tracked_hashmap_share_identical_deterministic_behavior() {
+    fn fold_map_and_tracked_hashmap_share_identical_deterministic_behavior() {
         let mem =
             MemoryManager::with_shares(1 << 20, MemoryShares::unlimited().with_query(64 * 1024));
+        let mut fold = crate::FoldMap::<u64, u64>::with_seed((0, 0));
         let mut fx = crate::FxMap::<u64, u64>::new();
         let mut tracked = TrackedHashMap::<u64, u64>::new(Arc::clone(&mem), MemoryClass::Query);
 
         for i in 0..120u64 {
             assert_eq!(
-                fx.insert(i, i * 7),
+                fold.insert(i, i * 7),
                 tracked.try_insert(i, i * 7).expect("fit")
             );
+            fx.insert(i, i * 7);
         }
         for i in (0..120u64).step_by(2) {
-            assert_eq!(fx.remove(&i), tracked.remove(&i));
+            assert_eq!(fold.remove(&i), tracked.remove(&i));
+            fx.remove(&i);
         }
         for i in 120..180u64 {
             assert_eq!(
-                fx.insert(i, i + 1),
+                fold.insert(i, i + 1),
                 tracked.try_insert(i, i + 1).expect("fit")
             );
+            fx.insert(i, i + 1);
         }
-        fx.retain(|k, v| (*k + *v) % 3 != 0);
+        fold.retain(|k, v| (*k + *v) % 3 != 0);
         tracked.retain(|k, v| (*k + *v) % 3 != 0);
+        fx.retain(|k, v| (*k + *v) % 3 != 0);
 
-        let fx_entries: Vec<(u64, u64)> = fx.iter().map(|(&k, &v)| (k, v)).collect();
+        let fold_entries: Vec<(u64, u64)> = fold.iter().map(|(&k, &v)| (k, v)).collect();
         let tr_entries: Vec<(u64, u64)> = tracked.iter().map(|(&k, &v)| (k, v)).collect();
-        assert_eq!(fx_entries, tr_entries);
+        assert_eq!(fold_entries, tr_entries);
 
-        let fx_ref: Vec<(u64, u64)> = (&fx).into_iter().map(|(&k, &v)| (k, v)).collect();
+        let mut fx_sorted: Vec<(u64, u64)> = fx.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut tr_sorted = tr_entries.clone();
+        fx_sorted.sort_unstable();
+        tr_sorted.sort_unstable();
+        assert_eq!(fx_sorted, tr_sorted);
+
+        let fold_ref: Vec<(u64, u64)> = (&fold).into_iter().map(|(&k, &v)| (k, v)).collect();
         let tr_ref: Vec<(u64, u64)> = (&tracked).into_iter().map(|(&k, &v)| (k, v)).collect();
-        assert_eq!(fx_ref, tr_ref);
+        assert_eq!(fold_ref, tr_ref);
 
-        let fx_drained: Vec<(u64, u64)> = fx.drain().collect();
+        let fold_drained: Vec<(u64, u64)> = fold.drain().collect();
         let tr_drained: Vec<(u64, u64)> = tracked.drain().collect();
-        assert_eq!(fx_drained, tr_drained);
-        assert!(fx.is_empty() && tracked.is_empty());
+        assert_eq!(fold_drained, tr_drained);
+        assert!(fold.is_empty() && tracked.is_empty());
 
         for i in 0..32u64 {
-            fx.insert(i, i);
+            fold.insert(i, i);
             tracked.try_insert(i, i).expect("fit");
         }
-        let fx_owned: Vec<(u64, u64)> = fx.into_iter().collect();
+        let fold_owned: Vec<(u64, u64)> = fold.into_iter().collect();
         let tr_owned: Vec<(u64, u64)> = tracked.into_iter().collect();
-        assert_eq!(fx_owned, tr_owned);
+        assert_eq!(fold_owned, tr_owned);
         assert_eq!(mem.used(MemoryClass::Query), 0);
+    }
+
+    #[test]
+    fn tracked_hashmap_rehash_cancellation_clears_and_leaks_zero_bytes() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct RehashCancelRes {
+            armed: AtomicBool,
+            checks: AtomicUsize,
+            held: AtomicUsize,
+        }
+
+        impl crate::ctx::Resources for RehashCancelRes {
+            fn check_cancel(&self) -> crate::Result<()> {
+                if self.armed.load(Ordering::Relaxed)
+                    && self.checks.fetch_add(1, Ordering::Relaxed) >= 8
+                {
+                    return Err(crate::Error::query_cancelled(
+                        crate::CancelKind::UserRequest,
+                        "rehash cancel",
+                    ));
+                }
+                Ok(())
+            }
+            fn reserve(&self, bytes: usize) -> crate::Result<()> {
+                self.check_cancel()?;
+                self.held.fetch_add(bytes, Ordering::Relaxed);
+                Ok(())
+            }
+            fn try_reserve(&self, bytes: usize) -> crate::Result<bool> {
+                self.reserve(bytes)?;
+                Ok(true)
+            }
+            fn release(&self, bytes: usize) {
+                self.held.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+
+        let cancel = Arc::new(RehashCancelRes {
+            armed: AtomicBool::new(false),
+            checks: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+        });
+        let res = crate::ctx::SharedResources::new(
+            Arc::clone(&cancel) as Arc<dyn crate::ctx::Resources + Send + Sync>
+        );
+        let mut map = TrackedHashMap::<u64, u64>::new_query_with_seed(res, (11, 22));
+        map.try_reserve(1024).expect("initial reserve fits");
+        for i in 0..1024u64 {
+            map.try_insert(i, i * 3).expect("insert before rehash");
+        }
+        // Arm right before the growth rehash so cancellation trips mid-copy inside
+        // `install_rehashed_cancellable`.
+        cancel.armed.store(true, Ordering::Relaxed);
+        let err = map
+            .try_reserve(4096)
+            .expect_err("rehash must trip cancel failpoint");
+        assert!(
+            matches!(err, crate::Error::QueryCancelled { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.iter().count(), 0);
+        // Temporary new_ctrl/new_slots must already have dropped and released all bytes.
+        assert_eq!(cancel.held.load(Ordering::Relaxed), map.allocated_bytes());
+        map.clear_and_release();
+        assert_eq!(map.allocated_bytes(), 0);
+        assert_eq!(cancel.held.load(Ordering::Relaxed), 0);
     }
 }

@@ -315,6 +315,9 @@ pub struct Statement {
     self_weak: OnceLock<std::sync::Weak<Self>>,
     /// Random `u64` source bound to the engine's `Vfs::random_u64` on [`Self::enter`] (`ADR-0011`).
     rng: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Per-statement 128-bit hash seed derived from `(engine_hash_seed, stmt_nonce)` (`ADR-0011`,
+    /// `ADR-0105`).
+    hash_seed: OnceLock<(u64, u64)>,
     /// Deterministic `OnIndex(k)` cancel countdown failpoint for fault-injection sweeps.
     #[cfg(feature = "testing")]
     cancel_failpoint: Arc<rizzdb_core::ctx::OnIndexFailpoint>,
@@ -369,6 +372,7 @@ impl Statement {
             speculative_depth: AtomicUsize::new(0),
             self_weak: OnceLock::new(),
             rng: OnceLock::new(),
+            hash_seed: OnceLock::new(),
             #[cfg(feature = "testing")]
             cancel_failpoint: Arc::new(rizzdb_core::ctx::OnIndexFailpoint::new()),
         }
@@ -544,6 +548,12 @@ impl Statement {
                 .get()
                 .map(|r| OnceLock::from(Arc::clone(r)))
                 .unwrap_or_default(),
+            hash_seed: self
+                .hash_seed
+                .get()
+                .copied()
+                .map(OnceLock::from)
+                .unwrap_or_default(),
             #[cfg(feature = "testing")]
             cancel_failpoint: Arc::clone(&self.cancel_failpoint),
         }
@@ -573,16 +583,18 @@ impl Statement {
         Ok(out)
     }
 
-    /// Binds this statement's RNG source to `engine`'s `Vfs::random_u64` when no
+    /// Binds this statement's RNG source and per-statement hash seed to `engine` when no
     /// transaction is currently entered (for example autocommit or bulk-load `COPY FROM STDIN`).
     pub fn attach_engine(&self, engine: &rizzdb_txn::Engine) {
         let _ = self.rng.get_or_init(|| engine.random_u64_source());
+        let _ = self.hash_seed.get_or_init(|| engine.next_stmt_hash_seed());
     }
 
     /// Enters this statement on `txn` without repeating [`Self::check_now`], binding its RNG
-    /// source to `txn`'s engine `Vfs::random_u64`.
+    /// source and per-statement hash seed to `txn`'s engine.
     pub fn enter_in_txn(self: &Arc<Self>, txn: &rizzdb_txn::Txn<'_>) -> rizzdb_txn::StatementGuard {
         let _ = self.rng.get_or_init(|| txn.random_u64_source());
+        let _ = self.hash_seed.get_or_init(|| txn.next_stmt_hash_seed());
         txn.enter_statement(self.shared())
     }
 
@@ -902,6 +914,10 @@ impl Resources for Statement {
         }
     }
 
+    fn hash_seed(&self) -> (u64, u64) {
+        self.hash_seed.get().copied().unwrap_or((0, 0))
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -927,6 +943,7 @@ pub(crate) fn ensure(txn: &rizzdb_txn::Txn<'_>) -> Option<rizzdb_txn::StatementG
         let pool = QueryMemoryPool::from_manager(txn.memory_manager());
         let st = pool.statement();
         let _ = st.rng.set(txn.random_u64_source());
+        let _ = st.hash_seed.set(txn.next_stmt_hash_seed());
         txn.enter_statement(st.shared())
     })
 }

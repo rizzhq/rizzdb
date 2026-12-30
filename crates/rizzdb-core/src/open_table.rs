@@ -13,7 +13,7 @@ use core::fmt;
 use core::hash::Hash;
 
 use crate::error::{Error, Result};
-use crate::hash::fx_hash_one;
+use crate::hash::{FxHash, TableHash};
 use crate::memory::TrackedVec;
 
 pub(crate) const CTRL_EMPTY: u8 = 0x00;
@@ -46,6 +46,9 @@ pub(crate) trait CtrlBuf {
     fn ctrl_len(&self) -> usize;
     fn ctrl_slice(&self) -> &[u8];
     fn ctrl_mut_slice(&mut self) -> &mut [u8];
+    fn check_cancel(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl CtrlBuf for Vec<u8> {
@@ -79,6 +82,11 @@ impl CtrlBuf for TrackedVec<u8> {
     #[inline]
     fn ctrl_mut_slice(&mut self) -> &mut [u8] {
         self.as_mut_slice()
+    }
+
+    #[inline]
+    fn check_cancel(&self) -> Result<()> {
+        TrackedVec::check_cancel(self)
     }
 }
 
@@ -122,37 +130,49 @@ impl<K, V> SlotBuf for TrackedVec<Option<(K, V)>> {
     }
 }
 
-/// Shared open-addressing H2-tag hash table state parameterized over its backing buffers.
+/// Shared open-addressing H2-tag hash table state parameterized over its backing buffers and
+/// monomorphized [`TableHash`] strategy (`FxHash` is zero-sized).
 #[derive(Clone)]
-pub(crate) struct OpenTable<Ctrl, Slots> {
+pub(crate) struct OpenTable<Ctrl, Slots, H = FxHash> {
     pub(crate) ctrl: Ctrl,
     pub(crate) slots: Slots,
     pub(crate) len: usize,
     pub(crate) tombstones: usize,
+    pub(crate) hasher: H,
 }
 
-impl<K, V> OpenTable<Vec<u8>, Vec<Option<(K, V)>>> {
+impl<K, V, H> OpenTable<Vec<u8>, Vec<Option<(K, V)>>, H> {
     #[inline]
     #[must_use]
-    pub(crate) const fn new_vec() -> Self {
+    pub(crate) const fn from_empty_parts_const(hasher: H) -> Self {
         Self {
             ctrl: Vec::new(),
             slots: Vec::new(),
             len: 0,
             tombstones: 0,
+            hasher,
         }
     }
 }
 
-impl<Ctrl, Slots> OpenTable<Ctrl, Slots> {
+impl<K, V> OpenTable<Vec<u8>, Vec<Option<(K, V)>>, FxHash> {
     #[inline]
     #[must_use]
-    pub(crate) fn from_empty_parts(ctrl: Ctrl, slots: Slots) -> Self {
+    pub(crate) const fn new_vec() -> Self {
+        Self::from_empty_parts_const(FxHash)
+    }
+}
+
+impl<Ctrl, Slots, H> OpenTable<Ctrl, Slots, H> {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_empty_parts(ctrl: Ctrl, slots: Slots, hasher: H) -> Self {
         Self {
             ctrl,
             slots,
             len: 0,
             tombstones: 0,
+            hasher,
         }
     }
 
@@ -169,7 +189,7 @@ impl<Ctrl, Slots> OpenTable<Ctrl, Slots> {
     }
 }
 
-impl<Ctrl, Slots> OpenTable<Ctrl, Slots>
+impl<Ctrl, Slots, H> OpenTable<Ctrl, Slots, H>
 where
     Ctrl: CtrlBuf,
     Slots: SlotBuf,
@@ -317,11 +337,12 @@ where
     }
 }
 
-impl<Ctrl, Slots> OpenTable<Ctrl, Slots>
+impl<Ctrl, Slots, H> OpenTable<Ctrl, Slots, H>
 where
     Ctrl: CtrlBuf,
     Slots: SlotBuf,
     Slots::Key: Hash + Eq,
+    H: TableHash,
 {
     pub(crate) fn find_slot<Q>(&self, key: &Q) -> Option<usize>
     where
@@ -332,7 +353,7 @@ where
         if cap == 0 || self.len == 0 {
             return None;
         }
-        let hash = fx_hash_one(key);
+        let hash = self.hasher.hash_key(key);
         let tag = h2_tag(hash);
         let mask = cap - 1;
         let ctrl = self.ctrl.ctrl_slice();
@@ -363,7 +384,7 @@ where
             let Some((k, v)) = slot.take() else {
                 continue;
             };
-            let hash = fx_hash_one(&k);
+            let hash = self.hasher.hash_key(&k);
             let tag = h2_tag(hash);
             let mut idx = (hash as usize) & mask;
             while ctrl_slice[idx] != CTRL_EMPTY {
@@ -377,11 +398,67 @@ where
         self.tombstones = 0;
     }
 
+    /// Moves all live entries from `self` into pre-allocated `new_ctrl` + `new_slots`, polling
+    /// `new_ctrl.check_cancel()` every 256 slot or probe steps. On cancellation, drops unmoved
+    /// entries and resets `ctrl`/`len`/`tombstones` so the table stays empty and consistent while
+    /// `new_ctrl`/`new_slots` drop cleanly.
+    pub(crate) fn install_rehashed_cancellable(
+        &mut self,
+        mut new_ctrl: Ctrl,
+        mut new_slots: Slots,
+    ) -> Result<()> {
+        let mask = new_ctrl.ctrl_len() - 1;
+        let old_slots = self.slots.slots_mut_slice();
+        let mut steps = 0usize;
+        for slot_idx in 0..old_slots.len() {
+            if (steps & 0xff) == 0
+                && let Err(e) = new_ctrl.check_cancel()
+            {
+                for rem in &mut old_slots[slot_idx..] {
+                    *rem = None;
+                }
+                self.ctrl.ctrl_mut_slice().fill(CTRL_EMPTY);
+                self.len = 0;
+                self.tombstones = 0;
+                return Err(e);
+            }
+            steps = steps.wrapping_add(1);
+            let Some((k, v)) = old_slots[slot_idx].take() else {
+                continue;
+            };
+            let hash = self.hasher.hash_key(&k);
+            let tag = h2_tag(hash);
+            let mut idx = (hash as usize) & mask;
+            while new_ctrl.ctrl_slice()[idx] != CTRL_EMPTY {
+                if (steps & 0xff) == 0
+                    && let Err(e) = new_ctrl.check_cancel()
+                {
+                    drop((k, v));
+                    for rem in &mut old_slots[slot_idx + 1..] {
+                        *rem = None;
+                    }
+                    self.ctrl.ctrl_mut_slice().fill(CTRL_EMPTY);
+                    self.len = 0;
+                    self.tombstones = 0;
+                    return Err(e);
+                }
+                steps = steps.wrapping_add(1);
+                idx = (idx + 1) & mask;
+            }
+            new_ctrl.ctrl_mut_slice()[idx] = tag;
+            new_slots.slots_mut_slice()[idx] = Some((k, v));
+        }
+        self.ctrl = new_ctrl;
+        self.slots = new_slots;
+        self.tombstones = 0;
+        Ok(())
+    }
+
     /// Finds an empty or tombstone slot for `key` (assumed absent and capacity already reserved).
     fn find_insert_slot(&self, key: &Slots::Key) -> (usize, u8, bool) {
         let cap = self.ctrl.ctrl_len();
         debug_assert!(cap > 0);
-        let hash = fx_hash_one(key);
+        let hash = self.hasher.hash_key(key);
         let tag = h2_tag(hash);
         let mask = cap - 1;
         let ctrl = self.ctrl.ctrl_slice();

@@ -330,8 +330,23 @@ impl TypedExpr {
         data_type: DataType,
         negated: bool,
     ) -> Self {
+        Self::in_values_with_seed(expr, values, data_type, negated, (0, 0))
+    }
+
+    /// `expr [NOT] IN (values)` keyed with `hash_seed` (`ADR-0105`).
+    #[must_use]
+    pub fn in_values_with_seed(
+        expr: TypedExpr,
+        values: impl IntoIterator<Item = Value>,
+        data_type: DataType,
+        negated: bool,
+        hash_seed: (u64, u64),
+    ) -> Self {
         let mut values = values.into_iter().peekable();
-        let mut set = crate::parser::InValueSet::new(values.peek().is_some().then_some(data_type));
+        let mut set = crate::parser::InValueSet::new_with_seed(
+            values.peek().is_some().then_some(data_type),
+            hash_seed,
+        );
         for v in values {
             set.insert(v);
         }

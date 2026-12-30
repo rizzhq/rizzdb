@@ -855,11 +855,12 @@ impl Drop for SqlExpr {
 #[derive(Debug)]
 pub struct InValueSet {
     values: Vec<Value>,
-    hashed: rizzdb_core::FxSet<rizzdb_core::SqlSetKey>,
+    hashed: rizzdb_core::FoldSet<rizzdb_core::SqlSetKey>,
     /// Lazy `f64` projection of `Decimal` elements for O(1) `Float64 IN (SELECT Decimal)` lookups
     /// matching `Value::sql_cmp_mixed` / PostgreSQL `float8 = numeric` semantics (`ADR-0026`).
     #[cfg(feature = "std")]
-    dec_as_f64: std::sync::OnceLock<rizzdb_core::FxSet<rizzdb_core::F64>>,
+    dec_as_f64: std::sync::OnceLock<rizzdb_core::FoldSet<rizzdb_core::F64>>,
+    hash_seed: (u64, u64),
     data_type: Option<DataType>,
     has_null: bool,
 }
@@ -873,13 +874,20 @@ impl PartialEq for InValueSet {
 }
 
 impl InValueSet {
-    /// Builds an [`InValueSet`] from a uniform-type single-column subquery result.
+    /// Builds an [`InValueSet`] from a uniform-type single-column subquery result using the
+    /// default deterministic seed `(0, 0)`.
     pub fn new(data_type: Option<DataType>) -> Self {
+        Self::new_with_seed(data_type, (0, 0))
+    }
+
+    /// Builds an [`InValueSet`] keyed with `hash_seed` (`ADR-0105`).
+    pub fn new_with_seed(data_type: Option<DataType>, hash_seed: (u64, u64)) -> Self {
         Self {
             values: Vec::new(),
-            hashed: rizzdb_core::FxSet::new(),
+            hashed: rizzdb_core::FoldSet::with_seed(hash_seed),
             #[cfg(feature = "std")]
             dec_as_f64: std::sync::OnceLock::new(),
+            hash_seed,
             data_type,
             has_null: false,
         }
@@ -940,7 +948,7 @@ impl InValueSet {
         for v in &self.values {
             coerced.push(v.try_coerce_cmp_literal(target)?);
         }
-        let mut out = Self::new(Some(target));
+        let mut out = Self::new_with_seed(Some(target), self.hash_seed);
         out.has_null = self.has_null;
         for v in coerced {
             out.insert(v);
@@ -981,10 +989,11 @@ impl InValueSet {
                 #[cfg(feature = "std")]
                 {
                     let fset = self.dec_as_f64.get_or_init(|| {
-                        self.values
-                            .iter()
-                            .filter_map(Value::decimal_to_f64)
-                            .collect()
+                        let mut set = rizzdb_core::FoldSet::with_seed(self.hash_seed);
+                        for v in self.values.iter().filter_map(Value::decimal_to_f64) {
+                            set.insert(v);
+                        }
+                        set
                     });
                     fset.contains(&rizzdb_core::F64::new(f))
                 }

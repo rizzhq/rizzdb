@@ -2,7 +2,7 @@
 //! by a plan of the `FROM` and `WHERE` alone) folded into one row per group,
 //! `[groups..., aggs...]`, which the select list, `HAVING`, sort and limit then read.
 
-use rizzdb_core::FxMap;
+use rizzdb_core::FoldMap;
 use rizzdb_core::profile::{self, Counter, Phase};
 
 use rizzdb_core::ast::{BoundAgg, BoundQuery};
@@ -913,12 +913,12 @@ impl Aggregate {
     /// Creates fresh [`AggState`]s for one group, configuring each `SUM` state with its planned
     /// output type (widened `Decimal(38, s)` or narrow `Decimal(18, s)` / `Int64`) and attaching
     /// pre-evaluated ordered-set fractions.
-    fn make_agg_states(&self, const_fracs: &[Option<Value>]) -> Vec<AggState> {
+    fn make_agg_states(&self, const_fracs: &[Option<Value>], seed: (u64, u64)) -> Vec<AggState> {
         self.aggs
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                let mut st = AggState::for_plan(a);
+                let mut st = AggState::for_plan_with_seed(a, seed);
                 if matches!(
                     a,
                     PlanAgg::Std(
@@ -971,7 +971,8 @@ impl Aggregate {
         let const_fracs = self.eval_const_ordered_set_fractions(&env)?;
         let mut held = Reservation::new(env.rc);
         let metered = env.rc.metered();
-        let mut index: FxMap<Vec<SqlSetKey>, usize> = FxMap::new();
+        let seed = env.rc.hash_seed();
+        let mut index: FoldMap<Vec<SqlSetKey>, usize> = FoldMap::with_seed(seed);
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
         let mut max_batch_bytes = 0usize;
         let input = match self.open_input(env, storage, keys) {
@@ -994,6 +995,9 @@ impl Aggregate {
             profile::count(Counter::AggregateRows, batch.len() as u64);
             let cols = batch.columns();
             for i in 0..batch.len() {
+                if (i & 0xff) == 0 {
+                    env.rc.check_cancel()?;
+                }
                 let key: Vec<Value> = cols[..self.groups].iter().map(|c| c.get(i)).collect();
                 if key.iter().any(|v| matches!(v, Value::Json(_))) {
                     return Err(Error::InvalidQuery {
@@ -1017,7 +1021,7 @@ impl Aggregate {
                             }
                         }
                         index.insert(set, groups.len());
-                        groups.push((key, self.make_agg_states(&const_fracs)));
+                        groups.push((key, self.make_agg_states(&const_fracs, seed)));
                         groups.len() - 1
                     }
                 };
@@ -1111,7 +1115,10 @@ impl Aggregate {
             }
         }
         if groups.is_empty() && self.groups == 0 {
-            groups.push((Vec::new(), self.make_agg_states(&const_fracs)));
+            groups.push((
+                Vec::new(),
+                self.make_agg_states(&const_fracs, env.rc.hash_seed()),
+            ));
         }
         if can_spill
             && (groups.len() > 1
@@ -1170,7 +1177,8 @@ impl Aggregate {
             }
             sf.finish_write()?;
             if !saw_any {
-                let empty_states: Vec<AggState> = self.make_agg_states(&const_fracs);
+                let empty_states: Vec<AggState> =
+                    self.make_agg_states(&const_fracs, env.rc.hash_seed());
                 return Ok(Box::new(FinishedGroupsIter {
                     groups: vec![(Vec::new(), empty_states)].into_iter(),
                     types: &self.types,
@@ -1204,7 +1212,7 @@ impl Aggregate {
                 }
                 let p = crate::spill::partition_of(
                     &row[..self.groups],
-                    0,
+                    env.rc.hash_seed(),
                     crate::spill::SPILL_PARTITIONS,
                 );
                 parts[p].append_row(&row)?;

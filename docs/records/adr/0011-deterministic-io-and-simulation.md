@@ -4,7 +4,7 @@ title: "Deterministic I/O seam and simulation testing"
 status: accepted
 created: 2026-10-31
 amended-by: [ADR-0017, ADR-0018, ADR-0038, ADR-0042]
-issues: [IS-0017, IS-zgnp, IS-z1aa, IS-5twg, IS-aysw]
+issues: [IS-0017, IS-zgnp, IS-z1aa, IS-5twg, IS-aysw, IS-haea]
 ---
 
 # ADR-0011 — Deterministic I/O seam and simulation testing
@@ -214,3 +214,14 @@ The seeded deterministic executor of the decision exists, under `--cfg shuttle` 
   `verify_no_orphans` was hardened with `Checkpointer::session_first_id()` after the 1,000-cycle
   `kill -9` campaign exposed a race with concurrent background flush file-ID allocation.
 
+### 2026-12-30, IS-haea
+
+- **Per-engine hash seed & deterministic statement nonce:** `EngineInner::from_parts` draws a
+  128-bit `hash_seed: (u64, u64)` once from `Vfs::random_u64()` (OS CSPRNG under `StdVfs` and
+  `SimVfs::new_ephemeral()`; strictly deterministic under `SimVfs::new(seed)`). Each statement
+  derives its own 128-bit seed via domain-separated `sip_hash_13(engine_seed, stmt_nonce)` from a
+  monotonic `AtomicU64`, propagating `EngineInner -> Txn -> Statement -> Resources::hash_seed`.
+- **Determinism preserved:** Two engines opened on identical `SimVfs::new(seed)` streams observe
+  identical engine and per-statement hash seeds, identical hash-table iteration orders, and
+  bit-for-bit identical query outputs (`HashJoin`, `GROUP BY`, `PlanCache`), with zero `RandomState`
+  or OS entropy in simulation.

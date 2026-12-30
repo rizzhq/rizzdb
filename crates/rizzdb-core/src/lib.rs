@@ -163,7 +163,11 @@ pub use error::{
     UnsupportedFormatError, WriteStalledError,
 };
 pub use guard::{DEFAULT_RECURSION_DEPTH, DepthBudget, DropBomb};
-pub use hash::{FxEntry, FxHasher, FxMap, FxSet};
+pub use hash::{
+    FoldHash, FoldHasher, FoldMap, FoldSet, FxEntry, FxHasher, FxMap, FxSet, SipHash13,
+    SipHasher13, SipMap, TableHash, derive_stmt_seed, fold_hash_one, fold_seed_pair, folded_mul,
+    sip_hash_13, sip_hash_one,
+};
 pub use ids::{
     CatalogVersion, ColumnId, EnumTypeId, IndexId, RowId, Snapshot, SnapshotInterval, TableId,
     Timestamp, TxnId,

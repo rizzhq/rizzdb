@@ -1,6 +1,6 @@
 //! Streaming output and spilled/sorted partition iterators for [`Aggregate`] (`ADR-0080`).
 
-use rizzdb_core::FxMap;
+use rizzdb_core::FoldMap;
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{DataType, Result, ResultBatch, SqlSetKey, Value};
@@ -156,8 +156,8 @@ impl<'a> SpilledAggregateIter<'a> {
                     return Ok(true);
                 }
                 None => {
-                    // Partition still exceeded budget: re-partition with next seed.
-                    let seed = depth as u64;
+                    // Partition still exceeded budget: re-partition with next derived seed.
+                    let seed = rizzdb_core::derive_stmt_seed(self.rc.hash_seed(), depth as u64);
                     let mut parts = crate::spill::create_partition_files(
                         self.storage,
                         crate::spill::SPILL_PARTITIONS,
@@ -199,7 +199,7 @@ impl<'a> SpilledAggregateIter<'a> {
     ) -> Result<Option<FinishedGroupsIter<'a>>> {
         let mut held = Reservation::new(self.rc);
         let metered = self.rc.metered();
-        let mut index: FxMap<Vec<SqlSetKey>, usize> = FxMap::new();
+        let mut index: FoldMap<Vec<SqlSetKey>, usize> = FoldMap::with_seed(self.rc.hash_seed());
         let mut groups: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
         let mut reader = sf.reader()?;
         let mut rows_seen = 0u64;
@@ -223,7 +223,11 @@ impl<'a> SpilledAggregateIter<'a> {
                         }
                     }
                     index.insert(set, groups.len());
-                    groups.push((key, self.agg.make_agg_states(&self.const_fracs)));
+                    groups.push((
+                        key,
+                        self.agg
+                            .make_agg_states(&self.const_fracs, self.rc.hash_seed()),
+                    ));
                     groups.len() - 1
                 }
             };

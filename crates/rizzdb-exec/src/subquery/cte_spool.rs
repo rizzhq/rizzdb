@@ -1,7 +1,7 @@
 //! Shared spillable CTE spools (`CteSpool`, `CteSpoolBuilder`), RAII `Reservation`-owning
 //! batch iterators (`SpillableBatchIter`), and materialized / recursive CTE evaluation.
 
-use rizzdb_core::{FxMap, FxSet};
+use rizzdb_core::{FoldSet, FxMap};
 use std::sync::Arc;
 
 use rizzdb_core::ast::Order;
@@ -515,7 +515,8 @@ fn eval_one_recursive<'a>(
     env: Env<'a>,
     storage: &'a dyn Storage,
 ) -> Result<(Arc<CteSpool>, Reservation<'a>)> {
-    let mut seen: Option<FxSet<Vec<SqlSetKey>>> = (!union_all).then(FxSet::new);
+    let mut seen: Option<FoldSet<Vec<SqlSetKey>>> =
+        (!union_all).then(|| FoldSet::with_seed(env.rc.hash_seed()));
     let mut seen_held = Reservation::new(env.rc);
     let mut total = CteSpoolBuilder::new(env.rc, storage);
     let mut seen_spill: Option<SpillFile> = None;
@@ -613,7 +614,7 @@ fn collect_recursive_step<'a>(
     step_env: Env<'_>,
     rc: &'a dyn Resources,
     union_all: bool,
-    seen: &mut Option<FxSet<Vec<SqlSetKey>>>,
+    seen: &mut Option<FoldSet<Vec<SqlSetKey>>>,
     seen_held: &mut Reservation<'_>,
     seen_spill: &mut Option<SpillFile>,
     seen_spill_sorted: &mut bool,
@@ -763,7 +764,7 @@ fn push_batch_to_sorter(
 }
 
 fn flush_seen_set_to_spill(
-    set: &mut FxSet<Vec<SqlSetKey>>,
+    set: &mut FoldSet<Vec<SqlSetKey>>,
     seen_held: &mut Reservation<'_>,
     seen_spill: &mut Option<SpillFile>,
     seen_spill_sorted: &mut bool,

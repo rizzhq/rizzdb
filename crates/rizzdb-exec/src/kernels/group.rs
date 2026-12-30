@@ -147,7 +147,9 @@ pub(super) fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Ve
     if columns.is_empty() {
         return group_values(columns, rows);
     }
-    let (firsts, group_of) = group_firsts(columns, rows);
+    let unmetered = rizzdb_core::ctx::Unmetered { micros: 0 };
+    let (firsts, group_of) =
+        group_firsts(columns, rows, &unmetered).expect("unmetered group_firsts");
     let keys: Vec<Vec<Value>> = firsts
         .iter()
         .map(|r| columns.iter().map(|c| c.get(*r)).collect())
@@ -158,11 +160,18 @@ pub(super) fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Ve
 
 /// `group` without the keys: the first selected row of each group (first-seen order) and
 /// the group of each selected row, for at least one key column.
-pub fn group_firsts(columns: &[&Column], rows: &[usize]) -> (Vec<usize>, Vec<u32>) {
+///
+/// Uses per-statement keyed `FoldMap` and polls `rc.check_cancel()` periodically (`ADR-0105`).
+pub fn group_firsts(
+    columns: &[&Column],
+    rows: &[usize],
+    rc: &dyn rizzdb_core::ctx::Resources,
+) -> rizzdb_core::Result<(Vec<usize>, Vec<u32>)> {
     let (first, rest) = columns.split_first().expect("a key column");
-    let (mut firsts, mut group_of) = assign(first, rows);
+    let (mut firsts, mut group_of) = assign(first, rows, rc)?;
+    let seed = rc.hash_seed();
     for col in rest {
-        let (more, other) = assign(col, rows);
+        let (more, other) = assign(col, rows, rc)?;
         let width = more.len() as u64;
         // The pair of two local groups as one number; small products index an array.
         let pairs = firsts.len() as u64 * width;
@@ -171,9 +180,12 @@ pub fn group_firsts(columns: &[&Column], rows: &[usize]) -> (Vec<usize>, Vec<u32
         } else {
             Vec::new()
         };
-        let mut sparse: FxMap<u64, u32> = FxMap::default();
+        let mut sparse: rizzdb_core::FoldMap<u64, u32> = rizzdb_core::FoldMap::with_seed(seed);
         let mut combined = Vec::new();
         for (j, (g, o)) in group_of.iter_mut().zip(&other).enumerate() {
+            if (j & 0xff) == 0 {
+                rc.check_cancel()?;
+            }
             let pair = u64::from(*g) * width + u64::from(*o);
             let next = u32::try_from(combined.len()).expect("groups fit in u32");
             let slot = if dense.is_empty() {
@@ -192,7 +204,7 @@ pub fn group_firsts(columns: &[&Column], rows: &[usize]) -> (Vec<usize>, Vec<u32
         }
         firsts = combined;
     }
-    (firsts, group_of)
+    Ok((firsts, group_of))
 }
 
 /// The value of slot `r` as it is stored, without a copy of a text (`Physical::Null` for a
@@ -220,98 +232,113 @@ pub(super) fn slot_physical(col: &Column, r: usize) -> Option<Physical<'_>> {
 /// What a NULL adds to a key's hash.
 pub(super) const NULL_HASH: u64 = 0x6e75_6c6c;
 
+#[inline]
+fn i64_part(x: i64, seed: (u64, u64)) -> u64 {
+    let mut h = rizzdb_core::FoldHasher::with_seed(seed);
+    h.write_u64(x as u64);
+    h.finish()
+}
+
 /// One value's part of a key's hash, whatever the values before it: a dictionary column's
 /// parts are computed once a code ([`rows_hash`]).
-pub(super) fn value_hash(p: Physical<'_>) -> u64 {
-    let mut h = FxHasher::default();
+pub(super) fn value_hash(p: Physical<'_>, seed: (u64, u64)) -> u64 {
+    let mut h = rizzdb_core::FoldHasher::with_seed(seed);
     match p {
         Physical::Null => return NULL_HASH,
-        Physical::I16(x) => return i64::from(x) as u64,
-        Physical::I32(x) => return i64::from(x) as u64,
-        Physical::I64(x) => return x as u64,
+        Physical::I16(x) => return i64_part(i64::from(x), seed),
+        Physical::I32(x) => return i64_part(i64::from(x), seed),
+        Physical::I64(x) => return i64_part(x, seed),
         Physical::I128(x) => {
             if let Ok(n) = i64::try_from(x) {
-                return n as u64;
+                return i64_part(n, seed);
             }
             x.hash(&mut h);
         }
         Physical::Interval(iv) => iv.hash(&mut h),
-        Physical::Bool(b) => return u64::from(b) + 2,
+        Physical::Bool(b) => h.write_u8(u8::from(b) + 2),
         Physical::F32(x) => x.hash(&mut h),
         Physical::F64(x) => x.hash(&mut h),
         Physical::Text(s) => {
             h.write(s.as_bytes());
-            h.write_u64(s.len() as u64);
         }
         Physical::Json(j) => j.hash(&mut h),
         Physical::Bytes(b) => {
             h.write(b);
-            h.write_u64(b.len() as u64);
         }
         Physical::Array(a) => a.hash(&mut h),
     }
-    h.state()
+    h.finish()
 }
 
-pub(super) fn hash_physical(h: &mut FxHasher, p: Physical<'_>) {
-    h.write_u64(value_hash(p));
+pub(super) fn hash_physical(h: &mut rizzdb_core::FoldHasher, p: Physical<'_>, seed: (u64, u64)) {
+    h.write_u64(value_hash(p, seed));
 }
 
 /// `value_hash` of a text.
-pub fn text_hash(s: &str) -> u64 {
-    value_hash(Physical::Text(s))
+pub fn text_hash(s: &str, seed: (u64, u64)) -> u64 {
+    value_hash(Physical::Text(s), seed)
 }
 
 /// [`key_hash`] of a single non-NULL `Text` key, without allocating a `Vec<Value>`.
 #[inline]
-pub fn single_text_key_hash(s: &str) -> u64 {
-    let mut h = FxHasher::default();
-    h.write_u64(value_hash(Physical::Text(s)));
-    h.folded()
+pub fn single_text_key_hash(s: &str, seed: (u64, u64)) -> u64 {
+    let mut h = rizzdb_core::FoldHasher::with_seed(seed);
+    h.write_u64(value_hash(Physical::Text(s), seed));
+    h.finish()
 }
 
 /// [`key_hash`] of a single non-NULL `I64` key, without allocating a `Vec<Value>`.
 #[inline]
-pub fn single_i64_key_hash(x: i64) -> u64 {
-    let mut h = FxHasher::default();
-    h.write_u64(x as u64);
-    h.folded()
+pub fn single_i64_key_hash(x: i64, seed: (u64, u64)) -> u64 {
+    let mut h = rizzdb_core::FoldHasher::with_seed(seed);
+    h.write_u64(i64_part(x, seed));
+    h.finish()
 }
 
 /// [`key_hash`] of a non-NULL `(Text, I64)` (when `text_first`) or `(I64, Text)` pair given the
 /// precomputed [`text_hash`] of the text key, without allocating a `Vec<Value>`.
 #[inline]
-pub fn pair_text_i64_key_hash(th: u64, x: i64, text_first: bool) -> u64 {
-    let mut h = FxHasher::default();
+pub fn pair_text_i64_key_hash(th: u64, x: i64, text_first: bool, seed: (u64, u64)) -> u64 {
+    let mut h = rizzdb_core::FoldHasher::with_seed(seed);
+    let ih = i64_part(x, seed);
     if text_first {
         h.write_u64(th);
-        h.write_u64(x as u64);
+        h.write_u64(ih);
     } else {
-        h.write_u64(x as u64);
+        h.write_u64(ih);
         h.write_u64(th);
     }
-    h.folded()
+    h.finish()
 }
 
 /// [`key_hash`] of a single `NULL` key, without allocating a `Vec<Value>`.
 #[inline]
-pub fn single_null_key_hash() -> u64 {
-    let mut h = FxHasher::default();
+pub fn single_null_key_hash(seed: (u64, u64)) -> u64 {
+    let mut h = rizzdb_core::FoldHasher::with_seed(seed);
     h.write_u64(NULL_HASH);
-    h.folded()
+    h.finish()
 }
 
 /// [`slots_hash`] of each of `rows`, a key column at a time: integers from their slice, a
 /// column of dictionary codes from `of_code[k]` where the caller has its codes' hashes
 /// ([`text_hash`], for every code of a valid row).
-pub fn rows_hash(columns: &[&Column], rows: &[usize], of_code: &[Option<&[u64]>]) -> Vec<u64> {
-    let mut hashes = vec![FxHasher::default(); rows.len()];
+pub fn rows_hash(
+    columns: &[&Column],
+    rows: &[usize],
+    of_code: &[Option<&[u64]>],
+    seed: (u64, u64),
+) -> Vec<u64> {
+    let mut hashes = vec![rizzdb_core::FoldHasher::with_seed(seed); rows.len()];
     for (col, of_code) in columns.iter().zip(of_code) {
         let valid = col.validity();
         match (col.data(), of_code) {
             (ColumnVec::Int64(v), _) => {
                 for (h, &r) in hashes.iter_mut().zip(rows) {
-                    h.write_u64(if valid[r] { v[r] as u64 } else { NULL_HASH });
+                    h.write_u64(if valid[r] {
+                        i64_part(v[r], seed)
+                    } else {
+                        NULL_HASH
+                    });
                 }
             }
             (ColumnVec::Dict(d), Some(of_code)) => {
@@ -326,14 +353,14 @@ pub fn rows_hash(columns: &[&Column], rows: &[usize], of_code: &[Option<&[u64]>]
             _ => {
                 for (h, &r) in hashes.iter_mut().zip(rows) {
                     match slot_physical(col, r) {
-                        Some(p) => hash_physical(h, p),
-                        None => hash_physical(h, col.get(r).physical()),
+                        Some(p) => hash_physical(h, p, seed),
+                        None => hash_physical(h, col.get(r).physical(), seed),
                     }
                 }
             }
         }
     }
-    hashes.iter().map(|h| h.folded()).collect()
+    hashes.iter().map(Hasher::finish).collect()
 }
 
 /// The groups of an aggregation by their keys' hashes: open addressing over slots of a
@@ -413,7 +440,7 @@ impl GroupTable {
     /// # Errors
     ///
     /// Returns `MemoryBudgetExceeded` or `QueryCancelled` if growing `hashes` or rehashing `slots`
-    /// exceeds the statement budget (leaving `self` unchanged).
+    /// exceeds the statement budget or cancels mid-rehash (leaving `self` unchanged).
     pub fn try_insert(&mut self, hash: u64) -> rizzdb_core::Result<u32> {
         let g = u32::try_from(self.hashes.len())
             .ok()
@@ -427,6 +454,11 @@ impl GroupTable {
             let mut next_slots = self.slots.new_empty_like();
             next_slots.try_resize(len, 0)?;
             for (existing_g, existing_hash) in self.hashes.iter().enumerate() {
+                if (existing_g & 0x3ff) == 0 {
+                    // Check cancel through the underlying query allocator before swapping slots.
+                    let mut probe = next_slots.new_empty_like();
+                    probe.try_reserve(0)?;
+                }
                 // Checked above for the last group.
                 #[allow(clippy::cast_possible_truncation)]
                 Self::place(&mut next_slots, *existing_hash, existing_g as u32);
@@ -454,24 +486,24 @@ impl GroupTable {
 
 /// The hash of a group key: the same for the key's values ([`key_hash`]) and for the slots
 /// of key columns that hold them ([`slots_hash`]).
-pub fn key_hash(key: &[Value]) -> u64 {
-    let mut h = FxHasher::default();
+pub fn key_hash(key: &[Value], seed: (u64, u64)) -> u64 {
+    let mut h = rizzdb_core::FoldHasher::with_seed(seed);
     for v in key {
-        hash_physical(&mut h, v.physical());
+        hash_physical(&mut h, v.physical(), seed);
     }
-    h.folded()
+    h.finish()
 }
 
 /// [`key_hash`] of row `r` of the key `columns`.
-pub fn slots_hash(columns: &[&Column], r: usize) -> u64 {
-    let mut h = FxHasher::default();
+pub fn slots_hash(columns: &[&Column], r: usize, seed: (u64, u64)) -> u64 {
+    let mut h = rizzdb_core::FoldHasher::with_seed(seed);
     for col in columns {
         match slot_physical(col, r) {
-            Some(p) => hash_physical(&mut h, p),
-            None => hash_physical(&mut h, col.get(r).physical()),
+            Some(p) => hash_physical(&mut h, p, seed),
+            None => hash_physical(&mut h, col.get(r).physical(), seed),
         }
     }
-    h.folded()
+    h.finish()
 }
 
 /// Whether slot `r` of `col` holds `v`.
@@ -504,7 +536,11 @@ pub fn slots_same(a: &Column, i: usize, b: &Column, j: usize) -> bool {
 
 /// One key column: the first selected row of each of its groups (first-seen order) and the
 /// group of each selected row. NULL is one group of its own.
-pub(super) fn assign(col: &Column, rows: &[usize]) -> (Vec<usize>, Vec<u32>) {
+pub(super) fn assign(
+    col: &Column,
+    rows: &[usize],
+    rc: &dyn rizzdb_core::ctx::Resources,
+) -> rizzdb_core::Result<(Vec<usize>, Vec<u32>)> {
     match col.data() {
         ColumnVec::Dict(d) if d.code_count() <= 2 * rows.len() + 64 => {
             // alloc-bounded: guard above enforces d.code_count() <= 2 * rows.len() + 64
@@ -512,6 +548,7 @@ pub(super) fn assign(col: &Column, rows: &[usize]) -> (Vec<usize>, Vec<u32>) {
             assign_by(
                 col,
                 rows,
+                rc,
                 |r| d.codes[r],
                 |code, next| {
                     let slot = &mut slots[code as usize];
@@ -522,15 +559,15 @@ pub(super) fn assign(col: &Column, rows: &[usize]) -> (Vec<usize>, Vec<u32>) {
                 },
             )
         }
-        ColumnVec::Dict(d) => assign_hashed(col, rows, |r| d.codes[r]),
-        ColumnVec::Int16(v) => assign_hashed(col, rows, |r| v[r]),
-        ColumnVec::Int32(v) => assign_hashed(col, rows, |r| v[r]),
-        ColumnVec::Int64(v) => assign_hashed(col, rows, |r| v[r]),
-        ColumnVec::Text(v) => assign_hashed(col, rows, |r| v[r].as_ref()),
-        ColumnVec::Float32(v) => assign_hashed(col, rows, |r| v[r]),
-        ColumnVec::Float64(v) => assign_hashed(col, rows, |r| v[r]),
-        ColumnVec::Bool(v) => assign_hashed(col, rows, |r| v[r]),
-        _ => assign_hashed(col, rows, |r| col.get(r)),
+        ColumnVec::Dict(d) => assign_hashed(col, rows, |r| d.codes[r], rc),
+        ColumnVec::Int16(v) => assign_hashed(col, rows, |r| v[r], rc),
+        ColumnVec::Int32(v) => assign_hashed(col, rows, |r| v[r], rc),
+        ColumnVec::Int64(v) => assign_hashed(col, rows, |r| v[r], rc),
+        ColumnVec::Text(v) => assign_hashed(col, rows, |r| v[r].as_ref(), rc),
+        ColumnVec::Float32(v) => assign_hashed(col, rows, |r| v[r], rc),
+        ColumnVec::Float64(v) => assign_hashed(col, rows, |r| v[r], rc),
+        ColumnVec::Bool(v) => assign_hashed(col, rows, |r| v[r], rc),
+        _ => assign_hashed(col, rows, |r| col.get(r), rc),
     }
 }
 
@@ -538,9 +575,10 @@ pub(super) fn assign_hashed<K: Eq + Hash>(
     col: &Column,
     rows: &[usize],
     key: impl Fn(usize) -> K,
-) -> (Vec<usize>, Vec<u32>) {
-    let mut map: FxMap<K, u32> = FxMap::default();
-    assign_by(col, rows, key, |k, next| *map.entry(k).or_insert(next))
+    rc: &dyn rizzdb_core::ctx::Resources,
+) -> rizzdb_core::Result<(Vec<usize>, Vec<u32>)> {
+    let mut map: rizzdb_core::FoldMap<K, u32> = rizzdb_core::FoldMap::with_seed(rc.hash_seed());
+    assign_by(col, rows, rc, key, |k, next| *map.entry(k).or_insert(next))
 }
 
 /// [`assign`] with the column's key of a row and `slot(key, next)`, which returns the key's
@@ -548,13 +586,17 @@ pub(super) fn assign_hashed<K: Eq + Hash>(
 pub(super) fn assign_by<K>(
     col: &Column,
     rows: &[usize],
+    rc: &dyn rizzdb_core::ctx::Resources,
     key: impl Fn(usize) -> K,
     mut slot: impl FnMut(K, u32) -> u32,
-) -> (Vec<usize>, Vec<u32>) {
+) -> rizzdb_core::Result<(Vec<usize>, Vec<u32>)> {
     let mut firsts = Vec::new();
     let mut null = None;
     let mut group_of = Vec::with_capacity(rows.len());
-    for &r in rows {
+    for (idx, &r) in rows.iter().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
         let next = u32::try_from(firsts.len()).expect("groups fit in u32");
         let g = if col.validity()[r] {
             slot(key(r), next)
@@ -566,7 +608,7 @@ pub(super) fn assign_by<K>(
         }
         group_of.push(g);
     }
-    (firsts, group_of)
+    Ok((firsts, group_of))
 }
 
 #[cfg(feature = "testing")]

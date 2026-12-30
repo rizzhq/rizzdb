@@ -1,7 +1,7 @@
 //! Correlated subquery `Apply` and `CorrelatedLeftJoin` operators with volatility-guarded
 //! memoization and strict RAII `Reservation` ownership.
 
-use rizzdb_core::FxMap;
+use rizzdb_core::FoldMap;
 
 use rizzdb_core::{Column, DataType, Result, ResultBatch, TableId, Value};
 use rizzdb_sql::{
@@ -446,7 +446,7 @@ impl ApplyStep {
 
     pub(crate) fn eval_row(
         &self,
-        memo: &mut FxMap<Vec<Value>, Memo>,
+        memo: &mut FoldMap<Vec<Value>, Memo>,
         row: &[Value],
         env: Env<'_>,
         storage: &dyn Storage,
@@ -538,7 +538,8 @@ impl Apply {
         env: Env<'a>,
         storage: &'a dyn Storage,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        let mut memo: Vec<FxMap<Vec<Value>, Memo>> = vec![FxMap::new(); self.steps.len()];
+        let mut memo: Vec<FoldMap<Vec<Value>, Memo>> =
+            vec![FoldMap::with_seed(env.rc.hash_seed()); self.steps.len()];
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let Some(input) = &self.input else {
             // FROM-less query (1 synthetic empty row): evaluate guarded/volatile subqueries lazily
@@ -697,7 +698,7 @@ impl Correlated {
 
     pub(crate) fn eval_row(
         &self,
-        memo: &mut FxMap<Vec<Value>, Memo>,
+        memo: &mut FoldMap<Vec<Value>, Memo>,
         row: &[Value],
         env: Env<'_>,
         storage: &dyn Storage,
@@ -731,11 +732,12 @@ impl Correlated {
         };
         let (v, set, sub_res) = self.sub.value(inner, storage)?;
         let m = match (&self.lhs, &self.sub.kind) {
-            (Some(lhs), Kind::In(negated)) => Memo::In(TypedExpr::in_values(
+            (Some(lhs), Kind::In(negated)) => Memo::In(TypedExpr::in_values_with_seed(
                 lhs.clone(),
                 set.clone(),
                 self.sub.column,
                 *negated,
+                env.rc.hash_seed(),
             )),
             _ => Memo::Value(v.clone()),
         };
@@ -986,7 +988,8 @@ impl CorrelatedLeftJoin {
         let (right_spool, _right_held) = right_builder.finish_spool()?;
         let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
         let mut left_iter = self.left.run(env, storage)?;
-        let mut memo: Vec<FxMap<Vec<Value>, Memo>> = vec![FxMap::new(); self.steps.len()];
+        let mut memo: Vec<FoldMap<Vec<Value>, Memo>> =
+            vec![FoldMap::with_seed(env.rc.hash_seed()); self.steps.len()];
         let mut done = false;
         let mut cur_batch: Option<ResultBatch> = None;
         let mut left_idx = 0usize;
@@ -1163,7 +1166,7 @@ impl CorrelatedLeftJoin {
         rcols: &[Column],
         right_idx: usize,
         combined: &mut Vec<Value>,
-        memo: &mut [FxMap<Vec<Value>, Memo>],
+        memo: &mut [FoldMap<Vec<Value>, Memo>],
         held: &mut rizzdb_core::ctx::Reservation<'_>,
         env: Env<'_>,
         storage: &dyn Storage,
@@ -1187,7 +1190,7 @@ impl CorrelatedLeftJoin {
 }
 
 fn evict_memo_if_tight(
-    memo: &mut [FxMap<Vec<Value>, Memo>],
+    memo: &mut [FoldMap<Vec<Value>, Memo>],
     held: &mut rizzdb_core::ctx::Reservation<'_>,
     rc: &dyn rizzdb_core::ctx::Resources,
 ) {

@@ -236,6 +236,10 @@ pub struct EngineInner {
     pub(crate) row_locks: std::sync::Arc<lock_table::RowLockTable>,
     /// Process-unique monotonic engine instance identity (`ADR-0103`).
     engine_id: u64,
+    /// Per-engine 128-bit hash seed drawn once from `Vfs::random_u64()` (`ADR-0011`, `ADR-0105`).
+    hash_seed: (u64, u64),
+    /// Monotonic per-engine counter mixed with `hash_seed` to derive per-statement table seeds.
+    stmt_nonce: std::sync::atomic::AtomicU64,
     /// Per-engine SQL plan and write-template caches owned by this engine instance (`ADR-0103`).
     sql_caches: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
     /// Per-column native `JSONB` path-level planner statistics populated by `ANALYZE` (`ADR-0129`).
@@ -632,6 +636,21 @@ impl EngineInner {
     #[must_use]
     pub fn engine_id(&self) -> u64 {
         self.engine_id
+    }
+
+    /// Returns the engine's 128-bit `Vfs::random_u64()` hash seed (`ADR-0011`, `ADR-0105`).
+    #[must_use]
+    pub fn hash_seed(&self) -> (u64, u64) {
+        self.hash_seed
+    }
+
+    /// Derives the next deterministic per-statement 128-bit hash seed (`ADR-0011`, `ADR-0105`).
+    #[must_use]
+    pub fn next_stmt_hash_seed(&self) -> (u64, u64) {
+        let nonce = self
+            .stmt_nonce
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rizzdb_core::hash::derive_stmt_seed(self.hash_seed, nonce)
     }
 
     /// Returns a random `u64` source backed by the engine's [`rizzdb_log::Vfs::random_u64`]

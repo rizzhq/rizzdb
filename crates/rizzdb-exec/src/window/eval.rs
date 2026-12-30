@@ -534,7 +534,7 @@ fn eval_agg_whole(
 ) -> Result<Vec<Value>> {
     let mut agg_mem = Reservation::new(env.rc);
     let mut agg_charge = SoftCharge::new(&mut agg_mem);
-    let mut state = AggState::new(agg_func).with_input(input_ty);
+    let mut state = AggState::new_with_seed(agg_func, env.rc.hash_seed()).with_input(input_ty);
     for i in 0..m {
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
@@ -572,7 +572,7 @@ fn eval_agg_running(
 ) -> Result<Vec<Value>> {
     let mut agg_mem = Reservation::new(env.rc);
     let mut agg_charge = SoftCharge::new(&mut agg_mem);
-    let mut state = AggState::new(agg_func).with_input(input_ty);
+    let mut state = AggState::new_with_seed(agg_func, env.rc.hash_seed()).with_input(input_ty);
     let mut out = Vec::new();
     if units == WindowFrameUnits::Rows {
         for i in 0..m {
@@ -716,7 +716,7 @@ fn eval_agg_general(
         if i.is_multiple_of(256) {
             env.rc.check_cancel()?;
         }
-        let mut state = AggState::new(agg_func).with_input(input_ty);
+        let mut state = AggState::new_with_seed(agg_func, env.rc.hash_seed()).with_input(input_ty);
         let mut row_mem = Reservation::new(env.rc);
         let mut row_charge = SoftCharge::new(&mut row_mem);
         if let Some((fs, fe)) = b {

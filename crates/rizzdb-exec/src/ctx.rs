@@ -14,6 +14,7 @@ struct QueryCtxBudget {
     used: AtomicUsize,
     cancelled: AtomicBool,
     statement: SharedResources,
+    hash_seed: OnceLock<(u64, u64)>,
     micros: OnceLock<i64>,
     weak: Weak<Self>,
 }
@@ -25,6 +26,7 @@ impl QueryCtxBudget {
             used: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             statement,
+            hash_seed: OnceLock::new(),
             micros: micros.map_or_else(OnceLock::new, OnceLock::from),
             weak: weak.clone(),
         })
@@ -212,6 +214,13 @@ impl Resources for QueryCtxBudget {
         self.statement.get().random_u64()
     }
 
+    fn hash_seed(&self) -> (u64, u64) {
+        self.hash_seed
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.statement.get().hash_seed())
+    }
+
     fn enter_speculative_raw(&self) {
         self.statement.get().enter_speculative_raw();
     }
@@ -260,6 +269,13 @@ impl QueryCtx {
             clock: None,
             catalog_funcs: None,
         }
+    }
+
+    /// This context, keyed with an explicit 128-bit `seed` (primarily for tests).
+    #[must_use]
+    pub fn with_hash_seed(self, seed: (u64, u64)) -> Self {
+        let _ = self.budget.hash_seed.set(seed);
+        self
     }
 
     /// This context, reading the statement time from `clock` (once, when first asked) if it
@@ -380,6 +396,10 @@ impl Resources for QueryCtx {
         self.budget.random_u64()
     }
 
+    fn hash_seed(&self) -> (u64, u64) {
+        self.budget.hash_seed()
+    }
+
     fn enter_speculative_raw(&self) {
         self.budget.enter_speculative_raw();
     }
@@ -489,6 +509,10 @@ impl Resources for SoftResources<'_> {
 
     fn random_u64(&self) -> u64 {
         self.0.random_u64()
+    }
+
+    fn hash_seed(&self) -> (u64, u64) {
+        self.0.hash_seed()
     }
 
     fn enter_speculative_raw(&self) {

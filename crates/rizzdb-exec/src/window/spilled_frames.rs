@@ -816,7 +816,7 @@ pub(super) fn try_eval_spilled_agg_general(
         let res = match frame_opt {
             None => {
                 let mut empty_mem = Reservation::new(env.rc);
-                AggState::new(agg_func)
+                AggState::new_with_seed(agg_func, env.rc.hash_seed())
                     .with_input(input_ty)
                     .finish(&mut empty_mem)?
             }
@@ -850,27 +850,37 @@ pub(super) fn try_eval_spilled_agg_general(
                         held.shrink(b);
                     }
                 }
-                let mut agg_mem = Reservation::new(env.rc);
-                let mut state = AggState::new(agg_func).with_input(input_ty);
-                for (k, (_, v)) in ring.iter().enumerate() {
-                    if k.is_multiple_of(256) {
-                        env.rc.check_cancel()?;
-                    }
-                    if let Some(val) = v {
-                        if is_star {
-                            state.push_star();
-                        } else {
-                            state.push(val.clone(), &mut agg_mem)?;
-                        }
-                    }
-                }
-                let freed = state.prepare_finish();
-                agg_mem.shrink(freed);
-                state.finish(&mut agg_mem)?
+                fold_ring_agg(agg_func, input_ty, is_star, &ring, env)?
             }
         };
         out.append_row(&[res])?;
         row_i += 1;
     }
     Ok(true)
+}
+
+pub(super) fn fold_ring_agg(
+    agg_func: AggFunc,
+    input_ty: Option<rizzdb_core::DataType>,
+    is_star: bool,
+    ring: &VecDeque<(usize, Option<Value>)>,
+    env: &Env<'_>,
+) -> Result<Value> {
+    let mut agg_mem = Reservation::new(env.rc);
+    let mut state = AggState::new_with_seed(agg_func, env.rc.hash_seed()).with_input(input_ty);
+    for (k, (_, v)) in ring.iter().enumerate() {
+        if k.is_multiple_of(256) {
+            env.rc.check_cancel()?;
+        }
+        if let Some(val) = v {
+            if is_star {
+                state.push_star();
+            } else {
+                state.push(val.clone(), &mut agg_mem)?;
+            }
+        }
+    }
+    let freed = state.prepare_finish();
+    agg_mem.shrink(freed);
+    state.finish(&mut agg_mem)
 }

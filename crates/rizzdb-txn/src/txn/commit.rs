@@ -234,6 +234,10 @@ impl rizzdb_core::ctx::Resources for TxnSpillResources {
     fn statement_micros(&self) -> i64 {
         self.inner.get().statement_micros()
     }
+
+    fn hash_seed(&self) -> (u64, u64) {
+        self.inner.get().hash_seed()
+    }
 }
 
 impl<'e> Txn<'e> {

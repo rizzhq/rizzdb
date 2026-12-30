@@ -21,16 +21,17 @@ struct EngineSqlCaches {
 }
 
 impl EngineSqlCaches {
-    fn new() -> Self {
+    fn new(hash_seed: (u64, u64)) -> Self {
         Self {
-            plans: PlanCache::new(PLAN_CACHE_ENTRIES),
+            plans: PlanCache::with_seed(PLAN_CACHE_ENTRIES, hash_seed),
             write_shapes: super::write_template::WriteShapeCache::new(),
         }
     }
 }
 
 fn caches_of<'a>(txn: &'a rizzdb_txn::Txn<'_>) -> Option<&'a EngineSqlCaches> {
-    txn.sql_caches(EngineSqlCaches::new)
+    let seed = txn.engine_hash_seed();
+    txn.sql_caches(|| EngineSqlCaches::new(seed))
 }
 
 /// A prepared statement's last plan with what it was planned under, so running the statement
@@ -281,6 +282,9 @@ fn lookup(
     params: &[Value],
     version: CatalogVersion,
 ) -> Result<Cached> {
+    if text.len() > rizzdb_exec::cache::MAX_PLAN_CACHE_SQL_BYTES {
+        return prepare(reader, stmt, params);
+    }
     let key = PlanKey {
         text: text.clone(),
         params: params.iter().map(key_type).collect(),

@@ -309,3 +309,252 @@ fn group_by_spec(calls: &[WindowCall]) -> Vec<Vec<usize>> {
     }
     groups
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use rizzdb_core::Value;
+    use rizzdb_core::ast::{AggFunc, Order};
+    use rizzdb_core::ctx::{Reservation, Resources};
+    use rizzdb_sql::{BoundWindowOrder, ExprType, WindowFrame, WindowFrameUnits};
+    use std::sync::Arc;
+
+    struct SeedSpyResources {
+        seed: (u64, u64),
+        seed_calls: AtomicUsize,
+    }
+
+    impl Resources for SeedSpyResources {
+        fn check_cancel(&self) -> Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, _bytes: usize) -> Result<()> {
+            Ok(())
+        }
+        fn try_reserve(&self, _bytes: usize) -> Result<bool> {
+            Ok(true)
+        }
+        fn release(&self, _bytes: usize) {}
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            self.seed_calls.fetch_add(1, Ordering::Relaxed);
+            self.seed
+        }
+    }
+
+    fn distinct_call(frame: WindowFrame, ordered: bool) -> WindowCall {
+        let col_expr = TypedExpr::Column(ColumnBinding {
+            scope: ScopeId(0),
+            slot: SlotId(0),
+            depth: 0,
+            data_type: DataType::Int64,
+        });
+        let order_by = if ordered {
+            vec![BoundWindowOrder {
+                expr: col_expr.clone(),
+                order: Order::Asc,
+            }]
+        } else {
+            Vec::new()
+        };
+        WindowCall {
+            func: WindowFunc::Agg(AggFunc::CountDistinct),
+            args: vec![col_expr],
+            filter: None,
+            over: BoundWindowSpec {
+                partition_by: Vec::new(),
+                order_by,
+                frame: Some(frame),
+            },
+            out_type: DataType::Int64,
+        }
+    }
+
+    #[test]
+    fn window_distinct_agg_requests_statement_hash_seed() {
+        let spy = SeedSpyResources {
+            seed: (0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321),
+            seed_calls: AtomicUsize::new(0),
+        };
+        let env = Env {
+            params: &[],
+            rc: &spy,
+            catalog_funcs: None,
+            scans: &[],
+            cte_tables: None,
+        };
+        let rows = vec![
+            vec![Value::Int64(10)],
+            vec![Value::Int64(10)],
+            vec![Value::Int64(20)],
+            vec![Value::Int64(30)],
+        ];
+        let o_keys = rows.clone();
+        let int_lit = |n: i64| {
+            Box::new(TypedExpr::Literal(
+                Value::Int64(n),
+                ExprType::Known(DataType::Int64),
+            ))
+        };
+
+        let cases = [
+            (
+                WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: WindowFrameBound::UnboundedPreceding,
+                    end: WindowFrameBound::UnboundedFollowing,
+                },
+                false,
+                vec![Value::Int64(3); 4],
+            ),
+            (
+                WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: WindowFrameBound::UnboundedPreceding,
+                    end: WindowFrameBound::CurrentRow,
+                },
+                true,
+                vec![
+                    Value::Int64(1),
+                    Value::Int64(1),
+                    Value::Int64(2),
+                    Value::Int64(3),
+                ],
+            ),
+            (
+                WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: WindowFrameBound::Preceding(int_lit(1)),
+                    end: WindowFrameBound::Following(int_lit(1)),
+                },
+                true,
+                vec![
+                    Value::Int64(1),
+                    Value::Int64(2),
+                    Value::Int64(3),
+                    Value::Int64(2),
+                ],
+            ),
+        ];
+        for (frame, ordered, expected) in cases {
+            let before = spy.seed_calls.load(Ordering::Relaxed);
+            let call = distinct_call(frame, ordered);
+            let mut held = Reservation::new(env.rc);
+            let out = eval::eval_partition_in_mem(&call, &rows, &o_keys, &env, &mut held).unwrap();
+            assert_eq!(out, expected);
+            assert!(
+                spy.seed_calls.load(Ordering::Relaxed) > before,
+                "in-memory window DISTINCT aggregate must read env.rc.hash_seed()"
+            );
+        }
+
+        // Also cover all spilled paths (`eval_spilled_agg_whole`, `eval_spilled_agg_running`,
+        // `eval_spilled_sliding_rows_ring`, and `spilled_frames` empty/non-empty branches).
+        let engine = rizzdb_txn::Engine::create(
+            Arc::new(rizzdb_log::SimVfs::new(42)),
+            rizzdb_txn::EngineConfig::default(),
+        )
+        .unwrap();
+        let txn = engine.begin_read_only();
+        let mut part = txn.create_spill_file();
+        for row in &rows {
+            part.append_row(&[row[0].clone(), row[0].clone()]).unwrap();
+        }
+        part.finish_write().unwrap();
+        let read_all = |sf: &mut rizzdb_txn::SpillFile| {
+            let mut reader = sf.reader().unwrap();
+            let mut got = Vec::new();
+            while let Some(r) = reader.next_row().unwrap() {
+                got.push(r[0].clone());
+            }
+            got
+        };
+        let spilled_cases = [
+            (
+                WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: WindowFrameBound::UnboundedPreceding,
+                    end: WindowFrameBound::UnboundedFollowing,
+                },
+                false,
+                vec![Value::Int64(3); 4],
+            ),
+            (
+                WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: WindowFrameBound::UnboundedPreceding,
+                    end: WindowFrameBound::CurrentRow,
+                },
+                true,
+                vec![
+                    Value::Int64(1),
+                    Value::Int64(1),
+                    Value::Int64(2),
+                    Value::Int64(3),
+                ],
+            ),
+            (
+                WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: WindowFrameBound::Preceding(int_lit(1)),
+                    end: WindowFrameBound::Following(int_lit(1)),
+                },
+                true,
+                vec![
+                    Value::Int64(1),
+                    Value::Int64(2),
+                    Value::Int64(3),
+                    Value::Int64(2),
+                ],
+            ),
+        ];
+        for (frame, ordered, expected) in spilled_cases {
+            let before = spy.seed_calls.load(Ordering::Relaxed);
+            let call = distinct_call(frame, ordered);
+            let mut out_sf = spilled::eval_partition_spilled(&call, &part, 1, &env, &txn).unwrap();
+            assert_eq!(read_all(&mut out_sf), expected);
+            assert!(
+                spy.seed_calls.load(Ordering::Relaxed) > before,
+                "spilled window DISTINCT aggregate must read env.rc.hash_seed()"
+            );
+        }
+
+        let mut out_file = txn.create_spill_file();
+        let spilled_frame = WindowFrame {
+            units: WindowFrameUnits::Groups,
+            start: WindowFrameBound::Preceding(int_lit(5)),
+            end: WindowFrameBound::Preceding(int_lit(2)),
+        };
+        let call = distinct_call(spilled_frame, true);
+        let before = spy.seed_calls.load(Ordering::Relaxed);
+        let handled = spilled_frames::try_eval_spilled_agg_general(
+            &call,
+            AggFunc::CountDistinct,
+            Some(DataType::Int64),
+            false,
+            &call.over.frame.clone().unwrap(),
+            &part,
+            1,
+            true,
+            &env,
+            &mut out_file,
+        )
+        .unwrap();
+        assert!(handled);
+        out_file.finish_write().unwrap();
+        // 4 rows across 3 peer groups: 3 empty frames (rows 0, 1, 2) and 1 non-empty (row 3).
+        assert_eq!(spy.seed_calls.load(Ordering::Relaxed) - before, 4);
+        assert_eq!(
+            read_all(&mut out_file),
+            vec![
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::Int64(1),
+            ]
+        );
+    }
+}

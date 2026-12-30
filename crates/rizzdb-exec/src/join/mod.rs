@@ -24,8 +24,8 @@ use rizzdb_core::ctx::Reservation;
 use rizzdb_core::profile::{self, Counter, Phase};
 use rizzdb_core::query_memory::columns_bytes;
 use rizzdb_core::{
-    Column, ColumnId, ColumnVec, DataType, Error, FxSet, IndexKind, Result, ResultBatch, SqlSetKey,
-    TableDef, TableId, Value,
+    Column, ColumnId, ColumnVec, DataType, Error, FoldSet, IndexKind, Result, ResultBatch,
+    SqlSetKey, TableDef, TableId, Value,
 };
 use rizzdb_sql::{
     BindScope, BoundFrom, BoundOrderItem, BoundOrderTarget, BoundProjection, BoundSelect,
@@ -554,8 +554,8 @@ pub(super) fn collect_upto<'a>(
 }
 
 /// The distinct non-`NULL` values of `cols`.
-pub(super) fn key_values(cols: &[&Column]) -> Vec<Value> {
-    let mut seen = FxSet::new();
+pub(super) fn key_values(cols: &[&Column], seed: (u64, u64)) -> Vec<Value> {
+    let mut seen = FoldSet::with_seed(seed);
     let mut values = Vec::new();
     for col in cols {
         for i in 0..col.len() {

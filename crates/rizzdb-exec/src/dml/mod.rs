@@ -556,7 +556,7 @@ impl Returning {
                 Item::Expr { plan, .. } => Some(plan),
             })
             .collect();
-        let mut memos = RowExprMemos::new(expr_plans);
+        let mut memos = RowExprMemos::new(expr_plans, env.rc.hash_seed());
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             env.rc.check_cancel()?;
@@ -918,7 +918,7 @@ impl Update {
                     _ => None,
                 })
                 .collect();
-            let mut memos = RowExprMemos::new(expr_plans);
+            let mut memos = RowExprMemos::new(expr_plans, env.rc.hash_seed());
             let mut pending: Vec<(RowId, Row, Row)> = Vec::with_capacity(ids.len());
             for id in &ids {
                 env.rc.check_cancel()?;

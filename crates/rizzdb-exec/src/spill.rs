@@ -7,10 +7,10 @@
 //! - [`hash_key_values`] / [`partition_of`]: canonical `SqlSetKey` hashing shared by distinct,
 //!   partitioned hash aggregate, and Grace hash join.
 
-use rizzdb_core::FxSet;
+use rizzdb_core::FoldSet;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 
 use rizzdb_core::ast::Order;
 use rizzdb_core::ctx::{Reservation, Resources};
@@ -18,7 +18,6 @@ use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{Column, DataType, Result, ResultBatch, SqlSetKey, Value};
 use rizzdb_txn::{OwnedSpillReader, SpillFile};
 
-use crate::kernels::FxHasher;
 use crate::select::cmp_order;
 use crate::storage::Storage;
 
@@ -334,26 +333,17 @@ impl<'a> MeteredBatchBuilder<'a> {
 }
 
 /// Canonical SQL hash of `vals` (using [`SqlSetKey`] so `-0.0 == 0.0`, `NaN == NaN`, and
-/// `Decimal` scale normalization agree with `HashSet<Vec<SqlSetKey>>`), mixed with `seed`.
-pub(crate) fn hash_key_values(vals: &[Value], seed: u64) -> u64 {
-    let mut h = FxHasher::default();
-    seed.hash(&mut h);
+/// `Decimal` scale normalization agree with `FoldSet<Vec<SqlSetKey>>`), keyed with `seed`.
+pub(crate) fn hash_key_values(vals: &[Value], seed: (u64, u64)) -> u64 {
+    let mut h = rizzdb_core::FoldHasher::with_seed(seed);
     SqlSetKey::hash_slice(vals, &mut h);
-    splitmix64(h.finish() ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    h.finish()
 }
 
 /// Partition index in `0..partitions` for key `vals` at hash `seed`.
 #[inline]
-pub(crate) fn partition_of(vals: &[Value], seed: u64, partitions: usize) -> usize {
+pub(crate) fn partition_of(vals: &[Value], seed: (u64, u64), partitions: usize) -> usize {
     (hash_key_values(vals, seed) as usize) % partitions
-}
-
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
 }
 
 /// Compares two rows according to `sort`.
@@ -1043,10 +1033,10 @@ fn write_distinct_record(sf: &mut SpillFile, emitted: bool, cols: &[Value]) -> R
 
 /// Active work item for [`SpilledDistinctIter`].
 enum DistinctPart<'a> {
-    /// Streaming rows from one hash partition while inserting into an in-memory `HashSet`.
+    /// Streaming rows from one hash partition while inserting into an in-memory `FoldSet`.
     Hash {
         reader: OwnedSpillReader,
-        seen: FxSet<Vec<SqlSetKey>>,
+        seen: FoldSet<Vec<SqlSetKey>>,
         held: Reservation<'a>,
         depth: usize,
     },
@@ -1082,12 +1072,13 @@ impl<'a> SpilledDistinctIter<'a> {
     pub(crate) fn new(
         visible: usize,
         types: Vec<DataType>,
-        emitted_keys: FxSet<Vec<SqlSetKey>>,
+        emitted_keys: FoldSet<Vec<SqlSetKey>>,
         buffered_batch: Option<(&ResultBatch, usize)>,
         remaining: &mut dyn Iterator<Item = Result<ResultBatch>>,
         rc: &'a dyn Resources,
         storage: &'a dyn Storage,
     ) -> Result<Self> {
+        let seed = rc.hash_seed();
         let mut parts = create_partition_files(storage, SPILL_PARTITIONS)
             .expect("spill support checked by caller");
 
@@ -1097,7 +1088,7 @@ impl<'a> SpilledDistinctIter<'a> {
                 rc.check_cancel()?;
             }
             let vals: Vec<Value> = key.into_iter().map(|k| k.0).collect();
-            let p = partition_of(&vals, 0, SPILL_PARTITIONS);
+            let p = partition_of(&vals, seed, SPILL_PARTITIONS);
             write_distinct_record(&mut parts[p], true, &vals)?;
         }
 
@@ -1108,7 +1099,7 @@ impl<'a> SpilledDistinctIter<'a> {
                     rc.check_cancel()?;
                 }
                 let row: Vec<Value> = batch.columns().iter().map(|c| c.get(r)).collect();
-                let p = partition_of(&row[..visible], 0, SPILL_PARTITIONS);
+                let p = partition_of(&row[..visible], seed, SPILL_PARTITIONS);
                 write_distinct_record(&mut parts[p], false, &row)?;
             }
         }
@@ -1119,7 +1110,7 @@ impl<'a> SpilledDistinctIter<'a> {
             let batch = batch?;
             for i in 0..batch.len() {
                 let row: Vec<Value> = batch.columns().iter().map(|c| c.get(i)).collect();
-                let p = partition_of(&row[..visible], 0, SPILL_PARTITIONS);
+                let p = partition_of(&row[..visible], seed, SPILL_PARTITIONS);
                 write_distinct_record(&mut parts[p], false, &row)?;
             }
         }
@@ -1152,7 +1143,7 @@ impl<'a> SpilledDistinctIter<'a> {
         let reader = sf.into_reader()?;
         self.current = Some(DistinctPart::Hash {
             reader,
-            seen: FxSet::new(),
+            seen: FoldSet::with_seed(self.rc.hash_seed()),
             held: Reservation::new(self.rc),
             depth,
         });
@@ -1164,7 +1155,7 @@ impl<'a> SpilledDistinctIter<'a> {
     /// drained and dropped so peak RSS never doubles during the transition (`ADR-0080`).
     fn repartition_current(
         &mut self,
-        seen: FxSet<Vec<SqlSetKey>>,
+        seen: FoldSet<Vec<SqlSetKey>>,
         mut reader: OwnedSpillReader,
         held: Reservation<'a>,
         trigger_emitted: bool,
@@ -1226,7 +1217,7 @@ impl<'a> SpilledDistinctIter<'a> {
             return Ok(());
         }
 
-        let seed = depth as u64;
+        let seed = rizzdb_core::derive_stmt_seed(self.rc.hash_seed(), depth as u64);
         let mut parts =
             create_partition_files(self.storage, SPILL_PARTITIONS).expect("spill support checked");
         for (i, key) in seen.into_iter().enumerate() {

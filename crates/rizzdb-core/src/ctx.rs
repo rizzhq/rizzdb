@@ -166,6 +166,13 @@ pub trait Resources {
         default_random_u64()
     }
 
+    /// Returns the 128-bit per-statement hash seed used by keyed query hash tables (`ADR-0011`,
+    /// `ADR-0105`). Production statements derive this deterministically from the engine's
+    /// `Vfs::random_u64()` seed and a monotonic statement nonce.
+    fn hash_seed(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// Enters a speculative execution scope where hitting the memory budget returns
     /// `Err(Error::MemoryBudgetExceeded)` without latching failure on the underlying statement
     /// (`ADR-0080`). Prefer [`SpeculativeGuard::new`] for RAII pairing.
@@ -724,6 +731,10 @@ impl Resources for OnIndexCancelResources {
         self.inner
             .as_ref()
             .map_or_else(default_random_u64, |i| i.random_u64())
+    }
+
+    fn hash_seed(&self) -> (u64, u64) {
+        self.inner.as_ref().map_or((0, 0), |i| i.hash_seed())
     }
 
     fn enter_speculative_raw(&self) {

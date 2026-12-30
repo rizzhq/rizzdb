@@ -1069,6 +1069,13 @@ impl<T> TrackedVec<T> {
         }
     }
 
+    /// Checks cooperative cancellation on the underlying query allocator (`Ok(())` for
+    /// manager-backed non-query vectors).
+    #[inline]
+    pub(crate) fn check_cancel(&self) -> Result<()> {
+        self.inner.allocator().check_cancel()
+    }
+
     #[inline]
     fn reserve_growth_bytes(&self, additional: usize, exact: bool) -> usize {
         super::compute_reserve_growth_bytes(

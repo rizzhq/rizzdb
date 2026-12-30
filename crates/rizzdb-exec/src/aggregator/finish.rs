@@ -30,7 +30,14 @@ impl<'q> Aggregator<'q> {
                     group_of
                 }
                 None => {
-                    let (firsts, local) = crate::kernels::group_firsts(&columns, rows);
+                    let (firsts, local) =
+                        match crate::kernels::group_firsts(&columns, rows, self.mem.resources()) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                self.mem.record_refusal(e);
+                                return;
+                            }
+                        };
                     self.direct = rows.len() >= 64 && firsts.len() * 4 > rows.len();
                     let global: Vec<u32> = firsts
                         .iter()

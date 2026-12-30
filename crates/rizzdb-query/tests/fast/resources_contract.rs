@@ -592,3 +592,81 @@ fn closed_bypasses_create_table_default_engine_exec_correlated_like_and_tracked_
         assert_eq!(pool.used(), 0);
     }
 }
+
+#[test]
+fn hash_seed_randomization_simvfs_determinism_and_operator_cancel() {
+    let cfg = || EngineConfig {
+        maintenance: Maintenance::Manual,
+        ..Default::default()
+    };
+
+    // 1. Distinct ephemeral engines draw distinct hash seeds and per-statement seeds.
+    let eph1 = Engine::create(Arc::new(SimVfs::new_ephemeral()), cfg()).unwrap();
+    let eph2 = Engine::create(Arc::new(SimVfs::new_ephemeral()), cfg()).unwrap();
+    assert_ne!(eph1.hash_seed(), eph2.hash_seed());
+    assert_ne!(eph1.next_stmt_hash_seed(), eph2.next_stmt_hash_seed());
+    assert_ne!(eph1.next_stmt_hash_seed(), eph1.next_stmt_hash_seed());
+
+    // 2. Identical SimVfs::new(seed) engines produce identical seeds and query output order.
+    let setup = |engine: &Engine| {
+        execute_sql(engine, "CREATE TABLE a (id BIGINT PRIMARY KEY, k TEXT);").unwrap();
+        execute_sql(engine, "CREATE TABLE b (id BIGINT PRIMARY KEY, k TEXT);").unwrap();
+        execute_sql(
+            engine,
+            "INSERT INTO a SELECT g, 'g_' || CAST(g % 500 AS TEXT) FROM generate_series(1, 2000) g;",
+        )
+        .unwrap();
+        execute_sql(
+            engine,
+            "INSERT INTO b SELECT g, 'g_' || CAST(g % 500 AS TEXT) FROM generate_series(1, 500) g;",
+        )
+        .unwrap();
+    };
+    let sim1 = Engine::create(Arc::new(SimVfs::new(0x5eed_1234)), cfg()).unwrap();
+    let sim2 = Engine::create(Arc::new(SimVfs::new(0x5eed_1234)), cfg()).unwrap();
+    assert_eq!(sim1.hash_seed(), sim2.hash_seed());
+    assert_eq!(sim1.next_stmt_hash_seed(), sim2.next_stmt_hash_seed());
+    setup(&sim1);
+    setup(&sim2);
+
+    let rows_of = |res: SqlResult| match res {
+        SqlResult::Query(rs) => rs.rows().map(|r| r.to_vec()).collect::<Vec<_>>(),
+        other => panic!("expected query result, got {other:?}"),
+    };
+    let gb_sql = "SELECT k, COUNT(*) FROM a GROUP BY k;";
+    let hj_sql = "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k;";
+    let win_sql = "SELECT COUNT(DISTINCT k) OVER () FROM a;";
+    assert_eq!(
+        rows_of(execute_sql(&sim1, gb_sql).unwrap()),
+        rows_of(execute_sql(&sim2, gb_sql).unwrap())
+    );
+    assert_eq!(
+        rows_of(execute_sql(&sim1, hj_sql).unwrap()),
+        rows_of(execute_sql(&sim2, hj_sql).unwrap())
+    );
+    let win_rows = rows_of(execute_sql(&sim1, win_sql).unwrap());
+    assert_eq!(win_rows.len(), 2_000);
+    assert_eq!(win_rows[0], vec![Value::Int64(500)]);
+    assert_eq!(win_rows, rows_of(execute_sql(&sim2, win_sql).unwrap()));
+
+    // 3. Large HashJoin, GROUP BY, and windowed DISTINCT builds honor cooperative cancellation.
+    for sql in [gb_sql, hj_sql, win_sql] {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let st = Statement::new()
+            .with_cancel_flag(Arc::clone(&cancel_flag))
+            .with_cancel_on_index(2)
+            .into_arc();
+        let err = execute_sql_with(&sim1, sql, &st).unwrap_err();
+        assert!(
+            matches!(err, Error::QueryCancelled { .. }),
+            "{sql} must honor cancellation, got {err:?}"
+        );
+    }
+
+    // 4. SQL texts exceeding 64 KiB execute cleanly via PlanCache bypass.
+    let padding = " ".repeat(rizzdb_exec::cache::MAX_PLAN_CACHE_SQL_BYTES + 128);
+    let padded_select = format!("SELECT 42{padding}");
+    assert!(padded_select.len() > rizzdb_exec::cache::MAX_PLAN_CACHE_SQL_BYTES);
+    let res = execute_sql(&sim1, &padded_select).unwrap();
+    assert_eq!(rows_of(res), vec![vec![Value::Int32(42)]]);
+}

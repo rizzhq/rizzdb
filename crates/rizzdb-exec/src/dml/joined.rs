@@ -262,7 +262,7 @@ pub(super) fn run_joined_or_multi_update(
             _ => None,
         })
         .collect();
-    let mut memos = RowExprMemos::new(expr_plans);
+    let mut memos = RowExprMemos::new(expr_plans, env.rc.hash_seed());
     let mut pending: Vec<(RowId, Row, Row)> = Vec::with_capacity(ids.len());
 
     for (row_idx, &id) in ids.iter().enumerate() {

@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use rizzdb_core::ast::Order;
 use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{
-    ArrayElemType, ArrayVal, DataType, Error, FxSet, QueryErrorKind, Result, SqlSetKey, Value,
+    ArrayElemType, ArrayVal, DataType, Error, FoldSet, QueryErrorKind, Result, SqlSetKey, Value,
 };
 
 use crate::agg::Charge;
@@ -27,7 +27,7 @@ pub(crate) enum StatsKind {
 #[derive(Clone, Debug)]
 pub(crate) struct StatsAggState {
     kind: StatsKind,
-    distinct: Option<FxSet<SqlSetKey>>,
+    distinct: Option<FoldSet<SqlSetKey>>,
     n: u64,
     mean: f64,
     m2: f64,
@@ -35,10 +35,10 @@ pub(crate) struct StatsAggState {
 }
 
 impl StatsAggState {
-    pub(crate) fn new(kind: StatsKind, distinct: bool) -> Self {
+    pub(crate) fn new_with_seed(kind: StatsKind, distinct: bool, seed: (u64, u64)) -> Self {
         Self {
             kind,
-            distinct: distinct.then(FxSet::new),
+            distinct: distinct.then(|| FoldSet::with_seed(seed)),
             n: 0,
             mean: 0.0,
             m2: 0.0,

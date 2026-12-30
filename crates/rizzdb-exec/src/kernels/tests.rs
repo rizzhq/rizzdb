@@ -262,6 +262,7 @@ fn the_extreme_of_a_whole_column_is_the_extreme_of_its_values() {
 /// integer, small integers, and integers that differ in high bits only.
 #[test]
 fn key_hashes_spread_over_buckets_and_tags() {
+    let seed = (0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321);
     let texts: Vec<Vec<Value>> = (0..1000)
         .flat_map(|t| {
             (0..10).map(move |g| vec![Value::text(&format!("tag-{t:04}")), Value::Int64(g)])
@@ -273,7 +274,7 @@ fn key_hashes_spread_over_buckets_and_tags() {
         .map(|i| vec![Value::Int64(i / 100), Value::Int64(i % 100)])
         .collect();
     for keys in [texts, small, high, pairs] {
-        let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
+        let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k, seed)).collect();
         let distinct = |f: &dyn Fn(u64) -> u64| {
             let mut seen: Vec<u64> = hashes.iter().map(|h| f(*h)).collect();
             seen.sort_unstable();
@@ -414,6 +415,7 @@ fn grouping_is_the_same_for_every_representation() {
 #[test]
 fn slow_typed_grouping_equals_generic_grouping() {
     use rand::{RngExt, SeedableRng};
+    let seed = (0xdead_beef, 0xcafe_babe);
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(rizzdb_seed::env_seed().unwrap_or(7));
     let dict: Arc<[Arc<str>]> = (0..40).map(|i| Arc::from(format!("s{i:02}"))).collect();
     for _ in 0..300 {
@@ -487,7 +489,11 @@ fn slow_typed_grouping_equals_generic_grouping() {
             let key_of = |r: usize| -> Vec<Value> { columns.iter().map(|c| c.get(r)).collect() };
             for &r in rows.iter().take(30) {
                 let key = key_of(r);
-                assert_eq!(slots_hash(&columns, r), key_hash(&key), "{key:?}");
+                assert_eq!(
+                    slots_hash(&columns, r, seed),
+                    key_hash(&key, seed),
+                    "{key:?}"
+                );
                 for &o in rows.iter().take(30) {
                     let other = key_of(o);
                     let is = columns.iter().zip(&other).all(|(c, v)| slot_is(c, r, v));
@@ -498,20 +504,23 @@ fn slow_typed_grouping_equals_generic_grouping() {
             }
             // The rows' hashes a column at a time are the hashes row by row, with a
             // dictionary column's from its codes' texts or without.
-            let by_row: Vec<u64> = rows.iter().map(|r| slots_hash(&columns, *r)).collect();
+            let by_row: Vec<u64> = rows
+                .iter()
+                .map(|r| slots_hash(&columns, *r, seed))
+                .collect();
             let none = vec![None; columns.len()];
-            assert_eq!(rows_hash(&columns, &rows, &none), by_row);
+            assert_eq!(rows_hash(&columns, &rows, &none, seed), by_row);
             let texts: Vec<Option<Vec<u64>>> = columns
                 .iter()
                 .map(|c| match c.data() {
                     ColumnVec::Dict(d) if d.extra().is_empty() => {
-                        Some(d.dict.iter().map(|s| text_hash(s)).collect())
+                        Some(d.dict.iter().map(|s| text_hash(s, seed)).collect())
                     }
                     _ => None,
                 })
                 .collect();
             let of_code: Vec<Option<&[u64]>> = texts.iter().map(|t| t.as_deref()).collect();
-            assert_eq!(rows_hash(&columns, &rows, &of_code), by_row);
+            assert_eq!(rows_hash(&columns, &rows, &of_code, seed), by_row);
         }
     }
     // A column of codes alone (no text outside its dictionary), hashed from the codes.
@@ -520,11 +529,11 @@ fn slow_typed_grouping_equals_generic_grouping() {
         codes.push(&Value::text(&format!("s{i:02}")));
     }
     codes.push(&Value::Null);
-    let of_code: Vec<u64> = dict.iter().map(|s| text_hash(s)).collect();
+    let of_code: Vec<u64> = dict.iter().map(|s| text_hash(s, seed)).collect();
     let rows = [4, 0, 2, 1, 3];
     assert_eq!(
-        rows_hash(&[&codes], &rows, &[Some(&of_code)]),
-        rows.map(|r| key_hash(&[codes.get(r)]))
+        rows_hash(&[&codes], &rows, &[Some(&of_code)], seed),
+        rows.map(|r| key_hash(&[codes.get(r)], seed))
     );
     // Exactly at and just past the dense threshold (code_count <= 2 * rows + 64).
     let one: Arc<[Arc<str>]> = (0..66).map(|i| Arc::from(format!("{i:03}"))).collect();
@@ -654,4 +663,185 @@ proptest::proptest! {
             }
         }
     }
+}
+
+#[test]
+fn keyed_group_hashes_are_seed_sensitive_and_consistent() {
+    let seed_a = (0x1020_3040_5060_7080, 0x90a0_b0c0_d0e0_f001);
+    let seed_b = (0xfe12_dc34_ba56_9878, 0x769a_54bc_32de_10f3);
+
+    let mut ints = Column::empty(DataType::Int64);
+    let mut texts = Column::empty(DataType::Text);
+    for i in 0..64i64 {
+        ints.push(&Value::Int64(i));
+        texts.push(&Value::text(&format!("k-{i:03}")));
+    }
+    let cols = [&ints, &texts];
+    let rows: Vec<usize> = (0..64).collect();
+    let none = [None, None];
+
+    for seed in [seed_a, seed_b] {
+        let bulk = rows_hash(&cols, &rows, &none, seed);
+        for &r in &rows {
+            let key = vec![ints.get(r), texts.get(r)];
+            assert_eq!(slots_hash(&cols, r, seed), key_hash(&key, seed));
+            assert_eq!(bulk[r], key_hash(&key, seed));
+        }
+    }
+
+    assert_ne!(
+        rows_hash(&cols, &rows, &none, seed_a),
+        rows_hash(&cols, &rows, &none, seed_b)
+    );
+    assert_ne!(
+        single_i64_key_hash(42, seed_a),
+        single_i64_key_hash(42, seed_b)
+    );
+    assert_ne!(
+        single_text_key_hash("alpha", seed_a),
+        single_text_key_hash("alpha", seed_b)
+    );
+    assert_ne!(single_null_key_hash(seed_a), single_null_key_hash(seed_b));
+    assert_ne!(
+        crate::aggregator::sparse_hash(42, seed_a),
+        crate::aggregator::sparse_hash(42, seed_b)
+    );
+}
+
+#[test]
+fn group_table_and_group_firsts_poll_cancellation() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use rizzdb_core::ctx::{Resources, SharedResources};
+
+    struct CancelAfter {
+        limit: u64,
+        calls: AtomicU64,
+    }
+    impl CancelAfter {
+        fn new(limit: u64) -> Self {
+            Self {
+                limit,
+                calls: AtomicU64::new(0),
+            }
+        }
+    }
+    impl Resources for CancelAfter {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) >= self.limit {
+                return Err(rizzdb_core::Error::query_cancelled(
+                    rizzdb_core::CancelKind::UserRequest,
+                    "cancel after",
+                ));
+            }
+            Ok(())
+        }
+        fn reserve(&self, _bytes: usize) -> rizzdb_core::Result<()> {
+            self.check_cancel()
+        }
+        fn try_reserve(&self, _bytes: usize) -> rizzdb_core::Result<bool> {
+            self.check_cancel()?;
+            Ok(true)
+        }
+        fn release(&self, _bytes: usize) {}
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    // 1. `group_firsts` / `assign_hashed` polls cancellation on large inputs.
+    let mut col = Column::empty(DataType::Int64);
+    for i in 0..2_048i64 {
+        col.push(&Value::Int64(i));
+    }
+    let rows: Vec<usize> = (0..2_048).collect();
+    let cancel_gf = CancelAfter::new(3);
+    let err =
+        group_firsts(&[&col], &rows, &cancel_gf).expect_err("group_firsts must poll check_cancel");
+    assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
+
+    // 2. `GroupTable::try_insert` polls cancellation inside the rehash loop (after `next_slots`
+    //    reserves) and leaves existing entries and memory accounting intact.
+    struct RehashCancelRes {
+        armed: core::sync::atomic::AtomicBool,
+        rehash_slots_reserved: core::sync::atomic::AtomicBool,
+        tripped_in_rehash: core::sync::atomic::AtomicBool,
+        held: AtomicU64,
+        held_at_trip: AtomicU64,
+    }
+    impl Resources for RehashCancelRes {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            if self.armed.load(Ordering::Relaxed)
+                && self.rehash_slots_reserved.load(Ordering::Relaxed)
+            {
+                self.tripped_in_rehash.store(true, Ordering::Relaxed);
+                self.held_at_trip
+                    .store(self.held.load(Ordering::Relaxed), Ordering::Relaxed);
+                return Err(rizzdb_core::Error::query_cancelled(
+                    rizzdb_core::CancelKind::UserRequest,
+                    "cancel inside rehash",
+                ));
+            }
+            Ok(())
+        }
+        fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+            self.check_cancel()?;
+            self.held.fetch_add(bytes as u64, Ordering::Relaxed);
+            if self.armed.load(Ordering::Relaxed) && bytes == 4_096 * core::mem::size_of::<u64>() {
+                self.rehash_slots_reserved.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        fn try_reserve(&self, bytes: usize) -> rizzdb_core::Result<bool> {
+            self.reserve(bytes)?;
+            Ok(true)
+        }
+        fn release(&self, bytes: usize) {
+            self.held.fetch_sub(bytes as u64, Ordering::Relaxed);
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    let rehash_res = Arc::new(RehashCancelRes {
+        armed: core::sync::atomic::AtomicBool::new(false),
+        rehash_slots_reserved: core::sync::atomic::AtomicBool::new(false),
+        tripped_in_rehash: core::sync::atomic::AtomicBool::new(false),
+        held: AtomicU64::new(0),
+        held_at_trip: AtomicU64::new(0),
+    });
+    let mut table = GroupTable::new(SharedResources::new(
+        Arc::clone(&rehash_res) as Arc<dyn Resources + Send + Sync>
+    ));
+    let key_hash_for = |i: u64| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    // Fill to exactly half of the 2048-slot table so the next insert triggers a resize to 4096.
+    for i in 0..1_024u64 {
+        assert_eq!(table.try_insert(key_hash_for(i)).unwrap(), i as u32);
+    }
+    let extra_hash = key_hash_for(1_024);
+    rehash_res.armed.store(true, Ordering::Relaxed);
+    let err = table
+        .try_insert(extra_hash)
+        .expect_err("GroupTable rehash loop must poll check_cancel");
+    assert!(matches!(err, rizzdb_core::Error::QueryCancelled { .. }));
+    assert!(
+        rehash_res.tripped_in_rehash.load(Ordering::Relaxed),
+        "cancellation must fire inside the rehash loop after next_slots reservation"
+    );
+    // Dropping `next_slots` releases the full 4096-slot temporary buffer.
+    let rehash_bytes = (4_096 * core::mem::size_of::<u64>()) as u64;
+    assert_eq!(
+        rehash_res.held.load(Ordering::Relaxed),
+        rehash_res.held_at_trip.load(Ordering::Relaxed) - rehash_bytes
+    );
+    // Existing entries remain intact and the aborted entry was not inserted.
+    for i in 0..1_024u64 {
+        let idx = i as usize;
+        assert_eq!(table.find(key_hash_for(i), |g| g == idx), Some(i as u32));
+    }
+    assert_eq!(table.find(extra_hash, |_| true), None);
+    // Disarming allows inserting the next group cleanly at index 1024.
+    rehash_res.armed.store(false, Ordering::Relaxed);
+    assert_eq!(table.try_insert(extra_hash).unwrap(), 1_024);
+    assert_eq!(table.find(extra_hash, |g| g == 1_024), Some(1_024));
 }

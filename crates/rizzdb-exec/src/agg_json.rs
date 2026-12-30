@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use rizzdb_core::ast::Order;
 use rizzdb_core::json::value_to_json_string;
 use rizzdb_core::query_memory::value_bytes;
-use rizzdb_core::{Error, FxSet, Json, Result, SqlSetKey, Value};
+use rizzdb_core::{Error, FoldSet, Json, Result, SqlSetKey, Value};
 
 use crate::agg::{Charge, cmp_order_keys};
 use crate::funcs::MAX_SCALAR_STRING_BYTES;
@@ -15,15 +15,19 @@ use crate::funcs::MAX_SCALAR_STRING_BYTES;
 /// `DISTINCT`.
 #[derive(Clone, Debug)]
 pub(crate) struct JsonbAggState {
-    pub(crate) distinct: Option<FxSet<SqlSetKey>>,
+    pub(crate) distinct: Option<FoldSet<SqlSetKey>>,
     pub(crate) order: Vec<Order>,
     pub(crate) items: Vec<(Value, Vec<Value>)>,
 }
 
 impl JsonbAggState {
     pub(crate) fn new(distinct: bool, order: Vec<Order>) -> Self {
+        Self::new_with_seed(distinct, order, (0, 0))
+    }
+
+    pub(crate) fn new_with_seed(distinct: bool, order: Vec<Order>, seed: (u64, u64)) -> Self {
         Self {
-            distinct: distinct.then(FxSet::new),
+            distinct: distinct.then(|| FoldSet::with_seed(seed)),
             order,
             items: Vec::new(),
         }

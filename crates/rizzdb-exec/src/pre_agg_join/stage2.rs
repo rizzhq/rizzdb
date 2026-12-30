@@ -1,7 +1,7 @@
 //! Stage-2 dimension lookup, streaming chunk adaptation, Top-N late materialization, and
 //! re-aggregation output helpers for [`PreAggJoin`](super::PreAggJoin) (`ADR-0079`, `ADR-0080`).
 
-use rizzdb_core::FxMap;
+use rizzdb_core::FoldMap;
 
 use rizzdb_core::ast::Order;
 use rizzdb_core::ctx::Reservation;
@@ -81,7 +81,7 @@ pub(super) fn prescan_dim(
     can_spill: bool,
 ) -> Result<Option<DimMap>> {
     let empty_filters = ScanFilters::default();
-    let mut map: DimMap = FxMap::new();
+    let mut map: DimMap = FoldMap::with_seed(env.rc.hash_seed());
     let metered = env.rc.metered();
     let dim_cap = if metered && can_spill {
         env.rc.remaining_bytes().map(|rem| rem / 2)

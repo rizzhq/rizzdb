@@ -669,7 +669,7 @@ fn partition_build_batch(
             }
             continue;
         }
-        let p = crate::spill::partition_of(key_buf, 0, pcount);
+        let p = crate::spill::partition_of(key_buf, env.rc.hash_seed(), pcount);
         build_parts[p].append_row(&row)?;
     }
     Ok(())
@@ -842,7 +842,7 @@ impl<'a> GraceJoinStep<'a> {
                         }
                         continue;
                     }
-                    let p = crate::spill::partition_of(&key_buf, 0, pcount);
+                    let p = crate::spill::partition_of(&key_buf, env.rc.hash_seed(), pcount);
                     probe_parts[p].append_row(&row)?;
                 }
             }
@@ -1042,8 +1042,8 @@ impl<'a> SpilledJoinState<'a> {
                 return Ok(true);
             }
             if depth < crate::spill::MAX_PARTITION_DEPTH && !self.build_key_pos.is_empty() {
-                // Re-partition both sides with the next hash seed.
-                let seed = depth as u64;
+                // Re-partition both sides with the next derived hash seed.
+                let seed = rizzdb_core::derive_stmt_seed(self.env.rc.hash_seed(), depth as u64);
                 let pcount = crate::spill::SPILL_PARTITIONS;
                 let mut bparts = crate::spill::create_partition_files(self.storage, pcount)
                     .expect("spill support checked");

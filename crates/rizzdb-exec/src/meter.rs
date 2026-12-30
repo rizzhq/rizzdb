@@ -147,6 +147,20 @@ impl<'a> Meter<'a> {
     pub fn check_cancel(&self) -> Result<()> {
         self.res.check_cancel()
     }
+
+    /// Underlying [`Resources`] handle for cancellation and hash-seed propagation.
+    #[inline]
+    #[must_use]
+    pub fn resources(&self) -> &'a dyn Resources {
+        self.res
+    }
+
+    /// Per-statement 128-bit hash seed from the underlying [`Resources`].
+    #[inline]
+    #[must_use]
+    pub fn hash_seed(&self) -> (u64, u64) {
+        self.res.hash_seed()
+    }
 }
 
 impl Drop for Meter<'_> {

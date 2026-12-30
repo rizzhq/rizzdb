@@ -794,7 +794,7 @@ pub(super) fn build_leaf(
 ) -> Result<Build> {
     let batches = match lookup {
         Some((raw_slot, cols)) => {
-            let values = key_values(cols);
+            let values = key_values(cols, env.rc.hash_seed());
             if values.is_empty() {
                 Vec::new()
             } else {
@@ -819,7 +819,7 @@ pub(super) fn try_build_leaf(
 ) -> Result<Option<Build>> {
     let batches = match lookup {
         Some((raw_slot, cols)) => {
-            let values = key_values(cols);
+            let values = key_values(cols, env.rc.hash_seed());
             if values.is_empty() {
                 Vec::new()
             } else {
@@ -999,7 +999,7 @@ pub(super) fn first_join<'a>(
                 return Ok(None);
             };
             if b.len <= KEY_LOOKUP_MAX_KEYS {
-                let values = key_values(&[&b.cols[r_pos]]);
+                let values = key_values(&[&b.cols[r_pos]], env.rc.hash_seed());
                 if values.is_empty() {
                     // An inner join: no key, no row.
                     (SourceRows::Empty, b, false)

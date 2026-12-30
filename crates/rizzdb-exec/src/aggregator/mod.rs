@@ -190,7 +190,7 @@ pub struct Aggregator<'q> {
     /// One string for each text a key column of dictionary codes has given
     /// ([`Aggregator::groups_by_hash`]): keys pushed from there hold these, so a row's key
     /// and a group's are one text when they are one pointer, without reading the text.
-    pub(super) strings: rizzdb_core::FxSet<std::sync::Arc<str>>,
+    pub(super) strings: rizzdb_core::FoldSet<std::sync::Arc<str>>,
     /// Per key column, what `groups_by_hash` knows of the codes of the last dictionary it
     /// saw there, kept while batches bring that dictionary.
     pub(super) code_texts: Vec<Option<CodeTexts>>,
@@ -231,13 +231,11 @@ pub struct Aggregator<'q> {
     pub(super) sparse: SparseGroups,
 }
 
-/// Multiplicative mix hash of one `i64` key for [`SparseGroups`].
+/// Keyed folded-multiply hash of one `i64` key for [`SparseGroups`] (`ADR-0105`).
 #[inline]
-pub(super) fn sparse_hash(key: i64) -> usize {
-    let mut h = key as u64;
-    h ^= h >> 32;
-    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= h >> 32;
+pub(crate) fn sparse_hash(key: i64, seed: (u64, u64)) -> usize {
+    let (init, mult) = rizzdb_core::fold_seed_pair(seed);
+    let h = rizzdb_core::folded_mul((key as u64) ^ init, mult);
     #[allow(clippy::cast_possible_truncation)]
     let out = h as usize;
     out
@@ -293,7 +291,7 @@ pub(super) enum SparseGroups {
         charged: usize,
     },
     Many {
-        slot_of: rizzdb_core::FxMap<i64, u32>,
+        slot_of: rizzdb_core::FoldMap<i64, u32>,
         keys: Vec<i64>,
         rows: Vec<u64>,
         sums: Vec<Vec<i128>>,
@@ -355,13 +353,20 @@ impl SparseGroups {
         ) {
             return false;
         }
+        let seed = mem.hash_seed();
         let mask = cap - 1;
         let mut next = vec![SparseSlot0::default(); cap];
-        for s in slots.iter() {
+        for (slot_idx, s) in slots.iter().enumerate() {
+            if (slot_idx & 0x3ff) == 0
+                && let Err(e) = mem.check_cancel()
+            {
+                mem.record_refusal(e);
+                return false;
+            }
             if s.rows == 0 {
                 continue;
             }
-            let mut idx = sparse_hash(s.key) & mask;
+            let mut idx = sparse_hash(s.key, seed) & mask;
             while next[idx].rows != 0 {
                 idx = (idx + 1) & mask;
             }
@@ -384,13 +389,20 @@ impl SparseGroups {
         ) {
             return false;
         }
+        let seed = mem.hash_seed();
         let mask = cap - 1;
         let mut next = vec![SparseSlot1::default(); cap];
-        for s in slots.iter() {
+        for (slot_idx, s) in slots.iter().enumerate() {
+            if (slot_idx & 0x3ff) == 0
+                && let Err(e) = mem.check_cancel()
+            {
+                mem.record_refusal(e);
+                return false;
+            }
             if s.rows == 0 {
                 continue;
             }
-            let mut idx = sparse_hash(s.key) & mask;
+            let mut idx = sparse_hash(s.key, seed) & mask;
             while next[idx].rows != 0 {
                 idx = (idx + 1) & mask;
             }
@@ -413,13 +425,20 @@ impl SparseGroups {
         ) {
             return false;
         }
+        let seed = mem.hash_seed();
         let mask = cap - 1;
         let mut next = vec![SparseSlot2::default(); cap];
-        for s in slots.iter() {
+        for (slot_idx, s) in slots.iter().enumerate() {
+            if (slot_idx & 0x3ff) == 0
+                && let Err(e) = mem.check_cancel()
+            {
+                mem.record_refusal(e);
+                return false;
+            }
             if s.rows == 0 {
                 continue;
             }
-            let mut idx = sparse_hash(s.key) & mask;
+            let mut idx = sparse_hash(s.key, seed) & mask;
             while next[idx].rows != 0 {
                 idx = (idx + 1) & mask;
             }
@@ -441,7 +460,7 @@ impl SparseGroups {
             return false;
         }
         let mask = slots.len() - 1;
-        let mut idx = sparse_hash(key) & mask;
+        let mut idx = sparse_hash(key, mem.hash_seed()) & mask;
         loop {
             let s = &mut slots[idx];
             if s.rows == 0 {
@@ -475,7 +494,7 @@ impl SparseGroups {
             return false;
         }
         let mask = slots.len() - 1;
-        let mut idx = sparse_hash(key) & mask;
+        let mut idx = sparse_hash(key, mem.hash_seed()) & mask;
         loop {
             let s = &mut slots[idx];
             if s.rows == 0 {
@@ -513,7 +532,7 @@ impl SparseGroups {
             return false;
         }
         let mask = slots.len() - 1;
-        let mut idx = sparse_hash(key) & mask;
+        let mut idx = sparse_hash(key, mem.hash_seed()) & mask;
         loop {
             let s = &mut slots[idx];
             if s.rows == 0 {
@@ -549,6 +568,7 @@ impl SparseGroups {
         if tail.is_empty() {
             return;
         }
+        let seed = mem.hash_seed();
         if matches!(self, Self::Empty) {
             *self = match inputs.len() {
                 0 => {
@@ -597,7 +617,7 @@ impl SparseGroups {
                     }
                 }
                 k => Self::Many {
-                    slot_of: Default::default(),
+                    slot_of: rizzdb_core::FoldMap::with_seed(seed),
                     keys: Vec::new(),
                     rows: Vec::new(),
                     // alloc-bounded: O(schema) aggregate expression count
@@ -615,6 +635,10 @@ impl SparseGroups {
             } => {
                 let mut hashes = [0usize; 64];
                 for chunk in tail.chunks(64) {
+                    if let Err(e) = mem.check_cancel() {
+                        mem.record_refusal(e);
+                        return;
+                    }
                     if (*len + chunk.len()) * 2 >= slots.len()
                         && !Self::grow_zero(mem, slots, charged)
                     {
@@ -622,7 +646,7 @@ impl SparseGroups {
                     }
                     let mask = slots.len() - 1;
                     for (h, &key) in hashes.iter_mut().zip(chunk) {
-                        *h = sparse_hash(key) & mask;
+                        *h = sparse_hash(key, seed) & mask;
                     }
                     if slots.len() >= 1 << 14 {
                         let mut seen = 0u64;
@@ -665,6 +689,10 @@ impl SparseGroups {
                 let vals = &inputs[0][from..];
                 let mut hashes = [0usize; 64];
                 for (kchunk, vchunk) in tail.chunks(64).zip(vals.chunks(64)) {
+                    if let Err(e) = mem.check_cancel() {
+                        mem.record_refusal(e);
+                        return;
+                    }
                     if (*len + kchunk.len()) * 2 >= slots.len()
                         && !Self::grow_one(mem, slots, charged)
                     {
@@ -672,7 +700,7 @@ impl SparseGroups {
                     }
                     let mask = slots.len() - 1;
                     for (h, &key) in hashes.iter_mut().zip(kchunk) {
-                        *h = sparse_hash(key) & mask;
+                        *h = sparse_hash(key, seed) & mask;
                     }
                     if slots.len() >= 1 << 13 {
                         let mut seen = 0u64;
@@ -721,6 +749,10 @@ impl SparseGroups {
                 for ((kchunk, v0chunk), v1chunk) in
                     tail.chunks(64).zip(vals0.chunks(64)).zip(vals1.chunks(64))
                 {
+                    if let Err(e) = mem.check_cancel() {
+                        mem.record_refusal(e);
+                        return;
+                    }
                     if (*len + kchunk.len()) * 2 >= slots.len()
                         && !Self::grow_two(mem, slots, charged)
                     {
@@ -728,7 +760,7 @@ impl SparseGroups {
                     }
                     let mask = slots.len() - 1;
                     for (h, &key) in hashes.iter_mut().zip(kchunk) {
-                        *h = sparse_hash(key) & mask;
+                        *h = sparse_hash(key, seed) & mask;
                     }
                     if slots.len() >= 1 << 12 {
                         let mut seen = 0u64;
@@ -782,6 +814,12 @@ impl SparseGroups {
                 let per_group = crate::meter::GROUP_BYTES
                     .max(32usize.saturating_add(sums.len().saturating_mul(16)));
                 for (j, &key) in tail.iter().enumerate() {
+                    if (j & 0xff) == 0
+                        && let Err(e) = mem.check_cancel()
+                    {
+                        mem.record_refusal(e);
+                        return;
+                    }
                     let slot = if let Some(&existing) = slot_of.get(&key) {
                         existing as usize
                     } else {

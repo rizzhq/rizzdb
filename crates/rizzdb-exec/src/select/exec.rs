@@ -88,7 +88,10 @@ impl SelectPlan {
                 _ => {
                     // Deduplicate keys across chunks so streaming bounded batches never emit
                     // duplicate rows when the same key appears in multiple chunks (`ADR-0080`).
-                    let mut seen = rizzdb_core::FxSet::with_capacity(keys.len().min(4096));
+                    let mut seen = rizzdb_core::FoldSet::with_capacity_and_seed(
+                        keys.len().min(4096),
+                        env.rc.hash_seed(),
+                    );
                     let mut unique = rizzdb_core::TrackedVec::try_with_capacity_query(
                         keys.len().min(4096),
                         env.rc.tracked_resources(),
@@ -416,7 +419,7 @@ impl SelectPlan {
             storage,
             input,
             pending_proj: None,
-            seen: FxSet::new(),
+            seen: FoldSet::with_seed(env.rc.hash_seed()),
             held: Reservation::new(env.rc),
             max_batch_bytes: 0,
             spilled: None,

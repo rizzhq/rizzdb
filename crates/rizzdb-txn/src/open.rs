@@ -394,6 +394,7 @@ impl EngineInner {
             .record_manifested(checkpointer.current().blobs.values().copied());
         let blobs = lsm_env.blobs.clone();
         let blob_reader = lsm_env.files.blob_reader();
+        let hash_seed = (vfs.random_u64(), vfs.random_u64());
         Self {
             config,
             tasks: crate::Tasks {
@@ -543,6 +544,8 @@ impl EngineInner {
                     std::sync::atomic::AtomicU64::new(1);
                 NEXT_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
+            hash_seed,
+            stmt_nonce: std::sync::atomic::AtomicU64::new(0),
             sql_caches: std::sync::OnceLock::new(),
             jsonb_stats: rizzdb_sync::locks::RankedEngineMutex::new(rizzdb_core::FxMap::default()),
             close: crate::close::CloseState::default(),

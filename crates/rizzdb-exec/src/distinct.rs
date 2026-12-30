@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rizzdb_core::{Column, ColumnVec, Value};
 
-use crate::kernels::FxMap;
+use rizzdb_core::FoldMap;
 
 /// The bytes charged per (group, value) pair: its entry and the table's spare room.
 const PAIR_BYTES: usize = 32;
@@ -173,8 +173,8 @@ impl DenseSeen {
     }
 
     /// Converts all currently marked `(group, key)` pairs into a hash set.
-    fn into_hashed(self) -> FxMap<(u32, u64), ()> {
-        let mut map = FxMap::default();
+    fn into_hashed(self, seed: (u64, u64)) -> FoldMap<(u32, u64), ()> {
+        let mut map = FoldMap::with_seed(seed);
         for (g, bits) in self.groups.into_iter().enumerate() {
             let g32 = g as u32;
             for (wi, mut w) in bits.into_iter().enumerate() {
@@ -196,24 +196,30 @@ enum Seen {
     #[default]
     Empty,
     Dense(DenseSeen),
-    Hashed(FxMap<(u32, u64), ()>),
+    Hashed(FoldMap<(u32, u64), ()>),
 }
 
 impl Seen {
-    fn spill_to_hashed(&mut self, mem: &crate::meter::Meter<'_>) {
-        let prev = std::mem::replace(self, Self::Hashed(FxMap::default()));
+    fn spill_to_hashed(&mut self, seed: (u64, u64), mem: &crate::meter::Meter<'_>) {
+        let prev = std::mem::replace(self, Self::Hashed(FoldMap::with_seed(seed)));
         if let Self::Dense(dense) = prev {
             // Release any over-allocated dense bitset headroom beyond `charged_pairs` so the
             // hash set only carries exact `PAIR_BYTES * len` accounting (`ADR-0080`).
             mem.release(dense.charged_extra);
-            *self = Self::Hashed(dense.into_hashed());
+            *self = Self::Hashed(dense.into_hashed(seed));
         }
     }
 
     /// Inserts one `(g, bkey)` (biased key) into `self`, spilling from `Dense` to `Hashed` if
     /// needed; returns `true` iff `(g, bkey)` was not previously seen.
     #[inline]
-    fn insert_biased(&mut self, g: u32, bkey: u64, mem: &crate::meter::Meter<'_>) -> bool {
+    fn insert_biased(
+        &mut self,
+        g: u32,
+        bkey: u64,
+        seed: (u64, u64),
+        mem: &crate::meter::Meter<'_>,
+    ) -> bool {
         loop {
             match self {
                 Self::Empty => {
@@ -222,7 +228,7 @@ impl Seen {
                 Self::Dense(d) => {
                     let g_idx = g as usize;
                     if !d.ensure_group(g_idx, mem) {
-                        self.spill_to_hashed(mem);
+                        self.spill_to_hashed(seed, mem);
                         continue;
                     }
                     if let Some(off) = bkey.checked_sub(d.bbase)
@@ -239,7 +245,7 @@ impl Seen {
                         return false;
                     }
                     if !d.try_expand(bkey, mem) {
-                        self.spill_to_hashed(mem);
+                        self.spill_to_hashed(seed, mem);
                         continue;
                     }
                 }
@@ -266,17 +272,30 @@ struct DictCache {
 /// One `DISTINCT` aggregate's seen values.
 #[derive(Default)]
 pub struct Distinct {
+    /// Per-statement hash seed for keyed `FoldMap` tables (`ADR-0105`).
+    seed: (u64, u64),
     /// The (group, value key) pairs seen (dense bitset when small span, else hash set).
     seen: Seen,
     /// The number of each string seen.
-    texts: FxMap<Arc<str>, u64>,
+    texts: FoldMap<Arc<str>, u64>,
     /// Cached code -> `1 + text_key` map for the most recent `ColumnVec::Dict` dictionary.
     last_dict: Option<DictCache>,
     /// The number of each value seen that is neither an integer nor a string.
-    values: FxMap<Value, u64>,
+    values: FoldMap<Value, u64>,
 }
 
 impl Distinct {
+    /// Creates an empty [`Distinct`] tracker keyed with `seed` (`ADR-0105`).
+    #[must_use]
+    pub fn with_seed(seed: (u64, u64)) -> Self {
+        Self {
+            seed,
+            seen: Seen::Empty,
+            texts: FoldMap::with_seed(seed),
+            last_dict: None,
+            values: FoldMap::with_seed(seed),
+        }
+    }
     /// Ensures `self.last_dict` holds a `by_code` mapping for `dict` (when `extra` is empty),
     /// reusing the existing mapping on `Arc::ptr_eq` or carrying over matching entries via a
     /// linear merge of the two sorted dictionaries.
@@ -358,7 +377,7 @@ impl Distinct {
             if span < DENSE_MAX_SPAN as u64 {
                 self.seen = Seen::Dense(DenseSeen::new(bmin, (span as usize) + 1));
             } else {
-                self.seen = Seen::Hashed(FxMap::default());
+                self.seen = Seen::Hashed(FoldMap::with_seed(self.seed));
             }
         }
         if let Seen::Dense(d) = &mut self.seen
@@ -418,7 +437,11 @@ impl Distinct {
             }
             if let Some(start) = fell_out_at {
                 for (r, &x) in v.iter().enumerate().skip(start) {
-                    if valid[r] && self.seen.insert_biased(0, bias_i64(x.into()), mem) {
+                    if valid[r]
+                        && self
+                            .seen
+                            .insert_biased(0, bias_i64(x.into()), self.seed, mem)
+                    {
                         out.0.push(r);
                         out.1.push(0);
                     }
@@ -427,7 +450,11 @@ impl Distinct {
             return out;
         }
         for (r, &x) in v.iter().enumerate() {
-            if valid[r] && self.seen.insert_biased(0, bias_i64(x.into()), mem) {
+            if valid[r]
+                && self
+                    .seen
+                    .insert_biased(0, bias_i64(x.into()), self.seed, mem)
+            {
                 out.0.push(r);
                 out.1.push(0);
             }
@@ -465,7 +492,7 @@ impl Distinct {
             if span < DENSE_MAX_SPAN as u64 {
                 self.seen = Seen::Dense(DenseSeen::new(bmin, (span as usize) + 1));
             } else {
-                self.seen = Seen::Hashed(FxMap::default());
+                self.seen = Seen::Hashed(FoldMap::with_seed(self.seed));
             }
         }
         if let Some(g0) = single_g
@@ -504,7 +531,11 @@ impl Distinct {
             }
             if let Some(pos) = fell_out_at {
                 for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
-                    if valid[r] && self.seen.insert_biased(g, bias_i64(v[r].into()), mem) {
+                    if valid[r]
+                        && self
+                            .seen
+                            .insert_biased(g, bias_i64(v[r].into()), self.seed, mem)
+                    {
                         out.0.push(r);
                         out.1.push(g);
                     }
@@ -546,7 +577,11 @@ impl Distinct {
             }
             if let Some(pos) = fell_out_at {
                 for (&r, &g) in rows[pos..].iter().zip(&group[pos..]) {
-                    if valid[r] && self.seen.insert_biased(g, bias_i64(v[r].into()), mem) {
+                    if valid[r]
+                        && self
+                            .seen
+                            .insert_biased(g, bias_i64(v[r].into()), self.seed, mem)
+                    {
                         out.0.push(r);
                         out.1.push(g);
                     }
@@ -555,7 +590,11 @@ impl Distinct {
             return out;
         }
         for (&r, &g) in rows.iter().zip(group) {
-            if valid[r] && self.seen.insert_biased(g, bias_i64(v[r].into()), mem) {
+            if valid[r]
+                && self
+                    .seen
+                    .insert_biased(g, bias_i64(v[r].into()), self.seed, mem)
+            {
                 out.0.push(r);
                 out.1.push(g);
             }
@@ -639,7 +678,7 @@ impl Distinct {
                                     *known = 1 + text_key(&mut self.texts, d.string(code_u32), mem);
                                 }
                                 let key = *known - 1;
-                                if self.seen.insert_biased(0, SIGN_BIT + key, mem) {
+                                if self.seen.insert_biased(0, SIGN_BIT + key, self.seed, mem) {
                                     out.0.push(r);
                                     out.1.push(0);
                                 }
@@ -656,7 +695,7 @@ impl Distinct {
                             *known = 1 + text_key(&mut self.texts, d.string(code_u32), mem);
                         }
                         let key = *known - 1;
-                        if self.seen.insert_biased(0, SIGN_BIT + key, mem) {
+                        if self.seen.insert_biased(0, SIGN_BIT + key, self.seed, mem) {
                             out.0.push(r);
                             out.1.push(0);
                         }
@@ -710,7 +749,7 @@ impl Distinct {
                 for (&r, &g) in rows.iter().zip(group) {
                     if valid[r] {
                         let key = text_key(&mut self.texts, &v[r], mem);
-                        if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
+                        if self.seen.insert_biased(g, SIGN_BIT + key, self.seed, mem) {
                             out.0.push(r);
                             out.1.push(g);
                         }
@@ -776,7 +815,7 @@ impl Distinct {
                                         1 + text_key(&mut self.texts, d.string(d.codes[r]), mem);
                                 }
                                 let key = *known - 1;
-                                if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
+                                if self.seen.insert_biased(g, SIGN_BIT + key, self.seed, mem) {
                                     out.0.push(r);
                                     out.1.push(g);
                                 }
@@ -830,7 +869,7 @@ impl Distinct {
                                         1 + text_key(&mut self.texts, d.string(d.codes[r]), mem);
                                 }
                                 let key = *known - 1;
-                                if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
+                                if self.seen.insert_biased(g, SIGN_BIT + key, self.seed, mem) {
                                     out.0.push(r);
                                     out.1.push(g);
                                 }
@@ -847,7 +886,7 @@ impl Distinct {
                             *known = 1 + text_key(&mut self.texts, d.string(d.codes[r]), mem);
                         }
                         let key = *known - 1;
-                        if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
+                        if self.seen.insert_biased(g, SIGN_BIT + key, self.seed, mem) {
                             out.0.push(r);
                             out.1.push(g);
                         }
@@ -865,7 +904,7 @@ impl Distinct {
                             mem.charge(VALUE_BYTES + rizzdb_core::query_memory::value_bytes(v));
                             next
                         });
-                        if self.seen.insert_biased(g, SIGN_BIT + key, mem) {
+                        if self.seen.insert_biased(g, SIGN_BIT + key, self.seed, mem) {
                             out.0.push(r);
                             out.1.push(g);
                         }
@@ -878,7 +917,11 @@ impl Distinct {
 }
 
 /// The number of string `s`, a new one if it is new.
-fn text_key(texts: &mut FxMap<Arc<str>, u64>, s: &Arc<str>, mem: &crate::meter::Meter<'_>) -> u64 {
+fn text_key(
+    texts: &mut FoldMap<Arc<str>, u64>,
+    s: &Arc<str>,
+    mem: &crate::meter::Meter<'_>,
+) -> u64 {
     if let Some(key) = texts.get(s.as_ref()) {
         return *key;
     }

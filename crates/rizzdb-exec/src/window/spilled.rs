@@ -20,7 +20,9 @@ use super::frame::{
     eval_range_offset, has_column_ref, keys_equal, validate_range_key_offset,
 };
 use super::sliding::{InvertibleAgg, MonotonicDeque};
-use super::spilled_frames::{try_eval_spilled_agg_general, try_eval_spilled_value_nav_general};
+use super::spilled_frames::{
+    fold_ring_agg, try_eval_spilled_agg_general, try_eval_spilled_value_nav_general,
+};
 
 fn bound_is_const(b: &WindowFrameBound) -> bool {
     match b {
@@ -885,7 +887,7 @@ fn eval_spilled_agg_whole(
     out: &mut SpillFile,
 ) -> Result<()> {
     let mut agg_mem = Reservation::new(env.rc);
-    let mut state = AggState::new(agg_func).with_input(input_ty);
+    let mut state = AggState::new_with_seed(agg_func, env.rc.hash_seed()).with_input(input_ty);
     let mut reader = part_file.reader()?;
     let mut i = 0usize;
     while let Some(rec) = reader.next_row()? {
@@ -921,7 +923,7 @@ fn eval_spilled_agg_running(
     out: &mut SpillFile,
 ) -> Result<()> {
     let mut agg_mem = Reservation::new(env.rc);
-    let mut state = AggState::new(agg_func).with_input(input_ty);
+    let mut state = AggState::new_with_seed(agg_func, env.rc.hash_seed()).with_input(input_ty);
     let mut reader = part_file.reader()?;
     if units == WindowFrameUnits::Rows {
         let mut i = 0usize;
@@ -1018,23 +1020,7 @@ fn eval_spilled_sliding_rows_ring(
                 held.shrink(b);
             }
         }
-        let mut agg_mem = Reservation::new(env.rc);
-        let mut state = AggState::new(agg_func).with_input(input_ty);
-        for (k, (_, v)) in ring.iter().enumerate() {
-            if k.is_multiple_of(256) {
-                env.rc.check_cancel()?;
-            }
-            if let Some(val) = v {
-                if is_star {
-                    state.push_star();
-                } else {
-                    state.push(val.clone(), &mut agg_mem)?;
-                }
-            }
-        }
-        let freed = state.prepare_finish();
-        agg_mem.shrink(freed);
-        out.append_row(&[state.finish(&mut agg_mem)?])?;
+        out.append_row(&[fold_ring_agg(agg_func, input_ty, is_star, &ring, env)?])?;
     }
     Ok(())
 }

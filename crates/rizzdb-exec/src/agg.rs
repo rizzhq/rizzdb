@@ -2,7 +2,7 @@
 //! `MAX`, their `DISTINCT` forms and `STRING_AGG` (ADR-0062), one implementation for both
 //! engines.
 
-use rizzdb_core::FxSet;
+use rizzdb_core::FoldSet;
 use std::cmp::Ordering;
 
 use rizzdb_core::ast::AggFunc;
@@ -127,13 +127,25 @@ impl AggState {
     /// The empty state of the standard aggregate `func`.
     #[must_use]
     pub fn new(func: AggFunc) -> Self {
-        Self(Kind::new(func))
+        Self::new_with_seed(func, (0, 0))
+    }
+
+    /// The empty state of the standard aggregate `func` keyed with `seed` (`ADR-0105`).
+    #[must_use]
+    pub fn new_with_seed(func: AggFunc, seed: (u64, u64)) -> Self {
+        Self(Kind::new_with_seed(func, seed))
     }
 
     /// The empty state of the planned aggregate `agg`.
     #[must_use]
     pub fn for_plan(agg: &rizzdb_sql::PlanAgg) -> Self {
-        Self(Kind::for_plan(agg))
+        Self::for_plan_with_seed(agg, (0, 0))
+    }
+
+    /// The empty state of the planned aggregate `agg` keyed with `seed` (`ADR-0105`).
+    #[must_use]
+    pub fn for_plan_with_seed(agg: &rizzdb_sql::PlanAgg, seed: (u64, u64)) -> Self {
+        Self(Kind::for_plan_with_seed(agg, seed))
     }
 
     /// Whether `agg` is a `DISTINCT` aggregate (`COUNT/SUM/AVG/ARRAY_AGG/STRING_AGG/STDDEV/VAR(DISTINCT ...)`).
@@ -347,9 +359,9 @@ impl AggState {
 #[derive(Clone)]
 enum Kind {
     Count(i64),
-    CountDistinct(FxSet<SqlSetKey>),
+    CountDistinct(FoldSet<SqlSetKey>),
     Sum {
-        distinct: Option<FxSet<SqlSetKey>>,
+        distinct: Option<FoldSet<SqlSetKey>>,
         acc: Option<Value>,
         /// Every input so far was `Int64`: the sum is `int8` and may pass `i64` only on the way
         /// (ADR-0058, amended).
@@ -359,7 +371,7 @@ enum Kind {
         out_type: Option<DataType>,
     },
     Avg {
-        distinct: Option<FxSet<SqlSetKey>>,
+        distinct: Option<FoldSet<SqlSetKey>>,
         acc: AvgAcc,
         /// The argument's static type: a decimal average has the scale `AVG` of it states.
         input: Option<DataType>,
@@ -371,14 +383,14 @@ enum Kind {
     BoolAnd(Option<bool>),
     BoolOr(Option<bool>),
     ArrayAgg {
-        distinct: Option<FxSet<SqlSetKey>>,
+        distinct: Option<FoldSet<SqlSetKey>>,
         order: Vec<rizzdb_core::ast::Order>,
         items: Vec<(Value, Vec<Value>)>,
         elem_is_array: bool,
         elem_type: Option<rizzdb_core::ArrayElemType>,
     },
     StringAgg {
-        distinct: Option<FxSet<String>>,
+        distinct: Option<FoldSet<String>>,
         buf: Option<String>,
         order: Vec<rizzdb_core::ast::Order>,
         ordered: Vec<(String, Option<String>, Vec<Value>)>,
@@ -397,12 +409,12 @@ fn array_elem_from_input(dt: DataType) -> Option<rizzdb_core::ArrayElemType> {
 }
 
 impl Kind {
-    /// The empty state of the standard aggregate `func`.
-    fn new(func: AggFunc) -> Self {
+    /// The empty state of the standard aggregate `func`, keyed with `seed`.
+    fn new_with_seed(func: AggFunc, seed: (u64, u64)) -> Self {
         use crate::agg_stats::{PercentileAggState, StatsAggState, StatsKind};
         match func {
             AggFunc::Count => Self::Count(0),
-            AggFunc::CountDistinct => Self::CountDistinct(FxSet::new()),
+            AggFunc::CountDistinct => Self::CountDistinct(FoldSet::with_seed(seed)),
             AggFunc::Sum => Self::Sum {
                 distinct: None,
                 acc: None,
@@ -410,7 +422,7 @@ impl Kind {
                 out_type: None,
             },
             AggFunc::SumDistinct => Self::Sum {
-                distinct: Some(FxSet::new()),
+                distinct: Some(FoldSet::with_seed(seed)),
                 acc: None,
                 ints: true,
                 out_type: None,
@@ -421,7 +433,7 @@ impl Kind {
                 input: None,
             },
             AggFunc::AvgDistinct => Self::Avg {
-                distinct: Some(FxSet::new()),
+                distinct: Some(FoldSet::with_seed(seed)),
                 acc: AvgAcc::default(),
                 input: None,
             },
@@ -443,7 +455,7 @@ impl Kind {
                 elem_type: None,
             },
             AggFunc::ArrayAggDistinct => Self::ArrayAgg {
-                distinct: Some(FxSet::new()),
+                distinct: Some(FoldSet::with_seed(seed)),
                 order: Vec::new(),
                 items: Vec::new(),
                 elem_is_array: false,
@@ -456,32 +468,56 @@ impl Kind {
                 ordered: Vec::new(),
             },
             AggFunc::StringAggDistinct => Self::StringAgg {
-                distinct: Some(FxSet::new()),
+                distinct: Some(FoldSet::with_seed(seed)),
                 buf: None,
                 order: Vec::new(),
                 ordered: Vec::new(),
             },
-            AggFunc::JsonbAgg => {
-                Self::JsonbAgg(crate::agg_json::JsonbAggState::new(false, Vec::new()))
-            }
-            AggFunc::JsonbAggDistinct => {
-                Self::JsonbAgg(crate::agg_json::JsonbAggState::new(true, Vec::new()))
-            }
+            AggFunc::JsonbAgg => Self::JsonbAgg(crate::agg_json::JsonbAggState::new_with_seed(
+                false,
+                Vec::new(),
+                seed,
+            )),
+            AggFunc::JsonbAggDistinct => Self::JsonbAgg(
+                crate::agg_json::JsonbAggState::new_with_seed(true, Vec::new(), seed),
+            ),
             AggFunc::JsonbObjectAgg => {
                 Self::JsonbObjectAgg(crate::agg_json::JsonbObjectAggState::new(Vec::new()))
             }
-            AggFunc::StddevSamp => Self::Stats(StatsAggState::new(StatsKind::StddevSamp, false)),
-            AggFunc::StddevSampDistinct => {
-                Self::Stats(StatsAggState::new(StatsKind::StddevSamp, true))
+            AggFunc::StddevSamp => Self::Stats(StatsAggState::new_with_seed(
+                StatsKind::StddevSamp,
+                false,
+                seed,
+            )),
+            AggFunc::StddevSampDistinct => Self::Stats(StatsAggState::new_with_seed(
+                StatsKind::StddevSamp,
+                true,
+                seed,
+            )),
+            AggFunc::StddevPop => Self::Stats(StatsAggState::new_with_seed(
+                StatsKind::StddevPop,
+                false,
+                seed,
+            )),
+            AggFunc::StddevPopDistinct => Self::Stats(StatsAggState::new_with_seed(
+                StatsKind::StddevPop,
+                true,
+                seed,
+            )),
+            AggFunc::VarSamp => Self::Stats(StatsAggState::new_with_seed(
+                StatsKind::VarSamp,
+                false,
+                seed,
+            )),
+            AggFunc::VarSampDistinct => {
+                Self::Stats(StatsAggState::new_with_seed(StatsKind::VarSamp, true, seed))
             }
-            AggFunc::StddevPop => Self::Stats(StatsAggState::new(StatsKind::StddevPop, false)),
-            AggFunc::StddevPopDistinct => {
-                Self::Stats(StatsAggState::new(StatsKind::StddevPop, true))
+            AggFunc::VarPop => {
+                Self::Stats(StatsAggState::new_with_seed(StatsKind::VarPop, false, seed))
             }
-            AggFunc::VarSamp => Self::Stats(StatsAggState::new(StatsKind::VarSamp, false)),
-            AggFunc::VarSampDistinct => Self::Stats(StatsAggState::new(StatsKind::VarSamp, true)),
-            AggFunc::VarPop => Self::Stats(StatsAggState::new(StatsKind::VarPop, false)),
-            AggFunc::VarPopDistinct => Self::Stats(StatsAggState::new(StatsKind::VarPop, true)),
+            AggFunc::VarPopDistinct => {
+                Self::Stats(StatsAggState::new_with_seed(StatsKind::VarPop, true, seed))
+            }
             AggFunc::PercentileCont => Self::OrderedSet(PercentileAggState::new(
                 true,
                 rizzdb_core::ast::Order::Asc,
@@ -495,11 +531,11 @@ impl Kind {
         }
     }
 
-    fn for_plan(agg: &rizzdb_sql::PlanAgg) -> Self {
+    fn for_plan_with_seed(agg: &rizzdb_sql::PlanAgg, seed: (u64, u64)) -> Self {
         match agg {
             rizzdb_sql::PlanAgg::Std(func, arg, _, order_by) => {
-                let mut state =
-                    Self::new(*func).with_input(arg.as_ref().and_then(|a| a.data_type()));
+                let mut state = Self::new_with_seed(*func, seed)
+                    .with_input(arg.as_ref().and_then(|a| a.data_type()));
                 match &mut state {
                     Self::ArrayAgg { order, .. } => {
                         *order = order_by.iter().map(|o| o.order).collect();
@@ -514,7 +550,7 @@ impl Kind {
             rizzdb_sql::PlanAgg::StringAgg {
                 distinct, order_by, ..
             } => Self::StringAgg {
-                distinct: distinct.then(FxSet::new),
+                distinct: distinct.then(|| FoldSet::with_seed(seed)),
                 buf: None,
                 order: order_by.iter().map(|o| o.order).collect(),
                 ordered: Vec::new(),
@@ -1561,7 +1597,7 @@ mod tests {
 
     fn string_agg_ordered(distinct: bool, order: Order) -> AggState {
         AggState(Kind::StringAgg {
-            distinct: distinct.then(FxSet::new),
+            distinct: distinct.then(|| FoldSet::with_seed((0, 0))),
             buf: None,
             order: vec![order],
             ordered: Vec::new(),
@@ -1570,7 +1606,7 @@ mod tests {
 
     fn array_agg_ordered(distinct: bool, order: Order) -> AggState {
         AggState(Kind::ArrayAgg {
-            distinct: distinct.then(FxSet::new),
+            distinct: distinct.then(|| FoldSet::with_seed((0, 0))),
             order: vec![order],
             items: Vec::new(),
             elem_is_array: false,
@@ -1728,5 +1764,30 @@ mod tests {
             .expect("finish after prepare_finish must succeed within accumulation peak");
         let expected = items.join("|");
         assert_eq!(val, Value::text(&expected));
+    }
+
+    #[test]
+    fn distinct_agg_state_uses_supplied_hash_seed() {
+        let mut a = AggState::new_with_seed(AggFunc::CountDistinct, (1, 2));
+        let mut b = AggState::new_with_seed(AggFunc::CountDistinct, (3, 4));
+        let mut mem_a = TrackingCharge::new(usize::MAX);
+        let mut mem_b = TrackingCharge::new(usize::MAX);
+        for i in 0..64i64 {
+            a.push(Value::Int64(i), &mut mem_a).unwrap();
+            b.push(Value::Int64(i), &mut mem_b).unwrap();
+        }
+        let (Kind::CountDistinct(set_a), Kind::CountDistinct(set_b)) = (&a.0, &b.0) else {
+            panic!("expected CountDistinct sets");
+        };
+        let order_a: Vec<&SqlSetKey> = set_a.iter().collect();
+        let order_b: Vec<&SqlSetKey> = set_b.iter().collect();
+        assert_eq!(order_a.len(), 64);
+        assert_eq!(order_b.len(), 64);
+        assert_ne!(
+            order_a, order_b,
+            "distinct seeds must reorder FoldSet buckets"
+        );
+        assert_eq!(a.finish(&mut mem_a).unwrap(), Value::Int64(64));
+        assert_eq!(b.finish(&mut mem_b).unwrap(), Value::Int64(64));
     }
 }

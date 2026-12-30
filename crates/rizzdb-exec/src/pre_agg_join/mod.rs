@@ -32,7 +32,7 @@ use self::stage2::{
     StreamingDimLookup, TopNStage2Iter, TopNStage2Source, estimate_batch_bytes,
     extract_non_null_fk_rows, prescan_dim, push_non_null_fk_batch, stream_reagg_groups,
 };
-use rizzdb_core::FxMap;
+use rizzdb_core::FoldMap;
 use std::sync::Arc;
 
 use rizzdb_core::ast::{AggFunc, Order};
@@ -114,9 +114,9 @@ enum ReaggState {
 }
 
 impl ReaggState {
-    fn new(spec: &Stage2Agg) -> Self {
+    fn new(spec: &Stage2Agg, seed: (u64, u64)) -> Self {
         match spec {
-            Stage2Agg::Combine { func, .. } => Self::Std(AggState::new(*func)),
+            Stage2Agg::Combine { func, .. } => Self::Std(AggState::new_with_seed(*func, seed)),
             Stage2Agg::SumWidened { target, .. } => Self::SumWidened {
                 sums: crate::kernels::Sums::default(),
                 target: *target,
@@ -180,7 +180,7 @@ pub(super) struct TopNPlan {
     pub(super) order_exprs: Vec<(TypedExpr, Order)>,
 }
 
-type DimMap = FxMap<SqlSetKey, Vec<Value>>;
+type DimMap = FoldMap<SqlSetKey, Vec<Value>>;
 
 /// Computes the total Top-N candidate retention count `offset + limit` without overflow.
 #[inline]
@@ -480,7 +480,8 @@ impl PreAggJoin {
         let metered = env.rc.metered();
         let dcount = self.dims.len();
         let gcount = self.dim_groups.len();
-        let mut index: FxMap<Vec<SqlSetKey>, usize> = FxMap::new();
+        let seed = env.rc.hash_seed();
+        let mut index: FoldMap<Vec<SqlSetKey>, usize> = FoldMap::with_seed(seed);
         let mut groups: Vec<(Vec<Value>, Vec<ReaggState>)> = Vec::new();
         let soft_rc = crate::ctx::SoftResources(env.rc);
         let match_env = if can_spill {
@@ -537,7 +538,8 @@ impl PreAggJoin {
                                 held.grow(bytes)?;
                             }
                         }
-                        let states: Vec<ReaggState> = specs.iter().map(ReaggState::new).collect();
+                        let states: Vec<ReaggState> =
+                            specs.iter().map(|s| ReaggState::new(s, seed)).collect();
                         let g = groups.len();
                         index.insert(set, g);
                         groups.push((gvals, states));
@@ -935,7 +937,8 @@ impl PreAggJoin {
             } else {
                 0
             };
-            let mut map: DimMap = FxMap::with_capacity(dim_len.min(OUT_BATCH_ROWS));
+            let mut map: DimMap =
+                FoldMap::with_capacity_and_seed(dim_len.min(OUT_BATCH_ROWS), env.rc.hash_seed());
             for r in 0..dim_len {
                 let mut dim_row = Vec::with_capacity(dim.cols.len());
                 for c in &dim_batch.columns {
