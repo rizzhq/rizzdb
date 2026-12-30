@@ -453,6 +453,16 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         )));
                     }
                 };
+                if let Ok(oid32) = i32::try_from(oid)
+                    && let Some(
+                        dt @ (DataType::Enum(_)
+                        | DataType::Array(rizzdb_core::ArrayElemType::Enum(_))),
+                    ) = DataType::from_pg_oid(oid32)
+                {
+                    return Ok(Value::text(
+                        &dt.pg_type_display_with_enums(&|id| rc.enum_def(id)),
+                    ));
+                }
                 Ok(Value::text(&DataType::format_pg_type_oid(oid, typmod)))
             }
             "PG_TYPEOF" => {
@@ -462,7 +472,17 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 // Evaluate the operand so runtime errors such as 1/0 are still raised,
                 // matching PostgreSQL's strict evaluation of pg_typeof(expr).
                 let _ = eval(&args[0])?;
-                eval(&args[1])
+                match eval(&args[1])? {
+                    Value::Int64(oid) => {
+                        let name = i32::try_from(oid)
+                            .ok()
+                            .and_then(DataType::from_pg_oid)
+                            .map(|dt| dt.pg_type_display_with_enums(&|id| rc.enum_def(id)))
+                            .unwrap_or_else(|| DataType::format_pg_type_oid(oid, -1));
+                        Ok(Value::text(&name))
+                    }
+                    other => Ok(other),
+                }
             }
             "PG_GET_EXPR" => {
                 if !(2..=3).contains(&args.len()) {
@@ -476,7 +496,11 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 match expr_val {
                     Value::Null => Ok(Value::Null),
                     Value::Text(s) => Ok(Value::Text(s)),
-                    other => Ok(Value::text(&other.format_text().unwrap_or_default())),
+                    other => Ok(Value::text(
+                        &other
+                            .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                            .unwrap_or_default(),
+                    )),
                 }
             }
             "OBJ_DESCRIPTION" | "COL_DESCRIPTION" | "PG_GET_SERIAL_SEQUENCE" => {
@@ -525,7 +549,11 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                             Ok(Value::text(&out))
                         }
                     }
-                    other => Ok(Value::text(&other.format_text().unwrap_or_default())),
+                    other => Ok(Value::text(
+                        &other
+                            .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                            .unwrap_or_default(),
+                    )),
                 }
             }
             "CURRENT_SETTING" => {
@@ -661,7 +689,9 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                                     }
                                 }
                                 other => {
-                                    if let Some(s) = other.pg_text() {
+                                    if let Some(s) = other
+                                        .pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                                    {
                                         push_piece(&s)?;
                                     }
                                 }
@@ -685,7 +715,11 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         }
                     }
                     other => {
-                        return Ok(Value::text(&other.format_text().unwrap_or_default()));
+                        return Ok(Value::text(
+                            &other
+                                .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                                .unwrap_or_default(),
+                        ));
                     }
                 }
                 Ok(Value::text(&out))

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use rizzdb_core::ast::Order;
-use rizzdb_core::json::{value_to_json_string, write_value_as_json};
+use rizzdb_core::json::value_to_json_string;
 use rizzdb_core::query_memory::value_bytes;
 use rizzdb_core::{Error, FxSet, Json, Result, SqlSetKey, Value};
 
@@ -157,7 +157,12 @@ fn encode_json_array_items<'a>(
         if i > 0 {
             out.push(',');
         }
-        write_value_as_json(v, &tz, &mut out)?;
+        rizzdb_core::json::write_value_as_json_with_enums(
+            v,
+            &tz,
+            &|id| mem.enum_def(id),
+            &mut out,
+        )?;
         if out.len() > MAX_SCALAR_STRING_BYTES {
             return Err(Error::MemoryBudgetExceeded {
                 used: out.len(),
@@ -215,7 +220,9 @@ impl JsonbObjectAggState {
                     message: "key value must be scalar, not array, composite, or json".into(),
                 });
             }
-            other => other.format_text().unwrap_or_default(),
+            other => other
+                .format_text_with_enums(mem.time_zone(), &|id| mem.enum_def(id))
+                .unwrap_or_default(),
         };
         if mem.metered() {
             let mut need = k_str
@@ -332,7 +339,12 @@ fn encode_json_object_entries<'a>(
         let k_json = value_to_json_string(&Value::text(k), &tz)?;
         out.push_str(&k_json);
         out.push(':');
-        write_value_as_json(v, &tz, &mut out)?;
+        rizzdb_core::json::write_value_as_json_with_enums(
+            v,
+            &tz,
+            &|id| mem.enum_def(id),
+            &mut out,
+        )?;
         if out.len() > MAX_SCALAR_STRING_BYTES {
             return Err(Error::MemoryBudgetExceeded {
                 used: out.len(),

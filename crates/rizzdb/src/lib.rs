@@ -566,7 +566,8 @@ impl Database {
             });
         }
 
-        let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
+        let ro = self.engine.begin_read_only();
+        let compiled = rizzdb_query::CompiledTableConstraints::compile_for_txn(&ro, &def)?;
         let statement = self.statement();
         statement.check_now()?;
         let has_checks = !def.constraints.checks.is_empty();
@@ -624,7 +625,7 @@ impl Database {
     where
         I: IntoIterator<Item = Vec<Value>>,
     {
-        let compiled = rizzdb_query::CompiledTableConstraints::compile(def)?;
+        let compiled = rizzdb_query::CompiledTableConstraints::compile_for_txn(tx, def)?;
         let has_checks = !def.constraints.checks.is_empty();
         let has_fks = !def.constraints.foreign_keys.is_empty();
         let has_self_ref_fk = def

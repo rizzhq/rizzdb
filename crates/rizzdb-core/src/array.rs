@@ -537,10 +537,12 @@ pub fn parse_pg_oidvector(raw: &str) -> Result<crate::array_val::ArrayVal> {
     )
 }
 
-/// Decodes a PostgreSQL v3 binary array cell into a typed binary [`crate::array_val::ArrayVal`].
-pub fn decode_pg_binary_array_val(
+/// Decodes a PostgreSQL v3 binary array cell into a typed binary [`crate::array_val::ArrayVal`],
+/// resolving enum labels via `enums` (`ADR-0130`).
+pub fn decode_pg_binary_array_val_with_enums(
     bytes: &[u8],
     expected_elem: Option<DataType>,
+    enums: crate::ctx::EnumLookup<'_>,
 ) -> Result<crate::array_val::ArrayVal> {
     if bytes.len() < 12 {
         return Err(Error::InvalidValue {
@@ -637,16 +639,26 @@ pub fn decode_pg_binary_array_val(
             }
             let slice = &bytes[pos..pos + cu];
             pos += cu;
-            let val = if let Some(res) = DataType::decode_pg_binary_oid(wire_elem_oid, slice) {
+            let val = if let Some(res) =
+                DataType::decode_pg_binary_oid_with_enums(wire_elem_oid, slice, enums)
+            {
                 res?
             } else {
-                elem_dt.decode_pg_binary(slice)?
+                elem_dt.decode_pg_binary_with_enums(slice, enums)?
             };
             elems.push(val);
         }
     }
 
     crate::array_val::ArrayVal::from_values(elem_type, &dims, &lower_bounds, &elems)
+}
+
+/// Decodes a PostgreSQL v3 binary array cell into a typed binary [`crate::array_val::ArrayVal`].
+pub fn decode_pg_binary_array_val(
+    bytes: &[u8],
+    expected_elem: Option<DataType>,
+) -> Result<crate::array_val::ArrayVal> {
+    decode_pg_binary_array_val_with_enums(bytes, expected_elem, &|_| None)
 }
 
 /// Decodes a PostgreSQL v3 binary array cell into a canonical PG array text string.

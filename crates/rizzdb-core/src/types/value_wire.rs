@@ -206,6 +206,24 @@ impl Value {
         }
     }
 
+    /// Formats `self` in PostgreSQL v3 text wire format in `tz`, resolving [`Value::Enum`] and
+    /// enum-array labels via `enums` (`ADR-0130`).
+    pub fn pg_text_with_enums(
+        &self,
+        tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Option<String> {
+        match self {
+            Value::Enum(ev) => Some(
+                enums(ev.type_id)
+                    .and_then(|def| def.label_of(ev.sort_order).map(str::to_owned))
+                    .unwrap_or_else(|| format!("enum({}:{})", ev.type_id.get(), ev.sort_order)),
+            ),
+            Value::Array(a) => Some(a.format_pg_text_with_enums(tz, enums)),
+            _ => self.pg_text_in_tz(tz),
+        }
+    }
+
     /// Formats `self` in PostgreSQL v3 text wire format (`None` for SQL `NULL`).
     pub fn pg_text(&self) -> Option<String> {
         self.pg_text_in_tz(&super::TimeZone::UTC)
@@ -432,6 +450,71 @@ impl Value {
             }
         }
         true
+    }
+
+    /// Appends `self` in PostgreSQL v3 text wire format in `tz` with enum catalog lookup
+    /// (`ADR-0130`), returning `false` for SQL `NULL`.
+    pub fn write_pg_text_with_enums(
+        &self,
+        tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        match self {
+            Value::Null => false,
+            Value::Enum(ev) => {
+                if let Some(def) = enums(ev.type_id)
+                    && let Some(lbl) = def.label_of(ev.sort_order)
+                {
+                    out.extend_from_slice(lbl.as_bytes());
+                } else {
+                    out.extend_from_slice(
+                        format!("enum({}:{})", ev.type_id.get(), ev.sort_order).as_bytes(),
+                    );
+                }
+                true
+            }
+            Value::Array(a) => {
+                out.extend_from_slice(a.format_pg_text_with_enums(tz, enums).as_bytes());
+                true
+            }
+            _ => self.write_pg_text_in_tz(tz, out),
+        }
+    }
+
+    /// Appends `self` in PostgreSQL v3 binary wire format with enum catalog lookup (`ADR-0130`),
+    /// returning `false` for SQL `NULL`.
+    pub fn write_pg_binary_with_enums(
+        &self,
+        enums: crate::ctx::EnumLookup<'_>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        match self {
+            Value::Null => false,
+            Value::Enum(ev) => {
+                if let Some(def) = enums(ev.type_id)
+                    && let Some(lbl) = def.label_of(ev.sort_order)
+                {
+                    out.extend_from_slice(lbl.as_bytes());
+                } else {
+                    out.extend_from_slice(
+                        format!("enum({}:{})", ev.type_id.get(), ev.sort_order).as_bytes(),
+                    );
+                }
+                true
+            }
+            Value::Array(a) => {
+                let start = out.len();
+                if a.encode_pg_binary_with_enums(a.elem_type().to_data_type(), enums, out)
+                    .is_err()
+                {
+                    out.truncate(start);
+                    return false;
+                }
+                true
+            }
+            _ => self.write_pg_binary(out),
+        }
     }
 
     /// The borrowed physical value (ADR-0026 decision 2): decimals whose units fit in `i64` yield

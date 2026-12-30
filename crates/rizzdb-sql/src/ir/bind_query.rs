@@ -326,8 +326,20 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             *col_dt = common;
                             widened = true;
                         }
-                        propagate_union_col_type(&mut bound_anchor, col_idx, common, params)?;
-                        propagate_union_col_type(&mut bound_step, col_idx, common, params)?;
+                        propagate_union_col_type(
+                            &mut bound_anchor,
+                            col_idx,
+                            common,
+                            params,
+                            self.catalog,
+                        )?;
+                        propagate_union_col_type(
+                            &mut bound_step,
+                            col_idx,
+                            common,
+                            params,
+                            self.catalog,
+                        )?;
                     }
                 }
                 if widened {
@@ -335,7 +347,13 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         .insert(cte.name.clone(), alloc::sync::Arc::from(cols.clone()));
                     bound_step = self.bind_select(&rec_step, params)?;
                     for (col_idx, (_, col_dt)) in cols.iter_mut().enumerate() {
-                        propagate_union_col_type(&mut bound_step, col_idx, *col_dt, params)?;
+                        propagate_union_col_type(
+                            &mut bound_step,
+                            col_idx,
+                            *col_dt,
+                            params,
+                            self.catalog,
+                        )?;
                     }
                 }
                 bound_anchor.output_schema = cols.clone();
@@ -888,11 +906,17 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     *col_dt = common;
                     if let Some(proj) = projections.get_mut(col_idx) {
                         param_as(&mut proj.expr, common, params);
-                        coerce_untyped_literal_to(&mut proj.expr, common)?;
+                        coerce_untyped_literal_to(&mut proj.expr, common, self.catalog)?;
                         proj.data_type = common;
                     }
                     for ub in &mut unions {
-                        propagate_union_col_type(&mut ub.select, col_idx, common, params)?;
+                        propagate_union_col_type(
+                            &mut ub.select,
+                            col_idx,
+                            common,
+                            params,
+                            self.catalog,
+                        )?;
                     }
                 }
             }
@@ -1134,7 +1158,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 .map(|a| self.bind_expr_inner(a, params))
                 .collect::<Result<_>>()?;
             infer_func_params(func_name, &mut bound_args, params);
-            coerce_untyped_func_cmp_literals(func_name, &mut bound_args)?;
+            coerce_untyped_func_cmp_literals(func_name, &mut bound_args, self.catalog)?;
             let mut cols = table_func_columns(func_name, &bound_args, tr.with_ordinality);
             // Unnamed single-column SRFs (`generate_series`, `unnest`, `jsonb_object_keys`) name
             // their output column after the table alias; functions with named OUT parameters

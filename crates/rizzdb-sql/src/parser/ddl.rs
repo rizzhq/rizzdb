@@ -51,6 +51,9 @@ impl<'a> Parser<'a> {
         if or_replace {
             return Err(self.err("OR REPLACE is only supported for VIEW"));
         }
+        if self.eat_kw("TYPE") {
+            return self.parse_create_type();
+        }
         if self.eat_kw("SCHEMA") {
             let if_not_exists = if self.eat_kw("IF") {
                 self.expect_kw("NOT")?;
@@ -130,7 +133,7 @@ impl<'a> Parser<'a> {
                 })));
             }
             self.expect(&Token::LParen)?;
-            let mut columns: Vec<ColumnDef> = Vec::new();
+            let mut columns: Vec<ParsedColumnDef> = Vec::new();
             let mut primary_key = Vec::new();
             let mut pk_clauses = 0usize;
             let mut default_exprs: Vec<(String, String)> = Vec::new();
@@ -230,7 +233,7 @@ impl<'a> Parser<'a> {
                                 || s.eq_ignore_ascii_case("BIGSERIAL")
                                 || s.eq_ignore_ascii_case("SMALLSERIAL")
                     );
-                    let (data_type, bound) = self.parse_column_data_type_with_bound()?;
+                    let (data_type, bound) = self.parse_column_sql_type_with_bound()?;
                     if let Some(b) = bound {
                         type_bounds.push((col_name.clone(), b));
                     }
@@ -238,9 +241,10 @@ impl<'a> Parser<'a> {
                     let mut has_default = false;
                     let mut has_identity = false;
                     if is_serial {
+                        let serial_dt = data_type.as_builtin().expect("SERIAL is built-in");
                         auto_sequences.push(AutoSequenceCol {
                             column: col_name.clone(),
-                            data_type,
+                            data_type: serial_dt,
                             identity: None,
                             options: SequenceOptions::default(),
                         });
@@ -303,11 +307,16 @@ impl<'a> Parser<'a> {
                                 seq_opts = self.parse_sequence_options(false)?;
                                 self.expect(&Token::RParen)?;
                             }
+                            let id_dt = data_type.as_builtin().ok_or_else(|| {
+                                self.err(
+                                    "identity column type must be smallint, integer, or bigint",
+                                )
+                            })?;
                             nullable = false;
                             has_identity = true;
                             auto_sequences.push(AutoSequenceCol {
                                 column: col_name.clone(),
-                                data_type,
+                                data_type: id_dt,
                                 identity: Some(kind),
                                 options: seq_opts,
                             });
@@ -344,7 +353,7 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
-                    columns.push(ColumnDef {
+                    columns.push(ParsedColumnDef {
                         name: col_name,
                         data_type,
                         nullable,
@@ -552,6 +561,9 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_drop(&mut self) -> Result<Statement> {
+        if self.eat_kw("TYPE") {
+            return self.parse_drop_type();
+        }
         if self.eat_kw("INDEX") {
             let name = self.parse_ident()?;
             return Ok(Statement::Utility(Utility::DropIndex { name }));
@@ -822,6 +834,9 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_alter(&mut self) -> Result<Statement> {
+        if self.eat_kw("TYPE") {
+            return self.parse_alter_type();
+        }
         if self.eat_kw("SEQUENCE") {
             let if_exists = if self.eat_kw("IF") {
                 self.expect_kw("EXISTS")?;
@@ -1013,7 +1028,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_alter_column_type(&mut self, name: String) -> Result<AlterTableOp> {
-        let (data_type, type_bound) = self.parse_column_data_type_with_bound()?;
+        let (data_type, type_bound) = self.parse_column_sql_type_with_bound()?;
         let using_expr = if self.eat_kw("USING") {
             let start = self.pos;
             let _ = self.parse_expr()?;
@@ -1124,13 +1139,13 @@ impl<'a> Parser<'a> {
                     || s.eq_ignore_ascii_case("BIGSERIAL")
                     || s.eq_ignore_ascii_case("SMALLSERIAL")
         );
-        let (data_type, type_bound) = self.parse_column_data_type_with_bound()?;
+        let (data_type, type_bound) = self.parse_column_sql_type_with_bound()?;
         let mut nullable = !is_serial;
         let mut default_expr: Option<String> = None;
         let mut auto_sequence = if is_serial {
             Some(AutoSequenceCol {
                 column: col_name.clone(),
-                data_type,
+                data_type: data_type.as_builtin().expect("SERIAL is built-in"),
                 identity: None,
                 options: SequenceOptions::default(),
             })
@@ -1184,10 +1199,13 @@ impl<'a> Parser<'a> {
                     seq_opts = self.parse_sequence_options(false)?;
                     self.expect(&Token::RParen)?;
                 }
+                let id_dt = data_type.as_builtin().ok_or_else(|| {
+                    self.err("identity column type must be smallint, integer, or bigint")
+                })?;
                 nullable = false;
                 auto_sequence = Some(AutoSequenceCol {
                     column: col_name.clone(),
-                    data_type,
+                    data_type: id_dt,
                     identity: Some(kind),
                     options: seq_opts,
                 });
@@ -1222,7 +1240,7 @@ impl<'a> Parser<'a> {
         }
         Ok(AlterTableOp::AddColumn(Box::new(AlterAddColumn {
             if_not_exists,
-            column: ColumnDef {
+            column: ParsedColumnDef {
                 name: col_name,
                 data_type,
                 nullable,
@@ -1363,11 +1381,23 @@ impl<'a> Parser<'a> {
         if self.is_kw("PG_CATALOG") && self.peek_next() == Some(&Token::Dot) {
             self.pos += 2;
         }
+        let save = self.pos;
+        if let Some(res) = self.try_parse_builtin_data_type_with_bound()? {
+            return Ok(res);
+        }
+        self.pos = save;
+        let name = self.parse_ident()?;
+        Err(self.err(format!("unknown data type {name:?}")))
+    }
+
+    pub(super) fn try_parse_builtin_data_type_with_bound(
+        &mut self,
+    ) -> Result<Option<(DataType, Option<ColumnTypeBound>)>> {
         let name = self.parse_ident()?;
         // Multi-word standard PostgreSQL type spellings.
         if name.eq_ignore_ascii_case("DOUBLE") {
             let _ = self.eat_kw("PRECISION");
-            return Ok((DataType::Float64, None));
+            return Ok(Some((DataType::Float64, None)));
         }
         if name.eq_ignore_ascii_case("CHARACTER") {
             let varying = self.eat_kw("VARYING");
@@ -1381,22 +1411,22 @@ impl<'a> Parser<'a> {
             } else {
                 Some(ColumnTypeBound::Char(len.unwrap_or(1)))
             };
-            return Ok((DataType::Text, bound));
+            return Ok(Some((DataType::Text, bound)));
         }
         if name.eq_ignore_ascii_case("VARCHAR") {
             let len = self.parse_optional_type_len("character varying")?;
-            return Ok((DataType::Text, len.map(ColumnTypeBound::Varchar)));
+            return Ok(Some((DataType::Text, len.map(ColumnTypeBound::Varchar))));
         }
         if name.eq_ignore_ascii_case("CHAR") {
             let len = self.parse_optional_type_len("character")?;
-            return Ok((
+            return Ok(Some((
                 DataType::Text,
                 Some(ColumnTypeBound::Char(len.unwrap_or(1))),
-            ));
+            )));
         }
         if name.eq_ignore_ascii_case("BPCHAR") {
             let len = self.parse_optional_type_len("character")?;
-            return Ok((DataType::Text, len.map(ColumnTypeBound::Char)));
+            return Ok(Some((DataType::Text, len.map(ColumnTypeBound::Char))));
         }
         if name.eq_ignore_ascii_case("TIMESTAMP") {
             let _ = self.parse_optional_type_len("timestamp")?;
@@ -1411,18 +1441,18 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            return Ok((
+            return Ok(Some((
                 if with_tz {
                     DataType::Timestamptz
                 } else {
                     DataType::from_sql_name("TIMESTAMP").expect("TIMESTAMP is a core type")
                 },
                 None,
-            ));
+            )));
         }
         if name.eq_ignore_ascii_case("TIMESTAMPTZ") {
             let _ = self.parse_optional_type_len("timestamp")?;
-            return Ok((DataType::Timestamptz, None));
+            return Ok(Some((DataType::Timestamptz, None)));
         }
         if name.eq_ignore_ascii_case("TIME") {
             let _ = self.parse_optional_type_len("time")?;
@@ -1437,7 +1467,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("TIME")?;
                 self.expect_kw("ZONE")?;
             }
-            return Ok((DataType::Time, None));
+            return Ok(Some((DataType::Time, None)));
         }
         if name.eq_ignore_ascii_case("TIMETZ") {
             let _ = self.parse_optional_type_len("time")?;
@@ -1454,14 +1484,14 @@ impl<'a> Parser<'a> {
                     let _ = self.parse_optional_type_len("interval")?;
                 }
             }
-            return Ok((DataType::Interval, None));
+            return Ok(Some((DataType::Interval, None)));
         }
         if let Some(dt) = DataType::from_sql_name(&name) {
-            return Ok((dt, None));
+            return Ok(Some((dt, None)));
         }
         if name.eq_ignore_ascii_case("DECIMAL") || name.eq_ignore_ascii_case("NUMERIC") {
             if !self.consume_if(&Token::LParen) {
-                return DataType::decimal(18, 6).map(|dt| (dt, None));
+                return DataType::decimal(18, 6).map(|dt| Some((dt, None)));
             }
             let parse_mod_int = |p: &mut Self, label: &str| -> Result<(bool, u64)> {
                 let neg = p.consume_if(&Token::Minus);
@@ -1495,9 +1525,9 @@ impl<'a> Parser<'a> {
             }
             let precision = u8::try_from(p_mag).map_err(|_| bad_param())?;
             let scale = u8::try_from(s_mag).map_err(|_| bad_param())?;
-            return DataType::decimal(precision, scale).map(|dt| (dt, None));
+            return DataType::decimal(precision, scale).map(|dt| Some((dt, None)));
         }
-        Err(self.err(format!("unknown data type {name:?}")))
+        Ok(None)
     }
 
     /// Parses an optional PostgreSQL `INTERVAL` field qualifier (`YEAR`, `YEAR TO MONTH`,

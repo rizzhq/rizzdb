@@ -53,15 +53,43 @@ pub(super) fn cmp_op_tag(op: CmpOp) -> &'static str {
     }
 }
 
+/// Target of a parsed `CAST(expr AS type)` or `expr::type` expression before user-defined type
+/// resolution (`ADR-0130`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SqlCastTarget {
+    /// A built-in [`rizzdb_core::CastTarget`].
+    Builtin(rizzdb_core::CastTarget),
+    /// A user-defined type name (possibly schema-qualified), with `array_dims` array brackets.
+    UserDefined { name: String, array_dims: usize },
+}
+
 // recursion-bounded: array cast nesting bounded by parser Limit::ExprDepth
-pub(super) fn apply_cast_target(mut expr: SqlExpr, target: rizzdb_core::CastTarget) -> SqlExpr {
+pub(super) fn apply_cast_target(mut expr: SqlExpr, target: SqlCastTarget) -> SqlExpr {
     match (&mut expr, target) {
-        (SqlExpr::Func { name, args, .. }, rizzdb_core::CastTarget::Array(elem_target))
-            if name == "PG_ARRAY" && !args.is_empty() =>
-        {
+        (
+            SqlExpr::Func { name, args, .. },
+            SqlCastTarget::Builtin(rizzdb_core::CastTarget::Array(elem_target)),
+        ) if name == "PG_ARRAY" && !args.is_empty() => {
             let args = core::mem::take(args)
                 .into_iter()
-                .map(|a| apply_cast_target(a, (*elem_target).clone()))
+                .map(|a| apply_cast_target(a, SqlCastTarget::Builtin((*elem_target).clone())))
+                .collect();
+            SqlExpr::func(core::mem::take(name), args)
+        }
+        (
+            SqlExpr::Func { name, args, .. },
+            SqlCastTarget::UserDefined {
+                name: type_name,
+                array_dims,
+            },
+        ) if name == "PG_ARRAY" && array_dims > 0 && !args.is_empty() => {
+            let elem_target = SqlCastTarget::UserDefined {
+                name: type_name,
+                array_dims: array_dims - 1,
+            };
+            let args = core::mem::take(args)
+                .into_iter()
+                .map(|a| apply_cast_target(a, elem_target.clone()))
                 .collect();
             SqlExpr::func(core::mem::take(name), args)
         }
@@ -541,12 +569,12 @@ pub(crate) enum SqlExpr {
         /// view sequence qualification (`nextval('seq')` / `currval` / `setval`).
         arg0_str_span: Option<(u32, u32)>,
     },
-    /// Explicit type cast `CAST(expr AS TYPE)` or `expr::TYPE` (ADR-0049).
+    /// Explicit type cast `CAST(expr AS TYPE)` or `expr::TYPE` (ADR-0049, ADR-0130).
     Cast {
         /// Inner expression.
         expr: Box<SqlExpr>,
-        /// Canonical target type, optional bound, and array dimensions.
-        target: rizzdb_core::CastTarget,
+        /// Built-in cast target or unresolved user-defined type name.
+        target: SqlCastTarget,
     },
     /// `expr [NOT] IN (SELECT ...)`.
     InSubquery {

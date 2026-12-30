@@ -177,6 +177,7 @@ pub(super) struct StreamingPortal {
     join: Option<std::thread::JoinHandle<()>>,
     global_counter: Arc<AtomicUsize>,
     formats: Vec<i16>,
+    enums: crate::wire::EnumSnapshot,
     current_batch: Option<ResultBatch>,
     batch_row_idx: usize,
     batch_mem: Option<MemoryReservation>,
@@ -220,6 +221,7 @@ impl StreamingPortal {
             return Ok(None);
         }
 
+        let enums = crate::wire::EnumSnapshot::from_txn(&owned_ro);
         let channel = Arc::new(PortalChannel::new());
         let ch_hook = Arc::clone(&channel);
         let portal_slot = crate::CancelSlot::with_on_cancel(Arc::new(move || ch_hook.close()));
@@ -304,6 +306,7 @@ impl StreamingPortal {
             join: Some(join),
             global_counter,
             formats: Vec::new(),
+            enums,
             current_batch: None,
             batch_row_idx: 0,
             batch_mem: None,
@@ -408,6 +411,7 @@ impl StreamingPortal {
                             row,
                             &self.formats,
                             self.worker_stmt.time_zone(),
+                            &|id| self.enums.get(id),
                             row_scratch,
                         )
                         .map_err(|e| crate::io_err("pgwire_write", e))?;

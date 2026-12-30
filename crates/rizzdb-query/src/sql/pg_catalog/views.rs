@@ -108,7 +108,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 Value::Bool(false),
                 Value::Bool(true),
             ]],
-            CatalogView::PgType => pg_type_rows(),
+            CatalogView::PgType => pg_type_rows(&self.inner.live_enums()),
             CatalogView::PgClass => {
                 let mut rows = Vec::new();
                 for def in &tables {
@@ -727,6 +727,21 @@ impl<R: Reader> CatalogReader<'_, R> {
                                     col.data_type.pg_type_name(),
                                 ),
                             };
+                        let (udt_schema, udt_name_owned): (String, String) = match col.data_type {
+                            DataType::Enum(id) => self.inner.enum_def(id).map_or_else(
+                                || ("pg_catalog".to_owned(), udt_name.to_owned()),
+                                |d| (d.schema_name().to_owned(), d.local_name().to_owned()),
+                            ),
+                            DataType::Array(rizzdb_core::ArrayElemType::Enum(id)) => {
+                                self.inner.enum_def(id).map_or_else(
+                                    || ("pg_catalog".to_owned(), udt_name.to_owned()),
+                                    |d| {
+                                        (d.schema_name().to_owned(), format!("_{}", d.local_name()))
+                                    },
+                                )
+                            }
+                            _ => ("pg_catalog".to_owned(), udt_name.to_owned()),
+                        };
                         rows.push(vec![
                             Value::text("rizzdb"),
                             Value::text(sch),
@@ -740,8 +755,8 @@ impl<R: Reader> CatalogReader<'_, R> {
                             num_prec.map_or(Value::Null, Value::Int64),
                             num_scale.map_or(Value::Null, Value::Int64),
                             Value::text("rizzdb"),
-                            Value::text("pg_catalog"),
-                            Value::text(udt_name),
+                            Value::text(&udt_schema),
+                            Value::text(&udt_name_owned),
                             Value::text(if is_identity { "YES" } else { "NO" }),
                             Value::text("NEVER"),
                         ]);
@@ -751,6 +766,21 @@ impl<R: Reader> CatalogReader<'_, R> {
                     let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
                     for (pos, (col_name, dt)) in vdef.columns.iter().enumerate() {
                         let (num_prec, num_scale) = dt.pg_numeric_precision_scale();
+                        let (udt_schema, udt_name_owned): (String, String) = match *dt {
+                            DataType::Enum(id) => self.inner.enum_def(id).map_or_else(
+                                || ("pg_catalog".to_owned(), dt.pg_type_name().to_owned()),
+                                |d| (d.schema_name().to_owned(), d.local_name().to_owned()),
+                            ),
+                            DataType::Array(rizzdb_core::ArrayElemType::Enum(id)) => {
+                                self.inner.enum_def(id).map_or_else(
+                                    || ("pg_catalog".to_owned(), dt.pg_type_name().to_owned()),
+                                    |d| {
+                                        (d.schema_name().to_owned(), format!("_{}", d.local_name()))
+                                    },
+                                )
+                            }
+                            _ => ("pg_catalog".to_owned(), dt.pg_type_name().to_owned()),
+                        };
                         rows.push(vec![
                             Value::text("rizzdb"),
                             Value::text(sch),
@@ -764,8 +794,8 @@ impl<R: Reader> CatalogReader<'_, R> {
                             num_prec.map_or(Value::Null, Value::Int64),
                             num_scale.map_or(Value::Null, Value::Int64),
                             Value::text("rizzdb"),
-                            Value::text("pg_catalog"),
-                            Value::text(dt.pg_type_name()),
+                            Value::text(&udt_schema),
+                            Value::text(&udt_name_owned),
                             Value::text("NO"),
                             Value::text("NEVER"),
                         ]);
@@ -1038,11 +1068,31 @@ impl<R: Reader> CatalogReader<'_, R> {
                     ]
                 })
                 .collect(),
+            CatalogView::PgEnum => {
+                let mut rows = Vec::new();
+                for def in self.inner.live_enums() {
+                    let enum_oid = i64::from(DataType::Enum(def.id).pg_oid());
+                    for (idx, lbl) in def.labels.iter().enumerate() {
+                        let row_oid = 1_000_000_000i64
+                            .saturating_add(i64::from(def.id.get()).saturating_mul(10_000))
+                            .saturating_add(idx as i64)
+                            .saturating_add(1);
+                        let sort_order =
+                            (lbl.sort_order as f64) / (rizzdb_core::ENUM_SORT_STEP as f64);
+                        rows.push(vec![
+                            Value::Int64(row_oid),
+                            Value::Int64(enum_oid),
+                            Value::float(sort_order),
+                            Value::text(&lbl.name),
+                        ]);
+                    }
+                }
+                rows
+            }
             CatalogView::PgDescription
             | CatalogView::PgInherits
             | CatalogView::PgRules
             | CatalogView::PgTrigger
-            | CatalogView::PgEnum
             | CatalogView::PgMatviews
             | CatalogView::PgPolicy
             | CatalogView::PgStatisticExt
@@ -1161,7 +1211,7 @@ fn pg_index_row(
     ]
 }
 
-fn pg_type_rows() -> Vec<Vec<Value>> {
+fn pg_type_rows(enums: &[std::sync::Arc<rizzdb_core::EnumDef>]) -> Vec<Vec<Value>> {
     // (oid, typname, typlen, typbyval, typcategory, typelem, typarray)
     let types: &[(i64, &str, i64, bool, &str, i64, i64)] = &[
         (16, "bool", 1, true, "B", 0, 1000),
@@ -1209,7 +1259,7 @@ fn pg_type_rows() -> Vec<Vec<Value>> {
         (2951, "_uuid", -1, false, "A", 2950, 0),
         (3807, "_jsonb", -1, false, "A", 3802, 0),
     ];
-    types
+    let mut rows: Vec<Vec<Value>> = types
         .iter()
         .map(|&(oid, name, typlen, byval, cat, typelem, typarray)| {
             vec![
@@ -1240,5 +1290,54 @@ fn pg_type_rows() -> Vec<Vec<Value>> {
                 Value::Null,
             ]
         })
-        .collect()
+        .collect();
+    for def in enums {
+        let base_oid = i64::from(DataType::Enum(def.id).pg_oid());
+        let arr_oid = i64::from(DataType::Array(rizzdb_core::ArrayElemType::Enum(def.id)).pg_oid());
+        let ns_oid = namespace_oid(def.schema_name());
+        let local = def.local_name();
+        rows.push(vec![
+            Value::Int64(base_oid),
+            Value::text(local),
+            Value::Int64(ns_oid),
+            Value::Int64(OID_ROLE_RIZZDB),
+            Value::Int64(4),
+            Value::Bool(true),
+            Value::text("e"),
+            Value::text("E"),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::text(","),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(arr_oid),
+            Value::Int64(0),
+            Value::Int64(-1),
+            Value::Bool(false),
+            Value::Int64(0),
+            Value::Null,
+        ]);
+        rows.push(vec![
+            Value::Int64(arr_oid),
+            Value::text(&format!("_{local}")),
+            Value::Int64(ns_oid),
+            Value::Int64(OID_ROLE_RIZZDB),
+            Value::Int64(-1),
+            Value::Bool(false),
+            Value::text("b"),
+            Value::text("A"),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::text(","),
+            Value::Int64(0),
+            Value::Int64(base_oid),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(-1),
+            Value::Bool(false),
+            Value::Int64(0),
+            Value::Null,
+        ]);
+    }
+    rows
 }

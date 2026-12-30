@@ -6,6 +6,7 @@ mod array;
 mod bitwise;
 mod core_str;
 mod datetime_fmt;
+mod enums;
 mod helpers;
 mod json;
 mod math_pg;
@@ -50,7 +51,7 @@ pub(crate) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 170] = [
+pub const SCALAR_FUNCTIONS: [&str; 174] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
@@ -93,6 +94,10 @@ pub const SCALAR_FUNCTIONS: [&str; 170] = [
     "DATE_TRUNC",
     "DECODE",
     "ENCODE",
+    "ENUM_FIRST",
+    "ENUM_LAST",
+    "ENUM_RANGE",
+    "ENUM_RANGE_ALL",
     "EXP",
     "EXTRACT",
     "FLOOR",
@@ -330,6 +335,9 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
         return res;
     }
     if let Some(res) = array::try_eval(name, args, rc) {
+        return res;
+    }
+    if let Some(res) = enums::try_eval(name, args, rc) {
         return res;
     }
     match name {

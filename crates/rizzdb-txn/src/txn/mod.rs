@@ -611,11 +611,23 @@ impl<'e> Txn<'e> {
     /// The resources of the running statement ([`Txn::enter_statement`]).
     #[must_use]
     pub fn statement(&self) -> rizzdb_core::ctx::SharedResources {
-        self.statement.get().map_or_else(Default::default, |slot| {
+        let base = self.statement.get().map_or_else(Default::default, |slot| {
             slot.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
-        })
+        });
+        let live = self.live_enums();
+        if live.is_empty() {
+            return base;
+        }
+        let mut enums = rizzdb_core::FxMap::with_capacity(live.len());
+        for def in live {
+            enums.insert(def.id, def);
+        }
+        rizzdb_core::ctx::SharedResources::new(Arc::new(EnumOverlayResources {
+            inner: base,
+            enums: Arc::new(enums),
+        }))
     }
 
     /// The owning engine's unified [`rizzdb_core::MemoryManager`].
@@ -692,5 +704,155 @@ impl<'e> Txn<'e> {
                 self.snapshot.read_ts
             ),
         ))
+    }
+}
+
+/// [`rizzdb_core::ctx::Resources`] wrapper that overlays a transaction's live `ENUM` catalog
+/// definitions onto its active statement resources without disturbing `as_any()` downcasting
+/// (`ADR-0130`).
+struct EnumOverlayResources {
+    inner: rizzdb_core::ctx::SharedResources,
+    enums: Arc<rizzdb_core::FxMap<rizzdb_core::EnumTypeId, Arc<rizzdb_core::EnumDef>>>,
+}
+
+impl rizzdb_core::ctx::Resources for EnumOverlayResources {
+    fn check_cancel(&self) -> Result<()> {
+        self.inner.get().check_cancel()
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        self.inner.get().reserve(bytes)
+    }
+
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        self.inner.get().try_reserve(bytes)
+    }
+
+    fn release(&self, bytes: usize) {
+        self.inner.get().release(bytes);
+    }
+
+    fn try_claim_lock_free(&self, bytes: usize) -> bool {
+        self.inner.get().try_claim_lock_free(bytes)
+    }
+
+    fn release_lock_free(&self, bytes: usize) {
+        self.inner.get().release_lock_free(bytes);
+    }
+
+    fn try_reclaim_for(&self, bytes: usize) -> bool {
+        self.inner.get().try_reclaim_for(bytes)
+    }
+
+    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
+        self.inner.get().try_reclaim_and_retry(bytes, retry)
+    }
+
+    #[cfg(feature = "testing")]
+    fn oom_failpoint_trips(&self) -> u64 {
+        self.inner.get().oom_failpoint_trips()
+    }
+
+    fn metered(&self) -> bool {
+        self.inner.get().metered()
+    }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        self.inner.get().remaining_bytes()
+    }
+
+    fn observe_scan_batch(&self, bytes: usize) {
+        self.inner.get().observe_scan_batch(bytes);
+    }
+
+    fn scan_batch_headroom(&self) -> usize {
+        self.inner.get().scan_batch_headroom()
+    }
+
+    fn statement(&self) -> rizzdb_core::ctx::SharedResources {
+        rizzdb_core::ctx::SharedResources::new(Arc::new(Self {
+            inner: self.inner.get().statement(),
+            enums: Arc::clone(&self.enums),
+        }))
+    }
+
+    fn tracked_resources(&self) -> rizzdb_core::ctx::SharedResources {
+        rizzdb_core::ctx::SharedResources::new(Arc::new(Self {
+            inner: self.inner.get().tracked_resources(),
+            enums: Arc::clone(&self.enums),
+        }))
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.inner.get().as_any()
+    }
+
+    fn statement_micros(&self) -> i64 {
+        self.inner.get().statement_micros()
+    }
+
+    fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        self.inner.get().time_zone()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.get().is_read_only()
+    }
+
+    fn random_u64(&self) -> u64 {
+        self.inner.get().random_u64()
+    }
+
+    fn enter_speculative_raw(&self) {
+        self.inner.get().enter_speculative_raw();
+    }
+
+    fn exit_speculative_raw(&self) {
+        self.inner.get().exit_speculative_raw();
+    }
+
+    fn enum_def(&self, id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
+        self.enums
+            .get(&id)
+            .cloned()
+            .or_else(|| self.inner.get().enum_def(id))
+    }
+}
+
+#[cfg(test)]
+mod enum_overlay_tests {
+    use std::sync::Arc;
+
+    use rizzdb_core::ctx::{Resources, SharedResources};
+    use rizzdb_core::{EnumDef, EnumTypeId, FxMap};
+
+    use super::EnumOverlayResources;
+
+    #[test]
+    fn enum_overlay_resources_forwards_and_resolves_enums() {
+        let id = EnumTypeId::new(7);
+        let def = Arc::new(EnumDef::new(id, "mood".to_owned(), &["sad", "happy"]).expect("enum"));
+        let mut map = FxMap::with_capacity(1);
+        map.insert(id, Arc::clone(&def));
+        let wrapped = EnumOverlayResources {
+            inner: SharedResources::default(),
+            enums: Arc::new(map),
+        };
+        assert!(wrapped.check_cancel().is_ok());
+        assert!(wrapped.reserve(64).is_ok());
+        assert!(wrapped.try_reserve(64).unwrap());
+        wrapped.release(128);
+        assert!(!wrapped.metered());
+        assert_eq!(wrapped.remaining_bytes(), None);
+        assert_eq!(wrapped.enum_def(id).as_deref(), Some(def.as_ref()));
+        assert!(wrapped.enum_def(EnumTypeId::new(99)).is_none());
+        assert_eq!(
+            wrapped.statement().get().enum_def(id).as_deref(),
+            Some(def.as_ref())
+        );
+        assert_eq!(
+            wrapped.tracked_resources().get().enum_def(id).as_deref(),
+            Some(def.as_ref())
+        );
     }
 }

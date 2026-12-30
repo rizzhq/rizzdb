@@ -704,14 +704,72 @@ pub fn value_to_json_string(val: &Value, tz: &TimeZone) -> Result<String> {
     Ok(out)
 }
 
+/// Converts any SQL [`Value`] to a canonical JSON string using `enums` to resolve `Value::Enum`
+/// labels (`ADR-0130`).
+pub fn value_to_json_string_with_enums(
+    val: &Value,
+    tz: &TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+) -> Result<String> {
+    let mut out = String::new();
+    write_value_as_json_with_enums(val, tz, enums, &mut out)?;
+    Ok(out)
+}
+
 /// Converts any SQL [`Value`] to a canonical [`Json`] value (`Value::Null` encodes as JSON `null`).
 pub fn value_to_json(val: &Value, tz: &TimeZone) -> Result<Json> {
     Ok(Json::from_canonical_string(value_to_json_string(val, tz)?))
 }
 
+/// Converts any SQL [`Value`] to a canonical [`Json`] value using `enums` to resolve `Value::Enum`
+/// labels (`ADR-0130`).
+pub fn value_to_json_with_enums(
+    val: &Value,
+    tz: &TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+) -> Result<Json> {
+    Ok(Json::from_canonical_string(
+        value_to_json_string_with_enums(val, tz, enums)?,
+    ))
+}
+
 /// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`.
 // recursion-bounded: RizzDB arrays only hold scalar elements (no nested Value::Array), so recursion depth is at most 1.
 pub fn write_value_as_json(val: &Value, tz: &TimeZone, out: &mut String) -> Result<()> {
+    write_value_as_json_opt_enums(val, tz, None, out)
+}
+
+/// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`, resolving
+/// `Value::Enum` labels via `enums` (`ADR-0130`).
+pub fn write_value_as_json_with_enums(
+    val: &Value,
+    tz: &TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+    out: &mut String,
+) -> Result<()> {
+    write_value_as_json_opt_enums(val, tz, Some(enums), out)
+}
+
+// recursion-bounded: RizzDB arrays only hold scalar elements (no nested Value::Array), so recursion depth is at most 1.
+fn write_value_as_json_opt_enums(
+    val: &Value,
+    tz: &TimeZone,
+    enums: Option<crate::ctx::EnumLookup<'_>>,
+    out: &mut String,
+) -> Result<()> {
+    if let Value::Enum(ev) = val {
+        let label = enums
+            .and_then(|lookup| lookup(ev.type_id))
+            .and_then(|def| def.label_of(ev.sort_order).map(str::to_owned));
+        match label {
+            Some(s) => write_json_str(out, &s),
+            None => write_json_str(
+                out,
+                &format!("enum({}:{})", ev.type_id.get(), ev.sort_order),
+            ),
+        }
+        return Ok(());
+    }
     if val.write_json_scalar_in_tz(tz, out, write_json_str) {
         return Ok(());
     }
@@ -729,12 +787,12 @@ pub fn write_value_as_json(val: &Value, tz: &TimeZone, out: &mut String) -> Resu
                     if i > 0 {
                         out.push(',');
                     }
-                    write_value_as_json(v, tz, out)?;
+                    write_value_as_json_opt_enums(v, tz, enums, out)?;
                 }
                 out.push(']');
             } else {
                 let mut cursor = 0usize;
-                write_nd_array_as_json(&vals, &dims, &mut cursor, tz, out)?;
+                write_nd_array_as_json(&vals, &dims, &mut cursor, tz, enums, out)?;
             }
         }
         _ => unreachable!("scalar values are handled by write_json_scalar_in_tz"),
@@ -748,6 +806,7 @@ fn write_nd_array_as_json(
     dims: &[usize],
     cursor: &mut usize,
     tz: &TimeZone,
+    enums: Option<crate::ctx::EnumLookup<'_>>,
     out: &mut String,
 ) -> Result<()> {
     out.push('[');
@@ -757,7 +816,7 @@ fn write_nd_array_as_json(
                 out.push(',');
             }
             if let Some(v) = vals.get(*cursor) {
-                write_value_as_json(v, tz, out)?;
+                write_value_as_json_opt_enums(v, tz, enums, out)?;
             } else {
                 out.push_str("null");
             }
@@ -768,7 +827,7 @@ fn write_nd_array_as_json(
             if i > 0 {
                 out.push(',');
             }
-            write_nd_array_as_json(vals, &dims[1..], cursor, tz, out)?;
+            write_nd_array_as_json(vals, &dims[1..], cursor, tz, enums, out)?;
         }
     }
     out.push(']');

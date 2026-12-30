@@ -415,15 +415,15 @@ impl<'a> SortedAggIter<'a> {
                         match val {
                             Value::Text(_) => val.clone(),
                             other => {
-                                let text = other.format_text().ok_or_else(|| {
-                                    rizzdb_core::Error::InvalidQuery {
+                                let text = other
+                                    .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                                    .ok_or_else(|| rizzdb_core::Error::InvalidQuery {
                                         kind: rizzdb_core::QueryErrorKind::Syntax,
                                         message: format!(
                                             "STRING_AGG cannot convert {:?} to Text",
                                             DataType::of_literal(other)
                                         ),
-                                    }
-                                })?;
+                                    })?;
                                 Value::text(&text)
                             }
                         }
@@ -600,7 +600,11 @@ impl<'a> SortedAggIter<'a> {
                         if is_string_agg {
                             let s = match &val {
                                 Value::Text(t) => t.to_string(),
-                                other => other.format_text().unwrap_or_default(),
+                                other => other
+                                    .format_text_with_enums(held.resources().time_zone(), &|id| {
+                                        held.resources().enum_def(id)
+                                    })
+                                    .unwrap_or_default(),
                             };
                             if last_str.as_deref() == Some(s.as_str()) {
                                 continue;

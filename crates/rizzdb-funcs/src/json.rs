@@ -5,7 +5,6 @@ use rizzdb_core::json::{
     json_array_length, json_concat, json_contains, json_delete_index, json_delete_key,
     json_delete_keys, json_delete_path, json_extract_path_raw, json_extract_path_text,
     json_has_all_keys, json_has_any_key, json_has_key, json_set, json_strip_nulls, json_typeof,
-    value_to_json, value_to_json_string,
 };
 use rizzdb_core::{Error, Json, QueryErrorKind, Result, Value};
 
@@ -345,13 +344,18 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                             });
                         }
                         other => {
-                            k_owned = other.format_text().unwrap_or_default();
+                            k_owned = other
+                                .format_text_with_enums(tz, &|id| rc.enum_def(id))
+                                .unwrap_or_default();
                             &k_owned
                         }
                     };
                     push_json_quoted_checked(rc, &mut out, k_str, &mut guard)?;
                     out.push(':');
-                    let encoded = value_to_json_string(v, tz)?;
+                    let encoded =
+                        rizzdb_core::json::value_to_json_string_with_enums(v, tz, &|id| {
+                            rc.enum_def(id)
+                        })?;
                     push_scalar_str_checked(&mut out, &encoded, &mut guard)?;
                 }
                 out.push('}');
@@ -368,7 +372,10 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     if i > 0 {
                         out.push(',');
                     }
-                    let encoded = value_to_json_string(v, tz)?;
+                    let encoded =
+                        rizzdb_core::json::value_to_json_string_with_enums(v, tz, &|id| {
+                            rc.enum_def(id)
+                        })?;
                     push_scalar_str_checked(&mut out, &encoded, &mut guard)?;
                 }
                 out.push(']');
@@ -384,7 +391,9 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 }
                 let tz = rc.time_zone();
-                let j = value_to_json(&args[0], tz)?;
+                let j = rizzdb_core::json::value_to_json_with_enums(&args[0], tz, &|id| {
+                    rc.enum_def(id)
+                })?;
                 let _guard = reserve_scalar_bytes(rc, j.as_str().len())?;
                 Ok(Value::Json(j))
             }

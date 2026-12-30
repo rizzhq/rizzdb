@@ -28,6 +28,14 @@ pub trait Charge {
     fn time_zone(&self) -> &rizzdb_core::types::TimeZone {
         &rizzdb_core::types::TimeZone::UTC
     }
+
+    /// Catalog lookup for user-defined `ENUM` types (`ADR-0130`).
+    fn enum_def(
+        &self,
+        _id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        None
+    }
 }
 
 impl Charge for Reservation<'_> {
@@ -41,6 +49,13 @@ impl Charge for Reservation<'_> {
 
     fn time_zone(&self) -> &rizzdb_core::types::TimeZone {
         self.resources().time_zone()
+    }
+
+    fn enum_def(
+        &self,
+        id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.resources().enum_def(id)
     }
 }
 
@@ -87,6 +102,13 @@ impl Charge for SoftCharge<'_, '_> {
 
     fn time_zone(&self) -> &rizzdb_core::types::TimeZone {
         self.held.resources().time_zone()
+    }
+
+    fn enum_def(
+        &self,
+        id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.held.resources().enum_def(id)
     }
 }
 
@@ -732,22 +754,28 @@ impl Kind {
         }
         let s = match val {
             Value::Text(t) => t.to_string(),
-            other => other.format_text().ok_or_else(|| {
-                invalid(format!(
-                    "STRING_AGG cannot convert {:?} to Text",
-                    DataType::of_literal(&other)
-                ))
-            })?,
+            other => other
+                .format_text_with_enums(mem.time_zone(), &|id| mem.enum_def(id))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "STRING_AGG cannot convert {:?} to Text",
+                        DataType::of_literal(&other)
+                    ))
+                })?,
         };
         let d = match delim {
             Value::Null => None,
             Value::Text(t) => Some(t.to_string()),
-            other => Some(other.format_text().ok_or_else(|| {
-                invalid(format!(
-                    "STRING_AGG delimiter cannot convert {:?} to Text",
-                    DataType::of_literal(&other)
-                ))
-            })?),
+            other => Some(
+                other
+                    .format_text_with_enums(mem.time_zone(), &|id| mem.enum_def(id))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "STRING_AGG delimiter cannot convert {:?} to Text",
+                            DataType::of_literal(&other)
+                        ))
+                    })?,
+            ),
         };
         if let Some(set) = distinct.as_ref()
             && set.contains(&s)
@@ -861,7 +889,12 @@ impl Kind {
                         if mem.metered() && !s.is_empty() {
                             mem.charge(s.len())?;
                         }
-                        rizzdb_core::ArrayVal::parse_pg_text(elem, &s)?
+                        rizzdb_core::ArrayVal::parse_pg_text_with_enums(
+                            elem,
+                            &s,
+                            mem.time_zone(),
+                            &|id| mem.enum_def(id),
+                        )?
                     }
                     other => {
                         return Err(invalid(format!(
@@ -951,7 +984,12 @@ impl Kind {
             if v == Value::Null || target_dt.admits(&v) {
                 coerced.push(v);
             } else {
-                coerced.push(rizzdb_core::CastRegistry::cast_scalar(v, target_dt)?);
+                coerced.push(rizzdb_core::CastRegistry::cast_scalar_with_enums(
+                    v,
+                    target_dt,
+                    mem.time_zone(),
+                    Some(&|id| mem.enum_def(id)),
+                )?);
             }
         }
         let arr = rizzdb_core::ArrayVal::from_1d(elem, &coerced)?;

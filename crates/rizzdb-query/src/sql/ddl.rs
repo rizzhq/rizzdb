@@ -52,7 +52,7 @@ pub(super) fn with_stmt_savepoint<T>(
     Ok(res)
 }
 
-fn active_search_path(txn: &Txn<'_>) -> Vec<String> {
+pub(super) fn active_search_path(txn: &Txn<'_>) -> Vec<String> {
     let shared = txn.statement();
     crate::Statement::of(&shared)
         .map(|s| s.search_path().to_vec())
@@ -77,7 +77,7 @@ fn effective_search_path(txn: &Txn<'_>) -> Vec<String> {
     out
 }
 
-fn resolve_create_name(txn: &Txn<'_>, raw: &str) -> Result<String> {
+pub(super) fn resolve_create_name(txn: &Txn<'_>, raw: &str) -> Result<String> {
     if let Some((sch, bare)) = raw.split_once('.') {
         if !txn.schema_exists(sch) {
             return Err(Error::InvalidQuery {
@@ -351,10 +351,15 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
             auto_seqs.push((auto.column.clone(), seq_def));
         }
     }
+    let resolved_columns: Vec<rizzdb_core::ColumnDef> = ct
+        .columns
+        .iter()
+        .map(|c| super::enums::resolve_parsed_column(txn, c))
+        .collect::<Result<_>>()?;
     let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
         txn,
         &canonical_name,
-        &ct.columns,
+        &resolved_columns,
         &ct.primary_key,
         &default_exprs,
         &ct.checks,
@@ -746,6 +751,22 @@ pub(super) fn exec_stmt_in_txn(
             exec_drop_sequences_in_txn(txn, names, *if_exists, *cascade)?;
             Ok(SqlResult::Ddl)
         }),
+        Utility::CreateTypeEnum { name, labels } => with_stmt_savepoint(txn, |txn| {
+            super::enums::exec_create_type_enum_in_txn(txn, name, labels)?;
+            Ok(SqlResult::Ddl)
+        }),
+        Utility::AlterType { name, op } => with_stmt_savepoint(txn, |txn| {
+            super::enums::exec_alter_type_in_txn(txn, name, op)?;
+            Ok(SqlResult::Ddl)
+        }),
+        Utility::DropType {
+            names,
+            if_exists,
+            cascade,
+        } => with_stmt_savepoint(txn, |txn| {
+            super::enums::exec_drop_types_in_txn(txn, names, *if_exists, *cascade)?;
+            Ok(SqlResult::Ddl)
+        }),
         Utility::Checkpoint | Utility::CompactTable { .. } => Err(Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
             message: "CHECKPOINT and COMPACT cannot run inside a transaction block".to_owned(),
@@ -850,7 +871,9 @@ fn prepare_create_table_ddl(
     let resolved_fks =
         resolve_create_table_fks(ro, name, columns, &pk_ids, &resolved_uniques, foreign_keys)?;
     let stmt_res = ro.statement();
+    let cat = ReaderCatalog(ro);
     let constraints = build_table_constraints(
+        &cat,
         name,
         columns,
         default_exprs,
@@ -1125,7 +1148,10 @@ pub(super) fn exec_stmt_on_engine(
         | Utility::DropSchema { .. }
         | Utility::CreateSequence(..)
         | Utility::AlterSequence(..)
-        | Utility::DropSequence { .. } => {
+        | Utility::DropSequence { .. }
+        | Utility::CreateTypeEnum { .. }
+        | Utility::AlterType { .. }
+        | Utility::DropType { .. } => {
             const MAX_DDL_CONFLICT_RETRIES: usize = 1024;
             let mut conflict_attempts = 0usize;
             let mut snapshot_attempts = 0usize;
@@ -1366,13 +1392,37 @@ fn exec_drop_views_in_txn(
 
 /// Whether the stored `CHECK` expression `sql` of `def` reads column `cid`, by the binder's
 /// name rule.
-pub(super) fn check_reads_column(def: &TableDef, sql: &str, cid: ColumnId) -> bool {
-    rizzdb_sql::row_bind::BoundRowExpr::bind_sql(
+pub(super) fn check_reads_column<C: rizzdb_sql::CatalogLookup>(
+    cat: &C,
+    def: &TableDef,
+    sql: &str,
+    cid: ColumnId,
+) -> bool {
+    if let Ok(b) = rizzdb_sql::row_bind::BoundRowExpr::bind_sql_with_catalog(
+        cat,
         sql,
         rizzdb_sql::row_bind::RowScope::Table(def),
         rizzdb_sql::row_bind::RowClause::ANY,
-    )
-    .is_ok_and(|b| b.reads(cid))
+    ) {
+        return b.reads(cid);
+    }
+    let Some(col) = def.columns.get(cid.index()) else {
+        return false;
+    };
+    // Fallback when a CHECK references a type that has since been renamed: check if the SQL text
+    // mentions the column identifier as a whole word.
+    let target = col.name.as_bytes();
+    let bytes = sql.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for i in 0..=bytes.len().saturating_sub(target.len()) {
+        if bytes[i..i + target.len()].eq_ignore_ascii_case(target)
+            && (i == 0 || !is_ident(bytes[i - 1]))
+            && (i + target.len() == bytes.len() || !is_ident(bytes[i + target.len()]))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

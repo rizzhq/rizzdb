@@ -949,7 +949,9 @@ impl Update {
                             unreachable!("JoinedExpr dispatches through run_joined_or_multi_update")
                         }
                     };
-                    let v = v.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?;
+                    let v = v.coerce_for_assignment_with_enums(dt, env.rc.time_zone(), &|id| {
+                        env.rc.enum_def(id)
+                    })?;
                     out[pos] = match def.constraints.type_bounds.get(cid) {
                         Some(&bound) => bound.enforce_assignment(v)?,
                         None => v,
@@ -1041,7 +1043,9 @@ impl Update {
                         unreachable!("JoinedExpr dispatches through run_joined_or_multi_update")
                     }
                 };
-                let v = v.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?;
+                let v = v.coerce_for_assignment_with_enums(dt, env.rc.time_zone(), &|id| {
+                    env.rc.enum_def(id)
+                })?;
                 out[pos] = match def.constraints.type_bounds.get(id) {
                     Some(&bound) => bound.enforce_assignment(v)?,
                     None => v,
@@ -1232,10 +1236,18 @@ fn default_value(
             } else if let TypedExpr::Literal(Value::Text(s), _) = e
                 && dt != DataType::Text
             {
-                dt.parse_assignment_value_in_tz(s, env.rc.time_zone())?
+                match dt {
+                    DataType::Enum(_) | DataType::Array(rizzdb_core::ArrayElemType::Enum(_)) => dt
+                        .parse_pg_text_param_with_enums(s, env.rc.time_zone(), &|id| {
+                            env.rc.enum_def(id)
+                        })?,
+                    _ => dt.parse_assignment_value_in_tz(s, env.rc.time_zone())?,
+                }
             } else {
                 let val = crate::expr::eval_row(e, &[], &[], env)?;
-                val.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?
+                val.coerce_for_assignment_with_enums(dt, env.rc.time_zone(), &|id| {
+                    env.rc.enum_def(id)
+                })?
             }
         }
     };

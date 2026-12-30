@@ -517,7 +517,7 @@ fn bind_multi_subquery<C: CatalogLookup>(
     for (idx, &cid) in col_ids.iter().enumerate() {
         let target_ty = def.columns[cid.index()].data_type;
         let proj = &mut bound_q.projections[idx];
-        check_assign_expr(cid, target_ty, &mut proj.expr)?;
+        check_assign_expr(cid, target_ty, &mut proj.expr, catalog)?;
         if let Some(dt) = proj.expr.data_type() {
             proj.data_type = dt;
             if let Some(out) = bound_q.output_schema.get_mut(idx) {
@@ -568,7 +568,7 @@ fn update_clauses_single(
         Ok(match expr {
             SqlUpdateExpr::Default => {
                 BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
-                    Some(sql) => Some((sql.clone(), bind_default(sql)?)),
+                    Some(sql) => Some((sql.clone(), bind_default(catalog, sql)?)),
                     None => None,
                 })
             }
@@ -583,7 +583,7 @@ fn update_clauses_single(
             SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text)))
                 if ty != DataType::Text && !is_tz_sensitive_target(ty) =>
             {
-                BoundAssign::Literal(ty.parse_assignment_value(text)?)
+                BoundAssign::Literal(parse_assignment_value_with_catalog(ty, text, catalog)?)
             }
             SqlUpdateExpr::Expr(SqlExpr::Literal(v))
                 if !(matches!(v, Value::Text(_)) && is_tz_sensitive_target(ty)) =>
@@ -595,7 +595,7 @@ fn update_clauses_single(
                 hint_param(e, ty, params);
                 let mut bound = binder.bind_inferring_with_catalog(catalog, e, set, params)?;
                 finalize_expr(&mut bound.expr, Some(ty));
-                check_assign_expr(id, ty, &mut bound.expr)?;
+                check_assign_expr(id, ty, &mut bound.expr, catalog)?;
                 BoundAssign::Expr(bound)
             }
         })
@@ -642,7 +642,7 @@ fn update_clauses_single(
             }
         }
     }
-    let checks = crate::row_bind::bind_checks(def)?;
+    let checks = crate::row_bind::bind_checks_with_catalog(catalog, def)?;
     let returning = returning
         .map(|items| {
             let mut ret =
@@ -685,7 +685,7 @@ fn update_clauses_joined(
         Ok(match expr {
             SqlUpdateExpr::Default => {
                 BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
-                    Some(sql) => Some((sql.clone(), bind_default(sql)?)),
+                    Some(sql) => Some((sql.clone(), bind_default(catalog, sql)?)),
                     None => None,
                 })
             }
@@ -700,7 +700,7 @@ fn update_clauses_joined(
             SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text)))
                 if ty != DataType::Text && !is_tz_sensitive_target(ty) =>
             {
-                BoundAssign::Literal(ty.parse_assignment_value(text)?)
+                BoundAssign::Literal(parse_assignment_value_with_catalog(ty, text, catalog)?)
             }
             SqlUpdateExpr::Expr(SqlExpr::Literal(v))
                 if !(matches!(v, Value::Text(_)) && is_tz_sensitive_target(ty)) =>
@@ -714,7 +714,7 @@ fn update_clauses_joined(
                     crate::row_bind::bind_joined_expr(catalog, scope, ctes, e, set, params)?;
                 attach_outer_ctes_to_expr(&mut bound_expr, ctes);
                 finalize_expr(&mut bound_expr, Some(ty));
-                check_assign_expr(id, ty, &mut bound_expr)?;
+                check_assign_expr(id, ty, &mut bound_expr, catalog)?;
                 BoundAssign::JoinedExpr {
                     expr: bound_expr,
                     inputs,
@@ -758,7 +758,7 @@ fn update_clauses_joined(
             }
         }
     }
-    let checks = crate::row_bind::bind_checks(def)?;
+    let checks = crate::row_bind::bind_checks_with_catalog(catalog, def)?;
     let returning = returning
         .map(|items| {
             let mut ret = crate::row_bind::bind_joined_returning(
@@ -788,6 +788,30 @@ const fn is_tz_sensitive_target(ty: DataType) -> bool {
     )
 }
 
+fn parse_assignment_value_with_catalog(
+    target: DataType,
+    text: &str,
+    catalog: &impl CatalogLookup,
+) -> Result<Value> {
+    match target {
+        DataType::Enum(id) => {
+            let def = catalog.enum_def(id).ok_or_else(|| Error::InvalidValue {
+                message: format!("unknown enum type id {}", id.get()),
+            })?;
+            def.parse_value(text)
+        }
+        DataType::Array(elem @ rizzdb_core::ArrayElemType::Enum(_)) => Ok(Value::Array(
+            rizzdb_core::ArrayVal::parse_pg_text_with_enums(
+                elem,
+                text,
+                &rizzdb_core::TimeZone::UTC,
+                &|id| catalog.enum_def(id),
+            )?,
+        )),
+        _ => target.parse_assignment_value(text),
+    }
+}
+
 fn check_assign_literal(col_id: rizzdb_core::ColumnId, target: DataType, v: &Value) -> Result<()> {
     if *v == Value::Null || target.admits(v) {
         return Ok(());
@@ -804,6 +828,7 @@ fn check_assign_expr(
     col_id: rizzdb_core::ColumnId,
     target: DataType,
     expr: &mut TypedExpr,
+    catalog: &impl CatalogLookup,
 ) -> Result<()> {
     if matches!(expr, TypedExpr::Literal(Value::Null, _)) {
         return Ok(());
@@ -811,7 +836,7 @@ fn check_assign_expr(
     if let TypedExpr::Literal(Value::Text(s), _) = expr
         && target != DataType::Text
     {
-        let parsed = target.parse_assignment_value(s)?;
+        let parsed = parse_assignment_value_with_catalog(target, s, catalog)?;
         if is_tz_sensitive_target(target) {
             let inner = core::mem::replace(expr, TypedExpr::Literal(Value::Null, ExprType::Null));
             *expr = TypedExpr::Cast {
@@ -852,10 +877,10 @@ fn hint_param(e: &crate::parser::SqlExpr, ty: DataType, params: &mut [Option<Dat
 }
 
 /// The column default `sql`, bound as a constant.
-fn bind_default(sql: &str) -> Result<crate::row_bind::BoundRowExpr> {
-    crate::row_bind::BoundRowExpr::bind(
-        &crate::parser::parse_sql_expr(sql)?,
-        crate::row_bind::RowScope::Constant,
+fn bind_default(catalog: &impl CatalogLookup, sql: &str) -> Result<crate::row_bind::BoundRowExpr> {
+    crate::row_bind::RowBinder::new(crate::row_bind::RowScope::Constant)?.bind_sql_with_catalog(
+        catalog,
+        sql,
         crate::row_bind::RowClause {
             place: "in DEFAULT expression",
             params: false,
@@ -945,7 +970,9 @@ pub(super) fn bind_insert(
                             InsertValue::Expr(SqlExpr::Literal(Value::Text(text)))
                                 if ty != DataType::Text && !is_tz_sensitive_target(ty) =>
                             {
-                                BoundAssign::Literal(ty.parse_assignment_value(text)?)
+                                BoundAssign::Literal(parse_assignment_value_with_catalog(
+                                    ty, text, catalog,
+                                )?)
                             }
                             // A literal the column takes as it is: nothing to bind or coerce.
                             InsertValue::Expr(SqlExpr::Literal(v))
@@ -962,7 +989,7 @@ pub(super) fn bind_insert(
                                     params,
                                 )?;
                                 finalize_expr(&mut bound.expr, Some(ty));
-                                check_assign_expr(*id, ty, &mut bound.expr)?;
+                                check_assign_expr(*id, ty, &mut bound.expr, catalog)?;
                                 BoundAssign::Expr(bound)
                             }
                         });
@@ -1032,7 +1059,7 @@ pub(super) fn bind_insert(
             for (i, &col_id) in slots.iter().take(sel.output_schema.len()).enumerate() {
                 let target_ty = def.columns[col_id.index()].data_type;
                 if all_branches_untyped_insert_literal(sel, i) {
-                    coerce_insert_select_col(sel, i, target_ty)?;
+                    coerce_insert_select_col(sel, i, target_ty, catalog)?;
                     continue;
                 }
                 let src_ty = sel.output_schema[i].1;
@@ -1052,11 +1079,11 @@ pub(super) fn bind_insert(
         .default_exprs
         .iter()
         .filter(|(id, _)| !def.is_dropped(**id))
-        .map(|(id, sql)| Ok((*id, sql.clone(), bind_default(sql)?)))
+        .map(|(id, sql)| Ok((*id, sql.clone(), bind_default(catalog, sql)?)))
         .collect::<Result<_>>()?;
     Ok(BoundStatement::Insert(Box::new(BoundInsert {
         table: table_id,
-        checks: crate::row_bind::bind_checks(&def)?,
+        checks: crate::row_bind::bind_checks_with_catalog(catalog, &def)?,
         def,
         slots,
         overriding,
@@ -1141,7 +1168,7 @@ fn bind_on_conflict(
         let assign = match expr {
             SqlUpdateExpr::Default => {
                 BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
-                    Some(sql) => Some((sql.clone(), bind_default(sql)?)),
+                    Some(sql) => Some((sql.clone(), bind_default(catalog, sql)?)),
                     None => None,
                 })
             }
@@ -1156,7 +1183,7 @@ fn bind_on_conflict(
             SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text)))
                 if ty != DataType::Text && !is_tz_sensitive_target(ty) =>
             {
-                BoundAssign::Literal(ty.parse_assignment_value(text)?)
+                BoundAssign::Literal(parse_assignment_value_with_catalog(ty, text, catalog)?)
             }
             SqlUpdateExpr::Expr(SqlExpr::Literal(v))
                 if !(matches!(v, Value::Text(_)) && is_tz_sensitive_target(ty)) =>
@@ -1168,7 +1195,7 @@ fn bind_on_conflict(
                 hint_param(e, ty, params);
                 let mut bound = binder.bind_inferring_with_catalog(catalog, e, set, params)?;
                 finalize_expr(&mut bound.expr, Some(ty));
-                check_assign_expr(id, ty, &mut bound.expr)?;
+                check_assign_expr(id, ty, &mut bound.expr, catalog)?;
                 BoundAssign::Expr(bound)
             }
         };
@@ -1256,6 +1283,7 @@ fn coerce_insert_select_col(
     bs: &mut BoundSelect,
     col_idx: usize,
     target_ty: DataType,
+    catalog: &impl CatalogLookup,
 ) -> Result<()> {
     if let Some(proj) = bs.projections.get_mut(col_idx) {
         if matches!(proj.expr, TypedExpr::Literal(Value::Null, _)) {
@@ -1264,7 +1292,7 @@ fn coerce_insert_select_col(
         } else if let TypedExpr::Literal(Value::Text(s), _) = &proj.expr
             && target_ty != DataType::Text
         {
-            let parsed = target_ty.parse_assignment_value(s)?;
+            let parsed = parse_assignment_value_with_catalog(target_ty, s, catalog)?;
             if is_tz_sensitive_target(target_ty) {
                 let inner = core::mem::replace(
                     &mut proj.expr,
@@ -1284,7 +1312,7 @@ fn coerce_insert_select_col(
         *dt = target_ty;
     }
     for ub in &mut bs.unions {
-        coerce_insert_select_col(&mut ub.select, col_idx, target_ty)?;
+        coerce_insert_select_col(&mut ub.select, col_idx, target_ty, catalog)?;
     }
     Ok(())
 }

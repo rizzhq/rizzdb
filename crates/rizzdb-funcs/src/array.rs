@@ -244,7 +244,12 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         let coerced = if elem_val == Value::Null || target_dt.admits(&elem_val) {
                             elem_val
                         } else {
-                            rizzdb_core::CastRegistry::cast_scalar(elem_val, target_dt)?
+                            rizzdb_core::CastRegistry::cast_scalar_with_enums(
+                                elem_val,
+                                target_dt,
+                                rc.time_zone(),
+                                Some(&|id| rc.enum_def(id)),
+                            )?
                         };
                         let est = a
                             .byte_len()
@@ -282,7 +287,9 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         let elem_opt = match &elem_val {
                             Value::Null => None,
                             Value::Text(s) => Some(s.to_string()),
-                            other => other.pg_text(),
+                            other => {
+                                other.pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                            }
                         };
                         let est = raw
                             .len()
@@ -335,7 +342,12 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         let coerced = if elem_val == Value::Null || target_dt.admits(&elem_val) {
                             elem_val
                         } else {
-                            rizzdb_core::CastRegistry::cast_scalar(elem_val, target_dt)?
+                            rizzdb_core::CastRegistry::cast_scalar_with_enums(
+                                elem_val,
+                                target_dt,
+                                rc.time_zone(),
+                                Some(&|id| rc.enum_def(id)),
+                            )?
                         };
                         let est = a
                             .byte_len()
@@ -373,7 +385,9 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         let elem_opt = match &elem_val {
                             Value::Null => None,
                             Value::Text(s) => Some(s.to_string()),
-                            other => other.pg_text(),
+                            other => {
+                                other.pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                            }
                         };
                         let est = raw
                             .len()
@@ -388,7 +402,12 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         }
                         parsed.elems.insert(0, elem_opt);
                         let elem = infer_array_elem_type(std::slice::from_ref(&elem_val));
-                        let res = rizzdb_core::ArrayVal::from_pg_array(elem, &parsed)?;
+                        let res = rizzdb_core::ArrayVal::from_pg_array_with_enums(
+                            elem,
+                            &parsed,
+                            rc.time_zone(),
+                            &|id| rc.enum_def(id),
+                        )?;
                         if res.byte_len() > MAX_SCALAR_STRING_BYTES {
                             return Err(Error::MemoryBudgetExceeded {
                                 used: res.byte_len(),
@@ -449,7 +468,12 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                             if v == Value::Null || target_dt.admits(&v) {
                                 vals.push(v);
                             } else {
-                                vals.push(rizzdb_core::CastRegistry::cast_scalar(v, target_dt)?);
+                                vals.push(rizzdb_core::CastRegistry::cast_scalar_with_enums(
+                                    v,
+                                    target_dt,
+                                    rc.time_zone(),
+                                    Some(&|id| rc.enum_def(id)),
+                                )?);
                             }
                         }
                         let res =
@@ -704,7 +728,12 @@ pub fn build_pg_array_values(
         let v = if *val == Value::Null || target_dt.admits(val) {
             val.clone()
         } else {
-            rizzdb_core::CastRegistry::cast_scalar(val.clone(), target_dt)?
+            rizzdb_core::CastRegistry::cast_scalar_with_enums(
+                val.clone(),
+                target_dt,
+                rc.time_zone(),
+                Some(&|id| rc.enum_def(id)),
+            )?
         };
         let added = rizzdb_core::query_memory::value_bytes(&v).max(8);
         est_bytes = est_bytes.saturating_add(added);
@@ -745,7 +774,9 @@ pub fn build_multidim_array(
             Value::Array(a) => a.clone(),
             Value::Text(s) => {
                 let _parse_guard = reserve_scalar_bytes(rc, s.len().saturating_mul(2))?;
-                rizzdb_core::ArrayVal::parse_pg_text(elem, s)?
+                rizzdb_core::ArrayVal::parse_pg_text_with_enums(elem, s, rc.time_zone(), &|id| {
+                    rc.enum_def(id)
+                })?
             }
             Value::Null => {
                 return Err(invalid(
@@ -788,7 +819,12 @@ pub fn build_multidim_array(
             if item == Value::Null || target_dt.admits(&item) {
                 flat.push(item);
             } else {
-                flat.push(rizzdb_core::CastRegistry::cast_scalar(item, target_dt)?);
+                flat.push(rizzdb_core::CastRegistry::cast_scalar_with_enums(
+                    item,
+                    target_dt,
+                    rc.time_zone(),
+                    Some(&|id| rc.enum_def(id)),
+                )?);
             }
         }
     }

@@ -93,6 +93,7 @@ pub(super) struct ResolvedCopyTarget {
     pub(super) volatile_default_cols: Vec<ColumnId>,
     pub(super) default_ctx: Option<rizzdb_query::CatalogDefaultContext>,
     pub(super) compiled: rizzdb_query::CompiledTableConstraints,
+    pub(super) enums: crate::wire::EnumSnapshot,
     /// The `COPY` statement: its time for `DEFAULT` and `CHECK` expressions (ADR-0080).
     pub(super) statement: Arc<rizzdb_query::Statement>,
 }
@@ -141,20 +142,43 @@ pub(super) fn resolve_copy_target(
             message: "COPY FROM STDIN requires a target table".to_owned(),
         });
     };
-    let (table_id, catalog_version, def, default_ctx) = if let Some(tx) = txn {
-        let tid = resolve_copy_table_id(tx, table, statement.search_path(), false)?;
-        let def = tx.table_def(tid)?;
-        let ctx = rizzdb_query::CatalogDefaultContext::from_txn(tx);
-        (tid, tx.snapshot().catalog_version, def, ctx)
-    } else {
-        let ro = engine.begin_read_only();
-        let entered = statement.enter_in_txn(&ro);
-        let tid = resolve_copy_table_id(&ro, table, statement.search_path(), false)?;
-        let def = ro.table_def(tid)?;
-        let ctx = rizzdb_query::CatalogDefaultContext::from_txn(&ro);
-        drop(entered);
-        (tid, ro.snapshot().catalog_version, def, ctx)
-    };
+    let (table_id, catalog_version, def, default_ctx, enums, compiled, eval_res) =
+        if let Some(tx) = txn {
+            let tid = resolve_copy_table_id(tx, table, statement.search_path(), false)?;
+            let def = tx.table_def(tid)?;
+            let ctx = rizzdb_query::CatalogDefaultContext::from_txn(tx);
+            let enums = crate::wire::EnumSnapshot::from_txn(tx);
+            let compiled = rizzdb_query::CompiledTableConstraints::compile_for_txn(tx, &def)?;
+            let eval_res = tx.statement();
+            (
+                tid,
+                tx.snapshot().catalog_version,
+                def,
+                ctx,
+                enums,
+                compiled,
+                eval_res,
+            )
+        } else {
+            let ro = engine.begin_read_only();
+            let entered = statement.enter_in_txn(&ro);
+            let tid = resolve_copy_table_id(&ro, table, statement.search_path(), false)?;
+            let def = ro.table_def(tid)?;
+            let ctx = rizzdb_query::CatalogDefaultContext::from_txn(&ro);
+            let enums = crate::wire::EnumSnapshot::from_txn(&ro);
+            let compiled = rizzdb_query::CompiledTableConstraints::compile_for_txn(&ro, &def)?;
+            let eval_res = ro.statement();
+            drop(entered);
+            (
+                tid,
+                ro.snapshot().catalog_version,
+                def,
+                ctx,
+                enums,
+                compiled,
+                eval_res,
+            )
+        };
 
     let target_slots: Vec<ColumnId> = match columns {
         None => def.live_columns().map(|(id, _)| id).collect(),
@@ -176,7 +200,6 @@ pub(super) fn resolve_copy_target(
         }
     };
 
-    let compiled = rizzdb_query::CompiledTableConstraints::compile(&def)?;
     let mut specified = vec![false; def.columns.len()];
     for &slot in &target_slots {
         specified[slot.index()] = true;
@@ -195,7 +218,7 @@ pub(super) fn resolve_copy_target(
                 volatile_default_cols.push(cid);
                 vals.push(Value::Null);
             } else {
-                vals.push(compiled.eval_default(&def, cid, &**statement)?);
+                vals.push(compiled.eval_default(&def, cid, eval_res.get())?);
             }
         }
         vals
@@ -210,6 +233,7 @@ pub(super) fn resolve_copy_target(
         default_ctx: (!volatile_default_cols.is_empty()).then_some(default_ctx),
         volatile_default_cols,
         compiled,
+        enums,
         statement: Arc::clone(statement),
     })
 }
@@ -227,8 +251,12 @@ mod tests {
         let mgr = rizzdb_core::MemoryManager::new(16 << 20);
         let pool = QueryMemoryPool::with_manager(2 << 20, Arc::clone(&mgr));
         {
-            let mut parser =
-                CopyRecordParser::new(&test_copy_spec(), Some(&pool), rizzdb_core::TimeZone::Utc);
+            let mut parser = CopyRecordParser::new(
+                &test_copy_spec(),
+                Some(&pool),
+                rizzdb_core::TimeZone::Utc,
+                Default::default(),
+            );
             assert_eq!(pool.used(), 0);
             assert_eq!(mgr.used(rizzdb_core::MemoryClass::Query), 0);
 
@@ -287,7 +315,12 @@ mod tests {
         let spec = parse_copy_command("COPY t FROM STDIN (FORMAT csv)").unwrap();
         let stmt = Arc::new(rizzdb_query::Statement::new());
         let target = resolve_copy_target(&engine, None, &spec, &stmt).unwrap();
-        let mut parser = CopyRecordParser::new(&spec, Some(&pool), rizzdb_core::TimeZone::Utc);
+        let mut parser = CopyRecordParser::new(
+            &spec,
+            Some(&pool),
+            rizzdb_core::TimeZone::Utc,
+            Default::default(),
+        );
         parser.push_chunk(exported.as_slice()).unwrap();
         let r1 = parser.next_row(&target, false).unwrap().expect("row 1");
         assert_eq!(r1.values(), &[Value::text("\\.")]);

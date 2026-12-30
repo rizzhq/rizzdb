@@ -1,6 +1,7 @@
 //! Consolidated `suite` integration test binary for `rizzdb-server`.
 #![allow(clippy::disallowed_methods)]
 
+mod enum_pgwire;
 mod fuzz_corpus;
 mod implicit_txn;
 mod memory_pressure;

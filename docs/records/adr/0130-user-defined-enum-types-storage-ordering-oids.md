@@ -3,7 +3,7 @@ id: ADR-0130
 title: "User-defined ENUM types: storage, ordering, OIDs, and catalog evolution"
 status: accepted
 created: 2026-12-30
-issues: [IS-25ab]
+issues: [IS-25ab, IS-8aj6]
 ---
 
 # ADR-0130 — User-defined ENUM types: storage, ordering, OIDs, and catalog evolution
@@ -89,4 +89,26 @@ checkpoint formats ahead of v1 format freeze.
   `RenameEnumLabel`, `enumsortorder` spacing).
 - `refs/postgres/src/backend/commands/typecmds.c` (`DefineEnum`, `AlterEnum`, `RemoveTypeById`).
 - `refs/postgres/src/backend/utils/adt/enum.c` (`enum_cmp_internal`).
+
+## Amendments
+
+### 2026-12-30, IS-8aj6
+
+Wired user-defined `ENUM` types through SQL parsing, binding, execution, `pg_catalog`, `pgwire`,
+and `COPY`:
+
+- **Catalog lookup threading:** `Resources::enum_def` carries transaction-visible `EnumDef` lookup
+  into expression evaluation, casts (`CastRegistry::cast_scalar_with_enums`), JSON/string
+  formatting, aggregates, and `DEFAULT`/`CHECK` coercion without adding global state.
+  `Txn::statement()` lazily wraps active statement resources in `EnumOverlayResources` (forwarding
+  all `Resources` methods including `as_any()`, zero allocation when no live enums exist), and
+  `rizzdb-server` captures a point-in-time `EnumSnapshot` for extended `Bind`, suspended/streaming
+  portals, and `COPY TO`/`COPY FROM` (both text and binary wire formats encode UTF-8 label bytes).
+- **`pg_catalog` & `SQLSTATE` parity:** Materialized `pg_catalog.pg_enum`, live enum base
+  (`typtype = 'e'`, `typcategory = 'E'`) and array (`_name`, `typcategory = 'A'`) rows in
+  `pg_catalog.pg_type`, and `udt_schema`/`udt_name` in `information_schema.columns`. Aligned error
+  codes with PostgreSQL (`42710` duplicate type/label, `22023` missing neighbor/old label, `55000`
+  `enum_first`/`enum_last` on empty enum, `42883` cross-enum comparison, `22P02` invalid label) and
+  extended `DROP TYPE ... CASCADE` to drop dependent secondary indexes, `CHECK` constraints, and
+  foreign keys atomically before dropping referencing columns.
 

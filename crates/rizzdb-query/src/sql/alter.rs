@@ -97,7 +97,8 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
                 rizzdb_core::Timestamp::new(1),
                 1,
             )?;
-            validate_table_checks(&preview)?;
+            let cat = crate::reader::ReaderCatalog(&*txn);
+            validate_table_checks(&cat, &preview)?;
             txn.rename_column(table_id, cid, new_name)?;
             Ok(table_id)
         }
@@ -113,12 +114,13 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
                 return Err(Error::UnknownColumnName { name: name.clone() });
             };
             let col_name = def.columns[cid.index()].name.clone();
+            let cat = crate::reader::ReaderCatalog(&*txn);
             let dep_checks: Vec<String> = def
                 .constraints
                 .checks
                 .iter()
                 .enumerate()
-                .filter(|(_, chk)| check_reads_column(&def, &chk.expr, cid))
+                .filter(|(_, chk)| check_reads_column(&cat, &def, &chk.expr, cid))
                 .map(|(i, _)| def.effective_check_name(i))
                 .collect();
             if !dep_checks.is_empty() {
@@ -149,7 +151,9 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
                 .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
             ensure_not_identity(txn, &def, cid, "SET DEFAULT")?;
             let stmt = txn.statement();
+            let cat = crate::reader::ReaderCatalog(&*txn);
             validate_default_expr(
+                &cat,
                 &def.columns[cid.index()],
                 def.constraints.type_bounds.get(&cid).copied(),
                 expr,
@@ -176,15 +180,18 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
             data_type,
             type_bound,
             using_expr,
-        } => exec_alter_column_type(
-            txn,
-            table_id,
-            &def,
-            name,
-            *data_type,
-            *type_bound,
-            using_expr.as_deref(),
-        ),
+        } => {
+            let resolved_dt = super::enums::resolve_sql_type_name(txn, data_type)?;
+            exec_alter_column_type(
+                txn,
+                table_id,
+                &def,
+                name,
+                resolved_dt,
+                *type_bound,
+                using_expr.as_deref(),
+            )
+        }
         AlterTableOp::AddCheck { check } => {
             exec_add_check(txn, table_id, &def, check)?;
             Ok(table_id)
@@ -369,11 +376,11 @@ fn eval_expr_for_column(
     } else if let TypedExpr::Literal(Value::Text(s), _) = &bound.expr
         && dt != DataType::Text
     {
-        dt.parse_assignment_value_in_tz(s, res.time_zone())?
+        super::enums::parse_text_for_assignment(dt, s, res)?
     } else {
         bound
             .eval_constant_with_catalog(res, catalog_funcs)?
-            .coerce_for_assignment_in_tz(dt, res.time_zone())?
+            .coerce_for_assignment_with_enums(dt, res.time_zone(), &|id| res.enum_def(id))?
     };
     if let Some(tb) = type_bound {
         tb.enforce_assignment(raw)
@@ -400,6 +407,7 @@ fn exec_add_column(
             ),
         });
     }
+    let resolved_col = super::enums::resolve_parsed_column(txn, &add.column)?;
 
     // Create owned sequence for SERIAL / IDENTITY columns before backfilling.
     let mut created_seq_name: Option<String> = None;
@@ -436,7 +444,8 @@ fn exec_add_column(
     let stmt = txn.statement();
     let res = stmt.get();
     if let Some(expr_sql) = &effective_default_sql {
-        validate_default_expr(&add.column, add.type_bound, expr_sql, res)?;
+        let cat = crate::reader::ReaderCatalog(&*txn);
+        validate_default_expr(&cat, &resolved_col, add.type_bound, expr_sql, res)?;
     }
 
     let existing_rows = collect_live_rows(txn, table_id)?;
@@ -446,12 +455,14 @@ fn exec_add_column(
         // Fast metadata-only path for empty tables: storage backfill value is never read for
         // non-existent rows, while `default_exprs` stores the real SQL default for new inserts.
         let storage_default = if let Some(expr_sql) = &add.default_expr {
-            let bound = RowExpr::bind_sql(expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;
+            let cat = crate::reader::ReaderCatalog(&*txn);
+            let bound =
+                RowExpr::bind_sql_with_catalog(&cat, expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;
             if rizzdb_exec::expr_calls_any(&bound.expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS) {
-                if add.column.nullable {
+                if resolved_col.nullable {
                     Value::Null
                 } else {
-                    add.column.data_type.sample_value()
+                    resolved_col.data_type.sample_value()
                 }
             } else {
                 let snap = CatalogFnSnapshot::of(&*txn);
@@ -459,41 +470,41 @@ fn exec_add_column(
                 eval_expr_for_column(
                     expr_sql,
                     &bound,
-                    add.column.data_type,
+                    resolved_col.data_type,
                     add.type_bound,
                     res,
                     cf.as_ref(),
                 )?
             }
-        } else if add.column.nullable {
+        } else if resolved_col.nullable {
             Value::Null
         } else {
             // Empty table with `NOT NULL` column (with or without SERIAL/IDENTITY): storage needs
             // a valid non-null slot value for `Column` schema validation, while `dropped_defaults`
             // / `default_exprs` controls INSERT defaults.
-            add.column.data_type.sample_value()
+            resolved_col.data_type.sample_value()
         };
         new_col_cid = txn.add_column_with_bound(
             table_id,
-            add.column.clone(),
+            resolved_col.clone(),
             storage_default,
             add.type_bound,
         )?;
         if let Some(expr_sql) = effective_default_sql {
             txn.set_column_default(table_id, new_col_cid, expr_sql)?;
-        } else if !add.column.nullable {
+        } else if !resolved_col.nullable {
             // Clear the synthetic sample_value fallback from `INSERT` defaults so omitting this
             // NOT NULL column on INSERT fails with 23502 rather than inserting the sample value.
             txn.drop_column_default(table_id, new_col_cid)?;
         }
     } else if add.auto_sequence.is_none() && add.default_expr.is_none() {
-        if !add.column.nullable {
+        if !resolved_col.nullable {
             return Err(Error::NullViolation {
                 column: ColumnId::new(u16::try_from(def.columns.len()).unwrap_or(0)),
             });
         }
         new_col_cid =
-            txn.add_column_with_bound(table_id, add.column.clone(), Value::Null, add.type_bound)?;
+            txn.add_column_with_bound(table_id, resolved_col.clone(), Value::Null, add.type_bound)?;
     } else {
         // Non-empty table with DEFAULT or SERIAL/IDENTITY: backfill each row via atomic table
         // rewrite so volatile defaults (e.g. `nextval`, `random`, `gen_random_uuid`) and
@@ -508,7 +519,7 @@ fn exec_add_column(
                     message: format!("table {:?} has too many columns", def.name),
                 })?,
             );
-        new_columns.push(add.column.clone());
+        new_columns.push(resolved_col.clone());
         if let Some(tb) = add.type_bound {
             new_constraints.type_bounds.insert(new_col_cid, tb);
         }
@@ -520,10 +531,15 @@ fn exec_add_column(
 
         let snap = CatalogFnSnapshot::of(&*txn);
         let cf = snapshot_funcs(snap);
-        let bound_default = effective_default_sql
-            .as_deref()
-            .map(|sql| RowExpr::bind_sql(sql, RowScope::Constant, DEFAULT_CLAUSE))
-            .transpose()?;
+        let bound_default = {
+            let cat = crate::reader::ReaderCatalog(&*txn);
+            effective_default_sql
+                .as_deref()
+                .map(|sql| {
+                    RowExpr::bind_sql_with_catalog(&cat, sql, RowScope::Constant, DEFAULT_CLAUSE)
+                })
+                .transpose()?
+        };
 
         let mut new_rows = Vec::with_capacity(existing_rows.len());
         for old_row in &existing_rows {
@@ -538,7 +554,7 @@ fn exec_add_column(
                 eval_expr_for_column(
                     sql,
                     bound,
-                    add.column.data_type,
+                    resolved_col.data_type,
                     add.type_bound,
                     res,
                     cf.as_ref(),
@@ -546,7 +562,7 @@ fn exec_add_column(
             } else {
                 Value::Null
             };
-            if !add.column.nullable && col_val == Value::Null {
+            if !resolved_col.nullable && col_val == Value::Null {
                 return Err(Error::NullViolation {
                     column: new_col_cid,
                 });
@@ -802,8 +818,10 @@ fn exec_alter_column_type(
     } else {
         new_constraints.type_bounds.remove(&new_cid);
     }
+    let cat = crate::reader::ReaderCatalog(&*txn);
     if let Some(default_sql) = new_constraints.default_exprs.get(&new_cid) {
         validate_default_expr(
+            &cat,
             &new_columns[new_cid.index()],
             target_bound,
             default_sql,
@@ -830,8 +848,8 @@ fn exec_alter_column_type(
         evolution: rizzdb_core::Evolution::default(),
         constraints: new_constraints.clone(),
     };
-    validate_table_checks(&preview_def)?;
-    let compiled_checks = CompiledTableConstraints::compile(&preview_def)?;
+    validate_table_checks(&cat, &preview_def)?;
+    let compiled_checks = CompiledTableConstraints::compile_with_catalog(&cat, &preview_def)?;
 
     // Convert all live rows via USING expression or implicit cast.
     let existing_rows = collect_live_rows(txn, table_id)?;
@@ -839,7 +857,7 @@ fn exec_alter_column_type(
     let snap = CatalogFnSnapshot::of(&*txn);
     let cf = snapshot_funcs(snap);
     let bound_using = using_expr
-        .map(|sql| RowExpr::bind_sql(sql, RowScope::Table(def), USING_CLAUSE))
+        .map(|sql| RowExpr::bind_sql_with_catalog(&cat, sql, RowScope::Table(def), USING_CLAUSE))
         .transpose()?;
     let implicit_cast_expr = TypedExpr::Cast {
         expr: Box::new(TypedExpr::Column(ColumnBinding {
@@ -861,9 +879,11 @@ fn exec_alter_column_type(
             } else if let Value::Text(s) = &v
                 && target_type != DataType::Text
             {
-                target_type.parse_assignment_value_in_tz(s, res.time_zone())?
+                super::enums::parse_text_for_assignment(target_type, s, res)?
             } else {
-                v.coerce_for_assignment_in_tz(target_type, res.time_zone())?
+                v.coerce_for_assignment_with_enums(target_type, res.time_zone(), &|id| {
+                    res.enum_def(id)
+                })?
             };
             if let Some(tb) = target_bound {
                 tb.enforce_assignment(coerced)?
@@ -901,7 +921,7 @@ fn exec_alter_column_type(
         // Validate all validated CHECK constraints against the converted row.
         for (i, chk) in preview_def.constraints.checks.iter().enumerate() {
             if chk.validated {
-                validate_single_check_row(&preview_def, &compiled_checks, i, &row, res)?;
+                validate_single_check_row(&cat, &preview_def, &compiled_checks, i, &row, res)?;
             }
         }
         new_rows.push(row);
@@ -918,7 +938,8 @@ fn exec_alter_column_type(
     )
 }
 
-fn validate_single_check_row(
+fn validate_single_check_row<C: rizzdb_sql::CatalogLookup>(
+    catalog: &C,
     def: &TableDef,
     _compiled: &CompiledTableConstraints,
     idx: usize,
@@ -926,7 +947,8 @@ fn validate_single_check_row(
     res: &dyn rizzdb_core::ctx::Resources,
 ) -> Result<()> {
     let chk = &def.constraints.checks[idx];
-    let expr = RowExpr::bind_sql(&chk.expr, RowScope::Table(def), CHECK_CLAUSE)?;
+    let expr =
+        RowExpr::bind_sql_with_catalog(catalog, &chk.expr, RowScope::Table(def), CHECK_CLAUSE)?;
     match expr.eval_row(res, def, row, None)? {
         Value::Bool(true) | Value::Null => Ok(()),
         Value::Bool(false) => Err(Error::check_violation(
@@ -957,7 +979,10 @@ fn exec_add_check(
             ),
         });
     }
-    let expr = RowExpr::bind_sql(&check.expr, RowScope::Table(def), CHECK_CLAUSE)?;
+    let expr = {
+        let cat = crate::reader::ReaderCatalog(&*txn);
+        RowExpr::bind_sql_with_catalog(&cat, &check.expr, RowScope::Table(def), CHECK_CLAUSE)?
+    };
     if check.validated {
         let stmt = txn.statement();
         let res = stmt.get();
@@ -1291,7 +1316,10 @@ fn exec_validate_constraint(
             if chk.validated {
                 return Ok(());
             }
-            let expr = RowExpr::bind_sql(&chk.expr, RowScope::Table(def), CHECK_CLAUSE)?;
+            let expr = {
+                let cat = crate::reader::ReaderCatalog(&*txn);
+                RowExpr::bind_sql_with_catalog(&cat, &chk.expr, RowScope::Table(def), CHECK_CLAUSE)?
+            };
             let stmt = txn.statement();
             let res = stmt.get();
             txn.scan_chunks(table_id, |chunk| {
@@ -1344,7 +1372,11 @@ fn exec_validate_constraint(
     ))
 }
 
-fn drop_column_dependent_fks(txn: &mut Txn<'_>, table_id: TableId, cid: ColumnId) -> Result<()> {
+pub(super) fn drop_column_dependent_fks(
+    txn: &mut Txn<'_>,
+    table_id: TableId,
+    cid: ColumnId,
+) -> Result<()> {
     let tables = txn.live_tables();
     for other in tables {
         let to_drop: Vec<String> = other

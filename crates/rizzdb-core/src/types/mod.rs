@@ -11,6 +11,7 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 
+pub(crate) mod array_key;
 mod avg;
 mod coercion;
 mod datatype;

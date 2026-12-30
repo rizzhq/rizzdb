@@ -351,6 +351,10 @@ def _wire_oids_match(
         # vs PG 14+ numeric(1700).
         if allow_agg and p_oid == 1700 and r_oid in (20, 701):
             continue
+        # User-defined types (enums, domains, composite types) allocate dynamic OIDs
+        # (>= 16384 in PostgreSQL, >= 200000 in RizzDB) that vary across instances.
+        if p_oid >= 16384 and r_oid >= 16384:
+            continue
         return f"wire OID mismatch at col {idx}: PG={p_oid} vs RizzDB={r_oid}"
     return None
 

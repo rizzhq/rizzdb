@@ -163,152 +163,157 @@ pub(crate) fn handle_copy_to_stdout(
     let mut scalar_res = rizzdb_core::ctx::Reservation::new(statement.as_ref());
 
     let run_res = {
-        let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
-            match item {
-                rizzdb_query::StreamItem::Columns(cols) => {
-                    col_types = cols.iter().map(|(_, dt)| *dt).collect();
-                    force_quote_mask = match &spec.force_quote {
-                        CopyForceQuote::None => vec![false; cols.len()],
-                        CopyForceQuote::All => vec![true; cols.len()],
-                        CopyForceQuote::Columns(names) => {
-                            let mut mask = vec![false; cols.len()];
-                            for name in names {
-                                let pos = cols
-                                    .iter()
-                                    .position(|(c, _)| c.eq_ignore_ascii_case(name))
-                                    .ok_or_else(|| Error::UnknownColumnName {
-                                        name: name.clone(),
-                                    })?;
-                                mask[pos] = true;
-                            }
-                            mask
-                        }
-                    };
-                    write_copy_out_response(stream, cols.len())
-                        .map_err(|e| crate::io_err("copy_out_response", e))?;
-                    if spec.header {
-                        for (idx, (name, _)) in cols.iter().enumerate() {
-                            if idx > 0 {
-                                out_buf.try_push(spec.delimiter)?;
-                            }
-                            match spec.format {
-                                CopyFormat::Text => {
-                                    write_copy_text_field(
-                                        name.as_bytes(),
-                                        spec.delimiter,
-                                        &mut out_buf,
-                                    )?;
+        let mut run_with_tx = |tx: &rizzdb_txn::Txn<'_>| -> Result<usize> {
+            let enums = crate::wire::EnumSnapshot::from_txn(tx);
+            let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
+                match item {
+                    rizzdb_query::StreamItem::Columns(cols) => {
+                        col_types = cols.iter().map(|(_, dt)| *dt).collect();
+                        force_quote_mask = match &spec.force_quote {
+                            CopyForceQuote::None => vec![false; cols.len()],
+                            CopyForceQuote::All => vec![true; cols.len()],
+                            CopyForceQuote::Columns(names) => {
+                                let mut mask = vec![false; cols.len()];
+                                for name in names {
+                                    let pos = cols
+                                        .iter()
+                                        .position(|(c, _)| c.eq_ignore_ascii_case(name))
+                                        .ok_or_else(|| Error::UnknownColumnName {
+                                            name: name.clone(),
+                                        })?;
+                                    mask[pos] = true;
                                 }
-                                CopyFormat::Csv => {
-                                    write_copy_csv_field(
-                                        name.as_bytes(),
-                                        spec.delimiter,
-                                        spec.quote,
-                                        spec.escape,
-                                        &spec.null_str,
-                                        false,
-                                        &mut out_buf,
-                                    )?;
+                                mask
+                            }
+                        };
+                        write_copy_out_response(stream, cols.len())
+                            .map_err(|e| crate::io_err("copy_out_response", e))?;
+                        if spec.header {
+                            for (idx, (name, _)) in cols.iter().enumerate() {
+                                if idx > 0 {
+                                    out_buf.try_push(spec.delimiter)?;
+                                }
+                                match spec.format {
+                                    CopyFormat::Text => {
+                                        write_copy_text_field(
+                                            name.as_bytes(),
+                                            spec.delimiter,
+                                            &mut out_buf,
+                                        )?;
+                                    }
+                                    CopyFormat::Csv => {
+                                        write_copy_csv_field(
+                                            name.as_bytes(),
+                                            spec.delimiter,
+                                            spec.quote,
+                                            spec.escape,
+                                            &spec.null_str,
+                                            false,
+                                            &mut out_buf,
+                                        )?;
+                                    }
                                 }
                             }
+                            out_buf.try_push(b'\n')?;
                         }
-                        out_buf.try_push(b'\n')?;
                     }
-                }
-                rizzdb_query::StreamItem::Batch(batch) => {
-                    for (row_idx, row) in batch.rows().enumerate() {
-                        if (row_idx & 63) == 0 {
-                            statement.check_now()?;
-                        }
-                        for col_idx in 0..row.len() {
-                            if col_idx > 0 {
-                                out_buf.try_push(spec.delimiter)?;
+                    rizzdb_query::StreamItem::Batch(batch) => {
+                        for (row_idx, row) in batch.rows().enumerate() {
+                            if (row_idx & 63) == 0 {
+                                statement.check_now()?;
                             }
-                            let val = row.get(col_idx);
-                            if val == Value::Null {
-                                out_buf.try_extend_from_slice(spec.null_str.as_bytes())?;
-                                continue;
-                            }
-                            let field_bytes: &[u8] = match &val {
-                                Value::Text(s) => s.as_bytes(),
-                                Value::Json(j) => j.as_str().as_bytes(),
-                                Value::Bytes(b) => {
+                            for col_idx in 0..row.len() {
+                                if col_idx > 0 {
+                                    out_buf.try_push(spec.delimiter)?;
+                                }
+                                let val = row.get(col_idx);
+                                if val == Value::Null {
+                                    out_buf.try_extend_from_slice(spec.null_str.as_bytes())?;
+                                    continue;
+                                }
+                                let field_bytes: &[u8] = match &val {
+                                    Value::Text(s) => s.as_bytes(),
+                                    Value::Json(j) => j.as_str().as_bytes(),
+                                    Value::Bytes(b) => {
+                                        cell_buf.clear();
+                                        write_copy_bytes_hex(b, &mut cell_buf)?;
+                                        cell_buf.as_slice()
+                                    }
+                                    _ => {
+                                        let est = val.heap_bytes().saturating_mul(2).max(64);
+                                        if est > scalar_res.bytes() {
+                                            scalar_res.grow(est - scalar_res.bytes())?;
+                                        }
+                                        scalar_scratch.clear();
+                                        let dt = col_types
+                                            .get(col_idx)
+                                            .copied()
+                                            .unwrap_or_else(|| row.column_type(col_idx));
+                                        dt.write_pg_text_value_with_enums(
+                                            &val,
+                                            statement.time_zone(),
+                                            &|id| enums.get(id),
+                                            &mut scalar_scratch,
+                                        );
+                                        let cap = scalar_scratch.capacity();
+                                        if cap > scalar_res.bytes() {
+                                            scalar_res.grow(cap - scalar_res.bytes())?;
+                                        }
+                                        &scalar_scratch
+                                    }
+                                };
+                                match spec.format {
+                                    CopyFormat::Text => {
+                                        write_copy_text_field(
+                                            field_bytes,
+                                            spec.delimiter,
+                                            &mut out_buf,
+                                        )?;
+                                    }
+                                    CopyFormat::Csv => {
+                                        let fq =
+                                            force_quote_mask.get(col_idx).copied().unwrap_or(false);
+                                        write_copy_csv_field(
+                                            field_bytes,
+                                            spec.delimiter,
+                                            spec.quote,
+                                            spec.escape,
+                                            &spec.null_str,
+                                            fq,
+                                            &mut out_buf,
+                                        )?;
+                                    }
+                                }
+                                if cell_buf.capacity() > COPY_OUT_SHRINK_THRESHOLD {
                                     cell_buf.clear();
-                                    write_copy_bytes_hex(b, &mut cell_buf)?;
-                                    cell_buf.as_slice()
+                                    cell_buf.shrink_to(4 * 1024);
                                 }
-                                _ => {
-                                    let est = val.heap_bytes().saturating_mul(2).max(64);
-                                    if est > scalar_res.bytes() {
-                                        scalar_res.grow(est - scalar_res.bytes())?;
-                                    }
-                                    scalar_scratch.clear();
-                                    let dt = col_types
-                                        .get(col_idx)
-                                        .copied()
-                                        .unwrap_or_else(|| row.column_type(col_idx));
-                                    dt.write_pg_text_value_in_tz(
-                                        &val,
-                                        statement.time_zone(),
-                                        &mut scalar_scratch,
-                                    );
-                                    let cap = scalar_scratch.capacity();
-                                    if cap > scalar_res.bytes() {
-                                        scalar_res.grow(cap - scalar_res.bytes())?;
-                                    }
-                                    &scalar_scratch
-                                }
-                            };
-                            match spec.format {
-                                CopyFormat::Text => {
-                                    write_copy_text_field(
-                                        field_bytes,
-                                        spec.delimiter,
-                                        &mut out_buf,
-                                    )?;
-                                }
-                                CopyFormat::Csv => {
-                                    let fq =
-                                        force_quote_mask.get(col_idx).copied().unwrap_or(false);
-                                    write_copy_csv_field(
-                                        field_bytes,
-                                        spec.delimiter,
-                                        spec.quote,
-                                        spec.escape,
-                                        &spec.null_str,
-                                        fq,
-                                        &mut out_buf,
-                                    )?;
+                                if scalar_scratch.capacity() > COPY_OUT_SHRINK_THRESHOLD {
+                                    scalar_scratch = Vec::new();
+                                    scalar_res.clear();
                                 }
                             }
-                            if cell_buf.capacity() > COPY_OUT_SHRINK_THRESHOLD {
-                                cell_buf.clear();
-                                cell_buf.shrink_to(4 * 1024);
-                            }
-                            if scalar_scratch.capacity() > COPY_OUT_SHRINK_THRESHOLD {
-                                scalar_scratch = Vec::new();
-                                scalar_res.clear();
-                            }
-                        }
-                        out_buf.try_push(b'\n')?;
-                        if out_buf.len() >= COPY_OUT_CHUNK_BYTES {
-                            write_copy_data(stream, out_buf.as_slice())
-                                .map_err(|e| crate::io_err("copy_out_data", e))?;
-                            out_buf.clear();
-                            if out_buf.capacity() > COPY_OUT_SHRINK_THRESHOLD {
-                                out_buf.shrink_to(COPY_OUT_CHUNK_BYTES);
+                            out_buf.try_push(b'\n')?;
+                            if out_buf.len() >= COPY_OUT_CHUNK_BYTES {
+                                write_copy_data(stream, out_buf.as_slice())
+                                    .map_err(|e| crate::io_err("copy_out_data", e))?;
+                                out_buf.clear();
+                                if out_buf.capacity() > COPY_OUT_SHRINK_THRESHOLD {
+                                    out_buf.shrink_to(COPY_OUT_CHUNK_BYTES);
+                                }
                             }
                         }
                     }
                 }
-            }
-            Ok(())
+                Ok(())
+            };
+            statement.run(tx, || prepared.stream_query(tx, &[], sink))
         };
         if let Some(tx) = txn {
-            statement.run(tx, || prepared.stream_query(tx, &[], sink))
+            run_with_tx(tx)
         } else {
             let ro = engine.begin_read_only();
-            statement.run(&ro, || prepared.stream_query(&ro, &[], sink))
+            run_with_tx(&ro)
         }
     };
     let row_count = run_res?;

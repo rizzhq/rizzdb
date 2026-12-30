@@ -200,6 +200,10 @@ impl Resources for QueryCtxBudget {
         self.statement.get().time_zone()
     }
 
+    fn enum_def(&self, id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
+        self.statement.get().enum_def(id)
+    }
+
     fn is_read_only(&self) -> bool {
         self.statement.get().is_read_only()
     }
@@ -364,6 +368,10 @@ impl Resources for QueryCtx {
         self.budget.time_zone()
     }
 
+    fn enum_def(&self, id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
+        self.budget.enum_def(id)
+    }
+
     fn is_read_only(&self) -> bool {
         self.budget.is_read_only()
     }
@@ -469,6 +477,10 @@ impl Resources for SoftResources<'_> {
 
     fn time_zone(&self) -> &rizzdb_core::TimeZone {
         self.0.time_zone()
+    }
+
+    fn enum_def(&self, id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
+        self.0.enum_def(id)
     }
 
     fn is_read_only(&self) -> bool {

@@ -476,7 +476,7 @@ impl<'a> Parser<'a> {
             // Apply optional `::type[]` cast(s) on the ARRAY literal to every element so
             // element coercion and validation match PostgreSQL (`1 = ANY(ARRAY[1.4, 2.6]::int[])`).
             let mut cast_chain = 0usize;
-            let mut last_elem_dt: Option<DataType> = None;
+            let mut last_elem_dt: Option<SqlTypeName> = None;
             while self.consume_if(&Token::DoubleColon) {
                 cast_chain += 1;
                 self.enter_chain_step(cast_chain)?;
@@ -491,7 +491,7 @@ impl<'a> Parser<'a> {
                                     || s.eq_ignore_ascii_case("DECIMAL")
                         )
                         && self.tokens.get(self.pos + 3) != Some(&Token::LParen));
-                let (elem_dt, elem_bound) = self.parse_data_type_with_bound()?;
+                let (elem_ty, elem_bound) = self.parse_sql_type_base_with_bound()?;
                 if self.consume_if(&Token::LBracket) {
                     self.expect(&Token::RBracket)?;
                 } else {
@@ -499,14 +499,23 @@ impl<'a> Parser<'a> {
                         self.err("ANY/ALL array cast requires an array target type (`type[]`)")
                     );
                 }
-                last_elem_dt = Some(elem_dt);
+                last_elem_dt = Some(elem_ty.clone());
                 max_h += 1;
                 self.check_height(max_h)?;
                 self.bump_nodes(elems.len())?;
-                let elem_target = if is_bare_numeric {
-                    rizzdb_core::CastTarget::UnboundedNumeric
-                } else {
-                    rizzdb_core::CastTarget::scalar_bounded(elem_dt, elem_bound)
+                let elem_target = match elem_ty {
+                    SqlTypeName::Builtin(elem_dt) => {
+                        let base = if is_bare_numeric {
+                            rizzdb_core::CastTarget::UnboundedNumeric
+                        } else {
+                            rizzdb_core::CastTarget::scalar_bounded(elem_dt, elem_bound)
+                        };
+                        SqlCastTarget::Builtin(base)
+                    }
+                    SqlTypeName::UserDefined { name, .. } => SqlCastTarget::UserDefined {
+                        name,
+                        array_dims: 0,
+                    },
                 };
                 elems = elems
                     .into_iter()
@@ -517,10 +526,20 @@ impl<'a> Parser<'a> {
             if elems.is_empty() {
                 self.bump_nodes(2)?;
                 self.check_height(lhs_h + 1)?;
-                let arr_arg = match last_elem_dt.and_then(DataType::array_of) {
-                    Some(arr_dt) => SqlExpr::Cast {
+                let arr_arg = match last_elem_dt {
+                    Some(SqlTypeName::Builtin(dt)) => match DataType::array_of(dt) {
+                        Some(arr_dt) => SqlExpr::Cast {
+                            expr: Box::new(SqlExpr::Literal(Value::text("{}"))),
+                            target: SqlCastTarget::Builtin(rizzdb_core::CastTarget::scalar(arr_dt)),
+                        },
+                        None => SqlExpr::Literal(Value::text("{}")),
+                    },
+                    Some(SqlTypeName::UserDefined { name, .. }) => SqlExpr::Cast {
                         expr: Box::new(SqlExpr::Literal(Value::text("{}"))),
-                        target: rizzdb_core::CastTarget::scalar(arr_dt),
+                        target: SqlCastTarget::UserDefined {
+                            name,
+                            array_dims: 1,
+                        },
                     },
                     None => SqlExpr::Literal(Value::text("{}")),
                 };
@@ -1010,7 +1029,7 @@ impl<'a> Parser<'a> {
                         arg0_str_span: None,
                     };
                 } else {
-                    let (data_type, bound) = self.parse_data_type_with_bound()?;
+                    let (sql_ty, bound) = self.parse_sql_type_base_with_bound()?;
                     let mut array_dims = 0usize;
                     while self.consume_if(&Token::LBracket) {
                         self.expect(&Token::RBracket)?;
@@ -1023,12 +1042,19 @@ impl<'a> Parser<'a> {
                         }
                         self.bump_nodes(1)?;
                     }
-                    let base = if is_bare_numeric {
-                        rizzdb_core::CastTarget::UnboundedNumeric
-                    } else {
-                        rizzdb_core::CastTarget::scalar_bounded(data_type, bound)
+                    let target = match sql_ty {
+                        SqlTypeName::Builtin(data_type) => {
+                            let base = if is_bare_numeric {
+                                rizzdb_core::CastTarget::UnboundedNumeric
+                            } else {
+                                rizzdb_core::CastTarget::scalar_bounded(data_type, bound)
+                            };
+                            SqlCastTarget::Builtin(base.with_array_dims(array_dims))
+                        }
+                        SqlTypeName::UserDefined { name, .. } => {
+                            SqlCastTarget::UserDefined { name, array_dims }
+                        }
                     };
-                    let target = base.with_array_dims(array_dims);
                     if array_dims > 0
                         && let SqlExpr::Func { name, .. } = &lhs
                         && name == "PG_ARRAY"

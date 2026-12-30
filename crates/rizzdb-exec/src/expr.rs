@@ -73,8 +73,10 @@ pub fn cast(v: Value, target: &CastTarget, rc: &dyn Resources) -> Result<Value> 
     let metered = rc.metered();
     let mut cancel = || rc.check_cancel();
     let mut reserve = |bytes: usize| if metered { held.grow(bytes) } else { Ok(()) };
+    let enum_lookup = |id| rc.enum_def(id);
     let mut ctx = CastContext::with_hooks(MAX_SCALAR_STRING_BYTES, &mut cancel, &mut reserve)
-        .with_time_zone(rc.time_zone());
+        .with_time_zone(rc.time_zone())
+        .with_enum_lookup(&enum_lookup);
     CastRegistry::cast(v, target, &mut ctx)
 }
 

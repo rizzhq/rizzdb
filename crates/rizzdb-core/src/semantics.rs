@@ -317,6 +317,8 @@ pub struct CastContext<'a> {
     pub max_string_bytes: usize,
     /// Session time zone for `TIMESTAMPTZ` casts (`ADR-0128`).
     pub time_zone: &'a crate::TimeZone,
+    /// Optional catalog lookup for user-defined `ENUM` types (`ADR-0130`).
+    pub enum_lookup: Option<crate::ctx::EnumLookup<'a>>,
     check_cancel: Option<&'a mut dyn FnMut() -> Result<()>>,
     reserve_bytes: Option<&'a mut dyn FnMut(usize) -> Result<()>>,
 }
@@ -328,6 +330,7 @@ impl<'a> CastContext<'a> {
         Self {
             max_string_bytes: DEFAULT_MAX_CAST_STRING_BYTES,
             time_zone: &crate::TimeZone::UTC,
+            enum_lookup: None,
             check_cancel: None,
             reserve_bytes: None,
         }
@@ -343,6 +346,7 @@ impl<'a> CastContext<'a> {
         Self {
             max_string_bytes,
             time_zone: &crate::TimeZone::UTC,
+            enum_lookup: None,
             check_cancel: Some(check_cancel),
             reserve_bytes: Some(reserve_bytes),
         }
@@ -352,6 +356,13 @@ impl<'a> CastContext<'a> {
     #[must_use]
     pub fn with_time_zone(mut self, tz: &'a crate::TimeZone) -> Self {
         self.time_zone = tz;
+        self
+    }
+
+    /// Attaches a catalog enum lookup for `ENUM` / `ENUM[]` casts (`ADR-0130`).
+    #[must_use]
+    pub fn with_enum_lookup(mut self, lookup: crate::ctx::EnumLookup<'a>) -> Self {
+        self.enum_lookup = Some(lookup);
         self
     }
 
@@ -404,7 +415,12 @@ impl CastRegistry {
                         message: "cannot cast type uuid to character varying/character".to_owned(),
                     });
                 }
-                let casted = Self::cast_scalar_in_tz(value, *data_type, ctx.time_zone)?;
+                let casted = Self::cast_scalar_with_enums(
+                    value,
+                    *data_type,
+                    ctx.time_zone,
+                    ctx.enum_lookup,
+                )?;
                 if let Some(b) = bound {
                     b.enforce_cast(casted)
                 } else {
@@ -423,7 +439,7 @@ impl CastRegistry {
     /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], or [`Error::NumericOverflow`].
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn cast_scalar(v: Value, target: DataType) -> Result<Value> {
-        Self::cast_scalar_in_tz(v, target, &crate::TimeZone::UTC)
+        Self::cast_scalar_with_enums(v, target, &crate::TimeZone::UTC, None)
     }
 
     /// Casts a non-NULL scalar `value` to `target` [`DataType`] using `tz` for `TIMESTAMPTZ`
@@ -434,6 +450,22 @@ impl CastRegistry {
     /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], or [`Error::NumericOverflow`].
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn cast_scalar_in_tz(v: Value, target: DataType, tz: &crate::TimeZone) -> Result<Value> {
+        Self::cast_scalar_with_enums(v, target, tz, None)
+    }
+
+    /// Casts a non-NULL scalar `value` to `target` [`DataType`] using `tz` and an optional catalog
+    /// enum lookup (`ADR-0130`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], or [`Error::NumericOverflow`].
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub fn cast_scalar_with_enums(
+        v: Value,
+        target: DataType,
+        tz: &crate::TimeZone,
+        enums: Option<crate::ctx::EnumLookup<'_>>,
+    ) -> Result<Value> {
         if v == Value::Null {
             return Ok(Value::Null);
         }
@@ -443,10 +475,16 @@ impl CastRegistry {
         match target {
             DataType::Text => match v {
                 Value::Text(s) => Ok(Value::Text(s)),
-                other => match other.format_text_in_tz(tz) {
-                    Some(s) => Ok(Value::text(&s)),
-                    None => Err(invalid_cast(&other, "Text")),
-                },
+                other => {
+                    let formatted = match enums {
+                        Some(lookup) => other.format_text_with_enums(tz, lookup),
+                        None => other.format_text_in_tz(tz),
+                    };
+                    match formatted {
+                        Some(s) => Ok(Value::text(&s)),
+                        None => Err(invalid_cast(&other, "Text")),
+                    }
+                }
             },
             DataType::Int16 => match v {
                 Value::Int16(n) => Ok(Value::Int16(n)),
@@ -620,9 +658,25 @@ impl CastRegistry {
                 Value::Text(s) => crate::types::parse_uuid_bytes(s.trim()).map(Value::Uuid),
                 other => Err(invalid_cast(&other, "UUID")),
             },
+            DataType::Enum(id) => match v {
+                Value::Enum(ev) if ev.type_id == id => Ok(v),
+                Value::Text(s) => {
+                    let def =
+                        enums
+                            .and_then(|lookup| lookup(id))
+                            .ok_or_else(|| Error::InvalidValue {
+                                message: format!("unknown enum type id {}", id.get()),
+                            })?;
+                    def.parse_value(&s)
+                }
+                other => Err(invalid_cast(&other, "enum")),
+            },
             DataType::Array(elem) => {
                 let target = CastTarget::scalar(elem.to_data_type());
                 let mut ctx = CastContext::unbounded().with_time_zone(tz);
+                if let Some(lookup) = enums {
+                    ctx = ctx.with_enum_lookup(lookup);
+                }
                 Self::cast_array(v, &target, &mut ctx)
             }
             other_ty => match v {

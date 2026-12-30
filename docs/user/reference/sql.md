@@ -19,7 +19,8 @@ For wire protocol compatibility and differences from PostgreSQL, see
 | Date & time | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` | Microsecond precision; `TIMESTAMPTZ` respects session `TimeZone` (IANA names, fixed offsets, `AT TIME ZONE`) |
 | Identifiers | `UUID` | Native 16-byte RFC 4122; `gen_random_uuid()` |
 | Semi-structured | `JSON`, `JSONB` | Canonical normalized storage; supports `=`, `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-` |
-| Arrays | `T[]` (native 1D and multi-dimensional arrays over scalar types) | `ARRAY[...]`, `ARRAY(SELECT ...)`, `ANY`/`ALL`, `@>`, `<@`, `unnest` |
+| Enums | User-defined `ENUM` (`CREATE TYPE ... AS ENUM`) | Definition-ordered labels; supports `ALTER TYPE` (`ADD VALUE [BEFORE\|AFTER]`, `RENAME VALUE`, `RENAME TO`), `DROP TYPE`, and `my_enum[]` arrays |
+| Arrays | `T[]` (native 1D and multi-dimensional arrays over scalar and enum types) | `ARRAY[...]`, `ARRAY(SELECT ...)`, `ANY`/`ALL`, `@>`, `<@`, `unnest` |
 
 ## Expressions & Built-in Functions
 
@@ -54,8 +55,9 @@ For wire protocol compatibility and differences from PostgreSQL, see
   `array_append`/`array_prepend`/`array_cat`, `array_to_string`, `string_to_array`, standalone
   `unnest(...)`, `generate_subscripts(...)`, `generate_series(...)`, and `regexp_matches(...)`
   (including `WITH ORDINALITY`).
-- **Introspection:** `pg_typeof`, `current_schema`, `current_schemas`, `to_regclass`, `to_regtype`,
-  `pg_table_is_visible`, `pg_get_serial_sequence`, plus `pg_catalog` and `information_schema`.
+- **Introspection:** `pg_typeof`, `format_type`, `enum_first`, `enum_last`, `enum_range`,
+  `current_schema`, `current_schemas`, `to_regclass`, `to_regtype`, `pg_table_is_visible`,
+  `pg_get_serial_sequence`, plus `pg_catalog` (including `pg_enum`) and `information_schema`.
 
 ## DDL & Constraints
 

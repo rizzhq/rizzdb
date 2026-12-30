@@ -666,6 +666,7 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
         suite_files: &[
             "crates/rizzdb-core/src/ctx.rs",
             "crates/rizzdb-txn/src/txn/commit.rs",
+            "crates/rizzdb-txn/src/txn/mod.rs",
             "crates/rizzdb-txn/src/verify/mod.rs",
             "crates/rizzdb-exec/src/ctx.rs",
             "crates/rizzdb-query/tests/fast/resources_contract.rs",
@@ -674,6 +675,7 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
             ("crates/rizzdb-core/src/ctx.rs", "Unmetered"),
             ("crates/rizzdb-core/src/ctx.rs", "OnIndexCancelResources"),
             ("crates/rizzdb-txn/src/txn/commit.rs", "TxnSpillResources"),
+            ("crates/rizzdb-txn/src/txn/mod.rs", "EnumOverlayResources"),
             ("crates/rizzdb-txn/src/verify/mod.rs", "VerifyResources"),
             ("crates/rizzdb-exec/src/ctx.rs", "QueryCtxBudget"),
             ("crates/rizzdb-exec/src/ctx.rs", "QueryCtx"),
@@ -923,6 +925,13 @@ pub(super) const FORWARDING_WRAPPERS: &[WrapperForwardingSpec] = &[
         trait_name: "Resources",
         wrapper_file: "crates/rizzdb-core/src/ctx.rs",
         wrapper_type: "OnIndexCancelResources",
+        allowed_omissions: &[],
+    },
+    WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-core/src/ctx.rs",
+        trait_name: "Resources",
+        wrapper_file: "crates/rizzdb-txn/src/txn/mod.rs",
+        wrapper_type: "EnumOverlayResources",
         allowed_omissions: &[],
     },
     WrapperForwardingSpec {

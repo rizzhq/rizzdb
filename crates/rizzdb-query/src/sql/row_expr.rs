@@ -107,14 +107,19 @@ impl<'a> LazyRowBinder<'a> {
         }
     }
 
-    /// Parses and binds the SQL expression `sql` in this scope (see [`RowBinder::bind_sql`]).
-    pub(super) fn bind(&self, sql: &str, clause: RowClause<'_>) -> Result<RowExpr> {
+    /// Parses and binds `sql` in this scope with `catalog` available (e.g. for enum casts).
+    pub(super) fn bind_with_catalog<C: rizzdb_sql::CatalogLookup>(
+        &self,
+        catalog: &C,
+        sql: &str,
+        clause: RowClause<'_>,
+    ) -> Result<RowExpr> {
         if self.binder.get().is_none() {
             let _ = self.binder.set(RowBinder::new(self.scope)?);
         }
         self.binder
             .get()
             .expect("binder is set above")
-            .bind_sql(sql, clause)
+            .bind_sql_with_catalog(catalog, sql, clause)
     }
 }

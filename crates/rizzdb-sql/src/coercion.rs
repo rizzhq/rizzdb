@@ -469,12 +469,20 @@ impl TypeCoercer {
         }
         // `pg_typeof(expr)`: resolve static PostgreSQL type name from the coerced expression while
         // keeping `expr` in `args[0]` so runtime evaluation still triggers side effects like `1/0`.
+        // For user-defined enums, pass the stable wire OID (`Int64`) so runtime resolves the live
+        // catalog name (tracking `ALTER TYPE ... RENAME TO`).
         if name == "PG_TYPEOF" && args.len() == 1 {
-            let type_name = pg_typeof_name(&args[0]);
-            args.push(TypedExpr::Literal(
-                Value::text(&type_name),
-                ExprType::Known(DataType::Text),
-            ));
+            let static_tag = match args[0].expr_type() {
+                ExprType::Known(dt) if dt.enum_type_id().is_some() => TypedExpr::Literal(
+                    Value::Int64(i64::from(dt.pg_oid())),
+                    ExprType::Known(DataType::Int64),
+                ),
+                _ => TypedExpr::Literal(
+                    Value::text(&pg_typeof_name(&args[0])),
+                    ExprType::Known(DataType::Text),
+                ),
+            };
+            args.push(static_tag);
             return TypedExpr::Func {
                 name,
                 args,

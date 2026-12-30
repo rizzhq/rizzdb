@@ -60,6 +60,25 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         self.inner.live_tables()
     }
 
+    fn enum_def(
+        &self,
+        id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.inner.enum_def(id)
+    }
+
+    fn resolve_enum(
+        &self,
+        name: &str,
+        search_path: &[String],
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.inner.resolve_enum(name, search_path)
+    }
+
+    fn live_enums(&self) -> Vec<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.inner.live_enums()
+    }
+
     fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
         let map_obj =
             |obj: rizzdb_txn::ResolvedCatalogObject| -> Result<rizzdb_sql::ResolvedRelation> {

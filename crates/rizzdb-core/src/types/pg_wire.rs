@@ -408,6 +408,44 @@ impl DataType {
     }
 
     /// Parses a PostgreSQL text-format bound parameter against an inferred column type in `tz`
+    /// with enum catalog lookup (`ADR-0128`, `ADR-0130`).
+    pub fn parse_pg_text_param_with_enums(
+        self,
+        text: &str,
+        tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Result<Value> {
+        match self {
+            DataType::Enum(id) => {
+                let def = enums(id)
+                    .ok_or_else(|| invalid_value(format!("unknown enum type id {}", id.get())))?;
+                def.parse_value(text)
+            }
+            DataType::Array(elem @ ArrayElemType::Enum(_)) => {
+                crate::array_val::ArrayVal::parse_pg_text_with_enums(elem, text, tz, enums)
+                    .map(Value::Array)
+            }
+            _ => self.parse_pg_text_param_in_tz(text, tz),
+        }
+    }
+
+    /// Decodes a PostgreSQL text-format parameter when the client declared `oid` explicitly,
+    /// supporting user-defined enums via `enums` (`ADR-0130`).
+    pub fn decode_pg_text_oid_with_enums(
+        oid: i32,
+        text: &str,
+        tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Option<Result<Value>> {
+        if let Some(dt @ (Self::Enum(_) | Self::Array(ArrayElemType::Enum(_)))) =
+            Self::from_pg_oid(oid)
+        {
+            return Some(dt.parse_pg_text_param_with_enums(text, tz, enums));
+        }
+        Self::decode_pg_text_oid_in_tz(oid, text, tz)
+    }
+
+    /// Parses a PostgreSQL text-format bound parameter against an inferred column type in `tz`
     /// (`ADR-0128`).
     pub fn parse_pg_text_param_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
         match self {
@@ -443,12 +481,13 @@ impl DataType {
         true
     }
 
-    /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`] in `tz`, returning
-    /// `false` for `Value::Null` (`ADR-0128`).
-    pub fn write_pg_text_value_in_tz(
+    /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`] in `tz` with enum
+    /// catalog lookup (`ADR-0130`), returning `false` for `Value::Null`.
+    pub fn write_pg_text_value_with_enums(
         self,
         val: &Value,
         tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
         out: &mut Vec<u8>,
     ) -> bool {
         if *val == Value::Null {
@@ -458,7 +497,18 @@ impl DataType {
             out.extend_from_slice(ts.format_pg_tz_in(tz).as_bytes());
             return true;
         }
-        val.write_pg_text_in_tz(tz, out)
+        val.write_pg_text_with_enums(tz, enums, out)
+    }
+
+    /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`] in `tz`, returning
+    /// `false` for `Value::Null` (`ADR-0128`).
+    pub fn write_pg_text_value_in_tz(
+        self,
+        val: &Value,
+        tz: &super::TimeZone,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        self.write_pg_text_value_with_enums(val, tz, &|_| None, out)
     }
 
     /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`], returning `false`
@@ -467,14 +517,14 @@ impl DataType {
         self.write_pg_text_value_in_tz(val, &super::TimeZone::UTC, out)
     }
 
-    /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`], returning
-    /// `Ok(false)` for `Value::Null`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidValue`] if a structured array cell cannot be encoded in binary wire
-    /// format (never falls back to raw UTF-8 text inside a binary `DataRow` cell).
-    pub fn write_pg_binary_value(self, val: &Value, out: &mut Vec<u8>) -> Result<bool> {
+    /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`] with enum catalog
+    /// lookup (`ADR-0130`), returning `Ok(false)` for `Value::Null`.
+    pub fn write_pg_binary_value_with_enums(
+        self,
+        val: &Value,
+        enums: crate::ctx::EnumLookup<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
         if *val == Value::Null {
             return Ok(false);
         }
@@ -485,13 +535,47 @@ impl DataType {
                 )));
             };
             let start = out.len();
-            if let Err(e) = arr.encode_pg_binary(elem.to_data_type(), out) {
+            if let Err(e) = arr.encode_pg_binary_with_enums(elem.to_data_type(), enums, out) {
                 out.truncate(start);
                 return Err(e);
             }
             return Ok(true);
         }
-        Ok(val.write_pg_binary(out))
+        Ok(val.write_pg_binary_with_enums(enums, out))
+    }
+
+    /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`], returning
+    /// `Ok(false)` for `Value::Null`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidValue`] if a structured array cell cannot be encoded in binary wire
+    /// format (never falls back to raw UTF-8 text inside a binary `DataRow` cell).
+    pub fn write_pg_binary_value(self, val: &Value, out: &mut Vec<u8>) -> Result<bool> {
+        self.write_pg_binary_value_with_enums(val, &|_| None, out)
+    }
+
+    /// Decodes a PostgreSQL v3 binary parameter cell when the client declared `oid` explicitly,
+    /// resolving user-defined enum labels via `enums` (`ADR-0130`).
+    pub fn decode_pg_binary_oid_with_enums(
+        oid: i32,
+        bytes: &[u8],
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Option<Result<Value>> {
+        if let Some(Self::Enum(id)) = Self::from_pg_oid(oid) {
+            return Some(Self::Enum(id).decode_pg_binary_with_enums(bytes, enums));
+        }
+        if let Some(Self::Array(elem)) = Self::from_pg_oid(oid) {
+            return Some(
+                crate::array::decode_pg_binary_array_val_with_enums(
+                    bytes,
+                    Some(elem.to_data_type()),
+                    enums,
+                )
+                .map(Value::Array),
+            );
+        }
+        Self::decode_pg_binary_oid(oid, bytes)
     }
 
     /// Decodes a PostgreSQL v3 binary parameter cell when the client declared `oid` explicitly.
@@ -672,6 +756,54 @@ impl DataType {
         }
     }
 
+    /// Decodes a PostgreSQL v3 binary parameter cell according to this [`DataType`], resolving
+    /// user-defined enum labels via `enums` (`ADR-0130`).
+    pub fn decode_pg_binary_with_enums(
+        self,
+        bytes: &[u8],
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Result<Value> {
+        match self {
+            Self::Enum(id) => {
+                let s = decode_utf8_no_nul(bytes, "binary enum")?;
+                let def = enums(id)
+                    .ok_or_else(|| invalid_value(format!("unknown enum type id {}", id.get())))?;
+                def.parse_value(s)
+            }
+            Self::Array(elem @ ArrayElemType::Enum(_)) => {
+                crate::array::decode_pg_binary_array_val_with_enums(
+                    bytes,
+                    Some(elem.to_data_type()),
+                    enums,
+                )
+                .map(Value::Array)
+            }
+            _ => self.decode_pg_binary(bytes),
+        }
+    }
+
+    /// Canonical PostgreSQL type display name (`pg_typeof` / `format_type`), resolving user-defined
+    /// enum names via `enums` (`ADR-0130`).
+    #[must_use]
+    pub fn pg_type_display_with_enums(self, enums: crate::ctx::EnumLookup<'_>) -> String {
+        match self {
+            Self::Enum(id) => enums(id).map_or_else(
+                || format!("enum_{}", id.get()),
+                |def| {
+                    if def.schema_name().eq_ignore_ascii_case("public") {
+                        def.local_name().to_owned()
+                    } else {
+                        def.name.clone()
+                    }
+                },
+            ),
+            Self::Array(ArrayElemType::Enum(id)) => {
+                format!("{}[]", Self::Enum(id).pg_type_display_with_enums(enums))
+            }
+            other => other.pg_type_name().to_owned(),
+        }
+    }
+
     /// PostgreSQL 3-tier type-coercion check (`parse_coerce.c`; `ADR-0026`, `ADR-0098`).
     ///
     /// Note that untyped string literals (`unknown`) are parsed at bind time before this check;
@@ -714,7 +846,8 @@ impl DataType {
                 | (DataType::Timestamp, DataType::Timestamptz | DataType::Time)
                 | (DataType::Timestamptz, DataType::Timestamp | DataType::Time)
                 | (DataType::Time, DataType::Interval)
-                | (DataType::Interval, DataType::Time) => true,
+                | (DataType::Interval, DataType::Time)
+                | (DataType::Enum(_), DataType::Text) => true,
                 _ => false,
             },
             CoercionContext::Explicit => match (from, to) {

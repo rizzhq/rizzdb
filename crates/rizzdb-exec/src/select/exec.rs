@@ -293,10 +293,14 @@ impl SelectPlan {
                             let coerced = if *v == Value::Null || dt.admits(v) {
                                 std::borrow::Cow::Borrowed(v)
                             } else {
-                                std::borrow::Cow::Owned(rizzdb_core::CastRegistry::cast_scalar(
-                                    v.clone(),
-                                    *dt,
-                                )?)
+                                std::borrow::Cow::Owned(
+                                    rizzdb_core::CastRegistry::cast_scalar_with_enums(
+                                        v.clone(),
+                                        *dt,
+                                        env.rc.time_zone(),
+                                        Some(&|id| env.rc.enum_def(id)),
+                                    )?,
+                                )
                             };
                             c.try_push(&coerced).map_err(|e| Error::InvalidQuery {
                                 kind: rizzdb_core::QueryErrorKind::Syntax,

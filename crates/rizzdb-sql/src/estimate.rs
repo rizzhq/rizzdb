@@ -530,10 +530,22 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             ),
         Statement::Utility(Utility::DropView { names, .. })
         | Statement::Utility(Utility::DropSchema { names, .. })
-        | Statement::Utility(Utility::DropSequence { names, .. }) => names
+        | Statement::Utility(Utility::DropSequence { names, .. })
+        | Statement::Utility(Utility::DropType { names, .. }) => names
             .iter()
             .map(|n| estimate_str_bytes(n))
             .fold(0usize, usize::saturating_add),
+        Statement::Utility(Utility::CreateTypeEnum { name, labels }) => estimate_str_bytes(name)
+            .saturating_add(
+                labels
+                    .iter()
+                    .map(|l| estimate_str_bytes(l))
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(64),
+        Statement::Utility(Utility::AlterType { name, .. }) => {
+            estimate_str_bytes(name).saturating_add(128)
+        }
         Statement::Utility(Utility::CreateSchema { name, .. }) => estimate_str_bytes(name),
         Statement::Utility(Utility::CreateSequence(cs)) => {
             estimate_str_bytes(&cs.name).saturating_add(128)

@@ -8,6 +8,7 @@ mod alter;
 mod analyze;
 mod constraints;
 mod ddl;
+mod enums;
 mod expr_eval;
 mod routed;
 mod write_template;
@@ -295,6 +296,9 @@ impl PreparedSql {
                     | Utility::CreateSequence(_)
                     | Utility::AlterSequence(_)
                     | Utility::DropSequence { .. }
+                    | Utility::CreateTypeEnum { .. }
+                    | Utility::AlterType { .. }
+                    | Utility::DropType { .. }
             )
         )
     }
@@ -327,6 +331,9 @@ impl PreparedSql {
                 Utility::CreateSequence(_) => "CREATE SEQUENCE",
                 Utility::AlterSequence(_) => "ALTER SEQUENCE",
                 Utility::DropSequence { .. } => "DROP SEQUENCE",
+                Utility::CreateTypeEnum { .. } => "CREATE TYPE",
+                Utility::AlterType { .. } => "ALTER TYPE",
+                Utility::DropType { .. } => "DROP TYPE",
                 Utility::Truncate { .. } => "TRUNCATE TABLE",
                 Utility::Checkpoint => "CHECKPOINT",
                 Utility::CompactTable { .. } => "COMPACT TABLE",

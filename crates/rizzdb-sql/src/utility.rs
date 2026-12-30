@@ -5,9 +5,7 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 
-use rizzdb_core::{
-    CheckConstraint, ColumnDef, ColumnTypeBound, ForeignKeyAction, TableStorage, Value,
-};
+use rizzdb_core::{CheckConstraint, ColumnTypeBound, ForeignKeyAction, TableStorage, Value};
 
 /// A statement that changes or maintains the catalog rather than reading or writing rows.
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +88,29 @@ pub enum Utility {
         /// Whether `CASCADE` was specified.
         cascade: bool,
     },
+    /// `CREATE TYPE [schema.]name AS ENUM ('a', 'b', ...)` (`ADR-0130`).
+    CreateTypeEnum {
+        /// Type name (optionally schema-qualified).
+        name: String,
+        /// Ordered enum label strings (may be empty).
+        labels: Vec<String>,
+    },
+    /// `ALTER TYPE [schema.]name <op>` (`ADR-0130`).
+    AlterType {
+        /// Type name (optionally schema-qualified).
+        name: String,
+        /// Alteration operation.
+        op: AlterTypeOp,
+    },
+    /// `DROP TYPE [IF EXISTS] [schema.]name [, ...] [CASCADE | RESTRICT]` (`ADR-0130`).
+    DropType {
+        /// Type names to drop, in statement order.
+        names: Vec<String>,
+        /// Whether missing types are silently ignored.
+        if_exists: bool,
+        /// Whether dependent views/columns should be dropped (`CASCADE`).
+        cascade: bool,
+    },
     /// `CHECKPOINT`.
     Checkpoint,
     /// `COMPACT [TABLE] table`.
@@ -101,6 +122,70 @@ pub enum Utility {
     Analyze {
         /// Target `(table, optional_columns)` list; empty analyzes all tables.
         targets: Vec<(String, Vec<String>)>,
+    },
+}
+
+/// A parsed SQL type reference before catalog resolution (`ADR-0130`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SqlTypeName {
+    /// A built-in [`rizzdb_core::DataType`].
+    Builtin(rizzdb_core::DataType),
+    /// A user-defined type name (possibly schema-qualified, e.g. `status` or `app.status`),
+    /// optionally with array brackets (`is_array`).
+    UserDefined {
+        /// Type name as written.
+        name: String,
+        /// Whether `[]` / `ARRAY` suffix was present.
+        is_array: bool,
+    },
+}
+
+impl SqlTypeName {
+    /// Returns the built-in [`rizzdb_core::DataType`] if this is [`Self::Builtin`].
+    #[must_use]
+    pub fn as_builtin(&self) -> Option<rizzdb_core::DataType> {
+        match self {
+            Self::Builtin(dt) => Some(*dt),
+            Self::UserDefined { .. } => None,
+        }
+    }
+}
+
+/// A parsed column definition in `CREATE TABLE` or `ALTER TABLE ADD COLUMN` before user-defined
+/// type resolution (`ADR-0130`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedColumnDef {
+    /// Column name.
+    pub name: String,
+    /// Parsed SQL type (built-in or user-defined).
+    pub data_type: SqlTypeName,
+    /// Whether `NULL` is allowed.
+    pub nullable: bool,
+}
+
+/// Operations supported by `ALTER TYPE` (`ADR-0130`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlterTypeOp {
+    /// `ADD VALUE [IF NOT EXISTS] 'label' [{BEFORE | AFTER} 'anchor']`.
+    AddValue {
+        /// New enum label string.
+        label: String,
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
+        /// Insertion position relative to existing labels.
+        placement: rizzdb_core::EnumPlacement,
+    },
+    /// `RENAME VALUE 'old' TO 'new'`.
+    RenameValue {
+        /// Existing label name.
+        old_label: String,
+        /// Replacement label name.
+        new_label: String,
+    },
+    /// `RENAME TO new_name`.
+    RenameTo {
+        /// New unqualified type name within the same schema.
+        new_name: String,
     },
 }
 
@@ -185,7 +270,7 @@ pub struct CreateTable {
     /// Whether an existing table is not an error.
     pub if_not_exists: bool,
     /// The columns, in order.
-    pub columns: Vec<ColumnDef>,
+    pub columns: Vec<ParsedColumnDef>,
     /// The primary key's column names.
     pub primary_key: Vec<String>,
     /// The storage layout, when given.
@@ -251,7 +336,7 @@ pub struct AlterAddColumn {
     /// Whether `IF NOT EXISTS` was specified.
     pub if_not_exists: bool,
     /// The new column definition.
-    pub column: ColumnDef,
+    pub column: ParsedColumnDef,
     /// Optional `DEFAULT <expr>` SQL text (evaluated to backfill existing rows and persisted).
     pub default_expr: Option<String>,
     /// Its length or precision bound.
@@ -328,7 +413,7 @@ pub enum AlterTableOp {
         /// The column name.
         name: String,
         /// Target column data type.
-        data_type: rizzdb_core::DataType,
+        data_type: SqlTypeName,
         /// Target length/precision bound, if any.
         type_bound: Option<ColumnTypeBound>,
         /// Optional `USING <expr>` SQL text evaluated against the old row.

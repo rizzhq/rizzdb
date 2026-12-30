@@ -82,7 +82,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let mut lhs = self.bind_expr_inner(a, params)?;
                 let mut rhs = self.bind_expr_inner(b, params)?;
                 propagate_binary_param_types(&mut lhs, &mut rhs, params);
-                coerce_untyped_cmp_pair(&mut lhs, &mut rhs)?;
+                coerce_untyped_cmp_pair(&mut lhs, &mut rhs, self.catalog)?;
                 check_comparable_pair(&lhs, &rhs, &format!("{op:?}"))?;
                 check_ordered_json_cmp(&lhs, &rhs, !matches!(op, CmpOp::Eq | CmpOp::Ne))?;
                 TypedExpr::Cmp {
@@ -137,7 +137,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let mut acc = self.bind_expr_inner(cur, params)?;
                 while let Some(rhs_expr) = steps.pop() {
                     let rhs = self.bind_expr_inner(rhs_expr, params)?;
-                    acc = finish_concat_op(acc, rhs, params)?;
+                    acc = finish_concat_op(acc, rhs, params, self.catalog)?;
                 }
                 return Ok(acc);
             }
@@ -187,16 +187,20 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     pub(super) fn bind_cast_expr(
         &mut self,
         expr: &SqlExpr,
-        target: &CastTarget,
+        target: &SqlCastTarget,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
+        let target = self.resolve_sql_cast_target(target)?;
         let inner = self.bind_expr_inner(expr, params)?;
         if let TypedExpr::Param { index, .. } = &inner {
             set_param(params, *index, target.output_data_type());
         }
+        if let Some(folded) = self.try_fold_enum_cast(&inner, &target)? {
+            return Ok(folded);
+        }
         if !matches!(inner, TypedExpr::Literal(Value::Null, _))
             && let Some(from) = inner.data_type()
-            && !DataType::can_cast_to(from, target)
+            && !DataType::can_cast_to(from, &target)
         {
             return Err(Error::query_error(
                 rizzdb_core::QueryErrorKind::DatatypeMismatch,
@@ -209,7 +213,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         }
         Ok(TypedExpr::Cast {
             expr: Box::new(inner),
-            target: target.clone(),
+            target,
         })
     }
 
@@ -251,7 +255,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             match &mut bound_op {
                 Some(op) => {
                     propagate_binary_param_types(op, &mut bw, params);
-                    coerce_untyped_cmp_pair(op, &mut bw)?;
+                    coerce_untyped_cmp_pair(op, &mut bw, self.catalog)?;
                     if self.mode == BindMode::Strict {
                         check_comparable_pair(op, &bw, "CASE")?;
                     }
@@ -380,7 +384,10 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             .map(|a| self.bind_expr_inner(a, params))
             .collect::<Result<_>>()?;
         infer_func_params(name, &mut bound_args, params);
-        coerce_untyped_func_cmp_literals(name, &mut bound_args)?;
+        coerce_untyped_func_cmp_literals(name, &mut bound_args, self.catalog)?;
+        if let Some(enum_expr) = self.try_bind_enum_builtin(name, &mut bound_args)? {
+            return Ok(enum_expr);
+        }
         if matches!(name, "NEXTVAL" | "CURRVAL" | "SETVAL")
             && self.capturing_view()
             && let Some(seq_name) = extract_sequence_arg_name(bound_args.first())
@@ -507,24 +514,24 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 && dt != DataType::Text
             {
                 for a in &mut bound_args {
-                    coerce_untyped_literal_to(a, dt)?;
+                    coerce_untyped_literal_to(a, dt, self.catalog)?;
                 }
             }
         }
         if name == "CONCAT_OP" && bound_args.len() == 2 {
             let rhs = bound_args.pop().expect("len == 2");
             let lhs = bound_args.pop().expect("len == 2");
-            return finish_concat_op(lhs, rhs, params);
+            return finish_concat_op(lhs, rhs, params, self.catalog);
         }
         if matches!(name, "OP_CONTAINS" | "OP_CONTAINED") && bound_args.len() == 2 {
             let rhs = bound_args.pop().expect("len == 2");
             let lhs = bound_args.pop().expect("len == 2");
-            return finish_contains_op(name == "OP_CONTAINS", lhs, rhs, params);
+            return finish_contains_op(name == "OP_CONTAINS", lhs, rhs, params, self.catalog);
         }
         if name == "ARRAY_APPEND" && bound_args.len() == 2 {
             if let Some(e) = bound_args[0].data_type().and_then(DataType::array_elem) {
                 if is_untyped_text_literal(&bound_args[1]) {
-                    coerce_untyped_literal_to(&mut bound_args[1], e)?;
+                    coerce_untyped_literal_to(&mut bound_args[1], e, self.catalog)?;
                 } else if !matches!(bound_args[1], TypedExpr::Literal(Value::Null, _))
                     && let Some(s) = bound_args[1].data_type()
                 {
@@ -544,7 +551,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         } else if name == "ARRAY_PREPEND" && bound_args.len() == 2 {
             if let Some(e) = bound_args[1].data_type().and_then(DataType::array_elem) {
                 if is_untyped_text_literal(&bound_args[0]) {
-                    coerce_untyped_literal_to(&mut bound_args[0], e)?;
+                    coerce_untyped_literal_to(&mut bound_args[0], e, self.catalog)?;
                 } else if !matches!(bound_args[0], TypedExpr::Literal(Value::Null, _))
                     && let Some(s) = bound_args[0].data_type()
                 {
@@ -1162,7 +1169,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if bound_select_col_type(&bound_sub, 0).is_none()
             && let Some(ldt) = lhs.data_type()
         {
-            propagate_union_col_type(&mut bound_sub, 0, ldt, params)?;
+            propagate_union_col_type(&mut bound_sub, 0, ldt, params, self.catalog)?;
             if let Some((_, dt)) = bound_sub.output_schema.first_mut() {
                 *dt = ldt;
             }
@@ -1174,7 +1181,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     *ty = ExprType::Known(*sub_dt);
                 }
             } else {
-                coerce_untyped_literal_to(&mut lhs, *sub_dt)?;
+                coerce_untyped_literal_to(&mut lhs, *sub_dt, self.catalog)?;
             }
             if !matches!(lhs, TypedExpr::Literal(Value::Null, _))
                 && let (Some(ldt), Some(rdt)) =
@@ -1250,18 +1257,19 @@ fn finish_concat_op(
     lhs: TypedExpr,
     rhs: TypedExpr,
     params: &mut [Option<DataType>],
+    catalog: &dyn CatalogLookup,
 ) -> Result<TypedExpr> {
     let mut bound_args = vec![lhs, rhs];
     let ldt = bound_args[0].data_type();
     let rdt = bound_args[1].data_type();
     if ldt == Some(DataType::Json) || rdt == Some(DataType::Json) {
         if is_untyped_text_literal(&bound_args[0]) {
-            coerce_untyped_literal_to(&mut bound_args[0], DataType::Json)?;
+            coerce_untyped_literal_to(&mut bound_args[0], DataType::Json, catalog)?;
         } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
             param_as(&mut bound_args[0], DataType::Json, params);
         }
         if is_untyped_text_literal(&bound_args[1]) {
-            coerce_untyped_literal_to(&mut bound_args[1], DataType::Json)?;
+            coerce_untyped_literal_to(&mut bound_args[1], DataType::Json, catalog)?;
         } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
             param_as(&mut bound_args[1], DataType::Json, params);
         }
@@ -1309,7 +1317,7 @@ fn finish_concat_op(
             }
             (Some(e), None) => {
                 if is_untyped_text_literal(&bound_args[1]) {
-                    coerce_untyped_literal_to(&mut bound_args[1], e)?;
+                    coerce_untyped_literal_to(&mut bound_args[1], e, catalog)?;
                 } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
                     param_as(&mut bound_args[1], e, params);
                 } else if !matches!(bound_args[1], TypedExpr::Literal(Value::Null, _))
@@ -1331,7 +1339,7 @@ fn finish_concat_op(
             }
             (None, Some(e)) => {
                 if is_untyped_text_literal(&bound_args[0]) {
-                    coerce_untyped_literal_to(&mut bound_args[0], e)?;
+                    coerce_untyped_literal_to(&mut bound_args[0], e, catalog)?;
                 } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
                     param_as(&mut bound_args[0], e, params);
                 } else if !matches!(bound_args[0], TypedExpr::Literal(Value::Null, _))
@@ -1369,6 +1377,7 @@ fn finish_contains_op(
     lhs: TypedExpr,
     rhs: TypedExpr,
     params: &mut [Option<DataType>],
+    catalog: &dyn CatalogLookup,
 ) -> Result<TypedExpr> {
     let mut bound_args = vec![lhs, rhs];
     let ldt = bound_args[0].data_type();
@@ -1376,12 +1385,12 @@ fn finish_contains_op(
     let op_str = if is_contains { "@>" } else { "<@" };
     if ldt == Some(DataType::Json) || rdt == Some(DataType::Json) {
         if is_untyped_text_literal(&bound_args[0]) {
-            coerce_untyped_literal_to(&mut bound_args[0], DataType::Json)?;
+            coerce_untyped_literal_to(&mut bound_args[0], DataType::Json, catalog)?;
         } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
             param_as(&mut bound_args[0], DataType::Json, params);
         }
         if is_untyped_text_literal(&bound_args[1]) {
-            coerce_untyped_literal_to(&mut bound_args[1], DataType::Json)?;
+            coerce_untyped_literal_to(&mut bound_args[1], DataType::Json, catalog)?;
         } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
             param_as(&mut bound_args[1], DataType::Json, params);
         }
@@ -1421,12 +1430,12 @@ fn finish_contains_op(
     };
     if let Some(arr_dt) = arr_dt {
         if is_untyped_text_literal(&bound_args[0]) {
-            coerce_untyped_literal_to(&mut bound_args[0], arr_dt)?;
+            coerce_untyped_literal_to(&mut bound_args[0], arr_dt, catalog)?;
         } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
             param_as(&mut bound_args[0], arr_dt, params);
         }
         if is_untyped_text_literal(&bound_args[1]) {
-            coerce_untyped_literal_to(&mut bound_args[1], arr_dt)?;
+            coerce_untyped_literal_to(&mut bound_args[1], arr_dt, catalog)?;
         } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
             param_as(&mut bound_args[1], arr_dt, params);
         }

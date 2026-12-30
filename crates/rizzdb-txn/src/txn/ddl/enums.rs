@@ -34,7 +34,10 @@ impl<'e> Txn<'e> {
         }
         let canonical = make_schema_key(schema, local);
         if self.enum_by_name(&canonical).is_some() {
-            return Err(Error::TableExists { name: canonical });
+            return Err(Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::DuplicateObject,
+                message: format!("type \"{local}\" already exists"),
+            });
         }
 
         let record_undo = !self.state.savepoints.is_empty();
@@ -156,7 +159,10 @@ impl<'e> Txn<'e> {
             return Ok(());
         }
         if self.enum_by_name(&target_key).is_some() {
-            return Err(Error::TableExists { name: target_key });
+            return Err(Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::DuplicateObject,
+                message: format!("type \"{new_local}\" already exists"),
+            });
         }
         let updated = current.renamed(target_key)?;
         self.stage_alter_enum(updated)
@@ -167,7 +173,8 @@ impl<'e> Txn<'e> {
     /// Under `RESTRICT` (`cascade == false`), fails with [`Error::DependentObjectsStillExist`]
     /// (`SQLSTATE 2BP01`) if any live table column (`Enum(id)` or `Array(Enum(id))`) or live view
     /// (`ViewDep::Enum { id }`) references the enum. Under `CASCADE`, drops dependent views and
-    /// dependent non-PK table columns atomically inside a savepoint before marking the enum dropped.
+    /// dependent non-PK table columns (and secondary indexes on them) atomically inside a
+    /// savepoint before marking the enum dropped.
     pub fn drop_enum(&mut self, name: &str, if_exists: bool, cascade: bool) -> Result<bool> {
         self.writable()?;
         self.enter()?;
@@ -215,6 +222,18 @@ impl<'e> Txn<'e> {
             let all_dep_views = self.transitive_dependent_views(seed_views);
             for v in all_dep_views.into_iter().rev() {
                 let _ = self.drop_view(&v, true)?;
+            }
+            for &(tid, _, cid, _) in &dep_cols {
+                let pk_idx = self.table_def_unguarded(tid)?.primary_key_index;
+                let dep_ixs: Vec<rizzdb_core::IndexId> = self
+                    .indexes_of(tid)
+                    .into_iter()
+                    .filter(|ix| pk_idx != Some(ix.id) && ix.columns().contains(&cid))
+                    .map(|ix| ix.id)
+                    .collect();
+                for ix_id in dep_ixs {
+                    self.drop_index(ix_id)?;
+                }
             }
             for (tid, _, cid, _) in dep_cols {
                 self.drop_column_with_options(tid, cid, true)?;

@@ -216,19 +216,20 @@ pub(crate) mod decode {
 
     /// Decodes a bound parameter from PostgreSQL text (`format == 0`) or binary (`format == 1`)
     /// wire representation into a RizzDB [`Value`], resolving text `TIMESTAMPTZ` values in `tz`
-    /// (`ADR-0128`).
+    /// (`ADR-0128`) and user-defined `ENUM` labels via `enums` (`ADR-0130`).
     pub(crate) fn decode_param(
         raw: Option<&[u8]>,
         format: i16,
         declared_oid: i32,
         inferred_ty: Option<DataType>,
         tz: &rizzdb_core::TimeZone,
+        enums: rizzdb_core::ctx::EnumLookup<'_>,
     ) -> Result<Value> {
         let Some(bytes) = raw else {
             return Ok(Value::Null);
         };
         if format == 1 {
-            return decode_binary_param(bytes, declared_oid, inferred_ty);
+            return decode_binary_param(bytes, declared_oid, inferred_ty, enums);
         }
         if format != 0 {
             return Err(Error::InvalidQuery {
@@ -236,13 +237,14 @@ pub(crate) mod decode {
                 message: format!("unsupported parameter format code {format}"),
             });
         }
-        decode_text_param(bytes, declared_oid, inferred_ty, tz)
+        decode_text_param(bytes, declared_oid, inferred_ty, tz, enums)
     }
 
     fn decode_binary_param(
         bytes: &[u8],
         declared_oid: i32,
         inferred_ty: Option<DataType>,
+        enums: rizzdb_core::ctx::EnumLookup<'_>,
     ) -> Result<Value> {
         if declared_oid == 1186 {
             let iv =
@@ -267,11 +269,11 @@ pub(crate) mod decode {
             };
             return Ok(Value::text(&text));
         }
-        if let Some(res) = DataType::decode_pg_binary_oid(declared_oid, bytes) {
+        if let Some(res) = DataType::decode_pg_binary_oid_with_enums(declared_oid, bytes, enums) {
             return res;
         }
         match inferred_ty {
-            Some(dt) => dt.decode_pg_binary(bytes),
+            Some(dt) => dt.decode_pg_binary_with_enums(bytes, enums),
             None => {
                 if bytes.contains(&0) {
                     return Err(Error::InvalidEncoding {
@@ -291,6 +293,7 @@ pub(crate) mod decode {
         declared_oid: i32,
         inferred_ty: Option<DataType>,
         tz: &rizzdb_core::TimeZone,
+        enums: rizzdb_core::ctx::EnumLookup<'_>,
     ) -> Result<Value> {
         if bytes.contains(&0) {
             return Err(Error::InvalidEncoding {
@@ -309,13 +312,59 @@ pub(crate) mod decode {
         };
         match inferred_ty {
             Some(DataType::Bool) => parse_bool(text),
-            Some(dt) => dt.parse_pg_text_param_in_tz(text, tz),
+            Some(dt) => dt.parse_pg_text_param_with_enums(text, tz, enums),
             None if declared_oid == 16 => parse_bool(text),
-            None => match DataType::decode_pg_text_oid_in_tz(declared_oid, text, tz) {
+            None => match DataType::decode_pg_text_oid_with_enums(declared_oid, text, tz, enums) {
                 Some(res) => res,
                 None => Ok(Value::text(text)),
             },
         }
+    }
+}
+
+/// Snapshot of live user-defined `ENUM` catalog definitions captured from a transaction so
+/// pgwire codecs and `COPY` stay consistent across streaming and suspended portals (`ADR-0130`).
+///
+/// Zero-allocating (`None`) when the snapshot contains no user-defined enums.
+#[derive(Clone, Default)]
+pub(crate) struct EnumSnapshot(
+    Option<
+        std::sync::Arc<
+            rizzdb_core::FxMap<rizzdb_core::EnumTypeId, std::sync::Arc<rizzdb_core::EnumDef>>,
+        >,
+    >,
+);
+
+impl EnumSnapshot {
+    pub(crate) fn from_txn(txn: &rizzdb_txn::Txn<'_>) -> Self {
+        let live = txn.live_enums();
+        if live.is_empty() {
+            return Self(None);
+        }
+        let mut map = rizzdb_core::FxMap::with_capacity(live.len());
+        for def in live {
+            map.insert(def.id, def);
+        }
+        Self(Some(std::sync::Arc::new(map)))
+    }
+
+    pub(crate) fn from_txn_or_engine(
+        txn: Option<&rizzdb_txn::Txn<'_>>,
+        engine: &rizzdb_txn::Engine,
+    ) -> Self {
+        if let Some(tx) = txn {
+            Self::from_txn(tx)
+        } else {
+            let ro = engine.begin_read_only();
+            Self::from_txn(&ro)
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.0.as_ref().and_then(|m| m.get(&id).cloned())
     }
 }
 
@@ -1009,6 +1058,7 @@ pub(crate) fn write_row_view(
     row: rizzdb_core::result::RowView<'_>,
     formats: &[i16],
     tz: &rizzdb_core::TimeZone,
+    enums: rizzdb_core::ctx::EnumLookup<'_>,
     scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     scratch.clear();
@@ -1026,10 +1076,10 @@ pub(crate) fn write_row_view(
         scratch.extend_from_slice(&0_i32.to_be_bytes());
         let present = if fmt == 0 {
             row.column_type(idx)
-                .write_pg_text_value_in_tz(&val, tz, scratch)
+                .write_pg_text_value_with_enums(&val, tz, enums, scratch)
         } else {
             row.column_type(idx)
-                .write_pg_binary_value(&val, scratch)
+                .write_pg_binary_value_with_enums(&val, enums, scratch)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
         };
         if present {
@@ -1087,7 +1137,14 @@ mod decode_tests {
                 2 => 16,
                 _ => 25,
             };
-            let _ = decode_param(Some(slice), fmt, oid, None, &rizzdb_core::TimeZone::UTC);
+            let _ = decode_param(
+                Some(slice),
+                fmt,
+                oid,
+                None,
+                &rizzdb_core::TimeZone::UTC,
+                &|_| None,
+            );
         }
     }
 }

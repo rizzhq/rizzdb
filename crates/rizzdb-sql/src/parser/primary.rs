@@ -98,23 +98,38 @@ impl<'a> Parser<'a> {
                 self.last_height = 1;
                 return Ok(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?));
             }
-            let (data_type, bound) = self.parse_data_type_with_bound()?;
+            let (sql_ty, bound) = self.parse_sql_type_base_with_bound()?;
             if self.peek() == Some(&Token::LBracket) {
                 self.pos = save;
             } else {
                 self.expect(&Token::RParen)?;
-                if let Some(val) = data_type.parse_decimal_literal(&dec)? {
-                    self.last_height = 1;
-                    return Ok(SqlExpr::Literal(val));
+                if let SqlTypeName::Builtin(data_type) = sql_ty {
+                    if let Some(val) = data_type.parse_decimal_literal(&dec)? {
+                        self.last_height = 1;
+                        return Ok(SqlExpr::Literal(val));
+                    }
+                    if data_type == DataType::Float64 {
+                        self.last_height = 1;
+                        return Ok(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?)));
+                    }
+                    self.last_height = 2;
+                    return Ok(SqlExpr::Cast {
+                        expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
+                        target: SqlCastTarget::Builtin(rizzdb_core::CastTarget::scalar_bounded(
+                            data_type, bound,
+                        )),
+                    });
                 }
-                if data_type == DataType::Float64 {
-                    self.last_height = 1;
-                    return Ok(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?)));
-                }
+                let SqlTypeName::UserDefined { name, .. } = sql_ty else {
+                    unreachable!()
+                };
                 self.last_height = 2;
                 return Ok(SqlExpr::Cast {
                     expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
-                    target: rizzdb_core::CastTarget::scalar_bounded(data_type, bound),
+                    target: SqlCastTarget::UserDefined {
+                        name,
+                        array_dims: 0,
+                    },
                 });
             }
         }
@@ -139,7 +154,7 @@ impl<'a> Parser<'a> {
                         if s.eq_ignore_ascii_case("NUMERIC") || s.eq_ignore_ascii_case("DECIMAL")
                 )
                 && self.tokens.get(self.pos + 3) != Some(&Token::LParen));
-        let (data_type, bound) = self.parse_data_type_with_bound()?;
+        let (sql_ty, bound) = self.parse_sql_type_base_with_bound()?;
         let mut array_dims = 0usize;
         while self.consume_if(&Token::LBracket) {
             self.expect(&Token::RBracket)?;
@@ -161,12 +176,19 @@ impl<'a> Parser<'a> {
                 arg0_str_span: None,
             });
         }
-        let base = if is_bare_numeric {
-            rizzdb_core::CastTarget::UnboundedNumeric
-        } else {
-            rizzdb_core::CastTarget::scalar_bounded(data_type, bound)
+        let target = match sql_ty {
+            SqlTypeName::Builtin(data_type) => {
+                let base = if is_bare_numeric {
+                    rizzdb_core::CastTarget::UnboundedNumeric
+                } else {
+                    rizzdb_core::CastTarget::scalar_bounded(data_type, bound)
+                };
+                SqlCastTarget::Builtin(base.with_array_dims(array_dims))
+            }
+            SqlTypeName::UserDefined { name, .. } => {
+                SqlCastTarget::UserDefined { name, array_dims }
+            }
         };
-        let target = base.with_array_dims(array_dims);
         if array_dims > 0
             && let SqlExpr::Func { name, .. } = &expr
             && name == "PG_ARRAY"
@@ -872,7 +894,7 @@ impl<'a> Parser<'a> {
         self.last_height = 2;
         Ok(SqlExpr::Cast {
             expr: Box::new(SqlExpr::Literal(Value::text(&s))),
-            target: rizzdb_core::CastTarget::scalar(dt),
+            target: SqlCastTarget::Builtin(rizzdb_core::CastTarget::scalar(dt)),
         })
     }
 

@@ -511,6 +511,24 @@ impl Value {
         })
     }
 
+    /// Formats a non-NULL, non-Bytes value as its canonical SQL text representation in `tz`,
+    /// resolving [`Value::Enum`] and enum-array labels via `enums` (`ADR-0130`).
+    pub fn format_text_with_enums(
+        &self,
+        tz: &crate::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Option<String> {
+        match self {
+            Self::Enum(ev) => Some(
+                enums(ev.type_id)
+                    .and_then(|def| def.label_of(ev.sort_order).map(str::to_owned))
+                    .unwrap_or_else(|| format!("enum({}:{})", ev.type_id.get(), ev.sort_order)),
+            ),
+            Self::Array(a) => Some(a.format_pg_text_with_enums(tz, enums)),
+            _ => self.format_text_in_tz(tz),
+        }
+    }
+
     /// Formats a non-NULL, non-Bytes value as its canonical SQL text representation (`CAST(v AS TEXT)`).
     /// Returns `None` for `Null` and `Bytes`.
     pub fn format_text(&self) -> Option<String> {

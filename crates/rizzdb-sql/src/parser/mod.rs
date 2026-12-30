@@ -11,13 +11,13 @@ mod primary;
 mod query;
 #[cfg(test)]
 mod tests;
+mod type_ddl;
 
 pub use ast::*;
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
 use rizzdb_core::{
-    CheckConstraint, ColumnDef, ColumnTypeBound, DataType, Error, ForeignKeyAction, Json, Result,
-    Value,
+    CheckConstraint, ColumnTypeBound, DataType, Error, ForeignKeyAction, Json, Result, Value,
 };
 
 use crate::ir::{JoinKind, SetOp};
@@ -25,7 +25,8 @@ use crate::lexer::{Token, tokenize_spanned};
 use crate::limits::Limit;
 pub(crate) use crate::utility::{
     AlterAddColumn, AlterSequence, AlterTableOp, AutoSequenceCol, CreateIndex, CreateSequence,
-    CreateTable, CreateTableAs, CreateView, ParsedForeignKey, SequenceOptions, Utility,
+    CreateTable, CreateTableAs, CreateView, ParsedColumnDef, ParsedForeignKey, SequenceOptions,
+    SqlTypeName, Utility,
 };
 
 /// Parses a single SQL statement (trailing `;` optional) with the default [`Limit::Tokens`]

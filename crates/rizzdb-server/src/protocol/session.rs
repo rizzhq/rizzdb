@@ -114,6 +114,7 @@ pub(super) enum PortalResult {
         formats: Vec<i16>,
         cursor: usize,
         tag: String,
+        enums: crate::wire::EnumSnapshot,
         /// Memory reservation held against `QueryMemoryPool` for `rs` during execution/emission.
         mem: Option<MemoryReservation>,
         /// Budget-scaled session reservation held across portal suspension (adopting `mem` when

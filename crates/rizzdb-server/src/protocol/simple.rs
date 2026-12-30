@@ -319,31 +319,42 @@ pub(super) fn stream_prepared_select(
     let run_res = {
         let mut guarded = CancelFlagGuard::new(stream, Arc::clone(&cancel_flag), deadline);
         let stream: &mut ClientStream = &mut guarded;
-        let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
-            match item {
-                rizzdb_query::StreamItem::Columns(cols) => {
-                    check_described_shape(described, cols)?;
-                    formats = resolve_result_formats(cols, result_formats);
-                    if send_row_description {
-                        write_row_description(stream, cols, &formats)
+        let mut run_with_tx = |tx: &rizzdb_txn::Txn<'_>| -> Result<usize> {
+            let enums = crate::wire::EnumSnapshot::from_txn(tx);
+            let sink = |item: rizzdb_query::StreamItem<'_>| -> Result<()> {
+                match item {
+                    rizzdb_query::StreamItem::Columns(cols) => {
+                        check_described_shape(described, cols)?;
+                        formats = resolve_result_formats(cols, result_formats);
+                        if send_row_description {
+                            write_row_description(stream, cols, &formats)
+                                .map_err(|e| crate::io_err("pgwire_write", e))?;
+                        }
+                    }
+                    rizzdb_query::StreamItem::Batch(batch) => {
+                        for (idx, row) in batch.rows().enumerate() {
+                            check_frame_cancel_or_timeout(&cancel_flag, deadline, idx)?;
+                            write_row_view(
+                                stream,
+                                row,
+                                &formats,
+                                statement.time_zone(),
+                                &|id| enums.get(id),
+                                row_scratch,
+                            )
                             .map_err(|e| crate::io_err("pgwire_write", e))?;
+                        }
                     }
                 }
-                rizzdb_query::StreamItem::Batch(batch) => {
-                    for (idx, row) in batch.rows().enumerate() {
-                        check_frame_cancel_or_timeout(&cancel_flag, deadline, idx)?;
-                        write_row_view(stream, row, &formats, statement.time_zone(), row_scratch)
-                            .map_err(|e| crate::io_err("pgwire_write", e))?;
-                    }
-                }
-            }
-            Ok(())
+                Ok(())
+            };
+            statement.run(tx, || prepared.stream_query(tx, params, sink))
         };
         if let Some(tx) = sql.txn() {
-            statement.run(tx, || prepared.stream_query(tx, params, sink))
+            run_with_tx(tx)
         } else {
             let ro = engine.begin_read_only();
-            statement.run(&ro, || prepared.stream_query(&ro, params, sink))
+            run_with_tx(&ro)
         }
     };
     let row_count = run_res?;
@@ -512,6 +523,8 @@ pub(super) fn execute_prepared_sql(
     let result_mem = winning_stmt.keep(sql_result_keep_bytes(&sql_res))?;
     Ok(match sql_res {
         SqlResult::Query(rs) => {
+            let enums =
+                crate::wire::EnumSnapshot::from_txn_or_engine(state.sql.txn(), &state.engine);
             let fmts = resolve_result_formats(rs.columns(), result_formats);
             let tag = prepared.command_tag(Some(rs.row_count()));
             PortalResult::Rows {
@@ -519,6 +532,7 @@ pub(super) fn execute_prepared_sql(
                 formats: fmts,
                 cursor: 0,
                 tag,
+                enums,
                 mem: result_mem,
                 session_mem: None,
             }
@@ -533,6 +547,7 @@ pub(super) fn execute_prepared_sql(
                 formats: fmts,
                 cursor: 0,
                 tag: "EXPLAIN".to_owned(),
+                enums: Default::default(),
                 mem: result_mem,
                 session_mem: None,
             }
@@ -591,6 +606,7 @@ pub(super) fn emit_portal_result_all(
             rs,
             formats,
             tag,
+            enums,
             mem: _mem,
             ..
         } => {
@@ -599,8 +615,15 @@ pub(super) fn emit_portal_result_all(
                 .map_err(|e| crate::io_err("pgwire_write", e))?;
             for (idx, row) in rs.rows().enumerate() {
                 check_frame_cancel_or_timeout(&cancel_flag, deadline, idx)?;
-                write_row_view(&mut *guarded, row, &formats, tz, row_scratch)
-                    .map_err(|e| crate::io_err("pgwire_write", e))?;
+                write_row_view(
+                    &mut *guarded,
+                    row,
+                    &formats,
+                    tz,
+                    &|id| enums.get(id),
+                    row_scratch,
+                )
+                .map_err(|e| crate::io_err("pgwire_write", e))?;
             }
             write_command_complete(&mut *guarded, &tag)
                 .map_err(|e| crate::io_err("pgwire_write", e))

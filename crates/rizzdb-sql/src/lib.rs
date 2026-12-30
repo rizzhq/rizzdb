@@ -125,6 +125,19 @@ pub trait CatalogLookup {
     fn resolve_sequence(&self, _name: &str) -> Option<(String, String)> {
         None
     }
+    /// Resolves `name` (unqualified via `search_path` or schema-qualified) to a live user-defined
+    /// enum type definition (`ADR-0130`).
+    fn resolve_enum(&self, _name: &str) -> Option<alloc::sync::Arc<rizzdb_core::EnumDef>> {
+        None
+    }
+    /// Looks up a user-defined enum definition by its stable [`rizzdb_core::EnumTypeId`]
+    /// (`ADR-0130`).
+    fn enum_def(
+        &self,
+        _id: rizzdb_core::EnumTypeId,
+    ) -> Option<alloc::sync::Arc<rizzdb_core::EnumDef>> {
+        None
+    }
 }
 
 /// Unconditionally double-quotes a SQL identifier, escaping embedded `"` as `""` (`ADR-0105`).

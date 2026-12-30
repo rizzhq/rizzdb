@@ -667,6 +667,7 @@ pub(super) fn execute_control(
                 formats: fmts,
                 cursor: 0,
                 tag: "SHOW".to_owned(),
+                enums: Default::default(),
                 mem: None,
                 session_mem: None,
             })
@@ -691,6 +692,7 @@ pub(super) fn execute_control(
                 formats: fmts,
                 cursor: 0,
                 tag: "SHOW".to_owned(),
+                enums: Default::default(),
                 mem: None,
                 session_mem: None,
             })
@@ -787,6 +789,7 @@ pub(super) fn execute_control(
                 formats: fmts,
                 cursor: 0,
                 tag: "BACKUP".to_owned(),
+                enums: Default::default(),
                 mem: None,
                 session_mem: None,
             })
@@ -836,6 +839,7 @@ pub(super) fn execute_control(
                 formats: fmts,
                 cursor: 0,
                 tag: "VERIFY".to_owned(),
+                enums: Default::default(),
                 mem: None,
                 session_mem: None,
             })

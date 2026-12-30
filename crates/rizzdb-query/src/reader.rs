@@ -92,6 +92,26 @@ pub trait Reader {
     fn sequence_accessor(&self) -> Option<rizzdb_txn::SequenceAccessor> {
         self.as_txn().map(Txn::sequence_accessor)
     }
+    /// Returns the live `ENUM` definition for `id` in this snapshot (`ADR-0130`).
+    fn enum_def(
+        &self,
+        id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.as_txn().and_then(|t| t.enum_def(id))
+    }
+    /// Resolves a qualified or unqualified `ENUM` type name across `search_path` (`ADR-0130`).
+    fn resolve_enum(
+        &self,
+        name: &str,
+        search_path: &[String],
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.as_txn()
+            .and_then(|t| t.resolve_enum(name, search_path))
+    }
+    /// All live persisted `ENUM` definitions in this snapshot (`ADR-0130`).
+    fn live_enums(&self) -> Vec<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.as_txn().map(Txn::live_enums).unwrap_or_default()
+    }
     /// All rows, in `RowId` order.
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
     /// The row with this primary key (one value per key column, ADR-0025).
@@ -1438,6 +1458,21 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
 
     fn resolve_sequence(&self, name: &str) -> Option<(String, String)> {
         self.0.resolve_sequence(name)
+    }
+
+    fn resolve_enum(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        let shared = self.0.statement();
+        let search_path = crate::Statement::of(&shared)
+            .map(|s| s.search_path().to_vec())
+            .unwrap_or_else(|| vec!["public".to_owned()]);
+        self.0.resolve_enum(name, &search_path)
+    }
+
+    fn enum_def(
+        &self,
+        id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.0.enum_def(id)
     }
 }
 

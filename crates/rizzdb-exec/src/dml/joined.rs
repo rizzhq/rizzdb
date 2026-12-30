@@ -300,7 +300,9 @@ pub(super) fn run_joined_or_multi_update(
                     val
                 }
             };
-            let v = v.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?;
+            let v = v.coerce_for_assignment_with_enums(dt, env.rc.time_zone(), &|id| {
+                env.rc.enum_def(id)
+            })?;
             let v = match def.constraints.type_bounds.get(cid) {
                 Some(&bound) => bound.enforce_assignment(v)?,
                 None => v,
@@ -326,7 +328,10 @@ pub(super) fn run_joined_or_multi_update(
                 let tuple = eval_multi_subquery(ma, outer_slice, &env, &*writer)?;
                 for (&cid, raw) in ma.columns.iter().zip(tuple) {
                     let dt = def.columns[cid.index()].data_type;
-                    let v = raw.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?;
+                    let v =
+                        raw.coerce_for_assignment_with_enums(dt, env.rc.time_zone(), &|id| {
+                            env.rc.enum_def(id)
+                        })?;
                     let v = match def.constraints.type_bounds.get(&cid) {
                         Some(&bound) => bound.enforce_assignment(v)?,
                         None => v,

@@ -8,6 +8,9 @@ use crate::alloc_prelude::*;
 
 use crate::{Error, Result};
 
+/// Catalog lookup closure for resolving [`crate::EnumTypeId`] to its [`crate::EnumDef`] (`ADR-0130`).
+pub type EnumLookup<'a> = &'a dyn Fn(crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>>;
+
 /// Deterministic SplitMix64 fallback stream used by [`Resources::random_u64`] when no engine VFS
 /// or explicit RNG source is attached (`ADR-0011`).
 #[must_use]
@@ -146,6 +149,12 @@ pub trait Resources {
     /// write or sequence mutation).
     fn is_read_only(&self) -> bool {
         false
+    }
+
+    /// Looks up a user-defined enum definition by its stable [`crate::EnumTypeId`] (`ADR-0130`).
+    /// Defaults to `None` for non-session / standalone resources.
+    fn enum_def(&self, _id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+        None
     }
 
     /// Generates a pseudo-random `u64` for SQL functions such as `gen_random_uuid()`.
@@ -705,6 +714,10 @@ impl Resources for OnIndexCancelResources {
 
     fn is_read_only(&self) -> bool {
         self.inner.as_ref().is_some_and(|i| i.is_read_only())
+    }
+
+    fn enum_def(&self, id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+        self.inner.as_ref().and_then(|i| i.enum_def(id))
     }
 
     fn random_u64(&self) -> u64 {

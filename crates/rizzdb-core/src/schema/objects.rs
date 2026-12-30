@@ -993,7 +993,7 @@ impl EnumDef {
             validate_enum_label_text(raw)?;
             if !seen.insert(raw) {
                 return Err(Error::InvalidSchema {
-                    kind: crate::SchemaErrorKind::InvalidDefinition,
+                    kind: crate::SchemaErrorKind::DuplicateObject,
                     message: format!("enum label \"{raw}\" used more than once"),
                 });
             }
@@ -1145,7 +1145,7 @@ impl EnumDef {
                 return Ok((self.clone(), false));
             }
             return Err(Error::InvalidSchema {
-                kind: crate::SchemaErrorKind::InvalidDefinition,
+                kind: crate::SchemaErrorKind::DuplicateObject,
                 message: format!("enum label \"{label}\" already exists"),
             });
         }
@@ -1179,7 +1179,7 @@ impl EnumDef {
                     .labels
                     .iter()
                     .position(|l| l.name == *neighbor)
-                    .ok_or_else(|| Error::InvalidValue {
+                    .ok_or_else(|| Error::InvalidParameterValue {
                         message: format!("\"{neighbor}\" is not an existing enum label"),
                     })?;
                 let order = if pos == 0 {
@@ -1212,7 +1212,7 @@ impl EnumDef {
                     .labels
                     .iter()
                     .position(|l| l.name == *neighbor)
-                    .ok_or_else(|| Error::InvalidValue {
+                    .ok_or_else(|| Error::InvalidParameterValue {
                         message: format!("\"{neighbor}\" is not an existing enum label"),
                     })?;
                 let order = if pos + 1 == self.labels.len() {
@@ -1262,7 +1262,7 @@ impl EnumDef {
             .labels
             .iter()
             .position(|l| l.name == old_label)
-            .ok_or_else(|| Error::InvalidValue {
+            .ok_or_else(|| Error::InvalidParameterValue {
                 message: format!("\"{old_label}\" is not an existing enum label"),
             })?;
         if old_label == new_label {
@@ -1270,7 +1270,7 @@ impl EnumDef {
         }
         if self.sort_order_of(new_label).is_some() {
             return Err(Error::InvalidSchema {
-                kind: crate::SchemaErrorKind::InvalidDefinition,
+                kind: crate::SchemaErrorKind::DuplicateObject,
                 message: format!("enum label \"{new_label}\" already exists"),
             });
         }

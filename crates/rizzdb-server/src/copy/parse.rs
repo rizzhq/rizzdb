@@ -27,6 +27,7 @@ pub(super) struct CopyRecordParser {
     pub(super) scratch: rizzdb_core::TrackedBuf,
     line_num: usize,
     tz: rizzdb_core::TimeZone,
+    enums: crate::wire::EnumSnapshot,
 }
 
 impl CopyRecordParser {
@@ -34,6 +35,7 @@ impl CopyRecordParser {
         spec: &CopySpec,
         pool: Option<&Arc<QueryMemoryPool>>,
         tz: rizzdb_core::TimeZone,
+        enums: crate::wire::EnumSnapshot,
     ) -> Self {
         let res = pool
             .map(QueryMemoryPool::shared_resources)
@@ -54,6 +56,7 @@ impl CopyRecordParser {
             scratch: rizzdb_core::TrackedBuf::new_query(res),
             line_num: 0,
             tz,
+            enums,
         }
     }
 
@@ -226,10 +229,10 @@ impl CopyRecordParser {
                     let raw_field = &self.buf[start..end];
                     unescape_pg_text(raw_field, &mut self.scratch)?;
                     let s = decode_copy_utf8(&self.scratch, self.line_num, "COPY")?;
-                    parse_copy_value(dt, s, self.line_num, &self.tz)?
+                    parse_copy_value(dt, s, self.line_num, &self.tz, &|id| self.enums.get(id))?
                 } else {
                     let s = decode_copy_utf8(raw_field, self.line_num, "COPY")?;
-                    parse_copy_value(dt, s, self.line_num, &self.tz)?
+                    parse_copy_value(dt, s, self.line_num, &self.tz, &|id| self.enums.get(id))?
                 };
                 full[slot.index()] = val;
                 field_idx += 1;
@@ -511,7 +514,7 @@ impl CopyRecordParser {
                 Value::Null
             } else {
                 let s = decode_copy_utf8(bytes, self.line_num, "COPY CSV")?;
-                parse_copy_value(dt, s, self.line_num, &self.tz)?
+                parse_copy_value(dt, s, self.line_num, &self.tz, &|id| self.enums.get(id))?
             };
             full[slot.index()] = val;
             field_idx += 1;
@@ -663,7 +666,17 @@ pub(super) fn parse_copy_value(
     text: &str,
     line_num: usize,
     tz: &rizzdb_core::TimeZone,
+    enums: rizzdb_core::ctx::EnumLookup<'_>,
 ) -> Result<Value> {
+    let map_err = |e: Error| match e {
+        Error::InvalidValue { message } => Error::InvalidValue {
+            message: format!("COPY line {line_num}: {message}"),
+        },
+        Error::InvalidJson { message } => Error::InvalidJson {
+            message: format!("COPY line {line_num}: {message}"),
+        },
+        other_err => other_err,
+    };
     match dt {
         DataType::Bool => {
             DataType::parse_pg_bool(text)
@@ -672,16 +685,11 @@ pub(super) fn parse_copy_value(
                     message: format!("COPY line {line_num}: {text:?} is not a valid Bool"),
                 })
         }
+        DataType::Enum(_) | DataType::Array(rizzdb_core::ArrayElemType::Enum(_)) => dt
+            .parse_pg_text_param_with_enums(text, tz, enums)
+            .map_err(map_err),
         other => other
             .parse_assignment_value_in_tz(text, tz)
-            .map_err(|e| match e {
-                Error::InvalidValue { message } => Error::InvalidValue {
-                    message: format!("COPY line {line_num}: {message}"),
-                },
-                Error::InvalidJson { message } => Error::InvalidJson {
-                    message: format!("COPY line {line_num}: {message}"),
-                },
-                other_err => other_err,
-            }),
+            .map_err(map_err),
     }
 }

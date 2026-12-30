@@ -884,6 +884,24 @@ impl TypedExpr {
             "MAKE_INTERVAL" | "JUSTIFY_DAYS" | "JUSTIFY_HOURS" | "JUSTIFY_INTERVAL" => {
                 ExprType::Known(DataType::Interval)
             }
+            "ENUM_FIRST" | "ENUM_LAST" => match args.first() {
+                Some(Self::Literal(Value::Int64(id), _)) => {
+                    u32::try_from(*id).ok().map_or(ExprType::Unknown, |raw| {
+                        ExprType::Known(DataType::Enum(rizzdb_core::EnumTypeId::new(raw)))
+                    })
+                }
+                _ => ExprType::Unknown,
+            },
+            "ENUM_RANGE" | "ENUM_RANGE_ALL" => match args.first() {
+                Some(Self::Literal(Value::Int64(id), _)) => {
+                    u32::try_from(*id).ok().map_or(ExprType::Unknown, |raw| {
+                        ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Enum(
+                            rizzdb_core::EnumTypeId::new(raw),
+                        )))
+                    })
+                }
+                _ => ExprType::Unknown,
+            },
             "COALESCE" | "MOD" | "GREATEST" | "LEAST" => {
                 ExprType::fold_common(args.iter().map(Self::expr_type))
             }

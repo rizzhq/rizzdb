@@ -87,6 +87,21 @@ impl BoundRowExpr {
         Self::bind(&crate::parser::parse_sql_expr(sql)?, scope, clause)
     }
 
+    /// Parses and binds `sql` against `scope` with `catalog` available (e.g. for user-defined
+    /// `ENUM` casts in `DEFAULT`, `CHECK`, or `ALTER COLUMN ... USING`).
+    ///
+    /// # Errors
+    ///
+    /// A parse error, or as [`RowBinder::bind_sql_with_catalog`].
+    pub fn bind_sql_with_catalog<C: crate::CatalogLookup>(
+        catalog: &C,
+        sql: &str,
+        scope: RowScope<'_>,
+        clause: RowClause<'_>,
+    ) -> Result<Self> {
+        RowBinder::new(scope)?.bind_sql_with_catalog(catalog, sql, clause)
+    }
+
     /// Whether the expression reads column `id` of the target (not the `EXCLUDED`) row.
     #[must_use]
     pub fn reads(&self, id: ColumnId) -> bool {
@@ -191,6 +206,26 @@ impl<'a> RowBinder<'a> {
     /// none is allowed; `UnknownColumnName` for a name the row lacks; any binding error.
     pub fn bind_sql(&self, sql: &str, clause: RowClause<'_>) -> Result<BoundRowExpr> {
         self.bind(&crate::parser::parse_sql_expr(sql)?, clause)
+    }
+
+    /// Parses the SQL expression `sql` and binds it with `catalog` available (e.g. for user-defined
+    /// enum casts in `DEFAULT` or `CHECK` expressions), enforcing `clause`'s restrictions.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::bind_sql`].
+    pub fn bind_sql_with_catalog<C: crate::CatalogLookup>(
+        &self,
+        catalog: &C,
+        sql: &str,
+        clause: RowClause<'_>,
+    ) -> Result<BoundRowExpr> {
+        self.bind_inferring_with_catalog(
+            catalog,
+            &crate::parser::parse_sql_expr(sql)?,
+            clause,
+            &mut [],
+        )
     }
 
     /// [`Self::bind`], inferring the types of the positional parameters in `params`.
@@ -842,6 +877,18 @@ fn remap_from_slots(from: &mut crate::ir::BoundFrom, target_depth: u16, used: &[
 ///
 /// A constraint that no longer parses or binds against the table.
 pub fn bind_checks(def: &TableDef) -> Result<Vec<(Option<String>, BoundRowExpr)>> {
+    bind_checks_with_catalog(&EmptyCatalog, def)
+}
+
+/// The `CHECK` constraints of `def`, bound with `catalog` available for user-defined enum types.
+///
+/// # Errors
+///
+/// A constraint that no longer parses or binds against the table.
+pub fn bind_checks_with_catalog<C: crate::CatalogLookup>(
+    catalog: &C,
+    def: &TableDef,
+) -> Result<Vec<(Option<String>, BoundRowExpr)>> {
     if def.constraints.checks.is_empty() {
         return Ok(Vec::new());
     }
@@ -857,7 +904,7 @@ pub fn bind_checks(def: &TableDef) -> Result<Vec<(Option<String>, BoundRowExpr)>
         .map(|c| {
             Ok((
                 c.name.clone(),
-                binder.bind(&crate::parser::parse_sql_expr(&c.expr)?, check)?,
+                binder.bind_sql_with_catalog(catalog, &c.expr, check)?,
             ))
         })
         .collect()

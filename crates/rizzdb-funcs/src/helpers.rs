@@ -350,15 +350,17 @@ pub(super) fn eval_pg_array_cmp(
     }
 }
 
-pub(super) fn format_pg_concat_arg(v: &Value) -> Result<String> {
+pub(super) fn format_pg_concat_arg(v: &Value, rc: &dyn Resources) -> Result<String> {
     match v {
         Value::Bool(b) => Ok(if *b { "t" } else { "f" }.to_owned()),
-        other => other.format_text().ok_or_else(|| {
-            invalid(format!(
-                "CONCAT cannot convert {:?} to Text",
-                value_data_type(other)
-            ))
-        }),
+        other => other
+            .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "CONCAT cannot convert {:?} to Text",
+                    value_data_type(other)
+                ))
+            }),
     }
 }
 

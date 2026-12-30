@@ -538,7 +538,9 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
         let rendered = match conv {
             b's' => match val {
                 Value::Null => String::new(),
-                other => other.pg_text_in_tz(rc.time_zone()).unwrap_or_default(),
+                other => other
+                    .pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                    .unwrap_or_default(),
             },
             b'I' => match val {
                 Value::Null => {
@@ -547,11 +549,19 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
                         "null values cannot be formatted as an SQL identifier",
                     ));
                 }
-                other => quote_ident_pg(&other.pg_text_in_tz(rc.time_zone()).unwrap_or_default()),
+                other => quote_ident_pg(
+                    &other
+                        .pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                        .unwrap_or_default(),
+                ),
             },
             b'L' => match val {
                 Value::Null => "NULL".to_owned(),
-                other => quote_literal_pg(&other.pg_text_in_tz(rc.time_zone()).unwrap_or_default()),
+                other => quote_literal_pg(
+                    &other
+                        .pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                        .unwrap_or_default(),
+                ),
             },
             _ => {
                 return Err(param_err(format!(

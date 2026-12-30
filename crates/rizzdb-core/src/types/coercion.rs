@@ -219,18 +219,25 @@ impl Value {
     }
 
     /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and
-    /// `ALTER TABLE ADD COLUMN` in `tz` (`ADR-0026`, `ADR-0098`, `ADR-0128`).
-    pub fn coerce_for_assignment_in_tz(
+    /// `ALTER TABLE ADD COLUMN` in `tz` with enum catalog lookup (`ADR-0026`, `ADR-0098`,
+    /// `ADR-0128`, `ADR-0130`).
+    pub fn coerce_for_assignment_with_enums(
         self,
         target: DataType,
         tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
     ) -> Result<Value> {
         if self == Value::Null {
             return Ok(self);
         }
+        if let (Value::Text(raw), DataType::Enum(id)) = (&self, target) {
+            let def = enums(id)
+                .ok_or_else(|| invalid_value(format!("unknown enum type id {}", id.get())))?;
+            return def.parse_value(raw);
+        }
         if let (Value::Text(raw), DataType::Array(elem)) = (&self, target) {
             return Ok(Value::Array(
-                crate::array_val::ArrayVal::parse_pg_text_in_tz(elem, raw, tz)?,
+                crate::array_val::ArrayVal::parse_pg_text_with_enums(elem, raw, tz, enums)?,
             ));
         }
         if let (Value::Array(arr), DataType::Array(elem)) = (&self, target) {
@@ -240,7 +247,7 @@ impl Value {
             }
             let mut coerced = Vec::with_capacity(arr.cardinality());
             for v in arr.iter() {
-                coerced.push(v.coerce_for_assignment_in_tz(elem_dt, tz)?);
+                coerced.push(v.coerce_for_assignment_with_enums(elem_dt, tz, enums)?);
             }
             return Ok(Value::Array(crate::array_val::ArrayVal::from_values(
                 elem,
@@ -274,6 +281,16 @@ impl Value {
             }
             (other, _) => other.coerce_numeric_literal(target),
         }
+    }
+
+    /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and
+    /// `ALTER TABLE ADD COLUMN` in `tz` (`ADR-0026`, `ADR-0098`, `ADR-0128`).
+    pub fn coerce_for_assignment_in_tz(
+        self,
+        target: DataType,
+        tz: &super::TimeZone,
+    ) -> Result<Value> {
+        self.coerce_for_assignment_with_enums(target, tz, &|_| None)
     }
 
     /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and

@@ -772,6 +772,8 @@ pub(super) fn handle_bind(
                 ),
                 _ => (&[], &[]),
             };
+        let bind_enums =
+            crate::wire::EnumSnapshot::from_txn_or_engine(state.sql.txn(), &state.engine);
         for (idx, raw) in raw_params.iter().enumerate() {
             let fmt = match param_fmts.as_slice() {
                 [] => 0,
@@ -780,7 +782,14 @@ pub(super) fn handle_bind(
             };
             let oid = declared_oids.get(idx).copied().unwrap_or(0);
             let inferred = inferred_types.get(idx).copied().flatten();
-            let val = decode_param(*raw, fmt, oid, inferred, state.sql.gucs().time_zone())?;
+            let val = decode_param(
+                *raw,
+                fmt,
+                oid,
+                inferred,
+                state.sql.gucs().time_zone(),
+                &|id| bind_enums.get(id),
+            )?;
             if !is_unnamed_bypass_portal {
                 decoded_params_bytes =
                     decoded_params_bytes.saturating_add(crate::copy::estimate_value_bytes(&val));
@@ -1209,6 +1218,7 @@ pub(super) fn handle_execute(
                 formats,
                 cursor,
                 tag,
+                enums,
                 mem,
                 session_mem,
             } => {
@@ -1265,6 +1275,7 @@ pub(super) fn handle_execute(
                             row,
                             formats,
                             state.sql.gucs().time_zone(),
+                            &|id| enums.get(id),
                             &mut state.row_scratch,
                         )
                         .map_err(|e| crate::io_err("pgwire_write", e))?;

@@ -117,9 +117,10 @@ impl Insert {
                     Assign::Expr(e) => e.eval_with(&old, row.values(), &env, writer)?,
                     Assign::JoinedExpr { .. } => unreachable!("ON CONFLICT never binds JoinedExpr"),
                 };
-                upd_vals[id.index()] = v.coerce_for_assignment_in_tz(
+                upd_vals[id.index()] = v.coerce_for_assignment_with_enums(
                     def.columns[id.index()].data_type,
                     env.rc.time_zone(),
+                    &|id| env.rc.enum_def(id),
                 )?;
             }
             let updated = self.finish_row(upd_vals, &env)?;
@@ -267,12 +268,18 @@ impl Insert {
                                 Assign::Default(_) => {
                                     default_value(def, *id, self.defaults.get(id), &env)?
                                 }
-                                Assign::Literal(v) => v
-                                    .clone()
-                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
+                                Assign::Literal(v) => v.clone().coerce_for_assignment_with_enums(
+                                    dt,
+                                    env.rc.time_zone(),
+                                    &|id| env.rc.enum_def(id),
+                                )?,
                                 Assign::Expr(e) => e
                                     .eval_with(&[], &[], &env, &*writer)?
-                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
+                                    .coerce_for_assignment_with_enums(
+                                        dt,
+                                        env.rc.time_zone(),
+                                        &|id| env.rc.enum_def(id),
+                                    )?,
                                 Assign::JoinedExpr { .. } => {
                                     unreachable!("INSERT VALUES never binds JoinedExpr")
                                 }
@@ -300,15 +307,25 @@ impl Insert {
                                 Assign::Default(_) => {
                                     default_value(def, *id, self.defaults.get(id), &env)?
                                 }
-                                Assign::Literal(v) => v
-                                    .clone()
-                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
+                                Assign::Literal(v) => v.clone().coerce_for_assignment_with_enums(
+                                    dt,
+                                    env.rc.time_zone(),
+                                    &|id| env.rc.enum_def(id),
+                                )?,
                                 Assign::Expr(e) if values_have_sub => e
                                     .eval_with(&[], &[], &env, &*writer)?
-                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
-                                Assign::Expr(e) => e
-                                    .eval_pure(&[], &env)?
-                                    .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
+                                    .coerce_for_assignment_with_enums(
+                                        dt,
+                                        env.rc.time_zone(),
+                                        &|id| env.rc.enum_def(id),
+                                    )?,
+                                Assign::Expr(e) => {
+                                    e.eval_pure(&[], &env)?.coerce_for_assignment_with_enums(
+                                        dt,
+                                        env.rc.time_zone(),
+                                        &|id| env.rc.enum_def(id),
+                                    )?
+                                }
                                 Assign::JoinedExpr { .. } => {
                                     unreachable!("INSERT VALUES never binds JoinedExpr")
                                 }
@@ -355,9 +372,10 @@ impl Insert {
                     let mut values = self.defaults_row(&provided_slots, &env)?;
                     for (id, v) in self.slots[..arity].iter().zip(row) {
                         if !self.overridden_slots.contains(id) {
-                            values[id.index()] = v.coerce_for_assignment_in_tz(
+                            values[id.index()] = v.coerce_for_assignment_with_enums(
                                 def.columns[id.index()].data_type,
                                 env.rc.time_zone(),
+                                &|id| env.rc.enum_def(id),
                             )?;
                         }
                     }

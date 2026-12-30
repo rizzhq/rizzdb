@@ -496,7 +496,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 if sep == Value::Null {
                     return Ok(Value::Null);
                 }
-                let sep_str = format_pg_concat_arg(&sep)?;
+                let sep_str = format_pg_concat_arg(&sep, rc)?;
                 let mut out = String::new();
                 let mut guard = Reservation::new(rc);
                 let mut has_any = false;
@@ -504,7 +504,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     rc.check_cancel()?;
                     let v = eval(arg)?;
                     if v != Value::Null {
-                        let piece = format_pg_concat_arg(&v)?;
+                        let piece = format_pg_concat_arg(&v, rc)?;
                         let added = if has_any {
                             sep_str.len().saturating_add(piece.len())
                         } else {
@@ -700,18 +700,22 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         value_data_type(&b)
                     )));
                 }
-                let sa = a.format_text().ok_or_else(|| {
-                    invalid(format!(
-                        "operator || cannot convert {:?} to Text",
-                        value_data_type(&a)
-                    ))
-                })?;
-                let sb = b.format_text().ok_or_else(|| {
-                    invalid(format!(
-                        "operator || cannot convert {:?} to Text",
-                        value_data_type(&b)
-                    ))
-                })?;
+                let sa = a
+                    .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "operator || cannot convert {:?} to Text",
+                            value_data_type(&a)
+                        ))
+                    })?;
+                let sb = b
+                    .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "operator || cannot convert {:?} to Text",
+                            value_data_type(&b)
+                        ))
+                    })?;
                 let out_len = sa.len().saturating_add(sb.len());
                 let _guard = reserve_scalar_bytes(rc, out_len)?;
                 let mut out = String::with_capacity(out_len);
@@ -730,7 +734,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     if v == Value::Null {
                         continue;
                     }
-                    let piece = format_pg_concat_arg(&v)?;
+                    let piece = format_pg_concat_arg(&v, rc)?;
                     let next_len = out.len().saturating_add(piece.len());
                     guard.grow(piece.len())?;
                     if next_len > MAX_SCALAR_STRING_BYTES {

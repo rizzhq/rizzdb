@@ -435,14 +435,34 @@ pub(super) fn is_untyped_text_literal(e: &TypedExpr) -> bool {
 
 /// Parses an untyped string literal `lit` into `target` for a comparison (`ADR-0058`, `ADR-0062`),
 /// raising PostgreSQL-matching input syntax (`22P02`) or range (`22003`) errors at bind time.
-pub(super) fn coerce_untyped_literal_to(lit: &mut TypedExpr, target: DataType) -> Result<()> {
+pub(super) fn coerce_untyped_literal_to(
+    lit: &mut TypedExpr,
+    target: DataType,
+    catalog: &dyn CatalogLookup,
+) -> Result<()> {
     if target == DataType::Text {
         return Ok(());
     }
     let TypedExpr::Literal(Value::Text(s), _) = lit else {
         return Ok(());
     };
-    let parsed = target.parse_untyped_cmp_literal(s)?;
+    let parsed = match target {
+        DataType::Enum(id) => {
+            let def = catalog.enum_def(id).ok_or_else(|| Error::InvalidValue {
+                message: format!("unknown enum type id {}", id.get()),
+            })?;
+            def.parse_value(s)?
+        }
+        DataType::Array(elem @ rizzdb_core::ArrayElemType::Enum(_)) => {
+            Value::Array(rizzdb_core::ArrayVal::parse_pg_text_with_enums(
+                elem,
+                s,
+                &rizzdb_core::TimeZone::UTC,
+                &|id| catalog.enum_def(id),
+            )?)
+        }
+        _ => target.parse_untyped_cmp_literal(s)?,
+    };
     // Defer `TIMESTAMPTZ` / `TIMESTAMPTZ[]` conversion to execution so the active session
     // `TimeZone` (including across prepared statement re-executions) is honored (`ADR-0128`).
     if matches!(
@@ -682,24 +702,31 @@ pub(super) fn narrow_int_literal_to_elem(expr: &mut TypedExpr, elem_dt: DataType
 
 /// When one side of a binary comparison is an untyped string literal and the other has a concrete
 /// non-text type, parses the literal into that type.
-pub(super) fn coerce_untyped_cmp_pair(lhs: &mut TypedExpr, rhs: &mut TypedExpr) -> Result<()> {
+pub(super) fn coerce_untyped_cmp_pair(
+    lhs: &mut TypedExpr,
+    rhs: &mut TypedExpr,
+    catalog: &dyn CatalogLookup,
+) -> Result<()> {
     if is_untyped_text_literal(lhs)
         && !is_untyped_text_literal(rhs)
         && let Some(dt) = rhs.data_type()
     {
-        coerce_untyped_literal_to(lhs, dt)?;
+        coerce_untyped_literal_to(lhs, dt, catalog)?;
     } else if is_untyped_text_literal(rhs)
         && !is_untyped_text_literal(lhs)
         && let Some(dt) = lhs.data_type()
     {
-        coerce_untyped_literal_to(rhs, dt)?;
+        coerce_untyped_literal_to(rhs, dt, catalog)?;
     }
     Ok(())
 }
 
 /// Parses untyped string literals in a multi-operand comparison (`IN`, `BETWEEN`, `ANY`/`ALL`)
 /// into the common type of the typed operands.
-pub(super) fn coerce_untyped_cmp_list(exprs: &mut [TypedExpr]) -> Result<()> {
+pub(super) fn coerce_untyped_cmp_list(
+    exprs: &mut [TypedExpr],
+    catalog: &dyn CatalogLookup,
+) -> Result<()> {
     let common = rizzdb_core::select_common_type_opt(
         exprs
             .iter()
@@ -711,24 +738,28 @@ pub(super) fn coerce_untyped_cmp_list(exprs: &mut [TypedExpr]) -> Result<()> {
         && dt != DataType::Text
     {
         for e in exprs {
-            coerce_untyped_literal_to(e, dt)?;
+            coerce_untyped_literal_to(e, dt, catalog)?;
         }
     }
     Ok(())
 }
 
 /// Applies untyped string literal coercion to comparison-shaped scalar functions.
-pub(super) fn coerce_untyped_func_cmp_literals(name: &str, args: &mut [TypedExpr]) -> Result<()> {
+pub(super) fn coerce_untyped_func_cmp_literals(
+    name: &str,
+    args: &mut [TypedExpr],
+    catalog: &dyn CatalogLookup,
+) -> Result<()> {
     match name {
         "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM" | "NULLIF" if args.len() == 2 => {
             let (l, r) = args.split_at_mut(1);
-            coerce_untyped_cmp_pair(&mut l[0], &mut r[0])?;
+            coerce_untyped_cmp_pair(&mut l[0], &mut r[0], catalog)?;
         }
         "PG_BETWEEN" | "PG_IN_LIST" if args.len() >= 2 => {
-            coerce_untyped_cmp_list(args)?;
+            coerce_untyped_cmp_list(args, catalog)?;
         }
         "PG_CMP_ANY_LIST" | "PG_CMP_ALL_LIST" if args.len() >= 3 => {
-            coerce_untyped_cmp_list(&mut args[1..])?;
+            coerce_untyped_cmp_list(&mut args[1..], catalog)?;
         }
         "JSONB_PATH_EXTRACT"
         | "JSONB_PATH_EXTRACT_TEXT"
@@ -737,30 +768,32 @@ pub(super) fn coerce_untyped_func_cmp_literals(name: &str, args: &mut [TypedExpr
         | "JSONB_EXISTS_ALL"
             if args.len() == 2 =>
         {
-            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
+            coerce_untyped_literal_to(&mut args[0], DataType::Json, catalog)?;
             coerce_untyped_literal_to(
                 &mut args[1],
                 DataType::Array(rizzdb_core::ArrayElemType::Text),
+                catalog,
             )?;
         }
         "JSONB_EXISTS" if args.len() == 2 => {
-            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
+            coerce_untyped_literal_to(&mut args[0], DataType::Json, catalog)?;
         }
         "JSONB_SET" if (3..=4).contains(&args.len()) => {
-            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
+            coerce_untyped_literal_to(&mut args[0], DataType::Json, catalog)?;
             coerce_untyped_literal_to(
                 &mut args[1],
                 DataType::Array(rizzdb_core::ArrayElemType::Text),
+                catalog,
             )?;
-            coerce_untyped_literal_to(&mut args[2], DataType::Json)?;
+            coerce_untyped_literal_to(&mut args[2], DataType::Json, catalog)?;
             if let Some(a3) = args.get_mut(3) {
-                coerce_untyped_literal_to(a3, DataType::Bool)?;
+                coerce_untyped_literal_to(a3, DataType::Bool, catalog)?;
             }
         }
         "JSONB_STRIP_NULLS" | "JSON_STRIP_NULLS" if (1..=2).contains(&args.len()) => {
-            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
+            coerce_untyped_literal_to(&mut args[0], DataType::Json, catalog)?;
             if let Some(a1) = args.get_mut(1) {
-                coerce_untyped_literal_to(a1, DataType::Bool)?;
+                coerce_untyped_literal_to(a1, DataType::Bool, catalog)?;
             }
         }
         "JSONB_TYPEOF"
@@ -783,7 +816,7 @@ pub(super) fn coerce_untyped_func_cmp_literals(name: &str, args: &mut [TypedExpr
         | "JSON_EACH_TEXT"
             if !args.is_empty() =>
         {
-            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
+            coerce_untyped_literal_to(&mut args[0], DataType::Json, catalog)?;
         }
         _ => {}
     }
@@ -905,17 +938,18 @@ pub(super) fn propagate_union_col_type(
     col_idx: usize,
     target: DataType,
     params: &mut [Option<DataType>],
+    catalog: &dyn CatalogLookup,
 ) -> Result<()> {
     if let Some(proj) = bs.projections.get_mut(col_idx) {
         param_as(&mut proj.expr, target, params);
-        coerce_untyped_literal_to(&mut proj.expr, target)?;
+        coerce_untyped_literal_to(&mut proj.expr, target, catalog)?;
         proj.data_type = target;
     }
     if let Some((_, dt)) = bs.output_schema.get_mut(col_idx) {
         *dt = target;
     }
     for ub in &mut bs.unions {
-        propagate_union_col_type(&mut ub.select, col_idx, target, params)?;
+        propagate_union_col_type(&mut ub.select, col_idx, target, params, catalog)?;
     }
     Ok(())
 }
@@ -1031,7 +1065,13 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
             if let ColName::Strong(name) = figure_col_name_inner(inner, bound_inner) {
                 return ColName::Strong(name);
             }
-            ColName::Weak(cast_target_col_name(target).to_owned())
+            let col_name = match target {
+                crate::parser::SqlCastTarget::Builtin(ct) => cast_target_col_name(ct).to_owned(),
+                crate::parser::SqlCastTarget::UserDefined { name, .. } => {
+                    rizzdb_core::split_schema_name(name).1.to_owned()
+                }
+            };
+            ColName::Weak(col_name)
         }
         SqlExpr::Func { name, args, .. } => {
             let bound_arg0 = match bound {
