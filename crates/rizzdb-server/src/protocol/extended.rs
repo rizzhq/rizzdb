@@ -1112,7 +1112,15 @@ pub(super) fn handle_execute(
                 BoundStatement::Empty => Ok(PortalResult::Empty),
                 BoundStatement::Control(cmd) => {
                     let cmd = cmd.clone();
-                    execute_control(state, runtime, &cmd, &portal.result_formats, false, true)
+                    execute_control(
+                        state,
+                        runtime,
+                        &cmd,
+                        &portal.result_formats,
+                        false,
+                        true,
+                        stmt_deadline,
+                    )
                 }
                 BoundStatement::Sql { prepared, .. } => {
                     let prepared = Arc::clone(prepared);

@@ -1219,3 +1219,165 @@ fn backup_pre_ack_verification_rejects_corrupt_dest_and_cleans_up() {
         "failed pre-ack verification must clean up dest, left: {left:?}"
     );
 }
+
+#[test]
+fn backup_with_cancel_returns_exact_kind_and_cleans_up() {
+    use rizzdb_core::CancelKind;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_vfs, e, _t) = quiet(41, 120);
+
+    // 1. Pre-cancelled backup returns before creating `LOCK`.
+    let pre_dest = SimVfs::new(42);
+    let err = e
+        .backup_with_cancel(shared(&pre_dest), BackupOptions::default(), &|| {
+            Err(Error::cancelled(CancelKind::StatementTimeout))
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::QueryCancelled {
+                kind: CancelKind::StatementTimeout,
+                ..
+            }
+        ),
+        "expected StatementTimeout, got {err:?}"
+    );
+    assert!(
+        pre_dest.list().unwrap().is_empty(),
+        "pre-cancelled backup must not create LOCK"
+    );
+
+    // 2. Mid-export StatementTimeout cancels and cleans up partial files.
+    let mid_dest = SimVfs::new(43);
+    let tripped = Arc::new(AtomicBool::new(false));
+    let tripped_hook = Arc::clone(&tripped);
+    e.set_backup_hook(Some(Arc::new(move |_eng, point| {
+        if matches!(point, BackupPoint::Export(_)) {
+            tripped_hook.store(true, Ordering::Release);
+        }
+    })));
+    let tripped_check = Arc::clone(&tripped);
+    let err = e
+        .backup_with_cancel(shared(&mid_dest), BackupOptions::default(), &|| {
+            if tripped_check.load(Ordering::Acquire) {
+                Err(Error::cancelled(CancelKind::StatementTimeout))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+    e.set_backup_hook(None);
+    assert!(
+        matches!(
+            err,
+            Error::QueryCancelled {
+                kind: CancelKind::StatementTimeout,
+                ..
+            }
+        ),
+        "expected StatementTimeout, got {err:?}"
+    );
+    assert!(!holds_manifest(&mid_dest));
+    let left = mid_dest.list().unwrap();
+    assert!(
+        left.iter().all(|n| n == rizzdb_log::LOCK_FILE),
+        "mid-export cancel left files: {left:?}"
+    );
+
+    // 3. Shutdown triggered right after seal cancels before exporting or writing manifest.
+    let seal_dest = SimVfs::new(44);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_hook = Arc::clone(&shutdown);
+    e.set_backup_hook(Some(Arc::new(move |_eng, point| {
+        if matches!(point, BackupPoint::Sealed) {
+            shutdown_hook.store(true, Ordering::Release);
+        }
+    })));
+    let shutdown_check = Arc::clone(&shutdown);
+    let err = e
+        .backup_with_cancel(shared(&seal_dest), BackupOptions::default(), &|| {
+            if shutdown_check.load(Ordering::Acquire) {
+                Err(Error::cancelled(CancelKind::Shutdown))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+    e.set_backup_hook(None);
+    assert!(
+        matches!(
+            err,
+            Error::QueryCancelled {
+                kind: CancelKind::Shutdown,
+                ..
+            }
+        ),
+        "expected Shutdown, got {err:?}"
+    );
+    assert!(!holds_manifest(&seal_dest));
+    let left = seal_dest.list().unwrap();
+    assert!(
+        left.iter().all(|n| n == rizzdb_log::LOCK_FILE),
+        "post-seal cancel left files: {left:?}"
+    );
+}
+
+#[test]
+fn backup_with_cancel_refuses_non_file_entry_via_list_other() {
+    struct WithOtherVfs {
+        inner: Arc<SimVfs>,
+    }
+    impl Vfs for WithOtherVfs {
+        fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+            self.inner.open(name)
+        }
+        fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn list_other(&self) -> rizzdb_core::Result<Vec<String>> {
+            Ok(vec!["subdir".to_owned()])
+        }
+        fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+            self.inner.remove(name)
+        }
+        fn sync_dir(&self) -> rizzdb_core::Result<()> {
+            self.inner.sync_dir()
+        }
+        fn lock(&self) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsLock>> {
+            self.inner.lock()
+        }
+        fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn export(
+            &self,
+            src: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            dest_name: &str,
+        ) -> rizzdb_core::Result<u64> {
+            self.inner.export(src, len, dest, dest_name)
+        }
+    }
+
+    let (_vfs, e, _t) = quiet(45, 30);
+    let dest_sim = SimVfs::new(46);
+    let wrapper = Arc::new(WithOtherVfs {
+        inner: Arc::new(dest_sim),
+    });
+    assert!(matches!(
+        e.backup_with_cancel(wrapper, BackupOptions::default(), &|| Ok(())),
+        Err(Error::DatabaseExists)
+    ));
+}

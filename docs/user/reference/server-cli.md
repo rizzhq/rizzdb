@@ -36,8 +36,8 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 | `--workers <n>` | *(`1..=4` by CPU quota)* | Background maintenance worker threads (`0..=64`; auto-sized from cgroup/host CPU limit when omitted). |
 | `--write-set-spill-bytes <n>` | *(default)* | Per-transaction write-buffer spill threshold in bytes. |
 | `--metrics-listen <addr>` | *(disabled)* | HTTP bind address for `/healthz`, `/readyz`, `/metrics`, and `/metrics.json`. |
-| `--allow-maintenance` | `false` | Permit SQL `CHECKPOINT`, `COMPACT`, and `VERIFY DATABASE` over the wire. |
-| `--backup-root <dir>` | *(disabled)* | Root directory confining SQL `BACKUP TO '<name>'` targets. |
+| `--allow-maintenance` | `false` | Permit SQL `CHECKPOINT`, `COMPACT`, `VERIFY DATABASE`, and `BACKUP TO` over the wire. |
+| `--backup-root <dir>` | *(disabled)* | Root directory confining SQL `BACKUP TO '<name>'` targets (also requires `--allow-maintenance`; symlink traversal is rejected). |
 | `--scrub-interval-secs <n>` | *(disabled)* | Enable periodic background checksum scrubbing. |
 | `--scrub-bytes-per-sec <n>` | *(default)* | I/O rate limit for background checksum scrubbing. |
 

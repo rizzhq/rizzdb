@@ -91,11 +91,13 @@ COMPACT TABLE products;      -- Trigger compaction for a table
 VERIFY DATABASE;             -- Online read-only checksum & cross-structure verification
 ```
 
-### Online backup & cold restore (`--backup-root <dir>`)
+### Online backup & cold restore (`--allow-maintenance` + `--backup-root <dir>`)
 
-`BACKUP TO '<subdir>'` writes a consistent point-in-time snapshot strictly inside `--backup-root`
-without blocking concurrent reads or writes. `scripts/rizzdb-backup.py` automates online backup,
-offline verification, upload to `gs://`, `s3://`, or `file://`, and cold restore onto a fresh node:
+`BACKUP TO '<subdir>'` requires both `--allow-maintenance` and `--backup-root`, and writes a
+consistent point-in-time snapshot strictly inside `--backup-root` (rejecting symlinks and
+non-empty targets) without blocking concurrent reads or writes. `scripts/rizzdb-backup.py`
+automates online backup, offline verification, upload to `gs://`, `s3://`, or `file://`, and cold
+restore onto a fresh node:
 
 ```bash
 # Backup, verify, and upload to GCS or S3

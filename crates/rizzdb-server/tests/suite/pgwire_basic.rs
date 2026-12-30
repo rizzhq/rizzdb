@@ -396,8 +396,9 @@ fn pgwire_sql_fts_search_and_bm25_ranking() {
 fn pgwire_backup_disabled_by_default_and_blocks_traversal_escape() {
     let data_dir = tempdir().unwrap();
     let outside_dir = tempdir().unwrap();
+    let backup_root = tempdir().unwrap();
 
-    // 1. Default config disables BACKUP TO over pgwire with SQLSTATE 0A000.
+    // 1. Default config (allow_maintenance: false, backup_root: None) fails with 42501.
     let db = Database::create_with(data_dir.path(), DatabaseConfig::embedded()).unwrap();
     let handle = Server::start(
         db,
@@ -410,19 +411,68 @@ fn pgwire_backup_disabled_by_default_and_blocks_traversal_escape() {
     let mut c = PgClient::connect(handle.local_addr(), false);
     let r = c.query(&format!("BACKUP TO '{}'", outside_dir.path().display()));
     assert_eq!(r.errors.len(), 1);
-    assert_eq!(r.errors[0].0, "0A000", "unexpected error: {:?}", r.errors);
+    assert_eq!(r.errors[0].0, "42501", "unexpected error: {:?}", r.errors);
     c.terminate();
     handle.shutdown().unwrap();
 
-    // 2. With backup_root configured, paths outside backup_root and `..` traversal are rejected,
-    //    while relative subdirectories inside backup_root succeed.
-    let backup_root = tempdir().unwrap();
+    // 2. backup_root set without allow_maintenance still fails with 42501.
     let db = Database::open(data_dir.path()).unwrap();
     let handle = Server::start(
         db,
         ServerConfig {
             listen_addr: "127.0.0.1:0".to_owned(),
             backup_root: Some(backup_root.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+    let r = c.query("BACKUP TO 'snap_denied'");
+    assert_eq!(r.errors.len(), 1);
+    assert_eq!(r.errors[0].0, "42501", "unexpected error: {:?}", r.errors);
+    assert!(!backup_root.path().join("snap_denied").exists());
+    c.terminate();
+    handle.shutdown().unwrap();
+
+    // 3. allow_maintenance set without backup_root fails with 0A000.
+    let db = Database::open(data_dir.path()).unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            allow_maintenance: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+    let r = c.query("BACKUP TO 'snap_no_root'");
+    assert_eq!(r.errors.len(), 1);
+    assert_eq!(r.errors[0].0, "0A000", "unexpected error: {:?}", r.errors);
+    c.terminate();
+    handle.shutdown().unwrap();
+
+    // 4. Both allow_maintenance and backup_root configured: blocks traversal, external abs,
+    //    sibling prefix, symlinks, and non-empty directories; allows valid targets inside root.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside_dir.path(), backup_root.path().join("sym_final"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside_dir.path(), backup_root.path().join("sym_mid")).unwrap();
+    }
+    let nonempty_file = backup_root.path().join("nonempty_file");
+    std::fs::create_dir_all(&nonempty_file).unwrap();
+    std::fs::write(nonempty_file.join("keep.txt"), b"keep").unwrap();
+    let nonempty_sub = backup_root.path().join("nonempty_sub");
+    std::fs::create_dir_all(nonempty_sub.join("sub")).unwrap();
+
+    let db = Database::open(data_dir.path()).unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            backup_root: Some(backup_root.path().to_path_buf()),
+            allow_maintenance: true,
             ..Default::default()
         },
     )
@@ -438,16 +488,72 @@ fn pgwire_backup_disabled_by_default_and_blocks_traversal_escape() {
     assert_eq!(r_abs.errors.len(), 1);
     assert_eq!(r_abs.errors[0].0, "22P02");
 
+    let r_sib = c.query(&format!(
+        "BACKUP TO '{}2/snap'",
+        backup_root.path().display()
+    ));
+    assert_eq!(r_sib.errors.len(), 1);
+    assert_eq!(r_sib.errors[0].0, "22P02");
+
+    #[cfg(unix)]
+    {
+        let r_sym = c.query("BACKUP TO 'sym_final'");
+        assert_eq!(r_sym.errors.len(), 1);
+        assert_eq!(r_sym.errors[0].0, "22P02");
+
+        let r_sym_mid = c.query("BACKUP TO 'sym_mid/sub/deep'");
+        assert_eq!(r_sym_mid.errors.len(), 1);
+        assert_eq!(r_sym_mid.errors[0].0, "22P02");
+        assert!(
+            std::fs::read_dir(outside_dir.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    for name in ["nonempty_file", "nonempty_sub"] {
+        let r_ne = c.query(&format!("BACKUP TO '{name}'"));
+        assert_eq!(r_ne.errors.len(), 1);
+        assert_eq!(r_ne.errors[0].0, "XX000", "{name}: {:?}", r_ne.errors);
+        assert!(
+            !backup_root
+                .path()
+                .join(name)
+                .join(rizzdb_log::LOCK_FILE)
+                .exists()
+        );
+    }
+    assert_eq!(
+        std::fs::read(nonempty_file.join("keep.txt")).unwrap(),
+        b"keep"
+    );
+
     let r_ok = c.query("BACKUP TO 'snap1'");
     assert!(r_ok.errors.is_empty(), "{:?}", r_ok.errors);
     assert_eq!(r_ok.rows.len(), 1);
 
+    let r_nested = c.query("BACKUP TO 'nested/snap2'");
+    assert!(r_nested.errors.is_empty(), "{:?}", r_nested.errors);
+    assert_eq!(r_nested.rows.len(), 1);
+
+    let abs_inside = backup_root.path().join("abs_snap");
+    let r_abs_ok = c.query(&format!("BACKUP TO '{}'", abs_inside.display()));
+    assert!(r_abs_ok.errors.is_empty(), "{:?}", r_abs_ok.errors);
+    assert_eq!(r_abs_ok.rows.len(), 1);
+
     c.terminate();
     handle.shutdown().unwrap();
 
-    let reopened = Database::open(backup_root.path().join("snap1")).unwrap();
-    assert_eq!(reopened.query("SELECT id FROM t").unwrap().len(), 1);
-    reopened.close().unwrap();
+    for snap in [
+        backup_root.path().join("snap1"),
+        backup_root.path().join("nested/snap2"),
+        abs_inside,
+    ] {
+        let reopened = Database::open(snap).unwrap();
+        assert_eq!(reopened.query("SELECT id FROM t").unwrap().len(), 1);
+        reopened.close().unwrap();
+    }
 }
 
 #[test]

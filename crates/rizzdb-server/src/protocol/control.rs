@@ -1,10 +1,11 @@
 //! Control-command parsing and execution (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`SET`/`SHOW`/`BACKUP`/`VERIFY`) (`ADR-0110`).
 
-use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use rizzdb_core::{DataType, Error, Result, Value};
-use rizzdb_log::{StdVfs, Vfs};
+#[cfg(unix)]
+use rizzdb_log::StdVfs;
 use rizzdb_query::{
     BeginOutcome, CommitOutcome, DiscardKind, GucAction, GucSqlCommand, ResultSet,
     check_maintenance_allowed, parse_guc_sql_command, peek_leading_sql_keyword,
@@ -473,62 +474,6 @@ fn parse_backup_dest(stmt: &str) -> Result<String> {
     }
 }
 
-/// Resolves and validates a `pgwire` `BACKUP TO '<dest>'` path against the configured
-/// `backup_root`, blocking `..` traversal and symlinks escaping `backup_root`.
-#[allow(clippy::disallowed_methods)] // filesystem canonicalization sits at server boundary (ADR-0011)
-fn resolve_backup_dest(backup_root: Option<&Path>, dest: &str) -> Result<PathBuf> {
-    let Some(root) = backup_root else {
-        return Err(Error::Unsupported {
-            message: "BACKUP over pgwire is disabled (configure ServerConfig::backup_root or --backup-root to enable)".to_owned(),
-        });
-    };
-    if dest.contains('\0') {
-        return Err(Error::InvalidValue {
-            message: "BACKUP destination contains NUL byte".to_owned(),
-        });
-    }
-    let raw = Path::new(dest);
-    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(Error::InvalidValue {
-            message: "BACKUP destination must not contain '..' components".to_owned(),
-        });
-    }
-    let canon_root = std::fs::canonicalize(root).map_err(|e| crate::io_err("backup_root", e))?;
-    let candidate = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        canon_root.join(raw)
-    };
-    // Canonicalize the deepest existing ancestor to ensure no symlink escapes `canon_root`.
-    let mut existing = candidate.as_path();
-    let mut suffix_parts = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return Err(Error::InvalidValue {
-                message: "BACKUP destination escapes configured backup_root".to_owned(),
-            });
-        };
-        suffix_parts.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            return Err(Error::InvalidValue {
-                message: "BACKUP destination escapes configured backup_root".to_owned(),
-            });
-        };
-        existing = parent;
-    }
-    let mut resolved =
-        std::fs::canonicalize(existing).map_err(|e| crate::io_err("backup_dest", e))?;
-    if !resolved.starts_with(&canon_root) {
-        return Err(Error::InvalidValue {
-            message: "BACKUP destination escapes configured backup_root".to_owned(),
-        });
-    }
-    for part in suffix_parts.into_iter().rev() {
-        resolved.push(part);
-    }
-    Ok(resolved)
-}
-
 pub(super) fn execute_control(
     state: &mut SessionState,
     runtime: &ServerRuntime,
@@ -536,6 +481,7 @@ pub(super) fn execute_control(
     result_formats: &[i16],
     in_multi_simple: bool,
     implicit_eligible: bool,
+    deadline: Option<Instant>,
 ) -> Result<PortalResult> {
     check_not_aborted(state, cmd.is_txn_end())?;
 
@@ -742,32 +688,70 @@ pub(super) fn execute_control(
             message: "COPY must be executed directly over the pgwire stream".to_owned(),
         }),
         ControlCommand::Backup(dest) => {
+            check_maintenance_allowed(state.allow_maintenance)?;
             if state.in_transaction() || in_multi_simple {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
                     message: "BACKUP cannot run inside a transaction block".to_owned(),
                 });
             }
-            let resolved = resolve_backup_dest(runtime.backup_root.as_deref(), dest)?;
-            let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(&resolved)?);
-            // Post-creation canonicalization check against TOCTOU symlink races.
-            #[allow(clippy::disallowed_methods)]
-            if let Some(root) = runtime.backup_root.as_deref() {
-                let canon_root =
-                    std::fs::canonicalize(root).map_err(|e| crate::io_err("backup_root", e))?;
-                let canon_dest = std::fs::canonicalize(&resolved)
-                    .map_err(|e| crate::io_err("backup_dest", e))?;
-                if !canon_dest.starts_with(&canon_root) {
-                    return Err(Error::InvalidValue {
-                        message: "BACKUP destination escapes configured backup_root".to_owned(),
+            let Some(root) = runtime.backup_root.as_deref() else {
+                return Err(Error::Unsupported {
+                    message: "BACKUP over pgwire is disabled (configure ServerConfig::backup_root or --backup-root to enable)".to_owned(),
+                });
+            };
+            let stmt = super::simple::session_statement(state, deadline);
+            let _active_query =
+                state
+                    .pressure
+                    .enter_query(state.pid, state.cancel_slot.clone(), stmt, 0);
+            let shutdown = Arc::clone(&state.shutdown);
+            let cancel_flag = Arc::clone(&state.cancel_flag);
+            let cancel_slot = state.cancel_slot.clone();
+            let check_cancel = move || -> Result<()> {
+                // Check shutdown first: fast shutdown sets `shutdown` and also triggers
+                // `CancelReason::UserRequest` on active cancel slots.
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Error::cancelled(rizzdb_core::CancelKind::Shutdown));
+                }
+                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(match cancel_slot.reason() {
+                        crate::CancelReason::MemoryPressure => Error::query_cancelled(
+                            rizzdb_core::CancelKind::MemoryPressure,
+                            crate::CancelReason::MemoryPressure.message(),
+                        ),
+                        crate::CancelReason::StatementTimeout => {
+                            Error::cancelled(rizzdb_core::CancelKind::StatementTimeout)
+                        }
+                        crate::CancelReason::None | crate::CancelReason::UserRequest => {
+                            Error::cancelled(rizzdb_core::CancelKind::UserRequest)
+                        }
                     });
                 }
-            }
-            let report = runtime.engine.backup_cancellable(
-                vfs,
-                BackupOptions::default(),
-                Some(state.cancel_flag.as_ref()),
-            )?;
+                if deadline.is_some_and(|dl| crate::clock::now() >= dl) {
+                    return Err(Error::cancelled(rizzdb_core::CancelKind::StatementTimeout));
+                }
+                Ok(())
+            };
+            check_cancel()?;
+            #[cfg(unix)]
+            let report = {
+                let (vfs, mut cleanup) = StdVfs::open_confined_backup_dir(root, dest)?;
+                let report = runtime.engine.backup_with_cancel(
+                    Arc::new(vfs),
+                    BackupOptions::default(),
+                    &check_cancel,
+                )?;
+                cleanup.disarm();
+                report
+            };
+            #[cfg(not(unix))]
+            let report: rizzdb_txn::BackupReport = {
+                let _ = (root, dest, check_cancel);
+                return Err(Error::Unsupported {
+                    message: "BACKUP over pgwire is supported only on Unix".to_owned(),
+                });
+            };
             let cols = vec![
                 ("backup_ts".to_owned(), DataType::Int64),
                 ("files".to_owned(), DataType::Int64),

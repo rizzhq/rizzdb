@@ -121,25 +121,42 @@ impl EngineInner {
         options: BackupOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<BackupReport> {
+        let check_cancel = || -> Result<()> {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(Error::query_cancelled(
+                    rizzdb_core::CancelKind::UserRequest,
+                    "backup cancelled",
+                ));
+            }
+            Ok(())
+        };
+        self.backup_with_cancel(dest, options, &check_cancel)
+    }
+
+    /// Like [`Self::backup`], but calls `check_cancel` cooperatively before locking `dest`,
+    /// around the WAL seal, between file exports, before syncing, and before writing the manifest,
+    /// cleaning up any partially written destination files on cancellation (`ADR-0110`).
+    pub fn backup_with_cancel(
+        &self,
+        dest: std::sync::Arc<dyn Vfs>,
+        options: BackupOptions,
+        check_cancel: &dyn Fn() -> Result<()>,
+    ) -> Result<BackupReport> {
         let _gate = self.close.enter()?;
+        check_cancel()?;
         let _lock = dest.lock()?;
         if self.poisoned() {
             return Err(Error::Poisoned);
         }
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-            return Err(Error::query_cancelled(
-                rizzdb_core::CancelKind::UserRequest,
-                "backup cancelled",
-            ));
-        }
-        if dest.list()?.iter().any(|n| n != LOCK_FILE) {
+        check_cancel()?;
+        if dest.list()?.iter().any(|n| n != LOCK_FILE) || !dest.list_other()?.is_empty() {
             return Err(Error::DatabaseExists);
         }
         let mut created = Vec::new();
         // No option remains. This destructuring fails to compile once a field is added to
         // `BackupOptions`, so a new option cannot go unread here.
         let BackupOptions {} = options;
-        let result = self.backup_into(&*dest, &mut created, cancel);
+        let result = self.backup_into(&*dest, &mut created, check_cancel);
         if result.is_err() {
             remove_created(&*dest, &created);
         }
@@ -152,17 +169,8 @@ impl EngineInner {
         &self,
         dest: &dyn Vfs,
         created: &mut Vec<String>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        check_cancel: &dyn Fn() -> Result<()>,
     ) -> Result<BackupReport> {
-        let check_cancel = || -> Result<()> {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                return Err(Error::query_cancelled(
-                    rizzdb_core::CancelKind::UserRequest,
-                    "backup cancelled",
-                ));
-            }
-            Ok(())
-        };
         #[cfg(feature = "testing")]
         let hook = self
             .hooks
@@ -189,6 +197,7 @@ impl EngineInner {
         let backup_ts = self.seal_for_backup()?;
         #[cfg(feature = "testing")]
         at(BackupPoint::Sealed);
+        check_cancel()?;
         let held = hold.manifest();
         // Committed `.blb` files created at or before `backup_ts` that were not yet registered in
         // `held.blobs` (WAL tail references them, ADR-0089).
@@ -264,6 +273,7 @@ impl EngineInner {
             report.copied_bytes += seg_len;
             report.wal_segments += 1;
         }
+        check_cancel()?;
         dest.sync_dir()?;
         // 5b. Pre-ack verification (read-only on `dest`, before writing the manifest): confirm
         // every referenced data/blob file exists at its exact manifest length and every exported
@@ -298,6 +308,7 @@ impl EngineInner {
         // only then does the cleanup need its synced removal before the data files go. A failed
         // `create` leaves at most an empty file, which no open takes for a manifest (torn); its
         // removal is best effort.
+        check_cancel()?;
         let mut file = dest.create(&name).inspect_err(|_| {
             let _ = dest.remove(&name);
         })?;

@@ -230,14 +230,19 @@ pub struct ServerConfig {
     pub session_memory_limit: Option<usize>,
     /// Optional root directory allowing online `BACKUP TO '<path>'` over `pgwire`.
     ///
-    /// Defaults to `None` (disabled over the wire). When set, backup targets must resolve inside
-    /// the canonicalized `backup_root` without parent-directory traversal or escaping symlinks.
+    /// Defaults to `None` (disabled over the wire). Executing `BACKUP TO` requires **both**
+    /// `allow_maintenance: true` (else SQLSTATE `42501`) and `backup_root: Some(...)` (else
+    /// SQLSTATE `0A000`). On Unix, backup targets are traversed component-wise via `openat`
+    /// (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) and `mkdirat` rooted at `backup_root`'s open
+    /// directory descriptor, rejecting traversal, escaping paths, and symlinks atomically.
     pub backup_root: Option<PathBuf>,
-    /// Whether SQL `CHECKPOINT` and `COMPACT [TABLE] <name>` are allowed over `pgwire` (ADR-0054).
+    /// Whether SQL `CHECKPOINT`, `COMPACT [TABLE] <name>`, `VERIFY DATABASE`, and `BACKUP TO`
+    /// are allowed over `pgwire` (`ADR-0054`, `ADR-0105`).
     ///
-    /// Defaults to `false` so unprivileged wire clients cannot trigger repeated flushes or
-    /// full-table compaction rewrites. When `false`, executing `CHECKPOINT` or `COMPACT` over
-    /// Simple or Extended Query fails with PostgreSQL SQLSTATE `42501` (`insufficient_privilege`).
+    /// Defaults to `false` so unprivileged wire clients cannot trigger repeated flushes,
+    /// full-table compaction rewrites, integrity scans, or online backups. When `false`,
+    /// executing these statements over Simple or Extended Query fails with PostgreSQL SQLSTATE
+    /// `42501` (`insufficient_privilege`). `BACKUP TO` additionally requires `backup_root`.
     pub allow_maintenance: bool,
     /// Maximum duration [`ServerHandle::shutdown`] waits for in-flight queries and transactions
     /// to complete during two-phase graceful drain before cancelling remaining sessions

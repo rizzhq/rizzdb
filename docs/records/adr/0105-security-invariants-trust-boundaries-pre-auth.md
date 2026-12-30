@@ -3,7 +3,7 @@ id: ADR-0105
 title: "Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety"
 status: accepted
 created: 2026-12-23
-issues: [IS-1xwh, IS-haea]
+issues: [IS-1xwh, IS-haea, IS-8rwr]
 ---
 
 # ADR-0105 — Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety
@@ -102,3 +102,24 @@ preserving `ADR-0011` simulation determinism and zero new dependencies:
    periodic cooperative cancellation polling in rehash and grouping loops.
 3. **Internal trusted ID maps:** Maps keyed strictly by internal identifiers (`TableId`,
    `ColumnId`, `RowId`, catalog metadata) retain zero-overhead unkeyed `FxMap`.
+
+### 2026-12-30, IS-8rwr
+
+Hardened `pgwire` `BACKUP TO` against authorization drift, filesystem TOCTOU symlink escapes, and
+unbounded execution:
+
+1. **Dual-gate authorization:** `BACKUP TO` over `pgwire` requires both `--allow-maintenance`
+   (`check_maintenance_allowed`, SQLSTATE `42501`) and `--backup-root` (SQLSTATE `0A000`).
+2. **Symlink-free Unix destination confinement:** Replaced `resolve_backup_dest` and post-creation
+   `canonicalize` in `control.rs` (removing it from `DISALLOWED_ALLOW_FILES`) with
+   `StdVfs::open_confined_backup_dir` inside `rizzdb-log`'s single `Vfs` seam (`ADR-0011`, zero
+   `unsafe`). Paths are traversed component-wise via `openat(..., O_DIRECTORY | O_NOFOLLOW |
+   O_CLOEXEC)` and `mkdirat` rooted at `backup_root`'s open directory descriptor; subsequent `Vfs`
+   calls operate on that descriptor directly, `HELD_LOCKS` is keyed by `(dev, ino)`, and non-empty
+   targets (including non-file entries via `list_other()`) fail with `DatabaseExists` without
+   creating extra directories or `LOCK`.
+3. **Cooperative cancellation and tracking:** `BACKUP TO` registers with
+   `state.pressure.enter_query(...)` and passes `shutdown`, `cancel_flag` (+ `cancel_slot.reason()`),
+   and `statement_timeout` through `EngineInner::backup_with_cancel`, checking cancellation before
+   locking `dest`, around the WAL seal, between exports, before syncing, and before manifest
+   creation while preserving manifest-barrier cleanup.

@@ -1041,6 +1041,7 @@ fn online_backup_command_and_metrics_http_endpoint() {
             listen_addr: "127.0.0.1:0".to_owned(),
             metrics_addr: Some("127.0.0.1:0".to_owned()),
             backup_root: Some(backup_dir.path().to_path_buf()),
+            allow_maintenance: true,
             ..Default::default()
         },
     )
@@ -1049,6 +1050,44 @@ fn online_backup_command_and_metrics_http_endpoint() {
     let mut c = ExtClient::connect_plain(handle.local_addr(), "app", None).expect("ok");
     c.simple_query("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL)");
     c.simple_query("INSERT INTO items VALUES (1, 'hammer'), (2, 'wrench')");
+
+    // Extended Query enforces the same confinement checks as Simple Query.
+    let outside_dir = tempfile::tempdir().expect("ok");
+    #[cfg(unix)]
+    let sym_path = backup_dir.path().join("ext_sym");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside_dir.path(), &sym_path).expect("ok");
+    let mut bad_cases = vec![
+        "BACKUP TO '../escape'".to_owned(),
+        format!("BACKUP TO '{}2/snap'", backup_dir.path().display()),
+        format!("BACKUP TO '{}'", outside_dir.path().display()),
+    ];
+    #[cfg(unix)]
+    bad_cases.push("BACKUP TO 'ext_sym/sub'".to_owned());
+    for bad in bad_cases {
+        c.send_parse("", &bad, &[]);
+        c.send_bind("", "", &[], &[], &[]);
+        c.send_execute("", 0);
+        c.send_sync();
+        let (ext_msgs, ext_status) = c.read_until_ready();
+        assert_eq!(ext_status, b'I');
+        let err = ext_msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .expect("expected 22P02 error over extended query");
+        assert!(err.starts_with("22P02:"), "case {bad}: got {err}");
+    }
+    #[cfg(unix)]
+    {
+        assert!(
+            std::fs::read_dir(outside_dir.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        std::fs::remove_file(&sym_path).expect("ok");
+    }
 
     let backup_sql = format!("BACKUP TO '{}'", backup_dir.path().display());
     let (msgs, status) = c.simple_query(&backup_sql);

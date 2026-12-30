@@ -228,7 +228,8 @@ pub(super) struct SessionState {
     pub(super) max_statement_timeout: Option<Duration>,
     /// Per-frame socket read timeout used by COPY-IN streaming.
     pub(super) frame_timeout: Duration,
-    /// Whether SQL `CHECKPOINT` / `COMPACT` / `VERIFY` are permitted over this wire session (ADR-0054).
+    /// Whether SQL `CHECKPOINT` / `COMPACT` / `VERIFY` / `BACKUP` are permitted over this wire
+    /// session (`ADR-0054`, `ADR-0105`).
     pub(super) allow_maintenance: bool,
     /// Cloned non-blocking TCP handle for peer-disconnect detection during long queries.
     pub(super) disconnect_tcp: Option<Arc<TcpStream>>,

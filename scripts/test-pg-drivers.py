@@ -631,6 +631,7 @@ def main() -> int:
                     "--require-tls",
                     "--backup-root",
                     str(backup_dir),
+                    "--allow-maintenance",
                     "--metrics-listen",
                     f"127.0.0.1:{metrics_port}",
                     "--idle-in-txn-timeout-secs",

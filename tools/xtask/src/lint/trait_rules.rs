@@ -376,10 +376,6 @@ pub(super) const DISALLOWED_ALLOW_FILES: &[(&str, &str)] = &[
         "server background memory-pressure watchdog thread boundary",
     ),
     (
-        "crates/rizzdb-server/src/protocol/control.rs",
-        "server backup-root canonicalization boundary",
-    ),
-    (
         "crates/rizzdb-server/src/protocol/portal_stream.rs",
         "server portal worker thread boundary",
     ),

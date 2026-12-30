@@ -175,8 +175,8 @@ fn execute_simple_statement(
             let stmt_deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
             return run_copy_from_stdin(stream, state, &spec, stmt_deadline);
         }
-        let res = execute_control(state, runtime, &cmd, &[], is_multi, is_multi)?;
         let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
+        let res = execute_control(state, runtime, &cmd, &[], is_multi, is_multi, deadline)?;
         return emit_portal_result_all(
             stream,
             &mut state.row_scratch,

@@ -45,11 +45,12 @@ pub enum GucSqlCommand {
 }
 
 /// Uniform `allow_maintenance` gate returning [`Error::PermissionDenied`] (SQLSTATE `42501`) for
-/// `CHECKPOINT`, `COMPACT`, and `VERIFY` when maintenance statements are disabled (`ADR-0054`).
+/// `CHECKPOINT`, `COMPACT`, `VERIFY`, and `BACKUP` when maintenance statements are disabled
+/// (`ADR-0054`, `ADR-0105`).
 pub fn check_maintenance_allowed(allow_maintenance: bool) -> Result<()> {
     if !allow_maintenance {
         return Err(Error::PermissionDenied {
-            message: "maintenance statements (CHECKPOINT, COMPACT, VERIFY) over pgwire are disabled (configure ServerConfig::allow_maintenance or --allow-maintenance to enable)".to_owned(),
+            message: "maintenance statements (CHECKPOINT, COMPACT, VERIFY, BACKUP) over pgwire are disabled (configure ServerConfig::allow_maintenance or --allow-maintenance to enable)".to_owned(),
         });
     }
     Ok(())

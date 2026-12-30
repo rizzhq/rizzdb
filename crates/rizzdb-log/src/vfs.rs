@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 
 mod batch;
+#[cfg(unix)]
+mod confined;
 #[cfg(target_os = "linux")]
 mod io_uring;
 
@@ -13,6 +15,10 @@ pub use batch::{
     IoBatchComplete, IoBatchSummary, IoReadSlot, MAX_SLAB_BATCH_WAVE, execute_sequential_batch,
     read_batch_into_slabs,
 };
+#[cfg(unix)]
+pub use confined::ConfinedDirCleanup;
+#[cfg(unix)]
+use confined::validate_flat_name;
 #[cfg(target_os = "linux")]
 pub use io_uring::io_uring_available;
 
@@ -55,7 +61,9 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 #[cfg(unix)]
-use std::os::unix::fs::FileExt;
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, MetadataExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -370,18 +378,21 @@ pub(crate) fn io_error(op: &'static str, file: &str, e: impl std::fmt::Display) 
 #[derive(Clone, Debug)]
 pub struct StdVfs {
     dir: PathBuf,
+    dir_fd: Option<Arc<OwnedFd>>,
 }
 
-/// The canonical paths of the lock files this process holds through [`StdVfs::lock`] (ADR-0038,
-/// finding L5): checked before `flock`, so a second lock in the same process is refused even
+/// The `(dev, ino)` pairs of the lock files this process holds through [`StdVfs::lock`]
+/// (ADR-0038): checked before `flock`, so a second lock in the same process is refused even
 /// where `flock` is emulated by POSIX locks that do not exclude within one process (Linux NFS).
+/// Keying by inode avoids pathname canonicalization TOCTOU and matches pathname and descriptor
+/// handles on the same directory.
 #[cfg(unix)]
-static HELD_LOCKS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+static HELD_LOCKS: std::sync::Mutex<std::collections::BTreeSet<(u64, u64)>> =
     // lock: leaf (process-wide HELD_LOCKS table)
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 #[cfg(unix)]
-fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<(u64, u64)>> {
     HELD_LOCKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -515,7 +526,7 @@ fn create_dir_durable_probed(
 /// [`StdVfs::lock`]'s guard: the locked file and its entry in [`HELD_LOCKS`].
 #[cfg(unix)]
 struct StdLock {
-    path: PathBuf,
+    key: (u64, u64),
     file: Option<File>,
 }
 
@@ -527,7 +538,7 @@ impl Drop for StdLock {
     fn drop(&mut self) {
         // Closing the file releases the `flock`; then the process-wide entry goes.
         drop(self.file.take());
-        held_locks().remove(&self.path);
+        held_locks().remove(&self.key);
     }
 }
 
@@ -550,7 +561,7 @@ impl StdVfs {
     pub fn new(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         create_dir_durable(&dir, &|parent| File::open(parent)?.sync_all())?;
-        Ok(Self { dir })
+        Ok(Self { dir, dir_fd: None })
     }
 
     /// Opens an existing directory strictly for read-only inspection without creating directories,
@@ -570,7 +581,7 @@ impl StdVfs {
                 "path is not a directory",
             ));
         }
-        Ok(Self { dir })
+        Ok(Self { dir, dir_fd: None })
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -581,12 +592,31 @@ impl StdVfs {
 #[cfg(unix)]
 impl Vfs for StdVfs {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create_new(true)
-            .open(self.path(name))
-            .map_err(|e| io_error("create", name, e))?;
+        let file = match &self.dir_fd {
+            Some(dfd) => {
+                use rustix::fs::{Mode, OFlags};
+                validate_flat_name(name)?;
+                let fd = rustix::fs::openat(
+                    &**dfd,
+                    name,
+                    OFlags::RDWR
+                        | OFlags::APPEND
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )
+                .map_err(|e| io_error("create", name, e))?;
+                File::from(fd)
+            }
+            None => OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create_new(true)
+                .open(self.path(name))
+                .map_err(|e| io_error("create", name, e))?,
+        };
         Ok(Box::new(StdFile {
             name: name.to_owned(),
             file: Arc::new(file),
@@ -596,11 +626,25 @@ impl Vfs for StdVfs {
     }
 
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(self.path(name))
-            .map_err(|e| io_error("open", name, e))?;
+        let file = match &self.dir_fd {
+            Some(dfd) => {
+                use rustix::fs::{Mode, OFlags};
+                validate_flat_name(name)?;
+                let fd = rustix::fs::openat(
+                    &**dfd,
+                    name,
+                    OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| io_error("open", name, e))?;
+                File::from(fd)
+            }
+            None => OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(self.path(name))
+                .map_err(|e| io_error("open", name, e))?,
+        };
         Ok(Box::new(StdFile {
             name: name.to_owned(),
             file: Arc::new(file),
@@ -610,12 +654,30 @@ impl Vfs for StdVfs {
     }
 
     fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(self.path(name))
-            .map_err(|e| io_error("create", name, e))?;
+        let file = match &self.dir_fd {
+            Some(dfd) => {
+                use rustix::fs::{Mode, OFlags};
+                validate_flat_name(name)?;
+                let fd = rustix::fs::openat(
+                    &**dfd,
+                    name,
+                    OFlags::RDWR
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )
+                .map_err(|e| io_error("create", name, e))?;
+                File::from(fd)
+            }
+            None => OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(self.path(name))
+                .map_err(|e| io_error("create", name, e))?,
+        };
         // Zeros written, so the blocks are allocated (a sparse `set_len` would allocate them,
         // and change metadata, at the first sync of each).
         let chunk = vec![0u8; 1 << 20];
@@ -624,7 +686,14 @@ impl Vfs for StdVfs {
             let n = usize::try_from((len - written).min(chunk.len() as u64)).unwrap_or(0);
             if let Err(e) = file.write_all_at(&chunk[..n], written) {
                 drop(file);
-                let _ = fs::remove_file(self.path(name));
+                match &self.dir_fd {
+                    Some(dfd) => {
+                        let _ = rustix::fs::unlinkat(&**dfd, name, rustix::fs::AtFlags::empty());
+                    }
+                    None => {
+                        let _ = fs::remove_file(self.path(name));
+                    }
+                }
                 return Err(io_error("preallocate", name, e));
             }
             written += n as u64;
@@ -638,7 +707,21 @@ impl Vfs for StdVfs {
     }
 
     fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
-        let file = File::open(self.path(name)).map_err(|e| io_error("open_read", name, e))?;
+        let file = match &self.dir_fd {
+            Some(dfd) => {
+                use rustix::fs::{Mode, OFlags};
+                validate_flat_name(name)?;
+                let fd = rustix::fs::openat(
+                    &**dfd,
+                    name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| io_error("open_read", name, e))?;
+                File::from(fd)
+            }
+            None => File::open(self.path(name)).map_err(|e| io_error("open_read", name, e))?,
+        };
         Ok(Box::new(StdFile {
             name: name.to_owned(),
             file: Arc::new(file),
@@ -648,6 +731,9 @@ impl Vfs for StdVfs {
     }
 
     fn list(&self) -> Result<Vec<String>> {
+        if let Some(dfd) = &self.dir_fd {
+            return self.list_dir_fd(dfd, true);
+        }
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.dir).map_err(|e| io_error("list", "", e))? {
             let entry = entry.map_err(|e| io_error("list", "", e))?;
@@ -664,6 +750,9 @@ impl Vfs for StdVfs {
     }
 
     fn list_other(&self) -> Result<Vec<String>> {
+        if let Some(dfd) = &self.dir_fd {
+            return self.list_dir_fd(dfd, false);
+        }
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.dir).map_err(|e| io_error("list", "", e))? {
             let entry = entry.map_err(|e| io_error("list", "", e))?;
@@ -680,14 +769,28 @@ impl Vfs for StdVfs {
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
+        if let Some(dfd) = &self.dir_fd {
+            validate_flat_name(from)?;
+            validate_flat_name(to)?;
+            return rustix::fs::renameat(&**dfd, from, &**dfd, to)
+                .map_err(|e| io_error("rename", from, e));
+        }
         fs::rename(self.path(from), self.path(to)).map_err(|e| io_error("rename", from, e))
     }
 
     fn remove(&self, name: &str) -> Result<()> {
+        if let Some(dfd) = &self.dir_fd {
+            validate_flat_name(name)?;
+            return rustix::fs::unlinkat(&**dfd, name, rustix::fs::AtFlags::empty())
+                .map_err(|e| io_error("remove", name, e));
+        }
         fs::remove_file(self.path(name)).map_err(|e| io_error("remove", name, e))
     }
 
     fn sync_dir(&self) -> Result<()> {
+        if let Some(dfd) = &self.dir_fd {
+            return rustix::fs::fsync(&**dfd).map_err(|e| io_error("sync_dir", "", e));
+        }
         File::open(&self.dir)
             .and_then(|d| d.sync_all())
             .map_err(|e| io_error("sync_dir", "", e))
@@ -701,25 +804,46 @@ impl Vfs for StdVfs {
         true
     }
 
-    /// `flock(LOCK_EX | LOCK_NB)` on `LOCK` (`File::try_lock`), after the process-wide set.
+    /// `flock(LOCK_EX | LOCK_NB)` on `LOCK` (`File::try_lock`), after the process-wide `(dev, ino)`
+    /// set.
     fn lock(&self) -> Result<Box<dyn VfsLock>> {
         let locked = |why: &str| Error::DatabaseLocked {
             message: format!("{}: {why}", self.dir.display()),
         };
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path(LOCK_FILE))
+        let file = match &self.dir_fd {
+            Some(dfd) => {
+                use rustix::fs::{Mode, OFlags};
+                let fd = rustix::fs::openat(
+                    &**dfd,
+                    LOCK_FILE,
+                    OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )
+                .map_err(|e| io_error("lock", LOCK_FILE, e))?;
+                File::from(fd)
+            }
+            None => OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(self.path(LOCK_FILE))
+                .map_err(|e| io_error("lock", LOCK_FILE, e))?,
+        };
+        let meta = file
+            .metadata()
             .map_err(|e| io_error("lock", LOCK_FILE, e))?;
-        let path =
-            fs::canonicalize(self.path(LOCK_FILE)).map_err(|e| io_error("lock", LOCK_FILE, e))?;
-        if !held_locks().insert(path.clone()) {
+        if !meta.file_type().is_file() {
+            return Err(Error::InvalidValue {
+                message: "database LOCK entry is not a regular file".to_owned(),
+            });
+        }
+        let key = (meta.dev(), meta.ino());
+        if !held_locks().insert(key) {
             return Err(locked("held by this process"));
         }
         // From here on the guard removes the entry, whatever happens.
-        let mut guard = StdLock { path, file: None };
+        let mut guard = StdLock { key, file: None };
         match file.try_lock() {
             Ok(()) => {
                 guard.file = Some(file);
@@ -731,6 +855,14 @@ impl Vfs for StdVfs {
     }
 
     fn exists(&self, name: &str) -> Result<bool> {
+        if let Some(dfd) = &self.dir_fd {
+            validate_flat_name(name)?;
+            return match rustix::fs::statat(&**dfd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(true),
+                Err(rustix::io::Errno::NOENT) => Ok(false),
+                Err(e) => Err(io_error("exists", name, e)),
+            };
+        }
         self.path(name)
             .try_exists()
             .map_err(|e| io_error("exists", name, e))

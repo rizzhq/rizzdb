@@ -1009,3 +1009,222 @@ fn http_ops_drains_multiline_headers_cleanly() {
 
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn pgwire_backup_statement_timeout_cancel_and_shutdown() {
+    use rizzdb_txn::BackupPoint;
+    use std::sync::mpsc;
+
+    fn extract_sqlstate_and_msg(body: &[u8]) -> (String, String) {
+        let mut code = String::new();
+        let mut msg = String::new();
+        let mut i = 0;
+        while i < body.len() && body[i] != 0 {
+            let field = body[i];
+            i += 1;
+            let end = body[i..].iter().position(|&b| b == 0).unwrap_or(0);
+            let val = String::from_utf8_lossy(&body[i..i + end]).into_owned();
+            i += end + 1;
+            if field == b'C' {
+                code = val;
+            } else if field == b'M' {
+                msg = val;
+            }
+        }
+        (code, msg)
+    }
+
+    fn read_error_details(stream: &mut TcpStream) -> Vec<(String, String)> {
+        let mut errs = Vec::new();
+        while let Some((tag, body)) = read_frame(stream) {
+            match tag {
+                b'E' => errs.push(extract_sqlstate_and_msg(&body)),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        errs
+    }
+
+    fn assert_no_manifest_or_data_files(dir: &std::path::Path) {
+        if !dir.exists() {
+            return;
+        }
+        let entries: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().all(|n| n == rizzdb_log::LOCK_FILE),
+            "expected at most LOCK in {}, found {entries:?}",
+            dir.display()
+        );
+    }
+
+    let data_dir = tempdir().unwrap();
+    let backup_root = tempdir().unwrap();
+    let db = Database::create_with(data_dir.path(), DatabaseConfig::embedded()).unwrap();
+    db.execute("CREATE TABLE bk_t (id INT PRIMARY KEY, v TEXT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO bk_t VALUES (1, 'alpha'), (2, 'beta')")
+        .unwrap();
+    let engine = db.engine_arc();
+    engine.checkpoint_flushing().unwrap();
+
+    // 1. statement_timeout cancels BACKUP TO with 57014 and cleans up partial files.
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            backup_root: Some(backup_root.path().to_path_buf()),
+            allow_maintenance: true,
+            statement_timeout: Some(Duration::from_millis(80)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let slept = Arc::new(AtomicBool::new(false));
+    let slept_hook = Arc::clone(&slept);
+    engine.set_backup_hook(Some(Arc::new(move |_eng, point| {
+        if matches!(point, BackupPoint::Export(_))
+            && !slept_hook.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            thread::sleep(Duration::from_millis(250));
+        }
+    })));
+    let (mut c, _, _) = connect_pg(addr);
+    send_simple_query(&mut c, "BACKUP TO 'timeout_snap'");
+    let errs = read_error_details(&mut c);
+    engine.set_backup_hook(None);
+    drop(engine);
+    assert_eq!(errs.len(), 1, "expected timeout error, got {errs:?}");
+    assert_eq!(errs[0].0, "57014", "got {errs:?}");
+    assert_no_manifest_or_data_files(&backup_root.path().join("timeout_snap"));
+    c.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
+    drop(c);
+    handle.shutdown().unwrap();
+
+    // 2. CancelRequest cancels BACKUP TO with 57014 and cleans up partial files.
+    let db = Database::open(data_dir.path()).unwrap();
+    let engine = db.engine_arc();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            backup_root: Some(backup_root.path().to_path_buf()),
+            allow_maintenance: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    engine.set_backup_hook(Some(Arc::new(move |_eng, point| {
+        if matches!(point, BackupPoint::Export(_))
+            && let Some(tx) = entered_tx.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    })));
+
+    let (mut c, pid, secret) = connect_pg(addr);
+    let q = thread::spawn(move || {
+        send_simple_query(&mut c, "BACKUP TO 'cancel_snap'");
+        let errs = read_error_details(&mut c);
+        (c, errs)
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    {
+        let mut cancel = TcpStream::connect(addr).unwrap();
+        let mut pkt = Vec::with_capacity(16);
+        pkt.extend_from_slice(&16_i32.to_be_bytes());
+        pkt.extend_from_slice(&80_877_102_i32.to_be_bytes());
+        pkt.extend_from_slice(&pid.to_be_bytes());
+        pkt.extend_from_slice(&secret.to_be_bytes());
+        cancel.write_all(&pkt).unwrap();
+        cancel.flush().unwrap();
+        let _ = cancel.read(&mut [0u8; 1]);
+    }
+    let _ = release_tx.send(());
+    let (mut c, errs) = q.join().unwrap();
+    engine.set_backup_hook(None);
+    drop(engine);
+    assert_eq!(errs.len(), 1, "expected cancel error, got {errs:?}");
+    assert_eq!(errs[0].0, "57014", "got {errs:?}");
+    assert_no_manifest_or_data_files(&backup_root.path().join("cancel_snap"));
+    c.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
+    drop(c);
+    handle.shutdown().unwrap();
+
+    // 3. Fast shutdown (SIGTERM escalation) aborts BACKUP TO and cleans up partial files.
+    let db = Database::open(data_dir.path()).unwrap();
+    let engine = db.engine_arc();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            backup_root: Some(backup_root.path().to_path_buf()),
+            allow_maintenance: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    engine.set_backup_hook(Some(Arc::new(move |_eng, point| {
+        if matches!(point, BackupPoint::Export(_))
+            && let Some(tx) = entered_tx.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }
+    })));
+
+    let (mut c, _, _) = connect_pg(addr);
+    let q = thread::spawn(move || {
+        send_simple_query(&mut c, "BACKUP TO 'shutdown_snap'");
+        read_error_details(&mut c)
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle
+        .shutdown_controller()
+        .unwrap()
+        .escalate_fast_shutdown();
+    let _ = release_tx.send(());
+    let errs = q.join().unwrap();
+    handle.shutdown_fast().unwrap();
+    engine.set_backup_hook(None);
+    drop(engine);
+    // ClientStream::check_write_abort drops the socket once `shutdown` is true, so the client
+    // observes either an immediate disconnect or the single 57014 shutdown error frame.
+    if !errs.is_empty() {
+        assert_eq!(
+            errs.len(),
+            1,
+            "expected single shutdown error, got {errs:?}"
+        );
+        assert_eq!(errs[0].0, "57014", "got {errs:?}");
+        assert!(
+            errs[0].1.contains("server shutdown"),
+            "expected shutdown cancel message, got {errs:?}"
+        );
+    }
+    assert_no_manifest_or_data_files(&backup_root.path().join("shutdown_snap"));
+}

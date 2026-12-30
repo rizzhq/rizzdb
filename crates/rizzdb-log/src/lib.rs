@@ -48,7 +48,7 @@ pub use validation_error::ReplayValidationError;
 #[cfg(target_os = "linux")]
 pub use vfs::IoUringFileRef;
 #[cfg(unix)]
-pub use vfs::StdVfs;
+pub use vfs::{ConfinedDirCleanup, StdVfs};
 pub use vfs::{
     IoBatchComplete, IoBatchSummary, IoReadSlot, LOCK_FILE, MAX_SLAB_BATCH_WAVE,
     ReadOnlyOverlayVfs, SyncHandle, Vfs, VfsFile, VfsLock, VfsReadFile, copy_export,

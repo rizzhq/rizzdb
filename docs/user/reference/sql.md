@@ -110,4 +110,4 @@ For wire protocol compatibility and differences from PostgreSQL, see
 | Ordered index | `CREATE [UNIQUE] INDEX ... USING ORDERED (col ASC\|DESC, ...)` | Range/prefix lookups and `ORDER BY ... LIMIT` Top-N |
 | Bitmap / facet index | `CREATE INDEX ... USING BITMAP (col, num BANDS (...))` or `USING BITMAP (json_col)` | Disjunctive faceted filters over scalar columns, numeric bands, or dynamic JSON paths |
 | Full-text search | `CREATE INDEX ... USING FULLTEXT (col1, col2, ...)`, `fts_match('...')`, `MATCH (...) AGAINST ('...')`, `bm25()` | Disk-backed BM25 ranking, exact phrases, typo fallback |
-| Maintenance & backup | `CHECKPOINT`, `COMPACT [TABLE] name`, `VERIFY DATABASE`, `BACKUP TO 'name'` | Explicit flush, compaction, online verification, and snapshot backup (gated on server by `--allow-maintenance` / `--backup-root`) |
+| Maintenance & backup | `CHECKPOINT`, `COMPACT [TABLE] name`, `VERIFY DATABASE`, `BACKUP TO 'name'` | Explicit flush, compaction, online verification (`--allow-maintenance`), and snapshot backup (requires both `--allow-maintenance` and `--backup-root`) |
