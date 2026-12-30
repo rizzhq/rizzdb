@@ -12,19 +12,35 @@ use crate::coercion::bind_and_coerce_select;
 use crate::ir::{BindMode, BoundFrom, BoundSelect, ExprType, TypedExpr};
 
 /// A bound `DELETE`: the rows it removes are the rows of [`Self::target`], a `SELECT` of every
-/// live column of the table through the statement's `WHERE`.
+/// live column of the table through the statement's `WHERE` (or, for `DELETE ... USING` / `WITH`,
+/// a joined query whose output carries `USING` columns, target live columns at `target_slot_base..`,
+/// and a trailing `Int64` target `RowId`).
 #[derive(Clone, Debug)]
 pub struct BoundDelete {
     /// The table.
     pub table: rizzdb_core::TableId,
     /// Its definition in the catalog the statement was bound against.
     pub def: alloc::sync::Arc<rizzdb_core::TableDef>,
-    /// `SELECT * FROM table WHERE ...`, coerced like a query.
+    /// Target selection query, coerced like a query.
     pub target: BoundSelect,
-    /// The `RETURNING` list over each removed row.
+    /// `Some(base)` for joined `DELETE ... USING` / `WITH`: `target`'s output carries `USING`
+    /// columns at `0..base`, target live columns at `base..base + live_count`, and the target's
+    /// physical `RowId` (`sequence as i64`) at the final output column.
+    pub target_slot_base: Option<usize>,
+    /// The `RETURNING` list over each removed row (and `USING` columns when joined).
     pub returning: Option<crate::row_bind::BoundReturning>,
     /// The type of each parameter `$1..=$n`.
     pub params: Vec<DataType>,
+}
+
+/// A multi-column `UPDATE` sub-SELECT assignment: `SET (c1, c2, ...) = (SELECT x1, x2, ...)`.
+#[derive(Clone, Debug)]
+pub struct BoundMultiAssign {
+    /// Target columns in statement order.
+    pub columns: Vec<rizzdb_core::ColumnId>,
+    /// Bound sub-SELECT producing one tuple per target row (`depth == 1` outer references index
+    /// target live columns on single-table `UPDATE`, or the joined row on `UPDATE ... FROM`).
+    pub query: Box<BoundSelect>,
 }
 
 /// A bound `UPDATE`: the rows it changes are the rows of [`Self::target`], as for
@@ -35,13 +51,19 @@ pub struct BoundUpdate {
     pub table: rizzdb_core::TableId,
     /// Its definition in the catalog the statement was bound against.
     pub def: alloc::sync::Arc<rizzdb_core::TableDef>,
-    /// `SELECT * FROM table WHERE ...`, coerced like a query.
+    /// Target selection query, coerced like a query.
     pub target: BoundSelect,
-    /// Each assigned column and its new value, in statement order.
+    /// `Some(base)` for joined `UPDATE ... FROM` / `WITH`: `target`'s output carries `FROM`
+    /// columns at `0..base`, target live columns at `base..base + live_count`, and the target's
+    /// physical `RowId` (`sequence as i64`) at the final output column.
+    pub target_slot_base: Option<usize>,
+    /// Each single-column assigned column and its new value, in statement order.
     pub assignments: Vec<(rizzdb_core::ColumnId, BoundAssign)>,
+    /// Multi-column sub-SELECT assignments (`SET (c1, c2) = (SELECT ...)`).
+    pub multi_assignments: Vec<BoundMultiAssign>,
     /// The table's `CHECK` constraints (name, expression over the new row).
     pub checks: Vec<(Option<String>, crate::row_bind::BoundRowExpr)>,
-    /// The `RETURNING` list over each new row.
+    /// The `RETURNING` list over each new row (and `FROM` columns when joined).
     pub returning: Option<crate::row_bind::BoundReturning>,
     /// The type of each parameter `$1..=$n`.
     pub params: Vec<DataType>,
@@ -110,28 +132,59 @@ pub enum BoundAssign {
     Literal(Value),
     /// An expression over the old row (a constant in `VALUES`).
     Expr(crate::row_bind::BoundRowExpr),
+    /// An expression over a joined `UPDATE ... FROM` row, where depth-0 `SlotId(i)` reads
+    /// `inputs[i]` from the joined row.
+    JoinedExpr {
+        /// Bound expression.
+        expr: TypedExpr,
+        /// Joined-row slot indices for depth-0 slots `0..inputs.len()`.
+        inputs: Vec<usize>,
+    },
 }
 
-/// `SELECT * FROM table [WHERE filter]`: the rows a `DELETE` or `UPDATE` of `table` targets.
+/// Builds the target `SELECT` statement for `DELETE` or `UPDATE`.
+///
+/// When `extra_from` (`FROM`/`USING`) is present, places `extra_from` first and appends
+/// `CROSS JOIN target_table` at the end so `FROM`/`USING` `ON` clauses cannot reference the target
+/// table, `NATURAL JOIN` in `FROM`/`USING` never matches target columns, and `RIGHT`/`FULL` joins
+/// in `FROM`/`USING` never NULL-supply the target table (matching PostgreSQL `analyze.c`).
 fn target_select(
+    ctes: &[crate::parser::CteDef],
+    recursive: bool,
     table: &str,
+    alias: Option<&str>,
+    extra_from: Option<&(crate::parser::TableRef, Vec<crate::parser::JoinClause>)>,
     filter: Option<&crate::parser::SqlExpr>,
 ) -> crate::parser::SelectStmt {
+    let target_ref = crate::parser::TableRef {
+        name: table.to_owned(),
+        alias: alias.map(str::to_owned),
+        subquery: None,
+        table_func: None,
+        with_ordinality: false,
+        column_aliases: Vec::new(),
+        name_span: None,
+    };
+    let (from, joins) = match extra_from {
+        Some((first, extra_joins)) => {
+            let mut all_joins = extra_joins.clone();
+            all_joins.push(crate::parser::JoinClause {
+                kind: crate::JoinKind::Inner,
+                natural: false,
+                table: target_ref,
+                on: None,
+            });
+            (Some(first.clone()), all_joins)
+        }
+        None => (Some(target_ref), Vec::new()),
+    };
     crate::parser::SelectStmt {
-        ctes: Vec::new(),
-        recursive: false,
+        ctes: ctes.to_vec(),
+        recursive,
         distinct: false,
         items: vec![crate::parser::SelectItem::Wildcard(None)],
-        from: Some(crate::parser::TableRef {
-            name: table.to_owned(),
-            alias: None,
-            subquery: None,
-            table_func: None,
-            with_ordinality: false,
-            column_aliases: Vec::new(),
-            name_span: None,
-        }),
-        joins: Vec::new(),
+        from,
+        joins,
         filter: filter.cloned(),
         group_by: Vec::new(),
         having: None,
@@ -146,17 +199,6 @@ fn target_select(
     }
 }
 
-/// What a `DELETE` or `UPDATE` binds: its target `SELECT`, its table, the clauses `extra`
-/// binds over the table's row, and its parameter types; `None` when the target is not a base
-/// table. Binds twice when the statement has parameters, as [`bind`] does.
-type Target<X> = (
-    BoundSelect,
-    rizzdb_core::TableId,
-    alloc::sync::Arc<rizzdb_core::TableDef>,
-    X,
-    Vec<DataType>,
-);
-
 fn resolve_writable_table_id(
     catalog: &impl CatalogLookup,
     table: &str,
@@ -170,88 +212,187 @@ fn resolve_writable_table_id(
     }
 }
 
-fn bind_target<X>(
+/// Attaches `emit_row_id = true` to the target table relation in `target` and rebuilds its
+/// projections/output schema to expose all joined input columns (`0..joined_width`) followed by
+/// the target's physical `RowId` (`sequence as i64`) at `joined_width`.
+fn attach_target_row_id(target: &mut BoundSelect, has_extra_from: bool) -> Result<()> {
+    let joined_width = target.input_scope.entries.len();
+    let target_from = if has_extra_from {
+        target.joins.last_mut().map(|j| &mut j.right)
+    } else {
+        target.from.as_mut()
+    };
+    let Some(BoundFrom::Table { emit_row_id, .. }) = target_from else {
+        return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
+            message: "DML target must be a base table".to_owned(),
+        });
+    };
+    *emit_row_id = true;
+    target.rebuild_input_scope_from_relations();
+    debug_assert_eq!(target.input_scope.entries.len(), joined_width + 1);
+    let scope_id = target.input_scope.scope_id;
+    let mut projections = Vec::with_capacity(joined_width + 1);
+    let mut output_schema = Vec::with_capacity(joined_width + 1);
+    for (idx, entry) in target.input_scope.entries.iter().enumerate() {
+        let dt = entry.binding.data_type;
+        let name = entry.name.clone();
+        projections.push(crate::ir::BoundProjection {
+            name: name.clone(),
+            expr: TypedExpr::Column(crate::ir::ColumnBinding {
+                scope: scope_id,
+                slot: crate::ir::SlotId(idx),
+                depth: 0,
+                data_type: dt,
+            }),
+            data_type: dt,
+        });
+        output_schema.push((name, dt));
+    }
+    target.projections = projections;
+    target.output_schema = output_schema;
+    target.wildcard = false;
+    Ok(())
+}
+
+/// Prepends any non-shadowed outer `WITH` CTEs onto `sub` so standalone subquery planning inside
+/// `SET` / `RETURNING` can resolve top-level `WITH` CTEs even after `target` finishes running.
+fn attach_outer_ctes_to_select(sub: &mut BoundSelect, outer_ctes: &[crate::ir::BoundCte]) {
+    if outer_ctes.is_empty() {
+        return;
+    }
+    let mut prefix = Vec::new();
+    for cte in outer_ctes {
+        if !sub
+            .ctes
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&cte.name))
+        {
+            prefix.push(cte.clone());
+        }
+    }
+    if !prefix.is_empty() {
+        prefix.append(&mut sub.ctes);
+        sub.ctes = prefix;
+    }
+}
+
+/// Walks `expr` and attaches `outer_ctes` to any top-level subqueries it contains.
+// recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
+fn attach_outer_ctes_to_expr(expr: &mut TypedExpr, outer_ctes: &[crate::ir::BoundCte]) {
+    if outer_ctes.is_empty() {
+        return;
+    }
+    match expr {
+        TypedExpr::Exists { subquery, .. }
+        | TypedExpr::ScalarSubquery { subquery, .. }
+        | TypedExpr::ArraySubquery { subquery, .. } => {
+            attach_outer_ctes_to_select(subquery, outer_ctes);
+        }
+        TypedExpr::InSubquery {
+            expr: lhs,
+            subquery,
+            ..
+        } => {
+            attach_outer_ctes_to_expr(lhs, outer_ctes);
+            attach_outer_ctes_to_select(subquery, outer_ctes);
+        }
+        _ => expr.for_each_child_mut(|c| attach_outer_ctes_to_expr(c, outer_ctes)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_delete(
     parsed: &Parsed,
     catalog: &impl CatalogLookup,
     param_hints: &[Option<DataType>],
+    ctes: &[crate::parser::CteDef],
+    recursive: bool,
     table: &str,
+    alias: Option<&str>,
+    using: Option<&(crate::parser::TableRef, Vec<crate::parser::JoinClause>)>,
     filter: Option<&crate::parser::SqlExpr>,
-    extra: impl Fn(&rizzdb_core::TableDef, &mut Vec<Option<DataType>>) -> Result<X>,
-) -> Result<Option<Target<X>>> {
-    // The row clauses bind before the filter, so their errors come first.
-    let def = catalog.table_def(resolve_writable_table_id(catalog, table)?)?;
-    let select = target_select(table, filter);
+    returning: Option<&[crate::parser::SelectItem]>,
+) -> Result<BoundStatement> {
+    let table_id = resolve_writable_table_id(catalog, table)?;
+    let def = catalog.table_def(table_id)?;
+    let is_joined = using.is_some() || !ctes.is_empty();
+    let select = target_select(ctes, recursive, table, alias, using, filter);
     let mut params = alloc_param_slots(parsed.param_count, param_hints)?;
-    let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<Option<_>> {
-        let x = extra(&def, params)?;
-        let target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
-        let Some(BoundFrom::Table { table_id, def, .. }) = &target.from else {
-            return Ok(None);
-        };
-        let (table_id, def) = (*table_id, def.clone());
-        Ok(Some((target, table_id, def, x)))
+    let live_count = def.live_columns().count();
+
+    let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<(
+        BoundSelect,
+        Option<usize>,
+        Option<crate::row_bind::BoundReturning>,
+    )> {
+        if !is_joined {
+            let ret = returning
+                .map(|items| {
+                    let mut r = crate::row_bind::bind_returning_with_alias(
+                        catalog, &def, alias, items, params,
+                    )?;
+                    finalize_returning(&mut r);
+                    Ok::<_, Error>(r)
+                })
+                .transpose()?;
+            let target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
+            return Ok((target, None, ret));
+        }
+        let mut target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
+        let target_base = target.input_scope.entries.len().saturating_sub(live_count);
+        let mut scope = target.input_scope.clone();
+        let ret = returning
+            .map(|items| {
+                let mut r = crate::row_bind::bind_joined_returning(
+                    catalog,
+                    &mut scope,
+                    &target.ctes,
+                    target_base,
+                    items,
+                    params,
+                )?;
+                for item in &mut r.items {
+                    if let crate::row_bind::ReturningItem::JoinedExpr { expr, .. } = item {
+                        attach_outer_ctes_to_expr(expr, &target.ctes);
+                    }
+                }
+                finalize_returning(&mut r);
+                Ok::<_, Error>(r)
+            })
+            .transpose()?;
+        attach_target_row_id(&mut target, using.is_some())?;
+        Ok((target, Some(target_base), ret))
     };
-    let Some(mut bound) = bind_all(&mut params)? else {
-        return Ok(None);
-    };
+
+    let mut bound = bind_all(&mut params)?;
     if !params.is_empty() {
         for p in &mut params {
             p.get_or_insert(DataType::Text);
         }
-        let Some(again) = bind_all(&mut params)? else {
-            return Ok(None);
-        };
-        bound = again;
+        bound = bind_all(&mut params)?;
     }
-    let (mut target, table, def, x) = bound;
+    let (mut target, target_slot_base, returning) = bound;
     finalize_select(&mut target);
     check_final_types(&target)?;
     let params = params
         .into_iter()
         .map(|p| p.unwrap_or(DataType::Text))
         .collect();
-    Ok(Some((target, table, def, x, params)))
-}
-
-pub(super) fn bind_delete(
-    parsed: &Parsed,
-    catalog: &impl CatalogLookup,
-    param_hints: &[Option<DataType>],
-    table: &str,
-    filter: Option<&crate::parser::SqlExpr>,
-    returning: Option<&[crate::parser::SelectItem]>,
-) -> Result<BoundStatement> {
-    let bound = bind_target(
-        parsed,
-        catalog,
-        param_hints,
-        table,
-        filter,
-        |def, params| {
-            returning
-                .map(|items| {
-                    let mut ret = crate::row_bind::bind_returning(catalog, def, items, params)?;
-                    finalize_returning(&mut ret);
-                    Ok::<_, Error>(ret)
-                })
-                .transpose()
-        },
-    )?;
-    let Some((target, table, def, returning, params)) = bound else {
-        return Ok(BoundStatement::Other(parsed.kind()));
-    };
     Ok(BoundStatement::Delete(Box::new(BoundDelete {
-        table,
+        table: table_id,
         def,
         target,
+        target_slot_base,
         returning,
         params,
     })))
 }
 
-/// What [`bind_update`] binds over the row.
+/// What [`bind_update`] binds over the row or joined row.
 type UpdateClauses = (
     Vec<(rizzdb_core::ColumnId, BoundAssign)>,
+    Vec<BoundMultiAssign>,
     Vec<(Option<String>, crate::row_bind::BoundRowExpr)>,
     Option<crate::row_bind::BoundReturning>,
 );
@@ -261,61 +402,169 @@ pub(super) fn bind_update(
     parsed: &Parsed,
     catalog: &impl CatalogLookup,
     param_hints: &[Option<DataType>],
+    ctes: &[crate::parser::CteDef],
+    recursive: bool,
     table: &str,
-    assignments: &[(String, crate::parser::SqlUpdateExpr)],
+    alias: Option<&str>,
+    assignments: &[crate::parser::SqlUpdateAssignment],
+    from: Option<&(crate::parser::TableRef, Vec<crate::parser::JoinClause>)>,
     filter: Option<&crate::parser::SqlExpr>,
     returning: Option<&[crate::parser::SelectItem]>,
 ) -> Result<BoundStatement> {
-    let bound = bind_target(
-        parsed,
-        catalog,
-        param_hints,
-        table,
-        filter,
-        |def, params| update_clauses(catalog, def, assignments, returning, params),
-    )?;
-    let Some((target, table, def, (assignments, checks, returning), params)) = bound else {
-        return Ok(BoundStatement::Other(parsed.kind()));
+    let table_id = resolve_writable_table_id(catalog, table)?;
+    let def = catalog.table_def(table_id)?;
+    let is_joined = from.is_some() || !ctes.is_empty();
+    let select = target_select(ctes, recursive, table, alias, from, filter);
+    let mut params = alloc_param_slots(parsed.param_count, param_hints)?;
+    let live_count = def.live_columns().count();
+
+    let bind_all = |params: &mut Vec<Option<DataType>>| -> Result<(BoundSelect, Option<usize>, UpdateClauses)> {
+        if !is_joined {
+            let clauses =
+                update_clauses_single(catalog, &def, alias, assignments, returning, params)?;
+            let target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
+            return Ok((target, None, clauses));
+        }
+        let mut target = bind_and_coerce_select(catalog, &select, BindMode::Strict, params)?;
+        let target_base = target.input_scope.entries.len().saturating_sub(live_count);
+        let mut scope = target.input_scope.clone();
+        let clauses = update_clauses_joined(
+            catalog,
+            &def,
+            &mut scope,
+            &target.ctes,
+            target_base,
+            assignments,
+            returning,
+            params,
+        )?;
+        attach_target_row_id(&mut target, from.is_some())?;
+        Ok((target, Some(target_base), clauses))
     };
+
+    let mut bound = bind_all(&mut params)?;
+    if !params.is_empty() {
+        for p in &mut params {
+            p.get_or_insert(DataType::Text);
+        }
+        bound = bind_all(&mut params)?;
+    }
+    let (mut target, target_slot_base, (assignments, multi_assignments, checks, returning)) = bound;
+    finalize_select(&mut target);
+    check_final_types(&target)?;
+    let params = params
+        .into_iter()
+        .map(|p| p.unwrap_or(DataType::Text))
+        .collect();
     Ok(BoundStatement::Update(Box::new(BoundUpdate {
-        table,
+        table: table_id,
         def,
         target,
+        target_slot_base,
         assignments,
+        multi_assignments,
         checks,
         returning,
         params,
     })))
 }
 
-fn update_clauses(
+fn resolve_target_col(
+    def: &rizzdb_core::TableDef,
+    name: &str,
+    assigned_ids: &mut Vec<rizzdb_core::ColumnId>,
+) -> Result<rizzdb_core::ColumnId> {
+    let id = def
+        .live_column_named(name)
+        .ok_or_else(|| Error::UnknownColumnName {
+            name: name.to_owned(),
+        })?;
+    if assigned_ids.contains(&id) {
+        return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
+            message: format!("column {name:?} assigned more than once in UPDATE"),
+        });
+    }
+    assigned_ids.push(id);
+    Ok(id)
+}
+
+fn bind_multi_subquery<C: CatalogLookup>(
+    catalog: &C,
+    def: &rizzdb_core::TableDef,
+    scope: &mut crate::ir::BindScope,
+    outer_ctes: &[crate::ir::BoundCte],
+    col_ids: Vec<rizzdb_core::ColumnId>,
+    query: &crate::parser::SelectStmt,
+    params: &mut [Option<DataType>],
+) -> Result<BoundMultiAssign> {
+    let mut binder = crate::ir::SqlBinder::new(catalog, BindMode::Strict);
+    binder.install_outer_ctes(outer_ctes);
+    let mut bound_q = binder.bind_subselect_lent(query, scope, params)?;
+    if bound_q.projections.len() != col_ids.len() {
+        return Err(Error::InvalidQuery {
+            kind: rizzdb_core::QueryErrorKind::Syntax,
+            message: format!(
+                "number of columns ({}) does not match number of values ({})",
+                col_ids.len(),
+                bound_q.projections.len()
+            ),
+        });
+    }
+    attach_outer_ctes_to_select(&mut bound_q, outer_ctes);
+    finalize_select(&mut bound_q);
+    for (idx, &cid) in col_ids.iter().enumerate() {
+        let target_ty = def.columns[cid.index()].data_type;
+        let proj = &mut bound_q.projections[idx];
+        check_assign_expr(cid, target_ty, &mut proj.expr)?;
+        if let Some(dt) = proj.expr.data_type() {
+            proj.data_type = dt;
+            if let Some(out) = bound_q.output_schema.get_mut(idx) {
+                out.1 = dt;
+            }
+        }
+    }
+    check_final_types(&bound_q)?;
+    Ok(BoundMultiAssign {
+        columns: col_ids,
+        query: Box::new(bound_q),
+    })
+}
+
+fn update_clauses_single(
     catalog: &impl CatalogLookup,
     def: &rizzdb_core::TableDef,
-    assignments: &[(String, crate::parser::SqlUpdateExpr)],
+    alias: Option<&str>,
+    assignments: &[crate::parser::SqlUpdateAssignment],
     returning: Option<&[crate::parser::SelectItem]>,
     params: &mut [Option<DataType>],
 ) -> Result<UpdateClauses> {
-    use crate::parser::{SqlExpr, SqlUpdateExpr};
+    use crate::parser::{SqlExpr, SqlUpdateAssignment, SqlUpdateExpr};
     use crate::row_bind::{RowBinder, RowClause, RowScope};
-    let binder = RowBinder::new(RowScope::Table(def))?;
+    let scope_kind = match alias {
+        Some(a) => RowScope::TableWithAlias(def, a),
+        None => RowScope::Table(def),
+    };
+    let binder = RowBinder::new(scope_kind)?;
+    let qual = alias
+        .map(str::to_owned)
+        .unwrap_or_else(|| rizzdb_core::split_schema_name(&def.name).1.to_owned());
+    let mut sub_scope = crate::ir::BindScope::from_table_def(crate::ir::ScopeId(0), qual, def);
     let set = RowClause {
         place: "in UPDATE SET expression",
         params: true,
         subqueries: true,
     };
+    let mut assigned_ids: Vec<rizzdb_core::ColumnId> = Vec::new();
     let mut out: Vec<(rizzdb_core::ColumnId, BoundAssign)> = Vec::with_capacity(assignments.len());
-    for (name, expr) in assignments {
-        let id = def
-            .live_column_named(name)
-            .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-        if out.iter().any(|(prev, _)| *prev == id) {
-            return Err(Error::InvalidQuery {
-                kind: rizzdb_core::QueryErrorKind::Syntax,
-                message: format!("column {name:?} assigned more than once in UPDATE"),
-            });
-        }
+    let mut multi_out: Vec<BoundMultiAssign> = Vec::new();
+
+    let bind_single = |id: rizzdb_core::ColumnId,
+                       expr: &SqlUpdateExpr,
+                       params: &mut [Option<DataType>]|
+     -> Result<BoundAssign> {
         let ty = def.columns[id.index()].data_type;
-        let assign = match expr {
+        Ok(match expr {
             SqlUpdateExpr::Default => {
                 BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
                     Some(sql) => Some((sql.clone(), bind_default(sql)?)),
@@ -348,18 +597,187 @@ fn update_clauses(
                 check_assign_expr(id, ty, &mut bound.expr)?;
                 BoundAssign::Expr(bound)
             }
-        };
-        out.push((id, assign));
+        })
+    };
+
+    for item in assignments {
+        match item {
+            SqlUpdateAssignment::Single(name, expr) => {
+                let id = resolve_target_col(def, name, &mut assigned_ids)?;
+                let assign = bind_single(id, expr, params)?;
+                out.push((id, assign));
+            }
+            SqlUpdateAssignment::MultiExpr { columns, values } => {
+                if columns.len() != values.len() {
+                    return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
+                        message: format!(
+                            "number of columns ({}) does not match number of values ({})",
+                            columns.len(),
+                            values.len()
+                        ),
+                    });
+                }
+                for (name, expr) in columns.iter().zip(values) {
+                    let id = resolve_target_col(def, name, &mut assigned_ids)?;
+                    let assign = bind_single(id, expr, params)?;
+                    out.push((id, assign));
+                }
+            }
+            SqlUpdateAssignment::MultiSubquery { columns, query } => {
+                let mut col_ids = Vec::with_capacity(columns.len());
+                for name in columns {
+                    col_ids.push(resolve_target_col(def, name, &mut assigned_ids)?);
+                }
+                multi_out.push(bind_multi_subquery(
+                    catalog,
+                    def,
+                    &mut sub_scope,
+                    &[],
+                    col_ids,
+                    query,
+                    params,
+                )?);
+            }
+        }
     }
     let checks = crate::row_bind::bind_checks(def)?;
     let returning = returning
         .map(|items| {
-            let mut ret = crate::row_bind::bind_returning(catalog, def, items, params)?;
+            let mut ret =
+                crate::row_bind::bind_returning_with_alias(catalog, def, alias, items, params)?;
             finalize_returning(&mut ret);
             Ok::<_, Error>(ret)
         })
         .transpose()?;
-    Ok((out, checks, returning))
+    Ok((out, multi_out, checks, returning))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_clauses_joined(
+    catalog: &impl CatalogLookup,
+    def: &rizzdb_core::TableDef,
+    scope: &mut crate::ir::BindScope,
+    ctes: &[crate::ir::BoundCte],
+    target_base: usize,
+    assignments: &[crate::parser::SqlUpdateAssignment],
+    returning: Option<&[crate::parser::SelectItem]>,
+    params: &mut [Option<DataType>],
+) -> Result<UpdateClauses> {
+    use crate::parser::{SqlExpr, SqlUpdateAssignment, SqlUpdateExpr};
+    use crate::row_bind::RowClause;
+    let set = RowClause {
+        place: "in UPDATE SET expression",
+        params: true,
+        subqueries: true,
+    };
+    let mut assigned_ids: Vec<rizzdb_core::ColumnId> = Vec::new();
+    let mut out: Vec<(rizzdb_core::ColumnId, BoundAssign)> = Vec::with_capacity(assignments.len());
+    let mut multi_out: Vec<BoundMultiAssign> = Vec::new();
+
+    let bind_single = |id: rizzdb_core::ColumnId,
+                       expr: &SqlUpdateExpr,
+                       scope: &mut crate::ir::BindScope,
+                       params: &mut [Option<DataType>]|
+     -> Result<BoundAssign> {
+        let ty = def.columns[id.index()].data_type;
+        Ok(match expr {
+            SqlUpdateExpr::Default => {
+                BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
+                    Some(sql) => Some((sql.clone(), bind_default(sql)?)),
+                    None => None,
+                })
+            }
+            SqlUpdateExpr::DecimalLiteral(text) => {
+                let v = match ty.parse_decimal_literal(text)? {
+                    Some(v) => v,
+                    None => finite_float(text)?.coerce_numeric_literal(ty)?,
+                };
+                check_assign_literal(id, ty, &v)?;
+                BoundAssign::Literal(v)
+            }
+            SqlUpdateExpr::Expr(SqlExpr::Literal(Value::Text(text)))
+                if ty != DataType::Text && !is_tz_sensitive_target(ty) =>
+            {
+                BoundAssign::Literal(ty.parse_assignment_value(text)?)
+            }
+            SqlUpdateExpr::Expr(SqlExpr::Literal(v))
+                if !(matches!(v, Value::Text(_)) && is_tz_sensitive_target(ty)) =>
+            {
+                check_assign_literal(id, ty, v)?;
+                BoundAssign::Literal(v.clone())
+            }
+            SqlUpdateExpr::Expr(e) => {
+                hint_param(e, ty, params);
+                let (mut bound_expr, inputs) =
+                    crate::row_bind::bind_joined_expr(catalog, scope, ctes, e, set, params)?;
+                attach_outer_ctes_to_expr(&mut bound_expr, ctes);
+                finalize_expr(&mut bound_expr, Some(ty));
+                check_assign_expr(id, ty, &mut bound_expr)?;
+                BoundAssign::JoinedExpr {
+                    expr: bound_expr,
+                    inputs,
+                }
+            }
+        })
+    };
+
+    for item in assignments {
+        match item {
+            SqlUpdateAssignment::Single(name, expr) => {
+                let id = resolve_target_col(def, name, &mut assigned_ids)?;
+                let assign = bind_single(id, expr, scope, params)?;
+                out.push((id, assign));
+            }
+            SqlUpdateAssignment::MultiExpr { columns, values } => {
+                if columns.len() != values.len() {
+                    return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
+                        message: format!(
+                            "number of columns ({}) does not match number of values ({})",
+                            columns.len(),
+                            values.len()
+                        ),
+                    });
+                }
+                for (name, expr) in columns.iter().zip(values) {
+                    let id = resolve_target_col(def, name, &mut assigned_ids)?;
+                    let assign = bind_single(id, expr, scope, params)?;
+                    out.push((id, assign));
+                }
+            }
+            SqlUpdateAssignment::MultiSubquery { columns, query } => {
+                let mut col_ids = Vec::with_capacity(columns.len());
+                for name in columns {
+                    col_ids.push(resolve_target_col(def, name, &mut assigned_ids)?);
+                }
+                multi_out.push(bind_multi_subquery(
+                    catalog, def, scope, ctes, col_ids, query, params,
+                )?);
+            }
+        }
+    }
+    let checks = crate::row_bind::bind_checks(def)?;
+    let returning = returning
+        .map(|items| {
+            let mut ret = crate::row_bind::bind_joined_returning(
+                catalog,
+                scope,
+                ctes,
+                target_base,
+                items,
+                params,
+            )?;
+            for item in &mut ret.items {
+                if let crate::row_bind::ReturningItem::JoinedExpr { expr, .. } = item {
+                    attach_outer_ctes_to_expr(expr, ctes);
+                }
+            }
+            finalize_returning(&mut ret);
+            Ok::<_, Error>(ret)
+        })
+        .transpose()?;
+    Ok((out, multi_out, checks, returning))
 }
 
 const fn is_tz_sensitive_target(ty: DataType) -> bool {
@@ -414,8 +832,10 @@ fn check_assign_expr(
 
 fn finalize_returning(ret: &mut crate::row_bind::BoundReturning) {
     for item in &mut ret.items {
-        if let crate::row_bind::ReturningItem::Expr(e) = item {
-            finalize_expr(&mut e.expr, None);
+        match item {
+            crate::row_bind::ReturningItem::Wildcard => {}
+            crate::row_bind::ReturningItem::Expr(e) => finalize_expr(&mut e.expr, None),
+            crate::row_bind::ReturningItem::JoinedExpr { expr, .. } => finalize_expr(expr, None),
         }
     }
 }

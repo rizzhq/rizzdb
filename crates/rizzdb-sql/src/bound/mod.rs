@@ -24,7 +24,8 @@ mod tests;
 mod view;
 
 pub use dml::{
-    BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundOnConflict, BoundUpdate,
+    BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundMultiAssign, BoundOnConflict,
+    BoundUpdate,
 };
 pub use finalize::check_final_types;
 pub use view::bind_view_definition;
@@ -241,12 +242,23 @@ impl Parsed {
         };
         match &mut stmt {
             Statement::Update {
+                ctes,
+                from,
                 assignments,
                 filter,
                 ..
             } => {
-                for (_, a) in assignments.iter_mut() {
-                    if let SqlUpdateExpr::Expr(e) = a {
+                if !ctes.is_empty()
+                    || from.is_some()
+                    || assignments
+                        .iter()
+                        .any(|a| !matches!(a, crate::parser::SqlUpdateAssignment::Single(_, _)))
+                {
+                    return None;
+                }
+                for a in assignments.iter_mut() {
+                    if let crate::parser::SqlUpdateAssignment::Single(_, SqlUpdateExpr::Expr(e)) = a
+                    {
                         take(e);
                     }
                 }
@@ -255,8 +267,18 @@ impl Parsed {
                 }
             }
             Statement::Delete {
-                filter: Some(f), ..
-            } => comparisons(f, &mut take),
+                ctes,
+                using,
+                filter,
+                ..
+            } => {
+                if !ctes.is_empty() || using.is_some() {
+                    return None;
+                }
+                if let Some(f) = filter {
+                    comparisons(f, &mut take);
+                }
+            }
             _ => {}
         }
         let param_count = first + literals.len();
@@ -300,7 +322,11 @@ pub fn bind(
     let select = match &parsed.stmt {
         Statement::Select(select) => select,
         Statement::Delete {
+            ctes,
+            recursive,
             table,
+            alias,
+            using,
             filter,
             returning,
         } => {
@@ -308,14 +334,22 @@ pub fn bind(
                 parsed,
                 catalog,
                 param_hints,
+                ctes,
+                *recursive,
                 table,
+                alias.as_deref(),
+                using.as_ref(),
                 filter.as_ref(),
                 returning.as_deref(),
             );
         }
         Statement::Update {
+            ctes,
+            recursive,
             table,
+            alias,
             assignments,
+            from,
             filter,
             returning,
         } => {
@@ -323,8 +357,12 @@ pub fn bind(
                 parsed,
                 catalog,
                 param_hints,
+                ctes,
+                *recursive,
                 table,
+                alias.as_deref(),
                 assignments,
+                from.as_ref(),
                 filter.as_ref(),
                 returning.as_deref(),
             );

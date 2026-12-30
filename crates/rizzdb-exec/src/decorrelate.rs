@@ -98,8 +98,14 @@ pub(crate) fn conjuncts(e: TypedExpr, out: &mut Vec<TypedExpr>) {
 /// The types of the columns `f` adds to its statement's slots.
 fn from_types(f: &BoundFrom) -> Option<Vec<DataType>> {
     match f {
-        BoundFrom::Table { def, .. } => {
-            Some(def.live_columns().map(|(_, d)| d.data_type).collect())
+        BoundFrom::Table {
+            def, emit_row_id, ..
+        } => {
+            let mut tys: Vec<DataType> = def.live_columns().map(|(_, d)| d.data_type).collect();
+            if *emit_row_id {
+                tys.push(DataType::Int64);
+            }
+            Some(tys)
         }
         BoundFrom::Subquery { query, columns, .. } if query.outer_refs.is_empty() => {
             Some(columns.iter().map(|c| c.1).collect())

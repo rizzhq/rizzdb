@@ -115,6 +115,7 @@ impl Insert {
                     Assign::Default(d) => default_value(def, *id, d.as_ref(), &env)?,
                     Assign::Literal(v) => v.clone(),
                     Assign::Expr(e) => e.eval_with(&old, row.values(), &env, writer)?,
+                    Assign::JoinedExpr { .. } => unreachable!("ON CONFLICT never binds JoinedExpr"),
                 };
                 upd_vals[id.index()] = v.coerce_for_assignment_in_tz(
                     def.columns[id.index()].data_type,
@@ -272,6 +273,9 @@ impl Insert {
                                 Assign::Expr(e) => e
                                     .eval_with(&[], &[], &env, &*writer)?
                                     .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
+                                Assign::JoinedExpr { .. } => {
+                                    unreachable!("INSERT VALUES never binds JoinedExpr")
+                                }
                             };
                         }
                         vals_held.grow(
@@ -305,6 +309,9 @@ impl Insert {
                                 Assign::Expr(e) => e
                                     .eval_pure(&[], &env)?
                                     .coerce_for_assignment_in_tz(dt, env.rc.time_zone())?,
+                                Assign::JoinedExpr { .. } => {
+                                    unreachable!("INSERT VALUES never binds JoinedExpr")
+                                }
                             };
                         }
                         enqueue(values, writer)?;

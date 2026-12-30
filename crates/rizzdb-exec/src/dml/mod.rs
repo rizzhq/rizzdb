@@ -3,6 +3,7 @@
 //! `RETURNING` over the rows it wrote.
 
 mod insert;
+mod joined;
 
 use rizzdb_core::result::ResultSet;
 use std::sync::Arc;
@@ -10,12 +11,13 @@ use std::sync::Arc;
 use rizzdb_core::{ColumnId, DataType, Error, Result, Row, RowId, TableDef, TableId, Value};
 use rizzdb_sql::row_bind::{BoundReturning, BoundRowExpr, ReturningItem};
 use rizzdb_sql::{
-    BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundUpdate, TypedExpr,
+    BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundMultiAssign, BoundUpdate,
+    TypedExpr,
 };
 
 use crate::expr::Env;
 use crate::storage::{Storage, Writer};
-use crate::subquery::{self, RowExprMemos, RowExprPlan, Statement};
+use crate::subquery::{self, CorrelatedMultiSub, RowExprMemos, RowExprPlan, Statement};
 
 /// A planned write.
 #[derive(Clone, Debug)]
@@ -74,17 +76,30 @@ enum InsertSource {
     Select(Statement),
 }
 
-/// `UPDATE`: the rows of `target`, found by their primary key, get new values of `changed`.
+/// A planned multi-column sub-SELECT assignment (`SET (c1, c2) = (SELECT ...)`).
+#[derive(Clone, Debug)]
+struct MultiAssign {
+    columns: Vec<ColumnId>,
+    plan: CorrelatedMultiSub,
+}
+
+/// `UPDATE`: the rows of `target`, found by their primary key (or trailing `RowId` when joined),
+/// get new values of `changed` and `multi_assigns`.
 #[derive(Clone, Debug)]
 pub(crate) struct Update {
     table: TableId,
     def: Arc<TableDef>,
     target: Statement,
-    /// The position of each primary-key column among the target's columns.
+    /// `Some(base)` when `target` outputs a joined row with target live columns at `base..` and
+    /// a trailing `Int64` target `RowId`.
+    target_slot_base: Option<usize>,
+    /// The position of each primary-key column among the target's live columns.
     key: Vec<usize>,
-    /// The assigned columns, and the new value of each.
+    /// The single-column assigned columns, and the new value of each.
     changed: Vec<ColumnId>,
     assigns: Vec<Assign>,
+    /// Multi-column sub-SELECT assignments (`SET (c1, c2) = (SELECT ...)`).
+    multi_assigns: Vec<MultiAssign>,
     checks: Vec<(Option<String>, RowSlots)>,
     /// Whether an assigned column is in a foreign key of the table (its new rows are
     /// checked) or one referencing it (its actions apply).
@@ -100,6 +115,11 @@ enum Assign {
     Default(Option<(String, TypedExpr)>),
     Literal(Value),
     Expr(RowSlots),
+    /// An expression over a joined `UPDATE ... FROM` row, reading `inputs` slots.
+    JoinedExpr {
+        plan: RowExprPlan,
+        inputs: Vec<usize>,
+    },
 }
 
 /// An expression over a stored row (and, in `ON CONFLICT`, the `EXCLUDED` row); its slot `i`
@@ -155,7 +175,7 @@ impl RowSlots {
     }
 }
 
-/// `DELETE`: the rows of `target`, found by their primary key.
+/// `DELETE`: the rows of `target`, found by their primary key (or trailing `RowId` when joined).
 #[derive(Clone, Debug)]
 pub(crate) struct Delete {
     table: TableId,
@@ -163,7 +183,10 @@ pub(crate) struct Delete {
     /// Whether a foreign key references the table: its actions apply to the deleted rows.
     referenced: bool,
     target: Statement,
-    /// The position of each primary-key column among the target's columns.
+    /// `Some(base)` when `target` outputs a joined row with target live columns at `base..` and
+    /// a trailing `Int64` target `RowId`.
+    target_slot_base: Option<usize>,
+    /// The position of each primary-key column among the target's live columns.
     key: Vec<usize>,
     returning: Option<Returning>,
 }
@@ -273,27 +296,41 @@ pub(crate) fn plan_delete(d: &mut BoundDelete, writer: &dyn Writer) -> Option<Wr
         Some(r) => Some(Returning::of(r, &d.def)?),
         None => None,
     };
-    let (target, key) = plan_target(&mut d.target, key, returning.is_none())?;
+    let key_only = d.target_slot_base.is_none() && returning.is_none();
+    let (target, key) = plan_target(&mut d.target, key, key_only)?;
     Some(Write::Delete(Box::new(Delete {
         table: d.table,
         def: d.def.clone(),
         referenced: writer.referenced(d.table, None),
         target,
+        target_slot_base: d.target_slot_base,
         key,
         returning,
     })))
+}
+
+fn plan_multi_assign(ma: &BoundMultiAssign) -> Option<MultiAssign> {
+    let plan = CorrelatedMultiSub::plan(&ma.query)?;
+    Some(MultiAssign {
+        columns: ma.columns.clone(),
+        plan,
+    })
 }
 
 /// Plans `u`, or `None` when an expression's shape is not covered.
 pub(crate) fn plan_update(u: &mut BoundUpdate, writer: &dyn Writer) -> Option<Write> {
     let def = &u.def;
     let changed: Vec<ColumnId> = u.assignments.iter().map(|(id, _)| *id).collect();
+    let mut all_changed = changed.clone();
+    for ma in &u.multi_assignments {
+        all_changed.extend_from_slice(&ma.columns);
+    }
     let child_keys = def
         .constraints
         .foreign_keys
         .iter()
-        .any(|fk| fk.columns.iter().any(|c| changed.contains(c)));
-    let parent_keys = writer.referenced(u.table, Some(&changed));
+        .any(|fk| fk.columns.iter().any(|c| all_changed.contains(c)));
+    let parent_keys = writer.referenced(u.table, Some(&all_changed));
     let live: Vec<_> = def.live_columns().map(|(id, _)| id).collect();
     let key = def
         .primary_key
@@ -305,6 +342,11 @@ pub(crate) fn plan_update(u: &mut BoundUpdate, writer: &dyn Writer) -> Option<Wr
         .iter()
         .map(|(_, a)| assign_of(a))
         .collect::<Option<Vec<_>>>()?;
+    let multi_assigns = u
+        .multi_assignments
+        .iter()
+        .map(plan_multi_assign)
+        .collect::<Option<Vec<_>>>()?;
     let checks = u
         .checks
         .iter()
@@ -314,14 +356,17 @@ pub(crate) fn plan_update(u: &mut BoundUpdate, writer: &dyn Writer) -> Option<Wr
         Some(r) => Some(Returning::of(r, def)?),
         None => None,
     };
-    let (target, key) = plan_target(&mut u.target, key, returning.is_none())?;
+    let key_only = u.target_slot_base.is_none() && returning.is_none();
+    let (target, key) = plan_target(&mut u.target, key, key_only)?;
     Some(Write::Update(Box::new(Update {
         table: u.table,
         def: def.clone(),
         target,
+        target_slot_base: u.target_slot_base,
         key,
         changed,
         assigns,
+        multi_assigns,
         checks,
         child_keys,
         parent_keys,
@@ -455,6 +500,10 @@ fn assign_of(a: &BoundAssign) -> Option<Assign> {
         }
         BoundAssign::Literal(v) => Assign::Literal(v.clone()),
         BoundAssign::Expr(e) => Assign::Expr(RowSlots::of(e)?),
+        BoundAssign::JoinedExpr { expr, inputs } => Assign::JoinedExpr {
+            plan: RowExprPlan::of(expr, inputs.len())?,
+            inputs: inputs.clone(),
+        },
     })
 }
 
@@ -476,6 +525,13 @@ impl Returning {
                         .collect::<Option<Vec<_>>>()?;
                     Item::Expr { plan, inputs }
                 }
+                ReturningItem::JoinedExpr { expr, inputs } => {
+                    let plan = RowExprPlan::of(expr, inputs.len())?;
+                    Item::Expr {
+                        plan,
+                        inputs: inputs.clone(),
+                    }
+                }
             });
         }
         Some(Self {
@@ -484,7 +540,7 @@ impl Returning {
         })
     }
 
-    /// The `RETURNING` rows of `rows` (each the table's live columns).
+    /// The `RETURNING` rows of `rows` (each the table's live columns, or joined rows for joined DML).
     fn project(
         &self,
         rows: &[Vec<Value>],
@@ -568,6 +624,7 @@ fn assign_tables(assigns: &[Assign]) -> Vec<TableId> {
         .iter()
         .flat_map(|a| match a {
             Assign::Expr(e) => e.plan.tables(),
+            Assign::JoinedExpr { plan, .. } => plan.tables(),
             _ => Vec::new(),
         })
         .collect()
@@ -575,8 +632,10 @@ fn assign_tables(assigns: &[Assign]) -> Vec<TableId> {
 
 fn assign_number_scans(assigns: &mut [Assign], next: &mut usize) {
     for a in assigns {
-        if let Assign::Expr(e) = a {
-            e.plan.number_scans(next);
+        match a {
+            Assign::Expr(e) => e.plan.number_scans(next),
+            Assign::JoinedExpr { plan, .. } => plan.number_scans(next),
+            _ => {}
         }
     }
 }
@@ -599,12 +658,14 @@ impl Write {
                 u.target.calls(names)
                     || u.returning.as_ref().is_some_and(|r| r.calls(names))
                     || checks_call(&u.checks, names)
+                    || u.multi_assigns.iter().any(|ma| ma.plan.calls(names))
                     || u.assigns.iter().any(|a| match a {
                         Assign::Default(d) => d
                             .as_ref()
                             .is_some_and(|(_, e)| crate::select::calls_expr(e, names)),
                         Assign::Literal(_) => false,
                         Assign::Expr(e) => e.plan.calls(names),
+                        Assign::JoinedExpr { plan, .. } => plan.calls(names),
                     })
             }
             Self::Insert(i) => {
@@ -621,6 +682,7 @@ impl Write {
                                         .is_some_and(|(_, e)| crate::select::calls_expr(e, names)),
                                     Assign::Literal(_) => false,
                                     Assign::Expr(e) => e.plan.calls(names),
+                                    Assign::JoinedExpr { plan, .. } => plan.calls(names),
                                 })
                         })
                     || i.defaults
@@ -630,6 +692,7 @@ impl Write {
                         InsertSource::Select(s) => s.calls(names),
                         InsertSource::Values(rows) => rows.iter().flatten().any(|a| match a {
                             Assign::Expr(e) => e.plan.calls(names),
+                            Assign::JoinedExpr { plan, .. } => plan.calls(names),
                             _ => false,
                         }),
                     }
@@ -657,6 +720,9 @@ impl Write {
             Self::Update(u) => {
                 u.target.number_scans(next);
                 assign_number_scans(&mut u.assigns, next);
+                for ma in &mut u.multi_assigns {
+                    ma.plan.number_scans(next);
+                }
                 if let Some(r) = &mut u.returning {
                     r.number_scans(next);
                 }
@@ -695,6 +761,9 @@ impl Write {
             ),
             Self::Update(u) => {
                 extra.extend(assign_tables(&u.assigns));
+                for ma in &u.multi_assigns {
+                    extra.extend(ma.plan.tables());
+                }
                 Box::new(
                     std::iter::once(u.table)
                         .chain(u.target.tables())
@@ -744,6 +813,9 @@ impl Write {
 
 impl Delete {
     fn run(&self, env: Env<'_>, writer: &mut dyn Writer, cap: &mut Capture) -> Result<WriteResult> {
+        if let Some(target_base) = self.target_slot_base {
+            return joined::run_joined_delete(self, target_base, env, writer, cap);
+        }
         let (rows, ids, mut _held) = targets(&self.target, &self.key, &self.def, env, &*writer)?;
         for row in &rows {
             cap.key(|| {
@@ -805,6 +877,9 @@ impl Delete {
 
 impl Update {
     fn run(&self, env: Env<'_>, writer: &mut dyn Writer, cap: &mut Capture) -> Result<WriteResult> {
+        if self.target_slot_base.is_some() || !self.multi_assigns.is_empty() {
+            return joined::run_joined_or_multi_update(self, env, writer, cap);
+        }
         let def = &*self.def;
         let assigns_have_sub = self.assigns.iter().any(|a| match a {
             Assign::Expr(e) => e.has_subqueries(),
@@ -869,6 +944,9 @@ impl Update {
                                 memos.eval(expr_idx, &e.plan, &input, &env, &*writer, &mut held)?;
                             expr_idx += 1;
                             val
+                        }
+                        Assign::JoinedExpr { .. } => {
+                            unreachable!("JoinedExpr dispatches through run_joined_or_multi_update")
                         }
                     };
                     let v = v.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?;
@@ -959,6 +1037,9 @@ impl Update {
                     Assign::Default(d) => default_value(def, *id, d.as_ref(), &env)?,
                     Assign::Literal(v) => v.clone(),
                     Assign::Expr(e) => e.eval_pure(&values, &env)?,
+                    Assign::JoinedExpr { .. } => {
+                        unreachable!("JoinedExpr dispatches through run_joined_or_multi_update")
+                    }
                 };
                 let v = v.coerce_for_assignment_in_tz(dt, env.rc.time_zone())?;
                 out[pos] = match def.constraints.type_bounds.get(id) {

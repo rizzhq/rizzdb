@@ -38,8 +38,8 @@ use rizzdb_core::ast::{BoundExpr, InList};
 use rizzdb_core::{Result, TableDef, TableId, Value};
 
 pub use bound::{
-    BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundOnConflict, BoundQuery,
-    BoundStatement, BoundUpdate, Parsed, StatementKind, bind, bind_view_definition,
+    BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundMultiAssign, BoundOnConflict,
+    BoundQuery, BoundStatement, BoundUpdate, Parsed, StatementKind, bind, bind_view_definition,
     check_final_types, parse, parse_with_token_limit,
 };
 pub use coercion::TypeCoercer;

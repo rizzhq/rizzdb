@@ -297,11 +297,24 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_statement(&mut self) -> Result<Statement> {
-        if self.is_kw("SELECT")
-            || self.is_kw("WITH")
-            || self.is_kw("VALUES")
-            || self.peek() == Some(&Token::LParen)
-        {
+        if self.eat_kw("WITH") {
+            let (ctes, recursive) = self.parse_with_clause()?;
+            if self.eat_kw("UPDATE") {
+                return self.parse_update_with_ctes(ctes, recursive);
+            }
+            if self.eat_kw("DELETE") {
+                return self.parse_delete_with_ctes(ctes, recursive);
+            }
+            let prev_max = self.select_max_height;
+            self.select_max_height = 1;
+            let res = self.with_depth(|p| p.parse_select_after_with(ctes, recursive));
+            let sub_h = self.select_max_height.saturating_add(1);
+            self.select_max_height = prev_max.max(sub_h);
+            let sel = res?;
+            self.check_height(sub_h)?;
+            return Ok(Statement::Select(*sel));
+        }
+        if self.is_kw("SELECT") || self.is_kw("VALUES") || self.peek() == Some(&Token::LParen) {
             Ok(Statement::Select(self.parse_select()?))
         } else if self.eat_kw("EXPLAIN") {
             let analyze = self.eat_kw("ANALYZE");
@@ -315,9 +328,9 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("INSERT") {
             self.parse_insert()
         } else if self.eat_kw("UPDATE") {
-            self.parse_update()
+            self.parse_update_with_ctes(Vec::new(), false)
         } else if self.eat_kw("DELETE") {
-            self.parse_delete()
+            self.parse_delete_with_ctes(Vec::new(), false)
         } else if self.eat_kw("CREATE") {
             self.parse_create()
         } else if self.eat_kw("DROP") {
@@ -617,20 +630,82 @@ impl<'a> Parser<'a> {
         Ok(InsertValue::Expr(self.parse_expr()?))
     }
 
-    pub(super) fn parse_update(&mut self) -> Result<Statement> {
+    pub(super) fn parse_update_with_ctes(
+        &mut self,
+        ctes: Vec<CteDef>,
+        recursive: bool,
+    ) -> Result<Statement> {
+        let _ = self.eat_kw("ONLY");
         let table = self.parse_table_name()?;
+        let alias = self.parse_optional_table_alias()?;
         self.expect_kw("SET")?;
         let mut assignments = Vec::new();
         loop {
             self.bump_nodes(1)?;
-            let col = self.parse_ident()?;
-            self.expect(&Token::Eq)?;
-            let val = self.parse_update_expr()?;
-            assignments.push((col, val));
+            if self.consume_if(&Token::LParen) {
+                let mut columns = Vec::new();
+                loop {
+                    Limit::Columns.check(columns.len() + 1, || "UPDATE SET column list".into())?;
+                    columns.push(self.parse_ident()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                self.expect(&Token::Eq)?;
+                let explicit_row = self.eat_kw("ROW");
+                self.expect(&Token::LParen)?;
+                let is_direct_sub = !explicit_row
+                    && (self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES"));
+                let mut parsed_sub: Option<Box<SelectStmt>> = None;
+                if is_direct_sub {
+                    let q = self.parse_select_boxed()?;
+                    self.expect(&Token::RParen)?;
+                    parsed_sub = Some(q);
+                } else if !explicit_row && self.peek() == Some(&Token::LParen) {
+                    let save_pos = self.pos;
+                    let save_nodes = self.nodes;
+                    let save_ctes = self.total_ctes;
+                    if let Ok(q) = self.parse_select_boxed()
+                        && self.consume_if(&Token::RParen)
+                    {
+                        parsed_sub = Some(q);
+                    } else {
+                        self.pos = save_pos;
+                        self.nodes = save_nodes;
+                        self.total_ctes = save_ctes;
+                    }
+                }
+                if let Some(query) = parsed_sub {
+                    assignments.push(SqlUpdateAssignment::MultiSubquery { columns, query });
+                } else {
+                    let mut values = Vec::new();
+                    loop {
+                        Limit::Columns
+                            .check(values.len() + 1, || "UPDATE SET value list".into())?;
+                        values.push(self.parse_update_expr()?);
+                        if !self.consume_if(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                    assignments.push(SqlUpdateAssignment::MultiExpr { columns, values });
+                }
+            } else {
+                let col = self.parse_ident()?;
+                self.expect(&Token::Eq)?;
+                let val = self.parse_update_expr()?;
+                assignments.push(SqlUpdateAssignment::Single(col, val));
+            }
             if !self.consume_if(&Token::Comma) {
                 break;
             }
         }
+        let from = if self.eat_kw("FROM") {
+            Some(self.parse_from_list()?)
+        } else {
+            None
+        };
         let filter = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
         } else {
@@ -642,8 +717,12 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(Statement::Update {
+            ctes,
+            recursive,
             table,
+            alias,
             assignments,
+            from,
             filter,
             returning,
         })
@@ -657,7 +736,11 @@ impl<'a> Parser<'a> {
         let save = self.pos;
         if let Some(dec) = self.try_take_decimal_text()
             && (self.is_eof()
-                || matches!(self.peek(), Some(Token::Comma | Token::Semicolon))
+                || matches!(
+                    self.peek(),
+                    Some(Token::Comma | Token::RParen | Token::Semicolon)
+                )
+                || self.is_kw("FROM")
                 || self.is_kw("WHERE")
                 || self.is_kw("RETURNING"))
         {
@@ -667,9 +750,20 @@ impl<'a> Parser<'a> {
         Ok(SqlUpdateExpr::Expr(self.parse_expr()?))
     }
 
-    pub(super) fn parse_delete(&mut self) -> Result<Statement> {
+    pub(super) fn parse_delete_with_ctes(
+        &mut self,
+        ctes: Vec<CteDef>,
+        recursive: bool,
+    ) -> Result<Statement> {
         self.expect_kw("FROM")?;
+        let _ = self.eat_kw("ONLY");
         let table = self.parse_table_name()?;
+        let alias = self.parse_optional_table_alias()?;
+        let using = if self.eat_kw("USING") {
+            Some(self.parse_from_list()?)
+        } else {
+            None
+        };
         let filter = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
         } else {
@@ -681,7 +775,11 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(Statement::Delete {
+            ctes,
+            recursive,
             table,
+            alias,
+            using,
             filter,
             returning,
         })

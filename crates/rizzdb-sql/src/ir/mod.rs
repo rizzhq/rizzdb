@@ -291,7 +291,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     ) -> Result<TypedExpr> {
         match self.resolve_col_expr(col) {
             Ok(Some(e)) => Ok(e),
-            Ok(None) | Err(Error::UnknownColumnName { .. }) => match self.json_dot_path(col)? {
+            Ok(None)
+            | Err(
+                Error::UnknownColumnName { .. }
+                | Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::UndefinedTable,
+                    ..
+                },
+            ) => match self.json_dot_path(col)? {
                 Some(call) => self.bind_expr_inner(&call, params),
                 None => Ok(match self.resolve_col_expr(col)? {
                     Some(e) => e,
@@ -355,6 +362,29 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         }))
     }
 
+    pub(super) fn unresolved_col_err(&self, r: &ColRef) -> Error {
+        if let Some(t) = &r.table {
+            let has_table = self.scope_stack.iter().any(|scope| {
+                scope
+                    .entries
+                    .iter()
+                    .any(|e| e.qualifier.as_deref() == Some(t.as_str()))
+            });
+            if !has_table {
+                return Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedTable,
+                    format!("missing FROM-clause entry for table {t:?}"),
+                );
+            }
+            return Error::UnknownColumnName {
+                name: format!("{t}.{}", r.column),
+            };
+        }
+        Error::UnknownColumnName {
+            name: r.column.clone(),
+        }
+    }
+
     /// Resolves `r` across the lexical scope stack (`depth == 0` is active scope, `depth > 0`
     /// walks outer scopes and records correlated references in `outer_ref_stack`).
     pub(super) fn resolve_col(&mut self, r: &ColRef) -> Result<Option<ColumnBinding>> {
@@ -389,12 +419,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if self.mode == BindMode::Permissive {
             return Ok(None);
         }
-        Err(Error::UnknownColumnName {
-            name: match &r.table {
-                Some(t) => format!("{t}.{}", r.column),
-                None => r.column.clone(),
-            },
-        })
+        Err(self.unresolved_col_err(r))
     }
 
     /// Like [`Self::resolve_col`], returning a `COALESCE` expression for unqualified references
@@ -452,11 +477,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if self.mode == BindMode::Permissive {
             return Ok(None);
         }
-        Err(Error::UnknownColumnName {
-            name: match &r.table {
-                Some(t) => format!("{t}.{}", r.column),
-                None => r.column.clone(),
-            },
-        })
+        Err(self.unresolved_col_err(r))
     }
 }

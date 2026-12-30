@@ -43,7 +43,13 @@ pub(super) fn try_plan_star(
         if idx == fact_idx {
             continue;
         }
-        let BoundFrom::Table { table_id, def, .. } = from else {
+        let BoundFrom::Table {
+            table_id,
+            def,
+            emit_row_id: false,
+            ..
+        } = from
+        else {
             return None;
         };
         if def.primary_key.len() != 1 {

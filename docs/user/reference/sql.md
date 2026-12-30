@@ -67,7 +67,10 @@ For wire protocol compatibility and differences from PostgreSQL, see
   (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE` frames, named `WINDOW`, `ROW_NUMBER`,
   `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`).
 - **DML:** `INSERT ... VALUES` / `DEFAULT VALUES` / `SELECT`, `INSERT ... ON CONFLICT DO NOTHING |
-  DO UPDATE`, `UPDATE`, `DELETE`, and `RETURNING` on `INSERT`/`UPDATE`/`DELETE`.
+  DO UPDATE`, `UPDATE [ONLY] tbl [AS alias] SET ... [FROM ...]` (including multi-column
+  `SET (c1, c2) = [ROW](...)` and `SET (c1, c2) = (SELECT ...)`), `DELETE FROM [ONLY] tbl [AS alias]
+  [USING ...]`, leading `WITH [RECURSIVE] ... UPDATE/DELETE`, and `RETURNING` on
+  `INSERT`/`UPDATE`/`DELETE`.
 - **Bulk transfer:** `COPY table [(cols)] FROM STDIN [WITH (FORMAT text|csv, HEADER ...)]` and
   `COPY table | (SELECT ...) TO STDOUT [WITH (FORMAT text|csv, HEADER ...)]`.
 - **Query plans:** `EXPLAIN` and `EXPLAIN ANALYZE`.

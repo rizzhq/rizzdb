@@ -23,6 +23,8 @@ pub enum RowScope<'a> {
     Constant,
     /// One row of the table, optionally qualified by its name.
     Table(&'a TableDef),
+    /// One row of the table under an explicit alias (hiding the bare table name).
+    TableWithAlias(&'a TableDef, &'a str),
     /// The live columns of a table being created, in order (the `CHECK` constraints of
     /// `CREATE TABLE`).
     Columns {
@@ -116,6 +118,10 @@ impl<'a> RowBinder<'a> {
                     rizzdb_core::split_schema_name(&def.name).1.to_owned(),
                     def,
                 ),
+                def.live_columns().map(|(id, _)| id).collect(),
+            ),
+            RowScope::TableWithAlias(def, alias) => (
+                BindScope::from_table_def(ScopeId(0), alias.to_owned(), def),
                 def.live_columns().map(|(id, _)| id).collect(),
             ),
             RowScope::Conflict(def) => {
@@ -241,10 +247,18 @@ impl<'a> RowBinder<'a> {
 /// One item of a `RETURNING` list.
 #[derive(Clone, Debug)]
 pub enum ReturningItem {
-    /// `*` or `table.*`: every live column.
+    /// `*` or `table.*`: every live column of a single-table statement.
     Wildcard,
-    /// An expression over the row (a plain column included).
+    /// An expression over a single-table row (a plain column included).
     Expr(BoundRowExpr),
+    /// An expression over a joined DML row (`UPDATE ... FROM` / `DELETE ... USING`), where
+    /// depth-0 `SlotId(i)` indexes `inputs[i]` into the joined row.
+    JoinedExpr {
+        /// The bound expression.
+        expr: TypedExpr,
+        /// Joined-row slot index for each depth-0 slot `0..inputs.len()`.
+        inputs: Vec<usize>,
+    },
 }
 
 /// A bound `RETURNING` list.
@@ -270,12 +284,27 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
     items: &[SelectItem],
     params: &mut [Option<DataType>],
 ) -> Result<BoundReturning> {
+    bind_returning_with_alias(catalog, def, None, items, params)
+}
+
+/// Like [`bind_returning`], with an optional target table alias (which hides the bare table name).
+pub(crate) fn bind_returning_with_alias<C: crate::CatalogLookup>(
+    catalog: &C,
+    def: &TableDef,
+    alias: Option<&str>,
+    items: &[SelectItem],
+    params: &mut [Option<DataType>],
+) -> Result<BoundReturning> {
     let clause = RowClause {
         place: "in RETURNING",
         params: true,
         subqueries: true,
     };
-    let binder = RowBinder::new(RowScope::Table(def))?;
+    let scope = match alias {
+        Some(a) => RowScope::TableWithAlias(def, a),
+        None => RowScope::Table(def),
+    };
+    let binder = RowBinder::new(scope)?;
     let mut cols = Vec::new();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -290,10 +319,15 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
         })?;
         match item {
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
-                if let SelectItem::QualifiedWildcard(qual, _) = item
-                    && !table_qual_matches(qual, &def.name)
-                {
-                    return Err(qualifier_mismatch(qual, &def.name, "", clause));
+                if let SelectItem::QualifiedWildcard(qual, _) = item {
+                    let ok = match alias {
+                        Some(a) => qual == a,
+                        None => table_qual_matches(qual, &def.name),
+                    };
+                    if !ok {
+                        let expected = alias.unwrap_or(&def.name);
+                        return Err(qualifier_mismatch(qual, expected, "", clause));
+                    }
                 }
                 cols.extend(
                     def.live_columns()
@@ -341,6 +375,164 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
     })
 }
 
+/// Checks clause restrictions for an expression bound against a joined DML scope (`UPDATE ... FROM`
+/// / `DELETE ... USING`): rejects aggregate and window functions while permitting columns from any
+/// in-scope relation, parameters, and subqueries.
+fn check_joined_restrictions(expr: &SqlExpr, clause: RowClause<'_>) -> Result<()> {
+    if contains_agg(expr) {
+        return Err(not_allowed("aggregate functions are", clause));
+    }
+    // recursion-bounded: SqlExpr height is bounded by parser Limit::TreeDepth
+    fn check_windows(e: &SqlExpr, clause: RowClause<'_>) -> Result<()> {
+        if matches!(e, SqlExpr::Window(_)) {
+            return Err(not_allowed("window functions are", clause));
+        }
+        if matches!(
+            e,
+            SqlExpr::Exists { .. } | SqlExpr::ScalarSubquery(_) | SqlExpr::ArraySubquery(_)
+        ) {
+            return Ok(());
+        }
+        let mut res = Ok(());
+        e.for_each_child(|c| {
+            if res.is_ok() {
+                res = check_windows(c, clause);
+            }
+        });
+        res
+    }
+    check_windows(expr, clause)
+}
+
+/// Binds an expression against a joined DML `BindScope` and active `WITH` CTEs, remapping depth-0
+/// slots to dense `0..inputs.len()` positions and returning `(typed_expr, inputs)`.
+pub(crate) fn bind_joined_expr<C: crate::CatalogLookup>(
+    catalog: &C,
+    scope: &mut BindScope,
+    ctes: &[crate::ir::BoundCte],
+    expr: &SqlExpr,
+    clause: RowClause<'_>,
+    params: &mut [Option<DataType>],
+) -> Result<(TypedExpr, Vec<usize>)> {
+    check_joined_restrictions(expr, clause)?;
+    let mut binder = SqlBinder::new(catalog, BindMode::Strict);
+    binder.install_outer_ctes(ctes);
+    let mut bound = TypeCoercer::coerce_expr(binder.bind_expr_lent(expr, scope, params)?);
+    let mut used = Vec::new();
+    collect_slots_at(&bound, 0, &mut used);
+    used.sort_unstable();
+    used.dedup();
+    remap_slots_at(&mut bound, 0, &used);
+    Ok((bound, used))
+}
+
+/// Binds `RETURNING` items against a joined DML `BindScope` (where `FROM`/`USING` columns sit at
+/// `0..target_base` and target live columns sit at `target_base..`).
+///
+/// Matching PostgreSQL, unqualified `RETURNING *` expands target columns first, followed by
+/// visible `FROM`/`USING` columns in `FROM`/`USING` order.
+pub(crate) fn bind_joined_returning<C: crate::CatalogLookup>(
+    catalog: &C,
+    scope: &mut BindScope,
+    ctes: &[crate::ir::BoundCte],
+    target_base: usize,
+    items: &[SelectItem],
+    params: &mut [Option<DataType>],
+) -> Result<BoundReturning> {
+    let clause = RowClause {
+        place: "in RETURNING",
+        params: true,
+        subqueries: true,
+    };
+    let mut cols = Vec::new();
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Wildcard(_) => {
+                // Target columns first, then visible FROM/USING columns in BindScope::star()
+                // order (preserving NATURAL JOIN star order, matching PostgreSQL).
+                let entries: Vec<_> = scope
+                    .star()
+                    .filter(|e| e.binding.slot.0 >= target_base)
+                    .chain(scope.star().filter(|e| e.binding.slot.0 < target_base))
+                    .cloned()
+                    .collect();
+                crate::Limit::Columns.check(cols.len().saturating_add(entries.len()), || {
+                    "RETURNING projection".into()
+                })?;
+                for entry in entries {
+                    let mut expr = TypeCoercer::coerce_expr(entry.to_expr(0));
+                    let mut used = Vec::new();
+                    collect_slots_at(&expr, 0, &mut used);
+                    used.sort_unstable();
+                    used.dedup();
+                    remap_slots_at(&mut expr, 0, &used);
+                    let dt = expr.describe_data_type().unwrap_or(entry.binding.data_type);
+                    cols.push((entry.name.clone(), dt));
+                    out.push(ReturningItem::JoinedExpr { expr, inputs: used });
+                }
+            }
+            SelectItem::QualifiedWildcard(qual, _) => {
+                let entries: Vec<_> = scope.qualified_star(qual).cloned().collect();
+                if entries.is_empty() {
+                    return Err(Error::UnknownTableName { name: qual.clone() });
+                }
+                crate::Limit::Columns.check(cols.len().saturating_add(entries.len()), || {
+                    "RETURNING projection".into()
+                })?;
+                for entry in entries {
+                    let mut expr = TypeCoercer::coerce_expr(entry.to_expr(0));
+                    let mut used = Vec::new();
+                    collect_slots_at(&expr, 0, &mut used);
+                    used.sort_unstable();
+                    used.dedup();
+                    remap_slots_at(&mut expr, 0, &used);
+                    let dt = expr.describe_data_type().unwrap_or(entry.binding.data_type);
+                    cols.push((entry.name.clone(), dt));
+                    out.push(ReturningItem::JoinedExpr { expr, inputs: used });
+                }
+            }
+            SelectItem::Column { col, alias } => {
+                crate::Limit::Columns.check(cols.len().saturating_add(1), || {
+                    "RETURNING projection".into()
+                })?;
+                let (expr, inputs) = bind_joined_expr(
+                    catalog,
+                    scope,
+                    ctes,
+                    &SqlExpr::Column(col.clone()),
+                    clause,
+                    params,
+                )?;
+                let dt = expr.describe_data_type().unwrap_or(DataType::Text);
+                cols.push((alias.clone().unwrap_or_else(|| col.column.clone()), dt));
+                out.push(ReturningItem::JoinedExpr { expr, inputs });
+            }
+            SelectItem::Agg { .. } => return Err(not_allowed("aggregate functions are", clause)),
+            SelectItem::Expr {
+                expr: sql_expr,
+                alias,
+            } => {
+                crate::Limit::Columns.check(cols.len().saturating_add(1), || {
+                    "RETURNING projection".into()
+                })?;
+                let (expr, inputs) =
+                    bind_joined_expr(catalog, scope, ctes, sql_expr, clause, params)?;
+                let dt = expr.describe_data_type().unwrap_or(DataType::Text);
+                let out_name = alias
+                    .clone()
+                    .unwrap_or_else(|| crate::ir::figure_col_name(sql_expr, Some(&expr)));
+                cols.push((out_name, dt));
+                out.push(ReturningItem::JoinedExpr { expr, inputs });
+            }
+        }
+    }
+    Ok(BoundReturning {
+        columns: cols,
+        items: out,
+    })
+}
+
 fn table_qual_matches(qual: &str, canonical_table: &str) -> bool {
     let (_, bare) = rizzdb_core::split_schema_name(canonical_table);
     qual == canonical_table || qual == bare
@@ -375,7 +567,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
             };
             let sch = c.table.as_deref().expect("checked");
             let is_schema_qual = match scope {
-                RowScope::Constant => false,
+                RowScope::Constant | RowScope::TableWithAlias(_, _) => false,
                 RowScope::Table(def) | RowScope::Conflict(def) => {
                     schema_table_matches(sch, &c.column, &def.name)
                 }
@@ -405,6 +597,17 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
                         .any(|(_, col)| col.name == *t && col.data_type == DataType::Json)
                 {
                     return Err(qualifier_mismatch(t, &def.name, "", clause));
+                }
+                Ok(())
+            }
+            RowScope::TableWithAlias(def, alias) => {
+                if let Some(t) = &c.table
+                    && t != alias
+                    && !def
+                        .live_columns()
+                        .any(|(_, col)| col.name == *t && col.data_type == DataType::Json)
+                {
+                    return Err(qualifier_mismatch(t, alias, "", clause));
                 }
                 Ok(())
             }
@@ -461,7 +664,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
 
 fn qualifier_mismatch(t: &str, table: &str, or: &str, clause: RowClause<'_>) -> Error {
     Error::InvalidQuery {
-        kind: rizzdb_core::QueryErrorKind::Syntax,
+        kind: rizzdb_core::QueryErrorKind::UndefinedTable,
         message: format!(
             "table qualifier {t:?} does not match target table {table:?}{or} {}",
             clause.place

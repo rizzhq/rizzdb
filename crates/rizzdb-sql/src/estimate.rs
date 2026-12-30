@@ -362,16 +362,54 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             bytes
         }
         Statement::Update {
+            ctes,
+            recursive: _,
             table,
+            alias,
             assignments,
+            from,
             filter,
             returning,
         } => {
             let mut bytes = estimate_str_bytes(table);
-            for (col, expr) in assignments {
-                bytes = bytes
-                    .saturating_add(estimate_str_bytes(col))
-                    .saturating_add(estimate_update_expr_bytes(expr));
+            if let Some(a) = alias {
+                bytes = bytes.saturating_add(estimate_str_bytes(a));
+            }
+            for cte in ctes {
+                bytes = bytes.saturating_add(estimate_str_bytes(&cte.name));
+                bytes = bytes.saturating_add(estimate_select_bytes(&cte.query));
+            }
+            for item in assignments {
+                match item {
+                    crate::parser::SqlUpdateAssignment::Single(col, expr) => {
+                        bytes = bytes
+                            .saturating_add(estimate_str_bytes(col))
+                            .saturating_add(estimate_update_expr_bytes(expr));
+                    }
+                    crate::parser::SqlUpdateAssignment::MultiExpr { columns, values } => {
+                        for col in columns {
+                            bytes = bytes.saturating_add(estimate_str_bytes(col));
+                        }
+                        for v in values {
+                            bytes = bytes.saturating_add(estimate_update_expr_bytes(v));
+                        }
+                    }
+                    crate::parser::SqlUpdateAssignment::MultiSubquery { columns, query } => {
+                        for col in columns {
+                            bytes = bytes.saturating_add(estimate_str_bytes(col));
+                        }
+                        bytes = bytes.saturating_add(estimate_select_bytes(query));
+                    }
+                }
+            }
+            if let Some((first, joins)) = from {
+                bytes = bytes.saturating_add(estimate_table_ref_bytes(first));
+                for j in joins {
+                    bytes = bytes.saturating_add(estimate_table_ref_bytes(&j.table));
+                    if let Some(on) = &j.on {
+                        bytes = bytes.saturating_add(estimate_expr_bytes(on));
+                    }
+                }
             }
             if let Some(f) = filter {
                 bytes = bytes.saturating_add(estimate_expr_bytes(f));
@@ -384,11 +422,31 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             bytes
         }
         Statement::Delete {
+            ctes,
+            recursive: _,
             table,
+            alias,
+            using,
             filter,
             returning,
         } => {
             let mut bytes = estimate_str_bytes(table);
+            if let Some(a) = alias {
+                bytes = bytes.saturating_add(estimate_str_bytes(a));
+            }
+            for cte in ctes {
+                bytes = bytes.saturating_add(estimate_str_bytes(&cte.name));
+                bytes = bytes.saturating_add(estimate_select_bytes(&cte.query));
+            }
+            if let Some((first, joins)) = using {
+                bytes = bytes.saturating_add(estimate_table_ref_bytes(first));
+                for j in joins {
+                    bytes = bytes.saturating_add(estimate_table_ref_bytes(&j.table));
+                    if let Some(on) = &j.on {
+                        bytes = bytes.saturating_add(estimate_expr_bytes(on));
+                    }
+                }
+            }
             if let Some(f) = filter {
                 bytes = bytes.saturating_add(estimate_expr_bytes(f));
             }

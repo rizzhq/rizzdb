@@ -537,6 +537,17 @@ pub(super) fn enforce_identity_rules(
                             });
                         }
                     }
+                    for ma in &upd.multi_assignments {
+                        if ma.columns.contains(&cid) {
+                            return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::GeneratedAlways,
+                                message: format!(
+                                    "column \"{}\" can only be updated to DEFAULT",
+                                    col.name
+                                ),
+                            });
+                        }
+                    }
                 }
             }
             Ok(())

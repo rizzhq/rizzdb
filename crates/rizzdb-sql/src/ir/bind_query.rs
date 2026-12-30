@@ -17,6 +17,36 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         self.bind_select_boxed(select, params).map(|b| *b)
     }
 
+    /// Registers outer `WITH` CTE schemas on this binder so DML `SET` / `RETURNING` subqueries
+    /// can reference top-level CTEs.
+    pub(crate) fn install_outer_ctes(&mut self, ctes: &[BoundCte]) {
+        for cte in ctes {
+            self.cte_schemas.insert(
+                cte.name.clone(),
+                alloc::sync::Arc::from(cte.query.output_schema.as_slice()),
+            );
+        }
+    }
+
+    /// Binds a sub-SELECT (`SET (c1, c2) = (SELECT ...)`) with `scope` active as the immediate
+    /// outer scope (`depth == 1`).
+    pub(crate) fn bind_subselect_lent(
+        &mut self,
+        select: &SelectStmt,
+        scope: &mut BindScope,
+        params: &mut [Option<DataType>],
+    ) -> Result<BoundSelect> {
+        let id = scope.scope_id;
+        self.next_scope_id = self.next_scope_id.max(id.0.wrapping_add(1));
+        self.scope_stack
+            .push(core::mem::replace(scope, BindScope::new(id)));
+        self.outer_ref_stack.push(Vec::new());
+        let res = self.bind_select(select, params);
+        let _ = self.outer_ref_stack.pop();
+        *scope = self.scope_stack.pop().expect("the lent scope is on top");
+        res
+    }
+
     #[inline(never)]
     pub(super) fn bind_select_boxed(
         &mut self,
@@ -648,20 +678,30 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                             }
                             match self.resolve_col_expr(col) {
                                 Ok(Some(e)) => BoundOrderTarget::Expr(e),
-                                Ok(None) | Err(Error::UnknownColumnName { .. })
-                                    if let Some(call) = self.json_dot_path(col)? =>
-                                {
+                                Ok(None)
+                                | Err(
+                                    Error::UnknownColumnName { .. }
+                                    | Error::InvalidQuery {
+                                        kind: rizzdb_core::QueryErrorKind::UndefinedTable,
+                                        ..
+                                    },
+                                ) if let Some(call) = self.json_dot_path(col)? => {
                                     BoundOrderTarget::Expr(self.bind_expr_inner(&call, params)?)
                                 }
-                                Ok(None) | Err(Error::UnknownColumnName { .. }) => {
+                                Ok(None)
+                                | Err(
+                                    Error::UnknownColumnName { .. }
+                                    | Error::InvalidQuery {
+                                        kind: rizzdb_core::QueryErrorKind::UndefinedTable,
+                                        ..
+                                    },
+                                ) => {
                                     if self.mode == BindMode::Permissive {
                                         BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(
                                             col.clone(),
                                         ))
                                     } else {
-                                        return Err(Error::UnknownColumnName {
-                                            name: col.column.clone(),
-                                        });
+                                        return Err(self.unresolved_col_err(col));
                                     }
                                 }
                                 Err(e) => return Err(e),
@@ -1133,6 +1173,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         table_id: tid,
                         def,
                         qualifier: qualifier.clone(),
+                        emit_row_id: false,
                     },
                     cols,
                     qualifier,

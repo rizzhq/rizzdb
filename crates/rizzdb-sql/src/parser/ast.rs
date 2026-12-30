@@ -128,21 +128,37 @@ pub(crate) enum Statement {
         /// Optional `RETURNING <items>` projection.
         returning: Option<Vec<SelectItem>>,
     },
-    /// `UPDATE table SET col = expr, ... [WHERE expr] [RETURNING ...]`
+    /// `[WITH ...] UPDATE [ONLY] table [[AS] alias] SET ... [FROM ...] [WHERE expr] [RETURNING ...]`
     Update {
+        /// Optional leading `WITH` CTE definitions.
+        ctes: Vec<CteDef>,
+        /// Whether `WITH RECURSIVE` was specified.
+        recursive: bool,
         /// Target table name.
         table: String,
-        /// `(column_name, value_expr)` assignments.
-        assignments: Vec<(String, SqlUpdateExpr)>,
+        /// Optional target table alias.
+        alias: Option<String>,
+        /// Single-column and multi-column `SET` assignments.
+        assignments: Vec<SqlUpdateAssignment>,
+        /// Optional `FROM` relation list (`(first_table, joins)`).
+        from: Option<(TableRef, Vec<JoinClause>)>,
         /// Optional `WHERE` filter.
         filter: Option<SqlExpr>,
         /// Optional `RETURNING <items>` projection.
         returning: Option<Vec<SelectItem>>,
     },
-    /// `DELETE FROM table [WHERE expr] [RETURNING ...]`
+    /// `[WITH ...] DELETE FROM [ONLY] table [[AS] alias] [USING ...] [WHERE expr] [RETURNING ...]`
     Delete {
+        /// Optional leading `WITH` CTE definitions.
+        ctes: Vec<CteDef>,
+        /// Whether `WITH RECURSIVE` was specified.
+        recursive: bool,
         /// Target table name.
         table: String,
+        /// Optional target table alias.
+        alias: Option<String>,
+        /// Optional `USING` relation list (`(first_table, joins)`).
+        using: Option<(TableRef, Vec<JoinClause>)>,
         /// Optional `WHERE` filter.
         filter: Option<SqlExpr>,
         /// Optional `RETURNING <items>` projection.
@@ -433,6 +449,27 @@ pub(crate) enum SqlUpdateExpr {
     DecimalLiteral(String),
     /// Arbitrary scalar expression over the row's columns, literals, parameters, and functions.
     Expr(SqlExpr),
+}
+
+/// A `SET` target item in an `UPDATE` statement.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SqlUpdateAssignment {
+    /// `col = expr | DEFAULT`
+    Single(String, SqlUpdateExpr),
+    /// `(col1, col2, ...) = [ROW] (expr1, expr2, ...)`
+    MultiExpr {
+        /// Target column names, in order.
+        columns: Vec<String>,
+        /// RHS expressions / `DEFAULT` items, in order.
+        values: Vec<SqlUpdateExpr>,
+    },
+    /// `(col1, col2, ...) = (SELECT ...)`
+    MultiSubquery {
+        /// Target column names, in order.
+        columns: Vec<String>,
+        /// RHS sub-SELECT producing one tuple per target row.
+        query: Box<SelectStmt>,
+    },
 }
 
 /// A parsed SQL expression.

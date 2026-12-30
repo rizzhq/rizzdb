@@ -270,6 +270,7 @@ impl Leaf {
                 table_id,
                 def,
                 qualifier,
+                emit_row_id,
             } => {
                 let mut cols = Vec::new();
                 let mut names = Vec::new();
@@ -278,6 +279,10 @@ impl Leaf {
                     cols.push(c);
                     names.push(d.name.clone());
                     types.push(d.data_type);
+                }
+                if *emit_row_id {
+                    names.push(String::new());
+                    types.push(DataType::Int64);
                 }
                 (
                     Some((*table_id, def.clone())),
@@ -329,9 +334,11 @@ impl Leaf {
 
     /// Whether `slot` is the input table's one-column primary key.
     pub(super) fn primary_key(&self, slot: usize) -> bool {
-        self.table
-            .as_ref()
-            .is_some_and(|(_, def)| def.primary_key == [self.cols[slot]])
+        slot < self.cols.len()
+            && self
+                .table
+                .as_ref()
+                .is_some_and(|(_, def)| def.primary_key == [self.cols[slot]])
     }
 
     /// The single-table plan of the carried slots through the pushed conjuncts, in `order`
@@ -381,6 +388,9 @@ impl Leaf {
     /// Whether reads by values of `slot` are key reads: it is the one-column primary key or
     /// leads an index.
     pub(super) fn keyed(&self, storage: &dyn Storage, slot: usize) -> bool {
+        if slot >= self.cols.len() {
+            return false;
+        }
         let Some((table, def)) = &self.table else {
             return false;
         };

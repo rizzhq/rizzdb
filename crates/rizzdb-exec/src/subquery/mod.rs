@@ -22,7 +22,7 @@ use crate::expr::Env;
 use crate::select::{self, SelectPlan};
 use crate::storage::Storage;
 
-pub(crate) use apply::{Apply, CorrelatedLeftJoin};
+pub(crate) use apply::{Apply, CorrelatedLeftJoin, CorrelatedMultiSub};
 pub(crate) use cte::{flatten_derived, for_each_expr_mut, inline_ctes};
 pub use cte_spool::CteSpool;
 pub(crate) use row_subs::{RowExprMemos, RowExprPlan};

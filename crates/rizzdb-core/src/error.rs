@@ -851,6 +851,8 @@ pub enum QueryErrorKind {
     ActiveSqlTransaction,
     /// Unrecognized configuration parameter or catalog object (SQLSTATE `42704`).
     UndefinedObject,
+    /// Missing `FROM`-clause entry or mismatched table qualifier (SQLSTATE `42P01`).
+    UndefinedTable,
 }
 
 impl QueryErrorKind {
@@ -877,6 +879,7 @@ impl QueryErrorKind {
             Self::InFailedSqlTransaction => "25P02",
             Self::ActiveSqlTransaction => "25001",
             Self::UndefinedObject => "42704",
+            Self::UndefinedTable => "42P01",
         }
     }
 }

@@ -17,6 +17,9 @@ pub enum BoundFrom {
         def: alloc::sync::Arc<TableDef>,
         /// Effective table qualifier (alias or bare table name).
         qualifier: String,
+        /// When `true`, appends the physical `RowId` (`sequence as i64`) as a trailing `Int64`
+        /// slot for joined DML target-row tracking (`UPDATE ... FROM` / `DELETE ... USING`).
+        emit_row_id: bool,
     },
     /// Derived table `(SELECT ...) AS alias`.
     Subquery {
@@ -283,11 +286,18 @@ impl BoundFrom {
     #[must_use]
     pub fn output_columns(&self) -> Option<Vec<(String, DataType)>> {
         match self {
-            Self::Table { def, .. } => Some(
-                def.live_columns()
+            Self::Table {
+                def, emit_row_id, ..
+            } => {
+                let mut cols: Vec<(String, DataType)> = def
+                    .live_columns()
                     .map(|(_, c)| (c.name.clone(), c.data_type))
-                    .collect(),
-            ),
+                    .collect();
+                if *emit_row_id {
+                    cols.push((String::new(), DataType::Int64));
+                }
+                Some(cols)
+            }
             Self::Subquery { columns, .. }
             | Self::CteRef { columns, .. }
             | Self::TableFunc { columns, .. } => Some(columns.clone()),

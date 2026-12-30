@@ -390,7 +390,10 @@ impl SelectPlan {
                     Self::read(t, read, columns, None, env, storage)
                 },
             )?;
-            return Ok((Input::Table(charged(batches, env.rc)), false));
+            return Ok((
+                Input::Table(charged(with_row_id_col(batches, t.emit_row_id), env.rc)),
+                false,
+            ));
         }
         target.filters = self.filter.is_some();
         let keyed = keys.map(|(slot, values)| t.facts.with_in(slot, values));
@@ -405,7 +408,10 @@ impl SelectPlan {
             columns
         };
         let batches = Self::read(t, read, columns, self.filter.as_ref(), env, storage)?;
-        Ok((Input::Table(charged(batches, env.rc)), exact))
+        Ok((
+            Input::Table(charged(with_row_id_col(batches, t.emit_row_id), env.rc)),
+            exact,
+        ))
     }
 
     /// The batches of `read`; `filter`, over `t`'s columns, is what a [`Read::Stop`] keeps
@@ -1386,4 +1392,23 @@ impl SelectPlan {
             types: &self.types[..self.visible],
         }))
     }
+}
+
+/// Appends each batch's physical `RowId` (`sequence as i64`) as a trailing `Int64` column when
+/// `emit_row_id` is `true` (used by joined `UPDATE ... FROM` and `DELETE ... USING`).
+fn with_row_id_col<'a>(batches: Batches<'a>, emit_row_id: bool) -> Batches<'a> {
+    if !emit_row_id {
+        return batches;
+    }
+    Box::new(batches.map(|res| {
+        res.map(|mut b| {
+            let ids: Vec<i64> = b.row_ids.iter().map(|id| id.sequence as i64).collect();
+            let validity = vec![true; ids.len()];
+            b.columns.push(rizzdb_core::Column::new(
+                rizzdb_core::ColumnVec::Int64(ids),
+                validity,
+            ));
+            b
+        })
+    }))
 }

@@ -14,6 +14,7 @@ mod correlated_bound;
 mod ddl_dml;
 mod expressions_cte;
 mod fts;
+mod joined_dml;
 mod joins;
 mod json_facets;
 mod keyless;

@@ -132,12 +132,15 @@ pub(crate) struct TableSource {
     fetch: Vec<ColumnId>,
     /// The position in `fetch` of each of the scan's `projs`' JSON column.
     sources: Vec<usize>,
+    /// When `true`, appends `Column::Int64(row_ids)` after `columns` for joined DML row tracking.
+    pub(super) emit_row_id: bool,
 }
 
 impl TableSource {
-    /// Total projected columns read from storage: table columns plus shredded JSON subcolumns.
+    /// Total projected columns read from storage: table columns plus shredded JSON subcolumns
+    /// (plus the trailing `RowId` column when `emit_row_id` is set).
     pub(super) fn projected_cols(&self) -> usize {
-        self.columns.len() + self.scan.projs.len()
+        self.columns.len() + self.scan.projs.len() + usize::from(self.emit_row_id)
     }
 
     /// Builds a planner [`Target`] for this table. Shredded JSON projections (`scan.projs`) are
@@ -332,7 +335,12 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
     // Scalar JSON-path reads of the table become columns read after the table's, followed by
     // any full-text calls.
     let mut projs = Vec::new();
-    if let Some(BoundFrom::Table { def, .. }) = &s.from {
+    if let Some(BoundFrom::Table {
+        def,
+        emit_row_id: false,
+        ..
+    }) = &s.from
+    {
         let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
         for e in outputs.iter_mut().chain(filter.iter_mut()) {
             json_projs(e, slots.len(), &slots, &mut projs);
@@ -341,11 +349,14 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
     let has_fts = outputs.iter().chain(filter.iter()).any(has_fts);
     let mut calls = Vec::new();
     if has_fts {
-        let Some(BoundFrom::Table { def, .. }) = &s.from else {
+        let Some(BoundFrom::Table {
+            def, emit_row_id, ..
+        }) = &s.from
+        else {
             return None;
         };
         let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
-        let fts_base = slots.len() + projs.len();
+        let fts_base = slots.len() + usize::from(*emit_row_id) + projs.len();
         for e in outputs.iter_mut().chain(filter.iter_mut()) {
             if !fts::extract(e, fts_base, &slots, &mut calls) {
                 return None;
@@ -360,7 +371,12 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
     }
     let source = match &s.from {
         None => Source::OneRow,
-        Some(BoundFrom::Table { table_id, def, .. }) => {
+        Some(BoundFrom::Table {
+            table_id,
+            def,
+            emit_row_id,
+            ..
+        }) => {
             let slots: Vec<ColumnId> = def.live_columns().map(|(id, _)| id).collect();
             let base = slots.len();
             let mut read = Vec::new();
@@ -375,6 +391,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
             }
             read.sort_unstable();
             read.dedup();
+            let emit_row_id_col = *emit_row_id && read.contains(&base);
             let order: Option<Vec<(usize, Order)>> = sort
                 .iter()
                 .map(|(pos, o)| match &outputs[*pos] {
@@ -403,7 +420,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                         })
                 })
                 .collect();
-            let fts_base = base + projs.len();
+            let fts_base = base + usize::from(*emit_row_id) + projs.len();
             scan.projs = projs;
             let mut fts = has_fts.then(|| {
                 fts_of(
@@ -440,6 +457,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 fts,
                 fetch,
                 sources,
+                emit_row_id: emit_row_id_col,
             }))
         }
         Some(BoundFrom::Subquery {
@@ -458,7 +476,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
         Some(_) => return None,
     };
     let point = match &source {
-        Source::Table(t) if t.fts.is_none() => {
+        Source::Table(t) if t.fts.is_none() && !t.emit_row_id => {
             PointGet::of(t, &outputs, s.distinct || !sort.is_empty())
         }
         _ => None,

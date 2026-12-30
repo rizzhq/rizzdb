@@ -1233,3 +1233,99 @@ fn eval_join_on_preds(preds: &[TypedExpr], combined: &[Value], env: &Env<'_>) ->
     }
     Ok(true)
 }
+
+/// A planned multi-column sub-SELECT (`UPDATE ... SET (c1, c2) = (SELECT ...)`), supporting both
+/// uncorrelated and correlated references to the target (or joined `FROM`) row via the same
+/// outer-column-to-parameter rewrite used by [`Correlated`].
+#[derive(Clone, Debug)]
+pub(crate) struct CorrelatedMultiSub {
+    plan: Box<Statement>,
+    sub_scans: usize,
+    outer: Vec<usize>,
+    own_params: usize,
+    arity: usize,
+}
+
+impl CorrelatedMultiSub {
+    pub(crate) fn plan(body: &BoundSelect) -> Option<Self> {
+        let mut rewritten = body.clone();
+        let own_params = max_param(&rewritten);
+        let mut outer = Vec::new();
+        let mut ok = true;
+        bind_outer(&mut rewritten, 0, own_params, &mut outer, &mut ok);
+        if !ok {
+            return None;
+        }
+        let columns = rewritten.output_schema.clone();
+        let arity = columns.len();
+        let mut sub_plan = if super::plain(&rewritten) {
+            plan(&rewritten, &columns)?
+        } else {
+            plan(&super::inline_ctes(&rewritten)?, &columns)?
+        };
+        let mut sub_scans = 0;
+        sub_plan.number_scans(&mut sub_scans);
+        Some(Self {
+            plan: Box::new(sub_plan),
+            sub_scans,
+            outer,
+            own_params,
+            arity,
+        })
+    }
+
+    pub(crate) fn calls(&self, names: &[&str]) -> bool {
+        self.plan.calls(names)
+    }
+
+    pub(crate) fn number_scans(&mut self, _next: &mut usize) {
+        let mut n = 0;
+        self.plan.number_scans(&mut n);
+        self.sub_scans = n;
+    }
+
+    pub(crate) fn tables(&self) -> Box<dyn Iterator<Item = TableId> + '_> {
+        self.plan.tables()
+    }
+
+    /// Evaluates the multi-column sub-SELECT for one outer row:
+    /// - 0 rows -> `vec![Value::Null; arity]`
+    /// - 1 row  -> its column values
+    /// - >1 row -> SQLSTATE `21000` (`Error::CardinalityViolation`)
+    pub(crate) fn eval_single_row(
+        &self,
+        outer_row: &[Value],
+        env: Env<'_>,
+        storage: &dyn Storage,
+    ) -> Result<Vec<Value>> {
+        env.rc.check_cancel()?;
+        let mut params: Vec<Value> = env.params.to_vec();
+        // alloc-bounded: O(schema) query param count + outer column refs
+        params.resize(self.own_params, Value::Null);
+        for &slot in &self.outer {
+            params.push(outer_row[slot].clone());
+        }
+        let scans = crate::scan_cells(self.sub_scans);
+        let inner = Env {
+            params: &params,
+            scans: &scans,
+            ..env
+        };
+        let mut out: Option<Vec<Value>> = None;
+        self.plan.for_each(inner, storage, &mut |b| {
+            if b.is_empty() {
+                return Ok(true);
+            }
+            if b.len() > 1 || out.is_some() {
+                return Err(rizzdb_core::Error::CardinalityViolation {
+                    message: "more than one row returned by a subquery used as an expression"
+                        .into(),
+                });
+            }
+            out = Some(b.columns().iter().map(|c| c.get(0)).collect());
+            Ok(true)
+        })?;
+        // alloc-bounded: O(schema) multi-column SET arity (<= Limit::Columns)
+        Ok(out.unwrap_or_else(|| vec![Value::Null; self.arity]))
+    }
+}

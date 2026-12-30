@@ -23,52 +23,66 @@ impl<'a> Parser<'a> {
         res
     }
 
-    pub(super) fn parse_select_inner(&mut self) -> Result<Box<SelectStmt>> {
+    pub(super) fn parse_with_clause(&mut self) -> Result<(Vec<CteDef>, bool)> {
         let mut ctes = Vec::new();
-        let mut recursive = false;
-        if self.eat_kw("WITH") {
-            recursive = self.eat_kw("RECURSIVE");
-            loop {
-                self.total_ctes += 1;
-                Limit::Ctes.check(self.total_ctes, || "query".into())?;
-                let name = self.parse_ident()?;
-                let columns = if self.consume_if(&Token::LParen) {
-                    let mut cols = Vec::new();
-                    loop {
-                        cols.push(self.parse_ident()?);
-                        if !self.consume_if(&Token::Comma) {
-                            break;
-                        }
+        let recursive = self.eat_kw("RECURSIVE");
+        loop {
+            self.total_ctes += 1;
+            Limit::Ctes.check(self.total_ctes, || "query".into())?;
+            let name = self.parse_ident()?;
+            let columns = if self.consume_if(&Token::LParen) {
+                let mut cols = Vec::new();
+                loop {
+                    cols.push(self.parse_ident()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
                     }
-                    self.expect(&Token::RParen)?;
-                    Some(cols)
-                } else {
-                    None
-                };
-                self.expect_kw("AS")?;
-                // Optional PostgreSQL CTE materialization hint (`[NOT] MATERIALIZED`).
-                let materialized = if self.eat_kw("NOT") {
-                    self.expect_kw("MATERIALIZED")?;
-                    crate::ir::CteMaterialized::NotMaterialized
-                } else if self.eat_kw("MATERIALIZED") {
-                    crate::ir::CteMaterialized::Materialized
-                } else {
-                    crate::ir::CteMaterialized::Default
-                };
-                self.expect(&Token::LParen)?;
-                let query = self.parse_select()?;
-                self.expect(&Token::RParen)?;
-                ctes.push(CteDef {
-                    name,
-                    columns,
-                    materialized,
-                    query,
-                });
-                if !self.consume_if(&Token::Comma) {
-                    break;
                 }
+                self.expect(&Token::RParen)?;
+                Some(cols)
+            } else {
+                None
+            };
+            self.expect_kw("AS")?;
+            // Optional PostgreSQL CTE materialization hint (`[NOT] MATERIALIZED`).
+            let materialized = if self.eat_kw("NOT") {
+                self.expect_kw("MATERIALIZED")?;
+                crate::ir::CteMaterialized::NotMaterialized
+            } else if self.eat_kw("MATERIALIZED") {
+                crate::ir::CteMaterialized::Materialized
+            } else {
+                crate::ir::CteMaterialized::Default
+            };
+            self.expect(&Token::LParen)?;
+            let query = self.parse_select()?;
+            self.expect(&Token::RParen)?;
+            ctes.push(CteDef {
+                name,
+                columns,
+                materialized,
+                query,
+            });
+            if !self.consume_if(&Token::Comma) {
+                break;
             }
         }
+        Ok((ctes, recursive))
+    }
+
+    pub(super) fn parse_select_inner(&mut self) -> Result<Box<SelectStmt>> {
+        let (ctes, recursive) = if self.eat_kw("WITH") {
+            self.parse_with_clause()?
+        } else {
+            (Vec::new(), false)
+        };
+        self.parse_select_after_with(ctes, recursive)
+    }
+
+    pub(super) fn parse_select_after_with(
+        &mut self,
+        ctes: Vec<CteDef>,
+        recursive: bool,
+    ) -> Result<Box<SelectStmt>> {
         let mut first: Box<SelectStmt> = if self.consume_if(&Token::LParen) {
             let inner = self.parse_select_boxed()?;
             self.expect(&Token::RParen)?;
@@ -414,95 +428,12 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let from = if self.eat_kw("FROM") {
-            Some(self.parse_table_ref()?)
+        let (from, joins) = if self.eat_kw("FROM") {
+            let (first, joins) = self.parse_from_list()?;
+            (Some(first), joins)
         } else {
-            None
+            (None, Vec::new())
         };
-        let mut joins = Vec::new();
-        if from.is_some() {
-            loop {
-                if self.peek() == Some(&Token::Comma) || self.peek_join_keyword() {
-                    Limit::Joins.check(joins.len() + 1, || "FROM clause".into())?;
-                }
-                if self.consume_if(&Token::Comma) {
-                    self.bump_nodes(1)?;
-                    let table = self.parse_table_ref()?;
-                    joins.push(JoinClause {
-                        kind: JoinKind::Inner,
-                        natural: false,
-                        table,
-                        on: None,
-                    });
-                    continue;
-                }
-                let natural = self.eat_kw("NATURAL");
-                let mut is_cross = false;
-                let kind = if self.eat_kw("INNER") {
-                    self.expect_kw("JOIN")?;
-                    Some(JoinKind::Inner)
-                } else if self.eat_kw("JOIN") {
-                    Some(JoinKind::Inner)
-                } else if self.eat_kw("LEFT") {
-                    if self.eat_kw("SEMI") {
-                        self.expect_kw("JOIN")?;
-                        Some(JoinKind::Semi)
-                    } else if self.eat_kw("ANTI") {
-                        self.expect_kw("JOIN")?;
-                        Some(JoinKind::Anti)
-                    } else {
-                        let _ = self.eat_kw("OUTER");
-                        self.expect_kw("JOIN")?;
-                        Some(JoinKind::Left)
-                    }
-                } else if self.eat_kw("RIGHT") {
-                    let _ = self.eat_kw("OUTER");
-                    self.expect_kw("JOIN")?;
-                    Some(JoinKind::Right)
-                } else if self.eat_kw("FULL") {
-                    let _ = self.eat_kw("OUTER");
-                    self.expect_kw("JOIN")?;
-                    Some(JoinKind::Full)
-                } else if self.eat_kw("CROSS") {
-                    if natural {
-                        return Err(self.err("NATURAL CROSS JOIN is invalid SQL"));
-                    }
-                    self.expect_kw("JOIN")?;
-                    is_cross = true;
-                    Some(JoinKind::Inner)
-                } else {
-                    if natural {
-                        return Err(self.err("expected JOIN after NATURAL"));
-                    }
-                    None
-                };
-                let Some(kind) = kind else {
-                    break;
-                };
-                self.bump_nodes(1)?;
-                let table = self.parse_table_ref()?;
-                let on = if self.eat_kw("ON") {
-                    if natural {
-                        return Err(self.err("NATURAL JOIN cannot also specify an ON clause"));
-                    }
-                    if is_cross {
-                        return Err(self.err("CROSS JOIN cannot specify an ON clause"));
-                    }
-                    Some(self.parse_expr()?)
-                } else {
-                    if !natural && !is_cross {
-                        return Err(self.err("JOIN requires an ON clause"));
-                    }
-                    None
-                };
-                joins.push(JoinClause {
-                    kind,
-                    natural,
-                    table,
-                    on,
-                });
-            }
-        }
 
         let filter = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
@@ -616,6 +547,93 @@ impl<'a> Parser<'a> {
             Some(Token::Ident(s)) if !is_reserved_column_alias(s) => Ok(Some(self.parse_ident()?)),
             _ => Ok(None),
         }
+    }
+
+    pub(super) fn parse_from_list(&mut self) -> Result<(TableRef, Vec<JoinClause>)> {
+        let first = self.parse_table_ref()?;
+        let mut joins = Vec::new();
+        loop {
+            if self.peek() == Some(&Token::Comma) || self.peek_join_keyword() {
+                Limit::Joins.check(joins.len() + 1, || "FROM clause".into())?;
+            }
+            if self.consume_if(&Token::Comma) {
+                self.bump_nodes(1)?;
+                let table = self.parse_table_ref()?;
+                joins.push(JoinClause {
+                    kind: JoinKind::Inner,
+                    natural: false,
+                    table,
+                    on: None,
+                });
+                continue;
+            }
+            let natural = self.eat_kw("NATURAL");
+            let mut is_cross = false;
+            let kind = if self.eat_kw("INNER") {
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Inner)
+            } else if self.eat_kw("JOIN") {
+                Some(JoinKind::Inner)
+            } else if self.eat_kw("LEFT") {
+                if self.eat_kw("SEMI") {
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Semi)
+                } else if self.eat_kw("ANTI") {
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Anti)
+                } else {
+                    let _ = self.eat_kw("OUTER");
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Left)
+                }
+            } else if self.eat_kw("RIGHT") {
+                let _ = self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Right)
+            } else if self.eat_kw("FULL") {
+                let _ = self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Full)
+            } else if self.eat_kw("CROSS") {
+                if natural {
+                    return Err(self.err("NATURAL CROSS JOIN is invalid SQL"));
+                }
+                self.expect_kw("JOIN")?;
+                is_cross = true;
+                Some(JoinKind::Inner)
+            } else {
+                if natural {
+                    return Err(self.err("expected JOIN after NATURAL"));
+                }
+                None
+            };
+            let Some(kind) = kind else {
+                break;
+            };
+            self.bump_nodes(1)?;
+            let table = self.parse_table_ref()?;
+            let on = if self.eat_kw("ON") {
+                if natural {
+                    return Err(self.err("NATURAL JOIN cannot also specify an ON clause"));
+                }
+                if is_cross {
+                    return Err(self.err("CROSS JOIN cannot specify an ON clause"));
+                }
+                Some(self.parse_expr()?)
+            } else {
+                if !natural && !is_cross {
+                    return Err(self.err("JOIN requires an ON clause"));
+                }
+                None
+            };
+            joins.push(JoinClause {
+                kind,
+                natural,
+                table,
+                on,
+            });
+        }
+        Ok((first, joins))
     }
 
     pub(super) fn parse_optional_table_alias(&mut self) -> Result<Option<String>> {
