@@ -164,7 +164,7 @@ impl PreparedSql {
         #[cfg(feature = "testing")]
         let declared = {
             let ro = engine.begin_read_only();
-            let _g = ro.enter_statement(statement.shared());
+            let _g = statement.enter_in_txn(&ro);
             agreement::described_if_rows(&ro, &self.stmt, params)
         };
         self.check_params(params)?;
@@ -491,7 +491,7 @@ pub fn execute_sql_with(
     #[cfg(feature = "testing")]
     let declared = {
         let ro = engine.begin_read_only();
-        let _g = ro.enter_statement(statement.shared());
+        let _g = statement.enter_in_txn(&ro);
         agreement::described_if_rows(&ro, stmt, &[])
     };
     statement.check_now()?;

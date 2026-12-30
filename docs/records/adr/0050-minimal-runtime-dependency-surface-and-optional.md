@@ -3,7 +3,7 @@ id: ADR-0050
 title: "Minimal runtime dependency surface and optional TLS feature"
 status: accepted
 created: 2026-12-08
-issues: [IS-bkrf, IS-92d3, IS-sybs, IS-n7qq]
+issues: [IS-bkrf, IS-92d3, IS-sybs, IS-n7qq, IS-1xwh]
 ---
 
 # ADR-0050 — Minimal runtime dependency surface and optional TLS feature
@@ -99,3 +99,9 @@ Added `jiff-tzdb` (`1.0`, `#![no_std]`, zero proc-macros, zero transitive depend
 deterministically across `#![no_std]`, `SimVfs`, and `FROM scratch` static containers without
 reading host `/usr/share/zoneinfo` or adding a heavyweight datetime library (`ADR-0128`).
 
+### 2026-12-30, IS-1xwh
+
+Added `getrandom = "0.4"` directly to `rizzdb-log` (already locked at `0.4.3` in `Cargo.lock` —
+zero new locked crates and zero proc-macros) to replace the non-CSPRNG `RandomState::new().hash_one`
+counter in `StdVfs::random_u64` and back `SimVfs::new_ephemeral()` (`Database::in_memory_with`)
+with OS CSPRNG entropy (`os_random_u64`). `SimVfs::new(seed)` remains strictly deterministic.

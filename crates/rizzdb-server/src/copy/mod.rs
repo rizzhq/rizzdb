@@ -148,7 +148,7 @@ pub(super) fn resolve_copy_target(
         (tid, tx.snapshot().catalog_version, def, ctx)
     } else {
         let ro = engine.begin_read_only();
-        let entered = ro.enter_statement(statement.shared());
+        let entered = statement.enter_in_txn(&ro);
         let tid = resolve_copy_table_id(&ro, table, statement.search_path(), false)?;
         let def = ro.table_def(tid)?;
         let ctx = rizzdb_query::CatalogDefaultContext::from_txn(&ro);

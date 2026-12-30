@@ -5974,3 +5974,67 @@ fn pgwire_global_and_per_connection_session_memory_caps_and_recovery() {
     c_auto.terminate();
     handle2.shutdown().unwrap();
 }
+
+#[test]
+fn copy_from_stdin_uses_engine_vfs_rng() {
+    let run_with_seed = |seed: u64| -> String {
+        let vfs = std::sync::Arc::new(rizzdb_log::SimVfs::new(seed));
+        let db = Database::create_with_vfs(vfs, DatabaseConfig::default()).unwrap();
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut c = PgClient::connect(handle.local_addr(), false);
+        assert!(
+            c.query("CREATE TABLE u (id UUID DEFAULT gen_random_uuid(), label TEXT)")
+                .errors
+                .is_empty()
+        );
+        let r = c.copy_in("COPY u (label) FROM STDIN", &[b"row1\n\\.\n"], None);
+        assert!(r.errors.is_empty(), "{r:?}");
+        let q = c.query("SELECT id FROM u");
+        assert!(q.errors.is_empty(), "{q:?}");
+        let id = q.rows[0][0].clone().expect("generated uuid");
+        c.terminate();
+        handle.shutdown().unwrap();
+        id
+    };
+
+    // Deterministic SimVfs engines with the same seed must produce identical UUIDs via COPY,
+    // proving COPY FROM STDIN wired the engine VFS RNG instead of the global fallback counter.
+    let s1 = run_with_seed(99);
+    let s2 = run_with_seed(99);
+    assert_eq!(s1, s2);
+
+    // Separate ephemeral in-memory servers must produce distinct UUIDs via COPY.
+    let run_ephemeral = || -> String {
+        let db = Database::in_memory().unwrap();
+        let handle = Server::start(
+            db,
+            ServerConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut c = PgClient::connect(handle.local_addr(), false);
+        assert!(
+            c.query("CREATE TABLE u (id UUID DEFAULT gen_random_uuid(), label TEXT)")
+                .errors
+                .is_empty()
+        );
+        let r = c.copy_in("COPY u (label) FROM STDIN", &[b"row1\n\\.\n"], None);
+        assert!(r.errors.is_empty(), "{r:?}");
+        let q = c.query("SELECT id FROM u");
+        assert!(q.errors.is_empty(), "{q:?}");
+        let id = q.rows[0][0].clone().expect("generated uuid");
+        c.terminate();
+        handle.shutdown().unwrap();
+        id
+    };
+    assert_ne!(run_ephemeral(), run_ephemeral());
+}

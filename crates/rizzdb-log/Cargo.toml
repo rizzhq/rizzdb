@@ -12,6 +12,7 @@ repository.workspace = true
 rizzdb-core.workspace = true
 rizzdb-wire.workspace = true
 crc-fast.workspace = true
+getrandom.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -3,6 +3,7 @@ id: ADR-0105
 title: "Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety"
 status: accepted
 created: 2026-12-23
+issues: [IS-1xwh]
 ---
 
 # ADR-0105 — Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety
@@ -71,3 +72,14 @@ replication, RBAC, and extension milestones:
   adversarial pre-auth testing into the `server-ops` rewrite.
 - New cache, quoting, wire-protocol, or privilege surfaces require a single entry gate and
   corresponding hostile-input/fuzz coverage before reaching `Readiness >= 7.0`.
+
+## Amendments
+
+### 2026-12-30, IS-1xwh
+
+Backed `StdVfs::random_u64` and ephemeral `SimVfs::new_ephemeral()` (`Database::in_memory_with`)
+with the OS CSPRNG (`getrandom::fill`, failing loudly on RNG errors) rather than `RandomState`
+or hardcoded seed `1`, while keeping `SimVfs::new(seed)` deterministic for simulation tests.
+All production statement entry sites now route through `Statement::enter_in_txn` /
+`Statement::attach_engine` so `COPY FROM STDIN` and utility snapshots never fall back to the
+deterministic `default_random_u64()` counter.

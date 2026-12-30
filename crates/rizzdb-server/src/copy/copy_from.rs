@@ -40,9 +40,8 @@ pub(crate) fn handle_copy_from_stdin(
     {
         return Err(Error::ReadOnlyTransaction.into());
     }
-    let _entered = txn
-        .as_ref()
-        .map(|tx| tx.enter_statement(statement.shared()));
+    statement.attach_engine(engine);
+    let _entered = txn.as_ref().map(|tx| statement.enter_in_txn(tx));
     handle_copy_from_stdin_inner(
         stream,
         engine,
@@ -174,7 +173,7 @@ fn handle_copy_from_stdin_inner(
             } else {
                 let mut tx = session.begin()?;
                 let stmt_res = {
-                    let _stmt_guard = tx.enter_statement(statement.shared());
+                    let _stmt_guard = statement.enter_in_txn(&tx);
                     if !tx.table_schema_unchanged_since(target.table_id, target.catalog_version) {
                         Err(Error::SchemaChanged {
                             table: target.table_id,
@@ -259,7 +258,7 @@ fn handle_copy_from_stdin_inner(
             Err(err) => Err(err),
             Ok(mut tx) => {
                 let stmt_res = {
-                    let _stmt_guard = tx.enter_statement(statement.shared());
+                    let _stmt_guard = statement.enter_in_txn(&tx);
                     if !tx.table_schema_unchanged_since(target.table_id, target.catalog_version) {
                         Err(Error::SchemaChanged {
                             table: target.table_id,

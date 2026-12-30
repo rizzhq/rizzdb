@@ -23,6 +23,26 @@ pub fn io_uring_available() -> bool {
     false
 }
 
+/// Draws a cryptographically secure `u64` from the OS CSPRNG (`ADR-0011`, `ADR-0050`).
+///
+/// Fails loudly rather than returning predictable or zero-entropy bytes if the OS CSPRNG fails.
+#[expect(
+    clippy::expect_used,
+    reason = "OS CSPRNG failure is fatal; engine must never emit zero-entropy random values"
+)]
+pub(crate) fn os_random_u64() -> u64 {
+    #[cfg(kani)]
+    {
+        kani::any()
+    }
+    #[cfg(not(kani))]
+    {
+        let mut buf = [0u8; 8];
+        getrandom::fill(&mut buf).expect("OS CSPRNG unavailable");
+        u64::from_le_bytes(buf)
+    }
+}
+
 #[cfg(unix)]
 use batch::FdDrainBarrier;
 #[cfg(unix)]
@@ -673,22 +693,8 @@ impl Vfs for StdVfs {
             .map_err(|e| io_error("sync_dir", "", e))
     }
 
-    #[allow(clippy::disallowed_types)] // ADR-0011: StdVfs::random_u64 is the sole OS entropy boundary
     fn random_u64(&self) -> u64 {
-        #[cfg(kani)]
-        {
-            kani::any()
-        }
-        #[cfg(not(kani))]
-        {
-            use std::collections::hash_map::RandomState;
-            use std::hash::BuildHasher;
-            use std::sync::atomic::{AtomicU64, Ordering};
-
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            RandomState::new().hash_one(seq)
-        }
+        os_random_u64()
     }
 
     fn prefers_preallocation(&self) -> bool {

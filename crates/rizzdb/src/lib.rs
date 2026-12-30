@@ -276,14 +276,16 @@ impl Database {
         Ok(Self::with_engine(engine, &config))
     }
 
-    /// Creates an ephemeral in-memory database (backed by `SimVfs`).
+    /// Creates an ephemeral in-memory database (backed by `SimVfs::new_ephemeral`, which uses OS
+    /// entropy for `random_u64`). For deterministic simulation tests, pass `SimVfs::new(seed)` to
+    /// [`Database::create_with_vfs`].
     pub fn in_memory() -> Result<Self> {
         Self::in_memory_with(DatabaseConfig::default())
     }
 
-    /// Creates an ephemeral in-memory database with `config`.
+    /// Creates an ephemeral in-memory database with `config` (backed by `SimVfs::new_ephemeral`).
     pub fn in_memory_with(config: DatabaseConfig) -> Result<Self> {
-        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(1));
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new_ephemeral());
         let engine = Engine::create(vfs, config.to_engine_config())?;
         Ok(Self::with_engine(engine, &config))
     }
@@ -1816,5 +1818,16 @@ mod facade_guc_parity_tests {
         let cnt2 = db.query("SELECT count(*) FROM bounded").unwrap();
         assert_eq!(cnt2.rows, vec![vec![Value::Int64(1_500)]]);
         db.close().unwrap();
+    }
+
+    #[test]
+    fn in_memory_databases_generate_distinct_uuids() {
+        let db1 = Database::in_memory().unwrap();
+        let db2 = Database::in_memory().unwrap();
+        let u1 = db1.query("SELECT gen_random_uuid()").unwrap().rows[0][0].clone();
+        let u2 = db2.query("SELECT gen_random_uuid()").unwrap().rows[0][0].clone();
+        assert_ne!(u1, u2);
+        db1.close().unwrap();
+        db2.close().unwrap();
     }
 }

@@ -681,6 +681,7 @@ name = "rizzdb-log"
 version = "0.1.0"
 dependencies = [
  "crc-fast",
+ "getrandom 0.4.3",
  "io-uring",
  "loom",
  "proptest",

@@ -634,6 +634,15 @@ impl EngineInner {
         self.engine_id
     }
 
+    /// Returns a random `u64` source backed by the engine's [`rizzdb_log::Vfs::random_u64`]
+    /// (`StdVfs` / ephemeral `SimVfs` OS CSPRNG in production, deterministic stream under
+    /// `SimVfs::new(seed)`; `ADR-0011`).
+    #[must_use]
+    pub fn random_u64_source(&self) -> std::sync::Arc<dyn Fn() -> u64 + Send + Sync> {
+        let vfs = std::sync::Arc::clone(&self.vfs);
+        std::sync::Arc::new(move || vfs.random_u64())
+    }
+
     /// Lazily initializes and returns the engine-owned SQL cache container (`ADR-0103`).
     pub fn sql_caches<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Option<&T> {
         self.sql_caches

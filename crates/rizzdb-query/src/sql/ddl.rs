@@ -916,7 +916,7 @@ pub(super) fn exec_stmt_on_engine(
             }
             StatementKind::Query => {
                 let ro = engine.begin_read_only();
-                let _entered = ro.enter_statement(statement.shared());
+                let _entered = statement.enter_in_txn(&ro);
                 Ok(SqlResult::Query(super::routed::select(
                     &ro,
                     memo.map(|m| m.0),
@@ -965,7 +965,7 @@ pub(super) fn exec_stmt_on_engine(
             StatementKind::Explain => {
                 let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
                 let ro = engine.begin_read_only();
-                let _entered = ro.enter_statement(statement.shared());
+                let _entered = statement.enter_in_txn(&ro);
                 Ok(SqlResult::Explain(exec_explain(
                     &ro, &query, params, analyze,
                 )?))
@@ -1025,7 +1025,7 @@ pub(super) fn exec_stmt_on_engine(
             fulltext,
         }) => {
             let ro = engine.begin_read_only();
-            let entered = ro.enter_statement(statement.shared());
+            let entered = statement.enter_in_txn(&ro);
             let table_id = resolve_table(&ro, table)?;
             let def = ro.table_def(table_id)?;
             drop(entered);
@@ -1185,7 +1185,7 @@ pub(super) fn exec_stmt_on_engine(
         Utility::CompactTable { table } => {
             let cancel = statement.cancel_flag().map(std::sync::Arc::as_ref);
             let ro = engine.begin_read_only();
-            let entered = ro.enter_statement(statement.shared());
+            let entered = statement.enter_in_txn(&ro);
             let table_id = resolve_table(&ro, table)?;
             drop(entered);
             drop(ro);

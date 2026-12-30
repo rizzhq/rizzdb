@@ -18,7 +18,7 @@ pub(super) fn exec_analyze(
     statement: &Arc<Statement>,
 ) -> Result<SqlResult> {
     let ro = engine.begin_read_only();
-    let entered = ro.enter_statement(statement.shared());
+    let entered = statement.enter_in_txn(&ro);
     let res = exec_analyze_in_txn(&ro, targets);
     drop(entered);
     drop(ro);

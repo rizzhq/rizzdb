@@ -403,6 +403,8 @@ struct Inner {
     rng: SimRng,
     /// Source of `random_u64`, separate from `rng` (rule 8).
     random: SimRng,
+    /// When `true` (`SimVfs::new_ephemeral`), `random_u64` draws from the OS CSPRNG instead of `random`.
+    use_os_rng: bool,
     fail_writes: f64,
     fail_syncs: f64,
     fail_sync_match: Option<NameMatch>,
@@ -658,6 +660,7 @@ impl SimVfs {
             pending: Vec::new(),
             rng: SimRng::seed_from_u64(seed),
             random: random_stream(seed),
+            use_os_rng: false,
             fail_writes: 0.0,
             fail_syncs: 0.0,
             fail_sync_match: None,
@@ -669,6 +672,16 @@ impl SimVfs {
             appended: BTreeMap::new(),
             holds: HoldLog::default(),
         })
+    }
+
+    /// An ephemeral in-memory file system whose `random_u64` draws from the OS CSPRNG instead of a
+    /// fixed seed (used by `Database::in_memory_with`).
+    #[must_use]
+    pub fn new_ephemeral() -> Self {
+        let seed = crate::vfs::os_random_u64();
+        let vfs = Self::new(seed);
+        vfs.state().use_os_rng = true;
+        vfs
     }
 
     fn from_inner(inner: Inner) -> Self {
@@ -834,6 +847,7 @@ impl SimVfs {
             pending: Vec::new(),
             rng: SimRng::seed_from_u64(rng.next_u64()),
             random: random_stream(seed),
+            use_os_rng: false,
             fail_writes: 0.0,
             fail_syncs: 0.0,
             fail_sync_match: None,
@@ -1307,7 +1321,13 @@ impl Vfs for SimVfs {
     }
 
     fn random_u64(&self) -> u64 {
-        self.state().random.next_u64()
+        let mut inner = self.state();
+        if inner.use_os_rng {
+            drop(inner);
+            crate::vfs::os_random_u64()
+        } else {
+            inner.random.next_u64()
+        }
     }
 
     /// The `locked` flag of the shared state: clones behave as processes on one directory. Not
@@ -2452,5 +2472,24 @@ mod tests {
                 .unwrap(),
             b"bm-data-persisted"
         );
+    }
+
+    #[test]
+    fn ephemeral_and_std_random_u64_differ_while_seeded_sim_repeats() {
+        let s1 = SimVfs::new(42);
+        let s2 = SimVfs::new(42);
+        let seq1: Vec<u64> = (0..4).map(|_| s1.random_u64()).collect();
+        let seq2: Vec<u64> = (0..4).map(|_| s2.random_u64()).collect();
+        assert_eq!(seq1, seq2);
+
+        let e1 = SimVfs::new_ephemeral();
+        let e2 = SimVfs::new_ephemeral();
+        let eseq1: [u64; 2] = [e1.random_u64(), e1.random_u64()];
+        let eseq2: [u64; 2] = [e2.random_u64(), e2.random_u64()];
+        assert_ne!(eseq1, eseq2);
+
+        let oseq1: [u64; 2] = [crate::vfs::os_random_u64(), crate::vfs::os_random_u64()];
+        let oseq2: [u64; 2] = [crate::vfs::os_random_u64(), crate::vfs::os_random_u64()];
+        assert_ne!(oseq1, oseq2);
     }
 }

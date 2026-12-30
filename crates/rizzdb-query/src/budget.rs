@@ -573,6 +573,19 @@ impl Statement {
         Ok(out)
     }
 
+    /// Binds this statement's RNG source to `engine`'s `Vfs::random_u64` when no
+    /// transaction is currently entered (for example autocommit or bulk-load `COPY FROM STDIN`).
+    pub fn attach_engine(&self, engine: &rizzdb_txn::Engine) {
+        let _ = self.rng.get_or_init(|| engine.random_u64_source());
+    }
+
+    /// Enters this statement on `txn` without repeating [`Self::check_now`], binding its RNG
+    /// source to `txn`'s engine `Vfs::random_u64`.
+    pub fn enter_in_txn(self: &Arc<Self>, txn: &rizzdb_txn::Txn<'_>) -> rizzdb_txn::StatementGuard {
+        let _ = self.rng.get_or_init(|| txn.random_u64_source());
+        txn.enter_statement(self.shared())
+    }
+
     /// Enters this statement on `txn` until the guard drops (ADR-0080), failing first if it
     /// was already cancelled. Call [`Statement::finish`] when the statement ends.
     ///
@@ -584,8 +597,7 @@ impl Statement {
         txn: &rizzdb_txn::Txn<'_>,
     ) -> Result<rizzdb_txn::StatementGuard> {
         self.check_now()?;
-        let _ = self.rng.get_or_init(|| txn.random_u64_source());
-        Ok(txn.enter_statement(self.shared()))
+        Ok(self.enter_in_txn(txn))
     }
 
     /// Fails at once if the statement was cancelled (the clock and the client are read now).
