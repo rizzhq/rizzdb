@@ -6350,3 +6350,28 @@ fn copy_from_stdin_uses_engine_vfs_rng() {
     };
     assert_ne!(run_ephemeral(), run_ephemeral());
 }
+
+#[test]
+fn to_char_many_fractional_digits_over_pgwire() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = PgClient::connect(handle.local_addr(), false);
+    let expected = format!(" 1.{}", "0".repeat(39));
+    for sql in [
+        "SELECT to_char(1, '9.' || repeat('9', 39))",
+        "SELECT to_char(1::numeric, '9.' || repeat('9', 39))",
+    ] {
+        let r = c.query(sql);
+        assert!(r.errors.is_empty(), "{sql}: {r:?}");
+        assert_eq!(r.rows, vec![vec![Some(expected.clone())]], "{sql}");
+    }
+    c.terminate();
+    handle.shutdown().unwrap();
+}

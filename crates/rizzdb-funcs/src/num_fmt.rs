@@ -219,6 +219,14 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
         if !num_f.is_finite() {
             return Ok(if num_f.is_nan() { "NaN" } else { "Infinity" }.to_owned());
         }
+        let sci_est = frac_digits.saturating_add(64);
+        if sci_est > MAX_SCALAR_STRING_BYTES {
+            return Err(Error::MemoryBudgetExceeded {
+                used: sci_est,
+                budget: MAX_SCALAR_STRING_BYTES,
+            });
+        }
+        let _sci_guard = reserve_scalar_bytes(rc, sci_est)?;
         let s = format!("{:.*e}", frac_digits, num_f);
         let Some((mant, exp_s)) = s.split_once('e') else {
             return Ok(s);
@@ -234,30 +242,80 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
         num_f < 0.0
     };
     let scaled_f = num_f.abs() * 10f64.powi(v_mult);
-    let formatted_abs = if let Some(d) = val.to_decimal() {
-        let mut units = d.units().abs();
-        let mut sc = i32::from(d.scale()) - v_mult;
-        let mut scale_steps = 0u64;
-        while sc < 0 {
-            if (scale_steps & 0xff) == 0 {
-                rc.check_cancel()?;
-            }
-            scale_steps = scale_steps.wrapping_add(1);
-            units = units.saturating_mul(10);
-            sc += 1;
-        }
+    let (_fmt_guard, formatted_abs) = if let Some(d) = val.to_decimal() {
+        let mut units: u128 = d.units().unsigned_abs();
+        let sc = i32::from(d.scale()) - v_mult;
         let target = frac_digits as i32;
-        if sc > target {
+        if sc < 0 {
+            let extra_int_zeros = usize::try_from(sc.unsigned_abs()).unwrap_or(usize::MAX);
+            let mut base = units.to_string();
+            let int_zeros = if units == 0 { 0 } else { extra_int_zeros };
+            let dot_byte = usize::from(frac_digits > 0);
+            let total = base
+                .len()
+                .saturating_add(int_zeros)
+                .saturating_add(dot_byte)
+                .saturating_add(frac_digits);
+            if total > MAX_SCALAR_STRING_BYTES {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: total,
+                    budget: MAX_SCALAR_STRING_BYTES,
+                });
+            }
+            let guard = reserve_scalar_bytes(rc, total)?;
+            append_zeros(&mut base, int_zeros, rc)?;
+            if frac_digits > 0 {
+                base.push('.');
+                append_zeros(&mut base, frac_digits, rc)?;
+            }
+            (Some(guard), base)
+        } else if sc > target {
             let diff = (sc - target) as u32;
-            let div = 10i128.pow(diff);
-            let half = div / 2;
-            units = (units + half) / div;
+            units = if diff > 38 {
+                0
+            } else {
+                let div = 10u128.pow(diff);
+                let half = div / 2;
+                (units / div) + u128::from((units % div) >= half)
+            };
+            let s = format_u128_fixed(units, frac_digits);
+            let guard = reserve_scalar_bytes(rc, s.len())?;
+            (Some(guard), s)
         } else if sc < target {
-            units = units.saturating_mul(10i128.pow((target - sc) as u32));
+            let extra_zeros = usize::try_from((target - sc) as u64).unwrap_or(usize::MAX);
+            let mut base = format_u128_fixed(units, sc as usize);
+            let dot_byte = usize::from(sc == 0);
+            let total = base
+                .len()
+                .saturating_add(dot_byte)
+                .saturating_add(extra_zeros);
+            if total > MAX_SCALAR_STRING_BYTES {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: total,
+                    budget: MAX_SCALAR_STRING_BYTES,
+                });
+            }
+            let guard = reserve_scalar_bytes(rc, total)?;
+            if sc == 0 {
+                base.push('.');
+            }
+            append_zeros(&mut base, extra_zeros, rc)?;
+            (Some(guard), base)
+        } else {
+            let s = format_u128_fixed(units, frac_digits);
+            let guard = reserve_scalar_bytes(rc, s.len())?;
+            (Some(guard), s)
         }
-        format_u128_fixed(units as u128, frac_digits)
     } else {
-        format!("{:.*}", frac_digits, scaled_f)
+        let est_out = frac_digits.saturating_add(64);
+        if est_out > MAX_SCALAR_STRING_BYTES {
+            return Err(Error::MemoryBudgetExceeded {
+                used: est_out,
+                budget: MAX_SCALAR_STRING_BYTES,
+            });
+        }
+        let guard = reserve_scalar_bytes(rc, est_out)?;
+        (Some(guard), format!("{:.*}", frac_digits, scaled_f))
     };
 
     let (int_str, frac_str) = match formatted_abs.split_once('.') {
@@ -578,6 +636,16 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
         }
     }
     Ok(out)
+}
+
+fn append_zeros(out: &mut String, count: usize, rc: &dyn Resources) -> Result<()> {
+    for i in 0..count {
+        if (i & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
+        out.push('0');
+    }
+    Ok(())
 }
 
 fn format_u128_fixed(units: u128, scale: usize) -> String {

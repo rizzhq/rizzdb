@@ -1251,3 +1251,124 @@ fn quote_ident_and_format_i_delegate_and_meter_before_alloc() {
     ));
     assert_eq!(tight.used.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn to_char_decimal_scaling_avoids_pow_overflow_and_saturation() {
+    use rizzdb_core::Decimal;
+    use rizzdb_core::ctx::Unmetered;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BudgetRes {
+        budget: usize,
+        used: AtomicUsize,
+    }
+    impl Resources for BudgetRes {
+        fn check_cancel(&self) -> Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, bytes: usize) -> Result<()> {
+            let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+            if prev.saturating_add(bytes) > self.budget {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: prev.saturating_add(bytes),
+                    budget: self.budget,
+                });
+            }
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        fn metered(&self) -> bool {
+            true
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    let rc = Unmetered { micros: 0 };
+
+    // 39, 50, and 100 fractional digits must never overflow 10^diff.
+    for n in [39usize, 50, 100] {
+        let fmt = format!("9.{}", "9".repeat(n));
+        let expected = format!(" 1.{}", "0".repeat(n));
+        let got = eval_scalar(
+            "TO_CHAR",
+            &[
+                Value::from_decimal(Decimal::new(1, 0).unwrap()),
+                Value::text(&fmt),
+            ],
+            &rc,
+        )
+        .unwrap();
+        assert_eq!(got, Value::text(&expected), "n={n}");
+    }
+
+    // 30-digit decimal with 20 fractional digits must remain exact (no i128::MAX saturation).
+    let big = 123_456_789_012_345_678_901_234_567_890_i128;
+    let fmt = format!("{}.{}", "9".repeat(30), "9".repeat(20));
+    let expected = format!(" {big}.{}", "0".repeat(20));
+    assert_eq!(
+        eval_scalar(
+            "TO_CHAR",
+            &[
+                Value::from_decimal(Decimal::new(big, 0).unwrap()),
+                Value::text(&fmt)
+            ],
+            &rc,
+        )
+        .unwrap(),
+        Value::text(&expected)
+    );
+
+    // Rounding when sc > target (including near u128::MAX precision).
+    assert_eq!(
+        eval_scalar(
+            "TO_CHAR",
+            &[
+                Value::from_decimal(Decimal::new(12_345, 3).unwrap()),
+                Value::text("FM99.99"),
+            ],
+            &rc,
+        )
+        .unwrap(),
+        Value::text("12.35")
+    );
+
+    // V-shifted decimal where sc < 0 must append integer zeros without saturating.
+    let v_fmt = format!("FM{}V{}", "9".repeat(30), "9".repeat(15));
+    let v_expected = format!("{big}{}", "0".repeat(15));
+    assert_eq!(
+        eval_scalar(
+            "TO_CHAR",
+            &[
+                Value::from_decimal(Decimal::new(big, 0).unwrap()),
+                Value::text(&v_fmt)
+            ],
+            &rc,
+        )
+        .unwrap(),
+        Value::text(&v_expected)
+    );
+
+    // Tight budget must fail cleanly with MemoryBudgetExceeded and zero leaked bytes.
+    let tight = BudgetRes {
+        budget: 100,
+        used: AtomicUsize::new(0),
+    };
+    let big_fmt = format!("9.{}", "9".repeat(200));
+    assert!(matches!(
+        eval_scalar(
+            "TO_CHAR",
+            &[
+                Value::from_decimal(Decimal::new(1, 0).unwrap()),
+                Value::text(&big_fmt),
+            ],
+            &tight,
+        ),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+}
