@@ -271,12 +271,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             self.resolve_col(&col),
             Ok(Some(b)) if b.data_type == DataType::Json
         );
-        Ok(json.then(|| SqlExpr::Func {
-            name: "JSON_TEXT".to_owned(),
-            args: vec![
-                SqlExpr::Column(col),
-                SqlExpr::Literal(Value::text(&r.column)),
-            ],
+        Ok(json.then(|| {
+            SqlExpr::func(
+                "JSON_TEXT",
+                vec![
+                    SqlExpr::Column(col),
+                    SqlExpr::Literal(Value::text(&r.column)),
+                ],
+            )
         }))
     }
 
@@ -306,11 +308,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         &mut self,
         name: &str,
         args: &[SqlExpr],
+        arg0_str_span: Option<(u32, u32)>,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         match self.json_dot_path_call(name, args)? {
             Some(call) => self.bind_expr_inner(&call, params),
-            None => self.bind_func_expr(name, args, params),
+            None => self.bind_func_expr(name, args, arg0_str_span, params),
         }
     }
 
@@ -338,15 +341,17 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 return Ok(Some(SqlExpr::Column(schema_qualified)));
             }
         }
-        Ok(self.json_dot_path(c)?.map(|_| SqlExpr::Func {
-            name: name.to_owned(),
-            args: vec![
-                SqlExpr::Column(ColRef {
-                    table: None,
-                    column: c.table.clone().unwrap_or_default(),
-                }),
-                SqlExpr::Literal(Value::text(&format!("{}.{rest}", c.column))),
-            ],
+        Ok(self.json_dot_path(c)?.map(|_| {
+            SqlExpr::func(
+                name,
+                vec![
+                    SqlExpr::Column(ColRef {
+                        table: None,
+                        column: c.table.clone().unwrap_or_default(),
+                    }),
+                    SqlExpr::Literal(Value::text(&format!("{}.{rest}", c.column))),
+                ],
+            )
         }))
     }
 

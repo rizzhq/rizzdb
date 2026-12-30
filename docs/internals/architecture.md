@@ -42,9 +42,11 @@ flowchart TB
     query --> exec["rizzdb-exec (planner, optimizer, vectorized exec)"]
     query --> sql["rizzdb-sql (lexer, parser, binder, typed IR)"]
     query --> txn["rizzdb-txn (Engine, MVCC, group commit, DDL, backup)"]
+    exec --> funcs["rizzdb-funcs (scalar built-ins, array/JSON helpers, Thompson NFA regex)"]
     exec --> sql
     exec --> txn
-    sql --> core["rizzdb-core (types, values, schema, Batch, MemoryManager)"]
+    funcs --> core["rizzdb-core (types, values, schema, Batch, MemoryManager)"]
+    sql --> core
     txn --> seg["rizzdb-seg (SegmentedIndexStore, SegmentFamily, build/lifecycle/recovery)"]
     txn --> store["rizzdb-store (LsmAuthority, TableReader, BlobCatalog)"]
     txn --> index["rizzdb-index (ordered, bitmap, JSON bitmap, FTS .seg)"]
@@ -75,6 +77,7 @@ flowchart TB
 | `rizzdb-seg` | Derived-segment orchestration (`SegmentedIndexStore<F>`, `SegmentFamily`, `DerivedIndexStore`, `BlockCacheAdapter`), parallel/spilling base segment builds, background flush/merge/GC lifecycle, checkpoint staging, and crash-recovery replay (`RecoveredSegMap`). |
 | `rizzdb-txn` | `Engine`, `Txn`, `ReadTxn`, `SnapshotRegistry`, `ConflictTable`, `RowLockTable`, group commit, unified `WriteOverlay`, staged transactional DDL, maintenance `Executor`, online backup, and bulk load. |
 | `rizzdb-sql` | Tier-2 `#![no_std]` + `alloc` pure SQL frontend (bounded parser, `SqlBinder`, `TypeCoercer`, `BindScope`, `SlotId` IR). AST stays private to this crate; types are final after binding. |
+| `rizzdb-funcs` | Pure scalar SQL function library (`SCALAR_FUNCTIONS`, `PURE_INFALLIBLE_SCALARS`, string/math/temporal/JSON/array built-ins) and linear-time Thompson NFA POSIX regex engine. Depends only on `rizzdb-core`. |
 | `rizzdb-exec` | Unified relational algebra, staged optimizer, cost-based access-path selection, vectorized push/pull operators, spilling sort/agg/Grace hash join, windows, set ops, `WITH RECURSIVE`, DML, and `EXPLAIN`. |
 | `rizzdb-query` | Public SQL entry (`execute_sql*`, `PreparedSql`), `SqlSession` & 4-state `GucStack`, DDL/sequence execution, `COPY`, and virtual `pg_catalog`/`information_schema`. |
 | `rizzdb` / `rizzdb-server` | Minimal-dependency embedded Rust facade and standalone PostgreSQL v3.0 server (event-driven reactor, `SCRAM-SHA-256-PLUS`, TLS, streaming portals, `SIGTERM` drain, `/healthz`/`/readyz`/`/metrics`, offline `verify`). |

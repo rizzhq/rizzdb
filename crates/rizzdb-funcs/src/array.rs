@@ -483,7 +483,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
 
 /// Evaluates `raw[idx]` on a text-encoded PostgreSQL array using metered, cancellable parsing
 /// (single parse via [`parse_pg_array_metered`]).
-pub(crate) fn eval_array_subscript_text(
+pub fn eval_array_subscript_text(
     rc: &dyn Resources,
     raw: &str,
     elem_dt: DataType,
@@ -496,7 +496,7 @@ pub(crate) fn eval_array_subscript_text(
 /// Evaluates `ARRAY_POSITION(arr, target [, start])` using typed SQL equality when `elem_dt` is
 /// known (handling `TIMESTAMPTZ[]`, mixed-scale `NUMERIC[]`, and cross-numeric matches) and
 /// checked start-bound arithmetic.
-pub(crate) fn eval_array_position(
+pub fn eval_array_position(
     args: &[Value],
     elem_dt: Option<DataType>,
     rc: &dyn Resources,
@@ -628,7 +628,7 @@ pub(crate) fn eval_array_position(
 
 /// Infers an [`rizzdb_core::ArrayElemType`] from the first non-null value in `values`
 /// (defaulting to [`rizzdb_core::ArrayElemType::Text`]).
-pub(crate) fn infer_array_elem_type(values: &[Value]) -> rizzdb_core::ArrayElemType {
+pub fn infer_array_elem_type(values: &[Value]) -> rizzdb_core::ArrayElemType {
     values
         .iter()
         .find_map(|v| {
@@ -643,7 +643,7 @@ pub(crate) fn infer_array_elem_type(values: &[Value]) -> rizzdb_core::ArrayElemT
 
 /// Builds a typed 1D [`Value::Array`] with cooperative cancellation and `QueryMemoryPool` +
 /// `MAX_SCALAR_STRING_BYTES` enforcement.
-pub(crate) fn build_pg_array_values(
+pub fn build_pg_array_values(
     rc: &dyn Resources,
     elem: rizzdb_core::ArrayElemType,
     values: &[Value],
@@ -681,7 +681,7 @@ pub(crate) fn build_pg_array_values(
 }
 
 /// Builds a multidimensional [`Value::Array`] by stacking rectangular sub-arrays.
-pub(crate) fn build_multidim_array(
+pub fn build_multidim_array(
     rc: &dyn Resources,
     elem: rizzdb_core::ArrayElemType,
     values: &[Value],

@@ -317,7 +317,7 @@ pub(crate) fn bind_returning<C: crate::CatalogLookup>(
                 let e = binder.bind_inferring_with_catalog(catalog, expr, clause, params)?;
                 let dt = e.expr.describe_data_type().unwrap_or(DataType::Text);
                 let out_name = alias.clone().unwrap_or_else(|| {
-                    if let SqlExpr::Func { name, args } = expr
+                    if let SqlExpr::Func { name, args, .. } = expr
                         && name == "JSON_TEXT"
                         && let [
                             SqlExpr::Column(_),
@@ -362,7 +362,7 @@ fn not_allowed(what: &str, clause: RowClause<'_>) -> Error {
 // recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth (ADR-0066)
 fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<()> {
     match expr {
-        SqlExpr::Func { name, args }
+        SqlExpr::Func { name, args, .. }
             if name == "JSON_TEXT"
                 && matches!(
                     args.as_slice(),

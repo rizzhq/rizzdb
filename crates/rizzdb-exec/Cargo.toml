@@ -18,6 +18,7 @@ testing = ["rizzdb-txn/testing"]
 
 [dependencies]
 rizzdb-core.workspace = true
+rizzdb-funcs.workspace = true
 rizzdb-sql.workspace = true
 rizzdb-txn.workspace = true
 

@@ -117,7 +117,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 branches,
                 else_expr,
             } => self.bind_case_expr(operand.as_deref(), branches, else_expr.as_deref(), params)?,
-            SqlExpr::Func { name, args } if name == "CONCAT_OP" && args.len() == 2 => {
+            SqlExpr::Func { name, args, .. } if name == "CONCAT_OP" && args.len() == 2 => {
                 // Flatten left-deep `||` concatenation chains iteratively so legal
                 // `Limit::ArithChain` chains consume O(1) call-stack depth during binding.
                 let mut steps = vec![&args[1]];
@@ -125,6 +125,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 while let SqlExpr::Func {
                     name: next_name,
                     args: next_args,
+                    ..
                 } = cur
                     && next_name == "CONCAT_OP"
                     && next_args.len() == 2
@@ -140,7 +141,11 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
                 return Ok(acc);
             }
-            SqlExpr::Func { name, args } => self.bind_func_or_dot_path(name, args, params)?,
+            SqlExpr::Func {
+                name,
+                args,
+                arg0_str_span,
+            } => self.bind_func_or_dot_path(name, args, *arg0_str_span, params)?,
             SqlExpr::Agg {
                 func,
                 arg,
@@ -304,6 +309,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         &mut self,
         name: &str,
         args: &[SqlExpr],
+        arg0_str_span: Option<(u32, u32)>,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let mut bound_args: Vec<TypedExpr> = args
@@ -316,6 +322,16 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             && self.capturing_view()
             && let Some(seq_name) = extract_sequence_arg_name(bound_args.first())
         {
+            // Qualify unqualified sequence-name string literals at bind time so later
+            // `search_path` changes cannot redirect view evaluation to a different schema.
+            if !seq_name.contains('.')
+                && let Some((schema, bare)) = self.catalog.resolve_sequence(&seq_name)
+            {
+                let qualified_ident = crate::quote_qualified_ident_if_needed(&schema, &bare);
+                let qualified = format!("'{}'", qualified_ident.replace('\'', "''"));
+                let span = arg0_str_span.map(|(s, e)| (s as usize, e as usize));
+                self.record_star_expansion(span, qualified);
+            }
             self.record_dep(ViewDep::Sequence { name: seq_name });
         }
         if matches!(name, "COALESCE" | "GREATEST" | "LEAST") {

@@ -151,6 +151,25 @@ impl<'a> Parser<'a> {
             .map_or_else(String::new, |raw| raw.trim().to_owned())
     }
 
+    /// Returns the byte span of the sole string literal token inside `start_idx..end_idx`, if
+    /// exactly one `Token::Str` appears in that range (used by IR view-capture sequence
+    /// qualification for `nextval('seq')` / `nextval('seq'::regclass)` / `nextval(('seq'))`).
+    pub(super) fn sole_str_span(&self, start_idx: usize, end_idx: usize) -> Option<(u32, u32)> {
+        let slice = self.tokens.get(start_idx..end_idx)?;
+        let mut found: Option<(u32, u32)> = None;
+        for (offset, tok) in slice.iter().enumerate() {
+            if matches!(tok, Token::Str(_)) {
+                if found.is_some() {
+                    return None;
+                }
+                let idx = start_idx.checked_add(offset)?;
+                let &(s, e) = self.spans.get(idx)?;
+                found = Some((u32::try_from(s).ok()?, u32::try_from(e).ok()?));
+            }
+        }
+        found
+    }
+
     pub(super) fn is_eof(&self) -> bool {
         self.pos >= self.tokens.len()
     }
@@ -683,7 +702,7 @@ pub(super) fn fuse_json_step(mut lhs: SqlExpr, key: SqlExpr, is_text: bool) -> S
         && p2.as_ref() != "$"
     {
         let path_func = if is_text { "JSON_TEXT" } else { "JSON_EXTRACT" };
-        if let SqlExpr::Func { name, args } = &mut lhs
+        if let SqlExpr::Func { name, args, .. } = &mut lhs
             && name == "JSON_EXTRACT"
             && args.len() == 2
             && let SqlExpr::Literal(Value::Text(p1)) = &args[1]
@@ -693,25 +712,19 @@ pub(super) fn fuse_json_step(mut lhs: SqlExpr, key: SqlExpr, is_text: bool) -> S
         {
             let combined = format!("{p1}.{p2}");
             let target = args.remove(0);
-            return SqlExpr::Func {
-                name: path_func.to_owned(),
-                args: vec![target, SqlExpr::Literal(Value::text(&combined))],
-            };
+            return SqlExpr::func(
+                path_func,
+                vec![target, SqlExpr::Literal(Value::text(&combined))],
+            );
         }
-        return SqlExpr::Func {
-            name: path_func.to_owned(),
-            args: vec![lhs, key],
-        };
+        return SqlExpr::func(path_func, vec![lhs, key]);
     }
     let field_func = if is_text {
         "JSON_FIELD_TEXT"
     } else {
         "JSON_FIELD"
     };
-    SqlExpr::Func {
-        name: field_func.to_owned(),
-        args: vec![lhs, key],
-    }
+    SqlExpr::func(field_func, vec![lhs, key])
 }
 
 pub(super) fn has_branch_modifiers(s: &SelectStmt) -> bool {
@@ -776,108 +789,118 @@ pub(super) fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
     }
 }
 
+/// Core keywords disallowed as both bare table aliases and bare column aliases (`ADR-0099`).
+const RESERVED_ALIAS_COMMON: &[&str] = &[
+    "ALL",
+    "ANALYSE",
+    "ANALYZE",
+    "AND",
+    "ANY",
+    "ARRAY",
+    "AS",
+    "ASC",
+    "ASYMMETRIC",
+    "BETWEEN",
+    "BOTH",
+    "CASE",
+    "CAST",
+    "CHECK",
+    "COLLATE",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DESC",
+    "DISTINCT",
+    "DO",
+    "ELSE",
+    "END",
+    "EXCEPT",
+    "EXISTS",
+    "FALSE",
+    "FETCH",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "ILIKE",
+    "IN",
+    "INITIALLY",
+    "INNER",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "LATERAL",
+    "LEADING",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "NATURAL",
+    "NOT",
+    "NOTNULL",
+    "NULL",
+    "OFFSET",
+    "ON",
+    "ONLY",
+    "OPERATOR",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "OVER",
+    "PLACING",
+    "PRIMARY",
+    "REFERENCES",
+    "RETURNING",
+    "RIGHT",
+    "SELECT",
+    "SEMI",
+    "SET",
+    "SOME",
+    "SYMMETRIC",
+    "TABLE",
+    "THEN",
+    "TO",
+    "TRAILING",
+    "TRUE",
+    "UNION",
+    "UNIQUE",
+    "USING",
+    "VALUES",
+    "VARIADIC",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+];
+
+/// Additional keywords disallowed only as bare table aliases.
+const RESERVED_TABLE_ALIAS_EXTRA: &[&str] = &[
+    "ANTI",
+    "CONFLICT",
+    "DELETE",
+    "DROP",
+    "INSERT",
+    "TABLESAMPLE",
+    "UPDATE",
+];
+
+/// Additional keywords disallowed only as bare column aliases.
+const RESERVED_COLUMN_ALIAS_EXTRA: &[&str] = &["FILTER", "PRECISION", "WITHIN"];
+
 /// Keywords that cannot be used as bare (unquoted, `AS`-less) table aliases (PG / `sqlparser-rs`,
 /// `ADR-0099`): prevents clause starters like `FOR` (`SELECT * FROM t FOR UPDATE`), `USING`
 /// (`JOIN (...) USING (id)`), `FETCH`, `INTO`, `LATERAL`, `TABLESAMPLE`, `ISNULL`/`NOTNULL`, and
 /// core reserved keywords from being swallowed as table aliases.
 pub(crate) fn is_reserved_table_alias(s: &str) -> bool {
-    const RESERVED_FOR_TABLE_ALIAS: &[&str] = &[
-        "ALL",
-        "ANALYSE",
-        "ANALYZE",
-        "AND",
-        "ANTI",
-        "ANY",
-        "ARRAY",
-        "AS",
-        "ASC",
-        "ASYMMETRIC",
-        "BETWEEN",
-        "BOTH",
-        "CASE",
-        "CAST",
-        "CHECK",
-        "COLLATE",
-        "CONFLICT",
-        "CONSTRAINT",
-        "CREATE",
-        "CROSS",
-        "DEFAULT",
-        "DEFERRABLE",
-        "DELETE",
-        "DESC",
-        "DISTINCT",
-        "DO",
-        "DROP",
-        "ELSE",
-        "END",
-        "EXCEPT",
-        "EXISTS",
-        "FALSE",
-        "FETCH",
-        "FOR",
-        "FOREIGN",
-        "FROM",
-        "FULL",
-        "GRANT",
-        "GROUP",
-        "HAVING",
-        "ILIKE",
-        "IN",
-        "INITIALLY",
-        "INNER",
-        "INSERT",
-        "INTERSECT",
-        "INTO",
-        "IS",
-        "ISNULL",
-        "JOIN",
-        "LATERAL",
-        "LEADING",
-        "LEFT",
-        "LIKE",
-        "LIMIT",
-        "NATURAL",
-        "NOT",
-        "NOTNULL",
-        "NULL",
-        "OFFSET",
-        "ON",
-        "ONLY",
-        "OPERATOR",
-        "OR",
-        "ORDER",
-        "OUTER",
-        "OVER",
-        "PLACING",
-        "PRIMARY",
-        "REFERENCES",
-        "RETURNING",
-        "RIGHT",
-        "SELECT",
-        "SEMI",
-        "SET",
-        "SOME",
-        "SYMMETRIC",
-        "TABLE",
-        "TABLESAMPLE",
-        "THEN",
-        "TO",
-        "TRAILING",
-        "TRUE",
-        "UNION",
-        "UNIQUE",
-        "UPDATE",
-        "USING",
-        "VALUES",
-        "VARIADIC",
-        "WHEN",
-        "WHERE",
-        "WINDOW",
-        "WITH",
-    ];
-    RESERVED_FOR_TABLE_ALIAS
+    RESERVED_ALIAS_COMMON
         .iter()
+        .chain(RESERVED_TABLE_ALIAS_EXTRA.iter())
         .any(|kw| s.eq_ignore_ascii_case(kw))
 }
 
@@ -886,98 +909,8 @@ pub(crate) fn is_reserved_table_alias(s: &str) -> bool {
 /// count`, while rejecting clause starters and operators (`FROM`, `WHERE`, `FOR`, `FETCH`,
 /// `ISNULL`, `NOTNULL`, `UNION`, `RETURNING`, `USING`, etc.).
 pub(super) fn is_reserved_column_alias(s: &str) -> bool {
-    const RESERVED_FOR_COLUMN_ALIAS: &[&str] = &[
-        "ALL",
-        "ANALYSE",
-        "ANALYZE",
-        "AND",
-        "ANY",
-        "ARRAY",
-        "AS",
-        "ASC",
-        "ASYMMETRIC",
-        "BETWEEN",
-        "BOTH",
-        "CASE",
-        "CAST",
-        "CHECK",
-        "COLLATE",
-        "CONSTRAINT",
-        "CREATE",
-        "CROSS",
-        "DEFAULT",
-        "DEFERRABLE",
-        "DESC",
-        "DISTINCT",
-        "DO",
-        "ELSE",
-        "END",
-        "EXCEPT",
-        "EXISTS",
-        "FALSE",
-        "FETCH",
-        "FILTER",
-        "FOR",
-        "FOREIGN",
-        "FROM",
-        "FULL",
-        "GRANT",
-        "GROUP",
-        "HAVING",
-        "ILIKE",
-        "IN",
-        "INITIALLY",
-        "INNER",
-        "INTERSECT",
-        "INTO",
-        "IS",
-        "ISNULL",
-        "JOIN",
-        "LATERAL",
-        "LEADING",
-        "LEFT",
-        "LIKE",
-        "LIMIT",
-        "NATURAL",
-        "NOT",
-        "NOTNULL",
-        "NULL",
-        "OFFSET",
-        "ON",
-        "ONLY",
-        "OPERATOR",
-        "OR",
-        "ORDER",
-        "OUTER",
-        "OVER",
-        "PLACING",
-        "PRECISION",
-        "PRIMARY",
-        "REFERENCES",
-        "RETURNING",
-        "RIGHT",
-        "SELECT",
-        "SEMI",
-        "SET",
-        "SOME",
-        "SYMMETRIC",
-        "TABLE",
-        "THEN",
-        "TO",
-        "TRAILING",
-        "TRUE",
-        "UNION",
-        "UNIQUE",
-        "USING",
-        "VALUES",
-        "VARIADIC",
-        "WHEN",
-        "WHERE",
-        "WINDOW",
-        "WITH",
-        "WITHIN",
-    ];
-    RESERVED_FOR_COLUMN_ALIAS
+    RESERVED_ALIAS_COMMON
         .iter()
+        .chain(RESERVED_COLUMN_ALIAS_EXTRA.iter())
         .any(|kw| s.eq_ignore_ascii_case(kw))
 }

@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n, IS-8z82, IS-c47c, IS-ga3a]
+issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n, IS-8z82, IS-c47c, IS-ga3a, IS-vnvk]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -359,3 +359,15 @@ on `rizzdb-seg`. `rizzdb-txn/src/seg_store/` now retains only thin `EngineInner`
 (`ExecutorBuildAdapter`, `BuildExecutor` dispatch, and `Txn` snapshot/overlay query helpers).
 Updated `WORKSPACE_DAG`, lint crate scopes, `docs/internals/architecture.md`, and mapped
 `rizzdb-seg` to the `seg-orch` subsystem in `tools/xtask/src/health.rs`.
+
+### 2026-12-30, IS-vnvk
+
+Extracted the pure scalar SQL function library (`SCALAR_FUNCTIONS`, `PURE_INFALLIBLE_SCALARS`,
+`CATALOG_FUNCTIONS`, `eval_scalar`, array/JSON/string/math helpers) and the linear-time Thompson
+NFA POSIX regex engine (`regex.rs`) from `crates/rizzdb-exec/src/{funcs/,regex.rs}` into a
+standalone workspace crate `crates/rizzdb-funcs` depending solely on `rizzdb-core`. `rizzdb-exec`
+depends on `rizzdb-funcs` and re-exports it as `pub use rizzdb_funcs as funcs;` so downstream
+callers remain unchanged, while isolating the growing built-in library for parallel builds and
+future pure expression-index evaluation below `rizzdb-exec`. Updated `WORKSPACE_DAG`, lint crate
+scopes, `docs/internals/architecture.md`, and mapped `rizzdb-funcs` to `exec-core` in
+`tools/xtask/src/health/mod.rs`.

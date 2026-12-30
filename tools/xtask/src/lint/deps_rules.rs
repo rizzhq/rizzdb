@@ -158,7 +158,7 @@ const EXPERIMENTAL_CRATES: [&str; 4] = [
     "rizzlang-slab-cache",
 ];
 
-pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 19] = [
+pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 20] = [
     ("xtask", &[], &[]),
     ("rizzdb-seed", &[], &[]),
     ("rizzdb-wire", &[], &[]),
@@ -211,9 +211,10 @@ pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 19] = [
         ],
         &["rizzdb-model", "rizzdb-seed"],
     ),
+    ("rizzdb-funcs", &["rizzdb-core"], &[]),
     (
         "rizzdb-exec",
-        &["rizzdb-core", "rizzdb-sql", "rizzdb-txn"],
+        &["rizzdb-core", "rizzdb-funcs", "rizzdb-sql", "rizzdb-txn"],
         &["rizzdb-log", "rizzdb-seed"],
     ),
     (

@@ -785,7 +785,7 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
             }
             ColName::Weak(cast_target_col_name(target).to_owned())
         }
-        SqlExpr::Func { name, args } => {
+        SqlExpr::Func { name, args, .. } => {
             let bound_arg0 = match bound {
                 Some(TypedExpr::Func { args, .. }) => args.first(),
                 _ => None,

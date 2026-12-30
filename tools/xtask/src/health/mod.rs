@@ -40,6 +40,7 @@ const CORE_CRATES: &[&str] = &[
     "rizzdb-core",
     "rizzdb-txn",
     "rizzdb-sql",
+    "rizzdb-funcs",
     "rizzdb-exec",
     "rizzdb-query",
     "rizzdb-server",
@@ -367,6 +368,7 @@ fn classify_subsystem(rel: &str) -> Option<&'static str> {
             }
         }
         "rizzdb-sql" => "sql",
+        "rizzdb-funcs" => "exec-core",
         "rizzdb-exec" => {
             if EXEC_SUBQ_FILES.contains(&rel)
                 || EXEC_SUBQ_PREFIXES.iter().any(|p| rel.starts_with(p))

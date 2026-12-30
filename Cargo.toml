@@ -19,6 +19,7 @@ rizzdb-index = { path = "crates/rizzdb-index" }
 rizzdb-log = { path = "crates/rizzdb-log" }
 rizzdb-txn = { path = "crates/rizzdb-txn" }
 rizzdb-sql = { path = "crates/rizzdb-sql" }
+rizzdb-funcs = { path = "crates/rizzdb-funcs" }
 rizzdb-query = { path = "crates/rizzdb-query" }
 rizzdb-exec = { path = "crates/rizzdb-exec" }
 rizzdb-lsm = { path = "crates/rizzdb-lsm" }

@@ -157,6 +157,7 @@ impl<'a> Parser<'a> {
                     }
                     .to_owned(),
                     args: vec![lhs],
+                    arg0_str_span: None,
                 });
             }
             if self.eat_kw("FALSE") {
@@ -170,6 +171,7 @@ impl<'a> Parser<'a> {
                     }
                     .to_owned(),
                     args: vec![lhs],
+                    arg0_str_span: None,
                 });
             }
             if self.eat_kw("UNKNOWN") {
@@ -183,6 +185,7 @@ impl<'a> Parser<'a> {
                     }
                     .to_owned(),
                     args: vec![lhs],
+                    arg0_str_span: None,
                 });
             }
             if self.eat_kw("DISTINCT") {
@@ -197,6 +200,7 @@ impl<'a> Parser<'a> {
                     }
                     .to_owned(),
                     args: vec![lhs, rhs],
+                    arg0_str_span: None,
                 });
             }
             return Err(self.err(format!(
@@ -332,6 +336,7 @@ impl<'a> Parser<'a> {
                 }
                 .to_owned(),
                 args: vec![lhs, pattern, esc],
+                arg0_str_span: None,
             };
             return Ok(if negated {
                 SqlExpr::Not(Box::new(func))
@@ -353,6 +358,7 @@ impl<'a> Parser<'a> {
                 }
                 .to_owned(),
                 args: vec![lhs, pattern, SqlExpr::Literal(Value::text("\\"))],
+                arg0_str_span: None,
             };
             return Ok(if negated {
                 SqlExpr::Not(Box::new(func))
@@ -366,10 +372,12 @@ impl<'a> Parser<'a> {
                 expr: Box::new(SqlExpr::Func {
                     name: "LOWER".to_owned(),
                     args: vec![lhs],
+                    arg0_str_span: None,
                 }),
                 pattern: Box::new(SqlExpr::Func {
                     name: "LOWER".to_owned(),
                     args: vec![pattern],
+                    arg0_str_span: None,
                 }),
                 negated,
             })
@@ -393,18 +401,22 @@ impl<'a> Parser<'a> {
             Some(Token::Tilde) => Ok(SqlExpr::Func {
                 name: "PG_REGEX_MATCH".to_owned(),
                 args: vec![lhs, rhs],
+                arg0_str_span: None,
             }),
             Some(Token::NotTilde) => Ok(SqlExpr::Not(Box::new(SqlExpr::Func {
                 name: "PG_REGEX_MATCH".to_owned(),
                 args: vec![lhs, rhs],
+                arg0_str_span: None,
             }))),
             Some(Token::TildeStar) => Ok(SqlExpr::Func {
                 name: "PG_REGEX_IMATCH".to_owned(),
                 args: vec![lhs, rhs],
+                arg0_str_span: None,
             }),
             Some(Token::NotTildeStar) => Ok(SqlExpr::Not(Box::new(SqlExpr::Func {
                 name: "PG_REGEX_IMATCH".to_owned(),
                 args: vec![lhs, rhs],
+                arg0_str_span: None,
             }))),
             Some(Token::Eq) => Ok(SqlExpr::Cmp(CmpOp::Eq, Box::new(lhs), Box::new(rhs))),
             Some(Token::Ne) => Ok(SqlExpr::Cmp(CmpOp::Ne, Box::new(lhs), Box::new(rhs))),
@@ -520,6 +532,7 @@ impl<'a> Parser<'a> {
                     }
                     .to_owned(),
                     args: vec![SqlExpr::Literal(Value::text(cmp_op_tag(op))), lhs, arr_arg],
+                    arg0_str_span: None,
                 });
             }
             if is_leaf_expr(&lhs) {
@@ -548,6 +561,7 @@ impl<'a> Parser<'a> {
                 }
                 .to_owned(),
                 args,
+                arg0_str_span: None,
             });
         }
         let rhs = self.parse_expr()?;
@@ -561,6 +575,7 @@ impl<'a> Parser<'a> {
             }
             .to_owned(),
             args: vec![SqlExpr::Literal(Value::text(cmp_op_tag(op))), lhs, rhs],
+            arg0_str_span: None,
         })
     }
 
@@ -592,6 +607,7 @@ impl<'a> Parser<'a> {
             SqlExpr::Func {
                 name: "PG_BETWEEN".to_owned(),
                 args: vec![lhs, low, high],
+                arg0_str_span: None,
             }
         };
         Ok(if negated {
@@ -651,6 +667,7 @@ impl<'a> Parser<'a> {
             SqlExpr::Func {
                 name: "PG_IN_LIST".to_owned(),
                 args,
+                arg0_str_span: None,
             }
         };
         Ok(if negated {
@@ -673,6 +690,7 @@ impl<'a> Parser<'a> {
             lhs = SqlExpr::Func {
                 name: "CONCAT_OP".to_owned(),
                 args: vec![lhs, rhs],
+                arg0_str_span: None,
             };
         }
         self.last_height = lhs_h;
@@ -872,6 +890,7 @@ impl<'a> Parser<'a> {
             Ok(SqlExpr::Func {
                 name: "POSITION".to_owned(),
                 args: vec![sub, haystack],
+                arg0_str_span: None,
             })
         })
     }
@@ -925,6 +944,7 @@ impl<'a> Parser<'a> {
                     lhs = SqlExpr::Func {
                         name: "PG_REGCLASS".to_owned(),
                         args: vec![lhs],
+                        arg0_str_span: None,
                     };
                 } else {
                     let (data_type, bound) = self.parse_data_type_with_bound()?;
@@ -964,6 +984,7 @@ impl<'a> Parser<'a> {
                 lhs = SqlExpr::Func {
                     name: "PG_ARRAY_INDEX".to_owned(),
                     args: vec![lhs, idx],
+                    arg0_str_span: None,
                 };
             } else if self.eat_kw("COLLATE") {
                 chain += 1;

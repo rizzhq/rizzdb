@@ -89,7 +89,7 @@ fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
             }
             b.saturating_add(else_expr.as_deref().map_or(0, estimate_expr_bytes))
         }
-        SqlExpr::Func { name, args } => estimate_str_bytes(name).saturating_add(
+        SqlExpr::Func { name, args, .. } => estimate_str_bytes(name).saturating_add(
             args.iter()
                 .map(estimate_expr_bytes)
                 .fold(0usize, usize::saturating_add),

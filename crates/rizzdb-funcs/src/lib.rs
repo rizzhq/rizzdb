@@ -6,6 +6,7 @@ mod array;
 mod core_str;
 mod helpers;
 mod math_pg;
+mod regex;
 #[cfg(test)]
 mod tests;
 
@@ -13,28 +14,30 @@ use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::{DataType, Error, Result, Value};
 
 pub use self::array::format_pg_array_values;
-pub(crate) use self::array::{
+#[doc(hidden)]
+pub use self::array::{
     build_multidim_array, build_pg_array_values, eval_array_position, eval_array_subscript_text,
     infer_array_elem_type,
 };
 pub use self::helpers::format_pg_array_element;
-pub(crate) use self::helpers::parse_pg_array_metered;
+#[doc(hidden)]
+pub use self::helpers::parse_pg_array_metered;
 
 #[inline(never)]
-pub(super) fn invalid(msg: impl Into<String>) -> Error {
+pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
         kind: rizzdb_core::QueryErrorKind::Syntax,
         message: msg.into(),
     }
 }
 
-pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
+pub(crate) fn value_data_type(v: &Value) -> Option<DataType> {
     rizzdb_core::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
 /// Type-checked SQL comparison: `NULL` is `Ok(None)`, incompatible types are an error, and
 /// decimals of different scales compare exactly (ADR-0026).
-pub(super) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
+pub(crate) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
     a.sql_cmp_mixed(b)
 }
 
@@ -264,7 +267,7 @@ pub const MAX_SCALAR_STRING_BYTES: usize = 16 * 1024 * 1024;
 /// Checks cancellation, enforces both the active [`QueryMemoryPool`] and the per-value
 /// hard ceiling before allocating a dynamically constructed scalar string/buffer, and returns
 /// a guard that refunds transient bytes once the intermediate buffer is dropped.
-pub(super) fn reserve_scalar_bytes(rc: &dyn Resources, bytes: usize) -> Result<Reservation<'_>> {
+pub(crate) fn reserve_scalar_bytes(rc: &dyn Resources, bytes: usize) -> Result<Reservation<'_>> {
     rc.check_cancel()?;
     let mut guard = Reservation::new(rc);
     guard.grow(bytes)?;

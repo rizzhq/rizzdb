@@ -86,7 +86,7 @@ NO_STD_CRATES = tuple(_cmd("rizzdb-wire rizzdb-core rizzdb-sql"))
 PER_CRATE_CHECKS = tuple(
     _cmd(
         "rizzdb-sync rizzdb-index rizzdb-log rizzdb-lsm rizzdb-store rizzdb-seg rizzdb-txn "
-        "rizzdb-exec rizzdb-query rizzdb-model rizzdb-demo-shop"
+        "rizzdb-funcs rizzdb-exec rizzdb-query rizzdb-model rizzdb-demo-shop"
     )
 )
 # Explicit integration targets executed by `[profile.ci]` outside `rizzdb-bench`; omitting `diff`,

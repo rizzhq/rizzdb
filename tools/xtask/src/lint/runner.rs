@@ -828,6 +828,7 @@ impl Lint<'_> {
             "rizzdb-index",
             "rizzdb-seg",
             "rizzdb-txn",
+            "rizzdb-funcs",
             "rizzdb-exec",
             "rizzdb-query",
             "rizzdb",
@@ -1060,6 +1061,7 @@ impl Lint<'_> {
         let mut dirs = Vec::new();
         for name in [
             "rizzdb-sql",
+            "rizzdb-funcs",
             "rizzdb-exec",
             "rizzdb-log",
             "rizzdb-lsm",
@@ -1193,6 +1195,7 @@ impl Lint<'_> {
             &unbounded_dynamic_allocations,
         )?;
         let alloc_crates = [
+            "rizzdb-funcs",
             "rizzdb-exec",
             "rizzdb-query",
             "rizzdb-lsm",

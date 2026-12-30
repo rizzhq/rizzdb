@@ -23,7 +23,7 @@ pub mod expr;
 mod fk;
 pub use fk::{check_row as check_row_foreign_keys, display_name as fk_display_name};
 mod fts;
-pub mod funcs;
+pub use rizzdb_funcs as funcs;
 mod join;
 #[doc(hidden)]
 pub mod kernels;
@@ -32,7 +32,6 @@ pub mod meter;
 mod post_proj;
 mod pre_agg_join;
 mod project_set;
-mod regex;
 mod rules;
 mod select;
 mod set_op;

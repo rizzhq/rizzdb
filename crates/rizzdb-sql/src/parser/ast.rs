@@ -56,17 +56,14 @@ pub(super) fn cmp_op_tag(op: CmpOp) -> &'static str {
 // recursion-bounded: array cast nesting bounded by parser Limit::ExprDepth
 pub(super) fn apply_cast_target(mut expr: SqlExpr, target: rizzdb_core::CastTarget) -> SqlExpr {
     match (&mut expr, target) {
-        (SqlExpr::Func { name, args }, rizzdb_core::CastTarget::Array(elem_target))
+        (SqlExpr::Func { name, args, .. }, rizzdb_core::CastTarget::Array(elem_target))
             if name == "PG_ARRAY" && !args.is_empty() =>
         {
             let args = core::mem::take(args)
                 .into_iter()
                 .map(|a| apply_cast_target(a, (*elem_target).clone()))
                 .collect();
-            SqlExpr::Func {
-                name: core::mem::take(name),
-                args,
-            }
+            SqlExpr::func(core::mem::take(name), args)
         }
         (_, target) => SqlExpr::Cast {
             expr: Box::new(expr),
@@ -84,7 +81,7 @@ pub(super) fn count_array_cast_leaves(expr: &SqlExpr, dims: usize) -> usize {
         return 1;
     }
     match expr {
-        SqlExpr::Func { name, args } if name == "PG_ARRAY" && !args.is_empty() => {
+        SqlExpr::Func { name, args, .. } if name == "PG_ARRAY" && !args.is_empty() => {
             args.iter().fold(0usize, |acc, a| {
                 acc.saturating_add(count_array_cast_leaves(a, dims - 1))
             })
@@ -498,6 +495,9 @@ pub(crate) enum SqlExpr {
         name: String,
         /// Argument expressions.
         args: Vec<SqlExpr>,
+        /// Optional source byte span of the sole string literal in `args[0]` for IR-level
+        /// view sequence qualification (`nextval('seq')` / `currval` / `setval`).
+        arg0_str_span: Option<(u32, u32)>,
     },
     /// Explicit type cast `CAST(expr AS TYPE)` or `expr::TYPE` (ADR-0049).
     Cast {
@@ -573,6 +573,15 @@ pub(crate) enum SqlWindowFrameBound {
 }
 
 impl SqlExpr {
+    /// Constructs a scalar function expression without a recorded argument string span.
+    pub(crate) fn func(name: impl Into<String>, args: Vec<SqlExpr>) -> Self {
+        Self::Func {
+            name: name.into(),
+            args,
+            arg0_str_span: None,
+        }
+    }
+
     /// Whether the node owns no expression subtree (subqueries aside).
     pub(super) fn is_leaf(&self) -> bool {
         matches!(

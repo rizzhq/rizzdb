@@ -46,6 +46,7 @@ impl<'a> Parser<'a> {
         Ok(SqlExpr::Func {
             name: "PG_ARRAY".to_owned(),
             args,
+            arg0_str_span: None,
         })
     }
 
@@ -79,6 +80,7 @@ impl<'a> Parser<'a> {
         Ok(SqlExpr::Func {
             name: "FTS_MATCH_COLS".to_owned(),
             args,
+            arg0_str_span: None,
         })
     }
 
@@ -156,6 +158,7 @@ impl<'a> Parser<'a> {
             return Ok(SqlExpr::Func {
                 name: "PG_REGCLASS".to_owned(),
                 args: vec![expr],
+                arg0_str_span: None,
             });
         }
         let base = if is_bare_numeric {
@@ -185,6 +188,7 @@ impl<'a> Parser<'a> {
         Ok(SqlExpr::Func {
             name: "EXTRACT".to_owned(),
             args: vec![SqlExpr::Literal(Value::text(&field)), source],
+            arg0_str_span: None,
         })
     }
 
@@ -281,9 +285,14 @@ impl<'a> Parser<'a> {
         let upper = name.to_ascii_uppercase();
         let mut args = Vec::new();
         let mut max_h = 0usize;
+        let mut arg0_str_span = None;
         if self.peek() != Some(&Token::RParen) {
             loop {
+                let arg_start = self.pos;
                 args.push(self.parse_expr()?);
+                if args.len() == 1 && matches!(upper.as_str(), "NEXTVAL" | "CURRVAL" | "SETVAL") {
+                    arg0_str_span = self.sole_str_span(arg_start, self.pos);
+                }
                 max_h = max_h.max(self.last_height);
                 if !self.consume_if(&Token::Comma) {
                     break;
@@ -310,7 +319,11 @@ impl<'a> Parser<'a> {
             )));
         }
         self.check_height(h)?;
-        Ok(SqlExpr::Func { name: upper, args })
+        Ok(SqlExpr::Func {
+            name: upper,
+            args,
+            arg0_str_span,
+        })
     }
 
     pub(super) fn parse_optional_filter(
@@ -533,6 +546,7 @@ impl<'a> Parser<'a> {
                     SqlExpr::Column(col_ref),
                     SqlExpr::Literal(Value::text(&path)),
                 ],
+                arg0_str_span: None,
             });
         }
         self.last_height = 1;
@@ -559,6 +573,7 @@ impl<'a> Parser<'a> {
                 return Ok(SqlExpr::Func {
                     name: "BTRIM".to_owned(),
                     args: vec![target, first],
+                    arg0_str_span: None,
                 });
             }
             let mut args = vec![first];
@@ -572,6 +587,7 @@ impl<'a> Parser<'a> {
             return Ok(SqlExpr::Func {
                 name: "TRIM".to_owned(),
                 args,
+                arg0_str_span: None,
             });
         };
         let mut max_h = 0usize;
@@ -594,6 +610,7 @@ impl<'a> Parser<'a> {
         Ok(SqlExpr::Func {
             name: func_name.to_owned(),
             args,
+            arg0_str_span: None,
         })
     }
 
@@ -615,6 +632,7 @@ impl<'a> Parser<'a> {
             return Ok(SqlExpr::Func {
                 name: "SUBSTRING".to_owned(),
                 args,
+                arg0_str_span: None,
             });
         }
         let mut args = vec![source];
@@ -627,6 +645,7 @@ impl<'a> Parser<'a> {
         Ok(SqlExpr::Func {
             name: "SUBSTRING".to_owned(),
             args,
+            arg0_str_span: None,
         })
     }
 
@@ -683,6 +702,7 @@ impl<'a> Parser<'a> {
                 return Ok(SqlExpr::Func {
                     name: kw.to_owned(),
                     args: Vec::new(),
+                    arg0_str_span: None,
                 });
             }
         }

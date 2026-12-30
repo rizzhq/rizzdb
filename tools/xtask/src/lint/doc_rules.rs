@@ -21,6 +21,7 @@ const INTERNAL_CRATES: &[&str] = &[
     "rizzdb-seg",
     "rizzdb-txn",
     "rizzdb-sql",
+    "rizzdb-funcs",
     "rizzdb-exec",
     "rizzdb-query",
     "rizzdb-bench",

@@ -637,10 +637,18 @@ dependencies = [
  "rand_chacha 0.10.0",
  "rizzdb-core",
  "rizzdb-exec",
+ "rizzdb-funcs",
  "rizzdb-log",
  "rizzdb-seed",
  "rizzdb-sql",
  "rizzdb-txn",
+]
+
+[[package]]
+name = "rizzdb-funcs"
+version = "0.1.0"
+dependencies = [
+ "rizzdb-core",
 ]
 
 [[package]]
