@@ -56,6 +56,7 @@ fn datatype_sql_type(dt: DataType) -> &'static str {
         DataType::Timestamptz => "TIMESTAMPTZ",
         DataType::Interval => "INTERVAL",
         DataType::Time => "TIME",
+        DataType::Enum(_) => "drift_enum",
         DataType::Array(elem) => match elem {
             ArrayElemType::Int16 => "SMALLINT[]",
             ArrayElemType::Int32 => "INT[]",
@@ -73,6 +74,7 @@ fn datatype_sql_type(dt: DataType) -> &'static str {
             ArrayElemType::Timestamptz => "TIMESTAMPTZ[]",
             ArrayElemType::Interval => "INTERVAL[]",
             ArrayElemType::Time => "TIME[]",
+            ArrayElemType::Enum(_) => "drift_enum[]",
         },
     }
 }
@@ -130,6 +132,9 @@ fn datatype_sample_value(dt: DataType, i: usize) -> Value {
             rizzdb_core::TimeMicros::from_micros(((i as i64) * 1_000_000) % 86_400_000_000)
                 .unwrap(),
         ),
+        DataType::Enum(id) => {
+            Value::enum_val(id, ((i % 3) as i64 + 1) * rizzdb_core::ENUM_SORT_STEP)
+        }
         DataType::Array(elem) => match elem {
             ArrayElemType::Text => {
                 let s1 = format!("arr-{i:05}-{}", ch.to_string().repeat(64));
@@ -178,6 +183,7 @@ fn datatype_sample_value(dt: DataType, i: usize) -> Value {
                     ArrayElemType::Timestamptz => DataType::Timestamptz,
                     ArrayElemType::Interval => DataType::Interval,
                     ArrayElemType::Time => DataType::Time,
+                    ArrayElemType::Enum(id) => DataType::Enum(id),
                 };
                 let v = datatype_sample_value(scalar_dt, i);
                 Value::Array(ArrayVal::from_values(other, &[1], &[1], &[v]).unwrap())
@@ -538,6 +544,7 @@ fn exhaustive_datatype_and_query_operators_n_vs_4n_drift_oracle() {
                 | DataType::Timestamp
                 | DataType::Timestamptz
                 | DataType::Time
+                | DataType::Enum(_)
                 | DataType::Decimal {
                     precision: 1..=18, ..
                 } => 12,

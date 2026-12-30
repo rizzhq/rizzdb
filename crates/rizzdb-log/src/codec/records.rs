@@ -11,18 +11,18 @@ use crate::record::{
 };
 
 use super::catalog::{
-    catalog_change_has_schemas_or_sequences, catalog_change_has_type_bounds,
-    catalog_change_has_v11_deps, catalog_change_has_v12_alter, catalog_change_has_views,
-    get_single_catalog_change, put_single_catalog_change,
+    catalog_change_has_enums, catalog_change_has_schemas_or_sequences,
+    catalog_change_has_type_bounds, catalog_change_has_v11_deps, catalog_change_has_v12_alter,
+    catalog_change_has_views, get_single_catalog_change, put_single_catalog_change,
 };
 use super::primitives::{Reader, Writer, get_row, get_value, put_row, put_value};
 use super::{
     CATALOG_KIND_VERSION_2, CATALOG_KIND_VERSION_3, CATALOG_KIND_VERSION_4, CATALOG_KIND_VERSION_5,
     CATALOG_KIND_VERSION_6, CATALOG_KIND_VERSION_7, CATALOG_KIND_VERSION_8, CATALOG_KIND_VERSION_9,
-    CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, CATALOG_KIND_VERSION_12, CodecError,
-    DecodeResult, FORMAT_VERSION, KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT,
-    KIND_TXN_ABORT, KIND_TXN_CHUNK, KIND_TXN_COMMIT, KIND_VERSION, MIXED_KIND_VERSION_1,
-    is_known_kind_version,
+    CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, CATALOG_KIND_VERSION_12,
+    CATALOG_KIND_VERSION_13, CodecError, DecodeResult, FORMAT_VERSION, KIND_CATALOG,
+    KIND_CATALOG_AND_COMMIT, KIND_COMMIT, KIND_TXN_ABORT, KIND_TXN_CHUNK, KIND_TXN_COMMIT,
+    KIND_VERSION, MIXED_KIND_VERSION_1, is_known_kind_version,
 };
 
 #[inline]
@@ -69,8 +69,9 @@ pub const DECIMAL_TYPE_TAG: u8 = 5;
 
 /// Encodes a data type (catalog records and persisted index files): a tag (0 `Int64`,
 /// 1 `Float64`, 2 `Bool`, 3 `Text`, 4 `Json`, 5 `Decimal` followed by `precision: u8` and
-/// `scale: u8`, 6 `Date`, 7 `Timestamp`, 8 `Bytes`, 9 `Int16`, 10 `Int32`, 11 `Float32`;
-/// ADR-0026 decision 7).
+/// `scale: u8`, 6 `Date`, 7 `Timestamp`, 8 `Bytes`, 9 `Int16`, 10 `Int32`, 11 `Float32`,
+/// 12 `Array`, 13 `Uuid`, 14 `Timestamptz`, 15 `Interval`, 16 `Time`, 17 `Enum` + `u32`;
+/// ADR-0026 decision 7, ADR-0130).
 pub fn put_data_type(w: &mut Writer, t: DataType) {
     match t {
         DataType::Int64 => w.u8(0),
@@ -97,6 +98,10 @@ pub fn put_data_type(w: &mut Writer, t: DataType) {
         DataType::Timestamptz => w.u8(14),
         DataType::Interval => w.u8(15),
         DataType::Time => w.u8(16),
+        DataType::Enum(id) => {
+            w.u8(17);
+            w.u32(id.get());
+        }
     }
 }
 
@@ -130,6 +135,7 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
         14 => DataType::Timestamptz,
         15 => DataType::Interval,
         16 => DataType::Time,
+        17 => DataType::Enum(rizzdb_core::EnumTypeId::new(r.u32()?)),
         t => {
             return Err(CodecError::InvalidTag {
                 what: "data type tag",
@@ -472,10 +478,13 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
+            let has_enums = catalog_change_has_enums(&c.change);
             let has_v12_alter = catalog_change_has_v12_alter(&c.change);
             let has_v11_deps = catalog_change_has_v11_deps(&c.change);
             let has_schemas_or_seqs = catalog_change_has_schemas_or_sequences(&c.change);
-            let kind_version = if has_v12_alter {
+            let kind_version = if has_enums {
+                CATALOG_KIND_VERSION_13
+            } else if has_v12_alter {
                 CATALOG_KIND_VERSION_12
             } else if has_v11_deps {
                 CATALOG_KIND_VERSION_11

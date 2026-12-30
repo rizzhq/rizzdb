@@ -70,7 +70,7 @@ impl DataType {
 
     /// The physical type (ADR-0026 decision 2): narrow decimals (`p ≤ 18`) use `I64`, wide
     /// decimals (`19 ≤ p ≤ 38`) and `Uuid` use `I128`, narrow integers use `I16`/`I32`, `Float32`
-    /// uses `F32`, `Interval` uses `Interval` (`ADR-0127`).
+    /// uses `F32`, `Interval` uses `Interval` (`ADR-0127`), `Enum` uses `I64` (`ADR-0130`).
     #[inline]
     pub const fn physical(self) -> PhysicalType {
         match self {
@@ -85,7 +85,8 @@ impl DataType {
             | DataType::Date
             | DataType::Timestamp
             | DataType::Timestamptz
-            | DataType::Time => PhysicalType::I64,
+            | DataType::Time
+            | DataType::Enum(_) => PhysicalType::I64,
             DataType::Interval => PhysicalType::Interval,
             DataType::Float32 => PhysicalType::F32,
             DataType::Float64 => PhysicalType::F64,
@@ -99,15 +100,15 @@ impl DataType {
 
     /// For an integer-backed type (`I16`, `I32`, `I64`), the integers that are values of it,
     /// inclusive: `i16::MIN..=i16::MAX` for `Int16`, `i32::MIN..=i32::MAX` for `Int32`, all of
-    /// `i64` for `Int64`, `±(10^p − 1)` units for narrow `Decimal(p, s)` (`p ≤ 18`), the day and
-    /// microsecond numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`, and
+    /// `i64` for `Int64` and `Enum`, `±(10^p − 1)` units for narrow `Decimal(p, s)` (`p ≤ 18`),
+    /// the day and microsecond numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`, and
     /// `0..=86_400_000_000` for `Time`. `None` for other types (including wide `Decimal`s with
     /// `p > 18`) and for an invalid `Decimal` ([`DataType::is_valid`]).
     pub const fn i64_range(self) -> Option<(i64, i64)> {
         match self {
             DataType::Int16 => Some((i16::MIN as i64, i16::MAX as i64)),
             DataType::Int32 => Some((i32::MIN as i64, i32::MAX as i64)),
-            DataType::Int64 => Some((i64::MIN, i64::MAX)),
+            DataType::Int64 | DataType::Enum(_) => Some((i64::MIN, i64::MAX)),
             DataType::Decimal { precision, scale } if precision <= MAX_NARROW_DECIMAL_PRECISION => {
                 match max_units(precision, scale) {
                     Some(m) => Some((-(m as i64), m as i64)),
@@ -159,6 +160,7 @@ impl DataType {
             DataType::Interval => TypeKind::Interval,
             DataType::Time => TypeKind::Time,
             DataType::Bytes => TypeKind::Bytes,
+            DataType::Enum(_) => TypeKind::Enum,
         }
     }
 
@@ -183,6 +185,7 @@ impl DataType {
             DataType::Timestamptz => "timestamptz",
             DataType::Interval => "interval",
             DataType::Time => "time",
+            DataType::Enum(_) => "enum",
             DataType::Array(elem) => match elem {
                 ArrayElemType::Bool => "_bool",
                 ArrayElemType::Int16 => "_int2",
@@ -200,6 +203,7 @@ impl DataType {
                 ArrayElemType::Timestamptz => "_timestamptz",
                 ArrayElemType::Interval => "_interval",
                 ArrayElemType::Time => "_time",
+                ArrayElemType::Enum(_) => "_enum",
             },
         }
     }
@@ -234,10 +238,10 @@ impl DataType {
     }
 
     /// Whether a non-NULL `v` is a value of this type: same kind, for decimals the column's
-    /// scale and at most its precision in digits, for arrays valid PostgreSQL array syntax whose
-    /// elements parse as the declared element type (dates, timestamps, times, intervals, and UUIDs
-    /// are validated at construction). NULL: `false` (nullability is the column's rule); an
-    /// invalid `Decimal` type ([`DataType::is_valid`]) admits nothing.
+    /// scale and at most its precision in digits, for enums matching `EnumTypeId`, for arrays
+    /// matching element type (dates, timestamps, times, intervals, and UUIDs are validated at
+    /// construction). NULL: `false` (nullability is the column's rule); an invalid `Decimal`
+    /// type ([`DataType::is_valid`]) admits nothing.
     #[inline]
     pub fn admits(self, v: &Value) -> bool {
         match (self, v) {
@@ -256,6 +260,7 @@ impl DataType {
             | (DataType::Interval, Value::Interval(_))
             | (DataType::Time, Value::Time(_))
             | (DataType::Bytes, Value::Bytes(_)) => true,
+            (DataType::Enum(id), Value::Enum(ev)) => ev.type_id == id,
             (DataType::Array(elem), Value::Array(arr)) => arr.matches_elem_type(elem),
             (DataType::Decimal { precision, scale }, Value::Decimal(d)) => {
                 max_units(precision, scale).is_some_and(|m| {
@@ -266,8 +271,9 @@ impl DataType {
         }
     }
 
-    /// Whether the type can be a primary-key column (ADR-0025, ADR-0127): `Int16`, `Int32`,
-    /// `Int64`, `Bool`, `Text`, `Decimal`, `Date`, `Timestamp`, `Time`, `Uuid`, `Timestamptz`.
+    /// Whether the type can be a primary-key column (ADR-0025, ADR-0127, ADR-0130): `Int16`,
+    /// `Int32`, `Int64`, `Bool`, `Text`, `Decimal`, `Date`, `Timestamp`, `Time`, `Uuid`,
+    /// `Timestamptz`, `Enum`.
     pub fn is_key_type(self) -> bool {
         !matches!(
             self,
@@ -301,8 +307,8 @@ impl DataType {
         )
     }
 
-    /// Whether the type can be a column of an ordered index (`ADR-0029`, `ADR-0104`, `ADR-0127`):
-    /// the key types, `Float32`/`Float64`, `Interval`, and `Array(T)` where `T != Json`.
+    /// Whether the type can be a column of an ordered index (`ADR-0029`, `ADR-0104`, `ADR-0127`,
+    /// `ADR-0130`): the key types, `Float32`/`Float64`, `Interval`, and `Array(T)` where `T != Json`.
     pub fn is_ordered_index_type(self) -> bool {
         self.is_key_type()
             || matches!(
@@ -322,10 +328,16 @@ impl DataType {
     }
 
     /// Whether values of `a` and `b` may be compared when a query is built: same kind and,
-    /// for decimals, the same scale (precision is irrelevant to comparison).
+    /// for decimals, the same scale; for enums and enum arrays, the same `EnumTypeId`.
     pub fn comparable(a: DataType, b: DataType) -> bool {
         match (a, b) {
             (DataType::Decimal { scale: x, .. }, DataType::Decimal { scale: y, .. }) => x == y,
+            (DataType::Enum(x), DataType::Enum(y)) => x == y,
+            (DataType::Array(ArrayElemType::Enum(x)), DataType::Array(ArrayElemType::Enum(y))) => {
+                x == y
+            }
+            (DataType::Array(ArrayElemType::Enum(_)), DataType::Array(_))
+            | (DataType::Array(_), DataType::Array(ArrayElemType::Enum(_))) => false,
             _ => a.kind() == b.kind(),
         }
     }
@@ -351,6 +363,17 @@ impl DataType {
     /// Whether this type is fixed-point [`DataType::Decimal`] (`ADR-0026`).
     pub const fn is_decimal(self) -> bool {
         matches!(self, DataType::Decimal { .. })
+    }
+
+    /// Returns the referenced [`crate::EnumTypeId`] if this type is `Enum(id)` or `Array(Enum(id))`
+    /// (`ADR-0130`).
+    #[inline]
+    #[must_use]
+    pub const fn enum_type_id(self) -> Option<crate::ids::EnumTypeId> {
+        match self {
+            DataType::Enum(id) | DataType::Array(ArrayElemType::Enum(id)) => Some(id),
+            _ => None,
+        }
     }
 
     /// Whether two distinct types participate in SQL mixed-type comparisons (`sql_cmp_mixed`:
@@ -407,6 +430,7 @@ impl DataType {
             return true;
         }
         match (self, target) {
+            (DataType::Enum(a), DataType::Enum(b)) => a.get() == b.get(),
             (DataType::Int16, DataType::Decimal { precision, scale }) => {
                 precision.saturating_sub(scale) >= 5
             }
@@ -751,6 +775,7 @@ impl DataType {
             Value::Time(_) => DataType::Time,
             Value::Bytes(_) => DataType::Bytes,
             Value::Uuid(_) => DataType::Uuid,
+            Value::Enum(ev) => DataType::Enum(ev.type_id),
             Value::Array(a) => DataType::Array(a.elem_type()),
         })
     }
@@ -1081,6 +1106,11 @@ impl DataType {
             DataType::Interval => Value::Interval(Interval::parse(text)?),
             DataType::Time => Value::Time(TimeMicros::parse(text)?),
             DataType::Uuid => Value::Uuid(parse_uuid_bytes(text)?),
+            DataType::Enum(_) => {
+                return Err(invalid_value(
+                    "enum literal parsing requires catalog lookup (EnumDef::parse_value)",
+                ));
+            }
             DataType::Bytes => {
                 let hex = text
                     .strip_prefix("\\x")

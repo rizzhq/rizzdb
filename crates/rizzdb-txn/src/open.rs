@@ -297,6 +297,20 @@ impl EngineInner {
                             def,
                         });
                     }
+                    CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {
+                        store.catalog.add_enum(crate::catalog::EnumEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            def: std::sync::Arc::new(def.clone()),
+                        });
+                    }
+                    CatalogChange::DropEnum { id, .. } => {
+                        store.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
+                            commit_ts: r.commit_ts,
+                            version: r.catalog_version,
+                            change: crate::catalog::Lifecycle::DropEnum(*id),
+                        });
+                    }
                     // The format of a history with a projection's change (payload 5) is refused at
                     // its manifest (v6), and payload 6 has no such change.
                     other => {

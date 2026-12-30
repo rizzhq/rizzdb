@@ -59,6 +59,7 @@ impl Value {
             Value::Timestamptz(_) => "Timestamptz",
             Value::Interval(_) => "Interval",
             Value::Time(_) => "Time",
+            Value::Enum(_) => "Enum",
             Value::Array(_) => "Array",
         }
     }
@@ -200,6 +201,7 @@ impl Value {
             Value::Time(t) => Some(t.format_pg()),
             Value::Bytes(b) => Some(bytes_to_pg_hex(b)),
             Value::Uuid(b) => Some(format_uuid_bytes(b)),
+            Value::Enum(ev) => Some(format!("enum({}:{})", ev.type_id.get(), ev.sort_order)),
             Value::Array(a) => Some(a.format_pg_text_in_tz(tz)),
         }
     }
@@ -255,6 +257,7 @@ impl Value {
             Value::Time(t) => format!("TIME '{}'", t.format_pg()),
             Value::Bytes(b) => format!("'{}'", bytes_to_pg_hex(b)),
             Value::Uuid(b) => format!("'{}'::uuid", format_uuid_bytes(b)),
+            Value::Enum(ev) => format!("enum({}:{})", ev.type_id.get(), ev.sort_order),
             Value::Array(a) => format!("'{}'", a.format_pg_text().replace('\'', "''")),
         }
     }
@@ -294,6 +297,9 @@ impl Value {
                 let mut buf = Vec::with_capacity(28);
                 d.write_pg_binary(&mut buf);
                 Some(buf)
+            }
+            Value::Enum(ev) => {
+                Some(format!("enum({}:{})", ev.type_id.get(), ev.sort_order).into_bytes())
             }
             Value::Array(a) => {
                 let mut buf = Vec::new();
@@ -367,6 +373,9 @@ impl Value {
             Value::Uuid(b) => {
                 out.extend_from_slice(format_uuid_bytes(b).as_bytes());
             }
+            Value::Enum(ev) => {
+                let _ = write!(VecFmt(out), "enum({}:{})", ev.type_id.get(), ev.sort_order);
+            }
             Value::Array(a) => {
                 out.extend_from_slice(a.format_pg_text_in_tz(tz).as_bytes());
             }
@@ -407,6 +416,11 @@ impl Value {
             Value::Time(t) => out.extend_from_slice(&t.micros().to_be_bytes()),
             Value::Interval(iv) => out.extend_from_slice(&iv.to_pg_binary()),
             Value::Decimal(d) => d.write_pg_binary(out),
+            Value::Enum(ev) => {
+                out.extend_from_slice(
+                    format!("enum({}:{})", ev.type_id.get(), ev.sort_order).as_bytes(),
+                );
+            }
             Value::Array(a) => {
                 let start = out.len();
                 if a.encode_pg_binary(a.elem_type().to_data_type(), out)
@@ -445,6 +459,7 @@ impl Value {
             Value::Date(d) => Physical::I64(i64::from(d.0)),
             Value::Timestamp(t) | Value::Timestamptz(t) => Physical::I64(t.0),
             Value::Time(t) => Physical::I64(t.0),
+            Value::Enum(ev) => Physical::I64(ev.sort_order),
             Value::Interval(iv) => Physical::Interval(*iv),
             Value::Bytes(b) => Physical::Bytes(b),
             Value::Uuid(b) => Physical::I128(uuid_to_i128(*b)),
@@ -517,6 +532,7 @@ impl Value {
                 debug_assert!(TimeMicros::from_micros(us).is_ok(), "time in range");
                 Value::Time(TimeMicros(us))
             }
+            (DataType::Enum(id), Physical::I64(sort_order)) => Value::enum_val(id, sort_order),
             (DataType::Interval, Physical::Interval(iv)) => Value::Interval(iv),
             (DataType::Float32, Physical::F32(x)) => Value::Float32(x),
             (DataType::Float64, Physical::F64(x)) => Value::Float64(x),
@@ -557,6 +573,7 @@ impl Value {
                 Value::Timestamptz(TimestampMicros::from_micros(us).ok()?)
             }
             (DataType::Time, Physical::I64(us)) => Value::Time(TimeMicros::from_micros(us).ok()?),
+            (DataType::Enum(id), Physical::I64(sort_order)) => Value::enum_val(id, sort_order),
             (DataType::Interval, Physical::Interval(iv)) => Value::Interval(iv),
             (DataType::Int16, Physical::I16(_))
             | (DataType::Int32, Physical::I32(_))
@@ -597,6 +614,7 @@ impl Value {
             Value::Time(t) => format!("time'{}'", t.format_pg()),
             Value::Bytes(b) => format!("bytes'{}'", bytes_to_pg_hex(b)),
             Value::Uuid(b) => format!("uuid'{}'", format_uuid_bytes(b)),
+            Value::Enum(ev) => format!("enum({}:{})", ev.type_id.get(), ev.sort_order),
             Value::Array(a) => format!("array'{}'", a.format_pg_text()),
         }
     }
@@ -733,7 +751,7 @@ impl Value {
         let (Some(at), Some(bt)) = (DataType::of_literal(self), DataType::of_literal(other)) else {
             return Ok(None);
         };
-        if at.kind() != bt.kind() {
+        if at.kind() != bt.kind() || at.enum_type_id() != bt.enum_type_id() {
             return Err(Error::InvalidQuery {
                 kind: crate::QueryErrorKind::UndefinedFunction,
                 message: format!("comparison of {at:?} with {bt:?}"),
@@ -852,6 +870,7 @@ impl Value {
             ) => a == b,
             (Value::Interval(a), Value::Interval(b)) => a == b,
             (Value::Time(a), Value::Time(b)) => a == b,
+            (Value::Enum(a), Value::Enum(b)) => a == b,
             _ => false,
         }
     }
@@ -933,6 +952,10 @@ impl Value {
             Value::Uuid(u) => {
                 14u8.hash(state);
                 u.hash(state);
+            }
+            Value::Enum(ev) => {
+                17u8.hash(state);
+                ev.hash(state);
             }
             Value::Array(_) => unreachable!("scalar sql_set_hash called on Array"),
         }

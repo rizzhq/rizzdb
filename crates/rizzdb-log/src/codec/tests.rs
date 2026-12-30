@@ -2289,6 +2289,143 @@ mod unit_tests {
         }
     }
 
+    #[test]
+    fn catalog_v13_enum_records_values_and_history_roundtrip() {
+        use crate::history::CatalogHistory;
+        use crate::meta::DurableMeta;
+        use rizzdb_core::{
+            ArrayElemType, ArrayVal, ENUM_SORT_STEP, EnumDef, EnumPlacement, EnumTypeId, ViewDef,
+            ViewDep,
+        };
+
+        let eid = EnumTypeId::new(1);
+        let edef = EnumDef::new(eid, "priority".into(), &["high", "medium", "low"]).unwrap();
+        let (altered, _) = edef
+            .add_value("urgent", EnumPlacement::Before("high".into()), false)
+            .unwrap();
+        let altered = altered.rename_value("low", "trivial").unwrap();
+
+        let enum_table = TableDef {
+            id: TableId::new(10),
+            name: "tasks".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "prio".to_owned(),
+                    data_type: DataType::Enum(eid),
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "tags".to_owned(),
+                    data_type: DataType::Array(ArrayElemType::Enum(eid)),
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            primary_key_index: Some(IndexId::new(1)),
+            storage: TableStorage::Column,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+
+        let view_with_enum_dep = ViewDef {
+            name: "v_tasks".to_owned(),
+            sql: "SELECT prio FROM tasks".to_owned(),
+            columns: vec![("prio".to_owned(), DataType::Enum(eid))],
+            deps: vec![ViewDep::Enum { id: eid }],
+        };
+
+        let v13_cases = [
+            (CatalogChange::CreateEnum(edef.clone()), true),
+            (CatalogChange::AlterEnum(altered.clone()), true),
+            (CatalogChange::CreateTable(enum_table), false),
+            (CatalogChange::CreateView(view_with_enum_dep), true),
+            (
+                CatalogChange::DropEnum {
+                    id: eid,
+                    name: "priority".to_owned(),
+                },
+                true,
+            ),
+        ];
+        for (i, (change, gated_on_v13)) in v13_cases.iter().enumerate() {
+            let rec = Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(200 + i as u64),
+                catalog_version: CatalogVersion::new(10 + i as u64),
+                change: change.clone(),
+            });
+            let bytes = encode_record(&rec);
+            assert_eq!(bytes[2], CATALOG_KIND_VERSION_13, "v13 case {i}");
+            assert_eq!(decode_record(&bytes).unwrap(), rec, "v13 case {i}");
+            if *gated_on_v13 {
+                let mut downgraded = bytes.clone();
+                downgraded[2] = CATALOG_KIND_VERSION_12;
+                assert!(decode_record(&downgraded).is_err(), "downgrade v13 {i}");
+            }
+        }
+
+        // Value::Enum and Array(Enum) commit record round-trip.
+        let ev_neg = Value::enum_val(eid, -ENUM_SORT_STEP);
+        let ev_pos = Value::enum_val(eid, 2 * ENUM_SORT_STEP);
+        let arr = ArrayVal::from_values(
+            ArrayElemType::Enum(eid),
+            &[2],
+            &[1],
+            &[ev_neg.clone(), ev_pos.clone()],
+        )
+        .unwrap();
+        let commit_rec = Record::Commit(CommitRecord {
+            txn_id: TxnId::new(1),
+            commit_ts: Timestamp::new(300),
+            catalog_version: CatalogVersion::new(10),
+            mutations: vec![RowMutation {
+                table: TableId::new(10),
+                row_id: RowId::new(1),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(1), ev_neg, Value::Array(arr)])),
+            }],
+        });
+        let commit_bytes = encode_record(&commit_rec);
+        assert_eq!(decode_record(&commit_bytes).unwrap(), commit_rec);
+
+        // CatalogHistory replay & meta_at preserve enums + enum_dropped across versions.
+        let mut hist = CatalogHistory::from_meta(&DurableMeta::default()).unwrap();
+        hist.push(&CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: CatalogVersion::new(1),
+            change: CatalogChange::CreateEnum(edef.clone()),
+        })
+        .unwrap();
+        hist.push(&CatalogRecord {
+            commit_ts: Timestamp::new(2),
+            catalog_version: CatalogVersion::new(2),
+            change: CatalogChange::AlterEnum(altered.clone()),
+        })
+        .unwrap();
+        hist.push(&CatalogRecord {
+            commit_ts: Timestamp::new(3),
+            catalog_version: CatalogVersion::new(3),
+            change: CatalogChange::DropEnum {
+                id: eid,
+                name: "priority".to_owned(),
+            },
+        })
+        .unwrap();
+        let m1 = hist.meta_at(Timestamp::new(1));
+        assert_eq!(m1.enums.get(&eid), Some(&edef));
+        let m2 = hist.meta_at(Timestamp::new(2));
+        assert_eq!(m2.enums.get(&eid), Some(&altered));
+        let m3 = hist.meta_at(Timestamp::new(3));
+        assert_eq!(m3.enums.get(&eid), Some(&altered));
+        assert_eq!(
+            m3.lifecycle.enum_dropped.get(&eid),
+            Some(&Timestamp::new(3))
+        );
+    }
+
     proptest! {
         #![proptest_config(rizzdb_seed::proptest_config())]
 

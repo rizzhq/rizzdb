@@ -47,6 +47,17 @@ impl<'e> Txn<'e> {
         default: Value,
         type_bound: Option<rizzdb_core::ColumnTypeBound>,
     ) -> Result<ColumnId> {
+        if let Some(eid) = column.data_type.enum_type_id()
+            && self.enum_def(eid).is_none()
+        {
+            return Err(Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                message: format!(
+                    "column '{}' references unknown or dropped enum type {eid}",
+                    column.name
+                ),
+            });
+        }
         crate::blobs::check_value_size(&default)?;
         if !column.nullable && default == Value::Null {
             let mut has_rows = false;

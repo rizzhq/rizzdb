@@ -19,7 +19,8 @@ use crate::value::Value;
 
 pub use crate::types::DataType;
 pub use objects::{
-    BitmapColumn, IdentityKind, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_INDEX_COLUMNS, Row,
+    BitmapColumn, ENUM_SORT_STEP, EnumDef, EnumLabel, EnumPlacement, IdentityKind, IndexDef,
+    IndexKind, MAX_BITMAP_COLUMNS, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS, MAX_INDEX_COLUMNS, Row,
     SequenceDef, ViewDef, ViewDep, make_schema_key, parse_qualified_ident, split_schema_name,
 };
 

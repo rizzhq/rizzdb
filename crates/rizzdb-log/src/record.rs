@@ -67,6 +67,9 @@ impl Record {
                     CatalogChange::RenameIndex { index, name } => {
                         format!("rename index {index} to {name:?}")
                     }
+                    CatalogChange::CreateEnum(e) => format!("create enum {} {:?}", e.id, e.name),
+                    CatalogChange::AlterEnum(e) => format!("alter enum {} {:?}", e.id, e.name),
+                    CatalogChange::DropEnum { id, name } => format!("drop enum {id} {name:?}"),
                     CatalogChange::Batch(ops) => {
                         format!("catalog batch ({} op(s))", ops.len())
                     }
@@ -264,6 +267,18 @@ pub enum CatalogChange {
         /// The index to rename.
         index: rizzdb_core::IndexId,
         /// The new index/constraint name.
+        name: String,
+    },
+    /// Create a persisted user-defined `ENUM` type (change tag 33, catalog record version 13; `ADR-0130`).
+    CreateEnum(rizzdb_core::EnumDef),
+    /// Replace a persisted user-defined `ENUM` type definition (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`;
+    /// change tag 34, catalog record version 13; `ADR-0130`).
+    AlterEnum(rizzdb_core::EnumDef),
+    /// Drop a persisted user-defined `ENUM` type (change tag 35, catalog record version 13; `ADR-0130`).
+    DropEnum {
+        /// The dropped enum type ID (never reused).
+        id: rizzdb_core::EnumTypeId,
+        /// The canonical enum type key at drop time.
         name: String,
     },
     /// An ordered, non-empty sequence of atomic catalog changes committed together in one WAL

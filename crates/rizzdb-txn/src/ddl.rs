@@ -706,6 +706,71 @@ impl EngineInner {
             .map(|opt| opt.expect("drop_table always commits or errors").1)
     }
 
+    /// Creates a user-defined `ENUM` type (auto-commit DDL; `ADR-0130`).
+    pub fn create_enum(
+        &self,
+        name: &str,
+        labels: &[&str],
+    ) -> Result<(rizzdb_core::EnumTypeId, Timestamp)> {
+        self.run_autocommit_ddl(|tx| tx.create_enum(name, labels).map(Some))
+            .map(|opt| opt.expect("create_enum always commits or errors"))
+    }
+
+    /// Adds a label to an existing `ENUM` type (auto-commit DDL; `ADR-0130`).
+    ///
+    /// Returns `Ok(Some(ts))` if added, or `Ok(None)` when `if_not_exists` is `true` and the label
+    /// already existed.
+    pub fn alter_enum_add_value(
+        &self,
+        name: &str,
+        label: &str,
+        placement: rizzdb_core::EnumPlacement,
+        if_not_exists: bool,
+    ) -> Result<Option<Timestamp>> {
+        self.run_autocommit_ddl(|tx| {
+            let added = tx.alter_enum_add_value(name, label, placement.clone(), if_not_exists)?;
+            Ok(added.then_some(()))
+        })
+        .map(|opt| opt.map(|(_, ts)| ts))
+    }
+
+    /// Renames a label of an existing `ENUM` type (auto-commit DDL; `ADR-0130`).
+    pub fn alter_enum_rename_value(
+        &self,
+        name: &str,
+        old_label: &str,
+        new_label: &str,
+    ) -> Result<Option<Timestamp>> {
+        self.run_autocommit_ddl(|tx| {
+            tx.alter_enum_rename_value(name, old_label, new_label)?;
+            Ok(tx.has_staged_ddl().then_some(()))
+        })
+        .map(|opt| opt.map(|(_, ts)| ts))
+    }
+
+    /// Renames an existing `ENUM` type (auto-commit DDL; `ADR-0130`).
+    pub fn alter_enum_rename(&self, name: &str, new_name: &str) -> Result<Option<Timestamp>> {
+        self.run_autocommit_ddl(|tx| {
+            tx.alter_enum_rename(name, new_name)?;
+            Ok(tx.has_staged_ddl().then_some(()))
+        })
+        .map(|opt| opt.map(|(_, ts)| ts))
+    }
+
+    /// Drops a user-defined `ENUM` type (auto-commit DDL; `ADR-0130`).
+    pub fn drop_enum(
+        &self,
+        name: &str,
+        if_exists: bool,
+        cascade: bool,
+    ) -> Result<Option<Timestamp>> {
+        self.run_autocommit_ddl(|tx| {
+            let dropped = tx.drop_enum(name, if_exists, cascade)?;
+            Ok(dropped.then_some(()))
+        })
+        .map(|opt| opt.map(|(_, ts)| ts))
+    }
+
     /// Reclaims table authorities, memtables, and storage tasks for dropped tables whose
     /// `DropTable` commit timestamp is at or below the current version horizon (so no active
     /// snapshot can ever read them).

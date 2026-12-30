@@ -81,6 +81,8 @@ pub struct DurableState {
     pub schemas: std::collections::BTreeSet<String>,
     /// Live SQL sequence definitions keyed by ASCII-lowercased canonical key.
     pub sequences: BTreeMap<String, rizzdb_core::SequenceDef>,
+    /// User-defined `ENUM` definitions keyed by monotonic `EnumTypeId` (`ADR-0130`).
+    pub enums: BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
@@ -130,6 +132,9 @@ impl CatalogView for DurableState {
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.indexes
     }
+    fn enums(&self) -> &BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef> {
+        &self.enums
+    }
     fn lifecycle(&self) -> &CatalogLifecycle {
         &self.lifecycle
     }
@@ -161,6 +166,7 @@ impl DurableState {
             views: self.views.clone(),
             schemas: self.schemas.clone(),
             sequences: self.sequences.clone(),
+            enums: self.enums.clone(),
             lifecycle: self.lifecycle.clone(),
         }
     }
@@ -212,6 +218,7 @@ impl DurableState {
             views: header.views.clone(),
             schemas: header.schemas.clone(),
             sequences: header.sequences.clone(),
+            enums: header.enums.clone(),
             lifecycle: header.lifecycle.clone(),
         })
     }
@@ -302,6 +309,9 @@ impl DurableState {
                             if let Some((def, _)) = self.indexes.get_mut(index) {
                                 def.name.clone_from(name);
                             }
+                        }
+                        CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {
+                            self.enums.insert(def.id, def.clone());
                         }
                         CatalogChange::Batch(_) => {
                             unreachable!("nested CatalogChange::Batch rejected by validate_meta")
@@ -478,6 +488,7 @@ impl DurableState {
             views: BTreeMap::new(),
             schemas: std::collections::BTreeSet::new(),
             sequences: BTreeMap::new(),
+            enums: BTreeMap::new(),
             lifecycle: CatalogLifecycle::default(),
         };
         let n = r.count(15)?;

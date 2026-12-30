@@ -806,3 +806,148 @@ fn check_constraint_rewrites_on_rename_and_blocks_drop() {
         .unwrap();
     assert!(table.is_dropped(ColumnId::new(5)));
 }
+
+#[test]
+fn enum_def_lifecycle_validation_bisection_and_table_schema() {
+    use crate::{ArrayElemType, EnumTypeId};
+
+    let id = EnumTypeId::new(7);
+    let mut def = EnumDef::new(id, "priority".into(), &["high", "medium", "low"]).unwrap();
+    assert_eq!(def.schema_name(), "public");
+    assert_eq!(def.local_name(), "priority");
+    assert_eq!(def.labels.len(), 3);
+    assert_eq!(def.labels[0].sort_order, ENUM_SORT_STEP);
+    assert_eq!(def.labels[1].sort_order, 2 * ENUM_SORT_STEP);
+    assert_eq!(def.labels[2].sort_order, 3 * ENUM_SORT_STEP);
+    assert_eq!(def.label_of(ENUM_SORT_STEP), Some("high"));
+    assert_eq!(def.sort_order_of("medium"), Some(2 * ENUM_SORT_STEP));
+    assert_eq!(def.sort_order_of("HIGH"), None); // case-sensitive
+    assert_eq!(def.first_value(), Some(Value::enum_val(id, ENUM_SORT_STEP)));
+    assert_eq!(
+        def.last_value(),
+        Some(Value::enum_val(id, 3 * ENUM_SORT_STEP))
+    );
+    assert_eq!(def.all_values().len(), 3);
+    assert_eq!(
+        def.parse_value("low").unwrap(),
+        Value::enum_val(id, 3 * ENUM_SORT_STEP)
+    );
+    assert!(def.parse_value("unknown").is_err());
+
+    // Empty enum is valid in PostgreSQL.
+    let empty = EnumDef::new(EnumTypeId::new(8), "app.empty_enum".into(), &[]).unwrap();
+    assert_eq!(empty.schema_name(), "app");
+    assert_eq!(empty.local_name(), "empty_enum");
+    assert_eq!(empty.first_value(), None);
+    assert_eq!(empty.last_value(), None);
+
+    // Validation failures: empty name, duplicate label, >63-byte UTF-8 label.
+    assert!(EnumDef::new(id, String::new(), &["a"]).is_err());
+    assert!(EnumDef::new(id, "dup".into(), &["a", "a"]).is_err());
+    let long_label = "x".repeat(MAX_ENUM_LABEL_BYTES + 1);
+    assert!(EnumDef::new(id, "long".into(), &[long_label.as_str()]).is_err());
+    let exact_label = "y".repeat(MAX_ENUM_LABEL_BYTES);
+    assert!(EnumDef::new(id, "ok_len".into(), &[exact_label.as_str()]).is_ok());
+
+    // ADD VALUE: Before first (0 then negative sort_order), After middle (midpoint), End, IF NOT EXISTS.
+    let (next, changed) = def
+        .add_value("urgent", EnumPlacement::Before("high".into()), false)
+        .unwrap();
+    assert!(changed);
+    def = next;
+    assert_eq!(def.labels[0].name, "urgent");
+    assert_eq!(def.labels[0].sort_order, 0);
+
+    let (next, changed) = def
+        .add_value("blocker", EnumPlacement::Before("urgent".into()), false)
+        .unwrap();
+    assert!(changed);
+    def = next;
+    assert_eq!(def.labels[0].name, "blocker");
+    assert_eq!(def.labels[0].sort_order, -ENUM_SORT_STEP);
+
+    let (next, changed) = def
+        .add_value("critical", EnumPlacement::After("high".into()), false)
+        .unwrap();
+    assert!(changed);
+    def = next;
+    let crit_ord = def.sort_order_of("critical").unwrap();
+    assert!(crit_ord > def.sort_order_of("high").unwrap());
+    assert!(crit_ord < def.sort_order_of("medium").unwrap());
+
+    let (next, changed) = def.add_value("backlog", EnumPlacement::End, false).unwrap();
+    assert!(changed);
+    def = next;
+    assert_eq!(def.labels.last().unwrap().name, "backlog");
+
+    // Duplicate rejected without IF NOT EXISTS, no-op with IF NOT EXISTS.
+    assert!(def.add_value("high", EnumPlacement::End, false).is_err());
+    let (_, changed_dup) = def.add_value("high", EnumPlacement::End, true).unwrap();
+    assert!(!changed_dup);
+    // Missing anchor rejected.
+    assert!(
+        def.add_value("x", EnumPlacement::Before("missing".into()), false)
+            .is_err()
+    );
+
+    // RENAME VALUE preserves sort_order; rejects missing old or duplicate new.
+    let low_ord = def.sort_order_of("low").unwrap();
+    def = def.rename_value("low", "trivial").unwrap();
+    assert_eq!(def.sort_order_of("low"), None);
+    assert_eq!(def.sort_order_of("trivial"), Some(low_ord));
+    assert!(def.rename_value("missing", "z").is_err());
+    assert!(def.rename_value("trivial", "high").is_err());
+
+    // RENAME TYPE takes the canonical object key.
+    let qualified = EnumDef::new(id, "billing.status".into(), &["open", "closed"]).unwrap();
+    let renamed = qualified.renamed("billing.state".into()).unwrap();
+    assert_eq!(renamed.name, "billing.state");
+    assert_eq!(renamed.schema_name(), "billing");
+    assert_eq!(renamed.local_name(), "state");
+
+    // pg_sort_order is strictly increasing finite f32.
+    let pg_orders: Vec<f32> = def
+        .labels
+        .iter()
+        .map(|l| EnumDef::pg_sort_order(l.sort_order))
+        .collect();
+    assert!(pg_orders.iter().all(|v| v.is_finite()));
+    for w in pg_orders.windows(2) {
+        assert!(w[0] < w[1], "pg_sort_order must be strictly increasing");
+    }
+
+    // 40-bisection exhaustion between adjacent labels returns an error cleanly.
+    let mut tight = EnumDef::new(EnumTypeId::new(9), "tight".into(), &["a", "b"]).unwrap();
+    for i in 0..40 {
+        let (next, changed) = tight
+            .add_value(&format!("m{i}"), EnumPlacement::Before("b".into()), false)
+            .unwrap();
+        assert!(changed);
+        tight = next;
+    }
+    assert!(
+        tight
+            .add_value("overflow", EnumPlacement::Before("b".into()), false)
+            .is_err()
+    );
+
+    // TableDef + ordered IndexDef accept DataType::Enum and DataType::Array(ArrayElemType::Enum).
+    let enum_ty = DataType::Enum(id);
+    let enum_arr_ty = DataType::Array(ArrayElemType::Enum(id));
+    let mut td = items();
+    td.columns[1] = col("prio", enum_ty, false);
+    td.columns[2] = col("tags", enum_arr_ty, true);
+    td.primary_key = vec![ColumnId::new(1), ColumnId::ZERO];
+    assert_eq!(td.validate(), Ok(()));
+    let idx = IndexDef {
+        id: IndexId::new(1),
+        name: "idx_prio".to_owned(),
+        table: td.id,
+        kind: IndexKind::Ordered {
+            columns: vec![ColumnId::new(1), ColumnId::new(2)],
+            desc: vec![false, true],
+            unique: false,
+        },
+    };
+    assert_eq!(idx.validate(&td), Ok(()));
+}

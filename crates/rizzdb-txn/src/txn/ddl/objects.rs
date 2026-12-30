@@ -207,10 +207,17 @@ impl<'e> Txn<'e> {
             })
             .map(|sq| sq.name.clone())
             .collect();
+        let enums_in_schema: Vec<(rizzdb_core::EnumTypeId, String)> = self
+            .live_enums()
+            .into_iter()
+            .filter(|en| en.schema_name().eq_ignore_ascii_case(&lower))
+            .map(|en| (en.id, en.name.clone()))
+            .collect();
         if !cascade
             && (!tables_in_schema.is_empty()
                 || !views_in_schema.is_empty()
-                || !seqs_in_schema.is_empty())
+                || !seqs_in_schema.is_empty()
+                || !enums_in_schema.is_empty())
         {
             return Err(Error::DependentObjectsStillExist {
                 message: format!(
@@ -221,13 +228,16 @@ impl<'e> Txn<'e> {
         let sp = self.savepoint();
         let res = (|| -> Result<bool> {
             // Collect all views in this schema plus cross-schema views depending on any
-            // view, table, or sequence in this schema.
+            // view, table, sequence, or enum in this schema.
             let mut seed_views = views_in_schema;
             for &tid in &tables_in_schema {
                 seed_views.extend(self.dependent_views_for_table(tid, None));
             }
             for sq in &seqs_in_schema {
                 seed_views.extend(self.dependent_views_for_sequence(sq));
+            }
+            for &(eid, _) in &enums_in_schema {
+                seed_views.extend(self.dependent_views_for_enum(eid));
             }
             let all_dep_views = self.transitive_dependent_views(seed_views);
             for v in all_dep_views.into_iter().rev() {
@@ -240,6 +250,9 @@ impl<'e> Txn<'e> {
             }
             for sq in seqs_in_schema {
                 let _ = self.drop_sequence_with_options(&sq, true, true)?;
+            }
+            for (_, ename) in enums_in_schema {
+                let _ = self.drop_enum(&ename, true, true)?;
             }
             let record_undo = !self.state.savepoints.is_empty();
             let read_ts = self.snapshot.read_ts;

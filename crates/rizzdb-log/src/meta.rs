@@ -46,12 +46,16 @@ pub struct DurableMeta {
     pub schemas: std::collections::BTreeSet<String>,
     /// Live SQL sequence definitions keyed by ASCII-lowercased canonical key.
     pub sequences: BTreeMap<String, rizzdb_core::SequenceDef>,
+    /// User-defined `ENUM` definitions keyed by monotonic `EnumTypeId` (`ADR-0130`).
+    /// Dropped enums remain in the map with their drop timestamp in [`CatalogLifecycle::enum_dropped`]
+    /// so IDs are never reused.
+    pub enums: BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
 
-/// What happened to indexes after their creation (ADR-0030). Dropped indexes stay in
-/// their map, so ids stay dense and are never reused.
+/// What happened to indexes, tables, and enums after their creation (ADR-0030, ADR-0130).
+/// Dropped objects stay in their maps, so ids stay dense and are never reused.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogLifecycle {
     /// Ordered indexes made readable, with the `IndexReady` commit timestamp.
@@ -63,6 +67,8 @@ pub struct CatalogLifecycle {
     pub index_dropped: BTreeMap<IndexId, Timestamp>,
     /// Tables dropped, with the `DropTable` commit timestamp.
     pub table_dropped: BTreeMap<TableId, Timestamp>,
+    /// User-defined `ENUM` types dropped, with the `DropEnum` commit timestamp (`ADR-0130`).
+    pub enum_dropped: BTreeMap<rizzdb_core::EnumTypeId, Timestamp>,
 }
 
 impl CatalogLifecycle {
@@ -74,6 +80,9 @@ impl CatalogLifecycle {
             }
             CatalogChange::DropTable { table } => {
                 self.table_dropped.insert(*table, ts);
+            }
+            CatalogChange::DropEnum { id, .. } => {
+                self.enum_dropped.insert(*id, ts);
             }
             CatalogChange::IndexReady { index } => {
                 self.index_ready.insert(*index, ts);
@@ -106,11 +115,18 @@ impl CatalogLifecycle {
             .filter(|(_, t)| **t <= ts)
             .map(|(k, t)| (*k, *t))
             .collect();
+        let enum_dropped = self
+            .enum_dropped
+            .iter()
+            .filter(|(_, t)| **t <= ts)
+            .map(|(k, t)| (*k, *t))
+            .collect();
         Self {
             index_ready: keep_idx(&self.index_ready),
             index_failed,
             index_dropped: keep_idx(&self.index_dropped),
             table_dropped,
+            enum_dropped,
         }
     }
 
@@ -121,6 +137,7 @@ impl CatalogLifecycle {
             + self.index_failed.len()
             + self.index_dropped.len()
             + self.table_dropped.len()
+            + self.enum_dropped.len()
     }
 }
 
@@ -336,6 +353,9 @@ impl DurableMeta {
                     def.name.clone_from(name);
                 }
             }
+            CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {
+                self.enums.insert(def.id, def.clone());
+            }
             CatalogChange::Batch(_) => {
                 unreachable!("nested CatalogChange::Batch rejected by validate_meta")
             }
@@ -366,6 +386,7 @@ pub(crate) trait CatalogView {
     fn table(&self, id: TableId) -> Option<(&TableDef, Timestamp)>;
     fn has_table_named(&self, name: &str) -> bool;
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)>;
+    fn enums(&self) -> &BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef>;
     fn lifecycle(&self) -> &CatalogLifecycle;
     /// Materializes a scratch [`DurableMeta`] snapshot used only for sequential multi-op
     /// `CatalogChange::Batch` validation.
@@ -392,6 +413,9 @@ impl CatalogView for DurableMeta {
     }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.indexes
+    }
+    fn enums(&self) -> &BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef> {
+        &self.enums
     }
     fn lifecycle(&self) -> &CatalogLifecycle {
         &self.lifecycle
@@ -798,6 +822,46 @@ pub(crate) fn validate_lifecycle(
                 return Err(E::Static("index name must be non-empty"));
             }
             let _ = live_index(view, *index)?;
+            Ok(())
+        }
+        CatalogChange::CreateEnum(def) => {
+            def.validate().map_err(|e| E::Detail(e.to_string()))?;
+            if view.enums().contains_key(&def.id)
+                || view.lifecycle().enum_dropped.contains_key(&def.id)
+            {
+                return Err(E::Detail(format!("duplicate enum id {}", def.id)));
+            }
+            if view.enums().iter().any(|(id, existing)| {
+                !view.lifecycle().enum_dropped.contains_key(id)
+                    && existing.name.eq_ignore_ascii_case(&def.name)
+            }) {
+                return Err(E::Detail(format!("enum {:?} already exists", def.name)));
+            }
+            Ok(())
+        }
+        CatalogChange::AlterEnum(def) => {
+            def.validate().map_err(|e| E::Detail(e.to_string()))?;
+            if !view.enums().contains_key(&def.id)
+                || view.lifecycle().enum_dropped.contains_key(&def.id)
+            {
+                return Err(E::Detail(format!("unknown or dropped enum {}", def.id)));
+            }
+            if view.enums().iter().any(|(id, existing)| {
+                *id != def.id
+                    && !view.lifecycle().enum_dropped.contains_key(id)
+                    && existing.name.eq_ignore_ascii_case(&def.name)
+            }) {
+                return Err(E::Detail(format!("enum {:?} already exists", def.name)));
+            }
+            Ok(())
+        }
+        CatalogChange::DropEnum { id, name } => {
+            if name.is_empty() {
+                return Err(E::Static("enum name must be non-empty"));
+            }
+            if !view.enums().contains_key(id) || view.lifecycle().enum_dropped.contains_key(id) {
+                return Err(E::Detail(format!("unknown or dropped enum {id}")));
+            }
             Ok(())
         }
         other => Err(E::Detail(format!("{other:?} is not a lifecycle change"))),

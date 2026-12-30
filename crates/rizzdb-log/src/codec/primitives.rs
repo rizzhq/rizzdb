@@ -294,6 +294,11 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             w.i32(iv.days());
             w.i32(iv.months());
         }
+        Value::Enum(ev) => {
+            w.u8(TAG_ENUM);
+            w.u32(ev.type_id.get());
+            w.i64(ev.sort_order);
+        }
     }
 }
 
@@ -372,6 +377,11 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             let months = r.i32()?;
             Value::interval(months, days, micros)
         }
+        TAG_ENUM => {
+            let type_id = rizzdb_core::EnumTypeId::new(r.u32()?);
+            let sort_order = r.i64()?;
+            Value::enum_val(type_id, sort_order)
+        }
         t => {
             return Err(CodecError::InvalidTag {
                 what: "value tag",
@@ -393,6 +403,8 @@ pub const TAG_BLOB_ARRAY: u8 = 20;
 const TAG_TIME: u8 = 21;
 /// Value tag for [`Value::Interval`] (`ADR-0127`).
 const TAG_INTERVAL: u8 = 22;
+/// Value tag for [`Value::Enum`] (`ADR-0130`).
+const TAG_ENUM: u8 = 23;
 
 const _: () = {
     assert!(
@@ -407,7 +419,13 @@ const _: () = {
             && TAG_INTERVAL != TAG_BLOB_BYTES
             && TAG_INTERVAL != TAG_BLOB_ARRAY
     );
-    assert!(TAG_TIME != TAG_INTERVAL);
+    assert!(
+        TAG_ENUM != TAG_BLOB_TEXT
+            && TAG_ENUM != TAG_BLOB_JSON
+            && TAG_ENUM != TAG_BLOB_BYTES
+            && TAG_ENUM != TAG_BLOB_ARRAY
+    );
+    assert!(TAG_TIME != TAG_INTERVAL && TAG_TIME != TAG_ENUM && TAG_INTERVAL != TAG_ENUM);
 };
 
 /// Encodes an out-of-row blob reference (`1 + 24` bytes, `ADR-0089`).
@@ -508,6 +526,7 @@ pub fn value_len(v: &Value) -> usize {
         }
         Value::Date(_) => 4,
         Value::Timestamp(_) | Value::Timestamptz(_) | Value::Time(_) => 8,
+        Value::Enum(_) => 12,
         Value::Interval(_) => 16,
         Value::Bytes(b) => 4 + b.len(),
         Value::Uuid(_) => 16,
@@ -662,6 +681,10 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
         }
         TAG_INTERVAL => {
             r.bytes(16)?;
+            0
+        }
+        TAG_ENUM => {
+            r.bytes(12)?;
             0
         }
         t => {
@@ -822,6 +845,10 @@ pub(super) fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
             r.pos = p + 9;
             return Ok(());
         }
+        Some(&TAG_ENUM) if rest >= 13 => {
+            r.pos = p + 13;
+            return Ok(());
+        }
         Some(19) if rest >= 5 => {
             let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
             if len <= rest - 5 {
@@ -847,6 +874,7 @@ pub(super) fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
         14 => 2,
         7 | 15 | 16 => 4,
         2 | 3 | 8 | 18 | TAG_TIME => 8,
+        TAG_ENUM => 12,
         4 | 5 | 9 | 19 => r.count(1)?,
         6 => 9,
         17 | TAG_INTERVAL => 16,

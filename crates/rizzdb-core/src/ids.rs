@@ -78,6 +78,12 @@ id_newtype! {
     ColumnId(u16)
 }
 
+id_newtype! {
+    /// User-defined ENUM type identifier, assigned monotonically from 0 and never reused
+    /// after `DROP TYPE` (`ADR-0130`).
+    EnumTypeId(u32)
+}
+
 impl Timestamp {
     /// Returns the next timestamp.
     ///

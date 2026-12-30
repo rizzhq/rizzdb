@@ -12,6 +12,7 @@ mod common;
 mod dir_lock;
 mod drops;
 mod engine_close;
+mod enums;
 mod fts_segments;
 mod fuzz_corpus;
 mod history_target_contract;

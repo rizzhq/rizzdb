@@ -8,9 +8,9 @@ use alloc::sync::Arc;
 
 use crate::bands::Bands;
 use crate::error::{Error, Result};
-use crate::ids::{ColumnId, IndexId, TableId};
+use crate::ids::{ColumnId, EnumTypeId, IndexId, TableId};
 use crate::types::DataType;
-use crate::value::Value;
+use crate::value::{EnumVal, Value};
 
 use super::{ColumnDef, MAX_KEY_COLUMNS, TableDef};
 
@@ -99,7 +99,7 @@ pub struct IndexDef {
     pub kind: IndexKind,
 }
 
-/// Explicit catalog dependency recorded for a persisted SQL view (`ADR-0099`).
+/// Explicit catalog dependency recorded for a persisted SQL view (`ADR-0099`, `ADR-0130`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ViewDep {
     /// Dependency on a table (`column_id = None` for whole-table, `Some(cid)` for a column).
@@ -118,6 +118,11 @@ pub enum ViewDep {
     Sequence {
         /// Canonical sequence key.
         name: String,
+    },
+    /// Dependency on a persisted user-defined `ENUM` type (`ADR-0130`).
+    Enum {
+        /// Referenced enum type ID.
+        id: EnumTypeId,
     },
 }
 
@@ -899,5 +904,391 @@ impl Row {
             }
         }
         total
+    }
+}
+
+/// Initial gap between consecutive enum label sort keys (`1 << 40`; `ADR-0130`).
+///
+/// Gives 40 consecutive `ADD VALUE BEFORE`/`AFTER` bisections between any two adjacent labels
+/// without rewriting stored rows or indexes, while leaving ~2^23 positive and negative initial
+/// slots before approaching `i64` limits.
+pub const ENUM_SORT_STEP: i64 = 1_i64 << 40;
+
+/// Maximum UTF-8 byte length of an enum label (matches PostgreSQL `NAMEDATALEN - 1 = 63`).
+pub const MAX_ENUM_LABEL_BYTES: usize = 63;
+
+/// Maximum number of labels allowed in a single enum type.
+pub const MAX_ENUM_LABELS: usize = 65_536;
+
+/// One label in a user-defined `ENUM` type (`ADR-0130`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumLabel {
+    /// Case-sensitive UTF-8 label text (`<= 63` bytes, no NUL bytes).
+    pub name: String,
+    /// Immutable definition-order sort key stored physically as `i64`.
+    pub sort_order: i64,
+}
+
+/// Insertion position for `ALTER TYPE ... ADD VALUE` (`ADR-0130`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnumPlacement {
+    /// Append after the current last label (default).
+    End,
+    /// Insert immediately before the named existing label.
+    Before(String),
+    /// Insert immediately after the named existing label.
+    After(String),
+}
+
+/// Definition of a persisted user-defined `ENUM` type (`CREATE TYPE ... AS ENUM (...)`; `ADR-0130`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumDef {
+    /// Monotonic, never-reused type identifier.
+    pub id: EnumTypeId,
+    /// Canonical object key (`"status"` in `public`, or `"schema.status"` in a user schema).
+    pub name: String,
+    /// Labels kept strictly sorted by ascending `sort_order`.
+    pub labels: Vec<EnumLabel>,
+}
+
+fn validate_enum_label_text(label: &str) -> Result<()> {
+    if label.len() > MAX_ENUM_LABEL_BYTES {
+        return Err(Error::InvalidValue {
+            message: format!(
+                "invalid enum label {:?}: must be at most {MAX_ENUM_LABEL_BYTES} bytes",
+                label
+            ),
+        });
+    }
+    if label.as_bytes().contains(&0) {
+        return Err(Error::InvalidEncoding {
+            message: "invalid byte sequence for encoding \"UTF8\" in enum label: 0x00".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+impl EnumDef {
+    /// Creates a new [`EnumDef`] assigning initial gap-spaced `sort_order` keys (`(i + 1) * ENUM_SORT_STEP`).
+    pub fn new(id: EnumTypeId, name: String, label_names: &[&str]) -> Result<Self> {
+        if name.trim().is_empty() {
+            return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message: "enum type name must not be empty".to_owned(),
+            });
+        }
+        if label_names.len() > MAX_ENUM_LABELS {
+            return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message: format!(
+                    "enum type '{}' has {} labels (maximum {MAX_ENUM_LABELS})",
+                    name,
+                    label_names.len()
+                ),
+            });
+        }
+        let mut labels = Vec::with_capacity(label_names.len());
+        let mut seen = alloc::collections::BTreeSet::new();
+        for (idx, &raw) in label_names.iter().enumerate() {
+            validate_enum_label_text(raw)?;
+            if !seen.insert(raw) {
+                return Err(Error::InvalidSchema {
+                    kind: crate::SchemaErrorKind::InvalidDefinition,
+                    message: format!("enum label \"{raw}\" used more than once"),
+                });
+            }
+            let sort_order = ((idx as i64) + 1)
+                .checked_mul(ENUM_SORT_STEP)
+                .ok_or_else(|| Error::InvalidValue {
+                    message: "enum sort_order overflow".to_owned(),
+                })?;
+            labels.push(EnumLabel {
+                name: raw.to_owned(),
+                sort_order,
+            });
+        }
+        Ok(Self { id, name, labels })
+    }
+
+    /// Validates catalog invariants on a decoded [`EnumDef`].
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message: "enum type name must not be empty".to_owned(),
+            });
+        }
+        if self.labels.len() > MAX_ENUM_LABELS {
+            return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message: format!(
+                    "enum type '{}' exceeds maximum label count ({MAX_ENUM_LABELS})",
+                    self.name
+                ),
+            });
+        }
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut prev_order: Option<i64> = None;
+        for lbl in &self.labels {
+            validate_enum_label_text(&lbl.name)?;
+            if !seen.insert(lbl.name.as_str()) {
+                return Err(Error::InvalidSchema {
+                    kind: crate::SchemaErrorKind::InvalidDefinition,
+                    message: format!("duplicate enum label \"{}\" in '{}'", lbl.name, self.name),
+                });
+            }
+            if let Some(prev) = prev_order
+                && lbl.sort_order <= prev
+            {
+                return Err(Error::InvalidSchema {
+                    kind: crate::SchemaErrorKind::InvalidDefinition,
+                    message: format!(
+                        "enum '{}' labels are not strictly sorted by sort_order",
+                        self.name
+                    ),
+                });
+            }
+            prev_order = Some(lbl.sort_order);
+        }
+        Ok(())
+    }
+
+    /// Schema portion of [`Self::name`] (`"public"` when unqualified).
+    #[must_use]
+    pub fn schema_name(&self) -> &str {
+        split_schema_name(&self.name).0
+    }
+
+    /// Unqualified type name portion of [`Self::name`].
+    #[must_use]
+    pub fn local_name(&self) -> &str {
+        split_schema_name(&self.name).1
+    }
+
+    /// Looks up the label text for `sort_order` in `O(log n)` time.
+    #[must_use]
+    pub fn label_of(&self, sort_order: i64) -> Option<&str> {
+        self.labels
+            .binary_search_by_key(&sort_order, |l| l.sort_order)
+            .ok()
+            .map(|idx| self.labels[idx].name.as_str())
+    }
+
+    /// Looks up the `sort_order` of an exact (case-sensitive) label.
+    #[must_use]
+    pub fn sort_order_of(&self, label: &str) -> Option<i64> {
+        self.labels
+            .iter()
+            .find(|l| l.name == label)
+            .map(|l| l.sort_order)
+    }
+
+    /// Parses a label text literal into [`Value::Enum`], returning `22P02` (`InvalidValue`) if
+    /// the label is not defined on this enum.
+    pub fn parse_value(&self, label: &str) -> Result<Value> {
+        let sort_order = self
+            .sort_order_of(label)
+            .ok_or_else(|| Error::InvalidValue {
+                message: format!(
+                    "invalid input value for enum {}: \"{label}\"",
+                    self.local_name()
+                ),
+            })?;
+        Ok(Value::Enum(EnumVal::new(self.id, sort_order)))
+    }
+
+    /// First label value in definition order (`enum_first`), or `None` if the enum has no labels.
+    #[must_use]
+    pub fn first_value(&self) -> Option<Value> {
+        self.labels
+            .first()
+            .map(|l| Value::Enum(EnumVal::new(self.id, l.sort_order)))
+    }
+
+    /// Last label value in definition order (`enum_last`), or `None` if the enum has no labels.
+    #[must_use]
+    pub fn last_value(&self) -> Option<Value> {
+        self.labels
+            .last()
+            .map(|l| Value::Enum(EnumVal::new(self.id, l.sort_order)))
+    }
+
+    /// All label values in definition order (`enum_range(NULL::e)`).
+    #[must_use]
+    pub fn all_values(&self) -> Vec<Value> {
+        self.labels
+            .iter()
+            .map(|l| Value::Enum(EnumVal::new(self.id, l.sort_order)))
+            .collect()
+    }
+
+    /// PostgreSQL `pg_enum.enumsortorder` (`float4`) projection of `sort_order`.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    #[must_use]
+    pub fn pg_sort_order(sort_order: i64) -> f32 {
+        (sort_order as f64 / ENUM_SORT_STEP as f64) as f32
+    }
+
+    /// Returns `(updated_def, added)` after `ALTER TYPE ... ADD VALUE [IF NOT EXISTS] label [BEFORE|AFTER]`.
+    ///
+    /// Existing labels retain their exact `sort_order` keys (`ADR-0130`), so no stored rows or
+    /// indexes need rewriting.
+    pub fn add_value(
+        &self,
+        label: &str,
+        placement: EnumPlacement,
+        if_not_exists: bool,
+    ) -> Result<(Self, bool)> {
+        validate_enum_label_text(label)?;
+        if self.sort_order_of(label).is_some() {
+            if if_not_exists {
+                return Ok((self.clone(), false));
+            }
+            return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message: format!("enum label \"{label}\" already exists"),
+            });
+        }
+        if self.labels.len() >= MAX_ENUM_LABELS {
+            return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message: format!(
+                    "enum type '{}' exceeds maximum label count ({MAX_ENUM_LABELS})",
+                    self.name
+                ),
+            });
+        }
+
+        let (insert_idx, sort_order) = match placement {
+            EnumPlacement::End => {
+                let order = match self.labels.last() {
+                    None => ENUM_SORT_STEP,
+                    Some(last) => last.sort_order.checked_add(ENUM_SORT_STEP).ok_or_else(|| {
+                        Error::InvalidValue {
+                            message: format!(
+                                "cannot add label \"{label}\" to enum '{}': sort_order exhausted",
+                                self.name
+                            ),
+                        }
+                    })?,
+                };
+                (self.labels.len(), order)
+            }
+            EnumPlacement::Before(ref neighbor) => {
+                let pos = self
+                    .labels
+                    .iter()
+                    .position(|l| l.name == *neighbor)
+                    .ok_or_else(|| Error::InvalidValue {
+                        message: format!("\"{neighbor}\" is not an existing enum label"),
+                    })?;
+                let order = if pos == 0 {
+                    self.labels[0]
+                        .sort_order
+                        .checked_sub(ENUM_SORT_STEP)
+                        .ok_or_else(|| Error::InvalidValue {
+                            message: format!(
+                                "cannot add label \"{label}\" before \"{neighbor}\": sort_order exhausted"
+                            ),
+                        })?
+                } else {
+                    let lo = self.labels[pos - 1].sort_order;
+                    let hi = self.labels[pos].sort_order;
+                    let gap = hi.saturating_sub(lo);
+                    if gap <= 1 {
+                        return Err(Error::InvalidValue {
+                            message: format!(
+                                "cannot insert enum label \"{label}\" between \"{}\" and \"{neighbor}\": no sort_order space left",
+                                self.labels[pos - 1].name
+                            ),
+                        });
+                    }
+                    lo + gap / 2
+                };
+                (pos, order)
+            }
+            EnumPlacement::After(ref neighbor) => {
+                let pos = self
+                    .labels
+                    .iter()
+                    .position(|l| l.name == *neighbor)
+                    .ok_or_else(|| Error::InvalidValue {
+                        message: format!("\"{neighbor}\" is not an existing enum label"),
+                    })?;
+                let order = if pos + 1 == self.labels.len() {
+                    self.labels[pos]
+                        .sort_order
+                        .checked_add(ENUM_SORT_STEP)
+                        .ok_or_else(|| Error::InvalidValue {
+                            message: format!(
+                                "cannot add label \"{label}\" after \"{neighbor}\": sort_order exhausted"
+                            ),
+                        })?
+                } else {
+                    let lo = self.labels[pos].sort_order;
+                    let hi = self.labels[pos + 1].sort_order;
+                    let gap = hi.saturating_sub(lo);
+                    if gap <= 1 {
+                        return Err(Error::InvalidValue {
+                            message: format!(
+                                "cannot insert enum label \"{label}\" between \"{neighbor}\" and \"{}\": no sort_order space left",
+                                self.labels[pos + 1].name
+                            ),
+                        });
+                    }
+                    lo + gap / 2
+                };
+                (pos + 1, order)
+            }
+        };
+
+        let mut updated = self.clone();
+        updated.labels.insert(
+            insert_idx,
+            EnumLabel {
+                name: label.to_owned(),
+                sort_order,
+            },
+        );
+        Ok((updated, true))
+    }
+
+    /// Returns an updated [`EnumDef`] after `ALTER TYPE ... RENAME VALUE old_label TO new_label`.
+    ///
+    /// Preserves the label's `sort_order` so stored rows and indexes remain valid (`ADR-0130`).
+    pub fn rename_value(&self, old_label: &str, new_label: &str) -> Result<Self> {
+        validate_enum_label_text(new_label)?;
+        let pos = self
+            .labels
+            .iter()
+            .position(|l| l.name == old_label)
+            .ok_or_else(|| Error::InvalidValue {
+                message: format!("\"{old_label}\" is not an existing enum label"),
+            })?;
+        if old_label == new_label {
+            return Ok(self.clone());
+        }
+        if self.sort_order_of(new_label).is_some() {
+            return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message: format!("enum label \"{new_label}\" already exists"),
+            });
+        }
+        let mut updated = self.clone();
+        updated.labels[pos].name = new_label.to_owned();
+        Ok(updated)
+    }
+
+    /// Returns an updated [`EnumDef`] with a new canonical object key (`ALTER TYPE ... RENAME TO`).
+    pub fn renamed(&self, new_name: String) -> Result<Self> {
+        if new_name.trim().is_empty() {
+            return Err(Error::InvalidSchema {
+                kind: crate::SchemaErrorKind::InvalidDefinition,
+                message: "enum type name must not be empty".to_owned(),
+            });
+        }
+        let mut updated = self.clone();
+        updated.name = new_name;
+        Ok(updated)
     }
 }

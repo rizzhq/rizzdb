@@ -36,6 +36,7 @@ use super::{CommitTrace, Txn, UndoEntry, WriteOp, prune_then_check_liveness};
 
 mod alter;
 mod commit;
+mod enums;
 mod objects;
 mod table;
 
@@ -65,6 +66,8 @@ pub(crate) struct StagedCatalog {
     pub(crate) next_table_id: u32,
     /// Next virtual `IndexId` to allocate.
     pub(crate) next_index_id: u32,
+    /// Next virtual `EnumTypeId` to allocate (`ADR-0130`).
+    pub(crate) next_enum_id: u32,
     /// Ordered sequence of staged atomic `CatalogChange` ops to commit in one WAL record.
     pub(crate) ops: Vec<CatalogChange>,
     /// Tables created inside this transaction (initially empty at `cat_ts`).
@@ -120,11 +123,13 @@ pub(crate) struct DdlUndoMark {
     views_len: usize,
     schemas_len: usize,
     sequences_len: usize,
+    enums_len: usize,
     lifecycle_len: usize,
     ops_len: usize,
     version: CatalogVersion,
     next_table_id: u32,
     next_index_id: u32,
+    next_enum_id: u32,
     added_created_tables: Vec<TableId>,
     added_unique_table: Option<TableId>,
     added_unique_index: Option<IndexId>,
@@ -273,6 +278,11 @@ impl<'e> Txn<'e> {
                 .sequences
                 .partition_point(|e| e.version <= base_version);
             overlay.catalog.sequences.truncate(q_end);
+            let e_end = overlay
+                .catalog
+                .enums
+                .partition_point(|e| e.version <= base_version);
+            overlay.catalog.enums.truncate(e_end);
             let base_table_count = overlay
                 .catalog
                 .tables
@@ -287,6 +297,13 @@ impl<'e> Txn<'e> {
                 .map(|e| e.def.id.get().saturating_add(1))
                 .max()
                 .unwrap_or(0);
+            let base_enum_count = overlay
+                .catalog
+                .enums
+                .iter()
+                .map(|e| e.def.id.get().saturating_add(1))
+                .max()
+                .unwrap_or(0);
             overlay.tables.retain(|id, _| id.get() < base_table_count);
             self.state.staged_ddl = Some(Box::new(StagedCatalog {
                 overlay,
@@ -296,6 +313,7 @@ impl<'e> Txn<'e> {
                 base_index_count,
                 next_table_id: base_table_count,
                 next_index_id: base_index_count,
+                next_enum_id: base_enum_count,
                 ops: Vec::new(),
                 created_tables: BTreeSet::new(),
                 unique_index_tables: BTreeSet::new(),
@@ -338,11 +356,13 @@ impl<'e> Txn<'e> {
             views_len: s.overlay.catalog.views.len(),
             schemas_len: s.overlay.catalog.schemas.len(),
             sequences_len: s.overlay.catalog.sequences.len(),
+            enums_len: s.overlay.catalog.enums.len(),
             lifecycle_len: s.overlay.catalog.lifecycle.len(),
             ops_len: s.ops.len(),
             version: s.version,
             next_table_id: s.next_table_id,
             next_index_id: s.next_index_id,
+            next_enum_id: s.next_enum_id,
             added_created_tables: Vec::new(),
             added_unique_table: None,
             added_unique_index: None,
@@ -365,6 +385,7 @@ impl<'e> Txn<'e> {
         s.overlay.catalog.views.truncate(mark.views_len);
         s.overlay.catalog.schemas.truncate(mark.schemas_len);
         s.overlay.catalog.sequences.truncate(mark.sequences_len);
+        s.overlay.catalog.enums.truncate(mark.enums_len);
         s.overlay.catalog.lifecycle.truncate(mark.lifecycle_len);
         if mark.ops_len < s.ops.len() {
             let mut guard = s
@@ -382,6 +403,7 @@ impl<'e> Txn<'e> {
         let prev_next_table = mark.next_table_id;
         s.next_table_id = prev_next_table;
         s.next_index_id = mark.next_index_id;
+        s.next_enum_id = mark.next_enum_id;
         s.overlay.tables.retain(|id, _| id.get() < prev_next_table);
         for t in mark.added_created_tables {
             s.created_tables.remove(&t);

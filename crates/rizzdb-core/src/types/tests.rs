@@ -1635,3 +1635,92 @@ fn session_timezone_iana_posix_dst_and_casts() {
     ));
     assert!(TimeZone::parse("Mars/Olympus_Mons").is_err());
 }
+
+#[test]
+fn enum_type_value_wire_isolation_and_key_roundtrip() {
+    use crate::key::{IndexColumn, Key};
+    use crate::{ENUM_OID_BASE, ENUM_SORT_STEP, EnumTypeId, Physical, PhysicalType};
+
+    // Value remains 24 bytes and DataType remains Copy.
+    assert_eq!(core::mem::size_of::<Value>(), 24);
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<DataType>();
+
+    let e1 = EnumTypeId::new(1);
+    let e2 = EnumTypeId::new(2);
+    let dt1 = DataType::Enum(e1);
+    let dt2 = DataType::Enum(e2);
+    let arr1 = DataType::Array(ArrayElemType::Enum(e1));
+    let arr2 = DataType::Array(ArrayElemType::Enum(e2));
+
+    // Deterministic PG wire OIDs round-trip cleanly for scalar and array enums.
+    assert_eq!(dt1.pg_oid(), ENUM_OID_BASE + 2);
+    assert_eq!(arr1.pg_oid(), ENUM_OID_BASE + 3);
+    assert_eq!(DataType::from_pg_oid(dt1.pg_oid()), Some(dt1));
+    assert_eq!(DataType::from_pg_oid(arr1.pg_oid()), Some(arr1));
+    assert_eq!(dt1.physical(), PhysicalType::I64);
+    assert!(dt1.is_key_type());
+    assert!(dt1.is_ordered_index_type());
+    assert!(dt1.is_orderable());
+
+    let v_neg = Value::enum_val(e1, -ENUM_SORT_STEP);
+    let v_pos = Value::enum_val(e1, ENUM_SORT_STEP);
+    let v_other = Value::enum_val(e2, ENUM_SORT_STEP);
+
+    // Physical::I64 round-trip.
+    assert_eq!(v_neg.physical(), Physical::I64(-ENUM_SORT_STEP));
+    assert_eq!(
+        Value::from_physical(dt1, Physical::I64(-ENUM_SORT_STEP)),
+        v_neg
+    );
+    assert_eq!(
+        Value::try_from_physical(dt1, Physical::I64(ENUM_SORT_STEP)),
+        Some(v_pos.clone())
+    );
+
+    // Strict type isolation: admits, comparable, sql_cmp_mixed, sql_set_eq.
+    assert!(dt1.admits(&v_pos));
+    assert!(!dt1.admits(&v_other));
+    assert!(!dt1.admits(&Value::Int64(ENUM_SORT_STEP)));
+    assert!(DataType::comparable(dt1, dt1));
+    assert!(!DataType::comparable(dt1, dt2));
+    assert!(DataType::comparable(arr1, arr1));
+    assert!(!DataType::comparable(arr1, arr2));
+    assert_eq!(
+        v_neg.sql_cmp_mixed(&v_pos).unwrap(),
+        Some(core::cmp::Ordering::Less)
+    );
+    assert!(v_pos.sql_cmp_mixed(&v_other).is_err());
+    assert!(v_pos.sql_cmp_mixed(&Value::Int64(ENUM_SORT_STEP)).is_err());
+    assert!(!v_pos.sql_set_eq(&v_other));
+    assert!(!v_pos.sql_set_eq(&Value::Int64(ENUM_SORT_STEP)));
+
+    // Primary key & ordered index key encoding preserve signed sort_order (negative < positive).
+    let k_neg = Key::encode_typed(&[dt1], core::slice::from_ref(&v_neg)).unwrap();
+    let k_pos = Key::encode_typed(&[dt1], core::slice::from_ref(&v_pos)).unwrap();
+    assert!(k_neg < k_pos);
+    assert_eq!(k_neg.decode_typed(&[dt1]).unwrap(), vec![v_neg.clone()]);
+    assert_eq!(k_pos.decode_typed(&[dt1]).unwrap(), vec![v_pos.clone()]);
+
+    let asc_col = [IndexColumn {
+        data_type: dt1,
+        nullable: true,
+        desc: false,
+    }];
+    let desc_col = [IndexColumn {
+        data_type: dt1,
+        nullable: true,
+        desc: true,
+    }];
+    let ik_neg = Key::encode_index_prefix(&asc_col, core::slice::from_ref(&v_neg)).unwrap();
+    let ik_pos = Key::encode_index_prefix(&asc_col, core::slice::from_ref(&v_pos)).unwrap();
+    assert!(ik_neg < ik_pos);
+    assert_eq!(
+        ik_neg.decode_index_prefix(&asc_col).unwrap(),
+        vec![v_neg.clone()]
+    );
+    let dk_neg = Key::encode_index_prefix(&desc_col, core::slice::from_ref(&v_neg)).unwrap();
+    let dk_pos = Key::encode_index_prefix(&desc_col, core::slice::from_ref(&v_pos)).unwrap();
+    assert!(dk_pos < dk_neg);
+    assert_eq!(dk_neg.decode_index_prefix(&desc_col).unwrap(), vec![v_neg]);
+}

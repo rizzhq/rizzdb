@@ -524,3 +524,95 @@ fn a_run_holds_blocks_of_two_slot_counts() {
     assert!(slots.contains(&2) && slots.contains(&3), "{slots:?}");
     assert_eq!(collect(RunCursor::seek(h, Seek::First).unwrap()), expected);
 }
+
+#[test]
+fn enum_and_enum_array_column_runs_and_zones_roundtrip() {
+    use rizzdb_core::{ArrayElemType, ArrayVal, ENUM_SORT_STEP, EnumTypeId};
+
+    let eid = EnumTypeId::new(42);
+    let enum_specs: Arc<[ColumnSpec]> = vec![
+        ColumnSpec {
+            data_type: DataType::Int64,
+            nullable: false,
+        },
+        ColumnSpec {
+            data_type: DataType::Enum(eid),
+            nullable: true,
+        },
+        ColumnSpec {
+            data_type: DataType::Array(ArrayElemType::Enum(eid)),
+            nullable: true,
+        },
+    ]
+    .into();
+
+    let v_neg = Value::enum_val(eid, -ENUM_SORT_STEP);
+    let v_high = Value::enum_val(eid, ENUM_SORT_STEP);
+    let v_low = Value::enum_val(eid, 3 * ENUM_SORT_STEP);
+    let arr1 = ArrayVal::from_values(
+        ArrayElemType::Enum(eid),
+        &[2],
+        &[1],
+        &[v_neg.clone(), v_low.clone()],
+    )
+    .unwrap();
+    let arr_empty = ArrayVal::empty(ArrayElemType::Enum(eid));
+
+    let rows = vec![
+        (
+            1u64,
+            10u64,
+            Some(Row::new(vec![
+                Value::Int64(1),
+                v_high.clone(),
+                Value::Array(arr1),
+            ])),
+        ),
+        (
+            2u64,
+            11u64,
+            Some(Row::new(vec![
+                Value::Int64(2),
+                v_neg.clone(),
+                Value::Array(arr_empty),
+            ])),
+        ),
+        (
+            3u64,
+            12u64,
+            Some(Row::new(vec![Value::Int64(3), Value::Null, Value::Null])),
+        ),
+        (
+            4u64,
+            13u64,
+            Some(Row::new(vec![Value::Int64(4), v_low.clone(), Value::Null])),
+        ),
+    ];
+
+    let vfs = SimVfs::new(77);
+    let fmt = BlockFormat::Columns(enum_specs);
+    let opts = RunOptions {
+        format: fmt.clone(),
+        group_entries: 16,
+        group_bytes: 1 << 12,
+        ..RunOptions::default()
+    };
+    let mut w = RunWriter::new(&vfs, FileId(55), Tree::Rows, TABLE, 3, opts).unwrap();
+    for (s, t, r) in &rows {
+        w.push(
+            &row_key(*s),
+            Timestamp::new(*t),
+            r.as_ref().map(encode_row_value).as_deref(),
+        )
+        .unwrap();
+    }
+    let run = w.finish().unwrap();
+    let h = Arc::new(RunHandle::open_format(&vfs, &run, Tree::Rows, TABLE, &fmt).unwrap());
+    assert_eq!(
+        collect(RunCursor::seek(h.clone(), Seek::First).unwrap()),
+        rows
+    );
+    // Zone map on Enum column records exact signed min/max sort_order (-ENUM_SORT_STEP ..= 3*ENUM_SORT_STEP) + 1 NULL.
+    let zones = h.zones(0).unwrap().expect("enum column has zone map");
+    assert_eq!(zones[1], Zone::of(&[&v_neg, &v_high, &v_low], 1));
+}

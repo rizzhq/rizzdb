@@ -54,6 +54,9 @@ impl CatalogView for At<'_> {
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.meta.indexes
     }
+    fn enums(&self) -> &BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef> {
+        &self.meta.enums
+    }
     fn lifecycle(&self) -> &crate::meta::CatalogLifecycle {
         &self.meta.lifecycle
     }
@@ -214,6 +217,7 @@ impl CatalogHistory {
         let mut views = BTreeMap::new();
         let mut schemas = std::collections::BTreeSet::new();
         let mut sequences = BTreeMap::new();
+        let mut enums = BTreeMap::new();
         for rec in self.records_through(ts) {
             for op in rec.change.ops() {
                 match op {
@@ -248,6 +252,9 @@ impl CatalogHistory {
                     CatalogChange::DropSequence { name } => {
                         sequences.remove(&name.to_ascii_lowercase());
                     }
+                    CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {
+                        enums.insert(def.id, def.clone());
+                    }
                     _ => {}
                 }
             }
@@ -261,6 +268,7 @@ impl CatalogHistory {
             views,
             schemas,
             sequences,
+            enums,
             lifecycle: self.current.lifecycle.at(ts),
         }
     }

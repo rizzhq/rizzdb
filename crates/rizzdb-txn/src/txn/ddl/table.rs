@@ -89,6 +89,19 @@ impl<'e> Txn<'e> {
                 constraints,
             };
             def.validate()?;
+            for col in &def.columns {
+                if let Some(eid) = col.data_type.enum_type_id()
+                    && store.catalog.enum_def(ver, eid).is_none()
+                {
+                    return Err(Error::InvalidSchema {
+                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                        message: format!(
+                            "column '{}' references unknown or dropped enum type {eid}",
+                            col.name
+                        ),
+                    });
+                }
+            }
             let (target_schema, _) = rizzdb_core::split_schema_name(&def.name);
             if !store.catalog.schema_exists(ver, target_schema) {
                 return Err(Error::InvalidQuery {
@@ -905,6 +918,19 @@ impl<'e> Txn<'e> {
                         false
                     }
                 })
+            })
+            .map(|v| v.name.clone())
+            .collect()
+    }
+
+    /// Direct live views depending on `enum_id` via [`rizzdb_core::ViewDep::Enum`].
+    pub fn dependent_views_for_enum(&self, enum_id: rizzdb_core::EnumTypeId) -> Vec<String> {
+        self.live_views()
+            .into_iter()
+            .filter(|v| {
+                v.deps
+                    .iter()
+                    .any(|d| matches!(d, rizzdb_core::ViewDep::Enum { id } if *id == enum_id))
             })
             .map(|v| v.name.clone())
             .collect()

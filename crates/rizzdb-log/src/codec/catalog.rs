@@ -15,9 +15,38 @@ use super::records::{
 use super::{
     CATALOG_KIND_VERSION_2, CATALOG_KIND_VERSION_3, CATALOG_KIND_VERSION_4, CATALOG_KIND_VERSION_5,
     CATALOG_KIND_VERSION_6, CATALOG_KIND_VERSION_7, CATALOG_KIND_VERSION_8, CATALOG_KIND_VERSION_9,
-    CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, CATALOG_KIND_VERSION_12, CodecError,
-    DecodeResult,
+    CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, CATALOG_KIND_VERSION_12,
+    CATALOG_KIND_VERSION_13, CodecError, DecodeResult,
 };
+
+fn has_enum_type(dt: rizzdb_core::DataType) -> bool {
+    dt.enum_type_id().is_some()
+}
+
+pub(super) fn catalog_change_has_enums(change: &CatalogChange) -> bool {
+    match change {
+        CatalogChange::CreateEnum(_)
+        | CatalogChange::AlterEnum(_)
+        | CatalogChange::DropEnum { .. } => true,
+        CatalogChange::CreateTable(def) => def.columns.iter().any(|c| has_enum_type(c.data_type)),
+        CatalogChange::CreateTableWithIndexes { table, .. } => {
+            table.columns.iter().any(|c| has_enum_type(c.data_type))
+        }
+        CatalogChange::AlterTable {
+            change:
+                SchemaChange::AddColumn { column, .. } | SchemaChange::AddColumnBounded { column, .. },
+            ..
+        } => has_enum_type(column.data_type),
+        CatalogChange::CreateView(def) => {
+            def.deps
+                .iter()
+                .any(|d| matches!(d, rizzdb_core::ViewDep::Enum { .. }))
+                || def.columns.iter().any(|(_, dt)| has_enum_type(*dt))
+        }
+        CatalogChange::Batch(ops) => ops.iter().any(catalog_change_has_enums),
+        _ => false,
+    }
+}
 
 pub(super) fn catalog_change_has_v12_alter(change: &CatalogChange) -> bool {
     match change {
@@ -329,6 +358,10 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
                             w.u8(2);
                             w.str(name);
                         }
+                        rizzdb_core::ViewDep::Enum { id } => {
+                            w.u8(3);
+                            w.u32(id.get());
+                        }
                     }
                 }
             }
@@ -362,10 +395,52 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
             w.u32(index.get());
             w.str(name);
         }
+        CatalogChange::CreateEnum(def) => {
+            w.u8(33);
+            put_enum_def(w, def);
+        }
+        CatalogChange::AlterEnum(def) => {
+            w.u8(34);
+            put_enum_def(w, def);
+        }
+        CatalogChange::DropEnum { id, name } => {
+            w.u8(35);
+            w.u32(id.get());
+            w.str(name);
+        }
         CatalogChange::Batch(_) => {
             unreachable!("nested CatalogChange::Batch is not encodable")
         }
     }
+}
+
+fn put_enum_def(w: &mut Writer, def: &rizzdb_core::EnumDef) {
+    w.u32(def.id.get());
+    w.str(&def.name);
+    w.len(def.labels.len());
+    for lbl in &def.labels {
+        w.str(&lbl.name);
+        w.i64(lbl.sort_order);
+    }
+}
+
+fn get_enum_def(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::EnumDef> {
+    let id = rizzdb_core::EnumTypeId::new(r.u32()?);
+    let name = r.str()?;
+    let n_labels = r.count(12)?;
+    let mut labels = Vec::with_capacity(n_labels);
+    for _ in 0..n_labels {
+        let lbl_name = r.str()?;
+        let sort_order = r.i64()?;
+        labels.push(rizzdb_core::EnumLabel {
+            name: lbl_name,
+            sort_order,
+        });
+    }
+    let def = rizzdb_core::EnumDef { id, name, labels };
+    def.validate()
+        .map_err(|_| CodecError::Corrupt("invalid EnumDef in catalog record"))?;
+    Ok(def)
 }
 
 fn put_sequence_def(w: &mut Writer, def: &rizzdb_core::SequenceDef, include_owned_by_id: bool) {
@@ -684,6 +759,16 @@ pub(super) fn get_single_catalog_change(
                         }
                         1 => deps.push(rizzdb_core::ViewDep::View { name: r.str()? }),
                         2 => deps.push(rizzdb_core::ViewDep::Sequence { name: r.str()? }),
+                        3 => {
+                            require_cat_ver(
+                                "ViewDep::Enum",
+                                CATALOG_KIND_VERSION_13,
+                                kind_version,
+                            )?;
+                            deps.push(rizzdb_core::ViewDep::Enum {
+                                id: rizzdb_core::EnumTypeId::new(r.u32()?),
+                            });
+                        }
                         other => {
                             return Err(CodecError::InvalidTag {
                                 what: "view dep tag",
@@ -900,6 +985,20 @@ pub(super) fn get_single_catalog_change(
             let index = IndexId::new(r.u32()?);
             let name = r.str()?;
             Ok(CatalogChange::RenameIndex { index, name })
+        }
+        33 => {
+            require_cat_ver("CreateEnum", CATALOG_KIND_VERSION_13, kind_version)?;
+            Ok(CatalogChange::CreateEnum(get_enum_def(r)?))
+        }
+        34 => {
+            require_cat_ver("AlterEnum", CATALOG_KIND_VERSION_13, kind_version)?;
+            Ok(CatalogChange::AlterEnum(get_enum_def(r)?))
+        }
+        35 => {
+            require_cat_ver("DropEnum", CATALOG_KIND_VERSION_13, kind_version)?;
+            let id = rizzdb_core::EnumTypeId::new(r.u32()?);
+            let name = r.str()?;
+            Ok(CatalogChange::DropEnum { id, name })
         }
         // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
         // are no longer catalog changes.

@@ -26,11 +26,21 @@ use core::hash::{Hash, Hasher};
 
 use crate::array::{MAX_ARRAY_DIMS, PgArray, parse_pg_array};
 use crate::error::{Error, Result};
+use crate::ids::EnumTypeId;
 use crate::semantics::format_pg_array_element;
 use crate::types::{ArrayElemType, DataType, Date, Decimal, Interval, TimeMicros, TimestampMicros};
-use crate::value::{F32, F64, Json, Value};
+use crate::value::{EnumVal, F32, F64, Json, Value};
 
 const FLAG_HAS_NULLS: u8 = 1;
+
+#[inline]
+const fn base_header_len(elem_tag: u8) -> usize {
+    if elem_tag == ArrayElemType::TAG_ENUM {
+        8
+    } else {
+        4
+    }
+}
 
 /// Compact, self-describing binary PostgreSQL array value (`size_of::<ArrayVal>() == 16`,
 /// keeping `size_of::<Value>() == 24`; `ADR-0104`).
@@ -41,7 +51,22 @@ impl ArrayVal {
     /// Creates an empty (`{}`) array with element type `elem`.
     #[must_use]
     pub fn empty(elem: ArrayElemType) -> Self {
-        Self(Arc::from([elem.tag(), 0, 0, 0]))
+        match elem {
+            ArrayElemType::Enum(id) => {
+                let id_bytes = id.get().to_le_bytes();
+                Self(Arc::from([
+                    ArrayElemType::TAG_ENUM,
+                    0,
+                    0,
+                    0,
+                    id_bytes[0],
+                    id_bytes[1],
+                    id_bytes[2],
+                    id_bytes[3],
+                ]))
+            }
+            _ => Self(Arc::from([elem.tag(), 0, 0, 0])),
+        }
     }
 
     /// Constructs a 1D array (with default lower bound `1`, or empty `{}` if `values` is empty).
@@ -100,12 +125,16 @@ impl ArrayVal {
         let has_nulls = values.iter().any(|v| matches!(v, Value::Null));
         let flags = if has_nulls { FLAG_HAS_NULLS } else { 0 };
         let bitmap_len = if has_nulls { total.div_ceil(8) } else { 0 };
-        let header_len = 4 + 8 * dims.len();
+        let base = base_header_len(elem.tag());
+        let header_len = base + 8 * dims.len();
         let mut buf = Vec::with_capacity(header_len + bitmap_len + total * 4);
         buf.push(elem.tag());
         buf.push(dims.len() as u8);
         buf.push(flags);
         buf.push(0);
+        if let ArrayElemType::Enum(id) = elem {
+            buf.extend_from_slice(&id.get().to_le_bytes());
+        }
         for &d in dims {
             let d32 = u32::try_from(d).map_err(|_| Error::InvalidValue {
                 message: "array dimension exceeds u32".to_owned(),
@@ -204,11 +233,25 @@ impl ArrayVal {
         self.0.len()
     }
 
-    /// Element type tag (`1..=14`, matching [`ArrayElemType::tag`]).
+    /// Element type tag (`1..=17`, matching [`ArrayElemType::tag`]).
     #[inline]
     #[must_use]
     pub fn elem_tag(&self) -> u8 {
         self.0[0]
+    }
+
+    /// Returns the [`EnumTypeId`] carried in the extended header when `elem_tag == TAG_ENUM`
+    /// (`ADR-0130`), or `None` for non-enum arrays.
+    #[inline]
+    #[must_use]
+    pub fn enum_type_id(&self) -> Option<EnumTypeId> {
+        if self.0[0] == ArrayElemType::TAG_ENUM {
+            Some(EnumTypeId::new(u32::from_le_bytes(
+                self.0[4..8].try_into().expect("4 bytes"),
+            )))
+        } else {
+            None
+        }
     }
 
     /// Canonical [`ArrayElemType`] (for `Decimal`, returns `precision = 38, scale = 0`; each
@@ -216,14 +259,20 @@ impl ArrayVal {
     #[inline]
     #[must_use]
     pub fn elem_type(&self) -> ArrayElemType {
-        ArrayElemType::from_tag(self.0[0]).expect("validated ArrayVal elem_tag")
+        ArrayElemType::from_tag_with_enum(self.0[0], self.enum_type_id())
+            .expect("validated ArrayVal elem_tag")
     }
 
-    /// Whether this array's element tag matches `elem`.
+    /// Whether this array's element tag (and `EnumTypeId`, if enum) matches `elem`.
     #[inline]
     #[must_use]
     pub fn matches_elem_type(&self, elem: ArrayElemType) -> bool {
-        self.0[0] == elem.tag()
+        match elem {
+            ArrayElemType::Enum(id) => {
+                self.0[0] == ArrayElemType::TAG_ENUM && self.enum_type_id() == Some(id)
+            }
+            _ => self.0[0] == elem.tag(),
+        }
     }
 
     /// Number of dimensions (`0` for `{}`).
@@ -244,9 +293,10 @@ impl ArrayVal {
     #[must_use]
     pub fn dims(&self) -> Vec<usize> {
         let ndim = self.ndims();
+        let base = base_header_len(self.0[0]);
         let mut out = Vec::with_capacity(ndim);
         for i in 0..ndim {
-            let off = 4 + i * 4;
+            let off = base + i * 4;
             let d = u32::from_le_bytes(self.0[off..off + 4].try_into().expect("4 bytes"));
             out.push(d as usize);
         }
@@ -257,7 +307,7 @@ impl ArrayVal {
     #[must_use]
     pub fn lbounds(&self) -> Vec<i32> {
         let ndim = self.ndims();
-        let base = 4 + ndim * 4;
+        let base = base_header_len(self.0[0]) + ndim * 4;
         let mut out = Vec::with_capacity(ndim);
         for i in 0..ndim {
             let off = base + i * 4;
@@ -274,9 +324,10 @@ impl ArrayVal {
         if ndim == 0 {
             return 0;
         }
+        let base = base_header_len(self.0[0]);
         let mut total = 1usize;
         for i in 0..ndim {
-            let off = 4 + i * 4;
+            let off = base + i * 4;
             let d = u32::from_le_bytes(self.0[off..off + 4].try_into().expect("4 bytes"));
             total *= d as usize;
         }
@@ -290,7 +341,7 @@ impl ArrayVal {
         if idx >= self.ndims() {
             return None;
         }
-        let off = 4 + idx * 4;
+        let off = base_header_len(self.0[0]) + idx * 4;
         Some(u32::from_le_bytes(self.0[off..off + 4].try_into().expect("4 bytes")) as usize)
     }
 
@@ -302,7 +353,7 @@ impl ArrayVal {
         if idx >= ndim {
             return None;
         }
-        let off = 4 + ndim * 4 + idx * 4;
+        let off = base_header_len(self.0[0]) + ndim * 4 + idx * 4;
         Some(i32::from_le_bytes(
             self.0[off..off + 4].try_into().expect("4 bytes"),
         ))
@@ -322,12 +373,13 @@ impl ArrayVal {
     pub fn iter(&self) -> ArrayIter<'_> {
         let ndim = self.ndims();
         let nitems = self.cardinality();
-        let header_end = 4 + 8 * ndim;
+        let header_end = base_header_len(self.0[0]) + 8 * ndim;
         let has_nulls = self.has_nulls();
         let bitmap_len = if has_nulls { nitems.div_ceil(8) } else { 0 };
         ArrayIter {
             bytes: &self.0,
             elem_tag: self.0[0],
+            enum_type_id: self.enum_type_id(),
             nitems,
             index: 0,
             bitmap: if has_nulls {
@@ -489,6 +541,7 @@ fn format_dim_iter(
 pub struct ArrayIter<'a> {
     bytes: &'a [u8],
     elem_tag: u8,
+    enum_type_id: Option<EnumTypeId>,
     nitems: usize,
     index: usize,
     bitmap: Option<&'a [u8]>,
@@ -509,7 +562,12 @@ impl Iterator for ArrayIter<'_> {
         {
             return Some(Value::Null);
         }
-        let v = decode_elem_unchecked(self.bytes, &mut self.cursor, self.elem_tag);
+        let v = decode_elem_unchecked(
+            self.bytes,
+            &mut self.cursor,
+            self.elem_tag,
+            self.enum_type_id,
+        );
         Some(v)
     }
 
@@ -523,10 +581,15 @@ impl ExactSizeIterator for ArrayIter<'_> {}
 
 impl ArrayVal {
     /// Whether `self` and `other` have SQL-compatible element families (same tag, both numeric,
-    /// or both temporal; `ADR-0026`, `ADR-0104`).
+    /// or both temporal; for enums, the same `EnumTypeId`; `ADR-0026`, `ADR-0104`, `ADR-0130`).
     #[inline]
     #[must_use]
     pub fn same_sql_family(&self, other: &Self) -> bool {
+        if self.0[0] == ArrayElemType::TAG_ENUM || other.0[0] == ArrayElemType::TAG_ENUM {
+            return self.0[0] == ArrayElemType::TAG_ENUM
+                && other.0[0] == ArrayElemType::TAG_ENUM
+                && self.enum_type_id() == other.enum_type_id();
+        }
         sql_set_family(self.0[0]) == sql_set_family(other.0[0])
     }
 
@@ -654,6 +717,9 @@ impl ArrayVal {
     pub fn sql_set_hash<H: Hasher>(&self, state: &mut H) {
         0xE0_u8.hash(state);
         sql_set_family(self.elem_tag()).hash(state);
+        if let Some(id) = self.enum_type_id() {
+            id.hash(state);
+        }
         self.cardinality().hash(state);
         for v in self.iter() {
             match v {
@@ -691,7 +757,7 @@ impl PartialEq for ArrayVal {
         if self.0 == other.0 {
             return true;
         }
-        if self.elem_tag() != other.elem_tag() {
+        if self.elem_tag() != other.elem_tag() || self.enum_type_id() != other.enum_type_id() {
             return false;
         }
         // Decimal (`1.0` vs `1.00`) and Float (`-0.0` vs `+0.0`, NaN payloads) have multiple
@@ -730,6 +796,10 @@ impl Ord for ArrayVal {
         if tag_ord != Ordering::Equal {
             return tag_ord;
         }
+        let enum_ord = self.enum_type_id().cmp(&other.enum_type_id());
+        if enum_ord != Ordering::Equal {
+            return enum_ord;
+        }
         let mut it1 = self.iter();
         let mut it2 = other.iter();
         loop {
@@ -760,6 +830,9 @@ impl Ord for ArrayVal {
 impl Hash for ArrayVal {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.elem_tag().hash(state);
+        if let Some(id) = self.enum_type_id() {
+            id.hash(state);
+        }
         self.cardinality().hash(state);
         for v in self.iter() {
             match v {
@@ -824,6 +897,10 @@ impl Hash for ArrayVal {
                     1u8.hash(state);
                     u.hash(state);
                 }
+                Value::Enum(ev) => {
+                    1u8.hash(state);
+                    ev.hash(state);
+                }
                 Value::Array(_) => unreachable!("ArrayVal elements are scalar"),
             }
         }
@@ -855,6 +932,7 @@ fn cmp_array_elem(a: &Value, b: &Value) -> Ordering {
         (Value::Time(x), Value::Time(y)) => x.cmp(y),
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         (Value::Uuid(x), Value::Uuid(y)) => x.cmp(y),
+        (Value::Enum(x), Value::Enum(y)) => x.cmp(y),
         _ => unreachable!("ArrayVal::cmp compares arrays of identical elem_tag"),
     }
 }
@@ -912,6 +990,9 @@ fn encode_elem(out: &mut Vec<u8>, elem: ArrayElemType, v: &Value) -> Result<()> 
             out.extend_from_slice(b);
         }
         (ArrayElemType::Uuid, Value::Uuid(u)) => out.extend_from_slice(u),
+        (ArrayElemType::Enum(id), Value::Enum(ev)) if ev.type_id == id => {
+            out.extend_from_slice(&ev.sort_order.to_le_bytes());
+        }
         _ => {
             return Err(Error::InvalidValue {
                 message: format!("array element value {v:?} does not match element type {elem:?}"),
@@ -921,7 +1002,12 @@ fn encode_elem(out: &mut Vec<u8>, elem: ArrayElemType, v: &Value) -> Result<()> 
     Ok(())
 }
 
-fn decode_elem_unchecked(bytes: &[u8], cursor: &mut usize, elem_tag: u8) -> Value {
+fn decode_elem_unchecked(
+    bytes: &[u8],
+    cursor: &mut usize,
+    elem_tag: u8,
+    enum_type_id: Option<EnumTypeId>,
+) -> Value {
     let take = |cur: &mut usize, n: usize| -> &[u8] {
         let start = *cur;
         *cur += n;
@@ -989,6 +1075,13 @@ fn decode_elem_unchecked(bytes: &[u8], cursor: &mut usize, elem_tag: u8) -> Valu
             let raw: [u8; 16] = take(cursor, 16).try_into().expect("16B");
             Value::Uuid(raw)
         }
+        ArrayElemType::TAG_ENUM => {
+            let sort_order = i64::from_le_bytes(take(cursor, 8).try_into().expect("8B"));
+            Value::Enum(EnumVal::new(
+                enum_type_id.expect("validated TAG_ENUM header carries EnumTypeId"),
+                sort_order,
+            ))
+        }
         _ => unreachable!("validated elem_tag"),
     }
 }
@@ -1001,8 +1094,12 @@ fn validate_array_bytes(bytes: &[u8]) -> Result<()> {
         return Err(bad("header shorter than 4 bytes"));
     }
     let elem_tag = bytes[0];
-    if ArrayElemType::from_tag(elem_tag).is_none() {
+    if elem_tag != ArrayElemType::TAG_ENUM && ArrayElemType::from_tag(elem_tag).is_none() {
         return Err(bad("unknown element tag"));
+    }
+    let base = base_header_len(elem_tag);
+    if bytes.len() < base {
+        return Err(bad("truncated enum array type_id header"));
     }
     let ndim = bytes[1] as usize;
     if ndim > MAX_ARRAY_DIMS {
@@ -1012,7 +1109,7 @@ fn validate_array_bytes(bytes: &[u8]) -> Result<()> {
     if (flags & !FLAG_HAS_NULLS) != 0 || bytes[3] != 0 {
         return Err(bad("non-zero reserved flags"));
     }
-    let header_end = 4 + 8 * ndim;
+    let header_end = base + 8 * ndim;
     if bytes.len() < header_end {
         return Err(bad("truncated dims/lbounds"));
     }
@@ -1025,7 +1122,7 @@ fn validate_array_bytes(bytes: &[u8]) -> Result<()> {
     } else {
         let mut total = 1usize;
         for i in 0..ndim {
-            let off = 4 + i * 4;
+            let off = base + i * 4;
             let d = u32::from_le_bytes(bytes[off..off + 4].try_into().expect("4B")) as usize;
             if d == 0 {
                 return Err(bad("zero dimension length"));
@@ -1104,7 +1201,7 @@ fn validate_one_elem(bytes: &[u8], cursor: &mut usize, elem_tag: u8) -> Result<(
         ArrayElemType::TAG_INT32 => {
             let _ = take(cursor, 4)?;
         }
-        ArrayElemType::TAG_INT64 => {
+        ArrayElemType::TAG_INT64 | ArrayElemType::TAG_ENUM => {
             let _ = take(cursor, 8)?;
         }
         ArrayElemType::TAG_FLOAT32 => {
@@ -1419,6 +1516,11 @@ fn encode_key_elem(out: &mut Vec<u8>, v: &Value) {
             );
         }
         Value::Uuid(u) => out.extend_from_slice(u),
+        Value::Enum(ev) => {
+            out.extend_from_slice(
+                &(u64::from_ne_bytes(ev.sort_order.to_ne_bytes()) ^ SIGN64).to_be_bytes(),
+            );
+        }
         Value::Null | Value::Json(_) | Value::Array(_) => {
             panic!("{v:?} cannot be an ordered array key element (ADR-0104)")
         }
@@ -1514,6 +1616,12 @@ fn decode_key_elem_xor(bytes: &[u8], elem: ArrayElemType, flip: u8) -> Option<(V
             let raw = (u64::from_be_bytes(*head) ^ mask64) ^ SIGN64;
             let t = TimeMicros::from_micros(i64::from_ne_bytes(raw.to_ne_bytes())).ok()?;
             Some((Value::Time(t), rest))
+        }
+        ArrayElemType::Enum(id) => {
+            let (head, rest) = bytes.split_first_chunk::<8>()?;
+            let raw = (u64::from_be_bytes(*head) ^ mask64) ^ SIGN64;
+            let sort_order = i64::from_ne_bytes(raw.to_ne_bytes());
+            Some((Value::Enum(EnumVal::new(id, sort_order)), rest))
         }
         ArrayElemType::Uuid => {
             let (head, rest) = bytes.split_first_chunk::<16>()?;
@@ -1693,5 +1801,83 @@ mod tests {
         dt.sql_set_hash(&mut h_dt);
         assert_eq!(h_ts.finish(), h_tz.finish());
         assert_eq!(h_tz.finish(), h_dt.finish());
+    }
+
+    #[test]
+    fn enum_array_roundtrip_isolation_and_key_ordering() {
+        use crate::ENUM_SORT_STEP;
+        let e1 = EnumTypeId::new(11);
+        let e2 = EnumTypeId::new(12);
+        let elem1 = ArrayElemType::Enum(e1);
+        let elem2 = ArrayElemType::Enum(e2);
+
+        // Empty array preserves enum_type_id in extended header.
+        let empty = ArrayVal::empty(elem1);
+        assert_eq!(empty.elem_type(), elem1);
+        assert_eq!(empty.enum_type_id(), Some(e1));
+        assert!(empty.matches_elem_type(elem1));
+        assert!(!empty.matches_elem_type(elem2));
+        assert_eq!(empty.cardinality(), 0);
+
+        // 1D with negative sort_order, positive sort_order, and NULL.
+        let v_neg = Value::enum_val(e1, -ENUM_SORT_STEP);
+        let v_pos = Value::enum_val(e1, 2 * ENUM_SORT_STEP);
+        let a1 = ArrayVal::from_values(
+            elem1,
+            &[3],
+            &[1],
+            &[v_neg.clone(), Value::Null, v_pos.clone()],
+        )
+        .unwrap();
+        assert_eq!(a1.elem_type(), elem1);
+        assert_eq!(a1.dims(), vec![3]);
+        assert_eq!(
+            a1.iter().collect::<Vec<_>>(),
+            vec![v_neg.clone(), Value::Null, v_pos.clone()]
+        );
+
+        // 2D enum array roundtrip.
+        let v_mid = Value::enum_val(e1, ENUM_SORT_STEP);
+        let a2d = ArrayVal::from_values(
+            elem1,
+            &[2, 2],
+            &[1, 1],
+            &[v_neg.clone(), v_mid.clone(), Value::Null, v_pos.clone()],
+        )
+        .unwrap();
+        assert_eq!(a2d.dims(), vec![2, 2]);
+        assert_eq!(a2d.iter().nth(3), Some(v_pos.clone()));
+
+        // Cross-enum rejection in construction and comparison.
+        let other_val = Value::enum_val(e2, ENUM_SORT_STEP);
+        assert!(
+            ArrayVal::from_values(elem1, &[1], &[1], core::slice::from_ref(&other_val)).is_err()
+        );
+        let a_other = ArrayVal::from_values(elem2, &[1], &[1], &[other_val]).unwrap();
+        assert!(!a1.same_sql_family(&a_other));
+        assert!(a1.cmp_mixed(&a_other).is_err());
+
+        // Key encoding preserves definition-order sort_order (including negative vs positive)
+        // and round-trips through decode_array_key_xor for both ASC (0x00) and DESC (0xFF).
+        let k_low = ArrayVal::from_values(elem1, &[1], &[1], &[v_neg]).unwrap();
+        let k_mid = ArrayVal::from_values(elem1, &[1], &[1], &[v_mid]).unwrap();
+        let k_hi = ArrayVal::from_values(elem1, &[1], &[1], &[v_pos]).unwrap();
+        let mut b_low = Vec::new();
+        let mut b_mid = Vec::new();
+        let mut b_hi = Vec::new();
+        encode_array_key(&mut b_low, &k_low);
+        encode_array_key(&mut b_mid, &k_mid);
+        encode_array_key(&mut b_hi, &k_hi);
+        assert!(b_low < b_mid);
+        assert!(b_mid < b_hi);
+
+        let (dec_asc, rem) = decode_array_key_xor(&b_low, elem1, 0x00).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(dec_asc, k_low);
+
+        let b_low_desc: Vec<u8> = b_low.iter().map(|b| !b).collect();
+        let (dec_desc, rem_desc) = decode_array_key_xor(&b_low_desc, elem1, 0xFF).unwrap();
+        assert!(rem_desc.is_empty());
+        assert_eq!(dec_desc, k_low);
     }
 }

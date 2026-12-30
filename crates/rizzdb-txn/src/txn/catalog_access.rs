@@ -115,6 +115,61 @@ impl<'e> Txn<'e> {
             .live_schemas(self.effective_catalog_version())
     }
 
+    /// Returns the live `ENUM` type definition for `id` in the transaction's effective catalog
+    /// (`ADR-0130`).
+    pub fn enum_def(&self, id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
+        self.catalog_view()
+            .catalog
+            .enum_def(self.effective_catalog_version(), id)
+            .cloned()
+    }
+
+    /// Resolves a live `ENUM` type by canonical key (`"status"` or `"schema.status"`, ASCII
+    /// case-insensitive) in the transaction's effective catalog (`ADR-0130`).
+    pub fn enum_by_name(&self, name: &str) -> Option<Arc<rizzdb_core::EnumDef>> {
+        self.catalog_view()
+            .catalog
+            .enum_by_name(self.effective_catalog_version(), name)
+            .cloned()
+    }
+
+    /// All live (not dropped) persisted `ENUM` types in the transaction's effective catalog,
+    /// ordered by [`rizzdb_core::EnumTypeId`] (`ADR-0130`).
+    pub fn live_enums(&self) -> Vec<Arc<rizzdb_core::EnumDef>> {
+        self.catalog_view()
+            .catalog
+            .live_enums(self.effective_catalog_version())
+    }
+
+    /// Resolves a qualified or unqualified `ENUM` type name schema-first across `search_path`
+    /// (`ADR-0130`).
+    pub fn resolve_enum(
+        &self,
+        raw: &str,
+        search_path: &[String],
+    ) -> Option<Arc<rizzdb_core::EnumDef>> {
+        let (sch, bare) = rizzdb_core::parse_qualified_ident(raw);
+        if let Some(sch) = sch {
+            let key = rizzdb_core::make_schema_key(&sch, &bare);
+            return self.enum_by_name(&key);
+        }
+        for entry in search_path {
+            let sch = if entry == "$user" {
+                "rizzdb"
+            } else {
+                entry.as_str()
+            };
+            if !self.schema_exists(sch) {
+                continue;
+            }
+            let key = rizzdb_core::make_schema_key(sch, &bare);
+            if let Some(def) = self.enum_by_name(&key) {
+                return Some(def);
+            }
+        }
+        None
+    }
+
     /// Resolves a live persisted SQL sequence by canonical key (ASCII case-insensitive) in the
     /// transaction's effective catalog, reflecting any uncommitted advances in this transaction.
     pub fn sequence_def(&self, name: &str) -> Option<Arc<rizzdb_core::SequenceDef>> {

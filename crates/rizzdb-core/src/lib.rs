@@ -165,7 +165,8 @@ pub use error::{
 pub use guard::{DEFAULT_RECURSION_DEPTH, DepthBudget, DropBomb};
 pub use hash::{FxEntry, FxHasher, FxMap, FxSet};
 pub use ids::{
-    CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,
+    CatalogVersion, ColumnId, EnumTypeId, IndexId, RowId, Snapshot, SnapshotInterval, TableId,
+    Timestamp, TxnId,
 };
 pub use json::{
     JsonIndexEvent, JsonPathFilter, JsonPathProj, JsonScalarRef, JsonTape, JsonbMcv,
@@ -201,8 +202,9 @@ pub use memory::{
 pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
-    BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, Evolution, ForeignKeyAction,
-    ForeignKeyConstraint, IdentityKind, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_CHAR_LEN,
+    BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, ENUM_SORT_STEP, EnumDef, EnumLabel,
+    EnumPlacement, Evolution, ForeignKeyAction, ForeignKeyConstraint, IdentityKind, IndexDef,
+    IndexKind, MAX_BITMAP_COLUMNS, MAX_CHAR_LEN, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS,
     MAX_INDEX_COLUMNS, MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, Row, SchemaChange, SequenceDef,
     TableConstraints, TableDef, TableDefInput, TableStorage, ViewDef, ViewDep, make_schema_key,
     parse_qualified_ident, split_schema_name,
@@ -213,8 +215,8 @@ pub use semantics::{
     parse_pg_array_elements, select_common_type, select_common_type_opt,
 };
 pub use types::{
-    ArrayElemType, AvgAcc, CoercionContext, DataType, Date, Decimal, Interval, IntervalFields,
-    MAX_PG_TZ_OFFSET_SECS, NumericOp, Physical, PhysicalType, TargetCmp, TimeMicros, TimeZone,
-    TimestampMicros, TypeKind, make_date,
+    ArrayElemType, AvgAcc, CoercionContext, DataType, Date, Decimal, ENUM_OID_BASE, Interval,
+    IntervalFields, MAX_PG_TZ_OFFSET_SECS, NumericOp, Physical, PhysicalType, TargetCmp,
+    TimeMicros, TimeZone, TimestampMicros, TypeKind, make_date,
 };
-pub use value::{F32, F64, Json, Value};
+pub use value::{EnumVal, F32, F64, Json, Value};

@@ -59,6 +59,7 @@ impl DataType {
             Self::Interval => 1186,       // INTERVALOID
             Self::Decimal { .. } => 1700, // NUMERICOID
             Self::Uuid => 2950,           // UUIDOID
+            Self::Enum(id) => super::ENUM_OID_BASE + (id.get() as i32) * 2,
             Self::Array(elem) => match elem {
                 ArrayElemType::Bool => 1000,           // _bool
                 ArrayElemType::Bytes => 1001,          // _bytea
@@ -76,12 +77,22 @@ impl DataType {
                 ArrayElemType::Decimal { .. } => 1231, // _numeric
                 ArrayElemType::Uuid => 2951,           // _uuid
                 ArrayElemType::Json => 199,            // _json
+                ArrayElemType::Enum(id) => super::ENUM_OID_BASE + (id.get() as i32) * 2 + 1,
             },
         }
     }
 
     /// Maps a PostgreSQL wire type OID to a RizzDB [`DataType`], if supported.
     pub fn from_pg_oid(oid: i32) -> Option<Self> {
+        if oid >= super::ENUM_OID_BASE {
+            let offset = (oid - super::ENUM_OID_BASE) as u32;
+            let id = crate::ids::EnumTypeId::new(offset / 2);
+            return Some(if offset.is_multiple_of(2) {
+                Self::Enum(id)
+            } else {
+                Self::Array(ArrayElemType::Enum(id))
+            });
+        }
         match oid {
             16 => Some(Self::Bool),
             17 => Some(Self::Bytes),
@@ -177,6 +188,7 @@ impl DataType {
             Self::Interval => "interval",
             Self::Time => "time",
             Self::Uuid => "uuid",
+            Self::Enum(_) => "enum",
             Self::Decimal { .. } => "numeric",
             Self::Array(_) => self.pg_short_name(),
         }
@@ -200,6 +212,7 @@ impl DataType {
             Self::Interval => "interval",
             Self::Time => "time without time zone",
             Self::Uuid => "uuid",
+            Self::Enum(_) => "USER-DEFINED",
             Self::Decimal { .. } => "numeric",
             Self::Array(_) => "ARRAY",
         }
@@ -245,6 +258,7 @@ impl DataType {
                 | Self::Time
                 | Self::Timestamp
                 | Self::Timestamptz
+                | Self::Enum(_)
         )
     }
 
@@ -262,7 +276,8 @@ impl DataType {
             | Self::Timestamp
             | Self::Timestamptz
             | Self::Interval
-            | Self::Uuid => "p",
+            | Self::Uuid
+            | Self::Enum(_) => "p",
             Self::Decimal { .. } => "m",
             Self::Text | Self::Json | Self::Bytes | Self::Array(_) => "x",
         }
@@ -276,6 +291,7 @@ impl DataType {
             Self::Int32
             | Self::Float32
             | Self::Date
+            | Self::Enum(_)
             | Self::Text
             | Self::Json
             | Self::Bytes
@@ -415,7 +431,7 @@ impl DataType {
         match self {
             Self::Bool => 1,
             Self::Int16 => 2,
-            Self::Int32 | Self::Float32 | Self::Date => 4,
+            Self::Int32 | Self::Float32 | Self::Date | Self::Enum(_) => 4,
             Self::Int64 | Self::Float64 | Self::Time | Self::Timestamp | Self::Timestamptz => 8,
             Self::Uuid | Self::Interval => 16,
             Self::Text | Self::Json | Self::Bytes | Self::Decimal { .. } | Self::Array(_) => -1,
@@ -704,6 +720,9 @@ impl DataType {
             CoercionContext::Explicit => match (from, to) {
                 (DataType::Uuid, DataType::Text) | (DataType::Text, DataType::Uuid) => true,
                 (DataType::Uuid, _) | (_, DataType::Uuid) => false,
+                (DataType::Enum(_), DataType::Text | DataType::Json)
+                | (DataType::Text | DataType::Json, DataType::Enum(_)) => true,
+                (DataType::Enum(_), _) | (_, DataType::Enum(_)) => false,
                 (DataType::Array(_), DataType::Text) | (DataType::Text, DataType::Array(_)) => true,
                 (DataType::Array(a), DataType::Array(b)) => Self::can_coerce(
                     a.to_data_type(),
@@ -792,6 +811,7 @@ impl DataType {
             DataType::Interval => Value::Interval(Interval::ZERO),
             DataType::Time => Value::Time(TimeMicros::MIN),
             DataType::Uuid => Value::Uuid([0u8; 16]),
+            DataType::Enum(id) => Value::enum_val(id, crate::schema::ENUM_SORT_STEP),
             DataType::Array(elem) => Value::Array(crate::array_val::ArrayVal::empty(elem)),
         }
     }
@@ -847,6 +867,7 @@ impl DataType {
             DataType::Interval => "INTERVAL".to_owned(),
             DataType::Time => "TIME".to_owned(),
             DataType::Uuid => "UUID".to_owned(),
+            DataType::Enum(id) => format!("ENUM#{}", id.get()),
             DataType::Array(elem) => format!("{}[]", elem.to_data_type().display_sql()),
         }
     }
@@ -907,6 +928,7 @@ impl DataType {
             | (DataType::Interval, DataType::Interval)
             | (DataType::Time, DataType::Time)
             | (DataType::Uuid, DataType::Uuid) => true,
+            (DataType::Enum(a), DataType::Enum(b)) => a.get() == b.get(),
             (
                 DataType::Decimal {
                     precision: p1,

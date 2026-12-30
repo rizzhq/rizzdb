@@ -10,7 +10,30 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 
 use crate::error::Result;
+use crate::ids::EnumTypeId;
 use crate::types::{Date, Decimal, TimestampMicros, TypeKind};
+
+/// A user-defined `ENUM` value carrying its [`EnumTypeId`] and immutable definition-order
+/// `sort_order` (`ADR-0130`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EnumVal {
+    /// Owning enum type identifier.
+    pub type_id: EnumTypeId,
+    /// Immutable gap-spaced definition-order sort key (`PhysicalType::I64`).
+    pub sort_order: i64,
+}
+
+impl EnumVal {
+    /// Creates an [`EnumVal`] for `type_id` and `sort_order`.
+    #[inline]
+    #[must_use]
+    pub const fn new(type_id: EnumTypeId, sort_order: i64) -> Self {
+        Self {
+            type_id,
+            sort_order,
+        }
+    }
+}
 
 /// The canonical NaN produced by [`F64::new`].
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
@@ -236,6 +259,8 @@ pub enum Value {
     Bytes(Arc<[u8]>),
     /// 128-bit RFC 4122 UUID (`UUID`).
     Uuid([u8; 16]),
+    /// User-defined `ENUM` value (`ADR-0130`).
+    Enum(EnumVal),
     /// Compact binary PostgreSQL array (`ADR-0104`).
     Array(crate::array_val::ArrayVal),
 }
@@ -266,6 +291,11 @@ impl Value {
     /// Creates a 128-bit UUID value.
     pub const fn uuid(bytes: [u8; 16]) -> Self {
         Self::Uuid(bytes)
+    }
+
+    /// Creates a user-defined `ENUM` value (`ADR-0130`).
+    pub const fn enum_val(type_id: EnumTypeId, sort_order: i64) -> Self {
+        Self::Enum(EnumVal::new(type_id, sort_order))
     }
 
     /// Creates a binary array value (`ADR-0104`).
@@ -308,7 +338,8 @@ impl Value {
             | Self::Timestamptz(_)
             | Self::Interval(_)
             | Self::Time(_)
-            | Self::Uuid(_) => 0,
+            | Self::Uuid(_)
+            | Self::Enum(_) => 0,
         }
     }
 
@@ -325,6 +356,7 @@ impl Value {
             | Self::Timestamp(_)
             | Self::Timestamptz(_)
             | Self::Time(_) => 8,
+            Self::Enum(_) => 12,
             Self::Decimal(_) | Self::Uuid(_) | Self::Interval(_) => 16,
             Self::Text(s) => s.len(),
             Self::Json(j) => j.as_str().len(),
@@ -388,16 +420,21 @@ impl Value {
             Self::Time(_) => TypeKind::Time,
             Self::Bytes(_) => TypeKind::Bytes,
             Self::Uuid(_) => TypeKind::Uuid,
+            Self::Enum(_) => TypeKind::Enum,
             Self::Array(_) => TypeKind::Array,
         })
     }
 
     /// Whether two non-NULL values have the same logical type: the same kind and, for
-    /// decimals, the same scale (and for arrays, the same element tag).
+    /// decimals, the same scale (for enums, the same `EnumTypeId`; for arrays, the same element
+    /// tag and enum type ID).
     pub fn same_type(&self, other: &Value) -> bool {
         match (self, other) {
             (Self::Decimal(a), Self::Decimal(b)) => a.scale() == b.scale(),
-            (Self::Array(a), Self::Array(b)) => a.elem_tag() == b.elem_tag(),
+            (Self::Enum(a), Self::Enum(b)) => a.type_id == b.type_id,
+            (Self::Array(a), Self::Array(b)) => {
+                a.elem_tag() == b.elem_tag() && a.enum_type_id() == b.enum_type_id()
+            }
             _ => self.kind().is_some() && self.kind() == other.kind(),
         }
     }
@@ -469,6 +506,7 @@ impl Value {
             Self::Interval(iv) => iv.format_pg(),
             Self::Time(t) => t.format_pg(),
             Self::Uuid(b) => crate::types::format_uuid_bytes(b),
+            Self::Enum(ev) => format!("enum({}:{})", ev.type_id.get(), ev.sort_order),
             Self::Array(a) => a.format_pg_text_in_tz(tz),
         })
     }
@@ -480,7 +518,8 @@ impl Value {
     }
 
     /// Appends the PostgreSQL `to_jsonb` / `to_json` encoding of any non-recursive scalar `Value`
-    /// to `out`, returning `true` when handled (`false` for `Json` and `Array`).
+    /// to `out`, returning `true` when handled (`false` for `Json`, `Array`, and `Enum` which
+    /// requires catalog label lookup).
     ///
     /// Lives in `value.rs` so `Decimal`/`Date`/`Timestamp` stay at the single type-dispatch point
     /// (`ADR-0026`).
@@ -562,7 +601,7 @@ impl Value {
             }
             Self::Interval(iv) => write_str(out, &iv.format_pg()),
             Self::Uuid(u) => write_str(out, &crate::types::format_uuid_bytes(u)),
-            Self::Json(_) | Self::Array(_) => return false,
+            Self::Enum(_) | Self::Json(_) | Self::Array(_) => return false,
         }
         true
     }

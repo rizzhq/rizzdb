@@ -58,9 +58,11 @@ pub(crate) enum Lifecycle {
     DropIndex(IndexId),
     /// A table was dropped.
     DropTable(TableId),
+    /// A user-defined `ENUM` type was dropped (`ADR-0130`).
+    DropEnum(rizzdb_core::EnumTypeId),
 }
 
-/// One `IndexReady`, `IndexFailed`, `DropIndex` or `DropTable` step.
+/// One `IndexReady`, `IndexFailed`, `DropIndex`, `DropTable`, or `DropEnum` step.
 #[derive(Clone, Debug)]
 pub(crate) struct LifecycleEntry {
     pub commit_ts: Timestamp,
@@ -106,11 +108,20 @@ pub(crate) struct SequenceEntry {
     pub value_only: bool,
 }
 
+/// One user-defined `ENUM` create or alter step in the catalog history (`ADR-0130`).
+#[derive(Clone, Debug)]
+pub(crate) struct EnumEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    /// Immutable snapshot of the enum definition at `version`.
+    pub def: Arc<rizzdb_core::EnumDef>,
+}
+
 /// The catalog history: every DDL step with its commit timestamp and catalog version.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
     /// Table DDL, ascending catalog version (versions are shared with `indexes`, `views`,
-    /// `schemas`, `sequences`, and `lifecycle`).
+    /// `schemas`, `sequences`, `enums`, and `lifecycle`).
     pub tables: Vec<CatalogEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
@@ -120,6 +131,8 @@ pub(crate) struct Catalog {
     pub schemas: Vec<SchemaEntry>,
     /// Sequence DDL and durable advances, ascending catalog version.
     pub sequences: Vec<SequenceEntry>,
+    /// User-defined `ENUM` DDL, ascending catalog version (`ADR-0130`).
+    pub enums: Vec<EnumEntry>,
     /// Readiness, failures and drops, ascending catalog version.
     pub lifecycle: Vec<LifecycleEntry>,
 }
@@ -160,6 +173,11 @@ impl Catalog {
             .iter()
             .take_while(|e| e.commit_ts <= ts)
             .map(|e| e.version);
+        let enums = self
+            .enums
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
         let lifecycle = self
             .lifecycle
             .iter()
@@ -170,6 +188,7 @@ impl Catalog {
             .chain(views)
             .chain(schemas)
             .chain(sequences)
+            .chain(enums)
             .chain(lifecycle)
             .max()
             .unwrap_or(CatalogVersion::ZERO)
@@ -181,11 +200,13 @@ impl Catalog {
         let v = self.views.last().map(|e| e.version);
         let sc = self.schemas.last().map(|e| e.version);
         let sq = self.sequences.last().map(|e| e.version);
+        let en = self.enums.last().map(|e| e.version);
         let l = self.lifecycle.last().map(|e| e.version);
         t.max(i)
             .max(v)
             .max(sc)
             .max(sq)
+            .max(en)
             .max(l)
             .unwrap_or(CatalogVersion::ZERO)
     }
@@ -198,6 +219,7 @@ impl Catalog {
             || structural_after(self.indexes.last().map(|e| e.version))
             || structural_after(self.views.last().map(|e| e.version))
             || structural_after(self.schemas.last().map(|e| e.version))
+            || structural_after(self.enums.last().map(|e| e.version))
             || structural_after(self.lifecycle.last().map(|e| e.version))
         {
             return false;
@@ -207,6 +229,65 @@ impl Catalog {
             .rev()
             .take_while(|e| e.version > base)
             .all(|e| e.value_only)
+    }
+
+    /// Records a user-defined `ENUM` create or alter step (`ADR-0130`).
+    pub fn add_enum(&mut self, entry: EnumEntry) {
+        self.enums.push(entry);
+    }
+
+    /// Whether enum `id` is dropped at or below `version`.
+    pub fn enum_dropped(&self, version: CatalogVersion, id: rizzdb_core::EnumTypeId) -> bool {
+        self.happened(version, &Lifecycle::DropEnum(id)).is_some()
+    }
+
+    /// Returns the newest live definition of enum `id` at or below `version`, if live.
+    pub fn enum_def(
+        &self,
+        version: CatalogVersion,
+        id: rizzdb_core::EnumTypeId,
+    ) -> Option<&Arc<rizzdb_core::EnumDef>> {
+        if self.enum_dropped(version, id) {
+            return None;
+        }
+        let n = self.enums.partition_point(|e| e.version <= version);
+        self.enums[..n]
+            .iter()
+            .rev()
+            .find(|e| e.def.id == id)
+            .map(|e| &e.def)
+    }
+
+    /// Returns the live enum with canonical key `name` (ASCII case-insensitive) at `version`.
+    pub fn enum_by_name(
+        &self,
+        version: CatalogVersion,
+        name: &str,
+    ) -> Option<&Arc<rizzdb_core::EnumDef>> {
+        let n = self.enums.partition_point(|e| e.version <= version);
+        let mut latest_by_id: BTreeMap<rizzdb_core::EnumTypeId, &Arc<rizzdb_core::EnumDef>> =
+            BTreeMap::new();
+        for e in &self.enums[..n] {
+            latest_by_id.insert(e.def.id, &e.def);
+        }
+        latest_by_id.into_iter().find_map(|(id, def)| {
+            (!self.enum_dropped(version, id) && def.name.eq_ignore_ascii_case(name)).then_some(def)
+        })
+    }
+
+    /// Returns all live enums at `version`, ordered by `EnumTypeId`.
+    pub fn live_enums(&self, version: CatalogVersion) -> Vec<Arc<rizzdb_core::EnumDef>> {
+        let n = self.enums.partition_point(|e| e.version <= version);
+        let mut latest: BTreeMap<rizzdb_core::EnumTypeId, &Arc<rizzdb_core::EnumDef>> =
+            BTreeMap::new();
+        for e in &self.enums[..n] {
+            latest.insert(e.def.id, &e.def);
+        }
+        latest
+            .into_iter()
+            .filter(|&(id, _)| !self.enum_dropped(version, id))
+            .map(|(_, def)| Arc::clone(def))
+            .collect()
     }
 
     /// Records a view creation, replacement, or drop.

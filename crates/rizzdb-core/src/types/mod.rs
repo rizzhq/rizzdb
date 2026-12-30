@@ -76,8 +76,14 @@ const fn max_units(precision: u8, scale: u8) -> Option<i128> {
     }
 }
 
+/// Base PostgreSQL wire protocol OID reserved for user-defined `ENUM` types (`ADR-0130`).
+///
+/// Scalar enum `id` maps to `ENUM_OID_BASE + id * 2`; its array type maps to
+/// `ENUM_OID_BASE + id * 2 + 1`.
+pub const ENUM_OID_BASE: i32 = 200_000;
+
 /// Column data types (ADR-0010; ADR-0026 adds `Decimal`, `Date`, `Timestamp`, `Int16`, `Int32`,
-/// and `Float32`).
+/// and `Float32`; ADR-0130 adds `Enum`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataType {
     /// 16-bit signed integer (`SMALLINT` / `INT2`).
@@ -119,6 +125,8 @@ pub enum DataType {
     Interval,
     /// Time of day without time zone, `00:00:00`..=`24:00:00` (`TIME`, OID 1083; `ADR-0127`).
     Time,
+    /// User-defined `ENUM` type (`CREATE TYPE ... AS ENUM (...)`; `ADR-0130`).
+    Enum(crate::ids::EnumTypeId),
     /// PostgreSQL-compatible array (1D or multi-dimensional; dimensions stored in value/wire
     /// representation, matching PostgreSQL's single array type OID per element type).
     Array(ArrayElemType),
@@ -165,6 +173,8 @@ pub enum ArrayElemType {
     Interval,
     /// `time[]`
     Time,
+    /// User-defined `enum[]` (`ADR-0130`).
+    Enum(crate::ids::EnumTypeId),
 }
 
 impl ArrayElemType {
@@ -200,6 +210,8 @@ impl ArrayElemType {
     pub const TAG_INTERVAL: u8 = 15;
     /// Binary `ArrayVal` element tag for `Time` (`ADR-0127`).
     pub const TAG_TIME: u8 = 16;
+    /// Binary `ArrayVal` element tag for user-defined `Enum` (`ADR-0130`).
+    pub const TAG_ENUM: u8 = 17;
 
     /// Returns the compact 1-byte element tag stored in [`crate::ArrayVal`] headers (`ADR-0104`).
     #[inline]
@@ -222,10 +234,14 @@ impl ArrayElemType {
             Self::Uuid => Self::TAG_UUID,
             Self::Interval => Self::TAG_INTERVAL,
             Self::Time => Self::TAG_TIME,
+            Self::Enum(_) => Self::TAG_ENUM,
         }
     }
 
     /// Decodes a 1-byte element tag from [`crate::ArrayVal`] headers (`ADR-0104`).
+    ///
+    /// For `TAG_ENUM`, returns `None`; callers must use [`Self::from_tag_with_enum`] with the
+    /// 4-byte `EnumTypeId` stored in the extended header (`ADR-0130`).
     #[inline]
     #[must_use]
     pub const fn from_tag(tag: u8) -> Option<Self> {
@@ -253,6 +269,23 @@ impl ArrayElemType {
         })
     }
 
+    /// Decodes an element tag, resolving `TAG_ENUM` using `enum_id` (`ADR-0130`).
+    #[inline]
+    #[must_use]
+    pub const fn from_tag_with_enum(
+        tag: u8,
+        enum_id: Option<crate::ids::EnumTypeId>,
+    ) -> Option<Self> {
+        if tag == Self::TAG_ENUM {
+            match enum_id {
+                Some(id) => Some(Self::Enum(id)),
+                None => None,
+            }
+        } else {
+            Self::from_tag(tag)
+        }
+    }
+
     /// Converts a scalar [`DataType`] to an [`ArrayElemType`], or `None` if already an array.
     #[inline]
     pub const fn from_data_type(dt: DataType) -> Option<Self> {
@@ -273,6 +306,7 @@ impl ArrayElemType {
             DataType::Timestamptz => Some(Self::Timestamptz),
             DataType::Interval => Some(Self::Interval),
             DataType::Time => Some(Self::Time),
+            DataType::Enum(id) => Some(Self::Enum(id)),
             DataType::Array(_) => None,
         }
     }
@@ -297,6 +331,7 @@ impl ArrayElemType {
             Self::Timestamptz => DataType::Timestamptz,
             Self::Interval => DataType::Interval,
             Self::Time => DataType::Time,
+            Self::Enum(id) => DataType::Enum(id),
         }
     }
 }
@@ -309,7 +344,7 @@ pub enum PhysicalType {
     I16,
     /// `i32`: `Int32`.
     I32,
-    /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp`/`Timestamptz`/`Time` (microseconds).
+    /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp`/`Timestamptz`/`Time` (microseconds), `Enum` (`sort_order`; `ADR-0130`).
     I64,
     /// `i128`: wide `Decimal` (`19 ≤ p ≤ 38` units), `Uuid`.
     I128,
@@ -366,6 +401,8 @@ pub enum TypeKind {
     Bytes,
     /// [`DataType::Uuid`].
     Uuid,
+    /// [`DataType::Enum`] (`ADR-0130`).
+    Enum,
     /// [`DataType::Array`].
     Array,
 }

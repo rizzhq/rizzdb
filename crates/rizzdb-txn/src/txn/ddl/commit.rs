@@ -644,6 +644,20 @@ impl<'e> Txn<'e> {
                         def,
                     });
                 }
+                CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {
+                    next_snap.catalog.add_enum(crate::catalog::EnumEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        def: std::sync::Arc::new(def.clone()),
+                    });
+                }
+                CatalogChange::DropEnum { id, .. } => {
+                    next_snap.catalog.add_lifecycle(LifecycleEntry {
+                        commit_ts: cat_ts,
+                        version: cat_version,
+                        change: Lifecycle::DropEnum(*id),
+                    });
+                }
                 _ => {}
             }
         }
