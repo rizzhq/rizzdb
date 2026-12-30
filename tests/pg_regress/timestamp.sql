@@ -2,7 +2,6 @@
 -- Covers TIMESTAMP literals, microseconds, comparisons, EXTRACT, DATE_TRUNC, casts, and aggregates.
 
 -- @skip[non-goal:pg-special-datetime]: PG special timestamps (infinity, -infinity, epoch, now(), BC dates, timezone/AT TIME ZONE)
--- @skip[planned:IS-tc2k]: to_char formatting
 
 DROP TABLE IF EXISTS pg_timestamp_tbl;
 CREATE TABLE pg_timestamp_tbl (id BIGINT PRIMARY KEY, d1 TIMESTAMP);
@@ -81,6 +80,9 @@ SELECT generate_series(DATE '2026-06-01', DATE '2026-06-03', INTERVAL '1 day') A
 -- Zero step rejected
 -- @sqlstate
 SELECT g FROM generate_series(TIMESTAMP '2026-01-01 00:00:00', TIMESTAMP '2026-01-02 00:00:00', INTERVAL '0 seconds') AS g;
+
+-- to_char formatting
+SELECT id, to_char(d1, 'YYYY-MM-DD HH24:MI:SS') FROM pg_timestamp_tbl WHERE id IN (1, 3, 6) ORDER BY id;
 
 -- Aggregates on TIMESTAMP
 SELECT COUNT(*), COUNT(d1), MIN(d1), MAX(d1) FROM pg_timestamp_tbl;
