@@ -140,6 +140,26 @@ pub(crate) fn plan_from_parts_with_widened(
                     order,
                 }
             }
+            PlanAgg::JsonbObjectAgg {
+                key,
+                val,
+                filter,
+                order_by,
+            } => {
+                let arg_pos = Some(push(key, &mut inputs));
+                let delim_pos = Some(push(val, &mut inputs));
+                let flt_pos = filter.as_ref().map(|f| push(f, &mut inputs));
+                let order: Vec<usize> = order_by
+                    .iter()
+                    .map(|o| push(&o.expr, &mut inputs))
+                    .collect();
+                AggArgs {
+                    arg: arg_pos,
+                    delim: delim_pos,
+                    filter: flt_pos,
+                    order,
+                }
+            }
         });
     }
     // A plan reads at least one output: `COUNT(*)` alone reads a typed constant so the
@@ -351,6 +371,21 @@ impl Aggregate {
                             " ORDER BY ..."
                         };
                         let base = format!("STRING_AGG({arg}{ord})");
+                        if filter.is_some() {
+                            format!("{base} FILTER")
+                        } else {
+                            base
+                        }
+                    }
+                    PlanAgg::JsonbObjectAgg {
+                        filter, order_by, ..
+                    } => {
+                        let ord = if order_by.is_empty() {
+                            ""
+                        } else {
+                            " ORDER BY ..."
+                        };
+                        let base = format!("JSONB_OBJECT_AGG({arg}{ord})");
                         if filter.is_some() {
                             format!("{base} FILTER")
                         } else {

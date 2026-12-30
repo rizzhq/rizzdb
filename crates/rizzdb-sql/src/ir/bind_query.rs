@@ -1117,14 +1117,31 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             ));
         }
         if let Some((func_name, args)) = &tr.table_func {
-            let bound_args: Vec<TypedExpr> = args
+            let mut bound_args: Vec<TypedExpr> = args
                 .iter()
                 .map(|a| self.bind_expr_inner(a, params))
                 .collect::<Result<_>>()?;
+            infer_func_params(func_name, &mut bound_args, params);
+            coerce_untyped_func_cmp_literals(func_name, &mut bound_args)?;
             let mut cols = table_func_columns(func_name, &bound_args, tr.with_ordinality);
-            // A single-column table function's column takes the item's name (its alias), as in
-            // PostgreSQL: `generate_series(1, 3) s` yields column `s`.
-            cols[0].0.clone_from(&tr.name);
+            // Unnamed single-column SRFs (`generate_series`, `unnest`, `jsonb_object_keys`) name
+            // their output column after the table alias; functions with named OUT parameters
+            // (`jsonb_array_elements` -> `value`, `jsonb_each` -> `key, value`) keep those names
+            // unless overridden by explicit column aliases `AS alias(c1, ...)`.
+            let has_named_out = matches!(
+                func_name.as_str(),
+                "JSONB_ARRAY_ELEMENTS"
+                    | "JSON_ARRAY_ELEMENTS"
+                    | "JSONB_ARRAY_ELEMENTS_TEXT"
+                    | "JSON_ARRAY_ELEMENTS_TEXT"
+                    | "JSONB_EACH"
+                    | "JSON_EACH"
+                    | "JSONB_EACH_TEXT"
+                    | "JSON_EACH_TEXT"
+            );
+            if !has_named_out {
+                cols[0].0.clone_from(&tr.name);
+            }
             apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
             return Ok((
                 BoundFrom::TableFunc {

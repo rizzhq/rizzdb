@@ -5,6 +5,7 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 
+mod ops;
 mod parser;
 mod tape;
 
@@ -16,6 +17,7 @@ use core::fmt::Write as _;
 use crate::error::{Error, Result};
 use crate::value::{Json, Value};
 
+pub use ops::*;
 pub(crate) use parser::is_already_canonical_json;
 pub use parser::{MAX_JSON_NESTING_DEPTH, RawJsonStr, validate_json};
 pub use tape::{

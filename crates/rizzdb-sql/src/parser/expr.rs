@@ -681,14 +681,27 @@ impl<'a> Parser<'a> {
         let mut lhs = self.parse_additive()?;
         let mut lhs_h = self.last_height;
         let mut chain = 0usize;
-        while self.consume_if(&Token::Concat) {
+        loop {
+            let fn_name = match self.peek() {
+                Some(Token::Concat) => "CONCAT_OP",
+                Some(Token::HashArrow) => "JSONB_PATH_EXTRACT",
+                Some(Token::HashArrowText) => "JSONB_PATH_EXTRACT_TEXT",
+                Some(Token::HashMinus) => "JSONB_DELETE_PATH",
+                Some(Token::AtGt) => "OP_CONTAINS",
+                Some(Token::LtAt) => "OP_CONTAINED",
+                Some(Token::Question) => "JSONB_EXISTS",
+                Some(Token::QuestionPipe) => "JSONB_EXISTS_ANY",
+                Some(Token::QuestionAmp) => "JSONB_EXISTS_ALL",
+                _ => break,
+            };
+            self.pos += 1;
             chain += 1;
             self.enter_chain_step(chain)?;
             let rhs = self.parse_additive()?;
             lhs_h = lhs_h.max(self.last_height) + 1;
             self.check_height(lhs_h)?;
             lhs = SqlExpr::Func {
-                name: "CONCAT_OP".to_owned(),
+                name: fn_name.to_owned(),
                 args: vec![lhs, rhs],
                 arg0_str_span: None,
             };

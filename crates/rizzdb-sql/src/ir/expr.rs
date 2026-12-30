@@ -628,10 +628,36 @@ impl TypedExpr {
             | "PG_RELATION_IS_PUBLISHABLE"
             | "PG_LIKE_ESCAPE"
             | "PG_ILIKE_ESCAPE"
-            | "PG_COLLATION_IS_VISIBLE" => ExprType::Known(DataType::Bool),
-            "JSON_EXTRACT" | "JSON_FIELD" | "JSON_BUILD_OBJECT" | "JSONB_BUILD_OBJECT" => {
-                ExprType::Known(DataType::Json)
-            }
+            | "PG_COLLATION_IS_VISIBLE"
+            | "JSONB_CONTAINS"
+            | "JSONB_CONTAINED"
+            | "JSONB_EXISTS"
+            | "JSONB_EXISTS_ANY"
+            | "JSONB_EXISTS_ALL"
+            | "ARRAY_CONTAINS"
+            | "ARRAY_CONTAINED" => ExprType::Known(DataType::Bool),
+            "JSON_EXTRACT"
+            | "JSON_FIELD"
+            | "JSON_BUILD_OBJECT"
+            | "JSONB_BUILD_OBJECT"
+            | "JSON_BUILD_ARRAY"
+            | "JSONB_BUILD_ARRAY"
+            | "JSONB_PATH_EXTRACT"
+            | "JSONB_EXTRACT_PATH"
+            | "JSON_EXTRACT_PATH"
+            | "JSONB_CONCAT"
+            | "JSONB_DELETE"
+            | "JSONB_DELETE_ARRAY"
+            | "JSONB_DELETE_IDX"
+            | "JSONB_DELETE_PATH"
+            | "JSONB_SET"
+            | "JSONB_STRIP_NULLS"
+            | "JSON_STRIP_NULLS"
+            | "TO_JSONB"
+            | "TO_JSON"
+            | "ROW_TO_JSON"
+            | "JSONB_ARRAY_ELEMENTS"
+            | "JSON_ARRAY_ELEMENTS" => ExprType::Known(DataType::Json),
             "PG_REGCLASS" => {
                 if args.first().and_then(Self::data_type) == Some(DataType::Text) {
                     ExprType::Known(DataType::Int64)
@@ -657,6 +683,15 @@ impl TypedExpr {
             | "CONCAT_WS"
             | "JSON_TEXT"
             | "JSON_FIELD_TEXT"
+            | "JSONB_PATH_EXTRACT_TEXT"
+            | "JSONB_EXTRACT_PATH_TEXT"
+            | "JSON_EXTRACT_PATH_TEXT"
+            | "JSONB_TYPEOF"
+            | "JSON_TYPEOF"
+            | "JSONB_ARRAY_ELEMENTS_TEXT"
+            | "JSON_ARRAY_ELEMENTS_TEXT"
+            | "JSONB_OBJECT_KEYS"
+            | "JSON_OBJECT_KEYS"
             | "CONCAT_OP"
             | "CONCAT"
             | "VERSION"
@@ -721,7 +756,9 @@ impl TypedExpr {
             | "ARRAY_UPPER"
             | "ARRAY_NDIMS"
             | "CARDINALITY"
-            | "ARRAY_POSITION" => ExprType::Known(DataType::Int32),
+            | "ARRAY_POSITION"
+            | "JSONB_ARRAY_LENGTH"
+            | "JSON_ARRAY_LENGTH" => ExprType::Known(DataType::Int32),
             "STRING_TO_ARRAY" => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
             "ARRAY_APPEND" => {
                 let arr_elem = args

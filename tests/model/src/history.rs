@@ -2020,6 +2020,9 @@ fn agg_name(agg: &Agg) -> &'static str {
         AggFunc::ArrayAggDistinct => "array_agg(distinct",
         AggFunc::StringAgg => "string_agg",
         AggFunc::StringAggDistinct => "string_agg(distinct",
+        AggFunc::JsonbAgg => "jsonb_agg",
+        AggFunc::JsonbAggDistinct => "jsonb_agg(distinct",
+        AggFunc::JsonbObjectAgg => "jsonb_object_agg",
     }
 }
 

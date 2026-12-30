@@ -853,6 +853,8 @@ pub enum QueryErrorKind {
     UndefinedObject,
     /// Missing `FROM`-clause entry or mismatched table qualifier (SQLSTATE `42P01`).
     UndefinedTable,
+    /// Disallowed SQL `NULL` value (e.g. JSON object key or JSONB path element; SQLSTATE `22004`).
+    NullValueNotAllowed,
 }
 
 impl QueryErrorKind {
@@ -880,6 +882,7 @@ impl QueryErrorKind {
             Self::ActiveSqlTransaction => "25001",
             Self::UndefinedObject => "42704",
             Self::UndefinedTable => "42P01",
+            Self::NullValueNotAllowed => "22004",
         }
     }
 }

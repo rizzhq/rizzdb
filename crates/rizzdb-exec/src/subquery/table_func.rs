@@ -47,6 +47,16 @@ pub(crate) fn table_func(f: &BoundFrom) -> Option<super::Statement> {
         "UNNEST" => args.len() == 1,
         "GENERATE_SUBSCRIPTS" => (2..=3).contains(&args.len()),
         "PG_PARTITION_ANCESTORS" => true,
+        "JSONB_ARRAY_ELEMENTS"
+        | "JSON_ARRAY_ELEMENTS"
+        | "JSONB_ARRAY_ELEMENTS_TEXT"
+        | "JSON_ARRAY_ELEMENTS_TEXT"
+        | "JSONB_OBJECT_KEYS"
+        | "JSON_OBJECT_KEYS"
+        | "JSONB_EACH"
+        | "JSON_EACH"
+        | "JSONB_EACH_TEXT"
+        | "JSON_EACH_TEXT" => args.len() == 1,
         _ => false,
     };
     if !ok || !args.iter().all(select::covered) || args.iter().any(reads_row) {
@@ -87,6 +97,15 @@ impl TableFunc {
                     self.run_generate_series_int(&values, env)
                 }
             }
+            "JSONB_ARRAY_ELEMENTS" | "JSON_ARRAY_ELEMENTS" => {
+                self.run_json_array_elements(&values, false, env)
+            }
+            "JSONB_ARRAY_ELEMENTS_TEXT" | "JSON_ARRAY_ELEMENTS_TEXT" => {
+                self.run_json_array_elements(&values, true, env)
+            }
+            "JSONB_OBJECT_KEYS" | "JSON_OBJECT_KEYS" => self.run_json_object_keys(&values, env),
+            "JSONB_EACH" | "JSON_EACH" => self.run_json_each(&values, false, env),
+            "JSONB_EACH_TEXT" | "JSON_EACH_TEXT" => self.run_json_each(&values, true, env),
             _ => Ok(Box::new(std::iter::empty())),
         }
     }
@@ -456,4 +475,166 @@ fn stream_table_func_values<'a>(
         pos = end;
         Some(Ok(finish_tf_batch(col, ord, with_ordinality)))
     }))
+}
+
+impl TableFunc {
+    fn extract_json_arg<'a>(&self, val: &'a Value) -> Result<Option<&'a str>> {
+        match val {
+            Value::Null => Ok(None),
+            Value::Json(j) => Ok(Some(j.as_str())),
+            other => Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                format!(
+                    "{} expects jsonb argument, found {:?}",
+                    self.name,
+                    DataType::of_literal(other)
+                ),
+            )),
+        }
+    }
+
+    fn run_json_single_col<'a>(
+        &self,
+        values: &[Value],
+        out_ty: DataType,
+        extract: impl FnOnce(&str) -> Result<Vec<Value>>,
+        env: Env<'a>,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let Some(src) = self.extract_json_arg(&values[0])? else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
+        if env.rc.metered() {
+            held.grow(src.len().saturating_mul(2))?;
+        }
+        let items = extract(src)?;
+        if env.rc.metered() {
+            let bytes: usize = items
+                .iter()
+                .map(|v| {
+                    std::mem::size_of::<Value>()
+                        .saturating_add(rizzdb_core::query_memory::value_bytes(v))
+                })
+                .fold(0usize, usize::saturating_add);
+            if bytes > held.bytes() {
+                held.grow(bytes - held.bytes())?;
+            }
+        }
+        Ok(stream_table_func_values(
+            items,
+            out_ty,
+            self.with_ordinality,
+            env,
+            held,
+        ))
+    }
+
+    fn run_json_array_elements<'a>(
+        &self,
+        values: &[Value],
+        as_text: bool,
+        env: Env<'a>,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let out_ty = if as_text {
+            DataType::Text
+        } else {
+            DataType::Json
+        };
+        self.run_json_single_col(
+            values,
+            out_ty,
+            |s| rizzdb_core::json::json_array_elements(s, as_text),
+            env,
+        )
+    }
+
+    fn run_json_object_keys<'a>(
+        &self,
+        values: &[Value],
+        env: Env<'a>,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        self.run_json_single_col(
+            values,
+            DataType::Text,
+            |s| {
+                Ok(rizzdb_core::json::json_object_keys(s)?
+                    .into_iter()
+                    .map(|k| Value::text(&k))
+                    .collect())
+            },
+            env,
+        )
+    }
+
+    fn run_json_each<'a>(
+        &self,
+        values: &[Value],
+        as_text: bool,
+        env: Env<'a>,
+    ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
+        let Some(src) = self.extract_json_arg(&values[0])? else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        let mut held = rizzdb_core::ctx::Reservation::new(env.rc);
+        if env.rc.metered() {
+            held.grow(src.len().saturating_mul(2))?;
+        }
+        let pairs = rizzdb_core::json::json_each(src, as_text)?;
+        if env.rc.metered() {
+            let bytes: usize = pairs
+                .iter()
+                .map(|(k, v)| {
+                    k.len()
+                        .saturating_add(std::mem::size_of::<(String, Value)>())
+                        .saturating_add(rizzdb_core::query_memory::value_bytes(v))
+                })
+                .fold(0usize, usize::saturating_add);
+            if bytes > held.bytes() {
+                held.grow(bytes - held.bytes())?;
+            }
+        }
+        let val_ty = if as_text {
+            DataType::Text
+        } else {
+            DataType::Json
+        };
+        let with_ordinality = self.with_ordinality;
+        let mut pos = 0usize;
+        Ok(Box::new(std::iter::from_fn(move || {
+            let _keep_held = &held;
+            if pos >= pairs.len() {
+                return None;
+            }
+            if let Err(e) = env.rc.check_cancel() {
+                pos = pairs.len();
+                return Some(Err(e));
+            }
+            let end = (pos + TABLE_FUNC_BATCH).min(pairs.len());
+            let mut kcol = Column::with_capacity(DataType::Text, end - pos);
+            let mut vcol = Column::with_capacity(val_ty, end - pos);
+            let mut ord = Column::with_capacity(DataType::Int64, end - pos);
+            for (offset, (k, v)) in pairs[pos..end].iter().enumerate() {
+                if let Err(e) = kcol
+                    .try_push(&Value::text(k))
+                    .and_then(|()| vcol.try_push(v))
+                {
+                    pos = pairs.len();
+                    return Some(Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
+                        message: e.to_string(),
+                    }));
+                }
+                if with_ordinality {
+                    ord.push_i64((pos + offset + 1) as i64);
+                }
+            }
+            pos = end;
+            let cols = if with_ordinality {
+                vec![kcol, vcol, ord]
+            } else {
+                vec![kcol, vcol]
+            };
+            Some(Ok(ResultBatch::new(cols)))
+        })))
+    }
 }

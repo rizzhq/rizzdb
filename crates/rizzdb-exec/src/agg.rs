@@ -23,6 +23,11 @@ pub trait Charge {
     ///
     /// The account's refusal.
     fn charge(&mut self, bytes: usize) -> Result<()>;
+
+    /// Active session time zone for formatting `TIMESTAMPTZ` values (e.g. `jsonb_agg`).
+    fn time_zone(&self) -> &rizzdb_core::types::TimeZone {
+        &rizzdb_core::types::TimeZone::UTC
+    }
 }
 
 impl Charge for Reservation<'_> {
@@ -32,6 +37,10 @@ impl Charge for Reservation<'_> {
 
     fn charge(&mut self, bytes: usize) -> Result<()> {
         self.grow(bytes)
+    }
+
+    fn time_zone(&self) -> &rizzdb_core::types::TimeZone {
+        self.resources().time_zone()
     }
 }
 
@@ -75,6 +84,10 @@ impl Charge for SoftCharge<'_, '_> {
             })
         }
     }
+
+    fn time_zone(&self) -> &rizzdb_core::types::TimeZone {
+        self.held.resources().time_zone()
+    }
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -110,7 +123,8 @@ impl AggState {
                 AggFunc::CountDistinct
                     | AggFunc::SumDistinct
                     | AggFunc::AvgDistinct
-                    | AggFunc::ArrayAggDistinct,
+                    | AggFunc::ArrayAggDistinct
+                    | AggFunc::JsonbAggDistinct,
                 _,
                 _,
                 _
@@ -139,6 +153,12 @@ impl AggState {
                     elem_is_array: input_ty.is_some_and(DataType::is_array),
                     elem_type: input_ty.and_then(array_elem_from_input),
                 })
+            }
+            rizzdb_sql::PlanAgg::Std(AggFunc::JsonbAggDistinct, _, _, order_by) => {
+                Self(Kind::JsonbAgg(crate::agg_json::JsonbAggState::new(
+                    false,
+                    order_by.iter().map(|o| o.order).collect(),
+                )))
             }
             rizzdb_sql::PlanAgg::StringAgg { order_by, .. } => Self(Kind::StringAgg {
                 distinct: None,
@@ -312,6 +332,8 @@ enum Kind {
         order: Vec<rizzdb_core::ast::Order>,
         ordered: Vec<(String, Option<String>, Vec<Value>)>,
     },
+    JsonbAgg(crate::agg_json::JsonbAggState),
+    JsonbObjectAgg(crate::agg_json::JsonbObjectAggState),
 }
 
 fn array_elem_from_input(dt: DataType) -> Option<rizzdb_core::ArrayElemType> {
@@ -385,6 +407,15 @@ impl Kind {
                 order: Vec::new(),
                 ordered: Vec::new(),
             },
+            AggFunc::JsonbAgg => {
+                Self::JsonbAgg(crate::agg_json::JsonbAggState::new(false, Vec::new()))
+            }
+            AggFunc::JsonbAggDistinct => {
+                Self::JsonbAgg(crate::agg_json::JsonbAggState::new(true, Vec::new()))
+            }
+            AggFunc::JsonbObjectAgg => {
+                Self::JsonbObjectAgg(crate::agg_json::JsonbObjectAggState::new(Vec::new()))
+            }
         }
     }
 
@@ -393,8 +424,14 @@ impl Kind {
             rizzdb_sql::PlanAgg::Std(func, arg, _, order_by) => {
                 let mut state =
                     Self::new(*func).with_input(arg.as_ref().and_then(|a| a.data_type()));
-                if let Self::ArrayAgg { order, .. } = &mut state {
-                    *order = order_by.iter().map(|o| o.order).collect();
+                match &mut state {
+                    Self::ArrayAgg { order, .. } => {
+                        *order = order_by.iter().map(|o| o.order).collect();
+                    }
+                    Self::JsonbAgg(st) => {
+                        st.order = order_by.iter().map(|o| o.order).collect();
+                    }
+                    _ => {}
                 }
                 state
             }
@@ -406,6 +443,11 @@ impl Kind {
                 order: order_by.iter().map(|o| o.order).collect(),
                 ordered: Vec::new(),
             },
+            rizzdb_sql::PlanAgg::JsonbObjectAgg { order_by, .. } => {
+                Self::JsonbObjectAgg(crate::agg_json::JsonbObjectAggState::new(
+                    order_by.iter().map(|o| o.order).collect(),
+                ))
+            }
         }
     }
 
@@ -436,6 +478,9 @@ impl Kind {
     }
 
     fn push_ordered(&mut self, val: Value, keys: Vec<Value>, mem: &mut dyn Charge) -> Result<()> {
+        if let Self::JsonbAgg(st) = self {
+            return st.push_ordered(val, keys, mem);
+        }
         if let Self::ArrayAgg {
             distinct, items, ..
         } = self
@@ -568,9 +613,12 @@ impl Kind {
                 };
                 *acc = Some(acc.unwrap_or(false) || b);
             }
-            Self::ArrayAgg { .. } => unreachable!(),
+            Self::ArrayAgg { .. } | Self::JsonbAgg(_) => unreachable!(),
             Self::StringAgg { .. } => {
                 return Err(invalid("STRING_AGG requires value and delimiter arguments"));
+            }
+            Self::JsonbObjectAgg(_) => {
+                return Err(invalid("JSONB_OBJECT_AGG requires key and value arguments"));
             }
         }
         Ok(())
@@ -583,6 +631,9 @@ impl Kind {
         keys: Vec<Value>,
         mem: &mut dyn Charge,
     ) -> Result<()> {
+        if let Self::JsonbObjectAgg(st) = self {
+            return st.push_ordered(val, delim, keys, mem);
+        }
         let Self::StringAgg {
             distinct,
             buf,
@@ -890,6 +941,8 @@ impl Kind {
                 }
                 freed
             }
+            Self::JsonbAgg(st) => st.prepare_finish(),
+            Self::JsonbObjectAgg(st) => st.prepare_finish(),
         }
     }
 
@@ -945,6 +998,8 @@ impl Kind {
                 }
                 freed
             }
+            Self::JsonbAgg(st) => st.pre_finish_free_bytes(),
+            Self::JsonbObjectAgg(st) => st.pre_finish_free_bytes(),
         }
     }
 
@@ -1002,6 +1057,8 @@ impl Kind {
                 }
                 total
             }
+            Self::JsonbAgg(st) => st.held_bytes(),
+            Self::JsonbObjectAgg(st) => st.held_bytes(),
         }
     }
 
@@ -1054,6 +1111,8 @@ impl Kind {
                     0
                 }
             }
+            Self::JsonbAgg(st) => st.finish_charge_bytes(),
+            Self::JsonbObjectAgg(st) => st.finish_charge_bytes(),
         }
     }
 
@@ -1143,6 +1202,8 @@ impl Kind {
                 }
                 Ok(buf.map_or(Value::Null, |s| Value::text(&s)))
             }
+            Self::JsonbAgg(st) => st.finish(mem),
+            Self::JsonbObjectAgg(st) => st.finish(mem),
         }
     }
 
@@ -1283,11 +1344,17 @@ impl Kind {
                     }
                 }
             }
+            Self::JsonbAgg(st) => st.finish_cloned(mem),
+            Self::JsonbObjectAgg(st) => st.finish_cloned(mem),
         }
     }
 }
 
-fn cmp_order_keys(a: &[Value], b: &[Value], orders: &[rizzdb_core::ast::Order]) -> Ordering {
+pub(crate) fn cmp_order_keys(
+    a: &[Value],
+    b: &[Value],
+    orders: &[rizzdb_core::ast::Order],
+) -> Ordering {
     for ((x, y), ord) in a.iter().zip(b).zip(orders) {
         let c = match (x, y) {
             (Value::Null, Value::Null) => Ordering::Equal,

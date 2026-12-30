@@ -56,13 +56,29 @@ pub(crate) enum Token {
     Arrow,
     /// `->>` (JSON extract as text)
     ArrowText,
+    /// `#>` (JSONB path extract)
+    HashArrow,
+    /// `#>>` (JSONB path extract as text)
+    HashArrowText,
+    /// `#-` (JSONB delete path)
+    HashMinus,
+    /// `@>` (JSONB / array contains)
+    AtGt,
+    /// `<@` (JSONB / array contained by)
+    LtAt,
+    /// `?` (JSONB key/element exists)
+    Question,
+    /// `?|` (JSONB any key/element exists)
+    QuestionPipe,
+    /// `?&` (JSONB all keys/elements exist)
+    QuestionAmp,
     /// `::` (PostgreSQL-style type cast)
     DoubleColon,
     /// `/`
     Slash,
     /// `%`
     Percent,
-    /// `||` (string concatenation)
+    /// `||` (string/array/jsonb concatenation)
     Concat,
     /// `=`
     Eq,
@@ -243,6 +259,38 @@ pub(crate) fn tokenize_spanned_with_limit(
                 i = i.saturating_add(1);
                 Token::Eq
             }
+            b'#' => {
+                if bytes.get(i.saturating_add(1)) == Some(&b'>') {
+                    if bytes.get(i.saturating_add(2)) == Some(&b'>') {
+                        i = i.saturating_add(3);
+                        Token::HashArrowText
+                    } else {
+                        i = i.saturating_add(2);
+                        Token::HashArrow
+                    }
+                } else if bytes.get(i.saturating_add(1)) == Some(&b'-') {
+                    i = i.saturating_add(2);
+                    Token::HashMinus
+                } else {
+                    return Err(lex_err("unexpected '#' operator"));
+                }
+            }
+            b'@' if bytes.get(i.saturating_add(1)) == Some(&b'>') => {
+                i = i.saturating_add(2);
+                Token::AtGt
+            }
+            b'?' => {
+                if bytes.get(i.saturating_add(1)) == Some(&b'|') {
+                    i = i.saturating_add(2);
+                    Token::QuestionPipe
+                } else if bytes.get(i.saturating_add(1)) == Some(&b'&') {
+                    i = i.saturating_add(2);
+                    Token::QuestionAmp
+                } else {
+                    i = i.saturating_add(1);
+                    Token::Question
+                }
+            }
             b'<' => {
                 if bytes.get(i.saturating_add(1)) == Some(&b'=') {
                     i = i.saturating_add(2);
@@ -250,6 +298,9 @@ pub(crate) fn tokenize_spanned_with_limit(
                 } else if bytes.get(i.saturating_add(1)) == Some(&b'>') {
                     i = i.saturating_add(2);
                     Token::Ne
+                } else if bytes.get(i.saturating_add(1)) == Some(&b'@') {
+                    i = i.saturating_add(2);
+                    Token::LtAt
                 } else {
                     i = i.saturating_add(1);
                     Token::Lt

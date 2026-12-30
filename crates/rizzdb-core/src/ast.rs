@@ -209,6 +209,12 @@ pub enum AggFunc {
     StringAgg,
     /// `STRING_AGG(DISTINCT column, delim [ORDER BY ...])`
     StringAggDistinct,
+    /// `JSONB_AGG(column [ORDER BY ...])` / `JSON_AGG(column [ORDER BY ...])`
+    JsonbAgg,
+    /// `JSONB_AGG(DISTINCT column [ORDER BY ...])` / `JSON_AGG(DISTINCT column [ORDER BY ...])`
+    JsonbAggDistinct,
+    /// `JSONB_OBJECT_AGG(key, value [ORDER BY ...])` / `JSON_OBJECT_AGG(key, value [ORDER BY ...])`
+    JsonbObjectAgg,
 }
 
 impl AggFunc {
@@ -224,6 +230,8 @@ impl AggFunc {
             Self::BoolOr => "bool_or",
             Self::ArrayAgg | Self::ArrayAggDistinct => "array_agg",
             Self::StringAgg | Self::StringAggDistinct => "string_agg",
+            Self::JsonbAgg | Self::JsonbAggDistinct => "jsonb_agg",
+            Self::JsonbObjectAgg => "jsonb_object_agg",
         }
     }
 
@@ -237,7 +245,8 @@ impl AggFunc {
             Self::Avg | Self::AvgDistinct => Self::AvgDistinct,
             Self::ArrayAgg | Self::ArrayAggDistinct => Self::ArrayAggDistinct,
             Self::StringAgg | Self::StringAggDistinct => Self::StringAggDistinct,
-            Self::Min | Self::Max | Self::BoolAnd | Self::BoolOr => self,
+            Self::JsonbAgg | Self::JsonbAggDistinct => Self::JsonbAggDistinct,
+            Self::Min | Self::Max | Self::BoolAnd | Self::BoolOr | Self::JsonbObjectAgg => self,
         }
     }
 
@@ -250,6 +259,7 @@ impl AggFunc {
             Self::AvgDistinct => (Self::Avg, true),
             Self::ArrayAggDistinct => (Self::ArrayAgg, true),
             Self::StringAggDistinct => (Self::StringAgg, true),
+            Self::JsonbAggDistinct => (Self::JsonbAgg, true),
             f => (f, false),
         }
     }

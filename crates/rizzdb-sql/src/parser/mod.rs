@@ -805,6 +805,12 @@ pub(super) fn parse_agg_func_name(name: &str) -> Option<AggFunc> {
         Some(AggFunc::ArrayAgg)
     } else if name.eq_ignore_ascii_case("STRING_AGG") {
         Some(AggFunc::StringAgg)
+    } else if name.eq_ignore_ascii_case("JSONB_AGG") || name.eq_ignore_ascii_case("JSON_AGG") {
+        Some(AggFunc::JsonbAgg)
+    } else if name.eq_ignore_ascii_case("JSONB_OBJECT_AGG")
+        || name.eq_ignore_ascii_case("JSON_OBJECT_AGG")
+    {
+        Some(AggFunc::JsonbObjectAgg)
     } else {
         None
     }

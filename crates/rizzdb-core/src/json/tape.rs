@@ -560,8 +560,52 @@ impl<'t, 'a> TapeValue<'t, 'a> {
         self.array_iter().nth(usize::try_from(pos).ok()?)
     }
 
-    /// JSONB `?` operator: returns `true` if this object has key `key` or this array contains
-    /// string element `key`.
+    /// Returns the PostgreSQL `jsonb_typeof` / `json_typeof` type name.
+    #[inline]
+    #[must_use]
+    pub fn type_name(self) -> &'static str {
+        match self.node() {
+            TapeNode::Null => "null",
+            TapeNode::Bool(_) => "boolean",
+            TapeNode::Number { .. } => "number",
+            TapeNode::Str { .. } => "string",
+            TapeNode::Array { .. } => "array",
+            TapeNode::Object { .. } => "object",
+        }
+    }
+
+    /// Returns the number of elements if this value is a JSON array.
+    #[inline]
+    #[must_use]
+    pub fn array_len(self) -> Option<u32> {
+        match self.node() {
+            TapeNode::Array { count, .. } => Some(count),
+            _ => None,
+        }
+    }
+
+    /// Serializes this subtree as canonical compact JSON.
+    #[must_use]
+    pub fn to_canonical_string(self) -> String {
+        let mut out = String::new();
+        self.write_canonical(&mut out);
+        out
+    }
+
+    /// Converts this value to text following PostgreSQL `->>` / `#>>` / `jsonb_array_elements_text`
+    /// semantics: JSON `null` -> `None` (SQL `NULL`), JSON string -> unescaped string, all other
+    /// values -> canonical JSON text.
+    #[must_use]
+    pub fn to_text_value(self) -> Option<String> {
+        match self.node() {
+            TapeNode::Null => None,
+            TapeNode::Str { .. } => self.as_str().map(Cow::into_owned),
+            _ => Some(self.to_canonical_string()),
+        }
+    }
+
+    /// JSONB `?` operator: returns `true` if this object has key `key`, this array contains string
+    /// element `key`, or this value is a top-level JSON string scalar equal to `key`.
     #[must_use]
     pub fn has_key(self, key: &str) -> bool {
         match self.node() {
@@ -569,27 +613,39 @@ impl<'t, 'a> TapeValue<'t, 'a> {
             TapeNode::Array { .. } => self
                 .array_iter()
                 .any(|elem| elem.as_str().is_some_and(|s| s == key)),
+            TapeNode::Str { .. } => self.as_str().is_some_and(|s| s == key),
             _ => false,
         }
     }
 
-    /// JSONB `@>` containment operator: returns `true` if `self` contains `needle`.
+    /// JSONB `@>` containment operator: returns `true` if `self` contains `needle` under
+    /// PostgreSQL `JsonbDeepContains` semantics (top-level arrays may contain top-level scalars,
+    /// while nested container types must match strictly and numbers compare as exact decimals).
     #[must_use]
-    // recursion-bounded: TapeValue comes from parse_tape which enforces MAX_DEPTH
     pub fn contains(self, needle: TapeValue<'_, '_>) -> bool {
+        match (self.node(), needle.node()) {
+            (TapeNode::Object { .. }, TapeNode::Object { .. }) => self.contains_nested(needle),
+            (TapeNode::Array { .. }, TapeNode::Array { .. }) => self.contains_nested(needle),
+            (
+                TapeNode::Array { .. },
+                TapeNode::Null | TapeNode::Bool(_) | TapeNode::Number { .. } | TapeNode::Str { .. },
+            ) => self.array_iter().any(|he| he.contains_nested(needle)),
+            (
+                TapeNode::Null | TapeNode::Bool(_) | TapeNode::Number { .. } | TapeNode::Str { .. },
+                TapeNode::Null | TapeNode::Bool(_) | TapeNode::Number { .. } | TapeNode::Str { .. },
+            ) => self.contains_nested(needle),
+            _ => false,
+        }
+    }
+
+    // recursion-bounded: TapeValue comes from parse_tape which enforces MAX_JSON_NESTING_DEPTH
+    fn contains_nested(self, needle: TapeValue<'_, '_>) -> bool {
         match (self.node(), needle.node()) {
             (TapeNode::Null, TapeNode::Null) => true,
             (TapeNode::Bool(a), TapeNode::Bool(b)) => a == b,
             (TapeNode::Number { .. }, TapeNode::Number { .. }) => {
                 match (self.as_number_str(), needle.as_number_str()) {
-                    (Some(a), Some(b)) if a == b => true,
-                    (Some(a), Some(b)) => match (number_as_i64(a), number_as_i64(b)) {
-                        (Some(ia), Some(ib)) => ia == ib,
-                        _ => match (number_as_f64(a), number_as_f64(b)) {
-                            (Some(fa), Some(fb)) => fa == fb,
-                            _ => false,
-                        },
-                    },
+                    (Some(a), Some(b)) => json_numbers_equal(a, b),
                     _ => false,
                 }
             }
@@ -602,7 +658,7 @@ impl<'t, 'a> TapeValue<'t, 'a> {
                     let Some(hv) = self.get_key(k.as_ref()) else {
                         return false;
                     };
-                    if !hv.contains(nv) {
+                    if !hv.contains_nested(nv) {
                         return false;
                     }
                 }
@@ -610,13 +666,12 @@ impl<'t, 'a> TapeValue<'t, 'a> {
             }
             (TapeNode::Array { .. }, TapeNode::Array { .. }) => {
                 for ne in needle.array_iter() {
-                    if !self.array_iter().any(|he| he.contains(ne)) {
+                    if !self.array_iter().any(|he| he.contains_nested(ne)) {
                         return false;
                     }
                 }
                 true
             }
-            (TapeNode::Array { .. }, _) => self.array_iter().any(|he| he.contains(needle)),
             _ => false,
         }
     }
@@ -782,4 +837,99 @@ pub fn normalize_json_tracked(input: &str, res: SharedResources) -> Result<Strin
     }
     let tape = JsonTape::parse_tracked(input, res)?;
     Ok(tape.to_canonical_string())
+}
+
+/// Exact arbitrary-precision decimal equality for RFC 8259 JSON number lexemes (`1 == 1.0 == 1e0`,
+/// `-0 == 0`, exact >2^53 integers) without heap allocation or lossy `f64` conversion.
+pub(crate) fn json_numbers_equal(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    struct DecView<'a> {
+        neg: bool,
+        int_part: &'a [u8],
+        frac_part: &'a [u8],
+        first_nz: usize,
+        last_nz: usize,
+        norm_exp: i128,
+        zero: bool,
+    }
+    impl<'a> DecView<'a> {
+        fn parse(s: &'a str) -> Option<Self> {
+            let (neg, rest) = match s.strip_prefix('-') {
+                Some(r) => (true, r),
+                None => (false, s),
+            };
+            let (mantissa, exp) = match rest.find(['e', 'E']) {
+                Some(idx) => {
+                    let e_str = &rest[idx + 1..];
+                    let e = e_str.parse::<i128>().ok()?;
+                    (&rest[..idx], e)
+                }
+                None => (rest, 0i128),
+            };
+            let mb = mantissa.as_bytes();
+            let (int_part, frac_part) = match mantissa.find('.') {
+                Some(dot) => (&mb[..dot], &mb[dot + 1..]),
+                None => (mb, &[][..]),
+            };
+            let mut first_nz: Option<usize> = None;
+            let mut last_nz: usize = 0;
+            for (pos, &ch) in int_part.iter().chain(frac_part.iter()).enumerate() {
+                if ch != b'0' {
+                    if first_nz.is_none() {
+                        first_nz = Some(pos);
+                    }
+                    last_nz = pos;
+                }
+            }
+            let Some(first) = first_nz else {
+                return Some(Self {
+                    neg: false,
+                    int_part: &[],
+                    frac_part: &[],
+                    first_nz: 0,
+                    last_nz: 0,
+                    norm_exp: 0,
+                    zero: true,
+                });
+            };
+            let norm_exp = exp
+                .checked_add(int_part.len() as i128)?
+                .checked_sub(first as i128)?
+                .checked_sub(1)?;
+            Some(Self {
+                neg,
+                int_part,
+                frac_part,
+                first_nz: first,
+                last_nz,
+                norm_exp,
+                zero: false,
+            })
+        }
+
+        fn digits(&self) -> impl Iterator<Item = u8> + 'a {
+            let int_len = self.int_part.len();
+            let int_start = self.first_nz.min(int_len);
+            let int_end = (self.last_nz + 1).min(int_len);
+            let frac_start = self.first_nz.saturating_sub(int_len);
+            let frac_end = (self.last_nz + 1).saturating_sub(int_len);
+            self.int_part[int_start..int_end]
+                .iter()
+                .chain(self.frac_part[frac_start..frac_end].iter())
+                .copied()
+        }
+    }
+
+    let (Some(va), Some(vb)) = (DecView::parse(a), DecView::parse(b)) else {
+        return false;
+    };
+    if va.zero && vb.zero {
+        return true;
+    }
+    if va.zero != vb.zero || va.neg != vb.neg || va.norm_exp != vb.norm_exp {
+        return false;
+    }
+    va.digits().eq(vb.digits())
 }

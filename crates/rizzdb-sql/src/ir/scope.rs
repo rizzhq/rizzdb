@@ -114,6 +114,7 @@ pub fn agg_output_type(func: AggFunc, input: Option<DataType>) -> DataType {
             .and_then(DataType::array_of)
             .unwrap_or(DataType::Array(rizzdb_core::ArrayElemType::Text)),
         AggFunc::StringAgg | AggFunc::StringAggDistinct => DataType::Text,
+        AggFunc::JsonbAgg | AggFunc::JsonbAggDistinct | AggFunc::JsonbObjectAgg => DataType::Json,
     }
 }
 

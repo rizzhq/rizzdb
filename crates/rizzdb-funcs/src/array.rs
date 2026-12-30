@@ -15,6 +15,51 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
     let res = (|| -> Result<Value> {
         let eval = |v: &Value| -> Result<Value> { Ok(v.clone()) };
         match name {
+            "ARRAY_CONTAINS" | "ARRAY_CONTAINED" => {
+                if args.len() != 2 {
+                    return Err(invalid(format!("{name} requires 2 arguments")));
+                }
+                if args[0] == Value::Null || args[1] == Value::Null {
+                    return Ok(Value::Null);
+                }
+                let (haystack, needle) = if name == "ARRAY_CONTAINS" {
+                    (&args[0], &args[1])
+                } else {
+                    (&args[1], &args[0])
+                };
+                let (Value::Array(h), Value::Array(n)) = (haystack, needle) else {
+                    return Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                        format!(
+                            "{name} requires array operands, found {:?} and {:?}",
+                            value_data_type(haystack),
+                            value_data_type(needle)
+                        ),
+                    ));
+                };
+                let hvals = h.decode_values();
+                let nvals = n.decode_values();
+                let mut ok = true;
+                for nv in &nvals {
+                    rc.check_cancel()?;
+                    if *nv == Value::Null {
+                        ok = false;
+                        break;
+                    }
+                    let mut found = false;
+                    for hv in &hvals {
+                        if *hv != Value::Null && safe_sql_cmp(hv, nv)? == Some(Ordering::Equal) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        ok = false;
+                        break;
+                    }
+                }
+                Ok(Value::Bool(ok))
+            }
             "ARRAY_UPPER" | "ARRAY_LOWER" | "ARRAY_LENGTH" => {
                 if args.len() != 2 {
                     return Err(invalid(format!("{name} requires 2 arguments")));

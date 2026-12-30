@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 mod array;
 mod core_str;
 mod helpers;
+mod json;
 mod math_pg;
 mod regex;
 #[cfg(test)]
@@ -43,10 +44,12 @@ pub(crate) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 118] = [
+pub const SCALAR_FUNCTIONS: [&str; 148] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
+    "ARRAY_CONTAINED",
+    "ARRAY_CONTAINS",
     "ARRAY_LENGTH",
     "ARRAY_LOWER",
     "ARRAY_NDIMS",
@@ -82,15 +85,40 @@ pub const SCALAR_FUNCTIONS: [&str; 118] = [
     "GREATEST",
     "IS_DISTINCT_FROM",
     "IS_NOT_DISTINCT_FROM",
+    "JSONB_ARRAY_LENGTH",
+    "JSONB_BUILD_ARRAY",
     "JSONB_BUILD_OBJECT",
+    "JSONB_CONCAT",
+    "JSONB_CONTAINED",
+    "JSONB_CONTAINS",
+    "JSONB_DELETE",
+    "JSONB_DELETE_ARRAY",
+    "JSONB_DELETE_IDX",
+    "JSONB_DELETE_PATH",
+    "JSONB_EXISTS",
+    "JSONB_EXISTS_ALL",
+    "JSONB_EXISTS_ANY",
+    "JSONB_EXTRACT_PATH",
+    "JSONB_EXTRACT_PATH_TEXT",
+    "JSONB_PATH_EXTRACT",
+    "JSONB_PATH_EXTRACT_TEXT",
+    "JSONB_SET",
+    "JSONB_STRIP_NULLS",
+    "JSONB_TYPEOF",
+    "JSON_ARRAY_LENGTH",
     "JSON_BOOL",
+    "JSON_BUILD_ARRAY",
     "JSON_BUILD_OBJECT",
     "JSON_EXTRACT",
+    "JSON_EXTRACT_PATH",
+    "JSON_EXTRACT_PATH_TEXT",
     "JSON_FIELD",
     "JSON_FIELD_TEXT",
     "JSON_FLOAT",
     "JSON_INT",
+    "JSON_STRIP_NULLS",
     "JSON_TEXT",
+    "JSON_TYPEOF",
     "JUSTIFY_DAYS",
     "JUSTIFY_HOURS",
     "JUSTIFY_INTERVAL",
@@ -151,6 +179,7 @@ pub const SCALAR_FUNCTIONS: [&str; 118] = [
     "REVERSE",
     "RIGHT",
     "ROUND",
+    "ROW_TO_JSON",
     "RTRIM",
     "SESSION_USER",
     "SQRT",
@@ -158,6 +187,8 @@ pub const SCALAR_FUNCTIONS: [&str; 118] = [
     "STRPOS",
     "SUBSTR",
     "SUBSTRING",
+    "TO_JSON",
+    "TO_JSONB",
     "TO_REGTYPE",
     "TRIM",
     "UPPER",
@@ -252,6 +283,9 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
     if let Some(res) = core_str::try_eval(name, args, rc) {
         return res;
     }
+    if let Some(res) = json::try_eval(name, args, rc) {
+        return res;
+    }
     if let Some(res) = math_pg::try_eval(name, args, rc) {
         return res;
     }
@@ -259,9 +293,14 @@ pub fn eval_scalar(name: &str, args: &[Value], rc: &dyn Resources) -> Result<Val
         return res;
     }
     match name {
-        "STRING_AGG" | "STRING_AGG_DISTINCT" => Err(invalid(
-            "aggregate function STRING_AGG is not allowed in this clause",
-        )),
+        "STRING_AGG"
+        | "STRING_AGG_DISTINCT"
+        | "JSONB_AGG"
+        | "JSON_AGG"
+        | "JSONB_OBJECT_AGG"
+        | "JSON_OBJECT_AGG" => Err(invalid(format!(
+            "aggregate function {name} is not allowed in this clause"
+        ))),
         _ => Err(Error::query_error(
             rizzdb_core::QueryErrorKind::UndefinedFunction,
             format!("unknown scalar function {name:?}"),

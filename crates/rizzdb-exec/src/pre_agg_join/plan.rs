@@ -446,12 +446,15 @@ pub(super) fn try_plan_star(
 /// wide-decimal `AVG` when Stage-2 re-aggregation decomposes `AVG` into Stage-1 `SUM` + `COUNT`.
 fn agg_is_stage1_safe(agg: &PlanAgg, all_pks_covered: bool) -> bool {
     match agg {
-        PlanAgg::StringAgg { .. } => false,
+        PlanAgg::StringAgg { .. } | PlanAgg::JsonbObjectAgg { .. } => false,
         PlanAgg::Std(
             AggFunc::StringAgg
             | AggFunc::StringAggDistinct
             | AggFunc::ArrayAgg
-            | AggFunc::ArrayAggDistinct,
+            | AggFunc::ArrayAggDistinct
+            | AggFunc::JsonbAgg
+            | AggFunc::JsonbAggDistinct
+            | AggFunc::JsonbObjectAgg,
             ..,
         ) => false,
         PlanAgg::Std(AggFunc::Sum | AggFunc::SumDistinct, Some(arg), _, _)
@@ -701,6 +704,17 @@ fn agg_refs_only_fact(agg: &PlanAgg, in_fact: &dyn Fn(usize) -> bool) -> bool {
                 && filter.as_ref().is_none_or(check)
                 && order_by.iter().all(|o| check(&o.expr))
         }
+        PlanAgg::JsonbObjectAgg {
+            key,
+            val,
+            filter,
+            order_by,
+        } => {
+            check(key)
+                && check(val)
+                && filter.as_ref().is_none_or(check)
+                && order_by.iter().all(|o| check(&o.expr))
+        }
     }
 }
 
@@ -741,6 +755,23 @@ fn remap_agg(agg: &PlanAgg, fact_base: usize) -> PlanAgg {
             expr: shift_slots(expr.clone(), fact_base),
             delim: shift_slots(delim.clone(), fact_base),
             distinct: *distinct,
+            filter: filter.clone().map(|e| shift_slots(e, fact_base)),
+            order_by: order_by
+                .iter()
+                .map(|o| rizzdb_sql::BoundWindowOrder {
+                    expr: shift_slots(o.expr.clone(), fact_base),
+                    order: o.order,
+                })
+                .collect(),
+        },
+        PlanAgg::JsonbObjectAgg {
+            key,
+            val,
+            filter,
+            order_by,
+        } => PlanAgg::JsonbObjectAgg {
+            key: shift_slots(key.clone(), fact_base),
+            val: shift_slots(val.clone(), fact_base),
             filter: filter.clone().map(|e| shift_slots(e, fact_base)),
             order_by: order_by
                 .iter()

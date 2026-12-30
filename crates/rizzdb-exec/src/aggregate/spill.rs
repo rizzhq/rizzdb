@@ -357,7 +357,10 @@ impl<'a> SortedAggIter<'a> {
             let Some(arg_col) = ap.arg else {
                 continue;
             };
-            let keep_null = matches!(plan_agg, PlanAgg::Std(AggFunc::ArrayAggDistinct, ..));
+            let keep_null = matches!(
+                plan_agg,
+                PlanAgg::Std(AggFunc::ArrayAggDistinct | AggFunc::JsonbAggDistinct, ..)
+            );
             let mut dsort = key_sort.clone();
             dsort.push((agg.groups, Order::Asc));
             let mut dsorter = crate::spill::RunSorter::new(dsort, rc, storage);

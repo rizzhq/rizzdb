@@ -16,16 +16,16 @@ For wire protocol compatibility and differences from PostgreSQL, see
 | Exact decimal | `DECIMAL(p, s)` / `NUMERIC(p, s)` | Exact 128-bit up to 38 digits (`1 ≤ p ≤ 38`, `0 ≤ s ≤ p`) |
 | Boolean | `BOOL` / `BOOLEAN` | Accepts `'t'`/`'f'`, `'yes'`/`'no'`, `'on'`/`'off'`, `'1'`/`'0'` |
 | Text & binary | `TEXT`, `VARCHAR(n)`, `CHAR(n)`, `BYTEA` | UTF-8 text; values up to 1 GiB |
-| Date & time | `DATE`, `TIMESTAMP`, `TIMESTAMPTZ` | Microsecond timestamps; `TIMESTAMPTZ` is UTC-only |
+| Date & time | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` | Microsecond precision; `TIMESTAMPTZ` respects session `TimeZone` (IANA names, fixed offsets, `AT TIME ZONE`) |
 | Identifiers | `UUID` | Native 16-byte RFC 4122; `gen_random_uuid()` |
-| Semi-structured | `JSON`, `JSONB` | Canonical normalized storage; supports `=`, `->`, `->>` |
-| Arrays | `T[]` (native 1D and multi-dimensional arrays over scalar types) | `ARRAY[...]`, `ARRAY(SELECT ...)`, `ANY`/`ALL`, `unnest` |
+| Semi-structured | `JSON`, `JSONB` | Canonical normalized storage; supports `=`, `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-` |
+| Arrays | `T[]` (native 1D and multi-dimensional arrays over scalar types) | `ARRAY[...]`, `ARRAY(SELECT ...)`, `ANY`/`ALL`, `@>`, `<@`, `unnest` |
 
 ## Expressions & Built-in Functions
 
-- **Literals & casts:** `::type`, `CAST(expr AS type)`, typed literals (`DATE '...'`, `UUID '...'`,
-  etc.), dollar-quoted strings (`$$...$$`, `$tag$...$tag$`), `E'...'` escapes, radix integer
-  literals (`0x`, `0o`, `0b`), and `_` digit separators.
+- **Literals & casts:** `::type`, `CAST(expr AS type)`, typed literals (`DATE '...'`, `TIME '...'`,
+  `INTERVAL '...'`, `UUID '...'`, etc.), dollar-quoted strings (`$$...$$`, `$tag$...$tag$`),
+  `E'...'` escapes, radix integer literals (`0x`, `0o`, `0b`), and `_` digit separators.
 - **Comparison & logic:** `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `BETWEEN`,
   `IN`, `LIKE` / `ILIKE` (with `ESCAPE`), POSIX regex (`~`, `!~`, `~*`, `!~*`), `CASE`,
   `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`.
@@ -33,13 +33,20 @@ For wire protocol compatibility and differences from PostgreSQL, see
   `STRPOS`, `LEFT`, `RIGHT`, `REVERSE`, `REPLACE`, `REPEAT`, `CONCAT`, `CONCAT_WS`, `LOWER`,
   `UPPER`.
 - **Math:** `+`, `-`, `*`, `/`, `%`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `SQRT`, `POWER`, `EXP`, `LN`.
-- **Date & time:** `NOW()`, `CURRENT_DATE`, `EXTRACT(...)`, `DATE_TRUNC(...)`.
-- **JSON:** `->`, `->>` (including negative array indexes), `json_extract`, `json_build_object` /
-  `jsonb_build_object`, and dot-path expressions (`col.key`).
+- **Date & time:** `NOW()`, `CURRENT_DATE`, `EXTRACT(...)`, `DATE_TRUNC(...)`, `AT TIME ZONE`,
+  `SET TIME ZONE` / `SHOW TIME ZONE`.
+- **JSON / JSONB:** `->`, `->>`, `#>`, `#>>` (including negative array indexes), `@>`, `<@`,
+  `?`, `?|`, `?&`, `||`, `-`, `#-`, `json_extract`, `jsonb_extract_path` / `jsonb_extract_path_text`,
+  `jsonb_typeof`, `jsonb_array_length`, `jsonb_set`, `jsonb_strip_nulls`, `jsonb_build_object` /
+  `jsonb_build_array`, `to_jsonb` / `to_json` / `row_to_json`, `jsonb_agg` / `jsonb_object_agg`
+  (with `ORDER BY` and `FILTER`), `jsonb_array_elements` / `jsonb_array_elements_text`,
+  `jsonb_object_keys`, `jsonb_each` / `jsonb_each_text` (and `json_*` aliases), plus dot-path
+  expressions (`col.key`).
 - **Arrays & set-returning functions:** `array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)`,
-  `array_length`, `array_ndims`, `array_lower`, `array_upper`, `cardinality`, `array_position`,
-  `array_append`/`array_prepend`/`array_cat`, `array_to_string`, `string_to_array`, standalone
-  `unnest(...)`, `generate_subscripts(...)`, and `generate_series(...)`.
+  `@>`, `<@`, `array_length`, `array_ndims`, `array_lower`, `array_upper`, `cardinality`,
+  `array_position`, `array_append`/`array_prepend`/`array_cat`, `array_to_string`,
+  `string_to_array`, standalone `unnest(...)`, `generate_subscripts(...)`, and
+  `generate_series(...)` (including `WITH ORDINALITY`).
 - **Introspection:** `pg_typeof`, `current_schema`, `current_schemas`, `to_regclass`, `to_regtype`,
   `pg_table_is_visible`, `pg_get_serial_sequence`, plus `pg_catalog` and `information_schema`.
 

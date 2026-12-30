@@ -244,6 +244,17 @@ pub enum PlanAgg {
         /// Optional intra-aggregate `ORDER BY` items.
         order_by: Vec<crate::ir::BoundWindowOrder>,
     },
+    /// `JSONB_OBJECT_AGG(key, val [ORDER BY ...]) [FILTER (WHERE ...)]` / `JSON_OBJECT_AGG(...)`.
+    JsonbObjectAgg {
+        /// Object key expression (non-NULL; converted to text).
+        key: TypedExpr,
+        /// Object value expression (any SQL type; encoded via `to_jsonb`).
+        val: TypedExpr,
+        /// Optional `FILTER (WHERE ...)` boolean predicate.
+        filter: Option<TypedExpr>,
+        /// Optional intra-aggregate `ORDER BY` items.
+        order_by: Vec<crate::ir::BoundWindowOrder>,
+    },
 }
 
 impl PlanAgg {
@@ -256,6 +267,7 @@ impl PlanAgg {
                 arg.as_ref().and_then(TypedExpr::describe_data_type),
             ),
             Self::StringAgg { .. } => DataType::Text,
+            Self::JsonbObjectAgg { .. } => DataType::Json,
         }
     }
 }
@@ -390,6 +402,16 @@ impl PlanBuilder<'_> {
                         expr: expr.clone(),
                         delim: delim.clone(),
                         distinct: matches!(func, AggFunc::StringAggDistinct),
+                        filter: filter.as_deref().cloned(),
+                        order_by: order_by.as_deref().cloned().unwrap_or_default(),
+                    }
+                } else if *func == AggFunc::JsonbObjectAgg {
+                    let (Some(key), Some(val)) = (arg.as_deref(), delim.as_deref()) else {
+                        return Err(invalid("JSONB_OBJECT_AGG takes 2 arguments"));
+                    };
+                    PlanAgg::JsonbObjectAgg {
+                        key: key.clone(),
+                        val: val.clone(),
                         filter: filter.as_deref().cloned(),
                         order_by: order_by.as_deref().cloned().unwrap_or_default(),
                     }

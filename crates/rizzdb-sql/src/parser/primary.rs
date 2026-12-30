@@ -204,7 +204,7 @@ impl<'a> Parser<'a> {
             };
             let (arg, delim, mut h) = if func == AggFunc::Count && self.consume_if(&Token::Star) {
                 (None, None, 1)
-            } else if matches!(base_func, AggFunc::StringAgg) {
+            } else if matches!(base_func, AggFunc::StringAgg | AggFunc::JsonbObjectAgg) {
                 let val_expr = self.parse_expr()?;
                 let mut mh = self.last_height;
                 self.expect(&Token::Comma)?;

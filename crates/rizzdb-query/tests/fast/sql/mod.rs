@@ -17,6 +17,7 @@ mod fts;
 mod joined_dml;
 mod joins;
 mod json_facets;
+mod jsonb_agg_spill;
 mod keyless;
 mod ordered_index;
 mod pk_pushdown;

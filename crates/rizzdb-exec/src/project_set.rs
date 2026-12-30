@@ -104,6 +104,7 @@ fn extract_srfs(
         let out_type = ty.as_data_type().unwrap_or(match name.as_str() {
             "GENERATE_SUBSCRIPTS" => DataType::Int32,
             "GENERATE_SERIES" => DataType::Int64,
+            "JSONB_ARRAY_ELEMENTS" | "JSON_ARRAY_ELEMENTS" => DataType::Json,
             _ => DataType::Text,
         });
         let call = SrfCall {
@@ -378,6 +379,55 @@ fn eval_srf_call(
                 _ => return Ok(Vec::new()),
             };
             Ok(items)
+        }
+        "JSONB_ARRAY_ELEMENTS"
+        | "JSON_ARRAY_ELEMENTS"
+        | "JSONB_ARRAY_ELEMENTS_TEXT"
+        | "JSON_ARRAY_ELEMENTS_TEXT"
+        | "JSONB_OBJECT_KEYS"
+        | "JSON_OBJECT_KEYS" => {
+            if vals.len() != 1 {
+                return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
+                    message: format!("{} requires 1 argument", call.name),
+                });
+            }
+            let Value::Json(j) = &vals[0] else {
+                return match &vals[0] {
+                    Value::Null => Ok(Vec::new()),
+                    other => Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                        format!(
+                            "{} expects jsonb argument, found {:?}",
+                            call.name,
+                            DataType::of_literal(other)
+                        ),
+                    )),
+                };
+            };
+            let metered = env.rc.metered();
+            if metered {
+                held.grow(j.as_str().len().saturating_mul(2))?;
+            }
+            let out: Vec<Value> = match call.name.as_str() {
+                "JSONB_ARRAY_ELEMENTS" | "JSON_ARRAY_ELEMENTS" => {
+                    rizzdb_core::json::json_array_elements(j.as_str(), false)?
+                }
+                "JSONB_ARRAY_ELEMENTS_TEXT" | "JSON_ARRAY_ELEMENTS_TEXT" => {
+                    rizzdb_core::json::json_array_elements(j.as_str(), true)?
+                }
+                _ => rizzdb_core::json::json_object_keys(j.as_str())?
+                    .into_iter()
+                    .map(|k| Value::text(&k))
+                    .collect(),
+            };
+            if metered {
+                let actual: usize = out.iter().map(|v| value_bytes(v) + 16).sum();
+                if actual > j.as_str().len().saturating_mul(2) {
+                    held.grow(actual - j.as_str().len().saturating_mul(2))?;
+                }
+            }
+            Ok(out)
         }
         "GENERATE_SUBSCRIPTS" => {
             if !(2..=3).contains(&vals.len()) {

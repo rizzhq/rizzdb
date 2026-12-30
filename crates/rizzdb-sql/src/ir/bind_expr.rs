@@ -312,6 +312,69 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         arg0_str_span: Option<(u32, u32)>,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
+        // Desugar whole-row `row_to_json(t)` / `to_jsonb(t)` / `to_json(t)` when `t` names a
+        // relation qualifier in scope into `JSONB_BUILD_OBJECT('c1', t.c1, 'c2', t.c2, ...)`.
+        if matches!(name, "ROW_TO_JSON" | "TO_JSONB" | "TO_JSON")
+            && (args.len() == 1 || (name == "ROW_TO_JSON" && args.len() == 2))
+            && let SqlExpr::Column(col) = &args[0]
+            && col.table.is_none()
+        {
+            let prefer_table =
+                name == "ROW_TO_JSON" || self.resolve_col(col).ok().flatten().is_none();
+            if prefer_table {
+                type RowJsonEntries = Vec<(String, TypedExpr, Vec<ColumnBinding>)>;
+                let mut found_entries: Option<(u16, RowJsonEntries)> = None;
+                for (rev_idx, scope) in self.scope_stack.iter().rev().enumerate() {
+                    let depth = u16::try_from(rev_idx).unwrap_or(u16::MAX);
+                    let cols: Vec<_> = scope
+                        .qualified_star(&col.column)
+                        .map(|e| {
+                            let expr = e.to_expr(depth);
+                            let mut outer = Vec::new();
+                            if depth > 0 {
+                                let mut b = e.binding;
+                                b.depth = depth;
+                                outer.push(b);
+                                for cb in &e.coalesce_with {
+                                    let mut b2 = *cb;
+                                    b2.depth = depth;
+                                    outer.push(b2);
+                                }
+                            }
+                            (e.name.clone(), expr, outer)
+                        })
+                        .collect();
+                    if !cols.is_empty() {
+                        found_entries = Some((depth, cols));
+                        break;
+                    }
+                }
+                if let Some((_depth, cols)) = found_entries {
+                    let mut build_args = Vec::with_capacity(cols.len() * 2);
+                    for (cname, cexpr, outer) in cols {
+                        if !outer.is_empty()
+                            && let Some(outer_refs) = self.outer_ref_stack.last_mut()
+                        {
+                            for b in outer {
+                                if !outer_refs.contains(&b) {
+                                    outer_refs.push(b);
+                                }
+                            }
+                        }
+                        build_args.push(TypedExpr::Literal(
+                            Value::text(&cname),
+                            ExprType::Known(DataType::Text),
+                        ));
+                        build_args.push(cexpr);
+                    }
+                    return Ok(TypedExpr::Func {
+                        name: "JSONB_BUILD_OBJECT".to_owned(),
+                        args: build_args,
+                        ty: ExprType::Known(DataType::Json),
+                    });
+                }
+            }
+        }
         let mut bound_args: Vec<TypedExpr> = args
             .iter()
             .map(|a| self.bind_expr_inner(a, params))
@@ -452,6 +515,11 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let rhs = bound_args.pop().expect("len == 2");
             let lhs = bound_args.pop().expect("len == 2");
             return finish_concat_op(lhs, rhs, params);
+        }
+        if matches!(name, "OP_CONTAINS" | "OP_CONTAINED") && bound_args.len() == 2 {
+            let rhs = bound_args.pop().expect("len == 2");
+            let lhs = bound_args.pop().expect("len == 2");
+            return finish_contains_op(name == "OP_CONTAINS", lhs, rhs, params);
         }
         if name == "ARRAY_APPEND" && bound_args.len() == 2 {
             if let Some(e) = bound_args[0].data_type().and_then(DataType::array_elem) {
@@ -607,11 +675,18 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
         let mut bound_arg = arg.map(|a| self.bind_expr_inner(a, params)).transpose()?;
+        if func == AggFunc::JsonbObjectAgg
+            && let Some(a) = bound_arg.as_mut()
+        {
+            param_as(a, DataType::Text, params);
+        }
         self.validate_agg_operand(func, bound_arg.as_mut(), params)?;
         let bound_delim = delim
             .map(|d| {
                 let mut bd = self.bind_expr_inner(d, params)?;
-                param_as(&mut bd, DataType::Text, params);
+                if matches!(func, AggFunc::StringAgg | AggFunc::StringAggDistinct) {
+                    param_as(&mut bd, DataType::Text, params);
+                }
                 Ok::<_, Error>(bd)
             })
             .transpose()?;
@@ -1141,6 +1216,42 @@ fn finish_concat_op(
     let mut bound_args = vec![lhs, rhs];
     let ldt = bound_args[0].data_type();
     let rdt = bound_args[1].data_type();
+    if ldt == Some(DataType::Json) || rdt == Some(DataType::Json) {
+        if is_untyped_text_literal(&bound_args[0]) {
+            coerce_untyped_literal_to(&mut bound_args[0], DataType::Json)?;
+        } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
+            param_as(&mut bound_args[0], DataType::Json, params);
+        }
+        if is_untyped_text_literal(&bound_args[1]) {
+            coerce_untyped_literal_to(&mut bound_args[1], DataType::Json)?;
+        } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
+            param_as(&mut bound_args[1], DataType::Json, params);
+        }
+        for arg in &bound_args {
+            if !matches!(arg, TypedExpr::Literal(Value::Null, _))
+                && let Some(dt) = arg.data_type()
+                && dt != DataType::Json
+            {
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedFunction,
+                    format!(
+                        "operator does not exist: {} || {}",
+                        bound_args[0]
+                            .data_type()
+                            .map_or("unknown", DataType::pg_type_name),
+                        bound_args[1]
+                            .data_type()
+                            .map_or("unknown", DataType::pg_type_name),
+                    ),
+                ));
+            }
+        }
+        return Ok(TypedExpr::Func {
+            name: "JSONB_CONCAT".to_owned(),
+            args: bound_args,
+            ty: ExprType::Known(DataType::Json),
+        });
+    }
     let l_arr = ldt.and_then(DataType::array_elem);
     let r_arr = rdt.and_then(DataType::array_elem);
     let effective = if l_arr.is_some() || r_arr.is_some() {
@@ -1213,4 +1324,109 @@ fn finish_concat_op(
         args: bound_args,
         ty,
     })
+}
+
+fn finish_contains_op(
+    is_contains: bool,
+    lhs: TypedExpr,
+    rhs: TypedExpr,
+    params: &mut [Option<DataType>],
+) -> Result<TypedExpr> {
+    let mut bound_args = vec![lhs, rhs];
+    let ldt = bound_args[0].data_type();
+    let rdt = bound_args[1].data_type();
+    let op_str = if is_contains { "@>" } else { "<@" };
+    if ldt == Some(DataType::Json) || rdt == Some(DataType::Json) {
+        if is_untyped_text_literal(&bound_args[0]) {
+            coerce_untyped_literal_to(&mut bound_args[0], DataType::Json)?;
+        } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
+            param_as(&mut bound_args[0], DataType::Json, params);
+        }
+        if is_untyped_text_literal(&bound_args[1]) {
+            coerce_untyped_literal_to(&mut bound_args[1], DataType::Json)?;
+        } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
+            param_as(&mut bound_args[1], DataType::Json, params);
+        }
+        for arg in &bound_args {
+            if !matches!(arg, TypedExpr::Literal(Value::Null, _))
+                && let Some(dt) = arg.data_type()
+                && dt != DataType::Json
+            {
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedFunction,
+                    format!(
+                        "operator does not exist: {} {op_str} {}",
+                        bound_args[0]
+                            .data_type()
+                            .map_or("unknown", DataType::pg_type_name),
+                        bound_args[1]
+                            .data_type()
+                            .map_or("unknown", DataType::pg_type_name),
+                    ),
+                ));
+            }
+        }
+        let name = if is_contains {
+            "JSONB_CONTAINS"
+        } else {
+            "JSONB_CONTAINED"
+        };
+        return Ok(TypedExpr::Func {
+            name: name.to_owned(),
+            args: bound_args,
+            ty: ExprType::Known(DataType::Bool),
+        });
+    }
+    let arr_dt = match (ldt, rdt) {
+        (Some(d @ DataType::Array(_)), _) | (_, Some(d @ DataType::Array(_))) => Some(d),
+        _ => None,
+    };
+    if let Some(arr_dt) = arr_dt {
+        if is_untyped_text_literal(&bound_args[0]) {
+            coerce_untyped_literal_to(&mut bound_args[0], arr_dt)?;
+        } else if matches!(bound_args[0], TypedExpr::Param { .. }) {
+            param_as(&mut bound_args[0], arr_dt, params);
+        }
+        if is_untyped_text_literal(&bound_args[1]) {
+            coerce_untyped_literal_to(&mut bound_args[1], arr_dt)?;
+        } else if matches!(bound_args[1], TypedExpr::Param { .. }) {
+            param_as(&mut bound_args[1], arr_dt, params);
+        }
+        let l_elem = bound_args[0].data_type().and_then(DataType::array_elem);
+        let r_elem = bound_args[1].data_type().and_then(DataType::array_elem);
+        if let (Some(e1), Some(e2)) = (l_elem, r_elem)
+            && e1.common_type(e2).is_none()
+        {
+            return Err(Error::query_error(
+                rizzdb_core::QueryErrorKind::UndefinedFunction,
+                format!(
+                    "operator does not exist: {} {op_str} {}",
+                    bound_args[0]
+                        .data_type()
+                        .map_or("unknown", DataType::pg_type_name),
+                    bound_args[1]
+                        .data_type()
+                        .map_or("unknown", DataType::pg_type_name),
+                ),
+            ));
+        }
+        let name = if is_contains {
+            "ARRAY_CONTAINS"
+        } else {
+            "ARRAY_CONTAINED"
+        };
+        return Ok(TypedExpr::Func {
+            name: name.to_owned(),
+            args: bound_args,
+            ty: ExprType::Known(DataType::Bool),
+        });
+    }
+    Err(Error::query_error(
+        rizzdb_core::QueryErrorKind::UndefinedFunction,
+        format!(
+            "operator does not exist: {} {op_str} {}",
+            ldt.map_or("unknown", DataType::pg_type_name),
+            rdt.map_or("unknown", DataType::pg_type_name),
+        ),
+    ))
 }

@@ -80,11 +80,21 @@ pub(super) fn check_count_expr(e: &TypedExpr) -> Result<()> {
     res
 }
 
-/// Whether `name` (uppercase) is a target-list set-returning function (`UNNEST`,
-/// `GENERATE_SUBSCRIPTS`, `GENERATE_SERIES`).
+/// Whether `name` (uppercase) is a target-list set-returning function.
 #[must_use]
 pub fn is_srf_func(name: &str) -> bool {
-    matches!(name, "UNNEST" | "GENERATE_SUBSCRIPTS" | "GENERATE_SERIES")
+    matches!(
+        name,
+        "UNNEST"
+            | "GENERATE_SUBSCRIPTS"
+            | "GENERATE_SERIES"
+            | "JSONB_ARRAY_ELEMENTS"
+            | "JSON_ARRAY_ELEMENTS"
+            | "JSONB_ARRAY_ELEMENTS_TEXT"
+            | "JSON_ARRAY_ELEMENTS_TEXT"
+            | "JSONB_OBJECT_KEYS"
+            | "JSON_OBJECT_KEYS"
+    )
 }
 
 /// Whether `e` contains any target-list set-returning function outside nested subqueries.
@@ -125,6 +135,23 @@ pub(super) fn table_func_columns(
         }
         "GENERATE_SUBSCRIPTS" => vec![("generate_subscripts".to_owned(), DataType::Int32)],
         "PG_PARTITION_ANCESTORS" => vec![("relid".to_owned(), DataType::Int64)],
+        "JSONB_ARRAY_ELEMENTS" | "JSON_ARRAY_ELEMENTS" => {
+            vec![("value".to_owned(), DataType::Json)]
+        }
+        "JSONB_ARRAY_ELEMENTS_TEXT" | "JSON_ARRAY_ELEMENTS_TEXT" => {
+            vec![("value".to_owned(), DataType::Text)]
+        }
+        "JSONB_OBJECT_KEYS" | "JSON_OBJECT_KEYS" => {
+            vec![(name.to_ascii_lowercase(), DataType::Text)]
+        }
+        "JSONB_EACH" | "JSON_EACH" => vec![
+            ("key".to_owned(), DataType::Text),
+            ("value".to_owned(), DataType::Json),
+        ],
+        "JSONB_EACH_TEXT" | "JSON_EACH_TEXT" => vec![
+            ("key".to_owned(), DataType::Text),
+            ("value".to_owned(), DataType::Text),
+        ],
         _ => vec![(name.to_ascii_lowercase(), DataType::Text)],
     };
     if with_ordinality {
@@ -220,12 +247,75 @@ pub(super) fn infer_func_params(
             }
         }
         "JSON_EXTRACT" | "JSON_TEXT" | "JSON_FIELD" | "JSON_FIELD_TEXT" | "JSON_INT"
-        | "JSON_FLOAT" | "JSON_BOOL" => {
+        | "JSON_FLOAT" | "JSON_BOOL" | "JSONB_EXISTS" => {
             if let Some(a) = args.get_mut(0) {
                 param_as(a, DataType::Json, params);
             }
             if let Some(a) = args.get_mut(1) {
                 param_as(a, DataType::Text, params);
+            }
+        }
+        "JSONB_PATH_EXTRACT"
+        | "JSONB_PATH_EXTRACT_TEXT"
+        | "JSONB_DELETE_PATH"
+        | "JSONB_EXISTS_ANY"
+        | "JSONB_EXISTS_ALL" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Json, params);
+            }
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Array(rizzdb_core::ArrayElemType::Text), params);
+            }
+        }
+        "JSONB_EXTRACT_PATH"
+        | "JSON_EXTRACT_PATH"
+        | "JSONB_EXTRACT_PATH_TEXT"
+        | "JSON_EXTRACT_PATH_TEXT" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Json, params);
+            }
+            for a in args.iter_mut().skip(1) {
+                param_as(a, DataType::Text, params);
+            }
+        }
+        "JSONB_SET" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Json, params);
+            }
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Array(rizzdb_core::ArrayElemType::Text), params);
+            }
+            if let Some(a) = args.get_mut(2) {
+                param_as(a, DataType::Json, params);
+            }
+            if let Some(a) = args.get_mut(3) {
+                param_as(a, DataType::Bool, params);
+            }
+        }
+        "JSONB_STRIP_NULLS" | "JSON_STRIP_NULLS" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Json, params);
+            }
+            if let Some(a) = args.get_mut(1) {
+                param_as(a, DataType::Bool, params);
+            }
+        }
+        "JSONB_TYPEOF"
+        | "JSON_TYPEOF"
+        | "JSONB_ARRAY_LENGTH"
+        | "JSON_ARRAY_LENGTH"
+        | "JSONB_ARRAY_ELEMENTS"
+        | "JSON_ARRAY_ELEMENTS"
+        | "JSONB_ARRAY_ELEMENTS_TEXT"
+        | "JSON_ARRAY_ELEMENTS_TEXT"
+        | "JSONB_OBJECT_KEYS"
+        | "JSON_OBJECT_KEYS"
+        | "JSONB_EACH"
+        | "JSON_EACH"
+        | "JSONB_EACH_TEXT"
+        | "JSON_EACH_TEXT" => {
+            if let Some(a) = args.get_mut(0) {
+                param_as(a, DataType::Json, params);
             }
         }
         "FTS_MATCH_COLS" => {
@@ -432,6 +522,27 @@ pub(super) fn finish_binop(
     mut rhs: TypedExpr,
     params: &mut [Option<DataType>],
 ) -> Result<TypedExpr> {
+    if op == SqlArithOp::Sub && lhs.data_type() == Some(DataType::Json) {
+        if matches!(rhs, TypedExpr::Param { .. }) {
+            param_as(&mut rhs, DataType::Text, params);
+        }
+        let fn_name = match rhs.data_type() {
+            Some(DataType::Array(rizzdb_core::ArrayElemType::Text)) => "JSONB_DELETE_ARRAY",
+            Some(DataType::Int16 | DataType::Int32 | DataType::Int64) => "JSONB_DELETE_IDX",
+            Some(DataType::Text) | None => "JSONB_DELETE",
+            Some(other) => {
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::UndefinedFunction,
+                    format!("operator does not exist: jsonb - {}", other.pg_type_name()),
+                ));
+            }
+        };
+        return Ok(TypedExpr::Func {
+            name: fn_name.to_owned(),
+            args: vec![lhs, rhs],
+            ty: ExprType::Known(DataType::Json),
+        });
+    }
     propagate_binary_param_types(&mut lhs, &mut rhs, params);
     let lty = lhs.expr_type();
     let rty = rhs.expr_type();
@@ -609,6 +720,61 @@ pub(super) fn coerce_untyped_func_cmp_literals(name: &str, args: &mut [TypedExpr
         }
         "PG_CMP_ANY_LIST" | "PG_CMP_ALL_LIST" if args.len() >= 3 => {
             coerce_untyped_cmp_list(&mut args[1..])?;
+        }
+        "JSONB_PATH_EXTRACT"
+        | "JSONB_PATH_EXTRACT_TEXT"
+        | "JSONB_DELETE_PATH"
+        | "JSONB_EXISTS_ANY"
+        | "JSONB_EXISTS_ALL"
+            if args.len() == 2 =>
+        {
+            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
+            coerce_untyped_literal_to(
+                &mut args[1],
+                DataType::Array(rizzdb_core::ArrayElemType::Text),
+            )?;
+        }
+        "JSONB_EXISTS" if args.len() == 2 => {
+            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
+        }
+        "JSONB_SET" if (3..=4).contains(&args.len()) => {
+            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
+            coerce_untyped_literal_to(
+                &mut args[1],
+                DataType::Array(rizzdb_core::ArrayElemType::Text),
+            )?;
+            coerce_untyped_literal_to(&mut args[2], DataType::Json)?;
+            if let Some(a3) = args.get_mut(3) {
+                coerce_untyped_literal_to(a3, DataType::Bool)?;
+            }
+        }
+        "JSONB_STRIP_NULLS" | "JSON_STRIP_NULLS" if (1..=2).contains(&args.len()) => {
+            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
+            if let Some(a1) = args.get_mut(1) {
+                coerce_untyped_literal_to(a1, DataType::Bool)?;
+            }
+        }
+        "JSONB_TYPEOF"
+        | "JSON_TYPEOF"
+        | "JSONB_ARRAY_LENGTH"
+        | "JSON_ARRAY_LENGTH"
+        | "JSONB_EXTRACT_PATH"
+        | "JSON_EXTRACT_PATH"
+        | "JSONB_EXTRACT_PATH_TEXT"
+        | "JSON_EXTRACT_PATH_TEXT"
+        | "JSONB_ARRAY_ELEMENTS"
+        | "JSON_ARRAY_ELEMENTS"
+        | "JSONB_ARRAY_ELEMENTS_TEXT"
+        | "JSON_ARRAY_ELEMENTS_TEXT"
+        | "JSONB_OBJECT_KEYS"
+        | "JSON_OBJECT_KEYS"
+        | "JSONB_EACH"
+        | "JSON_EACH"
+        | "JSONB_EACH_TEXT"
+        | "JSON_EACH_TEXT"
+            if !args.is_empty() =>
+        {
+            coerce_untyped_literal_to(&mut args[0], DataType::Json)?;
         }
         _ => {}
     }

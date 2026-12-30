@@ -7,7 +7,6 @@ use rizzdb_core::{DataType, Error, Result, Value};
 use super::array::{build_pg_array_values, infer_array_elem_type};
 use super::helpers::{
     LikeToken, eval_math_f64, eval_pg_array_cmp, like_match_escape, parse_pg_array_metered,
-    push_json_quoted_checked, push_scalar_str_checked,
 };
 use super::{MAX_SCALAR_STRING_BYTES, invalid, reserve_scalar_bytes, value_data_type};
 
@@ -836,61 +835,6 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 }
                 let _ = eval(&args[0])?;
                 Ok(Value::Bool(true))
-            }
-            "JSON_BUILD_OBJECT" | "JSONB_BUILD_OBJECT" => {
-                let (pairs, rem) = args.as_chunks::<2>();
-                if !rem.is_empty() {
-                    return Err(invalid(
-                        "JSON_BUILD_OBJECT requires an even number of arguments",
-                    ));
-                }
-                let mut guard = Reservation::new(rc);
-                let mut out = String::from("{");
-                for pair in pairs {
-                    if out.len() > 1 {
-                        out.push(',');
-                    }
-                    let k = eval(&pair[0])?;
-                    let v = eval(&pair[1])?;
-                    let k_owned;
-                    let k_str: &str = match &k {
-                        Value::Text(s) => s.as_ref(),
-                        Value::Null => {
-                            return Err(invalid("JSON_BUILD_OBJECT key must not be NULL"));
-                        }
-                        other => {
-                            k_owned = other.format_text().unwrap_or_default();
-                            &k_owned
-                        }
-                    };
-                    push_json_quoted_checked(rc, &mut out, k_str, &mut guard)?;
-                    out.push(':');
-                    match v {
-                        Value::Null => push_scalar_str_checked(&mut out, "null", &mut guard)?,
-                        Value::Bool(b) => push_scalar_str_checked(
-                            &mut out,
-                            if b { "true" } else { "false" },
-                            &mut guard,
-                        )?,
-                        Value::Json(j) => {
-                            push_scalar_str_checked(&mut out, j.as_str(), &mut guard)?
-                        }
-                        Value::Text(s) => push_json_quoted_checked(rc, &mut out, &s, &mut guard)?,
-                        other => {
-                            if let Some(num) = other.format_json_number() {
-                                push_scalar_str_checked(&mut out, &num, &mut guard)?;
-                            } else {
-                                let s = other.format_text().unwrap_or_default();
-                                push_json_quoted_checked(rc, &mut out, &s, &mut guard)?;
-                            }
-                        }
-                    }
-                }
-                out.push('}');
-                let parsed =
-                    rizzdb_core::Json::parse_tracked(&out, rc.tracked_resources()).map(Value::Json);
-                drop(guard);
-                parsed
             }
             "PG_PARTITION_ROOT" => {
                 if args.len() != 1 {

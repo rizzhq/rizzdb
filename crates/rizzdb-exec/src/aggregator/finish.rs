@@ -83,7 +83,10 @@ impl<'q> Aggregator<'q> {
                 | AggFunc::ArrayAgg
                 | AggFunc::ArrayAggDistinct
                 | AggFunc::StringAgg
-                | AggFunc::StringAggDistinct => {}
+                | AggFunc::StringAggDistinct
+                | AggFunc::JsonbAgg
+                | AggFunc::JsonbAggDistinct
+                | AggFunc::JsonbObjectAgg => {}
             }
         }
     }

@@ -478,6 +478,94 @@ impl Value {
     pub fn format_text(&self) -> Option<String> {
         self.format_text_in_tz(&crate::TimeZone::UTC)
     }
+
+    /// Appends the PostgreSQL `to_jsonb` / `to_json` encoding of any non-recursive scalar `Value`
+    /// to `out`, returning `true` when handled (`false` for `Json` and `Array`).
+    ///
+    /// Lives in `value.rs` so `Decimal`/`Date`/`Timestamp` stay at the single type-dispatch point
+    /// (`ADR-0026`).
+    pub(crate) fn write_json_scalar_in_tz(
+        &self,
+        tz: &crate::TimeZone,
+        out: &mut String,
+        write_str: fn(&mut String, &str),
+    ) -> bool {
+        use alloc::fmt::Write as _;
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int16(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Int32(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Int64(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Float32(f) => {
+                let x = f.get();
+                if x.is_finite() {
+                    out.push_str(&crate::types::format_pg_f32(x));
+                } else if x.is_nan() {
+                    out.push_str("\"NaN\"");
+                } else if x > 0.0 {
+                    out.push_str("\"Infinity\"");
+                } else {
+                    out.push_str("\"-Infinity\"");
+                }
+            }
+            Self::Float64(f) => {
+                let x = f.get();
+                if x.is_finite() {
+                    out.push_str(&crate::types::format_pg_f64(x));
+                } else if x.is_nan() {
+                    out.push_str("\"NaN\"");
+                } else if x > 0.0 {
+                    out.push_str("\"Infinity\"");
+                } else {
+                    out.push_str("\"-Infinity\"");
+                }
+            }
+            Self::Decimal(d) => {
+                let _ = write!(out, "{d}");
+            }
+            Self::Text(s) => write_str(out, s),
+            Self::Bytes(b) => {
+                out.push_str("\"\\\\x");
+                for &byte in b.iter() {
+                    let _ = write!(out, "{byte:02x}");
+                }
+                out.push('"');
+            }
+            Self::Date(d) => {
+                let s = d.to_string();
+                write_str(out, &s);
+            }
+            Self::Time(t) => write_str(out, &t.format_pg()),
+            Self::Timestamp(ts) => {
+                let iso = ts.format_pg().replacen(' ', "T", 1);
+                write_str(out, &iso);
+            }
+            Self::Timestamptz(ts) => {
+                let mut iso = ts.format_pg_tz_in(tz).replacen(' ', "T", 1);
+                // PostgreSQL `to_jsonb(timestamptz)` uses ISO 8601 `±HH:MM` offsets.
+                let bytes = iso.as_bytes();
+                if bytes.len() >= 3
+                    && matches!(bytes[bytes.len() - 3], b'+' | b'-')
+                    && bytes[bytes.len() - 2].is_ascii_digit()
+                    && bytes[bytes.len() - 1].is_ascii_digit()
+                {
+                    iso.push_str(":00");
+                }
+                write_str(out, &iso);
+            }
+            Self::Interval(iv) => write_str(out, &iv.format_pg()),
+            Self::Uuid(u) => write_str(out, &crate::types::format_uuid_bytes(u)),
+            Self::Json(_) | Self::Array(_) => return false,
+        }
+        true
+    }
 }
 
 impl From<i64> for Value {
