@@ -51,15 +51,10 @@ oracles alongside ordinary unit tests.
 - **`Shuttle` + `SimExecutor` (`--cfg shuttle`):** Randomized PCT scheduler scaling to full
   multi-threaded `EngineInner` transactions over `SimVfs` to catch races, livelocks, and deadlocks.
 - **`cargo-kani` (`#[cfg(kani)]`, CBMC):** Bit-precise bounded model checking directly over
-  production kernels (`rizzdb-wire` binary/filter/Roaring decoders & MVCC retention, `rizzdb-core`
-  `Value`/`ArrayVal` `Eq`/`Ord`/`Hash` axioms, order-preserving key codecs / `Key::succ` /
-  `KeyRange` / temporal / PG OID invariants, `TrackedVec` reclaim & `SpeculativeGuard`,
-  unbounded `ArbitratorAccounting` conservation induction & `SlabSlotBitmap` pin/slot invariants,
-  `rizzdb-lsm` column bit-packing, `Zone::may_match`, `ForHdr`, `Delta2`/`FloatXor`, and safe-Rust
-  LZ4 decompression, `rizzdb-index` FTS WAND `u64::MAX`/BM25 monotonicity, `rizzdb-exec`
-  window/LAG/LEAD/PreAggJoin boundary math, `rizzdb-query` 4-state `GucStack`, `rizzdb-log`
-  manifest edit/format gates, and `rizzdb-server` PG v3.0 wire readers & SCRAM/DER OID parsers;
-  `ADR-0118`, `ADR-0121`, `ADR-0122`).
+  production kernels — binary/wire/SCRAM/DER decoders, `Value` & key-codec order invariants,
+  tracked memory & slab-arbitrator accounting, column bit-packing & safe-Rust LZ4, FTS WAND/BM25
+  bounds, window/join/GUC state machines, and manifest format gates (`ADR-0118`, `ADR-0121`,
+  `ADR-0122`).
 - **`ASan` / `LSan` / `TSan` & `Miri`:** Nightly sanitizers for bounds/leak/race detection, plus
   `Miri` abstract-machine UB/aliasing checks over low-level allocator code (`memory/alloc.rs`).
 
@@ -74,10 +69,8 @@ oracles alongside ordinary unit tests.
 - **SQLancer & 4-way SQLsmith (`scripts/sqlancer_oracles.py`):** Generative oracles against live PG 19 —
   *NoREC* (optimized vs. full-scan rewrite), *TLP* (`p` / `NOT p` / `IS NULL` partition union),
   *DQE* (`SELECT`/`UPDATE`/`DELETE` predicate parity), and *4-way compositional SQLsmith* across all
-  PG types (`ARRAY`, `DECIMAL`, `TIMESTAMPTZ`, `JSON`, `BYTEA`, `DOUBLE PRECISION` `NaN`/`-0.0`/`±Inf`,
-  `i64::MIN`/`MAX`, `NULL`-heavy, and empty tables) plus DML + `SAVEPOINT` comparing (1) optimized
-  indexed plans, (2) unoptimized/no-index/materialized-barrier plans, (3) tight-memory forced spill,
-  and (4) live PG 19 over `pgwire`.
+  PG types, DML, and `SAVEPOINT` comparing (1) optimized indexed plans, (2) unoptimized/no-index
+  plans, (3) tight-memory forced spill, and (4) live PG 19 over `pgwire`.
 - **Hermitage / Elle & `pg_isolation`:** Verifies MVCC Snapshot Isolation anomalies and concurrent
   DDL/DML schedules against PostgreSQL semantics.
 - **Drivers & ORMs (`test-pg-drivers.py`, `verify-orm-compat.py`, `verify-blackbox.py`):** End-to-end
@@ -90,20 +83,16 @@ oracles alongside ordinary unit tests.
   (`set_fail_after`), lock-free `allocated - reserved` drift watermarks (`MemoryDriftTracker`), and
   per-query telemetry (`alloc_telemetry`).
 - **Drift, OOM & calibration oracles (`drift_oracle`, `oom_drift_oracle`, `slab_cache_bench`,
-  `roaring_calibration`, `tls_calibration`):** `drift_oracle` runs `O(N)` workloads at `N` and `4N`
-  across every `DataType`, SQL operators (`FTS WAND`, `ARRAY` functions, `TopN`, `PreAggJoin`,
-  spilled `Window`), and maintenance/wire paths (`COPY`, `VERIFY`, `CREATE [UNIQUE/FTS/BITMAP/JSON]
-  INDEX`, `SAVEPOINT`) under `CountingAlloc` (`delta_tracked >= 0.75 * delta_actual`, zero
-  post-drop leaks); `oom_drift_oracle` exercises fail-at-*k* OS OOM, `RetryAfterReclaiming`, Row +
-  Column spill/DML/OOM, and real TCP `pgwire` SQLSTATE `53200` + `/metrics`
-  `rizzdb_memory_untracked_bytes` bounds; `slab_cache_bench` verifies `SizeClassSlabCache` churn,
-  phase-shift cap compliance, pin-stress P99, and `IoBatch` multi-file throughput; calibration
-  suites bound wrapped third-party crates (`roaring`, `rustls`).
+  `roaring_calibration`, `tls_calibration`):** `drift_oracle` verifies `O(N)` scaling (`N` vs. `4N`,
+  `delta_tracked >= 0.75 * delta_actual`, zero post-drop leaks) across data types, SQL operators,
+  maintenance, and wire paths under `CountingAlloc`; `oom_drift_oracle` exercises fail-at-*k* OS OOM,
+  `RetryAfterReclaiming`, Row + Column spill/DML, and TCP `pgwire` SQLSTATE `53200` + `/metrics`
+  untracked-byte bounds; `slab_cache_bench` verifies slab cache churn, pin stress, and `IoBatch`
+  throughput; calibration suites bound wrapped third-party crates (`roaring`, `rustls`).
 - **`OnIndex(k)` OOM & Cancel failpoints (`on_index_failpoints`, `on_index_pgwire`):** Deterministic
-  step-by-step countdown failpoints on `MemoryManager` reservations and `Resources`/`Verify` cancel
-  checks sweeping `k = 1..N` across `Spill`, `PreAggJoin`, `Window`, `CREATE INDEX`, `VERIFY`,
-  `COPY`, and `SAVEPOINT` (verifying zero panics, zero leaked reservations, bounded cancel latency,
-  and strict `VERIFY` error classification).
+  step-by-step countdown failpoints on `MemoryManager` reservations and cancel checks across
+  `k = 1..N` verifying zero panics, zero leaked reservations, bounded cancel latency, and strict
+  `VERIFY` error classification.
 - **`spill_oracle_harness`, `ltm-oracle` & `resource-cap`:** Verify spilled execution matches
   in-memory results with zero leaked reservations (including larger-than-memory datasets in
   `ltm-oracle`) and keep hostile SQL within RAM/time ceilings.
@@ -153,7 +142,7 @@ RIZZDB_SEED=<seed> RUSTFLAGS="--cfg shuttle" CARGO_TARGET_DIR=target/shuttle car
 ```
 
 Set `CARGO_PROFILE_DEV_DEBUG=line-tables-only` (or `2`) when attaching a debugger (`[profile.dev]`
-defaults to `debug = 0`). Targeted scripts: `(cd web && npm run check)`, `scripts/verify-pg-compat.py`,
+defaults to `debug = 0`). Targeted scripts: `(cd demo/web && npm run check)`, `scripts/verify-pg-compat.py`,
 `scripts/verify-orm-compat.py`, `scripts/verify-blackbox.py`, `scripts/fuzz-smoke.py`,
 `scripts/real-fs-crash.py`, `scripts/bench-smoke.py`, `scripts/oracle-at.py`.
 
