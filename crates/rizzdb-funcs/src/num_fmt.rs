@@ -3,7 +3,7 @@
 use rizzdb_core::ctx::Resources;
 use rizzdb_core::{Error, Result, Value};
 
-use super::reserve_scalar_bytes;
+use super::{MAX_SCALAR_STRING_BYTES, reserve_scalar_bytes};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NumTok {
@@ -56,7 +56,11 @@ fn format_roman(n: i64, lower: bool) -> Result<String> {
 }
 
 pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) -> Result<String> {
-    let _guard = reserve_scalar_bytes(rc, fmt.len().saturating_mul(4).max(64))?;
+    let est = fmt
+        .len()
+        .saturating_mul(std::mem::size_of::<NumTok>().saturating_add(6))
+        .max(64);
+    let _guard = reserve_scalar_bytes(rc, est)?;
     let trimmed = fmt.trim();
     if trimmed.eq_ignore_ascii_case("RN") || trimmed.eq_ignore_ascii_case("FMRN") {
         let fm = trimmed.len() == 4;
@@ -87,11 +91,20 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
     let mut int_digits = 0usize;
     let mut frac_digits = 0usize;
     let mut has_v = false;
+    let mut steps = 0u64;
 
     while i < bytes.len() {
+        if (steps & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
+        steps = steps.wrapping_add(1);
         if bytes[i] == b'"' {
             i += 1;
             while i < bytes.len() && bytes[i] != b'"' {
+                if (steps & 0xff) == 0 {
+                    rc.check_cancel()?;
+                }
+                steps = steps.wrapping_add(1);
                 let ch = fmt[i..].chars().next().expect("valid utf8");
                 tokens.push(NumTok::Literal(ch));
                 i += ch.len_utf8();
@@ -224,7 +237,12 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
     let formatted_abs = if let Some(d) = val.to_decimal() {
         let mut units = d.units().abs();
         let mut sc = i32::from(d.scale()) - v_mult;
+        let mut scale_steps = 0u64;
         while sc < 0 {
+            if (scale_steps & 0xff) == 0 {
+                rc.check_cancel()?;
+            }
+            scale_steps = scale_steps.wrapping_add(1);
             units = units.saturating_mul(10);
             sc += 1;
         }
@@ -259,7 +277,18 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
         if !has_explicit_sign && !fm {
             hashes.push(' ');
         }
-        for t in &tokens {
+        for (idx, t) in tokens.iter().enumerate() {
+            if (idx & 0xff) == 0 {
+                rc.check_cancel()?;
+            }
+            let add = if matches!(t, NumTok::Pr) { 2 } else { 1 };
+            let next_len = hashes.len().saturating_add(add);
+            if next_len > MAX_SCALAR_STRING_BYTES {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next_len,
+                    budget: MAX_SCALAR_STRING_BYTES,
+                });
+            }
             match t {
                 NumTok::Digit9 | NumTok::Digit0 => hashes.push('#'),
                 NumTok::Dot => hashes.push('.'),
@@ -270,7 +299,16 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
                 }
                 NumTok::Pr => hashes.push_str("##"),
                 NumTok::Blank => {}
-                NumTok::Literal(c) => hashes.push(*c),
+                NumTok::Literal(c) => {
+                    let next_len = hashes.len().saturating_add(c.len_utf8());
+                    if next_len > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: next_len,
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
+                    hashes.push(*c);
+                }
             }
         }
         return Ok(hashes);
@@ -282,6 +320,12 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
             .filter(|t| !matches!(t, NumTok::Blank))
             .count()
             + usize::from(!has_explicit_sign);
+        if width > MAX_SCALAR_STRING_BYTES {
+            return Err(Error::MemoryBudgetExceeded {
+                used: width,
+                budget: MAX_SCALAR_STRING_BYTES,
+            });
+        }
         return Ok(" ".repeat(width));
     }
 
@@ -301,7 +345,10 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
     let mut first_zero_slot = int_digits;
     let mut slot_i = 0usize;
     let mut seen_dot = false;
-    for t in &tokens {
+    for (idx, t) in tokens.iter().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
         if matches!(t, NumTok::Dot) {
             seen_dot = true;
             continue;
@@ -316,6 +363,9 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
         }
     }
     for (idx, s) in int_slots.iter_mut().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
         if s.is_none() && idx >= first_zero_slot {
             *s = Some('0');
         }
@@ -343,7 +393,10 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
     {
         let mut f_pos = 0usize;
         let mut in_f = false;
-        for t in &tokens {
+        for (idx, t) in tokens.iter().enumerate() {
+            if (idx & 0xff) == 0 {
+                rc.check_cancel()?;
+            }
             if matches!(t, NumTok::Dot) {
                 in_f = true;
             } else if in_f {
@@ -391,7 +444,20 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
 
     let mut in_frac = false;
     let mut emitted_any_int = false;
-    for t in &tokens {
+    for (idx, t) in tokens.iter().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
+        let add_est = match *t {
+            NumTok::Literal(c) => c.len_utf8().saturating_add(3),
+            _ => 4,
+        };
+        if out.len().saturating_add(add_est) > MAX_SCALAR_STRING_BYTES {
+            return Err(Error::MemoryBudgetExceeded {
+                used: out.len().saturating_add(add_est),
+                budget: MAX_SCALAR_STRING_BYTES,
+            });
+        }
         match *t {
             NumTok::Digit9 | NumTok::Digit0 => {
                 if !in_frac {

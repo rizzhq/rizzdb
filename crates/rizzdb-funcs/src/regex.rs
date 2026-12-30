@@ -23,6 +23,7 @@ const MAX_REGEX_NESTING: usize = 64;
 const MAX_REGEX_NODES: usize = 4096;
 const MAX_REGEX_STATES: usize = 4096;
 const MAX_REPEAT_BOUND: usize = 1024;
+const MAX_CLASS_RANGES: usize = 256;
 const COMPILE_CACHE_CAP: usize = 64;
 
 fn regex_err(message: impl Into<String>) -> Error {
@@ -60,29 +61,63 @@ pub(super) struct CharClass {
 }
 
 impl CharClass {
+    /// Builds a canonical `CharClass` with sorted, merged non-overlapping/non-adjacent ranges
+    /// so [`Self::contains_char`] can use binary search safely across all constructors.
+    pub(super) fn new(negated: bool, mut ranges: Vec<(char, char)>) -> Self {
+        ranges.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+        let mut merged: Vec<(char, char)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            if let Some(last) = merged.last_mut()
+                && (lo as u32) <= (last.1 as u32).saturating_add(1)
+            {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        Self {
+            negated,
+            ranges: merged,
+        }
+    }
+
+    #[inline]
+    fn contains_char(&self, ch: char) -> bool {
+        self.ranges
+            .binary_search_by(|&(lo, hi)| {
+                if ch < lo {
+                    std::cmp::Ordering::Greater
+                } else if ch > hi {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    }
+
     pub(super) fn matches(&self, ch: char) -> bool {
-        let hit = self.ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
-        hit != self.negated
+        self.contains_char(ch) != self.negated
     }
 
     pub(super) fn matches_case_insensitive(&self, ch: char) -> bool {
         let hit = if ch.is_ascii() {
             let lc = ch.to_ascii_lowercase();
             let uc = ch.to_ascii_uppercase();
-            self.ranges
-                .iter()
-                .any(|&(lo, hi)| (lc >= lo && lc <= hi) || (uc >= lo && uc <= hi))
+            self.contains_char(lc) || self.contains_char(uc)
         } else {
             let mut matched = false;
             for lc in ch.to_lowercase() {
-                if self.ranges.iter().any(|&(lo, hi)| lc >= lo && lc <= hi) {
+                if self.contains_char(lc) {
                     matched = true;
                     break;
                 }
             }
             if !matched {
                 for uc in ch.to_uppercase() {
-                    if self.ranges.iter().any(|&(lo, hi)| uc >= lo && uc <= hi) {
+                    if self.contains_char(uc) {
                         matched = true;
                         break;
                     }
@@ -145,9 +180,14 @@ impl CompiledRegex {
         scratch.reset(n_states);
 
         // If the pattern is case-insensitive and text is pure ASCII, avoid allocating a lowercased
-        // String; for non-ASCII case-insensitive text, lowercase once (charging nothing huge as
-        // text is already materialized in memory; check cancel first).
+        // String; for non-ASCII case-insensitive text, reserve worst-case UTF-8 lowercase
+        // expansion (3x bytes) against the active query memory pool before allocating.
         if self.case_insensitive && !text.is_ascii() {
+            rc.check_cancel()?;
+            let mut guard = rizzdb_core::ctx::Reservation::new(rc);
+            if rc.metered() {
+                guard.grow(text.len().saturating_mul(3))?;
+            }
             let lowered = text.to_lowercase();
             return self.run_nfa_chars(rc, &lowered, true, scratch);
         }
@@ -723,25 +763,19 @@ impl<'a> Parser<'a> {
 
     fn parse_escape(&mut self, esc: char) -> Result<u32> {
         match esc {
-            'd' => self.push_class(CharClass {
-                negated: false,
-                ranges: vec![('0', '9')],
-            }),
-            'D' => self.push_class(CharClass {
-                negated: true,
-                ranges: vec![('0', '9')],
-            }),
-            'w' => self.push_class(CharClass {
-                negated: false,
-                ranges: vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-            }),
-            'W' => self.push_class(CharClass {
-                negated: true,
-                ranges: vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-            }),
-            's' => self.push_class(CharClass {
-                negated: false,
-                ranges: vec![
+            'd' => self.push_class(CharClass::new(false, vec![('0', '9')])),
+            'D' => self.push_class(CharClass::new(true, vec![('0', '9')])),
+            'w' => self.push_class(CharClass::new(
+                false,
+                vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
+            )),
+            'W' => self.push_class(CharClass::new(
+                true,
+                vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
+            )),
+            's' => self.push_class(CharClass::new(
+                false,
+                vec![
                     (' ', ' '),
                     ('\t', '\t'),
                     ('\n', '\n'),
@@ -749,10 +783,10 @@ impl<'a> Parser<'a> {
                     ('\x0c', '\x0c'),
                     ('\x0b', '\x0b'),
                 ],
-            }),
-            'S' => self.push_class(CharClass {
-                negated: true,
-                ranges: vec![
+            )),
+            'S' => self.push_class(CharClass::new(
+                true,
+                vec![
                     (' ', ' '),
                     ('\t', '\t'),
                     ('\n', '\n'),
@@ -760,7 +794,7 @@ impl<'a> Parser<'a> {
                     ('\x0c', '\x0c'),
                     ('\x0b', '\x0b'),
                 ],
-            }),
+            )),
             't' => self.push_node(AstNode::Literal('\t')),
             'n' => self.push_node(AstNode::Literal('\n')),
             'r' => self.push_node(AstNode::Literal('\r')),
@@ -831,6 +865,16 @@ impl<'a> Parser<'a> {
         Ok(Some((min, Some(max), p + 1)))
     }
 
+    fn push_class_ranges(ranges: &mut Vec<(char, char)>, items: &[(char, char)]) -> Result<()> {
+        if ranges.len().saturating_add(items.len()) > MAX_CLASS_RANGES {
+            return Err(regex_err(format!(
+                "character class exceeds maximum range limit ({MAX_CLASS_RANGES})"
+            )));
+        }
+        ranges.extend_from_slice(items);
+        Ok(())
+    }
+
     fn parse_class(&mut self) -> Result<CharClass> {
         self.pos += 1; // skip '['
         let negated = if self.pos < self.pat.len() && self.pat[self.pos] == '^' {
@@ -852,20 +896,21 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 match esc {
                     'd' => {
-                        ranges.push(('0', '9'));
+                        Self::push_class_ranges(&mut ranges, &[('0', '9')])?;
                         continue;
                     }
                     'w' => {
-                        ranges.extend_from_slice(&[('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')]);
+                        Self::push_class_ranges(
+                            &mut ranges,
+                            &[('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
+                        )?;
                         continue;
                     }
                     's' => {
-                        ranges.extend_from_slice(&[
-                            (' ', ' '),
-                            ('\t', '\t'),
-                            ('\n', '\n'),
-                            ('\r', '\r'),
-                        ]);
+                        Self::push_class_ranges(
+                            &mut ranges,
+                            &[(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
+                        )?;
                         continue;
                     }
                     't' => {
@@ -894,7 +939,7 @@ impl<'a> Parser<'a> {
             return Err(regex_err("brackets [] not balanced"));
         }
         self.pos += 1;
-        Ok(CharClass { negated, ranges })
+        Ok(CharClass::new(negated, ranges))
     }
 
     fn push_class_atom(&mut self, start: char, ranges: &mut Vec<(char, char)>) -> Result<()> {
@@ -924,9 +969,9 @@ impl<'a> Parser<'a> {
             if start > end {
                 return Err(regex_err("invalid character range"));
             }
-            ranges.push((start, end));
+            Self::push_class_ranges(ranges, &[(start, end)])?;
         } else {
-            ranges.push((start, start));
+            Self::push_class_ranges(ranges, &[(start, start)])?;
         }
         Ok(())
     }
@@ -1362,5 +1407,129 @@ mod tests {
                 "expected InvalidRegularExpression for {bad:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn char_class_merges_ranges_searches_and_enforces_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Unsorted, overlapping, adjacent, duplicate, surrogate gap, and char::MAX.
+        let cls = CharClass::new(
+            false,
+            vec![
+                ('d', 'f'),
+                ('a', 'c'),
+                ('b', 'e'),
+                ('a', 'a'),
+                ('\u{D7FF}', '\u{D7FF}'),
+                ('\u{E000}', '\u{E000}'),
+                (char::MAX, char::MAX),
+                (char::MAX, char::MAX),
+            ],
+        );
+        assert_eq!(
+            cls.ranges,
+            vec![
+                ('a', 'f'),
+                ('\u{D7FF}', '\u{D7FF}'),
+                ('\u{E000}', '\u{E000}'),
+                (char::MAX, char::MAX),
+            ]
+        );
+        assert!(cls.matches('a'));
+        assert!(cls.matches('d'));
+        assert!(cls.matches('f'));
+        assert!(!cls.matches('g'));
+        assert!(cls.matches('\u{D7FF}'));
+        assert!(cls.matches('\u{E000}'));
+        assert!(cls.matches(char::MAX));
+        assert!(cls.matches_case_insensitive('A'));
+        assert!(cls.matches_case_insensitive('F'));
+        assert!(!cls.matches_case_insensitive('G'));
+
+        // Verify escaped classes (\w, \W, \s, \S, \d, \D) work with binary search after sorting.
+        assert!(pg_regex_match(RC, "A", r"^\w$", false).unwrap());
+        assert!(pg_regex_match(RC, "z", r"^\w$", false).unwrap());
+        assert!(pg_regex_match(RC, "5", r"^\w$", false).unwrap());
+        assert!(pg_regex_match(RC, "_", r"^\w$", false).unwrap());
+        assert!(!pg_regex_match(RC, "-", r"^\w$", false).unwrap());
+        assert!(pg_regex_match(RC, "-", r"^\W$", false).unwrap());
+        assert!(!pg_regex_match(RC, "A", r"^\W$", false).unwrap());
+        for ws in [' ', '\t', '\n', '\r', '\x0b', '\x0c'] {
+            let s = ws.to_string();
+            assert!(pg_regex_match(RC, &s, r"^\s$", false).unwrap());
+            assert!(!pg_regex_match(RC, &s, r"^\S$", false).unwrap());
+        }
+        assert!(pg_regex_match(RC, "7", r"^\d$", false).unwrap());
+        assert!(pg_regex_match(RC, "x", r"^\D$", false).unwrap());
+
+        // MAX_CLASS_RANGES boundary: exact limit accepted, limit + 1 and [\w...] overflow rejected.
+        let ok_pat = format!("[{}]", "a-a".repeat(MAX_CLASS_RANGES));
+        assert!(pg_regex_match(RC, "a", &ok_pat, false).unwrap());
+        assert!(compile_regex_with_opts(RC, &ok_pat, RegexOpts::default()).is_ok());
+
+        let over_pat = format!("[{}]", "a-a".repeat(MAX_CLASS_RANGES + 1));
+        assert!(matches!(
+            pg_regex_match(RC, "a", &over_pat, false),
+            Err(Error::InvalidRegularExpression { .. })
+        ));
+        assert!(matches!(
+            compile_regex_with_opts(RC, &over_pat, RegexOpts::default()),
+            Err(Error::InvalidRegularExpression { .. })
+        ));
+
+        let escape_over_pat = format!(r"[{}\w]", "a-a".repeat(MAX_CLASS_RANGES - 1));
+        assert!(matches!(
+            pg_regex_match(RC, "a", &escape_over_pat, false),
+            Err(Error::InvalidRegularExpression { .. })
+        ));
+
+        // Non-ASCII case-insensitive matching charges 3x bytes before lowercasing.
+        struct BudgetRes {
+            budget: usize,
+            used: AtomicUsize,
+        }
+        impl Resources for BudgetRes {
+            fn check_cancel(&self) -> Result<()> {
+                Ok(())
+            }
+            fn reserve(&self, bytes: usize) -> Result<()> {
+                let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+                if prev.saturating_add(bytes) > self.budget {
+                    self.used.fetch_sub(bytes, Ordering::Relaxed);
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: prev.saturating_add(bytes),
+                        budget: self.budget,
+                    });
+                }
+                Ok(())
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            fn metered(&self) -> bool {
+                true
+            }
+            fn statement_micros(&self) -> i64 {
+                0
+            }
+        }
+        let non_ascii = "É".repeat(64);
+        let tight = BudgetRes {
+            budget: non_ascii.len() * 2,
+            used: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            pg_regex_match(&tight, &non_ascii, "é", true),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+
+        let roomy = BudgetRes {
+            budget: non_ascii.len() * 4,
+            used: AtomicUsize::new(0),
+        };
+        assert!(pg_regex_match(&roomy, &non_ascii, "é", true).unwrap());
+        assert_eq!(roomy.used.load(Ordering::Relaxed), 0);
     }
 }

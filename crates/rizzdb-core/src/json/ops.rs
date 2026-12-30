@@ -10,13 +10,54 @@ use crate::alloc_prelude::*;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 
-use crate::ctx::{Resources, Unmetered};
+use crate::ctx::{Reservation, Resources, Unmetered};
 use crate::error::{Error, QueryErrorKind, Result};
 use crate::types::TimeZone;
 use crate::value::{Json, Value};
 
 use super::parser::{MAX_JSON_NESTING_DEPTH, invalid_json, write_json_str};
 use super::tape::{JsonTape, TapeNode, TapeValue, poll_cancel};
+
+/// Conservative per-entry heap charge for `BTreeMap<Cow<'_, str>, TapeValue<'_, '_>>`
+/// (entry payload plus B-tree node slack and pointers).
+const JSON_BTREE_ENTRY_BYTES: usize = 72;
+
+/// Exact byte length of `s` after RFC 8259 string escaping (excluding surrounding quotes),
+/// matching `write_json_str` byte-for-byte.
+pub fn json_escaped_len(s: &str) -> usize {
+    s.bytes().fold(0usize, |acc, b| {
+        let add = match b {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        };
+        acc.saturating_add(add)
+    })
+}
+
+fn reserve_object_entries<'t, 'a>(
+    cur: TapeValue<'t, 'a>,
+    scratch: &mut Reservation<'_>,
+    comparisons: &mut u64,
+) -> Result<(BTreeMap<Cow<'a, str>, TapeValue<'t, 'a>>, usize)> {
+    let mut held = 0usize;
+    if let TapeNode::Object { count, .. } = cur.node() {
+        let base = (count as usize).saturating_mul(JSON_BTREE_ENTRY_BYTES);
+        scratch.grow(base)?;
+        held = base;
+    }
+    let mut map: BTreeMap<Cow<'a, str>, TapeValue<'t, 'a>> = BTreeMap::new();
+    for (rk, v) in cur.object_iter() {
+        poll_cancel(scratch.resources(), comparisons)?;
+        let k = rk.unescape()?;
+        if let Cow::Owned(ref s) = k {
+            scratch.grow(s.len())?;
+            held = held.saturating_add(s.len());
+        }
+        map.insert(k, v);
+    }
+    Ok((map, held))
+}
 
 fn invalid_param(msg: impl Into<String>) -> Error {
     Error::InvalidParameterValue {
@@ -42,35 +83,95 @@ fn invalid_text_rep(msg: impl Into<String>) -> Error {
 fn walk_extract_path<'t, 'a>(
     root: TapeValue<'t, 'a>,
     path: &[Option<String>],
-) -> Option<TapeValue<'t, 'a>> {
+    rc: &dyn Resources,
+    comparisons: &mut u64,
+) -> Result<Option<TapeValue<'t, 'a>>> {
     let mut cur = root;
     for seg in path {
-        let step = seg.as_deref()?;
+        poll_cancel(rc, comparisons)?;
+        let Some(step) = seg.as_deref() else {
+            return Ok(None);
+        };
         cur = match cur.node() {
-            TapeNode::Object { .. } => cur.get_key(step)?,
-            TapeNode::Array { .. } => {
-                let idx = step.parse::<i64>().ok()?;
-                cur.get_index(idx)?
+            TapeNode::Object { .. } => {
+                let Some(next) = cur.get_key_cancellable(step, rc, comparisons)? else {
+                    return Ok(None);
+                };
+                next
             }
-            _ => return None,
+            TapeNode::Array { .. } => {
+                let Ok(idx) = step.parse::<i64>() else {
+                    return Ok(None);
+                };
+                let Some(next) = cur.get_index(idx) else {
+                    return Ok(None);
+                };
+                next
+            }
+            _ => return Ok(None),
         };
     }
-    Some(cur)
+    Ok(Some(cur))
 }
 
 /// JSONB `#>` operator: extracts JSON subtree at `path`, returning `Ok(None)` if missing or if
 /// any path element is `NULL`.
 pub fn json_extract_path_raw(json: &str, path: &[Option<String>]) -> Result<Option<Json>> {
-    let tape = JsonTape::parse(json)?;
-    Ok(walk_extract_path(tape.root(), path)
-        .map(|v| Json::from_canonical_string(v.to_canonical_string())))
+    json_extract_path_raw_with_resources(json, path, &Unmetered { micros: 0 })
+}
+
+/// JSONB `#>` operator using tracked tape/scratch allocations and cooperative cancellation.
+pub fn json_extract_path_raw_with_resources(
+    json: &str,
+    path: &[Option<String>],
+    rc: &dyn Resources,
+) -> Result<Option<Json>> {
+    rc.check_cancel()?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
+    let mut comparisons = 0u64;
+    let Some(val) = walk_extract_path(tape.root(), path, rc, &mut comparisons)? else {
+        return Ok(None);
+    };
+    let mut scratch = Reservation::new(rc);
+    scratch.grow(json.len())?;
+    let mut out = String::new();
+    val.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
+    Ok(Some(Json::from_canonical_string(out)))
 }
 
 /// JSONB `#>>` operator: extracts value at `path` as text (JSON `null` -> `None`, JSON string ->
 /// unescaped text, other JSON values -> canonical JSON text).
 pub fn json_extract_path_text(json: &str, path: &[Option<String>]) -> Result<Option<String>> {
-    let tape = JsonTape::parse(json)?;
-    Ok(walk_extract_path(tape.root(), path).and_then(TapeValue::to_text_value))
+    json_extract_path_text_with_resources(json, path, &Unmetered { micros: 0 })
+}
+
+/// JSONB `#>>` operator using tracked tape/scratch allocations and cooperative cancellation.
+pub fn json_extract_path_text_with_resources(
+    json: &str,
+    path: &[Option<String>],
+    rc: &dyn Resources,
+) -> Result<Option<String>> {
+    rc.check_cancel()?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
+    let mut comparisons = 0u64;
+    let Some(val) = walk_extract_path(tape.root(), path, rc, &mut comparisons)? else {
+        return Ok(None);
+    };
+    match val.node() {
+        TapeNode::Null => Ok(None),
+        TapeNode::Str { len, .. } => {
+            let mut scratch = Reservation::new(rc);
+            scratch.grow(len as usize)?;
+            Ok(val.as_str().map(Cow::into_owned))
+        }
+        _ => {
+            let mut scratch = Reservation::new(rc);
+            scratch.grow(json.len())?;
+            let mut out = String::new();
+            val.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
+            Ok(Some(out))
+        }
+    }
 }
 
 /// JSONB `@>` containment operator.
@@ -78,18 +179,25 @@ pub fn json_contains(lhs: &str, rhs: &str) -> Result<bool> {
     json_contains_with_resources(lhs, rhs, &Unmetered { micros: 0 })
 }
 
-/// JSONB `@>` containment operator with cooperative cancellation polling.
+/// JSONB `@>` containment operator with tracked tape parsing and cooperative cancellation polling.
 pub fn json_contains_with_resources(lhs: &str, rhs: &str, rc: &dyn Resources) -> Result<bool> {
     rc.check_cancel()?;
-    let lt = JsonTape::parse(lhs)?;
-    let rt = JsonTape::parse(rhs)?;
+    let tracked = rc.tracked_resources();
+    let lt = JsonTape::parse_tracked(lhs, tracked.clone())?;
+    let rt = JsonTape::parse_tracked(rhs, tracked)?;
     lt.root().contains_cancellable(rt.root(), rc)
 }
 
 /// JSONB `?` key/element/string-scalar existence operator.
 pub fn json_has_key(json: &str, key: &str) -> Result<bool> {
-    let tape = JsonTape::parse(json)?;
-    Ok(tape.root().has_key(key))
+    json_has_key_with_resources(json, key, &Unmetered { micros: 0 })
+}
+
+/// JSONB `?` operator with tracked tape parsing and cooperative cancellation polling.
+pub fn json_has_key_with_resources(json: &str, key: &str, rc: &dyn Resources) -> Result<bool> {
+    rc.check_cancel()?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
+    tape.root().has_key_cancellable(key, rc, &mut 0)
 }
 
 /// JSONB `?|` operator: `true` if any non-`NULL` key in `keys` exists at top level.
@@ -97,14 +205,14 @@ pub fn json_has_any_key(json: &str, keys: &[Option<String>]) -> Result<bool> {
     json_has_any_key_with_resources(json, keys, &Unmetered { micros: 0 })
 }
 
-/// JSONB `?|` operator with cooperative cancellation polling.
+/// JSONB `?|` operator with tracked tape parsing and cooperative cancellation polling.
 pub fn json_has_any_key_with_resources(
     json: &str,
     keys: &[Option<String>],
     rc: &dyn Resources,
 ) -> Result<bool> {
     rc.check_cancel()?;
-    let tape = JsonTape::parse(json)?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
     let mut comparisons = 0u64;
     for opt in keys {
@@ -124,14 +232,14 @@ pub fn json_has_all_keys(json: &str, keys: &[Option<String>]) -> Result<bool> {
     json_has_all_keys_with_resources(json, keys, &Unmetered { micros: 0 })
 }
 
-/// JSONB `?&` operator with cooperative cancellation polling.
+/// JSONB `?&` operator with tracked tape parsing and cooperative cancellation polling.
 pub fn json_has_all_keys_with_resources(
     json: &str,
     keys: &[Option<String>],
     rc: &dyn Resources,
 ) -> Result<bool> {
     rc.check_cancel()?;
-    let tape = JsonTape::parse(json)?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
     let mut comparisons = 0u64;
     for opt in keys {
@@ -153,8 +261,15 @@ pub fn json_has_all_keys_with_resources(
 /// - `non-array || array` -> prepends LHS as single element
 /// - other pairs -> 2-element array `[lhs, rhs]`
 pub fn json_concat(lhs: &str, rhs: &str) -> Result<Json> {
-    let lt = JsonTape::parse(lhs)?;
-    let rt = JsonTape::parse(rhs)?;
+    json_concat_with_resources(lhs, rhs, &Unmetered { micros: 0 })
+}
+
+/// JSONB `||` concatenation operator with tracked tape/scratch allocations and cancellation.
+pub fn json_concat_with_resources(lhs: &str, rhs: &str, rc: &dyn Resources) -> Result<Json> {
+    rc.check_cancel()?;
+    let tracked = rc.tracked_resources();
+    let lt = JsonTape::parse_tracked(lhs, tracked.clone())?;
+    let rt = JsonTape::parse_tracked(rhs, tracked)?;
     let l = lt.root();
     let r = rt.root();
     // Pre-check arms that wrap an operand in a new outer array so depth > MAX_JSON_NESTING_DEPTH
@@ -178,36 +293,60 @@ pub fn json_concat(lhs: &str, rhs: &str) -> Result<Json> {
             }
         }
     }
-    let mut out = String::with_capacity(lhs.len().saturating_add(rhs.len()).min(1_048_576));
+    let out_est = lhs.len().saturating_add(rhs.len()).saturating_add(2);
+    let mut scratch = Reservation::new(rc);
+    scratch.grow(out_est)?;
+    let mut comparisons = 0u64;
+    let mut out = String::with_capacity(out_est.min(1_048_576));
     match (l.node(), r.node()) {
-        (TapeNode::Object { .. }, TapeNode::Object { .. }) => {
+        (TapeNode::Object { count: lc, .. }, TapeNode::Object { count: rc_cnt, .. }) => {
+            let map_base = (lc as usize)
+                .saturating_add(rc_cnt as usize)
+                .saturating_mul(JSON_BTREE_ENTRY_BYTES);
+            scratch.grow(map_base)?;
+            let mut map_held = map_base;
             let mut merged: BTreeMap<Cow<'_, str>, TapeValue<'_, '_>> = BTreeMap::new();
             for (rk, v) in l.object_iter() {
-                merged.insert(rk.unescape()?, v);
+                poll_cancel(scratch.resources(), &mut comparisons)?;
+                let k = rk.unescape()?;
+                if let Cow::Owned(ref s) = k {
+                    scratch.grow(s.len())?;
+                    map_held = map_held.saturating_add(s.len());
+                }
+                merged.insert(k, v);
             }
             for (rk, v) in r.object_iter() {
-                merged.insert(rk.unescape()?, v);
+                poll_cancel(scratch.resources(), &mut comparisons)?;
+                let k = rk.unescape()?;
+                if let Cow::Owned(ref s) = k {
+                    scratch.grow(s.len())?;
+                    map_held = map_held.saturating_add(s.len());
+                }
+                merged.insert(k, v);
             }
             out.push('{');
             for (i, (k, v)) in merged.into_iter().enumerate() {
+                poll_cancel(scratch.resources(), &mut comparisons)?;
                 if i > 0 {
                     out.push(',');
                 }
                 write_json_str(&mut out, k.as_ref());
                 out.push(':');
-                v.write_canonical(&mut out);
+                v.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             }
+            scratch.shrink(map_held);
             out.push('}');
         }
         (TapeNode::Array { .. }, TapeNode::Array { .. }) => {
             out.push('[');
             let mut first = true;
             for elem in l.array_iter().chain(r.array_iter()) {
+                poll_cancel(scratch.resources(), &mut comparisons)?;
                 if !first {
                     out.push(',');
                 }
                 first = false;
-                elem.write_canonical(&mut out);
+                elem.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             }
             out.push(']');
         }
@@ -215,32 +354,34 @@ pub fn json_concat(lhs: &str, rhs: &str) -> Result<Json> {
             out.push('[');
             let mut first = true;
             for elem in l.array_iter() {
+                poll_cancel(scratch.resources(), &mut comparisons)?;
                 if !first {
                     out.push(',');
                 }
                 first = false;
-                elem.write_canonical(&mut out);
+                elem.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             }
             if !first {
                 out.push(',');
             }
-            r.write_canonical(&mut out);
+            r.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             out.push(']');
         }
         (_, TapeNode::Array { .. }) => {
             out.push('[');
-            l.write_canonical(&mut out);
+            l.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             for elem in r.array_iter() {
+                poll_cancel(scratch.resources(), &mut comparisons)?;
                 out.push(',');
-                elem.write_canonical(&mut out);
+                elem.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             }
             out.push(']');
         }
         _ => {
             out.push('[');
-            l.write_canonical(&mut out);
+            l.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             out.push(',');
-            r.write_canonical(&mut out);
+            r.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             out.push(']');
         }
     }
@@ -250,17 +391,33 @@ pub fn json_concat(lhs: &str, rhs: &str) -> Result<Json> {
 /// JSONB `jsonb - text` operator: removes `key` from an object or all matching string elements
 /// from an array; raises `22023` on a root scalar.
 pub fn json_delete_key(json: &str, key: &str) -> Result<Json> {
-    let tape = JsonTape::parse(json)?;
+    json_delete_key_with_resources(json, key, &Unmetered { micros: 0 })
+}
+
+/// JSONB `jsonb - text` operator with tracked tape/scratch allocations and cancellation.
+pub fn json_delete_key_with_resources(json: &str, key: &str, rc: &dyn Resources) -> Result<Json> {
+    rc.check_cancel()?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
+    let mut scratch = Reservation::new(rc);
+    scratch.grow(json.len())?;
+    let mut comparisons = 0u64;
     let mut out = String::with_capacity(json.len().min(1_048_576));
     match root.node() {
         TapeNode::Object { .. } => {
-            write_object_filtered(root, |k| Ok(k != key), &mut out)?;
+            write_object_filtered(
+                root,
+                |k, _| Ok(k != key),
+                &mut out,
+                &mut scratch,
+                &mut comparisons,
+            )?;
         }
         TapeNode::Array { .. } => {
             out.push('[');
             let mut first = true;
             for elem in root.array_iter() {
+                poll_cancel(scratch.resources(), &mut comparisons)?;
                 if elem.as_str().is_some_and(|s| s == key) {
                     continue;
                 }
@@ -268,7 +425,7 @@ pub fn json_delete_key(json: &str, key: &str) -> Result<Json> {
                     out.push(',');
                 }
                 first = false;
-                elem.write_canonical(&mut out);
+                elem.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             }
             out.push(']');
         }
@@ -283,14 +440,14 @@ pub fn json_delete_keys(json: &str, keys: &[Option<String>]) -> Result<Json> {
     json_delete_keys_with_resources(json, keys, &Unmetered { micros: 0 })
 }
 
-/// JSONB `jsonb - text[]` operator with cooperative cancellation polling.
+/// JSONB `jsonb - text[]` operator with tracked tape/scratch allocations and cancellation polling.
 pub fn json_delete_keys_with_resources(
     json: &str,
     keys: &[Option<String>],
     rc: &dyn Resources,
 ) -> Result<Json> {
     rc.check_cancel()?;
-    let tape = JsonTape::parse(json)?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
     fn key_matches(
         target: &str,
@@ -311,14 +468,18 @@ pub fn json_delete_keys_with_resources(
         }
         Ok(false)
     }
+    let mut scratch = Reservation::new(rc);
+    scratch.grow(json.len())?;
     let mut comparisons = 0u64;
     let mut out = String::with_capacity(json.len().min(1_048_576));
     match root.node() {
         TapeNode::Object { .. } => {
             write_object_filtered(
                 root,
-                |k| Ok(!key_matches(k, keys, rc, &mut comparisons)?),
+                |k, comps| Ok(!key_matches(k, keys, rc, comps)?),
                 &mut out,
+                &mut scratch,
+                &mut comparisons,
             )?;
         }
         TapeNode::Array { .. } => {
@@ -336,7 +497,7 @@ pub fn json_delete_keys_with_resources(
                     out.push(',');
                 }
                 first = false;
-                elem.write_canonical(&mut out);
+                elem.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             }
             out.push(']');
         }
@@ -348,7 +509,13 @@ pub fn json_delete_keys_with_resources(
 /// JSONB `jsonb - int` operator: deletes element at signed index `idx` from an array; raises
 /// `22023` on a root scalar or object.
 pub fn json_delete_index(json: &str, idx: i64) -> Result<Json> {
-    let tape = JsonTape::parse(json)?;
+    json_delete_index_with_resources(json, idx, &Unmetered { micros: 0 })
+}
+
+/// JSONB `jsonb - int` operator with tracked tape/scratch allocations and cancellation.
+pub fn json_delete_index_with_resources(json: &str, idx: i64, rc: &dyn Resources) -> Result<Json> {
+    rc.check_cancel()?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
     match root.node() {
         TapeNode::Object { .. } => Err(invalid_param(
@@ -366,10 +533,14 @@ pub fn json_delete_index(json: &str, idx: i64) -> Result<Json> {
             } else {
                 None
             };
+            let mut scratch = Reservation::new(rc);
+            scratch.grow(json.len())?;
+            let mut comparisons = 0u64;
             let mut out = String::with_capacity(json.len().min(1_048_576));
             out.push('[');
             let mut first = true;
             for (i, elem) in root.array_iter().enumerate() {
+                poll_cancel(scratch.resources(), &mut comparisons)?;
                 if Some(i) == target {
                     continue;
                 }
@@ -377,7 +548,7 @@ pub fn json_delete_index(json: &str, idx: i64) -> Result<Json> {
                     out.push(',');
                 }
                 first = false;
-                elem.write_canonical(&mut out);
+                elem.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
             }
             out.push(']');
             Ok(Json::from_canonical_string(out))
@@ -388,16 +559,38 @@ pub fn json_delete_index(json: &str, idx: i64) -> Result<Json> {
 
 /// JSONB `#-` operator (`jsonb_delete_path`): deletes the element at `path`.
 pub fn json_delete_path(json: &str, path: &[Option<String>]) -> Result<Json> {
-    let tape = JsonTape::parse(json)?;
+    json_delete_path_with_resources(json, path, &Unmetered { micros: 0 })
+}
+
+/// JSONB `#-` operator with tracked tape/scratch allocations and cancellation.
+pub fn json_delete_path_with_resources(
+    json: &str,
+    path: &[Option<String>],
+    rc: &dyn Resources,
+) -> Result<Json> {
+    rc.check_cancel()?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
     if !root.is_object() && !root.is_array() {
         return Err(invalid_param("cannot delete path in scalar"));
     }
-    if path.is_empty() {
-        return Ok(Json::from_canonical_string(root.to_canonical_string()));
-    }
+    let mut scratch = Reservation::new(rc);
+    scratch.grow(json.len())?;
+    let mut comparisons = 0u64;
     let mut out = String::with_capacity(json.len().min(1_048_576));
-    rewrite_path(root, path, 0, PathOp::Delete, &mut out)?;
+    if path.is_empty() {
+        root.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
+        return Ok(Json::from_canonical_string(out));
+    }
+    rewrite_path(
+        root,
+        path,
+        0,
+        PathOp::Delete,
+        &mut out,
+        &mut scratch,
+        &mut comparisons,
+    )?;
     Ok(Json::from_canonical_string(out))
 }
 
@@ -408,16 +601,49 @@ pub fn json_set(
     new_val: &str,
     create_if_missing: bool,
 ) -> Result<Json> {
-    let tt = JsonTape::parse(target)?;
-    let nt = JsonTape::parse(new_val)?;
+    json_set_with_resources(
+        target,
+        path,
+        new_val,
+        create_if_missing,
+        &Unmetered { micros: 0 },
+    )
+}
+
+/// PostgreSQL `jsonb_set` with tracked tape/scratch allocations and cancellation.
+pub fn json_set_with_resources(
+    target: &str,
+    path: &[Option<String>],
+    new_val: &str,
+    create_if_missing: bool,
+    rc: &dyn Resources,
+) -> Result<Json> {
+    rc.check_cancel()?;
+    let tracked = rc.tracked_resources();
+    let tt = JsonTape::parse_tracked(target, tracked.clone())?;
+    let nt = JsonTape::parse_tracked(new_val, tracked)?;
     let root = tt.root();
     if !root.is_object() && !root.is_array() {
         return Err(invalid_param("cannot set path in scalar"));
     }
+    let path_bytes = path
+        .iter()
+        .filter_map(Option::as_deref)
+        .map(|s| json_escaped_len(s).saturating_add(4))
+        .fold(0usize, usize::saturating_add);
+    let out_est = target
+        .len()
+        .saturating_add(new_val.len())
+        .saturating_add(path_bytes)
+        .saturating_add(2);
+    let mut scratch = Reservation::new(rc);
+    scratch.grow(out_est)?;
+    let mut comparisons = 0u64;
+    let mut out = String::with_capacity(out_est.min(1_048_576));
     if path.is_empty() {
-        return Json::try_from_canonical_string(root.to_canonical_string());
+        root.write_canonical_metered(&mut out, &mut scratch, &mut comparisons)?;
+        return Json::try_from_canonical_string(out);
     }
-    let mut out = String::with_capacity(target.len().saturating_add(new_val.len()).min(1_048_576));
     rewrite_path(
         root,
         path,
@@ -427,6 +653,8 @@ pub fn json_set(
             create: create_if_missing,
         },
         &mut out,
+        &mut scratch,
+        &mut comparisons,
     )?;
     Json::try_from_canonical_string(out)
 }
@@ -440,13 +668,18 @@ enum PathOp<'t, 'a> {
     },
 }
 
-fn write_set_value(level: usize, new_val: TapeValue<'_, '_>, out: &mut String) -> Result<()> {
+fn write_set_value(
+    level: usize,
+    new_val: TapeValue<'_, '_>,
+    out: &mut String,
+    scratch: &mut Reservation<'_>,
+    comparisons: &mut u64,
+) -> Result<()> {
     let inserted_depth = level.saturating_add(1).saturating_add(new_val.max_depth());
     if inserted_depth > MAX_JSON_NESTING_DEPTH {
         return Err(invalid_json("recursion limit exceeded"));
     }
-    new_val.write_canonical(out);
-    Ok(())
+    new_val.write_canonical_metered(out, scratch, comparisons)
 }
 
 // recursion-bounded: TapeValue comes from JsonTape::parse (<= MAX_JSON_NESTING_DEPTH)
@@ -456,7 +689,10 @@ fn rewrite_path(
     level: usize,
     op: PathOp<'_, '_>,
     out: &mut String,
+    scratch: &mut Reservation<'_>,
+    comparisons: &mut u64,
 ) -> Result<()> {
+    poll_cancel(scratch.resources(), comparisons)?;
     let Some(step) = path[level].as_deref() else {
         return Err(null_not_allowed(format!(
             "path element at position {} is null",
@@ -466,10 +702,7 @@ fn rewrite_path(
     let is_last = level + 1 == path.len();
     match cur.node() {
         TapeNode::Object { .. } => {
-            let mut entries: BTreeMap<Cow<'_, str>, TapeValue<'_, '_>> = BTreeMap::new();
-            for (rk, v) in cur.object_iter() {
-                entries.insert(rk.unescape()?, v);
-            }
+            let (entries, map_held) = reserve_object_entries(cur, scratch, comparisons)?;
             let exists = entries.contains_key(step);
             let mut insert_new = false;
             if is_last
@@ -482,6 +715,7 @@ fn rewrite_path(
             let mut first = true;
             let mut emitted_new = false;
             for (k, v) in entries {
+                poll_cancel(scratch.resources(), comparisons)?;
                 if insert_new
                     && !emitted_new
                     && step < k.as_ref()
@@ -493,7 +727,7 @@ fn rewrite_path(
                     first = false;
                     write_json_str(out, step);
                     out.push(':');
-                    write_set_value(level, new_val, out)?;
+                    write_set_value(level, new_val, out, scratch, comparisons)?;
                     emitted_new = true;
                 }
                 if k.as_ref() == step {
@@ -507,7 +741,7 @@ fn rewrite_path(
                                 first = false;
                                 write_json_str(out, k.as_ref());
                                 out.push(':');
-                                write_set_value(level, new_val, out)?;
+                                write_set_value(level, new_val, out, scratch, comparisons)?;
                             }
                         }
                     } else {
@@ -517,7 +751,7 @@ fn rewrite_path(
                         first = false;
                         write_json_str(out, k.as_ref());
                         out.push(':');
-                        rewrite_path(v, path, level + 1, op, out)?;
+                        rewrite_path(v, path, level + 1, op, out, scratch, comparisons)?;
                     }
                 } else {
                     if !first {
@@ -526,9 +760,10 @@ fn rewrite_path(
                     first = false;
                     write_json_str(out, k.as_ref());
                     out.push(':');
-                    v.write_canonical(out);
+                    v.write_canonical_metered(out, scratch, comparisons)?;
                 }
             }
+            scratch.shrink(map_held);
             if insert_new
                 && !emitted_new
                 && let PathOp::Set { new_val, .. } = op
@@ -538,7 +773,7 @@ fn rewrite_path(
                 }
                 write_json_str(out, step);
                 out.push(':');
-                write_set_value(level, new_val, out)?;
+                write_set_value(level, new_val, out, scratch, comparisons)?;
             }
             out.push('}');
             Ok(())
@@ -572,10 +807,11 @@ fn rewrite_path(
                     create: true,
                 } = op
             {
-                write_set_value(level, new_val, out)?;
+                write_set_value(level, new_val, out, scratch, comparisons)?;
                 first = false;
             }
             for (i, elem) in cur.array_iter().enumerate() {
+                poll_cancel(scratch.resources(), comparisons)?;
                 if Some(i) == resolved {
                     if is_last {
                         match op {
@@ -585,7 +821,7 @@ fn rewrite_path(
                                     out.push(',');
                                 }
                                 first = false;
-                                write_set_value(level, new_val, out)?;
+                                write_set_value(level, new_val, out, scratch, comparisons)?;
                             }
                         }
                     } else {
@@ -593,14 +829,14 @@ fn rewrite_path(
                             out.push(',');
                         }
                         first = false;
-                        rewrite_path(elem, path, level + 1, op, out)?;
+                        rewrite_path(elem, path, level + 1, op, out, scratch, comparisons)?;
                     }
                 } else {
                     if !first {
                         out.push(',');
                     }
                     first = false;
-                    elem.write_canonical(out);
+                    elem.write_canonical_metered(out, scratch, comparisons)?;
                 }
             }
             if is_last
@@ -613,27 +849,36 @@ fn rewrite_path(
                 if !first {
                     out.push(',');
                 }
-                write_set_value(level, new_val, out)?;
+                write_set_value(level, new_val, out, scratch, comparisons)?;
             }
             out.push(']');
             Ok(())
         }
-        _ => {
-            cur.write_canonical(out);
-            Ok(())
-        }
+        _ => cur.write_canonical_metered(out, scratch, comparisons),
     }
 }
 
 /// PostgreSQL `jsonb_typeof` / `json_typeof`.
 pub fn json_typeof(json: &str) -> Result<&'static str> {
-    let tape = JsonTape::parse(json)?;
+    json_typeof_with_resources(json, &Unmetered { micros: 0 })
+}
+
+/// PostgreSQL `jsonb_typeof` / `json_typeof` with tracked tape parsing and cancellation.
+pub fn json_typeof_with_resources(json: &str, rc: &dyn Resources) -> Result<&'static str> {
+    rc.check_cancel()?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     Ok(tape.root().type_name())
 }
 
 /// PostgreSQL `jsonb_array_length` / `json_array_length` (raises `22023` on non-array).
 pub fn json_array_length(json: &str) -> Result<i32> {
-    let tape = JsonTape::parse(json)?;
+    json_array_length_with_resources(json, &Unmetered { micros: 0 })
+}
+
+/// PostgreSQL `jsonb_array_length` / `json_array_length` with tracked tape parsing and cancel.
+pub fn json_array_length_with_resources(json: &str, rc: &dyn Resources) -> Result<i32> {
+    rc.check_cancel()?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
     let root = tape.root();
     match root.array_len() {
         Some(n) => i32::try_from(n).map_err(|_| invalid_param("JSON array length exceeds INT4")),
@@ -646,9 +891,28 @@ pub fn json_array_length(json: &str) -> Result<i32> {
 
 /// PostgreSQL `jsonb_strip_nulls(target [, strip_in_arrays])`.
 pub fn json_strip_nulls(json: &str, strip_in_arrays: bool) -> Result<Json> {
-    let tape = JsonTape::parse(json)?;
+    json_strip_nulls_with_resources(json, strip_in_arrays, &Unmetered { micros: 0 })
+}
+
+/// PostgreSQL `jsonb_strip_nulls` with tracked tape/scratch allocations and cancellation.
+pub fn json_strip_nulls_with_resources(
+    json: &str,
+    strip_in_arrays: bool,
+    rc: &dyn Resources,
+) -> Result<Json> {
+    rc.check_cancel()?;
+    let tape = JsonTape::parse_tracked(json, rc.tracked_resources())?;
+    let mut scratch = Reservation::new(rc);
+    scratch.grow(json.len())?;
+    let mut comparisons = 0u64;
     let mut out = String::with_capacity(json.len().min(1_048_576));
-    write_stripped_nulls(tape.root(), strip_in_arrays, &mut out)?;
+    write_stripped_nulls(
+        tape.root(),
+        strip_in_arrays,
+        &mut out,
+        &mut scratch,
+        &mut comparisons,
+    )?;
     Ok(Json::from_canonical_string(out))
 }
 
@@ -657,16 +921,17 @@ fn write_stripped_nulls(
     val: TapeValue<'_, '_>,
     strip_in_arrays: bool,
     out: &mut String,
+    scratch: &mut Reservation<'_>,
+    comparisons: &mut u64,
 ) -> Result<()> {
+    poll_cancel(scratch.resources(), comparisons)?;
     match val.node() {
         TapeNode::Object { .. } => {
-            let mut entries: BTreeMap<Cow<'_, str>, TapeValue<'_, '_>> = BTreeMap::new();
-            for (rk, v) in val.object_iter() {
-                entries.insert(rk.unescape()?, v);
-            }
+            let (entries, map_held) = reserve_object_entries(val, scratch, comparisons)?;
             out.push('{');
             let mut first = true;
             for (k, v) in entries {
+                poll_cancel(scratch.resources(), comparisons)?;
                 if v.is_null() {
                     continue;
                 }
@@ -676,14 +941,16 @@ fn write_stripped_nulls(
                 first = false;
                 write_json_str(out, k.as_ref());
                 out.push(':');
-                write_stripped_nulls(v, strip_in_arrays, out)?;
+                write_stripped_nulls(v, strip_in_arrays, out, scratch, comparisons)?;
             }
+            scratch.shrink(map_held);
             out.push('}');
         }
         TapeNode::Array { .. } => {
             out.push('[');
             let mut first = true;
             for elem in val.array_iter() {
+                poll_cancel(scratch.resources(), comparisons)?;
                 if strip_in_arrays && elem.is_null() {
                     continue;
                 }
@@ -691,11 +958,11 @@ fn write_stripped_nulls(
                     out.push(',');
                 }
                 first = false;
-                write_stripped_nulls(elem, strip_in_arrays, out)?;
+                write_stripped_nulls(elem, strip_in_arrays, out, scratch, comparisons)?;
             }
             out.push(']');
         }
-        _ => val.write_canonical(out),
+        _ => val.write_canonical_metered(out, scratch, comparisons)?,
     }
     Ok(())
 }
@@ -775,17 +1042,17 @@ pub fn json_each(json: &str, as_text: bool) -> Result<Vec<(String, Value)>> {
 
 fn write_object_filtered(
     obj: TapeValue<'_, '_>,
-    mut keep: impl FnMut(&str) -> Result<bool>,
+    mut keep: impl FnMut(&str, &mut u64) -> Result<bool>,
     out: &mut String,
+    scratch: &mut Reservation<'_>,
+    comparisons: &mut u64,
 ) -> Result<()> {
-    let mut entries: BTreeMap<Cow<'_, str>, TapeValue<'_, '_>> = BTreeMap::new();
-    for (rk, v) in obj.object_iter() {
-        entries.insert(rk.unescape()?, v);
-    }
+    let (entries, map_held) = reserve_object_entries(obj, scratch, comparisons)?;
     out.push('{');
     let mut first = true;
     for (k, v) in entries {
-        if !keep(k.as_ref())? {
+        poll_cancel(scratch.resources(), comparisons)?;
+        if !keep(k.as_ref(), comparisons)? {
             continue;
         }
         if !first {
@@ -794,8 +1061,9 @@ fn write_object_filtered(
         first = false;
         write_json_str(out, k.as_ref());
         out.push(':');
-        v.write_canonical(out);
+        v.write_canonical_metered(out, scratch, comparisons)?;
     }
+    scratch.shrink(map_held);
     out.push('}');
     Ok(())
 }
@@ -836,8 +1104,66 @@ pub fn value_to_json_string_with_enums_max_depth(
     enums: crate::ctx::EnumLookup<'_>,
     max_depth: usize,
 ) -> Result<String> {
+    value_to_json_string_with_enums_max_depth_with_resources(
+        val,
+        tz,
+        enums,
+        max_depth,
+        &Unmetered { micros: 0 },
+    )
+}
+
+/// Converts any SQL [`Value`] to a canonical JSON string using `enums`, tracking tape, output,
+/// and scratch allocations against `rc` and polling cooperative cancellation.
+pub fn value_to_json_string_with_enums_max_depth_with_resources(
+    val: &Value,
+    tz: &TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+    max_depth: usize,
+    rc: &dyn Resources,
+) -> Result<String> {
+    rc.check_cancel()?;
+    let mut scratch = Reservation::new(rc);
+    let mut comparisons = 0u64;
     let mut out = String::new();
-    write_value_as_json_with_enums_max_depth(val, tz, enums, max_depth, &mut out)?;
+    write_value_as_json_opt_enums(
+        val,
+        tz,
+        Some(enums),
+        max_depth,
+        None,
+        &mut out,
+        &mut scratch,
+        &mut comparisons,
+    )?;
+    Ok(out)
+}
+
+/// Converts any SQL [`Value`] to a canonical JSON string using `enums`, enforcing
+/// `max_out_bytes` before allocating escaped JSON output buffers, tracking tape, output, and
+/// scratch allocations against `rc`, and polling cooperative cancellation.
+pub fn value_to_json_string_with_enums_max_depth_capped_with_resources(
+    val: &Value,
+    tz: &TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+    max_depth: usize,
+    max_out_bytes: usize,
+    rc: &dyn Resources,
+) -> Result<String> {
+    rc.check_cancel()?;
+    let mut scratch = Reservation::new(rc);
+    let mut comparisons = 0u64;
+    let mut out = String::new();
+    write_value_as_json_opt_enums(
+        val,
+        tz,
+        Some(enums),
+        max_depth,
+        Some(max_out_bytes),
+        &mut out,
+        &mut scratch,
+        &mut comparisons,
+    )?;
     Ok(out)
 }
 
@@ -853,7 +1179,82 @@ pub fn value_to_json_with_enums(
     tz: &TimeZone,
     enums: crate::ctx::EnumLookup<'_>,
 ) -> Result<Json> {
-    Json::try_from_canonical_string(value_to_json_string_with_enums(val, tz, enums)?)
+    value_to_json_with_enums_with_resources(val, tz, enums, &Unmetered { micros: 0 })
+}
+
+/// Converts any SQL [`Value`] to a canonical [`Json`] value with tracked allocations and
+/// cooperative cancellation polling.
+pub fn value_to_json_with_resources(
+    val: &Value,
+    tz: &TimeZone,
+    rc: &dyn Resources,
+) -> Result<Json> {
+    rc.check_cancel()?;
+    let mut scratch = Reservation::new(rc);
+    let mut comparisons = 0u64;
+    let mut out = String::new();
+    write_value_as_json_opt_enums(
+        val,
+        tz,
+        None,
+        MAX_JSON_NESTING_DEPTH,
+        None,
+        &mut out,
+        &mut scratch,
+        &mut comparisons,
+    )?;
+    Json::try_from_canonical_string(out)
+}
+
+/// Converts any SQL [`Value`] to a canonical [`Json`] value using `enums` with tracked
+/// allocations and cooperative cancellation polling (`ADR-0130`).
+pub fn value_to_json_with_enums_with_resources(
+    val: &Value,
+    tz: &TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+    rc: &dyn Resources,
+) -> Result<Json> {
+    rc.check_cancel()?;
+    let mut scratch = Reservation::new(rc);
+    let mut comparisons = 0u64;
+    let mut out = String::new();
+    write_value_as_json_opt_enums(
+        val,
+        tz,
+        Some(enums),
+        MAX_JSON_NESTING_DEPTH,
+        None,
+        &mut out,
+        &mut scratch,
+        &mut comparisons,
+    )?;
+    Json::try_from_canonical_string(out)
+}
+
+/// Converts any SQL [`Value`] to a canonical [`Json`] value using `enums`, enforcing
+/// `max_out_bytes` before allocating escaped JSON output buffers (`ADR-0130`).
+pub fn value_to_json_with_enums_capped_with_resources(
+    val: &Value,
+    tz: &TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+    max_out_bytes: usize,
+    rc: &dyn Resources,
+) -> Result<Json> {
+    rc.check_cancel()?;
+    let mut scratch = Reservation::new(rc);
+    let mut comparisons = 0u64;
+    let mut out = String::new();
+    write_value_as_json_opt_enums(
+        val,
+        tz,
+        Some(enums),
+        MAX_JSON_NESTING_DEPTH,
+        Some(max_out_bytes),
+        &mut out,
+        &mut scratch,
+        &mut comparisons,
+    )?;
+    Json::try_from_canonical_string(out)
 }
 
 /// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`.
@@ -869,7 +1270,19 @@ pub fn write_value_as_json_max_depth(
     max_depth: usize,
     out: &mut String,
 ) -> Result<()> {
-    write_value_as_json_opt_enums(val, tz, None, max_depth, out)
+    let rc = Unmetered { micros: 0 };
+    let mut scratch = Reservation::new(&rc);
+    let mut comparisons = 0u64;
+    write_value_as_json_opt_enums(
+        val,
+        tz,
+        None,
+        max_depth,
+        None,
+        out,
+        &mut scratch,
+        &mut comparisons,
+    )
 }
 
 /// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`, resolving
@@ -893,60 +1306,143 @@ pub fn write_value_as_json_with_enums_max_depth(
     max_depth: usize,
     out: &mut String,
 ) -> Result<()> {
-    write_value_as_json_opt_enums(val, tz, Some(enums), max_depth, out)
+    let rc = Unmetered { micros: 0 };
+    let mut scratch = Reservation::new(&rc);
+    let mut comparisons = 0u64;
+    write_value_as_json_opt_enums(
+        val,
+        tz,
+        Some(enums),
+        max_depth,
+        None,
+        out,
+        &mut scratch,
+        &mut comparisons,
+    )
 }
 
+fn json_scalar_reserve_estimate(val: &Value) -> usize {
+    match val {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Text(s) => json_escaped_len(s).saturating_add(2),
+        Value::Bytes(b) => b.len().saturating_mul(2).saturating_add(5),
+        // Rust `f64::to_string()` prints fixed-point decimals up to 327 B (e.g. `-5e-324`).
+        Value::Float64(_) => 340,
+        // Covers Interval (~69 B), Float32 (~49 B), Decimal (<=41 B), Timestamptz (<=40 B), and Uuid (38 B).
+        _ => 80,
+    }
+}
+
+#[inline]
+fn reserve_json_out(
+    out_len: usize,
+    add: usize,
+    scratch: &mut Reservation<'_>,
+    max_out: Option<usize>,
+) -> Result<()> {
+    let next = out_len.saturating_add(add);
+    if let Some(cap) = max_out
+        && next > cap
+    {
+        return Err(Error::MemoryBudgetExceeded {
+            used: next,
+            budget: cap,
+        });
+    }
+    scratch.grow(add)
+}
+
+#[allow(clippy::too_many_arguments)]
 // recursion-bounded: RizzDB arrays only hold scalar elements (no nested Value::Array), so recursion depth is at most 1.
 fn write_value_as_json_opt_enums(
     val: &Value,
     tz: &TimeZone,
     enums: Option<crate::ctx::EnumLookup<'_>>,
     max_depth: usize,
+    max_out: Option<usize>,
     out: &mut String,
+    scratch: &mut Reservation<'_>,
+    comparisons: &mut u64,
 ) -> Result<()> {
+    poll_cancel(scratch.resources(), comparisons)?;
     if let Value::Enum(ev) = val {
         let label = enums
             .and_then(|lookup| lookup(ev.type_id))
             .and_then(|def| def.label_of(ev.sort_order).map(str::to_owned));
         match label {
-            Some(s) => write_json_str(out, &s),
-            None => write_json_str(
-                out,
-                &format!("enum({}:{})", ev.type_id.get(), ev.sort_order),
-            ),
+            Some(s) => {
+                let est = json_escaped_len(&s).saturating_add(2);
+                reserve_json_out(out.len(), est, scratch, max_out)?;
+                write_json_str(out, &s);
+            }
+            None => {
+                let fallback = format!("enum({}:{})", ev.type_id.get(), ev.sort_order);
+                let est = json_escaped_len(&fallback).saturating_add(2);
+                reserve_json_out(out.len(), est, scratch, max_out)?;
+                write_json_str(out, &fallback);
+            }
         }
         return Ok(());
     }
-    if val.write_json_scalar_in_tz(tz, out, write_json_str) {
-        return Ok(());
+    if !matches!(val, Value::Json(_) | Value::Array(_)) {
+        let est = json_scalar_reserve_estimate(val);
+        reserve_json_out(out.len(), est, scratch, max_out)?;
+        if val.write_json_scalar_in_tz(tz, out, write_json_str) {
+            return Ok(());
+        }
     }
     match val {
         Value::Json(j) => {
-            let tape = JsonTape::parse(j.as_str())?;
+            let tape =
+                JsonTape::parse_tracked(j.as_str(), scratch.resources().tracked_resources())?;
             if tape.root().max_depth() > max_depth {
                 return Err(invalid_json("recursion limit exceeded"));
             }
-            tape.root().write_canonical(out);
+            reserve_json_out(out.len(), j.as_str().len(), scratch, max_out)?;
+            tape.root()
+                .write_canonical_metered(out, scratch, comparisons)?;
         }
         Value::Array(arr) => {
-            let vals = arr.decode_values();
             let dims = arr.dims();
             let nesting = dims.len().max(1);
             let remaining = max_depth
                 .checked_sub(nesting)
                 .ok_or_else(|| invalid_json("recursion limit exceeded"))?;
+            let mut it = arr.iter();
             if dims.len() <= 1 {
+                reserve_json_out(out.len(), 1, scratch, max_out)?;
                 out.push('[');
-                for (i, v) in vals.iter().enumerate() {
+                for (i, v) in it.enumerate() {
                     if i > 0 {
+                        reserve_json_out(out.len(), 1, scratch, max_out)?;
                         out.push(',');
                     }
-                    write_value_as_json_opt_enums(v, tz, enums, remaining, out)?;
+                    write_value_as_json_opt_enums(
+                        &v,
+                        tz,
+                        enums,
+                        remaining,
+                        max_out,
+                        out,
+                        scratch,
+                        comparisons,
+                    )?;
                 }
+                reserve_json_out(out.len(), 1, scratch, max_out)?;
                 out.push(']');
             } else {
-                let mut cursor = 0usize;
-                write_nd_array_as_json(&vals, &dims, &mut cursor, tz, enums, remaining, out)?;
+                write_nd_array_as_json(
+                    &mut it,
+                    &dims,
+                    tz,
+                    enums,
+                    remaining,
+                    max_out,
+                    out,
+                    scratch,
+                    comparisons,
+                )?;
             }
         }
         _ => unreachable!("scalar values are handled by write_json_scalar_in_tz"),
@@ -954,37 +1450,64 @@ fn write_value_as_json_opt_enums(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 // recursion-bounded: SQL array dimensionality is bounded (<= 6 dims in ArrayVal)
 fn write_nd_array_as_json(
-    vals: &[Value],
+    it: &mut crate::array_val::ArrayIter<'_>,
     dims: &[usize],
-    cursor: &mut usize,
     tz: &TimeZone,
     enums: Option<crate::ctx::EnumLookup<'_>>,
     max_depth: usize,
+    max_out: Option<usize>,
     out: &mut String,
+    scratch: &mut Reservation<'_>,
+    comparisons: &mut u64,
 ) -> Result<()> {
+    poll_cancel(scratch.resources(), comparisons)?;
+    reserve_json_out(out.len(), 1, scratch, max_out)?;
     out.push('[');
     if dims.len() == 1 {
         for i in 0..dims[0] {
             if i > 0 {
+                reserve_json_out(out.len(), 1, scratch, max_out)?;
                 out.push(',');
             }
-            if let Some(v) = vals.get(*cursor) {
-                write_value_as_json_opt_enums(v, tz, enums, max_depth, out)?;
+            if let Some(v) = it.next() {
+                write_value_as_json_opt_enums(
+                    &v,
+                    tz,
+                    enums,
+                    max_depth,
+                    max_out,
+                    out,
+                    scratch,
+                    comparisons,
+                )?;
             } else {
+                reserve_json_out(out.len(), 4, scratch, max_out)?;
                 out.push_str("null");
             }
-            *cursor += 1;
         }
     } else {
         for i in 0..dims[0] {
             if i > 0 {
+                reserve_json_out(out.len(), 1, scratch, max_out)?;
                 out.push(',');
             }
-            write_nd_array_as_json(vals, &dims[1..], cursor, tz, enums, max_depth, out)?;
+            write_nd_array_as_json(
+                it,
+                &dims[1..],
+                tz,
+                enums,
+                max_depth,
+                max_out,
+                out,
+                scratch,
+                comparisons,
+            )?;
         }
     }
+    reserve_json_out(out.len(), 1, scratch, max_out)?;
     out.push(']');
     Ok(())
 }
@@ -1400,6 +1923,224 @@ mod tests {
         let rc_nulls = CancelAfter::new(2);
         assert!(matches!(
             json_has_any_key_with_resources("{}", &nulls, &rc_nulls),
+            Err(Error::QueryCancelled { .. })
+        ));
+    }
+
+    struct TrackedResInner {
+        budget: usize,
+        used: core::sync::atomic::AtomicUsize,
+    }
+
+    impl Resources for TrackedResInner {
+        fn check_cancel(&self) -> Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, bytes: usize) -> Result<()> {
+            let prev = self
+                .used
+                .fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+            if prev.saturating_add(bytes) > self.budget {
+                self.used
+                    .fetch_sub(bytes, core::sync::atomic::Ordering::Relaxed);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: prev.saturating_add(bytes),
+                    budget: self.budget,
+                });
+            }
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.used
+                .fetch_sub(bytes, core::sync::atomic::Ordering::Relaxed);
+        }
+        fn metered(&self) -> bool {
+            true
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+    }
+
+    struct TrackedRes(alloc::sync::Arc<TrackedResInner>);
+
+    impl TrackedRes {
+        fn new(budget: usize) -> Self {
+            Self(alloc::sync::Arc::new(TrackedResInner {
+                budget,
+                used: core::sync::atomic::AtomicUsize::new(0),
+            }))
+        }
+
+        fn used(&self) -> usize {
+            self.0.used.load(core::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Resources for TrackedRes {
+        fn check_cancel(&self) -> Result<()> {
+            self.0.check_cancel()
+        }
+        fn reserve(&self, bytes: usize) -> Result<()> {
+            self.0.reserve(bytes)
+        }
+        fn release(&self, bytes: usize) {
+            self.0.release(bytes)
+        }
+        fn metered(&self) -> bool {
+            true
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+        fn statement(&self) -> crate::ctx::SharedResources {
+            let arc: alloc::sync::Arc<TrackedResInner> = alloc::sync::Arc::clone(&self.0);
+            crate::ctx::SharedResources::new(arc)
+        }
+    }
+
+    #[test]
+    fn json_ops_with_resources_enforce_budget_and_leak_zero_bytes() {
+        use crate::array_val::ArrayVal;
+        use crate::types::ArrayElemType;
+
+        let mut obj = String::from("{");
+        for i in 0..80 {
+            if i > 0 {
+                obj.push(',');
+            }
+            obj.push_str(&format!(r#""k{i}":{i}"#));
+        }
+        obj.push_str(r#","n":null}"#);
+
+        let tight = TrackedRes::new(512);
+        let path_k0 = [Some("k0".to_owned())];
+        let keys_m = [Some("m0".to_owned())];
+        let tz = TimeZone::Utc;
+        let big_arr = Value::Array(
+            ArrayVal::from_1d(
+                ArrayElemType::Text,
+                &(0..40)
+                    .map(|i| Value::text(&format!("element_{i:04}")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+
+        assert!(matches!(
+            json_strip_nulls_with_resources(&obj, false, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_concat_with_resources(&obj, r#"{"z":1}"#, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_set_with_resources(&obj, &path_k0, "99", true, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_delete_key_with_resources(&obj, "k0", &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_delete_keys_with_resources(&obj, &keys_m, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        let arr_json = format!(
+            "[{}]",
+            (0..100)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(matches!(
+            json_delete_index_with_resources(&arr_json, 0, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_delete_path_with_resources(&obj, &path_k0, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_contains_with_resources(&obj, r#"{"k0":0}"#, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_has_key_with_resources(&obj, "k0", &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_has_any_key_with_resources(&obj, &keys_m, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_has_all_keys_with_resources(&obj, &path_k0, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_extract_path_raw_with_resources(&obj, &path_k0, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_extract_path_text_with_resources(&obj, &path_k0, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_typeof_with_resources(&obj, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            json_array_length_with_resources(&arr_json, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            value_to_json_with_resources(&big_arr, &tz, &tight),
+            Err(Error::MemoryBudgetExceeded { .. })
+        ));
+        assert_eq!(tight.used(), 0);
+
+        // Generous budget succeeds and releases 100% of tracked bytes on return.
+        let roomy = TrackedRes::new(1024 * 1024);
+        assert!(json_strip_nulls_with_resources(&obj, false, &roomy).is_ok());
+        assert!(json_concat_with_resources(&obj, r#"{"z":1}"#, &roomy).is_ok());
+        assert!(json_set_with_resources(&obj, &path_k0, "99", true, &roomy).is_ok());
+        assert!(json_delete_key_with_resources(&obj, "k0", &roomy).is_ok());
+        assert!(value_to_json_with_resources(&big_arr, &tz, &roomy).is_ok());
+        assert_eq!(roomy.used(), 0);
+
+        // 2D array serialization via direct ArrayIter preserves exact layout.
+        let arr2d = Value::Array(
+            ArrayVal::from_values(
+                ArrayElemType::Int32,
+                &[2, 2],
+                &[1, 1],
+                &[
+                    Value::Int32(1),
+                    Value::Int32(2),
+                    Value::Int32(3),
+                    Value::Int32(4),
+                ],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            value_to_json(&arr2d, &tz).unwrap().as_str(),
+            "[[1,2],[3,4]]"
+        );
+
+        // write_object_filtered polls cancellation while building the BTreeMap (json_delete_key).
+        let mut wide = String::from("{");
+        for i in 0..600 {
+            if i > 0 {
+                wide.push(',');
+            }
+            wide.push_str(&format!(r#""k{i}":1"#));
+        }
+        wide.push('}');
+        let rc_del = CancelAfter::new(2);
+        assert!(matches!(
+            json_delete_key_with_resources(&wide, "missing", &rc_del),
             Err(Error::QueryCancelled { .. })
         ));
     }

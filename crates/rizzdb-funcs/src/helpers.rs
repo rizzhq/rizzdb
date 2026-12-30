@@ -2,7 +2,8 @@
 
 use rizzdb_core::ast::CmpOp;
 use rizzdb_core::ctx::{Reservation, Resources};
-use rizzdb_core::{DataType, Error, Result, Value};
+use rizzdb_core::query_memory::VALUE_OVERHEAD;
+use rizzdb_core::{ArrayElemType, ArrayVal, DataType, Error, Result, Value};
 
 use super::{
     MAX_SCALAR_STRING_BYTES, invalid, reserve_scalar_bytes, safe_sql_cmp, value_data_type,
@@ -253,6 +254,39 @@ pub fn parse_pg_array_metered<'a>(
     let parsed = rizzdb_core::array::parse_pg_array(raw)?;
     rc.check_cancel()?;
     Ok((parsed, guard))
+}
+
+/// Decodes all leaf elements of `arr` while reserving the estimated `Vec<Value>` and
+/// variable-length `Arc` payload memory against `rc` and polling cancellation every 256 items.
+pub(super) fn decode_array_values_metered<'a>(
+    rc: &'a dyn Resources,
+    arr: &ArrayVal,
+) -> Result<(Vec<Value>, Reservation<'a>)> {
+    rc.check_cancel()?;
+    let card = arr.cardinality();
+    let fixed = card.saturating_mul(std::mem::size_of::<Value>());
+    let is_var_arc = matches!(
+        arr.elem_type(),
+        ArrayElemType::Text | ArrayElemType::Json | ArrayElemType::Bytes
+    );
+    let heap = if is_var_arc {
+        arr.byte_len()
+            .saturating_add(card.saturating_mul(VALUE_OVERHEAD))
+    } else {
+        0
+    };
+    let mut guard = Reservation::new(rc);
+    if rc.metered() {
+        guard.grow(fixed.saturating_add(heap))?;
+    }
+    let mut out = Vec::with_capacity(card.min(4096));
+    for (idx, val) in arr.iter().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
+        out.push(val);
+    }
+    Ok((out, guard))
 }
 
 pub(super) fn eval_pg_array_cmp(

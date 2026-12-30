@@ -2,20 +2,43 @@
 
 use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::json::{
-    MAX_JSON_NESTING_DEPTH, json_array_length, json_concat, json_contains_with_resources,
-    json_delete_index, json_delete_key, json_delete_keys_with_resources, json_delete_path,
-    json_extract_path_raw, json_extract_path_text, json_has_all_keys_with_resources,
-    json_has_any_key_with_resources, json_has_key, json_set, json_strip_nulls, json_typeof,
-    value_to_json_string_with_enums_max_depth,
+    MAX_JSON_NESTING_DEPTH, json_array_length_with_resources, json_concat_with_resources,
+    json_contains_with_resources, json_delete_index_with_resources, json_delete_key_with_resources,
+    json_delete_keys_with_resources, json_delete_path_with_resources, json_escaped_len,
+    json_extract_path_raw_with_resources, json_extract_path_text_with_resources,
+    json_has_all_keys_with_resources, json_has_any_key_with_resources, json_has_key_with_resources,
+    json_set_with_resources, json_strip_nulls_with_resources, json_typeof_with_resources,
+    value_to_json_string_with_enums_max_depth_capped_with_resources,
+    value_to_json_with_enums_capped_with_resources,
 };
 use rizzdb_core::{Error, Json, QueryErrorKind, Result, Value};
 
-use super::helpers::{push_json_quoted_checked, push_scalar_str_checked};
-use super::{invalid, reserve_scalar_bytes, value_data_type};
+use super::helpers::{
+    decode_array_values_metered, push_json_quoted_checked, push_scalar_str_checked,
+};
+use super::{MAX_SCALAR_STRING_BYTES, invalid, value_data_type};
+
+/// Enforces the per-value scalar byte cap without double-charging `QueryMemoryPool` when the
+/// underlying `json::ops` `*_with_resources` helper reserves output and scratch memory directly.
+#[inline]
+fn check_scalar_len(bytes: usize) -> Result<()> {
+    if bytes > MAX_SCALAR_STRING_BYTES {
+        return Err(Error::MemoryBudgetExceeded {
+            used: bytes,
+            budget: MAX_SCALAR_STRING_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// Extracts a 1-D `text[]` array argument into `Vec<Option<String>>` (preserving element `NULL`s),
-/// rejecting multi-dimensional arrays with `2202E` (`InvalidParameterValue` / array subscript).
-fn extract_text_array(val: &Value, func: &str) -> Result<Vec<Option<String>>> {
+/// metering decoded and copied array memory against `rc` and rejecting multi-dimensional arrays
+/// with `2202E` (`InvalidParameterValue` / array subscript).
+fn extract_text_array<'a>(
+    rc: &'a dyn Resources,
+    val: &Value,
+    func: &str,
+) -> Result<(Vec<Option<String>>, Reservation<'a>)> {
     match val {
         Value::Array(arr) => {
             if arr.ndims() > 1 {
@@ -23,8 +46,18 @@ fn extract_text_array(val: &Value, func: &str) -> Result<Vec<Option<String>>> {
                     message: format!("{func}: wrong number of array subscripts"),
                 });
             }
-            let mut out = Vec::with_capacity(arr.cardinality().min(4096));
-            for elem in arr.decode_values() {
+            let (vals, mut guard) = decode_array_values_metered(rc, arr)?;
+            if rc.metered() {
+                guard.grow(
+                    vals.len()
+                        .saturating_mul(std::mem::size_of::<Option<String>>()),
+                )?;
+            }
+            let mut out = Vec::with_capacity(vals.len().min(4096));
+            for (idx, elem) in vals.into_iter().enumerate() {
+                if (idx & 0xff) == 0 {
+                    rc.check_cancel()?;
+                }
                 match elem {
                     Value::Null => out.push(None),
                     Value::Text(s) => out.push(Some(s.to_string())),
@@ -39,7 +72,7 @@ fn extract_text_array(val: &Value, func: &str) -> Result<Vec<Option<String>>> {
                     }
                 }
             }
-            Ok(out)
+            Ok((out, guard))
         }
         other => Err(Error::query_error(
             QueryErrorKind::DatatypeMismatch,
@@ -90,12 +123,14 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 }
                 let j = require_json_str(&args[0], name)?;
-                let path = extract_text_array(&args[1], name)?;
-                let _guard = reserve_scalar_bytes(rc, j.len())?;
+                let (path, _pg) = extract_text_array(rc, &args[1], name)?;
+                check_scalar_len(j.len())?;
                 if name == "JSONB_PATH_EXTRACT" {
-                    Ok(json_extract_path_raw(j, &path)?.map_or(Value::Null, Value::Json))
+                    Ok(json_extract_path_raw_with_resources(j, &path, rc)?
+                        .map_or(Value::Null, Value::Json))
                 } else {
-                    Ok(json_extract_path_text(j, &path)?.map_or(Value::Null, |s| Value::text(&s)))
+                    Ok(json_extract_path_text_with_resources(j, &path, rc)?
+                        .map_or(Value::Null, |s| Value::text(&s)))
                 }
             }
             "JSONB_EXTRACT_PATH"
@@ -125,11 +160,13 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         }
                     }
                 }
-                let _guard = reserve_scalar_bytes(rc, j.len())?;
+                check_scalar_len(j.len())?;
                 if matches!(name, "JSONB_EXTRACT_PATH" | "JSON_EXTRACT_PATH") {
-                    Ok(json_extract_path_raw(j, &path)?.map_or(Value::Null, Value::Json))
+                    Ok(json_extract_path_raw_with_resources(j, &path, rc)?
+                        .map_or(Value::Null, Value::Json))
                 } else {
-                    Ok(json_extract_path_text(j, &path)?.map_or(Value::Null, |s| Value::text(&s)))
+                    Ok(json_extract_path_text_with_resources(j, &path, rc)?
+                        .map_or(Value::Null, |s| Value::text(&s)))
                 }
             }
             "JSONB_CONTAINS" | "JSONB_CONTAINED" => {
@@ -141,7 +178,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 }
                 let a = require_json_str(&args[0], name)?;
                 let b = require_json_str(&args[1], name)?;
-                let _guard = reserve_scalar_bytes(rc, a.len().saturating_add(b.len()))?;
+                check_scalar_len(a.len().saturating_add(b.len()))?;
                 let ok = if name == "JSONB_CONTAINS" {
                     json_contains_with_resources(a, b, rc)?
                 } else {
@@ -158,7 +195,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 }
                 let j = require_json_str(&args[0], name)?;
                 let key = require_text_str(&args[1], name)?;
-                Ok(Value::Bool(json_has_key(j, key)?))
+                Ok(Value::Bool(json_has_key_with_resources(j, key, rc)?))
             }
             "JSONB_EXISTS_ANY" | "JSONB_EXISTS_ALL" => {
                 if args.len() != 2 {
@@ -168,7 +205,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 }
                 let j = require_json_str(&args[0], name)?;
-                let keys = extract_text_array(&args[1], name)?;
+                let (keys, _kg) = extract_text_array(rc, &args[1], name)?;
                 let ok = if name == "JSONB_EXISTS_ANY" {
                     json_has_any_key_with_resources(j, &keys, rc)?
                 } else {
@@ -185,8 +222,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 }
                 let a = require_json_str(&args[0], name)?;
                 let b = require_json_str(&args[1], name)?;
-                let _guard = reserve_scalar_bytes(rc, a.len().saturating_add(b.len()))?;
-                Ok(Value::Json(json_concat(a, b)?))
+                check_scalar_len(a.len().saturating_add(b.len()))?;
+                Ok(Value::Json(json_concat_with_resources(a, b, rc)?))
             }
             "JSONB_DELETE" => {
                 if args.len() != 2 {
@@ -197,8 +234,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 }
                 let j = require_json_str(&args[0], name)?;
                 let key = require_text_str(&args[1], name)?;
-                let _guard = reserve_scalar_bytes(rc, j.len())?;
-                Ok(Value::Json(json_delete_key(j, key)?))
+                check_scalar_len(j.len())?;
+                Ok(Value::Json(json_delete_key_with_resources(j, key, rc)?))
             }
             "JSONB_DELETE_ARRAY" => {
                 if args.len() != 2 {
@@ -208,8 +245,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 }
                 let j = require_json_str(&args[0], name)?;
-                let keys = extract_text_array(&args[1], name)?;
-                let _guard = reserve_scalar_bytes(rc, j.len())?;
+                let (keys, _kg) = extract_text_array(rc, &args[1], name)?;
+                check_scalar_len(j.len())?;
                 Ok(Value::Json(json_delete_keys_with_resources(j, &keys, rc)?))
             }
             "JSONB_DELETE_IDX" => {
@@ -229,8 +266,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         ),
                     ));
                 };
-                let _guard = reserve_scalar_bytes(rc, j.len())?;
-                Ok(Value::Json(json_delete_index(j, idx)?))
+                check_scalar_len(j.len())?;
+                Ok(Value::Json(json_delete_index_with_resources(j, idx, rc)?))
             }
             "JSONB_DELETE_PATH" => {
                 if args.len() != 2 {
@@ -240,9 +277,9 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 }
                 let j = require_json_str(&args[0], name)?;
-                let path = extract_text_array(&args[1], name)?;
-                let _guard = reserve_scalar_bytes(rc, j.len())?;
-                Ok(Value::Json(json_delete_path(j, &path)?))
+                let (path, _pg) = extract_text_array(rc, &args[1], name)?;
+                check_scalar_len(j.len())?;
+                Ok(Value::Json(json_delete_path_with_resources(j, &path, rc)?))
             }
             "JSONB_TYPEOF" | "JSON_TYPEOF" => {
                 if args.len() != 1 {
@@ -252,7 +289,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 }
                 let j = require_json_str(&args[0], name)?;
-                Ok(Value::text(json_typeof(j)?))
+                Ok(Value::text(json_typeof_with_resources(j, rc)?))
             }
             "JSONB_ARRAY_LENGTH" | "JSON_ARRAY_LENGTH" => {
                 if args.len() != 1 {
@@ -262,7 +299,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 }
                 let j = require_json_str(&args[0], name)?;
-                Ok(Value::Int32(json_array_length(j)?))
+                Ok(Value::Int32(json_array_length_with_resources(j, rc)?))
             }
             "JSONB_SET" => {
                 if !(3..=4).contains(&args.len()) {
@@ -272,7 +309,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 }
                 let target = require_json_str(&args[0], name)?;
-                let path = extract_text_array(&args[1], name)?;
+                let (path, _pg) = extract_text_array(rc, &args[1], name)?;
                 let new_val = require_json_str(&args[2], name)?;
                 let create = match args.get(3) {
                     Some(Value::Bool(b)) => *b,
@@ -287,8 +324,20 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     }
                     None => true,
                 };
-                let _guard = reserve_scalar_bytes(rc, target.len().saturating_add(new_val.len()))?;
-                Ok(Value::Json(json_set(target, &path, new_val, create)?))
+                let path_bytes = path
+                    .iter()
+                    .filter_map(Option::as_deref)
+                    .map(|s| json_escaped_len(s).saturating_add(4))
+                    .fold(0usize, usize::saturating_add);
+                check_scalar_len(
+                    target
+                        .len()
+                        .saturating_add(new_val.len())
+                        .saturating_add(path_bytes),
+                )?;
+                Ok(Value::Json(json_set_with_resources(
+                    target, &path, new_val, create, rc,
+                )?))
             }
             "JSONB_STRIP_NULLS" | "JSON_STRIP_NULLS" => {
                 if !(1..=2).contains(&args.len()) {
@@ -311,8 +360,12 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     }
                     None => false,
                 };
-                let _guard = reserve_scalar_bytes(rc, j.len())?;
-                Ok(Value::Json(json_strip_nulls(j, strip_in_arrays)?))
+                check_scalar_len(j.len())?;
+                Ok(Value::Json(json_strip_nulls_with_resources(
+                    j,
+                    strip_in_arrays,
+                    rc,
+                )?))
             }
             "JSON_BUILD_OBJECT" | "JSONB_BUILD_OBJECT" => {
                 let (pairs, rem) = args.as_chunks::<2>();
@@ -323,11 +376,12 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 }
                 let tz = rc.time_zone();
                 let mut guard = Reservation::new(rc);
-                let mut out = String::from("{");
+                let mut out = String::new();
+                push_scalar_str_checked(&mut out, "{", &mut guard)?;
                 for pair in pairs {
                     rc.check_cancel()?;
                     if out.len() > 1 {
-                        out.push(',');
+                        push_scalar_str_checked(&mut out, ",", &mut guard)?;
                     }
                     let k = &pair[0];
                     let v = &pair[1];
@@ -353,16 +407,18 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         }
                     };
                     push_json_quoted_checked(rc, &mut out, k_str, &mut guard)?;
-                    out.push(':');
-                    let encoded = value_to_json_string_with_enums_max_depth(
+                    push_scalar_str_checked(&mut out, ":", &mut guard)?;
+                    let encoded = value_to_json_string_with_enums_max_depth_capped_with_resources(
                         v,
                         tz,
                         &|id| rc.enum_def(id),
                         MAX_JSON_NESTING_DEPTH - 1,
+                        MAX_SCALAR_STRING_BYTES.saturating_sub(out.len()),
+                        rc,
                     )?;
                     push_scalar_str_checked(&mut out, &encoded, &mut guard)?;
                 }
-                out.push('}');
+                push_scalar_str_checked(&mut out, "}", &mut guard)?;
                 let parsed = Json::parse_tracked(&out, rc.tracked_resources()).map(Value::Json);
                 drop(guard);
                 parsed
@@ -370,21 +426,24 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
             "JSON_BUILD_ARRAY" | "JSONB_BUILD_ARRAY" => {
                 let tz = rc.time_zone();
                 let mut guard = Reservation::new(rc);
-                let mut out = String::from("[");
+                let mut out = String::new();
+                push_scalar_str_checked(&mut out, "[", &mut guard)?;
                 for (i, v) in args.iter().enumerate() {
                     rc.check_cancel()?;
                     if i > 0 {
-                        out.push(',');
+                        push_scalar_str_checked(&mut out, ",", &mut guard)?;
                     }
-                    let encoded = value_to_json_string_with_enums_max_depth(
+                    let encoded = value_to_json_string_with_enums_max_depth_capped_with_resources(
                         v,
                         tz,
                         &|id| rc.enum_def(id),
                         MAX_JSON_NESTING_DEPTH - 1,
+                        MAX_SCALAR_STRING_BYTES.saturating_sub(out.len()),
+                        rc,
                     )?;
                     push_scalar_str_checked(&mut out, &encoded, &mut guard)?;
                 }
-                out.push(']');
+                push_scalar_str_checked(&mut out, "]", &mut guard)?;
                 let parsed = Json::parse_tracked(&out, rc.tracked_resources()).map(Value::Json);
                 drop(guard);
                 parsed
@@ -397,10 +456,13 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     return Ok(Value::Null);
                 }
                 let tz = rc.time_zone();
-                let j = rizzdb_core::json::value_to_json_with_enums(&args[0], tz, &|id| {
-                    rc.enum_def(id)
-                })?;
-                let _guard = reserve_scalar_bytes(rc, j.as_str().len())?;
+                let j = value_to_json_with_enums_capped_with_resources(
+                    &args[0],
+                    tz,
+                    &|id| rc.enum_def(id),
+                    MAX_SCALAR_STRING_BYTES,
+                    rc,
+                )?;
                 Ok(Value::Json(j))
             }
             "ROW_TO_JSON" => {

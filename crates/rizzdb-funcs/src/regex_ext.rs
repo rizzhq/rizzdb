@@ -1,12 +1,12 @@
 //! Linear-time PikeVM capture matching and PostgreSQL regex functions:
 //! `regexp_replace`, `regexp_match`, and `regexp_matches`.
 
-use rizzdb_core::ctx::Resources;
+use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::{ArrayElemType, Error, Result, Value};
 
 use super::array::build_pg_array_values;
 use super::regex::{CompiledRegex, Inst, RegexOpts, compile_regex_with_opts};
-use super::{MAX_SCALAR_STRING_BYTES, invalid, reserve_scalar_bytes, value_data_type};
+use super::{MAX_SCALAR_STRING_BYTES, invalid, value_data_type};
 
 const MAX_REGEX_MATCHES: usize = 100_000;
 
@@ -22,12 +22,19 @@ struct PgReFlags {
     global: bool,
 }
 
-fn parse_pg_re_flags(flag_str: Option<&str>, allow_global: bool) -> Result<PgReFlags> {
+fn parse_pg_re_flags(
+    rc: &dyn Resources,
+    flag_str: Option<&str>,
+    allow_global: bool,
+) -> Result<PgReFlags> {
     let mut out = PgReFlags::default();
     let Some(flags) = flag_str else {
         return Ok(out);
     };
-    for ch in flags.chars() {
+    for (idx, ch) in flags.chars().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
         match ch {
             'g' => {
                 if !allow_global {
@@ -70,7 +77,32 @@ fn parse_pg_re_flags(flag_str: Option<&str>, allow_global: bool) -> Result<PgReF
     Ok(out)
 }
 
-/// Linear-time PikeVM capture match starting at or after `search_start` (byte offset into `text`).
+fn collect_char_positions<'a>(
+    rc: &'a dyn Resources,
+    text: &str,
+    start_byte: usize,
+) -> Result<(Vec<(usize, char)>, Reservation<'a>)> {
+    rc.check_cancel()?;
+    let slice = &text[start_byte..];
+    let mut guard = Reservation::new(rc);
+    if rc.metered() {
+        guard.grow(
+            slice
+                .len()
+                .saturating_mul(std::mem::size_of::<(usize, char)>()),
+        )?;
+    }
+    let mut positions = Vec::with_capacity(slice.len().min(4096));
+    for (idx, (rel, ch)) in slice.char_indices().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
+        positions.push((start_byte + rel, ch));
+    }
+    Ok((positions, guard))
+}
+
+/// Linear-time PikeVM capture match starting at or after the first entry in `char_positions`.
 ///
 /// Returns `Ok(Some(slots))` where `slots.len() == (num_captures + 1) * 2` holding start/end byte
 /// offsets (with `slots[0..2]` = full match, `slots[2*k..2*k+2]` = capture group `k`).
@@ -78,23 +110,26 @@ fn pike_find_first(
     re: &CompiledRegex,
     rc: &dyn Resources,
     text: &str,
-    search_start: usize,
+    char_positions: &[(usize, char)],
 ) -> Result<Option<Vec<Option<usize>>>> {
     let n_slots = (usize::from(re.num_captures) + 1) * 2;
     let n_states = re.insts.len();
+    let mut seen_guard = Reservation::new(rc);
+    if rc.metered() {
+        seen_guard.grow(n_states.saturating_mul(std::mem::size_of::<u32>()))?;
+    }
+    let thread_bytes = std::mem::size_of::<(u32, Vec<Option<usize>>)>()
+        .saturating_add(n_slots.saturating_mul(std::mem::size_of::<Option<usize>>()));
+    let mut thread_guard = Reservation::new(rc);
+    let metered = rc.metered();
+
     let mut curr: Vec<(u32, Vec<Option<usize>>)> = Vec::new();
     let mut next: Vec<(u32, Vec<Option<usize>>)> = Vec::new();
+    // alloc-bounded: n_states <= MAX_REGEX_STATES and metered via seen_guard
     let mut seen: Vec<u32> = vec![0; n_states];
     let mut epoch: u32 = 0;
 
     let mut best: Option<Vec<Option<usize>>> = None;
-
-    // Collect (byte_offset, char) for the suffix starting at `search_start`.
-    let slice = &text[search_start..];
-    let mut char_positions: Vec<(usize, char)> = Vec::new();
-    for (rel, ch) in slice.char_indices() {
-        char_positions.push((search_start + rel, ch));
-    }
     let end_byte = text.len();
 
     let is_line_start = |pos: usize| -> bool {
@@ -115,6 +150,7 @@ fn pike_find_first(
     #[allow(clippy::too_many_arguments)]
     fn add_thread(
         re: &CompiledRegex,
+        rc: &dyn Resources,
         start_pc: u32,
         slots: Vec<Option<usize>>,
         pos: usize,
@@ -124,11 +160,19 @@ fn pike_find_first(
         seen: &mut [u32],
         epoch: u32,
         best: &mut Option<Vec<Option<usize>>>,
-    ) -> bool {
+        thread_guard: &mut Reservation<'_>,
+        thread_bytes: usize,
+        metered: bool,
+    ) -> Result<bool> {
         // Explicit stack preserves left-to-right Split priority (push second branch first so first
         // branch pops first).
         let mut stack: Vec<(u32, Vec<Option<usize>>)> = vec![(start_pc, slots)];
+        let mut steps = 0u64;
         while let Some((pc, mut cur_slots)) = stack.pop() {
+            if (steps & 0xff) == 0 {
+                rc.check_cancel()?;
+            }
+            steps = steps.wrapping_add(1);
             let idx = pc as usize;
             if seen[idx] == epoch {
                 continue;
@@ -137,12 +181,15 @@ fn pike_find_first(
             match re.insts[idx] {
                 Inst::Match => {
                     *best = Some(cur_slots);
-                    return true;
+                    return Ok(true);
                 }
                 Inst::Jump(target) => {
                     stack.push((target, cur_slots));
                 }
                 Inst::Split(a, b) => {
+                    if metered {
+                        thread_guard.grow(thread_bytes)?;
+                    }
                     stack.push((b, cur_slots.clone()));
                     stack.push((a, cur_slots));
                 }
@@ -167,7 +214,7 @@ fn pike_find_first(
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     for step in 0..=char_positions.len() {
@@ -193,18 +240,57 @@ fn pike_find_first(
         let mut matched_this_step = false;
         for (pc, slots) in prev_curr {
             if add_thread(
-                re, pc, slots, pos, at_start, at_end, &mut curr, &mut seen, epoch, &mut best,
-            ) {
+                re,
+                rc,
+                pc,
+                slots,
+                pos,
+                at_start,
+                at_end,
+                &mut curr,
+                &mut seen,
+                epoch,
+                &mut best,
+                &mut thread_guard,
+                thread_bytes,
+                metered,
+            )? {
                 matched_this_step = true;
                 break;
             }
         }
         if !matched_this_step && best.is_none() {
+            if metered {
+                thread_guard.grow(thread_bytes)?;
+            }
             // alloc-bounded: n_slots <= (MAX_CAPTURES + 1) * 2
             let init = vec![None; n_slots.min(1024)];
             let _ = add_thread(
-                re, 0, init, pos, at_start, at_end, &mut curr, &mut seen, epoch, &mut best,
-            );
+                re,
+                rc,
+                0,
+                init,
+                pos,
+                at_start,
+                at_end,
+                &mut curr,
+                &mut seen,
+                epoch,
+                &mut best,
+                &mut thread_guard,
+                thread_bytes,
+                metered,
+            )?;
+        }
+        if metered {
+            let live_bytes = curr
+                .len()
+                .saturating_add(next.len())
+                .saturating_add(usize::from(best.is_some()))
+                .saturating_mul(thread_bytes);
+            if thread_guard.bytes() > live_bytes {
+                thread_guard.shrink(thread_guard.bytes() - live_bytes);
+            }
         }
 
         if step == char_positions.len() {
@@ -234,7 +320,10 @@ fn pike_find_first(
             seen.fill(0);
             epoch = 1;
         }
-        for (pc, slots) in curr.drain(..) {
+        for (idx, (pc, slots)) in curr.drain(..).enumerate() {
+            if (idx & 0xff) == 0 {
+                rc.check_cancel()?;
+            }
             let ok = match re.insts[pc as usize] {
                 Inst::Char(expected) => {
                     if re.case_insensitive && !raw_ch.is_ascii() {
@@ -260,9 +349,6 @@ fn pike_find_first(
                 _ => false,
             };
             if ok {
-                // Record best match if stepping reaches `Match` at `next_pos` (handled on next
-                // iteration's epsilon closure? Better: push `(pc + 1, slots)` directly so
-                // left-to-right priority holds at `next_pos`!).
                 let _ = (next_at_start, next_at_end);
                 next.push((pc + 1, slots));
             }
@@ -273,22 +359,37 @@ fn pike_find_first(
     Ok(best)
 }
 
-fn find_all_matches(
+fn find_all_matches<'a>(
     re: &CompiledRegex,
-    rc: &dyn Resources,
+    rc: &'a dyn Resources,
     text: &str,
     start_byte: usize,
     global: bool,
-) -> Result<Vec<Vec<Option<usize>>>> {
+) -> Result<(Vec<Vec<Option<usize>>>, Reservation<'a>)> {
+    let (char_positions, _pos_guard) = collect_char_positions(rc, text, start_byte)?;
+    let mut matches_guard = Reservation::new(rc);
+    let metered = rc.metered();
     let mut out = Vec::new();
     let mut pos = start_byte;
+    let mut char_idx = 0usize;
     while pos <= text.len() {
         rc.check_cancel()?;
-        let Some(slots) = pike_find_first(re, rc, text, pos)? else {
+        while char_idx < char_positions.len() && char_positions[char_idx].0 < pos {
+            char_idx += 1;
+        }
+        let Some(slots) = pike_find_first(re, rc, text, &char_positions[char_idx..])? else {
             break;
         };
         let m_start = slots[0].unwrap_or(pos);
         let m_end = slots[1].unwrap_or(m_start);
+        if metered {
+            let add = std::mem::size_of::<Vec<Option<usize>>>().saturating_add(
+                slots
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Option<usize>>()),
+            );
+            matches_guard.grow(add)?;
+        }
         out.push(slots);
         if !global {
             break;
@@ -308,57 +409,97 @@ fn find_all_matches(
             }
         }
     }
-    Ok(out)
+    Ok((out, matches_guard))
 }
 
-fn extract_capture_row(
+fn extract_capture_row_metered(
+    rc: &dyn Resources,
     text: &str,
     slots: &[Option<usize>],
     num_captures: u16,
-) -> Vec<Option<String>> {
+    guard: &mut Reservation<'_>,
+) -> Result<Vec<Option<String>>> {
+    let metered = rc.metered();
     if num_captures == 0 {
         let full = slots
             .first()
             .copied()
             .flatten()
             .zip(slots.get(1).copied().flatten())
-            .map(|(s, e)| text[s..e].to_owned());
-        return vec![full];
+            .map(|(s, e)| &text[s..e]);
+        if metered {
+            let add = std::mem::size_of::<Vec<Option<String>>>()
+                .saturating_add(std::mem::size_of::<Option<String>>())
+                .saturating_add(full.map_or(0, str::len));
+            guard.grow(add)?;
+        }
+        return Ok(vec![full.map(str::to_owned)]);
+    }
+    if metered {
+        guard.grow(std::mem::size_of::<Vec<Option<String>>>().saturating_add(
+            usize::from(num_captures).saturating_mul(std::mem::size_of::<Option<String>>()),
+        ))?;
     }
     // alloc-bounded: num_captures <= MAX_CAPTURES
     let mut row = Vec::with_capacity(usize::from(num_captures).min(512));
     for g in 1..=usize::from(num_captures) {
+        if (g & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
         let cap = slots
             .get(g * 2)
             .copied()
             .flatten()
             .zip(slots.get(g * 2 + 1).copied().flatten())
-            .map(|(s, e)| text[s..e].to_owned());
-        row.push(cap);
+            .map(|(s, e)| &text[s..e]);
+        if metered && let Some(s) = cap {
+            guard.grow(s.len())?;
+        }
+        row.push(cap.map(str::to_owned));
     }
-    row
+    Ok(row)
+}
+
+fn push_repl_chunk(out: &mut String, chunk: &str, guard: &mut Reservation<'_>) -> Result<()> {
+    let next_len = out.len().saturating_add(chunk.len());
+    if next_len > MAX_SCALAR_STRING_BYTES {
+        return Err(Error::MemoryBudgetExceeded {
+            used: next_len,
+            budget: MAX_SCALAR_STRING_BYTES,
+        });
+    }
+    guard.grow(chunk.len())?;
+    out.push_str(chunk);
+    Ok(())
 }
 
 fn expand_replacement(
+    rc: &dyn Resources,
     out: &mut String,
     repl: &str,
     text: &str,
     slots: &[Option<usize>],
     num_captures: u16,
+    guard: &mut Reservation<'_>,
 ) -> Result<()> {
     let bytes = repl.as_bytes();
     let mut i = 0usize;
+    let mut steps = 0u64;
     while i < bytes.len() {
+        if (steps & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
+        steps = steps.wrapping_add(1);
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
             match next {
                 b'\\' => {
-                    out.push('\\');
+                    push_repl_chunk(out, "\\", guard)?;
                     i += 2;
                 }
                 b'&' => {
                     if let (Some(s), Some(e)) = (slots[0], slots[1]) {
-                        out.push_str(&text[s..e]);
+                        push_repl_chunk(out, &text[s..e], guard)?;
                     }
                     i += 2;
                 }
@@ -370,25 +511,22 @@ fn expand_replacement(
                             slots.get(g * 2 + 1).copied().flatten(),
                         )
                     {
-                        out.push_str(&text[s..e]);
+                        push_repl_chunk(out, &text[s..e], guard)?;
                     }
                     i += 2;
                 }
                 _ => {
                     let ch = repl[i..].chars().next().expect("valid utf8");
-                    out.push(ch);
-                    i += ch.len_utf8();
+                    let end = i + ch.len_utf8();
+                    push_repl_chunk(out, &repl[i..end], guard)?;
+                    i = end;
                 }
             }
         } else {
             let ch = repl[i..].chars().next().expect("valid utf8");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        if out.len() > MAX_SCALAR_STRING_BYTES {
-            return Err(invalid(format!(
-                "REGEXP_REPLACE output exceeds maximum scalar string length ({MAX_SCALAR_STRING_BYTES} bytes)"
-            )));
+            let end = i + ch.len_utf8();
+            push_repl_chunk(out, &repl[i..end], guard)?;
+            i = end;
         }
     }
     Ok(())
@@ -402,12 +540,22 @@ pub fn pg_regexp_matches(
     pattern: &str,
     flags: Option<&str>,
 ) -> Result<Vec<Vec<Option<String>>>> {
-    let parsed = parse_pg_re_flags(flags, true)?;
+    let parsed = parse_pg_re_flags(rc, flags, true)?;
     let re = compile_regex_with_opts(rc, pattern, parsed.opts)?;
-    let matches = find_all_matches(&re, rc, source, 0, parsed.global)?;
-    let mut rows = Vec::with_capacity(matches.len());
-    for slots in matches {
-        rows.push(extract_capture_row(source, &slots, re.num_captures));
+    let (matches, _matches_guard) = find_all_matches(&re, rc, source, 0, parsed.global)?;
+    let mut rows_guard = Reservation::new(rc);
+    let mut rows = Vec::with_capacity(matches.len().min(4096));
+    for (idx, slots) in matches.iter().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
+        rows.push(extract_capture_row_metered(
+            rc,
+            source,
+            slots,
+            re.num_captures,
+            &mut rows_guard,
+        )?);
     }
     Ok(rows)
 }
@@ -447,17 +595,27 @@ fn eval_regexp_match(args: &[Value], rc: &dyn Resources) -> Result<Value> {
     } else {
         None
     };
-    let parsed = parse_pg_re_flags(flags, false)?;
+    let parsed = parse_pg_re_flags(rc, flags, false)?;
     let re = compile_regex_with_opts(rc, pattern, parsed.opts)?;
-    let Some(slots) = pike_find_first(&re, rc, source, 0)? else {
+    let (char_positions, _pos_guard) = collect_char_positions(rc, source, 0)?;
+    let Some(slots) = pike_find_first(&re, rc, source, &char_positions)? else {
         return Ok(Value::Null);
     };
-    let caps = extract_capture_row(source, &slots, re.num_captures);
+    drop(char_positions);
+    drop(_pos_guard);
+    let mut cap_guard = Reservation::new(rc);
+    let caps = extract_capture_row_metered(rc, source, &slots, re.num_captures, &mut cap_guard)?;
+    if rc.metered() {
+        cap_guard.grow(caps.len().saturating_mul(std::mem::size_of::<Value>()))?;
+    }
     let vals: Vec<Value> = caps
         .into_iter()
         .map(|opt| opt.map_or(Value::Null, |s| Value::text(&s)))
         .collect();
-    build_pg_array_values(rc, ArrayElemType::Text, &vals)
+    let out = build_pg_array_values(rc, ArrayElemType::Text, &vals);
+    drop(vals);
+    drop(cap_guard);
+    out
 }
 
 fn eval_regexp_replace(args: &[Value], rc: &dyn Resources) -> Result<Value> {
@@ -541,41 +699,62 @@ fn eval_regexp_replace(args: &[Value], rc: &dyn Resources) -> Result<Value> {
         return Err(param_err(format!("invalid value for parameter \"n\": {n}")));
     }
 
-    let parsed = parse_pg_re_flags(flags_str, true)?;
+    let parsed = parse_pg_re_flags(rc, flags_str, true)?;
     let n_mode = occurrence.unwrap_or(if parsed.global { 0 } else { 1 });
 
-    let start_byte = source
-        .char_indices()
-        .nth((start_char - 1) as usize)
-        .map_or(source.len(), |(b, _)| b);
-
-    if start_byte == source.len() && start_char as usize > source.chars().count() + 1 {
-        return Ok(Value::text(source));
+    let target_idx = (start_char - 1) as usize;
+    let mut start_byte: Option<usize> = None;
+    let mut char_count = 0usize;
+    for (idx, (b, _)) in source.char_indices().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
+        if idx == target_idx {
+            start_byte = Some(b);
+            break;
+        }
+        char_count += 1;
     }
+    let start_byte = match start_byte {
+        Some(b) => b,
+        None if target_idx <= char_count => source.len(),
+        None => return Ok(Value::text(source)),
+    };
 
     let re = compile_regex_with_opts(rc, pattern, parsed.opts)?;
     let find_all = n_mode == 0 || n_mode > 1;
-    let matches = find_all_matches(&re, rc, source, start_byte, find_all)?;
+    let (matches, _matches_guard) = find_all_matches(&re, rc, source, start_byte, find_all)?;
     if matches.is_empty() {
         return Ok(Value::text(source));
     }
 
-    let _guard = reserve_scalar_bytes(rc, source.len().saturating_add(replacement.len()))?;
+    let mut guard = Reservation::new(rc);
     let mut out = String::new();
     let mut cursor = 0usize;
     for (idx, slots) in matches.iter().enumerate() {
+        if (idx & 0xff) == 0 {
+            rc.check_cancel()?;
+        }
         if n_mode > 0 && (idx + 1) as i64 != n_mode {
             continue;
         }
         let m_start = slots[0].unwrap_or(cursor);
         let m_end = slots[1].unwrap_or(m_start);
-        out.push_str(&source[cursor..m_start]);
-        expand_replacement(&mut out, replacement, source, slots, re.num_captures)?;
+        push_repl_chunk(&mut out, &source[cursor..m_start], &mut guard)?;
+        expand_replacement(
+            rc,
+            &mut out,
+            replacement,
+            source,
+            slots,
+            re.num_captures,
+            &mut guard,
+        )?;
         cursor = m_end;
         if n_mode > 0 {
             break;
         }
     }
-    out.push_str(&source[cursor..]);
+    push_repl_chunk(&mut out, &source[cursor..], &mut guard)?;
     Ok(Value::text(&out))
 }

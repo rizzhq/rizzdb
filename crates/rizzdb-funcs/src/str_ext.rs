@@ -2,7 +2,7 @@
 //! `split_part`, `lpad`, `rpad`, `initcap`, `translate`, `ascii`, `chr`, `format`, `md5`,
 //! `encode`, and `decode`.
 
-use rizzdb_core::ctx::Resources;
+use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::{Error, Result, Value};
 
 use super::{MAX_SCALAR_STRING_BYTES, invalid, reserve_scalar_bytes, value_data_type};
@@ -87,14 +87,29 @@ fn eval_split_part(args: &[Value], rc: &dyn Resources) -> Result<Value> {
         }
         Ok(Value::text(""))
     } else {
-        // Negative index counts from the right (PG 14+).
+        // Negative index counts from the right (PG 14+). Two forward passes preserve exact
+        // left-to-right delimiter matching on overlapping patterns with O(1) extra memory.
         let from_right = field.unsigned_abs() as usize;
-        let parts: Vec<&str> = s.split(delim).collect();
-        rc.check_cancel()?;
-        if from_right > parts.len() {
+        let mut total = 0usize;
+        for (idx, _) in s.split(delim).enumerate() {
+            if idx & 0xff == 0 {
+                rc.check_cancel()?;
+            }
+            total += 1;
+        }
+        if from_right > total {
             Ok(Value::text(""))
         } else {
-            Ok(Value::text(parts[parts.len() - from_right]))
+            let target = total - from_right;
+            for (idx, part) in s.split(delim).enumerate() {
+                if idx & 0xff == 0 {
+                    rc.check_cancel()?;
+                }
+                if idx == target {
+                    return Ok(Value::text(part));
+                }
+            }
+            Ok(Value::text(""))
         }
     }
 }
@@ -119,24 +134,53 @@ fn eval_pad(args: &[Value], rc: &dyn Resources, left: bool) -> Result<Value> {
         return Ok(Value::text(""));
     }
     let target = usize::try_from(len).unwrap_or(usize::MAX);
-    let src_chars = s.chars().count();
-    if src_chars >= target {
-        let out: String = s.chars().take(target).collect();
-        return Ok(Value::text(&out));
+    let mut src_chars = 0usize;
+    let mut cut_byte: Option<usize> = None;
+    for (idx, (b, _)) in s.char_indices().enumerate() {
+        if idx & 0x3ff == 0 {
+            rc.check_cancel()?;
+        }
+        if idx == target {
+            cut_byte = Some(b);
+            break;
+        }
+        src_chars += 1;
+    }
+    if let Some(cut) = cut_byte {
+        let slice = &s[..cut];
+        let _guard = reserve_scalar_bytes(rc, slice.len())?;
+        return Ok(Value::text(slice));
+    }
+    if src_chars == target {
+        let _guard = reserve_scalar_bytes(rc, s.len())?;
+        return Ok(Value::text(s));
     }
     if fill.is_empty() {
+        let _guard = reserve_scalar_bytes(rc, s.len())?;
         return Ok(Value::text(s));
     }
     let need_chars = target - src_chars;
-    let fill_chars: Vec<char> = fill.chars().collect();
-    let max_char_bytes = fill_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
+    let mut fill_guard = Reservation::new(rc);
+    if rc.metered() {
+        fill_guard.grow(fill.len().saturating_mul(std::mem::size_of::<char>()))?;
+    }
+    let mut fill_chars: Vec<char> = Vec::with_capacity(fill.len().min(4096));
+    let mut max_char_bytes = 1usize;
+    for (idx, ch) in fill.chars().enumerate() {
+        if idx & 0xfff == 0 {
+            rc.check_cancel()?;
+        }
+        max_char_bytes = max_char_bytes.max(ch.len_utf8());
+        fill_chars.push(ch);
+    }
     let est_bytes = s
         .len()
         .saturating_add(need_chars.saturating_mul(max_char_bytes));
     if est_bytes > MAX_SCALAR_STRING_BYTES {
-        return Err(invalid(format!(
-            "{fname} output exceeds maximum scalar string length ({MAX_SCALAR_STRING_BYTES} bytes)"
-        )));
+        return Err(Error::MemoryBudgetExceeded {
+            used: est_bytes,
+            budget: MAX_SCALAR_STRING_BYTES,
+        });
     }
     let _guard = reserve_scalar_bytes(rc, est_bytes)?;
     // alloc-bounded: pre-reserved via reserve_scalar_bytes
@@ -163,9 +207,12 @@ fn eval_initcap(args: &[Value], rc: &dyn Resources) -> Result<Value> {
     let Some(s) = as_text(&args[0], "INITCAP")? else {
         return Ok(Value::Null);
     };
-    let _guard = reserve_scalar_bytes(rc, s.len())?;
-    // alloc-bounded: pre-reserved via reserve_scalar_bytes
-    let mut out = String::with_capacity(s.len());
+    let mut guard = Reservation::new(rc);
+    if rc.metered() {
+        guard.grow(s.len().saturating_mul(3))?;
+    }
+    // alloc-bounded: pre-reserved via guard (3x UTF-8 expansion)
+    let mut out = String::with_capacity(s.len().min(1_048_576));
     let mut start_word = true;
     for (idx, ch) in s.chars().enumerate() {
         if idx & 0xfff == 0 {
@@ -174,19 +221,38 @@ fn eval_initcap(args: &[Value], rc: &dyn Resources) -> Result<Value> {
         if ch.is_alphanumeric() {
             if start_word {
                 for u in ch.to_uppercase() {
+                    if out.len().saturating_add(u.len_utf8()) > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: out.len().saturating_add(u.len_utf8()),
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
                     out.push(u);
                 }
                 start_word = false;
             } else {
                 for l in ch.to_lowercase() {
+                    if out.len().saturating_add(l.len_utf8()) > MAX_SCALAR_STRING_BYTES {
+                        return Err(Error::MemoryBudgetExceeded {
+                            used: out.len().saturating_add(l.len_utf8()),
+                            budget: MAX_SCALAR_STRING_BYTES,
+                        });
+                    }
                     out.push(l);
                 }
             }
         } else {
+            if out.len().saturating_add(ch.len_utf8()) > MAX_SCALAR_STRING_BYTES {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: out.len().saturating_add(ch.len_utf8()),
+                    budget: MAX_SCALAR_STRING_BYTES,
+                });
+            }
             out.push(ch);
             start_word = true;
         }
     }
+    drop(guard);
     Ok(Value::text(&out))
 }
 
@@ -204,27 +270,63 @@ fn eval_translate(args: &[Value], rc: &dyn Resources) -> Result<Value> {
     if from.is_empty() || s.is_empty() {
         return Ok(Value::text(s));
     }
-    let from_chars: Vec<char> = from.chars().collect();
-    let to_chars: Vec<char> = to.chars().collect();
-    let max_to_bytes = to_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
-    let est = s.chars().count().saturating_mul(max_to_bytes).max(s.len());
+    let mut table_guard = Reservation::new(rc);
+    if rc.metered() {
+        table_guard.grow(
+            from.len()
+                .saturating_add(to.len())
+                .saturating_mul(std::mem::size_of::<char>()),
+        )?;
+    }
+    let mut from_chars: Vec<char> = Vec::with_capacity(from.len().min(4096));
+    for (idx, ch) in from.chars().enumerate() {
+        if idx & 0xfff == 0 {
+            rc.check_cancel()?;
+        }
+        from_chars.push(ch);
+    }
+    let mut to_chars: Vec<char> = Vec::with_capacity(to.len().min(4096));
+    let mut max_to_bytes = 1usize;
+    for (idx, ch) in to.chars().enumerate() {
+        if idx & 0xfff == 0 {
+            rc.check_cancel()?;
+        }
+        max_to_bytes = max_to_bytes.max(ch.len_utf8());
+        to_chars.push(ch);
+    }
+    let est = s.len().saturating_mul(max_to_bytes).max(s.len());
     let _guard = reserve_scalar_bytes(rc, est.min(MAX_SCALAR_STRING_BYTES))?;
     let mut out = String::new();
+    let mut cmp_steps = 0u64;
     for (idx, ch) in s.chars().enumerate() {
         if idx & 0xfff == 0 {
             rc.check_cancel()?;
         }
-        if let Some(pos) = from_chars.iter().position(|&fc| fc == ch) {
-            if let Some(&rep) = to_chars.get(pos) {
-                out.push(rep);
+        let mut found = None;
+        for (pos, &fc) in from_chars.iter().enumerate() {
+            if (cmp_steps & 0xfff) == 0 {
+                rc.check_cancel()?;
             }
-        } else {
-            out.push(ch);
+            cmp_steps = cmp_steps.wrapping_add(1);
+            if fc == ch {
+                found = Some(pos);
+                break;
+            }
         }
-        if out.len() > MAX_SCALAR_STRING_BYTES {
-            return Err(invalid(format!(
-                "TRANSLATE output exceeds maximum scalar string length ({MAX_SCALAR_STRING_BYTES} bytes)"
-            )));
+        let emit = if let Some(pos) = found {
+            to_chars.get(pos).copied()
+        } else {
+            Some(ch)
+        };
+        if let Some(c) = emit {
+            let next_len = out.len().saturating_add(c.len_utf8());
+            if next_len > MAX_SCALAR_STRING_BYTES {
+                return Err(Error::MemoryBudgetExceeded {
+                    used: next_len,
+                    budget: MAX_SCALAR_STRING_BYTES,
+                });
+            }
+            out.push(c);
         }
     }
     Ok(Value::text(&out))
@@ -390,27 +492,57 @@ fn quote_literal_pg(s: &str) -> String {
     out
 }
 
-fn append_padded(out: &mut String, text: &str, width: i32, left_align: bool) -> Result<()> {
+fn append_padded_metered(
+    rc: &dyn Resources,
+    out: &mut String,
+    text: &str,
+    width: i32,
+    left_align: bool,
+    guard: &mut Reservation<'_>,
+) -> Result<()> {
     let abs_w = width.unsigned_abs() as usize;
     let char_len = text.chars().count();
     let pad = abs_w.saturating_sub(char_len);
-    if out.len().saturating_add(text.len()).saturating_add(pad) > MAX_SCALAR_STRING_BYTES {
-        return Err(invalid(format!(
-            "FORMAT output exceeds maximum scalar string length ({MAX_SCALAR_STRING_BYTES} bytes)"
-        )));
+    let add = text.len().saturating_add(pad);
+    let next_len = out.len().saturating_add(add);
+    if next_len > MAX_SCALAR_STRING_BYTES {
+        return Err(Error::MemoryBudgetExceeded {
+            used: next_len,
+            budget: MAX_SCALAR_STRING_BYTES,
+        });
     }
+    guard.grow(add)?;
     let align_left = left_align || width < 0;
     if align_left {
         out.push_str(text);
-        for _ in 0..pad {
+        for i in 0..pad {
+            if (i & 0xfff) == 0 {
+                rc.check_cancel()?;
+            }
             out.push(' ');
         }
     } else {
-        for _ in 0..pad {
+        for i in 0..pad {
+            if (i & 0xfff) == 0 {
+                rc.check_cancel()?;
+            }
             out.push(' ');
         }
         out.push_str(text);
     }
+    Ok(())
+}
+
+fn push_format_lit(out: &mut String, s: &str, guard: &mut Reservation<'_>) -> Result<()> {
+    let next_len = out.len().saturating_add(s.len());
+    if next_len > MAX_SCALAR_STRING_BYTES {
+        return Err(Error::MemoryBudgetExceeded {
+            used: next_len,
+            budget: MAX_SCALAR_STRING_BYTES,
+        });
+    }
+    guard.grow(s.len())?;
+    out.push_str(s);
     Ok(())
 }
 
@@ -435,18 +567,22 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
     };
     let params = &args[1..];
     let bytes = fmt.as_bytes();
+    let mut guard = Reservation::new(rc);
     let mut out = String::new();
     let mut i = 0usize;
+    let mut steps = 0u64;
     let mut next_arg = 1usize; // 1-based into `params`
 
     while i < bytes.len() {
-        if i & 0xfff == 0 {
+        if (steps & 0xff) == 0 {
             rc.check_cancel()?;
         }
+        steps = steps.wrapping_add(1);
         if bytes[i] != b'%' {
             let ch = fmt[i..].chars().next().expect("valid utf8");
-            out.push(ch);
-            i += ch.len_utf8();
+            let end = i + ch.len_utf8();
+            push_format_lit(&mut out, &fmt[i..end], &mut guard)?;
+            i = end;
             continue;
         }
         i += 1;
@@ -454,7 +590,7 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
             return Err(param_err("unterminated format() type specifier"));
         }
         if bytes[i] == b'%' {
-            out.push('%');
+            push_format_lit(&mut out, "%", &mut guard)?;
             i += 1;
             continue;
         }
@@ -570,10 +706,10 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
                 )));
             }
         };
-        append_padded(&mut out, &rendered, width, left_align)?;
+        append_padded_metered(rc, &mut out, &rendered, width, left_align, &mut guard)?;
     }
 
-    let _guard = reserve_scalar_bytes(rc, out.len())?;
+    drop(guard);
     Ok(Value::text(&out))
 }
 

@@ -884,6 +884,100 @@ impl<'t, 'a> TapeValue<'t, 'a> {
             }
         }
     }
+
+    /// Like [`Self::write_canonical`], charging temporary object-sorting buffers (`entries` and
+    /// unescaped owned keys) against `scratch` and polling cooperative cancellation.
+    // recursion-bounded: TapeValue comes from parse_tape which enforces MAX_DEPTH
+    pub(crate) fn write_canonical_metered(
+        self,
+        out: &mut String,
+        scratch: &mut crate::ctx::Reservation<'_>,
+        comparisons: &mut u64,
+    ) -> Result<()> {
+        poll_cancel(scratch.resources(), comparisons)?;
+        match self.node() {
+            TapeNode::Null => out.push_str("null"),
+            TapeNode::Bool(true) => out.push_str("true"),
+            TapeNode::Bool(false) => out.push_str("false"),
+            TapeNode::Number { start, len } => {
+                write_canonical_number(out, self.tape.slice(start, len));
+            }
+            TapeNode::Str {
+                start,
+                len,
+                escaped,
+            } => {
+                let raw = self.tape.slice(start, len);
+                if !escaped {
+                    out.push('"');
+                    out.push_str(raw);
+                    out.push('"');
+                } else if let Ok(dec) = (RawJsonStr { raw, escaped: true }).unescape() {
+                    write_json_str(out, dec.as_ref());
+                }
+            }
+            TapeNode::Array { .. } => {
+                out.push('[');
+                for (i, elem) in self.array_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    elem.write_canonical_metered(out, scratch, comparisons)?;
+                }
+                out.push(']');
+            }
+            TapeNode::Object { count, .. } => {
+                out.push('{');
+                if count == 0 {
+                    out.push('}');
+                    return Ok(());
+                }
+                let vec_bytes = (count as usize).saturating_mul(core::mem::size_of::<(
+                    Cow<'a, str>,
+                    usize,
+                    TapeValue<'t, 'a>,
+                )>());
+                scratch.grow(vec_bytes)?;
+                let mut held = vec_bytes;
+                let mut entries: Vec<(Cow<'a, str>, usize, TapeValue<'t, 'a>)> =
+                    Vec::with_capacity((count as usize).min(4096));
+                for (pos, (raw_k, v)) in self.object_iter().enumerate() {
+                    poll_cancel(scratch.resources(), comparisons)?;
+                    if let Ok(k) = raw_k.unescape() {
+                        if let Cow::Owned(ref s) = k {
+                            scratch.grow(s.len())?;
+                            held = held.saturating_add(s.len());
+                        }
+                        entries.push((k, pos, v));
+                    }
+                }
+                let already_sorted_unique = entries.windows(2).all(|w| w[0].0 < w[1].0);
+                if !already_sorted_unique {
+                    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                }
+                let mut first = true;
+                for i in 0..entries.len() {
+                    poll_cancel(scratch.resources(), comparisons)?;
+                    if i + 1 < entries.len() && entries[i].0 == entries[i + 1].0 {
+                        continue;
+                    }
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    write_json_str(out, entries[i].0.as_ref());
+                    out.push(':');
+                    entries[i]
+                        .2
+                        .write_canonical_metered(out, scratch, comparisons)?;
+                }
+                drop(entries);
+                scratch.shrink(held);
+                out.push('}');
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Iterator over direct elements of a JSON array in a [`JsonTape`].

@@ -3,12 +3,33 @@
 use std::cmp::Ordering;
 
 use rizzdb_core::ctx::{Reservation, Resources};
-use rizzdb_core::{DataType, Error, Result, Value};
+use rizzdb_core::{ArrayElemType, DataType, Error, Result, SqlSetKey, TrackedHashSet, Value};
 
-use super::helpers::parse_pg_array_metered;
+use super::helpers::{decode_array_values_metered, parse_pg_array_metered};
 use super::{
     MAX_SCALAR_STRING_BYTES, invalid, reserve_scalar_bytes, safe_sql_cmp, value_data_type,
 };
+
+/// Whether `TrackedHashSet<SqlSetKey>` matches `safe_sql_cmp` for every non-NULL element pair
+/// between arrays of element types `h` and `n`. Excludes `(Decimal, Float*)` (where
+/// `sql_cmp_mixed` uses `canonical_dec_to_f64` while `SqlSetKey` uses exact `cmp_decimal_f64`)
+/// and incompatible families (where `safe_sql_cmp` raises `UndefinedFunction`).
+fn can_use_hash_contains(h: ArrayElemType, n: ArrayElemType) -> bool {
+    use ArrayElemType::{
+        Date, Decimal, Enum, Float32, Float64, Int16, Int32, Int64, Timestamp, Timestamptz,
+    };
+    match (h, n) {
+        (Decimal { .. }, Decimal { .. }) => true,
+        (Enum(a), Enum(b)) => a == b,
+        (a, b) if a == b => true,
+        (Int16 | Int32 | Int64 | Float32 | Float64, Int16 | Int32 | Int64 | Float32 | Float64) => {
+            true
+        }
+        (Int16 | Int32 | Int64 | Decimal { .. }, Int16 | Int32 | Int64 | Decimal { .. }) => true,
+        (Date | Timestamp | Timestamptz, Date | Timestamp | Timestamptz) => true,
+        _ => false,
+    }
+}
 
 pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option<Result<Value>> {
     let mut matched = true;
@@ -37,9 +58,49 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         ),
                     ));
                 };
-                let hvals = h.decode_values();
-                let nvals = n.decode_values();
+                if n.cardinality() == 0 {
+                    return Ok(Value::Bool(true));
+                }
+                if h.cardinality() == 0 {
+                    return Ok(Value::Bool(false));
+                }
+                let (hvals, _hguard) = decode_array_values_metered(rc, h)?;
+                let (nvals, _nguard) = decode_array_values_metered(rc, n)?;
+                if can_use_hash_contains(h.elem_type(), n.elem_type())
+                    && hvals.len() >= 32
+                    && nvals.len() >= 16
+                {
+                    for (idx, nv) in nvals.iter().enumerate() {
+                        if (idx & 0xff) == 0 {
+                            rc.check_cancel()?;
+                        }
+                        if *nv == Value::Null {
+                            return Ok(Value::Bool(false));
+                        }
+                    }
+                    let mut seen: TrackedHashSet<SqlSetKey> =
+                        TrackedHashSet::new_query_with_seed(rc.tracked_resources(), rc.hash_seed());
+                    for (idx, hv) in hvals.into_iter().enumerate() {
+                        if (idx & 0xff) == 0 {
+                            rc.check_cancel()?;
+                        }
+                        if hv == Value::Null {
+                            continue;
+                        }
+                        seen.try_insert(SqlSetKey(hv))?;
+                    }
+                    for (idx, nv) in nvals.into_iter().enumerate() {
+                        if (idx & 0xff) == 0 {
+                            rc.check_cancel()?;
+                        }
+                        if !seen.contains(&SqlSetKey(nv)) {
+                            return Ok(Value::Bool(false));
+                        }
+                    }
+                    return Ok(Value::Bool(true));
+                }
                 let mut ok = true;
+                let mut comparisons = 0u64;
                 for nv in &nvals {
                     rc.check_cancel()?;
                     if *nv == Value::Null {
@@ -48,6 +109,10 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     }
                     let mut found = false;
                     for hv in &hvals {
+                        if (comparisons & 0xff) == 0 {
+                            rc.check_cancel()?;
+                        }
+                        comparisons = comparisons.wrapping_add(1);
                         if *hv != Value::Null && safe_sql_cmp(hv, nv)? == Some(Ordering::Equal) {
                             found = true;
                             break;
