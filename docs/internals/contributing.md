@@ -1,15 +1,15 @@
 # Contributing to RizzDB
 
-## Policy: Open-Source, Not Open-Contribution
+## Contribution Policy
 
-RizzDB is dual-licensed under Apache-2.0 / MIT, and we welcome community engagement via
-[GitHub Issues](https://github.com/rizzhq/rizzdb/issues). However, **we do not accept external
-pull requests** at this stage of development.
+RizzDB is dual-licensed under Apache-2.0 / MIT. We welcome contributions in the form of bug reports,
+minimal reproducers, compatibility reports, and architectural feedback via
+[GitHub Issues](https://github.com/rizzhq/rizzdb/issues). However, **we do not currently accept code
+contributions (pull requests)**.
 
 RizzDB's day-to-day implementation is AI-driven under tight human architectural direction, backed by
-deterministic simulation and automated oracles. Keeping implementation flow internal lets us move
-quickly while preserving strict architectural coherence; unsolicited PRs will be closed without
-merge.
+deterministic simulation and automated oracles. Keeping code changes internal lets us move quickly
+while preserving strict architectural coherence; unsolicited PRs will be closed without merge.
 
 ## Where Community Feedback Adds the Most Value
 

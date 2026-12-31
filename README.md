@@ -80,9 +80,9 @@ Browse the [User Documentation index](docs/user/README.md) or jump directly to a
 
 ## Contributing & Security
 
-RizzDB is open-source, not open-contribution: bug reports, compatibility issues, and feature
-feedback via [GitHub Issues](https://github.com/rizzhq/rizzdb/issues) are very welcome, while
-external pull requests are not currently accepted. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+We welcome contributions in the form of bug reports, compatibility issues, minimal reproducers, and
+feature feedback via [GitHub Issues](https://github.com/rizzhq/rizzdb/issues). We do not currently
+accept code contributions (pull requests). See [CONTRIBUTING.md](CONTRIBUTING.md) and
 [SECURITY.md](SECURITY.md) for details.
 
 ## License
