@@ -891,32 +891,18 @@ impl Lint<'_> {
             ));
         }
 
-        let mut link_paths = Vec::new();
-        for top in [
-            "README.md",
-            "CONTRIBUTING.md",
-            "SECURITY.md",
-            "CHANGELOG.md",
-        ] {
-            let p = self.root.join(top);
-            if p.is_file() {
-                link_paths.push(p);
-            }
-        }
-        let docs_dir = self.root.join("docs");
-        if docs_dir.is_dir() {
-            link_paths.extend(files(&[docs_dir], &|p| {
-                p.extension().is_some_and(|e| e == "md")
-            })?);
-        }
+        let link_paths = files(&[self.root.to_path_buf()], &|p| {
+            p.extension().is_some_and(|e| e == "md")
+        })?;
+        let mut anchor_cache = HashMap::new();
         let mut broken = Vec::new();
         for path in &link_paths {
             let src = Source::text(self.root, path)?;
-            broken.extend(broken_links(self.root, path, &src));
+            broken.extend(broken_links(self.root, path, &src, &mut anchor_cache));
         }
         if !broken.is_empty() {
             return Err(format!(
-                "broken or escaping local markdown link(s) in docs:\n{}",
+                "broken or escaping markdown link(s):\n{}",
                 broken.join("\n")
             ));
         }

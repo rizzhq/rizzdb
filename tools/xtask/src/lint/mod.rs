@@ -178,7 +178,7 @@ pub(super) fn files(dirs: &[PathBuf], keep: &dyn Fn(&Path) -> bool) -> Res<Vec<P
             if path.is_dir() {
                 if path
                     .file_name()
-                    .is_none_or(|n| n != "target" && n != ".git")
+                    .is_none_or(|n| n != "target" && n != ".git" && n != "node_modules")
                 {
                     visit(&path, keep, out)?;
                 }

@@ -14,7 +14,7 @@ note: "amended"
 - **Audit (2026-11-26):** Superseded in part by ADR-0023, ADR-0036; amended by ADR-0029, ADR-0035, ADR-0038. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: manifests, WAL segments and record payloads of another
-  format, and manifest-less directories (the note no longer holds; [Amendments](#amendments-phase-29a-2026-11-26)).
+  format, and manifest-less directories (the note no longer holds; [Amendments](#amendments-2026-11-26)).
 - **Date:** 2026-11-02
 - **Related:** amends ADR-0002, ADR-0011, ADR-0012
 

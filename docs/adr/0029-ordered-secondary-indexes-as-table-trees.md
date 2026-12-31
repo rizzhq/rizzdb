@@ -13,7 +13,7 @@ note: "amended"
 - **Audit (2026-11-26):** Amended (context only) by ADR-0033. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: databases of an earlier format are refused with
-  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
+  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
 - **Date:** 2026-11-16
 - **Related:** ADR-0025 (encoded keys; its reserved nullable and float components are
   implemented here), ADR-0014 (LSM row store, the key tree), ADR-0017 (recent-change table),

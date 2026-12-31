@@ -13,7 +13,7 @@ note: "amended"
 - **Audit (2026-11-26):** Amended by ADR-0029 and P2 decision log row 18. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: databases of an earlier format are refused with
-  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
+  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
 - **Date:** 2026-11-15
 - **Related:** replaces the key-tree key encoding of the spec ("Entries and key
   encoding", ADR-0014) and the single-column primary-key rule of ADR-0010; amends the key

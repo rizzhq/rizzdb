@@ -92,9 +92,10 @@ pub(crate) fn user_doc_leaks(src: &Source) -> BTreeSet<usize> {
     bad
 }
 
-/// Extracts local relative markdown link targets `(line_1based, raw_target)` from `src`, skipping
-/// fenced code blocks and inline code spans.
-pub(crate) fn local_link_targets(src: &Source) -> Vec<(usize, String)> {
+/// Extracts raw markdown link targets `(line_1based, raw_target)` from `src`, skipping
+/// fenced code blocks and inline code spans. Handles both inline `[text](target)` links
+/// and reference definitions `[id]: target`.
+pub(crate) fn markdown_link_targets(src: &Source) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut in_fence = false;
     for (idx, line) in src.lines.iter().enumerate() {
@@ -104,6 +105,20 @@ pub(crate) fn local_link_targets(src: &Source) -> Vec<(usize, String)> {
             continue;
         }
         if in_fence {
+            continue;
+        }
+        // Reference-style link definition: `[id]: target`
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some((_, after)) = rest.split_once("]:")
+        {
+            let raw = after.trim();
+            let target = raw
+                .strip_prefix('<')
+                .and_then(|s| s.split_once('>').map(|(a, _)| a))
+                .unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
+            if !target.is_empty() {
+                out.push((idx + 1, target.to_owned()));
+            }
             continue;
         }
         let bytes = line.as_bytes();
@@ -135,22 +150,8 @@ pub(crate) fn local_link_targets(src: &Source) -> Vec<(usize, String)> {
                         .strip_prefix('<')
                         .and_then(|s| s.split_once('>').map(|(a, _)| a))
                         .unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
-                    if !target.is_empty()
-                        && !target.starts_with('#')
-                        && !target.starts_with("http://")
-                        && !target.starts_with("https://")
-                        && !target.starts_with("mailto:")
-                    {
-                        let path_part = target
-                            .split('#')
-                            .next()
-                            .unwrap_or("")
-                            .split('?')
-                            .next()
-                            .unwrap_or("");
-                        if !path_part.is_empty() {
-                            out.push((idx + 1, path_part.to_owned()));
-                        }
+                    if !target.is_empty() {
+                        out.push((idx + 1, target.to_owned()));
                     }
                     i = j + 1;
                     continue;
@@ -162,13 +163,212 @@ pub(crate) fn local_link_targets(src: &Source) -> Vec<(usize, String)> {
     out
 }
 
-/// Reports broken or repo-escaping local markdown links in `path`.
-pub(crate) fn broken_links(root: &Path, path: &Path, src: &Source) -> Vec<String> {
+/// Computes the GitHub-compatible heading anchor slug for a Markdown heading line body.
+fn github_heading_slug(heading: &str) -> String {
+    let mut s = heading.trim().trim_end_matches('#').trim().to_owned();
+    // Replace inline links `[label](url)` with `label`.
+    while let Some(open) = s.find('[') {
+        let Some(mid_rel) = s[open + 1..].find("](") else {
+            break;
+        };
+        let mid = open + 1 + mid_rel;
+        let Some(close_rel) = s[mid + 2..].find(')') else {
+            break;
+        };
+        let close = mid + 2 + close_rel;
+        let label = s[open + 1..mid].to_owned();
+        s.replace_range(open..=close, &label);
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '`' || ch == '*' || ch == '~' {
+            continue;
+        }
+        if ch == ' ' {
+            out.push('-');
+        } else if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+fn is_github_line_anchor(frag: &str) -> bool {
+    let Some(rest) = frag.strip_prefix('L') else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(second) => {
+            parts.next().is_none()
+                && second
+                    .strip_prefix('L')
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        }
+    }
+}
+
+fn heading_anchors(text: &str) -> BTreeSet<String> {
+    let mut anchors = BTreeSet::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let hashes = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
+            let base = github_heading_slug(&line[hashes + 1..]);
+            let count = counts.entry(base.clone()).or_insert(0);
+            if *count == 0 {
+                anchors.insert(base);
+            } else {
+                anchors.insert(format!("{base}-{count}"));
+            }
+            *count += 1;
+        }
+        // Explicit HTML anchors `<a id="...">` / `<a name="...">`.
+        for attr in ["id=\"", "id='", "name=\"", "name='"] {
+            let quote = attr.as_bytes()[attr.len() - 1] as char;
+            let mut rest = line;
+            while let Some(pos) = rest.find(attr) {
+                let after = &rest[pos + attr.len()..];
+                if let Some(end) = after.find(quote) {
+                    anchors.insert(after[..end].to_lowercase());
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    anchors
+}
+
+fn check_md_anchor(
+    target_path: &Path,
+    frag: &str,
+    cache: &mut std::collections::HashMap<std::path::PathBuf, BTreeSet<String>>,
+) -> bool {
+    if is_github_line_anchor(frag) {
+        return true;
+    }
+    if target_path.extension().is_none_or(|e| e != "md") {
+        return true;
+    }
+    let key = target_path
+        .canonicalize()
+        .unwrap_or_else(|_| target_path.to_path_buf());
+    let anchors = cache.entry(key).or_insert_with(|| {
+        std::fs::read_to_string(target_path)
+            .map(|t| heading_anchors(&t))
+            .unwrap_or_default()
+    });
+    anchors.contains(&frag.to_lowercase())
+}
+
+const SELF_REPO_URL_PREFIX: &str = "https://github.com/rizzhq/rizzdb/";
+
+/// Reports broken, escaping, or anchor-mismatched markdown links in `path`.
+pub(crate) fn broken_links(
+    root: &Path,
+    path: &Path,
+    src: &Source,
+    anchor_cache: &mut std::collections::HashMap<std::path::PathBuf, BTreeSet<String>>,
+) -> Vec<String> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut bad = Vec::new();
-    for (line, target) in local_link_targets(src) {
-        let resolved = base.join(&target);
+    for (line, target) in markdown_link_targets(src) {
+        if target.starts_with("mailto:") {
+            continue;
+        }
+        if target.starts_with("file://") {
+            bad.push(format!(
+                "{}:{}: local file:// link is forbidden (`{target}`)",
+                src.rel, line
+            ));
+            continue;
+        }
+        if let Some(rest) = target.strip_prefix(SELF_REPO_URL_PREFIX) {
+            let (kind, after_main) = if let Some(s) = rest.strip_prefix("blob/main/") {
+                ("blob", s)
+            } else if let Some(s) = rest.strip_prefix("tree/main/") {
+                ("tree", s)
+            } else {
+                continue;
+            };
+            let (path_q, frag) = match after_main.split_once('#') {
+                Some((p, f)) => (p, Some(f)),
+                None => (after_main, None),
+            };
+            let sub = path_q.split('?').next().unwrap_or("").trim_end_matches('/');
+            let resolved = if sub.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(sub)
+            };
+            if !resolved.exists() {
+                bad.push(format!(
+                    "{}:{}: broken repository URL `{target}`",
+                    src.rel, line
+                ));
+            } else if kind == "blob" && resolved.is_dir() {
+                bad.push(format!(
+                    "{}:{}: repository URL `{target}` uses `blob` for a directory (use `tree`)",
+                    src.rel, line
+                ));
+            } else if kind == "tree" && resolved.is_file() {
+                bad.push(format!(
+                    "{}:{}: repository URL `{target}` uses `tree` for a file (use `blob`)",
+                    src.rel, line
+                ));
+            } else if let Some(frag) = frag
+                && !frag.is_empty()
+                && !check_md_anchor(&resolved, frag, anchor_cache)
+            {
+                bad.push(format!(
+                    "{}:{}: broken anchor `#{frag}` in `{target}`",
+                    src.rel, line
+                ));
+            }
+            continue;
+        }
+        if target.starts_with("http://") || target.starts_with("https://") {
+            continue;
+        }
+        let (path_q, frag) = match target.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (target.as_str(), None),
+        };
+        let path_part = path_q.split('?').next().unwrap_or("");
+        if path_part.is_empty() {
+            if let Some(frag) = frag
+                && !frag.is_empty()
+                && !check_md_anchor(path, frag, anchor_cache)
+            {
+                bad.push(format!(
+                    "{}:{}: broken same-file anchor `#{frag}`",
+                    src.rel, line
+                ));
+            }
+            continue;
+        }
+        let resolved = base.join(path_part);
         if !resolved.exists() {
             bad.push(format!("{}:{}: broken link `{target}`", src.rel, line));
             continue;
@@ -178,6 +378,16 @@ pub(crate) fn broken_links(root: &Path, path: &Path, src: &Source) -> Vec<String
         {
             bad.push(format!(
                 "{}:{}: link `{target}` escapes repository root",
+                src.rel, line
+            ));
+            continue;
+        }
+        if let Some(frag) = frag
+            && !frag.is_empty()
+            && !check_md_anchor(&resolved, frag, anchor_cache)
+        {
+            bad.push(format!(
+                "{}:{}: broken anchor `#{frag}` in `{target}`",
                 src.rel, line
             ));
         }
@@ -208,7 +418,7 @@ Uses PinPolicy::read_write_limit.
     }
 
     #[test]
-    fn local_link_targets_skips_code_and_external_urls() {
+    fn markdown_link_targets_skips_code_and_reads_references() {
         let src = Source::from_text(
             "README.md",
             "\
@@ -218,14 +428,64 @@ Inline `[ignore](missing.md)` code span.
 [fenced](missing-fenced.md)
 ```
 [Guides](docs/user/guides/operating.md \"Title\")
+[ref-id]: docs/adr/0001-a.md#decision
 ",
         );
         assert_eq!(
-            local_link_targets(&src),
+            markdown_link_targets(&src),
             vec![
-                (1, "docs/user/README.md".to_owned()),
+                (1, "docs/user/README.md#top".to_owned()),
+                (1, "https://example.com".to_owned()),
+                (1, "#sec".to_owned()),
                 (6, "docs/user/guides/operating.md".to_owned()),
+                (7, "docs/adr/0001-a.md#decision".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn broken_links_validates_paths_anchors_self_urls_and_file_scheme() {
+        let tmp = std::env::temp_dir().join(format!("xtask_doc_links_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("docs")).unwrap();
+        std::fs::write(
+            tmp.join("docs/guide.md"),
+            "# Guide\n\n## Setup & Options\n\n## Setup & Options\n",
+        )
+        .unwrap();
+        let readme = tmp.join("README.md");
+        let text = "\
+# Home
+[ok](docs/guide.md#setup--options)
+[dup-ok](docs/guide.md#setup--options-1)
+[self-ok](#home)
+[line-ok](docs/guide.md#L3-L5)
+[gh-ok](https://github.com/rizzhq/rizzdb/blob/main/docs/guide.md#setup--options)
+[gh-tree-ok](https://github.com/rizzhq/rizzdb/tree/main/docs)
+[bad-path](docs/missing.md)
+[bad-anchor](docs/guide.md#nope)
+[bad-self](#nope)
+[bad-file](file:///tmp/x.md)
+[bad-gh-blob](https://github.com/rizzhq/rizzdb/blob/main/docs)
+[bad-gh-anchor](https://github.com/rizzhq/rizzdb/blob/main/docs/guide.md#nope)
+";
+        std::fs::write(&readme, text).unwrap();
+        let src = Source::from_text("README.md", text);
+        let mut cache = std::collections::HashMap::new();
+        let errs = broken_links(&tmp, &readme, &src, &mut cache);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(errs.len(), 6, "unexpected errs: {errs:#?}");
+        assert!(errs.iter().any(|e| e.contains("docs/missing.md")));
+        assert!(errs.iter().any(|e| e.contains("broken anchor `#nope`")));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("broken same-file anchor `#nope`"))
+        );
+        assert!(errs.iter().any(|e| e.contains("file://")));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("uses `blob` for a directory"))
+        );
+        assert!(errs.iter().any(|e| e.contains("guide.md#nope")));
     }
 }

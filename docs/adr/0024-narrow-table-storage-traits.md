@@ -14,9 +14,9 @@ note: "amended and"
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   delegation, P2 decision log row 11)
 - **Amended:** 2026-11-26: `TableStorage` and `LsmProbe` are retired; the LSM
-  table is held and called as `LsmAuthority` ([Amendments](#amendments-phase-29a-2026-11-26)).
+  table is held and called as `LsmAuthority` ([Amendments](#amendments-2026-11-26)).
 - **Amended:** 2026-11-27: visibility replaces decision 1's `// probe:` lint
-  ([Amendments](#amendments-phase-29b-2026-11-27)).
+  ([Amendments](#amendments-2026-11-27)).
 - **Date:** 2026-11-15
 - **Related:** supersedes two rules of ADR-0013 (the single trait's shape, and "every commit
   reaches every authority"); ADR-0016, ADR-0017, ADR-0019, ADR-0023; README invariants 1, 4, 5

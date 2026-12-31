@@ -14,7 +14,7 @@ note: "amended"
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: WAL segments and record payloads of another format are refused
   with `Error::UnsupportedFormat { file, kind, found, expected }`
-  ([Amendments](#2026-11-26-phase-29a)).
+  ([Amendments](#2026-11-26)).
 - **Date:** 2026-10-31
 - **Related:** ADR-0001, ADR-0003, ADR-0004, ADR-0011, ADR-0012, README invariants 2 and 3, README open question 2
 

@@ -13,10 +13,10 @@ note: "amended: the export always copies; amended; amended"
 - **Audit (2026-11-26):** Amended: the export always copies (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: `BackupOptions.mode` and `BackupReport.linked_bytes`
-  are removed ([Amendments](#amendments-phase-29a-2026-11-26)).
+  are removed ([Amendments](#amendments-2026-11-26)).
 - **Amended:** 2026-11-27, the earlier amendment: a failed backup's cleanup stops at a failed
   barrier, so it may leave a complete backup behind; no barrier when the manifest was never
-  created ([Amendments](#amendments-phase-30a-2026-11-27)).
+  created ([Amendments](#amendments-2026-11-27)).
 - **Date:** 2026-11-22
 - **Related:** ADR-0012 and ADR-0036 (manifest), ADR-0018 (WAL retention), ADR-0023 (sealing the WAL),
   ADR-0038 (lock and export); README invariants 2, 3 and 6; architecture review P11

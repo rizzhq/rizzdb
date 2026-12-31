@@ -5,11 +5,8 @@ on:
   push:
     branches: [main]
     paths:
-      - "docs/**"
-      - "README.md"
-      - "CONTRIBUTING.md"
-      - "SECURITY.md"
-      - "CHANGELOG.md"
+      - "**/*.md"
+      - "tools/xtask/src/lint/doc_rules.rs"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 

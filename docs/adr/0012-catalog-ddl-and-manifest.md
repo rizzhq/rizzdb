@@ -14,7 +14,7 @@ note: "amended"
 - **Audit (2026-11-26):** Superseded in part by ADR-0036; amended by ADR-0018, ADR-0020, ADR-0022, ADR-0029, ADR-0030, ADR-0035, ADR-0038. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: manifests of another format are refused with
-  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
+  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
 - **Date:** 2026-10-31
 - **Related:** ADR-0002, ADR-0003, ADR-0004, ADR-0007, ADR-0008, ADR-0011, README invariants 3 and 7
 

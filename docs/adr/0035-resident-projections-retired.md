@@ -13,10 +13,10 @@ note: "amended; amended"
 - **Audit (2026-11-26):** Amended (wording only). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: databases that could hold a projection are refused with
-  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
+  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
 - **Amended:** 2026-11-26: decision 3's crate `rizzdb-column` is folded into `rizzdb-lsm`
   as `rizzdb_lsm::memtable`; the oracle is behind `rizzdb-lsm`'s `testing` feature
-  ([Amendments](#2026-11-26-phase-29b)).
+  ([Amendments](#2026-11-26-1)).
 - **Date:** 2026-11-19
 - **Related:** P2 plan decision D4 (the user, 2026-11-14) and D2 (no compatibility); supersedes
   ADR-0007 on acceptance; amends ADR-0016, ADR-0022, ADR-0030 and ADR-0032; ADR-0015, ADR-0029, ADR-0034; README

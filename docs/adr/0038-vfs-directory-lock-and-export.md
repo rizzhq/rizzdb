@@ -12,9 +12,9 @@ note: "superseded in part: the hard-link export was cut; amended; amended"
 - **Audit (2026-11-26):** Superseded in part: the hard-link export (decision 3) was cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: the export vestiges (`ExportMode`, `Exported`,
-  `Vfs::local_dir`) are removed; `Vfs::export` returns the bytes copied ([Amendments](#amendments-phase-29a-2026-11-26)).
+  `Vfs::local_dir`) are removed; `Vfs::export` returns the bytes copied ([Amendments](#amendments-2026-11-26)).
 - **Amended:** 2026-11-27, the earlier amendment: bootstrap removes only the names an interrupted
-  `create` writes; any other name fails `create` with `DirectoryNotEmpty` ([Amendments](#amendments-phase-30a-2026-11-27)).
+  `create` writes; any other name fails `create` with `DirectoryNotEmpty` ([Amendments](#amendments-2026-11-27)).
 - **Date:** 2026-11-22
 - **Related:** amends ADR-0011 (the I/O seam) and ADR-0012 (bootstrap leftovers) on acceptance;
   ADR-0039 (the lock's lifetime); ADR-0040 (backup); architecture review P11
