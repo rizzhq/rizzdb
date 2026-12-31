@@ -2,7 +2,7 @@ name: Publish images
 run-name: "Publish images (${{ github.event.release.tag_name || github.event.workflow_run.head_sha || github.sha }})"
 
 # Builds and publishes official container images to GitHub Container Registry (GHCR):
-#   - ghcr.io/rizzhq/rizzdb-server
+#   - ghcr.io/rizzhq/rizzdb
 #   - ghcr.io/rizzhq/rizzdb-demo-shop
 #
 # Runs automatically after a passing push `CI` run on `main`, on published GitHub Releases,
@@ -27,7 +27,7 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  SERVER_IMAGE: ghcr.io/rizzhq/rizzdb-server
+  SERVER_IMAGE: ghcr.io/rizzhq/rizzdb
   DEMO_IMAGE: ghcr.io/rizzhq/rizzdb-demo-shop
 
 jobs:
@@ -220,7 +220,7 @@ jobs:
             echo "EOF"
           } >>"$GITHUB_OUTPUT"
 
-      - name: Build and push rizzdb-server image
+      - name: Build and push rizzdb server image
         if: steps.target.outputs.skip != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -231,6 +231,8 @@ jobs:
           build-contexts: |
             prebuilt-bins=target/server-image
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.tags.outputs.server }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -244,6 +246,8 @@ jobs:
           context: target/demo-image
           file: target/demo-image/Dockerfile
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.tags.outputs.demo }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
