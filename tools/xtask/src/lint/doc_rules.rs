@@ -33,7 +33,9 @@ const INTERNAL_CRATES: &[&str] = &[
 const INTERNAL_WORDS: &[&str] = &[
     "ADR-NNNN",
     "MS-NNNN",
+    "EP-NNNN",
     "IS-XXXX",
+    "TK-XXXX",
     "ISS-XXXX",
     "SimVfs",
     "SimClock",

@@ -111,14 +111,14 @@ fn issue_id(s: &str) -> Option<&str> {
 pub(crate) fn refs(line: &str) -> Vec<Ref> {
     let mut out = Vec::new();
     for word in [
-        "MS-", "ADR-", "IS-", "ISS-", "ADRs ", "ADR ", "Phases ", "Phase ",
+        "MS-", "EP-", "ADR-", "IS-", "TK-", "ISS-", "ADRs ", "ADR ", "Phases ", "Phase ",
     ] {
         for (at, _) in line.match_indices(word) {
             if !boundary_before(line, at) {
                 continue;
             }
             let rest = &line[at + word.len()..];
-            if word == "IS-" {
+            if word == "IS-" || word == "TK-" {
                 if let Some(id) = issue_id(rest) {
                     out.push(Ref::Issue(id.to_owned()));
                 }
@@ -135,7 +135,7 @@ pub(crate) fn refs(line: &str) -> Vec<Ref> {
             };
             let n = n.to_owned();
             out.push(match word {
-                "MS-" if n.len() == 4 => Ref::Milestone(n),
+                "MS-" | "EP-" if n.len() == 4 => Ref::Milestone(n),
                 "ADR-" if n.len() == 4 => Ref::Adr(n),
                 "ADRs " | "ADR " if n.len() == 4 => Ref::OldAdr(n),
                 "Phases " | "Phase " => Ref::Phase(n),
@@ -203,8 +203,8 @@ mod tests {
             .is_empty()
         );
         assert_eq!(
-            history_refs("Phase 61 (IS-0036, IS-4k9m, MS-0006) per ADR-0029"),
-            4
+            history_refs("Phase 61 (IS-0036, IS-4k9m, MS-0006, TK-4k9m, EP-0058) per ADR-0029"),
+            6
         );
     }
 
