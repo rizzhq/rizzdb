@@ -195,8 +195,13 @@ impl HttpServer {
                             match thread::Builder::new()
                                 .name("rizzdb-http-conn".to_owned())
                                 .spawn(move || {
+                                    // Drop `_guard` (releasing the concurrency slot) before
+                                    // dropping `stream` (sending TCP FIN) so a peer that observes
+                                    // EOF and immediately reconnects is guaranteed to see the
+                                    // freed slot.
+                                    let stream = stream;
                                     let _guard = guard;
-                                    handle_connection(stream, &cfg, h.as_ref(), &st_stop);
+                                    handle_connection(&stream, &cfg, h.as_ref(), &st_stop);
                                 }) {
                                 Ok(w) => workers.push(w),
                                 Err(_) => {
@@ -367,7 +372,7 @@ fn send_error_and_close<W: Write>(writer: &mut W, status: u16, reason: &'static 
 
 #[allow(clippy::disallowed_methods)] // OS socket timeouts & wall-clock deadlines (ADR-0011)
 fn handle_connection<F>(
-    stream: TcpStream,
+    mut stream: &TcpStream,
     config: &HttpServerConfig,
     handler: &F,
     stop: &AtomicBool,
@@ -380,11 +385,8 @@ fn handle_connection<F>(
         .clamp(Duration::from_millis(20), Duration::from_millis(250));
     let _ = stream.set_read_timeout(Some(poll_tick));
     let _ = stream.set_write_timeout(Some(config.write_timeout));
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
-    };
     let reader = BufReader::with_capacity(16 * 1024, stream);
-    serve_stream(reader, &mut writer, config, handler, stop);
+    serve_stream(reader, &mut stream, config, handler, stop);
 }
 
 #[allow(clippy::disallowed_methods)]
