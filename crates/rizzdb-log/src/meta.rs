@@ -50,6 +50,8 @@ pub struct DurableMeta {
     /// Dropped enums remain in the map with their drop timestamp in [`CatalogLifecycle::enum_dropped`]
     /// so IDs are never reused.
     pub enums: BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef>,
+    /// Live object comments (`COMMENT ON`; `ADR-0132`).
+    pub comments: BTreeMap<rizzdb_core::CommentTarget, String>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
@@ -356,6 +358,9 @@ impl DurableMeta {
             CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {
                 self.enums.insert(def.id, def.clone());
             }
+            CatalogChange::SetComment { target, comment } => {
+                apply_comment(&mut self.comments, target, comment.as_deref());
+            }
             CatalogChange::Batch(_) => {
                 unreachable!("nested CatalogChange::Batch rejected by validate_meta")
             }
@@ -374,6 +379,22 @@ impl DurableMeta {
         self.validate(record)?;
         self.apply(record);
         Ok(())
+    }
+}
+
+/// Applies a `SetComment` operation to a comment map (`None` removes the entry).
+pub(crate) fn apply_comment(
+    comments: &mut BTreeMap<rizzdb_core::CommentTarget, String>,
+    target: &rizzdb_core::CommentTarget,
+    comment: Option<&str>,
+) {
+    match comment {
+        Some(text) => {
+            comments.insert(target.clone(), text.to_owned());
+        }
+        None => {
+            comments.remove(target);
+        }
     }
 }
 
@@ -863,6 +884,11 @@ pub(crate) fn validate_lifecycle(
                 return Err(E::Detail(format!("unknown or dropped enum {id}")));
             }
             Ok(())
+        }
+        CatalogChange::SetComment { target, comment } => {
+            target.validate().map_err(|e| E::Detail(e.to_string()))?;
+            rizzdb_core::validate_comment_text(comment.as_deref())
+                .map_err(|e| E::Detail(e.to_string()))
         }
         other => Err(E::Detail(format!("{other:?} is not a lifecycle change"))),
     }

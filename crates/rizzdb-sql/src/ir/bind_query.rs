@@ -1070,6 +1070,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             offset: select.offset,
             limit_expr,
             offset_expr,
+            fetch_with_ties: select.fetch_with_ties,
             unions,
             locking,
             output_schema,

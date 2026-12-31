@@ -112,6 +112,10 @@ pub trait Reader {
     fn live_enums(&self) -> Vec<std::sync::Arc<rizzdb_core::EnumDef>> {
         self.as_txn().map(Txn::live_enums).unwrap_or_default()
     }
+    /// All live persisted object comments in this snapshot (`ADR-0132`).
+    fn live_comments(&self) -> std::collections::BTreeMap<rizzdb_core::CommentTarget, String> {
+        self.as_txn().map(Txn::live_comments).unwrap_or_default()
+    }
     /// All rows, in `RowId` order.
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
     /// The row with this primary key (one value per key column, ADR-0025).

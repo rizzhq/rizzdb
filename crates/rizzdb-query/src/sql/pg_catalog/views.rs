@@ -166,7 +166,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                         } as i64;
                         rows.push(pg_class_index_row(
                             sec_index_oid(ix.id),
-                            &ix.name,
+                            super::bare_index_name(sch, &ix.name),
                             ns_oid,
                             natts,
                             est,
@@ -401,7 +401,8 @@ impl<R: Reader> CatalogReader<'_, R> {
                 for def in &tables {
                     stmt.check_cancel()?;
                     let relid = table_oid(def.id);
-                    let ns_oid = namespace_oid(rizzdb_core::split_schema_name(&def.name).0);
+                    let (sch, _) = rizzdb_core::split_schema_name(&def.name);
+                    let ns_oid = namespace_oid(sch);
                     if def.has_primary_key() {
                         let pk_attnums: Vec<i64> =
                             def.primary_key.iter().map(|&c| attnum_of(def, c)).collect();
@@ -443,7 +444,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                             ix.columns().iter().map(|&c| attnum_of(def, c)).collect();
                         rows.push(vec![
                             Value::Int64(uniq_con_oid(ix.id)),
-                            Value::text(&ix.name),
+                            Value::text(super::bare_index_name(sch, &ix.name)),
                             Value::Int64(ns_oid),
                             Value::text("u"),
                             Value::Bool(false),
@@ -617,7 +618,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                         rows.push(vec![
                             Value::text(sch),
                             Value::text(bare),
-                            Value::text(&ix.name),
+                            Value::text(super::bare_index_name(sch, &ix.name)),
                             Value::Null,
                             Value::text(&format_sec_indexdef(def, &ix, &enum_lookup)),
                         ]);
@@ -886,7 +887,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                         rows.push(vec![
                             Value::text("rizzdb"),
                             Value::text(sch),
-                            Value::text(&ix.name),
+                            Value::text(super::bare_index_name(sch, &ix.name)),
                             Value::text("rizzdb"),
                             Value::text(sch),
                             Value::text(bare),
@@ -958,7 +959,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                             rows.push(vec![
                                 Value::text("rizzdb"),
                                 Value::text(sch),
-                                Value::text(&ix.name),
+                                Value::text(super::bare_index_name(sch, &ix.name)),
                                 Value::text("rizzdb"),
                                 Value::text(sch),
                                 Value::text(bare),
@@ -1025,7 +1026,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                                     ix_s.sort_unstable();
                                     ix_s == target_sorted
                                 })
-                                .map(|ix| ix.name)
+                                .map(|ix| super::bare_index_name(parent_sch, &ix.name).to_owned())
                                 .or_else(|| pdef.map(|p| self.pk_constraint_name(p)))
                                 .unwrap_or_else(|| "unknown_pkey".to_owned())
                         };
@@ -1147,8 +1148,8 @@ impl<R: Reader> CatalogReader<'_, R> {
                 }
                 rows
             }
-            CatalogView::PgDescription
-            | CatalogView::PgInherits
+            CatalogView::PgDescription => super::description::pg_description_rows(self.inner),
+            CatalogView::PgInherits
             | CatalogView::PgRules
             | CatalogView::PgTrigger
             | CatalogView::PgMatviews

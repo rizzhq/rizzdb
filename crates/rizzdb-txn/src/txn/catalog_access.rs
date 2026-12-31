@@ -30,15 +30,11 @@ impl<'e> Txn<'e> {
 
     /// The table's indexes in the transaction's effective catalog (not dropped there), in id order.
     pub fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
-        let store = self.catalog_view();
-        let version = self.effective_catalog_version();
-        store
+        self.catalog_view()
             .catalog
-            .indexes
-            .iter()
-            .filter(|e| e.version <= version && e.def.table == t)
-            .filter(|e| !store.catalog.index_dropped(version, e.def.id))
-            .map(|e| e.def.clone())
+            .indexes_of(self.effective_catalog_version(), t)
+            .into_iter()
+            .cloned()
             .collect()
     }
 
@@ -371,9 +367,7 @@ impl<'e> Txn<'e> {
     pub fn any_live_table(&self, f: impl FnMut(&rizzdb_core::TableDef) -> bool) -> bool {
         self.catalog_view()
             .catalog
-            .live_tables(self.effective_catalog_version())
-            .into_iter()
-            .any(f)
+            .any_live_table(self.effective_catalog_version(), f)
     }
 
     /// Resolves a table name in the transaction's effective catalog.

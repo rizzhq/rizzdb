@@ -199,6 +199,7 @@ fn select_eq_inner(
     if a.distinct != b.distinct
         || a.limit != b.limit
         || a.offset != b.offset
+        || a.fetch_with_ties != b.fetch_with_ties
         || a.locking != b.locking
         || a.output_schema != b.output_schema
         || a.wildcard != b.wildcard

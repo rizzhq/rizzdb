@@ -462,61 +462,63 @@ impl EngineInner {
     ) -> Result<(IndexDef, TableDef, Timestamp)> {
         let mut section = self.ddl_section()?;
         let commit_ts = section.durable.meta().visible_ts.next();
-        let (def, version, handle, table_def) =
+        let (def, version, handle, table_def) = {
+            let store = section.catalog.clone();
+            let latest = store.catalog.latest_catalog_version();
+            let table_def = store.catalog.table_def(latest, table)?.clone();
+            let handle = store.table(table).clone();
+            if store.catalog.ordered_indexes_of(latest, table).len() >= usize::from(u16::MAX)
+                || handle
+                    .storage()
+                    .is_some_and(|lsm| lsm.index_tree_count() >= usize::from(u16::MAX))
             {
-                let store = section.catalog.clone();
-                let latest = store.catalog.latest_catalog_version();
-                let table_def = store.catalog.table_def(latest, table)?.clone();
-                let handle = store.table(table).clone();
-                if store.catalog.ordered_indexes_of(latest, table).len() >= usize::from(u16::MAX)
-                    || handle
-                        .storage()
-                        .is_some_and(|lsm| lsm.index_tree_count() >= usize::from(u16::MAX))
-                {
-                    return Err(Error::InvalidSchema {
-                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-                        message: format!(
-                            "table {:?} already has the maximum number of ordered indexes ({})",
-                            table_def.name,
-                            u16::MAX
-                        ),
-                    });
-                }
-                let id =
-                    IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
-                        Error::InvalidSchema {
-                            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-                            message: "too many indexes".to_owned(),
-                        }
-                    })?);
-                let def = IndexDef {
-                    id,
-                    name: name.to_owned(),
-                    table,
-                    kind: IndexKind::Ordered {
-                        keys,
-                        desc,
-                        unique,
-                        predicate,
-                    },
-                };
-                def.validate(&table_def)?;
-                if store.catalog.indexes.iter().any(|e| {
-                    e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id)
-                }) {
-                    return Err(Error::TableExists { name: def.name });
-                }
-                if empty && handle.sink.sequence_allocated() {
-                    return Err(Error::InvalidSchema {
-                        kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-                        message: format!(
-                            "create_ordered_index_empty on table {:?}, which is not empty",
-                            table_def.name
-                        ),
-                    });
-                }
-                (def, latest.next(), handle, table_def)
+                return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: format!(
+                        "table {:?} already has the maximum number of ordered indexes ({})",
+                        table_def.name,
+                        u16::MAX
+                    ),
+                });
+            }
+            let next_id = store
+                .catalog
+                .indexes
+                .iter()
+                .map(|e| e.def.id.get())
+                .max()
+                .map_or(Some(0), |m| m.checked_add(1))
+                .ok_or_else(|| Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: "too many indexes".to_owned(),
+                })?;
+            let id = IndexId::new(next_id);
+            let def = IndexDef {
+                id,
+                name: name.to_owned(),
+                table,
+                kind: IndexKind::Ordered {
+                    keys,
+                    desc,
+                    unique,
+                    predicate,
+                },
             };
+            def.validate(&table_def)?;
+            if store.catalog.index_by_name(latest, &def.name).is_some() {
+                return Err(Error::TableExists { name: def.name });
+            }
+            if empty && handle.sink.sequence_allocated() {
+                return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: format!(
+                        "create_ordered_index_empty on table {:?}, which is not empty",
+                        table_def.name
+                    ),
+                });
+            }
+            (def, latest.next(), handle, table_def)
+        };
         // Before anything is written: a storage without ordered indexes refuses here.
         if !handle.sink.supports_ordered_indexes() {
             return Err(Error::Unsupported {

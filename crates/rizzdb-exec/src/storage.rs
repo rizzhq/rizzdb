@@ -1035,6 +1035,7 @@ pub trait Writer: Storage {
         &mut self,
         def: &TableDef,
         deleted: &[rizzdb_core::Row],
+        catalog_funcs: Option<&crate::expr::CatalogFuncs>,
         rc: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<()>;
 
@@ -1048,6 +1049,7 @@ pub trait Writer: Storage {
         &mut self,
         def: &TableDef,
         changed: &[(rizzdb_core::Row, rizzdb_core::Row)],
+        catalog_funcs: Option<&crate::expr::CatalogFuncs>,
         rc: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<()>;
 
@@ -1144,18 +1146,20 @@ impl Writer for Txn<'_> {
         &mut self,
         def: &TableDef,
         deleted: &[rizzdb_core::Row],
+        catalog_funcs: Option<&crate::expr::CatalogFuncs>,
         rc: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<()> {
-        crate::fk::parent_deleted(self, def, deleted, 0, rc)
+        crate::fk::parent_deleted(self, def, deleted, 0, catalog_funcs, rc)
     }
 
     fn parent_updated(
         &mut self,
         def: &TableDef,
         changed: &[(rizzdb_core::Row, rizzdb_core::Row)],
+        catalog_funcs: Option<&crate::expr::CatalogFuncs>,
         rc: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<()> {
-        crate::fk::parent_updated(self, def, changed, 0, rc)
+        crate::fk::parent_updated(self, def, changed, 0, catalog_funcs, rc)
     }
 
     fn unique_indexes(&self, t: TableId) -> Vec<rizzdb_core::IndexDef> {

@@ -1,6 +1,7 @@
 //! Virtual `pg_catalog` and `information_schema` system views synthesized on demand from the
 //! active MVCC snapshot (`Reader::live_tables` + `Reader::indexes_of`; ADR-0057).
 
+mod description;
 mod funcs;
 mod reader;
 mod views;
@@ -9,6 +10,9 @@ use rizzdb_core::{
     ColumnDef, DataType, ForeignKeyAction, IndexId, TableDef, TableId, TableStorage,
 };
 
+pub(in crate::sql) use description::{
+    constraint_name_matches_stored, find_unique_constraint_index, pk_constraint_name_for,
+};
 pub(in crate::sql) use funcs::CatalogFnSnapshot;
 pub(in crate::sql) use reader::CatalogReader;
 
@@ -95,12 +99,32 @@ pub(in crate::sql) fn sequence_oid(canonical_key: &str) -> i64 {
     OID_TAG_SEQUENCE | i64::from(fnv1a_32(canonical_key))
 }
 
+/// Strips a leading `{table_schema}.` prefix that RizzDB embeds in default PK/UNIQUE index names
+/// for custom-schema tables (e.g., `"a2_sch.t_pkey"` -> `"t_pkey"`), leaving bare names and
+/// `public` schema names unchanged.
+pub(in crate::sql) fn bare_index_name<'a>(table_schema: &str, stored_name: &'a str) -> &'a str {
+    if table_schema.is_empty() || table_schema.eq_ignore_ascii_case("public") {
+        return stored_name;
+    }
+    let prefix_len = table_schema.len();
+    if stored_name.len() > prefix_len + 1
+        && stored_name.is_char_boundary(prefix_len)
+        && stored_name[..prefix_len].eq_ignore_ascii_case(table_schema)
+        && stored_name.as_bytes()[prefix_len] == b'.'
+    {
+        &stored_name[prefix_len + 1..]
+    } else {
+        stored_name
+    }
+}
+
 fn fk_action_code(action: ForeignKeyAction) -> &'static str {
     match action {
         ForeignKeyAction::Restrict => "r",
         ForeignKeyAction::Cascade => "c",
         ForeignKeyAction::SetNull => "n",
         ForeignKeyAction::NoAction => "a",
+        ForeignKeyAction::SetDefault => "d",
     }
 }
 
@@ -110,6 +134,7 @@ fn fk_action_rule(action: ForeignKeyAction) -> &'static str {
         ForeignKeyAction::Cascade => "CASCADE",
         ForeignKeyAction::SetNull => "SET NULL",
         ForeignKeyAction::NoAction => "NO ACTION",
+        ForeignKeyAction::SetDefault => "SET DEFAULT",
     }
 }
 

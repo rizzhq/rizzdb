@@ -7,15 +7,18 @@ mod agreement;
 mod alter;
 mod alter_index;
 mod analyze;
+mod comment;
 mod constraints;
 mod ddl;
 mod enums;
 mod expr_eval;
+mod prepare_eval;
 mod routed;
 mod write_template;
 
 pub use constraints::{CatalogDefaultContext, CompiledTableConstraints, InsertFkValidator};
 use ddl::{exec_stmt_in_txn, exec_stmt_on_engine};
+pub use prepare_eval::{eval_execute_params, resolve_prepare_param_types};
 mod catalog_funcs;
 mod catalog_storage;
 mod pg_catalog;
@@ -47,6 +50,9 @@ pub struct PreparedSql {
     text: std::sync::Arc<str>,
     stmt: Parsed,
     param_count: usize,
+    /// Optional client-declared parameter types (from SQL `PREPARE` or Extended Query `Parse`),
+    /// merged ahead of runtime value-inferred hints during binding and plan-cache keying.
+    declared_param_types: Vec<Option<DataType>>,
     /// The plan of this statement, when a `SELECT`.
     routed: routed::Memo,
     routed_write: routed::WriteMemo,
@@ -84,6 +90,7 @@ pub fn prepare_sql_with(sql: &str, statement: &crate::Statement) -> Result<Prepa
         text: std::sync::Arc::from(sql),
         stmt,
         param_count,
+        declared_param_types: Vec::new(),
         routed: routed::Memo::default(),
         routed_write: routed::WriteMemo::default(),
     };
@@ -97,6 +104,33 @@ pub fn prepare_sql_with(sql: &str, statement: &crate::Statement) -> Result<Prepa
 impl PreparedSql {
     fn memos(&self) -> (&routed::Memo, &routed::WriteMemo) {
         (&self.routed, &self.routed_write)
+    }
+
+    /// Attaches declared parameter types (e.g. from SQL `PREPARE name (int, text) AS ...` or
+    /// Extended Query `Parse` OIDs) so binding and plan caching preserve them even for `NULL` or
+    /// untyped string arguments.
+    #[must_use]
+    pub fn with_declared_param_types(mut self, types: Vec<Option<DataType>>) -> Self {
+        self.declared_param_types = types;
+        self
+    }
+
+    /// Client-declared parameter types attached to this statement, if any.
+    pub fn declared_param_types(&self) -> &[Option<DataType>] {
+        &self.declared_param_types
+    }
+
+    /// Whether this statement is allowed as the body of SQL `PREPARE name AS <stmt>`
+    /// (`SELECT`, `VALUES`, `INSERT`, `UPDATE`, `DELETE`, excluding utility/DDL and txn control).
+    pub fn is_preparable_sql(&self) -> bool {
+        self.stmt.utility().is_none()
+            && matches!(
+                self.stmt.kind(),
+                StatementKind::Query
+                    | StatementKind::Insert
+                    | StatementKind::Update
+                    | StatementKind::Delete
+            )
     }
 
     /// Number of positional parameters (`$1..=$N`) referenced by this statement.
@@ -122,7 +156,7 @@ impl PreparedSql {
     /// Executes a prepared `SELECT` against `reader` with `params`.
     pub fn query(&self, reader: &impl Reader, params: &[Value]) -> Result<ResultSet> {
         #[cfg(feature = "testing")]
-        let declared = agreement::described(reader, &self.stmt, params);
+        let declared = agreement::described(reader, &self.stmt, params, &self.declared_param_types);
         self.check_params(params)?;
         if self.stmt.kind() != StatementKind::Query {
             return Err(Error::InvalidQuery {
@@ -130,7 +164,14 @@ impl PreparedSql {
                 message: "PreparedSql::query accepts SELECT statements only".to_owned(),
             });
         }
-        let rs = routed::select(reader, Some(&self.routed), &self.text, &self.stmt, params)?;
+        let rs = routed::select(
+            reader,
+            Some(&self.routed),
+            &self.text,
+            &self.stmt,
+            params,
+            &self.declared_param_types,
+        )?;
         #[cfg(feature = "testing")]
         agreement::check(&declared, &self.stmt, None, &rs);
         Ok(rs)
@@ -139,10 +180,18 @@ impl PreparedSql {
     /// Executes the prepared statement inside an existing transaction with `params`.
     pub fn execute_in_txn(&self, txn: &mut Txn<'_>, params: &[Value]) -> Result<SqlResult> {
         #[cfg(feature = "testing")]
-        let declared = agreement::described_if_rows(&*txn, &self.stmt, params);
+        let declared =
+            agreement::described_if_rows(&*txn, &self.stmt, params, &self.declared_param_types);
         self.check_params(params)?;
         let _entered = crate::budget::ensure(txn);
-        let res = exec_stmt_in_txn(txn, &self.stmt, &self.text, Some(self.memos()), params)?;
+        let res = exec_stmt_in_txn(
+            txn,
+            &self.stmt,
+            &self.text,
+            Some(self.memos()),
+            params,
+            &self.declared_param_types,
+        )?;
         #[cfg(feature = "testing")]
         if let SqlResult::Query(rs) = &res {
             agreement::check(&declared, &self.stmt, None, rs);
@@ -167,7 +216,7 @@ impl PreparedSql {
         let declared = {
             let ro = engine.begin_read_only();
             let _g = statement.enter_in_txn(&ro);
-            agreement::described_if_rows(&ro, &self.stmt, params)
+            agreement::described_if_rows(&ro, &self.stmt, params, &self.declared_param_types)
         };
         self.check_params(params)?;
         statement.check_now()?;
@@ -177,6 +226,7 @@ impl PreparedSql {
             &self.text,
             Some(self.memos()),
             params,
+            &self.declared_param_types,
             statement,
         )?;
         statement.finish()?;
@@ -190,7 +240,7 @@ impl PreparedSql {
     /// Describes this prepared statement's parameter types and output columns against `reader`
     /// without executing it (used by PostgreSQL Extended Query `Describe`).
     pub fn describe(&self, reader: &impl Reader) -> Result<PreparedDescription> {
-        self.describe_with_param_hints(reader, &[])
+        self.describe_with_param_hints(reader, &self.declared_param_types)
     }
 
     /// Like [`Self::describe`], seeding parameter slots with client-declared type hints from
@@ -234,7 +284,8 @@ impl PreparedSql {
         }
         #[cfg(feature = "testing")]
         {
-            let declared = agreement::described(reader, &self.stmt, params);
+            let declared =
+                agreement::described(reader, &self.stmt, params, &self.declared_param_types);
             let mut stream = agreement::Stream::new(&declared, &self.stmt);
             let mut sink = sink;
             routed::stream(
@@ -243,6 +294,7 @@ impl PreparedSql {
                 &self.text,
                 &self.stmt,
                 params,
+                &self.declared_param_types,
                 |item| {
                     stream.item(&item);
                     sink(item)
@@ -256,6 +308,7 @@ impl PreparedSql {
             &self.text,
             &self.stmt,
             params,
+            &self.declared_param_types,
             sink,
         )
     }
@@ -300,6 +353,7 @@ impl PreparedSql {
                     | Utility::CreateTypeEnum { .. }
                     | Utility::AlterType { .. }
                     | Utility::DropType { .. }
+                    | Utility::CommentOn { .. }
             )
         )
     }
@@ -336,6 +390,7 @@ impl PreparedSql {
                 Utility::AlterType { .. } => "ALTER TYPE",
                 Utility::DropType { .. } => "DROP TYPE",
                 Utility::Truncate { .. } => "TRUNCATE TABLE",
+                Utility::CommentOn { .. } => "COMMENT",
                 Utility::Checkpoint => "CHECKPOINT",
                 Utility::CompactTable { .. } => "COMPACT TABLE",
                 Utility::Analyze { .. } => "ANALYZE",
@@ -438,8 +493,8 @@ pub fn execute_sql_query(reader: &impl Reader, sql: &str) -> Result<ResultSet> {
         });
     }
     #[cfg(feature = "testing")]
-    let declared = agreement::described(reader, &stmt, &[]);
-    let rs = routed::select(reader, None, &std::sync::Arc::from(sql), &stmt, &[])?;
+    let declared = agreement::described(reader, &stmt, &[], &[]);
+    let rs = routed::select(reader, None, &std::sync::Arc::from(sql), &stmt, &[], &[])?;
     #[cfg(feature = "testing")]
     agreement::check(&declared, &stmt, Some(sql), &rs);
     Ok(rs)
@@ -471,8 +526,8 @@ pub fn execute_sql_query_with_stats(
 pub fn execute_sql_in_txn(txn: &mut Txn<'_>, sql: &str) -> Result<SqlResult> {
     let stmt = parse(sql)?;
     #[cfg(feature = "testing")]
-    let declared = agreement::described_if_rows(&*txn, &stmt, &[]);
-    let res = exec_stmt_in_txn(txn, &stmt, &std::sync::Arc::from(sql), None, &[])?;
+    let declared = agreement::described_if_rows(&*txn, &stmt, &[], &[]);
+    let res = exec_stmt_in_txn(txn, &stmt, &std::sync::Arc::from(sql), None, &[], &[])?;
     #[cfg(feature = "testing")]
     if let SqlResult::Query(rs) = &res {
         agreement::check(&declared, &stmt, Some(sql), rs);
@@ -500,10 +555,10 @@ pub fn execute_sql_with(
     let declared = {
         let ro = engine.begin_read_only();
         let _g = statement.enter_in_txn(&ro);
-        agreement::described_if_rows(&ro, stmt, &[])
+        agreement::described_if_rows(&ro, stmt, &[], &[])
     };
     statement.check_now()?;
-    let res = exec_stmt_on_engine(engine, stmt, &prepared.text, None, &[], statement)?;
+    let res = exec_stmt_on_engine(engine, stmt, &prepared.text, None, &[], &[], statement)?;
     statement.finish()?;
     #[cfg(feature = "testing")]
     if let SqlResult::Query(rs) = &res {
@@ -522,10 +577,11 @@ fn exec_explain(
     reader: &impl Reader,
     stmt: &Parsed,
     params: &[Value],
+    declared: &[Option<DataType>],
     analyze: bool,
 ) -> Result<String> {
     if !analyze {
-        return routed::explain(reader, stmt, params);
+        return routed::explain(reader, stmt, params, declared);
     }
     // `EXPLAIN ANALYZE` runs the query and reports the plan of every select it ran (one per
     // subquery run once, in execution order) and what the run did.
@@ -535,7 +591,9 @@ fn exec_explain(
         let (rs, profile) = {
             let _alloc_scope =
                 rizzdb_core::QueryAllocScope::enter(std::sync::Arc::clone(&alloc_stats));
-            rizzdb_core::profile::capture(|| routed::select(reader, None, &text, stmt, params))
+            rizzdb_core::profile::capture(|| {
+                routed::select(reader, None, &text, stmt, params, declared)
+            })
         };
         let tracked_peak = routed::txn_of(reader)
             .ok()

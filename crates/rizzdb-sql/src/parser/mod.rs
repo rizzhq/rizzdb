@@ -7,6 +7,7 @@ use crate::alloc_prelude::*;
 mod ast;
 mod ddl;
 mod expr;
+mod prepare;
 mod primary;
 mod query;
 mod row_set;
@@ -15,6 +16,9 @@ mod tests;
 mod type_ddl;
 
 pub use ast::*;
+pub use prepare::{
+    ExecuteArg, ParsedExecute, ParsedPrepare, parse_execute_command, parse_prepare_command,
+};
 pub use row_set::{RowInValueSet, eval_tuple_eq};
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
@@ -349,6 +353,8 @@ impl<'a> Parser<'a> {
             self.parse_alter()
         } else if self.eat_kw("TRUNCATE") {
             self.parse_truncate()
+        } else if self.eat_kw("COMMENT") {
+            self.parse_comment()
         } else if self.eat_kw("CHECKPOINT") {
             Ok(Statement::Utility(Utility::Checkpoint))
         } else if self.eat_kw("COMPACT") {
@@ -906,6 +912,7 @@ pub(super) fn has_branch_modifiers(s: &SelectStmt) -> bool {
         || s.offset.is_some()
         || s.limit_expr.is_some()
         || s.offset_expr.is_some()
+        || s.fetch_with_ties
         || !s.ctes.is_empty()
         || !s.locking.is_empty()
 }
@@ -928,6 +935,7 @@ pub(super) fn wrap_as_derived_placeholder() -> SelectStmt {
         offset: None,
         limit_expr: None,
         offset_expr: None,
+        fetch_with_ties: false,
         unions: Vec::new(),
         locking: Vec::new(),
     }
@@ -961,6 +969,7 @@ pub(super) fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
         offset: None,
         limit_expr: None,
         offset_expr: None,
+        fetch_with_ties: false,
         unions: Vec::new(),
         locking: Vec::new(),
     }

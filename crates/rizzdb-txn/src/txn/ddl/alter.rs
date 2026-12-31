@@ -222,15 +222,13 @@ impl<'e> Txn<'e> {
     pub fn rename_column(&mut self, table: TableId, column: ColumnId, name: &str) -> Result<()> {
         self.writable()?;
         self.enter()?;
-        let (table_name, old_col_name) = {
-            let def = self.table_def_unguarded(table)?;
-            let col_name = def
-                .columns
-                .get(column.index())
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            (def.name.clone(), col_name)
-        };
+        let old_def = self.table_def_unguarded(table)?;
+        let table_name = old_def.name.clone();
+        let old_col_name = old_def
+            .columns
+            .get(column.index())
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
         let dep_views = self.dependent_views_for_table(table, Some(column));
         if let Some(vname) = dep_views.first() {
             return Err(Error::DependentObjectsStillExist {
@@ -256,7 +254,21 @@ impl<'e> Txn<'e> {
                 column,
                 name: name.to_owned(),
             };
-            let _ = self.stage_alter_table(table, change)?;
+            let new_def = self.stage_alter_table(table, change)?;
+            for (old_fk, new_fk) in old_def
+                .constraints
+                .foreign_keys
+                .iter()
+                .zip(&new_def.constraints.foreign_keys)
+            {
+                if old_fk.name.is_none() {
+                    let old_cname = old_def.effective_fk_name(old_fk);
+                    let new_cname = new_def.effective_fk_name(new_fk);
+                    if old_cname != new_cname {
+                        self.rename_constraint_comment(table, &old_cname, &new_cname)?;
+                    }
+                }
+            }
             for seq in owned_seqs {
                 self.alter_sequence(seq)?;
             }
@@ -535,12 +547,11 @@ impl<'e> Txn<'e> {
                             ),
                         });
                     }
-                    let indexed = store.catalog.indexes.iter().any(|e| {
-                        e.version <= ver
-                            && e.def.table == table
-                            && e.def.referenced_columns().contains(column)
-                            && !store.catalog.index_dropped(ver, e.def.id)
-                    });
+                    let indexed = store
+                        .catalog
+                        .indexes_of(ver, table)
+                        .iter()
+                        .any(|d| d.referenced_columns().contains(column));
                     if indexed {
                         return Err(Error::ColumnInUse {
                             table,
@@ -612,13 +623,11 @@ impl<'e> Txn<'e> {
                 message: "empty table name".to_owned(),
             });
         }
-        let old_name = {
-            let def = self.table_def_unguarded(table)?;
-            if def.name == new_name {
-                return Ok(());
-            }
-            def.name.clone()
-        };
+        let old_def = self.table_def_unguarded(table)?;
+        if old_def.name == new_name {
+            return Ok(());
+        }
+        let old_name = old_def.name.clone();
         let dep_views = self.dependent_views_for_table(table, None);
         if let Some(vname) = dep_views.first() {
             return Err(Error::DependentObjectsStillExist {
@@ -653,12 +662,47 @@ impl<'e> Txn<'e> {
             .collect();
         let sp = self.savepoint();
         let res = (|| -> Result<()> {
-            let _ = self.stage_alter_table(
+            let new_def = self.stage_alter_table(
                 table,
                 SchemaChange::RenameTable {
                     name: new_name.to_owned(),
                 },
             )?;
+            for (old_fk, new_fk) in old_def
+                .constraints
+                .foreign_keys
+                .iter()
+                .zip(&new_def.constraints.foreign_keys)
+            {
+                if old_fk.name.is_none() {
+                    let old_cname = old_def.effective_fk_name(old_fk);
+                    let new_cname = new_def.effective_fk_name(new_fk);
+                    if old_cname != new_cname {
+                        self.rename_constraint_comment(table, &old_cname, &new_cname)?;
+                    }
+                }
+            }
+            for k in 0..old_def
+                .constraints
+                .checks
+                .len()
+                .min(new_def.constraints.checks.len())
+            {
+                if old_def.constraints.checks[k].name.is_none() {
+                    let old_cname = old_def.effective_check_name(k);
+                    let new_cname = new_def.effective_check_name(k);
+                    if old_cname != new_cname {
+                        self.rename_constraint_comment(table, &old_cname, &new_cname)?;
+                    }
+                }
+            }
+            if old_def.has_primary_key() && old_def.primary_key_index.is_none() {
+                let old_pk = format!("{}_pkey", old_def.name);
+                let new_pk = format!("{}_pkey", new_def.name);
+                if old_pk != new_pk {
+                    self.rename_constraint_comment(table, &old_pk, &new_pk)?;
+                }
+            }
             for seq in owned_seqs {
                 self.alter_sequence(seq)?;
             }
@@ -715,13 +759,38 @@ impl<'e> Txn<'e> {
 
     /// Stages `ALTER TABLE ... DROP CONSTRAINT name` for a `CHECK` constraint (`ADR-0056`).
     pub fn drop_check_constraint(&mut self, table: TableId, name: &str) -> Result<()> {
-        let _ = self.stage_alter_table(
-            table,
-            SchemaChange::DropCheck {
-                name: name.to_owned(),
-            },
-        )?;
-        Ok(())
+        self.writable()?;
+        self.enter()?;
+        let old_def = self.table_def_unguarded(table)?;
+        let dropped_pos = old_def
+            .constraints
+            .checks
+            .iter()
+            .enumerate()
+            .position(|(i, _)| old_def.effective_check_name(i) == name);
+        let sp = self.savepoint();
+        let res = (|| -> Result<()> {
+            let new_def = self.stage_alter_table(
+                table,
+                SchemaChange::DropCheck {
+                    name: name.to_owned(),
+                },
+            )?;
+            if let Some(pos) = dropped_pos {
+                self.remap_check_comments_after_drop(table, &old_def, &new_def, pos)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.release_savepoint(sp);
+                Ok(())
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
     }
 
     /// Stages `ALTER TABLE ... DROP CONSTRAINT name` for a `FOREIGN KEY` constraint (`ADR-0056`).
@@ -732,6 +801,7 @@ impl<'e> Txn<'e> {
                 name: name.to_owned(),
             },
         )?;
+        self.clear_constraint_comment(table, name)?;
         Ok(())
     }
 
@@ -749,6 +819,7 @@ impl<'e> Txn<'e> {
                 new_name: new_name.to_owned(),
             },
         )?;
+        self.rename_constraint_comment(table, old_name, new_name)?;
         Ok(())
     }
 
@@ -773,7 +844,7 @@ impl<'e> Txn<'e> {
                 message: "empty index name".to_owned(),
             });
         }
-        let updated_def = {
+        let (old_table, old_name, updated_def) = {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
             if store.catalog.index_dropped(ver, index) {
@@ -789,9 +860,11 @@ impl<'e> Txn<'e> {
                     format!("index or constraint {new_name:?} already exists"),
                 ));
             }
+            let old_name = cur.name.clone();
+            let old_table = cur.table;
             let mut next = cur.clone();
             next.name = new_name.to_owned();
-            next
+            (old_table, old_name, next)
         };
         let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
@@ -817,6 +890,7 @@ impl<'e> Txn<'e> {
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
         }
+        self.rename_constraint_comment(old_table, &old_name, new_name)?;
         Ok(())
     }
 
@@ -1185,6 +1259,7 @@ impl<'e> Txn<'e> {
             }
         }
 
+        let index_map = Self::build_index_id_remap(&old_idx_defs, &new_indexes);
         let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
@@ -1337,6 +1412,7 @@ impl<'e> Txn<'e> {
         for updated_seq in seqs_to_remap {
             self.alter_sequence(updated_seq)?;
         }
+        self.remap_comments_for_table(old_tid, new_table_id, slot_map, &index_map)?;
 
         // Re-insert all converted rows into the new table (enforces PK/UNIQUE and populates indexes).
         for row in new_rows {

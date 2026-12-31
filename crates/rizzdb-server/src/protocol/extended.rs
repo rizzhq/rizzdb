@@ -5,13 +5,16 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rizzdb_core::{DataType, Error, Result};
-use rizzdb_query::{PreparedDescription, estimate_result_set_bytes, strip_leading_sql_comments};
+use rizzdb_query::{estimate_result_set_bytes, strip_leading_sql_comments};
 
-use super::control::{execute_control, parse_control_command, verify_result_columns};
+use super::control::{execute_control, might_be_txn_end_or_bypass, parse_control_command};
+use super::prepared::{
+    describe_bound_statement, describe_statement_cached, describe_statement_with_params,
+    reserve_and_store_statement,
+};
 use super::session::{
     BoundStatement, ControlCommand, MAX_PORTALS_PER_CONN, MAX_STATEMENTS_PER_CONN, PortalResult,
-    RESULT_SHAPE_CHANGED, SessionState, StatementDesc, StatementKind, StoredPortal,
-    StoredStatement,
+    RESULT_SHAPE_CHANGED, SessionState, StatementKind, StoredPortal, StoredStatement,
 };
 use super::simple::{
     CancelFlagGuard, check_described_shape, check_frame_cancel_or_timeout, check_not_aborted,
@@ -70,10 +73,11 @@ pub(super) fn handle_parse(
             })?;
         let trimmed_s = query_s.trim().trim_end_matches(';').trim();
         if state.sql.is_aborted() {
-            let allowed_end = matches!(
-                parse_control_command(trimmed_s),
-                Ok(Some(ref cmd)) if cmd.is_txn_end()
-            );
+            let allowed_end = might_be_txn_end_or_bypass(trimmed_s)
+                && matches!(
+                    parse_control_command(trimmed_s),
+                    Ok(Some(ref cmd)) if cmd.is_txn_end()
+                );
             check_not_aborted(state, allowed_end)?;
         }
         if !stmt_name_s.is_empty() && state.statements.contains_key(stmt_name_s) {
@@ -91,6 +95,7 @@ pub(super) fn handle_parse(
         let stripped_s = strip_leading_sql_comments(trimmed_s);
         let is_unnamed_bypass = stmt_name_s.is_empty()
             && !stripped_s.is_empty()
+            && might_be_txn_end_or_bypass(stripped_s)
             && matches!(
                 parse_control_command(stripped_s),
                 Ok(Some(ref cmd)) if cmd.bypasses_memory_pressure()
@@ -177,34 +182,19 @@ pub(super) fn handle_parse(
         StatementKind::Control(cmd)
     } else {
         state.pressure.admit_query()?;
+        let declared_param_types: Vec<Option<DataType>> = declared_param_oids
+            .iter()
+            .map(|&oid| (oid != 0).then(|| DataType::from_pg_oid(oid)).flatten())
+            .collect();
         let prepared =
-            rizzdb_query::prepare_sql_with(trimmed, &session_statement(state, deadline))?;
+            rizzdb_query::prepare_sql_with(trimmed, &session_statement(state, deadline))?
+                .with_declared_param_types(declared_param_types);
         let param_bytes = prepared
             .param_count()
             .saturating_mul(std::mem::size_of::<Option<DataType>>() + std::mem::size_of::<u32>());
         approx_bytes = approx_bytes
             .max(prepared.estimated_ast_bytes())
             .saturating_add(param_bytes);
-        let next_bytes = state
-            .statements_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(approx_bytes);
-        if next_bytes > max_prepared {
-            return Err(Error::MemoryBudgetExceeded {
-                used: next_bytes,
-                budget: max_prepared,
-            });
-        }
-        let next_conn_bytes = state
-            .total_session_bytes()
-            .saturating_sub(old_bytes)
-            .saturating_add(approx_bytes);
-        if next_conn_bytes > per_conn_cap {
-            return Err(Error::MemoryBudgetExceeded {
-                used: next_conn_bytes,
-                budget: per_conn_cap,
-            });
-        }
         StatementKind::Sql {
             prepared: Arc::new(prepared),
             declared_param_oids,
@@ -216,309 +206,7 @@ pub(super) fn handle_parse(
     // Release the temporary delta guard before finalizing the statement's full reservation
     // (updating any replaced statement in place without double-charging).
     drop(stmt_mem.take());
-    let final_mem = if is_unnamed_bypass {
-        None
-    } else if let Some(prev) = state.statements.get_mut(&stmt_name) {
-        if let Some(mem) = prev.stmt_mem.as_mut() {
-            mem.resize(approx_bytes)?;
-            prev.stmt_mem.take()
-        } else {
-            Some(state.session_pool.reserve(approx_bytes)?)
-        }
-    } else {
-        Some(state.session_pool.reserve(approx_bytes)?)
-    };
-
-    state.insert_statement(
-        stmt_name,
-        StoredStatement {
-            kind,
-            approx_bytes,
-            cached_desc_bytes: 0,
-            stmt_mem: final_mem,
-        },
-    );
-    Ok(())
-}
-
-fn describe_statement_cached(state: &mut SessionState, stmt_name: &str) -> Result<StatementDesc> {
-    Ok(describe_statement_with_params(state, stmt_name)?.0)
-}
-
-fn describe_bound_statement(
-    state: &SessionState,
-    bound: &BoundStatement,
-) -> Result<Option<Vec<(String, DataType)>>> {
-    match bound {
-        BoundStatement::Empty => Ok(None),
-        BoundStatement::Control(ControlCommand::Show(what)) => {
-            Ok(Some(vec![(what.to_ascii_lowercase(), DataType::Text)]))
-        }
-        BoundStatement::Control(ControlCommand::ShowAll) => Ok(Some(vec![
-            ("name".to_owned(), DataType::Text),
-            ("setting".to_owned(), DataType::Text),
-            ("description".to_owned(), DataType::Text),
-        ])),
-        BoundStatement::Control(ControlCommand::Backup(_)) => Ok(Some(vec![
-            ("backup_ts".to_owned(), DataType::Int64),
-            ("files".to_owned(), DataType::Int64),
-            ("wal_segments".to_owned(), DataType::Int64),
-            ("copied_bytes".to_owned(), DataType::Int64),
-        ])),
-        BoundStatement::Control(ControlCommand::Verify) => Ok(Some(verify_result_columns())),
-        BoundStatement::Control(_) => Ok(None),
-        BoundStatement::Sql {
-            prepared,
-            declared_param_oids,
-        } => {
-            let pre_desc_bytes = prepared
-                .param_count()
-                .max(declared_param_oids.len())
-                .saturating_mul(std::mem::size_of::<Option<DataType>>().saturating_mul(2));
-            let _pre_desc_mem = match &state.query_pool {
-                Some(pool) if pre_desc_bytes > 0 => Some(pool.reserve(pre_desc_bytes)?),
-                _ => None,
-            };
-            let param_hints: Vec<Option<DataType>> = declared_param_oids
-                .iter()
-                .map(|&oid| {
-                    if oid == 0 {
-                        None
-                    } else {
-                        DataType::from_pg_oid(oid)
-                    }
-                })
-                .collect();
-            let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
-            let stmt_ctx = session_statement(state, deadline);
-            let desc = if let Some(tx) = state.sql.txn() {
-                stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
-            } else {
-                let ro = state.engine.begin_read_only();
-                stmt_ctx.run(&ro, || {
-                    prepared.describe_with_param_hints(&ro, &param_hints)
-                })?
-            };
-            Ok(desc.columns)
-        }
-    }
-}
-
-fn describe_statement_with_params(
-    state: &mut SessionState,
-    stmt_name: &str,
-) -> Result<(StatementDesc, Vec<Option<DataType>>)> {
-    let staged_ddl = state.sql.txn().is_some_and(|tx| tx.has_staged_ddl());
-    let cat_ver = state.current_catalog_version();
-    if let Some(stmt) = state.statements.get(stmt_name) {
-        match &stmt.kind {
-            StatementKind::Empty => return Ok(((Vec::new(), None), Vec::new())),
-            StatementKind::Control(ControlCommand::Show(what)) => {
-                return Ok((
-                    (
-                        Vec::new(),
-                        Some(vec![(what.to_ascii_lowercase(), DataType::Text)]),
-                    ),
-                    Vec::new(),
-                ));
-            }
-            StatementKind::Control(ControlCommand::ShowAll) => {
-                return Ok((
-                    (
-                        Vec::new(),
-                        Some(vec![
-                            ("name".to_owned(), DataType::Text),
-                            ("setting".to_owned(), DataType::Text),
-                            ("description".to_owned(), DataType::Text),
-                        ]),
-                    ),
-                    Vec::new(),
-                ));
-            }
-            StatementKind::Control(ControlCommand::Backup(_)) => {
-                return Ok((
-                    (
-                        Vec::new(),
-                        Some(vec![
-                            ("backup_ts".to_owned(), DataType::Int64),
-                            ("files".to_owned(), DataType::Int64),
-                            ("wal_segments".to_owned(), DataType::Int64),
-                            ("copied_bytes".to_owned(), DataType::Int64),
-                        ]),
-                    ),
-                    Vec::new(),
-                ));
-            }
-            StatementKind::Control(ControlCommand::Verify) => {
-                return Ok(((Vec::new(), Some(verify_result_columns())), Vec::new()));
-            }
-            StatementKind::Control(_) => return Ok(((Vec::new(), None), Vec::new())),
-            StatementKind::Sql {
-                cached_desc: Some((v, sp, param_types, desc)),
-                ..
-            } if !staged_ddl && *v == cat_ver && sp == state.sql.gucs().search_path() => {
-                return Ok((desc.clone(), param_types.clone()));
-            }
-            StatementKind::Sql { .. } => {}
-        }
-    } else {
-        return Err(Error::InvalidQuery {
-            kind: rizzdb_core::QueryErrorKind::Syntax,
-            message: format!("prepared statement {stmt_name:?} does not exist"),
-        });
-    }
-
-    let (prepared, declared_param_oids) = match &state.statements[stmt_name].kind {
-        StatementKind::Sql {
-            prepared,
-            declared_param_oids,
-            ..
-        } => (Arc::clone(prepared), declared_param_oids.clone()),
-        _ => unreachable!("handled above"),
-    };
-
-    let pre_desc_bytes = prepared
-        .param_count()
-        .max(declared_param_oids.len())
-        .saturating_mul(
-            std::mem::size_of::<Option<DataType>>()
-                .saturating_mul(2)
-                .saturating_add(std::mem::size_of::<u32>()),
-        );
-    let _pre_desc_mem = match &state.query_pool {
-        Some(pool) if pre_desc_bytes > 0 => Some(pool.reserve(pre_desc_bytes)?),
-        _ => None,
-    };
-
-    let param_hints: Vec<Option<DataType>> = declared_param_oids
-        .iter()
-        .map(|&oid| {
-            if oid == 0 {
-                None
-            } else {
-                DataType::from_pg_oid(oid)
-            }
-        })
-        .collect();
-    let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
-    check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
-    let stmt_ctx = session_statement(state, deadline);
-    let desc: PreparedDescription = if let Some(tx) = state.sql.txn() {
-        stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
-    } else {
-        let ro = state.engine.begin_read_only();
-        stmt_ctx.run(&ro, || {
-            prepared.describe_with_param_hints(&ro, &param_hints)
-        })?
-    };
-    check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
-    let n = desc.param_types.len().max(declared_param_oids.len());
-    let mut oids = Vec::with_capacity(n);
-    for idx in 0..n {
-        let decl = declared_param_oids.get(idx).copied().unwrap_or(0);
-        let oid = if decl != 0 {
-            decl
-        } else {
-            desc.param_types
-                .get(idx)
-                .copied()
-                .flatten()
-                .map_or(25, DataType::pg_oid)
-        };
-        oids.push(oid);
-    }
-    let result: StatementDesc = (oids, desc.columns);
-    if let Some(StoredStatement {
-        kind: StatementKind::Sql { result_shape, .. },
-        ..
-    }) = state.statements.get_mut(stmt_name)
-    {
-        let shape: Vec<DataType> = result.1.iter().flatten().map(|(_, t)| *t).collect();
-        match result_shape {
-            Some(first) if *first != shape => {
-                return Err(Error::Unsupported {
-                    message: RESULT_SHAPE_CHANGED.to_owned(),
-                });
-            }
-            Some(_) => {}
-            None => *result_shape = Some(shape),
-        }
-    }
-    let cur_search_path = state.sql.gucs().search_path().to_owned();
-    let col_bytes: usize = result.1.as_ref().map_or(0, |cols| {
-        cols.iter()
-            .map(|(name, _)| {
-                name.len()
-                    .saturating_add(std::mem::size_of::<(String, DataType)>())
-            })
-            .sum()
-    });
-    let desc_bytes = result
-        .0
-        .len()
-        .saturating_mul(std::mem::size_of::<u32>())
-        .saturating_add(
-            desc.param_types
-                .len()
-                .saturating_mul(std::mem::size_of::<Option<DataType>>()),
-        )
-        .saturating_add(col_bytes)
-        .saturating_add(cur_search_path.len());
-    let _post_desc_mem = match &state.query_pool {
-        Some(pool) if desc_bytes > pre_desc_bytes => {
-            Some(pool.reserve(desc_bytes - pre_desc_bytes)?)
-        }
-        _ => None,
-    };
-    drop(_post_desc_mem);
-    drop(_pre_desc_mem);
-
-    if !staged_ddl && state.statements.contains_key(stmt_name) {
-        let max_prepared = state.session_pool.max_prepared_bytes_per_conn();
-        let per_conn_cap = state.session_pool.per_conn_limit();
-        let cur_total_conn = state.total_session_bytes();
-        if let Some(stmt) = state.statements.get_mut(stmt_name) {
-            let base_bytes = stmt.approx_bytes.saturating_sub(stmt.cached_desc_bytes);
-            let new_stmt_bytes = base_bytes.saturating_add(desc_bytes);
-            let next_total = state
-                .statements_bytes
-                .saturating_sub(stmt.cached_desc_bytes)
-                .saturating_add(desc_bytes);
-            let next_conn_total = cur_total_conn
-                .saturating_sub(stmt.cached_desc_bytes)
-                .saturating_add(desc_bytes);
-            if let StatementKind::Sql { cached_desc, .. } = &mut stmt.kind {
-                let can_cache = next_total <= max_prepared
-                    && next_conn_total <= per_conn_cap
-                    && stmt
-                        .stmt_mem
-                        .as_mut()
-                        .is_none_or(|mem| mem.resize(new_stmt_bytes).is_ok());
-                if can_cache {
-                    *cached_desc = Some((
-                        cat_ver,
-                        cur_search_path,
-                        desc.param_types.clone(),
-                        result.clone(),
-                    ));
-                    stmt.approx_bytes = new_stmt_bytes;
-                    stmt.cached_desc_bytes = desc_bytes;
-                    state.statements_bytes = next_total;
-                } else if stmt.cached_desc_bytes > 0 {
-                    *cached_desc = None;
-                    stmt.approx_bytes = base_bytes;
-                    state.statements_bytes = state
-                        .statements_bytes
-                        .saturating_sub(stmt.cached_desc_bytes);
-                    stmt.cached_desc_bytes = 0;
-                    if let Some(mem) = stmt.stmt_mem.as_mut() {
-                        let _ = mem.resize(base_bytes);
-                    }
-                }
-            }
-        }
-    }
-    Ok((result, desc.param_types))
+    reserve_and_store_statement(state, stmt_name, kind, approx_bytes, is_unnamed_bypass)
 }
 
 pub(super) fn handle_bind(
@@ -625,14 +313,22 @@ pub(super) fn handle_bind(
 
     if !state.statements.contains_key(&stmt_name) {
         return Err(Error::InvalidQuery {
-            kind: rizzdb_core::QueryErrorKind::Syntax,
+            kind: rizzdb_core::QueryErrorKind::InvalidSqlStatementName,
             message: format!("prepared statement {stmt_name:?} does not exist"),
         });
     }
 
     let (expected_params, is_bypass_control, is_empty_stmt) =
         match &state.statements[&stmt_name].kind {
-            StatementKind::Sql { prepared, .. } => (prepared.param_count(), false, false),
+            StatementKind::Sql {
+                prepared,
+                declared_param_oids,
+                ..
+            } => (
+                prepared.param_count().max(declared_param_oids.len()),
+                false,
+                false,
+            ),
             StatementKind::Control(cmd) => (0, cmd.bypasses_memory_pressure(), false),
             StatementKind::Empty => (0, false, true),
         };
@@ -1337,7 +1033,7 @@ pub(super) fn handle_close(state: &mut SessionState, body: &[u8]) -> Result<()> 
     let name = read_cstr(body, &mut off)?;
     match kind {
         b'S' => {
-            state.remove_statement(&name);
+            let _ = state.remove_statement(&name);
             Ok(())
         }
         b'P' => {

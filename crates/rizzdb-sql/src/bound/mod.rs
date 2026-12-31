@@ -28,6 +28,7 @@ pub use dml::{
     BoundMultiAssign, BoundOnConflict, BoundUpdate,
 };
 pub use finalize::check_final_types;
+pub(crate) use finalize::finalize_expr;
 pub use view::bind_view_definition;
 
 use dml::{bind_delete, bind_insert, bind_update};

@@ -218,6 +218,7 @@ impl CatalogHistory {
         let mut schemas = std::collections::BTreeSet::new();
         let mut sequences = BTreeMap::new();
         let mut enums = BTreeMap::new();
+        let mut comments = BTreeMap::new();
         for rec in self.records_through(ts) {
             for op in rec.change.ops() {
                 match op {
@@ -255,6 +256,9 @@ impl CatalogHistory {
                     CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {
                         enums.insert(def.id, def.clone());
                     }
+                    CatalogChange::SetComment { target, comment } => {
+                        crate::meta::apply_comment(&mut comments, target, comment.as_deref());
+                    }
                     _ => {}
                 }
             }
@@ -269,6 +273,7 @@ impl CatalogHistory {
             schemas,
             sequences,
             enums,
+            comments,
             lifecycle: self.current.lifecycle.at(ts),
         }
     }

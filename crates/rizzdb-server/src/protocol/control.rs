@@ -80,6 +80,12 @@ fn parse_deallocate_command(clean: &str) -> Result<ControlCommand> {
                 message: format!("invalid DEALLOCATE statement name {target:?}"),
             });
         }
+        if out.is_empty() {
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: "zero-length delimited identifier at or near \"\"\"\"".to_owned(),
+            });
+        }
         return Ok(ControlCommand::Deallocate(Some(out)));
     }
     if target.split_whitespace().count() != 1 {
@@ -88,7 +94,28 @@ fn parse_deallocate_command(clean: &str) -> Result<ControlCommand> {
             message: format!("invalid DEALLOCATE statement name {target:?}"),
         });
     }
-    Ok(ControlCommand::Deallocate(Some(target.to_owned())))
+    Ok(ControlCommand::Deallocate(Some(
+        target.to_ascii_lowercase(),
+    )))
+}
+
+/// Fast leading-keyword check so `handle_parse` only calls `parse_control_command` early when a
+/// statement could actually end an aborted transaction or bypass memory pressure (avoiding double
+/// parsing of `PREPARE`/`EXECUTE` bodies).
+pub(super) fn might_be_txn_end_or_bypass(stmt: &str) -> bool {
+    let trimmed = strip_leading_sql_comments(stmt).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let kw = peek_leading_sql_keyword(trimmed);
+    kw.eq_ignore_ascii_case("COMMIT")
+        || kw.eq_ignore_ascii_case("END")
+        || kw.eq_ignore_ascii_case("ROLLBACK")
+        || kw.eq_ignore_ascii_case("ABORT")
+        || kw.eq_ignore_ascii_case("RELEASE")
+        || kw.eq_ignore_ascii_case("DEALLOCATE")
+        || kw.eq_ignore_ascii_case("DISCARD")
+        || kw.eq_ignore_ascii_case("CLOSE")
 }
 
 pub(super) fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>> {
@@ -102,6 +129,14 @@ pub(super) fn parse_control_command(stmt: &str) -> Result<Option<ControlCommand>
     // Peek only the leading ASCII keyword (supporting glued comments like `BEGIN/*c*/`) before
     // allocating so multi-megabyte DML/SELECT statements never trigger full-string copies.
     let first_raw = peek_leading_sql_keyword(trimmed);
+    if first_raw.eq_ignore_ascii_case("PREPARE") {
+        let parsed = rizzdb_query::parse_prepare_command(trimmed, usize::MAX)?;
+        return Ok(Some(ControlCommand::Prepare(parsed)));
+    }
+    if first_raw.eq_ignore_ascii_case("EXECUTE") {
+        let parsed = rizzdb_query::parse_execute_command(trimmed, usize::MAX)?;
+        return Ok(Some(ControlCommand::Execute(parsed)));
+    }
     let is_copy = first_raw.eq_ignore_ascii_case("COPY");
     let is_control = is_copy
         || first_raw.eq_ignore_ascii_case("BEGIN")
@@ -649,10 +684,27 @@ pub(super) fn execute_control(
                 Ok(PortalResult::command("DEALLOCATE ALL"))
             }
             Some(n) => {
-                state.remove_statement(n);
+                if !state.remove_statement(n) {
+                    return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::InvalidSqlStatementName,
+                        message: format!("prepared statement \"{n}\" does not exist"),
+                    });
+                }
                 Ok(PortalResult::command("DEALLOCATE"))
             }
         },
+        ControlCommand::Prepare(parsed) => {
+            super::prepared::execute_prepare(state, parsed, deadline)
+        }
+        ControlCommand::Execute(parsed) => super::prepared::execute_sql_prepared_control(
+            state,
+            runtime,
+            parsed,
+            result_formats,
+            in_multi_simple,
+            implicit_eligible,
+            deadline,
+        ),
         ControlCommand::Discard(kind) => match kind {
             DiscardKind::All => {
                 if state.in_transaction() || in_multi_simple {

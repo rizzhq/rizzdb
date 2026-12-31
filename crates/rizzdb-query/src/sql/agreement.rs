@@ -71,12 +71,13 @@ pub(super) fn described(
     reader: &impl Reader,
     stmt: &Parsed,
     params: &[Value],
+    declared: &[Option<DataType>],
 ) -> Result<Option<Vec<(String, DataType)>>, AgreementError> {
     let cat = pg_catalog::CatalogReader::new(reader);
-    let hints = value_hints(params);
+    let hints = super::routed::effective_param_hints(params, declared);
     let described = describe::describe(
         &ReaderCatalog(&cat),
-        &stmt.with_param_count(params.len()),
+        &stmt.with_param_count(hints.len()),
         &hints,
     )
     .map(|d| d.columns)
@@ -86,8 +87,6 @@ pub(super) fn described(
     }
     Ok(described)
 }
-
-pub(super) use super::routed::param_hints as value_hints;
 
 /// The bind-once agreement (ADR-0079): the statement bound once, its parameters kept as
 /// `Param` nodes typed by `hints`, has final types and the described columns.
@@ -117,9 +116,10 @@ pub(super) fn described_if_rows(
     reader: &impl Reader,
     stmt: &Parsed,
     params: &[Value],
+    declared: &[Option<DataType>],
 ) -> Result<Option<Vec<(String, DataType)>>, AgreementError> {
     if stmt.returns_rows() {
-        described(reader, stmt, params)
+        described(reader, stmt, params, declared)
     } else {
         Ok(None)
     }

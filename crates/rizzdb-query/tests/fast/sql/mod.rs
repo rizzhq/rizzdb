@@ -12,6 +12,7 @@ mod alter_table_ctas_ro;
 mod catalog_deps_and_binder_arity;
 mod correlated_bound;
 mod ddl_dml;
+mod ddl_fetch_comment;
 mod expressions_cte;
 mod fts;
 mod joined_dml;

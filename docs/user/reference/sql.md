@@ -59,7 +59,8 @@ For wire protocol compatibility and differences from PostgreSQL, see
   (including `WITH ORDINALITY`).
 - **Introspection:** `pg_typeof`, `format_type`, `enum_first`, `enum_last`, `enum_range`,
   `current_schema`, `current_schemas`, `to_regclass`, `to_regtype`, `pg_table_is_visible`,
-  `pg_get_serial_sequence`, plus `pg_catalog` (including `pg_enum`) and `information_schema`.
+  `pg_get_serial_sequence`, `obj_description`, `col_description`, plus `pg_catalog` (including
+  `pg_enum` and `pg_description`) and `information_schema`.
 
 ## DDL & Constraints
 
@@ -67,10 +68,13 @@ For wire protocol compatibility and differences from PostgreSQL, see
   `DROP TABLE [IF EXISTS]`, `ALTER TABLE [IF EXISTS]` (`ADD`/`DROP`/`RENAME COLUMN`, `RENAME TO`,
   `ALTER COLUMN SET/DROP NOT NULL`, `SET/DROP DEFAULT`, `[SET DATA] TYPE ... [USING ...]`,
   `ADD`/`DROP`/`RENAME`/`VALIDATE CONSTRAINT` including `NOT VALID`, and `ADD COLUMN ... SERIAL/IDENTITY`),
-  `TRUNCATE [TABLE] ... [RESTART | CONTINUE IDENTITY]`. Tables with or without a `PRIMARY KEY`
-  (single or composite, up to 16 columns) are supported.
+  `TRUNCATE [TABLE] [ONLY] t1, t2 ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`. Tables
+  with or without a `PRIMARY KEY` (single or composite, up to 16 columns) are supported.
 - **Constraints:** `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `FOREIGN KEY`
-  (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` on `DELETE`/`UPDATE`).
+  (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL`, `SET DEFAULT` on `DELETE`/`UPDATE`).
+- **Comments:** `COMMENT ON {TABLE | COLUMN | INDEX | VIEW | SCHEMA | TYPE | CONSTRAINT name ON table}
+  IS {'text' | NULL}` persisted transactionally and queryable via `pg_description`,
+  `obj_description`, and `col_description`.
 - **Schemas, views & sequences:** `CREATE` / `DROP SCHEMA [RESTRICT | CASCADE]` with
   `SET search_path`, `CREATE [OR REPLACE] VIEW` / `DROP VIEW`, `CREATE` / `ALTER` / `DROP SEQUENCE`,
   `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`
@@ -80,11 +84,15 @@ For wire protocol compatibility and differences from PostgreSQL, see
 
 - **Queries:** `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`NATURAL` joins (`ON`/`USING`),
   `GROUP BY`, `HAVING`, `FILTER (WHERE ...)`, `ORDER BY` (`ASC`/`DESC`, `NULLS FIRST`/`LAST`),
-  `DISTINCT`, `DISTINCT ON (...)`, `LIMIT`/`OFFSET`, `WITH [RECURSIVE]` CTEs, `UNION`/`INTERSECT`/`EXCEPT` (`[ALL]`),
+  `DISTINCT`, `DISTINCT ON (...)`, `LIMIT`/`OFFSET`, `FETCH FIRST`/`NEXT [n] ROW[S] {ONLY | WITH TIES}`,
+  `WITH [RECURSIVE]` CTEs, `UNION`/`INTERSECT`/`EXCEPT` (`[ALL]`),
   derived tables, scalar/`IN`/`EXISTS`/`ANY`/`ALL` correlated and `(VALUES ...)` subqueries,
   `FROM (VALUES ...)`, and window functions (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE`
   frames, named `WINDOW`, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`,
   `LAST_VALUE`, `NTH_VALUE`).
+- **Prepared statements:** `PREPARE name [(type, ...)] AS <stmt>`, `EXECUTE name [(arg, ...)]`,
+  and `DEALLOCATE [PREPARE] {name | ALL}` over PostgreSQL wire sessions (sharing the per-connection
+  prepared-statement namespace with the Extended Query protocol).
 - **DML:** `INSERT ... VALUES` / `DEFAULT VALUES` / `SELECT`, `INSERT ... ON CONFLICT [(keys...) [WHERE ...]] DO NOTHING |
   DO UPDATE`, `UPDATE [ONLY] tbl [AS alias] SET ... [FROM ...]` (including multi-column
   `SET (c1, c2) = [ROW](...)` and `SET (c1, c2) = (SELECT ...)`), `DELETE FROM [ONLY] tbl [AS alias]

@@ -26,9 +26,11 @@ mod exec;
 mod fast_paths;
 mod iter;
 mod unique_on;
+mod with_ties;
 
 pub(crate) use iter::*;
 use unique_on::UniqueOnIter;
+use with_ties::{WithTiesIter, capture_sort_key, sort_keys_equal};
 
 /// Rows handed out per output batch of a blocking operator.
 pub(crate) const OUT_BATCH_ROWS: usize = 1024;
@@ -49,6 +51,8 @@ pub(crate) struct SelectPlan {
     distinct_on: Vec<usize>,
     offset: Count,
     limit: Option<Count>,
+    /// Whether `FETCH FIRST ... WITH TIES` was specified.
+    fetch_with_ties: bool,
     /// The compiled filter and outputs, each parameter `NULL`.
     compiled: Arc<Compiled>,
     /// Whether a parameter is in the filter, then in each output: those are compiled again
@@ -228,7 +232,8 @@ pub(super) fn plan_union(s: &BoundSelect, columns: &[(String, DataType)]) -> Opt
         first.offset,
         first.limit_expr,
         first.offset_expr,
-    ) = (None, None, None, None);
+        first.fetch_with_ties,
+    ) = (None, None, None, None, false);
     let mut arms = vec![crate::subquery::plan(&first, columns)?];
     let mut ops = Vec::with_capacity(s.unions.len());
     for u in &s.unions {
@@ -418,6 +423,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 .collect();
             let limited = !s.distinct
                 && s.distinct_on.is_empty()
+                && !s.fetch_with_ties
                 && (s.limit.is_some() || s.limit_expr.is_some());
             let facts = Facts::new(s.filter.as_ref(), order.clone(), order_exprs, limited);
             let columns: Vec<ColumnId> = read
@@ -498,7 +504,7 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
         Source::Table(t) if t.fts.is_none() && !t.emit_row_id => PointGet::of(
             t,
             &outputs,
-            s.distinct || !s.distinct_on.is_empty() || !sort.is_empty(),
+            s.distinct || !s.distinct_on.is_empty() || s.fetch_with_ties || !sort.is_empty(),
         ),
         _ => None,
     }
@@ -541,6 +547,7 @@ pub(super) fn plan_join(
             if !order.is_empty()
                 && !s.distinct
                 && s.distinct_on.is_empty()
+                && !s.fetch_with_ties
                 && s.offset_expr.is_none() =>
         {
             Some((order, s.offset.unwrap_or(0).saturating_add(limit)))
@@ -610,6 +617,7 @@ pub(crate) fn finish(
         distinct_on,
         offset: count(s.offset, &s.offset_expr).unwrap_or(Count::Const(0)),
         limit: count(s.limit, &s.limit_expr),
+        fetch_with_ties: s.fetch_with_ties,
         locking: s.locking.clone(),
     })
 }
@@ -674,6 +682,7 @@ pub(super) fn fts_of(
                 && !non_fts_filter_has_fts
                 && !s.distinct
                 && s.distinct_on.is_empty()
+                && !s.fetch_with_ties
                 && s.limit_expr.is_none()
                 && order.is_desc() =>
         {

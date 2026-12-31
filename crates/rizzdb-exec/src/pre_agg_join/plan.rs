@@ -391,6 +391,7 @@ pub(super) fn try_plan_star(
         offset: None,
         limit_expr: None,
         offset_expr: None,
+        fetch_with_ties: false,
         wildcard: false,
         unions: Vec::new(),
         outer_refs: Vec::new(),
@@ -507,6 +508,7 @@ fn plan_top_n(
     let limit = s.limit?;
     if s.distinct
         || !s.distinct_on.is_empty()
+        || s.fetch_with_ties
         || s.limit_expr.is_some()
         || s.offset_expr.is_some()
         || ap.order_by.is_empty()

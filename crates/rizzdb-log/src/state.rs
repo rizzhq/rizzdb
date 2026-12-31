@@ -83,6 +83,8 @@ pub struct DurableState {
     pub sequences: BTreeMap<String, rizzdb_core::SequenceDef>,
     /// User-defined `ENUM` definitions keyed by monotonic `EnumTypeId` (`ADR-0130`).
     pub enums: BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef>,
+    /// Live object comments (`COMMENT ON`; `ADR-0132`).
+    pub comments: BTreeMap<rizzdb_core::CommentTarget, String>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
@@ -167,6 +169,7 @@ impl DurableState {
             schemas: self.schemas.clone(),
             sequences: self.sequences.clone(),
             enums: self.enums.clone(),
+            comments: self.comments.clone(),
             lifecycle: self.lifecycle.clone(),
         }
     }
@@ -219,6 +222,7 @@ impl DurableState {
             schemas: header.schemas.clone(),
             sequences: header.sequences.clone(),
             enums: header.enums.clone(),
+            comments: header.comments.clone(),
             lifecycle: header.lifecycle.clone(),
         })
     }
@@ -312,6 +316,13 @@ impl DurableState {
                         }
                         CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {
                             self.enums.insert(def.id, def.clone());
+                        }
+                        CatalogChange::SetComment { target, comment } => {
+                            crate::meta::apply_comment(
+                                &mut self.comments,
+                                target,
+                                comment.as_deref(),
+                            );
                         }
                         CatalogChange::Batch(_) => {
                             unreachable!("nested CatalogChange::Batch rejected by validate_meta")
@@ -489,6 +500,7 @@ impl DurableState {
             schemas: std::collections::BTreeSet::new(),
             sequences: BTreeMap::new(),
             enums: BTreeMap::new(),
+            comments: BTreeMap::new(),
             lifecycle: CatalogLifecycle::default(),
         };
         let n = r.count(15)?;

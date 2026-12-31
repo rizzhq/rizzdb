@@ -78,6 +78,7 @@ pub(crate) fn lateral_join_shaped(s: &BoundSelect) -> bool {
         || s.offset.is_some()
         || s.limit_expr.is_some()
         || s.offset_expr.is_some()
+        || s.fetch_with_ties
         || s.distinct
         || !s.distinct_on.is_empty()
         || !s.unions.is_empty()
@@ -116,6 +117,7 @@ pub(crate) fn split_lateral_join(
     s0.offset = None;
     s0.limit_expr = None;
     s0.offset_expr = None;
+    s0.fetch_with_ties = false;
     s0.distinct = false;
     s0.distinct_on.clear();
     s0.wildcard = false;

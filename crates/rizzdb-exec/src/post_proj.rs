@@ -46,7 +46,8 @@ pub(crate) fn plan_base_and_outputs(
             shape.offset,
             shape.limit_expr,
             shape.offset_expr,
-        ) = (None, None, None, None);
+            shape.fetch_with_ties,
+        ) = (None, None, None, None, false);
         if let Some(h) = &having
             && !covered(h)
         {
@@ -73,7 +74,8 @@ pub(crate) fn plan_base_and_outputs(
             inner.offset,
             inner.limit_expr,
             inner.offset_expr,
-        ) = (None, None, None, None);
+            inner.fetch_with_ties,
+        ) = (None, None, None, None, false);
         let base_types: Vec<DataType> = if inner.input_scope.entries.is_empty() {
             inner.projections = vec![BoundProjection {
                 name: "#dummy".to_owned(),

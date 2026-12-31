@@ -7,6 +7,7 @@ use rizzdb_core::{
 
 use crate::record::CatalogChange;
 
+use super::comment::{check_fk_action_version, get_set_comment, put_set_comment};
 use super::primitives::{Reader, Writer, get_value, put_value};
 use super::records::{
     get_data_type, get_index_def_versioned, get_table_def, put_data_type, put_index_def,
@@ -16,7 +17,8 @@ use super::{
     CATALOG_KIND_VERSION_2, CATALOG_KIND_VERSION_3, CATALOG_KIND_VERSION_4, CATALOG_KIND_VERSION_5,
     CATALOG_KIND_VERSION_6, CATALOG_KIND_VERSION_7, CATALOG_KIND_VERSION_8, CATALOG_KIND_VERSION_9,
     CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, CATALOG_KIND_VERSION_12,
-    CATALOG_KIND_VERSION_13, CATALOG_KIND_VERSION_14, CodecError, DecodeResult,
+    CATALOG_KIND_VERSION_13, CATALOG_KIND_VERSION_14, CATALOG_KIND_VERSION_15, CodecError,
+    DecodeResult,
 };
 
 fn index_has_expr_or_pred(def: &rizzdb_core::IndexDef) -> bool {
@@ -423,6 +425,10 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
             w.u32(id.get());
             w.str(name);
         }
+        CatalogChange::SetComment { target, comment } => {
+            w.u8(36);
+            put_set_comment(w, target, comment.as_deref());
+        }
         CatalogChange::Batch(_) => {
             unreachable!("nested CatalogChange::Batch is not encodable")
         }
@@ -610,6 +616,7 @@ pub(super) fn get_single_catalog_change(
                     kind_version >= CATALOG_KIND_VERSION_4,
                     kind_version >= CATALOG_KIND_VERSION_8,
                     kind_version >= CATALOG_KIND_VERSION_12,
+                    kind_version,
                 )?;
             }
             Ok(CatalogChange::CreateTable(def))
@@ -688,6 +695,7 @@ pub(super) fn get_single_catalog_change(
                 true,
                 kind_version >= CATALOG_KIND_VERSION_8,
                 kind_version >= CATALOG_KIND_VERSION_12,
+                kind_version,
             )?;
             let n_idx = r.count(12)?;
             if n_idx == 0 {
@@ -931,6 +939,7 @@ pub(super) fn get_single_catalog_change(
                     tag: on_delete_tag,
                 },
             )?;
+            check_fk_action_version(on_delete, kind_version)?;
             let on_update_tag = r.u8()?;
             let on_update = rizzdb_core::ForeignKeyAction::from_u8(on_update_tag).ok_or(
                 CodecError::InvalidTag {
@@ -938,6 +947,7 @@ pub(super) fn get_single_catalog_change(
                     tag: on_update_tag,
                 },
             )?;
+            check_fk_action_version(on_update, kind_version)?;
             let n_cols = r.count(2)?;
             let mut columns = Vec::with_capacity(n_cols);
             for _ in 0..n_cols {
@@ -1021,6 +1031,10 @@ pub(super) fn get_single_catalog_change(
             let name = r.str()?;
             Ok(CatalogChange::DropEnum { id, name })
         }
+        36 => {
+            require_cat_ver("SetComment", CATALOG_KIND_VERSION_15, kind_version)?;
+            get_set_comment(r)
+        }
         // Per ADR-0035 decision 5, a column projection's create (1) and drop (7)
         // are no longer catalog changes.
         t @ (1 | 7) => Err(CodecError::InvalidTag {
@@ -1102,6 +1116,7 @@ fn get_table_constraints(
     include_fks: bool,
     include_type_bounds: bool,
     include_v12_validation: bool,
+    kind_version: u8,
 ) -> DecodeResult<TableConstraints> {
     let n_defaults = r.count(6)?;
     let mut default_exprs = std::collections::BTreeMap::new();
@@ -1161,6 +1176,7 @@ fn get_table_constraints(
                     tag: on_delete_tag,
                 },
             )?;
+            check_fk_action_version(on_delete, kind_version)?;
             let on_update_tag = r.u8()?;
             let on_update = rizzdb_core::ForeignKeyAction::from_u8(on_update_tag).ok_or(
                 CodecError::InvalidTag {
@@ -1168,6 +1184,7 @@ fn get_table_constraints(
                     tag: on_update_tag,
                 },
             )?;
+            check_fk_action_version(on_update, kind_version)?;
             let n_cols = r.count(2)?;
             let mut columns = Vec::with_capacity(n_cols);
             for _ in 0..n_cols {

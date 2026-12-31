@@ -1019,8 +1019,12 @@ impl EngineInner {
         let store = self.catalog_snapshot();
         let catalog = &store.catalog;
         let version = catalog.latest_catalog_version();
+        let mut seen = rizzdb_core::FxSet::default();
         for entry in &catalog.indexes {
             let def = &entry.def;
+            if !seen.insert(def.id) {
+                continue;
+            }
             if !def.is_ordered()
                 || catalog.index_dropped(version, def.id)
                 || catalog.index_failed(version, def.id).is_some()

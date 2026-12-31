@@ -223,6 +223,7 @@ impl<'a> Parser<'a> {
         let mut limit_expr = None;
         let mut offset = None;
         let mut offset_expr = None;
+        let mut fetch_with_ties = false;
         let mut seen_limit = false;
         let mut seen_offset = false;
         loop {
@@ -239,9 +240,12 @@ impl<'a> Parser<'a> {
                     match e {
                         SqlExpr::Literal(ref v) if v.as_i64().is_some() => {
                             let n = v.as_i64().expect("checked");
-                            limit = Some(
-                                usize::try_from(n).map_err(|_| self.err("LIMIT out of range"))?,
-                            );
+                            limit = Some(usize::try_from(n).map_err(|_| {
+                                self.err_kind(
+                                    rizzdb_core::QueryErrorKind::InvalidRowCountInLimitClause,
+                                    "LIMIT must not be negative",
+                                )
+                            })?);
                         }
                         SqlExpr::Literal(Value::Null) => {
                             limit = None;
@@ -251,17 +255,31 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+            } else if self.eat_kw("FETCH") {
+                if seen_limit {
+                    return Err(self.err("multiple LIMIT clauses are not allowed"));
+                }
+                seen_limit = true;
+                let (fl, fle, ties) = self.parse_fetch_clause()?;
+                limit = fl;
+                limit_expr = fle;
+                fetch_with_ties = ties;
             } else if self.eat_kw("OFFSET") {
                 if seen_offset {
                     return Err(self.err("multiple OFFSET clauses are not allowed"));
                 }
                 seen_offset = true;
+                self.skip_leading_plus_before_number();
                 let e = self.parse_expr()?;
                 match e {
                     SqlExpr::Literal(ref v) if v.as_i64().is_some() => {
                         let n = v.as_i64().expect("checked");
-                        offset =
-                            Some(usize::try_from(n).map_err(|_| self.err("OFFSET out of range"))?);
+                        offset = Some(usize::try_from(n).map_err(|_| {
+                            self.err_kind(
+                                rizzdb_core::QueryErrorKind::InvalidRowCountInResultOffsetClause,
+                                "OFFSET must not be negative",
+                            )
+                        })?);
                     }
                     SqlExpr::Literal(Value::Null) => {
                         offset = None;
@@ -323,14 +341,20 @@ impl<'a> Parser<'a> {
             || offset.is_some()
             || limit_expr.is_some()
             || offset_expr.is_some()
+            || fetch_with_ties
             || !locking.is_empty();
-        if has_outer_mods
-            && (!first.order_by.is_empty()
-                || first.limit.is_some()
-                || first.offset.is_some()
-                || first.limit_expr.is_some()
-                || first.offset_expr.is_some())
-        {
+        // Preserve PG `insertSelectOptions` semantics: merge non-conflicting outer ORDER BY /
+        // LIMIT / OFFSET / FETCH / locking clauses directly onto a parenthesized inner query so
+        // `(SELECT ... ORDER BY ... OFFSET n) FETCH FIRST m ROWS WITH TIES` and
+        // `(SELECT ... ORDER BY ... FETCH FIRST m ROWS WITH TIES) OFFSET n` share the same
+        // ordering and limit/offset stage; wrap in a derived table only when clauses conflict.
+        let inner_has_limit =
+            first.limit.is_some() || first.limit_expr.is_some() || first.fetch_with_ties;
+        let inner_has_offset = first.offset.is_some() || first.offset_expr.is_some();
+        let conflicts_with_inner = (!first.order_by.is_empty() && !order_by.is_empty())
+            || (inner_has_limit && seen_limit)
+            || (inner_has_offset && seen_offset);
+        if has_outer_mods && conflicts_with_inner {
             let outer_ctes = core::mem::take(&mut first.ctes);
             let outer_rec = core::mem::replace(&mut first.recursive, false);
             *first = wrap_as_derived(*first);
@@ -352,10 +376,86 @@ impl<'a> Parser<'a> {
         if offset_expr.is_some() {
             first.offset_expr = offset_expr;
         }
+        if fetch_with_ties {
+            first.fetch_with_ties = true;
+        }
         if !locking.is_empty() {
-            first.locking = locking;
+            first.locking.extend(locking);
+        }
+        if first.fetch_with_ties && first.order_by.is_empty() {
+            return Err(self.err("WITH TIES cannot be specified without ORDER BY clause"));
+        }
+        if first.fetch_with_ties
+            && first
+                .locking
+                .iter()
+                .any(|l| l.wait == rizzdb_core::LockWait::SkipLocked)
+        {
+            return Err(self.err("SKIP LOCKED and WITH TIES options cannot be used together"));
         }
         Ok(first)
+    }
+
+    fn skip_leading_plus_before_number(&mut self) {
+        if self.peek() == Some(&Token::Plus)
+            && matches!(
+                self.peek_next(),
+                Some(Token::Int(_) | Token::Float(_) | Token::Decimal(_))
+            )
+        {
+            self.bump();
+        }
+    }
+
+    fn parse_fetch_clause(&mut self) -> Result<(Option<usize>, Option<Box<SqlExpr>>, bool)> {
+        if !self.eat_kw("FIRST") && !self.eat_kw("NEXT") {
+            return Err(self.err("expected FIRST or NEXT after FETCH"));
+        }
+        let omitted_count = (self.is_kw("ROW") || self.is_kw("ROWS"))
+            && (self.peek_next_is_kw("ONLY") || self.peek_next_is_kw("WITH"));
+        let count_expr = if omitted_count {
+            None
+        } else {
+            self.skip_leading_plus_before_number();
+            Some(self.parse_unary()?)
+        };
+        if !self.eat_kw("ROW") && !self.eat_kw("ROWS") {
+            return Err(self.err("expected ROW or ROWS in FETCH clause"));
+        }
+        let with_ties = if self.eat_kw("ONLY") {
+            false
+        } else if self.eat_kw("WITH") {
+            self.expect_kw("TIES")?;
+            true
+        } else {
+            return Err(self.err("expected ONLY or WITH TIES in FETCH clause"));
+        };
+        let Some(expr) = count_expr else {
+            return Ok((Some(1), None, with_ties));
+        };
+        match expr {
+            SqlExpr::Literal(Value::Null) => {
+                if with_ties {
+                    Err(self.err_kind(
+                        rizzdb_core::QueryErrorKind::InvalidRowCountInLimitClause,
+                        "row count cannot be null in FETCH FIRST ... WITH TIES clause",
+                    ))
+                } else {
+                    Ok((None, None, false))
+                }
+            }
+            SqlExpr::Literal(ref v) if v.as_i64().is_some() => {
+                let n = v.as_i64().expect("checked");
+                let count = usize::try_from(n).map_err(|_| {
+                    self.err_kind(
+                        rizzdb_core::QueryErrorKind::InvalidRowCountInLimitClause,
+                        "LIMIT must not be negative",
+                    )
+                })?;
+                Ok((Some(count), None, with_ties))
+            }
+            other => Ok((None, Some(Box::new(other)), with_ties)),
+        }
     }
 
     pub(super) fn parse_select_branch(&mut self) -> Result<Box<SelectStmt>> {
@@ -407,6 +507,7 @@ impl<'a> Parser<'a> {
                 offset: None,
                 limit_expr: None,
                 offset_expr: None,
+                fetch_with_ties: false,
                 unions: Vec::new(),
                 locking: Vec::new(),
             };
@@ -503,6 +604,7 @@ impl<'a> Parser<'a> {
             offset: None,
             limit_expr: None,
             offset_expr: None,
+            fetch_with_ties: false,
             unions: Vec::new(),
             locking: Vec::new(),
         }))

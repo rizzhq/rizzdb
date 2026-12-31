@@ -138,13 +138,7 @@ impl<'e> Txn<'e> {
             }
             let mut index_defs: Vec<IndexDef> = Vec::with_capacity(1 + unique_indexes.len());
             let mut seen_names = BTreeSet::new();
-            let name_taken = |cand: &str| {
-                store.catalog.indexes.iter().any(|e| {
-                    e.version <= ver
-                        && e.def.name == cand
-                        && !store.catalog.index_dropped(ver, e.def.id)
-                })
-            };
+            let name_taken = |cand: &str| store.catalog.index_by_name(ver, cand).is_some();
             if let Some(pk_id) = primary_key_index {
                 let mut pk_name = format!("{}_pkey", def.name);
                 if name_taken(&pk_name) || unique_indexes.iter().any(|(n, _)| n == &pk_name) {
@@ -798,7 +792,7 @@ impl<'e> Txn<'e> {
     ) -> Result<()> {
         self.writable()?;
         self.enter()?;
-        {
+        let (index_table, index_name) = {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
             let def = store.catalog.index_def(ver, index)?;
@@ -822,7 +816,8 @@ impl<'e> Txn<'e> {
             {
                 return Err(Error::foreign_key_violation(table, constraint));
             }
-        }
+            (def.table, def.name.clone())
+        };
         let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
@@ -847,6 +842,8 @@ impl<'e> Txn<'e> {
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
         }
+        self.clear_index_comment(index)?;
+        self.clear_constraint_comment(index_table, &index_name)?;
         Ok(())
     }
 

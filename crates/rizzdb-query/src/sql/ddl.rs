@@ -106,7 +106,7 @@ pub(super) fn resolve_table(txn: &Txn<'_>, raw: &str) -> Result<rizzdb_core::Tab
             rizzdb_txn::ResolvedCatalogObject::View { .. }
             | rizzdb_txn::ResolvedCatalogObject::Sequence { .. },
         ) => Err(Error::InvalidQuery {
-            kind: rizzdb_core::QueryErrorKind::Syntax,
+            kind: rizzdb_core::QueryErrorKind::WrongObjectType,
             message: format!("\"{raw}\" is not a table"),
         }),
         None => Err(Error::UnknownTableName {
@@ -286,7 +286,7 @@ fn exec_create_table_as_in_txn(
         return Ok(SqlResult::Ddl);
     }
     let query_text: std::sync::Arc<str> = std::sync::Arc::from(ctas.query_sql.as_str());
-    let rs = super::routed::select(&*txn, None, &query_text, &query_parsed, params)?;
+    let rs = super::routed::select(&*txn, None, &query_text, &query_parsed, params, &[])?;
     let stmt_res = txn.statement();
     let res = stmt_res.get();
     let mut inserted = 0usize;
@@ -526,6 +526,7 @@ pub(super) fn exec_stmt_in_txn(
     text: &std::sync::Arc<str>,
     memo: Option<(&super::routed::Memo, &super::routed::WriteMemo)>,
     params: &[Value],
+    declared: &[Option<DataType>],
 ) -> Result<SqlResult> {
     let is_read_only =
         txn.kind() == rizzdb_txn::TxnKind::ReadOnly || txn.statement().get().is_read_only();
@@ -541,6 +542,7 @@ pub(super) fn exec_stmt_in_txn(
                     text,
                     stmt,
                     params,
+                    declared,
                 )?))
             }
             StatementKind::Explain => {
@@ -549,7 +551,7 @@ pub(super) fn exec_stmt_in_txn(
                 }
                 let (analyze, query) = stmt.explained().expect("an EXPLAIN explains a query");
                 Ok(SqlResult::Explain(exec_explain(
-                    &*txn, &query, params, analyze,
+                    &*txn, &query, params, declared, analyze,
                 )?))
             }
             StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
@@ -557,7 +559,7 @@ pub(super) fn exec_stmt_in_txn(
                     return Err(Error::ReadOnlyTransaction);
                 }
                 with_stmt_savepoint(txn, |txn| {
-                    super::routed::write(txn, stmt, params, memo.map(|m| m.1))
+                    super::routed::write(txn, stmt, params, declared, memo.map(|m| m.1))
                 })
             }
             _ => Err(transaction_control()),
@@ -568,30 +570,41 @@ pub(super) fn exec_stmt_in_txn(
     }
     match utility {
         Utility::Truncate {
-            table,
+            tables,
             restart_identity,
             cascade,
         } => {
-            let table_id = resolve_table(txn, table)?;
-            let est = txn.table_rows_estimate(table_id);
-            let approx_rows = if est.is_some_and(|n| n > 4096) {
-                est.unwrap_or(0)
-            } else {
-                let mut count = 0u64;
-                for batch in txn.table_columns(table_id, &[], &[])? {
-                    count += batch?.len() as u64;
-                    if count > 4096 {
-                        break;
-                    }
+            let mut table_ids = Vec::with_capacity(tables.len());
+            for name in tables {
+                table_ids.push(resolve_table(txn, name)?);
+            }
+            let mut approx_rows = 0u64;
+            let mut seen = std::collections::BTreeSet::new();
+            for &table_id in &table_ids {
+                if !seen.insert(table_id) {
+                    continue;
                 }
-                if count > 4096 {
-                    est.unwrap_or(count)
+                let est = txn.table_rows_estimate(table_id);
+                let rows = if est.is_some_and(|n| n > 4096) {
+                    est.unwrap_or(0)
                 } else {
-                    count
-                }
-            };
+                    let mut count = 0u64;
+                    for batch in txn.table_columns(table_id, &[], &[])? {
+                        count += batch?.len() as u64;
+                        if count > 4096 {
+                            break;
+                        }
+                    }
+                    if count > 4096 {
+                        est.unwrap_or(count)
+                    } else {
+                        count
+                    }
+                };
+                approx_rows = approx_rows.saturating_add(rows);
+            }
             with_stmt_savepoint(txn, |txn| {
-                let pairs = txn.truncate_tables(&[table_id], *cascade)?;
+                let pairs = txn.truncate_tables(&table_ids, *cascade)?;
                 if *restart_identity {
                     for (_, new_tid) in &pairs {
                         txn.restart_owned_sequences_for_table(*new_tid)?;
@@ -602,6 +615,9 @@ pub(super) fn exec_stmt_in_txn(
                 ))
             })
         }
+        Utility::CommentOn { target, comment } => with_stmt_savepoint(txn, |txn| {
+            super::comment::exec_comment_on(txn, target, comment.as_deref())
+        }),
         Utility::CreateTable(ct) => with_stmt_savepoint(txn, |txn| {
             exec_create_table_in_txn(txn, ct)?;
             Ok(SqlResult::Ddl)
@@ -917,6 +933,7 @@ pub(super) fn exec_stmt_on_engine(
     text: &std::sync::Arc<str>,
     memo: Option<(&super::routed::Memo, &super::routed::WriteMemo)>,
     params: &[Value],
+    declared: &[Option<DataType>],
     statement: &std::sync::Arc<crate::Statement>,
 ) -> Result<SqlResult> {
     let is_read_only = statement.is_read_only();
@@ -931,7 +948,14 @@ pub(super) fn exec_stmt_on_engine(
                     let tx = engine.begin();
                     let attempt_stmt = statement.fresh_for_retry();
                     let entered = attempt_stmt.enter(&tx)?;
-                    match super::routed::select(&tx, memo.map(|m| m.0), text, stmt, params) {
+                    match super::routed::select(
+                        &tx,
+                        memo.map(|m| m.0),
+                        text,
+                        stmt,
+                        params,
+                        declared,
+                    ) {
                         Ok(rs) => {
                             drop(entered);
                             match tx.commit() {
@@ -967,6 +991,7 @@ pub(super) fn exec_stmt_on_engine(
                     text,
                     stmt,
                     params,
+                    declared,
                 )?))
             }
             StatementKind::Explain if stmt.is_locking_select() => {
@@ -979,7 +1004,7 @@ pub(super) fn exec_stmt_on_engine(
                     let tx = engine.begin();
                     let attempt_stmt = statement.fresh_for_retry();
                     let entered = attempt_stmt.enter(&tx)?;
-                    match exec_explain(&tx, &query, params, analyze) {
+                    match exec_explain(&tx, &query, params, declared, analyze) {
                         Ok(plan) => {
                             drop(entered);
                             match tx.commit() {
@@ -1011,7 +1036,7 @@ pub(super) fn exec_stmt_on_engine(
                 let ro = engine.begin_read_only();
                 let _entered = statement.enter_in_txn(&ro);
                 Ok(SqlResult::Explain(exec_explain(
-                    &ro, &query, params, analyze,
+                    &ro, &query, params, declared, analyze,
                 )?))
             }
             StatementKind::Insert | StatementKind::Update | StatementKind::Delete => {
@@ -1023,7 +1048,7 @@ pub(super) fn exec_stmt_on_engine(
                     let mut tx = engine.begin();
                     let attempt_stmt = statement.fresh_for_retry();
                     let entered = attempt_stmt.enter(&tx)?;
-                    match super::routed::write(&mut tx, stmt, params, memo.map(|m| m.1)) {
+                    match super::routed::write(&mut tx, stmt, params, declared, memo.map(|m| m.1)) {
                         Ok(res) => {
                             drop(entered);
                             match tx.commit() {
@@ -1199,7 +1224,8 @@ pub(super) fn exec_stmt_on_engine(
         | Utility::DropSequence { .. }
         | Utility::CreateTypeEnum { .. }
         | Utility::AlterType { .. }
-        | Utility::DropType { .. } => {
+        | Utility::DropType { .. }
+        | Utility::CommentOn { .. } => {
             const MAX_DDL_CONFLICT_RETRIES: usize = 1024;
             let mut conflict_attempts = 0usize;
             let mut snapshot_attempts = 0usize;
@@ -1208,7 +1234,7 @@ pub(super) fn exec_stmt_on_engine(
                 let mut txn = engine.begin();
                 let attempt_stmt = statement.fresh_for_retry();
                 let entered = attempt_stmt.enter(&txn)?;
-                match exec_stmt_in_txn(&mut txn, stmt, text, memo, params) {
+                match exec_stmt_in_txn(&mut txn, stmt, text, memo, params, declared) {
                     Ok(res) => {
                         drop(entered);
                         match txn.commit() {

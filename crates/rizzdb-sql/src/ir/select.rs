@@ -1000,6 +1000,8 @@ pub struct BoundSelect {
     pub limit_expr: Option<TypedExpr>,
     /// Bound `OFFSET` expression (`Int64`), when it is not a constant.
     pub offset_expr: Option<TypedExpr>,
+    /// Whether `FETCH FIRST ... WITH TIES` was specified.
+    pub fetch_with_ties: bool,
     /// Bound `UNION [ALL]` branches.
     pub unions: Vec<BoundUnionBranch>,
     /// Bound row-locking targets (`FOR UPDATE | FOR SHARE ...`; ADR-0082).
@@ -1033,6 +1035,7 @@ mod tests {
             offset: None,
             limit_expr: None,
             offset_expr: None,
+            fetch_with_ties: false,
             unions: Vec::new(),
             locking: Vec::new(),
             output_schema: Vec::new(),

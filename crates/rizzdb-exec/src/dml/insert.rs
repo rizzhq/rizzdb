@@ -405,7 +405,7 @@ impl Insert {
             None
         };
         drop(prep_held);
-        writer.parent_updated(def, &parent_changes, env.rc)?;
+        writer.parent_updated(def, &parent_changes, env.catalog_funcs, env.rc)?;
         for rid in fk_rows {
             env.rc.check_cancel()?;
             if let Some(row) = writer.row(self.table, rid)? {

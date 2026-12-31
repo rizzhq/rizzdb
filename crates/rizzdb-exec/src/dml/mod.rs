@@ -704,6 +704,13 @@ impl Write {
         }
     }
 
+    pub(crate) fn may_trigger_parent_fk(&self) -> bool {
+        match self {
+            Self::Delete(_) | Self::Update(_) => true,
+            Self::Insert(i) => i.conflict.as_ref().is_some_and(|c| c.update.is_some()),
+        }
+    }
+
     pub(crate) fn calls(&self, names: &[&str]) -> bool {
         match self {
             Self::Delete(d) => {
@@ -914,7 +921,7 @@ impl Delete {
         } else {
             writer.delete_rows(self.table, &ids)?
         };
-        writer.parent_deleted(&self.def, &deleted, env.rc)?;
+        writer.parent_deleted(&self.def, &deleted, env.catalog_funcs, env.rc)?;
         let returning = if returning_has_sub {
             pre_returning
         } else {
@@ -1056,7 +1063,7 @@ impl Update {
                 affected += 1;
             }
             if self.parent_keys {
-                writer.parent_updated(def, &changed_rows, env.rc)?;
+                writer.parent_updated(def, &changed_rows, env.catalog_funcs, env.rc)?;
             }
             if self.child_keys {
                 for id in &ids {
@@ -1203,7 +1210,7 @@ impl Update {
                 }
                 n += 1;
             }
-            writer.parent_updated(def, &changed_rows, env.rc)?;
+            writer.parent_updated(def, &changed_rows, env.catalog_funcs, env.rc)?;
             drop(changed_rows);
             drop(changed_held);
             if self.child_keys {

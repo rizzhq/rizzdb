@@ -5,6 +5,7 @@
 use crate::alloc_prelude::*;
 
 mod check_sql;
+mod comment;
 pub mod index_expr;
 mod objects;
 #[cfg(test)]
@@ -19,6 +20,7 @@ use crate::key::Key;
 use crate::value::Value;
 
 pub use crate::types::DataType;
+pub use comment::{CommentTarget, MAX_COMMENT_BYTES, validate_comment_text};
 pub use index_expr::{
     IMMUTABLE_INDEX_FUNCS, IndexArithOp, IndexExpr, IndexKey, MAX_INDEX_EXPR_DEPTH,
     MAX_INDEX_EXPR_NODES, is_immutable_index_arith, is_immutable_index_cast,
@@ -80,7 +82,7 @@ impl CheckConstraint {
 }
 
 /// Referential action taken on `ON DELETE` or `ON UPDATE` for a `FOREIGN KEY` constraint
-/// (ADR-0056).
+/// (ADR-0056, ADR-0132).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ForeignKeyAction {
     /// Reject parent delete/update while any child row references the parent key (`RESTRICT`;
@@ -95,6 +97,9 @@ pub enum ForeignKeyAction {
     /// SQL default `NO ACTION`: reject parent delete/update while any child row references the
     /// parent key (SQLSTATE `23503`).
     NoAction,
+    /// Set referencing child FK columns to their column defaults (or `NULL` if none) on parent
+    /// delete or parent key update (`ADR-0132`).
+    SetDefault,
 }
 
 impl ForeignKeyAction {
@@ -105,6 +110,7 @@ impl ForeignKeyAction {
             Self::Cascade => 1,
             Self::SetNull => 2,
             Self::NoAction => 3,
+            Self::SetDefault => 4,
         }
     }
 
@@ -115,6 +121,7 @@ impl ForeignKeyAction {
             1 => Some(Self::Cascade),
             2 => Some(Self::SetNull),
             3 => Some(Self::NoAction),
+            4 => Some(Self::SetDefault),
             _ => None,
         }
     }
@@ -831,12 +838,12 @@ impl TableDef {
                         .checks
                         .iter()
                         .enumerate()
-                        .any(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(cname))
+                        .any(|(i, _)| self.effective_check_name(i) == *cname)
                         || self
                             .constraints
                             .foreign_keys
                             .iter()
-                            .any(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(cname));
+                            .any(|fk| self.effective_fk_name(fk) == *cname);
                     if dup {
                         return Err(Error::schema_error(
                             crate::SchemaErrorKind::DuplicateObject,
@@ -868,12 +875,12 @@ impl TableDef {
                         .checks
                         .iter()
                         .enumerate()
-                        .any(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(cname))
+                        .any(|(i, _)| self.effective_check_name(i) == *cname)
                         || self
                             .constraints
                             .foreign_keys
                             .iter()
-                            .any(|f| self.effective_fk_name(f).eq_ignore_ascii_case(cname));
+                            .any(|f| self.effective_fk_name(f) == *cname);
                     if dup {
                         return Err(Error::schema_error(
                             crate::SchemaErrorKind::DuplicateObject,
@@ -892,7 +899,7 @@ impl TableDef {
                     .checks
                     .iter()
                     .enumerate()
-                    .position(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(name))
+                    .position(|(i, _)| self.effective_check_name(i) == *name)
                     .ok_or_else(|| {
                         Error::query_error(
                             crate::QueryErrorKind::UndefinedObject,
@@ -909,7 +916,7 @@ impl TableDef {
                     .constraints
                     .foreign_keys
                     .iter()
-                    .position(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(name))
+                    .position(|fk| self.effective_fk_name(fk) == *name)
                     .ok_or_else(|| {
                         Error::query_error(
                             crate::QueryErrorKind::UndefinedObject,
@@ -925,15 +932,18 @@ impl TableDef {
                 if new_name.is_empty() {
                     return invalid("empty constraint name".into());
                 }
-                if !old_name.eq_ignore_ascii_case(new_name) {
-                    let dup =
-                        self.constraints.checks.iter().enumerate().any(|(i, _)| {
-                            self.effective_check_name(i).eq_ignore_ascii_case(new_name)
-                        }) || self
+                if old_name != new_name {
+                    let dup = self
+                        .constraints
+                        .checks
+                        .iter()
+                        .enumerate()
+                        .any(|(i, _)| self.effective_check_name(i) == *new_name)
+                        || self
                             .constraints
                             .foreign_keys
                             .iter()
-                            .any(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(new_name));
+                            .any(|fk| self.effective_fk_name(fk) == *new_name);
                     if dup {
                         return Err(Error::schema_error(
                             crate::SchemaErrorKind::DuplicateObject,
@@ -949,14 +959,14 @@ impl TableDef {
                     .checks
                     .iter()
                     .enumerate()
-                    .position(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(old_name))
+                    .position(|(i, _)| self.effective_check_name(i) == *old_name)
                 {
                     next.constraints.checks[pos].name = Some(new_name.clone());
                 } else if let Some(pos) = self
                     .constraints
                     .foreign_keys
                     .iter()
-                    .position(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(old_name))
+                    .position(|fk| self.effective_fk_name(fk) == *old_name)
                 {
                     next.constraints.foreign_keys[pos].name = Some(new_name.clone());
                 } else {
@@ -975,14 +985,14 @@ impl TableDef {
                     .checks
                     .iter()
                     .enumerate()
-                    .position(|(i, _)| self.effective_check_name(i).eq_ignore_ascii_case(name))
+                    .position(|(i, _)| self.effective_check_name(i) == *name)
                 {
                     next.constraints.checks[pos].validated = true;
                 } else if let Some(pos) = self
                     .constraints
                     .foreign_keys
                     .iter()
-                    .position(|fk| self.effective_fk_name(fk).eq_ignore_ascii_case(name))
+                    .position(|fk| self.effective_fk_name(fk) == *name)
                 {
                     next.constraints.foreign_keys[pos].validated = true;
                 } else {

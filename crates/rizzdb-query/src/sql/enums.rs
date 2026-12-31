@@ -128,7 +128,7 @@ pub(super) fn exec_drop_types_in_txn(
                         })
                         .map(|(i, _)| tdef.effective_check_name(i))
                         .collect();
-                    for cname in dep_checks {
+                    for cname in dep_checks.into_iter().rev() {
                         txn.drop_check_constraint(tid, &cname)?;
                     }
                     super::alter::drop_column_dependent_fks(txn, tid, cid)?;

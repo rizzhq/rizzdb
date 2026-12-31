@@ -292,7 +292,7 @@ pub fn is_pure_infallible_call(name: &str, arg_types: &[Option<DataType>]) -> bo
 /// The functions that read the system catalog: the old engine evaluates them itself, and the
 /// new engine leaves a statement calling one uncovered until system tables are its scan
 /// sources.
-pub const CATALOG_FUNCTIONS: [&str; 14] = [
+pub const CATALOG_FUNCTIONS: [&str; 16] = [
     "PG_GET_CONSTRAINTDEF",
     "PG_GET_INDEXDEF",
     "PG_REGCLASS",
@@ -303,6 +303,8 @@ pub const CATALOG_FUNCTIONS: [&str; 14] = [
     "CURRENT_SCHEMAS",
     "PG_TABLE_IS_VISIBLE",
     "PG_GET_SERIAL_SEQUENCE",
+    "OBJ_DESCRIPTION",
+    "COL_DESCRIPTION",
     "NEXTVAL",
     "CURRVAL",
     "SETVAL",

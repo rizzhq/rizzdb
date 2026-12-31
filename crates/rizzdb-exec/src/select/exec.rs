@@ -128,13 +128,27 @@ impl SelectPlan {
         };
         let has_distinct_on = !self.distinct_on.is_empty();
         let keep = limit.map(|n| n.saturating_add(offset));
-        let pushdown_keep = if has_distinct_on { None } else { keep };
+        let pushdown_keep = if has_distinct_on || self.fetch_with_ties {
+            None
+        } else {
+            keep
+        };
         if let Some(k) = pushdown_keep
             && let Some(rows) = self.try_run_late_top_n(env.clone(), storage, offset, k, limit)?
         {
             return Ok(rows);
         }
         let rows = self.filtered(env, storage, pushdown_keep, None)?;
+        if self.fetch_with_ties && !self.sort.is_empty() {
+            let sort_keep = (limit == Some(0)).then_some(0);
+            let tied = WithTiesIter::new(rows, self, sort_keep, offset, limit, storage)?;
+            return Ok(Box::new(Emit {
+                rows: Box::new(tied),
+                skip: 0,
+                left: None,
+                types: &self.types[..self.visible],
+            }));
+        }
         let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if has_distinct_on {
             let sort_keep = (limit == Some(0)).then_some(0);
             Box::new(UniqueOnIter::new(rows, self, sort_keep, storage)?)
@@ -167,6 +181,17 @@ impl SelectPlan {
         if !self.distinct_on.is_empty() {
             return Err(Error::Unsupported {
                 message: "FOR UPDATE/SHARE is not allowed with DISTINCT clause".into(),
+            });
+        }
+        if self.fetch_with_ties
+            && self
+                .locking
+                .iter()
+                .any(|l| l.wait == rizzdb_core::LockWait::SkipLocked)
+        {
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: "SKIP LOCKED and WITH TIES options cannot be used together".into(),
             });
         }
         let offset = self.count(&self.offset, &env, "OFFSET")?.unwrap_or(0);
@@ -266,6 +291,8 @@ impl SelectPlan {
             }
             let sorted = sorter.finish()?;
             let mut held = Reservation::new(env.rc);
+            let mut boundary_held = Reservation::new(env.rc);
+            let mut boundary_key: Option<Vec<Value>> = None;
             let mut cols: Vec<Column> = visible_types
                 .iter()
                 .map(|dt| Column::with_capacity(*dt, OUT_BATCH_ROWS))
@@ -273,7 +300,10 @@ impl SelectPlan {
             let mut skipped_offset = 0usize;
             let mut emitted = 0usize;
             for item in sorted {
-                if limit.is_some_and(|l| emitted >= l) {
+                if limit == Some(0) {
+                    break;
+                }
+                if !self.fetch_with_ties && limit.is_some_and(|l| emitted >= l) {
                     break;
                 }
                 let mut row = item?;
@@ -281,6 +311,14 @@ impl SelectPlan {
                     Some(Value::Int64(v)) => v as u64,
                     _ => unreachable!("RowId sequence appended above"),
                 };
+                if self.fetch_with_ties
+                    && limit.is_some_and(|l| emitted >= l)
+                    && !boundary_key.as_deref().is_some_and(|bkey| {
+                        sort_keys_equal(&row, bkey, &self.sort, env.rc.time_zone())
+                    })
+                {
+                    break;
+                }
                 let row_id = RowId::new(seq);
                 env.rc.check_cancel()?;
                 match storage.lock_row(lock.table, row_id, lock.mode, lock.wait)? {
@@ -321,6 +359,10 @@ impl SelectPlan {
                             })?;
                         }
                         emitted += 1;
+                        if self.fetch_with_ties && limit.is_some_and(|l| emitted == l) {
+                            boundary_key =
+                                Some(capture_sort_key(&row, &self.sort, &mut boundary_held)?);
+                        }
                     }
                 }
             }
@@ -717,7 +759,11 @@ impl SelectPlan {
             None => None,
         };
         if let Some(n) = limit {
-            out.push(format!("Limit {n}"));
+            if self.fetch_with_ties {
+                out.push(format!("Limit {n} with ties"));
+            } else {
+                out.push(format!("Limit {n}"));
+            }
         }
         if offset > 0 {
             out.push(format!("Offset {offset}"));
@@ -744,7 +790,7 @@ impl SelectPlan {
         }
         let cols: Vec<String> = (0..self.visible).map(output).collect();
         out.push(format!("Project [{}]", cols.join(", ")));
-        let explain_keep = if self.distinct_on.is_empty() {
+        let explain_keep = if self.distinct_on.is_empty() && !self.fetch_with_ties {
             limit.map(|n| n.saturating_add(offset))
         } else {
             None
@@ -906,7 +952,11 @@ impl SelectPlan {
                     usize::try_from(n)
                         .map(Some)
                         .map_err(|_| Error::InvalidQuery {
-                            kind: rizzdb_core::QueryErrorKind::Syntax,
+                            kind: if clause == "OFFSET" {
+                                rizzdb_core::QueryErrorKind::InvalidRowCountInResultOffsetClause
+                            } else {
+                                rizzdb_core::QueryErrorKind::InvalidRowCountInLimitClause
+                            },
                             message: format!("{clause} must not be negative (got {n})"),
                         })
                 }

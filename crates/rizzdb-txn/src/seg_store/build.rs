@@ -35,20 +35,21 @@ impl EngineInner {
             let cat = section.catalog.clone();
             let latest = cat.catalog.latest_catalog_version();
             let table_def = cat.catalog.table_def(latest, table)?.clone();
-            let id = rizzdb_core::IndexId::new(u32::try_from(cat.catalog.indexes.len()).map_err(
-                |_| Error::InvalidSchema {
-                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-                    message: "too many indexes".to_owned(),
-                },
-            )?);
-            let (def, spec) = make_def_and_spec(id, &table_def);
-            def.validate(&table_def)?;
-            if cat
+            let next_id = cat
                 .catalog
                 .indexes
                 .iter()
-                .any(|e| e.def.name == def.name && !cat.catalog.index_dropped(latest, e.def.id))
-            {
+                .map(|e| e.def.id.get())
+                .max()
+                .map_or(Some(0), |m| m.checked_add(1))
+                .ok_or_else(|| Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: "too many indexes".to_owned(),
+                })?;
+            let id = rizzdb_core::IndexId::new(next_id);
+            let (def, spec) = make_def_and_spec(id, &table_def);
+            def.validate(&table_def)?;
+            if cat.catalog.index_by_name(latest, &def.name).is_some() {
                 return Err(Error::TableExists { name: def.name });
             }
             (def, spec, table_def, latest.next())

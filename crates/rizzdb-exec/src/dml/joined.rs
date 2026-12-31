@@ -193,7 +193,7 @@ pub(super) fn run_joined_delete(
     } else {
         writer.delete_rows(del.table, &ids)?
     };
-    writer.parent_deleted(&del.def, &deleted, env.rc)?;
+    writer.parent_deleted(&del.def, &deleted, env.catalog_funcs, env.rc)?;
 
     let returning = if returning_has_sub {
         pre_returning
@@ -395,7 +395,7 @@ pub(super) fn run_joined_or_multi_update(
         affected += 1;
     }
     if upd.parent_keys {
-        writer.parent_updated(def, &changed_rows, env.rc)?;
+        writer.parent_updated(def, &changed_rows, env.catalog_funcs, env.rc)?;
     }
     if upd.child_keys {
         for id in &ids {

@@ -1015,6 +1015,7 @@ fn probe_is_empty(
     probe.offset = None;
     probe.limit_expr = None;
     probe.offset_expr = None;
+    probe.fetch_with_ties = false;
     probe.projections = vec![rizzdb_sql::BoundProjection {
         name: "one".into(),
         expr: TypedExpr::Literal(Value::Int64(1), ExprType::Known(DataType::Int64)),

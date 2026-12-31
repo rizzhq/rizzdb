@@ -70,6 +70,7 @@ impl Record {
                     CatalogChange::CreateEnum(e) => format!("create enum {} {:?}", e.id, e.name),
                     CatalogChange::AlterEnum(e) => format!("alter enum {} {:?}", e.id, e.name),
                     CatalogChange::DropEnum { id, name } => format!("drop enum {id} {name:?}"),
+                    CatalogChange::SetComment { target, .. } => format!("set comment {target:?}"),
                     CatalogChange::Batch(ops) => {
                         format!("catalog batch ({} op(s))", ops.len())
                     }
@@ -280,6 +281,14 @@ pub enum CatalogChange {
         id: rizzdb_core::EnumTypeId,
         /// The canonical enum type key at drop time.
         name: String,
+    },
+    /// Set or clear a persisted object comment (`COMMENT ON`; change tag 36, catalog record
+    /// version 15; `ADR-0132`).
+    SetComment {
+        /// Target object identity.
+        target: rizzdb_core::CommentTarget,
+        /// Comment text, or `None` to delete the comment.
+        comment: Option<String>,
     },
     /// An ordered, non-empty sequence of atomic catalog changes committed together in one WAL
     /// frame at one `commit_ts` and one `catalog_version` (change tag 12, catalog record version

@@ -39,14 +39,21 @@ pub enum Utility {
         /// The ordered list of alterations to apply atomically.
         ops: Vec<AlterTableOp>,
     },
-    /// `TRUNCATE [TABLE] table [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
+    /// `TRUNCATE [TABLE] [ONLY] table [, ...] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate {
-        /// The table.
-        table: String,
+        /// Tables to truncate, in statement order.
+        tables: Vec<String>,
         /// Whether owned sequences should be restarted (`RESTART IDENTITY`).
         restart_identity: bool,
         /// Whether referencing tables should also be truncated (`CASCADE`).
         cascade: bool,
+    },
+    /// `COMMENT ON <object> IS { 'text' | NULL }` (`ADR-0132`).
+    CommentOn {
+        /// Target object clause.
+        target: CommentObject,
+        /// Comment text, or `None` for `IS NULL`.
+        comment: Option<String>,
     },
     /// `CREATE [OR REPLACE] VIEW name [(cols)] AS <select>`.
     CreateView(CreateView),
@@ -509,4 +516,33 @@ pub struct ParsedForeignKey {
     pub on_delete: ForeignKeyAction,
     /// `ON UPDATE`.
     pub on_update: ForeignKeyAction,
+}
+
+/// Target clause of a `COMMENT ON ... IS { 'text' | NULL }` statement (`ADR-0132`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommentObject {
+    /// `COMMENT ON TABLE [schema.]name`.
+    Table(String),
+    /// `COMMENT ON COLUMN [schema.]relation.column`.
+    Column {
+        /// Table or view name (optionally schema-qualified).
+        relation: String,
+        /// Column name.
+        column: String,
+    },
+    /// `COMMENT ON INDEX [schema.]name`.
+    Index(String),
+    /// `COMMENT ON VIEW [schema.]name`.
+    View(String),
+    /// `COMMENT ON SCHEMA name`.
+    Schema(String),
+    /// `COMMENT ON TYPE [schema.]name`.
+    Type(String),
+    /// `COMMENT ON CONSTRAINT name ON [schema.]table`.
+    Constraint {
+        /// Table name (optionally schema-qualified).
+        table: String,
+        /// Constraint name.
+        name: String,
+    },
 }

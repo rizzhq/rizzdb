@@ -381,18 +381,16 @@ impl<'a> Parser<'a> {
             if self.eat_kw("NULL") {
                 Ok(ForeignKeyAction::SetNull)
             } else if self.eat_kw("DEFAULT") {
-                Err(Error::Unsupported {
-                    message: "ON DELETE/UPDATE SET DEFAULT is not supported".to_owned(),
-                })
+                Ok(ForeignKeyAction::SetDefault)
             } else {
                 Err(self.err(format!(
-                    "expected NULL after SET in FOREIGN KEY action, found {:?}",
+                    "expected NULL or DEFAULT after SET in FOREIGN KEY action, found {:?}",
                     self.peek()
                 )))
             }
         } else {
             Err(self.err(format!(
-                "expected RESTRICT, NO ACTION, CASCADE, or SET NULL, found {:?}",
+                "expected RESTRICT, NO ACTION, CASCADE, SET NULL, or SET DEFAULT, found {:?}",
                 self.peek()
             )))
         }

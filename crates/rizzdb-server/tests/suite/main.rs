@@ -9,6 +9,7 @@ mod on_index_pgwire;
 mod pg_compat_diffs;
 mod pgwire_basic;
 mod pgwire_extended;
+mod pgwire_prepare;
 mod pgwire_vortex;
 mod row_locks;
 mod runtime_ops;

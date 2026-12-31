@@ -54,20 +54,19 @@ impl std::fmt::Debug for Memo {
 
 impl Memo {
     /// `f` over the memoized plan when it is the plan of `engine_id`, `version`, and `params`'
-    /// types.
+    /// effective types.
     fn with<R>(
         &self,
         engine_id: u64,
         version: CatalogVersion,
         params: &[Value],
+        declared: &[Option<DataType>],
         f: impl FnOnce(&Cached) -> R,
     ) -> Option<R> {
         let memo = self.0.try_lock().ok()?;
         let m = memo.as_ref()?;
-        (m.engine_id == engine_id
-            && m.version == version
-            && m.params.iter().copied().eq(params.iter().map(key_type)))
-        .then(|| f(&m.plan))
+        let keys = effective_key_types(params, declared);
+        (m.engine_id == engine_id && m.version == version && m.params == keys).then(|| f(&m.plan))
     }
 
     fn set(&self, engine_id: u64, version: CatalogVersion, params: Vec<DataType>, plan: Cached) {
@@ -90,6 +89,45 @@ fn key_type(v: &Value) -> DataType {
 /// The parameter types values imply (text and NULL untyped, as a client leaves them).
 pub(super) fn param_hints(params: &[Value]) -> Vec<Option<DataType>> {
     params.iter().map(hint).collect()
+}
+
+/// Merges declared parameter types (e.g., from `PREPARE` or Extended `Parse`) with value-inferred
+/// hints so explicit types take precedence for `NULL` / untyped text while concrete `Decimal`
+/// values preserve their runtime scale (which travels with the value on the wire).
+pub(super) fn effective_param_hints(
+    params: &[Value],
+    declared: &[Option<DataType>],
+) -> Vec<Option<DataType>> {
+    let n = params.len().max(declared.len());
+    (0..n)
+        .map(|i| {
+            match (
+                declared.get(i).copied().flatten(),
+                params.get(i).and_then(hint),
+            ) {
+                (Some(d), Some(val_dt)) if d.pg_oid() == val_dt.pg_oid() => Some(val_dt),
+                (Some(d), _) => Some(d),
+                (None, h) => h,
+            }
+        })
+        .collect()
+}
+
+fn effective_key_types(params: &[Value], declared: &[Option<DataType>]) -> Vec<DataType> {
+    let n = params.len().max(declared.len());
+    (0..n)
+        .map(|i| {
+            match (
+                declared.get(i).copied().flatten(),
+                params.get(i).and_then(hint),
+            ) {
+                (Some(d), Some(val_dt)) if d.pg_oid() == val_dt.pg_oid() => val_dt,
+                (Some(d), _) => d,
+                (None, Some(h)) => h,
+                (None, None) => params.get(i).map_or(DataType::Text, key_type),
+            }
+        })
+        .collect()
 }
 
 fn hint(v: &Value) -> Option<DataType> {
@@ -143,6 +181,7 @@ pub(super) fn select(
     text: &Arc<str>,
     stmt: &Parsed,
     params: &[Value],
+    declared: &[Option<DataType>],
 ) -> Result<ResultSet> {
     let txn = txn_of(reader)?;
     let engine_id = txn.engine_id();
@@ -152,14 +191,17 @@ pub(super) fn select(
         Some(p) => execute(reader, txn, p, params),
         None => Err(not_covered()),
     };
-    if let Some(out) = version.and_then(|v| memo.and_then(|m| m.with(engine_id, v, params, run))) {
+    if let Some(out) =
+        version.and_then(|v| memo.and_then(|m| m.with(engine_id, v, params, declared, run)))
+    {
         return out;
     }
-    let plan = plan_of(reader, txn, memo, text, stmt, params, version)?;
+    let plan = plan_of(reader, txn, memo, text, stmt, params, declared, version)?;
     run(&plan)
 }
 
 /// The plan of `stmt`, from the engine's plan cache, planned on a miss and kept in `memo`.
+#[allow(clippy::too_many_arguments)]
 fn plan_of(
     reader: &impl Reader,
     txn: &rizzdb_txn::Txn<'_>,
@@ -167,21 +209,22 @@ fn plan_of(
     text: &Arc<str>,
     stmt: &Parsed,
     params: &[Value],
+    declared: &[Option<DataType>],
     version: Option<CatalogVersion>,
 ) -> Result<Cached> {
     let Some(version) = version else {
         return rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
-            prepare(reader, stmt, params)
+            prepare(reader, stmt, params, declared)
         });
     };
     let plan = rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
-        lookup(reader, txn, text, stmt, params, version)
+        lookup(reader, txn, text, stmt, params, declared, version)
     })?;
     if let Some(m) = memo {
         m.set(
             txn.engine_id(),
             version,
-            params.iter().map(key_type).collect(),
+            effective_key_types(params, declared),
             plan.clone(),
         );
     }
@@ -196,16 +239,18 @@ pub(super) fn stream(
     text: &Arc<str>,
     stmt: &Parsed,
     params: &[Value],
+    declared: &[Option<DataType>],
     mut sink: impl FnMut(super::StreamItem<'_>) -> Result<()>,
 ) -> Result<usize> {
     let txn = txn_of(reader)?;
     let engine_id = txn.engine_id();
     let version = version_of(txn);
-    let plan =
-        match version.and_then(|v| memo.and_then(|m| m.with(engine_id, v, params, Clone::clone))) {
-            Some(plan) => plan,
-            None => plan_of(reader, txn, memo, text, stmt, params, version)?,
-        };
+    let plan = match version
+        .and_then(|v| memo.and_then(|m| m.with(engine_id, v, params, declared, Clone::clone)))
+    {
+        Some(plan) => plan,
+        None => plan_of(reader, txn, memo, text, stmt, params, declared, version)?,
+    };
     let plan = plan.ok_or_else(not_covered)?;
     let params = plan.bind_params(params)?;
     with_ctx(reader, txn, &plan, |ctx, storage| {
@@ -260,11 +305,17 @@ fn with_ctx<R>(
 }
 
 /// The `EXPLAIN` text of the `SELECT` `stmt` with `params` (ADR-0086).
-pub(super) fn explain(reader: &impl Reader, stmt: &Parsed, params: &[Value]) -> Result<String> {
+pub(super) fn explain(
+    reader: &impl Reader,
+    stmt: &Parsed,
+    params: &[Value],
+    declared: &[Option<DataType>],
+) -> Result<String> {
     let txn = txn_of(reader)?;
     let cat = pg_catalog::CatalogReader::new(reader);
-    let parsed = stmt.with_param_count(params.len());
-    let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &param_hints(params))?;
+    let hints = effective_param_hints(params, declared);
+    let parsed = stmt.with_param_count(hints.len());
+    let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &hints)?;
     let plan = rizzdb_exec::prepare(&bound)?.ok_or_else(not_covered)?;
     let params = plan.bind_params(params)?;
     with_ctx(reader, txn, &plan, |ctx, storage| {
@@ -280,21 +331,22 @@ fn lookup(
     text: &Arc<str>,
     stmt: &Parsed,
     params: &[Value],
+    declared: &[Option<DataType>],
     version: CatalogVersion,
 ) -> Result<Cached> {
     if text.len() > rizzdb_exec::cache::MAX_PLAN_CACHE_SQL_BYTES {
-        return prepare(reader, stmt, params);
+        return prepare(reader, stmt, params, declared);
     }
     let key = PlanKey {
         text: text.clone(),
-        params: params.iter().map(key_type).collect(),
+        params: effective_key_types(params, declared),
         version,
     };
     let caches = caches_of(txn);
     if let Some(plan) = caches.and_then(|c| c.plans.get(&key)) {
         return Ok(plan);
     }
-    let prepared = prepare(reader, stmt, params)?;
+    let prepared = prepare(reader, stmt, params, declared)?;
     if let Some(c) = caches {
         c.plans.insert(key, prepared.clone());
     }
@@ -302,10 +354,15 @@ fn lookup(
 }
 
 /// The plan of `stmt` for `params`' types, bound against `reader`'s catalog.
-fn prepare(reader: &impl Reader, stmt: &Parsed, params: &[Value]) -> Result<Cached> {
-    let hints = param_hints(params);
+fn prepare(
+    reader: &impl Reader,
+    stmt: &Parsed,
+    params: &[Value],
+    declared: &[Option<DataType>],
+) -> Result<Cached> {
+    let hints = effective_param_hints(params, declared);
     let cat = pg_catalog::CatalogReader::new(reader);
-    let parsed = stmt.with_param_count(params.len());
+    let parsed = stmt.with_param_count(hints.len());
     let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &hints)?;
     Ok(rizzdb_exec::prepare(&bound)?.map(Arc::new))
 }
@@ -334,14 +391,15 @@ pub(super) fn write(
     txn: &mut rizzdb_txn::Txn<'_>,
     stmt: &Parsed,
     params: &[Value],
+    declared: &[Option<DataType>],
     memo: Option<&WriteMemo>,
 ) -> Result<SqlResult> {
     let engine_id = txn.engine_id();
     let Some(version) = version_of(txn) else {
-        let plan = plan_write(txn, stmt, params)?.ok_or_else(not_covered)?;
+        let plan = plan_write(txn, stmt, params, declared)?.ok_or_else(not_covered)?;
         return run_write(&plan, params, txn);
     };
-    let key: Vec<DataType> = params.iter().map(key_type).collect();
+    let key = effective_key_types(params, declared);
     let cached = memo.as_ref().and_then(|m| {
         let m = m.0.try_lock().ok()?;
         let m = m.as_ref()?;
@@ -349,6 +407,7 @@ pub(super) fn write(
             .then(|| m.plan.clone())
     });
     if memo.is_none()
+        && declared.is_empty()
         && let Some((plan, all)) = caches_of(txn).and_then(|c| {
             c.write_shapes
                 .plan(txn, stmt, params, version, hint, admitted)
@@ -360,7 +419,7 @@ pub(super) fn write(
         Some(plan) => plan,
         None => {
             let plan = rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
-                plan_write(txn, stmt, params)
+                plan_write(txn, stmt, params, declared)
             });
             let plan = plan?;
             if let Some(m) = &memo
@@ -389,7 +448,15 @@ fn run_write(
     // transaction read the same statement time as the plan.
     let _entered = crate::budget::ensure(txn);
     let mut ctx = rizzdb_exec::ctx::QueryCtx::over(txn.statement());
-    if plan.calls_catalog() {
+    let needs_catalog = plan.calls_catalog()
+        || (plan.may_trigger_parent_fk()
+            && txn.any_live_table(|d| {
+                d.constraints.foreign_keys.iter().any(|fk| {
+                    matches!(fk.on_delete, rizzdb_core::ForeignKeyAction::SetDefault)
+                        || matches!(fk.on_update, rizzdb_core::ForeignKeyAction::SetDefault)
+                })
+            }));
+    if needs_catalog {
         let snap = pg_catalog::CatalogFnSnapshot::of(&*txn);
         ctx = ctx.with_catalog_funcs(super::catalog_funcs::snapshot_funcs(snap));
     }
@@ -409,6 +476,7 @@ fn plan_write(
     txn: &rizzdb_txn::Txn<'_>,
     stmt: &Parsed,
     params: &[Value],
+    declared: &[Option<DataType>],
 ) -> Result<Option<Arc<rizzdb_exec::PreparedWrite>>> {
     if !matches!(
         stmt.kind(),
@@ -417,8 +485,9 @@ fn plan_write(
         return Ok(None);
     }
     let cat = pg_catalog::CatalogReader::new(txn);
-    let parsed = stmt.with_param_count(params.len());
-    let mut bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &param_hints(params))?;
+    let hints = effective_param_hints(params, declared);
+    let parsed = stmt.with_param_count(hints.len());
+    let mut bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &hints)?;
     enforce_identity_rules(txn, &mut bound)?;
     Ok(rizzdb_exec::prepare_write(bound, txn)?
         .filter(admitted)

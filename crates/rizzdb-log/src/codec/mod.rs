@@ -5,6 +5,7 @@
 //! than the input length allows.
 
 mod catalog;
+mod comment;
 mod error;
 mod filter;
 mod index_expr;
@@ -95,6 +96,10 @@ pub const CATALOG_KIND_VERSION_13: u8 = 13;
 /// and/or expression ordered indexes. Written only when a record creates a partial or expression
 /// ordered index, keeping plain ordered indexes (tags 2/4) and v1–v13 records byte-identical.
 pub const CATALOG_KIND_VERSION_14: u8 = 14;
+/// Version 15 of the catalog record kind (`ADR-0132`): adds change tag 36 (`SetComment`) and
+/// `ForeignKeyAction::SetDefault` (tag 4). Written only when a record carries a comment change or
+/// `SET DEFAULT` FK action, keeping v1–v14 records byte-identical.
+pub const CATALOG_KIND_VERSION_15: u8 = 15;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -132,6 +137,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_12
                     | CATALOG_KIND_VERSION_13
                     | CATALOG_KIND_VERSION_14
+                    | CATALOG_KIND_VERSION_15
             ))
         || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
 }

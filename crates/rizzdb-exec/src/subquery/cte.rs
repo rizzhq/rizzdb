@@ -318,6 +318,7 @@ pub(crate) fn flatten_derived(s: &mut BoundSelect) {
         && q.offset.is_none()
         && q.limit_expr.is_none()
         && q.offset_expr.is_none()
+        && !q.fetch_with_ties
         && q.unions.is_empty()
         && q.outer_refs.is_empty()
         && q.filter.as_ref().is_none_or(|f| !reads_subquery(f))
@@ -370,12 +371,14 @@ pub(crate) fn arms_derived(s: &BoundSelect) -> BoundSelect {
     first.offset = None;
     first.limit_expr = None;
     first.offset_expr = None;
+    first.fetch_with_ties = false;
     let mut out = derived(first);
     out.order_by = s.order_by.clone();
     out.limit = s.limit;
     out.offset = s.offset;
     out.limit_expr = s.limit_expr.clone();
     out.offset_expr = s.offset_expr.clone();
+    out.fetch_with_ties = s.fetch_with_ties;
     out.output_schema = s.output_schema.clone();
     out.unions = unions
         .into_iter()
@@ -428,6 +431,7 @@ fn derived(mut arm: BoundSelect) -> BoundSelect {
         offset: None,
         limit_expr: None,
         offset_expr: None,
+        fetch_with_ties: false,
         unions: Vec::new(),
         locking: Vec::new(),
         output_schema: cols,

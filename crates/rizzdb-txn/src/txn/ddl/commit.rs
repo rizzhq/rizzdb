@@ -658,6 +658,17 @@ impl<'e> Txn<'e> {
                         change: Lifecycle::DropEnum(*id),
                     });
                 }
+                CatalogChange::SetComment { target, comment } => {
+                    next_snap
+                        .catalog
+                        .comments
+                        .push(crate::catalog::CommentEntry {
+                            commit_ts: cat_ts,
+                            version: cat_version,
+                            target: target.clone(),
+                            comment: comment.as_deref().map(Arc::from),
+                        });
+                }
                 _ => {}
             }
         }

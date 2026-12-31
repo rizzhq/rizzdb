@@ -235,6 +235,15 @@ impl Value {
                 .ok_or_else(|| invalid_value(format!("unknown enum type id {}", id.get())))?;
             return def.parse_value(raw);
         }
+        if let (Value::Enum(ev), DataType::Text) = (&self, target) {
+            let def = enums(ev.type_id).ok_or_else(|| {
+                invalid_value(format!("unknown enum type id {}", ev.type_id.get()))
+            })?;
+            let label = def.label_of(ev.sort_order).ok_or_else(|| {
+                invalid_value(format!("unknown enum value for type \"{}\"", def.name))
+            })?;
+            return Ok(Value::text(label));
+        }
         if let (Value::Text(raw), DataType::Array(elem)) = (&self, target) {
             return Ok(Value::Array(
                 crate::array_val::ArrayVal::parse_pg_text_with_enums(elem, raw, tz, enums)?,
@@ -281,6 +290,57 @@ impl Value {
             }
             (other, _) => other.coerce_numeric_literal(target),
         }
+    }
+
+    /// Coerces an evaluated SQL `EXECUTE` parameter value to `target` without rounding
+    /// `Decimal` or `Decimal[]` values to a synthetic scale (`ADR-0026`, `ADR-0130`).
+    pub fn coerce_for_param_with_enums(
+        self,
+        target: DataType,
+        tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Result<Value> {
+        let coerced = match (&self, target) {
+            (
+                Value::Decimal(_)
+                | Value::Int16(_)
+                | Value::Int32(_)
+                | Value::Int64(_)
+                | Value::Float32(_)
+                | Value::Float64(_),
+                DataType::Decimal { .. },
+            ) => self.cast_unbounded_numeric()?,
+            (Value::Array(arr), DataType::Array(elem @ ArrayElemType::Decimal { .. })) => {
+                if arr.matches_elem_type(elem) {
+                    self
+                } else if arr.elem_type().to_data_type().is_numeric() {
+                    let elem_dt = elem.to_data_type();
+                    let mut vals = Vec::with_capacity(arr.cardinality());
+                    for v in arr.iter() {
+                        vals.push(v.coerce_for_param_with_enums(elem_dt, tz, enums)?);
+                    }
+                    Value::Array(crate::array_val::ArrayVal::from_values(
+                        elem,
+                        &arr.dims(),
+                        &arr.lbounds(),
+                        &vals,
+                    )?)
+                } else {
+                    self
+                }
+            }
+            _ => self.coerce_for_assignment_with_enums(target, tz, enums)?,
+        };
+        if !target.admits_param(&coerced) {
+            return Err(Error::query_error(
+                crate::QueryErrorKind::DatatypeMismatch,
+                format!(
+                    "parameter value cannot be converted to {}",
+                    target.pg_type_name()
+                ),
+            ));
+        }
+        Ok(coerced)
     }
 
     /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and

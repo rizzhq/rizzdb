@@ -187,6 +187,7 @@ fn split_join_prefix(
     s0.offset = None;
     s0.limit_expr = None;
     s0.offset_expr = None;
+    s0.fetch_with_ties = false;
     s0.distinct = false;
     s0.distinct_on.clear();
     s0.wildcard = false;
@@ -393,6 +394,7 @@ pub(crate) fn split_correlated(
         s0.offset = None;
         s0.limit_expr = None;
         s0.offset_expr = None;
+        s0.fetch_with_ties = false;
         s0.distinct = false;
         s0.distinct_on.clear();
         s0.wildcard = false;
@@ -475,6 +477,7 @@ pub(crate) fn split_correlated(
     s0.offset = None;
     s0.limit_expr = None;
     s0.offset_expr = None;
+    s0.fetch_with_ties = false;
     s0.distinct = false;
     s0.distinct_on.clear();
     s0.wildcard = false;
@@ -501,6 +504,7 @@ fn split_aggregate(
     agg.offset = None;
     agg.limit_expr = None;
     agg.offset_expr = None;
+    agg.fetch_with_ties = false;
     agg.distinct = false;
     agg.distinct_on.clear();
     agg.wildcard = false;

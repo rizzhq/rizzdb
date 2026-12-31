@@ -300,6 +300,21 @@ fn documented_postgresql_sqlstates_match_live_server() {
     check_code("2201E", "ln(0)", c.query_sqlstate("SELECT ln(0)"));
     check_code("2201F", "sqrt(-1)", c.query_sqlstate("SELECT sqrt(-1)"));
     check_code(
+        "2201W",
+        "negative FETCH/LIMIT row count",
+        c.query_sqlstate("SELECT 1 FETCH FIRST -1 ROWS ONLY"),
+    );
+    check_code(
+        "2201X",
+        "negative OFFSET row count",
+        c.query_sqlstate("SELECT 1 OFFSET -1 ROWS"),
+    );
+    check_code(
+        "26000",
+        "unknown prepared statement name",
+        c.query_sqlstate("EXECUTE nonexistent_parity_stmt"),
+    );
+    check_code(
         "22023",
         "generate_series step 0",
         c.query_sqlstate("SELECT * FROM generate_series(1, 5, 0)"),

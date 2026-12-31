@@ -303,17 +303,8 @@ pub(crate) mod decode {
         let text = std::str::from_utf8(bytes).map_err(|e| Error::InvalidEncoding {
             message: format!("invalid byte sequence for encoding \"UTF8\": {e}"),
         })?;
-        let parse_bool = |s: &str| match s.to_ascii_lowercase().as_str() {
-            "t" | "true" | "1" | "on" | "y" | "yes" => Ok(Value::Bool(true)),
-            "f" | "false" | "0" | "off" | "n" | "no" => Ok(Value::Bool(false)),
-            _ => Err(Error::InvalidValue {
-                message: format!("{s:?} is not a valid Bool"),
-            }),
-        };
         match inferred_ty {
-            Some(DataType::Bool) => parse_bool(text),
             Some(dt) => dt.parse_pg_text_param_with_enums(text, tz, enums),
-            None if declared_oid == 16 => parse_bool(text),
             None => match DataType::decode_pg_text_oid_with_enums(declared_oid, text, tz, enums) {
                 Some(res) => res,
                 None => Ok(Value::text(text)),

@@ -385,19 +385,13 @@ impl DataType {
         text: &str,
         tz: &super::TimeZone,
     ) -> Option<Result<Value>> {
-        if oid == 1700 {
-            return Some(Decimal::parse_untyped(text).map(Value::Decimal));
-        }
-        if oid == 17 {
-            return Some(Self::parse_pg_bytea(text));
-        }
         if oid == 22 {
             return Some(crate::array::parse_pg_int2vector(text).map(Value::Array));
         }
         if oid == 30 {
             return Some(crate::array::parse_pg_oidvector(text).map(Value::Array));
         }
-        Self::from_pg_oid(oid).map(|dt| dt.parse_value_in_tz(text, tz))
+        Self::from_pg_oid(oid).map(|dt| dt.parse_pg_text_param_in_tz(text, tz))
     }
 
     /// Decodes a PostgreSQL v3 text parameter cell from an explicit wire type `oid` when the
@@ -449,9 +443,8 @@ impl DataType {
     /// (`ADR-0128`).
     pub fn parse_pg_text_param_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
         match self {
-            DataType::Decimal { .. } => Decimal::parse_untyped(text).map(Value::Decimal),
-            DataType::Bytes => Self::parse_pg_bytea(text),
-            _ => self.parse_value_in_tz(text, tz),
+            DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
+            _ => self.parse_assignment_value_in_tz(text, tz),
         }
     }
 

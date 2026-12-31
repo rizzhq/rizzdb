@@ -4625,9 +4625,14 @@ fn pgwire_hostile_binary_array_utf8_numeric_float_and_ddl_desync() {
 
     // 2. Multi-byte UTF-8 hostile inputs (DEALLOCATE, UUID, TIMESTAMPTZ) never panic.
     let (dealloc_msgs, _) = c.simple_query("DEALLOCATE éééé");
+    let dealloc_err = dealloc_msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .expect("ErrorResponse for nonexistent DEALLOCATE");
     assert!(
-        dealloc_msgs.iter().any(|m| m.tag == b'C'),
-        "expected CommandComplete for DEALLOCATE with multi-byte UTF-8 name"
+        dealloc_err.body.windows(6).any(|w| w == b"C26000"),
+        "expected SQLSTATE 26000 for DEALLOCATE of nonexistent multi-byte UTF-8 name, got {:?}",
+        String::from_utf8_lossy(&dealloc_err.body)
     );
     for sql in [
         "SELECT 'aaaaaaaaé'::uuid",

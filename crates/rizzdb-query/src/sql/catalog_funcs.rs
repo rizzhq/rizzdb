@@ -26,6 +26,34 @@ pub(super) fn snapshot_funcs(
     })
 }
 
+fn parse_oid_arg(v: &Value, fn_name: &str) -> Result<Option<i64>> {
+    match v {
+        Value::Null => Ok(None),
+        v if v.as_i64().is_some() => Ok(v.as_i64()),
+        Value::Text(s) => rizzdb_core::DataType::parse_pg_int(s).map(Some),
+        other => Err(rizzdb_core::Error::query_error(
+            rizzdb_core::QueryErrorKind::UndefinedFunction,
+            format!("{fn_name} requires oid/integer argument, found {other:?}"),
+        )),
+    }
+}
+
+fn parse_int32_arg(v: &Value, fn_name: &str) -> Result<Option<i64>> {
+    match v {
+        Value::Null => Ok(None),
+        v if v.as_i64().is_some() => Ok(v.as_i64()),
+        Value::Text(s) => rizzdb_core::DataType::parse_pg_int(s).and_then(|n| {
+            i32::try_from(n)
+                .map(|i| Some(i64::from(i)))
+                .map_err(|_| rizzdb_core::Error::NumericOverflow)
+        }),
+        other => Err(rizzdb_core::Error::query_error(
+            rizzdb_core::QueryErrorKind::UndefinedFunction,
+            format!("{fn_name} requires integer argument, found {other:?}"),
+        )),
+    }
+}
+
 fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) -> Result<Value> {
     let regclass_oid = |name: &str| snap.and_then(|s| s.regclass_oid(name));
     let eval = |v: &Value| -> Result<Value> { Ok(v.clone()) };
@@ -34,15 +62,13 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             if !(1..=2).contains(&args.len()) {
                 return Err(invalid("PG_GET_CONSTRAINTDEF requires 1 or 2 arguments"));
             }
-            let oid = match eval(&args[0])? {
-                Value::Null => return Ok(Value::Null),
-                v if v.as_i64().is_some() => v.as_i64().expect("checked integer"),
-                Value::Text(s) => s.parse::<i64>().unwrap_or(0),
-                _ => return Ok(Value::Null),
-            };
+            let oid = parse_oid_arg(&eval(&args[0])?, "PG_GET_CONSTRAINTDEF")?;
             if let Some(a1) = args.get(1) {
                 let _ = eval(a1)?;
             }
+            let Some(oid) = oid else {
+                return Ok(Value::Null);
+            };
             Ok(snap
                 .and_then(|s| s.constraintdef(oid))
                 .map_or(Value::Null, |s| Value::text(&s)))
@@ -51,22 +77,17 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             if !(1..=3).contains(&args.len()) {
                 return Err(invalid("PG_GET_INDEXDEF requires 1 to 3 arguments"));
             }
-            let oid = match eval(&args[0])? {
-                Value::Null => return Ok(Value::Null),
-                v if v.as_i64().is_some() => v.as_i64().expect("checked integer"),
-                Value::Text(s) => s.parse::<i64>().unwrap_or(0),
-                _ => return Ok(Value::Null),
-            };
+            let oid = parse_oid_arg(&eval(&args[0])?, "PG_GET_INDEXDEF")?;
             let col_no = match args.get(1) {
-                Some(a) => match eval(a)? {
-                    Value::Null => return Ok(Value::Null),
-                    v => v.as_i64().unwrap_or(0),
-                },
-                None => 0,
+                Some(a) => parse_int32_arg(&eval(a)?, "PG_GET_INDEXDEF")?,
+                None => Some(0),
             };
             if let Some(a2) = args.get(2) {
                 let _ = eval(a2)?;
             }
+            let (Some(oid), Some(col_no)) = (oid, col_no) else {
+                return Ok(Value::Null);
+            };
             if col_no > 0 {
                 Ok(snap
                     .and_then(|s| s.indexdef_col(oid, col_no as usize))
@@ -116,7 +137,7 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             let Value::Text(s) = eval(&args[0])? else {
                 return Ok(Value::Null);
             };
-            Ok(regclass_oid(s.trim().trim_matches('"'))
+            Ok(regclass_oid(s.trim())
                 .map(Value::Int64)
                 .unwrap_or(Value::Null))
         }
@@ -173,11 +194,8 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
             if args.len() != 1 {
                 return Err(invalid("PG_TABLE_IS_VISIBLE requires 1 argument"));
             }
-            let oid = match eval(&args[0])? {
-                Value::Null => return Ok(Value::Null),
-                v if v.as_i64().is_some() => v.as_i64().expect("checked integer"),
-                Value::Text(s) => s.trim().parse::<i64>().unwrap_or(0),
-                _ => return Ok(Value::Bool(false)),
+            let Some(oid) = parse_oid_arg(&eval(&args[0])?, "PG_TABLE_IS_VISIBLE")? else {
+                return Ok(Value::Null);
             };
             Ok(Value::Bool(snap.is_none_or(|sn| sn.is_rel_visible(oid))))
         }
@@ -363,6 +381,49 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                 }
                 _ => Ok(Value::Null),
             }
+        }
+        "OBJ_DESCRIPTION" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(invalid("OBJ_DESCRIPTION requires 1 or 2 arguments"));
+            }
+            let oid = parse_oid_arg(&eval(&args[0])?, "OBJ_DESCRIPTION")?;
+            let catalog_name = match args.get(1) {
+                Some(a) => match eval(a)? {
+                    Value::Null => None,
+                    Value::Text(s) => Some(s.to_string()),
+                    other => {
+                        return Err(rizzdb_core::Error::query_error(
+                            rizzdb_core::QueryErrorKind::UndefinedFunction,
+                            format!(
+                                "OBJ_DESCRIPTION catalog argument must be text, found {other:?}"
+                            ),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let Some(oid) = oid else {
+                return Ok(Value::Null);
+            };
+            if args.len() == 2 && catalog_name.is_none() {
+                return Ok(Value::Null);
+            }
+            Ok(snap
+                .and_then(|s| s.obj_description(oid, catalog_name.as_deref()))
+                .map_or(Value::Null, |d| Value::text(&d)))
+        }
+        "COL_DESCRIPTION" => {
+            if args.len() != 2 {
+                return Err(invalid("COL_DESCRIPTION requires 2 arguments"));
+            }
+            let oid = parse_oid_arg(&eval(&args[0])?, "COL_DESCRIPTION")?;
+            let attnum = parse_int32_arg(&eval(&args[1])?, "COL_DESCRIPTION")?;
+            let (Some(oid), Some(attnum)) = (oid, attnum) else {
+                return Ok(Value::Null);
+            };
+            Ok(snap
+                .and_then(|s| s.col_description(oid, attnum))
+                .map_or(Value::Null, |d| Value::text(&d)))
         }
         _ => Err(rizzdb_core::Error::query_error(
             rizzdb_core::QueryErrorKind::UndefinedFunction,

@@ -117,11 +117,20 @@ pub(crate) struct EnumEntry {
     pub def: Arc<rizzdb_core::EnumDef>,
 }
 
+/// One `COMMENT ON` step in the catalog history (`ADR-0132`).
+#[derive(Clone, Debug)]
+pub(crate) struct CommentEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    pub target: rizzdb_core::CommentTarget,
+    pub comment: Option<Arc<str>>,
+}
+
 /// The catalog history: every DDL step with its commit timestamp and catalog version.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
     /// Table DDL, ascending catalog version (versions are shared with `indexes`, `views`,
-    /// `schemas`, `sequences`, `enums`, and `lifecycle`).
+    /// `schemas`, `sequences`, `enums`, `comments`, and `lifecycle`).
     pub tables: Vec<CatalogEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
@@ -133,6 +142,8 @@ pub(crate) struct Catalog {
     pub sequences: Vec<SequenceEntry>,
     /// User-defined `ENUM` DDL, ascending catalog version (`ADR-0130`).
     pub enums: Vec<EnumEntry>,
+    /// Object comments (`COMMENT ON`), ascending catalog version (`ADR-0132`).
+    pub comments: Vec<CommentEntry>,
     /// Readiness, failures and drops, ascending catalog version.
     pub lifecycle: Vec<LifecycleEntry>,
 }
@@ -178,6 +189,11 @@ impl Catalog {
             .iter()
             .take_while(|e| e.commit_ts <= ts)
             .map(|e| e.version);
+        let comments = self
+            .comments
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
         let lifecycle = self
             .lifecycle
             .iter()
@@ -189,6 +205,7 @@ impl Catalog {
             .chain(schemas)
             .chain(sequences)
             .chain(enums)
+            .chain(comments)
             .chain(lifecycle)
             .max()
             .unwrap_or(CatalogVersion::ZERO)
@@ -201,12 +218,14 @@ impl Catalog {
         let sc = self.schemas.last().map(|e| e.version);
         let sq = self.sequences.last().map(|e| e.version);
         let en = self.enums.last().map(|e| e.version);
+        let cm = self.comments.last().map(|e| e.version);
         let l = self.lifecycle.last().map(|e| e.version);
         t.max(i)
             .max(v)
             .max(sc)
             .max(sq)
             .max(en)
+            .max(cm)
             .max(l)
             .unwrap_or(CatalogVersion::ZERO)
     }
@@ -220,6 +239,7 @@ impl Catalog {
             || structural_after(self.views.last().map(|e| e.version))
             || structural_after(self.schemas.last().map(|e| e.version))
             || structural_after(self.enums.last().map(|e| e.version))
+            || structural_after(self.comments.last().map(|e| e.version))
             || structural_after(self.lifecycle.last().map(|e| e.version))
         {
             return false;
@@ -419,6 +439,18 @@ impl Catalog {
                 && !self.index_dropped(version, e.def.id)
                 && self.index_failed(version, e.def.id).is_none()
             {
+                latest.insert(e.def.id, &e.def);
+            }
+        }
+        latest.into_values().collect()
+    }
+
+    /// Table `table`'s live (not dropped) indexes at `version` (newest definition per
+    /// [`IndexId`]), in id order.
+    pub fn indexes_of(&self, version: CatalogVersion, table: TableId) -> Vec<&IndexDef> {
+        let mut latest = std::collections::BTreeMap::new();
+        for e in self.indexes.iter().take_while(|e| e.version <= version) {
+            if e.def.table == table && !self.index_dropped(version, e.def.id) {
                 latest.insert(e.def.id, &e.def);
             }
         }
@@ -645,6 +677,29 @@ impl Catalog {
             }
         }
         latest.into_values().collect()
+    }
+
+    /// Whether any live (not dropped) table at or below `version` satisfies `pred` without
+    /// cloning [`TableDef`]s.
+    pub fn any_live_table(
+        &self,
+        version: CatalogVersion,
+        mut pred: impl FnMut(&TableDef) -> bool,
+    ) -> bool {
+        let n = self.tables.partition_point(|e| e.version <= version);
+        if n == 0 {
+            return false;
+        }
+        let mut seen = rizzdb_core::FxSet::default();
+        for e in self.tables[..n].iter().rev() {
+            if !seen.insert(e.def.id) {
+                continue;
+            }
+            if !self.table_dropped(version, e.def.id) && pred(&e.def) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Table `table`'s newest definition.
@@ -1487,5 +1542,75 @@ mod schema_stability_tests {
         });
         assert!(!cat.table_schema_unchanged_since(v11, v12, t1));
         assert!(!cat.table_schema_unchanged_since(v12, v12, t1));
+    }
+
+    #[test]
+    fn indexes_of_deduplicates_renamed_indexes_across_mvcc_versions() {
+        let mut cat = Catalog::default();
+        let t1 = TableId::new(1);
+        let idx0 = IndexId::new(10);
+        let idx1 = IndexId::new(11);
+        let v1 = CatalogVersion::new(1);
+        cat.tables.push(CatalogEntry {
+            commit_ts: Timestamp::new(1),
+            version: v1,
+            def: make_table(t1, "t1"),
+        });
+        let make_ordered = |name: &str| IndexDef {
+            id: idx0,
+            name: name.to_owned(),
+            table: t1,
+            kind: rizzdb_core::IndexKind::Ordered {
+                keys: vec![rizzdb_core::IndexKey::Column(ColumnId::ZERO)],
+                desc: vec![false],
+                unique: true,
+                predicate: None,
+            },
+        };
+        cat.indexes.push(IndexEntry {
+            commit_ts: Timestamp::new(1),
+            version: v1,
+            def: make_ordered("a"),
+        });
+        cat.indexes.push(IndexEntry {
+            commit_ts: Timestamp::new(1),
+            version: v1,
+            def: IndexDef::bitmap(idx1, "idx1", t1, ColumnId::ZERO),
+        });
+
+        let v2 = CatalogVersion::new(2);
+        cat.indexes.push(IndexEntry {
+            commit_ts: Timestamp::new(2),
+            version: v2,
+            def: make_ordered("b"),
+        });
+
+        let v3 = CatalogVersion::new(3);
+        cat.indexes.push(IndexEntry {
+            commit_ts: Timestamp::new(3),
+            version: v3,
+            def: make_ordered("c"),
+        });
+
+        let v4 = CatalogVersion::new(4);
+        cat.lifecycle.push(LifecycleEntry {
+            commit_ts: Timestamp::new(4),
+            version: v4,
+            change: Lifecycle::DropIndex(idx1),
+        });
+
+        let names = |v: CatalogVersion| -> Vec<&str> {
+            cat.indexes_of(v, t1)
+                .into_iter()
+                .map(|d| d.name.as_str())
+                .collect()
+        };
+        assert_eq!(names(v1), vec!["a", "idx1"]);
+        assert_eq!(names(v2), vec!["b", "idx1"]);
+        assert_eq!(names(v3), vec!["c", "idx1"]);
+        assert_eq!(names(v4), vec!["c"]);
+        assert_eq!(cat.index_by_name(v3, "a"), None);
+        assert_eq!(cat.index_by_name(v3, "b"), None);
+        assert_eq!(cat.index_by_name(v3, "c"), Some(idx0));
     }
 }

@@ -5,6 +5,7 @@
 use crate::alloc_prelude::*;
 
 mod alter;
+mod comment;
 mod index;
 mod table;
 mod types;
@@ -369,7 +370,14 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_truncate(&mut self) -> Result<Statement> {
         let _ = self.eat_kw("TABLE");
-        let table = self.parse_table_name()?;
+        let mut tables = Vec::new();
+        loop {
+            let _ = self.eat_kw("ONLY");
+            tables.push(self.parse_table_name()?);
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
         let mut restart_identity = false;
         if self.eat_kw("RESTART") {
             self.expect_kw("IDENTITY")?;
@@ -384,7 +392,7 @@ impl<'a> Parser<'a> {
             false
         };
         Ok(Statement::Utility(Utility::Truncate {
-            table,
+            tables,
             restart_identity,
             cascade,
         }))

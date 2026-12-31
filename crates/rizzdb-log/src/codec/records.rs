@@ -22,9 +22,10 @@ use super::{
     CATALOG_KIND_VERSION_2, CATALOG_KIND_VERSION_3, CATALOG_KIND_VERSION_4, CATALOG_KIND_VERSION_5,
     CATALOG_KIND_VERSION_6, CATALOG_KIND_VERSION_7, CATALOG_KIND_VERSION_8, CATALOG_KIND_VERSION_9,
     CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, CATALOG_KIND_VERSION_12,
-    CATALOG_KIND_VERSION_13, CATALOG_KIND_VERSION_14, CodecError, DecodeResult, FORMAT_VERSION,
-    KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT, KIND_TXN_ABORT, KIND_TXN_CHUNK,
-    KIND_TXN_COMMIT, KIND_VERSION, MIXED_KIND_VERSION_1, is_known_kind_version,
+    CATALOG_KIND_VERSION_13, CATALOG_KIND_VERSION_14, CATALOG_KIND_VERSION_15, CodecError,
+    DecodeResult, FORMAT_VERSION, KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT,
+    KIND_TXN_ABORT, KIND_TXN_CHUNK, KIND_TXN_COMMIT, KIND_VERSION, MIXED_KIND_VERSION_1,
+    is_known_kind_version,
 };
 
 #[inline]
@@ -551,12 +552,15 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
+            let has_v15 = super::comment::catalog_change_has_v15(&c.change);
             let has_v14_index = catalog_change_has_expr_or_partial_index(&c.change);
             let has_enums = catalog_change_has_enums(&c.change);
             let has_v12_alter = catalog_change_has_v12_alter(&c.change);
             let has_v11_deps = catalog_change_has_v11_deps(&c.change);
             let has_schemas_or_seqs = catalog_change_has_schemas_or_sequences(&c.change);
-            let kind_version = if has_v14_index {
+            let kind_version = if has_v15 {
+                CATALOG_KIND_VERSION_15
+            } else if has_v14_index {
                 CATALOG_KIND_VERSION_14
             } else if has_enums {
                 CATALOG_KIND_VERSION_13

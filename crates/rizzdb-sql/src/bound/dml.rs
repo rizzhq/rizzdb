@@ -210,6 +210,7 @@ fn target_select(
         offset: None,
         limit_expr: None,
         offset_expr: None,
+        fetch_with_ties: false,
         unions: Vec::new(),
         locking: Vec::new(),
     }

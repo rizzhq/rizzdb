@@ -2482,6 +2482,133 @@ mod unit_tests {
         assert_eq!(decode_record(&plain_bytes).unwrap(), plain);
     }
 
+    #[test]
+    fn catalog_v15_comments_and_set_default_fk_codec() {
+        let targets = vec![
+            rizzdb_core::CommentTarget::Table(TableId::new(3)),
+            rizzdb_core::CommentTarget::Column {
+                table: TableId::new(3),
+                column: ColumnId::new(2),
+            },
+            rizzdb_core::CommentTarget::Index(IndexId::new(9)),
+            rizzdb_core::CommentTarget::View("analytics.v1".to_owned()),
+            rizzdb_core::CommentTarget::ViewColumn {
+                view: "analytics.v1".to_owned(),
+                column: "total".to_owned(),
+            },
+            rizzdb_core::CommentTarget::Schema("analytics".to_owned()),
+            rizzdb_core::CommentTarget::Enum(rizzdb_core::EnumTypeId::new(4)),
+            rizzdb_core::CommentTarget::Constraint {
+                table: TableId::new(3),
+                name: "chk_pos".to_owned(),
+            },
+        ];
+        for (i, target) in targets.into_iter().enumerate() {
+            for comment in [Some(format!("doc #{i}")), None] {
+                let rec = Record::Catalog(CatalogRecord {
+                    commit_ts: Timestamp::new(600 + i as u64),
+                    catalog_version: CatalogVersion::new(30 + i as u64),
+                    change: CatalogChange::SetComment {
+                        target: target.clone(),
+                        comment,
+                    },
+                });
+                let bytes = encode_record(&rec);
+                assert_eq!(bytes[2], CATALOG_KIND_VERSION_15);
+                assert_eq!(decode_record(&bytes).unwrap(), rec);
+
+                // Downgrading the kind_version header to v14 must reject SetComment cleanly.
+                let mut downgraded = bytes;
+                downgraded[2] = CATALOG_KIND_VERSION_14;
+                assert!(matches!(
+                    decode_record(&downgraded),
+                    Err(CodecError::CatalogVersionRequired {
+                        min_version: CATALOG_KIND_VERSION_15,
+                        ..
+                    })
+                ));
+            }
+        }
+
+        // ForeignKeyAction::SetDefault in AddForeignKey promotes header to v15 and rejects v14.
+        let fk = rizzdb_core::ForeignKeyConstraint {
+            name: Some("child_pid_fkey".to_owned()),
+            columns: vec![ColumnId::new(1)],
+            parent_table: TableId::new(1),
+            parent_columns: vec![ColumnId::new(0)],
+            on_delete: rizzdb_core::ForeignKeyAction::SetDefault,
+            on_update: rizzdb_core::ForeignKeyAction::NoAction,
+            validated: true,
+        };
+        let fk_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(650),
+            catalog_version: CatalogVersion::new(40),
+            change: CatalogChange::AlterTable {
+                table: TableId::new(2),
+                change: SchemaChange::AddForeignKey { fk: fk.clone() },
+            },
+        });
+        let fk_bytes = encode_record(&fk_rec);
+        assert_eq!(fk_bytes[2], CATALOG_KIND_VERSION_15);
+        assert_eq!(decode_record(&fk_bytes).unwrap(), fk_rec);
+
+        let mut downgraded_fk = fk_bytes;
+        downgraded_fk[2] = CATALOG_KIND_VERSION_14;
+        assert!(matches!(
+            decode_record(&downgraded_fk),
+            Err(CodecError::CatalogVersionRequired {
+                min_version: CATALOG_KIND_VERSION_15,
+                ..
+            })
+        ));
+
+        // CreateTable with SetDefault FK promotes header to v15 and rejects v14; plain FK stays < v15.
+        let mut tbl = TableDef {
+            id: TableId::new(2),
+            name: "child".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "pid".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+            primary_key_index: None,
+            storage: TableStorage::Reference,
+            evolution: Default::default(),
+            constraints: Default::default(),
+        };
+        tbl.constraints.foreign_keys.push(fk);
+        let ct_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(651),
+            catalog_version: CatalogVersion::new(41),
+            change: CatalogChange::CreateTable(tbl.clone()),
+        });
+        let ct_bytes = encode_record(&ct_rec);
+        assert_eq!(ct_bytes[2], CATALOG_KIND_VERSION_15);
+        assert_eq!(decode_record(&ct_bytes).unwrap(), ct_rec);
+        let mut downgraded_ct = ct_bytes;
+        downgraded_ct[2] = CATALOG_KIND_VERSION_14;
+        assert!(decode_record(&downgraded_ct).is_err());
+
+        // Plain CASCADE FK remains below v15 (byte-identical with earlier versions).
+        tbl.constraints.foreign_keys[0].on_delete = rizzdb_core::ForeignKeyAction::Cascade;
+        let plain_fk_rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(652),
+            catalog_version: CatalogVersion::new(42),
+            change: CatalogChange::CreateTable(tbl),
+        });
+        let plain_fk_bytes = encode_record(&plain_fk_rec);
+        assert!(plain_fk_bytes[2] < CATALOG_KIND_VERSION_15);
+        assert_eq!(decode_record(&plain_fk_bytes).unwrap(), plain_fk_rec);
+    }
+
     proptest! {
         #![proptest_config(rizzdb_seed::proptest_config())]
 

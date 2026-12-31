@@ -417,16 +417,21 @@ impl TimestampMicros {
 }
 
 impl TimestampMicros {
-    /// Parses a PostgreSQL timestamp string, accepting both full timestamps and date-only
-    /// `YYYY-MM-DD` strings (promoted to `00:00:00`).
-    pub fn parse_pg(text: &str) -> Result<TimestampMicros> {
-        let trimmed = text.trim();
+    fn parse_pg_local(trimmed: &str) -> Result<TimestampMicros> {
         if !trimmed.contains(['T', 't', ' '])
             && let Ok(d) = Date::parse(trimmed)
         {
             return TimestampMicros::from_micros(i64::from(d.days()) * MICROS_PER_DAY);
         }
         Self::parse(trimmed)
+    }
+
+    /// Parses a PostgreSQL timestamp string, accepting date-only `YYYY-MM-DD` strings (promoted
+    /// to `00:00:00`) and ignoring a single valid trailing timezone offset/abbreviation (matching
+    /// PostgreSQL `timestamp_in`).
+    pub fn parse_pg(text: &str) -> Result<TimestampMicros> {
+        let (ts_part, _) = split_tz_suffix(text.trim())?;
+        Self::parse_pg_local(ts_part.trim_end())
     }
 
     /// Formats this timestamp in PostgreSQL text format (`YYYY-MM-DD HH:MM:SS[.ffffff]`).
@@ -462,7 +467,7 @@ impl TimestampMicros {
             });
         }
         let (ts_part, explicit_offset) = split_tz_suffix(trimmed)?;
-        let base = Self::parse_pg(ts_part.trim_end())?;
+        let base = Self::parse_pg_local(ts_part.trim_end())?;
         let Some(offset_secs) = explicit_offset else {
             return tz.local_to_utc(base);
         };
@@ -499,7 +504,7 @@ impl TimestampMicros {
             Err(e) => return Some(Err(e)),
         };
         let offset_secs = explicit_offset?;
-        let base = match Self::parse_pg(ts_part.trim_end()) {
+        let base = match Self::parse_pg_local(ts_part.trim_end()) {
             Ok(b) => b,
             Err(e) => return Some(Err(e)),
         };

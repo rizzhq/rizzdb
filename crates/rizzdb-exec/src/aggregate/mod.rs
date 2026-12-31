@@ -198,7 +198,8 @@ pub(crate) fn plan_from_parts_with_widened(
         inner.offset,
         inner.limit_expr,
         inner.offset_expr,
-    ) = (None, None, None, None);
+        inner.fetch_with_ties,
+    ) = (None, None, None, None, false);
     inner.projections = inputs
         .iter()
         .enumerate()

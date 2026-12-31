@@ -80,7 +80,8 @@ pub use rizzdb_sql::scanner::{
     strip_leading_sql_comments, strip_sql_comments,
 };
 pub use rizzdb_sql::{
-    quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
+    ExecuteArg, ParsedExecute, ParsedPrepare, SqlTypeName, parse_execute_command,
+    parse_prepare_command, quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
     quote_sql_ident_if_needed, quote_sql_table_ref,
 };
 pub use session::{
@@ -90,6 +91,7 @@ pub use session::{
 pub use sql::{
     CatalogDefaultContext, CompiledTableConstraints, InsertFkValidator, Parsed,
     PreparedDescription, PreparedSql, SqlQueryStats, SqlResult, StatementKind, StreamItem,
-    check_row_foreign_keys, execute_sql, execute_sql_in_txn, execute_sql_query,
-    execute_sql_query_with_stats, execute_sql_with, parse, prepare_sql, prepare_sql_with,
+    check_row_foreign_keys, eval_execute_params, execute_sql, execute_sql_in_txn,
+    execute_sql_query, execute_sql_query_with_stats, execute_sql_with, parse, prepare_sql,
+    prepare_sql_with, resolve_prepare_param_types,
 };

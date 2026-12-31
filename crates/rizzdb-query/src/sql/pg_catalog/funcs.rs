@@ -70,6 +70,7 @@ pub(super) fn format_sec_indexdef(
 ) -> String {
     let unique = if ix.is_unique() { "UNIQUE " } else { "" };
     let (schema, bare) = rizzdb_core::split_schema_name(&def.name);
+    let bare_ix = super::bare_index_name(schema, &ix.name);
     match &ix.kind {
         rizzdb_core::IndexKind::Ordered {
             keys,
@@ -95,7 +96,7 @@ pub(super) fn format_sec_indexdef(
             };
             format!(
                 "CREATE {unique}INDEX {} ON {} USING btree ({cols}){where_clause}",
-                rizzdb_sql::quote_sql_ident_if_needed(&ix.name),
+                rizzdb_sql::quote_sql_ident_if_needed(bare_ix),
                 rizzdb_sql::quote_qualified_ident_if_needed(schema, bare),
             )
         }
@@ -108,7 +109,7 @@ pub(super) fn format_sec_indexdef(
                 .join(", ");
             format!(
                 "CREATE {unique}INDEX {} ON {} USING btree ({cols})",
-                rizzdb_sql::quote_sql_ident_if_needed(&ix.name),
+                rizzdb_sql::quote_sql_ident_if_needed(bare_ix),
                 rizzdb_sql::quote_qualified_ident_if_needed(schema, bare),
             )
         }
@@ -187,9 +188,7 @@ pub(in crate::sql) struct CatalogFnSnapshot {
     constraint_defs: FxMap<i64, String>,
     index_defs: FxMap<i64, String>,
     index_cols: FxMap<i64, Vec<String>>,
-    /// OID -> canonical internal key (`"tbl"` in `public`, `"schema.tbl"` otherwise).
-    table_names: FxMap<i64, String>,
-    /// OID -> `(schema_lower, bare_name_lower)` for tables, views, sequences, and indexes.
+    /// OID -> `(schema_lower, bare_name)` for tables, views, sequences, and indexes (exact bare case).
     rel_schemas: FxMap<i64, (String, String)>,
     /// Live user schemas (excluding implicit `public`).
     schemas: Vec<String>,
@@ -205,6 +204,8 @@ pub(in crate::sql) struct CatalogFnSnapshot {
     seq_accessor: Option<rizzdb_txn::SequenceAccessor>,
     /// Shared per-session `currval`/`lastval` state.
     seq_state: std::sync::Arc<std::sync::Mutex<crate::budget::SessionSeqState>>,
+    /// Persisted object comments keyed by `(objoid, classoid, objsubid)` (`ADR-0132`).
+    descriptions: FxMap<(i64, i64, i64), String>,
 }
 
 impl Default for CatalogFnSnapshot {
@@ -213,7 +214,6 @@ impl Default for CatalogFnSnapshot {
             constraint_defs: FxMap::new(),
             index_defs: FxMap::new(),
             index_cols: FxMap::new(),
-            table_names: FxMap::new(),
             rel_schemas: FxMap::new(),
             schemas: Vec::new(),
             search_path: vec!["public".to_owned()],
@@ -225,6 +225,7 @@ impl Default for CatalogFnSnapshot {
             seq_state: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::budget::SessionSeqState::default(),
             )),
+            descriptions: FxMap::new(),
         }
     }
 }
@@ -252,19 +253,17 @@ impl CatalogFnSnapshot {
         for def in &tables {
             let oid = table_oid(def.id);
             let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
-            snap.table_names.insert(oid, def.name.clone());
             snap.rel_schemas
-                .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
+                .insert(oid, (sch.to_ascii_lowercase(), bare.to_owned()));
             if def.has_primary_key() {
                 snap.constraint_defs
                     .insert(pk_con_oid(def.id), format_pk_constraintdef(def));
             }
             for ix in reader.indexes_of(def.id) {
                 let ix_oid = sec_index_oid(ix.id);
-                snap.rel_schemas.insert(
-                    ix_oid,
-                    (sch.to_ascii_lowercase(), ix.name.to_ascii_lowercase()),
-                );
+                let bare_ix = super::bare_index_name(sch, &ix.name);
+                snap.rel_schemas
+                    .insert(ix_oid, (sch.to_ascii_lowercase(), bare_ix.to_owned()));
                 snap.index_defs
                     .insert(ix_oid, format_sec_indexdef(def, &ix, &enum_lookup));
                 let col_exprs: Vec<String> = match &ix.kind {
@@ -311,16 +310,14 @@ impl CatalogFnSnapshot {
         for (i, vdef) in views.iter().enumerate() {
             let oid = view_oid(i);
             let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
-            snap.table_names.insert(oid, vdef.name.clone());
             snap.rel_schemas
-                .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
+                .insert(oid, (sch.to_ascii_lowercase(), bare.to_owned()));
         }
         for seq in &sequences {
             let oid = sequence_oid(&seq.name);
             let (sch, bare) = rizzdb_core::split_schema_name(&seq.name);
-            snap.table_names.insert(oid, seq.name.clone());
             snap.rel_schemas
-                .insert(oid, (sch.to_ascii_lowercase(), bare.to_ascii_lowercase()));
+                .insert(oid, (sch.to_ascii_lowercase(), bare.to_owned()));
             snap.seq_keys.insert(seq.name.to_ascii_lowercase());
             let resolved_owner = if let Some((tid, cid)) = seq.owned_by_id {
                 tables.iter().find(|t| t.id == tid).and_then(|t| {
@@ -337,6 +334,10 @@ impl CatalogFnSnapshot {
                     seq.name.clone(),
                 );
             }
+        }
+        for (objoid, classoid, objsubid, desc) in super::description::pg_description_entries(reader)
+        {
+            snap.descriptions.insert((objoid, classoid, objsubid), desc);
         }
         snap
     }
@@ -360,8 +361,39 @@ impl CatalogFnSnapshot {
             .cloned()
     }
 
+    pub(in crate::sql) fn obj_description(
+        &self,
+        oid: i64,
+        catalog_name: Option<&str>,
+    ) -> Option<String> {
+        if let Some(cat) = catalog_name {
+            let classoid = super::description::system_catalog_relname_oid(cat)?;
+            return self.descriptions.get(&(oid, classoid, 0)).cloned();
+        }
+        self.descriptions
+            .iter()
+            .find(|((obj, _, sub), _)| *obj == oid && *sub == 0)
+            .map(|(_, d)| d.clone())
+    }
+
+    pub(in crate::sql) fn col_description(&self, oid: i64, attnum: i64) -> Option<String> {
+        if attnum < 0 {
+            return None;
+        }
+        self.descriptions
+            .get(&(oid, super::description::OID_CLASS_PG_CLASS, attnum))
+            .cloned()
+    }
+
     pub(in crate::sql) fn regclass(&self, oid: i64) -> Option<String> {
-        self.table_names.get(&oid).cloned()
+        if let Some((sch, bare)) = self.rel_schemas.get(&oid) {
+            return Some(if self.is_rel_visible(oid) {
+                rizzdb_sql::quote_sql_ident_if_needed(bare)
+            } else {
+                rizzdb_sql::quote_qualified_ident_if_needed(sch, bare)
+            });
+        }
+        super::description::system_catalog_name(oid).map(str::to_owned)
     }
 
     fn schema_live(&self, schema: &str) -> bool {
@@ -493,29 +525,32 @@ impl CatalogFnSnapshot {
     pub(in crate::sql) fn regclass_oid(&self, name: &str) -> Option<i64> {
         let (schema_opt, bare) = Self::parse_pg_regname(name);
         if let Some(sch) = schema_opt {
-            let key = rizzdb_core::make_schema_key(&sch, &bare);
+            if sch.eq_ignore_ascii_case("pg_catalog") {
+                return super::description::system_catalog_oid(&bare);
+            }
+            let sch_lower = sch.to_ascii_lowercase();
             return self
-                .table_names
+                .rel_schemas
                 .iter()
-                .find(|(_, v)| v.eq_ignore_ascii_case(&key))
+                .find(|(_, (s, n))| *s == sch_lower && *n == bare)
                 .map(|(k, _)| *k);
         }
         for sch in self.effective_search_path() {
-            let key = rizzdb_core::make_schema_key(&sch, &bare);
             if let Some((oid, _)) = self
-                .table_names
+                .rel_schemas
                 .iter()
-                .find(|(_, v)| v.eq_ignore_ascii_case(&key))
+                .find(|(_, (s, n))| *s == sch && *n == bare)
             {
                 return Some(*oid);
             }
         }
-        None
+        super::description::system_catalog_oid(&bare)
     }
 
     /// Resolves a sequence OID (from `'seq'::regclass`) directly to its canonical catalog key.
     pub(in crate::sql) fn sequence_key_by_oid(&self, oid: i64) -> Option<String> {
-        let key = self.table_names.get(&oid)?.to_ascii_lowercase();
+        let (sch, bare) = self.rel_schemas.get(&oid)?;
+        let key = rizzdb_core::make_schema_key(sch, bare).to_ascii_lowercase();
         self.seq_keys.contains(&key).then_some(key)
     }
 

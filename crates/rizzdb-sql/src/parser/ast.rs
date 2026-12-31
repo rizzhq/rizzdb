@@ -312,6 +312,8 @@ pub(crate) struct SelectStmt {
     pub limit_expr: Option<Box<SqlExpr>>,
     /// Optional parameterized/expression `OFFSET` (resolved before execution).
     pub offset_expr: Option<Box<SqlExpr>>,
+    /// Whether `FETCH FIRST ... WITH TIES` was specified.
+    pub fetch_with_ties: bool,
     /// Zero or more chained `UNION | INTERSECT | EXCEPT [ALL]` branches (`(op, all, branch)`).
     pub unions: Vec<(SetOp, bool, SelectStmt)>,
     /// Zero or more `FOR UPDATE | FOR NO KEY UPDATE | FOR SHARE | FOR KEY SHARE` clauses.

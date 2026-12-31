@@ -1724,3 +1724,216 @@ fn enum_type_value_wire_isolation_and_key_roundtrip() {
     assert!(dk_pos < dk_neg);
     assert_eq!(dk_neg.decode_index_prefix(&desc_col).unwrap(), vec![v_neg]);
 }
+
+#[test]
+fn pg_text_param_and_coerce_for_param_preserve_pg_inputs_and_numeric_scale() {
+    use crate::{ArrayElemType, ArrayVal, QueryErrorKind, TimeZone};
+
+    let utc = TimeZone::UTC;
+    let no_enums = |_: crate::EnumTypeId| None;
+
+    // 1. PG boolean shorthands, whitespace trimming, and ambiguous rejection in parse_pg_text_param_in_tz.
+    for (s, want) in [
+        ("t", true),
+        ("f", false),
+        ("TRUE", true),
+        ("yes", true),
+        ("no", false),
+        ("on", true),
+        ("off", false),
+        ("1", true),
+        ("0", false),
+        ("  true  ", true),
+        ("tru", true),
+        ("fals", false),
+    ] {
+        assert_eq!(
+            DataType::Bool.parse_pg_text_param_in_tz(s, &utc).unwrap(),
+            Value::Bool(want),
+            "parse_pg_text_param_in_tz({s:?})"
+        );
+        assert_eq!(
+            DataType::decode_pg_text_oid_in_tz(16, s, &utc)
+                .unwrap()
+                .unwrap(),
+            Value::Bool(want),
+            "decode_pg_text_oid_in_tz(16, {s:?})"
+        );
+    }
+    assert!(DataType::Bool.parse_pg_text_param_in_tz("o", &utc).is_err());
+
+    // 2. Trimmed integers & 22003 overflow via parse_pg_text_param_in_tz and decode_pg_text_oid_in_tz.
+    assert_eq!(
+        DataType::Int16
+            .parse_pg_text_param_in_tz("  42  ", &utc)
+            .unwrap(),
+        Value::Int16(42)
+    );
+    assert_eq!(
+        DataType::Int32
+            .parse_pg_text_param_in_tz("  42  ", &utc)
+            .unwrap(),
+        Value::Int32(42)
+    );
+    assert_eq!(
+        DataType::Int64
+            .parse_pg_text_param_in_tz("  42  ", &utc)
+            .unwrap(),
+        Value::Int64(42)
+    );
+    assert_eq!(
+        DataType::Int16
+            .parse_pg_text_param_in_tz("99999", &utc)
+            .unwrap_err()
+            .sqlstate(),
+        "22003"
+    );
+    assert_eq!(
+        DataType::decode_pg_text_oid_in_tz(23, "3000000000", &utc)
+            .unwrap()
+            .unwrap_err()
+            .sqlstate(),
+        "22003"
+    );
+
+    // 3. PG timestamp input formats and untyped decimal / decimal[] scale preservation.
+    assert_eq!(
+        DataType::Timestamp
+            .parse_pg_text_param_in_tz("2025-07-04", &utc)
+            .unwrap(),
+        Value::Timestamp(TimestampMicros::parse("2025-07-04 00:00:00").unwrap())
+    );
+    assert_eq!(
+        DataType::Timestamp
+            .parse_pg_text_param_in_tz("  2025-07-04 12:30:00  ", &utc)
+            .unwrap(),
+        Value::Timestamp(TimestampMicros::parse("2025-07-04 12:30:00").unwrap())
+    );
+    assert_eq!(
+        DataType::Timestamp
+            .parse_pg_text_param_in_tz("2025-07-04 12:30:00+02", &utc)
+            .unwrap(),
+        Value::Timestamp(TimestampMicros::parse("2025-07-04 12:30:00").unwrap())
+    );
+    let fmt = |v: &Value| match v {
+        Value::Decimal(d) => d.to_string(),
+        Value::Array(a) => a.format_pg_text(),
+        other => panic!("unexpected value: {other:?}"),
+    };
+    let dec_dt = DataType::Decimal {
+        precision: 38,
+        scale: 6,
+    };
+    assert_eq!(
+        fmt(&dec_dt
+            .parse_pg_text_param_in_tz(" 1.2345678 ", &utc)
+            .unwrap()),
+        "1.2345678"
+    );
+    assert_eq!(
+        fmt(
+            &DataType::decode_pg_text_oid_in_tz(1700, " 1.2345678 ", &utc)
+                .unwrap()
+                .unwrap()
+        ),
+        "1.2345678"
+    );
+    let dec_arr_dt = DataType::Array(ArrayElemType::Decimal {
+        precision: 38,
+        scale: 6,
+    });
+    assert_eq!(
+        fmt(&dec_arr_dt
+            .parse_pg_text_param_in_tz("{1.2345678, 2.5}", &utc)
+            .unwrap()),
+        "{1.2345678,2.5}"
+    );
+
+    // 4. coerce_for_param_with_enums preserves float/array -> numeric precision and rejects non-numeric.
+    for (v, want) in [
+        (Value::float(0.0000001), "0.0000001"),
+        (Value::float32(0.0000001_f32), "0.0000001"),
+        (Value::float(1.2345678), "1.2345678"),
+        (Value::float(1.5), "1.5"),
+        (Value::float(1e15), "1000000000000000"),
+        (Value::float(-0.0), "0"),
+    ] {
+        let got = v
+            .coerce_for_param_with_enums(dec_dt, &utc, &no_enums)
+            .unwrap();
+        assert_eq!(fmt(&got), want);
+    }
+    assert_eq!(
+        Value::float(f64::NAN)
+            .coerce_for_param_with_enums(dec_dt, &utc, &no_enums)
+            .unwrap_err()
+            .sqlstate(),
+        "22P02"
+    );
+    assert_eq!(
+        Value::float(f64::INFINITY)
+            .coerce_for_param_with_enums(dec_dt, &utc, &no_enums)
+            .unwrap_err()
+            .sqlstate(),
+        "22P02"
+    );
+    for bad in [Value::text("1.23"), Value::Bool(true)] {
+        let err = bad
+            .coerce_for_param_with_enums(dec_dt, &utc, &no_enums)
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "42804");
+        assert!(matches!(
+            err,
+            Error::InvalidQuery {
+                kind: QueryErrorKind::DatatypeMismatch,
+                ..
+            }
+        ));
+    }
+
+    // Numeric arrays coerce element-wise without scale-6 rounding; empty/all-NULL non-numeric reject 42804.
+    let i_arr = Value::Array(
+        ArrayVal::from_1d(ArrayElemType::Int32, &[Value::Int32(1), Value::Int32(2)]).unwrap(),
+    );
+    assert_eq!(
+        fmt(&i_arr
+            .coerce_for_param_with_enums(dec_arr_dt, &utc, &no_enums)
+            .unwrap()),
+        "{1,2}"
+    );
+    let f_arr = Value::Array(
+        ArrayVal::from_1d(
+            ArrayElemType::Float64,
+            &[
+                Value::float(1.2345678),
+                Value::Null,
+                Value::float(0.0000001),
+            ],
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        fmt(&f_arr
+            .coerce_for_param_with_enums(dec_arr_dt, &utc, &no_enums)
+            .unwrap()),
+        "{1.2345678,NULL,0.0000001}"
+    );
+    let empty_i_arr = Value::Array(ArrayVal::from_1d(ArrayElemType::Int32, &[]).unwrap());
+    assert_eq!(
+        fmt(&empty_i_arr
+            .coerce_for_param_with_enums(dec_arr_dt, &utc, &no_enums)
+            .unwrap()),
+        "{}"
+    );
+    for bad_arr in [
+        ArrayVal::from_1d(ArrayElemType::Bool, &[]).unwrap(),
+        ArrayVal::from_1d(ArrayElemType::Bool, &[Value::Null]).unwrap(),
+        ArrayVal::from_1d(ArrayElemType::Text, &[Value::text("1.23")]).unwrap(),
+        ArrayVal::from_1d(ArrayElemType::Text, &[]).unwrap(),
+    ] {
+        let err = Value::Array(bad_arr)
+            .coerce_for_param_with_enums(dec_arr_dt, &utc, &no_enums)
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "42804");
+    }
+}

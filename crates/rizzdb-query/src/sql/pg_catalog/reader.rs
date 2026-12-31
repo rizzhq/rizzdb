@@ -21,6 +21,7 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
     }
 
     pub(super) fn pk_constraint_name(&self, def: &TableDef) -> String {
+        let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
         if let Some(pk_id) = def.primary_key_index
             && let Some(ix) = self
                 .inner
@@ -28,9 +29,9 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 .into_iter()
                 .find(|ix| ix.id == pk_id)
         {
-            return ix.name;
+            return super::bare_index_name(sch, &ix.name).to_owned();
         }
-        format!("{}_pkey", def.name)
+        format!("{bare}_pkey")
     }
 }
 
@@ -77,6 +78,10 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
 
     fn live_enums(&self) -> Vec<std::sync::Arc<rizzdb_core::EnumDef>> {
         self.inner.live_enums()
+    }
+
+    fn live_comments(&self) -> std::collections::BTreeMap<rizzdb_core::CommentTarget, String> {
+        self.inner.live_comments()
     }
 
     fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {

@@ -587,8 +587,30 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
         Statement::Utility(Utility::AlterTable { table, ops, .. }) => estimate_str_bytes(table)
             .saturating_add(ops.len().saturating_mul(128))
             .saturating_add(64),
-        Statement::Utility(Utility::Truncate { table, .. } | Utility::CompactTable { table }) => {
+        Statement::Utility(Utility::Truncate { tables, .. }) => tables
+            .iter()
+            .map(|t| estimate_str_bytes(t))
+            .fold(128usize, usize::saturating_add),
+        Statement::Utility(Utility::CompactTable { table }) => {
             estimate_str_bytes(table).saturating_add(128)
+        }
+        Statement::Utility(Utility::CommentOn { target, comment }) => {
+            let target_bytes = match target {
+                crate::utility::CommentObject::Table(s)
+                | crate::utility::CommentObject::Index(s)
+                | crate::utility::CommentObject::View(s)
+                | crate::utility::CommentObject::Schema(s)
+                | crate::utility::CommentObject::Type(s) => estimate_str_bytes(s),
+                crate::utility::CommentObject::Column { relation, column } => {
+                    estimate_str_bytes(relation).saturating_add(estimate_str_bytes(column))
+                }
+                crate::utility::CommentObject::Constraint { table, name } => {
+                    estimate_str_bytes(table).saturating_add(estimate_str_bytes(name))
+                }
+            };
+            target_bytes
+                .saturating_add(comment.as_deref().map_or(0, estimate_str_bytes))
+                .saturating_add(64)
         }
         Statement::Utility(Utility::Analyze { targets }) => targets
             .iter()

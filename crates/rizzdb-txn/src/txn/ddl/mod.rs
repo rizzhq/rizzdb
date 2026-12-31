@@ -35,6 +35,7 @@ use rizzdb_sync::sync::Ordering;
 use super::{CommitTrace, Txn, UndoEntry, WriteOp, prune_then_check_liveness};
 
 mod alter;
+mod comment;
 mod commit;
 mod enums;
 mod objects;
@@ -124,6 +125,7 @@ pub(crate) struct DdlUndoMark {
     schemas_len: usize,
     sequences_len: usize,
     enums_len: usize,
+    comments_len: usize,
     lifecycle_len: usize,
     ops_len: usize,
     version: CatalogVersion,
@@ -283,6 +285,11 @@ impl<'e> Txn<'e> {
                 .enums
                 .partition_point(|e| e.version <= base_version);
             overlay.catalog.enums.truncate(e_end);
+            let c_end = overlay
+                .catalog
+                .comments
+                .partition_point(|e| e.version <= base_version);
+            overlay.catalog.comments.truncate(c_end);
             let base_table_count = overlay
                 .catalog
                 .tables
@@ -357,6 +364,7 @@ impl<'e> Txn<'e> {
             schemas_len: s.overlay.catalog.schemas.len(),
             sequences_len: s.overlay.catalog.sequences.len(),
             enums_len: s.overlay.catalog.enums.len(),
+            comments_len: s.overlay.catalog.comments.len(),
             lifecycle_len: s.overlay.catalog.lifecycle.len(),
             ops_len: s.ops.len(),
             version: s.version,
@@ -386,6 +394,7 @@ impl<'e> Txn<'e> {
         s.overlay.catalog.schemas.truncate(mark.schemas_len);
         s.overlay.catalog.sequences.truncate(mark.sequences_len);
         s.overlay.catalog.enums.truncate(mark.enums_len);
+        s.overlay.catalog.comments.truncate(mark.comments_len);
         s.overlay.catalog.lifecycle.truncate(mark.lifecycle_len);
         if mark.ops_len < s.ops.len() {
             let mut guard = s

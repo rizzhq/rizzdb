@@ -85,7 +85,7 @@ fn finalize_from(from: &mut BoundFrom) {
 /// The type a node's context gives an untyped operand: the other side of a comparison or an
 /// arithmetic operator, the result of a `CASE` branch or a `COALESCE`-like argument.
 // recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
-pub(super) fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
+pub(crate) fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
     match e {
         TypedExpr::Literal(Value::Null, ty) if ty.as_data_type().is_none() => {
             *ty = ExprType::Known(expected.unwrap_or(DataType::Text));

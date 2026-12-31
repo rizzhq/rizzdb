@@ -11,6 +11,7 @@ mod conn;
 mod control;
 mod extended;
 mod portal_stream;
+mod prepared;
 pub(crate) mod session;
 mod simple;
 

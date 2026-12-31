@@ -171,6 +171,7 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
         || sub.offset.is_some()
         || sub.limit_expr.is_some()
         || sub.offset_expr.is_some()
+        || sub.fetch_with_ties
         || !sub.locking.is_empty()
         || sub.is_volatile()
         || crate::aggregate::aggregates(sub)
@@ -273,6 +274,7 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
     query.order_by.clear();
     query.distinct = false;
     query.distinct_on.clear();
+    query.fetch_with_ties = false;
     query.wildcard = false;
     query.output_schema = columns.clone();
     query.outer_refs.clear();

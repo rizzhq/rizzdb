@@ -9,6 +9,51 @@ use crate::storage::Storage;
 use super::SelectPlan;
 use super::iter::{Rows, build_sorted_iter};
 
+/// Stateful O(1)-memory `DISTINCT ON` group filter shared by [`UniqueOnIter`] and `WithTiesIter`.
+pub(super) struct DistinctOnFilter<'a> {
+    distinct_on: &'a [usize],
+    prev_key: Option<Vec<Value>>,
+    prev_held: Reservation<'a>,
+}
+
+impl<'a> DistinctOnFilter<'a> {
+    pub(super) fn new(distinct_on: &'a [usize], rc: &'a dyn rizzdb_core::ctx::Resources) -> Self {
+        Self {
+            distinct_on,
+            prev_key: None,
+            prev_held: Reservation::new(rc),
+        }
+    }
+
+    /// Returns `true` if `row` starts a new `DISTINCT ON` group (and records its key under `prev_held`).
+    pub(super) fn accept(&mut self, row: &[Value]) -> Result<bool> {
+        if let Some(prev) = &self.prev_key
+            && prev.iter().zip(self.distinct_on).all(|(p, &pos)| {
+                rizzdb_core::SqlSetKey::eq_slice(
+                    std::slice::from_ref(p),
+                    std::slice::from_ref(&row[pos]),
+                )
+            })
+        {
+            return Ok(false);
+        }
+        // Release the previous key's reservation before charging the next key so peak overhead
+        // stays strictly 1 key tuple.
+        self.prev_key = None;
+        self.prev_held.clear();
+        let mut key = Vec::with_capacity(self.distinct_on.len());
+        let mut bytes = 24usize;
+        for &pos in self.distinct_on {
+            let v = row[pos].clone();
+            bytes = bytes.saturating_add(value_bytes(&v));
+            key.push(v);
+        }
+        self.prev_held.grow(bytes)?;
+        self.prev_key = Some(key);
+        Ok(true)
+    }
+}
+
 /// Emits the first row of each `DISTINCT ON` group from a sorted stream (`IS NOT DISTINCT FROM`
 /// equality across `distinct_on` output slots) with O(1) extra memory bounded by a single key
 /// tuple `Reservation`.
@@ -16,10 +61,8 @@ pub(super) struct UniqueOnIter<'a> {
     rows: crate::spill::SortedRowIter<'a>,
     types: Vec<DataType>,
     visible: usize,
-    distinct_on: &'a [usize],
     rc: &'a dyn rizzdb_core::ctx::Resources,
-    prev_key: Option<Vec<Value>>,
-    prev_held: Reservation<'a>,
+    filter: DistinctOnFilter<'a>,
     pending_row: Option<Vec<Value>>,
 }
 
@@ -36,41 +79,10 @@ impl<'a> UniqueOnIter<'a> {
             rows,
             types,
             visible: plan.visible,
-            distinct_on: &plan.distinct_on,
             rc,
-            prev_key: None,
-            prev_held: Reservation::new(rc),
+            filter: DistinctOnFilter::new(&plan.distinct_on, rc),
             pending_row: None,
         })
-    }
-
-    fn key_matches_prev(&self, row: &[Value]) -> bool {
-        let Some(prev) = &self.prev_key else {
-            return false;
-        };
-        prev.iter().zip(self.distinct_on).all(|(p, &pos)| {
-            rizzdb_core::SqlSetKey::eq_slice(
-                std::slice::from_ref(p),
-                std::slice::from_ref(&row[pos]),
-            )
-        })
-    }
-
-    fn store_key(&mut self, row: &[Value]) -> Result<()> {
-        // Release the previous key's reservation before charging the next key so peak overhead
-        // stays strictly 1 key tuple.
-        self.prev_key = None;
-        self.prev_held.clear();
-        let mut key = Vec::with_capacity(self.distinct_on.len());
-        let mut bytes = 24usize;
-        for &pos in self.distinct_on {
-            let v = row[pos].clone();
-            bytes = bytes.saturating_add(value_bytes(&v));
-            key.push(v);
-        }
-        self.prev_held.grow(bytes)?;
-        self.prev_key = Some(key);
-        Ok(())
     }
 }
 
@@ -91,13 +103,11 @@ impl Iterator for UniqueOnIter<'_> {
                         Some(Err(e)) => return Some(Err(e)),
                         None => break None,
                     };
-                    if self.key_matches_prev(&r) {
-                        continue;
+                    match self.filter.accept(&r) {
+                        Ok(true) => break Some(r),
+                        Ok(false) => continue,
+                        Err(e) => return Some(Err(e)),
                     }
-                    if let Err(e) = self.store_key(&r) {
-                        return Some(Err(e));
-                    }
-                    break Some(r);
                 } {
                     Some(r) => r,
                     None => break,

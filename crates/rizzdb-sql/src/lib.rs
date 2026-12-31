@@ -59,12 +59,15 @@ pub use limits::Limit;
 /// The arithmetic operator of [`TypedExpr::BinOp`].
 pub use parser::SqlArithOp;
 /// A column name as written, and the value sets of `IN` lists, as the typed IR holds them.
-pub use parser::{ColRef, InValueSet, OverridingKind, RowInValueSet, eval_tuple_eq};
+pub use parser::{
+    ColRef, ExecuteArg, InValueSet, OverridingKind, ParsedExecute, ParsedPrepare, RowInValueSet,
+    eval_tuple_eq, parse_execute_command, parse_prepare_command,
+};
 pub use rizzdb_core::{
     quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
     quote_sql_ident_if_needed, quote_sql_table_ref,
 };
-pub use utility::ParsedIndexKey;
+pub use utility::{ParsedIndexKey, SqlTypeName};
 
 /// Result of resolving a relation name in `search_path` order across both base tables and views.
 #[derive(Clone, Debug)]

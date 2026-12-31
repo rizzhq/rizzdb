@@ -42,6 +42,8 @@ impl<'e> Txn<'e> {
             .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
+        let view_name_for_comments = def.name.clone();
+        let view_cols_for_comments = def.columns.clone();
         s.overlay.catalog.add_view(crate::catalog::ViewEntry {
             commit_ts: read_ts,
             version: next_ver,
@@ -51,6 +53,12 @@ impl<'e> Txn<'e> {
         s.ops.push(CatalogChange::CreateView(def));
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
+        }
+        if or_replace {
+            self.prune_replaced_view_column_comments(
+                &view_name_for_comments,
+                &view_cols_for_comments,
+            )?;
         }
         Ok(())
     }
@@ -98,6 +106,7 @@ impl<'e> Txn<'e> {
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
         }
+        self.clear_view_comments(name)?;
         Ok(true)
     }
 
@@ -272,10 +281,13 @@ impl<'e> Txn<'e> {
                 key: Arc::from(lower.as_str()),
                 live: false,
             });
-            s.ops.push(CatalogChange::DropSchema { name: lower });
+            s.ops.push(CatalogChange::DropSchema {
+                name: lower.clone(),
+            });
             if let Some(m) = mark {
                 self.state.undo.push(UndoEntry::Ddl(m));
             }
+            self.clear_schema_comment(&lower)?;
             Ok(true)
         })();
         match res {
@@ -689,12 +701,16 @@ impl<'e> Txn<'e> {
                         .iter()
                         .find(|fk| closure_set.contains(&fk.parent_table))
                     {
-                        return Err(Error::foreign_key_violation(
-                            other.name.clone(),
-                            fk.name
-                                .clone()
-                                .unwrap_or_else(|| format!("{}_fkey", other.name)),
-                        ));
+                        let fk_name = fk
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("{}_fkey", other.name));
+                        return Err(Error::Unsupported {
+                            message: format!(
+                                "cannot truncate a table referenced in a foreign key constraint (table \"{}\", constraint \"{fk_name}\")",
+                                other.name
+                            ),
+                        });
                     }
                 }
             }
@@ -1024,6 +1040,17 @@ impl<'e> Txn<'e> {
 
         let pairs: Vec<(TableId, TableId)> =
             plans.iter().map(|p| (p.old_table, p.new_def.id)).collect();
+        let comment_remaps: Vec<_> = plans
+            .iter()
+            .map(|p| {
+                (
+                    p.old_table,
+                    p.new_def.id,
+                    p.slot_map.clone(),
+                    Self::build_index_id_remap(&p.old_indexes, &p.new_indexes),
+                )
+            })
+            .collect();
         let remap_lookup: FxMap<TableId, (TableId, FxMap<ColumnId, ColumnId>, String)> = plans
             .iter()
             .map(|p| {
@@ -1181,6 +1208,9 @@ impl<'e> Txn<'e> {
             .collect();
         for updated_seq in seqs_to_remap {
             self.alter_sequence(updated_seq)?;
+        }
+        for (old_tid, new_tid, slot_map, index_map) in comment_remaps {
+            self.remap_comments_for_table(old_tid, new_tid, &slot_map, &index_map)?;
         }
 
         Ok(pairs)

@@ -357,7 +357,13 @@ impl Leaf {
         q.unions.clear();
         q.ctes.clear();
         q.outer_refs.clear();
-        (q.limit, q.offset, q.limit_expr, q.offset_expr) = (None, None, None, None);
+        (
+            q.limit,
+            q.offset,
+            q.limit_expr,
+            q.offset_expr,
+            q.fetch_with_ties,
+        ) = (None, None, None, None, false);
         q.projections = self
             .carried
             .iter()

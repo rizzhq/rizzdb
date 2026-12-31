@@ -155,10 +155,10 @@ fn drop_table_cascade_truncate_cascade_and_cross_schema_drop_schema_cascade() {
     execute_sql(&engine, "INSERT INTO child (pid) VALUES (1)").unwrap();
     execute_sql(&engine, "INSERT INTO grandchild (cid) VALUES (1)").unwrap();
 
-    // TRUNCATE parent without CASCADE fails with ForeignKeyViolation.
+    // TRUNCATE parent without CASCADE fails with SQLSTATE 0A000 (matching PostgreSQL).
     assert!(matches!(
         execute_sql(&engine, "TRUNCATE parent"),
-        Err(Error::ForeignKeyViolation(_))
+        Err(Error::Unsupported { .. })
     ));
 
     // TRUNCATE parent RESTART IDENTITY CASCADE truncates the full transitive FK closure and

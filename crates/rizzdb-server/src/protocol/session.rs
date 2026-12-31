@@ -43,6 +43,8 @@ pub(super) enum ControlCommand {
     Show(String),
     ShowAll,
     Deallocate(Option<String>),
+    Prepare(rizzdb_query::ParsedPrepare),
+    Execute(rizzdb_query::ParsedExecute),
     Discard(DiscardKind),
     CloseAll,
     Copy(crate::copy::CopySpec),
@@ -269,9 +271,12 @@ impl SessionState {
         self.statements_bytes = self.statements_bytes.saturating_add(added);
     }
 
-    pub(super) fn remove_statement(&mut self, name: &str) {
+    pub(super) fn remove_statement(&mut self, name: &str) -> bool {
         if let Some(prev) = self.statements.remove(name) {
             self.statements_bytes = self.statements_bytes.saturating_sub(prev.approx_bytes);
+            true
+        } else {
+            false
         }
     }
 

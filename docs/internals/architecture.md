@@ -111,15 +111,17 @@ Exploratory research prototypes under `experimental/` are isolated from producti
 - **Read-your-writes & chunked commits:** `WriteOverlay` unifies in-memory and spilled transaction
   writes. Large transactions spill WAL chunks directly to L0 and commit with a single commit frame;
   derived index deltas are prepared outside the global commit lock so lock hold time stays minimal.
-- **Transactional DDL:** DDL mutates a staged catalog overlay inside the transaction and commits
-  atomically with interleaved DML in one WAL frame.
+- **Transactional DDL:** DDL mutates a staged catalog overlay inside the transaction (including
+  constraints, FK actions, and persisted object comments) and commits atomically with interleaved
+  DML in one WAL frame.
 
 *Design rationale:* [ADR-0006](../records/adr/0006-snapshot-registry-and-gc-horizon.md),
 [ADR-0017](../records/adr/0017-conflict-table-and-two-horizons.md),
 [ADR-0060](../records/adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md),
 [ADR-0081](../records/adr/0081-large-transactions-are-wal-chunks-with-a-commit.md),
 [ADR-0082](../records/adr/0082-row-locks-in-a-lock-table-of-the-transaction.md),
-[ADR-0102](../records/adr/0102-unified-transaction-write-overlay-for-spilled.md).
+[ADR-0102](../records/adr/0102-unified-transaction-write-overlay-for-spilled.md),
+[ADR-0132](../records/adr/0132-catalog-wal-v15-persisted-object-comments-and-fk.md).
 
 ## 4. Storage, Derived Indexes & Crash Recovery
 

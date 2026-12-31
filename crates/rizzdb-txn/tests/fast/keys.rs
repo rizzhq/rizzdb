@@ -875,7 +875,7 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
     ));
     assert!(matches!(
         e.truncate_table(parent_id),
-        Err(Error::ForeignKeyViolation(_))
+        Err(Error::Unsupported { .. })
     ));
     assert!(matches!(
         e.drop_index(u_idx),

@@ -24,7 +24,9 @@ use super::constraints::{
 };
 use super::ddl::{build_sequence_def, check_reads_column, resolve_table};
 use super::live_col_ci;
-use super::pg_catalog::CatalogFnSnapshot;
+use super::pg_catalog::{
+    CatalogFnSnapshot, constraint_name_matches_stored, find_unique_constraint_index,
+};
 use super::row_expr::{RowClause, RowEval, RowExpr, RowScope};
 
 const CHECK_CLAUSE: RowClause<'static> = RowClause {
@@ -125,7 +127,7 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
                 .collect();
             if !dep_checks.is_empty() {
                 if *cascade {
-                    for cname in dep_checks {
+                    for cname in dep_checks.into_iter().rev() {
                         txn.drop_check_constraint(table_id, &cname)?;
                     }
                 } else {
@@ -253,12 +255,7 @@ fn constraint_name_exists(txn: &Txn<'_>, def: &TableDef, name: &str) -> bool {
             return true;
         }
     }
-    for ix in txn.indexes_of(def.id) {
-        if ix.is_constraint_eligible_unique() && ix.name == name {
-            return true;
-        }
-    }
-    false
+    find_unique_constraint_index(def, &txn.indexes_of(def.id), name, true).is_some()
 }
 
 fn collect_live_rows(txn: &Txn<'_>, table_id: TableId) -> Result<Vec<Row>> {
@@ -1370,11 +1367,7 @@ fn exec_validate_constraint(
     }
     // Unique and PK constraints are always validated at creation time; PG accepts VALIDATE on
     // them or rejects non-existent constraints with 42704.
-    if txn
-        .indexes_of(table_id)
-        .into_iter()
-        .any(|ix| ix.is_constraint_eligible_unique() && ix.name == name)
-    {
+    if find_unique_constraint_index(def, &txn.indexes_of(table_id), name, true).is_some() {
         return Ok(());
     }
     Err(Error::query_error(
@@ -1482,14 +1475,14 @@ fn exec_drop_constraint(
         }
     }
     // 3. PRIMARY KEY constraint
-    let (_, bare) = rizzdb_core::split_schema_name(&def.name);
-    let default_pkey = format!("{bare}_pkey");
     if let Some(pk_idx_id) = def.primary_key_index {
         let pk_idx = txn
             .indexes_of(table_id)
             .into_iter()
             .find(|ix| ix.id == pk_idx_id);
-        let pk_matches = pk_idx.as_ref().is_some_and(|ix| ix.name == name) || name == default_pkey;
+        let pk_matches = pk_idx
+            .as_ref()
+            .is_some_and(|ix| constraint_name_matches_stored(def, &ix.name, name));
         if pk_matches {
             drop_or_reject_incoming_fks_for_key(
                 txn,
@@ -1519,11 +1512,8 @@ fn exec_drop_constraint(
         }
     }
     // 4. UNIQUE secondary index constraint
-    if let Some(ix) = txn.indexes_of(table_id).into_iter().find(|ix| {
-        ix.is_constraint_eligible_unique()
-            && def.primary_key_index != Some(ix.id)
-            && ix.name == name
-    }) {
+    let indexes = txn.indexes_of(table_id);
+    if let Some(ix) = find_unique_constraint_index(def, &indexes, name, false) {
         if cascade {
             drop_or_reject_incoming_fks_for_key(txn, table_id, &ix.columns(), true, Some(ix.id))?;
         } else {
@@ -1572,11 +1562,8 @@ fn exec_rename_constraint(
             return txn.rename_constraint(table_id, &def.effective_fk_name(fk), new_name);
         }
     }
-    if let Some(ix) = txn
-        .indexes_of(table_id)
-        .into_iter()
-        .find(|ix| ix.is_constraint_eligible_unique() && ix.name == old_name)
-    {
+    let indexes = txn.indexes_of(table_id);
+    if let Some(ix) = find_unique_constraint_index(def, &indexes, old_name, true) {
         return txn.rename_index(ix.id, new_name);
     }
     Err(Error::query_error(

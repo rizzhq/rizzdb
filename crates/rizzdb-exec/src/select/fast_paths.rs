@@ -579,6 +579,7 @@ impl SelectPlan {
         };
         if self.distinct
             || !self.distinct_on.is_empty()
+            || self.fetch_with_ties
             || self.sort.is_empty()
             || k == 0
             || k > LATE_TOP_N_MAX_KEEP

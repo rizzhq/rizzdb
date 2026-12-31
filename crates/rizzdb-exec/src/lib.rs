@@ -205,6 +205,13 @@ impl PreparedWrite {
         self.calls.catalog
     }
 
+    /// Whether executing this write can invoke parent-side foreign-key actions (`DELETE`,
+    /// `UPDATE`, or `INSERT ... ON CONFLICT DO UPDATE`).
+    #[must_use]
+    pub fn may_trigger_parent_fk(&self) -> bool {
+        self.plan.may_trigger_parent_fk()
+    }
+
     /// The table the statement writes.
     #[must_use]
     pub fn table(&self) -> rizzdb_core::TableId {

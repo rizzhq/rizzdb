@@ -2231,7 +2231,7 @@ fn dml_foreign_keys_enforcement_and_persistence() {
         ));
         assert!(matches!(
             execute_sql(&engine, "TRUNCATE orgs"),
-            Err(rizzdb_core::Error::ForeignKeyViolation(_))
+            Err(rizzdb_core::Error::Unsupported { .. })
         ));
         assert!(matches!(
             execute_sql(&engine, "ALTER TABLE orgs DROP COLUMN code"),
@@ -3362,7 +3362,7 @@ fn truncate_preserves_defaults_checks_and_foreign_keys_across_layouts_evolution_
             assert!(
                 matches!(
                     execute_sql(eng, "TRUNCATE TABLE parents"),
-                    Err(Error::ForeignKeyViolation(_))
+                    Err(Error::Unsupported { .. })
                 ),
                 "[{storage:?} {stage}] TRUNCATE parents must fail while referenced"
             );

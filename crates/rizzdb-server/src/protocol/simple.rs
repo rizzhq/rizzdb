@@ -176,6 +176,82 @@ fn execute_simple_statement(
             return run_copy_from_stdin(stream, state, &spec, stmt_deadline);
         }
         let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
+        if let ControlCommand::Execute(exec) = cmd {
+            check_not_aborted(state, false)?;
+            match super::prepared::resolve_sql_execute(state, &exec, deadline)? {
+                super::prepared::ResolvedExecute::Sql {
+                    prepared,
+                    params,
+                    expected_shape,
+                } => {
+                    if prepared.is_select() && !prepared.is_locking_select() {
+                        return stream_prepared_select(
+                            stream,
+                            state,
+                            &prepared,
+                            &params,
+                            &[],
+                            true,
+                            expected_shape.as_deref(),
+                            is_multi,
+                        )
+                        .map_err(Into::into);
+                    }
+                    let res = execute_prepared_sql(
+                        state,
+                        &prepared,
+                        &params,
+                        &[],
+                        is_multi,
+                        is_multi,
+                        deadline,
+                    )?;
+                    if let PortalResult::Rows { rs, .. } = &res {
+                        check_described_shape(expected_shape.as_deref(), rs.columns())?;
+                    }
+                    return emit_portal_result_all(
+                        stream,
+                        &mut state.row_scratch,
+                        state.sql.gucs().time_zone(),
+                        Arc::clone(&state.cancel_flag),
+                        deadline,
+                        res,
+                    )
+                    .map_err(Into::into);
+                }
+                super::prepared::ResolvedExecute::Control(inner_cmd) => {
+                    let res = execute_control(
+                        state,
+                        runtime,
+                        &inner_cmd,
+                        &[],
+                        is_multi,
+                        is_multi,
+                        deadline,
+                    )?;
+                    return emit_portal_result_all(
+                        stream,
+                        &mut state.row_scratch,
+                        state.sql.gucs().time_zone(),
+                        Arc::clone(&state.cancel_flag),
+                        deadline,
+                        res,
+                    )
+                    .map_err(Into::into);
+                }
+                super::prepared::ResolvedExecute::Empty => {
+                    return emit_portal_result_all(
+                        stream,
+                        &mut state.row_scratch,
+                        state.sql.gucs().time_zone(),
+                        Arc::clone(&state.cancel_flag),
+                        deadline,
+                        PortalResult::Empty,
+                    )
+                    .map_err(Into::into);
+                }
+            }
+        }
         let res = execute_control(state, runtime, &cmd, &[], is_multi, is_multi, deadline)?;
         return emit_portal_result_all(
             stream,

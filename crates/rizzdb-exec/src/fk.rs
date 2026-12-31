@@ -187,17 +187,119 @@ fn all_values(def: &TableDef, row: &Row) -> Vec<Value> {
         .collect()
 }
 
+/// Minimal catalog lookup for binding child column `DEFAULT` expressions inside FK actions
+/// (resolving user-defined enum casts in the child table's schema, `public`, or any live schema).
+struct TxnEnumCatalog<'a, 'e> {
+    txn: &'a Txn<'e>,
+    child_schema: &'a str,
+}
+
+impl rizzdb_sql::CatalogLookup for TxnEnumCatalog<'_, '_> {
+    fn table_id(&self, name: &str) -> Result<TableId> {
+        Err(Error::UnknownTableName {
+            name: name.to_owned(),
+        })
+    }
+
+    fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
+        self.txn.table_def(table)
+    }
+
+    fn resolve_enum(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        let sp = [self.child_schema.to_owned(), "public".to_owned()];
+        if let Some(def) = self.txn.resolve_enum(name, &sp) {
+            return Some(def);
+        }
+        if !name.contains('.') {
+            let target = name.to_ascii_lowercase();
+            return self.txn.live_enums().into_iter().find(|e| {
+                rizzdb_core::split_schema_name(&e.name)
+                    .1
+                    .eq_ignore_ascii_case(&target)
+            });
+        }
+        None
+    }
+
+    fn enum_def(
+        &self,
+        id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.txn.enum_def(id)
+    }
+}
+
+const DEFAULT_CLAUSE: rizzdb_sql::row_bind::RowClause<'static> = rizzdb_sql::row_bind::RowClause {
+    place: "in DEFAULT expression",
+    params: false,
+    subqueries: false,
+};
+
+/// Evaluates the default value of `cid` on `child` for one row undergoing `ON DELETE/UPDATE SET
+/// DEFAULT` (`ADR-0132`).
+fn eval_fk_default_value(
+    txn: &Txn<'_>,
+    child: &TableDef,
+    cid: ColumnId,
+    catalog_funcs: Option<&crate::expr::CatalogFuncs>,
+    rc: &dyn Resources,
+) -> Result<Value> {
+    if child.is_dropped(cid) {
+        return Ok(Value::Null);
+    }
+    if let Some(raw_sql) = child.constraints.default_exprs.get(&cid) {
+        let dt = child.columns[cid.index()].data_type;
+        let (child_schema, _) = rizzdb_core::split_schema_name(&child.name);
+        let cat = TxnEnumCatalog { txn, child_schema };
+        let bound = rizzdb_sql::row_bind::RowBinder::new(rizzdb_sql::row_bind::RowScope::Constant)?
+            .bind_sql_with_catalog(&cat, raw_sql, DEFAULT_CLAUSE)?;
+        let raw_val = if let Ok(Some(v)) = dt.parse_decimal_literal(raw_sql.trim()) {
+            v
+        } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &bound.expr
+            && dt != rizzdb_core::DataType::Text
+        {
+            match dt {
+                rizzdb_core::DataType::Enum(_)
+                | rizzdb_core::DataType::Array(rizzdb_core::ArrayElemType::Enum(_)) => {
+                    dt.parse_pg_text_param_with_enums(s, rc.time_zone(), &|id| txn.enum_def(id))?
+                }
+                _ => dt.parse_assignment_value_in_tz(s, rc.time_zone())?,
+            }
+        } else {
+            let env = Env {
+                params: crate::expr::EnvRef::Borrowed(&[]),
+                rc,
+                catalog_funcs,
+                scans: &[],
+                cte_tables: None,
+            };
+            let raw = crate::expr::eval_row(&bound.expr, &[], &[], &env)?;
+            raw.coerce_for_assignment_with_enums(dt, rc.time_zone(), &|id| txn.enum_def(id))?
+        };
+        return Ok(raw_val);
+    }
+    Ok(child.insert_default_fallback(cid).clone())
+}
+
 /// `values` bounded to the child's column types and checked against its `CHECK`s.
-fn checked_child(def: &TableDef, mut values: Vec<Value>, rc: &dyn Resources) -> Result<Row> {
+fn checked_child(
+    txn: &Txn<'_>,
+    def: &TableDef,
+    mut values: Vec<Value>,
+    catalog_funcs: Option<&crate::expr::CatalogFuncs>,
+    rc: &dyn Resources,
+) -> Result<Row> {
     def.apply_type_bounds(&mut values)?;
     let env = Env {
         params: crate::expr::EnvRef::Borrowed(&[]),
         rc,
-        catalog_funcs: None,
+        catalog_funcs,
         scans: &[],
         cte_tables: None,
     };
-    for (name, check) in rizzdb_sql::row_bind::bind_checks(def)? {
+    let (child_schema, _) = rizzdb_core::split_schema_name(&def.name);
+    let cat = TxnEnumCatalog { txn, child_schema };
+    for (name, check) in rizzdb_sql::row_bind::bind_checks_with_catalog(&cat, def)? {
         let input: Vec<Value> = check
             .inputs
             .iter()
@@ -249,6 +351,7 @@ pub(crate) fn parent_deleted(
     parent: &TableDef,
     deleted: &[Row],
     depth: usize,
+    catalog_funcs: Option<&crate::expr::CatalogFuncs>,
     rc: &dyn Resources,
 ) -> Result<()> {
     if deleted.is_empty() {
@@ -299,9 +402,9 @@ pub(crate) fn parent_deleted(
                 } else {
                     txn.delete_batch(child.id, &ids)?;
                 }
-                parent_deleted(txn, &child, &rows, depth + 1, rc)?;
+                parent_deleted(txn, &child, &rows, depth + 1, catalog_funcs, rc)?;
             }
-            ForeignKeyAction::SetNull => {
+            ForeignKeyAction::SetNull | ForeignKeyAction::SetDefault => {
                 held.grow(matching.len().saturating_mul(std::mem::size_of::<RowId>()))?;
                 let mut changed = Vec::with_capacity(matching.len());
                 let mut ids = Vec::with_capacity(matching.len());
@@ -309,9 +412,13 @@ pub(crate) fn parent_deleted(
                     rc.check_cancel()?;
                     let mut values = all_values(&child, &old);
                     for c in &fk.columns {
-                        values[c.index()] = Value::Null;
+                        values[c.index()] = if fk.on_delete == ForeignKeyAction::SetDefault {
+                            eval_fk_default_value(txn, &child, *c, catalog_funcs, rc)?
+                        } else {
+                            Value::Null
+                        };
                     }
-                    let new = checked_child(&child, values, rc)?;
+                    let new = checked_child(txn, &child, values, catalog_funcs, rc)?;
                     let new_bytes = new
                         .values()
                         .iter()
@@ -323,7 +430,7 @@ pub(crate) fn parent_deleted(
                     ids.push(rid);
                     changed.push((old, new));
                 }
-                parent_updated(txn, &child, &changed, depth + 1, rc)?;
+                parent_updated(txn, &child, &changed, depth + 1, catalog_funcs, rc)?;
                 recheck.push((child, ids));
             }
         }
@@ -338,6 +445,7 @@ pub(crate) fn parent_updated(
     parent: &TableDef,
     changed: &[(Row, Row)],
     depth: usize,
+    catalog_funcs: Option<&crate::expr::CatalogFuncs>,
     rc: &dyn Resources,
 ) -> Result<()> {
     if changed.is_empty() {
@@ -406,17 +514,27 @@ pub(crate) fn parent_updated(
         for (rid, old, i) in matching {
             rc.check_cancel()?;
             let mut values = all_values(&child, &old);
-            if fk.on_update == ForeignKeyAction::Cascade {
-                for (c, v) in fk.columns.iter().zip(&changes[i].1) {
-                    let dt = child.columns[c.index()].data_type;
-                    values[c.index()] = v.clone().coerce_numeric_literal(dt)?;
+            match fk.on_update {
+                ForeignKeyAction::Cascade => {
+                    for (c, v) in fk.columns.iter().zip(&changes[i].1) {
+                        let dt = child.columns[c.index()].data_type;
+                        values[c.index()] = v.clone().coerce_numeric_literal(dt)?;
+                    }
                 }
-            } else {
-                for c in &fk.columns {
-                    values[c.index()] = Value::Null;
+                ForeignKeyAction::SetNull => {
+                    for c in &fk.columns {
+                        values[c.index()] = Value::Null;
+                    }
                 }
+                ForeignKeyAction::SetDefault => {
+                    for c in &fk.columns {
+                        values[c.index()] =
+                            eval_fk_default_value(txn, &child, *c, catalog_funcs, rc)?;
+                    }
+                }
+                ForeignKeyAction::Restrict | ForeignKeyAction::NoAction => unreachable!(),
             }
-            let new = checked_child(&child, values, rc)?;
+            let new = checked_child(txn, &child, values, catalog_funcs, rc)?;
             let new_bytes = new
                 .values()
                 .iter()
@@ -430,7 +548,7 @@ pub(crate) fn parent_updated(
         }
         drop(changes);
         drop(keys_held);
-        parent_updated(txn, &child, &child_changes, depth + 1, rc)?;
+        parent_updated(txn, &child, &child_changes, depth + 1, catalog_funcs, rc)?;
         recheck.push((child, ids));
     }
     recheck_children(txn, recheck, rc)

@@ -855,6 +855,12 @@ pub enum QueryErrorKind {
     UndefinedTable,
     /// Disallowed SQL `NULL` value (e.g. JSON object key or JSONB path element; SQLSTATE `22004`).
     NullValueNotAllowed,
+    /// Prepared statement does not exist (SQLSTATE `26000`).
+    InvalidSqlStatementName,
+    /// Negative or invalid row count in `LIMIT` / `FETCH` clause (SQLSTATE `2201W`).
+    InvalidRowCountInLimitClause,
+    /// Negative row count in `OFFSET` clause (SQLSTATE `2201X`).
+    InvalidRowCountInResultOffsetClause,
 }
 
 impl QueryErrorKind {
@@ -883,6 +889,9 @@ impl QueryErrorKind {
             Self::UndefinedObject => "42704",
             Self::UndefinedTable => "42P01",
             Self::NullValueNotAllowed => "22004",
+            Self::InvalidSqlStatementName => "26000",
+            Self::InvalidRowCountInLimitClause => "2201W",
+            Self::InvalidRowCountInResultOffsetClause => "2201X",
         }
     }
 }

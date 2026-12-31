@@ -249,6 +249,12 @@ pub(super) fn infer_func_params(
                 params,
             );
         }
+        "OBJ_DESCRIPTION" => {
+            param_slice(args, &[DataType::Int64, DataType::Text], params);
+        }
+        "COL_DESCRIPTION" => {
+            param_slice(args, &[DataType::Int64, DataType::Int32], params);
+        }
         "JSON_EXTRACT" | "JSON_TEXT" | "JSON_FIELD" | "JSON_FIELD_TEXT" | "JSON_INT"
         | "JSON_FLOAT" | "JSON_BOOL" | "JSONB_EXISTS" => {
             param_slice(args, &[DataType::Json, DataType::Text], params);
