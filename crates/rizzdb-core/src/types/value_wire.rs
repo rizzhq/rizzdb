@@ -702,6 +702,150 @@ impl Value {
         }
     }
 
+    /// Formats this value as a PostgreSQL-compatible SQL literal (with doubled single quotes)
+    /// into `out` (`ADR-0026`, `ADR-0131`).
+    pub fn write_sql_literal(&self, out: &mut String) {
+        self.write_sql_literal_with_enums(out, &|_| None);
+    }
+
+    /// Formats this value as a PostgreSQL-compatible SQL literal (with doubled single quotes)
+    /// into `out`, resolving user-defined `ENUM` labels and type names via `enums` (`ADR-0026`,
+    /// `ADR-0130`, `ADR-0131`).
+    pub fn write_sql_literal_with_enums(
+        &self,
+        out: &mut String,
+        enums: crate::ctx::EnumLookup<'_>,
+    ) {
+        use core::fmt::Write as _;
+        let push_quoted = |s: &str, buf: &mut String| {
+            buf.push('\'');
+            for ch in s.chars() {
+                if ch == '\'' {
+                    buf.push_str("''");
+                } else {
+                    buf.push(ch);
+                }
+            }
+            buf.push('\'');
+        };
+        let format_enum_type_sql = |def: &crate::EnumDef| -> String {
+            let schema = def.schema_name();
+            let local = def.local_name();
+            if schema.eq_ignore_ascii_case("public") {
+                crate::sql_ident::quote_sql_ident_if_needed(local)
+            } else {
+                crate::sql_ident::quote_qualified_ident_if_needed(schema, local)
+            }
+        };
+        match self {
+            Value::Null => out.push_str("NULL"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Int16(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Int32(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Int64(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Float32(f) => {
+                let x = f.get();
+                if x.is_finite() {
+                    let _ = write!(out, "CAST({x:?} AS REAL)");
+                } else {
+                    push_quoted(&format!("{x}"), out);
+                    out.push_str("::real");
+                }
+            }
+            Value::Float64(f) => {
+                let x = f.get();
+                if x.is_finite() {
+                    let _ = write!(out, "CAST({x:?} AS DOUBLE PRECISION)");
+                } else {
+                    push_quoted(&format!("{x}"), out);
+                    out.push_str("::double precision");
+                }
+            }
+            Value::Decimal(d) => {
+                if d.scale() == 0 {
+                    let _ = write!(out, "{d}e0");
+                } else {
+                    let _ = write!(out, "{d}");
+                }
+            }
+            Value::Text(s) => push_quoted(s, out),
+            Value::Bytes(b) => {
+                out.push_str("'\\x");
+                for byte in b.as_ref() {
+                    let _ = write!(out, "{byte:02x}");
+                }
+                out.push_str("'::bytea");
+            }
+            Value::Date(d) => {
+                out.push_str("DATE ");
+                push_quoted(&format!("{d}"), out);
+            }
+            Value::Time(t) => {
+                out.push_str("TIME ");
+                push_quoted(&format!("{t}"), out);
+            }
+            Value::Timestamp(ts) => {
+                out.push_str("TIMESTAMP ");
+                push_quoted(&format!("{ts}"), out);
+            }
+            Value::Timestamptz(ts) => {
+                out.push_str("TIMESTAMPTZ ");
+                push_quoted(&ts.format_pg_tz(), out);
+            }
+            Value::Interval(iv) => {
+                out.push_str("INTERVAL ");
+                push_quoted(&format!("{iv}"), out);
+            }
+            Value::Uuid(u) => {
+                push_quoted(&format_uuid_bytes(u), out);
+                out.push_str("::uuid");
+            }
+            Value::Json(j) => {
+                push_quoted(j.as_str(), out);
+                out.push_str("::jsonb");
+            }
+            Value::Enum(e) => {
+                if let Some(def) = enums(e.type_id)
+                    && let Some(label) = def.label_of(e.sort_order)
+                {
+                    push_quoted(label, out);
+                    out.push_str("::");
+                    out.push_str(&format_enum_type_sql(&def));
+                } else {
+                    let _ = write!(out, "/*enum({}:{})*/NULL", e.type_id.get(), e.sort_order);
+                }
+            }
+            Value::Array(a) => {
+                if let super::ArrayElemType::Enum(enum_id) = a.elem_type()
+                    && let Some(def) = enums(enum_id)
+                {
+                    push_quoted(
+                        &a.format_pg_text_with_enums(&super::TimeZone::UTC, enums),
+                        out,
+                    );
+                    out.push_str("::");
+                    out.push_str(&format_enum_type_sql(&def));
+                    out.push_str("[]");
+                } else if matches!(a.elem_type(), super::ArrayElemType::Decimal { .. }) {
+                    // ArrayElemType::Decimal uses sentinel (38, 0) for unbounded numeric arrays;
+                    // emit unbounded ::NUMERIC[] so fractional scales are preserved on re-bind.
+                    push_quoted(&a.format_pg_text(), out);
+                    out.push_str("::NUMERIC[]");
+                } else {
+                    push_quoted(&a.format_pg_text(), out);
+                    out.push_str("::");
+                    DataType::Array(a.elem_type()).write_sql_type_with_enums(enums, out);
+                }
+            }
+        }
+    }
+
     /// The decimal value `units × 10^-scale`.
     ///
     /// # Errors
@@ -737,6 +881,112 @@ impl Value {
     /// Parses an untyped SQL fixed-point decimal literal with optional negation (`ADR-0026`).
     pub fn parse_decimal_untyped_signed(text: &str, negate: bool) -> Result<Value> {
         Decimal::parse_untyped_signed(text, negate).map(Value::Decimal)
+    }
+
+    /// Exact same-type literal equality for structural index-expression matching (`ADR-0026`,
+    /// `ADR-0131`). Cross-type literals (`Int64(2)` vs `Decimal(2.0)`, `Int32(2)` vs `Int64(2)`)
+    /// and `Decimal` literals with distinct display scales (`1.0` vs `1.00`) never compare equal,
+    /// preventing false matches on scale-sensitive expressions such as `s || 1.0` vs `s || 1.00`.
+    #[must_use]
+    pub fn exact_literal_eq(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    /// Whether `self` is a `Decimal`, `Float32`, or `Float64` literal (`ADR-0026`).
+    #[must_use]
+    pub const fn is_decimal_or_float(&self) -> bool {
+        matches!(
+            self,
+            Value::Decimal(_) | Value::Float32(_) | Value::Float64(_)
+        )
+    }
+
+    /// Exact literal comparison for 3VL implication (`e op1 c1 => e op2 c2`) where subject
+    /// expression types are already proven equal (`ADR-0026`, `ADR-0131`).
+    ///
+    /// Returns `None` for `NULL`, any `NaN`, incompatible types, any cross-family numeric pair
+    /// across `{Int*}`, `{Decimal}`, and `{Float*}`, `(Decimal, Decimal)` pairs whose exact order
+    /// disagrees with `f64` rounding (protecting `Float32`/`Float64` subjects), and timezone-
+    /// dependent temporal cross-type pairs, both for scalars and recursively for `Value::Array`.
+    #[must_use]
+    pub fn safe_implication_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        if matches!(self, Value::Null) || matches!(other, Value::Null) {
+            return None;
+        }
+        if matches!(self, Value::Float32(f) if f.get().is_nan())
+            || matches!(self, Value::Float64(f) if f.get().is_nan())
+            || matches!(other, Value::Float32(f) if f.get().is_nan())
+            || matches!(other, Value::Float64(f) if f.get().is_nan())
+        {
+            return None;
+        }
+        match (self, other) {
+            (Value::Array(a), Value::Array(b)) => {
+                if !a.same_sql_family(b)
+                    || !a
+                        .elem_type()
+                        .to_data_type()
+                        .is_safe_implication_cmp_pair(b.elem_type().to_data_type())
+                {
+                    return None;
+                }
+                let mut it1 = a.iter();
+                let mut it2 = b.iter();
+                loop {
+                    match (it1.next(), it2.next()) {
+                        (Some(x), Some(y)) => {
+                            let ord = match (&x, &y) {
+                                (Value::Null, Value::Null) => core::cmp::Ordering::Equal,
+                                (Value::Null, _) => core::cmp::Ordering::Greater,
+                                (_, Value::Null) => core::cmp::Ordering::Less,
+                                _ => x.safe_implication_cmp(&y)?,
+                            };
+                            if ord != core::cmp::Ordering::Equal {
+                                return Some(ord);
+                            }
+                        }
+                        (None, Some(_)) => return Some(core::cmp::Ordering::Less),
+                        (Some(_), None) => return Some(core::cmp::Ordering::Greater),
+                        (None, None) => break,
+                    }
+                }
+                let ndim_ord = a.ndims().cmp(&b.ndims());
+                if ndim_ord != core::cmp::Ordering::Equal {
+                    return Some(ndim_ord);
+                }
+                let dims_ord = a.dims().cmp(&b.dims());
+                if dims_ord != core::cmp::Ordering::Equal {
+                    return Some(dims_ord);
+                }
+                return Some(a.lbounds().cmp(&b.lbounds()));
+            }
+            (Value::Decimal(a), Value::Decimal(b)) => {
+                let exact = a.cmp_mixed(*b);
+                let as_f64 =
+                    F64::new(canonical_dec_to_f64(*a)).cmp(&F64::new(canonical_dec_to_f64(*b)));
+                return (exact == as_f64).then_some(exact);
+            }
+            (
+                Value::Int16(_) | Value::Int32(_) | Value::Int64(_),
+                Value::Decimal(_) | Value::Float32(_) | Value::Float64(_),
+            )
+            | (
+                Value::Decimal(_),
+                Value::Int16(_)
+                | Value::Int32(_)
+                | Value::Int64(_)
+                | Value::Float32(_)
+                | Value::Float64(_),
+            )
+            | (
+                Value::Float32(_) | Value::Float64(_),
+                Value::Int16(_) | Value::Int32(_) | Value::Int64(_) | Value::Decimal(_),
+            )
+            | (Value::Timestamptz(_), Value::Date(_) | Value::Timestamp(_))
+            | (Value::Date(_) | Value::Timestamp(_), Value::Timestamptz(_)) => return None,
+            _ => {}
+        }
+        self.sql_cmp_mixed(other).ok().flatten()
     }
 
     /// Type-checked SQL comparison in `tz` (`ADR-0026`, `ADR-0128`): promotes `Date` and

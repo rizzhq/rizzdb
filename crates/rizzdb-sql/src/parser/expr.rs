@@ -879,18 +879,18 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     pub(super) fn try_parse_decimal_postfix_cast(&mut self) -> Result<Option<SqlExpr>> {
         let start_pos = self.pos;
-        let dec_candidate = if self.consume_if(&Token::LParen) {
-            match self.try_take_decimal_text() {
-                Some(dec) if self.consume_if(&Token::RParen) => Some(dec),
+        let lit = if self.consume_if(&Token::LParen) {
+            match self.try_take_decimal_or_float() {
+                Some(v) if self.consume_if(&Token::RParen) => Some(v),
                 _ => {
                     self.pos = start_pos;
                     None
                 }
             }
         } else {
-            self.try_take_decimal_text()
+            self.try_take_decimal_or_float()
         };
-        let Some(dec) = dec_candidate else {
+        let Some(lit) = lit else {
             return Ok(None);
         };
         if self.peek() != Some(&Token::DoubleColon) {
@@ -899,36 +899,64 @@ impl<'a> Parser<'a> {
         }
         let save = self.pos;
         self.pos += 1;
-        if let Some(after_num) = self.is_bare_numeric_at(self.pos) {
-            self.pos = after_num;
-            self.last_height = 1;
-            return Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)));
-        }
-        let data_type = self.parse_data_type()?;
-        if self.peek() == Some(&Token::LBracket) {
-            self.pos = save;
-            self.last_height = 1;
-            return Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)));
-        }
-        if let Some(val) = data_type.parse_decimal_literal(&dec)? {
-            self.last_height = 1;
-            Ok(Some(SqlExpr::Literal(val)))
-        } else if data_type == DataType::Float64 {
-            self.last_height = 1;
-            Ok(Some(SqlExpr::Literal(Value::float(
-                self.parse_finite_f64(&dec)?,
-            ))))
-        } else {
-            self.pos = save;
-            self.last_height = 1;
-            Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)))
+        match lit {
+            super::primary::ParsedNumLit::Decimal(dec) => {
+                if let Some(after_num) = self.is_bare_numeric_at(self.pos) {
+                    self.pos = after_num;
+                    self.last_height = 1;
+                    return Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)));
+                }
+                let data_type = self.parse_data_type()?;
+                if self.peek() == Some(&Token::LBracket) {
+                    self.pos = save;
+                    self.last_height = 1;
+                    return Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)));
+                }
+                if let Some(val) = data_type.parse_decimal_literal(&dec)? {
+                    self.last_height = 1;
+                    Ok(Some(SqlExpr::Literal(val)))
+                } else if data_type == DataType::Float64 {
+                    self.last_height = 1;
+                    Ok(Some(SqlExpr::Literal(Value::float(
+                        self.parse_finite_f64(&dec)?,
+                    ))))
+                } else if data_type == DataType::Float32 {
+                    self.last_height = 1;
+                    Ok(Some(SqlExpr::Literal(Value::float32(
+                        self.parse_finite_f32(&dec)?,
+                    ))))
+                } else {
+                    self.pos = save;
+                    self.last_height = 1;
+                    Ok(Some(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)))
+                }
+            }
+            super::primary::ParsedNumLit::Float(f) => {
+                if let Ok(data_type) = self.parse_data_type()
+                    && self.peek() != Some(&Token::LBracket)
+                {
+                    if data_type == DataType::Float64 {
+                        self.last_height = 1;
+                        return Ok(Some(SqlExpr::Literal(Value::float(f))));
+                    }
+                    if data_type == DataType::Float32 {
+                        self.last_height = 1;
+                        return Ok(Some(SqlExpr::Literal(Value::float32(
+                            Self::cast_f64_to_f32(f)?,
+                        ))));
+                    }
+                }
+                self.pos = save;
+                self.last_height = 1;
+                Ok(Some(SqlExpr::Literal(Value::float(f))))
+            }
         }
     }
 
     pub(super) fn parse_postfix(&mut self) -> Result<SqlExpr> {
         let lhs = if matches!(
             self.peek(),
-            Some(Token::LParen | Token::Decimal(_) | Token::Minus)
+            Some(Token::LParen | Token::Decimal(_) | Token::Float(_) | Token::Minus)
         ) {
             match self.try_parse_decimal_postfix_cast()? {
                 Some(expr) => expr,

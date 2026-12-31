@@ -6,6 +6,11 @@ use crate::alloc_prelude::*;
 
 use super::*;
 
+pub(super) enum ParsedNumLit {
+    Decimal(String),
+    Float(f64),
+}
+
 impl<'a> Parser<'a> {
     #[inline(never)]
     pub(super) fn parse_paren_subquery(&mut self) -> Result<SqlExpr> {
@@ -112,6 +117,12 @@ impl<'a> Parser<'a> {
                         self.last_height = 1;
                         return Ok(SqlExpr::Literal(Value::float(self.parse_finite_f64(&dec)?)));
                     }
+                    if data_type == DataType::Float32 {
+                        self.last_height = 1;
+                        return Ok(SqlExpr::Literal(Value::float32(
+                            self.parse_finite_f32(&dec)?,
+                        )));
+                    }
                     self.last_height = 2;
                     return Ok(SqlExpr::Cast {
                         expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
@@ -132,6 +143,25 @@ impl<'a> Parser<'a> {
                     },
                 });
             }
+        }
+        self.pos = save;
+        if let Some(f) = self.try_take_float_value()
+            && self.eat_kw("AS")
+            && let Ok((
+                SqlTypeName::Builtin(data_type @ (DataType::Float32 | DataType::Float64)),
+                None,
+            )) = self.parse_sql_type_base_with_bound()
+            && self.peek() == Some(&Token::RParen)
+        {
+            self.pos += 1;
+            self.last_height = 1;
+            return match data_type {
+                DataType::Float64 => Ok(SqlExpr::Literal(Value::float(f))),
+                DataType::Float32 => {
+                    Ok(SqlExpr::Literal(Value::float32(Self::cast_f64_to_f32(f)?)))
+                }
+                _ => unreachable!(),
+            };
         }
         self.pos = save;
         let expr = self.parse_expr()?;
@@ -919,6 +949,34 @@ impl<'a> Parser<'a> {
         }
     }
 
+    pub(super) fn try_take_float_value(&mut self) -> Option<f64> {
+        match self.peek() {
+            Some(Token::Float(_)) => {
+                if let Some(Token::Float(f)) = self.bump() {
+                    Some(f)
+                } else {
+                    unreachable!()
+                }
+            }
+            Some(Token::Minus) if matches!(self.peek_next(), Some(Token::Float(_))) => {
+                self.pos += 1;
+                if let Some(Token::Float(f)) = self.bump() {
+                    Some(-f)
+                } else {
+                    unreachable!()
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn try_take_decimal_or_float(&mut self) -> Option<ParsedNumLit> {
+        if let Some(dec) = self.try_take_decimal_text() {
+            return Some(ParsedNumLit::Decimal(dec));
+        }
+        self.try_take_float_value().map(ParsedNumLit::Float)
+    }
+
     pub(super) fn parse_finite_f64(&self, text: &str) -> Result<f64> {
         let f: f64 = text
             .parse()
@@ -927,6 +985,25 @@ impl<'a> Parser<'a> {
             return Err(self.err(format!("float literal {text:?} out of range")));
         }
         Ok(f)
+    }
+
+    pub(super) fn parse_finite_f32(&self, text: &str) -> Result<f32> {
+        let f: f32 = text
+            .parse()
+            .map_err(|_| self.err(format!("invalid float literal {text:?}")))?;
+        if !f.is_finite() {
+            return Err(Error::NumericOverflow);
+        }
+        Ok(f)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    pub(super) fn cast_f64_to_f32(f: f64) -> Result<f32> {
+        let y = f as f32;
+        if f.is_finite() && !y.is_finite() {
+            return Err(Error::NumericOverflow);
+        }
+        Ok(y)
     }
 
     pub(super) fn is_literal_start(&self) -> bool {

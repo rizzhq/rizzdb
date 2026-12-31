@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use rizzdb_core::ctx::Unmetered;
 use rizzdb_core::{
-    ColumnId, DataType, IndexColumn as KeyIndexColumn, IndexDef, IndexKind, Key, KeyRange,
-    MAX_JSON_FLATTEN_DEPTH, Row, RowId, TableDef, Timestamp, Value, ValueRange,
-    coerce_shredded_scalar, json_extract_scalar, json_extract_typed, json_flatten_scalars,
+    ColumnId, DataType, IndexDef, IndexKind, Key, KeyRange, MAX_JSON_FLATTEN_DEPTH, Row, RowId,
+    TableDef, Timestamp, Value, ValueRange, coerce_shredded_scalar, json_extract_scalar,
+    json_extract_typed, json_flatten_scalars,
 };
 use rizzdb_index::fts::{FtsInsertScratch, tokenize};
 use rizzdb_index::pbitmap::Candidates;
@@ -160,38 +160,23 @@ fn check_ordered(
     rows: &[(RowId, Row)],
     rng: &mut Rng,
 ) -> usize {
-    let IndexKind::Ordered {
-        columns,
-        unique,
-        desc,
-    } = &idx.kind
-    else {
+    if !idx.is_ordered() {
         return 0;
-    };
+    }
+    let oix = rizzdb_index::ordered::OrderedIx::new(idx, table_def);
+    let unique = &oix.unique;
+    let key_cols = oix.cols();
     let mut queries = 0usize;
-    let key_cols: Vec<KeyIndexColumn> = columns
-        .iter()
-        .enumerate()
-        .map(|(pos, col_id)| {
-            let cdef = &table_def.columns[col_id.index()];
-            KeyIndexColumn {
-                data_type: cdef.data_type,
-                nullable: cdef.nullable,
-                desc: desc.get(pos).copied().unwrap_or(false),
-            }
-        })
-        .collect();
 
     let mut expected: Vec<(Key, Vec<Value>, RowId)> = rows
         .iter()
-        .map(|(rid, row)| {
-            let tuple: Vec<Value> = columns
-                .iter()
-                .map(|c| row.slot(table_def, *c).clone())
-                .collect();
-            let key = Key::encode_index(&key_cols, &tuple, *rid)
+        .filter_map(|(rid, row)| {
+            let tuple = oix
+                .eval_tuple(table_def, row)
+                .unwrap_or_else(|e| panic!("eval_tuple {:?}: {e:?}", idx.name))?;
+            let key = Key::encode_index(key_cols, &tuple, *rid)
                 .unwrap_or_else(|e| panic!("encode_index {:?}: {e:?}", idx.name));
-            (key, tuple, *rid)
+            Some((key, tuple, *rid))
         })
         .collect();
     expected.sort_by(|a, b| a.0.cmp(&b.0));
@@ -270,7 +255,7 @@ fn check_ordered(
         .collect();
     if !non_null_c0.is_empty() {
         let pick = non_null_c0[rng.gen_usize(non_null_c0.len())].clone();
-        let prefix = KeyRange::index_prefix(&key_cols, std::slice::from_ref(&pick))
+        let prefix = KeyRange::index_prefix(key_cols, std::slice::from_ref(&pick))
             .unwrap_or_else(|e| panic!("index_prefix {:?}: {e:?}", idx.name));
         let want_prefix: Vec<(Vec<Value>, RowId)> = expected
             .iter()
@@ -304,7 +289,7 @@ fn check_ordered(
         } else {
             Bound::Excluded(hi_v)
         };
-        let range = KeyRange::index(&key_cols, &[], lo_bound, hi_bound)
+        let range = KeyRange::index(key_cols, &[], lo_bound, hi_bound)
             .unwrap_or_else(|e| panic!("KeyRange::index {:?}: {e:?}", idx.name));
         let limit_n = 1 + rng.gen_usize(5);
         let want_range: Vec<(Vec<Value>, RowId)> = expected

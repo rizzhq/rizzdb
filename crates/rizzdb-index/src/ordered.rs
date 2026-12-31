@@ -7,19 +7,23 @@ use rizzdb_core::FxMap;
 use std::collections::BTreeMap;
 
 use rizzdb_core::{
-    ColumnId, IndexColumn, IndexDef, IndexId, IndexKind, Key, Row, RowId, TableDef, TableId, Value,
+    ColumnId, IndexColumn, IndexDef, IndexExpr, IndexId, IndexKey, IndexKind, Key, Result, Row,
+    RowId, TableDef, TableId, Value,
 };
 
 pub use rizzdb_core::IndexDelta;
 
-/// An ordered index of a written table, as the write path encodes it.
+/// An ordered index of a written table, as the write path encodes it (`ADR-0029`, `ADR-0131`).
 #[derive(Clone, Debug)]
 pub struct OrderedIx {
     /// The index.
     pub id: IndexId,
     /// Whether it is unique.
     pub unique: bool,
-    columns: Vec<ColumnId>,
+    keys: Vec<IndexKey>,
+    predicate: Option<IndexExpr>,
+    referenced_columns: Vec<ColumnId>,
+    plain_full_columns: Option<Vec<ColumnId>>,
     cols: Vec<IndexColumn>,
 }
 
@@ -28,36 +32,119 @@ impl OrderedIx {
     ///
     /// # Panics
     ///
-    /// Panics for a bitmap index.
+    /// Panics for a non-ordered index.
     pub fn new(def: &IndexDef, table: &TableDef) -> Self {
         let IndexKind::Ordered {
-            columns, unique, ..
+            keys,
+            unique,
+            predicate,
+            ..
         } = &def.kind
         else {
             panic!("engine bug: index {} is not ordered", def.id)
         };
+        let referenced_columns = def.referenced_columns();
+        let plain_full_columns = def.plain_full_ordered_columns();
         Self {
             id: def.id,
             unique: *unique,
-            columns: columns.clone(),
+            keys: keys.clone(),
+            predicate: predicate.clone(),
+            referenced_columns,
+            plain_full_columns,
             cols: def.ordered_index_columns(table),
         }
     }
 
-    /// The tuple `row` holds (`def`: the table's definition `row` is conformed to).
-    fn tuple(&self, def: &TableDef, row: &Row) -> Vec<Value> {
-        self.columns
-            .iter()
-            .map(|c| row.slot(def, *c).clone())
-            .collect()
+    /// Whether this ordered index has a partial `WHERE` predicate (`ADR-0131`).
+    #[must_use]
+    pub fn is_partial(&self) -> bool {
+        self.predicate.is_some()
     }
 
-    /// The tuple's prefix, and whether it has a NULL component (never a duplicate).
-    pub fn prefix(&self, def: &TableDef, row: &Row) -> (Key, bool) {
-        let tuple = self.tuple(def, row);
+    /// Whether this ordered index has at least one expression key (`ADR-0131`).
+    #[must_use]
+    pub fn has_expressions(&self) -> bool {
+        self.keys.iter().any(IndexKey::is_expr)
+    }
+
+    /// The index's key elements, in index order.
+    #[must_use]
+    pub fn keys(&self) -> &[IndexKey] {
+        &self.keys
+    }
+
+    /// The index's optional partial predicate.
+    #[must_use]
+    pub fn predicate(&self) -> Option<&IndexExpr> {
+        self.predicate.as_ref()
+    }
+
+    /// Unique sorted list of every column read by this index (plain keys, key expressions, and
+    /// any partial predicate).
+    #[must_use]
+    pub fn referenced_columns(&self) -> &[ColumnId] {
+        &self.referenced_columns
+    }
+
+    /// Plain key columns in index order if this index is non-partial and has no expression keys.
+    #[must_use]
+    pub fn plain_full_columns(&self) -> Option<&[ColumnId]> {
+        self.plain_full_columns.as_deref()
+    }
+
+    /// Evaluates the index's partial predicate (first) and key tuple over a conformed row slice
+    /// indexed by `ColumnId::index()` (`ADR-0131`). Returns `Ok(None)` when excluded by a partial
+    /// predicate.
+    pub fn eval_slice(&self, row: &[Value]) -> Result<Option<Vec<Value>>> {
+        rizzdb_funcs::index_eval::eval_index_tuple(&self.keys, self.predicate.as_ref(), row)
+    }
+
+    /// Evaluates the index's partial predicate (first) and key tuple for `row` (`ADR-0131`).
+    /// Returns `Ok(None)` when excluded by a partial predicate.
+    pub fn eval_tuple(&self, def: &TableDef, row: &Row) -> Result<Option<Vec<Value>>> {
+        if let Some(cols) = &self.plain_full_columns {
+            return Ok(Some(
+                cols.iter().map(|c| row.slot(def, *c).clone()).collect(),
+            ));
+        }
+        let values = row.values();
+        if values.len() == def.columns.len() {
+            self.eval_slice(values)
+        } else {
+            let conformed: Vec<Value> = (0..def.columns.len())
+                .map(|i| row.slot(def, ColumnId::new(i as u16)).clone())
+                .collect();
+            self.eval_slice(&conformed)
+        }
+    }
+
+    /// Evaluates `row` and returns `(prefix_key, has_null)` if included by any partial predicate,
+    /// or `Ok(None)` when excluded (`ADR-0131`).
+    pub fn eval_prefix(&self, def: &TableDef, row: &Row) -> Result<Option<(Key, bool)>> {
+        let Some(tuple) = self.eval_tuple(def, row)? else {
+            return Ok(None);
+        };
         let null = tuple.iter().any(|v| matches!(v, Value::Null));
-        let key = Key::encode_index_prefix(&self.cols, &tuple).expect("a checked row encodes");
-        (key, null)
+        let key = Key::encode_index_prefix(&self.cols, &tuple)?;
+        Ok(Some((key, null)))
+    }
+
+    /// Evaluates `row` and returns `(entry_key, prefix_key, has_null)` if included by any partial
+    /// predicate, or `Ok(None)` when excluded (`ADR-0131`).
+    pub fn eval_entry_and_prefix(
+        &self,
+        def: &TableDef,
+        row: &Row,
+        id: RowId,
+    ) -> Result<Option<(Key, Key, bool)>> {
+        let Some(tuple) = self.eval_tuple(def, row)? else {
+            return Ok(None);
+        };
+        let null = tuple.iter().any(|v| matches!(v, Value::Null));
+        let prefix = Key::encode_index_prefix(&self.cols, &tuple)?;
+        let entry = Key::encode_index(&self.cols, &tuple, id)?;
+        Ok(Some((entry, prefix, null)))
     }
 
     /// The index's columns as its entries encode them.
@@ -72,11 +159,7 @@ impl OrderedIx {
 
     /// Decodes entry `key` for `index`, failing closed with [`rizzdb_core::Error::StorageCorrupted`]
     /// if `key` is not a valid encoded entry of this index.
-    pub fn decode_checked(
-        &self,
-        index: IndexId,
-        key: &Key,
-    ) -> rizzdb_core::Result<(Vec<Value>, RowId)> {
+    pub fn decode_checked(&self, index: IndexId, key: &Key) -> Result<(Vec<Value>, RowId)> {
         self.decode(key).ok_or_else(|| {
             rizzdb_core::Error::storage_corrupted(
                 format!("index {index}"),
@@ -86,19 +169,18 @@ impl OrderedIx {
         })
     }
 
-    /// The table's columns the index is over, in the tuple's order.
-    pub fn columns(&self) -> &[ColumnId] {
-        &self.columns
-    }
-
-    /// The entry of a row with `tuple` (its values of [`OrderedIx::columns`]) and row id `id`.
+    /// The entry of a row with `tuple` and row id `id`.
     pub fn entry_of(&self, tuple: &[Value], id: RowId) -> Key {
         Key::encode_index(&self.cols, tuple, id).expect("a checked row encodes")
     }
 
-    /// The entry of `row` for row id `id`.
-    pub fn entry(&self, def: &TableDef, row: &Row, id: RowId) -> Key {
-        Key::encode_index(&self.cols, &self.tuple(def, row), id).expect("a checked row encodes")
+    /// Evaluates `row` and encodes its entry for row id `id`, or `Ok(None)` when excluded by a
+    /// partial predicate (`ADR-0131`).
+    pub fn eval_entry(&self, def: &TableDef, row: &Row, id: RowId) -> Result<Option<Key>> {
+        let Some(tuple) = self.eval_tuple(def, row)? else {
+            return Ok(None);
+        };
+        Key::encode_index(&self.cols, &tuple, id).map(Some)
     }
 
     /// Whether any column of this ordered index is variable-length (`PhysicalType::Text`).
@@ -112,32 +194,45 @@ impl OrderedIx {
             .any(|c| c.data_type.physical() == rizzdb_core::PhysicalType::Text)
     }
 
-    /// Rejects a row whose encoded entry in this ordered index would exceed
-    /// [`rizzdb_core::MAX_ENCODED_KEY_BYTES`] (`ADR-0025`).
-    pub fn check_row_key_len(&self, def: &TableDef, row: &Row) -> rizzdb_core::Result<()> {
-        if !self.has_variable_key_column() {
+    /// Evaluates predicate and expressions (skipping excluded rows) and rejects any included row
+    /// whose encoded entry would exceed [`rizzdb_core::MAX_ENCODED_KEY_BYTES`] (`ADR-0025`,
+    /// `ADR-0131`).
+    pub fn check_row_key_len(&self, def: &TableDef, row: &Row) -> Result<()> {
+        if !self.has_variable_key_column() && !self.is_partial() && !self.has_expressions() {
             return Ok(());
         }
-        let tuple = self.tuple(def, row);
-        Key::check_index_entry_len(&self.cols, &tuple)
+        let Some(tuple) = self.eval_tuple(def, row)? else {
+            return Ok(());
+        };
+        if self.has_variable_key_column() {
+            Key::check_index_entry_len(&self.cols, &tuple)?;
+        }
+        Ok(())
     }
 }
 
-/// A superseded committed version's entry of one ordered index.
+/// A superseded committed version's entry of one ordered index (`ADR-0131`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OldEntry {
     /// The index.
     pub index: IndexId,
-    /// The entry key the version held.
-    pub(crate) entry: Key,
-    /// Whether its tuple has a NULL component.
-    pub(crate) null: bool,
+    /// `Some((entry_key, has_null))` when the committed version satisfied the index predicate,
+    /// or `None` when excluded by a partial predicate.
+    pub(crate) entry: Option<(Key, bool)>,
 }
 
 impl OldEntry {
-    /// The entry's tuple prefix.
-    fn prefix(&self) -> Key {
-        Key::from_bytes(self.entry.index_prefix())
+    /// The entry key if the committed version produced an entry.
+    fn key(&self) -> Option<&Key> {
+        self.entry.as_ref().map(|(e, _)| e)
+    }
+
+    /// The entry's tuple prefix if the committed version produced a non-NULL entry.
+    fn non_null_prefix(&self) -> Option<Key> {
+        self.entry
+            .as_ref()
+            .filter(|(_, null)| !null)
+            .map(|(e, _)| Key::from_bytes(e.index_prefix()))
     }
 }
 
@@ -587,21 +682,25 @@ impl TxnIndexes {
         id: RowId,
         after: Option<&Row>,
         out: &mut WriteIndexes,
-    ) -> Vec<IndexDelta> {
+    ) -> Result<Vec<IndexDelta>> {
         let old = self.old.get(&(def.id, id));
         let mut deltas = Vec::new();
         for ix in ixs {
             let old = old.and_then(|o| o.iter().find(|e| e.index == ix.id));
-            let new = after.map(|row| (ix.entry(def, row, id), ix.prefix(def, row)));
-            if old.map(|o| &o.entry) == new.as_ref().map(|(e, _)| e) {
+            let old_key = old.and_then(OldEntry::key);
+            let new = match after {
+                Some(row) => ix.eval_entry_and_prefix(def, row, id)?,
+                None => None,
+            };
+            if old_key == new.as_ref().map(|(e, _, _)| e) {
                 continue;
             }
             if ix.unique {
-                let old_prefix = old.filter(|o| !o.null).map(OldEntry::prefix);
+                let old_prefix = old.and_then(OldEntry::non_null_prefix);
                 let new_prefix = new
                     .as_ref()
-                    .filter(|(_, (_, null))| !null)
-                    .map(|(_, (p, _))| p.clone());
+                    .filter(|(_, _, null)| !null)
+                    .map(|(_, p, _)| p.clone());
                 if old_prefix != new_prefix {
                     if let Some(p) = &old_prefix {
                         out.freed.push((def.id, ix.id, p.clone()));
@@ -618,11 +717,11 @@ impl TxnIndexes {
             }
             deltas.push(IndexDelta {
                 index: ix.id,
-                old: old.map(|o| o.entry.clone()),
-                new: new.map(|(e, _)| e),
+                old: old_key.cloned(),
+                new: new.map(|(e, _, _)| e),
             });
         }
-        deltas
+        Ok(deltas)
     }
 }
 
@@ -636,14 +735,23 @@ pub struct WriteIndexes {
 }
 
 /// The old entries of committed version `row` (first touch).
-pub fn old_entries(ixs: &[OrderedIx], def: &TableDef, row: &Row, id: RowId) -> Vec<OldEntry> {
-    ixs.iter()
-        .map(|ix| OldEntry {
+pub fn old_entries(
+    ixs: &[OrderedIx],
+    def: &TableDef,
+    row: &Row,
+    id: RowId,
+) -> Result<Vec<OldEntry>> {
+    let mut out = Vec::with_capacity(ixs.len());
+    for ix in ixs {
+        let entry = ix
+            .eval_entry_and_prefix(def, row, id)?
+            .map(|(e, _, null)| (e, null));
+        out.push(OldEntry {
             index: ix.id,
-            entry: ix.entry(def, row, id),
-            null: ix.prefix(def, row).1,
-        })
-        .collect()
+            entry,
+        });
+    }
+    Ok(out)
 }
 
 /// Replay's deltas (ADR-0029 decision 5): from the superseded version `before` and the
@@ -656,18 +764,26 @@ pub fn replay_deltas(
     id: RowId,
     before: Option<&Row>,
     after: Option<&Row>,
-) -> Vec<IndexDelta> {
-    ixs.iter()
-        .filter_map(|ix| {
-            let old = before.map(|row| ix.entry(def, row, id));
-            let new = after.map(|row| ix.entry(def, row, id));
-            (old != new).then_some(IndexDelta {
+) -> Result<Vec<IndexDelta>> {
+    let mut out = Vec::new();
+    for ix in ixs {
+        let old = match before {
+            Some(row) => ix.eval_entry(def, row, id)?,
+            None => None,
+        };
+        let new = match after {
+            Some(row) => ix.eval_entry(def, row, id)?,
+            None => None,
+        };
+        if old != new {
+            out.push(IndexDelta {
                 index: ix.id,
                 old,
                 new,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Which entries of an index read are kept (for the planner's `ORDER BY … LIMIT` pushdown).
@@ -728,11 +844,7 @@ mod tests {
             id: idx_id,
             table: def.id,
             name: "t_k_uniq".to_owned(),
-            kind: IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                unique: true,
-                desc: vec![false],
-            },
+            kind: IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
         };
         let ix = OrderedIx::new(&idx_def, &def);
 

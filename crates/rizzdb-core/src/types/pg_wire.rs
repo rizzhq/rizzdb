@@ -1005,6 +1005,52 @@ impl DataType {
         }
     }
 
+    /// Formats this data type as executable, re-bindable PostgreSQL SQL (`pg_get_indexdef`,
+    /// `ALTER COLUMN TYPE`), emitting `JSONB` for [`DataType::Json`] and resolving user-defined
+    /// `ENUM` types via `enums` (`ADR-0130`, `ADR-0131`).
+    pub fn write_sql_type_with_enums(self, enums: crate::ctx::EnumLookup<'_>, out: &mut String) {
+        use core::fmt::Write as _;
+        match self {
+            DataType::Int16 => out.push_str("SMALLINT"),
+            DataType::Int32 => out.push_str("INT"),
+            DataType::Int64 => out.push_str("BIGINT"),
+            DataType::Float32 => out.push_str("REAL"),
+            DataType::Float64 => out.push_str("DOUBLE PRECISION"),
+            DataType::Bool => out.push_str("BOOL"),
+            DataType::Text => out.push_str("TEXT"),
+            DataType::Json => out.push_str("JSONB"),
+            DataType::Bytes => out.push_str("BYTEA"),
+            DataType::Decimal { precision, scale } => {
+                let _ = write!(out, "NUMERIC({precision}, {scale})");
+            }
+            DataType::Date => out.push_str("DATE"),
+            DataType::Timestamp => out.push_str("TIMESTAMP"),
+            DataType::Timestamptz => out.push_str("TIMESTAMPTZ"),
+            DataType::Interval => out.push_str("INTERVAL"),
+            DataType::Time => out.push_str("TIME"),
+            DataType::Uuid => out.push_str("UUID"),
+            DataType::Enum(id) => {
+                if let Some(def) = enums(id) {
+                    let schema = def.schema_name();
+                    let local = def.local_name();
+                    if schema.eq_ignore_ascii_case("public") {
+                        out.push_str(&crate::sql_ident::quote_sql_ident_if_needed(local));
+                    } else {
+                        out.push_str(&crate::sql_ident::quote_qualified_ident_if_needed(
+                            schema, local,
+                        ));
+                    }
+                } else {
+                    let _ = write!(out, "ENUM#{}", id.get());
+                }
+            }
+            DataType::Array(elem) => {
+                elem.to_data_type().write_sql_type_with_enums(enums, out);
+                out.push_str("[]");
+            }
+        }
+    }
+
     /// Returns `true` when `CAST(x AS to)` is injective and strictly order-preserving for every
     /// value of `from` (`ADR-0026`, `ADR-0098`), allowing planners to unwrap `CAST(col AS to)`
     /// when pushing index / primary-key / zone-map predicates and lookup joins.

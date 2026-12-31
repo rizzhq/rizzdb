@@ -1733,11 +1733,7 @@ mod tests {
             id: sec_ix,
             name: "contract_v_ix".to_owned(),
             table: def.id,
-            kind: rizzdb_core::IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![false],
-                unique: false,
-            },
+            kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], false),
         };
         let faulty_ref = super::FaultyTable {
             reader: ref_auth.clone(),

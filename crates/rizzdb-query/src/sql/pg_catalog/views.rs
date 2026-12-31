@@ -160,11 +160,15 @@ impl<R: Reader> CatalogReader<'_, R> {
                     ]);
                     // Index entries (`relkind = 'i'`), including the primary-key index.
                     for ix in self.inner.indexes_of(def.id) {
+                        let natts = match &ix.kind {
+                            rizzdb_core::IndexKind::Ordered { keys, .. } => keys.len(),
+                            _ => ix.columns().len(),
+                        } as i64;
                         rows.push(pg_class_index_row(
                             sec_index_oid(ix.id),
                             &ix.name,
                             ns_oid,
-                            ix.columns().len() as i64,
+                            natts,
                             est,
                         ));
                     }
@@ -324,19 +328,68 @@ impl<R: Reader> CatalogReader<'_, R> {
                 rows
             }
             CatalogView::PgIndex => {
+                let enum_lookup = |id: rizzdb_core::EnumTypeId| self.inner.enum_def(id);
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
                     let relid = table_oid(def.id);
                     for ix in self.inner.indexes_of(def.id) {
-                        let attnums: Vec<i64> =
-                            ix.columns().iter().map(|&c| attnum_of(def, c)).collect();
+                        let (attnums, indoptions, indexprs, indpred) = match &ix.kind {
+                            rizzdb_core::IndexKind::Ordered {
+                                keys,
+                                desc,
+                                predicate,
+                                ..
+                            } => {
+                                let attnums: Vec<i64> = keys
+                                    .iter()
+                                    .map(|k| match k {
+                                        rizzdb_core::IndexKey::Column(c) => attnum_of(def, *c),
+                                        rizzdb_core::IndexKey::Expr { .. } => 0,
+                                    })
+                                    .collect();
+                                // RizzDB `DESC` keys sort NULLs first (matching PG default `DESC`),
+                                // so emit `INDOPTION_DESC | INDOPTION_NULLS_FIRST` (`0x0003`).
+                                let indoptions: Vec<i64> = (0..keys.len())
+                                    .map(|i| {
+                                        if desc.get(i).copied().unwrap_or(false) {
+                                            3
+                                        } else {
+                                            0
+                                        }
+                                    })
+                                    .collect();
+                                let exprs: Vec<String> = keys
+                                    .iter()
+                                    .filter_map(|k| match k {
+                                        rizzdb_core::IndexKey::Column(_) => None,
+                                        rizzdb_core::IndexKey::Expr { expr, .. } => {
+                                            Some(expr.format_sql_with_enums(def, &enum_lookup))
+                                        }
+                                    })
+                                    .collect();
+                                let indexprs = (!exprs.is_empty()).then(|| exprs.join(", "));
+                                let indpred = predicate
+                                    .as_ref()
+                                    .map(|p| p.format_sql_with_enums(def, &enum_lookup));
+                                (attnums, indoptions, indexprs, indpred)
+                            }
+                            _ => {
+                                let attnums: Vec<i64> =
+                                    ix.columns().iter().map(|&c| attnum_of(def, c)).collect();
+                                let indoptions = vec![0i64; attnums.len()];
+                                (attnums, indoptions, None, None)
+                            }
+                        };
                         rows.push(pg_index_row(
                             sec_index_oid(ix.id),
                             relid,
                             &attnums,
+                            &indoptions,
                             ix.is_unique(),
                             ix.is_primary_key_of(def),
+                            indexprs.as_deref(),
+                            indpred.as_deref(),
                         ));
                     }
                 }
@@ -381,9 +434,9 @@ impl<R: Reader> CatalogReader<'_, R> {
                             Value::Null,
                         ]);
                     }
-                    // UNIQUE constraints backed by secondary unique indexes (`contype = 'u'`).
+                    // UNIQUE constraints backed by secondary constraint-eligible unique indexes (`contype = 'u'`).
                     for ix in self.inner.indexes_of(def.id) {
-                        if !ix.is_unique() || ix.is_primary_key_of(def) {
+                        if !ix.is_constraint_eligible_unique() || ix.is_primary_key_of(def) {
                             continue;
                         }
                         let attnums: Vec<i64> =
@@ -467,10 +520,12 @@ impl<R: Reader> CatalogReader<'_, R> {
                                 .indexes_of(fk.parent_table)
                                 .into_iter()
                                 .find(|ix| {
-                                    if !ix.is_unique() {
+                                    if !ix.is_constraint_eligible_unique() {
                                         return false;
                                     }
-                                    let mut ix_s = ix.columns().to_vec();
+                                    let Some(mut ix_s) = ix.plain_full_ordered_columns() else {
+                                        return false;
+                                    };
                                     ix_s.sort_unstable();
                                     ix_s == target_sorted
                                 })
@@ -553,6 +608,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 })
                 .collect(),
             CatalogView::PgIndexes => {
+                let enum_lookup = |id: rizzdb_core::EnumTypeId| self.inner.enum_def(id);
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
@@ -563,7 +619,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                             Value::text(bare),
                             Value::text(&ix.name),
                             Value::Null,
-                            Value::text(&format_sec_indexdef(def, &ix)),
+                            Value::text(&format_sec_indexdef(def, &ix, &enum_lookup)),
                         ]);
                     }
                 }
@@ -824,7 +880,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                         ]);
                     }
                     for ix in self.inner.indexes_of(def.id) {
-                        if !ix.is_unique() || ix.is_primary_key_of(def) {
+                        if !ix.is_constraint_eligible_unique() || ix.is_primary_key_of(def) {
                             continue;
                         }
                         rows.push(vec![
@@ -895,7 +951,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                         ]);
                     }
                     for ix in self.inner.indexes_of(def.id) {
-                        if !ix.is_unique() || ix.is_primary_key_of(def) {
+                        if !ix.is_constraint_eligible_unique() || ix.is_primary_key_of(def) {
                             continue;
                         }
                         for (pos, &cid) in ix.columns().iter().enumerate() {
@@ -960,10 +1016,12 @@ impl<R: Reader> CatalogReader<'_, R> {
                                 .indexes_of(fk.parent_table)
                                 .into_iter()
                                 .find(|ix| {
-                                    if !ix.is_unique() {
+                                    if !ix.is_constraint_eligible_unique() {
                                         return false;
                                     }
-                                    let mut ix_s = ix.columns().to_vec();
+                                    let Some(mut ix_s) = ix.plain_full_ordered_columns() else {
+                                        return false;
+                                    };
                                     ix_s.sort_unstable();
                                     ix_s == target_sorted
                                 })
@@ -1171,12 +1229,16 @@ fn pg_class_index_row(
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pg_index_row(
     indexrelid: i64,
     indrelid: i64,
     attnums: &[i64],
+    indoptions: &[i64],
     is_unique: bool,
     is_primary: bool,
+    indexprs: Option<&str>,
+    indpred: Option<&str>,
 ) -> Vec<Value> {
     let n = attnums.len() as i64;
     let zeros = vec![0i64; attnums.len()];
@@ -1200,14 +1262,14 @@ fn pg_index_row(
         int64_vector_val(&zeros),
         int64_vector_val(&zeros),
         Value::text(
-            &zeros
+            &indoptions
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(" "),
         ),
-        Value::Null,
-        Value::Null,
+        indexprs.map_or(Value::Null, Value::text),
+        indpred.map_or(Value::Null, Value::text),
     ]
 }
 

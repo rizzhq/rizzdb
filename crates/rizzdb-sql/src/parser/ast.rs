@@ -220,11 +220,23 @@ pub(crate) enum Statement {
     },
 }
 
-/// `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE ...]` clause on `INSERT`.
+/// One target item in `ON CONFLICT (item, ...) [WHERE pred]` (`ADR-0131`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ConflictTargetItem {
+    /// Plain column identifier (including normalized `(col)`).
+    Column(String),
+    /// Expression target (e.g. `lower(email)` or `(a + b)`).
+    Expr(SqlExpr),
+}
+
+/// `ON CONFLICT [(items) [WHERE pred]] DO NOTHING | DO UPDATE SET ... [WHERE ...]` clause on
+/// `INSERT`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OnConflictClause {
-    /// Conflict arbiter columns (`None` only permitted with [`ConflictAction::DoNothing`]).
-    pub target_columns: Option<Vec<String>>,
+    /// Conflict arbiter items (`None` only permitted with [`ConflictAction::DoNothing`]).
+    pub target_items: Option<Vec<ConflictTargetItem>>,
+    /// Optional partial-index arbiter inference predicate (`ON CONFLICT (...) WHERE pred`).
+    pub target_predicate: Option<SqlExpr>,
     /// Conflict resolution action.
     pub action: ConflictAction,
 }
@@ -883,6 +895,16 @@ impl PartialEq for InValueSet {
 }
 
 impl InValueSet {
+    /// Returns a copy of the set's values (including `Value::Null` when `has_null` is true).
+    #[must_use]
+    pub(crate) fn raw_values(&self) -> Vec<Value> {
+        let mut out = self.values.clone();
+        if self.has_null && !out.iter().any(|v| matches!(v, Value::Null)) {
+            out.push(Value::Null);
+        }
+        out
+    }
+
     /// Builds an [`InValueSet`] from a uniform-type single-column subquery result using the
     /// default deterministic seed `(0, 0)`.
     pub fn new(data_type: Option<DataType>) -> Self {

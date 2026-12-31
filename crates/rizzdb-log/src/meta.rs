@@ -911,7 +911,7 @@ pub(crate) fn validate_alter(
         let indexed = view.indexes().iter().any(|(id, (i, _))| {
             i.table == table
                 && !i.is_primary_key_of(def)
-                && i.columns().contains(column)
+                && i.referenced_columns().contains(column)
                 && !lifecycle.index_dropped.contains_key(id)
         });
         if indexed {

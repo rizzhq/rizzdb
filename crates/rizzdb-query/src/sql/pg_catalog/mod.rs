@@ -437,6 +437,8 @@ impl CatalogView {
                     "indclass",
                     DataType::Array(rizzdb_core::ArrayElemType::Int64),
                 ),
+                // Emitted as space-separated text (`"0 3"`) matching PostgreSQL `int2vector` wire
+                // text required by SQLAlchemy's `_SpaceVector` processor.
                 ("indoption", Text),
                 ("indexprs", Text),
                 ("indpred", Text),

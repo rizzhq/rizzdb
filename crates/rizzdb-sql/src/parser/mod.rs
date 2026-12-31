@@ -526,24 +526,50 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_on_conflict(&mut self) -> Result<OnConflictClause> {
         self.expect_kw("CONFLICT")?;
-        let target_columns = if self.consume_if(&Token::LParen) {
-            let mut cols = Vec::new();
+        let (target_items, target_predicate) = if self.consume_if(&Token::LParen) {
+            let mut items = Vec::new();
             loop {
-                cols.push(self.parse_ident()?);
+                self.bump_nodes(1)?;
+                let item = if self.peek() == Some(&Token::LParen) {
+                    self.expect(&Token::LParen)?;
+                    let expr = self.parse_expr()?;
+                    self.expect(&Token::RParen)?;
+                    if let SqlExpr::Column(ColRef {
+                        table: None,
+                        ref column,
+                    }) = expr
+                    {
+                        ConflictTargetItem::Column(column.clone())
+                    } else {
+                        ConflictTargetItem::Expr(expr)
+                    }
+                } else if matches!(self.peek(), Some(Token::Ident(_) | Token::QuotedIdent(_)))
+                    && self.peek_next() == Some(&Token::LParen)
+                {
+                    ConflictTargetItem::Expr(self.parse_primary()?)
+                } else {
+                    ConflictTargetItem::Column(self.parse_ident()?)
+                };
+                items.push(item);
                 if !self.consume_if(&Token::Comma) {
                     break;
                 }
             }
             self.expect(&Token::RParen)?;
-            Some(cols)
+            let pred = if self.eat_kw("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            (Some(items), pred)
         } else {
-            None
+            (None, None)
         };
         self.expect_kw("DO")?;
         let action = if self.eat_kw("NOTHING") {
             ConflictAction::DoNothing
         } else if self.eat_kw("UPDATE") {
-            if target_columns.is_none() {
+            if target_items.is_none() {
                 return Err(self.err("ON CONFLICT DO UPDATE requires inference specification"));
             }
             self.expect_kw("SET")?;
@@ -574,7 +600,8 @@ impl<'a> Parser<'a> {
             )));
         };
         Ok(OnConflictClause {
-            target_columns,
+            target_items,
+            target_predicate,
             action,
         })
     }

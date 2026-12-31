@@ -893,6 +893,9 @@ pub enum SchemaErrorKind {
     /// Generic invalid table or index definition (SQLSTATE `42P16`).
     #[default]
     InvalidDefinition,
+    /// Invalid object definition such as a non-`IMMUTABLE` index expression or predicate
+    /// (SQLSTATE `42P17`; `ADR-0131`).
+    InvalidObjectDefinition,
     /// Duplicate column name in a table definition or `ALTER TABLE` (SQLSTATE `42701`).
     DuplicateColumn,
     /// Duplicate constraint or object name in `ALTER TABLE` (SQLSTATE `42710`).
@@ -905,6 +908,7 @@ impl SchemaErrorKind {
     pub const fn sqlstate(self) -> &'static str {
         match self {
             Self::InvalidDefinition => "42P16",
+            Self::InvalidObjectDefinition => "42P17",
             Self::DuplicateColumn => "42701",
             Self::DuplicateObject => "42710",
         }

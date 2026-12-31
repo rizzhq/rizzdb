@@ -41,7 +41,11 @@ impl<'e> Txn<'e> {
         let has_unique = ixs.iter().any(|ix| ix.unique);
         let touched_ixs: Vec<OrderedIx> = ixs
             .iter()
-            .filter(|ix| ix.columns().iter().any(|c| changed_sorted.contains(c)))
+            .filter(|ix| {
+                ix.referenced_columns()
+                    .iter()
+                    .any(|c| changed_sorted.contains(c))
+            })
             .cloned()
             .collect();
         let touched_ids: Vec<IndexId> = touched_ixs.iter().map(|ix| ix.id).collect();
@@ -271,7 +275,7 @@ impl<'e> Txn<'e> {
                 let indexed = if !missing_old_ixs.is_empty() {
                     let ix_cols: Vec<ColumnId> = missing_old_ixs
                         .iter()
-                        .flat_map(|ix| ix.columns().iter().copied())
+                        .flat_map(|ix| ix.referenced_columns().iter().copied())
                         .collect();
                     // blob-budget: write-path index maintenance runs outside query ReadBudget
                     let cur_resolved = crate::blobs::resolve_row_slots(
@@ -285,7 +289,7 @@ impl<'e> Txn<'e> {
                             def,
                             &cur_resolved,
                             id,
-                        )),
+                        )?),
                         ..IndexWrite::default()
                     }
                 } else {

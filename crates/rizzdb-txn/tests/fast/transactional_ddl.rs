@@ -356,11 +356,7 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
         .create_index_def(
             "idx_code_u",
             t,
-            IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![false],
-                unique: true,
-            },
+            IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
             false,
         )
         .unwrap()
@@ -399,11 +395,7 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
         .create_index_def(
             "idx_code_final",
             t,
-            IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![false],
-                unique: true,
-            },
+            IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
             false,
         )
         .unwrap()
@@ -468,11 +460,7 @@ fn transactional_create_index_after_buffered_update_and_delete_preserves_tombsto
             .create_index_def(
                 "idx_u",
                 t,
-                IndexKind::Ordered {
-                    columns: vec![ColumnId::new(1)],
-                    desc: vec![false],
-                    unique: true,
-                },
+                IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
                 false,
             )
             .unwrap()
@@ -490,11 +478,7 @@ fn transactional_create_index_after_buffered_update_and_delete_preserves_tombsto
             .create_index_def(
                 "idx_other",
                 t,
-                IndexKind::Ordered {
-                    columns: vec![ColumnId::new(2)],
-                    desc: vec![false],
-                    unique: false,
-                },
+                IndexKind::ordered_plain(vec![ColumnId::new(2)], vec![false], false),
                 false,
             )
             .unwrap()
@@ -574,11 +558,7 @@ fn txn_drop_index_enforces_foreign_key_dependency_guard() {
         .create_index_def(
             "parent_u_key",
             parent,
-            IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![false],
-                unique: true,
-            },
+            IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
             false,
         )
         .unwrap()
@@ -817,11 +797,7 @@ fn skip_index_update_then_staged_create_index_preserves_existing_ordered_index_p
             .create_index_def(
                 "ix_b",
                 t,
-                IndexKind::Ordered {
-                    columns: vec![ColumnId::new(2)],
-                    desc: vec![false],
-                    unique: false,
-                },
+                IndexKind::ordered_plain(vec![ColumnId::new(2)], vec![false], false),
                 false,
             )
             .unwrap()
@@ -998,11 +974,7 @@ fn online_unique_index_build_and_staged_virtual_index_id_preserve_snapshot_isola
             .create_index_def(
                 "t_staged_b",
                 t2,
-                IndexKind::Ordered {
-                    columns: vec![ColumnId::new(2)],
-                    desc: vec![false],
-                    unique: true,
-                },
+                IndexKind::ordered_plain(vec![ColumnId::new(2)], vec![false], true),
                 false,
             )
             .unwrap()
@@ -1215,11 +1187,7 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
             .create_index_def(
                 "parent_u_uniq",
                 parent,
-                IndexKind::Ordered {
-                    columns: vec![ColumnId::new(1)],
-                    desc: vec![false],
-                    unique: true,
-                },
+                IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
                 false,
             )
             .unwrap()
@@ -1440,11 +1408,7 @@ fn transactional_non_unique_text_index_fcw_and_streaming_budget_bounds() {
         t1.create_index_def(
             "idx_notes_body",
             t,
-            IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![false],
-                unique: false,
-            },
+            IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], false),
             false,
         )
         .unwrap();
@@ -1509,11 +1473,7 @@ fn transactional_non_unique_text_index_fcw_and_streaming_budget_bounds() {
             .create_index_def(
                 "idx_tight_non_unique",
                 t_tight,
-                IndexKind::Ordered {
-                    columns: vec![ColumnId::new(1)],
-                    desc: vec![false],
-                    unique: false,
-                },
+                IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], false),
                 false,
             )
             .unwrap();
@@ -1526,11 +1486,7 @@ fn transactional_non_unique_text_index_fcw_and_streaming_budget_bounds() {
             .create_index_def(
                 "idx_tight_unique",
                 t_tight,
-                IndexKind::Ordered {
-                    columns: vec![ColumnId::new(1)],
-                    desc: vec![false],
-                    unique: true,
-                },
+                IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
                 false,
             )
             .unwrap_err();
@@ -1688,11 +1644,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
                 .create_index_def(
                     "u_tbl_code",
                     u_tbl,
-                    IndexKind::Ordered {
-                        columns: vec![ColumnId::new(1)],
-                        desc: vec![false],
-                        unique: true,
-                    },
+                    IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
                     false,
                 )
                 .unwrap()
@@ -2570,11 +2522,11 @@ fn staged_unique_index_enforces_txn_spill_budget_and_cancellation() {
                 .create_index_def(
                     "u_code",
                     t,
-                    rizzdb_core::IndexKind::Ordered {
-                        columns: vec![ColumnId::new(1)],
-                        desc: vec![false],
-                        unique: true,
-                    },
+                    rizzdb_core::IndexKind::ordered_plain(
+                        vec![ColumnId::new(1)],
+                        vec![false],
+                        true,
+                    ),
                     false,
                 )
                 .unwrap_err();
@@ -2615,11 +2567,11 @@ fn staged_unique_index_enforces_txn_spill_budget_and_cancellation() {
                 .create_index_def(
                     "u_code_cancel",
                     t,
-                    rizzdb_core::IndexKind::Ordered {
-                        columns: vec![ColumnId::new(1)],
-                        desc: vec![false],
-                        unique: true,
-                    },
+                    rizzdb_core::IndexKind::ordered_plain(
+                        vec![ColumnId::new(1)],
+                        vec![false],
+                        true,
+                    ),
                     false,
                 )
                 .unwrap_err();

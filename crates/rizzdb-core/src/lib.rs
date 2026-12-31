@@ -208,11 +208,13 @@ pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
     BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, ENUM_SORT_STEP, EnumDef, EnumLabel,
-    EnumPlacement, Evolution, ForeignKeyAction, ForeignKeyConstraint, IdentityKind, IndexDef,
-    IndexKind, MAX_BITMAP_COLUMNS, MAX_CHAR_LEN, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS,
-    MAX_INDEX_COLUMNS, MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, Row, SchemaChange, SequenceDef,
-    TableConstraints, TableDef, TableDefInput, TableStorage, ViewDef, ViewDep, make_schema_key,
-    parse_qualified_ident, split_schema_name,
+    EnumPlacement, Evolution, ForeignKeyAction, ForeignKeyConstraint, IMMUTABLE_INDEX_FUNCS,
+    IdentityKind, IndexArithOp, IndexDef, IndexExpr, IndexKey, IndexKind, MAX_BITMAP_COLUMNS,
+    MAX_CHAR_LEN, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS, MAX_INDEX_COLUMNS, MAX_INDEX_EXPR_DEPTH,
+    MAX_INDEX_EXPR_NODES, MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, Row, SchemaChange, SequenceDef,
+    TableConstraints, TableDef, TableDefInput, TableStorage, ViewDef, ViewDep,
+    is_immutable_index_arith, is_immutable_index_cast, is_immutable_index_cmp,
+    is_immutable_index_func, make_schema_key, parse_qualified_ident, split_schema_name,
 };
 pub use semantics::{
     BinaryTypeCoercer, CastContext, CastRegistry, CastTarget, DEFAULT_MAX_CAST_STRING_BYTES,

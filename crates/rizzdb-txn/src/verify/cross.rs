@@ -5,8 +5,8 @@ use rizzdb_core::{FxMap, FxSet};
 use std::collections::BTreeMap;
 
 use rizzdb_core::{
-    ColumnId, Error, IndexColumn as KeyIndexColumn, IndexDef, IndexKind, Key, KeyRange,
-    MAX_JSON_FLATTEN_DEPTH, Row, RowId, TableDef, Value, json_flatten_scalars,
+    ColumnId, Error, IndexDef, IndexKind, Key, KeyRange, MAX_JSON_FLATTEN_DEPTH, Row, RowId,
+    TableDef, Value, json_flatten_scalars,
 };
 use rizzdb_index::fts::tokenize;
 use rizzdb_log::Vfs;
@@ -20,7 +20,7 @@ use crate::{EngineInner, FacetRequest, FacetSelect, JsonBitmapPred, Txn};
 
 const MAX_SAMPLES: usize = 32;
 
-type OrderedIndexInfo<'a> = (&'a IndexDef, Vec<KeyIndexColumn>, bool);
+type OrderedIndexInfo<'a> = (&'a IndexDef, rizzdb_index::ordered::OrderedIx);
 
 struct TableCrossSamples {
     bitmap: Vec<BTreeMap<Value, usize>>,
@@ -110,6 +110,7 @@ impl EngineInner {
 
             let mut samples =
                 TableCrossSamples::new(bitmap_ixs.len(), json_ixs.len(), fts_ixs.len());
+            let mut ordered_expected_counts = vec![0u64; ordered_ixs.len()];
             let mut table_row_count = 0u64;
             let mut skipped_rows = 0u64;
             let scan_res = ro.scan_chunks_raw(table_def.id, |chunk: Vec<(RowId, Row)>| {
@@ -147,7 +148,15 @@ impl EngineInner {
                             detail: format!("row {:?} failed schema validation: {e}", rid),
                         });
                     }
-                    verify_row_ordered_indexes(ro, table_def, rid, &row, &ordered_ixs, report)?;
+                    verify_row_ordered_indexes(
+                        ro,
+                        table_def,
+                        rid,
+                        &row,
+                        &ordered_ixs,
+                        &mut ordered_expected_counts,
+                        report,
+                    )?;
                     sample_row_derived_indexes(
                         table_def,
                         &row,
@@ -166,7 +175,16 @@ impl EngineInner {
             }
 
             ctx.check()?;
-            verify_ordered_index_counts(ro, table_def, &ordered_ixs, table_row_count, ctx, report)?;
+            verify_ordered_index_counts(
+                ro,
+                table_def,
+                &ordered_ixs,
+                &ordered_expected_counts,
+                table_row_count,
+                skipped_rows,
+                ctx,
+                report,
+            )?;
             if skipped_rows == 0 {
                 ctx.check()?;
                 verify_bitmap_indexes(
@@ -206,30 +224,10 @@ fn collect_ordered_indexes<'a>(
     indexes
         .iter()
         .filter_map(|ix| {
-            let IndexKind::Ordered {
-                columns,
-                unique,
-                desc,
-            } = &ix.kind
-            else {
-                return None;
-            };
-            if !ro.index_readable(ix.id) {
+            if !ix.is_ordered() || !ro.index_readable(ix.id) {
                 return None;
             }
-            let key_cols: Vec<KeyIndexColumn> = columns
-                .iter()
-                .enumerate()
-                .map(|(pos, cid)| {
-                    let cdef = &table_def.columns[cid.index()];
-                    KeyIndexColumn {
-                        data_type: cdef.data_type,
-                        nullable: cdef.nullable,
-                        desc: desc.get(pos).copied().unwrap_or(false),
-                    }
-                })
-                .collect();
-            Some((ix, key_cols, *unique))
+            Some((ix, rizzdb_index::ordered::OrderedIx::new(ix, table_def)))
         })
         .collect()
 }
@@ -282,23 +280,32 @@ fn verify_row_blob_bounds(
     raw_blob_failed
 }
 
-/// Forward presence & uniqueness check for ordered indexes (`O(1)` RAM per row).
+/// Forward presence & uniqueness check for ordered indexes (`O(1)` RAM per row), counting how
+/// many live rows satisfy each index's predicate for the pigeonhole count check (`ADR-0131`).
 fn verify_row_ordered_indexes(
     ro: &Txn,
     table_def: &TableDef,
     rid: RowId,
     row: &Row,
     ordered_ixs: &[OrderedIndexInfo<'_>],
+    expected_counts: &mut [u64],
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
-    for (ix, key_cols, unique) in ordered_ixs {
-        let IndexKind::Ordered { columns, .. } = &ix.kind else {
-            continue;
+    for (pos, (ix, oix)) in ordered_ixs.iter().enumerate() {
+        let tuple = match oix.eval_tuple(table_def, row) {
+            Ok(Some(t)) => t,
+            Ok(None) => continue,
+            Err(e) => {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IndexMismatch,
+                    target: format!("{}.{}", table_def.name, ix.name),
+                    detail: format!("failed to evaluate index expression for row {:?}: {e}", rid),
+                });
+                continue;
+            }
         };
-        let tuple: Vec<Value> = columns
-            .iter()
-            .map(|c| row.slot(table_def, *c).clone())
-            .collect();
+        expected_counts[pos] += 1;
+        let key_cols = oix.cols();
         match Key::encode_index(key_cols, &tuple, rid) {
             Ok(exact_key) => {
                 let exact_range = KeyRange {
@@ -336,7 +343,7 @@ fn verify_row_ordered_indexes(
             }),
         }
 
-        if *unique
+        if oix.unique
             && tuple.iter().all(|v| !matches!(v, Value::Null))
             && let (Ok(lo), Ok(hi)) = (
                 Key::encode_index(key_cols, &tuple, RowId::new(0)),
@@ -490,25 +497,36 @@ fn push_scan_error_finding(
     record_cross_err(report, e, corruption_kind, table_def.name.clone(), context)
 }
 
-/// Reverse count check for ordered indexes (pigeonhole: forward match + exact count proves
-/// zero missing and zero dangling entries).
+/// Reverse count check for ordered indexes (pigeonhole: forward match + exact predicate-matching
+/// count proves zero missing, zero excluded-row leaks, and zero dangling entries).
+#[allow(clippy::too_many_arguments)]
 fn verify_ordered_index_counts(
     ro: &Txn,
     table_def: &TableDef,
     ordered_ixs: &[OrderedIndexInfo<'_>],
+    expected_counts: &[u64],
     table_row_count: u64,
+    skipped_rows: u64,
     ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
-    for (ix, _, _) in ordered_ixs {
+    for (pos, (ix, oix)) in ordered_ixs.iter().enumerate() {
         ctx.check()?;
+        if oix.is_partial() && skipped_rows > 0 {
+            continue;
+        }
         report.indexes_checked += 1;
+        let expected = if oix.is_partial() {
+            expected_counts[pos]
+        } else {
+            table_row_count
+        };
         match ro.index_range_count(ix.id, &KeyRange::all()) {
-            Ok(got) if got != table_row_count => report.findings.push(VerifyFinding {
+            Ok(got) if got != expected => report.findings.push(VerifyFinding {
                 kind: VerifyFindingKind::IndexMismatch,
                 target: format!("{}.{}", table_def.name, ix.name),
                 detail: format!(
-                    "ordered index entry count {got} != table row count {table_row_count}"
+                    "ordered index entry count {got} != expected matching row count {expected}"
                 ),
             }),
             Err(Error::NotCovered(_)) => continue,

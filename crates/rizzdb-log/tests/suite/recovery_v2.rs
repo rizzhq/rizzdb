@@ -115,11 +115,7 @@ impl Log {
             id: pk_id,
             name: format!("t{id}_pkey"),
             table: TableId::new(id),
-            kind: rizzdb_core::IndexKind::Ordered {
-                columns: vec![ColumnId::ZERO],
-                desc: vec![false],
-                unique: true,
-            },
+            kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::ZERO], vec![false], true),
         };
         self.catalog(CatalogChange::CreateTableWithIndexes {
             table,

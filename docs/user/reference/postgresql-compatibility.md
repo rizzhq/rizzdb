@@ -60,7 +60,7 @@ These constructs return parse or `0A000` (`feature_not_supported`) errors:
   `DISTINCT ON (...)`, `FETCH FIRST ... WITH TIES`.
 - **DML & CTEs:** writable CTEs (`WITH ... INSERT/UPDATE/DELETE` inside a CTE body), `MERGE`.
 - **Grouping & types:** `ROLLUP`, `CUBE`, `GROUPING SETS`, domain/range/composite types.
-- **DDL & indexes:** `CREATE TEMP TABLE`, partial indexes (`WHERE ...`), expression indexes,
+- **DDL & indexes:** `CREATE TEMP TABLE`, covering `INCLUDE (...)` index columns,
   `TRUNCATE ... CASCADE`, `ON DELETE/UPDATE SET DEFAULT`, `COMMENT ON`.
 - **Functions:** `json_populate_record` / `json_to_record`, and SQL/JSON `JSON_TABLE` /
   `JSON_QUERY`.

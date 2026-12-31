@@ -1895,11 +1895,7 @@ pub fn seed_corpus_wal() -> Vec<(&'static str, Vec<u8>)> {
         id: IndexId::ZERO,
         name: "items_pkey".to_owned(),
         table: TableId::new(1),
-        kind: rizzdb_core::IndexKind::Ordered {
-            columns: vec![ColumnId::ZERO],
-            desc: vec![false],
-            unique: true,
-        },
+        kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::ZERO], vec![false], true),
     };
     let cat_rec = Record::Catalog(CatalogRecord {
         commit_ts: Timestamp::new(1),

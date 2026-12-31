@@ -83,7 +83,7 @@ For wire protocol compatibility and differences from PostgreSQL, see
   `FROM (VALUES ...)`, and window functions (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE`
   frames, named `WINDOW`, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`,
   `LAST_VALUE`, `NTH_VALUE`).
-- **DML:** `INSERT ... VALUES` / `DEFAULT VALUES` / `SELECT`, `INSERT ... ON CONFLICT DO NOTHING |
+- **DML:** `INSERT ... VALUES` / `DEFAULT VALUES` / `SELECT`, `INSERT ... ON CONFLICT [(keys...) [WHERE ...]] DO NOTHING |
   DO UPDATE`, `UPDATE [ONLY] tbl [AS alias] SET ... [FROM ...]` (including multi-column
   `SET (c1, c2) = [ROW](...)` and `SET (c1, c2) = (SELECT ...)`), `DELETE FROM [ONLY] tbl [AS alias]
   [USING ...]`, leading `WITH [RECURSIVE] ... UPDATE/DELETE`, and `RETURNING` on
@@ -107,7 +107,7 @@ For wire protocol compatibility and differences from PostgreSQL, see
 | Feature | Syntax | Purpose |
 | --- | --- | --- |
 | Per-table storage | `CREATE TABLE ... WITH (storage = 'row' \| 'column')` | Choose row-primary or column-primary storage per table |
-| Ordered index | `CREATE [UNIQUE] INDEX ... USING ORDERED (col ASC\|DESC, ...)` | Range/prefix lookups and `ORDER BY ... LIMIT` Top-N |
+| Ordered index | `CREATE [UNIQUE] INDEX ... [USING ORDERED \| BTREE] (col \| (expr) [ASC\|DESC], ...) [WHERE pred]` | Range/prefix lookups, expression keys, partial indexes, and `ORDER BY ... LIMIT` Top-N |
 | Bitmap / facet index | `CREATE INDEX ... USING BITMAP (col, num BANDS (...))` or `USING BITMAP (json_col)` | Disjunctive faceted filters over scalar columns, numeric bands, or dynamic JSON paths |
 | Full-text search | `CREATE INDEX ... USING FULLTEXT (col1, col2, ...)`, `fts_match('...')`, `MATCH (...) AGAINST ('...')`, `bm25()` | Disk-backed BM25 ranking, exact phrases, typo fallback |
 | Maintenance & backup | `CHECKPOINT`, `COMPACT [TABLE] name`, `VERIFY DATABASE`, `BACKUP TO 'name'` | Explicit flush, compaction, online verification (`--allow-maintenance`), and snapshot backup (requires both `--allow-maintenance` and `--backup-root`) |

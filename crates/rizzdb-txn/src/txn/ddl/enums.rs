@@ -228,7 +228,7 @@ impl<'e> Txn<'e> {
                 let dep_ixs: Vec<rizzdb_core::IndexId> = self
                     .indexes_of(tid)
                     .into_iter()
-                    .filter(|ix| pk_idx != Some(ix.id) && ix.columns().contains(&cid))
+                    .filter(|ix| pk_idx != Some(ix.id) && ix.referenced_columns().contains(&cid))
                     .map(|ix| ix.id)
                     .collect();
                 for ix_id in dep_ixs {

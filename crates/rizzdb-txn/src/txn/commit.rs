@@ -2266,7 +2266,7 @@ fn check_write_encoded_key_lens(
         active_ixs = ixs
             .iter()
             .filter(|ix| {
-                ix.columns().iter().any(|c| changed.contains(c))
+                ix.referenced_columns().iter().any(|c| changed.contains(c))
                     || indexes.has_old_for(t, id, ix.id)
             })
             .cloned()
@@ -2275,7 +2275,11 @@ fn check_write_encoded_key_lens(
     } else {
         ixs
     };
-    if ixs.is_empty() || !ixs.iter().any(OrderedIx::has_variable_key_column) {
+    if ixs.is_empty()
+        || !ixs
+            .iter()
+            .any(|ix| ix.has_variable_key_column() || ix.is_partial() || ix.has_expressions())
+    {
         return Ok(());
     }
     let after = match op {
@@ -2284,21 +2288,31 @@ fn check_write_encoded_key_lens(
     };
     let resolved = if after.has_blobs() {
         let mut ix_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
+        let mut plain_var_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
         for ix in ixs {
-            if ix.has_variable_key_column() {
-                for &c in ix.columns() {
+            if ix.has_variable_key_column() || ix.is_partial() || ix.has_expressions() {
+                for &c in ix.referenced_columns() {
                     if !ix_cols.contains(&c) {
                         ix_cols.push(c);
                     }
                 }
+                if let Some(plain) = ix.plain_full_columns()
+                    && ix.has_variable_key_column()
+                {
+                    for &c in plain {
+                        if !plain_var_cols.contains(&c) {
+                            plain_var_cols.push(c);
+                        }
+                    }
+                }
             }
         }
-        for &c in &ix_cols {
+        for &c in &plain_var_cols {
             if let Some((_, bref)) = after.blob_at(c.index()) {
                 rizzdb_core::check_encoded_key_len(bref.len as usize)?;
             }
         }
-        // blob-budget: bounded above by MAX_ENCODED_KEY_BYTES per indexed column
+        // blob-budget: commit-path index validation runs outside query ReadBudget
         Some(crate::blobs::resolve_row_slots(
             after,
             &ix_cols,
@@ -2309,7 +2323,7 @@ fn check_write_encoded_key_lens(
     };
     let row = resolved.as_deref().unwrap_or(after);
     for ix in ixs {
-        if ix.has_variable_key_column() {
+        if ix.has_variable_key_column() || ix.is_partial() || ix.has_expressions() {
             ix.check_row_key_len(def, row)?;
         }
     }
@@ -2318,7 +2332,7 @@ fn check_write_encoded_key_lens(
 
 /// Builds primary-key and secondary ordered-index deltas for one row mutation, enforcing the
 /// per-index `Patch` skip guard, blob slot resolution, and encoded key-length checks
-/// (`ADR-0029`, `ADR-0090`). Shared across normal, chunked, and DDL commits.
+/// (`ADR-0029`, `ADR-0090`, `ADR-0131`). Shared across normal, chunked, and DDL commits.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn row_ordered_index_deltas(
     t: TableId,
@@ -2347,7 +2361,7 @@ pub(super) fn row_ordered_index_deltas(
         active_ixs = ixs
             .iter()
             .filter(|ix| {
-                ix.columns().iter().any(|c| changed.contains(c))
+                ix.referenced_columns().iter().any(|c| changed.contains(c))
                     || indexes.has_old_for(t, id, ix.id)
             })
             .cloned()
@@ -2367,7 +2381,7 @@ pub(super) fn row_ordered_index_deltas(
         (Some(row), Some(reader)) if row.has_blobs() => {
             let mut ix_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
             for ix in ixs {
-                for &c in ix.columns() {
+                for &c in ix.referenced_columns() {
                     if !ix_cols.contains(&c) {
                         ix_cols.push(c);
                     }
@@ -2387,7 +2401,7 @@ pub(super) fn row_ordered_index_deltas(
             &mut local_tuples
         }
     };
-    let mut row_deltas = indexes.deltas(ixs, def, id, after_ref, tuples_ref);
+    let mut row_deltas = indexes.deltas(ixs, def, id, after_ref, tuples_ref)?;
     if let Some(d) = pk_delta {
         row_deltas.insert(0, d);
     }

@@ -61,7 +61,7 @@ impl<'e> Txn<'e> {
         match self.get_write(t, owner)? {
             None => Ok(true),
             Some(WriteOp::Patch(_, changed, ..)) => {
-                Ok(!ix.columns().iter().any(|c| changed.contains(c)))
+                Ok(!ix.referenced_columns().iter().any(|c| changed.contains(c)))
             }
             Some(_) => Ok(false),
         }
@@ -84,7 +84,7 @@ impl<'e> Txn<'e> {
         let def = self.def_of(t)?;
         let ix_cols: Vec<ColumnId> = ixs
             .iter()
-            .flat_map(|ix| ix.columns().iter().copied())
+            .flat_map(|ix| ix.referenced_columns().iter().copied())
             .collect();
         let current_resolved = match current {
             // blob-budget: write-path index maintenance runs outside query ReadBudget
@@ -122,12 +122,12 @@ impl<'e> Txn<'e> {
                         def,
                         current,
                         id,
-                    ));
+                    )?);
                 } else if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, id)? {
                     let conformed = def.conform(&base_row);
                     let missing_cols: Vec<ColumnId> = missing_old_ixs
                         .iter()
-                        .flat_map(|ix| ix.columns().iter().copied())
+                        .flat_map(|ix| ix.referenced_columns().iter().copied())
                         .collect();
                     // blob-budget: write-path index maintenance runs outside query ReadBudget
                     let base_resolved = crate::blobs::resolve_row_slots(
@@ -140,7 +140,7 @@ impl<'e> Txn<'e> {
                         def,
                         &base_resolved,
                         id,
-                    ));
+                    )?);
                 }
             }
         }
@@ -151,11 +151,19 @@ impl<'e> Txn<'e> {
             ix.check_row_key_len(def, after)?;
         }
         for ix in ixs.iter().filter(|ix| ix.unique) {
-            let (prefix, null) = ix.prefix(def, after);
+            let Some((prefix, null)) = ix.eval_prefix(def, after)? else {
+                continue;
+            };
             if null {
                 continue;
             }
-            let held = current.is_some_and(|c| ix.prefix(def, c).0 == prefix);
+            let held = match current {
+                Some(c) => match ix.eval_prefix(def, c)? {
+                    Some((cur_prefix, cur_null)) => !cur_null && cur_prefix == prefix,
+                    None => false,
+                },
+                None => false,
+            };
             if !held {
                 // Only probe the shared table's ordered index when it is not a virtual staged
                 // IndexId and its completion floor `since` is at or before our snapshot `read_ts`

@@ -255,8 +255,9 @@ impl<'e> Txn<'e> {
     }
 
     /// Streaming fallback probe for a unique ordered index whose tree is not yet ready at
-    /// `read_ts`: projects only `ix.columns()` in bounded chunks with cancellation and early exit,
-    /// avoiding full-table materialization and out-of-row blob reads on unrelated columns.
+    /// `read_ts`: projects only `ix.referenced_columns()` in bounded chunks with cancellation and
+    /// early exit, avoiding full-table materialization and out-of-row blob reads on unrelated
+    /// columns.
     pub(super) fn find_unique_index_holder_by_scan(
         &self,
         t: TableId,
@@ -265,9 +266,9 @@ impl<'e> Txn<'e> {
         prefix: &Key,
     ) -> Result<Option<RowId>> {
         let mut found: Option<RowId> = None;
-        let cols = ix.columns();
-        let mut tuple: Vec<Value> = Vec::with_capacity(cols.len());
-        self.scan_projected_chunks_unguarded(t, cols, |batch| {
+        let ref_cols = ix.referenced_columns();
+        let mut row_buf = vec![Value::Null; def.columns.len()];
+        self.scan_projected_chunks_unguarded(t, ref_cols, |batch| {
             for (r, &rid) in batch.row_ids.iter().enumerate() {
                 if (r & 0x3f) == 0 {
                     self.check_cancel()?;
@@ -275,21 +276,16 @@ impl<'e> Txn<'e> {
                 if self.has_write(t, rid)? {
                     continue;
                 }
-                tuple.clear();
-                let mut has_null = false;
-                for col in &batch.columns {
-                    let v = col.get(r);
-                    if matches!(v, Value::Null) {
-                        has_null = true;
-                        break;
-                    }
-                    tuple.push(v);
+                for (pos, &col_id) in ref_cols.iter().enumerate() {
+                    row_buf[col_id.index()] = batch.columns[pos].get(r);
                 }
-                if has_null {
+                let Some(tuple) = ix.eval_slice(&row_buf)? else {
+                    continue;
+                };
+                if tuple.iter().any(|v| matches!(v, Value::Null)) {
                     continue;
                 }
-                let cand = Key::encode_index_prefix(ix.cols(), &tuple)
-                    .expect("a checked projected tuple encodes");
+                let cand = Key::encode_index_prefix(ix.cols(), &tuple)?;
                 if cand == *prefix {
                     found = Some(rid);
                     return Ok(false);
@@ -311,9 +307,11 @@ impl<'e> Txn<'e> {
                 WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => r,
                 WriteOp::Delete(..) | WriteOp::Cancelled => continue,
             };
-            let resolved = self.resolve_row_slots(row, cols)?;
-            let (cand_prefix, cand_null) = ix.prefix(def, resolved.as_ref());
-            if !cand_null && cand_prefix == *prefix {
+            let resolved = self.resolve_row_slots(row, ref_cols)?;
+            if let Some((cand_prefix, cand_null)) = ix.eval_prefix(def, resolved.as_ref())?
+                && !cand_null
+                && cand_prefix == *prefix
+            {
                 return Ok(Some(rid));
             }
         }

@@ -1012,12 +1012,10 @@ fn check_ordered_indexes(engine: &Engine, tables: &[rizzdb_core::TableId]) -> (u
     for &t in tables {
         let rows = tx.scan(t).expect("scan");
         for def in tx.indexes_of(t) {
-            let rizzdb_core::IndexKind::Ordered {
-                columns, unique, ..
-            } = &def.kind
-            else {
+            let Some(columns) = def.plain_full_ordered_columns() else {
                 continue;
             };
+            let unique = def.is_unique();
             if !tx.index_readable(def.id) {
                 continue;
             }
@@ -1037,7 +1035,7 @@ fn check_ordered_indexes(engine: &Engine, tables: &[rizzdb_core::TableId]) -> (u
                 .unwrap_or_else(|e| panic!("entries of {}: {e:?}", def.name));
             got.sort();
             assert_eq!(got, want, "index {} equals a fresh build", def.name);
-            if *unique {
+            if unique {
                 let tuples: Vec<_> = got
                     .iter()
                     .filter(|(t, _)| !t.iter().any(|v| matches!(v, Value::Null)))

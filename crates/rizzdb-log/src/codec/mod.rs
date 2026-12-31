@@ -7,6 +7,7 @@
 mod catalog;
 mod error;
 mod filter;
+mod index_expr;
 mod primitives;
 mod records;
 #[cfg(test)]
@@ -90,6 +91,10 @@ pub const CATALOG_KIND_VERSION_12: u8 = 12;
 /// `AlterEnum`, `DropEnum`) and `ViewDep::Enum` (tag 3). Written only when a record carries enum
 /// DDL or enum view dependencies, keeping v1–v12 records byte-identical.
 pub const CATALOG_KIND_VERSION_13: u8 = 13;
+/// Version 14 of the catalog record kind (`ADR-0131`): adds ordered index kind tag 6 for partial
+/// and/or expression ordered indexes. Written only when a record creates a partial or expression
+/// ordered index, keeping plain ordered indexes (tags 2/4) and v1–v13 records byte-identical.
+pub const CATALOG_KIND_VERSION_14: u8 = 14;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -126,6 +131,7 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_11
                     | CATALOG_KIND_VERSION_12
                     | CATALOG_KIND_VERSION_13
+                    | CATALOG_KIND_VERSION_14
             ))
         || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
 }

@@ -403,7 +403,9 @@ impl Leaf {
         }
         def.primary_key == [col]
             || storage.indexes_of(*table).iter().any(|ix| match &ix.kind {
-                IndexKind::Ordered { columns, .. } => columns.first() == Some(&col),
+                IndexKind::Ordered { .. } => ix
+                    .plain_full_ordered_columns()
+                    .is_some_and(|cols| cols.first() == Some(&col)),
                 IndexKind::Bitmap { columns } => {
                     matches!(columns.as_slice(), [c] if c.column == col && c.bands.is_none())
                 }

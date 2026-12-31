@@ -8,6 +8,7 @@ mod core_str;
 mod datetime_fmt;
 mod enums;
 mod helpers;
+pub mod index_eval;
 mod json;
 mod math_pg;
 mod num_fmt;

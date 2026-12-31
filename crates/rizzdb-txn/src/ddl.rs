@@ -367,8 +367,30 @@ impl EngineInner {
         desc: Vec<bool>,
         unique: bool,
     ) -> Result<(IndexId, Timestamp)> {
+        let keys = columns
+            .into_iter()
+            .map(rizzdb_core::IndexKey::Column)
+            .collect();
+        self.create_ordered_index_full(name, table, keys, desc, unique, None)
+    }
+
+    /// Creates an ordered secondary index supporting expression keys and/or a partial `WHERE`
+    /// predicate (`ADR-0131`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_ordered_index`].
+    pub fn create_ordered_index_full(
+        &self,
+        name: &str,
+        table: TableId,
+        keys: Vec<rizzdb_core::IndexKey>,
+        desc: Vec<bool>,
+        unique: bool,
+        predicate: Option<rizzdb_core::IndexExpr>,
+    ) -> Result<(IndexId, Timestamp)> {
         let (def, table_def, commit_ts) =
-            self.ordered_index_section(name, table, columns, desc, unique, false)?;
+            self.ordered_index_section(name, table, keys, desc, unique, predicate, false)?;
         self.register_build(&def, &table_def, commit_ts);
         Ok((def.id, commit_ts))
     }
@@ -390,8 +412,12 @@ impl EngineInner {
         desc: Vec<bool>,
         unique: bool,
     ) -> Result<(IndexId, Timestamp)> {
+        let keys = columns
+            .into_iter()
+            .map(rizzdb_core::IndexKey::Column)
+            .collect();
         let (def, _, commit_ts) =
-            self.ordered_index_section(name, table, columns, desc, unique, true)?;
+            self.ordered_index_section(name, table, keys, desc, unique, None, true)?;
         self.index_ready(def.id)?;
         Ok((def.id, commit_ts))
     }
@@ -423,13 +449,15 @@ impl EngineInner {
     /// The drained section of an online ordered `CreateIndex` (`empty`: requires a table that
     /// never allocated a row sequence and attaches the index complete). Returns the index, the
     /// table's definition at `T0`, and `T0`.
+    #[allow(clippy::too_many_arguments)]
     fn ordered_index_section(
         &self,
         name: &str,
         table: TableId,
-        columns: Vec<ColumnId>,
+        keys: Vec<rizzdb_core::IndexKey>,
         desc: Vec<bool>,
         unique: bool,
+        predicate: Option<rizzdb_core::IndexExpr>,
         empty: bool,
     ) -> Result<(IndexDef, TableDef, Timestamp)> {
         let mut section = self.ddl_section()?;
@@ -466,9 +494,10 @@ impl EngineInner {
                     name: name.to_owned(),
                     table,
                     kind: IndexKind::Ordered {
-                        columns,
+                        keys,
                         desc,
                         unique,
+                        predicate,
                     },
                 };
                 def.validate(&table_def)?;

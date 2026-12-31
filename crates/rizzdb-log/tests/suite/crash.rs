@@ -76,11 +76,11 @@ impl Workload {
             id: pk_id,
             name: format!("{}_pkey", items_table_def.name),
             table: ITEMS,
-            kind: rizzdb_core::IndexKind::Ordered {
-                desc: vec![false; items_pk_cols.len()],
-                columns: items_pk_cols,
-                unique: true,
-            },
+            kind: rizzdb_core::IndexKind::ordered_plain(
+                items_pk_cols.clone(),
+                vec![false; items_pk_cols.len()],
+                true,
+            ),
         };
         w.records.push(Record::Catalog(CatalogRecord {
             commit_ts: Timestamp::new(1),
@@ -146,11 +146,7 @@ impl Workload {
             id: pk_id,
             name: "extra_pkey".to_owned(),
             table: EXTRA,
-            kind: rizzdb_core::IndexKind::Ordered {
-                columns: vec![ColumnId::ZERO],
-                desc: vec![false],
-                unique: true,
-            },
+            kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::ZERO], vec![false], true),
         };
         self.records.push(Record::Catalog(CatalogRecord {
             commit_ts: Timestamp::new(ts),

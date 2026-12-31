@@ -23,6 +23,7 @@ mod keyless;
 mod lateral;
 mod ordered_index;
 mod ordered_set_spill;
+mod partial_and_expr_indexes;
 mod pk_pushdown;
 mod pre_agg_join_and_blob_oracle;
 mod scope_limits;

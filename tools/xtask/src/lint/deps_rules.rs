@@ -178,12 +178,24 @@ pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 20] = [
     ),
     (
         "rizzdb-store",
-        &["rizzdb-sync", "rizzdb-core", "rizzdb-log", "rizzdb-lsm"],
+        &[
+            "rizzdb-sync",
+            "rizzdb-core",
+            "rizzdb-funcs",
+            "rizzdb-log",
+            "rizzdb-lsm",
+        ],
         &["rizzdb-seed"],
     ),
     (
         "rizzdb-index",
-        &["rizzdb-sync", "rizzdb-core", "rizzdb-log", "rizzdb-wire"],
+        &[
+            "rizzdb-sync",
+            "rizzdb-core",
+            "rizzdb-funcs",
+            "rizzdb-log",
+            "rizzdb-wire",
+        ],
         &["rizzdb-seed"],
     ),
     (
@@ -264,8 +276,9 @@ pub(super) fn is_workspace_crate(name: &str) -> bool {
 /// their external dependencies.
 pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     const BASE_OUT: [&str; 4] = ["rizzdb-core", "rizzdb-log", "loom", "shuttle"];
-    const INDEX_OUT: [&str; 7] = [
+    const INDEX_OUT: [&str; 8] = [
         "rizzdb-core",
+        "rizzdb-funcs",
         "rizzdb-log",
         "rizzdb-sync",
         "rizzdb-wire",

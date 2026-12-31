@@ -334,15 +334,18 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                 }
             }
             if let Some(oc) = on_conflict {
-                if let Some(target_cols) = &oc.target_columns {
-                    bytes = bytes.saturating_add(
-                        target_cols
-                            .iter()
-                            .map(|c| {
+                if let Some(items) = &oc.target_items {
+                    for item in items {
+                        bytes = bytes.saturating_add(match item {
+                            crate::parser::ConflictTargetItem::Column(c) => {
                                 core::mem::size_of::<String>().saturating_add(estimate_str_bytes(c))
-                            })
-                            .fold(0usize, usize::saturating_add),
-                    );
+                            }
+                            crate::parser::ConflictTargetItem::Expr(e) => estimate_expr_bytes(e),
+                        });
+                    }
+                }
+                if let Some(pred) = &oc.target_predicate {
+                    bytes = bytes.saturating_add(estimate_expr_bytes(pred));
                 }
                 if let ConflictAction::DoUpdate {
                     assignments,
@@ -503,12 +506,23 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
         Statement::Utility(Utility::CreateIndex(CreateIndex {
             name,
             table,
-            columns,
+            keys,
             bands,
+            predicate,
             ..
         })) => estimate_str_bytes(name)
             .saturating_add(estimate_str_bytes(table))
-            .saturating_add(columns.len().saturating_mul(40))
+            .saturating_add(
+                keys.iter()
+                    .map(|k| match k {
+                        crate::utility::ParsedIndexKey::Column(s)
+                        | crate::utility::ParsedIndexKey::Expr(s) => {
+                            40usize.saturating_add(estimate_str_bytes(s))
+                        }
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(predicate.as_deref().map_or(0, estimate_str_bytes))
             .saturating_add(
                 bands
                     .iter()

@@ -65,7 +65,9 @@ struct Versions {
 struct RefIndex {
     /// The table's definition when the index was added (slots and defaults of its columns).
     def: TableDef,
-    columns: Vec<ColumnId>,
+    keys: Vec<rizzdb_core::IndexKey>,
+    predicate: Option<rizzdb_core::IndexExpr>,
+    referenced_columns: Vec<ColumnId>,
     cols: Vec<IndexColumn>,
     entries: BTreeSet<Key>,
     /// Its `T0`: commits above it carry its deltas.
@@ -75,39 +77,58 @@ struct RefIndex {
 }
 
 impl RefIndex {
-    /// The tuple prefix row `row` holds (caller must have resolved any out-of-row blobs on
-    /// `self.columns`, or use [`Self::prefix_of_resolved`]).
-    fn prefix_of(&self, row: &Row) -> Key {
-        let tuple: Vec<Value> = self
-            .columns
-            .iter()
-            .map(|c| row.slot(&self.def, *c).clone())
-            .collect();
-        Key::encode_index_prefix(&self.cols, &tuple).expect("a checked row encodes")
+    /// The tuple prefix row `row` holds, or `Ok(None)` when excluded by a partial predicate
+    /// (caller must have resolved any out-of-row blobs on `self.referenced_columns`, or use
+    /// [`Self::prefix_of_resolved`]).
+    fn prefix_of(&self, row: &Row) -> Result<Option<Key>> {
+        let values = row.values();
+        let tuple = if values.len() == self.def.columns.len() {
+            rizzdb_funcs::index_eval::eval_index_tuple(&self.keys, self.predicate.as_ref(), values)?
+        } else {
+            let conformed: Vec<Value> = (0..self.def.columns.len())
+                .map(|i| row.slot(&self.def, ColumnId::new(i as u16)).clone())
+                .collect();
+            rizzdb_funcs::index_eval::eval_index_tuple(
+                &self.keys,
+                self.predicate.as_ref(),
+                &conformed,
+            )?
+        };
+        let Some(tuple) = tuple else {
+            return Ok(None);
+        };
+        Key::encode_index_prefix(&self.cols, &tuple).map(Some)
     }
 
-    /// Resolves any out-of-row blob slots in `self.columns` via `blobs` and encodes the tuple
-    /// prefix row `row` holds.
+    /// Resolves any out-of-row blob slots in `self.referenced_columns` via `blobs` and encodes
+    /// the tuple prefix row `row` holds, or `Ok(None)` when excluded by a partial predicate.
     fn prefix_of_resolved(
         &self,
         row: &Row,
         blobs: Option<&dyn rizzdb_core::BlobReader>,
-    ) -> Result<Key> {
+    ) -> Result<Option<Key>> {
         if let Some(b) = blobs {
             let mut budget = rizzdb_core::ReadBudget::default();
-            let resolved =
-                crate::blobs::resolve_row_slots_budgeted(row, &self.columns, b, &mut budget)?;
-            Ok(self.prefix_of(resolved.as_ref()))
+            let resolved = crate::blobs::resolve_row_slots_budgeted(
+                row,
+                &self.referenced_columns,
+                b,
+                &mut budget,
+            )?;
+            self.prefix_of(resolved.as_ref())
         } else {
-            Ok(self.prefix_of(row))
+            self.prefix_of(row)
         }
     }
 
-    /// The entry row `row` holds as row `id`.
-    fn entry_of(&self, row: &Row, id: RowId) -> Key {
-        let mut key = self.prefix_of(row).as_bytes().to_vec();
+    /// The entry row `row` holds as row `id`, or `Ok(None)` when excluded by a partial predicate.
+    fn entry_of(&self, row: &Row, id: RowId) -> Result<Option<Key>> {
+        let Some(prefix) = self.prefix_of(row)? else {
+            return Ok(None);
+        };
+        let mut key = prefix.as_bytes().to_vec();
         key.extend_from_slice(&id.sequence.to_be_bytes());
-        Key::from_bytes(&key)
+        Ok(Some(Key::from_bytes(&key)))
     }
 }
 
@@ -244,38 +265,41 @@ impl Versions {
             .filter_map(|(&index, idx)| {
                 if in_section
                     && blobs.is_some()
-                    && (has_index_blob(live, &idx.columns) || has_index_blob(a.row, &idx.columns))
+                    && (has_index_blob(live, &idx.referenced_columns)
+                        || has_index_blob(a.row, &idx.referenced_columns))
                 {
                     skipped.push(index);
                     return None;
                 }
-                let old = live.map(|r| match blobs {
+                let old = live.and_then(|r| match blobs {
                     Some(b) => {
                         let mut budget = rizzdb_core::ReadBudget::default();
                         let resolved = crate::blobs::resolve_row_slots_budgeted(
                             r,
-                            &idx.columns,
+                            &idx.referenced_columns,
                             b,
                             &mut budget,
                         )
                         .expect("blob readable during ref index check");
                         idx.entry_of(resolved.as_ref(), id)
+                            .expect("ref index eval succeeds")
                     }
-                    None => idx.entry_of(r, id),
+                    None => idx.entry_of(r, id).expect("ref index eval succeeds"),
                 });
-                let new = a.row.map(|r| match blobs {
+                let new = a.row.and_then(|r| match blobs {
                     Some(b) => {
                         let mut budget = rizzdb_core::ReadBudget::default();
                         let resolved = crate::blobs::resolve_row_slots_budgeted(
                             r,
-                            &idx.columns,
+                            &idx.referenced_columns,
                             b,
                             &mut budget,
                         )
                         .expect("blob readable during ref index check");
                         idx.entry_of(resolved.as_ref(), id)
+                            .expect("ref index eval succeeds")
                     }
-                    None => idx.entry_of(r, id),
+                    None => idx.entry_of(r, id).expect("ref index eval succeeds"),
                 });
                 (old != new).then_some(IndexDelta { index, old, new })
             })
@@ -405,7 +429,7 @@ impl Versions {
                 .expect("an entry suffix");
             let id = RowId::new(u64::from_be_bytes(suffix));
             if let Some(row) = self.rows.get(&id).and_then(|chain| visible_in(chain, ts))
-                && idx.prefix_of_resolved(row, blobs)? == *prefix
+                && idx.prefix_of_resolved(row, blobs)?.as_ref() == Some(prefix)
             {
                 return Ok((Some((id, row)), walked));
             }
@@ -494,7 +518,14 @@ impl RefAuthority {
                 pk_id,
                 RefIndex {
                     def: def.clone(),
-                    columns: def.primary_key.clone(),
+                    keys: def
+                        .primary_key
+                        .iter()
+                        .copied()
+                        .map(rizzdb_core::IndexKey::Column)
+                        .collect(),
+                    predicate: None,
+                    referenced_columns: def.primary_key.clone(),
                     cols,
                     entries: BTreeSet::new(),
                     created: created_at,
@@ -629,8 +660,8 @@ impl RefAuthority {
                 let mut row_deltas = Vec::new();
                 for (&index, idx) in &v.indexes {
                     if idx.created < commit_ts {
-                        let old = old_row.map(|r| idx.entry_of(r, m.row_id));
-                        let new = new_row.map(|r| idx.entry_of(r, m.row_id));
+                        let old = old_row.and_then(|r| idx.entry_of(r, m.row_id).ok().flatten());
+                        let new = new_row.and_then(|r| idx.entry_of(r, m.row_id).ok().flatten());
                         if old != new {
                             row_deltas.push(IndexDelta { index, old, new });
                         }
@@ -790,7 +821,9 @@ impl TableReader for RefAuthority {
                 .expect("an entry suffix");
             let id = RowId::new(u64::from_be_bytes(suffix));
             let holds = match v.rows.get(&id).and_then(|chain| visible_in(chain, ts)) {
-                Some(row) => idx.prefix_of_resolved(row, blobs)?.as_bytes() == entry.index_prefix(),
+                Some(row) => idx
+                    .prefix_of_resolved(row, blobs)?
+                    .is_some_and(|p| p.as_bytes() == entry.index_prefix()),
                 None => false,
             };
             if holds {
@@ -940,8 +973,7 @@ impl ChunkSource for RefAuthority {
                 && let Some(row) = &version.row
                 && idx
                     .prefix_of_resolved(row, self.blob_reader.0.as_deref())?
-                    .as_bytes()
-                    == entry.index_prefix()
+                    .is_some_and(|p| p.as_bytes() == entry.index_prefix())
             {
                 let row_bytes = chunked::row_projected_bytes(row, slots);
                 if !chunk.rows.is_empty() && held_bytes.saturating_add(row_bytes) > byte_cap {
@@ -996,14 +1028,19 @@ impl ApplySink for RefAuthority {
     }
 
     fn index_added(&self, def: &IndexDef, table: &TableDef, ts: Timestamp) -> Result<()> {
-        let rizzdb_core::IndexKind::Ordered { columns, .. } = &def.kind else {
+        let rizzdb_core::IndexKind::Ordered {
+            keys, predicate, ..
+        } = &def.kind
+        else {
             return Err(Error::Unsupported {
                 message: format!("index {:?} is not an ordered index", def.name),
             });
         };
         let mut idx = RefIndex {
             def: table.clone(),
-            columns: columns.clone(),
+            keys: keys.clone(),
+            predicate: predicate.clone(),
+            referenced_columns: def.referenced_columns(),
             cols: def.ordered_index_columns(table),
             entries: BTreeSet::new(),
             created: ts,
@@ -1013,10 +1050,11 @@ impl ApplySink for RefAuthority {
         let in_section = rizzdb_sync::locks::in_commit_section();
         let has_blob_col = self.blob_reader.0.is_some()
             && v.rows.values().any(|chain| {
-                chain
-                    .iter()
-                    .filter_map(|ver| ver.row.as_ref())
-                    .any(|row| idx.columns.iter().any(|c| row.blob_at(c.index()).is_some()))
+                chain.iter().filter_map(|ver| ver.row.as_ref()).any(|row| {
+                    idx.referenced_columns
+                        .iter()
+                        .any(|c| row.blob_at(c.index()).is_some())
+                })
             });
         // Never perform `.blb` I/O inside the commit section (`ADR-0003`): defer backfill to
         // `backfill_index` (called by the build runner outside the commit section).
@@ -1024,16 +1062,19 @@ impl ApplySink for RefAuthority {
             let mut budget = rizzdb_core::ReadBudget::default();
             for (id, chain) in &v.rows {
                 for row in chain.iter().filter_map(|version| version.row.as_ref()) {
-                    if let Some(b) = self.blob_reader.0.as_deref() {
+                    let entry = if let Some(b) = self.blob_reader.0.as_deref() {
                         let resolved = crate::blobs::resolve_row_slots_budgeted(
                             row,
-                            &idx.columns,
+                            &idx.referenced_columns,
                             b,
                             &mut budget,
                         )?;
-                        idx.entries.insert(idx.entry_of(resolved.as_ref(), *id));
+                        idx.entry_of(resolved.as_ref(), *id)?
                     } else {
-                        idx.entries.insert(idx.entry_of(row, *id));
+                        idx.entry_of(row, *id)?
+                    };
+                    if let Some(k) = entry {
+                        idx.entries.insert(k);
                     }
                 }
             }
@@ -1059,11 +1100,11 @@ impl ApplySink for RefAuthority {
             .read(&self.versions, LockClass::Authority)
             .indexes
             .get(&index)
-            .is_some_and(|idx| idx.backfilled)
+            .is_some_and(|i| i.backfilled)
     }
 
     fn backfill_index(&self, index: IndexId) -> Result<()> {
-        let (def, columns, cols, rows) = {
+        let (def, keys, predicate, referenced_columns, cols, rows) = {
             let v = self.locks.read(&self.versions, LockClass::Authority);
             let Some(idx) = v.indexes.get(&index) else {
                 return Ok(());
@@ -1079,37 +1120,44 @@ impl ApplySink for RefAuthority {
             }
             (
                 idx.def.clone(),
-                idx.columns.clone(),
+                idx.keys.clone(),
+                idx.predicate.clone(),
+                idx.referenced_columns.clone(),
                 idx.cols.clone(),
                 snapshot,
             )
         };
         let scratch = RefIndex {
             def,
-            columns,
+            keys,
+            predicate,
+            referenced_columns,
             cols,
             entries: BTreeSet::new(),
             created: Timestamp::ZERO,
             backfilled: false,
         };
-        let mut keys = Vec::with_capacity(rows.len());
+        let mut out_keys = Vec::with_capacity(rows.len());
         let mut budget = rizzdb_core::ReadBudget::default();
         for (id, row) in &rows {
-            if let Some(b) = self.blob_reader.0.as_deref() {
+            let entry = if let Some(b) = self.blob_reader.0.as_deref() {
                 let resolved = crate::blobs::resolve_row_slots_budgeted(
                     row,
-                    &scratch.columns,
+                    &scratch.referenced_columns,
                     b,
                     &mut budget,
                 )?;
-                keys.push(scratch.entry_of(resolved.as_ref(), *id));
+                scratch.entry_of(resolved.as_ref(), *id)?
             } else {
-                keys.push(scratch.entry_of(row, *id));
+                scratch.entry_of(row, *id)?
+            };
+            if let Some(k) = entry {
+                out_keys.push(k);
             }
         }
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
         if let Some(idx) = v.indexes.get_mut(&index) {
-            idx.entries.extend(keys);
+            idx.entries.extend(out_keys);
             idx.backfilled = true;
         }
         Ok(())

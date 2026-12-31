@@ -1563,11 +1563,7 @@ fn valid_state(rows: u64) -> DurableState {
         id: pk,
         name: "t_pkey".to_owned(),
         table: tid(0),
-        kind: rizzdb_core::IndexKind::Ordered {
-            columns: vec![ColumnId::ZERO],
-            desc: vec![false],
-            unique: true,
-        },
+        kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::ZERO], vec![false], true),
     };
     let mut records = vec![Record::Catalog(CatalogRecord {
         commit_ts: ts(1),

@@ -5,6 +5,7 @@
 use crate::alloc_prelude::*;
 
 mod check_sql;
+pub mod index_expr;
 mod objects;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,11 @@ use crate::key::Key;
 use crate::value::Value;
 
 pub use crate::types::DataType;
+pub use index_expr::{
+    IMMUTABLE_INDEX_FUNCS, IndexArithOp, IndexExpr, IndexKey, MAX_INDEX_EXPR_DEPTH,
+    MAX_INDEX_EXPR_NODES, is_immutable_index_arith, is_immutable_index_cast,
+    is_immutable_index_cmp, is_immutable_index_func,
+};
 pub use objects::{
     BitmapColumn, ENUM_SORT_STEP, EnumDef, EnumLabel, EnumPlacement, IdentityKind, IndexDef,
     IndexKind, MAX_BITMAP_COLUMNS, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS, MAX_INDEX_COLUMNS, Row,

@@ -613,26 +613,31 @@ pub(super) fn exec_stmt_in_txn(
             name,
             if_not_exists,
             table,
-            columns,
+            keys,
             desc,
             bands,
+            predicate,
             unique,
             bitmap,
             fulltext,
         }) => with_stmt_savepoint(txn, |txn| {
             let table_id = resolve_table(txn, table)?;
             let def = txn.table_def(table_id)?;
-            let mut col_ids = Vec::with_capacity(columns.len());
-            for col_name in columns {
-                let id = live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
-                    name: col_name.clone(),
-                })?;
-                col_ids.push(id);
-            }
-            let kind = if *fulltext {
-                rizzdb_core::IndexKind::Fulltext { columns: col_ids }
-            } else if *bitmap {
-                if col_ids.len() == 1 && bands[0].is_none() {
+            let kind = if *fulltext || *bitmap {
+                let mut col_ids = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let col_name = key.as_column().ok_or_else(|| Error::Unsupported {
+                        message: "expression keys are only supported on ORDERED indexes".to_owned(),
+                    })?;
+                    let id =
+                        live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
+                            name: col_name.to_owned(),
+                        })?;
+                    col_ids.push(id);
+                }
+                if *fulltext {
+                    rizzdb_core::IndexKind::Fulltext { columns: col_ids }
+                } else if col_ids.len() == 1 && bands[0].is_none() {
                     if def.columns[col_ids[0].index()].data_type == rizzdb_core::DataType::Json {
                         rizzdb_core::IndexKind::JsonBitmap { column: col_ids[0] }
                     } else {
@@ -665,10 +670,24 @@ pub(super) fn exec_stmt_in_txn(
                     rizzdb_core::IndexKind::Bitmap { columns: cols }
                 }
             } else {
+                let cat = crate::reader::ReaderCatalog(&*txn);
+                let mut bound_keys = Vec::with_capacity(keys.len());
+                for key in keys {
+                    bound_keys.push(rizzdb_sql::index_bind::bind_parsed_index_key(
+                        &cat, &def, key,
+                    )?);
+                }
+                let bound_pred = match predicate {
+                    Some(sql) => Some(rizzdb_sql::index_bind::bind_index_predicate_sql(
+                        &cat, &def, sql,
+                    )?),
+                    None => None,
+                };
                 rizzdb_core::IndexKind::Ordered {
-                    columns: col_ids,
+                    keys: bound_keys,
                     desc: desc.clone(),
                     unique: *unique,
+                    predicate: bound_pred,
                 }
             };
             let _ = txn.create_index_def(name, table_id, kind, *if_not_exists)?;
@@ -1042,9 +1061,10 @@ pub(super) fn exec_stmt_on_engine(
             name,
             if_not_exists,
             table,
-            columns,
+            keys,
             desc,
             bands,
+            predicate,
             unique,
             bitmap,
             fulltext,
@@ -1053,26 +1073,50 @@ pub(super) fn exec_stmt_on_engine(
             let entered = statement.enter_in_txn(&ro);
             let table_id = resolve_table(&ro, table)?;
             let def = ro.table_def(table_id)?;
+            let (bound_ordered, plain_col_ids) = if *fulltext || *bitmap {
+                let mut col_ids = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let col_name = key.as_column().ok_or_else(|| Error::Unsupported {
+                        message: "expression keys are only supported on ORDERED indexes".to_owned(),
+                    })?;
+                    let id =
+                        live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
+                            name: col_name.to_owned(),
+                        })?;
+                    col_ids.push(id);
+                }
+                (None, col_ids)
+            } else {
+                let cat = crate::reader::ReaderCatalog(&ro);
+                let mut bound_keys = Vec::with_capacity(keys.len());
+                for key in keys {
+                    bound_keys.push(rizzdb_sql::index_bind::bind_parsed_index_key(
+                        &cat, &def, key,
+                    )?);
+                }
+                let bound_pred = match predicate {
+                    Some(sql) => Some(rizzdb_sql::index_bind::bind_index_predicate_sql(
+                        &cat, &def, sql,
+                    )?),
+                    None => None,
+                };
+                (Some((bound_keys, bound_pred)), Vec::new())
+            };
             drop(entered);
             drop(ro);
-            let mut col_ids = Vec::with_capacity(columns.len());
-            for col_name in columns {
-                let id = live_col_ci(&def, col_name).ok_or_else(|| Error::UnknownColumnName {
-                    name: col_name.clone(),
-                })?;
-                col_ids.push(id);
-            }
             let res = if *fulltext {
-                engine.create_fulltext_index(name, table_id, col_ids)
+                engine.create_fulltext_index(name, table_id, plain_col_ids)
             } else if *bitmap {
-                if col_ids.len() == 1 && bands[0].is_none() {
-                    if def.columns[col_ids[0].index()].data_type == rizzdb_core::DataType::Json {
-                        engine.create_json_bitmap_index(name, table_id, col_ids[0])
+                if plain_col_ids.len() == 1 && bands[0].is_none() {
+                    if def.columns[plain_col_ids[0].index()].data_type
+                        == rizzdb_core::DataType::Json
+                    {
+                        engine.create_json_bitmap_index(name, table_id, plain_col_ids[0])
                     } else {
-                        engine.create_index(name, table_id, col_ids[0])
+                        engine.create_index(name, table_id, plain_col_ids[0])
                     }
                 } else {
-                    let cols = col_ids
+                    let cols = plain_col_ids
                         .into_iter()
                         .zip(bands)
                         .map(|(column, bounds)| {
@@ -1093,12 +1137,14 @@ pub(super) fn exec_stmt_on_engine(
                     engine.create_bitmap_index(name, table_id, &cols)
                 }
             } else {
-                let created = engine.create_ordered_index_with_desc(
+                let (bound_keys, bound_pred) = bound_ordered.expect("ordered index bound");
+                let created = engine.create_ordered_index_full(
                     name,
                     table_id,
-                    col_ids,
+                    bound_keys,
                     desc.clone(),
                     *unique,
+                    bound_pred,
                 );
                 match created {
                     Ok((idx_id, ts)) => {

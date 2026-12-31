@@ -604,11 +604,12 @@ impl EngineInner {
                     .ok_or(Error::UnknownTable { table: job.table })?
                     .reader
                     .clone();
-                // Only the index's columns are read, and the read goes on where the step
+                // Only the index's referenced columns are read, and the read goes on where the step
                 // before left it.
+                let ref_cols = job.ix.referenced_columns();
                 let mut scan = match scan {
                     Some(scan) => scan,
-                    None => reader.scan_columns_owned(pin.ts(), &job.def, job.ix.columns())?,
+                    None => reader.scan_columns_owned(pin.ts(), &job.def, ref_cols)?,
                 };
                 let chunk = scan.next_chunk(self.work_batch())?;
                 let done = !chunk.more;
@@ -617,7 +618,10 @@ impl EngineInner {
                     .into_batch()
                     .expect("a read of columns gives a batch");
                 let ix_cols = job.ix.cols();
-                let all_int64 = ix_cols.len() == batch.columns.len()
+                let is_plain_full = !job.ix.is_partial() && !job.ix.has_expressions();
+                let all_int64 = is_plain_full
+                    && job.ix.plain_full_columns() == Some(ref_cols)
+                    && ix_cols.len() == batch.columns.len()
                     && ix_cols.iter().zip(&batch.columns).all(|(ic, col)| {
                         ic.data_type == rizzdb_core::DataType::Int64
                             && matches!(col.data(), rizzdb_core::ColumnVec::Int64(_))
@@ -639,12 +643,49 @@ impl EngineInner {
                         &mut buffer.entries,
                     )?;
                     encoded.saturating_add(batch.row_ids.len().saturating_mul(ENTRY_OVERHEAD))
-                } else {
-                    let mut tuple = Vec::with_capacity(batch.columns.len());
+                } else if is_plain_full {
+                    let plain_cols = job.ix.plain_full_columns().expect("plain full");
+                    let pos_map: Vec<usize> = plain_cols
+                        .iter()
+                        .map(|c| {
+                            ref_cols
+                                .iter()
+                                .position(|r| r == c)
+                                .expect("referenced_columns contains every key column")
+                        })
+                        .collect();
+                    let mut tuple = Vec::with_capacity(plain_cols.len());
                     let mut acc_bytes = 0usize;
                     for (j, id) in batch.row_ids.iter().enumerate() {
                         tuple.clear();
-                        tuple.extend(batch.columns.iter().map(|c| c.get(j)));
+                        tuple.extend(pos_map.iter().map(|&p| batch.columns[p].get(j)));
+                        let off =
+                            u32::try_from(buffer.bytes.len()).map_err(|_| Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::Syntax,
+                                message: "backfill key arena exceeds 4 GiB".to_owned(),
+                            })?;
+                        rizzdb_core::Key::encode_index_into(
+                            ix_cols,
+                            &tuple,
+                            *id,
+                            &mut buffer.bytes,
+                        )?;
+                        let len = buffer.bytes.len() - off as usize;
+                        rizzdb_core::check_encoded_key_len(len)?;
+                        acc_bytes = acc_bytes.saturating_add(len + ENTRY_OVERHEAD);
+                        buffer.entries.push((off, len as u32, id.sequence));
+                    }
+                    acc_bytes
+                } else {
+                    let mut row_buf = vec![rizzdb_core::Value::Null; job.def.columns.len()];
+                    let mut acc_bytes = 0usize;
+                    for (j, id) in batch.row_ids.iter().enumerate() {
+                        for (pos, &col_id) in ref_cols.iter().enumerate() {
+                            row_buf[col_id.index()] = batch.columns[pos].get(j);
+                        }
+                        let Some(tuple) = job.ix.eval_slice(&row_buf)? else {
+                            continue;
+                        };
                         let off =
                             u32::try_from(buffer.bytes.len()).map_err(|_| Error::InvalidQuery {
                                 kind: rizzdb_core::QueryErrorKind::Syntax,

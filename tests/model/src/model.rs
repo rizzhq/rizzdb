@@ -517,11 +517,7 @@ impl Model {
             id,
             name: format!("ordered_{id}"),
             table,
-            kind: IndexKind::Ordered {
-                desc: vec![false; columns.len()],
-                columns: columns.clone(),
-                unique,
-            },
+            kind: IndexKind::ordered_plain(columns.clone(), vec![false; columns.len()], unique),
         }
         .validate(&def)?;
         self.next_index_id += 1;

@@ -1241,11 +1241,7 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
         .create_index_def(
             "base_val_idx",
             tid,
-            rizzdb_core::IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![false],
-                unique: true,
-            },
+            rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
             false,
         )
         .unwrap()

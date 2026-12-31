@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 rizzdb-sync.workspace = true
 rizzdb-core.workspace = true
+rizzdb-funcs.workspace = true
 rizzdb-log.workspace = true
 rizzdb-wire.workspace = true
 roaring.workspace = true

@@ -290,6 +290,26 @@ pub struct CreateTable {
     pub auto_sequences: Vec<AutoSequenceCol>,
 }
 
+/// One key element of a parsed `CREATE INDEX` statement (`ADR-0131`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedIndexKey {
+    /// Plain column identifier (including normalized `(col)`).
+    Column(String),
+    /// Raw SQL expression text (function call or parenthesized expression).
+    Expr(String),
+}
+
+impl ParsedIndexKey {
+    /// Returns the column name if this key is a plain column reference.
+    #[must_use]
+    pub fn as_column(&self) -> Option<&str> {
+        match self {
+            Self::Column(name) => Some(name.as_str()),
+            Self::Expr(_) => None,
+        }
+    }
+}
+
 /// `CREATE INDEX`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateIndex {
@@ -299,18 +319,31 @@ pub struct CreateIndex {
     pub if_not_exists: bool,
     /// The indexed table.
     pub table: String,
-    /// The indexed column names, in order.
-    pub columns: Vec<String>,
-    /// Per column: whether it is descending.
+    /// The indexed key elements (plain columns or SQL expressions), in order.
+    pub keys: Vec<ParsedIndexKey>,
+    /// Per key: whether it is descending.
     pub desc: Vec<bool>,
     /// Per column: the band bounds of a banded bitmap column.
     pub bands: Vec<Option<Vec<Value>>>,
+    /// Optional partial-index `WHERE` predicate SQL text (`ADR-0131`).
+    pub predicate: Option<String>,
     /// `UNIQUE`.
     pub unique: bool,
     /// `USING BITMAP`.
     pub bitmap: bool,
     /// `USING FULLTEXT`.
     pub fulltext: bool,
+}
+
+impl CreateIndex {
+    /// Returns all key names if every key is a plain column reference.
+    #[must_use]
+    pub fn plain_columns(&self) -> Option<Vec<String>> {
+        self.keys
+            .iter()
+            .map(|k| k.as_column().map(ToOwned::to_owned))
+            .collect()
+    }
 }
 
 /// `CREATE TABLE [IF NOT EXISTS] name [(cols)] [WITH (...)] AS <select> [WITH [NO] DATA]`.

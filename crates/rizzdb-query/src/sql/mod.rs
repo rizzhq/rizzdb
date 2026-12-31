@@ -5,6 +5,7 @@
 #[cfg(feature = "testing")]
 mod agreement;
 mod alter;
+mod alter_index;
 mod analyze;
 mod constraints;
 mod ddl;

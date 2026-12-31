@@ -236,11 +236,7 @@ pub(crate) mod strategies {
                 .prop_map(|(cols, unique)| {
                     let (columns, desc): (Vec<_>, Vec<_>) =
                         cols.into_iter().map(|(c, d)| (ColumnId::new(c), d)).unzip();
-                    IndexKind::Ordered {
-                        columns,
-                        desc,
-                        unique,
-                    }
+                    IndexKind::ordered_plain(columns, desc, unique)
                 }),
         ]
     }
@@ -1076,20 +1072,20 @@ mod unit_tests {
         expected.extend_from_slice(&[1, 1, 5, 0, 0]);
         assert_eq!(encode_record(&bitmap), expected);
         assert_eq!(decode_record(&expected), Ok(bitmap));
-        let ordered = rec(CatalogChange::CreateIndex(index(IndexKind::Ordered {
-            columns: vec![ColumnId::new(2), ColumnId::new(0x0103)],
-            desc: vec![false, false],
-            unique: true,
-        })));
+        let ordered = rec(CatalogChange::CreateIndex(index(IndexKind::ordered_plain(
+            vec![ColumnId::new(2), ColumnId::new(0x0103)],
+            vec![false, false],
+            true,
+        ))));
         let mut expected = def_head();
         expected.extend_from_slice(&[2, 1, 2, 2, 0, 3, 1]);
         assert_eq!(encode_record(&ordered), expected);
         assert_eq!(decode_record(&expected), Ok(ordered));
-        let ordered_desc = rec(CatalogChange::CreateIndex(index(IndexKind::Ordered {
-            columns: vec![ColumnId::new(2), ColumnId::new(0x0103)],
-            desc: vec![true, false],
-            unique: false,
-        })));
+        let ordered_desc = rec(CatalogChange::CreateIndex(index(IndexKind::ordered_plain(
+            vec![ColumnId::new(2), ColumnId::new(0x0103)],
+            vec![true, false],
+            false,
+        ))));
         let mut expected = def_head();
         expected.extend_from_slice(&[4, 0, 1, 0, 2, 2, 0, 3, 1]);
         assert_eq!(encode_record(&ordered_desc), expected);
@@ -1109,12 +1105,12 @@ mod unit_tests {
         assert_eq!(encode_record(&json_bm), expected);
         assert_eq!(decode_record(&expected), Ok(json_bm));
         let mut bad_kind = def_head();
-        bad_kind.extend_from_slice(&[6, 0]);
+        bad_kind.extend_from_slice(&[7, 0]);
         assert!(
             decode_record(&bad_kind)
                 .unwrap_err()
                 .to_string()
-                .contains("invalid index kind 6")
+                .contains("invalid index kind 7")
         );
         for (tag, change) in [
             (
@@ -1477,21 +1473,13 @@ mod unit_tests {
                 id: IndexId::new(0),
                 name: "users_email_key".to_owned(),
                 table: TableId::new(2),
-                kind: IndexKind::Ordered {
-                    columns: vec![ColumnId::new(1)],
-                    desc: vec![false],
-                    unique: true,
-                },
+                kind: IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
             },
             IndexDef {
                 id: IndexId::new(1),
                 name: "users_handle_key".to_owned(),
                 table: TableId::new(2),
-                kind: IndexKind::Ordered {
-                    columns: vec![ColumnId::new(2)],
-                    desc: vec![false],
-                    unique: true,
-                },
+                kind: IndexKind::ordered_plain(vec![ColumnId::new(2)], vec![false], true),
             },
         ];
         let rec = Record::Catalog(CatalogRecord {
@@ -1572,11 +1560,7 @@ mod unit_tests {
             id: IndexId::new(1),
             name: "items_code_key".to_owned(),
             table: TableId::new(1),
-            kind: IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![false],
-                unique: true,
-            },
+            kind: IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
         };
         let rec = Record::Catalog(CatalogRecord {
             commit_ts: Timestamp::new(5),
@@ -1792,11 +1776,7 @@ mod unit_tests {
                         id: IndexId::new(1),
                         name: "idx_bounded_i".to_owned(),
                         table: TableId::new(5),
-                        kind: IndexKind::Ordered {
-                            columns: vec![ColumnId::new(1)],
-                            desc: vec![false],
-                            unique: true,
-                        },
+                        kind: IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], true),
                     }],
                 },
                 CatalogChange::AlterTable {
@@ -2424,6 +2404,82 @@ mod unit_tests {
             m3.lifecycle.enum_dropped.get(&eid),
             Some(&Timestamp::new(3))
         );
+    }
+
+    #[test]
+    fn catalog_v14_partial_and_expression_index_roundtrip_and_downgrade_rejection() {
+        use rizzdb_core::ast::CmpOp;
+        use rizzdb_core::{CastTarget, IndexArithOp, IndexExpr, IndexKey};
+
+        let pred = IndexExpr::And(
+            Box::new(IndexExpr::Not(Box::new(IndexExpr::IsNull(Box::new(
+                IndexExpr::Column(ColumnId::new(1)),
+            ))))),
+            Box::new(IndexExpr::Cmp {
+                op: CmpOp::Gt,
+                lhs: Box::new(IndexExpr::Column(ColumnId::new(2))),
+                rhs: Box::new(IndexExpr::Literal(Value::Int64(0))),
+            }),
+        );
+        let expr_key = IndexKey::Expr {
+            expr: IndexExpr::Func {
+                name: "LOWER".to_owned(),
+                args: vec![IndexExpr::Cast {
+                    expr: Box::new(IndexExpr::Column(ColumnId::new(1))),
+                    target: CastTarget::scalar(DataType::Text),
+                }],
+                result_type: Some(DataType::Text),
+            },
+            data_type: DataType::Text,
+        };
+        let arith_key = IndexKey::Expr {
+            expr: IndexExpr::BinOp {
+                op: IndexArithOp::Add,
+                lhs: Box::new(IndexExpr::Column(ColumnId::new(2))),
+                rhs: Box::new(IndexExpr::Literal(Value::Int64(1))),
+                result_type: Some(DataType::Int64),
+            },
+            data_type: DataType::Int64,
+        };
+        let partial_expr_def = IndexDef {
+            id: IndexId::new(42),
+            name: "idx_partial_expr".to_owned(),
+            table: TableId::new(7),
+            kind: IndexKind::Ordered {
+                keys: vec![IndexKey::Column(ColumnId::ZERO), expr_key, arith_key],
+                desc: vec![false, true, false],
+                unique: true,
+                predicate: Some(pred),
+            },
+        };
+        let rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(500),
+            catalog_version: CatalogVersion::new(20),
+            change: CatalogChange::CreateIndex(partial_expr_def),
+        });
+        let bytes = encode_record(&rec);
+        assert_eq!(bytes[2], CATALOG_KIND_VERSION_14);
+        assert_eq!(decode_record(&bytes).unwrap(), rec);
+
+        // Downgrading the catalog version header to v13 must reject tag 6 cleanly.
+        let mut downgraded = bytes.clone();
+        downgraded[2] = CATALOG_KIND_VERSION_13;
+        assert!(decode_record(&downgraded).is_err());
+
+        // Plain ordered index stays on v1 (tags 2/4), not v14.
+        let plain = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(501),
+            catalog_version: CatalogVersion::new(21),
+            change: CatalogChange::CreateIndex(IndexDef {
+                id: IndexId::new(43),
+                name: "idx_plain".to_owned(),
+                table: TableId::new(7),
+                kind: IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![true], false),
+            }),
+        });
+        let plain_bytes = encode_record(&plain);
+        assert_eq!(plain_bytes[2], KIND_VERSION);
+        assert_eq!(decode_record(&plain_bytes).unwrap(), plain);
     }
 
     proptest! {

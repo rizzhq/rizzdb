@@ -4,7 +4,7 @@ title: "A foundation crate below the engine, and indexes in their own crate"
 status: accepted
 created: 2026-11-26
 note: "(Phase 29c; implemented by its items 1–7: `rizzdb-base` and `rizzdb-index`)"
-issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n, IS-8z82, IS-c47c, IS-ga3a, IS-vnvk]
+issues: [IS-qxqz, IS-0cx5, IS-0rvc, IS-mgeg, IS-sybs, IS-b4a6, IS-0brb, IS-d0dh, IS-kwcs, IS-bxvb, IS-5twg, IS-gax7, IS-6h4b, IS-529n, IS-8z82, IS-c47c, IS-ga3a, IS-vnvk, IS-tp5z]
 ---
 
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
@@ -371,3 +371,12 @@ callers remain unchanged, while isolating the growing built-in library for paral
 future pure expression-index evaluation below `rizzdb-exec`. Updated `WORKSPACE_DAG`, lint crate
 scopes, `docs/internals/architecture.md`, and mapped `rizzdb-funcs` to `exec-core` in
 `tools/xtask/src/health/mod.rs`.
+
+### 2026-12-30, IS-tp5z
+
+Allowed `rizzdb-index -> rizzdb-funcs` (in `WORKSPACE_DAG` and `INDEX_OUT` in
+`tools/xtask/src/lint/deps_rules.rs`) and `rizzdb-store -> rizzdb-funcs` (in `WORKSPACE_DAG`,
+used by `rizzdb-store`'s `RefIndex` reference oracle) so partial and expression ordered indexes
+evaluate deterministic `IndexExpr` predicates and key expressions via `rizzdb-funcs::index_eval`
+directly in Layer 0 without coupling storage or index maintenance to `rizzdb-sql` or `rizzdb-exec`
+(`ADR-0131`). Updated `docs/internals/architecture.md` crate layering accordingly.

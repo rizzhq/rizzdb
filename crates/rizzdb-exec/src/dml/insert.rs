@@ -6,8 +6,8 @@ use rizzdb_core::{ColumnId, Error, Result, Row, RowId, Value};
 use crate::expr::Env;
 
 use super::{
-    Arbiter, Assign, Capture, Conflict, Insert, InsertSource, Returning, WriteResult, Writer,
-    check_row, default_value, dml_row_bytes,
+    Assign, Capture, Conflict, Insert, InsertSource, Returning, WriteResult, Writer, check_row,
+    default_value, dml_row_bytes,
 };
 
 impl Insert {
@@ -443,21 +443,17 @@ impl Insert {
             }
             writer.row_id_by_pk(self.table, &key)
         };
-        match &c.arbiter {
-            Arbiter::PrimaryKey => pk(),
-            Arbiter::UniqueIndex(ix) => writer.row_id_by_unique_index(self.table, *ix, row),
-            Arbiter::Any(ixs) => {
-                if let Some(rid) = pk()? {
-                    return Ok(Some(rid));
-                }
-                for ix in ixs {
-                    if let Some(rid) = writer.row_id_by_unique_index(self.table, *ix, row)? {
-                        return Ok(Some(rid));
-                    }
-                }
-                Ok(None)
+        if c.arbiter.include_pk
+            && let Some(rid) = pk()?
+        {
+            return Ok(Some(rid));
+        }
+        for ix in &c.arbiter.indexes {
+            if let Some(rid) = writer.row_id_by_unique_index(self.table, *ix, row)? {
+                return Ok(Some(rid));
             }
         }
+        Ok(None)
     }
 
     /// A new row: the default of every live column outside `specified`, `NULL` elsewhere.

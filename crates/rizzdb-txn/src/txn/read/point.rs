@@ -229,10 +229,13 @@ impl<'e> Txn<'e> {
                 .iter()
                 .find(|ix| ix.id == index_id && ix.unique)
                 .ok_or(Error::UnknownIndex { index: index_id })?;
-            let (prefix, has_null) = ix.prefix(def, row);
-            if has_null {
+            let Some(tuple) = ix.eval_tuple(def, row)? else {
+                return Ok(None);
+            };
+            if tuple.iter().any(|v| matches!(v, Value::Null)) {
                 return Ok(None);
             }
+            let prefix = Key::encode_index_prefix(ix.cols(), &tuple)?;
             if def.primary_key_index == Some(ix.id) {
                 if let Some((_, own)) = self.get_own_key(t, &prefix)? {
                     return Ok(Some(own));
@@ -330,23 +333,23 @@ impl<'e> Txn<'e> {
                 .iter()
                 .find(|ix| ix.id == index_id && ix.unique)
                 .ok_or(Error::UnknownIndex { index: index_id })?;
-            // Validate indexed columns before calling `ix.prefix` (which expects a checked row):
-            // NULL in any indexed column returns `Ok(false)` without panicking, and mismatched
-            // value types return `TypeMismatch`.
-            for &cid in ix.columns() {
+            // Validate referenced columns before evaluating `ix.eval_tuple`: mismatched non-NULL
+            // value types return `TypeMismatch`, and any NULL tuple component returns `Ok(None)`
+            // without tripping `NullViolation` on a `NOT NULL` key slot.
+            for &cid in ix.referenced_columns() {
                 let col = &def.columns[cid.index()];
                 let val = row.slot(def, cid);
-                if matches!(val, Value::Null) {
-                    return Ok(None);
-                }
-                if !col.data_type.admits(val) {
+                if !matches!(val, Value::Null) && !col.data_type.admits(val) {
                     return Err(Error::TypeMismatch { column: cid });
                 }
             }
-            let (prefix, has_null) = ix.prefix(def, row);
-            if has_null {
+            let Some(tuple) = ix.eval_tuple(def, row)? else {
+                return Ok(None);
+            };
+            if tuple.iter().any(|v| matches!(v, Value::Null)) {
                 return Ok(None);
             }
+            let prefix = Key::encode_index_prefix(ix.cols(), &tuple)?;
             if def.primary_key_index == Some(ix.id) {
                 if self.get_own_key(t, &prefix)?.is_some() {
                     return Ok(Some(prefix));

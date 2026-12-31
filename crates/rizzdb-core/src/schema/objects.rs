@@ -25,15 +25,19 @@ pub enum IndexKind {
         /// The positions, in index order.
         columns: Vec<BitmapColumn>,
     },
-    /// An ordered index (ADR-0029): 1 to 16 distinct live columns of an ordered-index type
-    /// ([`DataType::is_ordered_index_type`]), nullable allowed, in index order.
+    /// An ordered index (`ADR-0029`, `ADR-0131`): 1 to 16 key elements (plain live columns or
+    /// compiled `IMMUTABLE` expressions of an ordered-index type), nullable allowed, in index
+    /// order, with an optional `IMMUTABLE` partial-index predicate.
     Ordered {
-        /// The indexed columns, in index order.
-        columns: Vec<ColumnId>,
-        /// Per-column descending flags (`desc.len() == columns.len()`, `true` = `DESC`).
+        /// The indexed key elements (plain columns or compiled expressions), in index order.
+        keys: Vec<super::IndexKey>,
+        /// Per-key descending flags (`desc.len() == keys.len()`, `true` = `DESC`).
         desc: Vec<bool>,
-        /// Whether the index enforces uniqueness of its non-NULL tuples.
+        /// Whether the index enforces uniqueness of its non-NULL tuples (among rows matching
+        /// `predicate`).
         unique: bool,
+        /// Optional partial-index `WHERE` predicate (`None` = full-table index).
+        predicate: Option<super::IndexExpr>,
     },
     /// An inverted roaring-bitmap full-text index over 1 to 16 distinct live `Text` or `Json`
     /// columns (`columns[0]` receives 2× title boost in BM25; `columns[1..]` form the body;
@@ -474,6 +478,19 @@ impl SequenceDef {
     }
 }
 
+impl IndexKind {
+    /// Constructs a plain (full-table, column-only) ordered index kind (`ADR-0029`, `ADR-0131`).
+    #[must_use]
+    pub fn ordered_plain(columns: Vec<ColumnId>, desc: Vec<bool>, unique: bool) -> Self {
+        Self::Ordered {
+            keys: columns.into_iter().map(super::IndexKey::Column).collect(),
+            desc,
+            unique,
+            predicate: None,
+        }
+    }
+}
+
 impl IndexDef {
     /// A bitmap index on `column`.
     pub fn bitmap(id: IndexId, name: &str, table: TableId, column: ColumnId) -> Self {
@@ -497,12 +514,44 @@ impl IndexDef {
         }
     }
 
-    /// The indexed columns, in index order (a bitmap index's positions' columns).
+    /// The plain indexed columns, in index order. For an ordered index with expression keys, only
+    /// plain [`super::IndexKey::Column`] entries are returned; callers needing every column read
+    /// by keys, expressions, and partial predicates must use [`Self::referenced_columns`].
     pub fn columns(&self) -> Vec<ColumnId> {
         match &self.kind {
             IndexKind::Bitmap { columns } => columns.iter().map(|p| p.column).collect(),
-            IndexKind::Ordered { columns, .. } | IndexKind::Fulltext { columns } => columns.clone(),
+            IndexKind::Ordered { keys, .. } => {
+                keys.iter().filter_map(super::IndexKey::as_column).collect()
+            }
+            IndexKind::Fulltext { columns } => columns.clone(),
             IndexKind::JsonBitmap { column } => vec![*column],
+        }
+    }
+
+    /// Unique sorted list of every [`ColumnId`] read by this index — including plain keys,
+    /// expression key subtrees, and any partial-index predicate (`ADR-0131`).
+    #[must_use]
+    pub fn referenced_columns(&self) -> Vec<ColumnId> {
+        match &self.kind {
+            IndexKind::Ordered {
+                keys, predicate, ..
+            } => {
+                let mut set = alloc::collections::BTreeSet::new();
+                for key in keys {
+                    key.collect_columns(&mut set);
+                }
+                if let Some(pred) = predicate {
+                    pred.collect_columns(&mut set);
+                }
+                set.into_iter().collect()
+            }
+            _ => {
+                let mut set = alloc::collections::BTreeSet::new();
+                for c in self.columns() {
+                    set.insert(c);
+                }
+                set.into_iter().collect()
+            }
         }
     }
 
@@ -513,17 +562,77 @@ impl IndexDef {
         table.primary_key_index == Some(self.id)
     }
 
-    /// An ordered index's columns, borrowed (empty for other index kinds).
-    pub fn ordered_columns(&self) -> &[ColumnId] {
+    /// An ordered index's key elements, borrowed (empty for other index kinds; `ADR-0131`).
+    #[must_use]
+    pub fn ordered_keys(&self) -> &[super::IndexKey] {
         match &self.kind {
-            IndexKind::Ordered { columns, .. } => columns,
+            IndexKind::Ordered { keys, .. } => keys,
             IndexKind::Bitmap { .. }
             | IndexKind::Fulltext { .. }
             | IndexKind::JsonBitmap { .. } => &[],
         }
     }
 
-    /// An ordered index's per-column `DESC` flags, borrowed (empty for other index kinds).
+    /// An ordered index's partial predicate, if any (`ADR-0131`).
+    #[must_use]
+    pub fn predicate(&self) -> Option<&super::IndexExpr> {
+        match &self.kind {
+            IndexKind::Ordered { predicate, .. } => predicate.as_ref(),
+            IndexKind::Bitmap { .. }
+            | IndexKind::Fulltext { .. }
+            | IndexKind::JsonBitmap { .. } => None,
+        }
+    }
+
+    /// Whether this is a partial ordered index (`WHERE` predicate present; `ADR-0131`).
+    #[must_use]
+    pub fn is_partial(&self) -> bool {
+        self.predicate().is_some()
+    }
+
+    /// Whether this ordered index has at least one expression key (`ADR-0131`).
+    #[must_use]
+    pub fn has_expressions(&self) -> bool {
+        self.ordered_keys().iter().any(super::IndexKey::is_expr)
+    }
+
+    /// Plain key columns of an ordered index if **all** keys are plain columns (regardless of
+    /// whether a partial predicate is present). Returns `None` for non-ordered or expression
+    /// indexes.
+    #[must_use]
+    pub fn plain_ordered_columns(&self) -> Option<Vec<ColumnId>> {
+        let IndexKind::Ordered { keys, .. } = &self.kind else {
+            return None;
+        };
+        keys.iter().map(super::IndexKey::as_column).collect()
+    }
+
+    /// Plain key columns of an ordered index if it is **both** non-partial and has no expression
+    /// keys (`ADR-0131`).
+    #[must_use]
+    pub fn plain_full_ordered_columns(&self) -> Option<Vec<ColumnId>> {
+        if self.is_partial() {
+            return None;
+        }
+        self.plain_ordered_columns()
+    }
+
+    /// Whether this index is a non-partial, column-only `UNIQUE` ordered index eligible to back
+    /// `pg_constraint` `UNIQUE` entries and `FOREIGN KEY` references (`ADR-0131`).
+    #[must_use]
+    pub fn is_constraint_eligible_unique(&self) -> bool {
+        matches!(
+            &self.kind,
+            IndexKind::Ordered {
+                unique: true,
+                predicate: None,
+                keys,
+                ..
+            } if keys.iter().all(|k| !k.is_expr())
+        )
+    }
+
+    /// An ordered index's per-key `DESC` flags, borrowed (empty for other index kinds).
     pub fn ordered_desc(&self) -> &[bool] {
         match &self.kind {
             IndexKind::Ordered { desc, .. } => desc,
@@ -533,15 +642,25 @@ impl IndexDef {
         }
     }
 
-    /// An ordered index's [`crate::IndexColumn`] descriptors for `table` (including per-column
-    /// `DESC` ordering); empty for other index kinds.
+    /// An ordered index's [`crate::IndexColumn`] descriptors for `table` (including per-key
+    /// `DESC` ordering and nullable markers for expression keys); empty for other index kinds.
     pub fn ordered_index_columns(&self, table: &TableDef) -> Vec<crate::IndexColumn> {
         match &self.kind {
-            IndexKind::Ordered { columns, desc, .. } => columns
+            IndexKind::Ordered { keys, desc, .. } => keys
                 .iter()
                 .enumerate()
-                .map(|(i, c)| {
-                    crate::IndexColumn::of_ordered(table, *c, desc.get(i).copied().unwrap_or(false))
+                .map(|(i, k)| {
+                    let is_desc = desc.get(i).copied().unwrap_or(false);
+                    match k {
+                        super::IndexKey::Column(c) => {
+                            crate::IndexColumn::of_ordered(table, *c, is_desc)
+                        }
+                        super::IndexKey::Expr { data_type, .. } => crate::IndexColumn {
+                            data_type: *data_type,
+                            nullable: true,
+                            desc: is_desc,
+                        },
+                    }
                 })
                 .collect(),
             IndexKind::Bitmap { .. }
@@ -616,9 +735,9 @@ impl IndexDef {
     ///
     /// A bitmap index needs 1 to 16 distinct live `NOT NULL` columns, each of an index type,
     /// or of a bandable type with bands it admits when banded. An ordered index needs 1 to 16
-    /// distinct live columns of an ordered-index type, not equal to the primary key; a unique
-    /// one may not include every primary-key column (it would be unique by construction: the key
-    /// tree enforces it).
+    /// keys of an ordered-index type (plain columns must not repeat; expressions and predicates
+    /// must reference live columns). Full-table plain-column indexes may not duplicate the primary
+    /// key or cover every primary-key column when unique.
     pub fn validate(&self, table: &TableDef) -> Result<()> {
         let invalid = |message: &str| {
             Err(Error::InvalidSchema {
@@ -674,47 +793,71 @@ impl IndexDef {
                 }
             }
             IndexKind::Ordered {
-                columns,
+                keys,
                 desc,
                 unique,
+                predicate,
             } => {
-                if columns.is_empty() || columns.len() > MAX_INDEX_COLUMNS {
+                if keys.is_empty() || keys.len() > MAX_INDEX_COLUMNS {
                     return invalid("an ordered index has 1 to 16 columns");
                 }
-                if desc.len() != columns.len() {
+                if desc.len() != keys.len() {
                     return invalid("an ordered index desc length must match its columns");
                 }
-                let mut seen = alloc::collections::BTreeSet::new();
-                for c in columns {
-                    if !seen.insert(*c) {
-                        return invalid("an ordered index column is repeated");
-                    }
-                    if !live(*c)?.data_type.is_ordered_index_type() {
-                        return invalid("an ordered index column must be of a key type or Float64");
+                let mut seen_plain = alloc::collections::BTreeSet::new();
+                for key in keys {
+                    match key {
+                        super::IndexKey::Column(c) => {
+                            if !seen_plain.insert(*c) {
+                                return invalid("an ordered index column is repeated");
+                            }
+                            if !live(*c)?.data_type.is_ordered_index_type() {
+                                return invalid(
+                                    "an ordered index column must be of a key type or Float64",
+                                );
+                            }
+                        }
+                        super::IndexKey::Expr { expr, data_type } => {
+                            expr.validate(table)?;
+                            if !data_type.is_ordered_index_type() {
+                                return invalid(
+                                    "an ordered index expression must return a key type or Float64",
+                                );
+                            }
+                        }
                     }
                 }
+                if let Some(pred) = predicate {
+                    pred.validate(table)?;
+                }
+                let plain_full = self.plain_full_ordered_columns();
                 if self.is_primary_key_of(table) {
-                    if !*unique || *columns != table.primary_key || desc.iter().any(|&d| d) {
+                    let Some(plain_cols) = plain_full else {
+                        return invalid(
+                            "primary key index cannot be partial or contain expression keys",
+                        );
+                    };
+                    if !*unique || plain_cols != table.primary_key || desc.iter().any(|&d| d) {
                         return invalid(
                             "primary key index must be an ascending unique index on the table's primary key columns",
                         );
                     }
-                    for &c in columns {
+                    for c in plain_cols {
                         let col = live(c)?;
                         if col.nullable || !col.data_type.is_key_type() {
                             return invalid("primary key index columns must be NOT NULL key types");
                         }
                     }
-                } else {
+                } else if let Some(plain_cols) = plain_full {
                     if table.has_primary_key()
-                        && *columns == table.primary_key
+                        && plain_cols == table.primary_key
                         && desc.iter().all(|&d| !d)
                     {
                         return invalid("an ordered index on exactly the primary key");
                     }
                     if table.has_primary_key()
                         && *unique
-                        && table.primary_key.iter().all(|k| columns.contains(k))
+                        && table.primary_key.iter().all(|k| plain_cols.contains(k))
                     {
                         return invalid(
                             "a unique index including every primary-key column is unique by construction",

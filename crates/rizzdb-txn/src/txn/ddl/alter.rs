@@ -155,7 +155,7 @@ impl<'e> Txn<'e> {
                             let ix_cols: Vec<ColumnId> = missing_old_ixs
                                 .iter()
                                 .chain(&missing_unique_ixs)
-                                .flat_map(|ix| ix.columns().iter().copied())
+                                .flat_map(|ix| ix.referenced_columns().iter().copied())
                                 .collect();
                             // blob-budget: DDL index rebuild runs outside query ReadBudget
                             let resolved = crate::blobs::resolve_row_slots(
@@ -171,12 +171,13 @@ impl<'e> Txn<'e> {
                                     &def,
                                     &resolved,
                                     rid,
-                                ))
+                                )?)
                             };
                             let mut tuples = Vec::new();
                             for ix in &missing_unique_ixs {
-                                let (prefix, null) = ix.prefix(&def, &resolved);
-                                if !null {
+                                if let Some((prefix, null)) = ix.eval_prefix(&def, &resolved)?
+                                    && !null
+                                {
                                     tuples.push((ix.id, prefix));
                                 }
                             }
@@ -451,7 +452,7 @@ impl<'e> Txn<'e> {
                             let ix_cols: Vec<ColumnId> = missing_old_ixs
                                 .iter()
                                 .chain(&missing_unique_ixs)
-                                .flat_map(|ix| ix.columns().iter().copied())
+                                .flat_map(|ix| ix.referenced_columns().iter().copied())
                                 .collect();
                             // blob-budget: DDL index rebuild runs outside query ReadBudget
                             let resolved = crate::blobs::resolve_row_slots(
@@ -467,12 +468,14 @@ impl<'e> Txn<'e> {
                                     &table_def,
                                     &resolved,
                                     *rid,
-                                ))
+                                )?)
                             };
                             let mut tuples = Vec::new();
                             for ix in &missing_unique_ixs {
-                                let (prefix, null) = ix.prefix(&table_def, &resolved);
-                                if !null {
+                                if let Some((prefix, null)) =
+                                    ix.eval_prefix(&table_def, &resolved)?
+                                    && !null
+                                {
                                     tuples.push((ix.id, prefix));
                                 }
                             }
@@ -535,7 +538,7 @@ impl<'e> Txn<'e> {
                     let indexed = store.catalog.indexes.iter().any(|e| {
                         e.version <= ver
                             && e.def.table == table
-                            && e.def.columns().contains(column)
+                            && e.def.referenced_columns().contains(column)
                             && !store.catalog.index_dropped(ver, e.def.id)
                     });
                     if indexed {
@@ -836,6 +839,34 @@ impl<'e> Txn<'e> {
         slot_map: &rizzdb_core::FxMap<ColumnId, ColumnId>,
         pk_index_name: Option<String>,
     ) -> Result<TableId> {
+        let empty = rizzdb_core::FxMap::new();
+        self.rewrite_table_with_recompiled_indexes(
+            table,
+            new_columns,
+            new_primary_key,
+            new_constraints,
+            new_rows,
+            slot_map,
+            pk_index_name,
+            &empty,
+        )
+    }
+
+    /// Rewrites `table` like [`Self::rewrite_table`], substituting any re-compiled
+    /// `IndexKind`s in `recompiled_indexes` (used by `ALTER COLUMN TYPE` when an expression or
+    /// partial index references the altered column; `ADR-0131`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rewrite_table_with_recompiled_indexes(
+        &mut self,
+        table: TableId,
+        new_columns: Vec<ColumnDef>,
+        new_primary_key: Vec<ColumnId>,
+        new_constraints: TableConstraints,
+        new_rows: Vec<Row>,
+        slot_map: &rizzdb_core::FxMap<ColumnId, ColumnId>,
+        pk_index_name: Option<String>,
+        recompiled_indexes: &rizzdb_core::FxMap<IndexId, IndexKind>,
+    ) -> Result<TableId> {
         self.writable()?;
         self.enter()?;
         self.prepare_for_staged_ddl()?;
@@ -848,6 +879,7 @@ impl<'e> Txn<'e> {
             new_rows,
             slot_map,
             pk_index_name,
+            recompiled_indexes,
         ) {
             Ok(new_tid) => {
                 self.release_savepoint(sp);
@@ -870,6 +902,7 @@ impl<'e> Txn<'e> {
         new_rows: Vec<Row>,
         slot_map: &rizzdb_core::FxMap<ColumnId, ColumnId>,
         pk_index_name: Option<String>,
+        recompiled_indexes: &rizzdb_core::FxMap<IndexId, IndexKind>,
     ) -> Result<TableId> {
         let (
             old_def,
@@ -1010,14 +1043,21 @@ impl<'e> Txn<'e> {
                     id: pk_idx_id,
                     name: pk_name,
                     table: new_table_id,
-                    kind: IndexKind::Ordered {
-                        columns: new_primary_key.clone(),
-                        desc: vec![false; new_primary_key.len()],
-                        unique: true,
-                    },
+                    kind: IndexKind::ordered_plain(
+                        new_primary_key.clone(),
+                        vec![false; new_primary_key.len()],
+                        true,
+                    ),
                 };
                 pk_idx.validate(&new_def)?;
                 new_indexes.push(pk_idx);
+            }
+
+            let mut col_remap: Vec<Option<ColumnId>> = vec![None; old_def.columns.len()];
+            for (&old_c, &new_c) in slot_map {
+                if let Some(slot) = col_remap.get_mut(old_c.index()) {
+                    *slot = Some(new_c);
+                }
             }
 
             // Rebuild all non-PK live secondary indexes mapped to the new column slots.
@@ -1035,31 +1075,46 @@ impl<'e> Txn<'e> {
                         message: "too many indexes".to_owned(),
                     })?);
                 next_idx += 1;
-                let kind = match &old_idx.kind {
-                    IndexKind::Bitmap { columns } => IndexKind::Bitmap {
-                        columns: columns
-                            .iter()
-                            .map(|bc| rizzdb_core::BitmapColumn {
-                                column: remap(bc.column),
-                                bands: bc.bands.clone(),
-                            })
-                            .collect(),
-                    },
-                    IndexKind::Ordered {
-                        columns,
-                        desc,
-                        unique,
-                    } => IndexKind::Ordered {
-                        columns: columns.iter().map(|&c| remap(c)).collect(),
-                        desc: desc.clone(),
-                        unique: *unique,
-                    },
-                    IndexKind::Fulltext { columns } => IndexKind::Fulltext {
-                        columns: columns.iter().map(|&c| remap(c)).collect(),
-                    },
-                    IndexKind::JsonBitmap { column } => IndexKind::JsonBitmap {
-                        column: remap(*column),
-                    },
+                let kind = if let Some(recompiled) = recompiled_indexes.get(&old_idx.id) {
+                    recompiled.clone()
+                } else {
+                    match &old_idx.kind {
+                        IndexKind::Bitmap { columns } => IndexKind::Bitmap {
+                            columns: columns
+                                .iter()
+                                .map(|bc| rizzdb_core::BitmapColumn {
+                                    column: remap(bc.column),
+                                    bands: bc.bands.clone(),
+                                })
+                                .collect(),
+                        },
+                        IndexKind::Ordered {
+                            keys,
+                            desc,
+                            unique,
+                            predicate,
+                        } => IndexKind::Ordered {
+                            keys: keys
+                                .iter()
+                                .map(|k| {
+                                    k.remap_columns(&col_remap)
+                                        .expect("ordered index key column is live")
+                                })
+                                .collect(),
+                            desc: desc.clone(),
+                            unique: *unique,
+                            predicate: predicate.as_ref().map(|p| {
+                                p.remap_columns(&col_remap)
+                                    .expect("ordered index predicate column is live")
+                            }),
+                        },
+                        IndexKind::Fulltext { columns } => IndexKind::Fulltext {
+                            columns: columns.iter().map(|&c| remap(c)).collect(),
+                        },
+                        IndexKind::JsonBitmap { column } => IndexKind::JsonBitmap {
+                            column: remap(*column),
+                        },
+                    }
                 };
                 let new_idx = IndexDef {
                     id: new_idx_id,

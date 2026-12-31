@@ -1474,6 +1474,10 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
     ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
         self.0.enum_def(id)
     }
+
+    fn time_zone(&self) -> rizzdb_core::TimeZone {
+        self.0.statement().get().time_zone().clone()
+    }
 }
 
 /// The error of a [`Reader`] default for a read the reader does not offer.

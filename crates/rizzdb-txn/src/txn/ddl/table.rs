@@ -162,11 +162,11 @@ impl<'e> Txn<'e> {
                     id: pk_id,
                     name: pk_name.clone(),
                     table: id,
-                    kind: IndexKind::Ordered {
-                        columns: def.primary_key.clone(),
-                        desc: vec![false; def.primary_key.len()],
-                        unique: true,
-                    },
+                    kind: IndexKind::ordered_plain(
+                        def.primary_key.clone(),
+                        vec![false; def.primary_key.len()],
+                        true,
+                    ),
                 };
                 pk_def.validate(&def)?;
                 seen_names.insert(pk_name);
@@ -185,11 +185,7 @@ impl<'e> Txn<'e> {
                     id: idx_id,
                     name: idx_name,
                     table: id,
-                    kind: IndexKind::Ordered {
-                        columns: cols,
-                        desc,
-                        unique: true,
-                    },
+                    kind: IndexKind::ordered_plain(cols, desc, true),
                 };
                 idx_def.validate(&def)?;
                 if !seen_names.insert(idx_def.name.clone()) || name_taken(&idx_def.name) {
@@ -208,7 +204,13 @@ impl<'e> Txn<'e> {
                     let matches_pk = def.has_primary_key() && pk_sorted == target_sorted;
                     let matches_unique = !matches_pk
                         && index_defs.iter().any(|ix| {
-                            let mut cols = ix.columns().to_vec();
+                            let Some(mut cols) = ix
+                                .is_constraint_eligible_unique()
+                                .then(|| ix.plain_full_ordered_columns())
+                                .flatten()
+                            else {
+                                return false;
+                            };
                             cols.sort();
                             cols == target_sorted
                         });
@@ -238,13 +240,15 @@ impl<'e> Txn<'e> {
                                 .staged_ddl
                                 .as_ref()
                                 .is_some_and(|s| s.is_staged_unique_index(ix.id));
-                            if !ix.is_unique()
+                            if !ix.is_constraint_eligible_unique()
                                 || (store.catalog.index_ready(ver, ix.id).is_none()
                                     && !is_staged_unique)
                             {
                                 return false;
                             }
-                            let mut cols = ix.columns().to_vec();
+                            let Some(mut cols) = ix.plain_full_ordered_columns() else {
+                                return false;
+                            };
                             cols.sort();
                             cols == target_sorted
                         });
@@ -434,7 +438,11 @@ impl<'e> Txn<'e> {
         let mut retained_unique_bytes: usize = 0;
         if idx_def.is_ordered() {
             let ix = OrderedIx::new(&idx_def, &table_def);
-            if idx_def.is_unique() || ix.has_variable_key_column() {
+            if idx_def.is_unique()
+                || ix.has_variable_key_column()
+                || ix.is_partial()
+                || ix.has_expressions()
+            {
                 self.check_cancel()?;
                 let unique_budget = usize::try_from(
                     self.engine
@@ -453,28 +461,19 @@ impl<'e> Txn<'e> {
                 let mut seen: FxSet<Key> = FxSet::new();
 
                 if !is_created_in_txn {
-                    let mut unique_cols: Vec<ColumnId> = Vec::with_capacity(ix.columns().len());
-                    let mut pos_to_col: Vec<usize> = Vec::with_capacity(ix.columns().len());
-                    for &c in ix.columns() {
-                        if let Some(pos) = unique_cols.iter().position(|&u| u == c) {
-                            pos_to_col.push(pos);
-                        } else {
-                            pos_to_col.push(unique_cols.len());
-                            unique_cols.push(c);
-                        }
-                    }
+                    let ref_cols = ix.referenced_columns();
                     let reader = self.reader_of(table);
                     let mut cursor = reader.scan(
                         self.snapshot.read_ts,
                         crate::table::ScanRequest::columns(
                             crate::RowIdRange::all(),
                             &table_def,
-                            &unique_cols,
+                            ref_cols,
                             &[],
                         ),
                     )?;
                     let batch_size = self.engine.work_batch().max(1_024);
-                    let mut tuple: Vec<Value> = Vec::with_capacity(ix.columns().len());
+                    let mut row_buf = vec![Value::Null; table_def.columns.len()];
                     loop {
                         self.check_cancel()?;
                         let chunk = cursor.next_chunk(batch_size)?;
@@ -494,10 +493,12 @@ impl<'e> Txn<'e> {
                             {
                                 continue;
                             }
-                            tuple.clear();
-                            for &col_idx in &pos_to_col {
-                                tuple.push(batch.columns[col_idx].get(j));
+                            for (pos, &col_id) in ref_cols.iter().enumerate() {
+                                row_buf[col_id.index()] = batch.columns[pos].get(j);
                             }
+                            let Some(tuple) = ix.eval_slice(&row_buf)? else {
+                                continue;
+                            };
                             if ix.has_variable_key_column() {
                                 Key::check_index_entry_len(ix.cols(), &tuple)?;
                             }
@@ -506,8 +507,7 @@ impl<'e> Txn<'e> {
                             {
                                 continue;
                             }
-                            let prefix = Key::encode_index_prefix(ix.cols(), &tuple)
-                                .expect("a checked row encodes");
+                            let prefix = Key::encode_index_prefix(ix.cols(), &tuple)?;
                             let entry_bytes = prefix.as_bytes().len().saturating_mul(2) + 128;
                             unique_used = unique_used.saturating_add(entry_bytes);
                             if unique_used > unique_budget {
@@ -555,14 +555,16 @@ impl<'e> Txn<'e> {
                     // blob-budget: DDL index backfill runs outside query ReadBudget
                     let resolved = crate::blobs::resolve_row_slots(
                         row,
-                        ix.columns(),
+                        ix.referenced_columns(),
                         self.engine.blob_reader.as_ref(),
                     )?;
                     ix.check_row_key_len(&table_def, &resolved)?;
                     if !idx_def.is_unique() {
                         continue;
                     }
-                    let (prefix, null) = ix.prefix(&table_def, &resolved);
+                    let Some((prefix, null)) = ix.eval_prefix(&table_def, &resolved)? else {
+                        continue;
+                    };
                     if null {
                         continue;
                     }
@@ -597,10 +599,11 @@ impl<'e> Txn<'e> {
         // ordered indexes on `table` (existing + new) because `record_with_undo` below replaces the
         // full per-row tuple list for every unique index on `table`.
         let own_rows_for_index: Vec<(RowId, Row)> = if idx_def.is_ordered() && idx_def.is_unique() {
-            let mut resolve_cols: Vec<ColumnId> =
-                OrderedIx::new(&idx_def, &table_def).columns().to_vec();
+            let mut resolve_cols: Vec<ColumnId> = OrderedIx::new(&idx_def, &table_def)
+                .referenced_columns()
+                .to_vec();
             for existing in self.ordered_of(table)?.iter().filter(|ix| ix.unique) {
-                for &col in existing.columns() {
+                for &col in existing.referenced_columns() {
                     if !resolve_cols.contains(&col) {
                         resolve_cols.push(col);
                     }
@@ -633,7 +636,7 @@ impl<'e> Txn<'e> {
         let committed_old_for_index: Vec<(RowId, Vec<rizzdb_index::ordered::OldEntry>)> =
             if idx_def.is_ordered() && !is_created_in_txn {
                 let ix = OrderedIx::new(&idx_def, &table_def);
-                let ix_cols: Vec<ColumnId> = ix.columns().to_vec();
+                let ix_cols: Vec<ColumnId> = ix.referenced_columns().to_vec();
                 let authority = self.catalog_view().table(table).clone();
                 let mut entries = Vec::new();
                 for ((_, rid), op) in self
@@ -661,7 +664,7 @@ impl<'e> Txn<'e> {
                             &table_def,
                             &resolved,
                             *rid,
-                        );
+                        )?;
                         if !old.is_empty() {
                             entries.push((*rid, old));
                         }
@@ -752,8 +755,9 @@ impl<'e> Txn<'e> {
             for (rid, row) in own_rows_for_index {
                 let mut w = rizzdb_index::ordered::IndexWrite::default();
                 for ix in ixs.iter().filter(|ix| ix.unique) {
-                    let (prefix, null) = ix.prefix(&table_def, &row);
-                    if !null {
+                    if let Some((prefix, null)) = ix.eval_prefix(&table_def, &row)?
+                        && !null
+                    {
                         w.tuples.push((ix.id, prefix));
                         if let Some(flag) = self.state.indexes.probe_flag(table, rid, ix.id) {
                             w.probes.push((ix.id, flag));

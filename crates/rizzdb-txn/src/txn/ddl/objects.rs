@@ -886,6 +886,12 @@ impl<'e> Txn<'e> {
                 };
                 new_def.validate()?;
 
+                let mut col_remap: Vec<Option<ColumnId>> = vec![None; old_def.columns.len()];
+                for (&old_c, &new_c) in slot_map {
+                    if let Some(slot) = col_remap.get_mut(old_c.index()) {
+                        *slot = Some(new_c);
+                    }
+                }
                 let mut new_idx_defs: Vec<IndexDef> = Vec::with_capacity(ordered_old_idxs.len());
                 for old_idx in ordered_old_idxs {
                     let offset = new_idx_defs.len();
@@ -907,13 +913,24 @@ impl<'e> Txn<'e> {
                                 .collect(),
                         },
                         IndexKind::Ordered {
-                            columns,
+                            keys,
                             desc,
                             unique,
+                            predicate,
                         } => IndexKind::Ordered {
-                            columns: columns.iter().map(|&c| remap(c)).collect(),
+                            keys: keys
+                                .iter()
+                                .map(|k| {
+                                    k.remap_columns(&col_remap)
+                                        .expect("ordered index key column is live")
+                                })
+                                .collect(),
                             desc: desc.clone(),
                             unique: *unique,
+                            predicate: predicate.as_ref().map(|p| {
+                                p.remap_columns(&col_remap)
+                                    .expect("ordered index predicate column is live")
+                            }),
                         },
                         IndexKind::Fulltext { columns } => IndexKind::Fulltext {
                             columns: columns.iter().map(|&c| remap(c)).collect(),

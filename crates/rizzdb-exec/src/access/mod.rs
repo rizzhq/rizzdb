@@ -43,8 +43,13 @@ pub(crate) struct Facts {
     /// Conjuncts comparing a column with a constant or parameter: `(slot, op, value)`, the
     /// operator as seen from the column.
     pub(super) cmps: Vec<(usize, CmpOp, TypedExpr)>,
+    /// Conjuncts comparing a non-column expression with a constant or parameter:
+    /// `(expr, op, value)`, the operator as seen from `expr` (`ADR-0131`).
+    pub(super) expr_cmps: Vec<(TypedExpr, CmpOp, TypedExpr)>,
     /// Conjuncts `column IN (...)`, or an `OR` of equalities of one column: `(slot, members)`.
     pub(super) ins: Vec<(usize, Vec<Member>)>,
+    /// Conjuncts `expr IN (...)` for non-column expressions (`ADR-0131`).
+    pub(super) expr_ins: Vec<(TypedExpr, Vec<Member>)>,
     /// Conjuncts testing a scalar at a JSON path of a column.
     pub(super) json: Vec<JsonFact>,
     /// Conjuncts eligible for native `JSONB` path-level selectivity estimation (`ADR-0129`).
@@ -53,10 +58,16 @@ pub(crate) struct Facts {
     pub(super) ors: Vec<TypedExpr>,
     /// Conjuncts `column [NOT] LIKE 'pattern'`: `(slot, pattern, negated)`.
     pub(super) likes: Vec<(usize, String, bool)>,
+    /// Every top-level filter conjunct, retained for partial-index predicate implication
+    /// (`ADR-0131`).
+    pub(super) raw_conjuncts: Vec<TypedExpr>,
     /// How many conjuncts the filter has.
     pub(crate) conjuncts: usize,
     /// The sort keys as table slots, when every key is a plain column.
     pub(super) order: Option<Vec<(usize, Order)>>,
+    /// The sort keys as bound expressions (enables `ORDER BY expr LIMIT n` on expression indexes;
+    /// `ADR-0131`).
+    pub(super) order_exprs: Vec<(TypedExpr, Order)>,
     /// Whether a limit may stop the read at the first rows of a matching order (no
     /// `DISTINCT`, and the plan has a limit).
     pub(super) limited: bool,
@@ -664,14 +675,17 @@ impl Facts {
         facts
     }
 
-    /// The facts of `filter` and the sort keys (`None` when one is not a plain column).
+    /// The facts of `filter` and the sort keys (`order`: plain column slots; `order_exprs`: full
+    /// sort expressions for expression-index pushdown).
     pub(crate) fn new(
         filter: Option<&TypedExpr>,
         order: Option<Vec<(usize, Order)>>,
+        order_exprs: Vec<(TypedExpr, Order)>,
         limited: bool,
     ) -> Self {
         let mut facts = Self {
             order,
+            order_exprs,
             limited,
             ..Self::default()
         };
@@ -680,6 +694,7 @@ impl Facts {
         };
         for c in conjuncts(filter) {
             facts.conjuncts += 1;
+            facts.raw_conjuncts.push(c.clone());
             if let Some((slot, op, v)) = column_cmp(c) {
                 facts.cmps.push((slot, op, v.clone()));
             } else if let TypedExpr::InSet {
@@ -708,6 +723,57 @@ impl Facts {
             } else if let Some(f) = json_fact(c) {
                 facts.json.push(f);
                 facts.jsonb_preds.push(c.clone());
+                if let TypedExpr::Cmp { op, lhs, rhs } = c
+                    && *op != CmpOp::Ne
+                {
+                    if is_const_or_param(rhs) && !is_const_or_param(lhs) {
+                        facts
+                            .expr_cmps
+                            .push(((**lhs).clone(), *op, (**rhs).clone()));
+                    } else if is_const_or_param(lhs) && !is_const_or_param(rhs) {
+                        facts
+                            .expr_cmps
+                            .push(((**rhs).clone(), op.flipped(), (**lhs).clone()));
+                    }
+                } else if let TypedExpr::Func { name, args, .. } = c
+                    && name == "PG_IN_LIST"
+                    && args.len() > 1
+                    && args[1..].iter().all(is_const_or_param)
+                {
+                    let members = args[1..].iter().cloned().map(Member::Expr).collect();
+                    facts.expr_ins.push((args[0].clone(), members));
+                }
+            } else if let TypedExpr::InSet {
+                expr,
+                values,
+                negated: false,
+            } = c
+                && !values.is_empty()
+            {
+                let members = values.values().iter().cloned().map(Member::Value).collect();
+                facts.expr_ins.push(((**expr).clone(), members));
+            } else if let TypedExpr::Func { name, args, .. } = c
+                && name == "PG_IN_LIST"
+                && args.len() > 1
+                && args[1..].iter().all(is_const_or_param)
+            {
+                let members = args[1..].iter().cloned().map(Member::Expr).collect();
+                facts.expr_ins.push((args[0].clone(), members));
+            } else if let TypedExpr::Cmp { op, lhs, rhs } = c
+                && *op != CmpOp::Ne
+            {
+                if is_const_or_param(rhs) && !is_const_or_param(lhs) {
+                    facts
+                        .expr_cmps
+                        .push(((**lhs).clone(), *op, (**rhs).clone()));
+                } else if is_const_or_param(lhs) && !is_const_or_param(rhs) {
+                    facts
+                        .expr_cmps
+                        .push(((**rhs).clone(), op.flipped(), (**lhs).clone()));
+                }
+                if is_jsonb_stats_candidate(c) {
+                    facts.jsonb_preds.push(c.clone());
+                }
             } else if let TypedExpr::Like {
                 expr,
                 pattern,
@@ -982,6 +1048,223 @@ pub(super) fn key_order(
         // Read forward, an ascending column gives `ASC NULLS FIRST` and a descending one
         // `DESC NULLS LAST`; read backward, the reverse of each.
         // A bound on the column leaves its NULLs out, wherever the sort places them.
+        let exact = matches!(o, Order::Asc | Order::Desc) || (bounded && next == m);
+        if !exact && col.nullable {
+            break;
+        }
+        let r = o.is_desc() != col.desc;
+        if *reverse.get_or_insert(r) != r {
+            break;
+        }
+        next += 1;
+    }
+    (next > m).then(|| (reverse.unwrap_or(false), next - m))
+}
+
+/// Resolved ordered-index key slot (plain table column slot or compiled expression key; `ADR-0131`).
+enum KeyElem<'k> {
+    Col(usize),
+    Expr(&'k rizzdb_core::IndexExpr, DataType),
+}
+
+/// Matches `facts` against an ordered index's `keys` (plain columns and/or expressions;
+/// `ADR-0131`). Returns `(plain_slot_ids, KeyUse)` where `plain_slot_ids` holds all plain column
+/// slots in the index (for bitmap prefilter coordination), or `None` if any key is unusable
+/// (`Float32`/`Float64` or unmapped plain column).
+pub(super) fn key_use_for_keys<'f>(
+    facts: &'f Facts,
+    def: &TableDef,
+    slots: &[ColumnId],
+    keys: &[rizzdb_core::IndexKey],
+    icols: &[IndexColumn],
+) -> Option<(Vec<usize>, KeyUse<'f>)> {
+    let mut elems: Vec<KeyElem<'_>> = Vec::with_capacity(keys.len());
+    let mut plain_slots: Vec<usize> = Vec::new();
+    let mut all_plain = true;
+    for (i, k) in keys.iter().enumerate() {
+        let dt = icols.get(i)?.data_type;
+        if matches!(dt, DataType::Float32 | DataType::Float64) {
+            return None;
+        }
+        match k {
+            rizzdb_core::IndexKey::Column(c) => {
+                let _ = def.columns.get(c.index())?;
+                let slot = slots.iter().position(|s| s == c)?;
+                elems.push(KeyElem::Col(slot));
+                plain_slots.push(slot);
+            }
+            rizzdb_core::IndexKey::Expr { expr, data_type } => {
+                all_plain = false;
+                elems.push(KeyElem::Expr(expr, *data_type));
+            }
+        }
+    }
+    if all_plain {
+        let u = key_use(facts, &plain_slots, icols);
+        return Some((plain_slots, u));
+    }
+
+    let find_eq = |elem: &KeyElem<'_>| -> Option<&'f TypedExpr> {
+        match elem {
+            KeyElem::Col(slot) => facts
+                .cmps
+                .iter()
+                .find(|(s, op, _)| s == slot && *op == CmpOp::Eq)
+                .map(|(_, _, v)| v),
+            KeyElem::Expr(ix_expr, expected_dt) => facts
+                .expr_cmps
+                .iter()
+                .find(|(e, op, _)| {
+                    *op == CmpOp::Eq
+                        && rizzdb_sql::implication::typed_expr_matches_index_expr(
+                            e,
+                            ix_expr,
+                            *expected_dt,
+                            slots,
+                        )
+                })
+                .map(|(_, _, v)| v),
+        }
+    };
+    let find_in = |elem: &KeyElem<'_>| -> Option<&'f [Member]> {
+        match elem {
+            KeyElem::Col(slot) => facts
+                .ins
+                .iter()
+                .find(|(s, _)| s == slot)
+                .map(|(_, m)| m.as_slice()),
+            KeyElem::Expr(ix_expr, expected_dt) => facts
+                .expr_ins
+                .iter()
+                .find(|(e, _)| {
+                    rizzdb_sql::implication::typed_expr_matches_index_expr(
+                        e,
+                        ix_expr,
+                        *expected_dt,
+                        slots,
+                    )
+                })
+                .map(|(_, m)| m.as_slice()),
+        }
+    };
+
+    let mut u = KeyUse {
+        eq: Vec::new(),
+        lead_in: None,
+        tail: Vec::new(),
+        keyset: None,
+        lower: None,
+        upper: None,
+        answered: 0,
+        order: None,
+    };
+    let mut next = None;
+    for (pos, elem) in elems.iter().enumerate() {
+        if let Some(v) = find_eq(elem) {
+            u.eq.push(v);
+            u.answered += 1;
+            continue;
+        }
+        next = Some(pos);
+        break;
+    }
+    if let Some(mut pos) = next {
+        if let Some(values) = find_in(&elems[pos]) {
+            u.lead_in = Some(values);
+            u.answered += 1;
+            pos += 1;
+            while let Some(elem) = elems.get(pos) {
+                let Some(v) = find_eq(elem) else {
+                    break;
+                };
+                u.tail.push(v);
+                u.answered += 1;
+                pos += 1;
+            }
+        }
+        if let Some(elem) = elems.get(pos) {
+            let mut apply_bound = |op: CmpOp, v: &'f TypedExpr| {
+                let (side, incl) = match op {
+                    CmpOp::Gt => (&mut u.lower, false),
+                    CmpOp::Ge => (&mut u.lower, true),
+                    CmpOp::Lt => (&mut u.upper, false),
+                    CmpOp::Le => (&mut u.upper, true),
+                    _ => return,
+                };
+                if side.is_none() {
+                    *side = Some((v, incl));
+                    u.answered += 1;
+                }
+            };
+            match elem {
+                KeyElem::Col(slot) => {
+                    for (s, op, v) in &facts.cmps {
+                        if s == slot {
+                            apply_bound(*op, v);
+                        }
+                    }
+                }
+                KeyElem::Expr(ix_expr, expected_dt) => {
+                    for (e, op, v) in &facts.expr_cmps {
+                        if rizzdb_sql::implication::typed_expr_matches_index_expr(
+                            e,
+                            ix_expr,
+                            *expected_dt,
+                            slots,
+                        ) {
+                            apply_bound(*op, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bounded = u.lower.is_some() || u.upper.is_some();
+    u.order = key_order_for_elems(facts, slots, &elems, icols, u.fixed(), bounded);
+    Some((plain_slots, u))
+}
+
+fn elem_matches_order_expr(elem: &KeyElem<'_>, expr: &TypedExpr, slots: &[ColumnId]) -> bool {
+    match elem {
+        KeyElem::Col(slot) => unwrap_lossless_column(expr) == Some(*slot),
+        KeyElem::Expr(ix_expr, expected_dt) => {
+            rizzdb_sql::implication::typed_expr_matches_index_expr(
+                expr,
+                ix_expr,
+                *expected_dt,
+                slots,
+            )
+        }
+    }
+}
+
+fn key_order_for_elems(
+    facts: &Facts,
+    slots: &[ColumnId],
+    elems: &[KeyElem<'_>],
+    icols: &[IndexColumn],
+    m: usize,
+    bounded: bool,
+) -> Option<(bool, usize)> {
+    if facts.order_exprs.is_empty() {
+        return None;
+    }
+    let mut next = m;
+    let mut reverse = None;
+    for (ord_expr, o) in &facts.order_exprs {
+        if elems[..m]
+            .iter()
+            .any(|el| elem_matches_order_expr(el, ord_expr, slots))
+        {
+            continue;
+        }
+        let Some(target_elem) = elems.get(next) else {
+            break;
+        };
+        if !elem_matches_order_expr(target_elem, ord_expr, slots) {
+            break;
+        }
+        let col = &icols[next];
         let exact = matches!(o, Order::Asc | Order::Desc) || (bounded && next == m);
         if !exact && col.nullable {
             break;

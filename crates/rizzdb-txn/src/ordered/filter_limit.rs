@@ -223,8 +223,8 @@ impl crate::Txn<'_> {
                 {
                     for (key, id, _) in entries.iter().filter(|(_, _, own)| own.is_none()) {
                         if let Some(row) = fetched.get(id) {
-                            let resolved = self.resolve_row_slots(row, ix.columns())?;
-                            if ix.entry(def, resolved.as_ref(), *id) != *key {
+                            let resolved = self.resolve_row_slots(row, ix.referenced_columns())?;
+                            if ix.eval_entry(def, resolved.as_ref(), *id)?.as_ref() != Some(key) {
                                 self.pin.check_live()?;
                                 panic!(
                                     "engine bug: an entry of ordered index {ix_id:?} names row \

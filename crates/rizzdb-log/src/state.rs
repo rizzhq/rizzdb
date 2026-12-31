@@ -650,11 +650,7 @@ mod tests {
             id: pk_id,
             name: format!("{name}_pkey"),
             table: TableId::new(id),
-            kind: rizzdb_core::IndexKind::Ordered {
-                columns: vec![ColumnId::ZERO],
-                desc: vec![false],
-                unique: true,
-            },
+            kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::ZERO], vec![false], true),
         };
         Record::Catalog(CatalogRecord {
             commit_ts: Timestamp::new(ts),
@@ -821,11 +817,11 @@ mod tests {
         def.columns[1].nullable = false;
         def.primary_key = vec![ColumnId::new(1), ColumnId::ZERO];
         assert_eq!(def.validate(), Ok(()));
-        s.indexes.get_mut(&IndexId::ZERO).unwrap().0.kind = rizzdb_core::IndexKind::Ordered {
-            columns: vec![ColumnId::new(1), ColumnId::ZERO],
-            desc: vec![false, false],
-            unique: true,
-        };
+        s.indexes.get_mut(&IndexId::ZERO).unwrap().0.kind = rizzdb_core::IndexKind::ordered_plain(
+            vec![ColumnId::new(1), ColumnId::ZERO],
+            vec![false, false],
+            true,
+        );
         let mut w = Writer::new();
         s.encode(&mut w);
         let decoded = DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap();
@@ -921,11 +917,11 @@ mod tests {
                 id: IndexId::new(id),
                 name: format!("o{id}"),
                 table: TableId::ZERO,
-                kind: rizzdb_core::IndexKind::Ordered {
-                    desc: vec![false; columns.len()],
-                    columns: columns.into_iter().map(ColumnId::new).collect(),
+                kind: rizzdb_core::IndexKind::ordered_plain(
+                    columns.iter().copied().map(ColumnId::new).collect(),
+                    vec![false; columns.len()],
                     unique,
-                },
+                ),
             })
         };
         let err = |s: &DurableState, r: Record| s.validate(&r).unwrap_err().to_string();
@@ -1021,11 +1017,7 @@ mod tests {
             id: IndexId::new(1),
             name: "ord_k".to_owned(),
             table: TableId::ZERO,
-            kind: rizzdb_core::IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![false],
-                unique: false,
-            },
+            kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], false),
         };
         let bm_def = IndexDef {
             id: IndexId::new(2),

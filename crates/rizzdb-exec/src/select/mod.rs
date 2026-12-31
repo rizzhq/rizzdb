@@ -399,8 +399,12 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                     _ => None,
                 })
                 .collect();
+            let order_exprs: Vec<(TypedExpr, Order)> = sort
+                .iter()
+                .map(|(pos, o)| (outputs[*pos].clone(), *o))
+                .collect();
             let limited = !s.distinct && (s.limit.is_some() || s.limit_expr.is_some());
-            let facts = Facts::new(s.filter.as_ref(), order.clone(), limited);
+            let facts = Facts::new(s.filter.as_ref(), order.clone(), order_exprs, limited);
             let columns: Vec<ColumnId> = read
                 .iter()
                 .filter(|s| **s < base)
@@ -625,7 +629,7 @@ pub(super) fn fts_of(
     };
     let non_fts_filter = combine_and(&non_fts_rewritten);
     let non_fts_orig_expr = combine_and(&non_fts_orig);
-    let non_fts_facts = Facts::new(non_fts_orig_expr.as_ref(), order, limited);
+    let non_fts_facts = Facts::new(non_fts_orig_expr.as_ref(), order, Vec::new(), limited);
     let reads_call = |e: &TypedExpr| {
         let mut found = false;
         walk(e, |n| found |= call_at(n).is_some());

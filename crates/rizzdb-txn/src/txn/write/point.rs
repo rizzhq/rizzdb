@@ -421,7 +421,7 @@ impl<'e> Txn<'e> {
             let touched_ixs: Vec<OrderedIx> = ixs
                 .into_iter()
                 .filter(|ix| {
-                    ix.columns()
+                    ix.referenced_columns()
                         .iter()
                         .any(|c| changes.iter().any(|(ch, _)| ch == c))
                 })

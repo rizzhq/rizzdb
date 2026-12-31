@@ -9,15 +9,30 @@ use crate::record::CatalogChange;
 
 use super::primitives::{Reader, Writer, get_value, put_value};
 use super::records::{
-    get_data_type, get_index_def, get_table_def, put_data_type, put_index_def, put_table_def,
-    require_cat_ver, storage_tag,
+    get_data_type, get_index_def_versioned, get_table_def, put_data_type, put_index_def,
+    put_table_def, require_cat_ver, storage_tag,
 };
 use super::{
     CATALOG_KIND_VERSION_2, CATALOG_KIND_VERSION_3, CATALOG_KIND_VERSION_4, CATALOG_KIND_VERSION_5,
     CATALOG_KIND_VERSION_6, CATALOG_KIND_VERSION_7, CATALOG_KIND_VERSION_8, CATALOG_KIND_VERSION_9,
     CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, CATALOG_KIND_VERSION_12,
-    CATALOG_KIND_VERSION_13, CodecError, DecodeResult,
+    CATALOG_KIND_VERSION_13, CATALOG_KIND_VERSION_14, CodecError, DecodeResult,
 };
+
+fn index_has_expr_or_pred(def: &rizzdb_core::IndexDef) -> bool {
+    def.is_partial() || def.has_expressions()
+}
+
+pub(super) fn catalog_change_has_expr_or_partial_index(change: &CatalogChange) -> bool {
+    match change {
+        CatalogChange::CreateIndex(def) => index_has_expr_or_pred(def),
+        CatalogChange::CreateTableWithIndexes { indexes, .. } => {
+            indexes.iter().any(index_has_expr_or_pred)
+        }
+        CatalogChange::Batch(ops) => ops.iter().any(catalog_change_has_expr_or_partial_index),
+        _ => false,
+    }
+}
 
 fn has_enum_type(dt: rizzdb_core::DataType) -> bool {
     dt.enum_type_id().is_some()
@@ -599,7 +614,10 @@ pub(super) fn get_single_catalog_change(
             }
             Ok(CatalogChange::CreateTable(def))
         }
-        2 => Ok(CatalogChange::CreateIndex(get_index_def(r)?)),
+        2 => Ok(CatalogChange::CreateIndex(get_index_def_versioned(
+            r,
+            kind_version >= CATALOG_KIND_VERSION_14,
+        )?)),
         // ALTER TABLE (structure only; `validate_meta` checks the change).
         3 => {
             let table = TableId::new(r.u32()?);
@@ -679,7 +697,10 @@ pub(super) fn get_single_catalog_change(
             }
             let mut indexes = Vec::with_capacity(n_idx);
             for _ in 0..n_idx {
-                indexes.push(get_index_def(r)?);
+                indexes.push(get_index_def_versioned(
+                    r,
+                    kind_version >= CATALOG_KIND_VERSION_14,
+                )?);
             }
             Ok(CatalogChange::CreateTableWithIndexes { table, indexes })
         }

@@ -335,11 +335,7 @@ mod tests {
             id: IndexId::new(pk_id),
             name: format!("{}_pkey", table.name),
             table: table.id,
-            kind: rizzdb_core::IndexKind::Ordered {
-                columns: vec![ColumnId::new(0)],
-                desc: vec![false],
-                unique: true,
-            },
+            kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::new(0)], vec![false], true),
         };
         CatalogChange::CreateTableWithIndexes {
             table,
@@ -365,11 +361,11 @@ mod tests {
                 id: IndexId::new(1),
                 name: "o".to_owned(),
                 table: TableId::ZERO,
-                kind: rizzdb_core::IndexKind::Ordered {
-                    columns: vec![ColumnId::new(1)],
-                    desc: vec![false],
-                    unique: false,
-                },
+                kind: rizzdb_core::IndexKind::ordered_plain(
+                    vec![ColumnId::new(1)],
+                    vec![false],
+                    false,
+                ),
             }),
         ))
         .unwrap();

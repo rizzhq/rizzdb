@@ -55,11 +55,7 @@ fn create_table() -> Record {
         id: pk,
         name: "t_pkey".to_owned(),
         table: TableId::ZERO,
-        kind: rizzdb_core::IndexKind::Ordered {
-            columns: vec![ColumnId::ZERO],
-            desc: vec![false],
-            unique: true,
-        },
+        kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::ZERO], vec![false], true),
     };
     Record::Catalog(CatalogRecord {
         commit_ts: Timestamp::new(1),

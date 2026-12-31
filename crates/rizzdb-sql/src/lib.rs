@@ -26,6 +26,8 @@ pub mod coercion;
 pub mod describe;
 mod estimate;
 pub mod grouping;
+pub mod implication;
+pub mod index_bind;
 pub mod ir;
 pub(crate) mod lexer;
 pub mod limits;
@@ -38,9 +40,9 @@ use rizzdb_core::ast::{BoundExpr, InList};
 use rizzdb_core::{Result, TableDef, TableId, Value};
 
 pub use bound::{
-    BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundMultiAssign, BoundOnConflict,
-    BoundQuery, BoundStatement, BoundUpdate, Parsed, StatementKind, bind, bind_view_definition,
-    check_final_types, parse, parse_with_token_limit,
+    BoundAssign, BoundConflictTarget, BoundDelete, BoundInsert, BoundInsertSource,
+    BoundMultiAssign, BoundOnConflict, BoundQuery, BoundStatement, BoundUpdate, Parsed,
+    StatementKind, bind, bind_view_definition, check_final_types, parse, parse_with_token_limit,
 };
 pub use coercion::TypeCoercer;
 pub use describe::{PreparedDescription, agg_output_type};
@@ -62,6 +64,7 @@ pub use rizzdb_core::{
     quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
     quote_sql_ident_if_needed, quote_sql_table_ref,
 };
+pub use utility::ParsedIndexKey;
 
 /// Result of resolving a relation name in `search_path` order across both base tables and views.
 #[derive(Clone, Debug)]
@@ -141,6 +144,10 @@ pub trait CatalogLookup {
         _id: rizzdb_core::EnumTypeId,
     ) -> Option<alloc::sync::Arc<rizzdb_core::EnumDef>> {
         None
+    }
+    /// The active session's PostgreSQL `TimeZone` (`ADR-0128`), defaulting to UTC.
+    fn time_zone(&self) -> rizzdb_core::TimeZone {
+        rizzdb_core::TimeZone::UTC
     }
 }
 

@@ -55,7 +55,9 @@ flowchart TB
     seg --> index
     seg --> sync
     store --> lsm["rizzdb-lsm (row/column runs, encodings, compaction)"]
+    store --> funcs
     store --> sync
+    index --> funcs
     index --> sync
     lsm --> log["rizzdb-log (Vfs, SimVfs, WAL, Manifest, Checkpointer)"]
     lsm --> wire["rizzdb-wire (Tier-1 pure no_std wire decoders & MVCC kernels)"]
@@ -126,7 +128,8 @@ Exploratory research prototypes under `experimental/` are isolated from producti
   shredded JSON subcolumns). Non-key values above `inline_value_threshold` (default 4 KiB, up to
   1 GiB) are stored in chunked CRC-32C `.blb` blob files.
 - **Derived indexes (`rizzdb-index`, `rizzdb-seg`):**
-  - *Ordered indexes:* LSM key runs supporting prefix/range scans and `ORDER BY ... LIMIT` pushdown.
+  - *Ordered indexes:* LSM key runs supporting column and immutable expression keys, optional
+    partial predicates, prefix/range scans, and `ORDER BY ... LIMIT` pushdown.
   - *Bitmap / facet, JSON path bitmap, and BM25 FTS:* Manifest-registered immutable `.seg` segments
     with bounded in-memory signed deltas, Block-Max WAND posting evaluation, and exact MVCC rechecks
     so crash recovery never requires full index rebuilds.
@@ -145,7 +148,8 @@ Exploratory research prototypes under `experimental/` are isolated from producti
 [ADR-0083](../records/adr/0083-derived-indexes-are-manifest-registered-segments.md),
 [ADR-0089](../records/adr/0089-out-of-row-blob-storage-for-large-values.md),
 [ADR-0101](../records/adr/0101-read-only-offline-verify-via-copy-on-write-vfs.md),
-[ADR-0107](../records/adr/0107-unified-segmentedindexstore-and-retryable.md).
+[ADR-0107](../records/adr/0107-unified-segmentedindexstore-and-retryable.md),
+[ADR-0131](../records/adr/0131-partial-and-expression-ordered-indexes-ir-purity.md).
 
 ## 5. Query Pipeline & Execution
 

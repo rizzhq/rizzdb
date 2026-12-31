@@ -138,6 +138,7 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
             }
             if *cascade {
                 drop_column_dependent_fks(txn, table_id, cid)?;
+                super::alter_index::drop_column_dependent_indexes(txn, table_id, cid)?;
             } else {
                 let fresh_def = txn.table_def(table_id)?;
                 check_drop_column_fks(txn, table_id, &fresh_def, cid)?;
@@ -253,7 +254,7 @@ fn constraint_name_exists(txn: &Txn<'_>, def: &TableDef, name: &str) -> bool {
         }
     }
     for ix in txn.indexes_of(def.id) {
-        if ix.is_unique() && ix.name == name {
+        if ix.is_constraint_eligible_unique() && ix.name == name {
             return true;
         }
     }
@@ -929,7 +930,16 @@ fn exec_alter_column_type(
         new_rows.push(row);
     }
 
-    txn.rewrite_table(
+    let recompiled_indexes = super::alter_index::recompile_indexes_for_type_change(
+        txn,
+        table_id,
+        def,
+        &preview_def,
+        cid,
+        &slot_map,
+    )?;
+
+    txn.rewrite_table_with_recompiled_indexes(
         table_id,
         new_columns,
         new_pk,
@@ -937,6 +947,7 @@ fn exec_alter_column_type(
         new_rows,
         &slot_map,
         None,
+        &recompiled_indexes,
     )
 }
 
@@ -1064,11 +1075,7 @@ fn exec_add_unique(
         }
         cand
     };
-    let kind = IndexKind::Ordered {
-        desc: vec![false; col_ids.len()],
-        columns: col_ids,
-        unique: true,
-    };
+    let kind = IndexKind::ordered_plain(col_ids, vec![false; col_names.len()], true);
     let _ = txn.create_index_def(&idx_name, table_id, kind, false)?;
     Ok(())
 }
@@ -1221,7 +1228,12 @@ fn resolve_alter_fk(
             let matches_uniq = txn
                 .active_unique_indexes_of(parent_tid)
                 .into_iter()
-                .any(|ix| sorted_cols(&ix.columns()) == target_sorted);
+                .any(|ix| {
+                    ix.is_constraint_eligible_unique()
+                        && ix
+                            .plain_full_ordered_columns()
+                            .is_some_and(|cols| sorted_cols(&cols) == target_sorted)
+                });
             if !matches_pk && !matches_uniq {
                 return Err(Error::InvalidSchema {
                     kind: SchemaErrorKind::InvalidDefinition,
@@ -1361,7 +1373,7 @@ fn exec_validate_constraint(
     if txn
         .indexes_of(table_id)
         .into_iter()
-        .any(|ix| ix.is_unique() && ix.name == name)
+        .any(|ix| ix.is_constraint_eligible_unique() && ix.name == name)
     {
         return Ok(());
     }
@@ -1409,7 +1421,13 @@ fn drop_or_reject_incoming_fks_for_key(
     let other_unique_exists = txn
         .active_unique_indexes_of(parent_tid)
         .into_iter()
-        .any(|ix| Some(ix.id) != exclude_idx && sorted_cols(&ix.columns()) == target_sorted);
+        .any(|ix| {
+            Some(ix.id) != exclude_idx
+                && ix.is_constraint_eligible_unique()
+                && ix
+                    .plain_full_ordered_columns()
+                    .is_some_and(|cols| sorted_cols(&cols) == target_sorted)
+        });
     if other_unique_exists {
         return Ok(());
     }
@@ -1501,11 +1519,11 @@ fn exec_drop_constraint(
         }
     }
     // 4. UNIQUE secondary index constraint
-    if let Some(ix) = txn
-        .indexes_of(table_id)
-        .into_iter()
-        .find(|ix| ix.is_unique() && def.primary_key_index != Some(ix.id) && ix.name == name)
-    {
+    if let Some(ix) = txn.indexes_of(table_id).into_iter().find(|ix| {
+        ix.is_constraint_eligible_unique()
+            && def.primary_key_index != Some(ix.id)
+            && ix.name == name
+    }) {
         if cascade {
             drop_or_reject_incoming_fks_for_key(txn, table_id, &ix.columns(), true, Some(ix.id))?;
         } else {
@@ -1557,7 +1575,7 @@ fn exec_rename_constraint(
     if let Some(ix) = txn
         .indexes_of(table_id)
         .into_iter()
-        .find(|ix| ix.is_unique() && ix.name == old_name)
+        .find(|ix| ix.is_constraint_eligible_unique() && ix.name == old_name)
     {
         return txn.rename_index(ix.id, new_name);
     }

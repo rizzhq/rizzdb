@@ -192,9 +192,10 @@ impl crate::Txn<'_> {
                         crate::txn::WriteOp::Insert(row)
                         | crate::txn::WriteOp::Update(row, _)
                         | crate::txn::WriteOp::Patch(row, ..) => {
-                            let resolved = self.resolve_row_slots(row, ix.columns())?;
-                            let key = ix.entry(table_def, resolved.as_ref(), id);
-                            if range.contains(&key) {
+                            let resolved = self.resolve_row_slots(row, ix.referenced_columns())?;
+                            if let Some(key) = ix.eval_entry(table_def, resolved.as_ref(), id)?
+                                && range.contains(&key)
+                            {
                                 own_in_range += 1;
                             }
                         }

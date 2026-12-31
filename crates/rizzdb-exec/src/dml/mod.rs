@@ -56,11 +56,12 @@ struct Conflict {
 }
 
 #[derive(Clone, Debug)]
-enum Arbiter {
-    PrimaryKey,
-    UniqueIndex(rizzdb_core::IndexId),
-    /// The primary key, then each unique index.
-    Any(Vec<rizzdb_core::IndexId>),
+struct Arbiter {
+    /// Whether the primary key is included among the conflict arbiters.
+    include_pk: bool,
+    /// All secondary unique indexes matching the `ON CONFLICT` specification (or all unique
+    /// indexes when untargeted).
+    indexes: Vec<rizzdb_core::IndexId>,
 }
 
 #[derive(Clone, Debug)]
@@ -385,7 +386,7 @@ pub(crate) fn plan_insert(i: &BoundInsert, writer: &dyn Writer) -> Result<Option
     let conflict = match &i.on_conflict {
         None => None,
         Some(oc) => {
-            let arbiter = arbiter(def, oc.target.as_deref(), &writer.unique_indexes(i.table))?;
+            let arbiter = arbiter(def, oc.target.as_ref(), &writer.unique_indexes(i.table))?;
             let update = match &oc.update {
                 None => None,
                 Some((assigns, filter)) => {
@@ -416,35 +417,89 @@ pub(crate) fn plan_insert(i: &BoundInsert, writer: &dyn Writer) -> Result<Option
     Ok(plan_insert_rows(i, conflict))
 }
 
-/// The arbiter of `ON CONFLICT (target)`: the primary key or the unique index on exactly the
-/// `target` columns (sorted), or with no target any of them.
+/// Returns `true` iff `a` and `b` represent the same set of index key elements (order-independent,
+/// using canonical expression equality; `ADR-0131`).
+fn key_sets_match(a: &[rizzdb_core::IndexKey], b: &[rizzdb_core::IndexKey]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut used = vec![false; b.len()];
+    for ka in a {
+        let Some(pos) = b
+            .iter()
+            .enumerate()
+            .position(|(j, kb)| !used[j] && rizzdb_sql::implication::index_key_eq(ka, kb))
+        else {
+            return false;
+        };
+        used[pos] = true;
+    }
+    true
+}
+
+/// The arbiters of `ON CONFLICT (target) [WHERE pred]`: collects the primary key (if its columns
+/// match `target.keys`) and ALL unique indexes whose key set equals `target.keys` and whose
+/// partial predicate (if any) is implied by `target.predicate`, or with no target the primary key
+/// plus every unique index (matching PostgreSQL `infer_arbiter_indexes`; `ADR-0131`).
 fn arbiter(
     def: &TableDef,
-    target: Option<&[ColumnId]>,
-    unique: &[(rizzdb_core::IndexId, Vec<ColumnId>)],
+    target: Option<&rizzdb_sql::BoundConflictTarget>,
+    unique: &[rizzdb_core::IndexDef],
 ) -> Result<Arbiter> {
     let Some(target) = target else {
-        return Ok(Arbiter::Any(unique.iter().map(|(id, _)| *id).collect()));
+        return Ok(Arbiter {
+            include_pk: !def.primary_key.is_empty(),
+            indexes: unique.iter().map(|ix| ix.id).collect(),
+        });
     };
-    let mut pk = def.primary_key.clone();
-    pk.sort();
-    if !pk.is_empty() && target == pk.as_slice() {
-        return Ok(Arbiter::PrimaryKey);
-    }
-    unique
+    let include_pk = if !def.primary_key.is_empty() {
+        let pk_keys: Vec<rizzdb_core::IndexKey> = def
+            .primary_key
+            .iter()
+            .copied()
+            .map(rizzdb_core::IndexKey::Column)
+            .collect();
+        key_sets_match(&pk_keys, &target.keys)
+    } else {
+        false
+    };
+    let indexes: Vec<rizzdb_core::IndexId> = unique
         .iter()
-        .find(|(_, cols)| {
-            let mut cols = cols.clone();
-            cols.sort();
-            cols == target
+        .filter(|ix| {
+            if def.primary_key_index == Some(ix.id) {
+                return false;
+            }
+            let rizzdb_core::IndexKind::Ordered {
+                keys, predicate, ..
+            } = &ix.kind
+            else {
+                return false;
+            };
+            if !key_sets_match(keys, &target.keys) {
+                return false;
+            }
+            match predicate {
+                None => true,
+                Some(idx_pred) => target
+                    .predicate
+                    .as_ref()
+                    .is_some_and(|tp| rizzdb_sql::implication::predicate_implies(tp, idx_pred)),
+            }
         })
-        .map(|(id, _)| Arbiter::UniqueIndex(*id))
-        .ok_or_else(|| Error::InvalidQuery {
+        .map(|ix| ix.id)
+        .collect();
+    if !include_pk && indexes.is_empty() {
+        return Err(Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::InvalidColumnReference,
             message:
                 "there is no unique or exclusion constraint matching the ON CONFLICT specification"
                     .to_owned(),
-        })
+        });
+    }
+    Ok(Arbiter {
+        include_pk,
+        indexes,
+    })
 }
 
 fn plan_insert_rows(i: &BoundInsert, conflict: Option<Conflict>) -> Option<Write> {

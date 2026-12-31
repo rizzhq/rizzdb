@@ -1137,11 +1137,13 @@ pub(super) fn index_extreme(
         .collect();
     ordered.sort_by_key(|i| (!i.is_primary_key_of(def), i.id.get()));
     for index in ordered {
-        let cols = index.ordered_columns();
+        let Some(cols) = index.plain_full_ordered_columns() else {
+            continue;
+        };
         let Some(slot) = cols.iter().position(|&c| c == col) else {
             continue;
         };
-        let Some(matched) = extreme_prefix(cols, slot, cmps) else {
+        let Some(matched) = extreme_prefix(&cols, slot, cmps) else {
             continue;
         };
         let icols = index.ordered_index_columns(def);

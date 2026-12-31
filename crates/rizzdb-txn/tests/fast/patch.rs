@@ -711,11 +711,7 @@ fn patch_skips_untouched_ordered_and_unique_indexes_per_index() {
         tx.create_index_def(
             "ix_a_extra",
             t,
-            rizzdb_core::IndexKind::Ordered {
-                columns: vec![A],
-                desc: vec![false],
-                unique: false,
-            },
+            rizzdb_core::IndexKind::ordered_plain(vec![A], vec![false], false),
             false,
         )
         .unwrap();

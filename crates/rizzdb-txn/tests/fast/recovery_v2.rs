@@ -67,11 +67,7 @@ fn create_table(d: TableDef) -> CatalogChange {
         id: pk_id,
         name: format!("{}_pkey", d.name),
         table: d.id,
-        kind: rizzdb_core::IndexKind::Ordered {
-            columns: vec![ColumnId::ZERO],
-            desc: vec![false],
-            unique: true,
-        },
+        kind: rizzdb_core::IndexKind::ordered_plain(vec![ColumnId::ZERO], vec![false], true),
     };
     CatalogChange::CreateTableWithIndexes {
         table: d,

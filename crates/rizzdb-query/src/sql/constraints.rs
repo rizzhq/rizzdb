@@ -190,10 +190,12 @@ pub(super) fn resolve_create_table_fks(
             let p_sorted = sorted_cols(&pcols);
             let parent_pk_sorted = sorted_cols(&parent_def.primary_key);
             let matches_unique = (!parent_pk_sorted.is_empty() && p_sorted == parent_pk_sorted)
-                || ro
-                    .ready_unique_indexes_of(parent_tid)
-                    .iter()
-                    .any(|ix| sorted_cols(&ix.columns()) == p_sorted);
+                || ro.ready_unique_indexes_of(parent_tid).iter().any(|ix| {
+                    ix.is_constraint_eligible_unique()
+                        && ix
+                            .plain_full_ordered_columns()
+                            .is_some_and(|cols| sorted_cols(&cols) == p_sorted)
+                });
             if !matches_unique {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::Syntax,
@@ -301,17 +303,26 @@ pub(super) fn check_drop_index_fks(txn: &Txn<'_>, idx_id: IndexId) -> Result<()>
     let Some((parent_def, idx)) = found else {
         return Ok(());
     };
-    if !idx.is_unique() {
+    if !idx.is_constraint_eligible_unique() {
         return Ok(());
     }
-    let target_sorted = sorted_cols(&idx.columns());
+    let Some(idx_cols) = idx.plain_full_ordered_columns() else {
+        return Ok(());
+    };
+    let target_sorted = sorted_cols(&idx_cols);
     if parent_def.has_primary_key() && sorted_cols(&parent_def.primary_key) == target_sorted {
         return Ok(());
     }
     let other_unique_exists = txn
         .ready_unique_indexes_of(parent_def.id)
         .iter()
-        .any(|other| other.id != idx_id && sorted_cols(&other.columns()) == target_sorted);
+        .any(|other| {
+            other.id != idx_id
+                && other.is_constraint_eligible_unique()
+                && other
+                    .plain_full_ordered_columns()
+                    .is_some_and(|cols| sorted_cols(&cols) == target_sorted)
+        });
     if other_unique_exists {
         return Ok(());
     }

@@ -444,11 +444,7 @@ fn evolve_conform_and_slot() {
     };
     assert!(i.validate(&d4).is_err());
     let o = IndexDef {
-        kind: IndexKind::Ordered {
-            columns: vec![ColumnId::new(1)],
-            desc: vec![false],
-            unique: false,
-        },
+        kind: IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], false),
         ..i
     };
     assert!(
@@ -457,7 +453,7 @@ fn evolve_conform_and_slot() {
     );
 }
 
-/// Ordered-index validation (ADR-0029).
+/// Ordered-index validation (`ADR-0029`, `ADR-0131`).
 #[test]
 fn ordered_index_rules() {
     let table = TableDef {
@@ -479,11 +475,11 @@ fn ordered_index_rules() {
         id: IndexId::ZERO,
         name: "o".to_owned(),
         table: TableId::ZERO,
-        kind: IndexKind::Ordered {
-            columns: columns.iter().copied().map(ColumnId::new).collect(),
-            desc: vec![false; columns.len()],
+        kind: IndexKind::ordered_plain(
+            columns.iter().copied().map(ColumnId::new).collect(),
+            vec![false; columns.len()],
             unique,
-        },
+        ),
     };
     let message = |d: IndexDef| match d.validate(&table) {
         Err(Error::InvalidSchema { message, .. }) => message,
@@ -501,11 +497,11 @@ fn ordered_index_rules() {
             id: IndexId::ZERO,
             name: "pk_desc".to_owned(),
             table: TableId::ZERO,
-            kind: IndexKind::Ordered {
-                columns: vec![ColumnId::ZERO, ColumnId::new(3)],
-                desc: vec![true, false],
-                unique: false,
-            },
+            kind: IndexKind::ordered_plain(
+                vec![ColumnId::ZERO, ColumnId::new(3)],
+                vec![true, false],
+                false,
+            ),
         }
         .validate(&table)
         .is_ok()
@@ -516,11 +512,7 @@ fn ordered_index_rules() {
             id: IndexId::ZERO,
             name: "bad_desc".to_owned(),
             table: TableId::ZERO,
-            kind: IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![],
-                unique: false,
-            },
+            kind: IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![], false),
         })
         .contains("desc length")
     );
@@ -529,10 +521,44 @@ fn ordered_index_rules() {
     assert!(ordered(&[3, 1, 0], false).validate(&table).is_ok());
     assert!(ordered(&[3, 1], true).validate(&table).is_ok());
     assert!(message(ordered(&[1; 17], false)).contains("1 to 16"));
+    // Partial unique covering PK and column appearing in both plain key and expr/pred are allowed.
+    let partial_expr = IndexDef {
+        id: IndexId::new(2),
+        name: "pe".to_owned(),
+        table: TableId::ZERO,
+        kind: IndexKind::Ordered {
+            keys: vec![
+                IndexKey::Column(ColumnId::ZERO),
+                IndexKey::Expr {
+                    expr: IndexExpr::Func {
+                        name: "LOWER".to_owned(),
+                        args: vec![IndexExpr::Column(ColumnId::new(3))],
+                        result_type: Some(DataType::Text),
+                    },
+                    data_type: DataType::Text,
+                },
+            ],
+            desc: vec![false, true],
+            unique: true,
+            predicate: Some(IndexExpr::Not(Box::new(IndexExpr::IsNull(Box::new(
+                IndexExpr::Column(ColumnId::new(1)),
+            ))))),
+        },
+    };
+    assert!(partial_expr.validate(&table).is_ok());
+    assert!(partial_expr.is_partial() && partial_expr.has_expressions());
+    assert!(!partial_expr.is_constraint_eligible_unique());
+    assert_eq!(
+        partial_expr.referenced_columns(),
+        vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(3)]
+    );
     let def = ordered(&[1, 0], true);
     assert_eq!(def.columns(), [ColumnId::new(1), ColumnId::ZERO]);
-    assert!(def.is_ordered() && def.is_unique());
-    assert_eq!(def.ordered_columns(), [ColumnId::new(1), ColumnId::ZERO]);
+    assert!(def.is_ordered() && def.is_unique() && def.is_constraint_eligible_unique());
+    assert_eq!(
+        def.plain_full_ordered_columns(),
+        Some(vec![ColumnId::new(1), ColumnId::ZERO])
+    );
     // An ordered index has no bitmap positions (as a bitmap index has no ordered columns),
     // not a panic.
     assert!(def.bitmap_positions().is_empty());
@@ -943,11 +969,11 @@ fn enum_def_lifecycle_validation_bisection_and_table_schema() {
         id: IndexId::new(1),
         name: "idx_prio".to_owned(),
         table: td.id,
-        kind: IndexKind::Ordered {
-            columns: vec![ColumnId::new(1), ColumnId::new(2)],
-            desc: vec![false, true],
-            unique: false,
-        },
+        kind: IndexKind::ordered_plain(
+            vec![ColumnId::new(1), ColumnId::new(2)],
+            vec![false, true],
+            false,
+        ),
     };
     assert_eq!(idx.validate(&td), Ok(()));
 }

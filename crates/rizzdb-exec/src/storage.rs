@@ -989,8 +989,8 @@ pub trait Writer: Storage {
     /// The write's error.
     fn delete_rows(&mut self, t: TableId, ids: &[RowId]) -> Result<usize>;
 
-    /// The unique indexes of `t` ready for use: each one's id and columns.
-    fn unique_indexes(&self, t: TableId) -> Vec<(rizzdb_core::IndexId, Vec<ColumnId>)>;
+    /// The unique ordered indexes of `t` ready for use (`ADR-0131`).
+    fn unique_indexes(&self, t: TableId) -> Vec<rizzdb_core::IndexDef>;
 
     /// The id of the row of `t` whose key in the unique index `ix` equals `row`'s.
     ///
@@ -1158,11 +1158,8 @@ impl Writer for Txn<'_> {
         crate::fk::parent_updated(self, def, changed, 0, rc)
     }
 
-    fn unique_indexes(&self, t: TableId) -> Vec<(rizzdb_core::IndexId, Vec<ColumnId>)> {
+    fn unique_indexes(&self, t: TableId) -> Vec<rizzdb_core::IndexDef> {
         self.active_unique_indexes_of(t)
-            .into_iter()
-            .map(|ix| (ix.id, ix.columns().to_vec()))
-            .collect()
     }
 
     fn row_id_by_unique_index(

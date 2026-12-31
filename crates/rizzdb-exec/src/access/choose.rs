@@ -334,18 +334,30 @@ pub(crate) fn choose_with_base(
     // `RANGE_ESTIMATE_MIN_ENTRIES` entries.
     let (mut unestimated_best, mut bounded_stop_best) = (false, false);
     for idx in indexes {
-        let IndexKind::Ordered { columns, .. } = &idx.kind else {
+        let IndexKind::Ordered {
+            keys, predicate, ..
+        } = &idx.kind
+        else {
             continue;
         };
         if !storage.index_readable(idx.id) {
             continue;
         }
-        let Some(key) = key_slots(def, t.slots, columns) else {
+        // Soundness gate (`ADR-0131`): a partial index may ONLY be considered when the query's
+        // `WHERE` filter strongly implies the index's predicate under 3VL.
+        if let Some(pred) = predicate
+            && !rizzdb_sql::implication::typed_filter_implies(&facts.raw_conjuncts, pred, t.slots)
+        {
+            continue;
+        }
+        let icols = idx.ordered_index_columns(def);
+        let Some((key, u)) = key_use_for_keys(facts, def, t.slots, keys, &icols) else {
             continue;
         };
-        let icols = idx.ordered_index_columns(def);
-        let u = key_use(facts, &key, &icols);
-        let Some((ranges, keep_rows, bounds_exact)) = index_ranges(&icols, &u, facts, keep, env)?
+        let is_partial = predicate.is_some();
+        let has_exprs = idx.has_expressions();
+        let Some((ranges, keep_rows, bounds_exact)) =
+            index_ranges(&icols, &u, facts, keep, env, is_partial)?
         else {
             continue;
         };
@@ -354,13 +366,19 @@ pub(crate) fn choose_with_base(
         };
         // The estimate counts whole blocks of entries: below `RANGE_ESTIMATE_MIN_ENTRIES` over
         // all the ranges it says nothing, and each range is taken as one entry — unless the read
-        // spans the whole index (`u.answered == 0`), whose size is `rows`.
+        // spans the whole non-partial index (`u.answered == 0 && !is_partial`), whose size is
+        // `rows`.
         let mut estimated = 0u64;
         for r in &ranges {
             let e = storage.index_range_estimate(idx.id, r).unwrap_or(0);
             estimated = estimated.saturating_add(e);
         }
-        let (mut unknown, mut entries) = if u.answered == 0 {
+        let effective_answered = if is_partial {
+            u.answered.saturating_add(1).min(facts.conjuncts)
+        } else {
+            u.answered
+        };
+        let (mut unknown, mut entries) = if effective_answered == 0 {
             (false, rows)
         } else if estimated < RANGE_ESTIMATE_MIN_ENTRIES {
             (true, ranges.len() as u64)
@@ -368,7 +386,9 @@ pub(crate) fn choose_with_base(
             (false, estimated)
         };
         let stop_rule = match keep_rows.clone() {
-            Some((n, reverse, tie, has_residual)) if has_residual || base_rows.is_some() => {
+            Some((n, reverse, tie, has_residual))
+                if has_residual || is_partial || base_rows.is_some() =>
+            {
                 Some((n, reverse, tie))
             }
             _ => None,
@@ -376,8 +396,8 @@ pub(crate) fn choose_with_base(
         if let Some((n, reverse, tie)) = stop_rule {
             if !t.filters {
                 // Without the filter the read keeps every row of its ranges: none when they
-                // are the whole index.
-                if u.answered == 0 || base_rows.is_some() {
+                // are the whole non-partial index.
+                if effective_answered == 0 || base_rows.is_some() {
                     continue;
                 }
             } else {
@@ -387,17 +407,27 @@ pub(crate) fn choose_with_base(
                     .map_or(usize::from(u.lower.is_some() || u.upper.is_some()), |k| {
                         k.values.len()
                     });
-                let key_bound_end = (u.fixed() + bounded_cols).min(key.len());
+                let fixed_plain = if has_exprs {
+                    0
+                } else {
+                    tie.start.min(key.len())
+                };
+                let key_bound_end = if has_exprs {
+                    0
+                } else {
+                    (u.fixed() + bounded_cols).min(key.len())
+                };
                 let pre = prefilter(
                     &key,
-                    tie.start,
+                    fixed_plain,
                     key_bound_end,
-                    u.answered,
+                    effective_answered,
                     bounds_exact,
                     entries,
                 );
-                let answered = (u.answered + pre.as_ref().map_or(0, |p| p.1)).min(facts.conjuncts);
-                let eqs = facts.equalities_off(&key[..tie.start]);
+                let answered =
+                    (effective_answered + pre.as_ref().map_or(0, |p| p.1)).min(facts.conjuncts);
+                let eqs = facts.equalities_off(&key[..fixed_plain]);
                 let cost = stop_cost(
                     n,
                     ranges.len(),
@@ -411,7 +441,7 @@ pub(crate) fn choose_with_base(
                 // entries), one that stops before as many — except an un-prefiltered stop scan
                 // with residual equality filters, whose true selectivity can be arbitrarily low
                 // (e.g. a selective foreign-key lookup like `user_id = 1` over a 50k-row PK scan).
-                let bound = stop_entries(n, facts.conjuncts - u.answered, eqs, u64::MAX)
+                let bound = stop_entries(n, facts.conjuncts - effective_answered, eqs, u64::MAX)
                     .saturating_mul(ranges.len() as u64);
                 let has_unprefiltered_eq = pre.is_none() && eqs > 0;
                 let bounded = !has_unprefiltered_eq && bound < RANGE_ESTIMATE_MIN_ENTRIES;
@@ -449,6 +479,8 @@ pub(crate) fn choose_with_base(
                 // unbanded bitmap's exact cardinality when available so wide partitions do not
                 // under-price as 1 entry against shredded columnar scans.
                 if unknown
+                    && !has_exprs
+                    && !is_partial
                     && u.fixed() == 1
                     && u.lower.is_none()
                     && u.upper.is_none()
@@ -463,7 +495,7 @@ pub(crate) fn choose_with_base(
                 IndexKeep::All
             }
         };
-        let (cost, _) = price(entries, u.answered);
+        let (cost, _) = price(entries, effective_answered);
         let unestimated = unknown && matches!(keep_rule, IndexKeep::All);
         if cost < best_non_stop.0 {
             best_non_stop = (cost, Read::Index(idx.id, ranges.clone(), keep_rule.clone()));
@@ -474,13 +506,17 @@ pub(crate) fn choose_with_base(
             // The ranges hold keys of values the columns' types admit, so the entries in them
             // satisfy every comparison that bounds them (no `Float32`/`Float64` key: its equality
             // is not the encoding's); an index entry is never `NULL` where a comparison bound it.
+            // Partial and expression indexes always retain the residual filter (`exact = false`)
+            // so implication never elides tighter query predicates.
             let bounded = u
                 .keyset
                 .as_ref()
                 .map_or(usize::from(u.lower.is_some() || u.upper.is_some()), |k| {
                     k.values.len()
                 });
-            let exact = bounds_exact
+            let exact = !is_partial
+                && !has_exprs
+                && bounds_exact
                 && u.answered == facts.conjuncts
                 && icols.iter().take(u.fixed() + bounded).all(|c| {
                     c.data_type.is_key_type()
@@ -921,6 +957,7 @@ pub(super) fn index_ranges(
     facts: &Facts,
     keep: Option<usize>,
     env: &Env<'_>,
+    allow_full_partial: bool,
 ) -> Result<Option<IndexRead>> {
     let dts: Vec<DataType> = icols.iter().map(|c| c.data_type).collect();
     let m = u.eq.len();
@@ -992,7 +1029,7 @@ pub(super) fn index_ranges(
     }
     let has_stop = stop_of(u, facts, keep).is_some();
     let bounded = m < dts.len() && (u.lower.is_some() || u.upper.is_some());
-    if m == 0 && !bounded && u.keyset.is_none() && !has_stop {
+    if m == 0 && !bounded && u.keyset.is_none() && !has_stop && !allow_full_partial {
         return Ok(None);
     }
     let mut bounds_exact = true;
@@ -1015,7 +1052,7 @@ pub(super) fn index_ranges(
         if lt_true || ut_true {
             bounds_exact = false;
         }
-        if m == 0 && lower.is_none() && upper.is_none() && !has_stop {
+        if m == 0 && lower.is_none() && upper.is_none() && !has_stop && !allow_full_partial {
             return Ok(None);
         }
         KeyRange::index(

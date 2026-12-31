@@ -486,6 +486,36 @@ impl TimestampMicros {
         Self::parse_pg_tz_in(text, &super::TimeZone::UTC)
     }
 
+    /// Parses a PostgreSQL `TIMESTAMPTZ` string only if it carries an explicit timezone offset
+    /// (making the resulting UTC instant independent of session `TimeZone`). Returns `None` if no
+    /// explicit offset is present.
+    pub fn parse_pg_tz_explicit_offset(text: &str) -> Option<Result<TimestampMicros>> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (ts_part, explicit_offset) = match split_tz_suffix(trimmed) {
+            Ok(pair) => pair,
+            Err(e) => return Some(Err(e)),
+        };
+        let offset_secs = explicit_offset?;
+        let base = match Self::parse_pg(ts_part.trim_end()) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(offset_us) = offset_secs.checked_mul(1_000_000) else {
+            return Some(Err(Error::DatetimeFieldOverflow {
+                message: "timestamp with time zone offset overflow".to_owned(),
+            }));
+        };
+        let Some(utc) = base.micros().checked_sub(offset_us) else {
+            return Some(Err(Error::DatetimeFieldOverflow {
+                message: "timestamp with time zone out of range".to_owned(),
+            }));
+        };
+        Some(Self::from_micros(utc))
+    }
+
     /// Formats this UTC timestamp in PostgreSQL `ISO, MDY` `TIMESTAMPTZ` text format in `tz`
     /// (`YYYY-MM-DD HH:MM:SS[.frac]±HH[:MM[:SS]]` with trailing fractional zeros trimmed;
     /// `ADR-0128`).

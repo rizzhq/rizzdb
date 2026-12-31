@@ -96,11 +96,21 @@ pub struct BoundInsert {
     pub params: Vec<DataType>,
 }
 
+/// Bound arbiter specification for `INSERT ... ON CONFLICT (keys...) [WHERE pred]` (`ADR-0131`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundConflictTarget {
+    /// Arbiter key elements (plain columns or compiled `IMMUTABLE` expressions).
+    pub keys: Vec<rizzdb_core::IndexKey>,
+    /// Optional partial-index arbiter inference predicate (`ON CONFLICT (...) WHERE pred`).
+    pub predicate: Option<rizzdb_core::IndexExpr>,
+}
+
 /// A bound `ON CONFLICT` clause.
 #[derive(Clone, Debug)]
 pub struct BoundOnConflict {
-    /// The arbiter columns, sorted (`None`: any unique constraint).
-    pub target: Option<Vec<rizzdb_core::ColumnId>>,
+    /// The arbiter specification (`None`: untargeted `ON CONFLICT DO NOTHING`, matching any unique
+    /// index).
+    pub target: Option<BoundConflictTarget>,
     /// `DO UPDATE`: the assignments over the existing and the `EXCLUDED` row, and the
     /// condition that must hold for the update; `None` is `DO NOTHING`.
     pub update: Option<ConflictUpdate>,
@@ -1127,34 +1137,50 @@ fn bind_on_conflict(
     oc: &crate::parser::OnConflictClause,
     params: &mut [Option<DataType>],
 ) -> Result<BoundOnConflict> {
-    use crate::parser::{ConflictAction, SqlExpr, SqlUpdateExpr};
+    use crate::parser::{ConflictAction, ConflictTargetItem, SqlExpr, SqlUpdateExpr};
     use crate::row_bind::{RowBinder, RowClause, RowScope};
-    let target = match &oc.target_columns {
+    let target = match &oc.target_items {
         None => None,
-        Some(cols) => {
-            if cols.is_empty() {
+        Some(items) => {
+            if items.is_empty() {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: "ON CONFLICT column list cannot be empty".to_owned(),
                 });
             }
-            let mut ids = Vec::with_capacity(cols.len());
-            for name in cols {
-                let id = def
-                    .live_column_named(name)
-                    .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-                if ids.contains(&id) {
+            let mut keys: Vec<rizzdb_core::IndexKey> = Vec::with_capacity(items.len());
+            for item in items {
+                let bound_key = match item {
+                    ConflictTargetItem::Column(name) => {
+                        let id = def
+                            .live_column_named(name)
+                            .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
+                        rizzdb_core::IndexKey::Column(id)
+                    }
+                    ConflictTargetItem::Expr(expr) => {
+                        crate::index_bind::bind_sql_index_key(catalog, def, expr)?
+                    }
+                };
+                if let rizzdb_core::IndexKey::Column(cid) = &bound_key
+                    && keys.iter().any(|k| k.as_column() == Some(*cid))
+                {
+                    let col_name = &def.columns[cid.index()].name;
                     return Err(Error::InvalidQuery {
                         kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                         message: format!(
-                            "column {name:?} specified more than once in ON CONFLICT target"
+                            "column {col_name:?} specified more than once in ON CONFLICT target"
                         ),
                     });
                 }
-                ids.push(id);
+                keys.push(bound_key);
             }
-            ids.sort();
-            Some(ids)
+            let predicate = match &oc.target_predicate {
+                Some(pred_expr) => Some(crate::index_bind::bind_sql_index_predicate(
+                    catalog, def, pred_expr,
+                )?),
+                None => None,
+            };
+            Some(BoundConflictTarget { keys, predicate })
         }
     };
     let ConflictAction::DoUpdate {

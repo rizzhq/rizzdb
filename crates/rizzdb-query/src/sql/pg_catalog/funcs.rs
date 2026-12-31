@@ -63,20 +63,56 @@ pub(super) fn int64_vector_val(nums: &[i64]) -> Value {
     )
 }
 
-pub(super) fn format_sec_indexdef(def: &TableDef, ix: &IndexDef) -> String {
+pub(super) fn format_sec_indexdef(
+    def: &TableDef,
+    ix: &IndexDef,
+    enums: rizzdb_core::ctx::EnumLookup<'_>,
+) -> String {
     let unique = if ix.is_unique() { "UNIQUE " } else { "" };
     let (schema, bare) = rizzdb_core::split_schema_name(&def.name);
-    let cols = ix
-        .columns()
-        .iter()
-        .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&def.columns[cid.index()].name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "CREATE {unique}INDEX {} ON {} USING btree ({cols})",
-        rizzdb_sql::quote_sql_ident_if_needed(&ix.name),
-        rizzdb_sql::quote_qualified_ident_if_needed(schema, bare),
-    )
+    match &ix.kind {
+        rizzdb_core::IndexKind::Ordered {
+            keys,
+            desc,
+            predicate,
+            ..
+        } => {
+            let cols = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    k.format_sql_key_item_with_enums(
+                        def,
+                        desc.get(i).copied().unwrap_or(false),
+                        enums,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let where_clause = match predicate {
+                Some(pred) => format!(" WHERE {}", pred.format_sql_with_enums(def, enums)),
+                None => String::new(),
+            };
+            format!(
+                "CREATE {unique}INDEX {} ON {} USING btree ({cols}){where_clause}",
+                rizzdb_sql::quote_sql_ident_if_needed(&ix.name),
+                rizzdb_sql::quote_qualified_ident_if_needed(schema, bare),
+            )
+        }
+        _ => {
+            let cols = ix
+                .columns()
+                .iter()
+                .map(|cid| rizzdb_sql::quote_sql_ident_if_needed(&def.columns[cid.index()].name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "CREATE {unique}INDEX {} ON {} USING btree ({cols})",
+                rizzdb_sql::quote_sql_ident_if_needed(&ix.name),
+                rizzdb_sql::quote_qualified_ident_if_needed(schema, bare),
+            )
+        }
+    }
 }
 
 pub(super) fn format_pk_constraintdef(def: &TableDef) -> String {
@@ -212,6 +248,7 @@ impl CatalogFnSnapshot {
             snap.search_path = stmt.search_path().to_vec();
             snap.seq_state = std::sync::Arc::clone(stmt.seq_state());
         }
+        let enum_lookup = |id: rizzdb_core::EnumTypeId| reader.enum_def(id);
         for def in &tables {
             let oid = table_oid(def.id);
             let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
@@ -229,15 +266,27 @@ impl CatalogFnSnapshot {
                     (sch.to_ascii_lowercase(), ix.name.to_ascii_lowercase()),
                 );
                 snap.index_defs
-                    .insert(ix_oid, format_sec_indexdef(def, &ix));
-                snap.index_cols.insert(
-                    ix_oid,
-                    ix.columns()
+                    .insert(ix_oid, format_sec_indexdef(def, &ix, &enum_lookup));
+                let col_exprs: Vec<String> = match &ix.kind {
+                    rizzdb_core::IndexKind::Ordered { keys, .. } => keys
+                        .iter()
+                        .map(|k| match k {
+                            rizzdb_core::IndexKey::Column(cid) => {
+                                def.columns[cid.index()].name.clone()
+                            }
+                            rizzdb_core::IndexKey::Expr { expr, .. } => {
+                                expr.format_sql_with_enums(def, &enum_lookup)
+                            }
+                        })
+                        .collect(),
+                    _ => ix
+                        .columns()
                         .iter()
                         .map(|cid| def.columns[cid.index()].name.clone())
                         .collect(),
-                );
-                if ix.is_unique() && !ix.is_primary_key_of(def) {
+                };
+                snap.index_cols.insert(ix_oid, col_exprs);
+                if ix.is_constraint_eligible_unique() && !ix.is_primary_key_of(def) {
                     snap.constraint_defs
                         .insert(uniq_con_oid(ix.id), format_unique_constraintdef(def, &ix));
                 }

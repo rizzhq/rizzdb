@@ -73,9 +73,10 @@ impl crate::Txn<'_> {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
-                    let resolved = self.resolve_row_slots(row, ix.columns())?;
-                    let key = ix.entry(table_def, resolved.as_ref(), id);
-                    if range.contains(&key) {
+                    let resolved = self.resolve_row_slots(row, ix.referenced_columns())?;
+                    if let Some(key) = ix.eval_entry(table_def, resolved.as_ref(), id)?
+                        && range.contains(&key)
+                    {
                         budget.grow(std::mem::size_of::<RowId>())?;
                         row_ids.push(id);
                     }
@@ -244,9 +245,10 @@ impl crate::Txn<'_> {
                 crate::txn::WriteOp::Insert(row)
                 | crate::txn::WriteOp::Update(row, _)
                 | crate::txn::WriteOp::Patch(row, ..) => {
-                    let resolved = self.resolve_row_slots(row, ix.columns())?;
-                    let key = ix.entry(table_def, resolved.as_ref(), id);
-                    if range.contains(&key) {
+                    let resolved = self.resolve_row_slots(row, ix.referenced_columns())?;
+                    if let Some(key) = ix.eval_entry(table_def, resolved.as_ref(), id)?
+                        && range.contains(&key)
+                    {
                         let start = committed.len();
                         committed.push((key, id, Some(row.clone())));
                         budget.grow(crate::chunked::key_entries_bytes(&committed[start..]))?;
@@ -322,8 +324,8 @@ impl crate::Txn<'_> {
             let ix = OrderedIx::new(def, table_def);
             for (key, id, _) in read.iter().filter(|(_, _, own)| own.is_none()) {
                 if let Some(row) = fetched.get(id) {
-                    let resolved = self.resolve_row_slots(row, ix.columns())?;
-                    if ix.entry(table_def, resolved.as_ref(), *id) != *key {
+                    let resolved = self.resolve_row_slots(row, ix.referenced_columns())?;
+                    if ix.eval_entry(table_def, resolved.as_ref(), *id)?.as_ref() != Some(key) {
                         // A pin excluded since the entry read may have read reshaped data: the
                         // contract is `SnapshotTooOld` (batch C review, finding 3).
                         self.pin.check_live()?;
@@ -393,8 +395,8 @@ impl crate::Txn<'_> {
                 let _ = self.missing_index_row(*id)?;
                 continue;
             };
-            let resolved = self.resolve_row_slots(row, ix.columns())?;
-            if ix.entry(table_def, resolved.as_ref(), *id) != *key {
+            let resolved = self.resolve_row_slots(row, ix.referenced_columns())?;
+            if ix.eval_entry(table_def, resolved.as_ref(), *id)?.as_ref() != Some(key) {
                 self.pin.check_live()?;
                 panic!(
                     "engine bug: an entry of ordered index {i:?} names row {id:?}, whose \

@@ -1694,11 +1694,11 @@ fn a_backfill_install_after_the_drop_installs_nothing() {
         id: rizzdb_core::IndexId::new(1),
         name: "i".to_owned(),
         table: f.def.id,
-        kind: rizzdb_core::IndexKind::Ordered {
-            columns: vec![rizzdb_core::ColumnId::new(1)],
-            desc: vec![false],
-            unique: false,
-        },
+        kind: rizzdb_core::IndexKind::ordered_plain(
+            vec![rizzdb_core::ColumnId::new(1)],
+            vec![false],
+            false,
+        ),
     };
     f.lsm.index_added(&index, &f.def, ts(0)).unwrap();
     f.checkpoint(0); // the entry lists the tree (Building), `replay_from` 0 = `T0`
@@ -1744,11 +1744,11 @@ fn install_compaction_on_dropped_index_retires_files_and_disarms_drop_bomb() {
         id: rizzdb_core::IndexId::new(1),
         name: "i".to_owned(),
         table: f.def.id,
-        kind: rizzdb_core::IndexKind::Ordered {
-            columns: vec![rizzdb_core::ColumnId::new(1)],
-            desc: vec![false],
-            unique: false,
-        },
+        kind: rizzdb_core::IndexKind::ordered_plain(
+            vec![rizzdb_core::ColumnId::new(1)],
+            vec![false],
+            false,
+        ),
     };
     let tree = Tree::Index(index.id);
     f.lsm.index_added(&index, &f.def, ts(0)).unwrap();

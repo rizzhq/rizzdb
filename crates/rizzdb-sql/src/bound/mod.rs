@@ -24,8 +24,8 @@ mod tests;
 mod view;
 
 pub use dml::{
-    BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundMultiAssign, BoundOnConflict,
-    BoundUpdate,
+    BoundAssign, BoundConflictTarget, BoundDelete, BoundInsert, BoundInsertSource,
+    BoundMultiAssign, BoundOnConflict, BoundUpdate,
 };
 pub use finalize::check_final_types;
 pub use view::bind_view_definition;

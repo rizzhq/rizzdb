@@ -731,11 +731,11 @@ mod tests {
                     id: pk_id,
                     name: format!("{}_pkey", table.name),
                     table: table.id,
-                    kind: rizzdb_core::IndexKind::Ordered {
-                        columns: vec![ColumnId::new(0)],
-                        desc: vec![false],
-                        unique: true,
-                    },
+                    kind: rizzdb_core::IndexKind::ordered_plain(
+                        vec![ColumnId::new(0)],
+                        vec![false],
+                        true,
+                    ),
                 };
                 CatalogChange::CreateTableWithIndexes {
                     table,

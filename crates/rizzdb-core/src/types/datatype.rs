@@ -318,6 +318,197 @@ impl DataType {
             || matches!(self, DataType::Array(elem) if !matches!(elem, ArrayElemType::Json))
     }
 
+    /// Whether `DATE_TRUNC(unit, x)` is `IMMUTABLE` on an argument of this type (`ADR-0131`).
+    #[must_use]
+    pub const fn is_immutable_date_trunc_arg(self) -> bool {
+        matches!(self, DataType::Timestamp | DataType::Interval)
+    }
+
+    /// Whether `EXTRACT` / `DATE_PART` is `IMMUTABLE` on an argument of this type (`ADR-0131`).
+    #[must_use]
+    pub const fn is_immutable_extract_arg(self) -> bool {
+        matches!(
+            self,
+            DataType::Date | DataType::Timestamp | DataType::Time | DataType::Interval
+        )
+    }
+
+    /// Whether `x AT TIME ZONE tz` is `IMMUTABLE` on an argument of this type (`ADR-0131`).
+    #[must_use]
+    pub const fn is_immutable_at_time_zone_arg(self) -> bool {
+        matches!(self, DataType::Timestamp | DataType::Timestamptz)
+    }
+
+    /// Whether `DATE_BIN(stride, source, origin)` is `IMMUTABLE` for `(source, origin)` types
+    /// (`ADR-0131`, matching PostgreSQL 19 `pg_proc.dat`: only `(Timestamptz, Timestamptz)`,
+    /// `(Timestamp, Timestamp | Date)`, and `(Date, Timestamp)` are immutable; mixed `Timestamptz`
+    /// with `Timestamp | Date` and `(Date, Date)` depend on session `TimeZone`).
+    #[must_use]
+    pub const fn is_immutable_date_bin_pair(self, other: DataType) -> bool {
+        matches!(
+            (self, other),
+            (DataType::Timestamptz, DataType::Timestamptz)
+                | (DataType::Timestamp, DataType::Timestamp | DataType::Date)
+                | (DataType::Date, DataType::Timestamp)
+        )
+    }
+
+    /// Whether a direct string-literal cast (`DATE '...'`, `TIMESTAMPTZ '...'`, etc.) to this
+    /// temporal type may be constant-folded at DDL bind time (`ADR-0026`, `ADR-0131`).
+    #[must_use]
+    pub const fn is_temporal_literal_cast_target(self) -> bool {
+        matches!(
+            self,
+            DataType::Date
+                | DataType::Time
+                | DataType::Timestamp
+                | DataType::Timestamptz
+                | DataType::Interval
+        )
+    }
+
+    /// Whether a direct string-literal cast to this temporal type is independent of session
+    /// `TimeZone` (`ADR-0026`, `ADR-0131`).
+    #[must_use]
+    pub const fn is_tz_invariant_temporal_literal_cast_target(self) -> bool {
+        matches!(
+            self,
+            DataType::Date | DataType::Time | DataType::Timestamp | DataType::Interval
+        )
+    }
+
+    /// Whether a direct unbounded string-literal cast (`'...'::type`) to this scalar type is
+    /// independent of session `TimeZone` and may be constant-folded into a typed [`Value`]
+    /// literal (`ADR-0026`, `ADR-0131`).
+    #[must_use]
+    pub const fn is_tz_invariant_text_literal_cast_target(self) -> bool {
+        self.is_tz_invariant_temporal_literal_cast_target()
+            || matches!(
+                self,
+                DataType::Float32
+                    | DataType::Float64
+                    | DataType::Bytes
+                    | DataType::Uuid
+                    | DataType::Json
+            )
+    }
+
+    /// Whether casting this type to `UnboundedNumeric` is `IMMUTABLE` (`ADR-0131`).
+    #[must_use]
+    pub const fn is_immutable_numeric_cast_source(self) -> bool {
+        matches!(
+            self,
+            DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal { .. }
+                | DataType::Text
+        )
+    }
+
+    /// Whether implicit text formatting of this type depends on session `TimeZone`, `DateStyle`,
+    /// or mutable `EnumDef` labels (`ADR-0131`).
+    #[must_use]
+    pub const fn is_non_immutable_text_format(self) -> bool {
+        matches!(
+            self,
+            DataType::Timestamptz
+                | DataType::Date
+                | DataType::Timestamp
+                | DataType::Interval
+                | DataType::Enum(_)
+                | DataType::Array(_)
+        )
+    }
+
+    /// Whether casting `self` to `target` is `IMMUTABLE` under PostgreSQL 19 (`ADR-0131`).
+    #[must_use]
+    pub fn is_immutable_cast_to(self, target: DataType) -> bool {
+        if self == target {
+            return true;
+        }
+        match (self, target) {
+            (DataType::Array(a), DataType::Array(b)) => {
+                a.to_data_type().is_immutable_cast_to(b.to_data_type())
+            }
+            (DataType::Array(_), DataType::Text)
+            | (DataType::Text, DataType::Array(_))
+            | (DataType::Enum(_), _)
+            | (_, DataType::Enum(_))
+            | (DataType::Array(ArrayElemType::Enum(_)), _)
+            | (_, DataType::Array(ArrayElemType::Enum(_)))
+            | (
+                DataType::Timestamptz,
+                DataType::Date | DataType::Timestamp | DataType::Time | DataType::Text,
+            )
+            | (
+                DataType::Date | DataType::Timestamp | DataType::Time | DataType::Text,
+                DataType::Timestamptz,
+            )
+            | (DataType::Date | DataType::Timestamp | DataType::Interval, DataType::Text)
+            | (
+                DataType::Text,
+                DataType::Date | DataType::Timestamp | DataType::Time | DataType::Interval,
+            ) => false,
+            _ => true,
+        }
+    }
+
+    /// Whether comparing `self` with `other` depends on session `TimeZone` (`ADR-0131`).
+    #[must_use]
+    pub const fn is_tz_dependent_cmp_with(self, other: DataType) -> bool {
+        match (self, other) {
+            (DataType::Timestamptz, DataType::Date | DataType::Timestamp)
+            | (DataType::Date | DataType::Timestamp, DataType::Timestamptz) => true,
+            (DataType::Array(a), DataType::Array(b)) => {
+                a.to_data_type().is_tz_dependent_cmp_with(b.to_data_type())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether two scalar types are safe to compare in 3VL implication (`ADR-0026`, `ADR-0131`):
+    /// rejects cross-family numeric pairs across `{Int*}`, `{Decimal}`, and `{Float*}`, and
+    /// rejects timezone-dependent `(Timestamptz, Date | Timestamp)` pairs.
+    #[must_use]
+    pub const fn is_safe_implication_cmp_pair(self, other: DataType) -> bool {
+        !matches!(
+            (self, other),
+            (
+                DataType::Int16 | DataType::Int32 | DataType::Int64,
+                DataType::Decimal { .. } | DataType::Float32 | DataType::Float64,
+            ) | (
+                DataType::Decimal { .. },
+                DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64,
+            ) | (
+                DataType::Float32 | DataType::Float64,
+                DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Decimal { .. },
+            ) | (DataType::Timestamptz, DataType::Date | DataType::Timestamp)
+                | (DataType::Date | DataType::Timestamp, DataType::Timestamptz)
+        )
+    }
+
+    /// Whether arithmetic between `self` and `other` depends on session `TimeZone` (`ADR-0131`).
+    #[must_use]
+    pub const fn is_tz_dependent_arith_with(self, other: DataType) -> bool {
+        matches!(
+            (self, other),
+            (
+                DataType::Timestamptz,
+                DataType::Interval | DataType::Date | DataType::Timestamp
+            ) | (
+                DataType::Interval | DataType::Date | DataType::Timestamp,
+                DataType::Timestamptz
+            )
+        )
+    }
+
     /// Whether values of the type have an order queries may use (`<`, `ORDER BY`, `MIN`):
     /// every type except `Json`, `Bytes`, and `Array(Json)` (`ADR-0104`).
     pub fn is_orderable(self) -> bool {

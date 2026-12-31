@@ -11,18 +11,20 @@ use crate::record::{
 };
 
 use super::catalog::{
-    catalog_change_has_enums, catalog_change_has_schemas_or_sequences,
-    catalog_change_has_type_bounds, catalog_change_has_v11_deps, catalog_change_has_v12_alter,
-    catalog_change_has_views, get_single_catalog_change, put_single_catalog_change,
+    catalog_change_has_enums, catalog_change_has_expr_or_partial_index,
+    catalog_change_has_schemas_or_sequences, catalog_change_has_type_bounds,
+    catalog_change_has_v11_deps, catalog_change_has_v12_alter, catalog_change_has_views,
+    get_single_catalog_change, put_single_catalog_change,
 };
+use super::index_expr::{get_index_expr, get_index_key, put_index_expr, put_index_key};
 use super::primitives::{Reader, Writer, get_row, get_value, put_row, put_value};
 use super::{
     CATALOG_KIND_VERSION_2, CATALOG_KIND_VERSION_3, CATALOG_KIND_VERSION_4, CATALOG_KIND_VERSION_5,
     CATALOG_KIND_VERSION_6, CATALOG_KIND_VERSION_7, CATALOG_KIND_VERSION_8, CATALOG_KIND_VERSION_9,
     CATALOG_KIND_VERSION_10, CATALOG_KIND_VERSION_11, CATALOG_KIND_VERSION_12,
-    CATALOG_KIND_VERSION_13, CodecError, DecodeResult, FORMAT_VERSION, KIND_CATALOG,
-    KIND_CATALOG_AND_COMMIT, KIND_COMMIT, KIND_TXN_ABORT, KIND_TXN_CHUNK, KIND_TXN_COMMIT,
-    KIND_VERSION, MIXED_KIND_VERSION_1, is_known_kind_version,
+    CATALOG_KIND_VERSION_13, CATALOG_KIND_VERSION_14, CodecError, DecodeResult, FORMAT_VERSION,
+    KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT, KIND_TXN_ABORT, KIND_TXN_CHUNK,
+    KIND_TXN_COMMIT, KIND_VERSION, MIXED_KIND_VERSION_1, is_known_kind_version,
 };
 
 #[inline]
@@ -278,9 +280,10 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
             }
         }
         IndexKind::Ordered {
-            columns,
+            keys,
             desc,
             unique,
+            predicate,
         } => {
             let mut desc_mask = 0u16;
             for (i, &d) in desc.iter().enumerate() {
@@ -288,18 +291,43 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
                     desc_mask |= 1u16 << i;
                 }
             }
-            if desc_mask == 0 {
-                w.u8(2);
-                w.u8(u8::from(*unique));
-                w.u8(u8::try_from(columns.len()).expect("a validated index has at most 16 columns"));
+            if predicate.is_none() && keys.iter().all(|k| !k.is_expr()) {
+                if desc_mask == 0 {
+                    w.u8(2);
+                    w.u8(u8::from(*unique));
+                    w.u8(
+                        u8::try_from(keys.len()).expect("a validated index has at most 16 columns")
+                    );
+                } else {
+                    w.u8(4);
+                    w.u8(u8::from(*unique));
+                    w.u16(desc_mask);
+                    w.u8(
+                        u8::try_from(keys.len()).expect("a validated index has at most 16 columns")
+                    );
+                }
+                for key in keys {
+                    if let Some(c) = key.as_column() {
+                        w.u16(c.get());
+                    }
+                }
             } else {
-                w.u8(4);
+                // Tag 6 (`CATALOG_KIND_VERSION_14`, `ADR-0131`): partial and/or expression ordered
+                // index.
+                w.u8(6);
                 w.u8(u8::from(*unique));
                 w.u16(desc_mask);
-                w.u8(u8::try_from(columns.len()).expect("a validated index has at most 16 columns"));
-            }
-            for c in columns {
-                w.u16(c.get());
+                w.u8(u8::try_from(keys.len()).expect("a validated index has at most 16 columns"));
+                for key in keys {
+                    put_index_key(w, key);
+                }
+                match predicate {
+                    None => w.u8(0),
+                    Some(pred) => {
+                        w.u8(1);
+                        put_index_expr(w, pred);
+                    }
+                }
             }
         }
         IndexKind::Fulltext { columns } => {
@@ -316,8 +344,16 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
     }
 }
 
-/// Decodes an index definition (structure only).
+/// Decodes an index definition (structure only), permitting all supported index tags.
 pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
+    get_index_def_versioned(r, true)
+}
+
+/// Decodes an index definition with explicit gating for v14 tag 6 (`ADR-0131`).
+pub(super) fn get_index_def_versioned(
+    r: &mut Reader<'_>,
+    allow_v14: bool,
+) -> DecodeResult<IndexDef> {
     Ok(IndexDef {
         id: IndexId::new(r.u32()?),
         name: r.str()?,
@@ -333,11 +369,7 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
                     .map(|_| r.u16().map(ColumnId::new))
                     .collect::<DecodeResult<Vec<_>>>()?;
                 let desc = vec![false; columns.len()];
-                IndexKind::Ordered {
-                    columns,
-                    desc,
-                    unique,
-                }
+                IndexKind::ordered_plain(columns, desc, unique)
             }
             3 => {
                 let n = r.u8()?;
@@ -373,15 +405,56 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
                 let desc = (0..usize::from(n))
                     .map(|i| (desc_mask & (1u16 << i)) != 0)
                     .collect();
-                IndexKind::Ordered {
-                    columns,
-                    desc,
-                    unique,
-                }
+                IndexKind::ordered_plain(columns, desc, unique)
             }
             5 => IndexKind::JsonBitmap {
                 column: ColumnId::new(r.u16()?),
             },
+            6 => {
+                if !allow_v14 {
+                    return Err(CodecError::CatalogVersionRequired {
+                        op: "partial/expression ordered index",
+                        min_version: CATALOG_KIND_VERSION_14,
+                    });
+                }
+                let unique = r.bool()?;
+                let desc_mask = r.u16()?;
+                let n = r.u8()?;
+                if n == 0 || usize::from(n) > rizzdb_core::MAX_INDEX_COLUMNS {
+                    return Err(CodecError::InvalidField {
+                        what: "ordered index key count",
+                        value: u64::from(n),
+                    });
+                }
+                let allowed = if n == 16 {
+                    u16::MAX
+                } else {
+                    (1u16 << n).saturating_sub(1)
+                };
+                if (desc_mask & !allowed) != 0 {
+                    return Err(CodecError::InvalidField {
+                        what: "ordered index desc mask",
+                        value: u64::from(desc_mask),
+                    });
+                }
+                let keys = (0..n)
+                    .map(|_| get_index_key(r))
+                    .collect::<DecodeResult<Vec<_>>>()?;
+                let desc = (0..usize::from(n))
+                    .map(|i| (desc_mask & (1u16 << i)) != 0)
+                    .collect();
+                let predicate = if r.bool()? {
+                    Some(get_index_expr(r)?)
+                } else {
+                    None
+                };
+                IndexKind::Ordered {
+                    keys,
+                    desc,
+                    unique,
+                    predicate,
+                }
+            }
             t => {
                 return Err(CodecError::InvalidTag {
                     what: "index kind",
@@ -478,11 +551,14 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
             let has_constraints =
                 matches!(&c.change, CatalogChange::CreateTable(d) if !d.constraints.is_empty());
             let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
+            let has_v14_index = catalog_change_has_expr_or_partial_index(&c.change);
             let has_enums = catalog_change_has_enums(&c.change);
             let has_v12_alter = catalog_change_has_v12_alter(&c.change);
             let has_v11_deps = catalog_change_has_v11_deps(&c.change);
             let has_schemas_or_seqs = catalog_change_has_schemas_or_sequences(&c.change);
-            let kind_version = if has_enums {
+            let kind_version = if has_v14_index {
+                CATALOG_KIND_VERSION_14
+            } else if has_enums {
                 CATALOG_KIND_VERSION_13
             } else if has_v12_alter {
                 CATALOG_KIND_VERSION_12

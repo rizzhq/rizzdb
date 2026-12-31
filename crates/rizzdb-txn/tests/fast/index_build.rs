@@ -1156,11 +1156,11 @@ fn oversized_primary_key_and_ordered_index_key_rejected() {
                 .create_index_def(
                     "tx_big_body_idx",
                     idx_t,
-                    rizzdb_core::IndexKind::Ordered {
-                        columns: vec![ColumnId::new(1)],
-                        desc: vec![false],
-                        unique: false,
-                    },
+                    rizzdb_core::IndexKind::ordered_plain(
+                        vec![ColumnId::new(1)],
+                        vec![false],
+                        false,
+                    ),
                     false,
                 )
                 .unwrap_err();

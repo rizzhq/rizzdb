@@ -784,7 +784,7 @@ impl ReplayTarget for EngineReplay<'_> {
             let before = prev.as_ref().and_then(|p| p.row.as_ref());
             let mut idx_cols: Vec<ColumnId> = Vec::new();
             for ix in &live {
-                for &c in ix.columns() {
+                for &c in ix.referenced_columns() {
                     if !idx_cols.contains(&c) {
                         idx_cols.push(c);
                     }
@@ -814,7 +814,7 @@ impl ReplayTarget for EngineReplay<'_> {
                 m.row_id,
                 before_resolved.as_deref(),
                 after_resolved.as_deref(),
-            ));
+            )?);
         }
         let mut at = 0;
         for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
@@ -1568,11 +1568,7 @@ mod tests {
             id: pk_ix,
             name: "rt_items_pkey".to_owned(),
             table: tid,
-            kind: IndexKind::Ordered {
-                columns: vec![ColumnId::ZERO],
-                desc: vec![false],
-                unique: true,
-            },
+            kind: IndexKind::ordered_plain(vec![ColumnId::ZERO], vec![false], true),
         };
         target.create_index(&pk_def, Timestamp::new(1)).unwrap();
         assert_eq!(
@@ -1751,11 +1747,7 @@ mod tests {
             id: sec_ix,
             name: "rt_v".to_owned(),
             table: tid,
-            kind: IndexKind::Ordered {
-                columns: vec![ColumnId::new(1)],
-                desc: vec![false],
-                unique: false,
-            },
+            kind: IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], false),
         };
         target.create_index(&ix_def, Timestamp::new(7)).unwrap();
         target.drop_index(sec_ix, Timestamp::new(8));
