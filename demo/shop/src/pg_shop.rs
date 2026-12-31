@@ -85,9 +85,20 @@ struct RecordedSpan {
 
 type TimedQueryOut = (Result<PgResult, String>, RecordedSpan, serde_json::Value);
 
-/// Stateless web application state backed exclusively by a [`PgPool`] to `rizzdb-server`.
+/// Maximum row count returned by the public `POST /api/sql` read-only explorer (`200` rows;
+/// `Execute` fetches `201` rows to set `truncated` accurately without materializing full tables).
+const EXPLORER_MAX_ROWS: usize = 200;
+/// Maximum byte length of a SQL query accepted by `POST /api/sql` (16 KiB).
+const MAX_EXPLORER_SQL_BYTES: usize = 16 * 1024;
+/// Upper bound on 1-based page numbers accepted by paginated storefront endpoints.
+const MAX_DEMO_PAGE: usize = 100_000;
+/// Upper bound on per-line-item and per-order quantities in cart/checkout handlers.
+const MAX_DEMO_ITEM_QTY: i64 = 10_000;
+
+/// Stateless web application state backed exclusively by [`PgPool`] connections to `rizzdb-server`.
 pub struct PgShopApp {
     pool: Arc<PgPool>,
+    readonly_pool: Arc<PgPool>,
     metrics_url: Option<String>,
     otel: PgOtelStore,
     id_seq: AtomicU64,
@@ -103,15 +114,48 @@ pub struct PgShopApp {
 }
 
 impl PgShopApp {
-    /// Constructs a stateless app without opening a TCP connection or querying watermarks yet.
+    /// Constructs a stateless app without opening a TCP connection or querying watermarks yet,
+    /// deriving a read-only `/api/sql` pool (`-c default_transaction_read_only=on -c
+    /// statement_timeout=5s`) from `cfg`.
     ///
-    /// Call [`Self::ensure_ready`] (or let `/readyz` and write handlers call it lazily) once
-    /// `rizzdb-server` is accepting connections.
+    /// Prefer [`Self::new_lazy_with_readonly`] with an explicit `--readonly-user` credential in
+    /// production so read-only enforcement is latched by the engine (`ADR-0105`).
     pub fn new_lazy(cfg: PgConfig, metrics_url: Option<String>) -> Self {
+        Self::new_lazy_with_readonly(cfg, None, metrics_url)
+    }
+
+    /// Constructs a stateless app with an explicit optional `readonly_cfg` pool dedicated to
+    /// `POST /api/sql` (`READONLY_DATABASE_URL` / `--readonly-database-url`).
+    pub fn new_lazy_with_readonly(
+        cfg: PgConfig,
+        readonly_cfg: Option<PgConfig>,
+        metrics_url: Option<String>,
+    ) -> Self {
+        let mut ro_cfg = match readonly_cfg {
+            Some(ro) => {
+                let has_timeout = ro
+                    .options
+                    .as_deref()
+                    .is_some_and(|o| o.to_ascii_lowercase().contains("statement_timeout"));
+                if has_timeout {
+                    ro
+                } else {
+                    ro.with_appended_options("-c statement_timeout=5s")
+                }
+            }
+            None => cfg.clone().with_appended_options(
+                "-c default_transaction_read_only=on -c statement_timeout=5s",
+            ),
+        };
+        ro_cfg.reset_session_on_return = true;
+        ro_cfg.pool_size = ro_cfg.pool_size.clamp(1, 4);
+
         let pool = Arc::new(PgPool::new_lazy(cfg));
+        let readonly_pool = Arc::new(PgPool::new_lazy(ro_cfg));
         let otel = PgOtelStore::new(Arc::clone(&pool), DEFAULT_RETENTION_SECS);
         Self {
             pool,
+            readonly_pool,
             metrics_url,
             otel,
             id_seq: AtomicU64::new(1),
@@ -129,7 +173,17 @@ impl PgShopApp {
 
     /// Connects to `rizzdb-server` via `cfg` and initializes sequence watermarks over `pgwire`.
     pub fn connect(cfg: PgConfig, metrics_url: Option<String>) -> Result<Self, String> {
-        let app = Self::new_lazy(cfg, metrics_url);
+        Self::connect_with_readonly(cfg, None, metrics_url)
+    }
+
+    /// Connects both the primary read-write pool and dedicated `POST /api/sql` read-only pool to
+    /// `rizzdb-server` and initializes sequence watermarks.
+    pub fn connect_with_readonly(
+        cfg: PgConfig,
+        readonly_cfg: Option<PgConfig>,
+        metrics_url: Option<String>,
+    ) -> Result<Self, String> {
+        let app = Self::new_lazy_with_readonly(cfg, readonly_cfg, metrics_url);
         app.ensure_ready()?;
         Ok(app)
     }
@@ -164,24 +218,29 @@ impl PgShopApp {
         let movements = max_id("inventory_movements")?;
         let order_events = max_id("order_events")?;
         let prod_events = max_id("product_events")?;
-        self.next_order_id.store(orders + 1, Ordering::Relaxed);
-        self.next_item_id.store(items + 1, Ordering::Relaxed);
-        self.next_cart_id.store(cart + 1, Ordering::Relaxed);
-        self.next_review_id.store(reviews + 1, Ordering::Relaxed);
+        self.next_order_id
+            .store(orders.saturating_add(1), Ordering::Relaxed);
+        self.next_item_id
+            .store(items.saturating_add(1), Ordering::Relaxed);
+        self.next_cart_id
+            .store(cart.saturating_add(1), Ordering::Relaxed);
+        self.next_review_id
+            .store(reviews.saturating_add(1), Ordering::Relaxed);
         self.next_movement_id
-            .store(movements + 1, Ordering::Relaxed);
+            .store(movements.saturating_add(1), Ordering::Relaxed);
         self.next_order_event_id
-            .store(order_events + 1, Ordering::Relaxed);
+            .store(order_events.saturating_add(1), Ordering::Relaxed);
         self.next_prod_event_id
-            .store(prod_events + 1, Ordering::Relaxed);
+            .store(prod_events.saturating_add(1), Ordering::Relaxed);
         self.watermarks_ready.store(true, Ordering::Release);
         Ok(())
     }
 
-    /// Verifies live `rizzdb-server` reachability (`SELECT 1`), ensures shop watermarks and
-    /// column-primary OTel tables are ready.
+    /// Verifies live `rizzdb-server` reachability (`SELECT 1`) across both primary and read-only
+    /// pools, and ensures shop watermarks and column-primary OTel tables are ready.
     pub fn ensure_ready(&self) -> Result<(), String> {
         let _ = self.pool.query("SELECT 1")?;
+        let _ = self.readonly_pool.query("SELECT 1")?;
         self.ensure_watermarks()?;
         self.otel.ensure_schema()?;
         Ok(())
@@ -432,7 +491,7 @@ impl PgShopApp {
         for row in &res.rows {
             if let (Some(cid), Some(cnt)) = (row.get_i64("category_id"), row.get_i64("cnt")) {
                 counts.insert(cid, cnt);
-                total_products += cnt;
+                total_products = total_products.saturating_add(cnt);
             }
         }
         let cats: Vec<serde_json::Value> = CATEGORY_SCHEMAS
@@ -559,19 +618,7 @@ impl PgShopApp {
         let min_price = params.get("min_price").and_then(|s| s.parse::<i64>().ok());
         let max_price = params.get("max_price").and_then(|s| s.parse::<i64>().ok());
         let sort = params.get("sort").map(String::as_str).unwrap_or("featured");
-        let limit = params
-            .get("limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(24)
-            .clamp(1, 100);
-        let page = params
-            .get("after")
-            .or_else(|| params.get("before"))
-            .or_else(|| params.get("page"))
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1)
-            .max(1);
-        let offset = (page - 1) * limit;
+        let (limit, page, offset) = parse_pagination(&params, 24, 100, true)?;
         let stock_filter = params.get("stock").map(String::as_str).unwrap_or("");
 
         // Tagged predicates so disjunctive facets can cleanly drop their own filter.
@@ -832,8 +879,8 @@ impl PgShopApp {
             for row in &r.rows {
                 let cnt = row.get_i64("cnt").unwrap_or(0);
                 match row.get_str("in_stock").unwrap_or("") {
-                    "t" | "true" | "TRUE" | "1" => stock_true += cnt,
-                    _ => stock_false += cnt,
+                    "t" | "true" | "TRUE" | "1" => stock_true = stock_true.saturating_add(cnt),
+                    _ => stock_false = stock_false.saturating_add(cnt),
                 }
             }
         }
@@ -920,8 +967,8 @@ impl PgShopApp {
                 for row in &r.rows {
                     let cnt = row.get_i64("cnt").unwrap_or(0);
                     match row.get_str("v").unwrap_or("") {
-                        "true" | "t" | "1" => t_cnt += cnt,
-                        _ => f_cnt += cnt,
+                        "true" | "t" | "1" => t_cnt = t_cnt.saturating_add(cnt),
+                        _ => f_cnt = f_cnt.saturating_add(cnt),
                     }
                 }
             }
@@ -929,8 +976,8 @@ impl PgShopApp {
         }
 
         let products: Vec<serde_json::Value> = rows_res.rows.iter().map(product_row_json).collect();
-        let has_more = (offset + products.len()) < usize::try_from(total).unwrap_or(0);
-        let next_cursor = has_more.then(|| (page + 1).to_string());
+        let has_more = offset.saturating_add(products.len()) < usize::try_from(total).unwrap_or(0);
+        let next_cursor = has_more.then(|| page.saturating_add(1).to_string());
 
         let mut facets_obj = json!({
             "categories": category_facets,
@@ -1004,18 +1051,7 @@ impl PgShopApp {
             .map(String::as_str)
             .unwrap_or("")
             .trim();
-        let limit = params
-            .get("limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(25)
-            .clamp(1, 100);
-        let page = params
-            .get("after")
-            .or_else(|| params.get("page"))
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1)
-            .max(1);
-        let offset = (page - 1) * limit;
+        let (limit, page, offset) = parse_pagination(&params, 25, 100, false)?;
 
         let mut conds = Vec::new();
         if let Some(id) = uid {
@@ -1062,7 +1098,7 @@ impl PgShopApp {
                 })
             })
             .collect();
-        let has_more = (offset + items.len()) < usize::try_from(total).unwrap_or(0);
+        let has_more = offset.saturating_add(items.len()) < usize::try_from(total).unwrap_or(0);
         Ok(json!({
             "items": items,
             "orders": items,
@@ -1070,7 +1106,7 @@ impl PgShopApp {
             "limit": limit,
             "has_more": has_more,
             "has_prev": page > 1,
-            "next_cursor": has_more.then(|| (page + 1).to_string()),
+            "next_cursor": has_more.then(|| page.saturating_add(1).to_string()),
             "prev_cursor": (page > 1).then(|| (page - 1).to_string()),
             "queries": ctx.query_json,
         }))
@@ -1345,18 +1381,7 @@ impl PgShopApp {
         ctx: &mut RequestTraceCtx,
     ) -> Result<serde_json::Value, String> {
         let params = parse_query_params(query_str);
-        let limit = params
-            .get("limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(20)
-            .clamp(1, 100);
-        let page = params
-            .get("after")
-            .or_else(|| params.get("page"))
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1)
-            .max(1);
-        let offset = (page - 1) * limit;
+        let (limit, page, offset) = parse_pagination(&params, 20, 100, false)?;
 
         let stats_res = self.timed_query(
             "/api/products/:id/reviews",
@@ -1407,13 +1432,13 @@ impl PgShopApp {
                 })
             })
             .collect();
-        let has_more = (offset + reviews.len()) < usize::try_from(total).unwrap_or(0);
+        let has_more = offset.saturating_add(reviews.len()) < usize::try_from(total).unwrap_or(0);
         Ok(json!({
             "total": total,
             "count": total,
             "avg_rating": avg_rating,
             "has_more": has_more,
-            "next_cursor": has_more.then(|| (page + 1).to_string()),
+            "next_cursor": has_more.then(|| page.saturating_add(1).to_string()),
             "reviews": reviews,
             "queries": ctx.query_json,
         }))
@@ -1470,9 +1495,9 @@ impl PgShopApp {
             .map(|r| {
                 let c = r.get_i64("cnt").unwrap_or(1).max(1);
                 let s = r.get_i64("sum_r").unwrap_or(rating);
-                ((s * 10 + c / 2) / c).clamp(10, 50)
+                (s.saturating_mul(10).saturating_add(c / 2) / c).clamp(10, 50)
             })
-            .unwrap_or(rating * 10);
+            .unwrap_or_else(|| rating.saturating_mul(10));
         let _ = self.timed_query(
             "/api/products/:id/reviews",
             &format!(
@@ -1500,6 +1525,9 @@ impl PgShopApp {
         if items.is_empty() {
             return Err("checkout requires at least one item".to_owned());
         }
+        if items.len() > 200 {
+            return Err("checkout exceeds maximum of 200 line items".to_owned());
+        }
 
         // Parse and coalesce duplicate product IDs in deterministic sorted order for deadlock-free
         // batch locking (`SELECT ... WHERE id IN (...) ORDER BY id FOR UPDATE`).
@@ -1509,8 +1537,22 @@ impl PgShopApp {
                 .get("product_id")
                 .and_then(|v| v.as_i64())
                 .ok_or_else(|| "invalid product_id".to_owned())?;
-            let qty = item.get("qty").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
-            *requested.entry(pid).or_insert(0) += qty;
+            let qty = match item.get("qty") {
+                None => 1,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|&q| (1..=MAX_DEMO_ITEM_QTY).contains(&q))
+                    .ok_or_else(|| {
+                        format!("item qty must be an integer between 1 and {MAX_DEMO_ITEM_QTY}")
+                    })?,
+            };
+            let entry = requested.entry(pid).or_insert(0);
+            *entry = entry
+                .checked_add(qty)
+                .filter(|&q| q <= MAX_DEMO_ITEM_QTY)
+                .ok_or_else(|| {
+                    format!("coalesced item quantity exceeds maximum ({MAX_DEMO_ITEM_QTY})")
+                })?;
         }
         let id_list = requested
             .keys()
@@ -1548,7 +1590,7 @@ impl PgShopApp {
         }
 
         let mut total_cents = 0i64;
-        let mut resolved: Vec<(i64, i64, i64, i64)> = Vec::with_capacity(requested.len());
+        let mut resolved: Vec<(i64, i64, i64, i64, i64)> = Vec::with_capacity(requested.len());
         for (pid, qty) in requested {
             let Some(&(stock, price, cid)) = by_id.get(&pid) else {
                 let _ = conn.query("ROLLBACK");
@@ -1558,14 +1600,22 @@ impl PgShopApp {
                 let _ = conn.query("ROLLBACK");
                 return Err(format!("insufficient stock for product {pid}"));
             }
+            let Some(line_total) = price.checked_mul(qty) else {
+                let _ = conn.query("ROLLBACK");
+                return Err("order line total overflow".to_owned());
+            };
+            let Some(next_total) = total_cents.checked_add(line_total) else {
+                let _ = conn.query("ROLLBACK");
+                return Err("order total overflow".to_owned());
+            };
             if let Err(e) = conn.query(&format!(
                 "UPDATE products SET stock = stock - {qty}, in_stock = (stock - {qty} > 0) WHERE id = {pid}"
             )) {
                 let _ = conn.query("ROLLBACK");
                 return Err(e);
             }
-            total_cents += price * qty;
-            resolved.push((pid, cid, qty, price));
+            total_cents = next_total;
+            resolved.push((pid, cid, qty, price, line_total));
         }
 
         let order_id = self.next_order_id.fetch_add(1, Ordering::Relaxed);
@@ -1578,9 +1628,8 @@ impl PgShopApp {
             return Err(e);
         }
         let mut values_sql = Vec::with_capacity(resolved.len());
-        for (pid, cid, qty, price) in &resolved {
+        for (pid, cid, qty, price, line_total) in &resolved {
             let item_id = self.next_item_id.fetch_add(1, Ordering::Relaxed);
-            let line_total = price * qty;
             values_sql.push(format!(
                 "({item_id}, {order_id}, {pid}, {cid}, {qty}, {price}, {line_total})"
             ));
@@ -1648,14 +1697,14 @@ impl PgShopApp {
                 let st = r.get_str("status").unwrap_or("");
                 let ords = r.get_i64("orders").unwrap_or(0);
                 let rev = r.get_i64("revenue_cents").unwrap_or(0);
-                total_orders += ords;
+                total_orders = total_orders.saturating_add(ords);
                 if st == "cancelled" {
-                    cancelled_orders += ords;
+                    cancelled_orders = cancelled_orders.saturating_add(ords);
                 } else {
-                    total_revenue += rev;
+                    total_revenue = total_revenue.saturating_add(rev);
                 }
                 if st == "paid" || st == "packed" {
-                    pending_fulfillment += ords;
+                    pending_fulfillment = pending_fulfillment.saturating_add(ords);
                 }
                 json!({
                     "status": st,
@@ -1664,7 +1713,7 @@ impl PgShopApp {
                 })
             })
             .collect();
-        let paid_orders = (total_orders - cancelled_orders).max(1);
+        let paid_orders = total_orders.saturating_sub(cancelled_orders).max(1);
         let aov_cents = total_revenue / paid_orders;
 
         let low_stock_count = self
@@ -1687,7 +1736,7 @@ impl PgShopApp {
             .rows
             .iter()
             .map(|r| r.get_i64("revenue_cents").unwrap_or(0))
-            .sum::<i64>()
+            .fold(0i64, i64::saturating_add)
             .max(1);
         let top_categories: Vec<serde_json::Value> = cat_res
             .rows
@@ -1774,18 +1823,7 @@ impl PgShopApp {
         ctx: &mut RequestTraceCtx,
     ) -> Result<serde_json::Value, String> {
         let params = parse_query_params(query_str);
-        let limit = params
-            .get("limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(25)
-            .clamp(1, 100);
-        let page = params
-            .get("after")
-            .or_else(|| params.get("page"))
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1)
-            .max(1);
-        let offset = (page - 1) * limit;
+        let (limit, page, offset) = parse_pagination(&params, 25, 100, false)?;
 
         let res = self.timed_query(
             "/api/customers",
@@ -1822,7 +1860,7 @@ impl PgShopApp {
                 })
             })
             .collect();
-        let has_more = (offset + customers.len()) < usize::try_from(total).unwrap_or(0);
+        let has_more = offset.saturating_add(customers.len()) < usize::try_from(total).unwrap_or(0);
         Ok(json!({
             "customers": customers,
             "users": customers,
@@ -1830,7 +1868,7 @@ impl PgShopApp {
             "limit": limit,
             "has_more": has_more,
             "has_prev": page > 1,
-            "next_cursor": has_more.then(|| (page + 1).to_string()),
+            "next_cursor": has_more.then(|| page.saturating_add(1).to_string()),
             "prev_cursor": (page > 1).then(|| (page - 1).to_string()),
             "queries": ctx.query_json,
         }))
@@ -1873,10 +1911,10 @@ impl PgShopApp {
                 let tot = o.get_i64("total_cents").unwrap_or(0);
                 let ts = o.get_i64("created_at_ms").unwrap_or(0);
                 if st == "cancelled" {
-                    cancelled_orders += 1;
+                    cancelled_orders = cancelled_orders.saturating_add(1);
                 } else {
-                    active_orders += 1;
-                    total_spend_cents += tot;
+                    active_orders = active_orders.saturating_add(1);
+                    total_spend_cents = total_spend_cents.saturating_add(tot);
                 }
                 if ts > last_order_ms {
                     last_order_ms = ts;
@@ -1891,7 +1929,7 @@ impl PgShopApp {
                 })
             })
             .collect();
-        let total_orders = active_orders + cancelled_orders;
+        let total_orders = active_orders.saturating_add(cancelled_orders);
         let aov_cents = if active_orders > 0 {
             total_spend_cents / active_orders
         } else {
@@ -1931,18 +1969,64 @@ impl PgShopApp {
         ctx: &mut RequestTraceCtx,
     ) -> Result<serde_json::Value, String> {
         let trimmed = sql.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if !upper.starts_with("SELECT ")
-            && !upper.starts_with("WITH ")
-            && !upper.starts_with("EXPLAIN ")
-            && !upper.starts_with("SHOW ")
-        {
-            return Err("read-only SQL explorer accepts SELECT/WITH/EXPLAIN/SHOW only".to_owned());
+        if trimmed.is_empty() {
+            return Err("SQL statement cannot be empty".to_owned());
         }
-        let res = self.timed_query("/api/sql", trimmed, ctx)?;
+        if trimmed.len() > MAX_EXPLORER_SQL_BYTES {
+            return Err(format!(
+                "SQL query exceeds maximum explorer length ({MAX_EXPLORER_SQL_BYTES} bytes)"
+            ));
+        }
+
+        // Execute strictly over the dedicated read-only pool via Extended Query with
+        // `max_rows = EXPLORER_MAX_ROWS + 1` (201):
+        // - Extended Query `Parse` rejects multi-statement strings (`SELECT 1; ...`) with `42601`.
+        // - `readonly_pool` enforces engine read-only semantics (`25006` / `42501`), `5s` timeout,
+        //   and `DISCARD ALL` / `ROLLBACK` on return.
+        // - `Execute(201)` streams at most 201 rows without materializing large tables.
+        let fetch_limit = i32::try_from(EXPLORER_MAX_ROWS + 1).unwrap_or(201);
+        let start_ns = now_unix_ns();
+        let t0 = Instant::now();
+        let raw_res = self
+            .readonly_pool
+            .query_extended_bounded(trimmed, &[], fetch_limit);
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let valid_res = match raw_res {
+            Ok(r) if r.empty_query || r.no_data => Err(
+                "read-only SQL explorer requires a single row-returning query (SELECT, WITH, VALUES, TABLE, EXPLAIN, or SHOW)"
+                    .to_owned(),
+            ),
+            Ok(r) => Ok(r),
+            Err(e) => Err(e),
+        };
+        let (returned_rows, ok) = match &valid_res {
+            Ok(r) => (r.rows.len().min(EXPLORER_MAX_ROWS), true),
+            Err(_) => (0, false),
+        };
+        ctx.sql_spans.push(RecordedSpan {
+            trace_id: ctx.trace_id.clone(),
+            span_id: self.next_hex_id(16),
+            parent_span_id: ctx.root_span_id.clone(),
+            sql: trimmed.to_owned(),
+            ms,
+            rows: returned_rows,
+            start_ns,
+            route: "/api/sql".to_owned(),
+            ok,
+        });
+        ctx.query_json.push(json!({
+            "sql": trimmed,
+            "ms": round3(ms),
+            "rows": returned_rows,
+            "start_unix_ns": start_ns.to_string(),
+        }));
+
+        let res = valid_res?;
+        let truncated = res.suspended || res.rows.len() > EXPLORER_MAX_ROWS;
         let rows: Vec<Vec<serde_json::Value>> = res
             .rows
             .iter()
+            .take(EXPLORER_MAX_ROWS)
             .map(|r| {
                 (0..r.columns().len())
                     .map(|i| match r.col(i) {
@@ -1952,13 +2036,13 @@ impl PgShopApp {
                     .collect()
             })
             .collect();
-        let total_rows = rows.len();
+        let row_count = rows.len();
         Ok(json!({
             "columns": *res.columns,
             "rows": rows,
-            "row_count": total_rows,
-            "total_rows": total_rows,
-            "truncated": false,
+            "row_count": row_count,
+            "total_rows": row_count,
+            "truncated": truncated,
             "queries": ctx.query_json,
         }))
     }
@@ -2097,6 +2181,11 @@ impl PgShopApp {
         qty: i64,
         ctx: &mut RequestTraceCtx,
     ) -> Result<serde_json::Value, String> {
+        if !(0..=MAX_DEMO_ITEM_QTY).contains(&qty) {
+            return Err(format!(
+                "cart item qty must be between 0 and {MAX_DEMO_ITEM_QTY}"
+            ));
+        }
         let _ = self.timed_query(
             "/api/cart",
             &format!(
@@ -2128,9 +2217,15 @@ impl PgShopApp {
     ) -> Result<serde_json::Value, String> {
         let mut sets = Vec::new();
         if let Some(price) = body.get("price_cents").and_then(|v| v.as_i64()) {
+            if price > 1_000_000_000 {
+                return Err("price_cents exceeds maximum allowed value".to_owned());
+            }
             sets.push(format!("price_cents = {}", price.max(100)));
         }
         if let Some(stock) = body.get("stock").and_then(|v| v.as_i64()) {
+            if stock > 1_000_000_000 {
+                return Err("stock exceeds maximum allowed value".to_owned());
+            }
             let s = stock.max(0);
             sets.push(format!("stock = {s}"));
             sets.push(format!(
@@ -2140,6 +2235,9 @@ impl PgShopApp {
         } else if let Some(delta) = body.get("stock_delta").and_then(|v| v.as_i64())
             && delta != 0
         {
+            if !(-1_000_000..=1_000_000).contains(&delta) {
+                return Err("stock_delta out of bounds (-1000000..=1000000)".to_owned());
+            }
             sets.push(format!("stock = stock + ({delta})"));
             sets.push(format!("in_stock = (stock + ({delta}) > 0)"));
         }
@@ -2156,6 +2254,9 @@ impl PgShopApp {
             }
         }
         if let Some(w) = body.get("warranty_months").and_then(|v| v.as_i64()) {
+            if w > 1_200 {
+                return Err("warranty_months exceeds maximum allowed value".to_owned());
+            }
             sets.push(format!("warranty_months = {}", w.max(6)));
         }
         if let Some(name) = body.get("name").and_then(|v| v.as_str()) {
@@ -2258,7 +2359,7 @@ impl PgShopApp {
                     let _ = conn.query("ROLLBACK");
                     return Err(e);
                 }
-                restored += qty;
+                restored = restored.saturating_add(qty);
             }
         }
         if let Err(e) = conn.query(&format!(
@@ -2443,7 +2544,10 @@ impl PgShopApp {
             let _ = conn.query("ROLLBACK");
             return Err((404, format!("product {product_id} not found")));
         };
-        let new_stock = old_stock + delta_qty;
+        let Some(new_stock) = old_stock.checked_add(delta_qty) else {
+            let _ = conn.query("ROLLBACK");
+            return Err((400, "inventory stock adjustment overflow".to_owned()));
+        };
         if new_stock < 0 {
             let _ = conn.query("ROLLBACK");
             return Err((
@@ -2451,8 +2555,9 @@ impl PgShopApp {
                 format!("cannot adjust stock below zero (current={old_stock}, delta={delta_qty})"),
             ));
         }
+        let in_stock_sql = if new_stock > 0 { "TRUE" } else { "FALSE" };
         if let Err(e) = conn.query(&format!(
-            "UPDATE products SET stock = {new_stock} WHERE id = {product_id}"
+            "UPDATE products SET stock = {new_stock}, in_stock = {in_stock_sql} WHERE id = {product_id}"
         )) {
             let _ = conn.query("ROLLBACK");
             return Err((500, e));
@@ -3596,6 +3701,62 @@ fn round2(v: f64) -> f64 {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+fn parse_pagination(
+    params: &HashMap<String, String>,
+    default_limit: usize,
+    max_limit: usize,
+    accept_before: bool,
+) -> Result<(usize, usize, usize), String> {
+    let limit = match params.get("limit") {
+        None => default_limit,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                default_limit
+            } else {
+                let n = trimmed
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid limit parameter: {trimmed:?}"))?;
+                if n == 0 {
+                    return Err("limit must be at least 1".to_owned());
+                }
+                n.min(max_limit)
+            }
+        }
+    };
+    let page_raw = params
+        .get("after")
+        .or_else(|| {
+            if accept_before {
+                params.get("before")
+            } else {
+                None
+            }
+        })
+        .or_else(|| params.get("page"));
+    let page = match page_raw {
+        None => 1,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                1
+            } else {
+                let p = trimmed
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid page parameter: {trimmed:?}"))?;
+                if !(1..=MAX_DEMO_PAGE).contains(&p) {
+                    return Err(format!("page must be between 1 and {MAX_DEMO_PAGE}"));
+                }
+                p
+            }
+        }
+    };
+    let offset = (page - 1)
+        .checked_mul(limit)
+        .ok_or_else(|| "pagination offset overflow".to_owned())?;
+    Ok((limit, page, offset))
 }
 
 fn parse_query_params(qs: &str) -> HashMap<String, String> {

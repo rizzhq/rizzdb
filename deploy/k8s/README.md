@@ -17,7 +17,8 @@ Works identically on single-node `k3s` and managed Kubernetes (GKE, EKS, AKS).
 - `rizzdb-backup-cronjob.yaml` — scheduled `CronJob` triggering `BACKUP TO`, offline verify, and
   GCS/S3 upload (`suspend: true` until `BACKUP_URI` is configured).
 - `demo-shop-deployment.yaml` & `demo-shop-service.yaml` — multi-replica stateless `demo-shop`
-  `Deployment` connecting strictly to `rizzdb-rw` via `DATABASE_URL` (`pgwire`) and scraping
+  `Deployment` connecting strictly to `rizzdb-rw` via `DATABASE_URL` (read-write OLTP) and
+  `READONLY_DATABASE_URL` (read-only SQL workbench) over `pgwire` and scraping
   `RIZZDB_METRICS_URL`.
 
 ## Apply

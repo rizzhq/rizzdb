@@ -4961,3 +4961,343 @@ fn pgwire_spilled_lag_lead_large_offset_bounded_memory() {
     c.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn readonly_principal_enforces_immutable_read_only_and_rejects_maintenance() {
+    // 1. Validate Server::start rejects invalid readonly_auth configurations.
+    for bad_cfg in [
+        // readonly_auth without primary auth
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: None,
+            readonly_auth: Some(AuthConfig::scram_sha256(Some("ro".to_owned()), "ro-secret")),
+            ..Default::default()
+        },
+        // primary auth without explicit username
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(AuthConfig::scram_sha256(None, "rw-secret")),
+            readonly_auth: Some(AuthConfig::scram_sha256(Some("ro".to_owned()), "ro-secret")),
+            ..Default::default()
+        },
+        // duplicate username
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(AuthConfig::scram_sha256(
+                Some("same".to_owned()),
+                "rw-secret",
+            )),
+            readonly_auth: Some(AuthConfig::scram_sha256(
+                Some("same".to_owned()),
+                "ro-secret",
+            )),
+            ..Default::default()
+        },
+        // mismatched auth method
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(AuthConfig::scram_sha256(Some("rw".to_owned()), "rw-secret")),
+            readonly_auth: Some(AuthConfig::cleartext(Some("ro".to_owned()), "ro-secret")),
+            ..Default::default()
+        },
+    ] {
+        let db = Database::in_memory().expect("db");
+        assert!(
+            Server::start(db, bad_cfg).is_err(),
+            "expected Server::start to reject invalid readonly_auth config"
+        );
+    }
+
+    // 2. Start server with SCRAM RW + RO principals and allow_maintenance=true + backup_root.
+    let backup_dir = tempfile::tempdir().expect("backup dir");
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            auth: Some(AuthConfig::scram_sha256(
+                Some("admin".to_owned()),
+                "rw-secret-pw",
+            )),
+            readonly_auth: Some(AuthConfig::scram_sha256(
+                Some("reader".to_owned()),
+                "ro-secret-pw",
+            )),
+            allow_maintenance: true,
+            backup_root: Some(backup_dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let addr = handle.local_addr();
+
+    // Cross-principal password swap fails with 28P01.
+    let swap_err = ExtClient::connect_plain(addr, "admin", Some("ro-secret-pw"))
+        .err()
+        .expect("swapped password must fail");
+    assert!(swap_err.starts_with("28P01:"), "got {swap_err}");
+
+    // RW principal seeds table and sequence and runs maintenance cleanly.
+    let mut rw = ExtClient::connect_plain(addr, "admin", Some("rw-secret-pw")).expect("rw login");
+    for sql in [
+        "CREATE TABLE items (id INT PRIMARY KEY, v TEXT)",
+        "CREATE SEQUENCE s1 START 10",
+        "INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')",
+        "CHECKPOINT",
+    ] {
+        let (msgs, status) = rw.simple_query(sql);
+        assert_eq!(status, b'I');
+        assert!(msgs.iter().all(|m| m.tag != b'E'), "{sql} failed: {msgs:?}");
+    }
+
+    // Startup attempt by `reader` to pass `-c default_transaction_read_only=off` fails with 42501.
+    let startup_with_opts = |opt_key: &str, opt_val: &str| -> Result<(), String> {
+        let tcp = TcpStream::connect(addr).expect("connect");
+        tcp.set_nodelay(true).expect("nodelay");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut client = ExtClient {
+            stream: TestStream::Plain(tcp),
+            backend_key: None,
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&196_608_i32.to_be_bytes());
+        payload.extend_from_slice(b"user\0reader\0database\0rizzdb\0");
+        payload.extend_from_slice(opt_key.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(opt_val.as_bytes());
+        payload.push(0);
+        payload.push(0);
+        let len = (payload.len() + 4) as i32;
+        client.stream.write_all(&len.to_be_bytes()).expect("ok");
+        client.stream.write_all(&payload).expect("ok");
+        client.stream.flush().expect("ok");
+
+        let mut bare = String::new();
+        loop {
+            let msg = client.read_msg().map_err(|e| e.to_string())?;
+            match msg.tag {
+                b'R' => {
+                    let code = i32::from_be_bytes(msg.body[0..4].try_into().expect("ok"));
+                    match code {
+                        10 => {
+                            bare = "n=reader,r=roStartupNonce12345".to_owned();
+                            let cf = format!("n,,{bare}");
+                            let mut b = Vec::new();
+                            b.extend_from_slice(b"SCRAM-SHA-256\0");
+                            b.extend_from_slice(&(cf.len() as i32).to_be_bytes());
+                            b.extend_from_slice(cf.as_bytes());
+                            client.send_msg(b'p', &b);
+                            client.flush();
+                        }
+                        11 => {
+                            let sf = std::str::from_utf8(&msg.body[4..]).expect("utf8");
+                            let (cfin, _) = scram_compute_client_final(&bare, sf, "ro-secret-pw");
+                            client.send_msg(b'p', cfin.as_bytes());
+                            client.flush();
+                        }
+                        0 | 12 => {}
+                        other => panic!("unexpected auth code {other}"),
+                    }
+                }
+                b'E' => return Err(parse_error_code_and_msg(&msg.body)),
+                b'Z' => return Ok(()),
+                _ => {}
+            }
+        }
+    };
+    let err1 = startup_with_opts("options", "-c default_transaction_read_only=off")
+        .expect_err("reader must not disable default_transaction_read_only via options");
+    assert!(err1.starts_with("42501:"), "expected 42501, got {err1}");
+    let err2 = startup_with_opts("default_transaction_read_only", "off")
+        .expect_err("reader must not disable default_transaction_read_only via startup param");
+    assert!(err2.starts_with("42501:"), "expected 42501, got {err2}");
+
+    // Valid RO login succeeds and latches read-only invariants permanently.
+    let mut ro = ExtClient::connect_plain(addr, "reader", Some("ro-secret-pw")).expect("ro login");
+
+    let assert_single_cell = |c: &mut ExtClient, sql: &str, expected: &str| {
+        let (msgs, status) = c.simple_query(sql);
+        assert_eq!(status, b'I', "unexpected status for {sql}: {msgs:?}");
+        let row = msgs
+            .iter()
+            .find(|m| m.tag == b'D')
+            .unwrap_or_else(|| panic!("expected DataRow for {sql}: {msgs:?}"));
+        let flen = i32::from_be_bytes(row.body[2..6].try_into().expect("flen")) as usize;
+        let val = std::str::from_utf8(&row.body[6..6 + flen]).expect("utf8");
+        assert_eq!(val, expected, "query {sql}");
+    };
+
+    assert_single_cell(&mut ro, "SHOW default_transaction_read_only", "on");
+    assert_single_cell(&mut ro, "SHOW transaction_read_only", "on");
+    assert_single_cell(&mut ro, "SHOW is_superuser", "off");
+    assert_single_cell(&mut ro, "SELECT COUNT(*)::TEXT FROM items", "2");
+
+    // Privilege escalation & maintenance attempts fail with 42501.
+    for forbidden_sql in [
+        "SET default_transaction_read_only = off",
+        "SET transaction_read_only = off",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+        "BEGIN READ WRITE",
+        "CHECKPOINT",
+        "COMPACT TABLE items",
+        "VERIFY DATABASE",
+        "BACKUP TO 'ro_snap'",
+    ] {
+        let (msgs, status) = ro.simple_query(forbidden_sql);
+        assert_eq!(status, b'I', "session left in txn after {forbidden_sql}");
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .unwrap_or_else(|| panic!("expected 42501 for {forbidden_sql}, got {msgs:?}"));
+        assert!(
+            err.starts_with("42501:"),
+            "expected 42501 for {forbidden_sql}, got {err}"
+        );
+    }
+
+    // Inside `BEGIN`, `SET TRANSACTION READ WRITE` / `SET LOCAL transaction_read_only = off` also fail with 42501.
+    let (_, st) = ro.simple_query("BEGIN");
+    assert_eq!(st, b'T');
+    let (msgs, st) = ro.simple_query("SET TRANSACTION READ WRITE");
+    assert_eq!(st, b'E');
+    let err = parse_error_code_and_msg(&msgs.iter().find(|m| m.tag == b'E').expect("err").body);
+    assert!(err.starts_with("42501:"), "got {err}");
+    let (_, st) = ro.simple_query("ROLLBACK");
+    assert_eq!(st, b'I');
+
+    // `RESET ALL` and `DISCARD ALL` preserve `default_transaction_read_only = on` and `is_superuser = off`.
+    let (msgs, _) = ro.simple_query("SET TimeZone = 'Asia/Tokyo'");
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    let (msgs, _) = ro.simple_query("RESET ALL");
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    assert_single_cell(&mut ro, "SHOW default_transaction_read_only", "on");
+    let (msgs, _) = ro.simple_query("DISCARD ALL");
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    assert_single_cell(&mut ro, "SHOW default_transaction_read_only", "on");
+    assert_single_cell(&mut ro, "SHOW is_superuser", "off");
+
+    // All DML, DDL, ANALYZE, locking SELECT, COPY FROM STDIN, and sequence mutations fail with 25006.
+    for write_sql in [
+        "INSERT INTO items VALUES (3, 'gamma')",
+        "UPDATE items SET v = 'pwn' WHERE id = 1",
+        "DELETE FROM items WHERE id = 1",
+        "CREATE TABLE pwn (id INT PRIMARY KEY)",
+        "ALTER TABLE items ADD COLUMN extra INT",
+        "DROP TABLE items",
+        "TRUNCATE TABLE items",
+        "ANALYZE items",
+        "SELECT * FROM items WHERE id = 1 FOR UPDATE",
+        "SELECT * FROM items WHERE id = 1 FOR SHARE",
+        "SELECT nextval('s1')",
+        "SELECT setval('s1', 99)",
+        "COPY items FROM STDIN",
+    ] {
+        let (msgs, status) = ro.simple_query(write_sql);
+        assert_eq!(status, b'I', "unexpected status after {write_sql}");
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .unwrap_or_else(|| panic!("expected 25006 for {write_sql}, got {msgs:?}"));
+        assert!(
+            err.starts_with("25006:"),
+            "expected 25006 for {write_sql}, got {err}"
+        );
+    }
+
+    // Verify zero rows or sequence values were mutated.
+    assert_single_cell(&mut rw, "SELECT COUNT(*)::TEXT FROM items", "2");
+    assert_single_cell(&mut rw, "SELECT nextval('s1')::TEXT", "10");
+
+    // Even on a read-write session with `--allow-maintenance`, setting
+    // `default_transaction_read_only = on` rejects maintenance commands with 25006.
+    let (msgs, _) = rw.simple_query("SET default_transaction_read_only = on");
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    for maint_sql in [
+        "CHECKPOINT",
+        "COMPACT TABLE items",
+        "VERIFY DATABASE",
+        "BACKUP TO 'ro_fallback_snap'",
+    ] {
+        let (msgs, status) = rw.simple_query(maint_sql);
+        assert_eq!(status, b'I');
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .unwrap_or_else(|| panic!("expected 25006 for {maint_sql}, got {msgs:?}"));
+        assert!(
+            err.starts_with("25006:"),
+            "expected 25006 for {maint_sql}, got {err}"
+        );
+    }
+
+    ro.terminate();
+    rw.terminate();
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn extended_query_parse_rejects_multi_statement_strings() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "rizz", None).expect("connect");
+    let (msgs, _) = c.simple_query("CREATE TABLE multi_guard (id INT PRIMARY KEY)");
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+
+    for bad_sql in [
+        "SELECT 1; SELECT 2",
+        "SHOW TimeZone; DROP TABLE multi_guard",
+        "SET application_name = 'ok'; DELETE FROM multi_guard",
+        "BEGIN; COMMIT; SELECT 1",
+    ] {
+        c.send_parse("", bad_sql, &[]);
+        c.send_msg(b'S', &[]);
+        c.flush();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .unwrap_or_else(|| panic!("expected 42601 for {bad_sql}, got {msgs:?}"));
+        assert!(
+            err.starts_with("42601:"),
+            "expected 42601 for {bad_sql}, got {err}"
+        );
+    }
+
+    // Single statement with semicolons inside quotes/comments and trailing semicolon still parses.
+    for ok_sql in [
+        "SELECT 'a;b' AS s;",
+        "; /* leading;comment */ SHOW TimeZone ; -- trailing;comment",
+    ] {
+        c.send_parse("", ok_sql, &[]);
+        c.send_bind("", "", &[], &[], &[]);
+        c.send_execute("", 0);
+        c.send_msg(b'S', &[]);
+        c.flush();
+        let (msgs, status) = c.read_until_ready();
+        assert_eq!(status, b'I');
+        assert!(
+            msgs.iter().all(|m| m.tag != b'E'),
+            "{ok_sql} failed unexpectedly: {msgs:?}"
+        );
+    }
+
+    // Table must remain untouched.
+    let (msgs, _) = c.simple_query("SELECT COUNT(*) FROM multi_guard");
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}

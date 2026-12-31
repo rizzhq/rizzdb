@@ -286,22 +286,27 @@ fn handle_post_startup(
     }
 
     // 2. Authentication.
-    if let Some(auth) = &runtime.auth
-        && !authenticate(
+    let principal_mode = match &runtime.auth {
+        Some(auth) => match authenticate(
             stream,
             auth,
             runtime.tls_cert_hash.as_ref().map(|h| h.as_slice()),
             &startup_params,
             &runtime.shutdown,
             startup_deadline,
-        )?
-    {
-        runtime
-            .metrics
-            .auth_failures
-            .fetch_add(1, Ordering::Relaxed);
-        return Ok(());
-    }
+        )? {
+            Some(mode) => mode,
+            None => {
+                runtime
+                    .metrics
+                    .auth_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        },
+        None => crate::PrincipalMode::ReadWrite,
+    };
+    let principal_read_only = principal_mode == crate::PrincipalMode::ReadOnly;
 
     // Release the pre-auth handshake slot and atomically acquire an authenticated session slot.
     drop(pre_auth_guard);
@@ -366,9 +371,10 @@ fn handle_post_startup(
         pid,
     };
 
-    let gucs = match SessionGucs::try_from_startup_with_timeout(
+    let gucs = match SessionGucs::try_from_startup_with_policy(
         &startup_params,
         runtime.statement_timeout,
+        principal_read_only,
     ) {
         Ok(g) => g,
         Err(err) => {
@@ -411,7 +417,7 @@ fn handle_post_startup(
         shutdown: Arc::clone(&runtime.shutdown),
         max_statement_timeout: runtime.statement_timeout,
         frame_timeout,
-        allow_maintenance: runtime.allow_maintenance,
+        allow_maintenance: runtime.allow_maintenance && !principal_read_only,
         disconnect_tcp,
     };
 

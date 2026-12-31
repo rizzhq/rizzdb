@@ -18,6 +18,9 @@ fn main() {
     let mut database_url = std::env::var("DATABASE_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let mut readonly_database_url = std::env::var("READONLY_DATABASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut metrics_url = std::env::var("RIZZDB_METRICS_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -32,6 +35,9 @@ fn main() {
             "--addr" => addr = args.next().expect("missing --addr value"),
             "--dir" => dir = PathBuf::from(args.next().expect("missing --dir value")),
             "--database-url" => database_url = Some(args.next().expect("missing --database-url")),
+            "--readonly-database-url" => {
+                readonly_database_url = Some(args.next().expect("missing --readonly-database-url"))
+            }
             "--metrics-url" => metrics_url = Some(args.next().expect("missing --metrics-url")),
             "--assets-dir" => {
                 assets_dir = PathBuf::from(args.next().expect("missing --assets-dir value"));
@@ -48,7 +54,7 @@ fn main() {
             "--seed-only" => seed_only = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage:\n  rizzdb-demo-shop --database-url postgres://... [--addr 0.0.0.0:8080] [--metrics-url http://...:9100/metrics] [--assets-dir DIR]\n  rizzdb-demo-shop --seed-only [--dir DIR] [--scale tiny|small|medium|large|xl|1m|xxl|2.5m|10m] [--workers N]"
+                    "Usage:\n  rizzdb-demo-shop --database-url postgres://... [--readonly-database-url postgres://...] [--addr 0.0.0.0:8080] [--metrics-url http://...:9100/metrics] [--assets-dir DIR]\n  rizzdb-demo-shop --seed-only [--dir DIR] [--scale tiny|small|medium|large|xl|1m|xxl|2.5m|10m] [--workers N]"
                 );
                 return;
             }
@@ -89,7 +95,19 @@ fn main() {
     });
     let t0 = Instant::now();
     let cfg = PgConfig::parse_url(&url).expect("invalid --database-url / DATABASE_URL");
-    let app = Arc::new(PgShopApp::new_lazy(cfg, metrics_url));
+    let ro_cfg = match readonly_database_url {
+        Some(ro_url) => Some(
+            PgConfig::parse_url(&ro_url)
+                .expect("invalid --readonly-database-url / READONLY_DATABASE_URL"),
+        ),
+        None => {
+            eprintln!(
+                "warning: READONLY_DATABASE_URL / --readonly-database-url not set; falling back to startup default_transaction_read_only=on for /api/sql (configure rizzdb-server --readonly-user in production)"
+            );
+            None
+        }
+    };
+    let app = Arc::new(PgShopApp::new_lazy_with_readonly(cfg, ro_cfg, metrics_url));
     let srv = PgDemoHttpServer::bind_with_assets(&addr, Arc::clone(&app), assets_dir)
         .expect("PgDemoHttpServer::bind_with_assets");
     record_open_ms(t0.elapsed().as_secs_f64() * 1_000.0);

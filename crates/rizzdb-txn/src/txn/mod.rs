@@ -312,6 +312,10 @@ pub struct Txn<'e> {
     statement: std::sync::OnceLock<Arc<std::sync::Mutex<rizzdb_core::ctx::SharedResources>>>,
     /// Per-statement / per-session `lock_timeout` (`None`: wait indefinitely; ADR-0082).
     lock_timeout: Option<std::time::Duration>,
+    /// True when this transaction is an explicit or historical read-only transaction (as opposed
+    /// to an internal autocommit `SELECT` snapshot pin, which delegates sequence mutability to the
+    /// active `Statement::is_read_only()`).
+    explicit_read_only: bool,
     /// All mutable per-transaction state (replaced as a unit on fresh-snapshot retry).
     pub(crate) state: TxnMutableState,
     /// The engine (borrowed or shared, ADR-0039). Declared last, so an owned
@@ -464,8 +468,30 @@ impl<'e> Txn<'e> {
             catalog,
             statement: std::sync::OnceLock::new(),
             lock_timeout: None,
+            explicit_read_only: false,
             state,
         }
+    }
+
+    /// Marks this transaction as an explicit/historical read-only snapshot that must reject
+    /// non-transactional sequence mutations (`nextval`/`setval`) even if no read-only `Statement`
+    /// is entered.
+    #[must_use]
+    pub fn with_explicit_read_only(mut self) -> Self {
+        self.explicit_read_only = true;
+        self
+    }
+
+    /// Marks this transaction in place as an explicit read-only transaction.
+    pub fn mark_explicit_read_only(&mut self) {
+        self.explicit_read_only = true;
+    }
+
+    /// Whether SQL sequence mutations (`nextval`/`setval` via [`SequenceAccessor`]) are forbidden
+    /// on this transaction handle.
+    #[must_use]
+    pub fn is_sequence_read_only(&self) -> bool {
+        self.explicit_read_only || self.statement().get().is_read_only()
     }
 
     /// The catalog snapshot visible to this transaction: its staged DDL overlay when present,
@@ -629,7 +655,7 @@ impl<'e> Txn<'e> {
                 .clone()
         });
         let live = self.live_enums();
-        if live.is_empty() {
+        if live.is_empty() && (!self.explicit_read_only || base.get().is_read_only()) {
             return base;
         }
         let mut enums = rizzdb_core::FxMap::with_capacity(live.len());
@@ -639,6 +665,7 @@ impl<'e> Txn<'e> {
         rizzdb_core::ctx::SharedResources::new(Arc::new(EnumOverlayResources {
             inner: base,
             enums: Arc::new(enums),
+            force_read_only: self.explicit_read_only,
         }))
     }
 
@@ -725,6 +752,7 @@ impl<'e> Txn<'e> {
 struct EnumOverlayResources {
     inner: rizzdb_core::ctx::SharedResources,
     enums: Arc<rizzdb_core::FxMap<rizzdb_core::EnumTypeId, Arc<rizzdb_core::EnumDef>>>,
+    force_read_only: bool,
 }
 
 impl rizzdb_core::ctx::Resources for EnumOverlayResources {
@@ -785,6 +813,7 @@ impl rizzdb_core::ctx::Resources for EnumOverlayResources {
         rizzdb_core::ctx::SharedResources::new(Arc::new(Self {
             inner: self.inner.get().statement(),
             enums: Arc::clone(&self.enums),
+            force_read_only: self.force_read_only,
         }))
     }
 
@@ -792,6 +821,7 @@ impl rizzdb_core::ctx::Resources for EnumOverlayResources {
         rizzdb_core::ctx::SharedResources::new(Arc::new(Self {
             inner: self.inner.get().tracked_resources(),
             enums: Arc::clone(&self.enums),
+            force_read_only: self.force_read_only,
         }))
     }
 
@@ -808,7 +838,7 @@ impl rizzdb_core::ctx::Resources for EnumOverlayResources {
     }
 
     fn is_read_only(&self) -> bool {
-        self.inner.get().is_read_only()
+        self.force_read_only || self.inner.get().is_read_only()
     }
 
     fn random_u64(&self) -> u64 {
@@ -853,6 +883,7 @@ mod enum_overlay_tests {
         let wrapped = EnumOverlayResources {
             inner: SharedResources::default(),
             enums: Arc::new(map),
+            force_read_only: false,
         };
         assert!(wrapped.check_cancel().is_ok());
         assert!(wrapped.reserve(64).is_ok());

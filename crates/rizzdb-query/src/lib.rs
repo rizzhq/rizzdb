@@ -76,8 +76,8 @@ pub use rizzdb_core::ast::{
 #[cfg(feature = "testing")]
 pub use rizzdb_exec::kernels::{group_key_values, kernel_rows};
 pub use rizzdb_sql::scanner::{
-    peek_leading_sql_keyword, scan_parenthesized_sql, split_sql_statements,
-    strip_leading_sql_comments, strip_sql_comments,
+    peek_leading_sql_keyword, scan_parenthesized_sql, split_single_sql_statement,
+    split_sql_statements, strip_leading_sql_comments, strip_sql_comments,
 };
 pub use rizzdb_sql::{
     ExecuteArg, ParsedExecute, ParsedPrepare, SqlTypeName, parse_execute_command,

@@ -39,6 +39,11 @@ spec:
                 secretKeyRef:
                   name: rizzdb-auth
                   key: database-url
+            - name: READONLY_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rizzdb-auth
+                  key: readonly-database-url
             - name: RIZZDB_METRICS_URL
               value: "http://rizzdb-rw.rizzdb.svc.cluster.local:9100/metrics"
             - name: RIZZDB_PG_POOL_SIZE

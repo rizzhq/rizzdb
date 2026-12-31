@@ -5,7 +5,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rizzdb_core::{DataType, Error, Result};
-use rizzdb_query::{estimate_result_set_bytes, strip_leading_sql_comments};
+use rizzdb_query::{
+    estimate_result_set_bytes, split_single_sql_statement, strip_leading_sql_comments,
+};
 
 use super::control::{execute_control, might_be_txn_end_or_bypass, parse_control_command};
 use super::prepared::{
@@ -28,6 +30,11 @@ use crate::wire::{
     write_row_view,
 };
 use crate::{ServerRuntime, SessionPoolSlot};
+
+#[inline]
+fn split_single_extended_statement(sql: &str) -> Result<Option<&str>> {
+    split_single_sql_statement(sql)
+}
 
 fn read_cstr_slice<'a>(body: &'a [u8], off: &mut usize) -> Result<&'a str> {
     let rest = body.get(*off..).ok_or_else(|| Error::InvalidQuery {
@@ -71,7 +78,7 @@ pub(super) fn handle_parse(
                 kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "negative parameter OID count in Parse".to_owned(),
             })?;
-        let trimmed_s = query_s.trim().trim_end_matches(';').trim();
+        let trimmed_s = split_single_extended_statement(query_s)?.unwrap_or("");
         if state.sql.is_aborted() {
             let allowed_end = might_be_txn_end_or_bypass(trimmed_s)
                 && matches!(

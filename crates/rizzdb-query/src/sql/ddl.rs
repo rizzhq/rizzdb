@@ -535,6 +535,9 @@ pub(super) fn exec_stmt_in_txn(
 ) -> Result<SqlResult> {
     let is_read_only =
         txn.kind() == rizzdb_txn::TxnKind::ReadOnly || txn.statement().get().is_read_only();
+    if is_read_only && txn.kind() == rizzdb_txn::TxnKind::ReadOnly {
+        txn.mark_explicit_read_only();
+    }
     let Some(utility) = stmt.utility() else {
         return match stmt.kind() {
             StatementKind::Query => {
@@ -1077,7 +1080,7 @@ pub(super) fn exec_stmt_on_engine(
             _ => Err(transaction_control()),
         };
     };
-    if is_read_only && !matches!(utility, Utility::Checkpoint | Utility::CompactTable { .. }) {
+    if is_read_only {
         return Err(Error::ReadOnlyTransaction);
     }
     match utility {

@@ -251,6 +251,10 @@ fn main() {
     let mut user: Option<String> = None;
     let mut password: Option<String> = None;
     let mut password_file: Option<String> = None;
+    let mut readonly_user: Option<String> = None;
+    let mut readonly_password: Option<String> = None;
+    let mut readonly_password_file: Option<String> = None;
+    let mut readonly_password_env: Option<String> = None;
     let mut auth_method = AuthMethod::ScramSha256;
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
@@ -278,7 +282,13 @@ fn main() {
                     process::exit(2);
                 }
             },
-            "--user" => user = args.next(),
+            "--user" => {
+                let Some(u) = args.next().filter(|s| !s.is_empty()) else {
+                    eprintln!("--user requires a non-empty username");
+                    process::exit(2);
+                };
+                user = Some(u);
+            }
             "--password" => {
                 eprintln!(
                     "warning: passing --password on the command line exposes secrets in process listings; prefer --password-file or RIZZDB_PASSWORD"
@@ -295,6 +305,37 @@ fn main() {
                     process::exit(2);
                 };
                 password_file = Some(path);
+            }
+            "--readonly-user" => {
+                let Some(u) = args.next().filter(|s| !s.is_empty()) else {
+                    eprintln!("--readonly-user requires a non-empty username");
+                    process::exit(2);
+                };
+                readonly_user = Some(u);
+            }
+            "--readonly-password" => {
+                eprintln!(
+                    "warning: passing --readonly-password on the command line exposes secrets in process listings; prefer --readonly-password-file or RIZZDB_READONLY_PASSWORD"
+                );
+                let Some(pw) = args.next() else {
+                    eprintln!("--readonly-password requires a value");
+                    process::exit(2);
+                };
+                readonly_password = Some(pw);
+            }
+            "--readonly-password-file" => {
+                let Some(path) = args.next() else {
+                    eprintln!("--readonly-password-file requires a file path");
+                    process::exit(2);
+                };
+                readonly_password_file = Some(path);
+            }
+            "--readonly-password-env" => {
+                let Some(var_name) = args.next().filter(|s| !s.is_empty()) else {
+                    eprintln!("--readonly-password-env requires an environment variable name");
+                    process::exit(2);
+                };
+                readonly_password_env = Some(var_name);
             }
             "--auth-method" => match args.next().as_deref() {
                 Some("scram" | "scram-sha-256") => auth_method = AuthMethod::ScramSha256,
@@ -401,6 +442,7 @@ fn main() {
                     "Usage:\n  \
                      rizzdb-server [--data <dir>] [--listen 127.0.0.1:5432] \
                      [--storage row|column] [--user <name>] [--password-file <path> | --password <pw>] \
+                     [--readonly-user <name> (--readonly-password-file <path> | --readonly-password-env <VAR> | --readonly-password <pw>)] \
                      [--auth-method scram|cleartext] [--tls-cert <pem> --tls-key <pem>] [--require-tls] \
                      [--backup-root <dir>] [--allow-maintenance] [--metrics-listen <addr>] \
                      [--scrub-interval-secs <n>] [--scrub-bytes-per-sec <n>] \
@@ -411,7 +453,7 @@ fn main() {
                      [--query-memory-limit-mb <n>] [--workers <n>] [--write-set-spill-bytes <n>] \
                      [--shutdown-drain-secs <n>]\n  \
                      rizzdb-server verify --data <dir> [--storage row|column] [--json]\n  \
-                     Environment: RIZZDB_PASSWORD (used if --password-file/--password omitted)"
+                     Environment: RIZZDB_PASSWORD, RIZZDB_READONLY_PASSWORD"
                 );
                 return;
             }
@@ -459,6 +501,75 @@ fn main() {
         process::exit(2);
     }
 
+    let resolved_readonly_password = if let Some(path) = readonly_password_file {
+        let pw = read_password_file(&path);
+        if pw.is_empty() {
+            eprintln!(
+                "error: --readonly-password-file {path:?} is empty; refusing to start with an empty password"
+            );
+            process::exit(2);
+        }
+        Some(pw)
+    } else if let Some(var_name) = readonly_password_env {
+        match env::var(&var_name) {
+            Ok(pw) if pw.is_empty() => {
+                eprintln!("error: environment variable {var_name:?} is empty");
+                process::exit(2);
+            }
+            Ok(pw) => Some(pw),
+            Err(env::VarError::NotPresent) => {
+                eprintln!(
+                    "error: environment variable {var_name:?} specified by --readonly-password-env is not set"
+                );
+                process::exit(2);
+            }
+            Err(env::VarError::NotUnicode(_)) => {
+                eprintln!("error: environment variable {var_name:?} is not valid UTF-8");
+                process::exit(2);
+            }
+        }
+    } else if let Some(pw) = readonly_password {
+        if pw.is_empty() {
+            eprintln!("error: --readonly-password must not be empty");
+            process::exit(2);
+        }
+        Some(pw)
+    } else {
+        match env::var("RIZZDB_READONLY_PASSWORD") {
+            Ok(pw) if pw.is_empty() => {
+                eprintln!("error: RIZZDB_READONLY_PASSWORD is set to an empty string");
+                process::exit(2);
+            }
+            Ok(pw) => Some(pw),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                eprintln!("error: RIZZDB_READONLY_PASSWORD is not valid UTF-8");
+                process::exit(2);
+            }
+        }
+    };
+
+    if readonly_user.is_some() && resolved_readonly_password.is_none() {
+        eprintln!(
+            "--readonly-user requires --readonly-password-file, --readonly-password-env, --readonly-password, or RIZZDB_READONLY_PASSWORD"
+        );
+        process::exit(2);
+    }
+    if readonly_user.is_none() && resolved_readonly_password.is_some() {
+        eprintln!("error: read-only password configured without --readonly-user <name>");
+        process::exit(2);
+    }
+    if let Some(ro_u) = &readonly_user {
+        let Some(rw_u) = user.as_deref().filter(|s| !s.is_empty()) else {
+            eprintln!("--readonly-user requires an explicit --user <name> and primary password");
+            process::exit(2);
+        };
+        if rw_u == ro_u {
+            eprintln!("error: --readonly-user {ro_u:?} must differ from --user");
+            process::exit(2);
+        }
+    }
+
     if resolved_password.is_some() && auth_method == AuthMethod::Cleartext && !require_tls {
         eprintln!(
             "WARNING: --auth-method cleartext enabled without --require-tls; passwords will be sent in plaintext"
@@ -470,6 +581,13 @@ fn main() {
         password: pw,
         method: auth_method,
     });
+    server_cfg.readonly_auth = readonly_user
+        .zip(resolved_readonly_password)
+        .map(|(ro_u, pw)| AuthConfig {
+            user: Some(ro_u),
+            password: pw,
+            method: auth_method,
+        });
     server_cfg.tls = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => match TlsConfig::from_pem_files(&cert, &key, require_tls) {
             Ok(t) => Some(t),

@@ -9,6 +9,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum accepted single backend `pgwire` frame payload length (16 MiB) so a malformed or hostile
+/// frame header cannot trigger an unbounded multi-gigabyte `Vec` allocation.
+const MAX_PGWIRE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative `DataRow` payload bytes buffered by an unbounded internal query (`32 MiB`).
+const MAX_PGWIRE_RESULT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum cumulative `DataRow` payload bytes buffered by a row-capped query (`max_rows > 0`,
+/// `4 MiB`), preventing `200 * multi-MiB` wide-row OOM amplification in `/api/sql`.
+const MAX_BOUNDED_QUERY_RESULT_BYTES: usize = 4 * 1024 * 1024;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -27,6 +35,11 @@ pub struct PgConfig {
     pub password: Option<String>,
     /// Database name.
     pub database: String,
+    /// Optional PostgreSQL startup `options` string (e.g. `"-c statement_timeout=5s"`).
+    pub options: Option<String>,
+    /// When `true`, `PooledConn::drop` unconditionally executes `DISCARD ALL` before returning a
+    /// connection to the idle pool (and closes the socket if reset fails).
+    pub reset_session_on_return: bool,
     /// Whether to require TLS (`sslmode=require|verify-ca|verify-full`).
     pub require_tls: bool,
     /// Whether to attempt TLS upgrade (`sslmode != disable`).
@@ -86,6 +99,7 @@ impl PgConfig {
 
         let mut require_tls = false;
         let mut prefer_tls = true;
+        let mut options: Option<String> = None;
         let mut ca_file = std::env::var("RIZZDB_TLS_CA").ok().map(PathBuf::from);
         if let Some(q) = query {
             for pair in q.split('&') {
@@ -109,6 +123,9 @@ impl PgConfig {
                         "sslrootcert" if !v.is_empty() => {
                             ca_file = Some(PathBuf::from(pct_decode(v)));
                         }
+                        "options" if !v.is_empty() => {
+                            options = Some(pct_decode(v));
+                        }
                         _ => {}
                     }
                 }
@@ -126,11 +143,28 @@ impl PgConfig {
             user,
             password,
             database,
+            options,
+            reset_session_on_return: false,
             require_tls,
             prefer_tls,
             ca_file,
             pool_size,
         })
+    }
+
+    /// Appends startup `-c` option tokens without overwriting existing `options`.
+    #[must_use]
+    pub fn with_appended_options(mut self, extra: &str) -> Self {
+        let extra = extra.trim();
+        if !extra.is_empty() {
+            self.options = Some(match self.options.take() {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{} {extra}", existing.trim())
+                }
+                _ => extra.to_owned(),
+            });
+        }
+        self
     }
 }
 
@@ -209,6 +243,23 @@ pub struct PgResult {
     pub tag: String,
 }
 
+/// Bounded Extended Query result set preserving `Describe('P')` and `PortalSuspended` metadata.
+#[derive(Clone, Debug)]
+pub struct PgBoundedResult {
+    /// Column names in order.
+    pub columns: Arc<Vec<String>>,
+    /// Decoded rows (up to `max_rows`).
+    pub rows: Vec<PgRow>,
+    /// Command completion tag (empty when `suspended == true`).
+    pub tag: String,
+    /// Whether `Execute` paused at `max_rows` and emitted `PortalSuspended` (`'s'`).
+    pub suspended: bool,
+    /// Whether `Describe('P')` emitted `NoData` (`'n'`, non-row-returning command).
+    pub no_data: bool,
+    /// Whether `Execute` emitted `EmptyQueryResponse` (`'I'`).
+    pub empty_query: bool,
+}
+
 enum WireStream {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
@@ -239,14 +290,25 @@ impl Write for WireStream {
     }
 }
 
-/// A single authenticated PostgreSQL v3 connection.
+/// A single authenticated PostgreSQL v3 connection with `ReadyForQuery` state tracking.
 pub struct PgConn {
     stream: WireStream,
     broken: bool,
+    tx_state: u8,
+    dirty_session: bool,
 }
 
 impl PgConn {
     fn connect(cfg: &PgConfig) -> Result<Self, String> {
+        if cfg.user.as_bytes().contains(&0)
+            || cfg.database.as_bytes().contains(&0)
+            || cfg
+                .options
+                .as_deref()
+                .is_some_and(|o| o.as_bytes().contains(&0))
+        {
+            return Err("PostgreSQL startup parameter contains NUL byte".to_owned());
+        }
         let addrs: Vec<_> = (cfg.host.as_str(), cfg.port)
             .to_socket_addrs()
             .map_err(|e| format!("resolve {}:{}: {e}", cfg.host, cfg.port))?
@@ -324,7 +386,13 @@ impl PgConn {
         body.extend_from_slice(b"database\0");
         body.extend_from_slice(cfg.database.as_bytes());
         body.push(0);
-        body.extend_from_slice(b"application_name\0rizzdb-demo-shop\0\0");
+        body.extend_from_slice(b"application_name\0rizzdb-demo-shop\0");
+        if let Some(opts) = cfg.options.as_deref().filter(|s| !s.is_empty()) {
+            body.extend_from_slice(b"options\0");
+            body.extend_from_slice(opts.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
         let len = i32::try_from(body.len() + 4).map_err(|_| "startup too long".to_owned())?;
         stream
             .write_all(&len.to_be_bytes())
@@ -408,9 +476,17 @@ impl PgConn {
                 }
                 b'E' => return Err(format!("pgwire auth failed: {}", parse_pg_error(&frame))),
                 b'Z' => {
+                    let tx_state = frame.first().copied().unwrap_or(b'E');
+                    if tx_state != b'I' {
+                        return Err(format!(
+                            "unexpected post-startup ReadyForQuery status: {tx_state:?}"
+                        ));
+                    }
                     return Ok(Self {
                         stream,
                         broken: false,
+                        tx_state: b'I',
+                        dirty_session: false,
                     });
                 }
                 _ => {}
@@ -418,19 +494,67 @@ impl PgConn {
         }
     }
 
+    /// Current PostgreSQL `ReadyForQuery` status byte (`b'I'`, `b'T'`, or `b'E'`).
+    #[must_use]
+    pub fn tx_state(&self) -> u8 {
+        self.tx_state
+    }
+
     /// Executes a SQL statement using Simple Query (`Q`) and returns all rows.
     pub fn query(&mut self, sql: &str) -> Result<PgResult, String> {
-        let mut body = sql.as_bytes().to_vec();
+        if sql.as_bytes().contains(&0) {
+            return Err("SQL statement must not contain NUL byte".to_owned());
+        }
+        self.tx_state = b'E';
+        let mut body = Vec::with_capacity(sql.len() + 1);
+        body.extend_from_slice(sql.as_bytes());
         body.push(0);
         if let Err(e) = write_frame(&mut self.stream, b'Q', &body) {
             self.broken = true;
             return Err(format!("pgwire write failed: {e}"));
         }
-        self.read_until_ready()
+        let bounded = self.read_until_ready(MAX_PGWIRE_RESULT_BYTES)?;
+        Ok(PgResult {
+            columns: bounded.columns,
+            rows: bounded.rows,
+            tag: bounded.tag,
+        })
     }
 
     /// Executes a parameterized SQL statement using Extended Query (`Parse`/`Bind`/`Execute`/`Sync`).
     pub fn query_params(&mut self, sql: &str, params: &[Option<&str>]) -> Result<PgResult, String> {
+        let bounded = self.query_extended_bounded(sql, params, 0)?;
+        Ok(PgResult {
+            columns: bounded.columns,
+            rows: bounded.rows,
+            tag: bounded.tag,
+        })
+    }
+
+    /// Executes a single SQL statement via Extended Query (`Parse` -> `Bind` -> `Describe('P')` ->
+    /// `Execute(max_rows)` -> `Close('P', "")` -> `Close('S', "")` -> `Sync`) in a single network
+    /// round-trip.
+    ///
+    /// Extended Query `Parse` rejects multi-statement strings at the protocol boundary (`42601`),
+    /// `Execute(max_rows)` pulls at most `max_rows` rows from a streaming server portal without
+    /// materializing large tables, and `Close('P', "")` + `Close('S', "")` + `Sync` immediately
+    /// release the unnamed portal and prepared statement before `ReadyForQuery`.
+    pub fn query_extended_bounded(
+        &mut self,
+        sql: &str,
+        params: &[Option<&str>],
+        max_rows: i32,
+    ) -> Result<PgBoundedResult, String> {
+        if max_rows < 0 {
+            return Err("max_rows must be non-negative".to_owned());
+        }
+        if sql.as_bytes().contains(&0) {
+            return Err("SQL statement must not contain NUL byte".to_owned());
+        }
+        let param_count =
+            i16::try_from(params.len()).map_err(|_| "too many bind parameters".to_owned())?;
+        self.tx_state = b'E';
+
         let mut pbody = Vec::with_capacity(sql.len() + 4);
         pbody.push(0); // unnamed statement
         pbody.extend_from_slice(sql.as_bytes());
@@ -441,13 +565,15 @@ impl PgConn {
         bbody.push(0); // unnamed portal
         bbody.push(0); // unnamed statement
         bbody.extend_from_slice(&0_i16.to_be_bytes()); // text param format
-        bbody.extend_from_slice(&i16::try_from(params.len()).unwrap_or(0).to_be_bytes());
+        bbody.extend_from_slice(&param_count.to_be_bytes());
         for p in params {
             match p {
                 None => bbody.extend_from_slice(&(-1_i32).to_be_bytes()),
                 Some(s) => {
                     let b = s.as_bytes();
-                    bbody.extend_from_slice(&i32::try_from(b.len()).unwrap_or(0).to_be_bytes());
+                    let plen = i32::try_from(b.len())
+                        .map_err(|_| "bind parameter too large".to_owned())?;
+                    bbody.extend_from_slice(&plen.to_be_bytes());
                     bbody.extend_from_slice(b);
                 }
             }
@@ -455,26 +581,39 @@ impl PgConn {
         bbody.extend_from_slice(&0_i16.to_be_bytes()); // text result format
 
         let dbody = b"P\0";
-        let mut ebody = Vec::with_capacity(5);
-        ebody.push(0); // unnamed portal
-        ebody.extend_from_slice(&0_i32.to_be_bytes()); // max_rows = 0 (all)
+        let mut ebody = [0u8; 5];
+        ebody[0] = 0; // unnamed portal
+        ebody[1..5].copy_from_slice(&max_rows.to_be_bytes());
+        let cpbody = b"P\0"; // close unnamed portal (even inside explicit txns)
+        let csbody = b"S\0"; // close unnamed prepared statement
 
         let res = write_frame_no_flush(&mut self.stream, b'P', &pbody)
             .and_then(|()| write_frame_no_flush(&mut self.stream, b'B', &bbody))
             .and_then(|()| write_frame_no_flush(&mut self.stream, b'D', dbody))
             .and_then(|()| write_frame_no_flush(&mut self.stream, b'E', &ebody))
+            .and_then(|()| write_frame_no_flush(&mut self.stream, b'C', cpbody))
+            .and_then(|()| write_frame_no_flush(&mut self.stream, b'C', csbody))
             .and_then(|()| write_frame(&mut self.stream, b'S', &[]));
         if let Err(e) = res {
             self.broken = true;
             return Err(format!("pgwire extended write failed: {e}"));
         }
-        self.read_until_ready()
+        let max_bytes = if max_rows > 0 {
+            MAX_BOUNDED_QUERY_RESULT_BYTES
+        } else {
+            MAX_PGWIRE_RESULT_BYTES
+        };
+        self.read_until_ready(max_bytes)
     }
 
-    fn read_until_ready(&mut self) -> Result<PgResult, String> {
+    fn read_until_ready(&mut self, max_result_bytes: usize) -> Result<PgBoundedResult, String> {
         let mut columns = Arc::new(Vec::new());
         let mut rows = Vec::new();
+        let mut total_row_bytes = 0usize;
         let mut tag = String::new();
+        let mut suspended = false;
+        let mut no_data = false;
+        let mut empty_query = false;
         let mut err: Option<String> = None;
 
         loop {
@@ -489,14 +628,17 @@ impl PgConn {
                 b'T' => {
                     if frame.len() >= 2 {
                         let ncols = i16::from_be_bytes([frame[0], frame[1]]).max(0) as usize;
-                        let mut cols = Vec::with_capacity(ncols);
+                        let mut cols = Vec::with_capacity(ncols.min(frame.len() / 19));
                         let mut off = 2;
                         for _ in 0..ncols {
-                            if let Some(rel) = frame[off..].iter().position(|&b| b == 0) {
+                            if let Some(rel) = frame
+                                .get(off..)
+                                .and_then(|s| s.iter().position(|&b| b == 0))
+                            {
                                 cols.push(
                                     String::from_utf8_lossy(&frame[off..off + rel]).into_owned(),
                                 );
-                                off += rel + 1 + 18; // skip table_oid..format
+                                off = off.saturating_add(rel).saturating_add(19);
                             } else {
                                 break;
                             }
@@ -504,34 +646,56 @@ impl PgConn {
                         columns = Arc::new(cols);
                     }
                 }
+                b'n' => {
+                    no_data = true;
+                    self.dirty_session = true;
+                }
+                b'I' => {
+                    empty_query = true;
+                }
+                b's' => {
+                    suspended = true;
+                }
+                b'S' => {
+                    self.dirty_session = true;
+                }
                 b'D' => {
-                    if frame.len() >= 2 {
-                        let ncols = i16::from_be_bytes([frame[0], frame[1]]).max(0) as usize;
-                        let mut cells = Vec::with_capacity(ncols);
-                        let mut off = 2;
-                        for _ in 0..ncols {
-                            if off + 4 > frame.len() {
-                                break;
+                    if err.is_none() {
+                        total_row_bytes = total_row_bytes.saturating_add(frame.len());
+                        if total_row_bytes > max_result_bytes {
+                            rows.clear();
+                            rows.shrink_to_fit();
+                            err = Some(format!(
+                                "result set exceeds maximum response size ({max_result_bytes} bytes)"
+                            ));
+                        } else if frame.len() >= 2 {
+                            let ncols = i16::from_be_bytes([frame[0], frame[1]]).max(0) as usize;
+                            let mut cells = Vec::with_capacity(ncols.min(frame.len() / 4));
+                            let mut off = 2;
+                            for _ in 0..ncols {
+                                if off + 4 > frame.len() {
+                                    break;
+                                }
+                                let flen = i32::from_be_bytes(
+                                    frame[off..off + 4].try_into().unwrap_or([0; 4]),
+                                );
+                                off += 4;
+                                if flen < 0 {
+                                    cells.push(None);
+                                } else {
+                                    let n = flen as usize;
+                                    let end = off.saturating_add(n).min(frame.len());
+                                    cells.push(Some(
+                                        String::from_utf8_lossy(&frame[off..end]).into_owned(),
+                                    ));
+                                    off = end;
+                                }
                             }
-                            let flen = i32::from_be_bytes(
-                                frame[off..off + 4].try_into().unwrap_or([0; 4]),
-                            );
-                            off += 4;
-                            if flen < 0 {
-                                cells.push(None);
-                            } else {
-                                let n = flen as usize;
-                                let end = (off + n).min(frame.len());
-                                cells.push(Some(
-                                    String::from_utf8_lossy(&frame[off..end]).into_owned(),
-                                ));
-                                off = end;
-                            }
+                            rows.push(PgRow {
+                                columns: Arc::clone(&columns),
+                                cells,
+                            });
                         }
-                        rows.push(PgRow {
-                            columns: Arc::clone(&columns),
-                            cells,
-                        });
                     }
                 }
                 b'C' => {
@@ -542,14 +706,54 @@ impl PgConn {
                 b'E' => {
                     err = Some(parse_pg_error(&frame));
                 }
-                b'Z' => break,
+                b'Z' => {
+                    match frame.first().copied() {
+                        Some(st @ (b'I' | b'T' | b'E')) => self.tx_state = st,
+                        _ => {
+                            self.broken = true;
+                            return Err("invalid ReadyForQuery status byte".to_owned());
+                        }
+                    }
+                    break;
+                }
                 _ => {}
             }
         }
         if let Some(e) = err {
             return Err(e);
         }
-        Ok(PgResult { columns, rows, tag })
+        Ok(PgBoundedResult {
+            columns,
+            rows,
+            tag,
+            suspended,
+            no_data,
+            empty_query,
+        })
+    }
+
+    /// Ensures the connection is idle (`tx_state == b'I'`) and free of leaked session state before
+    /// returning to [`PgPool`]. Mirrors PgBouncer server release hygiene: any socket left in `'T'`
+    /// or `'E'` is rolled back, dirty/untrusted sessions run `DISCARD ALL`, and any failure closes
+    /// the underlying socket instead of poisoning subsequent borrowers.
+    fn sanitize_before_return(&mut self, force_reset: bool) -> bool {
+        if self.broken {
+            return false;
+        }
+        if self.tx_state != b'I'
+            && (self.query("ROLLBACK").is_err() || self.broken || self.tx_state != b'I')
+        {
+            self.broken = true;
+            return false;
+        }
+        if self.dirty_session || force_reset {
+            if self.query("DISCARD ALL").is_err() || self.broken || self.tx_state != b'I' {
+                self.broken = true;
+                return false;
+            }
+            self.dirty_session = false;
+        }
+        !self.broken && self.tx_state == b'I'
     }
 }
 
@@ -608,7 +812,7 @@ impl PgPool {
             idle.pop()
         };
         let conn = match existing {
-            Some(c) if !c.broken => c,
+            Some(c) if !c.broken && c.tx_state == b'I' => c,
             _ => match PgConn::connect(&self.cfg) {
                 Ok(c) => c,
                 Err(e) => {
@@ -671,6 +875,26 @@ impl PgPool {
             Err(e) => Err(e),
         }
     }
+
+    /// Runs a single bounded Extended Query (`max_rows`) on a pooled connection.
+    pub fn query_extended_bounded(
+        &self,
+        sql: &str,
+        params: &[Option<&str>],
+        max_rows: i32,
+    ) -> Result<PgBoundedResult, String> {
+        let mut conn = self.get()?;
+        match conn.query_extended_bounded(sql, params, max_rows) {
+            Ok(res) => Ok(res),
+            Err(_) if conn.is_broken() => {
+                drop(conn);
+                self.discard_idle();
+                let mut fresh = self.get()?;
+                fresh.query_extended_bounded(sql, params, max_rows)
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// RAII handle returning a [`PgConn`] to its [`PgPool`] on drop.
@@ -693,6 +917,25 @@ impl PooledConn<'_> {
             .query_params(sql, params)
     }
 
+    /// Executes a bounded Extended Query (`max_rows`) on this leased connection.
+    pub fn query_extended_bounded(
+        &mut self,
+        sql: &str,
+        params: &[Option<&str>],
+        max_rows: i32,
+    ) -> Result<PgBoundedResult, String> {
+        self.conn
+            .as_mut()
+            .expect("active conn")
+            .query_extended_bounded(sql, params, max_rows)
+    }
+
+    /// Current PostgreSQL `ReadyForQuery` status byte (`b'I'`, `b'T'`, or `b'E'`).
+    #[must_use]
+    pub fn tx_state(&self) -> u8 {
+        self.conn.as_ref().map_or(b'E', PgConn::tx_state)
+    }
+
     /// Whether the underlying socket encountered an I/O error and will be discarded on drop.
     pub fn is_broken(&self) -> bool {
         self.conn.as_ref().is_none_or(|c| c.broken)
@@ -701,8 +944,8 @@ impl PooledConn<'_> {
 
 impl Drop for PooledConn<'_> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take()
-            && !conn.broken
+        if let Some(mut conn) = self.conn.take()
+            && conn.sanitize_before_return(self.pool.cfg.reset_session_on_return)
         {
             let mut idle = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
             idle.push(conn);
@@ -724,7 +967,16 @@ fn read_frame(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
             "invalid pgwire frame length",
         ));
     }
-    let mut body = vec![0u8; (len - 4) as usize];
+    let body_len = (len - 4) as usize;
+    if body_len > MAX_PGWIRE_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "pgwire frame payload ({body_len} bytes) exceeds {MAX_PGWIRE_FRAME_BYTES} limit"
+            ),
+        ));
+    }
+    let mut body = vec![0u8; body_len];
     stream.read_exact(&mut body)?;
     Ok((tag, body))
 }

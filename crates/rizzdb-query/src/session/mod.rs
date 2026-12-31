@@ -252,7 +252,7 @@ impl SqlSession {
         }
         debug_assert!(self.txn.is_none());
         let engine = self.engine()?;
-        let ro = self.gucs.default_transaction_read_only();
+        let ro = self.gucs.is_principal_read_only() || self.gucs.default_transaction_read_only();
         self.txn = Some(if ro {
             engine.session().begin_read_only()?
         } else {
@@ -281,6 +281,11 @@ impl SqlSession {
     /// PostgreSQL-style `BEGIN [READ ONLY | READ WRITE]` / `START TRANSACTION ...`.
     pub fn begin_explicit_with_mode(&mut self, read_only: Option<bool>) -> Result<BeginOutcome> {
         self.check_not_aborted(false)?;
+        if self.gucs.is_principal_read_only() && read_only == Some(false) {
+            return Err(Error::PermissionDenied {
+                message: "cannot start read-write transaction for read-only user".to_owned(),
+            });
+        }
         match self.state {
             TxnBlockState::Explicit => Ok(BeginOutcome::AlreadyInTransaction),
             TxnBlockState::Implicit => {
@@ -296,7 +301,8 @@ impl SqlSession {
             }
             TxnBlockState::Idle => {
                 let engine = self.engine()?;
-                let ro = read_only.unwrap_or(self.gucs.default_transaction_read_only());
+                let ro = self.gucs.is_principal_read_only()
+                    || read_only.unwrap_or(self.gucs.default_transaction_read_only());
                 self.txn = Some(if ro {
                     engine.session().begin_read_only()?
                 } else {
@@ -318,6 +324,11 @@ impl SqlSession {
 
     /// Strict `BEGIN [READ ONLY | READ WRITE]` for embedded Rust callers.
     pub fn begin_explicit_strict_with_mode(&mut self, read_only: Option<bool>) -> Result<()> {
+        if self.gucs.is_principal_read_only() && read_only == Some(false) {
+            return Err(Error::PermissionDenied {
+                message: "cannot start read-write transaction for read-only user".to_owned(),
+            });
+        }
         if self.state != TxnBlockState::Idle {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::Syntax,
@@ -325,7 +336,8 @@ impl SqlSession {
             });
         }
         let engine = self.engine()?;
-        let ro = read_only.unwrap_or(self.gucs.default_transaction_read_only());
+        let ro = self.gucs.is_principal_read_only()
+            || read_only.unwrap_or(self.gucs.default_transaction_read_only());
         self.txn = Some(if ro {
             engine.session().begin_read_only()?
         } else {
@@ -345,9 +357,15 @@ impl SqlSession {
     ///   been taken yet, the underlying txn is swapped to a read-only txn; otherwise the existing
     ///   txn is retained and `transaction_read_only` enforces `25006` on all subsequent writes).
     /// - Switching `READ ONLY` -> `READ WRITE` fails with SQLSTATE `25001`
-    ///   (`ActiveSqlTransaction`) once a snapshot/query has run or inside a savepoint.
+    ///   (`ActiveSqlTransaction`) once a snapshot/query has run or inside a savepoint, and fails
+    ///   unconditionally with SQLSTATE `42501` (`PermissionDenied`) for a read-only principal.
     pub fn set_transaction_read_only(&mut self, ro: bool) -> Result<()> {
         self.check_not_aborted(false)?;
+        if self.gucs.is_principal_read_only() && !ro {
+            return Err(Error::PermissionDenied {
+                message: "cannot set transaction read-write mode for read-only user".to_owned(),
+            });
+        }
         let Some(tx) = self.txn.as_ref() else {
             return Ok(());
         };
@@ -670,7 +688,7 @@ impl SqlSession {
                     }
                 }
             }
-        } else if self.gucs.default_transaction_read_only()
+        } else if self.gucs.effective_transaction_read_only()
             && (prepared.is_locking_select() || prepared.is_dml() || prepared.is_ddl())
         {
             Err(Error::ReadOnlyTransaction)

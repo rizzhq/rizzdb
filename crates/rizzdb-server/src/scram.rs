@@ -21,6 +21,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Compares a variable-length client credential against a pre-computed 32-byte SHA-256 digest in
 /// constant time so timing leaks neither byte length nor expected hash block count.
+#[cfg(test)]
 pub(crate) fn constant_time_eq_digest(client: &[u8], expected_digest: &[u8; 32]) -> bool {
     let client_digest = sha256(client);
     constant_time_eq(&client_digest, expected_digest)

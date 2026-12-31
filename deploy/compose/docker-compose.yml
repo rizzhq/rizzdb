@@ -28,6 +28,7 @@ services:
     read_only: true
     environment:
       RIZZDB_PASSWORD: ${RIZZDB_PASSWORD:-change-me-in-production}
+      RIZZDB_READONLY_PASSWORD: ${RIZZDB_READONLY_PASSWORD:-change-me-readonly-in-production}
     command:
       - "--data"
       - "/data"
@@ -37,6 +38,8 @@ services:
       - "0.0.0.0:9100"
       - "--user"
       - "${RIZZDB_USER:-rizzdb}"
+      - "--readonly-user"
+      - "${RIZZDB_READONLY_USER:-rizz_ro}"
       - "--backup-root"
       - "/backups"
       - "--allow-maintenance"
@@ -72,6 +75,7 @@ services:
       PORT: "8080"
       RIZZDB_ASSETS_DIR: /usr/share/rizzdb/assets
       DATABASE_URL: postgres://${RIZZDB_USER:-rizzdb}:${RIZZDB_PASSWORD:-change-me-in-production}@rizzdb-server:5432/rizzdb?sslmode=disable
+      READONLY_DATABASE_URL: postgres://${RIZZDB_READONLY_USER:-rizz_ro}:${RIZZDB_READONLY_PASSWORD:-change-me-readonly-in-production}@rizzdb-server:5432/rizzdb?sslmode=disable
       RIZZDB_METRICS_URL: http://rizzdb-server:9100/metrics
       RIZZDB_PG_POOL_SIZE: "8"
     ports:

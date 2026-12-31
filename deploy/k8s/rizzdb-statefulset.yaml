@@ -44,6 +44,8 @@ spec:
             - "0.0.0.0:9100"
             - "--user"
             - "$(RIZZDB_USER)"
+            - "--readonly-user"
+            - "$(RIZZDB_READONLY_USER)"
             - "--backup-root"
             - "/backups"
             - "--allow-maintenance"
@@ -60,6 +62,16 @@ spec:
                 secretKeyRef:
                   name: rizzdb-auth
                   key: password
+            - name: RIZZDB_READONLY_USER
+              valueFrom:
+                secretKeyRef:
+                  name: rizzdb-auth
+                  key: readonly-username
+            - name: RIZZDB_READONLY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: rizzdb-auth
+                  key: readonly-password
           ports:
             - name: pgwire
               containerPort: 5432

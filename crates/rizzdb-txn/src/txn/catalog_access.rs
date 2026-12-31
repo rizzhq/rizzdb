@@ -283,6 +283,9 @@ impl<'e> Txn<'e> {
         name: &str,
         mutate: impl FnOnce(&mut rizzdb_core::SequenceDef) -> Result<i64>,
     ) -> Result<i64> {
+        if self.kind() == crate::TxnKind::ReadOnly || self.is_sequence_read_only() {
+            return Err(Error::ReadOnlyTransaction);
+        }
         let key = name.to_ascii_lowercase();
         if let Some(s) = self.state.staged_ddl.as_deref() {
             let staged_touched = s.ops.iter().any(|op| match op {
@@ -359,6 +362,7 @@ impl<'e> Txn<'e> {
                 .map(|s| s.name.to_ascii_lowercase())
                 .collect(),
             staged,
+            read_only: self.is_sequence_read_only(),
         }
     }
 
@@ -439,6 +443,7 @@ pub struct SequenceAccessor {
     engine: std::sync::Weak<EngineInner>,
     visible_sequences: std::collections::BTreeSet<String>,
     staged: Option<StagedSeqAccessor>,
+    read_only: bool,
 }
 
 impl SequenceAccessor {
@@ -464,6 +469,9 @@ impl SequenceAccessor {
         name: &str,
         mutate: impl FnOnce(&mut rizzdb_core::SequenceDef) -> Result<i64>,
     ) -> Result<i64> {
+        if self.read_only {
+            return Err(Error::ReadOnlyTransaction);
+        }
         let key = name.to_ascii_lowercase();
         if let Some(st) = &self.staged {
             if st.staged_drops.contains(&key) {

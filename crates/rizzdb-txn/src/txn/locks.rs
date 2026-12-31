@@ -235,6 +235,7 @@ impl<'e> Txn<'e> {
             catalog,
             statement: _,
             lock_timeout: _,
+            explicit_read_only: _,
             state,
             engine,
         } = self;

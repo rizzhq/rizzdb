@@ -20,6 +20,10 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 | `--user <name>` | *(any user)* | Required username (requires `--password-file`, `--password`, or `RIZZDB_PASSWORD`). |
 | `--password-file <path>` | *(env `RIZZDB_PASSWORD`)* | Read password from file (preferred over `--password`). |
 | `--password <secret>` | *(none)* | Plaintext password argument (avoid in production). |
+| `--readonly-user <name>` | *(disabled)* | Optional dedicated read-only wire principal (requires `--user` and a distinct username plus `--readonly-password-file`, `--readonly-password-env`, `--readonly-password`, or `RIZZDB_READONLY_PASSWORD`; pins `transaction_read_only = on` / `default_transaction_read_only = on` and disables maintenance commands). |
+| `--readonly-password-file <path>` | *(env `RIZZDB_READONLY_PASSWORD`)* | Read password for `--readonly-user` from file. |
+| `--readonly-password-env <VAR>` | `RIZZDB_READONLY_PASSWORD` | Custom environment variable holding the password for `--readonly-user`. |
+| `--readonly-password <secret>` | *(none)* | Plaintext password argument for `--readonly-user` (avoid in production). |
 | `--auth-method scram\|cleartext` | `scram` | Wire auth method (`SCRAM-SHA-256`, plus `SCRAM-SHA-256-PLUS` over TLS). |
 | `--tls-cert <pem>` / `--tls-key <pem>` | *(disabled)* | Enable TLS (`SSLRequest`) using PEM cert and private key. |
 | `--require-tls` | `false` | Reject non-TLS connections before authentication. |
@@ -46,6 +50,7 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 | Variable | Used by | Purpose |
 | --- | --- | --- |
 | `RIZZDB_PASSWORD` | `rizzdb-server`, `scripts/rizzdb-backup.py` | Password for `--user` when `--password-file` is not set. |
+| `RIZZDB_READONLY_PASSWORD` | `rizzdb-server` | Password for `--readonly-user` when `--readonly-password-file` and `--readonly-password-env` are not set. |
 
 ## HTTP Endpoints (`--metrics-listen`)
 

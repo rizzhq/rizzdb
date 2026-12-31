@@ -599,9 +599,7 @@ pub(super) fn execute_control(
                         rizzdb_query::SessionGucs::parse_bool_guc("transaction_read_only", v)?
                     }
                 };
-                if state.sql.in_transaction() {
-                    state.sql.set_transaction_read_only(ro)?;
-                }
+                state.sql.set_transaction_read_only(ro)?;
                 return Ok(PortalResult::Command {
                     tag: "SET".to_owned(),
                     param_statuses: Vec::new(),
@@ -741,6 +739,9 @@ pub(super) fn execute_control(
         }),
         ControlCommand::Backup(dest) => {
             check_maintenance_allowed(state.allow_maintenance)?;
+            if state.sql.gucs().effective_transaction_read_only() {
+                return Err(Error::ReadOnlyTransaction);
+            }
             if state.in_transaction() || in_multi_simple {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,
@@ -801,6 +802,9 @@ pub(super) fn execute_control(
         }
         ControlCommand::Verify => {
             check_maintenance_allowed(state.allow_maintenance)?;
+            if state.sql.gucs().effective_transaction_read_only() {
+                return Err(Error::ReadOnlyTransaction);
+            }
             if state.in_transaction() || in_multi_simple {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::ActiveSqlTransaction,

@@ -177,3 +177,29 @@ Unified maintenance control-command tracking and cooperative cancellation across
    `VerifyResources::try_claim_lock_free` strictly atomic (never invoking `check_cancel`, which may
    read the mutex-guarded cancellation reason) and avoiding mutation of caller-owned
    `cancel_flag` via `cancel_mirror` when `check_cancel` fails.
+
+### 2026-12-31
+
+Introduced an engine-enforced read-only wire principal and closed single-statement / read-only
+bypass paths across `pgwire` and `SqlSession`:
+
+1. **Multi-principal constant-time wire authentication (`ServerConfig::readonly_auth`):**
+   `rizzdb-server` supports an optional secondary `--readonly-user` (`AuthConfig`) requiring an
+   explicit primary `--user`, distinct non-empty usernames, non-empty passwords, and matching
+   `AuthMethod`. `RuntimeAuth` evaluates all configured principals without short-circuiting over
+   fixed-width SHA-256 digests (`Cleartext` and `SCRAM-SHA-256` with deterministic HMAC-derived
+   mock-salt fallback for unknown users), returning `PrincipalMode::{ReadWrite, ReadOnly}` without
+   username-enumeration timing or salt oracles.
+2. **Immutable principal read-only latch & read-only enforcement:** `ReadOnly` principals set an
+   immutable `principal_read_only` latch on `SessionGucs` (`transaction_read_only = on`,
+   `default_transaction_read_only = on`, `allow_maintenance = false`). Attempts to disable
+   `[default_]transaction_read_only` or execute `BEGIN READ WRITE` / `SET TRANSACTION READ WRITE`
+   fail with `Error::PermissionDenied` (`42501`), while `RESET ALL` / `DISCARD ALL` preserve the
+   latch. Sequence mutations (`nextval` / `setval`) under `transaction_read_only` or explicit /
+   historical read-only transactions (`BEGIN READ ONLY`, `read_at`) and maintenance commands
+   (`CHECKPOINT`, `COMPACT`, `BACKUP`, `VERIFY`) under `effective_transaction_read_only()` fail
+   with `Error::ReadOnlyTransaction` (`25006`).
+3. **Single-statement Extended Query `Parse`:** `handle_parse` validates `split_single_extended_statement`
+   before control-command or SQL dispatch, rejecting multi-statement strings in PostgreSQL Extended
+   Query `Parse` frames with `Error::Syntax` (`42601`, `"cannot insert multiple commands into a
+   prepared statement"`).

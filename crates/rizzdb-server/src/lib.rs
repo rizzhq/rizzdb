@@ -198,8 +198,16 @@ impl TlsConfig {
 pub struct ServerConfig {
     /// Socket address to bind (e.g. `"127.0.0.1:5432"` or `"127.0.0.1:0"` for an ephemeral port).
     pub listen_addr: String,
-    /// Optional password authentication (`SCRAM-SHA-256` by default).
+    /// Optional primary read-write password authentication (`SCRAM-SHA-256` by default).
     pub auth: Option<AuthConfig>,
+    /// Optional engine-enforced read-only principal authentication (`ADR-0105`).
+    ///
+    /// When configured, requires `auth` to also be configured with an explicit distinct username
+    /// and matching [`AuthMethod`]. Connections authenticating as `readonly_auth` are permanently
+    /// latched to read-only mode (`default_transaction_read_only = on`, `allow_maintenance =
+    /// false`, rejecting all writes, DDL, locking selects, sequence advances, maintenance commands,
+    /// and attempts to enable read-write transactions).
+    pub readonly_auth: Option<AuthConfig>,
     /// Optional TLS configuration (`SSLRequest` -> `'S'`).
     pub tls: Option<TlsConfig>,
     /// Optional idle connection timeout (disconnects inactive clients; defaults to
@@ -274,6 +282,7 @@ impl std::fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("listen_addr", &self.listen_addr)
             .field("auth", &self.auth)
+            .field("readonly_auth", &self.readonly_auth)
             .field("tls", &self.tls)
             .field("connection_timeout", &self.connection_timeout)
             .field(
@@ -306,6 +315,7 @@ impl Default for ServerConfig {
         Self {
             listen_addr: "127.0.0.1:5432".to_owned(),
             auth: None,
+            readonly_auth: None,
             tls: None,
             connection_timeout: Some(DEFAULT_CONNECTION_TIMEOUT),
             idle_in_transaction_timeout: Some(DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT),
@@ -425,46 +435,80 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+/// Capability mode bound to an authenticated PostgreSQL wire session (`ADR-0105`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrincipalMode {
+    /// Primary read-write principal.
+    ReadWrite,
+    /// Immutable engine-enforced read-only principal (`ServerConfig::readonly_auth`).
+    ReadOnly,
+}
+
+pub(crate) struct ScramPrincipal {
+    pub(crate) mode: PrincipalMode,
+    pub(crate) user_digest: Option<[u8; 32]>,
+    pub(crate) verifier: Arc<scram::ScramVerifier>,
+}
+
+pub(crate) struct CleartextPrincipal {
+    pub(crate) mode: PrincipalMode,
+    pub(crate) user_digest: Option<[u8; 32]>,
+    pub(crate) password_digest: [u8; 32],
+}
+
 /// Runtime authentication state held by [`ServerRuntime`].
 ///
 /// Plaintext passwords from [`AuthConfig`] are dropped immediately once derived into a
 /// [`scram::ScramVerifier`] or SHA-256 digest so they are never retained in long-lived server
 /// memory and per-request comparisons never leak expected credential length (`ADR-0111`).
 pub(crate) enum RuntimeAuth {
-    ScramSha256 {
-        user_digest: Option<[u8; 32]>,
-        verifier: Arc<scram::ScramVerifier>,
-    },
-    Cleartext {
-        user_digest: Option<[u8; 32]>,
-        password_digest: [u8; 32],
-    },
+    ScramSha256 { principals: Vec<ScramPrincipal> },
+    Cleartext { principals: Vec<CleartextPrincipal> },
 }
 
 impl RuntimeAuth {
-    pub(crate) fn from_config(config: AuthConfig) -> Self {
-        let AuthConfig {
-            user,
-            password,
-            method,
-        } = config;
-        let user_digest = user.as_deref().map(|u| scram::sha256(u.as_bytes()));
+    pub(crate) fn from_configs(primary: AuthConfig, readonly: Option<AuthConfig>) -> Self {
+        let method = primary.method;
+        let mut entries = Vec::with_capacity(2);
+        entries.push((PrincipalMode::ReadWrite, primary));
+        if let Some(ro) = readonly {
+            debug_assert_eq!(ro.method, method);
+            entries.push((PrincipalMode::ReadOnly, ro));
+        }
         match method {
             AuthMethod::ScramSha256 => {
-                let verifier = Arc::new(scram::ScramVerifier::from_password(&password));
-                drop(password);
-                Self::ScramSha256 {
-                    user_digest,
-                    verifier,
-                }
+                let principals = entries
+                    .into_iter()
+                    .map(|(mode, cfg)| {
+                        let AuthConfig { user, password, .. } = cfg;
+                        let user_digest = user.as_deref().map(|u| scram::sha256(u.as_bytes()));
+                        let verifier = Arc::new(scram::ScramVerifier::from_password(&password));
+                        drop(password);
+                        ScramPrincipal {
+                            mode,
+                            user_digest,
+                            verifier,
+                        }
+                    })
+                    .collect();
+                Self::ScramSha256 { principals }
             }
             AuthMethod::Cleartext => {
-                let password_digest = scram::sha256(password.as_bytes());
-                drop(password);
-                Self::Cleartext {
-                    user_digest,
-                    password_digest,
-                }
+                let principals = entries
+                    .into_iter()
+                    .map(|(mode, cfg)| {
+                        let AuthConfig { user, password, .. } = cfg;
+                        let user_digest = user.as_deref().map(|u| scram::sha256(u.as_bytes()));
+                        let password_digest = scram::sha256(password.as_bytes());
+                        drop(password);
+                        CleartextPrincipal {
+                            mode,
+                            user_digest,
+                            password_digest,
+                        }
+                    })
+                    .collect();
+                Self::Cleartext { principals }
             }
         }
     }
@@ -730,6 +774,49 @@ impl Server {
                     .to_owned(),
             });
         }
+        if let Some(ro_auth) = &config.readonly_auth {
+            let Some(rw_auth) = &config.auth else {
+                return Err(Error::InvalidValue {
+                    message:
+                        "ServerConfig::readonly_auth requires primary ServerConfig::auth to be configured"
+                            .to_owned(),
+                });
+            };
+            if ro_auth.password.is_empty() {
+                return Err(Error::InvalidValue {
+                    message: "ServerConfig::readonly_auth password must not be empty".to_owned(),
+                });
+            }
+            let rw_user = rw_auth
+                .user
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| Error::InvalidValue {
+                    message: "ServerConfig::auth must specify a non-empty username when readonly_auth is configured".to_owned(),
+                })?;
+            let ro_user = ro_auth
+                .user
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| Error::InvalidValue {
+                    message: "ServerConfig::readonly_auth must specify a non-empty username"
+                        .to_owned(),
+                })?;
+            if rw_user == ro_user {
+                return Err(Error::InvalidValue {
+                    message: format!(
+                        "ServerConfig::readonly_auth username {ro_user:?} must differ from primary auth username"
+                    ),
+                });
+            }
+            if rw_auth.method != ro_auth.method {
+                return Err(Error::InvalidValue {
+                    message:
+                        "ServerConfig::auth and ServerConfig::readonly_auth must use the same AuthMethod"
+                            .to_owned(),
+                });
+            }
+        }
         #[cfg(feature = "tls")]
         let (tls_config, tls_cert_hash) = match config
             .tls
@@ -757,7 +844,10 @@ impl Server {
                 "rizzdb-server event=auth_warning detail=\"cleartext auth enabled without require_tls\""
             );
         }
-        let runtime_auth = config.auth.map(RuntimeAuth::from_config);
+        let readonly_auth = config.readonly_auth;
+        let runtime_auth = config
+            .auth
+            .map(|primary| RuntimeAuth::from_configs(primary, readonly_auth));
 
         let listener = TcpListener::bind(&config.listen_addr).map_err(|e| io_err("tcp_bind", e))?;
         let local_addr = listener.local_addr().map_err(|e| io_err("tcp_addr", e))?;
@@ -1213,7 +1303,7 @@ pub fn fuzz_pgwire_bytes(
         None,
         None,
     );
-    let runtime_auth = auth.map(RuntimeAuth::from_config);
+    let runtime_auth = auth.map(|cfg| RuntimeAuth::from_configs(cfg, None));
     let runtime = Arc::new(ServerRuntime {
         engine: db.engine_arc(),
         query_pool,

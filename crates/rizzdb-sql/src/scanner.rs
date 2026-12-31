@@ -237,11 +237,10 @@ pub fn strip_sql_comments(sql: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Splits `sql` on top-level `;` terminators into borrowed non-empty statement slices, respecting
-/// `'...'`, `E'...'`, `"..."`, `$tag$...$tag$`, `--`, and nested `/* ... */` comments. Rejects
-/// unterminated comments/dollar-quotes and inputs exceeding `max_statements`.
-pub fn split_sql_statements(sql: &str, max_statements: usize) -> Result<Vec<&str>> {
-    let mut out = Vec::new();
+fn scan_sql_statements<'a>(
+    sql: &'a str,
+    mut on_stmt: impl FnMut(&'a str) -> Result<()>,
+) -> Result<()> {
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut stmt_start = 0;
@@ -272,14 +271,9 @@ pub fn split_sql_statements(sql: &str, max_statements: usize) -> Result<Vec<&str
             i = skip_dollar_quoted(bytes, i, tag_end)?;
         } else if b == b';' {
             if has_code {
-                if out.len() >= max_statements {
-                    return Err(scan_err(format!(
-                        "simple query exceeds maximum statement count ({max_statements})"
-                    )));
-                }
                 let trimmed = sql[stmt_start..i].trim();
                 if !trimmed.is_empty() {
-                    out.push(trimmed);
+                    on_stmt(trimmed)?;
                 }
             }
             stmt_start = i + 1;
@@ -295,17 +289,46 @@ pub fn split_sql_statements(sql: &str, max_statements: usize) -> Result<Vec<&str
     }
 
     if has_code {
+        let trimmed = sql[stmt_start..].trim();
+        if !trimmed.is_empty() {
+            on_stmt(trimmed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Splits `sql` on top-level `;` terminators into borrowed non-empty statement slices, respecting
+/// `'...'`, `E'...'`, `"..."`, `$tag$...$tag$`, `--`, and nested `/* ... */` comments. Rejects
+/// unterminated comments/dollar-quotes and inputs exceeding `max_statements`.
+pub fn split_sql_statements(sql: &str, max_statements: usize) -> Result<Vec<&str>> {
+    let mut out = Vec::new();
+    scan_sql_statements(sql, |trimmed| {
         if out.len() >= max_statements {
             return Err(scan_err(format!(
                 "simple query exceeds maximum statement count ({max_statements})"
             )));
         }
-        let trimmed = sql[stmt_start..].trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed);
-        }
-    }
+        out.push(trimmed);
+        Ok(())
+    })?;
     Ok(out)
+}
+
+/// Validates without heap allocation that `sql` contains at most one top-level SQL command
+/// (PostgreSQL Extended Query `exec_parse_message`: SQLSTATE `42601`), returning `Ok(Some(stmt))`
+/// for a single command or `Ok(None)` for empty / comment-only inputs.
+pub fn split_single_sql_statement(sql: &str) -> Result<Option<&str>> {
+    let mut single = None;
+    scan_sql_statements(sql, |trimmed| {
+        if single.is_some() {
+            return Err(scan_err(
+                "cannot insert multiple commands into a prepared statement",
+            ));
+        }
+        single = Some(trimmed);
+        Ok(())
+    })?;
+    Ok(single)
 }
 
 /// Extracts the inner SQL from a balanced `(...)` span starting at `open_paren_pos` (which must

@@ -307,6 +307,7 @@ pub struct SessionGucs {
     nest_level: usize,
     stacks: rizzdb_core::FxMap<GucKey, GucStack<GucValue>>,
     pending_reports: Vec<(&'static str, String)>,
+    principal_read_only: bool,
 }
 
 impl SessionGucs {
@@ -337,7 +338,21 @@ impl SessionGucs {
         params: &[(String, String)],
         default_timeout: Option<Duration>,
     ) -> Result<Self> {
-        let mut gucs = Self::default().with_default_statement_timeout(default_timeout);
+        Self::try_from_startup_with_policy(params, default_timeout, false)
+    }
+
+    /// Like [`Self::try_from_startup_with_timeout`], latching an immutable engine-enforced
+    /// read-only principal (`principal_read_only = true`) before evaluating client startup
+    /// overrides so attempts to pass `-c default_transaction_read_only=off` or
+    /// `-c transaction_read_only=off` fail closed with SQLSTATE `42501` (`ADR-0105`).
+    pub fn try_from_startup_with_policy(
+        params: &[(String, String)],
+        default_timeout: Option<Duration>,
+        principal_read_only: bool,
+    ) -> Result<Self> {
+        let mut gucs = Self::default()
+            .with_default_statement_timeout(default_timeout)
+            .with_principal_read_only(principal_read_only);
         for (k, v) in params {
             if k.as_bytes().contains(&0) || v.as_bytes().contains(&0) {
                 return Err(Error::InvalidEncoding {
@@ -368,6 +383,12 @@ impl SessionGucs {
             }
         }
         gucs.defaults = gucs.cur.clone();
+        if principal_read_only {
+            gucs.defaults.default_transaction_read_only = true;
+            gucs.defaults.transaction_read_only = true;
+            gucs.cur.default_transaction_read_only = true;
+            gucs.cur.transaction_read_only = true;
+        }
         Ok(gucs)
     }
 
@@ -441,6 +462,25 @@ impl SessionGucs {
         self
     }
 
+    /// Latches whether this session authenticated as an immutable read-only principal.
+    #[must_use]
+    pub fn with_principal_read_only(mut self, principal_read_only: bool) -> Self {
+        self.principal_read_only = principal_read_only;
+        if principal_read_only {
+            self.cur.default_transaction_read_only = true;
+            self.cur.transaction_read_only = true;
+            self.defaults.default_transaction_read_only = true;
+            self.defaults.transaction_read_only = true;
+        }
+        self
+    }
+
+    /// Whether this session is permanently bound to a read-only principal (`ADR-0105`).
+    #[must_use]
+    pub fn is_principal_read_only(&self) -> bool {
+        self.principal_read_only
+    }
+
     /// Effective `lock_timeout` GUC.
     #[must_use]
     pub fn lock_timeout(&self) -> Option<Duration> {
@@ -468,18 +508,19 @@ impl SessionGucs {
     /// Effective `default_transaction_read_only` GUC.
     #[must_use]
     pub fn default_transaction_read_only(&self) -> bool {
-        self.cur.default_transaction_read_only
+        self.principal_read_only || self.cur.default_transaction_read_only
     }
 
     /// Effective `transaction_read_only` GUC (current transaction's setting when inside a
     /// transaction block, otherwise `default_transaction_read_only`).
     #[must_use]
     pub fn effective_transaction_read_only(&self) -> bool {
-        if self.nest_level > 0 {
-            self.cur.transaction_read_only
-        } else {
-            self.cur.default_transaction_read_only
-        }
+        self.principal_read_only
+            || if self.nest_level > 0 {
+                self.cur.transaction_read_only
+            } else {
+                self.cur.default_transaction_read_only
+            }
     }
 
     /// Parses a PostgreSQL boolean GUC value (`on`/`off`/`true`/`false`/`1`/`0`/`yes`/`no`/`t`/`f`).
@@ -829,6 +870,12 @@ impl SessionGucs {
                     }
                     Some(v) => Self::parse_bool_guc("default_transaction_read_only", v)?,
                 };
+                if self.principal_read_only && !next {
+                    return Err(Error::PermissionDenied {
+                        message: "cannot disable default_transaction_read_only for read-only user"
+                            .to_owned(),
+                    });
+                }
                 (
                     GucKey::DefaultTransactionReadOnly,
                     GucValue::Bool(next),
@@ -837,12 +884,18 @@ impl SessionGucs {
             }
             "transaction_read_only" => {
                 let next = match value {
-                    None => self.cur.default_transaction_read_only,
+                    None => self.default_transaction_read_only(),
                     Some(v) if v.trim().trim_matches('\'').eq_ignore_ascii_case("default") => {
-                        self.cur.default_transaction_read_only
+                        self.default_transaction_read_only()
                     }
                     Some(v) => Self::parse_bool_guc("transaction_read_only", v)?,
                 };
+                if self.principal_read_only && !next {
+                    return Err(Error::PermissionDenied {
+                        message: "cannot set transaction read-write mode for read-only user"
+                            .to_owned(),
+                    });
+                }
                 (GucKey::TransactionReadOnly, GucValue::Bool(next), false)
             }
             _ => {
@@ -937,7 +990,7 @@ impl SessionGucs {
                 }
             }
             "default_transaction_read_only" => {
-                if self.cur.default_transaction_read_only {
+                if self.default_transaction_read_only() {
                     "on".to_owned()
                 } else {
                     "off".to_owned()
@@ -957,7 +1010,13 @@ impl SessionGucs {
             "statement_timeout" => Self::format_timeout(self.cur.statement_timeout),
             "lock_timeout" => Self::format_timeout(self.cur.lock_timeout),
             "max_identifier_length" => "63".to_owned(),
-            "is_superuser" => "on".to_owned(),
+            "is_superuser" => {
+                if self.principal_read_only {
+                    "off".to_owned()
+                } else {
+                    "on".to_owned()
+                }
+            }
             "in_hot_standby" => "off".to_owned(),
             "default_table_access_method" => "heap".to_owned(),
             _ => {
@@ -1011,7 +1070,7 @@ impl SessionGucs {
             ),
             (
                 "default_transaction_read_only",
-                if self.cur.default_transaction_read_only {
+                if self.default_transaction_read_only() {
                     "on".to_owned()
                 } else {
                     "off".to_owned()
@@ -1040,7 +1099,11 @@ impl SessionGucs {
             ),
             (
                 "is_superuser",
-                "on".to_owned(),
+                if self.principal_read_only {
+                    "off".to_owned()
+                } else {
+                    "on".to_owned()
+                },
                 "Shows whether the current user is a superuser.",
             ),
             (

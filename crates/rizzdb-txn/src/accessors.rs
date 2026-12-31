@@ -382,7 +382,7 @@ impl EngineInner {
             PinKind::ReadOnly,
             &*self.config.clock,
         )?;
-        Ok(Txn::new(EngineRef::Borrowed(self), pin, TxnId::ZERO))
+        Ok(Txn::new(EngineRef::Borrowed(self), pin, TxnId::ZERO).with_explicit_read_only())
     }
 
     /// A read-write transaction's pin at the current snapshot and its id.
@@ -592,11 +592,10 @@ impl Session {
             PinKind::ReadOnly,
             &*self.inner.config.clock,
         )?;
-        Ok(Txn::new(
-            EngineRef::Shared(self.inner.clone()),
-            pin,
-            TxnId::ZERO,
-        ))
+        Ok(
+            Txn::new(EngineRef::Shared(self.inner.clone()), pin, TxnId::ZERO)
+                .with_explicit_read_only(),
+        )
     }
 
     /// Makes every commit assigned so far durable (ADR-0023 decision 4) and returns
