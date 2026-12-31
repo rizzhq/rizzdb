@@ -118,7 +118,7 @@ impl JsonbPathStats {
     /// Returns `true` if any segment in `segs` looks like an integer array index AND its prefix
     /// ever held a JSON array (or was untracked under `!complete`).
     ///
-    /// Matches `refs/pgrust`'s `may_index_array` invariant: array element paths are not indexed
+    /// Array element paths are not indexed
     /// by position in object-path stats, so the planner must bail out to default heuristics.
     #[must_use]
     pub fn may_index_array(&self, segs: &[&str]) -> bool {
@@ -287,7 +287,7 @@ impl JsonbPathStats {
     /// Selectivity for `?`, `?|`, and `?&` on `prefix` (`&[]` for top-level column).
     ///
     /// Bails out (`None`) if `prefix` ever held an array or string (since `?` matches array
-    /// elements and top-level string scalars not counted as object keys), matching `refs/pgrust`.
+    /// elements and top-level string scalars not counted as object keys).
     #[must_use]
     pub fn exists_selectivity(&self, prefix: &[&str], keys: &[&str], any: bool) -> Option<f64> {
         if self.analyzed_rows == 0 || keys.is_empty() || self.may_index_array(prefix) {
@@ -465,7 +465,7 @@ fn cmp_path_slices(a: &[String], b: &[&str]) -> core::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-/// PostgreSQL `strtoint(seg, 10)` integer-index detector (matches `refs/pgrust::looks_like_index`).
+/// PostgreSQL `strtoint(seg, 10)` integer-index detector for JSON path segments.
 #[must_use]
 pub fn looks_like_index(seg: &str) -> bool {
     let s = seg.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);

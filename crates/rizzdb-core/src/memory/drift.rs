@@ -1,7 +1,6 @@
 //! Lock-free `MemoryDriftTracker` measuring real-vs-reserved allocation drift (`ADR-0113`).
 //!
-//! Inspired by Apache DataFusion's `MemoryDriftTracker` (`datafusion/execution/src/memory_pool/drift.rs`),
-//! this tracker observes `drift = (allocated - baseline) - reserved` on every reservation delta or
+//! Tracks `drift = (allocated - baseline) - reserved` on every reservation delta or
 //! explicit sample without taking any mutex on the hot path or on peak updates, making it safe to
 //! call from lock-free [`MemoryManager`] counters and inside `CommitSection`.
 
@@ -47,7 +46,7 @@ pub struct DriftSnapshot {
 /// Tracks:
 /// - signed current drift `(allocated - baseline) - reserved`,
 /// - lock-free high-water peak drift,
-/// - DataFusion-style re-arming watermark: when positive drift drops below `last_watermark`, the
+/// - Re-arming watermark: when positive drift drops below `last_watermark`, the
 ///   watermark lowers so a subsequent rise of `threshold_bytes` is detected again.
 pub struct MemoryDriftTracker {
     allocated: AllocatedBytesFn,
@@ -208,7 +207,7 @@ impl MemoryDriftTracker {
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
 
-        // Lock-free re-arming watermark (DataFusion `drift.rs` pattern):
+        // Lock-free re-arming watermark:
         // - If positive drift rises by >= threshold_bytes above `last_watermark`, advance watermark
         //   and count a breach.
         // - If positive drift falls below `last_watermark`, lower the watermark so future rises

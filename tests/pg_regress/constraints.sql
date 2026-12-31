@@ -1,11 +1,11 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/constraints.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/constraints.sql)
 -- Covers DEFAULT, NOT NULL, CHECK (including NULL-passing 3VL), PRIMARY KEY, UNIQUE (single &
 -- multi-column, NULL handling), ALTER TABLE constraints, and UPDATE/COPY constraint enforcement.
 
 -- @skip[non-goal:inherits]: table inheritance (INHERITS, NO INHERIT constraints)
 -- @skip[non-goal:deferrable-constraint]: DEFERRABLE / INITIALLY DEFERRED / SET CONSTRAINTS
 -- @skip[non-goal:exclude-constraint]: EXCLUDE USING gist constraints
--- @skip[planned:IS-0020]: partitioned table constraints
+-- @skip[planned:partitioning]: partitioned table constraints
 -- @skip[non-goal:system-columns]: CHECK constraints referencing system column tableoid
 -- @skip[non-goal:pg17-plus-syntax]: ALTER CONSTRAINT [NOT] ENFORCED and NOT NULL NOT VALID (PG 17/18)
 

@@ -1,4 +1,4 @@
-//! Pebble-style configuration-permutation metamorphic storage harness (`ADR-0011`).
+//! Configuration-permutation metamorphic storage harness (`ADR-0011`).
 //!
 //! Generates one deterministic sequence of engine operations (table & index creation, small and
 //! wide out-of-row `.blb` writes, multi-row chunked transactions, updates, deletes, MVCC snapshot

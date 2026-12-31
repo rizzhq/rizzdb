@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/join.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/join.sql)
 -- Covers INNER JOIN, LEFT/RIGHT/FULL [OUTER] JOIN, NATURAL joins, CROSS JOIN, comma joins,
 -- self-joins, multi-way outer join chains, ON vs WHERE filter placement, NULL key non-matching,
 -- and join + GROUP BY/ORDER BY.

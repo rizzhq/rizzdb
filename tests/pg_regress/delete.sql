@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/delete.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/delete.sql)
 -- Covers filtered DELETE, large text payload deletion, 0-row DELETE, and full-table DELETE.
 
 DROP TABLE IF EXISTS pg_delete_test;

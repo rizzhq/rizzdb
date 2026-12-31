@@ -30,9 +30,6 @@ FULL_FALLBACK_FILES: frozenset[str] = frozenset(
 )
 FULL_FALLBACK_PREFIXES: tuple[str, ...] = (".cargo/",)
 
-# Workspace crates consumed via path dependencies by `experimental/Cargo.toml` (empty when absent).
-EXPERIMENTAL_WORKSPACE_DEPS: frozenset[str] = frozenset()
-
 # Cross-directory test inputs outside a crate's package directory (`include_str!`, fixtures, #[path]).
 TEST_ONLY_FILE_CRATES: Mapping[str, tuple[str, ...]] = {
     "docs/user/reference/postgresql-compatibility.md": ("rizzdb-server",),
@@ -67,8 +64,10 @@ CLOSEOUT_META_FILES: frozenset[str] = frozenset(
     }
 )
 CLOSEOUT_META_PREFIXES: tuple[str, ...] = (".github/workflows/",)
-XTASK_INPUT_FILES: frozenset[str] = frozenset({"README.md"})
-XTASK_INPUT_PREFIXES: tuple[str, ...] = ("docs/user/", "docs/project/health", "tools/xtask/")
+XTASK_INPUT_FILES: frozenset[str] = frozenset(
+    {"README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md"}
+)
+XTASK_INPUT_PREFIXES: tuple[str, ...] = ("docs/", "tools/xtask/")
 
 
 @dataclass(frozen=True)
@@ -162,16 +161,11 @@ class ChangeScope:
     lib_affected: frozenset[str]
     lib_or_dev_affected: frozenset[str]
     test_affected: frozenset[str]
-    experimental_changed: bool
     compat_smoke_changed: bool
     bench_smoke_changed: bool
     closeout_meta_changed: bool
     xtask_inputs_changed: bool
     any_rs_changed: bool
-
-    @property
-    def needs_experimental(self) -> bool:
-        return self.experimental_changed or bool(self.lib_affected & EXPERIMENTAL_WORKSPACE_DEPS)
 
     @property
     def needs_bench_smoke(self) -> bool:
@@ -183,16 +177,11 @@ class ChangeScope:
 
     @property
     def needs_xtask(self) -> bool:
-        return (
-            self.xtask_inputs_changed
-            or bool(self.test_affected)
-            or self.experimental_changed
-            or self.any_rs_changed
-        )
+        return self.xtask_inputs_changed or bool(self.test_affected) or self.any_rs_changed
 
     @property
     def needs_fmt(self) -> bool:
-        return self.any_rs_changed or bool(self.test_affected) or self.experimental_changed
+        return self.any_rs_changed or bool(self.test_affected)
 
     def summary(self, kept: int, total: int) -> str:
         if self.fallback_reason:
@@ -287,7 +276,6 @@ def analyze_changes(
             lib_affected=graph.packages,
             lib_or_dev_affected=graph.packages,
             test_affected=graph.packages,
-            experimental_changed=True,
             compat_smoke_changed=True,
             bench_smoke_changed=True,
             closeout_meta_changed=True,
@@ -311,7 +299,6 @@ def analyze_changes(
                 lib_affected=graph.packages,
                 lib_or_dev_affected=graph.packages,
                 test_affected=graph.packages,
-                experimental_changed=True,
                 compat_smoke_changed=True,
                 bench_smoke_changed=True,
                 closeout_meta_changed=True,
@@ -321,7 +308,6 @@ def analyze_changes(
 
     direct_lib: set[str] = set()
     direct_test_only: set[str] = set()
-    experimental_changed = False
     compat_smoke_changed = False
     bench_smoke_changed = False
     closeout_meta_changed = False
@@ -331,8 +317,6 @@ def analyze_changes(
     for path in normalized:
         if path.endswith(".rs"):
             any_rs_changed = True
-        if path.startswith("experimental/"):
-            experimental_changed = True
         if path in COMPAT_SMOKE_FILES or any(path.startswith(p) for p in COMPAT_SMOKE_PREFIXES):
             compat_smoke_changed = True
         if path in BENCH_SMOKE_FILES:
@@ -371,7 +355,6 @@ def analyze_changes(
         lib_affected=lib_affected,
         lib_or_dev_affected=lib_or_dev_affected,
         test_affected=test_affected,
-        experimental_changed=experimental_changed,
         compat_smoke_changed=compat_smoke_changed,
         bench_smoke_changed=bench_smoke_changed,
         closeout_meta_changed=closeout_meta_changed,
@@ -427,8 +410,6 @@ def scope_pre_push_steps(
         if label == "fmt":
             if scope.needs_fmt:
                 scoped.append((label, cmd, env))
-        elif label == "records check":
-            scoped.append((label, cmd, env))
         elif label == "check-closeout tests":
             if scope.closeout_meta_changed or scope.test_affected:
                 scoped.append((label, cmd, env))
@@ -456,9 +437,6 @@ def scope_pre_push_steps(
                 scoped.append((label, new_cmd, env))
         elif label == "cargo check (release demo-shop)":
             if "rizzdb-demo-shop" in scope.lib_affected:
-                scoped.append((label, cmd, env))
-        elif label == "cargo check (experimental)":
-            if scope.needs_experimental:
                 scoped.append((label, cmd, env))
         elif label == "cargo check (no_std)":
             if no_std_pkgs:

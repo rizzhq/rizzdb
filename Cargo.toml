@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "demo/shop", "tests/model", "tests/seed", "tools/xtask"]
-exclude = ["tools/standing-driver", "fuzz", "experimental"]
+exclude = ["tools/standing-driver", "fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -70,7 +70,7 @@ unimplemented = "deny"
 unwrap_used = "deny"
 
 # Omit DWARF debuginfo across both `dev` (`doctests`, `xtask`, bins) and `test` (`nextest`) to
-# keep cold compile times, linking, and `target/` footprint minimal (see `docs/testing.md`).
+# keep cold compile times, linking, and `target/` footprint minimal (see `docs/internals/testing.md`).
 # Panic and `assert!` locations still report exact `file:line:col` via `#[track_caller]`, and
 # backtraces retain symbol names; pass `CARGO_PROFILE_DEV_DEBUG=line-tables-only` (or `2`) when
 # attaching a debugger. Unifying `[profile.dev]` and `[profile.test]` avoids double-compiling

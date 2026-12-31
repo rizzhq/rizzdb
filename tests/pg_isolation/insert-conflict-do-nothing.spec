@@ -1,4 +1,4 @@
-# Adapted from PostgreSQL pg_isolation: refs/postgres/src/test/isolation/specs/insert-conflict-do-nothing.spec
+# Adapted from PostgreSQL pg_isolation (src/test/isolation/specs/insert-conflict-do-nothing.spec)
 # Tests concurrent INSERT ... ON CONFLICT DO NOTHING under Snapshot Isolation across commit and abort interleavings.
 #
 # @skip[non-goal:read-committed-row-locks]: PG READ COMMITTED speculative insertion blocking (ADR-0005 optimistic SI)

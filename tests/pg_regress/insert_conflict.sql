@@ -1,9 +1,9 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/insert_conflict.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/insert_conflict.sql)
 -- Covers ON CONFLICT DO NOTHING, ON CONFLICT (cols) DO UPDATE SET EXCLUDED.*, WHERE filters,
 -- secondary UNIQUE targets, RETURNING, and SQLSTATE 21000 duplicate-row-in-same-command errors.
 
 -- @skip[non-goal:exclude-constraint]: ON CONFLICT ON CONSTRAINT exclusion_constraint
--- @skip[planned:IS-0020]: partitioned table ON CONFLICT routing
+-- @skip[planned:partitioning]: partitioned table ON CONFLICT routing
 -- @skip[non-goal:trigger]: BEFORE/AFTER triggers firing on upsert
 
 DROP TABLE IF EXISTS pg_ic_tbl;

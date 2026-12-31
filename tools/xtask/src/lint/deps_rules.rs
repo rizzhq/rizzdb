@@ -49,7 +49,7 @@ fn is_allowed_cancel_receiver(ident: &str) -> bool {
         .any(|suffix| lower == *suffix || lower.ends_with(&format!("_{suffix}")))
 }
 
-/// Phase 29c (ADR-0041 decision 7): code of `rizzdb-query` or `rizzdb-bench` that names a hidden
+/// ADR-0041 decision 7: code of `rizzdb-query` or `rizzdb-bench` that names a hidden
 /// foundation type or calls a distinctive hidden method. `.cancel` / `::cancel` only flags calls
 /// (`(` or turbofish) on receivers outside query-layer cancellation helpers (`CancelToken`,
 /// `ExecCtx`, `BudgetGuard`, `QueryControl`).
@@ -92,7 +92,7 @@ const LOCK_REEXPORTS: [(&str, &str); 2] = [
     ("lib.rs", "pub use rizzdb_sync::locks::WaitHistogram;"),
 ];
 
-/// Phase 29c (ADR-0041 decision 8): every `pub use` of `rizzdb_sync::locks` in `src` other than
+/// ADR-0041 decision 8: every `pub use` of `rizzdb_sync::locks` in `src` other than
 /// the allowed one of its file, as `(line, statement)`; the second value says whether the file
 /// holds its allowed re-export. A re-export through another path is not followed.
 pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
@@ -148,16 +148,6 @@ pub(crate) fn lock_reexports(src: &Source) -> (Vec<(usize, String)>, bool) {
 /// Complete allowed workspace-to-workspace dependency DAG (ADR-0041): `(crate, normal_deps,
 /// dev_deps)`. Every root workspace member must appear here; any new crate or edge requires
 /// updating this table and amending `ADR-0041`.
-///
-/// Experimental crates under `experimental/` (`EXPERIMENTAL_CRATES`) are outside the root
-/// workspace and forbidden from production core crates (`rizzdb`, `rizzdb-server`, engine layers).
-const EXPERIMENTAL_CRATES: [&str; 4] = [
-    "rizzdb-events",
-    "rizzdb-http",
-    "rizzdb-otel",
-    "rizzlang-slab-cache",
-];
-
 pub(super) const WORKSPACE_DAG: [(&str, &[&str], &[&str]); 20] = [
     ("xtask", &[], &[]),
     ("rizzdb-seed", &[], &[]),
@@ -271,9 +261,8 @@ pub(super) fn is_workspace_crate(name: &str) -> bool {
 }
 
 /// ADR-0041: a dependency edge `from -> to (kind)` against the workspace DAG. Every
-/// workspace-to-workspace (and workspace-to-experimental) edge is allow-listed in [`WORKSPACE_DAG`]
-/// (a crate's dev edge to itself is excepted), and `rizzdb-sync` / `rizzdb-index` also allow-list
-/// their external dependencies.
+/// workspace-to-workspace edge is allow-listed in [`WORKSPACE_DAG`] (a crate's dev edge to itself
+/// is excepted), and `rizzdb-sync` / `rizzdb-index` also allow-list their external dependencies.
 pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     const BASE_OUT: [&str; 4] = ["rizzdb-core", "rizzdb-log", "loom", "shuttle"];
     const INDEX_OUT: [&str; 8] = [
@@ -296,7 +285,7 @@ pub(crate) fn edge_violates(from: &str, to: &str, kind: &str) -> bool {
     if from == "rizzdb-index" {
         return !INDEX_OUT.contains(&to) && !(kind == "dev" && INDEX_DEV.contains(&to));
     }
-    if is_workspace_crate(to) || EXPERIMENTAL_CRATES.contains(&to) {
+    if is_workspace_crate(to) {
         let Some((_, normal, dev)) = WORKSPACE_DAG.iter().find(|(c, _, _)| *c == from) else {
             return true;
         };

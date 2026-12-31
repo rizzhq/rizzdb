@@ -61,7 +61,7 @@ impl Default for GucValues {
     }
 }
 
-/// GUC assignment action (`refs/postgres/src/backend/utils/misc/guc.c:2042-2116`).
+/// Transactional GUC assignment action (`ADR-0109`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GucAction {
     /// Session-scoped `SET` / `RESET` (survives transaction commit, reverts on rollback).
@@ -226,7 +226,7 @@ impl<V> GucStackEntry<V> {
     }
 }
 
-/// Per-GUC 4-state transactional savepoint stack (`refs/postgres/src/backend/utils/misc/guc.c`).
+/// Per-GUC 4-state transactional savepoint stack (`ADR-0109`).
 #[derive(Clone, Debug)]
 pub(crate) struct GucStack<V> {
     entries: Vec<GucStackEntry<V>>,

@@ -1,5 +1,4 @@
-//! Leveled compaction in bounded steps (LevelDB `version_set.cc`
-//! `Finalize`/`PickCompaction`/`IsTrivialMove`, `db_impl.cc` `DoCompactionWork`). Pure: runs in,
+//! Leveled compaction in bounded steps (level scoring, overlap selection, trivial moves). Pure: runs in,
 //! runs out; the authority owns the per-tree compaction mutex holding a [`Compaction`], the
 //! install of its [`LevelEdit`] and the retire of stale or failed outputs. Per tree,
 //! independently.

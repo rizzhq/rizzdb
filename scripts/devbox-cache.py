@@ -50,8 +50,6 @@ TARGET_EXCLUDES: tuple[str, ...] = (
     "target/tmp",
     "target/*.tar.zst",
     "target/devbox-cache*",
-    "experimental/target/*/incremental",
-    "experimental/target/*/*/incremental",
 )
 REGISTRY_EXCLUDES: tuple[str, ...] = (
     "registry/.package-cache",
@@ -489,10 +487,6 @@ def cmd_pack(args: argparse.Namespace) -> int:
     target_entries: list[str] = []
     if (root / "target").is_dir():
         target_entries.append("target")
-    if (root / "experimental" / "target").is_dir():
-        target_entries.append("experimental/target")
-        if (root / "experimental" / "Cargo.lock").is_file():
-            target_entries.append("experimental/Cargo.lock")
     if not target_entries:
         print(f"devbox-cache: no target/ directory under {root}", file=sys.stderr)
         return 1

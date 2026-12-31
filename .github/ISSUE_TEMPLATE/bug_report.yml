@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a bug, SQL/PostgreSQL compatibility issue, crash, or performance surprise
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      description: SQL statements, schema, or client snippet that reproduces the issue.
+      render: sql
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: RizzDB commit/version, OS, and client/driver/ORM version (e.g. psql 17, psycopg 3.2, SQLAlchemy 2.0).
+      placeholder: "main (abc1234), Ubuntu 24.04, psql 17"
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      description: Relevant error messages, SQLSTATE, or server logs.
+      render: text
+    validations:
+      required: false

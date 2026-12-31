@@ -1,5 +1,5 @@
-//! Run files (`<id>.run`): the immutable sorted files of an LSM tree (LevelDB
-//! `doc/table_format.md` without restart points and compression for Format 0).
+//! Run files (`<id>.run`): the immutable sorted files of an LSM tree (sorted block table
+//! format without restart points or compression in Format 0).
 //!
 //! All integers are little-endian. Layout:
 //!

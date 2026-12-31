@@ -1,4 +1,4 @@
-# Adapted from PostgreSQL pg_isolation: refs/postgres/src/test/isolation/specs/horizons.spec
+# Adapted from PostgreSQL pg_isolation (src/test/isolation/specs/horizons.spec)
 # Tests MVCC snapshot visibility horizon stability across concurrent INSERT, UPDATE, DELETE,
 # COMMIT, and ROLLBACK across three sessions (verified byte-for-byte against live PostgreSQL 16 RR).
 #

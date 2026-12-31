@@ -742,8 +742,7 @@ impl Interval {
         Self::new(0, 0, diff).justify_hours()
     }
 
-    /// PostgreSQL `date_bin(stride, source, origin)` for `Timestamp` / `Timestamptz`
-    /// (`refs/postgres/src/backend/utils/adt/timestamp.c:timestamp_bin`).
+    /// PostgreSQL-compatible `date_bin(stride, source, origin)` for `Timestamp` / `Timestamptz`.
     pub fn date_bin(
         self,
         source: TimestampMicros,

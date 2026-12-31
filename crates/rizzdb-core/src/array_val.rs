@@ -968,7 +968,7 @@ impl PartialOrd for ArrayVal {
 }
 
 impl Ord for ArrayVal {
-    /// Exact PostgreSQL `array_cmp` (`refs/postgres/src/backend/utils/adt/arrayfuncs.c`):
+    /// Exact PostgreSQL `array_cmp` semantics:
     /// row-major element comparison with inner `NULL` sorting LAST (`NULL > non-NULL`), mixed-scale
     /// `Decimal::cmp_mixed`, then `nitems`, `ndim`, `dims[i]`, `lbounds[i]`.
     fn cmp(&self, other: &Self) -> Ordering {

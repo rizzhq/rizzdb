@@ -24,11 +24,11 @@ and BM25 full-text search over one MVCC engine.
    (`Executor`) are injectable traits, so crash simulation, fault injection, and deterministic
    concurrency schedules run directly over production engine code.
 
-*Design rationale:* [ADR-0011](../records/adr/0011-deterministic-io-and-simulation.md),
-[ADR-0028](../records/adr/0028-counting-allocator-for-rizzdb-memory.md),
-[ADR-0035](../records/adr/0035-resident-projections-retired.md),
-[ADR-0088](../records/adr/0088-unified-memorymanager-for-engine-query-txn-spill.md),
-[ADR-0113](../records/adr/0113-per-collection-rust-1-100-allocator-integration.md).
+*Design rationale:* [ADR-0011](../adr/0011-deterministic-io-and-simulation.md),
+[ADR-0028](../adr/0028-counting-allocator-for-rizzdb-memory.md),
+[ADR-0035](../adr/0035-resident-projections-retired.md),
+[ADR-0088](../adr/0088-unified-memorymanager-for-engine-query-txn-spill.md),
+[ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md).
 
 ## 2. Crate Layering
 
@@ -84,16 +84,15 @@ flowchart TB
 | `rizzdb-query` | Public SQL entry (`execute_sql*`, `PreparedSql`), `SqlSession` & 4-state `GucStack`, DDL/sequence execution, `COPY`, and virtual `pg_catalog`/`information_schema`. |
 | `rizzdb` / `rizzdb-server` | Minimal-dependency embedded Rust facade and standalone PostgreSQL v3.0 server (event-driven reactor, `SCRAM-SHA-256-PLUS`, TLS, streaming portals, `SIGTERM` drain, `/healthz`/`/readyz`/`/metrics`, offline `verify`). |
 
-Exploratory research prototypes under `experimental/` are isolated from production builds (see
-[`experimental/README.md`](../../experimental/README.md)). The interactive showcase app lives under
-`demo/{shop,web}` and connects to `rizzdb-server` strictly over `pgwire`.
+The interactive showcase application lives under `demo/{shop,web}` and connects to `rizzdb-server`
+strictly over `pgwire`.
 
-*Design rationale:* [ADR-0041](../records/adr/0041-foundation-crate-and-index-crate.md),
-[ADR-0050](../records/adr/0050-minimal-runtime-dependency-surface-and-optional.md),
-[ADR-0091](../records/adr/0091-move-lsm-authority-into-rizzdb-store-and-make.md),
-[ADR-0121](../records/adr/0121-dynamic-physical-slab-memoryarbitrator-and-cache.md),
-[ADR-0122](../records/adr/0122-sizeclassslabcache-and-unified-blockcache.md),
-[ADR-0123](../records/adr/0123-closure-scoped-io-uring-iobatch-over-workslabs.md).
+*Design rationale:* [ADR-0041](../adr/0041-foundation-crate-and-index-crate.md),
+[ADR-0050](../adr/0050-minimal-runtime-dependency-surface-and-optional.md),
+[ADR-0091](../adr/0091-move-lsm-authority-into-rizzdb-store-and-make.md),
+[ADR-0121](../adr/0121-dynamic-physical-slab-memoryarbitrator-and-cache.md),
+[ADR-0122](../adr/0122-sizeclassslabcache-and-unified-blockcache.md),
+[ADR-0123](../adr/0123-closure-scoped-io-uring-iobatch-over-workslabs.md).
 
 ## 3. Data Model, MVCC & Commit Path
 
@@ -115,13 +114,13 @@ Exploratory research prototypes under `experimental/` are isolated from producti
   constraints, FK actions, and persisted object comments) and commits atomically with interleaved
   DML in one WAL frame.
 
-*Design rationale:* [ADR-0006](../records/adr/0006-snapshot-registry-and-gc-horizon.md),
-[ADR-0017](../records/adr/0017-conflict-table-and-two-horizons.md),
-[ADR-0060](../records/adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md),
-[ADR-0081](../records/adr/0081-large-transactions-are-wal-chunks-with-a-commit.md),
-[ADR-0082](../records/adr/0082-row-locks-in-a-lock-table-of-the-transaction.md),
-[ADR-0102](../records/adr/0102-unified-transaction-write-overlay-for-spilled.md),
-[ADR-0132](../records/adr/0132-catalog-wal-v15-persisted-object-comments-and-fk.md).
+*Design rationale:* [ADR-0006](../adr/0006-snapshot-registry-and-gc-horizon.md),
+[ADR-0017](../adr/0017-conflict-table-and-two-horizons.md),
+[ADR-0060](../adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md),
+[ADR-0081](../adr/0081-large-transactions-are-wal-chunks-with-a-commit.md),
+[ADR-0082](../adr/0082-row-locks-in-a-lock-table-of-the-transaction.md),
+[ADR-0102](../adr/0102-unified-transaction-write-overlay-for-spilled.md),
+[ADR-0132](../adr/0132-catalog-wal-v15-persisted-object-comments-and-fk.md).
 
 ## 4. Storage, Derived Indexes & Crash Recovery
 
@@ -145,13 +144,13 @@ Exploratory research prototypes under `experimental/` are isolated from producti
   `MANIFEST-*` last. Online `VERIFY DATABASE`, offline copy-on-write `rizzdb-server verify`, and
   rate-limited background scrubbing validate checksums and cross-structure invariants.
 
-*Design rationale:* [ADR-0036](../records/adr/0036-manifest-edit-log.md),
-[ADR-0053](../records/adr/0053-unified-rz-on-disk-magic-headers-and-format.md),
-[ADR-0083](../records/adr/0083-derived-indexes-are-manifest-registered-segments.md),
-[ADR-0089](../records/adr/0089-out-of-row-blob-storage-for-large-values.md),
-[ADR-0101](../records/adr/0101-read-only-offline-verify-via-copy-on-write-vfs.md),
-[ADR-0107](../records/adr/0107-unified-segmentedindexstore-and-retryable.md),
-[ADR-0131](../records/adr/0131-partial-and-expression-ordered-indexes-ir-purity.md).
+*Design rationale:* [ADR-0036](../adr/0036-manifest-edit-log.md),
+[ADR-0053](../adr/0053-unified-rz-on-disk-magic-headers-and-format.md),
+[ADR-0083](../adr/0083-derived-indexes-are-manifest-registered-segments.md),
+[ADR-0089](../adr/0089-out-of-row-blob-storage-for-large-values.md),
+[ADR-0101](../adr/0101-read-only-offline-verify-via-copy-on-write-vfs.md),
+[ADR-0107](../adr/0107-unified-segmentedindexstore-and-retryable.md),
+[ADR-0131](../adr/0131-partial-and-expression-ordered-indexes-ir-purity.md).
 
 ## 5. Query Pipeline & Execution
 
@@ -168,7 +167,7 @@ Every statement flows through one path:
    Blocking operators spill to CRC-framed temp files when memory reservations fill; portals stream
    incrementally to `pgwire`.
 
-*Design rationale:* [ADR-0062](../records/adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md),
-[ADR-0079](../records/adr/0079-one-logical-plan-algebra-staged-optimizer-and.md),
-[ADR-0080](../records/adr/0080-explicit-query-context-one-memory-reservation.md),
-[ADR-0103](../records/adr/0103-engine-scoped-sql-plan-and-write-template-caches.md).
+*Design rationale:* [ADR-0062](../adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md),
+[ADR-0079](../adr/0079-one-logical-plan-algebra-staged-optimizer-and.md),
+[ADR-0080](../adr/0080-explicit-query-context-one-memory-reservation.md),
+[ADR-0103](../adr/0103-engine-scoped-sql-plan-and-write-template-caches.md).

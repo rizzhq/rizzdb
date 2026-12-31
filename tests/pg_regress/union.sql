@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/union.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/union.sql)
 -- Covers UNION (deduplicating), UNION ALL (bag), multi-branch UNIONs, NULL deduplication,
 -- ORDER BY / LIMIT over UNION results, and UNION with table queries & aggregates.
 

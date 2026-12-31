@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/copy2.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/copy2.sql)
 -- Covers COPY FROM STDIN (text and CSV), custom delimiters, HEADER, NULL strings, quote escaping,
 -- column subset with DEFAULTs, CHECK/UNIQUE/NOT NULL enforcement, and error atomicity.
 

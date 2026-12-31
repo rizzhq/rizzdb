@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/truncate.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/truncate.sql)
 -- Covers TRUNCATE TABLE, constraint/index preservation across truncate, FK enforcement, and re-insert.
 
 -- @skip[non-goal:inherits]: inheritance hierarchies with TRUNCATE ONLY

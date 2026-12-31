@@ -144,7 +144,7 @@ fn read_startup_after_upgrade(
     loop {
         match read_startup_packet(stream, &runtime.shutdown, deadline) {
             Ok(StartupPacket::SslRequest | StartupPacket::GssEncRequest) => {
-                // Reject nested SSLRequest inside TLS (`refs/pgbouncer/src/client.c`).
+                // Reject nested SSLRequest inside an already-TLS connection (`ADR-0105`).
                 if stream.is_tls() {
                     return Ok(None);
                 }

@@ -1,0 +1,18 @@
+name: Feature Request
+description: Suggest a SQL feature, PostgreSQL compatibility improvement, or workload use case
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case / workload
+      description: What problem are you trying to solve, and what workload or driver/ORM requires it?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Example SQL syntax, configuration, or PostgreSQL behavior you expect.
+    validations:
+      required: false

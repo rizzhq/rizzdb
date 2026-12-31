@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/int8.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/int8.sql)
 -- Covers 64-bit integer arithmetic, comparisons, overflow bounds, casts, and aggregates.
 
 -- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info, gcd, lcm

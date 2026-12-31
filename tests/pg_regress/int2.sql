@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/int2.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/int2.sql)
 -- Covers native 16-bit integer (SMALLINT / INT2) storage, width-preserving arithmetic,
 -- overflow checks, mixed promotions, pg_typeof, ordered indexes, and aggregates.
 

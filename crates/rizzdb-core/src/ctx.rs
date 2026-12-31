@@ -435,8 +435,8 @@ impl Resources for Unmetered {
     }
 }
 
-/// Deterministic 1-indexed countdown failpoint (`refs/pebble/internal/dsl/predicates.go`
-/// `OnIndex(n)` + `errorfs.Counter`) for exhaustive `k = 1..=N` OOM and cancellation sweeps.
+/// Deterministic 1-indexed countdown failpoint (`OnIndex(n)`) for exhaustive `k = 1..=N` OOM and
+/// cancellation sweeps.
 #[cfg(feature = "testing")]
 #[derive(Debug)]
 pub struct OnIndexFailpoint {

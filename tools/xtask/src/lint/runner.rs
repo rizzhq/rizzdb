@@ -383,7 +383,7 @@ impl<'a> Lint<'a> {
         Ok(())
     }
 
-    /// Phase 29a (criterion 4): no build without dev-dependencies has test machinery.
+    /// No build without dev-dependencies has test machinery.
     pub(super) fn testing_feature(&self) -> Res<()> {
         let tree_fixture = self.fixture("tree-feature", &["testing/tree.txt"], &tree_features)?;
         let args = [
@@ -614,10 +614,9 @@ impl<'a> Lint<'a> {
             ));
         }
         // No manifest outside the workspace's members names the two crates, so no crate escapes
-        // the edge rule by not being a member. `refs/` holds other projects.
-        let refs = self.root.join("refs");
+        // the edge rule by not being a member.
         let manifests = files(&[self.root.to_path_buf()], &|p| {
-            p.file_name().is_some_and(|n| n == "Cargo.toml") && !p.starts_with(&refs)
+            p.file_name().is_some_and(|n| n == "Cargo.toml")
         })?;
         let mut outside = Vec::new();
         for manifest in &manifests {
@@ -695,8 +694,108 @@ impl<'a> Lint<'a> {
 }
 
 impl Lint<'_> {
-    /// References name what exists, and Rust code does not cite history ([`crate::refs`]).
+    /// Validates `docs/adr/NNNN-*.md` front matter (no `issues:` field, unique `ADR-NNNN`, valid
+    /// status/date) without requiring contiguous numbering.
+    fn check_adr_frontmatter(&self) -> Res<()> {
+        let adr_dir = self.root.join("docs/adr");
+        let mut seen = BTreeSet::new();
+        let mut errors = Vec::new();
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&adr_dir)
+            .map_err(|e| format!("cannot list docs/adr: {e}"))?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.len() > 5
+                        && n.ends_with(".md")
+                        && n.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+                        && n.as_bytes()[4] == b'-'
+                })
+            })
+            .collect();
+        entries.sort();
+        for path in entries {
+            let rel = super::rel(self.root, &path);
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let num = &fname[..4];
+            if !seen.insert(num.to_owned()) {
+                errors.push(format!("{rel}: duplicate ADR number ADR-{num}"));
+            }
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("cannot read {rel}: {e}"))?;
+            let Some(rest) = text.strip_prefix("---\n") else {
+                errors.push(format!("{rel}: missing YAML front matter"));
+                continue;
+            };
+            let Some((fm, _)) = rest.split_once("\n---\n") else {
+                errors.push(format!("{rel}: unterminated YAML front matter"));
+                continue;
+            };
+            let mut has_id = false;
+            let mut has_title = false;
+            let mut has_status = false;
+            let mut has_created = false;
+            for line in fm.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let Some((k, v)) = trimmed.split_once(':') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val = v.split('#').next().unwrap_or("").trim();
+                match key {
+                    "id" => {
+                        let expected = format!("ADR-{num}");
+                        if val != expected {
+                            errors.push(format!("{rel}: id `{val}` does not match `{expected}`"));
+                        }
+                        has_id = true;
+                    }
+                    "title" => has_title = !val.is_empty(),
+                    "status" => {
+                        if !matches!(val, "proposed" | "accepted" | "superseded" | "deprecated") {
+                            errors.push(format!("{rel}: invalid status `{val}`"));
+                        }
+                        has_status = true;
+                    }
+                    "created" => {
+                        let b = val.as_bytes();
+                        let ok = b.len() == 10
+                            && b[4] == b'-'
+                            && b[7] == b'-'
+                            && b[..4].iter().all(u8::is_ascii_digit)
+                            && b[5..7].iter().all(u8::is_ascii_digit)
+                            && b[8..10].iter().all(u8::is_ascii_digit);
+                        if !ok {
+                            errors.push(format!("{rel}: invalid created date `{val}`"));
+                        }
+                        has_created = true;
+                    }
+                    "issues" | "issue" => {
+                        errors.push(format!("{rel}: ADR front matter must not contain `{key}:`"));
+                    }
+                    _ => {}
+                }
+            }
+            if !has_id || !has_title || !has_status || !has_created {
+                errors.push(format!(
+                    "{rel}: front matter must include id, title, status, and created"
+                ));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("invalid ADR front matter:\n{}", errors.join("\n")))
+        }
+    }
+
+    /// References name existing ADRs (`docs/adr/`), and neither code nor docs cite internal
+    /// planning/history identifiers ([`crate::refs`]).
     pub(super) fn references(&self) -> Res<()> {
+        self.check_adr_frontmatter()?;
         let known = crate::refs::Known::read(self.root)?;
         let dangling = |src: &Source| -> BTreeSet<usize> {
             (1..=src.lines.len())
@@ -709,36 +808,43 @@ impl Lint<'_> {
         };
         let fixture = self.fixture("reference", &["references/references.txt"], &dangling)?;
         let fixtures = self.root.join("tests/fixtures");
-        let archive = self.root.join("docs/records/archive");
         let code = files(&[self.root.join("crates"), self.root.join("tests")], &|p| {
             is_rust(p) && !p.starts_with(&fixtures)
         })?;
         let mut docs = files(&[self.root.join("docs")], &|p| {
-            p.extension().is_some_and(|e| e == "md") && !p.starts_with(&archive)
+            p.extension().is_some_and(|e| e == "md")
         })?;
-        docs.extend(["README.md", "AGENTS.md"].map(|f| self.root.join(f)));
+        for top in [
+            "README.md",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            "CHANGELOG.md",
+        ] {
+            let p = self.root.join(top);
+            if p.is_file() {
+                docs.push(p);
+            }
+        }
         let (mut report, mut history) = (Vec::new(), Vec::new());
         for path in code.iter().chain(&docs) {
             let src = Source::text(self.root, path)?;
             report.extend(dangling(&src).into_iter().map(|l| src.report(l)));
-            if is_rust(path) {
-                history.extend(
-                    (1..=src.lines.len())
-                        .filter(|&l| crate::refs::history_refs(&src.lines[l - 1]) > 0)
-                        .map(|l| src.report(l)),
-                );
-            }
+            history.extend(
+                (1..=src.lines.len())
+                    .filter(|&l| crate::refs::history_refs(&src.lines[l - 1]) > 0)
+                    .map(|l| src.report(l)),
+            );
         }
         if !report.is_empty() {
             return Err(format!(
-                "a reference to an ADR, issue or phase that does not exist, or in an old form (ADR 0034, ISS-0045, `#45`; write ADR-0034, IS-0045) ({}):\n{}",
+                "a reference to a missing ADR, old form (`ADR NNNN`, `ISS-XXXX`, `#N`), or internal planning ID ({}):\n{}",
                 known.summary(),
                 report.join("\n")
             ));
         }
         if !history.is_empty() {
             return Err(format!(
-                "'Phase N' or 'IS-XXXX' reference in Rust under crates/ or tests/ (a comment cites the decision (ADR-NNNN) or rule, not the issue or phase that wrote it; docs/project/development-process.md#identifiers):\n{}",
+                "internal planning/history ID (`MS-NNNN`, `IS-XXXX`, `ISS-XXXX`, `Phase N`, `#N`) found in code or docs (cite `ADR-NNNN` or the rule instead):\n{}",
                 history.join("\n")
             ));
         }
@@ -751,11 +857,22 @@ impl Lint<'_> {
     }
 
     /// Enforces zero internal leakage (record IDs, internal workspace crates, engine-internal
-    /// jargon) in `README.md` and `docs/user/**/*.md`, and checks local relative markdown links
-    /// across all living documentation files.
+    /// jargon) in user-facing docs (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`,
+    /// `docs/user/**/*.md`), and checks local relative markdown links across all docs.
     pub(super) fn user_docs(&self) -> Res<()> {
         let fixture = self.fixture("user-docs", &["docs/user_docs.md"], &user_doc_leaks)?;
-        let mut user_paths = vec![self.root.join("README.md")];
+        let mut user_paths = Vec::new();
+        for top in [
+            "README.md",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            "CHANGELOG.md",
+        ] {
+            let p = self.root.join(top);
+            if p.is_file() {
+                user_paths.push(p);
+            }
+        }
         let user_dir = self.root.join("docs/user");
         if user_dir.is_dir() {
             user_paths.extend(files(&[user_dir], &|p| {
@@ -769,7 +886,7 @@ impl Lint<'_> {
         }
         if !leak_report.is_empty() {
             return Err(format!(
-                "internal record ID, crate name, or engine jargon in user-facing docs (README.md / docs/user/):\n{}",
+                "internal record ID, crate name, or engine jargon in user-facing docs:\n{}",
                 leak_report.join("\n")
             ));
         }
@@ -777,30 +894,29 @@ impl Lint<'_> {
         let mut link_paths = Vec::new();
         for top in [
             "README.md",
-            "AGENTS.md",
-            "docs/README.md",
-            "docs/records/README.md",
-            "docs/records/experiments/README.md",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            "CHANGELOG.md",
         ] {
             let p = self.root.join(top);
             if p.is_file() {
                 link_paths.push(p);
             }
         }
-        for dir in ["docs/user", "docs/internals", "docs/project"] {
-            let d = self.root.join(dir);
-            if d.is_dir() {
-                link_paths.extend(files(&[d], &|p| p.extension().is_some_and(|e| e == "md"))?);
-            }
+        let docs_dir = self.root.join("docs");
+        if docs_dir.is_dir() {
+            link_paths.extend(files(&[docs_dir], &|p| {
+                p.extension().is_some_and(|e| e == "md")
+            })?);
         }
         let mut broken = Vec::new();
         for path in &link_paths {
             let src = Source::text(self.root, path)?;
-            broken.extend(broken_links(path, &src));
+            broken.extend(broken_links(self.root, path, &src));
         }
         if !broken.is_empty() {
             return Err(format!(
-                "broken local markdown link(s) in living docs:\n{}",
+                "broken or escaping local markdown link(s) in docs:\n{}",
                 broken.join("\n")
             ));
         }

@@ -1,4 +1,4 @@
-# Adapted from PostgreSQL pg_isolation: refs/postgres/src/test/isolation/specs/fk-fastpath-null-key.spec
+# Adapted from PostgreSQL pg_isolation (src/test/isolation/specs/fk-fastpath-null-key.spec)
 # Tests concurrent parent UPDATE setting a nullable UNIQUE referenced key to NULL vs child INSERT
 # (both single-row and multi-row child batches).
 #

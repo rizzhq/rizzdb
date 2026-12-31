@@ -125,8 +125,7 @@ pub fn i64_rounds_to_f64(iv: i64, f: F64) -> bool {
     F64::new(iv as f64) == f
 }
 
-/// Canonical SQL binary type-coercion rules aligned with PostgreSQL (`parse_coerce.c`) and
-/// DataFusion (`type_coercion/binary.rs`).
+/// Canonical SQL binary type-coercion rules aligned with PostgreSQL.
 pub struct BinaryTypeCoercer;
 
 impl BinaryTypeCoercer {

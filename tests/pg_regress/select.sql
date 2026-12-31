@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/select.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/select.sql)
 -- Covers WHERE filtering, ORDER BY (ASC/DESC, NULLS FIRST/LAST, expressions, ordinals),
 -- qualified columns, VALUES lists, and multi-column sorting.
 

@@ -1,5 +1,5 @@
 //! Deterministic step-by-step `OnIndex(k)` `MemoryManager` OOM and `Resources` Cancel failpoint
-//! sweeps (`refs/pebble/internal/dsl/predicates.go`, `refs/pebble/vfs/errorfs/errorfs.go`).
+//! sweeps (`ADR-0011`, `ADR-0080`).
 //!
 //! Sweeps `k = 1..=N` across Spill (`ORDER BY`/`GROUP BY`/`HASH JOIN`/`DISTINCT`), `PreAggJoin`,
 //! `Window`, `CREATE INDEX` (`ORDERED`/`BITMAP`/`JSON BITMAP`/`FULLTEXT`), `VERIFY`, and

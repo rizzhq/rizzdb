@@ -75,8 +75,7 @@ impl PositionHeader {
 const FORMAT_VERSION_V1: u8 = 1;
 /// Current format version stored in the metadata section (adds optional level-tree summary blocks).
 const FORMAT_VERSION: u8 = 2;
-/// Branching factor for hierarchical roaring-bitmap level-trees (`ADR-0083`, Meilisearch
-/// `FACET_GROUP_SIZE = 4`).
+/// Branching factor for hierarchical roaring-bitmap level-trees (`ADR-0083`).
 pub const LEVEL_FANOUT: usize = 4;
 /// Target uncompressed payload bytes per [`BitmapBlock`].
 pub const TARGET_BLOCK_BYTES: usize = 32 * 1024;

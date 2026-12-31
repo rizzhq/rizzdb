@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/limit.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/limit.sql)
 -- Covers LIMIT, OFFSET, LIMIT 0, OFFSET beyond end, LIMIT/OFFSET with GROUP BY/JOIN/UNION,
 -- negative LIMIT/OFFSET errors (2201W/2201X), and FETCH FIRST syntax if supported.
 

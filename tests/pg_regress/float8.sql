@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/float8.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/float8.sql)
 -- Covers IEEE 754 float8 arithmetic, comparisons, math functions, casts, and division by zero.
 
 -- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info, trig/hyperbolic/erf/gamma functions

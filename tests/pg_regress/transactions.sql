@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/transactions.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/transactions.sql)
 -- Covers BEGIN/COMMIT/ROLLBACK, 25P02 aborted-txn rejection, SAVEPOINT, nested savepoints,
 -- ROLLBACK TO SAVEPOINT, RELEASE SAVEPOINT, quoted case-sensitive savepoints, and READ ONLY txns.
 

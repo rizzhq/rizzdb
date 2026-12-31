@@ -1,7 +1,6 @@
 # 06_datafusion_pg_compat.slt
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from Apache DataFusion pg_compat suite:
-# refs/datafusion/datafusion/sqllogictest/test_files/pg_compat/
+# PostgreSQL compatibility sqllogictest suite (NULL ordering, DISTINCT FROM, coercion, UNION).
 # Covers PostgreSQL NULL ordering, IS [NOT] DISTINCT FROM, type coercion, COALESCE, and UNION.
 
 onlyif postgresql

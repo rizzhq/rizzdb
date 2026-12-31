@@ -1,7 +1,6 @@
-//! Single multi-engine driver binary for the standing comparison table
-//! (`docs/records/experiments/comparison-table.md`): runs RizzDB, PostgreSQL (Unix socket via `postgres`),
-//! and SQLite (in-process via bundled `rusqlite`) using the identical ChaCha8 generator, load,
-//! statements, latency accounting, and JSON reporting.
+//! Single multi-engine benchmark driver binary: runs RizzDB, PostgreSQL (Unix socket via
+//! `postgres`), and SQLite (in-process via bundled `rusqlite`) using the identical ChaCha8
+//! generator, load, statements, latency accounting, and JSON reporting.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};

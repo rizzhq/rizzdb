@@ -24,7 +24,7 @@ oracles alongside ordinary unit tests.
 | Tier | Where & When | Profile & Bounds | Scope |
 | --- | --- | --- | --- |
 | **Local fast** | `cargo nextest run -p <crate> --profile ci` | `dev`, `5 s` timeout | Unit tests (`src/`), `tests/fast/`, `tests/suite/`, `clippy`, `xtask`. |
-| **Push gate** | Every push (`ci.yml`, `records.yml`, `scripts.yml`; local: `check-closeout.py --pre-push`) | `dev`, `PROPTEST_CASES=32`, `RIZZDB_SEED_CAP=1`, `5 s` timeout | `fmt`, `clippy`, `xtask check-disallowed`, `xtask health --check`, `cargo doc`, `records.py check`, fast/suite/SLT, calibration & `alloc_telemetry`, `slab_cache_bench`, `oom_drift_oracle`, `shuttle_`, `--cfg loom` check, live PG 19 + ORM smoke (`compat-smoke.py`). |
+| **Push gate** | Every push (`ci.yml`, `scripts.yml`; local: `check-closeout.py --pre-push`) | `dev`, `PROPTEST_CASES=32`, `RIZZDB_SEED_CAP=1`, `5 s` timeout | `fmt`, `clippy`, `xtask check-disallowed`, `xtask health --check`, `cargo doc`, fast/suite/SLT, calibration & `alloc_telemetry`, `slab_cache_bench`, `oom_drift_oracle`, `shuttle_`, `--cfg loom` check, live PG 19 + ORM smoke (`compat-smoke.py`). |
 | **Pre-nightly & diffs** | Local (`--pre-nightly`, `--differentials`) & daily `nightly.yml` | `release-checked` & `[profile.differentials]`, uncapped seeds | `tests/slow/`, `tests/diff/`, `RIZZDB_STORAGE=column`, `RIZZDB_LSM_TINY=1`, `drift_oracle`, `oom_drift_oracle`, `resource-cap` hostile SQL oracle. |
 | **Daily deep** | Scheduled daily (`nightly.yml`) | `release` / `release-checked`, uncapped seeds | Full matrix, `loom_`, `shuttle_`, `cargo-kani` CBMC proofs, `ltm-oracle`, `fuzz-smoke.py`, 1M-op `sim`, `real-fs-crash.py` (`SIGKILL` + `LazyFS`), `ASan`/`LSan`, `TSan`, `Miri`, full PG 19 (`verify-pg-compat.py`), `verify-blackbox.py`, drivers & ORMs. |
 | **Weekly & on-demand** | Weekly (`sim-weekly.yml`, `fuzz-weekly.yml`, `macos-smoke.yml`); manual (`test-strength-weekly.yml`) | Rotating non-overlapping seed windows | `>= 10M`-op `sim` + 300-run `crash-campaign`, sharded deep `cargo-fuzz`, macOS/BSD POSIX smoke; on-demand `llvm-cov --branch` & `cargo-mutants`. |
@@ -122,17 +122,15 @@ cargo nextest run -p rizzdb-txn --profile ci
 cargo clippy -p rizzdb-txn --all-targets
 cargo xtask check-disallowed && cargo xtask health --check
 
-# Local pre-push gate (1:1 with push ci.yml; `--changed [--since REF]` scopes to affected crates/smokes; split cold builds with --build-only / --no-build)
-scripts/setup-devbox.py --check || scripts/setup-devbox.py --with-cache
-scripts/check-closeout.py --pre-push --changed && git push origin HEAD:main
-scripts/check-closeout.py --pre-push && git push origin HEAD:main
+# Local verification gate (1:1 with ci.yml; `--changed [--since REF]` scopes to affected crates/smokes; split cold builds with --build-only / --no-build)
+scripts/check-closeout.py --pre-push --changed
+scripts/check-closeout.py --pre-push
 
-# Deeper local / hosted verification
+# Deeper local verification
 scripts/check-closeout.py --pre-nightly       # slow + column fast + lsm-tiny + drift_oracle + alloc_telemetry
 scripts/check-closeout.py --differentials     # release [profile.differentials] oracles
 scripts/check-closeout.py                     # full local matrix (loom, shuttle, doctests)
 scripts/check-scripts.py                      # required when scripts/ changes
-gh workflow run nightly.yml                   # hosted full Linux verification matrix
 
 # Offline CBMC formal verification (install once: `cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup`)
 scripts/check-kani.py --timeout 300             # all Kani crates with process-group cleanup

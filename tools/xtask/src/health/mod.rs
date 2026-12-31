@@ -1,16 +1,14 @@
 //! `cargo xtask health`: deterministic subsystem structural health & oracle telemetry.
 //!
 //! Partitions every tracked production Rust file across the core crates (excluding
-//! `experimental/`, `rizzdb-bench`, and `rizzdb-demo-shop`) into disjoint subsystems.
+//! `rizzdb-bench` and `rizzdb-demo-shop`) into disjoint subsystems.
 //! Uses a full Rust AST parser (`syn`) for exact item-level `#[cfg(test|loom|shuttle)]`
 //! exclusion, function length & SonarSource cognitive complexity, panic/unsafe hygiene,
 //! and struct-field/call-site `VfsReadFile` tracking, paired with `proc-macro2` 60-token
 //! normalized shingling for DRY clone detection.
-//!
-//! See `docs/project/health.md` for the continuous Project Health rubric paired with this telemetry.
 
 use crate::count::{SUPPORT_FILES, test_files, working_tree_rust_files};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 mod ast;
@@ -22,12 +20,10 @@ mod tests;
 
 use ast::{FileMetrics, analyze_source};
 use baseline::{
-    BASELINE_REL_PATH, DEFAULT_REVIEW_CHURN_THRESHOLD_PCT, HEALTH_DOC_BEGIN_MARKER,
-    HEALTH_DOC_END_MARKER, HEALTH_DOC_REL_PATH, derive_status, evaluate_ratchet, format_baseline,
-    git_churn_by_subsystem, load_optional_baseline, load_prep_findings, parse_baseline,
+    DET_STRUCT_TOLERANCE, RATCHET_REL_PATH, evaluate_ratchet, format_ratchet, parse_ratchet,
 };
 use clones::{compute_clones, compute_det_struct_score, percentile, round1};
-use render::{format_health_doc_section, format_json, format_markdown, replace_generated_section};
+use render::{format_json, format_markdown};
 
 const CORE_CRATES: &[&str] = &[
     "rizzdb-wire",
@@ -322,8 +318,8 @@ const SUBSYSTEMS: &[SubsystemDef] = &[
 ];
 
 pub(crate) enum HealthMode {
-    Markdown { since: Option<String> },
-    Json { since: Option<String> },
+    Markdown,
+    Json,
     Subsystem(String),
     Check,
     CheckCoverage,
@@ -454,6 +450,7 @@ struct SubsystemReport {
     slug: &'static str,
     title: &'static str,
     files: usize,
+    file_list: Vec<String>,
     prod_loc: usize,
     big_files: usize,
     max_file_loc: usize,
@@ -473,16 +470,6 @@ struct SubsystemReport {
     oracles: [&'static str; 7],
     oracle_gaps: usize,
     det_struct: f64,
-    prep_findings: usize,
-    soundness: Option<f64>,
-    design: Option<f64>,
-    reviewed_date: Option<String>,
-    reviewed_commit: Option<String>,
-    review_doc: Option<String>,
-    review_churn_lines: Option<usize>,
-    review_churn_pct: Option<f64>,
-    review_due: bool,
-    status: &'static str,
     top_files: Vec<(String, usize, usize)>,
     top_fns_loc: Vec<(String, String, usize, usize, usize)>,
     top_fns_cog: Vec<(String, String, usize, usize, usize)>,
@@ -491,17 +478,9 @@ struct SubsystemReport {
 struct FullReport {
     subsystems: Vec<SubsystemReport>,
     top_clone_pairs: Vec<(String, String, usize)>,
-    review_churn_threshold_pct: f64,
-    churn_since_override: Option<String>,
 }
 
-fn build_report(
-    root: &Path,
-    since_override: Option<&str>,
-    compute_churn: bool,
-) -> Result<FullReport, String> {
-    let tracked = working_tree_rust_files(root)?;
-    let test_set: HashSet<&str> = test_files(&tracked).into_iter().collect();
+fn build_report(root: &Path) -> Result<FullReport, String> {
     let prod_files = collect_prod_files(root)?;
     let mut metrics = Vec::with_capacity(prod_files.len());
     for (rel, sub) in &prod_files {
@@ -512,25 +491,6 @@ fn build_report(
     }
     let (dup_pcts, top_clone_pairs) = compute_clones(&metrics, SHINGLE_LEN);
 
-    let baseline = load_optional_baseline(root)?;
-    let threshold_pct = baseline
-        .as_ref()
-        .map_or(DEFAULT_REVIEW_CHURN_THRESHOLD_PCT, |b| {
-            b.review_churn_threshold_pct
-        });
-    let prep_counts = load_prep_findings(root);
-
-    let mut churn_cache: HashMap<String, Option<BTreeMap<&'static str, usize>>> = HashMap::new();
-    let override_churn = if compute_churn {
-        if let Some(rev) = since_override {
-            Some(git_churn_by_subsystem(root, rev, &test_set, true)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     let mut by_sub: BTreeMap<&'static str, Vec<&FileMetrics>> = BTreeMap::new();
     for fm in &metrics {
         by_sub.entry(fm.subsystem).or_default().push(fm);
@@ -539,6 +499,8 @@ fn build_report(
     let mut subsystems = Vec::with_capacity(SUBSYSTEMS.len());
     for sub in SUBSYSTEMS {
         let fms = by_sub.get(sub.slug).map_or(&[][..], Vec::as_slice);
+        let mut file_list: Vec<String> = fms.iter().map(|f| f.rel.clone()).collect();
+        file_list.sort();
         let prod_loc: usize = fms.iter().map(|f| f.prod_loc).sum();
         let big_files = fms
             .iter()
@@ -598,39 +560,6 @@ fn build_report(
             oracle_gaps,
         );
 
-        let base_entry = baseline.as_ref().and_then(|b| b.subsystems.get(sub.slug));
-        let soundness = base_entry.map(|e| e.soundness);
-        let design = base_entry.map(|e| e.design);
-        let reviewed_date = base_entry.map(|e| e.reviewed_date.clone());
-        let reviewed_commit = base_entry.map(|e| e.reviewed_commit.clone());
-        let review_doc = base_entry.map(|e| e.review_doc.clone());
-        let prep_findings = prep_counts.get(sub.slug).copied().unwrap_or(0);
-
-        let review_churn_lines = if !compute_churn {
-            None
-        } else if let Some(ref map_opt) = override_churn {
-            map_opt
-                .as_ref()
-                .map(|m| m.get(sub.slug).copied().unwrap_or(0))
-        } else if let Some(commit) = reviewed_commit.as_deref() {
-            if !churn_cache.contains_key(commit) {
-                let map_opt = git_churn_by_subsystem(root, commit, &test_set, false)?;
-                churn_cache.insert(commit.to_owned(), map_opt);
-            }
-            churn_cache
-                .get(commit)
-                .and_then(Option::as_ref)
-                .map(|m| m.get(sub.slug).copied().unwrap_or(0))
-        } else {
-            None
-        };
-
-        #[allow(clippy::cast_precision_loss)]
-        let review_churn_pct =
-            review_churn_lines.map(|lines| round1(100.0 * lines as f64 / prod_loc.max(1) as f64));
-        let review_due = review_churn_pct.is_some_and(|pct| pct + 1e-9 >= threshold_pct);
-        let status = derive_status(soundness, design, det_struct, prep_findings);
-
         let mut top_files: Vec<(String, usize, usize)> = fms
             .iter()
             .map(|f| (f.rel.clone(), f.prod_loc, f.panics))
@@ -653,6 +582,7 @@ fn build_report(
             slug: sub.slug,
             title: sub.title,
             files: fms.len(),
+            file_list,
             prod_loc,
             big_files,
             max_file_loc: max_fm.map_or(0, |f| f.prod_loc),
@@ -672,16 +602,6 @@ fn build_report(
             oracles,
             oracle_gaps,
             det_struct,
-            prep_findings,
-            soundness,
-            design,
-            reviewed_date,
-            reviewed_commit,
-            review_doc,
-            review_churn_lines,
-            review_churn_pct,
-            review_due,
-            status,
             top_files,
             top_fns_loc,
             top_fns_cog,
@@ -691,8 +611,6 @@ fn build_report(
     Ok(FullReport {
         subsystems,
         top_clone_pairs,
-        review_churn_threshold_pct: threshold_pct,
-        churn_since_override: since_override.map(str::to_owned),
     })
 }
 
@@ -712,31 +630,23 @@ pub(crate) fn check_coverage(root: &Path) -> Result<String, String> {
     ))
 }
 
-/// Full push gate: verifies 100% core file coverage, oracle paths, review metadata, and no
-/// structural regression against [`BASELINE_REL_PATH`].
+/// Full push gate: verifies 100% core file coverage, oracle paths, and no structural regression
+/// against [`RATCHET_REL_PATH`].
 pub(crate) fn check_all(root: &Path) -> Result<String, String> {
-    let report = build_report(root, None, false)?;
-    let baseline_path = root.join(BASELINE_REL_PATH);
-    let raw = std::fs::read_to_string(&baseline_path).map_err(|e| {
+    let report = build_report(root)?;
+    let ratchet_path = root.join(RATCHET_REL_PATH);
+    let raw = std::fs::read_to_string(&ratchet_path).map_err(|e| {
         format!(
             "read {}: {e} (run `cargo xtask health --update-baseline` to generate it)",
-            baseline_path.display()
+            ratchet_path.display()
         )
     })?;
-    let baseline = parse_baseline(&raw)?;
-    evaluate_ratchet(&report, &baseline, Some(root))?;
-    let doc_path = root.join(HEALTH_DOC_REL_PATH);
-    let doc_raw = std::fs::read_to_string(&doc_path)
-        .map_err(|e| format!("read {}: {e}", doc_path.display()))?;
-    if !doc_raw.contains(HEALTH_DOC_BEGIN_MARKER) || !doc_raw.contains(HEALTH_DOC_END_MARKER) {
-        return Err(format!(
-            "{HEALTH_DOC_REL_PATH} must contain `{HEALTH_DOC_BEGIN_MARKER}` and `{HEALTH_DOC_END_MARKER}`"
-        ));
-    }
+    let ratchet = parse_ratchet(&raw)?;
+    evaluate_ratchet(&report, &ratchet)?;
     let files: usize = report.subsystems.iter().map(|r| r.files).sum();
     let gaps: usize = report.subsystems.iter().map(|r| r.oracle_gaps).sum();
     Ok(format!(
-        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {} open oracle gap(s), ratchet & review anchors ok vs {BASELINE_REL_PATH})\n",
+        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {} open oracle gap(s), ratchet ok vs {RATCHET_REL_PATH})\n",
         report.subsystems.len(),
         files,
         gaps,
@@ -744,39 +654,19 @@ pub(crate) fn check_all(root: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn update_baseline(root: &Path) -> Result<String, String> {
-    let baseline_path = root.join(BASELINE_REL_PATH);
-    let existing_raw = std::fs::read_to_string(&baseline_path)
-        .map_err(|e| format!("read {}: {e}", baseline_path.display()))?;
-    let existing = parse_baseline(&existing_raw)?;
-    let report = build_report(root, None, false)?;
-    let encoded = format_baseline(&report, &existing)?;
-    std::fs::write(&baseline_path, encoded)
-        .map_err(|e| format!("write {}: {e}", baseline_path.display()))?;
-
-    let doc_path = root.join(HEALTH_DOC_REL_PATH);
-    let doc_synced = if doc_path.is_file() {
-        let doc_raw = std::fs::read_to_string(&doc_path)
-            .map_err(|e| format!("read {}: {e}", doc_path.display()))?;
-        let generated = format_health_doc_section(&report);
-        let updated = replace_generated_section(&doc_raw, &generated)?;
-        std::fs::write(&doc_path, updated)
-            .map_err(|e| format!("write {}: {e}", doc_path.display()))?;
-        true
-    } else {
-        false
-    };
-
-    if doc_synced {
-        Ok(format!(
-            "health: updated {BASELINE_REL_PATH} and synced {HEALTH_DOC_REL_PATH} ({} subsystems)\n",
-            report.subsystems.len()
-        ))
-    } else {
-        Ok(format!(
-            "health: updated {BASELINE_REL_PATH} ({} subsystems)\n",
-            report.subsystems.len()
-        ))
-    }
+    let ratchet_path = root.join(RATCHET_REL_PATH);
+    let tolerance = std::fs::read_to_string(&ratchet_path)
+        .ok()
+        .and_then(|raw| parse_ratchet(&raw).ok())
+        .map_or(DET_STRUCT_TOLERANCE, |r| r.det_struct_tolerance);
+    let report = build_report(root)?;
+    let encoded = format_ratchet(&report, tolerance)?;
+    std::fs::write(&ratchet_path, encoded)
+        .map_err(|e| format!("write {}: {e}", ratchet_path.display()))?;
+    Ok(format!(
+        "health: updated {RATCHET_REL_PATH} ({} subsystems)\n",
+        report.subsystems.len()
+    ))
 }
 
 pub(crate) fn run(root: &Path, mode: HealthMode) -> Result<String, String> {
@@ -784,18 +674,18 @@ pub(crate) fn run(root: &Path, mode: HealthMode) -> Result<String, String> {
         HealthMode::Check => check_all(root),
         HealthMode::CheckCoverage => check_coverage(root),
         HealthMode::UpdateBaseline => update_baseline(root),
-        HealthMode::Markdown { since } => {
-            let report = build_report(root, since.as_deref(), true)?;
+        HealthMode::Markdown => {
+            let report = build_report(root)?;
             format_markdown(&report, None)
         }
-        HealthMode::Json { since } => {
-            let report = build_report(root, since.as_deref(), true)?;
+        HealthMode::Json => {
+            let report = build_report(root)?;
             let mut s = format_json(&report)?;
             s.push('\n');
             Ok(s)
         }
         HealthMode::Subsystem(slug) => {
-            let report = build_report(root, None, true)?;
+            let report = build_report(root)?;
             format_markdown(&report, Some(&slug))
         }
     }

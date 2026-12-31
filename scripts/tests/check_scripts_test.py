@@ -74,7 +74,7 @@ class CheckScriptsWorkflowPythonTests(unittest.TestCase):
     def test_repo_workflows_pass_inline_python_lint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             count, ok = mod.check_workflow_python(ROOT / ".github" / "workflows", tmp)
-            self.assertGreaterEqual(count, 2)
+            self.assertGreaterEqual(count, 1)
             self.assertTrue(ok)
 
     def test_valid_and_invalid_workflow_yaml(self) -> None:

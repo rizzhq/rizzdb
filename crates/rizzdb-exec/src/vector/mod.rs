@@ -5,8 +5,7 @@
 //! - Column references are resolved once at compile time (`ColRef -> usize`), never per row.
 //! - Dictionary-compressed text columns (`ColumnVec::Dict`) evaluate `=`, `!=`, `<`, `<=`, `>`,
 //!   `>=`, `IN`/`OR` lists, `LIKE`/`NOT LIKE`, and simple `CASE col WHEN <lit> THEN <lit> ...`
-//!   once per distinct dictionary code and gather by the `u32` code array (inspired by DuckDB's
-//!   `TryExecuteDictionaryExpression` and DataFusion's `LiteralLookupTable`).
+//!   once per distinct dictionary code and gather by the `u32` code array.
 //! - Searched `CASE` short-circuits fallible branches (`BinOp`/`Neg`) by evaluating them only on
 //!   the matching row slice, preserving exact SQL error semantics (division by zero, overflow).
 //! - Single-table aggregate and scan queries stream batches via `exec::run_each`, keeping memory

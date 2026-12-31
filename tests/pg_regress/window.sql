@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/window.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/window.sql)
 -- Covers SQL window functions: ranking (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST,
 -- NTILE), value navigation (LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE), windowed aggregates
 -- (COUNT, SUM, AVG, MIN, MAX) with FILTER (WHERE ...), ROWS/RANGE/GROUPS frames (including

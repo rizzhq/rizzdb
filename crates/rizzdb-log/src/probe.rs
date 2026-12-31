@@ -76,7 +76,7 @@ static BUGGIFY_ARMED: std::sync::OnceLock<Mutex<std::collections::BTreeMap<&'sta
     std::sync::OnceLock::new();
 
 /// Records that an instrumented rare/recovery/fault branch was reached during testing
-/// (FoundationDB `CODE_PROBE` pattern). Compiles to a zero-cost no-op without `testing`.
+/// for coverage-probe assertions. Compiles to a zero-cost no-op without `testing`.
 #[inline]
 pub fn code_probe(_name: &'static str) {
     #[cfg(feature = "testing")]
@@ -90,7 +90,7 @@ pub fn code_probe(_name: &'static str) {
 }
 
 /// Returns `true` when test code has deterministically armed fault/edge-case injection for `name`
-/// (FoundationDB `BUGGIFY` pattern). Compiles to constant `false` without `testing`.
+/// for deterministic fault-injection sweeps. Compiles to constant `false` without `testing`.
 #[inline]
 pub fn buggify(_name: &'static str) -> bool {
     #[cfg(feature = "testing")]

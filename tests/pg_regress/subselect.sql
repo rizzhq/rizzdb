@@ -1,9 +1,9 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/subselect.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/subselect.sql)
 -- Covers scalar subqueries, IN / NOT IN subqueries (including NULL 3VL semantics),
 -- correlated & uncorrelated EXISTS / NOT EXISTS / scalar subqueries in SELECT, WHERE, and HAVING,
 -- derived tables in FROM, and nested subqueries.
 
--- @skip[planned:IS-0023]: ANY/ALL with arbitrary comparison operators
+-- @skip[planned:any-all-operators]: ANY/ALL with arbitrary comparison operators
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) subplan / initplan plan checks
 
 -- @include _test_setup.sql

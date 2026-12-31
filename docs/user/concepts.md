@@ -40,8 +40,8 @@ RizzDB collapses that stack into one engine built around three properties:
 | **Multi-model developer DBs** *(MongoDB Atlas, SurrealDB)* | All-in-one developer ergonomics | Custom query languages or separate synchronized search processes under the hood without columnar SQL analytics. |
 | **Single-discipline specialists** *(SQLite, DuckDB, ClickHouse, Meilisearch)* | Best-in-class in one niche | Still requires combining multiple systems and building CDC sync glue for mixed workloads. |
 
-For reproducible cross-database numbers (vs. PostgreSQL 19, PostgreSQL + extensions, DuckDB,
-SQLite, and ClickHouse), see the [benchmark reports](../records/experiments/README.md).
+Reproducible cross-database benchmark scripts (against PostgreSQL 19, DuckDB, and SQLite) are
+included in the repository under `scripts/bench/`.
 
 ## Current Status & Boundaries (Alpha)
 
@@ -53,4 +53,5 @@ RizzDB is **pre-1.0 Alpha**:
   offline/background checksum verification.
 - **Still ahead of v1.0:** Frozen versioned on-disk format with in-place upgrades, multi-core
   parallel analytical query execution, primary-follower replication / HA, and continuous WAL
-  archiving (PITR). See the [Roadmap](../project/roadmap.md) for current priorities.
+  archiving (PITR). Follow the [public milestones](https://github.com/rizzhq/rizzdb/milestones) for
+  current priorities.

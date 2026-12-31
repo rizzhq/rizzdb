@@ -1,4 +1,4 @@
-//! The profile of one query, like RocksDB's `PerfContext` or ClickHouse's `ProfileEvents`:
+//! Per-query execution profile counters:
 //! what the query read and where its time went.
 //!
 //! A query runs on its caller's thread, so the profile is thread-local. Inside [`capture`] the

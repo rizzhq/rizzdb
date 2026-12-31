@@ -6,7 +6,7 @@ and `column` storage layouts, enforcing zero failures and machine-checked `@skip
 
 Supported comment directives inside `.sql` files:
   - `-- @skip[non-goal:<reason>]: <description>`
-  - `-- @skip[planned:IS-XXXX]: <description>`
+  - `-- @skip[planned:<feature>]: <description>`
   - `-- @unordered`      (next SELECT compares rows as an unordered multiset)
   - `-- @tie-keys=c1,c2` (next SELECT compares contiguous equal-key groups as multisets)
   - `-- @sqlstate`       (next statement enforces exact SQLSTATE match on error)
@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SKIP_TAG_RE = re.compile(r"^--\s*@skip\[(non-goal:[a-z0-9-]+|planned:IS-[a-z0-9]{4})\]:\s+(\S.*)$")
+SKIP_TAG_RE = re.compile(r"^--\s*@skip\[(non-goal:[a-z0-9-]+|planned:[a-z0-9-]+)\]:\s+(\S.*)$")
 TIE_KEYS_RE = re.compile(r"^--\s*@tie-keys\s*=\s*(.+)$")
 TIE_KEY_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 CREATE_TABLE_RE = re.compile(r"^\s*CREATE\s+TABLE\b", re.IGNORECASE)
@@ -34,7 +34,7 @@ HAS_WITH_STORAGE_RE = re.compile(r"\bWITH\s*\([^)]*\bstorage\s*=", re.IGNORECASE
 class SkipTag:
     file: str
     line: int
-    category: str  # e.g. "non-goal:plpgsql" or "planned:IS-bkqg"
+    category: str  # e.g. "non-goal:plpgsql" or "planned:partitioning"
     detail: str
 
 
@@ -68,33 +68,15 @@ class FileOutcome:
     skip_tags: list[dict[str, Any]] = field(default_factory=list)
 
 
-def validate_skip_tags(tags: list[SkipTag], repo_root: Path) -> None:
-    """Validate that every `planned:IS-XXXX` skip tag points to an existing open issue file."""
-    issues_dir = repo_root / "docs" / "records" / "issues"
-    issue_status: dict[str, str] = {}
-    if issues_dir.is_dir():
-        for p in issues_dir.glob("*.md"):
-            prefix = p.name.split("-", 1)[0]
-            if len(prefix) == 4:
-                status = "unknown"
-                for line in p.read_text(encoding="utf-8").splitlines():
-                    if line.startswith("status:"):
-                        status = line.split(":", 1)[1].strip()
-                        break
-                issue_status[f"IS-{prefix}"] = status
+def validate_skip_tags(tags: list[SkipTag], _repo_root: Path) -> None:
+    """Validate that every `@skip` tag uses a well-formed `non-goal:<slug>` or `planned:<slug>` category."""
+    cat_re = re.compile(r"^(non-goal|planned):[a-z][a-z0-9-]*$")
     for tag in tags:
-        if tag.category.startswith("planned:"):
-            issue_id = tag.category.split(":", 1)[1]
-            status = issue_status.get(issue_id)
-            if status is None:
-                raise ValueError(
-                    f"{tag.file}:{tag.line}: unknown planned issue {issue_id!r} in @skip tag"
-                )
-            if status in ("done", "dropped"):
-                raise ValueError(
-                    f"{tag.file}:{tag.line}: stale @skip tag points to {status} issue "
-                    f"{issue_id!r} (remove resolved skip or re-tag to an open issue / non-goal)"
-                )
+        if not cat_re.match(tag.category):
+            raise ValueError(
+                f"{tag.file}:{tag.line}: invalid @skip category {tag.category!r} "
+                "(expected non-goal:<slug> or planned:<slug>)"
+            )
 
 
 def _find_top_level_as_offset(sql: str) -> int | None:
@@ -406,7 +388,7 @@ def parse_pg_regress_text(
             if not m:
                 raise ValueError(
                     f"{filename}:{lineno}: malformed @skip tag (must be "
-                    "`-- @skip[non-goal:<reason>]: <desc>` or `-- @skip[planned:IS-XXXX]: <desc>`): "
+                    "`-- @skip[non-goal:<reason>]: <desc>` or `-- @skip[planned:<feature>]: <desc>`): "
                     f"{stripped}"
                 )
             skip_tags.append(

@@ -520,7 +520,7 @@ fn documented_postgresql_sqlstates_match_live_server() {
     check_code("25006", "INSERT inside BEGIN READ ONLY", ro_code);
     assert_eq!(c.query_sqlstate("ROLLBACK"), None);
 
-    // Everyday & MS-0052 deterministic SQLSTATEs: 22012, 23505, 23514, 2BP01, 42703, 42P17.
+    // Everyday deterministic SQLSTATEs: 22012, 23505, 23514, 2BP01, 42703, 42P17.
     check_code("22012", "SELECT 1 / 0", c.query_sqlstate("SELECT 1 / 0"));
     check_code(
         "23505",

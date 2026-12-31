@@ -1,4 +1,4 @@
-# Adapted from PostgreSQL pg_isolation: refs/postgres/src/test/isolation/specs/insert-conflict-do-update.spec
+# Adapted from PostgreSQL pg_isolation (src/test/isolation/specs/insert-conflict-do-update.spec)
 # Tests concurrent INSERT ... ON CONFLICT DO UPDATE under Snapshot Isolation (PK & UNIQUE targets).
 #
 # @skip[non-goal:read-committed-row-locks]: PG READ COMMITTED EvalPlanQual retry on concurrent upsert (ADR-0005 optimistic SI)

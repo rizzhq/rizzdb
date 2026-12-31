@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/float4.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/float4.sql)
 -- Covers native 32-bit IEEE 754 float (REAL / FLOAT4) storage, arithmetic, mixed promotions,
 -- pg_typeof, ordered indexes, special values, and aggregates.
 

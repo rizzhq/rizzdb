@@ -1,13 +1,9 @@
-refs/
 target/
 tests/fixtures/disallowed/target/
 tests/fixtures/disallowed/Cargo.lock
-.claude/worktrees/
 __pycache__/
-docs/records/experiments/raw/
 demo/web/node_modules/
 demo/web/dist/
 fuzz/Cargo.lock
 fuzz/artifacts/
-experimental/Cargo.lock
 tools/standing-driver/Cargo.lock

@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/int4.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/int4.sql)
 -- Covers native 32-bit integer (INT / INTEGER / INT4) storage, width-preserving arithmetic,
 -- overflow checks, literal typing, pg_typeof, ordered indexes, and aggregates.
 

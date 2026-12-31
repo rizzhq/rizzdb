@@ -1,4 +1,4 @@
-//! The block cache (LevelDB `util/cache.cc`: a sharded LRU with byte charges).
+//! The block cache: a sharded LRU with byte charges.
 //!
 //! Decoded data blocks keyed by `(file id, block offset)`, in 16 shards, each a `Mutex` over a
 //! map and an LRU order by tick. The capacity in bytes is split evenly across the shards; a

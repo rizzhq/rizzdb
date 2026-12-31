@@ -104,7 +104,7 @@ CI_NEXTEST_DEFAULTS: dict[str, str] = {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP"
 # Consecutive steps safe to run concurrently without Cargo lock contention or `[profile.ci]`
 # 1s/5s nextest timeout interference: `(step_labels, max_workers_override)`.
 PARALLEL_GROUPS: tuple[tuple[frozenset[str], int | None], ...] = (
-    (frozenset({"fmt", "records check", "check-closeout tests", "build xtask"}), None),
+    (frozenset({"fmt", "check-closeout tests", "build xtask"}), None),
     (frozenset({"xtask check-disallowed", "xtask count-lines", "xtask health --check"}), None),
     (
         frozenset(
@@ -357,7 +357,6 @@ def pre_push_steps(
     shuttle_run = cfg_check_steps(no_run=False)[1]
     checks: list[Step] = [
         ("fmt", _cmd("cargo fmt --all --check"), {}),
-        ("records check", [sys.executable, "scripts/records.py", "check"], {}),
         ("check-closeout tests", [sys.executable, "scripts/tests/check_closeout_test.py"], {}),
         ("build xtask", _cmd("cargo build --quiet --package xtask"), {}),
         ("xtask check-disallowed", [XTASK_BIN, "check-disallowed"], xtask_env),

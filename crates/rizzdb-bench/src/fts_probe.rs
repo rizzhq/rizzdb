@@ -1,4 +1,4 @@
-//! Reproducible Probe A benchmark (`MS-0015`): 200k-product Full-Text Search & Facets suite
+//! Reproducible Probe A benchmark: 200k-product Full-Text Search & Facets suite
 //! measuring build, cold open, rare/broad/multi-term/prefix/typo BM25 search, FTS + disjunctive
 //! bitmap facets, and incremental document updates.
 

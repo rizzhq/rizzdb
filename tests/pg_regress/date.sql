@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/date.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/date.sql)
 -- Covers DATE literals, leap years, comparisons, EXTRACT, DATE_TRUNC, casts, and invalid dates.
 
 -- @skip[non-goal:pg-special-datetime]: PG special date strings (infinity, -infinity, today, yesterday, tomorrow, BC dates, Julian/non-ISO DateStyle)

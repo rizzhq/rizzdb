@@ -1,4 +1,4 @@
-//! Fast `[profile.ci]` smoke tests for Pebble-style configuration-permutation metamorphic storage
+//! Fast `[profile.ci]` smoke tests for configuration-permutation metamorphic storage
 //! verification (`ADR-0011`).
 
 #[path = "../metamorphic_harness/mod.rs"]

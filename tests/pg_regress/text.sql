@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/text.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/text.sql)
 -- Covers text comparisons, concatenation, CONCAT/CONCAT_WS, REVERSE, LEFT, RIGHT, and length checks.
 
 -- @skip[non-goal:variadic-functions]: VARIADIC ARRAY[...] function call syntax

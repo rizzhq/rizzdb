@@ -645,14 +645,14 @@ impl Drop for FailReset {
     }
 }
 
-/// Deterministic fail-at-*k*-th-alloc and DuckDB `RetryAfterReclaiming` verification for
+/// Deterministic fail-at-*k*-th-alloc and reclaim-and-retry verification for
 /// `MemoryArbitrator` and `SizeClassSlabCache` (`ADR-0121`, `ADR-0122`).
 #[test]
 fn size_class_slab_cache_fail_at_kth_alloc_and_retry_after_reclaiming() {
     let _guard = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _reset = FailReset;
 
-    // 1. DuckDB RetryAfterReclaiming: prime 3 free-list slabs, arm a tight hard cap that leaves
+    // 1. Reclaim-and-retry: prime 3 free-list slabs, arm a tight hard cap that leaves
     //    room for 1 fresh slab only after trimming the free-list, and verify trimming allows a
     //    second arbitrator to claim a fresh slab cleanly without abort or accounting leak.
     let arb = MemoryArbitrator::with_release_delay(

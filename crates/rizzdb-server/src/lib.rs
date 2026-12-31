@@ -327,7 +327,7 @@ impl Default for ServerConfig {
     }
 }
 
-/// Lifecycle phase for Cockroach-style two-phase graceful shutdown (`ADR-0110`).
+/// Lifecycle phase for two-phase graceful shutdown (`ADR-0110`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum ShutdownPhase {
@@ -1009,7 +1009,7 @@ impl ServerHandle {
         let _ = self.runtime.take();
     }
 
-    /// Performs Cockroach-style two-phase graceful shutdown (`ADR-0110`): flips `/readyz` to
+    /// Performs two-phase graceful shutdown (`ADR-0110`): flips `/readyz` to
     /// `503`, rejects new logins with `57P01`, closes idle connections immediately, allows active
     /// queries/transactions up to [`ServerConfig::shutdown_drain_timeout`], then cancels remaining
     /// sessions and cleanly closes [`Database`].

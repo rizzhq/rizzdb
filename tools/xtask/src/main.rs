@@ -2,7 +2,7 @@
 //!
 //! - `cargo xtask check-disallowed`: the source lints ([`lint`]).
 //! - `cargo xtask count-lines`: the production, support and test line counts ([`count`]).
-//! - `cargo xtask health`: deterministic subsystem health, DRY clones, and oracle coverage ([`health`]).
+//! - `cargo xtask health`: deterministic subsystem structural health, DRY clones, and oracle coverage ([`health`]).
 //!
 //! Not part of the engine: this tool reads the working tree with `std::fs` and runs `cargo`
 //! and `git`, which ADR-0011 keeps out of engine code.
@@ -30,32 +30,11 @@ fn main() -> ExitCode {
         ),
         ["health"] => (
             "health",
-            health::run(&root, health::HealthMode::Markdown { since: None })
-                .map(|out| print!("{out}")),
-        ),
-        ["health", "--since", rev] => (
-            "health",
-            health::run(
-                &root,
-                health::HealthMode::Markdown {
-                    since: Some((*rev).to_owned()),
-                },
-            )
-            .map(|out| print!("{out}")),
+            health::run(&root, health::HealthMode::Markdown).map(|out| print!("{out}")),
         ),
         ["health", "--json"] => (
             "health",
-            health::run(&root, health::HealthMode::Json { since: None }).map(|out| print!("{out}")),
-        ),
-        ["health", "--json", "--since", rev] | ["health", "--since", rev, "--json"] => (
-            "health",
-            health::run(
-                &root,
-                health::HealthMode::Json {
-                    since: Some((*rev).to_owned()),
-                },
-            )
-            .map(|out| print!("{out}")),
+            health::run(&root, health::HealthMode::Json).map(|out| print!("{out}")),
         ),
         ["health", "--check"] => (
             "health",
@@ -76,7 +55,7 @@ fn main() -> ExitCode {
         ),
         _ => {
             eprintln!(
-                "usage: cargo xtask check-disallowed | count-lines | health [--json | --since <git-ref> | --check | --check-coverage | --update-baseline | --subsystem <slug>]"
+                "usage: cargo xtask check-disallowed | count-lines | health [--json | --check | --check-coverage | --update-baseline | --subsystem <slug>]"
             );
             return ExitCode::from(2);
         }

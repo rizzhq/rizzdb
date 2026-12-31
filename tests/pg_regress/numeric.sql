@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/numeric.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/numeric.sql)
 -- Covers exact NUMERIC(p, s) arithmetic, division scale, rounding, casts, aggregates, and bounds.
 
 -- @skip[non-goal:special-numeric]: NaN / Infinity numeric literals and >38-digit arbitrary-precision numeric

@@ -1,4 +1,4 @@
-//! The per-run Bloom filter (LevelDB `util/bloom.cc`: double hashing, `k = bits_per_key × ln 2`,
+//! The per-run Bloom filter (double hashing, `k = bits_per_key × ln 2`,
 //! `k` stored in the filter).
 //!
 //! Persisted layout (the run's filter block): `k: u8 | bits: u64 (a multiple of 64, ≥ 64) |

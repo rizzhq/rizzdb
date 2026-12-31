@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/with.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/with.sql)
 -- Covers non-recursive CTEs (WITH ... AS), chained CTEs, CTE reuse / self-join, column alias lists,
 -- CTEs with GROUP BY / JOIN / UNION / LIMIT, and CTEs in INSERT ... SELECT.
 

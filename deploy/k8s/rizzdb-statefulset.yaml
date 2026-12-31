@@ -1,5 +1,4 @@
-# Zero-sidecar RizzDB StatefulSet grounded in CloudNativePG's hardened Pod/SecurityContext
-# conventions (`refs/cloudnative-pg/pkg/specs/`).
+# Zero-sidecar RizzDB StatefulSet with hardened Pod/SecurityContext defaults.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/aggregates.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/aggregates.sql)
 -- Covers COUNT(*)/COUNT(col)/COUNT(DISTINCT col), SUM/AVG/MIN/MAX (including DISTINCT & NUMERIC),
 -- empty-set aggregates, NULL handling, GROUP BY multi-column/expressions, and CASE inside aggregates.
 

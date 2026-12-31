@@ -1,8 +1,7 @@
 //! Bounded CTE DAG lowering, `[NOT] MATERIALIZED` & volatility-aware inlining, derived-table
 //! flattening, and AST traversal helpers.
 //!
-//! Grounded in PostgreSQL (`subselect.c`), DuckDB (`cte_inlining.cpp`), and CockroachDB
-//! (`optbuilder/with.go`):
+//! Bounded CTE DAG execution and selective inlining (`ADR-0108`):
 //! - Recursive CTEs, `AS MATERIALIZED` CTEs, and volatile CTEs are never inlined — they are
 //!   evaluated once into a shared spillable [`super::CteSpool`].
 //! - Default CTEs are inlined by move only when `ref_count == 1 && !recursive && !volatile`.

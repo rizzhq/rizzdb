@@ -1,7 +1,6 @@
 //! Demand-driven pull-based streaming portals for `Execute(max_rows > 0)` (`ADR-0112`).
 //!
-//! Grounded in PostgreSQL's `PORTAL_ONE_SELECT` / `PortalRunSelect` strategy
-//! (`refs/postgres/src/backend/tcop/pquery.c`): a read-only `SELECT` portal on a clean snapshot
+//! Streaming single-SELECT portal strategy (`ADR-0112`): a read-only `SELECT` portal on a clean snapshot
 //! streams columnar batches lazily on demand without materializing the full result set, slicing
 //! exact `max_rows` per `Execute` without peeking ahead past `max_rows`.
 

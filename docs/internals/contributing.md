@@ -1,55 +1,43 @@
 # Contributing to RizzDB
 
-## How RizzDB Is Developed
+## Policy: Open-Source, Not Open-Contribution
 
-RizzDB's day-to-day implementation is **AI-driven under human architectural direction**, guided by
-strict engineering invariants, deterministic simulation, and automated oracles (see
-[`AGENTS.md`](../../AGENTS.md) and the [Development Process](../project/development-process.md)).
+RizzDB is dual-licensed under Apache-2.0 / MIT, and we welcome community engagement via
+[GitHub Issues](https://github.com/rizzhq/rizzdb/issues). However, **we do not accept external
+pull requests** at this stage of development.
 
-Human database engineers, users, and reviewers are very welcome to contribute — especially where
-human judgment and real-world experience add the highest leverage:
+RizzDB's day-to-day implementation is AI-driven under tight human architectural direction, backed by
+deterministic simulation and automated oracles. Keeping implementation flow internal lets us move
+quickly while preserving strict architectural coherence; unsolicited PRs will be closed without
+merge.
 
-- **Architectural & design feedback:** critiques of our MVCC, LSM, index, query-engine, or wire
-  design (see [Architecture](architecture.md) and [ADRs](../records/adr/README.md)).
+## Where Community Feedback Adds the Most Value
+
 - **Bug reports & minimal reproducers:** SQL edge cases, PostgreSQL driver/ORM incompatibilities,
-  performance surprises, or crash/corruption reports.
-- **Workloads & benchmarks:** real-world schemas, query mixes, and head-to-head comparisons.
-- **Code & doc pull requests:** targeted fixes, new test/oracle cases, or improvements.
+  unexpected query plans, performance surprises, or crash/corruption reports.
+- **Architectural & design feedback:** critiques of our MVCC, LSM, index, query-engine, or wire
+  design (see [Architecture](architecture.md) and [ADRs](../adr/README.md)).
+- **Real-world workloads & schemas:** mixed OLTP + search + analytics schemas and query mixes that
+  stress realistic application patterns.
+- **Security vulnerabilities:** report privately through GitHub Private Vulnerability Reporting —
+  see [`SECURITY.md`](../../SECURITY.md).
 
-## Local Build & Test Setup
+## Local Build & Verification Setup
 
 Requirements: Rust toolchain (auto-selected by `rust-toolchain.toml`), Python 3.12+, and
-`cargo-nextest` (`cargo install cargo-nextest --locked`). Optional fast linker (`mold` or `lld`)
-is auto-detected by `scripts/check-closeout.py`.
+`cargo-nextest` (`cargo install cargo-nextest --locked`). Optional fast linkers (`mold` or `lld`)
+are auto-detected by `scripts/check-closeout.py`.
 
 ```bash
 # Build and run the server
-cargo run --release --bin rizzdb-server
+cargo run --release --bin rizzdb-server -- --data ./data --listen 127.0.0.1:5432
 
 # Fast iteration on a single crate
 cargo nextest run -p rizzdb-txn --profile ci
 
-# Pre-push verification gate (fmt, clippy, xtask lints, records, fast nextest, compat smoke)
+# Local verification suite (fmt, clippy, xtask lints, fast nextest, compat smoke)
 scripts/check-closeout.py --pre-push
 ```
 
-For deeper test tiers (`--pre-nightly`, `--differentials`, `loom`, `shuttle`, live PostgreSQL 19
-and ORM suites), see [Testing & Verification](testing.md).
-
-## Reference-First Design
-
-Before designing a non-trivial engine change, study proven reference databases in `refs/` (populated
-via `./scripts/fetch-refs.py`; topic index in [Reference Databases](../project/references.md)) —
-compare 2–3 engines for invariants, edge cases, and failure modes rather than inventing from
-scratch.
-
-## Where Project Records & Process Live
-
-- **Direction & project health:** [Roadmap](../project/roadmap.md) and
-  [Project Health](../project/health.md) (`cargo xtask health`)
-- **Process & agent guide:** [Development Process](../project/development-process.md) and
-  [`AGENTS.md`](../../AGENTS.md)
-- **Records:** [ADRs](../records/adr/README.md), [Issues](../records/issues/README.md),
-  [Milestones](../records/milestones/README.md), [Reviews](../records/reviews/README.md), and
-  [Benchmarks](../records/experiments/README.md)
-- **Benchmarking:** [Benchmarking & Measurement Environments](../project/benchmarking.md)
+For deeper verification tiers (`--pre-nightly`, `--differentials`, `loom`, `shuttle`, `cargo-kani`,
+live PostgreSQL 19 and ORM suites), see [Testing & Verification](testing.md).

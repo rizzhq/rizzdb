@@ -1,6 +1,6 @@
 //! Integration tests for `ADR-0110` server runtime ops:
 //! - Pre-auth slowloris + `max_connections` saturation with `CancelRequest` fast-path (`ADR-0105`)
-//! - Cockroach-style two-phase `SIGTERM` graceful drain (`/readyz` `200 -> 503`, `57P01` new login
+//! - Two-phase `SIGTERM` graceful drain (`/readyz` `200 -> 503`, `57P01` new login
 //!   rejection, immediate idle disconnect, active txn completion, clean `verify_offline`)
 //! - Fast-shutdown escalation via `ShutdownController`
 //! - Cooperative cancellation of `BACKUP`, `VERIFY`, `CHECKPOINT`, and `COMPACT`

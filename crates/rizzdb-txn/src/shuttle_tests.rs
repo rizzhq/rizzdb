@@ -603,7 +603,7 @@ fn shuttle_concurrent_fk_parent_delete_and_child_insert() {
 
 /// Concurrent online `CREATE FULLTEXT INDEX` / `CREATE INDEX ... USING BITMAP`, row mutations,
 /// and `checkpoint()` persistence must never lose a committed document or leave stale sidecar
-/// results after reopen (`ADR-0063`).
+/// results after reopen (`ADR-0107`).
 #[test]
 fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
     check_pct("sidecar_fts_jbm_concurrent_commits_persist", 3, 16, || {

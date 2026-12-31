@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/case.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/case.sql)
 -- Covers simple CASE, searched CASE, NULL branches, COALESCE, NULLIF, GREATEST, LEAST, and UPDATE CASE.
 
 -- @skip[non-goal:domain]: domain types and composite row expressions in CASE

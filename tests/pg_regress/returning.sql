@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/returning.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/returning.sql)
 -- Covers INSERT/UPDATE/DELETE ... RETURNING *, expressions, aliases, DEFAULTs, and empty result sets.
 
 -- @skip[non-goal:trigger]: BEFORE/AFTER triggers modifying RETURNING tuples

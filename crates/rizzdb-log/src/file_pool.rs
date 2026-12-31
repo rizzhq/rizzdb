@@ -1,7 +1,6 @@
 //! Unified bounded file-descriptor pool shared across `.run` and `.seg` files (`ADR-0106`).
 //!
-//! Modeled on Pebble's `fileCache` (`refs/pebble/file_cache.go`) and RocksDB's `TableCache`
-//! (`refs/rocksdb/db/table_cache.cc`):
+//! Unified bounded file-descriptor cache (`ADR-0106`):
 //! - Keyed by `(FileId, FileKind)` so LSM runs and derived-index segments share one global FD cap.
 //! - Sharded into `min(capacity, 16)` shards whose individual capacities sum strictly to `capacity`,
 //!   each maintaining an $O(1)$ intrusive doubly-linked LRU list.

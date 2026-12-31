@@ -389,7 +389,7 @@ pub(crate) struct ScramVerifier {
     stored_key: [u8; 32],
     server_key: [u8; 32],
     /// Per-process secret nonce used to derive deterministic anti-enumeration mock salts for
-    /// unknown usernames (`refs/pgbouncer/src/scram.c`, `refs/postgres/src/backend/libpq/auth-scram.c`).
+    /// unknown usernames (`ADR-0111`).
     mock_nonce: [u8; 32],
 }
 

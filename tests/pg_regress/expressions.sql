@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/expressions.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/expressions.sql)
 -- Covers operator precedence, BETWEEN/NOT BETWEEN, IN/NOT IN with NULLs, IS [NOT] DISTINCT FROM,
 -- nested expressions, and cast chains.
 

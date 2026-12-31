@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/time.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/time.sql)
 -- Covers TIME literals, precision modifiers, 24:00:00 boundary, casts, arithmetic,
 -- EXTRACT, MAKE_TIME, ordering, indexes, and TIME[] arrays.
 

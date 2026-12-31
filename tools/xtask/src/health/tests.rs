@@ -1,12 +1,11 @@
 use super::ast::{FnMetrics, analyze_source};
 use super::baseline::{
-    BASELINE_REL_PATH, BaselineEntry, BaselineFile, DET_STRUCT_TOLERANCE, HEALTH_DOC_BEGIN_MARKER,
-    HEALTH_DOC_END_MARKER, evaluate_ratchet, format_baseline, parse_baseline, parse_git_numstat_z,
-    parse_prep_findings,
+    DET_STRUCT_TOLERANCE, RATCHET_REL_PATH, RatchetEntry, evaluate_ratchet, format_ratchet,
+    parse_ratchet,
 };
 use super::clones::compute_clones;
-use super::render::{format_health_doc_section, replace_generated_section};
 use super::*;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[test]
@@ -70,8 +69,6 @@ fn ignored_in_prod() {
     assert_eq!(fm.panics, 2, "only prod unwrap + cfg(not(test)) panic");
     assert_eq!(fm.disallowed_allows, 1);
     assert_eq!(fm.unsafe_cnt, 0);
-    // Only the struct field `file: Box<dyn VfsReadFile>` and `vfs.open_read(...)` count;
-    // `use rizzdb_log::VfsReadFile` and the trait parameter `&dyn VfsReadFile` do not.
     assert_eq!(fm.direct_vfs_handles, 2);
     let names: Vec<&str> = fm.fns.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, vec!["prod_fn", "kept", "bench_or_test_kept"]);
@@ -126,13 +123,10 @@ v
 "#;
     let fm = analyze_source("crates/rizzdb-core/src/cog.rs", "core", src).unwrap();
     let by_name: HashMap<&str, &FnMetrics> = fm.fns.iter().map(|f| (f.name.as_str(), f)).collect();
-    // Flat match = 1 (not 5!)
     assert_eq!(by_name["flat_match"].cog_complexity, 1);
     assert_eq!(by_name["flat_match"].max_ctrl_depth, 1);
-    // `if` (+1) + `a && b && c` (+1) + `else if` (+1) + `a && b || c` (+2) + `else` (+1) = 6
     assert_eq!(by_name["else_if_chain"].cog_complexity, 6);
     assert_eq!(by_name["else_if_chain"].max_ctrl_depth, 1);
-    // `for` (+1, nest 0) -> `if` (+2, nest 1) -> `match` (+3, nest 2) -> `while` (+4, nest 3) = 10
     assert_eq!(by_name["nested_spaghetti"].cog_complexity, 10);
     assert_eq!(by_name["nested_spaghetti"].max_ctrl_depth, 4);
     assert_eq!(by_name["let_else_branch"].cog_complexity, 1);
@@ -200,6 +194,7 @@ fn sample_report(
             slug,
             title: slug,
             files: 4,
+            file_list: vec![format!("crates/{slug}/src/big.rs")],
             prod_loc: 2_000,
             big_files,
             max_file_loc: 1_600,
@@ -219,216 +214,75 @@ fn sample_report(
             oracles: ["-"; 7],
             oracle_gaps: 0,
             det_struct,
-            prep_findings: 0,
-            soundness: Some(7.0),
-            design: Some(7.5),
-            reviewed_date: Some("2026-12-28".to_owned()),
-            reviewed_commit: Some("2cd1fc2".to_owned()),
-            review_doc: Some("docs/records/reviews/2026-12-28-blind-reaudit.md".to_owned()),
-            review_churn_lines: None,
-            review_churn_pct: None,
-            review_due: false,
-            status: "Healthy",
             top_files: Vec::new(),
             top_fns_loc: Vec::new(),
             top_fns_cog: Vec::new(),
         }],
         top_clone_pairs: Vec::new(),
-        review_churn_threshold_pct: DEFAULT_REVIEW_CHURN_THRESHOLD_PCT,
-        churn_since_override: None,
-    }
-}
-
-fn sample_existing_baseline(slug: &str) -> BaselineFile {
-    let mut subsystems = BTreeMap::new();
-    subsystems.insert(
-        slug.to_owned(),
-        BaselineEntry {
-            det_struct: 6.2,
-            big_files: 1,
-            direct_vfs_handles: 3,
-            soundness: 7.0,
-            design: 7.5,
-            reviewed_date: "2026-12-28".to_owned(),
-            reviewed_commit: "2cd1fc2".to_owned(),
-            review_doc: "docs/records/reviews/2026-12-28-blind-reaudit.md".to_owned(),
-        },
-    );
-    BaselineFile {
-        det_struct_tolerance: DET_STRUCT_TOLERANCE,
-        review_churn_threshold_pct: DEFAULT_REVIEW_CHURN_THRESHOLD_PCT,
-        subsystems,
     }
 }
 
 #[test]
 fn ratchet_allows_improvements_and_tolerance_and_rejects_regressions() {
     let base_report = sample_report("seg-orch", 6.2, 1, 3);
-    let existing = sample_existing_baseline("seg-orch");
-    let raw = format_baseline(&base_report, &existing).unwrap();
-    let baseline = parse_baseline(&raw).unwrap();
+    let raw = format_ratchet(&base_report, DET_STRUCT_TOLERANCE).unwrap();
+    let ratchet = parse_ratchet(&raw).unwrap();
     assert_eq!(
-        baseline.subsystems["seg-orch"],
-        BaselineEntry {
+        ratchet.subsystems["seg-orch"],
+        RatchetEntry {
             det_struct: 6.2,
             big_files: 1,
             direct_vfs_handles: 3,
-            soundness: 7.0,
-            design: 7.5,
-            reviewed_date: "2026-12-28".to_owned(),
-            reviewed_commit: "2cd1fc2".to_owned(),
-            review_doc: "docs/records/reviews/2026-12-28-blind-reaudit.md".to_owned(),
         }
     );
 
-    let rendered = format_health_doc_section(&base_report);
-    assert!(
-        rendered
-            .contains("[2026-12-28 (`2cd1fc2`)](../records/reviews/2026-12-28-blind-reaudit.md)"),
-        "rendered={rendered}"
-    );
-
     // Improvement and exact -0.2 tolerance boundary pass.
-    evaluate_ratchet(&sample_report("seg-orch", 6.8, 0, 2), &baseline, None).unwrap();
-    evaluate_ratchet(&sample_report("seg-orch", 6.0, 1, 3), &baseline, None).unwrap();
+    evaluate_ratchet(&sample_report("seg-orch", 6.8, 0, 2), &ratchet).unwrap();
+    evaluate_ratchet(&sample_report("seg-orch", 6.0, 1, 3), &ratchet).unwrap();
 
     // Drop beyond tolerance (>0.2) fails.
-    let err = evaluate_ratchet(&sample_report("seg-orch", 5.9, 1, 3), &baseline, None).unwrap_err();
+    let err = evaluate_ratchet(&sample_report("seg-orch", 5.9, 1, 3), &ratchet).unwrap_err();
     assert!(err.contains("Det-Struct regressed"), "err={err}");
 
     // Any new >1.5k LOC file fails even when Det-Struct is within tolerance.
-    let err = evaluate_ratchet(&sample_report("seg-orch", 6.1, 2, 3), &baseline, None).unwrap_err();
+    let err = evaluate_ratchet(&sample_report("seg-orch", 6.1, 2, 3), &ratchet).unwrap_err();
     assert!(err.contains("files >1500 LOC grew: 1 -> 2"), "err={err}");
 
     // Any growth in direct VFS handles fails.
-    let err = evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 4), &baseline, None).unwrap_err();
+    let err = evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 4), &ratchet).unwrap_err();
     assert!(err.contains("direct VFS handles grew: 3 -> 4"), "err={err}");
 
     // Missing or stale subsystem slug fails.
-    let err = evaluate_ratchet(&sample_report("sql", 6.2, 1, 0), &baseline, None).unwrap_err();
+    let err = evaluate_ratchet(&sample_report("sql", 6.2, 1, 0), &ratchet).unwrap_err();
     assert!(err.contains("missing from"), "err={err}");
     assert!(err.contains("does not match any subsystem"), "err={err}");
 }
 
 #[test]
-fn parse_baseline_rejects_invalid_review_metadata() {
-    let bad_commit = r#"{
+fn parse_ratchet_rejects_invalid_values() {
+    let bad_score = r#"{
       "det_struct_tolerance": 0.2,
-      "review_churn_threshold_pct": 25.0,
       "subsystems": {
-        "core": {
-          "big_files": 0, "det_struct": 7.0, "direct_vfs_handles": 0,
-          "soundness": 7.0, "design": 7.0, "reviewed_date": "2026-12-26",
-          "reviewed_commit": "not-hex!",
-          "review_doc": "docs/records/reviews/2026-12-26-bars-reaudit.md"
-        }
+        "core": { "big_files": 0, "det_struct": 11.0, "direct_vfs_handles": 0 }
       }
     }"#;
-    let err = parse_baseline(bad_commit).unwrap_err();
-    assert!(err.contains("reviewed_commit"), "err={err}");
-
-    let bad_date = bad_commit
-        .replace("not-hex!", "7f7b426")
-        .replace("2026-12-26", "12/26/2026");
-    let err = parse_baseline(&bad_date).unwrap_err();
-    assert!(err.contains("reviewed_date"), "err={err}");
-
-    let bad_score = bad_commit
-        .replace("not-hex!", "7f7b426")
-        .replace("\"soundness\": 7.0", "\"soundness\": 11.0");
-    let err = parse_baseline(&bad_score).unwrap_err();
-    assert!(err.contains("soundness"), "err={err}");
+    let err = parse_ratchet(bad_score).unwrap_err();
+    assert!(err.contains("det_struct"), "err={err}");
 }
 
 #[test]
-fn parse_git_numstat_z_handles_edits_renames_and_non_prod_exclusions() {
-    let mut raw = Vec::new();
-    // Normal edit in core: max(120, 40) = 120
-    raw.extend_from_slice(b"120\t40\tcrates/rizzdb-core/src/hash.rs\0");
-    // Pure rename in sql with 0 edits: 0 churn
-    raw.extend_from_slice(b"0\t0\t\0crates/rizzdb-sql/src/old.rs\0crates/rizzdb-sql/src/new.rs\0");
-    // Rename with edits in exec-subq: max(30, 50) = 50
-    raw.extend_from_slice(
-        b"30\t50\t\0crates/rizzdb-exec/src/window/a.rs\0crates/rizzdb-exec/src/window/b.rs\0",
-    );
-    // Test-only file and non-core crate must be ignored.
-    raw.extend_from_slice(b"500\t10\tcrates/rizzdb-core/tests/fast.rs\0");
-    raw.extend_from_slice(b"400\t0\tcrates/rizzdb-bench/src/sim.rs\0");
-    raw.extend_from_slice(b"80\t0\tcrates/rizzdb-txn/src/seg_store/shuttle_tests.rs\0");
-    // Binary entry must be skipped cleanly.
-    raw.extend_from_slice(b"-\t-\tcrates/rizzdb-core/src/data.bin\0");
-
-    let test_set = HashSet::new();
-    let churn = parse_git_numstat_z(&raw, &test_set);
-    assert_eq!(churn.get("core"), Some(&120));
-    assert_eq!(churn.get("exec-subq"), Some(&50));
-    assert!(!churn.contains_key("sql"));
-    assert!(!churn.contains_key("seg-orch"));
-}
-
-#[test]
-fn derive_status_covers_all_operational_states() {
-    assert_eq!(derive_status(Some(5.5), Some(5.0), 6.0, 0), "Rewrite");
-    assert_eq!(derive_status(Some(5.5), Some(6.0), 6.0, 0), "Harden");
-    assert_eq!(derive_status(Some(6.9), Some(8.0), 8.0, 0), "Harden");
-    assert_eq!(derive_status(Some(7.0), Some(6.8), 7.5, 0), "Prep on touch");
-    assert_eq!(derive_status(Some(7.0), Some(7.5), 5.4, 0), "Prep on touch");
-    assert_eq!(derive_status(Some(7.0), Some(7.5), 7.5, 1), "Prep on touch");
-    assert_eq!(derive_status(Some(7.0), Some(7.0), 5.5, 0), "Healthy");
-}
-
-#[test]
-fn parse_prep_findings_counts_only_prep_on_touch_section() {
-    let doc = r#"# Code & Architectural Findings
-
-## Open
-
-- 2026-12-28 [core] (IS-1234): open item should not be counted in prep.
-
-## Prep on touch
-
-- 2026-12-27 [storage] (IS-9mcv): first storage note
-  with wrapped continuation line [ignored]
-- 2026-12-28 [exec-core] (IS-cr66): first exec-core note
-- 2026-12-28 [exec-core] (MS-0050): second exec-core note
-"#;
-    let counts = parse_prep_findings(doc);
-    assert_eq!(counts.get("core"), None);
-    assert_eq!(counts.get("storage"), Some(&1));
-    assert_eq!(counts.get("exec-core"), Some(&2));
-}
-
-#[test]
-fn replace_generated_section_swaps_marker_body_and_rejects_missing_markers() {
-    let doc = format!(
-        "# Header\n{HEALTH_DOC_BEGIN_MARKER}\nold body\n{HEALTH_DOC_END_MARKER}\n## Footer\n"
-    );
-    let updated = replace_generated_section(&doc, "new table\n").unwrap();
-    assert!(updated.contains("# Header\n"));
-    assert!(updated.contains("new table\n"));
-    assert!(!updated.contains("old body"));
-    assert!(updated.contains("## Footer\n"));
-
-    assert!(replace_generated_section("# Missing markers", "x").is_err());
-}
-
-#[test]
-fn live_repo_has_full_coverage_valid_oracles_and_baseline_entries() {
+fn live_repo_has_full_coverage_valid_oracles_and_ratchet_entries() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let msg = check_coverage(&root).unwrap();
     assert!(msg.contains("0 unassigned"), "msg={msg}");
-    let raw = std::fs::read_to_string(root.join(BASELINE_REL_PATH)).unwrap();
-    let baseline = parse_baseline(&raw).unwrap();
-    assert_eq!(baseline.subsystems.len(), SUBSYSTEMS.len());
+    let raw = std::fs::read_to_string(root.join(RATCHET_REL_PATH)).unwrap();
+    let ratchet = parse_ratchet(&raw).unwrap();
+    assert_eq!(ratchet.subsystems.len(), SUBSYSTEMS.len());
     for sub in SUBSYSTEMS {
-        let entry = baseline
-            .subsystems
-            .get(sub.slug)
-            .unwrap_or_else(|| panic!("baseline missing {}", sub.slug));
         assert!(
-            root.join(&entry.review_doc).is_file(),
-            "missing review_doc {}",
-            entry.review_doc
+            ratchet.subsystems.contains_key(sub.slug),
+            "ratchet missing {}",
+            sub.slug
         );
     }
 }

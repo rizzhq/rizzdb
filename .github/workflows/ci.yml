@@ -8,7 +8,6 @@ on:
     paths:
       - "crates/**"
       - "demo/**"
-      - "experimental/**"
       - "tests/**"
       - "tools/**"
       - ".cargo/config.toml"
@@ -65,10 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # `fetch-depth: 2` gives `HEAD` its parent so `scripts/records.py check` sees only HEAD's diff.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -88,9 +84,8 @@ jobs:
       - run: cargo xtask count-lines
       - run: cargo xtask health --check
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-      # Release type-check catches `#[cfg(debug_assertions)]` drift before downstream `Deploy demo`.
+      # Release type-check catches `#[cfg(debug_assertions)]` drift in the demo binary.
       - run: RUSTFLAGS="-D warnings" cargo check --release -p rizzdb-demo-shop --bin rizzdb-demo-shop
-      - run: scripts/records.py check
       - run: python3 scripts/tests/check_closeout_test.py
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
       # per-test slow-timeout guardrail (`.config/nextest.toml`). Keeping `--workspace` across all

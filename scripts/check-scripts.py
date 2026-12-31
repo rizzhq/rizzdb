@@ -175,7 +175,8 @@ def main() -> int:
     need("bash")
     need("ruff")
 
-    # docs/project/development-process.md, "Tooling": no shell beyond the listed entry shims.
+    # Policy: keep repository scripts in Python (or tools/xtask for Rust source checks),
+    # with no new shell scripts beyond the listed entry shims.
     tracked = subprocess.run(
         ["git", "-C", str(ROOT), "ls-files", "--", "*.sh"],
         check=False,
@@ -189,7 +190,7 @@ def main() -> int:
         if name not in SHELL_SHIMS:
             print(
                 f"check-scripts: {name}: a new shell script; write it in Python, or in tools/xtask "
-                "if it reads Rust sources (docs/project/development-process.md, Tooling)",
+                "if it reads Rust sources",
                 file=sys.stderr,
             )
             failed = True

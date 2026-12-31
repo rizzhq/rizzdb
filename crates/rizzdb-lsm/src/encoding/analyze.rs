@@ -258,7 +258,7 @@ fn offsets_and_bytes_len(values: &[&[u8]]) -> usize {
     9 + packed_len(values.len() + 1, width) + total
 }
 
-/// DuckDB-style Analyze-then-Encode selector for [`encode_slot_inner`]: computes exact encoded
+/// Analyze-then-Encode selector for [`encode_slot_inner`]: computes exact encoded
 /// sizes (and strict FSST lower bounds) before allocating or encoding buffers so losing codecs
 /// are never materialized, while guaranteeing the exact same `(length, rank)` winner as
 /// `candidates`.

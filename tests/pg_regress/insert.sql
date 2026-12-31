@@ -1,8 +1,8 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/insert.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/insert.sql)
 -- Covers single/multi-row INSERT, column permutation, DEFAULT VALUES, INSERT ... SELECT,
 -- expression values, type coercion, and error atomicity.
 
--- @skip[planned:IS-0020]: partitioned table routing (CREATE TABLE ... PARTITION BY)
+-- @skip[planned:partitioning]: partitioned table routing (CREATE TABLE ... PARTITION BY)
 -- @skip[non-goal:array-subscript-assign]: array column subscript assignments
 -- @skip[non-goal:trigger]: BEFORE/AFTER INSERT triggers
 

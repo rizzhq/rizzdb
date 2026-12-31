@@ -1,8 +1,7 @@
 # 07_duckdb_rigger_regressions.slt
 # SPDX-License-Identifier: MIT
-# Curated minimized SQLancer/Rigger logic-bug reproducers adapted from:
-# refs/duckdb/test/issues/rigger/ (decimal_int_between, delete_empty_result,
-# expression_equality_bug, overflow_filter_pushdown, 3VL/NULL/join/aggregate edge cases).
+# Curated minimized SQLancer/Rigger logic-bug regression cases (decimal_int_between,
+# delete_empty_result, expression_equality_bug, overflow_filter_pushdown, 3VL/NULL/join/agg).
 
 # 1. decimal_int_between.test — mixed int and decimal bounds in BETWEEN
 statement ok

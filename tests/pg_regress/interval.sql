@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/interval.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/interval.sql)
 -- Covers INTERVAL literals (PG verbose, SQL standard, ISO-8601), field qualifiers, formatting,
 -- arithmetic, non-injective equality (1 month = 30 days = 720 hours), ordering, GROUP BY,
 -- DISTINCT, UNIQUE/ordered indexes, SUM/AVG, DATE_TRUNC, EXTRACT, DATE_BIN, MAKE_INTERVAL,

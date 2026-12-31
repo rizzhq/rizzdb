@@ -50,7 +50,6 @@ class CheckCloseoutTests(unittest.TestCase):
             labels,
             [
                 "fmt",
-                "records check",
                 "check-closeout tests",
                 "build xtask",
                 "xtask check-disallowed",
@@ -123,7 +122,7 @@ class CheckCloseoutTests(unittest.TestCase):
         plan = mod.steps(pre_push=True, base_env={})
         waves = mod.execution_waves(plan)
         wave_sets = [[s[0] for _, s in w] for w, _ in waves]
-        self.assertIn(["fmt", "records check", "check-closeout tests", "build xtask"], wave_sets)
+        self.assertIn(["fmt", "check-closeout tests", "build xtask"], wave_sets)
         self.assertIn(
             ["xtask check-disallowed", "xtask count-lines", "xtask health --check"], wave_sets
         )
@@ -194,7 +193,6 @@ class CheckCloseoutTests(unittest.TestCase):
             build_labels,
             [
                 "fmt",
-                "records check",
                 "check-closeout tests",
                 "build xtask",
                 "xtask check-disallowed",
@@ -343,7 +341,6 @@ class CheckCloseoutTests(unittest.TestCase):
         full_labels = [label for label, _, _ in full_plan]
         for required in (
             "fmt",
-            "records check",
             "xtask check-disallowed",
             "cargo check -p rizzdb --no-default-features",
             "doctests",
@@ -509,7 +506,6 @@ class CheckCloseoutTests(unittest.TestCase):
         # Every pre-push command runs in push CI (local-only build/xtask batching steps map 1:1).
         local_only = {
             "fmt",
-            "records check",
             "build xtask",
             "xtask check-disallowed",
             "xtask count-lines",
@@ -745,8 +741,6 @@ class CheckCloseoutTests(unittest.TestCase):
             str(Path(m).parent)
             for m in re.findall(r"--manifest-path\s+([^\s]+Cargo\.toml)", fast_job)
         }
-        if (ROOT / "experimental/Cargo.toml").is_file():
-            self.assertIn("experimental", checked_dirs)
         cache_match = re.search(
             r"Swatinem/rust-cache@[^\n]+\n\s+with:\n\s+workspaces:\s*\|\n((?:\s+[^\n]+\n)+)",
             fast_job,
@@ -759,17 +753,6 @@ class CheckCloseoutTests(unittest.TestCase):
             self.assertIn(
                 ws, cached, f"checked workspace {ws!r} missing from rust-cache workspaces"
             )
-
-    def test_experimental_deps_match_manifest(self) -> None:
-        import re
-
-        exp_path = ROOT / "experimental/Cargo.toml"
-        if not exp_path.is_file():
-            self.assertEqual(mod.closeout_scope.EXPERIMENTAL_WORKSPACE_DEPS, frozenset())
-            return
-        exp_toml = exp_path.read_text(encoding="utf-8")
-        found = set(re.findall(r'path\s*=\s*"\.\./crates/([^"]+)"', exp_toml))
-        self.assertEqual(mod.closeout_scope.EXPERIMENTAL_WORKSPACE_DEPS, frozenset(found))
 
     def test_changed_cli_validation_and_dry_run(self) -> None:
         for bad_argv in (
@@ -815,22 +798,22 @@ class CheckCloseoutTests(unittest.TestCase):
                         self.assertNotIn(bad, cmd, label)
             return plan, scope
 
-        # 1. Pure internal docs: only records check.
-        plan, _ = scoped_for(["docs/internals/testing.md"])
-        self.assertEqual([label for label, _, _ in plan], ["records check"])
+        # 1. Pure non-doc / non-Rust file (e.g. LICENSE): no push checks.
+        plan, _ = scoped_for(["LICENSE-MIT"])
+        self.assertEqual([label for label, _, _ in plan], [])
 
-        # 2. User docs / README: records + xtask (no Rust build/clippy/nextest).
-        plan, _ = scoped_for(["README.md"])
-        self.assertEqual(
-            [label for label, _, _ in plan],
-            [
-                "records check",
-                "build xtask",
-                "xtask check-disallowed",
-                "xtask count-lines",
-                "xtask health --check",
-            ],
-        )
+        # 2. Docs / README: xtask only (no Rust build/clippy/nextest).
+        for doc in ("README.md", "docs/internals/testing.md", "docs/adr/README.md"):
+            plan, _ = scoped_for([doc])
+            self.assertEqual(
+                [label for label, _, _ in plan],
+                [
+                    "build xtask",
+                    "xtask check-disallowed",
+                    "xtask count-lines",
+                    "xtask health --check",
+                ],
+            )
 
         # 3. `include_str!` user doc: triggers rizzdb-server tests + xtask, skips compat/loom/shuttle.
         plan, _ = scoped_for(["docs/user/reference/postgresql-compatibility.md"])
@@ -844,15 +827,13 @@ class CheckCloseoutTests(unittest.TestCase):
 
         # 4. Script edits: closeout script vs compat-smoke script vs bench-smoke script.
         plan, _ = scoped_for(["scripts/check-closeout.py"])
-        self.assertEqual([lbl for lbl, _, _ in plan], ["records check", "check-closeout tests"])
+        self.assertEqual([lbl for lbl, _, _ in plan], ["check-closeout tests"])
         plan, _ = scoped_for(["scripts/compat-smoke.py"])
-        self.assertEqual(
-            [lbl for lbl, _, _ in plan], ["records check", "build runtime bins", "compat smoke"]
-        )
+        self.assertEqual([lbl for lbl, _, _ in plan], ["build runtime bins", "compat smoke"])
         plan, _ = scoped_for(["scripts/bench-smoke.py"])
         self.assertEqual(
             [lbl for lbl, _, _ in plan],
-            ["records check", "build runtime bins", "bench-smoke (quick)"],
+            ["build runtime bins", "bench-smoke (quick)"],
         )
 
         # 5. Server lib edit: lib=[rizzdb-server], test=[rizzdb-demo-shop, rizzdb-server]
@@ -866,7 +847,6 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertIn("build runtime bins", labels)
         for skipped in (
             "cargo check (release demo-shop)",
-            "cargo check (experimental)",
             "cargo check (no_std)",
             "cargo check (loom)",
             "cargo test (shuttle --no-run)",
@@ -917,14 +897,13 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertIn("nextest (rizzdb-bench WideRows smoke)", labels)
         self.assertIn("bench-smoke (quick)", labels)
 
-        # 8. SQL lib edit: scopes no_std to rizzdb-sql, skips loom/shuttle/experimental.
+        # 8. SQL lib edit: scopes no_std to rizzdb-sql, skips loom/shuttle.
         plan, _ = scoped_for(["crates/rizzdb-sql/src/parser.rs"])
         by_label = {lbl: cmd for lbl, cmd, _ in plan}
         self.assertIn("cargo check (no_std)", by_label)
         self.assertIn("rizzdb-sql", by_label["cargo check (no_std)"])
         self.assertNotIn("rizzdb-wire", by_label["cargo check (no_std)"])
         self.assertNotIn("cargo check (loom)", by_label)
-        self.assertNotIn("cargo check (experimental)", by_label)
 
         # 9. Dev-dep crate (`tests/model`): triggers loom/shuttle/bench, skips server compat smoke.
         plan, scope = scoped_for(["tests/model/src/lib.rs"])

@@ -1,11 +1,11 @@
 //! Documentation hygiene rules for `cargo xtask check-disallowed`:
 //!
-//! 1. User-facing documentation (`README.md`, `docs/user/**/*.md`) must stay free of internal
-//!    engineering jargon, record/history IDs (`ADR-NNNN`, `MS-NNNN`, `IS-XXXX`, `ISS-XXXX`,
-//!    `Phase N`), internal workspace crate names, and internal on-disk file extensions.
-//! 2. Local relative markdown links in living docs (`README.md`, `AGENTS.md`, `docs/README.md`,
-//!    `docs/{user,internals,project}/**/*.md`, `docs/records/README.md`) must point to existing
-//!    paths.
+//! 1. User-facing documentation (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`,
+//!    `docs/user/**/*.md`) must stay free of internal engineering jargon, record/history IDs
+//!    (`ADR-NNNN`, `MS-NNNN`, `IS-XXXX`, `ISS-XXXX`, `Phase N`), internal workspace crate names,
+//!    and internal on-disk file extensions.
+//! 2. Local relative markdown links in living docs (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+//!    `CHANGELOG.md`, `docs/**/*.md`) must point to existing paths inside the repository.
 
 use super::{Source, has_word};
 use std::collections::BTreeSet;
@@ -160,14 +160,24 @@ pub(crate) fn local_link_targets(src: &Source) -> Vec<(usize, String)> {
     out
 }
 
-/// Reports broken local markdown links in `path`.
-pub(crate) fn broken_links(path: &Path, src: &Source) -> Vec<String> {
+/// Reports broken or repo-escaping local markdown links in `path`.
+pub(crate) fn broken_links(root: &Path, path: &Path, src: &Source) -> Vec<String> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut bad = Vec::new();
     for (line, target) in local_link_targets(src) {
         let resolved = base.join(&target);
         if !resolved.exists() {
             bad.push(format!("{}:{}: broken link `{target}`", src.rel, line));
+            continue;
+        }
+        if let Ok(canon) = resolved.canonicalize()
+            && !canon.starts_with(&canon_root)
+        {
+            bad.push(format!(
+                "{}:{}: link `{target}` escapes repository root",
+                src.rel, line
+            ));
         }
     }
     bad

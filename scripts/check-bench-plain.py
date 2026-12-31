@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Verify the plain benchmark measurement build (`rizzdb-bench` without `verify` / `testing`).
 
-Builds `rizzdb-bench` with no optional features and runs each measurement command from
-`SUITES["p2"]` (`scripts/bench/gce_startup.py`) at minimal scale, failing unless each exits 0
-and prints `testing: off`.
+Builds `rizzdb-bench` with no optional features and runs each plain benchmark command
+at minimal scale, failing unless each exits 0 and prints `testing: off`.
 
 The binaries go to their own target directory (`target/bench-plain`): a workspace test
 build writes `rizzdb-experiment` with `verify` into `target/debug`.

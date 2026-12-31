@@ -1,11 +1,11 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/foreign_key.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/foreign_key.sql)
 -- Covers single & composite foreign keys, NULL match semantics, ON DELETE/ON UPDATE RESTRICT,
 -- NO ACTION, CASCADE, SET NULL, self-referencing FKs, and multi-row updates/deletes.
 
 -- @skip[non-goal:deferrable-constraint]: DEFERRABLE / INITIALLY DEFERRED FK checks
 -- @skip[non-goal:match-full-partial]: MATCH FULL / MATCH PARTIAL composite FK clauses
 -- @skip[non-goal:trigger]: triggers interacting with cascading FK updates/deletes
--- @skip[planned:IS-0020]: partitioned foreign key targets and children
+-- @skip[planned:partitioning]: partitioned foreign key targets and children
 -- @skip[non-goal:immutable-primary-key]: UPDATE mutating PRIMARY KEY column (ADR-0005; ON UPDATE tested on UNIQUE parent key)
 
 DROP TABLE IF EXISTS pg_fk_child_restrict;

@@ -1,8 +1,8 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/update.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/update.sql)
 -- Covers multi-column UPDATE, self-referencing expressions, DEFAULT assignment, PK updates,
 -- UNIQUE/CHECK enforcement on UPDATE, and statement-level atomicity.
 
--- @skip[planned:IS-0020]: partitioned table row movement on UPDATE
+-- @skip[planned:partitioning]: partitioned table row movement on UPDATE
 -- @skip[non-goal:trigger]: BEFORE/AFTER UPDATE triggers
 -- @skip[non-goal:immutable-primary-key]: UPDATE mutating PRIMARY KEY column (ADR-0005)
 

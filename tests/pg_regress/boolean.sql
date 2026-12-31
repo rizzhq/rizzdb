@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/boolean.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/boolean.sql)
 -- Covers boolean literals, PG input syntax, 3VL, IS [NOT] TRUE/FALSE/UNKNOWN, casts, and joins.
 
 -- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info, booleq, boolne

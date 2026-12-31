@@ -1,4 +1,4 @@
-//! Standing comparison table protocol helpers and RizzDB runners (`docs/records/experiments/comparison-table.md`).
+//! Standing comparison benchmark protocol helpers and RizzDB runners.
 //!
 //! Provides the deterministic workload generator, exact nearest-rank percentile computation,
 //! directory size accounting, process CPU time sampling, and the RizzDB OLTP (4-thread and

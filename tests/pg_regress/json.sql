@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/json.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/json.sql)
 -- Covers JSON validation, object/array extraction (->, ->>, #>, #>>), signed negative indexing,
 -- JSON_EXTRACT, and table-backed JSON queries across row and column layouts.
 

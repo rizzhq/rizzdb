@@ -1,18 +1,6 @@
-//! References to milestones, decisions, issues and phases ([identifiers]): each names something that
-//! exists, each is written in its one form, and Rust code does not cite issues or phases.
-//!
-//! - `MS-NNNN` names a file `docs/records/milestones/NNNN-*.md`;
-//! - `ADR-NNNN` names a file `docs/records/adr/NNNN-*.md`;
-//! - `IS-XXXX` names a file `docs/records/issues/XXXX-*.md` (4 lowercase Crockford Base32 chars for
-//!   new issues, or 4 digits for historical sequential issues);
-//! - `Phase N` names a phase spec `docs/records/archive/phases/phase-N-*.md` (a letter suffix may be
-//!   added or dropped: Phase 25b is in the spec of Phase 25, Phase 13 in those of 13a and 13b);
-//! - the old forms `ADR 0034`, `ISS-0045`, and `` `#45` `` are refused.
-//!
-//! A code comment cites a decision or a rule, not the issue or phase that wrote it: `Phase N`
-//! and `IS-XXXX` references are disallowed in Rust under `crates/` and `tests/`.
-//!
-//! [identifiers]: ../../../docs/project/development-process.md#identifiers
+//! References to Architecture Decision Records (`ADR-NNNN`): each `ADR-NNNN` names a file
+//! `docs/adr/NNNN-*.md`, and legacy or internal planning identifiers (`MS-NNNN`, `IS-XXXX`,
+//! `ISS-XXXX`, `Phase N`, `` `#N` ``, `ADR NNNN`) are refused across both source code and docs.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -28,7 +16,7 @@ pub(crate) enum Ref {
     Phase(String),
     /// `ADR 0034` or `ADRs 0013`: the old form of `ADR-0034`.
     OldAdr(String),
-    /// `` `#45` `` or `ISS-0045`: old forms of `IS-0045`.
+    /// `` `#45` `` or `ISS-0045`: old forms of issue identifiers.
     OldIssue(String),
 }
 
@@ -36,95 +24,49 @@ fn is_crockford_base32_lower(b: u8) -> bool {
     b.is_ascii_digit() || (b.is_ascii_lowercase() && !matches!(b, b'i' | b'l' | b'o' | b'u'))
 }
 
-/// What a reference may name.
+/// Known ADR numbers under `docs/adr/`.
 pub(crate) struct Known {
-    milestones: BTreeSet<String>,
     adrs: BTreeSet<String>,
-    issues: BTreeSet<String>,
-    phases: BTreeSet<String>,
 }
 
 impl Known {
-    /// Reads the milestone, ADR and issue files and the archived phase specs.
+    /// Reads the ADR files in `docs/adr/`.
     pub(crate) fn read(root: &Path) -> Res<Self> {
-        let names = |dir: &str| -> Res<Vec<String>> {
-            let path = root.join(dir);
-            let mut out = Vec::new();
-            for entry in std::fs::read_dir(&path).map_err(|e| format!("cannot list {dir}: {e}"))? {
-                let entry = entry.map_err(|e| format!("cannot list {dir}: {e}"))?;
-                out.push(entry.file_name().to_string_lossy().into_owned());
+        let dir = "docs/adr";
+        let path = root.join(dir);
+        let mut adrs = BTreeSet::new();
+        for entry in std::fs::read_dir(&path).map_err(|e| format!("cannot list {dir}: {e}"))? {
+            let entry = entry.map_err(|e| format!("cannot list {dir}: {e}"))?;
+            let n = entry.file_name().to_string_lossy().into_owned();
+            if n.len() > 5
+                && n.ends_with(".md")
+                && n.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+                && n.as_bytes()[4] == b'-'
+            {
+                adrs.insert(n[..4].to_owned());
             }
-            Ok(out)
-        };
-        let prefixed = |dir: &str, valid: fn(&u8) -> bool| -> Res<BTreeSet<String>> {
-            Ok(names(dir)?
-                .into_iter()
-                .filter(|n| {
-                    n.len() > 5
-                        && n.ends_with(".md")
-                        && n.as_bytes()[..4].iter().all(valid)
-                        && n.as_bytes()[4] == b'-'
-                })
-                .map(|n| n[..4].to_owned())
-                .collect())
-        };
-        let phases = names("docs/records/archive/phases")?
-            .into_iter()
-            .filter_map(|n| {
-                let rest = n.strip_prefix("phase-")?;
-                Some(rest[..rest.find('-')?].to_owned())
-            })
-            .collect();
-        Ok(Self::new(
-            prefixed("docs/records/milestones", u8::is_ascii_digit)?,
-            prefixed("docs/records/adr", u8::is_ascii_digit)?,
-            prefixed("docs/records/issues", |b| is_crockford_base32_lower(*b))?,
-            phases,
-        ))
-    }
-
-    pub(crate) fn new(
-        milestones: BTreeSet<String>,
-        adrs: BTreeSet<String>,
-        issues: BTreeSet<String>,
-        phases: BTreeSet<String>,
-    ) -> Self {
-        Self {
-            milestones,
-            adrs,
-            issues,
-            phases,
         }
+        Ok(Self::new(adrs))
     }
 
-    /// Whether `r` names something that exists in its one form.
+    pub(crate) fn new(adrs: BTreeSet<String>) -> Self {
+        Self { adrs }
+    }
+
+    /// Whether `r` names an existing ADR in its canonical `ADR-NNNN` form.
     pub(crate) fn exists(&self, r: &Ref) -> bool {
         match r {
-            Ref::Milestone(n) => self.milestones.contains(n),
             Ref::Adr(n) => self.adrs.contains(n),
-            Ref::Issue(n) => self.issues.contains(n),
-            Ref::Phase(p) => {
-                let base = p.trim_end_matches(|c: char| c.is_ascii_lowercase());
-                self.phases.contains(p)
-                    || self.phases.contains(base)
-                    || self.phases.iter().any(|k| {
-                        k.strip_prefix(p).is_some_and(|s| {
-                            !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase())
-                        })
-                    })
-            }
-            Ref::OldAdr(_) | Ref::OldIssue(_) => false,
+            Ref::Milestone(_)
+            | Ref::Issue(_)
+            | Ref::Phase(_)
+            | Ref::OldAdr(_)
+            | Ref::OldIssue(_) => false,
         }
     }
 
     pub(crate) fn summary(&self) -> String {
-        format!(
-            "{} milestones, {} ADRs, {} issues, {} phase specs",
-            self.milestones.len(),
-            self.adrs.len(),
-            self.issues.len(),
-            self.phases.len()
-        )
+        format!("{} ADRs", self.adrs.len())
     }
 }
 
@@ -153,8 +95,7 @@ fn number(s: &str, letter: bool) -> Option<&str> {
     Some(&s[..end])
 }
 
-/// Four lowercase Crockford Base32 characters at the start of `s`, ending at a word boundary
-/// (covers both legacy 4-digit and collision-free random issue IDs).
+/// Four lowercase Crockford Base32 characters at the start of `s`, ending at a word boundary.
 fn issue_id(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
     if bytes.len() < 4 || !bytes[..4].iter().all(|&b| is_crockford_base32_lower(b)) {
@@ -212,11 +153,16 @@ pub(crate) fn refs(line: &str) -> Vec<Ref> {
     out
 }
 
-/// How many references on `line` cite history (a phase or an issue).
+/// How many references on `line` cite history or internal planning IDs (milestone, phase, or issue).
 pub(crate) fn history_refs(line: &str) -> usize {
     refs(line)
         .iter()
-        .filter(|r| matches!(r, Ref::Issue(_) | Ref::Phase(_) | Ref::OldIssue(_)))
+        .filter(|r| {
+            matches!(
+                r,
+                Ref::Milestone(_) | Ref::Issue(_) | Ref::Phase(_) | Ref::OldIssue(_)
+            )
+        })
         .count()
 }
 
@@ -250,39 +196,28 @@ mod tests {
                 Ref::OldIssue("39".into())
             ]
         );
-        // Not references: a longer word, a number glued to letters, other digit counts,
-        // non-Crockford letters (i/l/o/u), uppercase placeholders, a colour, a closure index.
         assert!(
             refs(
                 "XPhase 3, Phase 3x1, ADR-12, IS-00451, IS-4k9m1, IS-ilou, IS-4K9M, IS-XXXX, ISS-XXXX, XADR-0001, XIS-4k9m, RMS-0001, MS-1, hex: \"#047857\", {closure#0}, `#a`, ADR-NNNN"
             )
             .is_empty()
         );
-        assert_eq!(history_refs("Phase 61 (IS-0036, IS-4k9m) per ADR-0029"), 3);
+        assert_eq!(
+            history_refs("Phase 61 (IS-0036, IS-4k9m, MS-0006) per ADR-0029"),
+            4
+        );
     }
 
     #[test]
-    fn references_name_what_exists_in_their_form() {
-        let known = Known::new(
-            ["0006".into()].into(),
-            ["0034".into()].into(),
-            ["0044".into(), "4k9m".into()].into(),
-            ["25".into(), "13a".into(), "13b".into(), "7".into()].into(),
-        );
+    fn references_allow_only_existing_adrs() {
+        let known = Known::new(["0034".into()].into());
         for (r, ok) in [
-            (Ref::Phase("25b".into()), true),
-            (Ref::Phase("13".into()), true),
-            (Ref::Phase("7".into()), true),
-            (Ref::Phase("72".into()), false),
-            (Ref::Phase("1".into()), false),
-            (Ref::Milestone("0006".into()), true),
-            (Ref::Milestone("0012".into()), false),
             (Ref::Adr("0034".into()), true),
             (Ref::Adr("0099".into()), false),
-            (Ref::Issue("0044".into()), true),
-            (Ref::Issue("4k9m".into()), true),
-            (Ref::Issue("0004".into()), false),
-            (Ref::Issue("zzzz".into()), false),
+            (Ref::Phase("25b".into()), false),
+            (Ref::Milestone("0006".into()), false),
+            (Ref::Issue("0044".into()), false),
+            (Ref::Issue("4k9m".into()), false),
             (Ref::OldAdr("0034".into()), false),
             (Ref::OldIssue("44".into()), false),
         ] {

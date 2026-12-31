@@ -354,7 +354,7 @@ class PgRegressRunnerTest(unittest.TestCase):
         runner = _MOD.pg_regress_runner
         sql = """
         -- @skip[non-goal:plpgsql]: PL/pgSQL blocks
-        -- @skip[planned:IS-bkqg]: generate_series SRF
+        -- @skip[planned:set-returning-funcs]: generate_series SRF
         SELECT 'semi;inside''quote' AS a, /* block ; comment */ 1 + 1;
         -- @unordered
         -- @sqlstate
@@ -368,7 +368,7 @@ class PgRegressRunnerTest(unittest.TestCase):
         rf = runner.parse_pg_regress_text(sql, filename="sample.sql")
         self.assertEqual(len(rf.skip_tags), 2)
         self.assertEqual(rf.skip_tags[0].category, "non-goal:plpgsql")
-        self.assertEqual(rf.skip_tags[1].category, "planned:IS-bkqg")
+        self.assertEqual(rf.skip_tags[1].category, "planned:set-returning-funcs")
         self.assertEqual(len(rf.steps), 3)
         self.assertIn("'semi;inside''quote'", rf.steps[0].sql)
         self.assertFalse(rf.steps[0].unordered)
@@ -384,21 +384,13 @@ class PgRegressRunnerTest(unittest.TestCase):
             runner.parse_pg_regress_text("-- @skip[non-goal:foo]\nSELECT 1;", "bad.sql")
         with self.assertRaises(ValueError):
             runner.parse_pg_regress_text("-- @skip: untagged\nSELECT 1;", "bad.sql")
-
-        rf_unknown = runner.parse_pg_regress_text(
-            "-- @skip[planned:IS-zzzz]: nonexistent issue\nSELECT 1;", "unknown.sql"
-        )
         with self.assertRaises(ValueError):
-            runner.validate_skip_tags(rf_unknown.skip_tags, REPO_ROOT)
-
-        rf_closed = runner.parse_pg_regress_text(
-            "-- @skip[planned:IS-bkqg]: already closed issue\nSELECT 1;", "closed.sql"
-        )
-        with self.assertRaises(ValueError):
-            runner.validate_skip_tags(rf_closed.skip_tags, REPO_ROOT)
+            runner.parse_pg_regress_text(
+                "-- @skip[planned:IS-0023]: internal id rejected\nSELECT 1;", "bad_id.sql"
+            )
 
         rf_valid = runner.parse_pg_regress_text(
-            "-- @skip[planned:IS-0023]: open backlog issue\nSELECT 1;", "valid.sql"
+            "-- @skip[planned:partitioning]: planned feature\nSELECT 1;", "valid.sql"
         )
         runner.validate_skip_tags(rf_valid.skip_tags, REPO_ROOT)
 

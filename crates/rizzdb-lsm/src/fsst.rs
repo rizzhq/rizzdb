@@ -1,8 +1,8 @@
 //! Random-access Fast Static Symbol Table (FSST) string compression for column-primary chunks
 //! (ADR-0034).
 //!
-//! Adapted from Boncz, Leis & Neumann's FSST design (`refs/fsst/libfsst.hpp`,
-//! `refs/fsst/libfsst.cpp`): a chunk trains a compact table of up to 255 byte symbols of length
+//! Implements Boncz, Leis & Neumann's FSST string compression: a chunk trains a compact table
+//! of up to 255 byte symbols of length
 //! 1–8 bytes. Each compressed value is a sequence of 1-byte symbol codes (`0..n_syms`), with
 //! `0xFF` escaping one literal byte. Individual values decompress independently in O(output len)
 //! without touching surrounding values.

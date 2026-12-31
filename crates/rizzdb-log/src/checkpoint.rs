@@ -679,7 +679,7 @@ impl Checkpointer {
     /// Holds the current manifest's files and the WAL it needs (`ADR-0040`, `ADR-0081`), O(files),
     /// until the returned guard drops. Samples active chunked-commit segment spans and active
     /// [`WalHold`]s so online backups pin and export every WAL segment required to replay
-    /// chunked commits above `min_replay_from` (RocksDB `ComputeMinLogNumberToKeep` ordering).
+    /// chunked commits above `min_replay_from`.
     pub fn hold(&mut self) -> FileHold {
         let min_replay_from = self.current.min_replay_from();
         let files = self.referenced.keys().copied().collect();

@@ -813,7 +813,7 @@ impl<'r, 'a, 'b> ActiveBatch<'r, 'a, 'b> {
                 }
                 ReadyCqe::VerifyEof { op_idx, filled } => {
                     // Disambiguate genuine EOF from spurious Linux io_uring 0-byte returns via
-                    // synchronous `pread` (`read_into`, RocksDB `MultiRead` pattern; `ADR-0123`).
+                    // synchronous `pread` fallback (`read_into`; `ADR-0123`).
                     self.run_sync_op(op_idx, filled, on_complete)
                 }
                 ReadyCqe::Error {

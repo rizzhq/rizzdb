@@ -162,7 +162,7 @@ fn parse_prom_gauge(prom: &str, name: &str) -> Option<u64> {
 }
 
 /// 1. Deterministic fail-at-*k*-th-alloc (`CountingAlloc::set_fail_after`) across fallible
-///    core primitives (`MemoryArbitrator`, `TrackedVec`, and DuckDB `RetryAfterReclaiming`
+///    core primitives (`MemoryArbitrator`, `TrackedVec`, and reclaim-and-retry
 ///    free-list trim) — verifies zero panics, zero aborts, and exact zero-leak accounting rollback.
 #[test]
 fn deterministic_fail_at_kth_alloc_and_retry_after_reclaiming_zero_leak() {

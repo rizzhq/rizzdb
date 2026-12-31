@@ -67,11 +67,18 @@ LIMIT 20;
   [Embedded Rust](docs/user/guides/embedded-rust.md) ·
   [SQL Reference](docs/user/reference/sql.md) ·
   [PostgreSQL Compatibility](docs/user/reference/postgresql-compatibility.md)
-- **Under the hood & contributing** ([Engine Internals](docs/internals/README.md)):
+- **Under the hood** ([Engine Internals](docs/internals/README.md)):
   [Architecture](docs/internals/architecture.md) ·
   [Testing & Verification](docs/internals/testing.md) ·
-  [Contributing](docs/internals/contributing.md) ·
-  [Roadmap](docs/project/roadmap.md)
+  [ADRs](docs/adr/README.md) ·
+  [Roadmap](https://github.com/rizzhq/rizzdb/milestones)
+
+## Contributing & Security
+
+RizzDB is open-source, not open-contribution: bug reports, compatibility issues, and feature
+feedback via [GitHub Issues](https://github.com/rizzhq/rizzdb/issues) are very welcome, while
+external pull requests are not currently accepted. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[SECURITY.md](SECURITY.md) for details.
 
 ## License
 

@@ -2,7 +2,7 @@
 """Repeatable 12-category PostgreSQL Compatibility Index (PCI) scorecard & skip-manifest auditor.
 
 Evaluates RizzDB against the 12-category PostgreSQL Compatibility Index methodology, audits every
-machine-checked `@skip[non-goal:* | planned:IS-XXXX]` tag across `tests/pg_regress/*.sql` and
+machine-checked `@skip[non-goal:* | planned:<feature>]` tag across `tests/pg_regress/*.sql` and
 `tests/pg_isolation/*.spec`, and outputs a reproducible summary table (text, `--markdown`, or
 `--json`).
 """
@@ -85,7 +85,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Arrays, UUID, TIMESTAMPTZ, INTERVAL, ENUM, Domains",
                 "partial",
-                "Native ARRAY/UUID/TIMESTAMPTZ full (tests/pg_regress/arrays.sql, uuid_timestamptz.sql, ADR-0095, ADR-0096); INTERVAL/ENUM/Domains planned:IS-0023",
+                "Native ARRAY/UUID/TIMESTAMPTZ full (tests/pg_regress/arrays.sql, uuid_timestamptz.sql, ADR-0095, ADR-0096); INTERVAL/ENUM/Domains planned:sql-surface",
             ),
         ),
     ),
@@ -183,7 +183,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "DEFERRABLE / EXCLUDE / INHERITS / PARTITION BY constraints",
                 "unsupported",
-                "non-goal:deferrable-constraint, non-goal:exclude-constraint, planned:IS-0020",
+                "non-goal:deferrable-constraint, non-goal:exclude-constraint, planned:partitioning",
             ),
         ),
     ),
@@ -315,7 +315,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "SERIALIZABLE (SSI), READ COMMITTED row locks (FOR UPDATE), 2PC (PREPARE TRANSACTION)",
                 "partial",
-                "FOR UPDATE/SHARE row locks (NOWAIT, SKIP LOCKED, deadlock detection) full via ADR-0082; SSI planned:IS-0023, 2PC non-goal",
+                "FOR UPDATE/SHARE row locks (NOWAIT, SKIP LOCKED, deadlock detection) full via ADR-0082; SSI planned:sql-surface, 2PC non-goal",
             ),
         ),
     ),
@@ -399,7 +399,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Expression indexes, partial indexes (WHERE), GIN/GiST/BRIN",
                 "unsupported",
-                "planned:IS-0022, non-goal:partial-unique-index",
+                "planned:advanced-indexing, non-goal:partial-unique-index",
             ),
         ),
     ),
@@ -532,7 +532,7 @@ def format_markdown(report: dict[str, Any]) -> str:
                 f"Machine-checked skip manifest: **{m['pg_regress_files']}** `tests/pg_regress/*.sql` files + "
                 f"**{m['pg_isolation_specs']}** `tests/pg_isolation/*.spec` files, "
                 f"**{m['total_skip_tags']}** structured `@skip[...]` annotations "
-                f"(`non-goal:*`: {m['non_goal_tags']}, `planned:IS-XXXX`: {m['planned_tags']})."
+                f"(`non-goal:*`: {m['non_goal_tags']}, `planned:<feature>`: {m['planned_tags']})."
             ),
         ]
     )

@@ -2787,7 +2787,7 @@ fn mw_json_payload(word_idx: usize, tier_idx: usize, n: i64) -> rizzdb_core::Jso
     let t = TIERS[tier_idx % TIERS.len()];
     let raw = if n % 11 == 0 {
         // Periodic JSON schema shift (mixed type on `extra`, nested array/object) to exercise
-        // shredded JSON column blocks across flushes and compactions (`ADR-0048`).
+        // shredded JSON column blocks across flushes and compactions (`ADR-0049`).
         format!(r#"{{"word":"{w}","tier":"{t}","n":{n},"nested":{{"flag":true}},"extra":"shift"}}"#)
     } else {
         format!(r#"{{"word":"{w}","tier":"{t}","n":{n},"nested":{{"flag":false}},"extra":{n}}}"#)

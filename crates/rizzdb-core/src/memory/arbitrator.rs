@@ -7,7 +7,7 @@
 //!   (`0 ns` rise latency) and trigger cache reclamation when `total_used + bytes > total_budget`.
 //! - Falling non-cache usage relaxes the high-water mark only after both `3/4` hysteresis
 //!   (`actual == 0` or `actual < (high_water / 4) * 3` and `actual + slab_bytes <= high_water`,
-//!   per RocksDB `AtomicCacheReservationManager`) and a monotonic release delay (wired to `Clock`
+//!   with 3/4 hysteresis) and a monotonic release delay (wired to `Clock`
 //!   / `SimClock`) have elapsed.
 //! - Gap-free RAII ownership transfers (`WorkSlab::transfer_to`, `into_cache_slab`,
 //!   `claim_from_cache_slab`) move slabs across classes atomically without transiently freeing
@@ -111,7 +111,7 @@ impl Slab {
     }
 
     /// Debug-only poisoning fill (`0xFF`) used when recycling or dropping sensitive slab slots
-    /// (Pebble `value.go` UAF catch).
+    /// to catch use-after-recycle bugs early.
     #[inline]
     pub fn debug_poison(&mut self) {
         #[cfg(debug_assertions)]
@@ -192,8 +192,7 @@ impl AsRef<[u8]> for SlabSlice {
     }
 }
 
-/// Pure `3/4` hysteresis + monotonic release-delay predicate (`ADR-0121`, RocksDB
-/// `AtomicCacheReservationManager::CanRelease`).
+/// Pure `3/4` hysteresis + monotonic release-delay predicate (`ADR-0121`).
 ///
 /// Uses `actual + unit <= high_water` rather than `actual <= high_water - unit` to avoid unsigned
 /// underflow, and allows release down to `0` once `release_delay_nanos` elapses even when
@@ -1156,8 +1155,7 @@ impl MemoryArbitrator {
     }
 
     /// Pops a cached slab from the free-list or fallibly allocates a fresh one, retrying once
-    /// after trimming the free-list (`RetryAfterReclaiming` pattern from DuckDB
-    /// `block_allocator.cpp`) so cached backing never causes an avoidable OOM.
+    /// after trimming the free-list (reclaim-and-retry) so cached backing never causes an avoidable OOM.
     fn pop_or_alloc_slab(&self) -> Result<Slab, OutOfMemory> {
         if let Some(slab) = self.free_pool.pop(&self.free_list_count) {
             self.slabs_reused_from_freelist
@@ -1507,7 +1505,7 @@ impl WorkSlab {
     }
 
     /// Gap-free atomic transfer of this working slab between `QueryWork` and `WriteBuffer` without
-    /// releasing bytes back into `total_used_bytes` (`ADR-0121`, DataFusion `transfer_to`).
+    /// releasing bytes back into `total_used_bytes` (`ADR-0121`).
     ///
     /// # Panics
     ///

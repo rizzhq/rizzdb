@@ -140,7 +140,7 @@ fn sql_query_bounded_allocation_failure_leaves_zero_leaks_and_recovers() {
     assert_eq!(mm.used(MemoryClass::Query), 0);
 }
 
-/// Pebble-style metamorphic SQL oracle comparing `write_set_spill_bytes = 256` against `4 MiB`
+/// Metamorphic SQL spill-equivalence oracle comparing `write_set_spill_bytes = 256` against `4 MiB`
 /// across both `RowStorage::Lsm` and `RowStorage::Column` (`ADR-0102`):
 /// - uncommitted inserts, updates, deletes, and `SAVEPOINT` + `ROLLBACK TO SAVEPOINT` over spilled
 ///   committed rows must produce bit-identical SQL query results across full scans, PK ranges,

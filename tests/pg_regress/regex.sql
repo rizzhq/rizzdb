@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/regex.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/regex.sql)
 -- Covers POSIX regex operators (~, ~*, !~, !~*), anchors, quantifiers, NULL propagation, and 2201B errors.
 
 -- @skip[non-goal:tcl-regex-extensions]: Tcl backreferences (\1), lookahead/lookbehind (?=/?<=), \m/\M word bounds

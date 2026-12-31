@@ -1,4 +1,4 @@
--- Adapted shared fixture subset from refs/postgres/src/test/regress/sql/test_setup.sql
+-- Adapted shared fixture subset from PostgreSQL (src/test/regress/sql/test_setup.sql)
 -- Included by query-execution pg_regress suites so both row and column layouts get identical
 -- freshly populated fixtures (int2_tbl, int4_tbl, int8_tbl, float8_tbl, text_tbl, char_tbl,
 -- varchar_tbl, and deterministic onek).

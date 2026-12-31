@@ -1,7 +1,7 @@
 //! Exhaustive `DataType` × core `O(N)` workload `N`-vs-`4N` Drift Coverage Oracle and
 //! `K = 16` concurrent multi-txn pressure suite (`ADR-0113`).
 //!
-//! Inspired by `refs/datafusion/datafusion/execution/src/memory_pool/drift.rs`, each workload runs
+//! Each workload runs
 //! at scale `N` and `4N` under `CountingAlloc<System>` and compares:
 //!   - `delta_actual = actual(4N) - actual(N)`
 //!   - `delta_tracked = tracked(4N) - tracked(N)`

@@ -722,7 +722,7 @@ def generate_sqlsmith_queries(
             if c.data_type == want_type
         ]
 
-    # Biased boundary constants (`refs/sqlancer/src/sqlancer/Randomly.java`).
+    # Biased boundary constants for SQLancer-style expression generation.
     int_boundaries = [
         -9223372036854775808,
         9223372036854775807,

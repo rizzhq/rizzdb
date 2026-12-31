@@ -786,7 +786,7 @@ fn parse_uint(bytes: &[u8], pos: &mut usize, max_digits: usize) -> Option<u32> {
     if *pos == start { None } else { Some(val) }
 }
 
-/// Common PostgreSQL fixed-offset timezone abbreviations (`refs/postgres/src/timezone/tznames/Default`).
+/// Common PostgreSQL fixed-offset timezone abbreviations.
 pub(crate) fn lookup_pg_fixed_abbrev(abbrev: &str) -> Option<i32> {
     let h = |hours: i32| hours * 3600;
     let hm = |hours: i32, mins: i32| {
@@ -836,7 +836,7 @@ pub(crate) fn lookup_pg_fixed_abbrev(abbrev: &str) -> Option<i32> {
 }
 
 /// Helper: adds a `micros` delta to a UTC instant with calendar month/day shifting in `tz`
-/// (`refs/postgres/src/backend/utils/adt/timestamp.c:timestamptz_pl_interval_internal`).
+/// following PostgreSQL `timestamptz` interval arithmetic.
 pub(crate) fn add_interval_to_timestamptz(
     ts: TimestampMicros,
     iv: super::Interval,

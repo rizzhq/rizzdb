@@ -1,4 +1,4 @@
-//! Deep seeded Pebble-style configuration-permutation metamorphic storage sweeps (`tests/diff/`
+//! Deep seeded configuration-permutation metamorphic storage sweeps (`tests/diff/`
 //! and `[profile.differentials]`).
 
 #[path = "../metamorphic_harness/mod.rs"]

@@ -1,4 +1,4 @@
-# Adapted from PostgreSQL pg_isolation: refs/postgres/src/test/isolation/specs/fk-concurrent-pk-upd.spec
+# Adapted from PostgreSQL pg_isolation (src/test/isolation/specs/fk-concurrent-pk-upd.spec)
 # Tests concurrent parent UNIQUE-key update vs child INSERT / parent DELETE under Snapshot Isolation.
 #
 # @skip[non-goal:immutable-primary-key]: UPDATE mutating PRIMARY KEY column (ADR-0005; exercises UNIQUE parent key)

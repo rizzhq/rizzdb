@@ -1,17 +1,18 @@
-Fixture of `cargo xtask check-disallowed` (the reference rule): every MS-NNNN, ADR-NNNN, IS-XXXX
-and Phase N names a milestone file, an ADR file, an issue file or an archived phase spec, and the old forms are
-refused. The rule must report exactly the lines that end with a VIOLATION comment.
+Fixture of `cargo xtask check-disallowed` (the reference rule): only existing `ADR-NNNN`
+references are accepted; missing ADRs, old forms, and internal planning IDs (`MS-NNNN`,
+`IS-XXXX`, `ISS-XXXX`, `Phase N`, `` `#N` ``) are refused. The rule must report exactly
+the lines that end with a VIOLATION comment.
 
 See ADR-0034 decision 5 and ADR-0001.
-Delivered by IS-0044 after IS-0001, toward MS-0006.
-Phase 25b, Phase 13, Phases 67–69 and Phase 0.
 Not references: ADR-12, IS-00451, IS-4k9m1, IS-ilou, IS-XXXX, ISS-XXXX, XPhase 999, "#9999", {closure#0}, Phase N, ADR-NNNN.
 See ADR-0999. // VIOLATION: no such ADR
-Filed as IS-9999. // VIOLATION: no such issue
-Filed as IS-zzzz. // VIOLATION: no such Base32 issue
-Toward MS-0999. // VIOLATION: no such milestone
-Phase 72 // VIOLATION: no such phase (they end at 71)
+Delivered by IS-0044 after IS-0001, toward MS-0006. // VIOLATION: internal issue and milestone IDs
+Phase 25b, Phase 13, Phases 67–69 and Phase 0. // VIOLATION: internal phase refs
+Filed as IS-9999. // VIOLATION: internal issue ID
+Filed as IS-zzzz. // VIOLATION: internal Base32 issue ID
+Toward MS-0999. // VIOLATION: internal milestone ID
+Phase 72 // VIOLATION: internal phase ref
 See ADR 0034. // VIOLATION: the old form of ADR-0034
 ADRs 0013–0021 // VIOLATION: the old form
-Filed as `#44`. // VIOLATION: the old form of IS-0044
-Filed as ISS-0044. // VIOLATION: the legacy ISS- prefix
+Filed as `#44`. // VIOLATION: old issue form
+Filed as ISS-0044. // VIOLATION: legacy ISS- prefix

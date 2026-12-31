@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/strings.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/strings.sql)
 -- Covers string literals, LIKE/ILIKE, SUBSTRING, TRIM/LTRIM/RTRIM/BTRIM, POSITION/STRPOS,
 -- REPLACE, REPEAT, UPPER/LOWER, and UTF-8 / bytea basics.
 

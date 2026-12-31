@@ -1,4 +1,4 @@
--- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/select_having.sql
+-- Adapted from PostgreSQL pg_regress (src/test/regress/sql/select_having.sql)
 -- Covers GROUP BY + HAVING with aggregates, ungrouped HAVING, NULL groups, WHERE + HAVING, and ORDER BY.
 
 -- @skip[non-goal:grouping-sets]: GROUPING SETS / ROLLUP / CUBE clauses

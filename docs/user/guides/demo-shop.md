@@ -29,18 +29,17 @@ cargo run --release -p rizzdb-demo-shop -- --addr 127.0.0.1:8080
 # Open http://127.0.0.1:8080
 ```
 
-## Live Cloud Architecture (`demo.rizzdb.com`)
+## Decoupled Deployment Architecture
 
-The production demo runs decoupled on Google Cloud (`us-east1`):
+The live demo (`demo.rizzdb.com`) runs as two decoupled tiers connected strictly over the
+PostgreSQL v3.0 wire protocol:
 
-- **Database tier (`rizzdb-demo-db`):** Standalone `rizzdb-server` running on a GCE VM with TLS +
-  SCRAM authentication, Prometheus metrics on port `9100`, and persistent disk storage.
-- **Web tier (`rizzdb-demo-shop-pgwire`):** Stateless Cloud Run service serving the Preact UI and
-  REST API, connecting to `rizzdb-demo-db` over Direct VPC Egress using the PostgreSQL v3.0 wire
-  protocol.
-- **Continuous deployment:** [`.github/workflows/deploy-demo.yml`](../../../.github/workflows/deploy-demo.yml)
-  automatically builds, smoke-tests, and deploys the web tier after every passing `CI` run on
-  `main`, preserving service-level `DATABASE_URL`, `RIZZDB_METRICS_URL`, and VPC configuration.
+- **Database tier:** Standalone `rizzdb-server` with TLS + `SCRAM-SHA-256` authentication,
+  Prometheus metrics on port `9100`, and persistent disk storage.
+- **Web tier:** Stateless container serving the Preact UI and REST API, configured via
+  `DATABASE_URL` and `RIZZDB_METRICS_URL`.
+
+Generic Docker Compose and Kubernetes templates live under [`deploy/`](../../../deploy/).
 
 ## Building the Container Image
 
