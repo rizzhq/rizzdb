@@ -1,11 +1,7 @@
----
-id: ADR-0109
-title: "Transactional GUC Stack, Unified Constraints, and Bind-Time View Qualification"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0109 — Transactional GUC Stack, Unified Constraints, and Bind-Time View Qualification
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 
@@ -69,7 +65,7 @@ RAII unwind guard.
   `quote_sql_ident_if_needed`, `quote_qualified_ident`, `quote_qualified_ident_if_needed`,
   `quote_sql_table_ref`, re-exported via `rizzdb-query`) and routed view deparsing (`ir.rs`),
   `pg_catalog.rs` (`pg_get_indexdef`/`pg_get_constraintdef`, fixing hardcoded `public.`), and
-  `COPY` (`copy.rs`) through them (`ADR-0105`).
+  `COPY` (`copy.rs`) through them ([ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)).
 - Replaced the `* 1000` synthetic OID stride ranges in `pg_catalog.rs` with disjoint 64-bit
   tagged OIDs and wired `check_cancel()` into catalog view materialization and `SqlBinder`
   (alongside `MAX_VIEW_EXPANSIONS = 64` and `MAX_BOUND_NODES = 32_768` caps against exponential

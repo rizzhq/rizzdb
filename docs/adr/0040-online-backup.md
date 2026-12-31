@@ -1,15 +1,9 @@
----
-id: ADR-0040
-title: "Online backup: a held manifest, exported immutable files and a sealed WAL tail"
-status: accepted
-created: 2026-11-22
-amended-by: [ADR-0051]
-note: "amended: the export always copies; amended; amended"
----
-
 # ADR-0040 — Online backup: a held manifest, exported immutable files and a sealed WAL tail
 
-- **Status:** Accepted (2026-11-22)
+- **Status:** accepted
+- **Created:** 2026-11-22
+- **Amended by:** [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)
+- **Note:** amended: the export always copies; amended; amended
 - **Audit (2026-11-26):** Amended: the export always copies (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: `BackupOptions.mode` and `BackupReport.linked_bytes`
@@ -17,9 +11,8 @@ note: "amended: the export always copies; amended; amended"
 - **Amended:** 2026-11-27, the earlier amendment: a failed backup's cleanup stops at a failed
   barrier, so it may leave a complete backup behind; no barrier when the manifest was never
   created ([Amendments](#amendments-2026-11-27)).
-- **Date:** 2026-11-22
-- **Related:** ADR-0012 and ADR-0036 (manifest), ADR-0018 (WAL retention), ADR-0023 (sealing the WAL),
-  ADR-0038 (lock and export); README invariants 2, 3 and 6; architecture review P11
+- **Related:** [ADR-0012](0012-catalog-ddl-and-manifest.md) and [ADR-0036](0036-manifest-edit-log.md) (manifest), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) (WAL retention), [ADR-0023](0023-group-commit-and-watermarks.md) (sealing the WAL),
+  [ADR-0038](0038-vfs-directory-lock-and-export.md) (lock and export); README invariants 2, 3 and 6; architecture review P11
 
 ## Context
 
@@ -89,7 +82,7 @@ and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpo
 - Disk usage grows during a backup by the files its hold keeps. The report states it.
 - Restore is ordinary recovery; there is no separate code path.
 - Incremental and point-in-time backups, and backups to object storage, are not provided. An
-  incremental backup could reuse holds and the edit log (ADR-0036) later.
+  incremental backup could reuse holds and the edit log ([ADR-0036](0036-manifest-edit-log.md)) later.
 
 ## Amendments (ADR audit, 2026-11-26)
 
@@ -103,7 +96,7 @@ The body above is unchanged. What it says that is no longer true:
 
 ### 2026-11-26 — export mode and linked bytes removed
 
-With ADR-0038's amendment of the same date: `BackupOptions` has no field (`mode` is gone; the struct stays, so
+With [ADR-0038](0038-vfs-directory-lock-and-export.md)'s amendment of the same date: `BackupOptions` has no field (`mode` is gone; the struct stays, so
 `Engine::backup(dest, options)` keeps its signature), and `BackupReport.linked_bytes` is gone:
 `copied_bytes` counts every byte the backup wrote. The bench's `backup` subcommand loses its
 `--copy` flag and its "linked" figures (`gce-startup.sh` drops the flag in the same commit).
@@ -128,7 +121,7 @@ the cleanup removes that name best effort and then every data file, whatever `sy
 
 ### 2026-12-09 — ADR-0051
 
-Because direct-run `Engine::bulk_load` (`ADR-0051`) installs a checkpoint at `t0 + 1` and
+Because direct-run `Engine::bulk_load` ([ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)) installs a checkpoint at `t0 + 1` and
 advances the WAL watermark without writing a WAL frame for `t0 + 1`, an active backup hold
 (`BackupPoint::Held` through `BackupPoint::Sealed`) cannot straddle a direct `bulk_load` without
 breaking recovery from the held manifest + WAL tail. Direct `bulk_load` must fall back to

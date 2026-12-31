@@ -1,11 +1,7 @@
----
-id: ADR-0081
-title: "Large transactions are WAL chunks with a commit record and a spilled write set"
-status: accepted
-created: 2026-12-15
----
-
 # ADR-0081 — Large transactions are WAL chunks with a commit record and a spilled write set
+
+- **Status:** accepted
+- **Created:** 2026-12-15
 
 ## Context
 
@@ -14,7 +10,7 @@ in-memory map that no memory budget charges. A larger `UPDATE` or `INSERT ... SE
 with `TransactionTooLarge` (54000). Three more places assume a small transaction: validation
 and conflict recording walk every key under the commit lock, publish inserts every row into
 one memtable, and WAL frames are dense in commit timestamp (each frame is the next timestamp).
-The WAL must stay the complete logical log (ADR-0002): backup, point-in-time recovery and
+The WAL must stay the complete logical log ([ADR-0002](0002-logical-only-wal.md)): backup, point-in-time recovery and
 change subscriptions read it.
 
 ## Decision
@@ -22,7 +18,7 @@ change subscriptions read it.
 **Two shapes.** A transaction whose encoded write set fits one frame commits as today. A
 larger one is a *chunked* transaction. Nothing else in the engine distinguishes them.
 
-**Write set.** The write set is charged to the transaction's memory account (ADR-0080). Above
+**Write set.** The write set is charged to the transaction's memory account ([ADR-0080](0080-explicit-query-context-one-memory-reservation.md)). Above
 `write_set_spill_bytes` its sorted content is written to a private run file in the LSM run
 format and the map is cleared. Reads inside the transaction merge the map and its private
 runs, newest first, ahead of the snapshot. More than eight private runs are merged. Private
@@ -50,8 +46,8 @@ transaction's rows as one row-id bitmap per table and its unique keys as a key f
 
 **Publish.** A chunked transaction's private runs are installed as level-0 runs stamped with
 its commit timestamp, by one manifest edit, the way direct-run bulk load installs runs
-(ADR-0051). Publish stays constant-time under the lock and the memtable budget holds. Until
-derived indexes are segments (`ADR-0083`), their deltas for a chunked transaction are applied at
+([ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)). Publish stays constant-time under the lock and the memtable budget holds. Until
+derived indexes are segments ([ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)), their deltas for a chunked transaction are applied at
 publish as today.
 
 **Recovery.** Replay indexes chunks by transaction id while scanning. A commit frame whose

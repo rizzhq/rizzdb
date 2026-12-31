@@ -1,14 +1,8 @@
----
-id: ADR-0044
-title: "A facet request's range answered by a banded position"
-status: accepted
-created: 2026-12-03
----
-
 # ADR-0044 — A facet request's range answered by a banded position
 
-- **Status:** Accepted (2026-12-03)
-- **Related:** amends ADR-0033 decision 4; ADR-0008 (superset with recheck), ADR-0032
+- **Status:** accepted
+- **Created:** 2026-12-03
+- **Related:** amends [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md) decision 4; [ADR-0008](0008-bitmap-index-candidate-superset.md) (superset with recheck), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md)
   (filtered facet counts)
 
 ## Context
@@ -19,7 +13,7 @@ proportion to it: the demo's wide price range within a selected category needs t
 the whole table (the category facet's counts are disjunctive), 480k of 1M rows, ~35 ms on a
 laptop and ~90 ms on the deployed instance, against a storefront limit of 40 ms.
 
-ADR-0033 introduced banded positions (fixed bounds, the position's value is the band) and
+[ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md) introduced banded positions (fixed bounds, the position's value is the band) and
 decided (decision 4) that a predicate on the raw column is never answered by a banded
 position: bands answered only explicit band selections and counts. A binned bitmap index
 with a candidate check (FastBit) answers a range by the bins it covers and checks the rows
@@ -41,18 +35,18 @@ of the two partly covered bins.
    table, an index not covering the snapshot), when the edge bands hold more than half the
    table's rows (reading them by row would cost more than a scan of the column), or when the
    range touches no band. A forced path is unchanged.
-3. **Exactness.** The condition is exact as any bitmap condition is (ADR-0008: rows changed
+3. **Exactness.** The condition is exact as any bitmap condition is ([ADR-0008](0008-bitmap-index-candidate-superset.md): rows changed
    since the capture are rechecked by value), and the left-out rows are read at the request's
    snapshot, so every path answers alike (invariant 1).
 4. **SQL.** `CREATE INDEX … USING BITMAP (col BANDS (b1, b2, …), …)` declares a banded
-   position: literals of the column's type, strictly ascending, 1 to 255 (ADR-0033 decision
+   position: literals of the column's type, strictly ascending, 1 to 255 ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md) decision
    3's rules, `Bands::new`). `BANDS` on another kind of index is refused.
 
 ## Alternatives considered
 
 - **Faster column scans only:** the scan of a range over a large share of a 1M-row column
   stays proportional to the table; earlier work took it from ~50 to ~35 ms, not below the limit.
-- **Bit-sliced or range-encoded indexes** (ADR-0033's alternative): any range without fixed
+- **Bit-sliced or range-encoded indexes** ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)'s alternative): any range without fixed
   bounds, but a new index kind; bands exist, and a storefront's price filter moves in fixed
   steps, so the edge bands are small or absent.
 - **The inside bands' rows as a set** (`rows`) instead of a condition: the same answer with

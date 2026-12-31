@@ -1,11 +1,7 @@
----
-id: ADR-0095
-title: "Native SQL arrays, ordered-set aggregates, and set-returning functions"
-status: accepted
-created: 2026-12-20
----
-
 # ADR-0095 — Native SQL arrays, ordered-set aggregates, and set-returning functions
+
+- **Status:** accepted
+- **Created:** 2026-12-20
 
 ## Context
 

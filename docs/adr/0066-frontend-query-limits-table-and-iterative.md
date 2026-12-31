@@ -1,11 +1,7 @@
----
-id: ADR-0066
-title: "Frontend query limits table and iterative SqlExpr drop"
-status: accepted
-created: 2026-12-14
----
-
 # ADR-0066 — Frontend query limits table and iterative SqlExpr drop
+
+- **Status:** accepted
+- **Created:** 2026-12-14
 
 ## Context
 

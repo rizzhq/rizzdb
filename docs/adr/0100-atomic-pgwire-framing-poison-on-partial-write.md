@@ -1,11 +1,7 @@
----
-id: ADR-0100
-title: "Atomic pgwire framing, poison-on-partial-write, strict UTF-8, and shared SQL scanner"
-status: accepted
-created: 2026-12-22
----
-
 # ADR-0100 — Atomic pgwire framing, poison-on-partial-write, strict UTF-8, and shared SQL scanner
+
+- **Status:** accepted
+- **Created:** 2026-12-22
 
 ## Context
 

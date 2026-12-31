@@ -1,11 +1,7 @@
----
-id: ADR-0092
-title: "Online consistency checker and background scrubbing"
-status: accepted
-created: 2026-12-19
----
-
 # ADR-0092 — Online consistency checker and background scrubbing
+
+- **Status:** accepted
+- **Created:** 2026-12-19
 
 ## Context
 
@@ -35,7 +31,7 @@ checkpoints, compactions, or blob GC.
      `DatabaseConfig::scrub: ScrubConfig` (disabled by default).
    - CLI: `rizzdb-server verify --data <dir> [--storage row|column] [--json]` (exit `0` clean,
      `1` on findings/error).
-   - `pgwire` admin command: `VERIFY [DATABASE]`, gated by `allow_maintenance` (ADR-0054) and
+   - `pgwire` admin command: `VERIFY [DATABASE]`, gated by `allow_maintenance` ([ADR-0054](0054-sql-checkpoint-and-compact-maintenance.md)) and
      disallowed inside transaction blocks.
 3. **Rate-limited background scrubbing (`TaskName::Scrub` / `Engine::scrub_step`):**
    - Disabled by default (`ScrubConfig::enabled = false`); enabled via `DatabaseConfig::scrub` or

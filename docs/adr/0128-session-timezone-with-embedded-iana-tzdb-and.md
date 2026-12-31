@@ -1,11 +1,7 @@
----
-id: ADR-0128
-title: "Session TimeZone with embedded IANA TZDB and TZif/POSIX parser"
-status: accepted
-created: 2026-12-30
----
-
 # ADR-0128 — Session TimeZone with embedded IANA TZDB and TZif/POSIX parser
+
+- **Status:** accepted
+- **Created:** 2026-12-30
 
 ## Context
 
@@ -14,8 +10,8 @@ Previously RizzDB operated strictly in UTC and rejected non-UTC `SET timezone` w
 `TimeZone` to IANA zones (`Europe/Prague`, `America/New_York`) or fixed offsets, rely on
 `AT TIME ZONE`, and expect DST-aware wall-clock calendar arithmetic (`timestamptz + INTERVAL '1 day'`)
 and `date_trunc` / `extract` behavior. At the same time, `rizzdb-core` is `#![no_std]`, forbids
-`unsafe` outside two audited modules, forbids thread-locals (`ADR-0080`), and keeps minimal
-runtime dependencies with zero proc-macros (`ADR-0050`).
+`unsafe` outside two audited modules, forbids thread-locals ([ADR-0080](0080-explicit-query-context-one-memory-reservation.md)), and keeps minimal
+runtime dependencies with zero proc-macros ([ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)).
 
 ## Decision
 
@@ -36,7 +32,7 @@ runtime dependencies with zero proc-macros (`ADR-0050`).
      - Explicit offsets inside `TIMESTAMPTZ` text literals use ISO sign (`+` = east of UTC).
      - Ambiguous fall-back wall times resolve to standard time (later UTC instant); spring-forward
        gap wall times shift forward by the DST jump.
-2. **Explicit propagation via `Resources` (`ADR-0080`):**
+2. **Explicit propagation via `Resources` ([ADR-0080](0080-explicit-query-context-one-memory-reservation.md)):**
    - `Resources::time_zone(&self) -> &TimeZone` carries the session timezone (default `&TimeZone::UTC`,
      forwarded by every `Resources` wrapper and sourced from `SessionGucs` on `QueryCtx`).
    - All zone-sensitive operations (`TIMESTAMPTZ` text I/O over `pgwire` and `COPY`, casts
@@ -45,7 +41,7 @@ runtime dependencies with zero proc-macros (`ADR-0050`).
    - Untyped string literals compared against `TIMESTAMPTZ` are wrapped in runtime `Cast` nodes
      rather than parsed in UTC at bind time so prepared statements honor the executing session's
      `TimeZone`.
-3. **Cast pushdown soundness (`ADR-0026`, `ADR-0098`):**
+3. **Cast pushdown soundness ([ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md)):**
    - `DataType::is_lossless_order_preserving_cast` returns `false` for `Date -> Timestamptz`,
      `Timestamp -> Timestamptz`, and `Timestamptz -> Timestamp`, because DST folds and
      session-dependent midnight make those conversions neither injective nor session-invariant.
@@ -53,7 +49,7 @@ runtime dependencies with zero proc-macros (`ADR-0050`).
 ## Alternatives considered
 
 - **Full `jiff` or `chrono-tz` runtime dependency:** Pulls substantial datetime/formatting code
-  or proc-macro build scripts (`chrono-tz-build` / `phf`) violating `ADR-0050`.
+  or proc-macro build scripts (`chrono-tz-build` / `phf`) violating [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md).
 - **Reading host `/usr/share/zoneinfo`:** Breaks `SimVfs` determinism, `#![no_std]`, and
   `FROM scratch` static containers.
 

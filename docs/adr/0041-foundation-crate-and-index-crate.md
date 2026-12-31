@@ -1,17 +1,10 @@
----
-id: ADR-0041
-title: "A foundation crate below the engine, and indexes in their own crate"
-status: accepted
-created: 2026-11-26
----
-
 # ADR-0041 — A foundation crate below the engine, and indexes in their own crate
 
-- **Status:** Accepted (2026-11-26)
-- **Date:** 2026-11-26
-- **Related:** ADR-0016 (synchronous maintenance, non-blocking reads), ADR-0019 (lock-hold
-  invariant), ADR-0022 (persisted representations), ADR-0024 (narrow table traits), ADR-0029
-  and 0030 (ordered indexes and their build), ADR-0035 (bitmap indexes are the only
+- **Status:** accepted
+- **Created:** 2026-11-26
+- **Related:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) (synchronous maintenance, non-blocking reads), [ADR-0019](0019-lock-hold-invariant.md) (lock-hold
+  invariant), [ADR-0022](0022-persisted-representations.md) (persisted representations), [ADR-0024](0024-narrow-table-storage-traits.md) (narrow table traits), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)
+  and 0030 (ordered indexes and their build), [ADR-0035](0035-resident-projections-retired.md) (bitmap indexes are the only
   synchronous representation); README invariants 1, 2, 5 and 7; P2 decision log rows 82, 87
   and 90
 - **Amends** (a dated entry in each, in the commit that makes the change: the cut where a cut
@@ -98,8 +91,8 @@ index code reads rows through a generic parameter.
    their order, with their `cfg`s. `CheckedVfs`, which reads and sets the state, stays in the
    engine.
 7. **Invariants that crate privacy enforced are enforced by the dependency lint.** The
-   single-writer rule of the synchronous set (ADR-0016), the rule that only the commit path
-   sets the section flag (ADR-0019) and the publication protocol's entry points
+   single-writer rule of the synchronous set ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)), the rule that only the commit path
+   sets the section flag ([ADR-0019](0019-lock-hold-invariant.md)) and the publication protocol's entry points
    (`SyncReps`' mutators, `RootCell::swap`, `RepShared`'s attach, disconnect and reset, the
    prune install) were `pub(crate)` in one crate; they are now `pub` between three. Decision
    2's lint (direct normal, dev and build edges from `cargo metadata`, a crate's dev edge to
@@ -246,7 +239,7 @@ All dependency-direction and hidden-call invariants of ADR-0041 remain unchanged
 
 ### 2026-12-15
 
-`crates/rizzdb-exec`, the new query engine (ADR-0079), sits directly above `rizzdb-core` and
+`crates/rizzdb-exec`, the new query engine ([ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)), sits directly above `rizzdb-core` and
 `rizzdb-sql`; the storage crate it reads through joins its edges with the first slice that
 reads tables. `rizzdb-query` depends on it optionally, under its `testing` feature only, to run
 the old-versus-new differential; production builds of the old engine do not link it.
@@ -257,7 +250,7 @@ the old-versus-new differential; production builds of the old engine do not link
 engine moved there, and the old engine calls them, so each function has one implementation
 until the switch.
 
-`rizzdb-exec` now depends on `rizzdb-txn` as well: its `Storage` trait (ADR-0079) is
+`rizzdb-exec` now depends on `rizzdb-txn` as well: its `Storage` trait ([ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)) is
 implemented for `Txn` in `rizzdb-exec`, the crate that defines it.
 
 ### 2026-12-15
@@ -268,7 +261,7 @@ engines fold with one implementation until the switch.
 
 ### 2026-12-18
 
-Added `crates/rizzdb-store` directly below `rizzdb-txn` in the workspace DAG (`ADR-0091`):
+Added `crates/rizzdb-store` directly below `rizzdb-txn` in the workspace DAG ([ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)):
 `rizzdb-store` depends on `rizzdb-sync`, `rizzdb-core`, `rizzdb-log`, and `rizzdb-lsm` (dev:
 `rizzdb-seed`), and only `rizzdb-txn` depends on `rizzdb-store`. `rizzdb-sync` is now depended on
 by `rizzdb-index`, `rizzdb-store`, and `rizzdb-txn`. Updated `WORKSPACE_DAG`, lint scopes, and
@@ -301,14 +294,14 @@ depends solely on `rizzdb` (dev: `rizzdb-server`).
 Added `zerocopy` (`0.8`, `default-features = false, features = ["derive"]`) to `rizzdb-index`'s
 outgoing dependency allow-list (`INDEX_OUT` in `tools/xtask/src/lint/deps_rules.rs`) so `.seg`
 container headers, footers, and block trailers decode via zero-copy, compile-time-sized layouts
-(`ADR-0116`) alongside `.run` (`rizzdb-lsm`), WAL (`rizzdb-log`), and `pgwire` (`rizzdb-server`).
+([ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md)) alongside `.run` (`rizzdb-lsm`), WAL (`rizzdb-log`), and `pgwire` (`rizzdb-server`).
 
 ### 2026-12-27
 
 Added the Tier-1 pure `#![no_std]` (zero `alloc`) crate `crates/rizzdb-wire` (`rizzdb-wire -> {}`
 in workspace DAG, depending solely on `zerocopy` with `default-features = false`) holding the
 panic-free zero-copy binary wire decoders (`.run`, `.seg`, WAL headers/frames, `BloomView`) and
-pure MVCC version-retention kernels (`ADR-0117`). Allowed `rizzdb-wire` as a normal dependency of
+pure MVCC version-retention kernels ([ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md)). Allowed `rizzdb-wire` as a normal dependency of
 `rizzdb-log`, `rizzdb-lsm`, and `rizzdb-index` (updating `WORKSPACE_DAG` and `INDEX_OUT` in
 `tools/xtask/src/lint/deps_rules.rs` and assigning `rizzdb-wire` to `storage` in
 `tools/xtask/src/health.rs`).
@@ -345,4 +338,4 @@ Allowed `rizzdb-index -> rizzdb-funcs` (in `WORKSPACE_DAG` and `INDEX_OUT` in
 used by `rizzdb-store`'s `RefIndex` reference oracle) so partial and expression ordered indexes
 evaluate deterministic `IndexExpr` predicates and key expressions via `rizzdb-funcs::index_eval`
 directly in Layer 0 without coupling storage or index maintenance to `rizzdb-sql` or `rizzdb-exec`
-(`ADR-0131`). Updated `docs/internals/architecture.md` crate layering accordingly.
+([ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)). Updated `docs/internals/architecture.md` crate layering accordingly.

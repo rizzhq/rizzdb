@@ -1,17 +1,13 @@
----
-id: ADR-0091
-title: "Move LSM authority into rizzdb-store and make reference store test-only"
-status: accepted
-created: 2026-12-18
----
-
 # ADR-0091 — Move LSM authority into rizzdb-store and make reference store test-only
+
+- **Status:** accepted
+- **Created:** 2026-12-18
 
 ## Context
 
 Approximately 10k lines of LSM table authority code (`lsm/*`, `blobs.rs`, `checked_vfs.rs`,
 `chunked.rs`, `reference.rs`, `table.rs` traits) lived inside `rizzdb-txn` behind a 20-method
-`TableReader` trait (25 before primary-key consolidation in `ADR-0090`), and the in-memory
+`TableReader` trait (25 before primary-key consolidation in [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)), and the in-memory
 `RefAuthority` (`RowStorage::Reference`) remained compiled and selectable in production builds and
 staged DDL paths. Separating storage authority execution from MVCC transaction orchestration
 clarifies crate boundaries, narrows the table-read contract, and ensures production builds compile

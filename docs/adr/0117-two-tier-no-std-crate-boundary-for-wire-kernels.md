@@ -1,17 +1,13 @@
----
-id: ADR-0117
-title: "Two-tier no_std crate boundary for wire kernels and core/sql"
-status: accepted
-created: 2026-12-27
----
-
 # ADR-0117 — Two-tier no_std crate boundary for wire kernels and core/sql
+
+- **Status:** accepted
+- **Created:** 2026-12-27
 
 ## Context
 
 Binary storage decoders, Bloom filter probes, MVCC retention rules, and the SQL frontend should
 never perform ambient OS syscalls, touch the filesystem, read wall clocks, or silently pull in
-host-only dependencies. In addition, offline formal verification (`cargo-kani`, `ADR-0118`) scales
+host-only dependencies. In addition, offline formal verification (`cargo-kani`, [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)) scales
 best over a minimal, zero-allocation, panic-free kernel crate decoupled from `std` I/O and
 synchronization primitives.
 

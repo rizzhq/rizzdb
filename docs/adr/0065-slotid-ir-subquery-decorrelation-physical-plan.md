@@ -1,11 +1,7 @@
----
-id: ADR-0065
-title: "SlotId IR subquery decorrelation, physical-plan optimizer rules, and sanity checker"
-status: accepted
-created: 2026-12-14
----
-
 # ADR-0065 — SlotId IR subquery decorrelation, physical-plan optimizer rules, and sanity checker
+
+- **Status:** accepted
+- **Created:** 2026-12-14
 
 ## Context
 
@@ -18,7 +14,7 @@ directly off unbound `SelectStmt` ASTs. Those bypasses repeatedly drifted on ali
 ## Decision
 
 Build subquery unnesting and physical access-path selection on top of the typed `SlotId` IR
-(`ADR-0062`) and enforce physical-plan invariants with a post-optimization sanity checker:
+([ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md)) and enforce physical-plan invariants with a post-optimization sanity checker:
 
 1. **Algebraic `SlotId` IR decorrelation (`rizzdb-sql/src/decorrelate.rs`,
    `rizzdb-query/src/sql/subquery/decorrelate.rs`):**
@@ -63,7 +59,7 @@ Build subquery unnesting and physical access-path selection on top of the typed 
 ## Consequences
 
 - Correlated `EXISTS`, `IN`/`NOT IN`, and scalar aggregates execute in `O(outer + inner)` time
-  using integer `SlotId` indexing and canonical `SqlSetKey` hashing (`ADR-0062`).
+  using integer `SlotId` indexing and canonical `SqlSetKey` hashing ([ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md)).
 - Debug and test runs automatically catch malformed physical plans or stale `ColumnId` references
   before execution, with zero release-mode latency overhead on hot OLTP point lookups.
 - Future access-path accelerations plug into `SqlPhysicalPlan` + `verify_sql_physical_plan` rather

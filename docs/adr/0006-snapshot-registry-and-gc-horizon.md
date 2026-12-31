@@ -1,19 +1,12 @@
----
-id: ADR-0006
-title: "Snapshot registry and GC horizon"
-status: accepted
-created: 2026-10-31
-superseded-in-part-by: [ADR-0017]
-amended-by: [ADR-0016, ADR-0035]
----
-
 # ADR-0006 — Snapshot registry and GC horizon
 
-- **Status:** Accepted (2026-11-01)
-- **Audit (2026-11-26):** Superseded in part by ADR-0017; amended by ADR-0016, ADR-0035. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-10-31
+- **Superseded in part by:** [ADR-0017](0017-conflict-table-and-two-horizons.md)
+- **Amended by:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0035](0035-resident-projections-retired.md)
+- **Audit (2026-11-26):** Superseded in part by [ADR-0017](0017-conflict-table-and-two-horizons.md); amended by [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-10-31
-- **Related:** ADR-0003, ADR-0007, ADR-0008, README invariant 6, README open question 6
+- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), README invariant 6, README open question 6
 
 ## Context
 
@@ -49,12 +42,12 @@ For a row, the **retained versions** at horizon `H` are:
 - every version with `commit_ts > H`.
 
 Everything else may be removed. In the **row store**, a row whose version visible at `H` is a
-tombstone, with no newer versions, may be removed completely. Bitmap pruning (ADR-0008) uses the
+tombstone, with no newer versions, may be removed completely. Bitmap pruning ([ADR-0008](0008-bitmap-index-candidate-superset.md)) uses the
 same definition of retained versions.
 
-**Delta stores are different** (ADR-0007): a delta version, including a tombstone, also hides
+**Delta stores are different** ([ADR-0007](0007-column-segments-with-delta-merge.md)): a delta version, including a tombstone, also hides
 the row's older value in the base segment. Removing it would make the segment value visible
-again. Delta stores therefore follow their own rule in ADR-0007.
+again. Delta stores therefore follow their own rule in [ADR-0007](0007-column-segments-with-delta-merge.md).
 
 Any reclamation of a representation runs under that representation's apply lock, so it cannot
 interleave with the application of a new commit.
@@ -85,8 +78,8 @@ interleave with the application of a new commit.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The single horizon `min(pinned read_ts)` is replaced by two: a conflict horizon (oldest read-write pin) and a version horizon (oldest pin of any kind) (ADR-0017).
-- Pins do expire: a read-write age limit (15 minutes by default) and revocation of read-only pins under a retention budget (ADR-0017).
-- Reclamation no longer runs under a representation's apply lock; it uses `Arc` generations and per-row prunes installed under the commit section (ADR-0016).
-- The delta-store rule that defers to ADR-0007 is void: projections are retired (ADR-0035).
+- The single horizon `min(pinned read_ts)` is replaced by two: a conflict horizon (oldest read-write pin) and a version horizon (oldest pin of any kind) ([ADR-0017](0017-conflict-table-and-two-horizons.md)).
+- Pins do expire: a read-write age limit (15 minutes by default) and revocation of read-only pins under a retention budget ([ADR-0017](0017-conflict-table-and-two-horizons.md)).
+- Reclamation no longer runs under a representation's apply lock; it uses `Arc` generations and per-row prunes installed under the commit section ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
+- The delta-store rule that defers to [ADR-0007](0007-column-segments-with-delta-merge.md) is void: projections are retired ([ADR-0035](0035-resident-projections-retired.md)).
 - Still holds: `SnapshotRegistry`, RAII `SnapshotPin`, pinning under one lock, pins in memory only.

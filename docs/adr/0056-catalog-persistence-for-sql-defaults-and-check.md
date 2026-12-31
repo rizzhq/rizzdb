@@ -1,11 +1,7 @@
----
-id: ADR-0056
-title: "Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints"
-status: accepted
-created: 2026-12-11
----
-
 # ADR-0056 — Catalog persistence for SQL defaults and CHECK constraints, and SQL savepoints
+
+- **Status:** accepted
+- **Created:** 2026-12-11
 
 ## Context
 
@@ -112,5 +108,5 @@ and `FOREIGN KEY` constraints decode with `validated: true`). Structural column/
 change a column's physical `DataType`, `nullable` bit, or `primary_key` (`ALTER COLUMN TYPE`,
 `SET`/`DROP NOT NULL`, `ADD`/`DROP PRIMARY KEY`) execute as an atomic transactional table rewrite
 onto a fresh `TableId` (same `DropTable` + `CreateTableWithIndexes` + FK/sequence-ownership remap
-mechanism as `TRUNCATE`), preserving the `columns_extend` (`ADR-0020`) and `Column` storage `G2`
+mechanism as `TRUNCATE`), preserving the `columns_extend` ([ADR-0020](0020-stable-column-ids-and-schema-evolution.md)) and `Column` storage `G2`
 nullability invariants across historical MVCC snapshots and crash recovery.

@@ -1,11 +1,7 @@
----
-id: ADR-0079
-title: "One logical plan algebra, staged optimizer and physical plan in rizzdb-exec"
-status: accepted
-created: 2026-12-15
----
-
 # ADR-0079 — One logical plan algebra, staged optimizer and physical plan in rizzdb-exec
+
+- **Status:** accepted
+- **Created:** 2026-12-15
 
 ## Context
 
@@ -57,7 +53,7 @@ evaluator runs over `Batch`; a row is a batch of one. Constant folding calls tha
 7. check: schema, types and ordering of every node; a failure is an internal error, never a
    wrong result.
 
-**Physical plan.** Pipelines of sources, transforms and sinks (ADR-0078). Scan-level work the
+**Physical plan.** Pipelines of sources, transforms and sinks ([ADR-0078](0078-physical-execution-is-push-pipelines-of-sources.md)). Scan-level work the
 engine does today (filters, aggregates and dictionary kernels inside the column scan) is a
 capability the scan source declares and stage 5 prices; it is not a separate route.
 
@@ -86,7 +82,7 @@ tables implement the scan part. It replaces `Reader`.
 - Incremental slices add nodes and operators to one tree; no slice adds a route.
 - `LogicalPlan`, `Plan`, `BoundExpr`, the name-matched function dispatch and `Reader` are
   deleted at the switch.
-- The explicit query context every stage and operator takes is ADR-0080's subject.
+- The explicit query context every stage and operator takes is [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)'s subject.
 - To revisit: distinct-value statistics for stage 4, and whether stage 4 needs a search.
 
 ## Amendments

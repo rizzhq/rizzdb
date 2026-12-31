@@ -1,13 +1,8 @@
----
-id: ADR-0069
-title: "One bound aggregate plan for grouped SELECTs"
-status: accepted
-created: 2026-12-14
----
-
 # ADR-0069 — One bound aggregate plan for grouped SELECTs
 
-- **Related:** ADR-0062, ADR-0068
+- **Status:** accepted
+- **Created:** 2026-12-14
+- **Related:** [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md), [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md)
 
 ## Context
 

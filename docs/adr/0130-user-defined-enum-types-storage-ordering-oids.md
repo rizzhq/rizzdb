@@ -1,11 +1,7 @@
----
-id: ADR-0130
-title: "User-defined ENUM types: storage, ordering, OIDs, and catalog evolution"
-status: accepted
-created: 2026-12-30
----
-
 # ADR-0130 — User-defined ENUM types: storage, ordering, OIDs, and catalog evolution
+
+- **Status:** accepted
+- **Created:** 2026-12-30
 
 ## Context
 
@@ -41,7 +37,7 @@ checkpoint formats ahead of v1 format freeze.
      `InvalidValue` if `hi - lo <= 1` rather than mutating stored keys).
    - `ADD VALUE` and `RENAME VALUE` are O(1) metadata-only catalog updates requiring no table or
      index rewrites. `pg_enum.enumsortorder` (`float4`) maps `sort_order as f64 / ENUM_SORT_STEP as f64`.
-3. **Arrays (`ADR-0104` extension):**
+3. **Arrays ([ADR-0104](0104-native-binary-arrayval-order-preserving-array.md) extension):**
    - `ArrayElemType::TAG_ENUM = 17`. When `elem_tag == TAG_ENUM`, the `ArrayVal` header stores a
      4-byte LE `EnumTypeId` immediately after the 4-byte fixed prefix (`[17, ndim, flags, 0,
      type_id: u32]`), before `dims` and `lbounds`, preserving `EnumTypeId` even for empty arrays.

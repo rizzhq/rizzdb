@@ -1,16 +1,12 @@
----
-id: ADR-0097
-title: "Unified SqlSession state machine in rizzdb-query"
-status: accepted
-created: 2026-12-22
----
-
 # ADR-0097 — Unified SqlSession state machine in rizzdb-query
+
+- **Status:** accepted
+- **Created:** 2026-12-22
 
 ## Context
 
 Transaction block state (`Idle`/`Implicit`/`Explicit`/`Aborted`), savepoint stacks, session GUCs,
-per-session sequence state (`currval`/`lastval`), and ADR-0082 lock-wait retries were duplicated
+per-session sequence state (`currval`/`lastval`), and [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md) lock-wait retries were duplicated
 across `rizzdb-server` (`protocol.rs`) and embedded `rizzdb::Connection`, while retry eligibility
 depended on a hand-maintained `txn_snapshot_used` boolean in `protocol.rs`. Statement kinds outside
 `execute_prepared_sql` (`COPY FROM STDIN`, `SAVEPOINT`, streaming `SELECT`, `COPY TO STDOUT`,
@@ -21,7 +17,7 @@ savepoint panics on lock-wait retries and embedded/wire divergence.
 
 1. **Single `SqlSession` in `rizzdb-query`:** Move `TxnBlockState` (`Idle`, `Implicit`, `Explicit`,
    `Aborted`, modeling PostgreSQL `TBlockState`), the savepoint stack, `SessionGucs` / `GucValues`,
-   `SessionSeqState`, and ADR-0082 lock-wait retry into `rizzdb_query::SqlSession`. `SqlSession`
+   `SessionSeqState`, and [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md) lock-wait retry into `rizzdb_query::SqlSession`. `SqlSession`
    holds a `Weak<Engine>` so idle embedded connections do not pin `Database::close`. Both
    `rizzdb-server::SessionState` and `rizzdb::Connection` delegate transaction lifecycle and SQL
    execution to `SqlSession`.
@@ -36,7 +32,7 @@ savepoint panics on lock-wait retries and embedded/wire divergence.
    Query pipelines open `TxnBlockState::Implicit` for all non-maintenance SQL statements (including
    `SELECT` and `SELECT ... FOR UPDATE/SHARE`). `Parsed::is_locking_select()` recursively inspects
    CTEs, derived tables, subqueries, unions, and `EXPLAIN ANALYZE` so all locking queries run in a
-   read-write transaction with ADR-0082 retry across both embedded and wire APIs.
+   read-write transaction with [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md) retry across both embedded and wire APIs.
 4. **Table-scoped catalog stability for `COPY`:** `Catalog::table_schema_unchanged_since(from, to,
    table)` checks only the target table's `TableDef` and index lifecycle events in `(from, to]` so
    concurrent DDL on unrelated tables never spuriously aborts `COPY` with `40001`.

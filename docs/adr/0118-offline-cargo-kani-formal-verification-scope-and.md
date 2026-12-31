@@ -1,11 +1,7 @@
----
-id: ADR-0118
-title: "Offline cargo-kani formal verification scope and nightly CI gate"
-status: accepted
-created: 2026-12-27
----
-
 # ADR-0118 — Offline cargo-kani formal verification scope and nightly CI gate
+
+- **Status:** accepted
+- **Created:** 2026-12-27
 
 ## Context
 

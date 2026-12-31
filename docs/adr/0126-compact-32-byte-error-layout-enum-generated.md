@@ -1,16 +1,12 @@
----
-id: ADR-0126
-title: "Compact 32-byte Error layout, enum-generated small-domain messages, and Result size gates"
-status: accepted
-created: 2026-12-30
----
-
 # ADR-0126 — Compact 32-byte Error layout, enum-generated small-domain messages, and Result size gates
+
+- **Status:** accepted
+- **Created:** 2026-12-30
 
 ## Context
 
 `rizzdb_core::Error` is returned on almost every hot-path operation (`Result<Value, Error>`,
-`Result<(), Error>`, `DecodeError`). While `Value` (`24 B`, `ADR-0104`) and `Key` (`24 B`) had
+`Result<(), Error>`, `DecodeError`). While `Value` (`24 B`, [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)) and `Key` (`24 B`) had
 explicit size guards, `Error` had none and had grown to `72 B` because ten cold-path multi-field
 variants (`Io`, `WalCorrupted`, `CheckpointCorrupted`, `StorageCorrupted`, `WriteStalled`,
 `NotCovered`, `UnsupportedFormat`, `CheckViolation`, `ForeignKeyViolation`, `RestrictViolation`)
@@ -46,7 +42,7 @@ for fixed PostgreSQL prose instead of generating messages from typed enums.
      `clippy::all`), preventing any `Result<_, E>` across the workspace from silently growing
      past 64 bytes (`TypeAgreementError` and `SimFailure` return paths are boxed accordingly).
    - `cargo xtask check-disallowed` (`error_string_matching`) tracks both `QueryCancelled::detail`
-     and boxed payload fields (`io.message`, `c.reason`) so boxing creates no loophole in `ADR-0125`.
+     and boxed payload fields (`io.message`, `c.reason`) so boxing creates no loophole in [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md).
 
 ## Alternatives considered
 

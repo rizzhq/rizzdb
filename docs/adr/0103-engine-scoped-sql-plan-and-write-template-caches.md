@@ -1,15 +1,11 @@
----
-id: ADR-0103
-title: "Engine-scoped SQL plan and write-template caches"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0103 — Engine-scoped SQL plan and write-template caches
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 
-`ADR-0079` introduced a SQL `PlanCache` and a parameterized write-template cache (`write_template`)
+[ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md) introduced a SQL `PlanCache` and a parameterized write-template cache (`write_template`)
 keyed by `(CatalogVersion, sql/shape, param_types)` inside `rizzdb-query`. Originally both caches
 lived in process-global `OnceLock` statics. Every freshly created `Engine`/`Database` starts its
 catalog at `CatalogVersion(1)`, so two independent embedded databases in the same process—or a
@@ -23,7 +19,7 @@ multi-schema catalogs to reuse ambiguous unqualified plans.
 
 1. **Per-engine ownership:** `EngineInner` assigns each engine instance a process-unique monotonic
    `engine_id: u64` and owns a lazy `sql_caches: OnceLock<Box<dyn Any + Send + Sync>>` slot (keeping
-   `rizzdb-txn` strictly below `rizzdb-exec` and `rizzdb-query`, preserving `ADR-0041`).
+   `rizzdb-txn` strictly below `rizzdb-exec` and `rizzdb-query`, preserving [ADR-0041](0041-foundation-crate-and-index-crate.md)).
    `rizzdb-query` stores both `PlanCache` and `WriteShapeCache` inside that per-engine slot, with no
    process-global plan or write-shape statics.
 2. **Prepared-statement memo scoping:** `Memo` and `WriteMemo` record `engine_id` alongside

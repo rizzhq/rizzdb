@@ -1,11 +1,7 @@
----
-id: ADR-0098
-title: "Native UUID Values, 3-Tier SQL Coercion, and Lossless Planner Unwrapping"
-status: accepted
-created: 2026-12-22
----
-
 # ADR-0098 — Native UUID Values, 3-Tier SQL Coercion, and Lossless Planner Unwrapping
+
+- **Status:** accepted
+- **Created:** 2026-12-22
 
 ## Context
 
@@ -14,7 +10,7 @@ created: 2026-12-22
 ## Decision
 
 1. **Native `Value::Uuid([u8; 16])` backed by `PhysicalType::I128`:** `Value::Uuid` stores canonical 16-byte big-endian UUIDs with distinct `TypeKind::Uuid` and WAL/row codec tag `17`. Storage maps `[u8; 16]` ↔ `i128` via an order-preserving bijection (`uuid_to_i128(b) = (u128::from_be_bytes(b) ^ (1 << 127)) as i128`), reusing `ColumnVec::Int128`, `colblock` zone maps, and `Key` big-endian encodings (whose sign-bit flip writes the literal 16 UUID bytes). `DataType::Array(elem)` keeps canonical PG array text on `PhysicalType::Text` with distinct `TypeKind::Array` and element-validated `DataType::admits`.
-2. **PostgreSQL 3-tier coercion (`CoercionContext::{Implicit, Assignment, Explicit}`) in `rizzdb-core::types` (`ADR-0026`):** Untyped string literals (`unknown`) parse at bind time; typed `TEXT` expressions never implicitly or assignment-coerce to `UUID`, `ARRAY`, numeric, or temporal columns (rejected with `Error::TypeMismatch`, SQLSTATE `42804`). `uuid::varchar(n)`/`char(n)`, `uuid = text`, `uuid LIKE ...`, and incompatible `ARRAY[...]`/`ARRAY || ...` operands fail at bind time; `||` with any array operand lowers to `ARRAY_CAT`/`ARRAY_APPEND`/`ARRAY_PREPEND`.
+2. **PostgreSQL 3-tier coercion (`CoercionContext::{Implicit, Assignment, Explicit}`) in `rizzdb-core::types` ([ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)):** Untyped string literals (`unknown`) parse at bind time; typed `TEXT` expressions never implicitly or assignment-coerce to `UUID`, `ARRAY`, numeric, or temporal columns (rejected with `Error::TypeMismatch`, SQLSTATE `42804`). `uuid::varchar(n)`/`char(n)`, `uuid = text`, `uuid LIKE ...`, and incompatible `ARRAY[...]`/`ARRAY || ...` operands fail at bind time; `||` with any array operand lowers to `ARRAY_CAT`/`ARRAY_APPEND`/`ARRAY_PREPEND`.
 3. **Lossless `Decimal` parameters & planner cast/cross-width unwrapping:** `DataType::bind_param_value` preserves exact natural scale on `Decimal` parameters (no rounding in `WHERE`; DML assignment funnels still round/range-check). `access.rs` and `join.rs` unwrap lossless order-preserving casts (`DataType::is_lossless_order_preserving_cast`), evaluate constant/parameter expressions (`CAST($1 AS T)`), and rewrite cross-width/mixed-scale comparisons via `DataType::coerce_cmp_for_target` (folding out-of-range/fractional equalities to `Read::Nothing`, tightening bounds, and guarding `Float32` alongside `Float64`).
 4. **Honest UTC-only `TimeZone`:** `SET TIME ZONE` and startup `TimeZone` / `options=-c timezone=...` accept UTC aliases only and reject non-UTC zones with `Error::Unsupported` (SQLSTATE `0A000`) until full IANA timezone support is added.
 
@@ -28,4 +24,4 @@ created: 2026-12-22
 - UUID columns, indexes, zone maps, and wire codecs are type-safe and 16-byte compact; malformed text can never enter UUID or array columns through any SQL or storage path.
 - Existing databases with pre-`ADR-0098` text-encoded UUID rows require format migration (not a concern pre-v1; WAL codec tag `17` is backward-compatible for tables without UUIDs).
 - Prepared queries with explicit casts or cross-width integer parameters (`int2`/`int4`/`int8`) consistently hit primary-key, secondary-index, zone-map, and `LookupJoin` paths across LSM and Column engines.
-- Revisit UTC-only `TimeZone` rejection when IANA timezone support is implemented (`ADR-0128`).
+- Revisit UTC-only `TimeZone` rejection when IANA timezone support is implemented ([ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)).

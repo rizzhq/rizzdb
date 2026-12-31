@@ -1,11 +1,7 @@
----
-id: ADR-0107
-title: "Unified SegmentedIndexStore and retryable derived-index lifecycle"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0107 — Unified SegmentedIndexStore and retryable derived-index lifecycle
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 

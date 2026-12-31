@@ -1,18 +1,14 @@
----
-id: ADR-0123
-title: "Closure-scoped io_uring IoBatch over WorkSlabs"
-status: accepted
-created: 2026-12-29
----
-
 # ADR-0123 — Closure-scoped io_uring IoBatch over WorkSlabs
+
+- **Status:** accepted
+- **Created:** 2026-12-29
 
 ## Context
 
 `StdVfs`'s `ReadPool` fans out multi-block / multi-file reads across a 16-thread `pread` worker
 pool, allocating a fresh `Vec<u8>` per read and paying thread wake-up + context-switch overhead on
 every wave. Linux `io_uring` supports batched multi-file asynchronous reads directly into
-pre-reserved `WorkSlab`s (`ADR-0121`), but completion-based kernel I/O requires strict lifetime,
+pre-reserved `WorkSlab`s ([ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)), but completion-based kernel I/O requires strict lifetime,
 cancellation, retry, EOF-disambiguation, and FD-close invariants to prevent kernel DMA use-after-free.
 
 ## Decision
@@ -27,7 +23,7 @@ cancellation, retry, EOF-disambiguation, and FD-close invariants to prevent kern
    - Rust's borrow checker keeps every `VfsReadFile` and destination buffer pinned for the entire
      closure scope.
 2. **Isolated Linux `io_uring` backend (`crates/rizzdb-log/src/vfs/io_uring.rs`, pure-Rust `io-uring = "0.7"`):**
-   - Only file in `rizzdb-log` permitted `#![allow(unsafe_code)]` (amending `ADR-0028` and
+   - Only file in `rizzdb-log` permitted `#![allow(unsafe_code)]` (amending [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md) and
      `tools/xtask/src/lint/runner.rs`); `unsafe` is strictly confined to `sq.push` with `SAFETY:`
      invariants proved by the closure scope and RAII drain guard.
    - **Exact-flag capability probe + one-shot `pread` fallback:** probes

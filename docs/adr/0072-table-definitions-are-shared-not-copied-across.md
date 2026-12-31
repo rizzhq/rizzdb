@@ -1,11 +1,7 @@
----
-id: ADR-0072
-title: "Table definitions are shared, not copied, across catalog readers"
-status: accepted
-created: 2026-12-14
----
-
 # ADR-0072 — Table definitions are shared, not copied, across catalog readers
+
+- **Status:** accepted
+- **Created:** 2026-12-14
 
 ## Context
 

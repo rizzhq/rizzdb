@@ -1,11 +1,7 @@
----
-id: ADR-0064
-title: "By-construction decode bounds, ExecCtx memory/cancel plumbing, and EnsureCooperative"
-status: accepted
-created: 2026-12-14
----
-
 # ADR-0064 — By-construction decode bounds, ExecCtx memory/cancel plumbing, and EnsureCooperative
+
+- **Status:** accepted
+- **Created:** 2026-12-14
 
 ## Context
 

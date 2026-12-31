@@ -1,11 +1,7 @@
----
-id: ADR-0104
-title: "Native binary ArrayVal, order-preserving array keys, and distinct Value::Timestamptz"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0104 — Native binary ArrayVal, order-preserving array keys, and distinct Value::Timestamptz
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 

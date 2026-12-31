@@ -1,13 +1,8 @@
----
-id: ADR-0053
-title: "Unified RZ* on-disk magic headers and format generation D"
-status: accepted
-created: 2026-12-09
----
-
 # ADR-0053 — Unified RZ* on-disk magic headers and format generation D
 
-- **Related:** updates magic prefixes and format generation from `ADR-0018`, `ADR-0036`, `ADR-0046`, and `ADR-0049`.
+- **Status:** accepted
+- **Created:** 2026-12-09
+- **Related:** updates magic prefixes and format generation from [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md), and [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md).
 
 ## Context
 
@@ -47,7 +42,7 @@ signature.
      header CRC) as `Error::UnsupportedFormat { found, expected: 7 }`, and `holds_data` treats them
      as non-empty.
    - Derived `.fts` and `.jbm` caches with legacy `RZFTS004`/`RJBM` magics fail validation and
-     automatically rebuild from authoritative storage on open (`ADR-0046`, `ADR-0049`).
+     automatically rebuild from authoritative storage on open ([ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md)).
 
 ## Alternatives considered
 
@@ -55,7 +50,7 @@ signature.
   legacy `NXMAN\0\0\x08` / `NXWAL\0\0\x06` without mapping legacy formats to synthetic version 0.
 - **Keep `NX*` forever:** leaves permanent pre-rename branding across every storage file and two
   inconsistent conventions (`NX*` vs `RZ*`/`RJ*`) in the same database directory.
-- **Dual-read old `NX*` databases:** violates the project's pre-1.0 no-migration policy (`ADR-0036`
+- **Dual-read old `NX*` databases:** violates the project's pre-1.0 no-migration policy ([ADR-0036](0036-manifest-edit-log.md)
   decision 7) and doubles format test matrices.
 
 ## Consequences

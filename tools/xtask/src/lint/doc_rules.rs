@@ -395,6 +395,89 @@ pub(crate) fn broken_links(
     bad
 }
 
+/// Reports bare or standalone backticked `ADR-NNNN` references in markdown documentation that
+/// should be clickable relative links (`[ADR-NNNN](...)`). Skips fenced code blocks, headings,
+/// existing markdown links, and self-references matching `self_adr` (e.g. `"ADR-0058"`).
+pub(crate) fn unlinked_adr_refs(src: &Source, self_adr: Option<&str>) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut in_fence = false;
+    for (idx, line) in src.lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.starts_with('#') {
+            continue;
+        }
+        // Scan line while skipping `[...](...)` spans and inline code spans (except standalone
+        // `` `ADR-NNNN` `` which should be a clickable link).
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            // Existing markdown link `[...](...)`
+            if bytes[i] == b'['
+                && let Some(rel_mid) = line[i + 1..].find("](")
+            {
+                let after_open = i + 1 + rel_mid + 2;
+                let mut depth = 1usize;
+                let mut j = after_open;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        j += 1;
+                    }
+                }
+                if depth == 0 {
+                    i = j + 1;
+                    continue;
+                }
+            }
+            // Inline code span `` `...` ``
+            if bytes[i] == b'`'
+                && let Some(rel_end) = line[i + 1..].find('`')
+            {
+                let inner = &line[i + 1..i + 1 + rel_end];
+                if is_adr_id(inner) && self_adr != Some(inner) {
+                    bad.push(format!(
+                        "{}:{}: unlinked `{inner}` (use `[{inner}](...)`)",
+                        src.rel,
+                        idx + 1
+                    ));
+                }
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+            // Bare `ADR-NNNN` at word boundary (ASCII byte match avoids non-ASCII boundaries)
+            if bytes[i..].starts_with(b"ADR-") && i + 8 <= bytes.len() {
+                let candidate = &line[i..i + 8];
+                let before_ok = i == 0 || !ident_char(bytes[i - 1] as char);
+                let after_ok = i + 8 == bytes.len() || !ident_char(bytes[i + 8] as char);
+                if before_ok && after_ok && is_adr_id(candidate) && self_adr != Some(candidate) {
+                    bad.push(format!(
+                        "{}:{}: unlinked `{candidate}` (use `[{candidate}](...)`)",
+                        src.rel,
+                        idx + 1
+                    ));
+                    i += 8;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    bad
+}
+
+fn is_adr_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 8 && b.starts_with(b"ADR-") && b[4..8].iter().all(u8::is_ascii_digit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +570,25 @@ Inline `[ignore](missing.md)` code span.
                 .any(|e| e.contains("uses `blob` for a directory"))
         );
         assert!(errs.iter().any(|e| e.contains("guide.md#nope")));
+    }
+
+    #[test]
+    fn unlinked_adr_refs_flags_bare_and_standalone_code_only() {
+        let src = Source::from_text(
+            "docs/adr/0058-dialect.md",
+            "\
+# ADR-0058 — Title
+### 2026-12-09 — ADR-0051
+Self ADR-0058 and linked [ADR-0057](0057-cat.md) and code `// ADR-0001` are fine.
+```
+ADR-0002
+```
+Bare ADR-0011 and standalone `ADR-0012` must fail.
+",
+        );
+        let errs = unlinked_adr_refs(&src, Some("ADR-0058"));
+        assert_eq!(errs.len(), 2, "unexpected errs: {errs:#?}");
+        assert!(errs[0].contains("ADR-0011"));
+        assert!(errs[1].contains("ADR-0012"));
     }
 }

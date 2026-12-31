@@ -1,11 +1,7 @@
----
-id: ADR-0119
-title: "Automated trait conformance registry, wrapper-forwarding enforcement, and fail-closed static protocol gates"
-status: accepted
-created: 2026-12-28
----
-
 # ADR-0119 — Automated trait conformance registry, wrapper-forwarding enforcement, and fail-closed static protocol gates
+
+- **Status:** accepted
+- **Created:** 2026-12-28
 
 ## Context
 
@@ -13,7 +9,7 @@ RizzDB relies on trait seams (`Vfs`, `VfsFile`, `VfsReadFile`, `Clock`, `Executo
 `SegmentReader`, `SegmentCache`, `SegmentFamily`, `DerivedIndexStore`, `DocLenVisitor`,
 `TableReader`, `ApplySink`, `Gc`, `BlobReader`, `ReplayTarget`, `CatalogView`, `Storage`, `Reader`,
 `Resources`, `Charge`, `LockModeOps`, `HistoryTarget`) and static `cargo xtask check-disallowed`
-rules (`ADR-0011`, `ADR-0019`, `ADR-0066`, `ADR-0067`, `ADR-0089`, `ADR-0113`) to keep determinism,
+rules ([ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0066](0066-frontend-query-limits-table-and-iterative.md), [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)) to keep determinism,
 memory bounds, and storage invariants intact. Prior to this decision:
 
 1. New trait implementations and delegating wrappers could ship without joining their trait's
@@ -57,7 +53,7 @@ memory bounds, and storage invariants intact. Prior to this decision:
 ## Alternatives considered
 
 - **Runtime-only trait registration (inventory/linkme):** Adds proc-macro / linker dependencies
-  (`ADR-0050`) and cannot check wrapper method forwarding or test-file enrollment at lint time.
+  ([ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)) and cannot check wrapper method forwarding or test-file enrollment at lint time.
 - **Manual code-review checklists for new trait impls:** Already failed in practice (e.g.
   `CheckedReadFile::will_need`, `ReadOnlyOverlayVfs`, `LoomVfs`, `FtsDelta`).
 

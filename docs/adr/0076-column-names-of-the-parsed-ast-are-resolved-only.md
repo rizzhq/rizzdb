@@ -1,11 +1,7 @@
----
-id: ADR-0076
-title: "Column names of the parsed AST are resolved only in rizzdb-sql"
-status: accepted
-created: 2026-12-15
----
-
 # ADR-0076 — Column names of the parsed AST are resolved only in rizzdb-sql
+
+- **Status:** accepted
+- **Created:** 2026-12-15
 
 ## Context
 
@@ -14,8 +10,8 @@ tables, `*`, aliases, `EXCLUDED`, JSON dot paths) used to have several copies: t
 metadata describer, the correlated-subquery and derived-table rewrites, the DML validators, the
 primary-key and DML fast paths. Each copy grew by reading `ColRef` names out of the parsed AST
 (`SqlExpr`, `SelectItem`, `OrderTarget`), and blind audits found the same rule broken in one copy
-after another. The query frontend moved every one of them onto the binder's result (`ADR-0062`,
-`ADR-0068`, `ADR-0074`); review alone cannot keep a new copy from appearing.
+after another. The query frontend moved every one of them onto the binder's result ([ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md),
+[ADR-0068](0068-one-from-clause-namespace-in-bindscope.md), [ADR-0074](0074-correlated-subqueries-run-from-their-one-bound.md)); review alone cannot keep a new copy from appearing.
 
 ## Decision
 
@@ -54,6 +50,6 @@ after another. The query frontend moved every one of them onto the binder's resu
 ### 2026-12-16
 
 The `ast-names` check and its `// ast:` markers are deleted. The syntax tree is now private to
-`rizzdb-sql` (ADR-0079 amendment of the same date): no other crate can name `SqlExpr`,
+`rizzdb-sql` ([ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md) amendment of the same date): no other crate can name `SqlExpr`,
 `SelectItem` or `OrderTarget`, so the compiler enforces what the check approximated. Names are
 still resolved only by the binder.

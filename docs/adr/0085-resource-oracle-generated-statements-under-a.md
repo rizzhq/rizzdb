@@ -1,15 +1,11 @@
----
-id: ADR-0085
-title: "Resource oracle: generated statements under a hard allocator cap and a deadline"
-status: accepted
-created: 2026-12-15
----
-
 # ADR-0085 — Resource oracle: generated statements under a hard allocator cap and a deadline
+
+- **Status:** accepted
+- **Created:** 2026-12-15
 
 ## Context
 
-The query memory pool (ADR-0067) and the statement timeout bound what one statement may hold and
+The query memory pool ([ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md)) and the statement timeout bound what one statement may hold and
 how long it may run, but only hand-written cases checked them, and audits kept finding
 statements past them: row-reading chunks bounded only by rows (wide rows read whole), left-deep
 conjunctions and composed derived-table expressions that overflow the stack or grow
@@ -20,7 +16,7 @@ it.
 ## Decision
 
 1. `crates/rizzdb-bench/tests/resource/` is the resource oracle. Its test binary installs
-   `CountingAlloc` (ADR-0028) as its global allocator.
+   `CountingAlloc` ([ADR-0028](0028-counting-allocator-for-rizzdb-memory.md)) as its global allocator.
 2. A database is created with a query memory pool of 8 MiB, a statement timeout of 1 s, no
    background workers and a 16 MiB engine memory budget; a fixture of 96 rows of 1 MiB text and
    a narrow 2,000-row table is loaded, checkpointed and read once by every read path, so the
@@ -44,7 +40,7 @@ it.
    `RIZZDB_RESOURCE_UNCAPPED` measures without the cap and `RIZZDB_RESOURCE_SQL` measures
    statements of one's own on the same fixture.
 6. A statement's error (`MemoryBudgetExceeded`, `QueryCancelled`, a limit) is a pass: the oracle
-   checks the bounds, not the results (the differentials and ADR-0084 check those).
+   checks the bounds, not the results (the differentials and [ADR-0084](0084-type-and-value-agreement-oracle-in-testing.md) check those).
 7. The oracle runs in the default nextest profile (`nightly.yml`'s full suite) and alone
    (`threads-required = "num-test-threads"`), so other tests do not delay its statements.
 
@@ -67,7 +63,7 @@ it.
   whole, stack overflows on long conjunctions and on composed derived tables, and an
   exponentially composed expression past the cap. On the engine it was added to, it found two
   more wide-row reads: a key-range cursor's first batch of 256 rows and a column group's slice
-  sized by rows only (both now bounded, ADR-0067).
+  sized by rows only (both now bounded, [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md)).
 - The cap and the deadline grace are fixed constants; a slow machine can only make a statement
   later, so a `late` finding on a loaded host is checked again before it is filed.
 - Revisit the cap multiple when the transaction size limit or the chunk bounds change.

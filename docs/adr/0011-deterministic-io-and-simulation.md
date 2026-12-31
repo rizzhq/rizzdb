@@ -1,18 +1,11 @@
----
-id: ADR-0011
-title: "Deterministic I/O seam and simulation testing"
-status: accepted
-created: 2026-10-31
-amended-by: [ADR-0017, ADR-0018, ADR-0038, ADR-0042]
----
-
 # ADR-0011 — Deterministic I/O seam and simulation testing
 
-- **Status:** Accepted (2026-10-31)
-- **Audit (2026-11-26):** Amended by ADR-0018, ADR-0038; the deterministic executor differs from the code. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-10-31
+- **Amended by:** [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0038](0038-vfs-directory-lock-and-export.md), [ADR-0042](0042-maintenance-driver.md)
+- **Audit (2026-11-26):** Amended by [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0038](0038-vfs-directory-lock-and-export.md); the deterministic executor differs from the code. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-10-31
-- **Related:** ADR-0002, ADR-0003, ADR-0012, README "Correctness and testing strategy"
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), README "Correctness and testing strategy"
 
 ## Context
 
@@ -27,7 +20,7 @@ reproducible.
 
 - All file I/O goes through a `Vfs` trait (open, create, read, append, fsync, rename, delete,
   directory fsync, list). P0 needs no truncate: torn WAL tails are never truncated in place
-  (ADR-0002). Production uses `StdVfs`.
+  ([ADR-0002](0002-logical-only-wal.md)). Production uses `StdVfs`.
 - `SimVfs` keeps files in memory and models durability like a conservative POSIX filesystem:
   - file contents are durable only after fsync of that file,
   - **create, delete and rename** of a directory entry are durable only after fsync of the
@@ -45,8 +38,8 @@ reproducible.
 - Real OS threads are used only in `loom` tests and in separate non-deterministic stress tests.
 - All randomness in tests comes from a seed, printed on failure and overridable with
   `RIZZDB_SEED`.
-- `loom` is used for the commit-section, publication and snapshot-registry core (ADR-0003,
-  ADR-0006), where real atomics and locks are involved.
+- `loom` is used for the commit-section, publication and snapshot-registry core ([ADR-0003](0003-single-commit-sequencer.md),
+  [ADR-0006](0006-snapshot-registry-and-gc-horizon.md)), where real atomics and locks are involved.
 
 ## Alternatives considered
 
@@ -75,13 +68,13 @@ Every ADR was checked against the code on `main` and against later ADRs (P2 deci
 The body above is unchanged. What it says that is no longer true:
 
 - **Differs from the code, with no later decision:** there is no seeded deterministic executor that runs all simulation concurrency. Deterministic tests use no executor and call `Engine::maintain`, or step hand-written manual executors; `ThreadExecutor` is the only `Executor` in engine code.
-- The `Vfs` has grown: `read_at`, `sync_data`, `random_u64` (ADR-0018), `create_preallocated`, and `lock`, `exists`, `export`, `local_dir` (ADR-0038).
+- The `Vfs` has grown: `read_at`, `sync_data`, `random_u64` ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)), `create_preallocated`, and `lock`, `exists`, `export`, `local_dir` ([ADR-0038](0038-vfs-directory-lock-and-export.md)).
 - Still holds: `StdVfs` and `SimVfs`, 512-byte sectors, injected write and sync failures, `RIZZDB_SEED`, the disallowed-methods list.
 
 ### 2026-11-26
 
 `Vfs::local_dir` is removed with the vestiges of the cut hard-link export, and `Vfs::export`
-returns the bytes copied (ADR-0038).
+returns the bytes copied ([ADR-0038](0038-vfs-directory-lock-and-export.md)).
 
 ### 2026-12-07
 
@@ -99,7 +92,7 @@ Wrappers (`ReadAheadFile`, `CheckedReadFile`) forward both methods.
 
 ### 2026-12-10
 
-- **Deterministic background executor (`ADR-0042` decision 7, closed):** `rizzdb-txn` provides
+- **Deterministic background executor ([ADR-0042](0042-maintenance-driver.md) decision 7, closed):** `rizzdb-txn` provides
   `SeededExecutor` (behind `feature = "testing"`), which schedules background maintenance tasks on
   the calling thread in pseudo-random order drawn from `RIZZDB_SEED` via both
   `SeededExecutor::run_until_idle()` (tick + drain) and `SeededExecutor::run_steps(max_steps)`
@@ -131,7 +124,7 @@ Wrappers (`ReadAheadFile`, `CheckedReadFile`) forward both methods.
   (`Maintenance::Manual`) to catch cross-subsystem races (MVCC FCW + two-horizon GC, direct
   `bulk_load`, online `backup`, `DROP INDEX` vs. compaction, and `Engine::close`) without manual
   test hooks or sleeps. `shuttle` is strictly gated under `[target.'cfg(shuttle)'.dependencies]`
-  so production builds carry zero extra dependencies (`ADR-0050`).
+  so production builds carry zero extra dependencies ([ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)).
 - **CI integration:** Runs as `RUSTFLAGS="--cfg shuttle -D warnings" CARGO_TARGET_DIR=target/shuttle cargo test -p rizzdb-txn --release --lib shuttle_` in `nightly.yml` and full `scripts/check-closeout.py`.
 
 ### 2026-12-15

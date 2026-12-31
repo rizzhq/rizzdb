@@ -1,15 +1,11 @@
----
-id: ADR-0102
-title: "Unified transaction write overlay for spilled read-your-writes"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0102 — Unified transaction write overlay for spilled read-your-writes
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 
-Under `ADR-0081`, a large transaction spills its in-memory `writes: BTreeMap<(TableId, RowId), WriteOp>`
+Under [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), a large transaction spills its in-memory `writes: BTreeMap<(TableId, RowId), WriteOp>`
 into private disk-backed `SpilledWriteSet` runs and clears the in-memory map. Because `writes` and
 `spilled` were exposed as separate `pub(crate)` fields on `TxnMutableState`, newer and streaming
 read paths (`BatchStream::over`, `scan_chunk`, `scan_chunks`, `scan_chunks_raw`,

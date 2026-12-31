@@ -1,11 +1,7 @@
----
-id: ADR-0110
-title: "Event-driven server runtime, pre-auth CancelRequest fast-path, two-phase SIGTERM drain, and modular protocol layer"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0110 — Event-driven server runtime, pre-auth CancelRequest fast-path, two-phase SIGTERM drain, and modular protocol layer
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 
@@ -14,13 +10,13 @@ per-connection 100 ms `SO_RCVTIMEO` busy-polling on idle sessions, up to 16 shor
 threads under saturation (dropping `CancelRequest` packets above that cap), a `set_nonblocking`
 toggle on `dup()`'d `TcpStream` handles for disconnect checks, an infinite `thread::sleep` loop in
 the `rizzdb-server` binary ignoring `SIGTERM`/`SIGINT`, and a 3,250-LOC `protocol.rs` monolith.
-These violate `ADR-0105` pre-auth isolation, prevent clean Kubernetes `StatefulSet` rolling updates,
+These violate [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md) pre-auth isolation, prevent clean Kubernetes `StatefulSet` rolling updates,
 and leave `server-ops` below v1 production readiness (`Readiness 4.0`).
 
 ## Decision
 
 1. **Event-driven accept, signal, & idle wakeup (`rustix::event::poll` + self-pipe + `signal-hook`):**
-   - Preserve `ADR-0050` (zero `tokio`, zero proc-macros) and `ADR-0028` (`#![deny(unsafe_code)]`)
+   - Preserve [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md) (zero `tokio`, zero proc-macros) and [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md) (`#![deny(unsafe_code)]`)
      by using `rustix::event::poll` (already a workspace dependency) over Unix self-pipes
      (`UnixStream::pair()`) and `signal-hook` (`low_level::pipe::register`) for `SIGTERM`/`SIGINT`.
    - One `rizzdb-reactor` thread polls the shutdown wake pipe, pgwire listener, optional HTTP ops
@@ -28,7 +24,7 @@ and leave `server-ops` below v1 production readiness (`Readiness 4.0`).
    - Cleartext `CancelRequest` packets (when `!require_tls`) are serviced inline in the reactor
      before `max_connections` / `max_pre_auth_connections` gating, with a dedicated bounded
      fast-lane allowance so slowloris pre-auth saturation cannot block `CancelRequest`. Zero shared
-     or engine locks are held across pre-auth I/O or timeouts (`ADR-0105`).
+     or engine locks are held across pre-auth I/O or timeouts ([ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)).
    - Authenticated connections wait for the next message with `poll([tcp_fd, wake_rx], exact_deadline)`
      instead of 100 ms `SO_RCVTIMEO` ticks. Disconnect probing uses `rustix::net::recv` with
      `MSG_PEEK | MSG_DONTWAIT`, never mutating shared `O_NONBLOCK` flags.
@@ -51,7 +47,7 @@ and leave `server-ops` below v1 production readiness (`Readiness 4.0`).
 
 ## Alternatives considered
 
-- **Adopt `tokio` + async pgwire:** Violates `ADR-0050` dependency minimization and requires
+- **Adopt `tokio` + async pgwire:** Violates [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md) dependency minimization and requires
   rewriting synchronous `rizzdb-txn` / `rizzdb-exec` boundaries across the workspace.
 - **Keep blocking accept + 100 ms `SO_RCVTIMEO`:** Leaves idle CPU wakeups, slowloris/rejector
   thread exhaustion, and ungraceful `SIGTERM` exits unresolved.

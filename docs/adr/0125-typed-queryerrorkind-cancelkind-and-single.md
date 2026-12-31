@@ -1,11 +1,7 @@
----
-id: ADR-0125
-title: "Typed QueryErrorKind, CancelKind, and single-authority SQLSTATE"
-status: accepted
-created: 2026-12-29
----
-
 # ADR-0125 — Typed QueryErrorKind, CancelKind, and single-authority SQLSTATE
+
+- **Status:** accepted
+- **Created:** 2026-12-29
 
 ## Context
 

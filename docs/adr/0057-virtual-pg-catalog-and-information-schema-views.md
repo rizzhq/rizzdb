@@ -1,11 +1,7 @@
----
-id: ADR-0057
-title: "Virtual pg_catalog and information_schema views over MVCC snapshots"
-status: accepted
-created: 2026-12-11
----
-
 # ADR-0057 — Virtual pg_catalog and information_schema views over MVCC snapshots
+
+- **Status:** accepted
+- **Created:** 2026-12-11
 
 ## Context
 
@@ -29,7 +25,7 @@ synchronization complexity, and risk drift across DDL and crash recovery.
 2. **Deterministic synthetic OID space:** Assign stable integer OIDs derived directly from RizzDB's
    catalog IDs within a snapshot:
    - Namespaces: `11` (`pg_catalog`), `2200` (`public`), `13100` (`information_schema`).
-   - Built-in types: standard PostgreSQL type OIDs (`16`, `17`, `20`, `25`, `114`, `701`, `1082`, `1114`, `1700`, etc.) supplied by `DataType` methods in `rizzdb-core` (`ADR-0026`).
+   - Built-in types: standard PostgreSQL type OIDs (`16`, `17`, `20`, `25`, `114`, `701`, `1082`, `1114`, `1700`, etc.) supplied by `DataType` methods in `rizzdb-core` ([ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)).
    - User tables (`relkind = 'r'`): `100_000 + TableId`.
    - Primary-key indexes (`relkind = 'i'`): `200_000 + TableId`; secondary indexes: `300_000 + IndexId`.
    - Constraints (`pg_constraint`): PK `400_000 + TableId`, unique `500_000 + IndexId`, check `600_000 + TableId * 1000 + k`, foreign key `700_000 + TableId * 1000 + k`.

@@ -1,11 +1,7 @@
----
-id: ADR-0116
-title: "Zerocopy binary layouts and panic-free trust boundaries"
-status: accepted
-created: 2026-12-27
----
-
 # ADR-0116 — Zerocopy binary layouts and panic-free trust boundaries
+
+- **Status:** accepted
+- **Created:** 2026-12-27
 
 ## Context
 
@@ -42,7 +38,7 @@ and decoding Bloom filter blocks into heap `Box<[u64]>` allocates per cache miss
 
 - **Hand-written slice helpers (`u32_at`, `try_into().expect(...)`):** Duplicates offset math across
   formats, risks silent layout drift, and allows panics to creep back in under refactoring.
-- **`unsafe` pointer casts / `bytemuck`:** Violates `unsafe_code = "deny"` (`ADR-0028`) or lacks
+- **`unsafe` pointer casts / `bytemuck`:** Violates `unsafe_code = "deny"` ([ADR-0028](0028-counting-allocator-for-rizzdb-memory.md)) or lacks
   unaligned packed endian integer wrappers (`LeU32`/`LeU64`/`BeI32`) needed for zero-copy views
   over arbitrary byte buffers.
 

@@ -1,15 +1,11 @@
----
-id: ADR-0121
-title: "Dynamic physical slab MemoryArbitrator and cache hysteresis"
-status: accepted
-created: 2026-12-28
----
-
 # ADR-0121 — Dynamic physical slab MemoryArbitrator and cache hysteresis
+
+- **Status:** accepted
+- **Created:** 2026-12-28
 
 ## Context
 
-Under static `MemoryShares` (`ADR-0088`), evictable read caches (`BlockCache + RowCache`) were
+Under static `MemoryShares` ([ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)), evictable read caches (`BlockCache + RowCache`) were
 capped at `6/16` (37.5%) of `memory_budget` even when write buffers, query pools, and maintenance
 buffers were completely idle — leaving up to 62.5% of configured RAM unused on warm read workloads.
 At the same time, per-entry heap allocations across caches and batch I/O buffers caused high
@@ -70,4 +66,4 @@ and `Query` consumers under tight hard caps.
 - Idle warm-read workloads use up to 90% of `memory_budget` (`LsmConfig::cache_bytes()`); burst
   writes and spilling queries reclaim cache capacity cleanly on demand without OOM.
 - `MemoryArbitrator`, `WorkSlab`, and `SlabSlice` provide the shared physical slab foundation for
-  `SizeClassSlabCache` (`ADR-0122`) and `io_uring` `IoBatch` (`ADR-0123`).
+  `SizeClassSlabCache` ([ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md)) and `io_uring` `IoBatch` ([ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)).

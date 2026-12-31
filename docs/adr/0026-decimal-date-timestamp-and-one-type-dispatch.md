@@ -1,23 +1,16 @@
----
-id: ADR-0026
-title: "Decimal, date and timestamp types, and one type-dispatch point"
-status: accepted
-created: 2026-11-15
-amended-by: [ADR-0029, ADR-0033, ADR-0035]
----
-
 # ADR-0026 — Decimal, date and timestamp types, and one type-dispatch point
 
-- **Status:** Accepted (2026-11-15)
-- **Audit (2026-11-26):** Amended by ADR-0029, ADR-0033, ADR-0035. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-15
+- **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md)
+- **Audit (2026-11-26):** Amended by [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-11-15
-- **Related:** extends ADR-0010 (P0 data types; its rules stay for the five P0 types); ADR-0009
+- **Related:** extends [ADR-0010](0010-p0-data-types.md) (P0 data types; its rules stay for the five P0 types); [ADR-0009](0009-own-batch-type-arrow-later.md)
   (batches), 0021 (columnar results), 0025 (key encoding); README invariant 1
 
 ## Context
 
-ADR-0010 deferred decimal, date and timestamp types ("Added with the SQL frontend"). The
+[ADR-0010](0010-p0-data-types.md) deferred decimal, date and timestamp types ("Added with the SQL frontend"). The
 e-shop needs them now: prices and amounts are money, and
 orders and carts carry times. an earlier revision of the P2 plan adds `Decimal(p, s)`, `Date` and `Timestamp` "through one
 type-dispatch point (codec, column block, kernels, key encoding)".
@@ -35,7 +28,7 @@ edits per type and eight places to get wrong (architecture review P7).
    - `DataType::Decimal { precision: u8, scale: u8 }` with `1 ≤ precision ≤ 18` and
      `0 ≤ scale ≤ precision`. A value is `Decimal { units: i64, scale: u8 }` meaning
      `units × 10^-scale`, with `|units| ≤ 10^precision − 1`. A column admits only values of its
-     own scale (no implicit rescaling: ADR-0010's "no implicit casts").
+     own scale (no implicit rescaling: [ADR-0010](0010-p0-data-types.md)'s "no implicit casts").
    - `DataType::Date`: days since 1970-01-01 in the proleptic Gregorian calendar, from
      0001-01-01 to 9999-12-31.
    - `DataType::Timestamp`: microseconds since 1970-01-01T00:00:00, without a time zone (by
@@ -46,7 +39,7 @@ edits per type and eight places to get wrong (architecture review P7).
 2. **Physical types.** Every data type maps to one of five physical types:
    `PhysicalType::{I64, F64, Bool, Text, Json}`. `Int64`, `Decimal`, `Date` and `Timestamp` are
    `I64` (the integer above); the other P0 types map to themselves. Physical order equals
-   logical order for every type (decision 1), so zone maps, key encoding (ADR-0025), sorting,
+   logical order for every type (decision 1), so zone maps, key encoding ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)), sorting,
    grouping, MIN/MAX and filters work on the physical value.
 3. **One dispatch point.** `rizzdb-core/src/types.rs` holds everything type-specific:
    `DataType::physical()`, `DataType::admits(&Value)` (type, scale, precision and range),
@@ -75,7 +68,7 @@ edits per type and eight places to get wrong (architecture review P7).
    by `count × 10^s`. `MIN`/`MAX` keep the type. `SUM`/`AVG` of `Date` and `Timestamp` are
    rejected when the query is built. Comparisons need equal types (for decimals, equal scales).
 6. **Where the types are accepted.** Table columns of every kind of table; primary keys
-   (ADR-0025); bitmap indexes. Resident projections (`rizzdb-column`) **reject** columns of the
+   ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)); bitmap indexes. Resident projections (`rizzdb-column`) **reject** columns of the
    three new types with `InvalidSchema`: they are to be retired (decision D4) and do
    not get the support.
 7. **Encodings.** The row codec stays self-describing: value tags 6 (`Decimal`: scale `u8`,
@@ -112,8 +105,8 @@ edits per type and eight places to get wrong (architecture review P7).
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- Decision 6 (resident projections reject the three types) is moot: projections are removed (ADR-0035).
-- The predicate `is_projectable` no longer exists; `types.rs` gained `is_bandable`, `is_ordered_index_type` and others (ADR-0033 decision 3, ADR-0029).
+- Decision 6 (resident projections reject the three types) is moot: projections are removed ([ADR-0035](0035-resident-projections-retired.md)).
+- The predicate `is_projectable` no longer exists; `types.rs` gained `is_bandable`, `is_ordered_index_type` and others ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md) decision 3, [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)).
 - 2026-11-26, an earlier revision: the crate `rizzdb-column` named in the context and in decision 6 is folded into `rizzdb-lsm`; the delta log is `rizzdb_lsm::memtable`.
 
 ### 2026-12-11
@@ -185,7 +178,7 @@ scale was read 10^k off (`sum(price * qty)` returned 70970000 for 70.97) or reac
 
 ### 2026-12-15
 
-The type and value agreement oracle (ADR-0084) found decimal expressions whose values carried a
+The type and value agreement oracle ([ADR-0084](0084-type-and-value-agreement-oracle-in-testing.md)) found decimal expressions whose values carried a
 scale other than the one their type states; they now follow one rule: every decimal value of an
 expression has the scale of the expression's static type.
 

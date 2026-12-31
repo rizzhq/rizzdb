@@ -1,11 +1,7 @@
----
-id: ADR-0089
-title: "Out-of-row blob storage for large values"
-status: accepted
-created: 2026-12-18
----
-
 # ADR-0089 — Out-of-row blob storage for large values
+
+- **Status:** accepted
+- **Created:** 2026-12-18
 
 ## Context
 

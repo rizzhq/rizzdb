@@ -20,7 +20,7 @@ use super::{
     hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
     memory_method_bans, model_uses, raw_parts_uses, result_string_errors, scope_rules, slot_reads,
     std_locks, test_feature_cfgs, testing_gates, thread_locals, tree_features,
-    unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads,
+    unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads, unlinked_adr_refs,
     unmetered_decode_calls, unranked_sync_locks, unsafe_words, user_doc_leaks, whole_reads,
 };
 
@@ -694,8 +694,9 @@ impl<'a> Lint<'a> {
 }
 
 impl Lint<'_> {
-    /// Validates `docs/adr/NNNN-*.md` front matter (no `issues:` field, unique `ADR-NNNN`, valid
-    /// status/date) without requiring contiguous numbering.
+    /// Validates `docs/adr/NNNN-*.md` Markdown metadata headers (`# ADR-NNNN — <title>` followed
+    /// by `- **Status:**`, `- **Created:**`, and optional clickable lineage fields; no YAML front
+    /// matter and no `Issues:`/`Tasks:` leak).
     fn check_adr_frontmatter(&self) -> Res<()> {
         let adr_dir = self.root.join("docs/adr");
         let mut seen = BTreeSet::new();
@@ -723,42 +724,60 @@ impl Lint<'_> {
             }
             let text =
                 std::fs::read_to_string(&path).map_err(|e| format!("cannot read {rel}: {e}"))?;
-            let Some(rest) = text.strip_prefix("---\n") else {
-                errors.push(format!("{rel}: missing YAML front matter"));
+            if text.starts_with("---\n") {
+                errors.push(format!(
+                    "{rel}: ADR must use Markdown metadata header, not YAML front matter"
+                ));
+                continue;
+            }
+            let mut lines = text.lines();
+            let first = lines.next().unwrap_or("");
+            let expected_h1 = format!("# ADR-{num} — ");
+            let Some(title) = first.strip_prefix(&expected_h1) else {
+                errors.push(format!(
+                    "{rel}: first line must start with `{expected_h1}<title>`"
+                ));
                 continue;
             };
-            let Some((fm, _)) = rest.split_once("\n---\n") else {
-                errors.push(format!("{rel}: unterminated YAML front matter"));
-                continue;
-            };
-            let mut has_id = false;
-            let mut has_title = false;
-            let mut has_status = false;
+            if title.trim().is_empty() {
+                errors.push(format!("{rel}: empty ADR title in H1 heading"));
+            }
+
+            let mut status_val: Option<String> = None;
             let mut has_created = false;
-            for line in fm.lines() {
+            let mut has_superseded_by = false;
+            let mut started_meta = false;
+            for line in lines {
                 let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
+                if trimmed.is_empty() {
+                    if started_meta {
+                        break;
+                    }
                     continue;
                 }
-                let Some((k, v)) = trimmed.split_once(':') else {
+                if trimmed.starts_with("## ") {
+                    break;
+                }
+                if !trimmed.starts_with("- **") {
+                    if started_meta && line.starts_with("  ") {
+                        continue;
+                    }
+                    break;
+                }
+                started_meta = true;
+                let Some(rest) = trimmed.strip_prefix("- **") else {
                     continue;
                 };
-                let key = k.trim();
-                let val = v.split('#').next().unwrap_or("").trim();
-                match key {
-                    "id" => {
-                        let expected = format!("ADR-{num}");
-                        if val != expected {
-                            errors.push(format!("{rel}: id `{val}` does not match `{expected}`"));
-                        }
-                        has_id = true;
-                    }
-                    "title" => has_title = !val.is_empty(),
+                let Some((key, raw_val)) = rest.split_once(":**") else {
+                    continue;
+                };
+                let val = raw_val.trim();
+                match key.to_ascii_lowercase().as_str() {
                     "status" => {
                         if !matches!(val, "proposed" | "accepted" | "superseded" | "deprecated") {
                             errors.push(format!("{rel}: invalid status `{val}`"));
                         }
-                        has_status = true;
+                        status_val = Some(val.to_owned());
                     }
                     "created" => {
                         let b = val.as_bytes();
@@ -773,22 +792,35 @@ impl Lint<'_> {
                         }
                         has_created = true;
                     }
-                    "issues" | "issue" => {
-                        errors.push(format!("{rel}: ADR front matter must not contain `{key}:`"));
+                    "superseded by" => {
+                        has_superseded_by = !val.is_empty();
+                    }
+                    "issues" | "issue" | "tasks" | "task" => {
+                        errors.push(format!("{rel}: ADR header must not contain `{key}`"));
                     }
                     _ => {}
                 }
             }
-            if !has_id || !has_title || !has_status || !has_created {
+            if status_val.is_none() || !has_created {
                 errors.push(format!(
-                    "{rel}: front matter must include id, title, status, and created"
+                    "{rel}: header must include `- **Status:**` and `- **Created:**`"
+                ));
+            }
+            if status_val.as_deref() == Some("superseded") && !has_superseded_by {
+                errors.push(format!(
+                    "{rel}: status is `superseded` without `- **Superseded by:**`"
+                ));
+            }
+            if status_val.as_deref() != Some("superseded") && has_superseded_by {
+                errors.push(format!(
+                    "{rel}: `- **Superseded by:**` requires `- **Status:** superseded`"
                 ));
             }
         }
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(format!("invalid ADR front matter:\n{}", errors.join("\n")))
+            Err(format!("invalid ADR header:\n{}", errors.join("\n")))
         }
     }
 
@@ -896,14 +928,33 @@ impl Lint<'_> {
         })?;
         let mut anchor_cache = HashMap::new();
         let mut broken = Vec::new();
+        let mut unlinked = Vec::new();
         for path in &link_paths {
             let src = Source::text(self.root, path)?;
             broken.extend(broken_links(self.root, path, &src, &mut anchor_cache));
+            if src.rel != "docs/adr/template.md" && !src.rel.starts_with("tests/fixtures/") {
+                let self_adr = src
+                    .rel
+                    .strip_prefix("docs/adr/")
+                    .filter(|name| {
+                        name.len() > 5
+                            && name.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+                            && name.as_bytes()[4] == b'-'
+                    })
+                    .map(|name| format!("ADR-{}", &name[..4]));
+                unlinked.extend(unlinked_adr_refs(&src, self_adr.as_deref()));
+            }
         }
         if !broken.is_empty() {
             return Err(format!(
                 "broken or escaping markdown link(s):\n{}",
                 broken.join("\n")
+            ));
+        }
+        if !unlinked.is_empty() {
+            return Err(format!(
+                "unlinked ADR-NNNN reference(s) in markdown:\n{}",
+                unlinked.join("\n")
             ));
         }
         println!(

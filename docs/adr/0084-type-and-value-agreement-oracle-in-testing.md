@@ -1,11 +1,7 @@
----
-id: ADR-0084
-title: "Type and value agreement oracle in testing builds"
-status: accepted
-created: 2026-12-15
----
-
 # ADR-0084 — Type and value agreement oracle in testing builds
+
+- **Status:** accepted
+- **Created:** 2026-12-15
 
 ## Context
 
@@ -43,13 +39,13 @@ read 10^k off or panics later. No test checked the agreement mechanically.
 
 Every SQL test pays a describe per statement (a bind, no execution). A new expression type rule
 must hold on both describe and execution paths, or every test that meets it fails. Statements
-that ran with an indeterminate type now fail when bound (ADR-0062 amendment).
+that ran with an indeterminate type now fail when bound ([ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md) amendment).
 
 ## Amendments
 
 ### 2026-12-15
 
-The oracle also checks the bind-once path the new engine will run (ADR-0079): every
+The oracle also checks the bind-once path the new engine will run ([ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)): every
 row-returning `SELECT` that executes is bound once more with `rizzdb_sql::bind`, its
 parameters kept as `Param` nodes typed by its values (text and `NULL` untyped). That binding
 must succeed, pass `check_final_types` and give exactly the described columns. A

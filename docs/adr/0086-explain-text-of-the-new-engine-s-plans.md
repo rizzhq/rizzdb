@@ -1,11 +1,7 @@
----
-id: ADR-0086
-title: "EXPLAIN text of the new engine's plans"
-status: accepted
-created: 2026-12-16
----
-
 # ADR-0086 — EXPLAIN text of the new engine's plans
+
+- **Status:** accepted
+- **Created:** 2026-12-16
 
 ## Context
 

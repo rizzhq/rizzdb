@@ -1,11 +1,7 @@
----
-id: ADR-0050
-title: "Minimal runtime dependency surface and optional TLS feature"
-status: accepted
-created: 2026-12-08
----
-
 # ADR-0050 — Minimal runtime dependency surface and optional TLS feature
+
+- **Status:** accepted
+- **Created:** 2026-12-08
 
 ## Context
 
@@ -90,7 +86,7 @@ dependencies in their default configuration.
 Added `jiff-tzdb` (`1.0`, `#![no_std]`, zero proc-macros, zero transitive dependencies) to
 `rizzdb-core` as a pure static IANA TZif data table so `SET TIME ZONE` and `AT TIME ZONE` work
 deterministically across `#![no_std]`, `SimVfs`, and `FROM scratch` static containers without
-reading host `/usr/share/zoneinfo` or adding a heavyweight datetime library (`ADR-0128`).
+reading host `/usr/share/zoneinfo` or adding a heavyweight datetime library ([ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)).
 
 ### 2026-12-30
 

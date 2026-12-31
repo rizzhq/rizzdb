@@ -1,22 +1,18 @@
----
-id: ADR-0113
-title: "Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification"
-status: accepted
-created: 2026-12-24
----
-
 # ADR-0113 — Per-collection Rust 1.100 Allocator integration, bounded brakes, and drift verification
+
+- **Status:** accepted
+- **Created:** 2026-12-24
 
 ## Context
 
-`MemoryManager` (`ADR-0088`) provides drift-free signed `AtomicI64` accounting across seven fixed
-shares, and `QueryMemoryPool` (`ADR-0080`) drives operator spilling on `MemoryClass::Query`.
+`MemoryManager` ([ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)) provides drift-free signed `AtomicI64` accounting across seven fixed
+shares, and `QueryMemoryPool` ([ADR-0080](0080-explicit-query-context-one-memory-reservation.md)) drives operator spilling on `MemoryClass::Query`.
 However, four structural gaps remain: (1) no production caller invokes
 `MemoryManager::reserve_hard` or `try_reserve` directly — `TxnSpill`, `MaintenanceRecovery`, and
 `read_blob_metered` call unconditional `reserve_tracked`; (2) `Database::with_engine` leaves
 `query_pool = None` by default and `with_query(limit)` can push share sums above `total_budget`;
 (3) voluntary byte estimators silently miss new types (`ColumnVec::Array` hits `_ => 0` in
-`columns_bytes`) and undercount `Vec` over-capacity / post-`clear()` retention; and (4) `ADR-0085`
+`columns_bytes`) and undercount `Vec` over-capacity / post-`clear()` retention; and (4) [ADR-0085](0085-resource-oracle-generated-statements-under-a.md)
 needs a `6x` heap margin because untracked allocations are invisible until a hard cap aborts.
 Rust 1.100 stabilized the core `std::alloc::Allocator` trait for `Vec<T, A>` and `Box<T, A>`,
 enabling per-engine, per-class allocator accounting on stable Rust.
@@ -54,7 +50,7 @@ enabling per-engine, per-class allocator accounting on stable Rust.
    `QueryMemoryPool::from_manager`, keep `MemoryShares` sums `<= total_budget` when overriding
    shares, remove `Option<MemoryManager>` / `Option<MemorySlot>` from production constructors,
    and make `*_bytes` estimators exhaustive over all variants (fixing `ColumnVec::Array` and
-   `Int128`, keeping `Value` dispatch inside `value.rs` per `ADR-0026`).
+   `Int128`, keeping `Value` dispatch inside `value.rs` per [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)).
 4. **Third-party allocating crates (wrap by default, replace only for architectural wins):**
    - Never fork third-party crates solely for memory accounting. Keep `roaring` and `rustls` as
      upstream dependencies wrapped in `CountingAlloc`-calibrated RAII guards: container-aware
@@ -89,7 +85,7 @@ enabling per-engine, per-class allocator accounting on stable Rust.
 ## Alternatives considered
 
 - **Enforcing limits via `#[global_allocator]`:**
-  Rejected (`ADR-0064`, `ADR-0088`); `GlobalAlloc` failure aborts Rust processes
+  Rejected ([ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)); `GlobalAlloc` failure aborts Rust processes
   instead of returning `Result` or spilling, breaks embeddable library isolation, and suffers
   cross-thread ownership drift without per-allocation headers.
 - **Forking `roaring` or `rustls` to inject `Allocator`:** Rejected; maintenance and TLS
@@ -101,7 +97,7 @@ enabling per-engine, per-class allocator accounting on stable Rust.
 
 ## Consequences
 
-- Adds a second tightly audited `unsafe` module in the workspace (amending `ADR-0028` once
+- Adds a second tightly audited `unsafe` module in the workspace (amending [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md) once
   implemented, enforced by `tools/xtask`), while keeping the engine pure Rust on the system allocator.
 - `std` `String`, `HashMap`, `BTreeMap`, and `Arc<T, A>` do not yet carry `A: Allocator` in Rust
   1.100 (`allocator_ext`); they remain covered by exhaustive estimators, flat `TrackedVec`-backed

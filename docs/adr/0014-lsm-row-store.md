@@ -1,23 +1,16 @@
----
-id: ADR-0014
-title: "LSM tree for the row-primary store"
-status: accepted
-created: 2026-11-02
-amended-by: [ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037]
----
-
 # ADR-0014 — LSM tree for the row-primary store
 
-- **Status:** Accepted (2026-11-03)
-- **Audit (2026-11-26):** Amended by ADR-0025, ADR-0029, ADR-0034, ADR-0036, ADR-0037. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-02
+- **Amended by:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0037](0037-change-driven-storage-policy.md)
+- **Audit (2026-11-26):** Amended by [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0037](0037-change-driven-storage-policy.md). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-11-02
-- **Related:** ADR-0002, ADR-0013, ADR-0015, ADR-0018; README open question 1
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md); README open question 1
 
 ## Context
 
 The row-primary authority must hold data larger than memory. A B+tree with background page
-flushing needs physical page logging (amending ADR-0002); copy-on-write pages amplify random
+flushing needs physical page logging (amending [ADR-0002](0002-logical-only-wal.md)); copy-on-write pages amplify random
 writes; an LSM keeps the logical WAL sufficient and has the same shape as the column-primary
 design (immutable files + in-memory part + manifest + compaction). Decided with the user
 2026-11-02 after comparing expected OLTP costs (short ranges about 1.5–3× slower than a
@@ -28,13 +21,13 @@ B+tree, writes as fast or faster).
 - The row-primary store is an **LSM tree implemented in RizzDB** (no embedded library: ADR
   0001's reason, owning and simulating recovery, holds).
 - **Memtable** = the in-memory part, applied synchronously in the commit section, readable
-  without blocking (ADR-0016).
+  without blocking ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
 - **Runs** = immutable sorted files of entries keyed by `(RowId, commit_ts)` holding the row
   image or a tombstone, with a Bloom filter and a block index each, named in the manifest
-  (ADR-0018). A memtable flush is a checkpoint of this component.
+  ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)). A memtable flush is a checkpoint of this component.
 - **Versions are entries:** a read at `T` takes, per `RowId`, the newest entry with
   `commit_ts <= T` across memtable and runs. Compaction drops an entry if a newer entry of the
-  same row has `commit_ts <=` the version horizon (ADR-0017). It drops a tombstone only if its
+  same row has `commit_ts <=` the version horizon ([ADR-0017](0017-conflict-table-and-two-horizons.md)). It drops a tombstone only if its
   `commit_ts <=` the version horizon, it is the newest entry of its row at or below the horizon,
   and no run outside the compaction holds older entries of that row.
 - **Key index** = a second LSM of `key → (RowId, commit_ts)` entries, versioned the same way
@@ -43,13 +36,13 @@ B+tree, writes as fast or faster).
 - **Primary-key ranges** are a key-index range scan plus one `RowId` lookup per row in the row
   LSM (runs are ordered by `RowId`, not by key). Keys that grow with insertion order keep
   `RowId` order close to key order, which keeps these lookups local.
-- **Compaction** works in bounded steps (ADR-0019), writes new runs, syncs them and installs
+- **Compaction** works in bounded steps ([ADR-0019](0019-lock-hold-invariant.md)), writes new runs, syncs them and installs
   them through the checkpointer's manifest switch.
-- Read mitigations: Bloom filters, a decoded-block cache (ADR-0018 I/O), a small level 0.
+- Read mitigations: Bloom filters, a decoded-block cache ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md) I/O), a small level 0.
 
 ## Alternatives considered
 
-- **B+tree with page logging:** best point reads; amends ADR-0002 and adds a second durability
+- **B+tree with page logging:** best point reads; amends [ADR-0002](0002-logical-only-wal.md) and adds a second durability
   model.
 - **B+tree with copy-on-write pages:** simple recovery; high write amplification, one writer.
 - **Embedded third-party LSM library:** fastest start; recovery we cannot own or simulate.
@@ -85,7 +78,7 @@ Accepted with these clarifications:
 7. **Authority reads are fallible** (`StorageCorrupted`, `Io`); writes stall before the commit
    section (`WriteStalled` after `stall_timeout`).
 8. **Retained bytes** from the superseded lengths the transaction knows, in a bucketed prefix log.
-9. **The flushing rule** of ADR-0017 is met by size- and age-based flushes (60 s).
+9. **The flushing rule** of [ADR-0017](0017-conflict-table-and-two-horizons.md) is met by size- and age-based flushes (60 s).
 10. **The reference authority** stays an engine configuration and the oracle; new tables are LSM
     tables; existing full-state tables stay on the reference authority (mixed databases).
     **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
@@ -122,7 +115,7 @@ tree after small flushes. Write-amplification policy with checkpoints:
     `Engine::checkpoint_flushing()` flushes every memtable. This narrows the Decision's "a
     memtable flush is a checkpoint of this component" ("Runs"): a flush is still the only thing
     that raises an LSM table's `replay_from` past data, but an engine checkpoint is no longer
-    always a flush (ADR-0018 amendment note). Known limitation: at low write rates the 60-s
+    always a flush ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md) amendment note). Known limitation: at low write rates the 60-s
     flushes stay small, so write amplification still follows the L1 size there.
 14. **No level-0 tombstone push-down under write traffic.** GC picking pushes level 0 down only
     while the table's memtables are empty or when the push-down is a trivial move (amendment 4's
@@ -149,7 +142,7 @@ table part of the checkpoint, as before an earlier revision.
 ### 2026-11-13
 
 Run header byte 17 (the first padding byte) is the **block format**: 0 entries (every 13b run),
-1 columns (the row tree of a column-primary table, ADR-0015). Footer bytes 24–28 (reserved, zero
+1 columns (the row tree of a column-primary table, [ADR-0015](0015-column-primary-tables.md)). Footer bytes 24–28 (reserved, zero
 in 13b) hold the length of a column run's **zone block**, which lies between the properties and
 the footer and is covered by `meta_crc`. The key tree stays in the entries format. A cached
 column block keeps its raw bytes and materializes rows lazily after a whole-block check at
@@ -176,11 +169,11 @@ insert; its charge is fixed at insert as an upper bound.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- A table has one more tree per ordered index, besides the row and key trees (ADR-0029 decisions 1–2).
-- Keys are memcomparable `Key`s with an 8-byte `RowId` (ADR-0025).
-- The L0 run-count trigger and the 60 s age flush are replaced by a byte rule with `l0_overlap_ratio` and tiered intra-L0 merges, with no clock (ADR-0037).
-- A compaction installs by an appended manifest edit, not a manifest switch (ADR-0036 decision 2).
-- Column block format 1 is refused; format 2 uses row groups (ADR-0034 decision 1).
+- A table has one more tree per ordered index, besides the row and key trees ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decisions 1–2).
+- Keys are memcomparable `Key`s with an 8-byte `RowId` ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)).
+- The L0 run-count trigger and the 60 s age flush are replaced by a byte rule with `l0_overlap_ratio` and tiered intra-L0 merges, with no clock ([ADR-0037](0037-change-driven-storage-policy.md)).
+- A compaction installs by an appended manifest edit, not a manifest switch ([ADR-0036](0036-manifest-edit-log.md) decision 2).
+- Column block format 1 is refused; format 2 uses row groups ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) decision 1).
 
 ### 2026-12-07
 
@@ -189,7 +182,7 @@ Amends decision 3 (4 KiB uncompressed entries blocks): entries-format runs (`Tre
 16 KiB target uncompressed block size (`DEFAULT_BLOCK_BYTES = 16_384`), key prefix compression
 with restart points every 16 entries, LEB128 varints for lengths, timestamps, and key-tree
 owners (omitting the redundant 8-byte owner value on ordered-index puts, which equals the key's
-last 8 big-endian bytes per ADR-0029 decision 2), and optional LZ4 block compression (flagged
+last 8 big-endian bytes per [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 2), and optional LZ4 block compression (flagged
 by bit 31 of the block trailer's `count` field; stored uncompressed when LZ4 does not save at
 least 4 bytes). `RunHandle` continues to open legacy format 0 runs (`header[17] = 0`) without
 migration, and decoded blocks stay in the existing `Block` layout inside `BlockCache` so warm
@@ -225,7 +218,7 @@ Refines `LsmConfig::memory_budget` accounting across `rizzdb-lsm` and `rizzdb-tx
 
 Adds a proportional writer slowdown stage ahead of hard write stalls (`WriteStalled`) and prioritizes
 pressured secondary trees during compaction stepping:
-- **Proportional slowdown (`LsmConfig::l0_slowdown` = `8`, `slowdown_max_delay` = `2 ms`):** Before entering the full stall loop (`l0_stop`, `max_frozen`, or `> effective_write_buffer_bytes`), `EngineInner::admit_storage` detects slowdown pressure when any compactable tree of the target table has L0 runs in `[effective_l0_slowdown, l0_stop)` with an eligible `ADR-0037` `level0_rule` compaction, when `frozen + 1 == max_frozen` (`max_frozen >= 2`) with `active_bytes >= memtable_bytes() / 2`, or when engine-wide non-corrupt memtable + backfill bytes exceed `3 / 4` of `effective_write_buffer_bytes`. On slowdown, `admit_storage` increments `LsmStats::slowdowns`, wakes the pressured table's `StorageTask`, and — when concurrent background workers are active and a non-blocking `try_lock` check confirms the target job is not parked in error backoff — paces the writer proportionally up to `slowdown_max_delay` on `StorageProgress` via the `Clock` seam (waking early as soon as background progress clears the slowdown, and recording simulated/wall time in `LsmStats::slowdown_nanos`).
+- **Proportional slowdown (`LsmConfig::l0_slowdown` = `8`, `slowdown_max_delay` = `2 ms`):** Before entering the full stall loop (`l0_stop`, `max_frozen`, or `> effective_write_buffer_bytes`), `EngineInner::admit_storage` detects slowdown pressure when any compactable tree of the target table has L0 runs in `[effective_l0_slowdown, l0_stop)` with an eligible [ADR-0037](0037-change-driven-storage-policy.md) `level0_rule` compaction, when `frozen + 1 == max_frozen` (`max_frozen >= 2`) with `active_bytes >= memtable_bytes() / 2`, or when engine-wide non-corrupt memtable + backfill bytes exceed `3 / 4` of `effective_write_buffer_bytes`. On slowdown, `admit_storage` increments `LsmStats::slowdowns`, wakes the pressured table's `StorageTask`, and — when concurrent background workers are active and a non-blocking `try_lock` check confirms the target job is not parked in error backoff — paces the writer proportionally up to `slowdown_max_delay` on `StorageProgress` via the `Clock` seam (waking early as soon as background progress clears the slowdown, and recording simulated/wall time in `LsmStats::slowdown_nanos`).
 - **Compaction tree priority (`LsmAuthority::compaction_trees`, `StorageView::l0_full`):** `storage_step_inner` steps trees ordered by L0 pressure tier (`>= l0_stop`, then `>= effective_l0_slowdown`, then `>= l0_trigger`, sorted by L0 run count descending and tie-broken by tree list order) rather than fixed `[Rows, Keys, Index.]` order, preventing deep `L1+` compactions on `Tree::Rows` from starving stalled or slowed secondary/key trees.
 
 ### 2026-12-13

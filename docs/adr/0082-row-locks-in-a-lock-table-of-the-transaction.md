@@ -1,15 +1,11 @@
----
-id: ADR-0082
-title: "Row locks in a lock table of the transaction layer"
-status: accepted
-created: 2026-12-15
----
-
 # ADR-0082 — Row locks in a lock table of the transaction layer
+
+- **Status:** accepted
+- **Created:** 2026-12-15
 
 ## Context
 
-The engine runs snapshot isolation with first-committer-wins (ADR-0005). Two transactions that
+The engine runs snapshot isolation with first-committer-wins ([ADR-0005](0005-snapshot-isolation-first-committer-wins.md)). Two transactions that
 write the same row never wait: the later committer fails with 40001. There is no lock table,
 and `SELECT ... FOR UPDATE` is a syntax error. Applications that serialize work on a row
 (queues, counters, account balances) need to wait for it, not retry.
@@ -31,7 +27,7 @@ transaction and released after publish or rollback. Rolling back to a savepoint 
 - `UPDATE` and `DELETE` take `Exclusive` on each row before writing it, so two writers of one
   row wait instead of both running to commit.
 - `INSERT` takes no row lock; unique-key conflicts stay with first-committer-wins.
-- A foreign-key check does not lock the parent row; it stays a validated read (ADR-0005).
+- A foreign-key check does not lock the parent row; it stays a validated read ([ADR-0005](0005-snapshot-isolation-first-committer-wins.md)).
 
 **After a wait.** First-committer-wins stays the authority for correctness; locks only order
 the work. When a lock is granted and the row has a committed version newer than the waiter's
@@ -47,7 +43,7 @@ COMMITTED; the compatibility document states it.
 
 **Waiting.** A waiter blocks on the entry, never while holding a ranked engine lock or the
 commit lock. It wakes on grant, on cancellation or statement timeout of its query context
-(ADR-0080), or when `lock_timeout` passes on the `Clock` seam; the timeout and `NOWAIT` return
+([ADR-0080](0080-explicit-query-context-one-memory-reservation.md)), or when `lock_timeout` passes on the `Clock` seam; the timeout and `NOWAIT` return
 55P03. `SKIP LOCKED` skips a row that is locked or has a version newer than the snapshot.
 
 **Deadlocks.** A wait-for graph is checked when a transaction starts to wait. If the new edge
@@ -80,7 +76,7 @@ isolation.
   `oltp-embedded` against the 10% rule.
 - The lock table is one more concurrent structure: model tests under the deterministic executor,
   Hermitage and `pg_isolation` cases for waits, deadlocks, `NOWAIT` and `SKIP LOCKED`.
-- Chunked transactions (ADR-0081) reach the escalation bound quickly; their locks are
+- Chunked transactions ([ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)) reach the escalation bound quickly; their locks are
   table-level in practice.
 
 ## Amendments

@@ -1,14 +1,9 @@
----
-id: ADR-0046
-title: "Persistent full-text indexes and lazy disk format v3"
-status: accepted
-created: 2026-12-07
----
-
 # ADR-0046 — Persistent full-text indexes and lazy disk format v3
 
-- **Related:** ADR-0011 (I/O only through `Vfs`), ADR-0022 (persisted secondary representations),
-  ADR-0032 (filtered facet counts)
+- **Status:** accepted
+- **Created:** 2026-12-07
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md) (I/O only through `Vfs`), [ADR-0022](0022-persisted-representations.md) (persisted secondary representations),
+  [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) (filtered facet counts)
 
 ## Context
 
@@ -52,7 +47,7 @@ every term and roaring bitmap into an in-memory `BTreeMap` on `Engine::open()`, 
   adds cross-system synchronization and deployment overhead.
 - **Eager in-memory `BTreeMap` (`.fts` v1/v2):** blows cold-start latency and heap limits on
   high-cardinality vocabularies (unique SKUs, log payloads).
-- **OS `mmap` or full-file startup prefetch:** bypasses `Vfs` (`ADR-0011`) and leaves page-cache
+- **OS `mmap` or full-file startup prefetch:** bypasses `Vfs` ([ADR-0011](0011-deterministic-io-and-simulation.md)) and leaves page-cache
   memory unbounded in 512 MiB containers.
 
 ## Consequences

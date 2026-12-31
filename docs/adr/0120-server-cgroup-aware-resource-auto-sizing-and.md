@@ -1,11 +1,7 @@
----
-id: ADR-0120
-title: "Server cgroup-aware resource auto-sizing and Prometheus process/storage metrics"
-status: accepted
-created: 2026-12-28
----
-
 # ADR-0120 — Server cgroup-aware resource auto-sizing and Prometheus process/storage metrics
+
+- **Status:** accepted
+- **Created:** 2026-12-28
 
 ## Context
 
@@ -15,7 +11,7 @@ smaller containers. Meanwhile, production Prometheus deployments expect every da
 expose standard `process_*` metrics (especially OS RSS to compare against engine-tracked
 `rizzdb_memory_used_bytes` and `rizzdb_memory_process_allocated_bytes`) plus DB-specific `data_dir`
 disk usage and volume headroom that `node_exporter` cannot separate into data, WAL, and indexes.
-All of this must stay outside the deterministic engine core (`ADR-0011`), require zero new external
+All of this must stay outside the deterministic engine core ([ADR-0011](0011-deterministic-io-and-simulation.md)), require zero new external
 dependencies, and keep `/metrics` stateless so multiple scrapers never interfere.
 
 ## Decision

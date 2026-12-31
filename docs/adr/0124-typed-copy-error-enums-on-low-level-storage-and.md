@@ -1,11 +1,7 @@
----
-id: ADR-0124
-title: "Typed Copy error enums on low-level storage and wire decode boundaries"
-status: accepted
-created: 2026-12-29
----
-
 # ADR-0124 — Typed Copy error enums on low-level storage and wire decode boundaries
+
+- **Status:** accepted
+- **Created:** 2026-12-29
 
 ## Context
 
@@ -21,7 +17,7 @@ Low-level binary, block, manifest, WAL, and wire decoders across `rizzdb-lsm` (~
    without string matching.
 3. **Formal verification (Kani / CBMC) blowups:** formatting integer fields into `String` pulls
    `core::fmt::num` (64-bit decimal division) into CBMC, turning millisecond proofs into timeouts
-   (`ADR-0118`).
+   ([ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)).
 
 Meanwhile, newer decode boundaries (`BloomDecodeError` in `rizzdb-wire`, `Lz4DecodeError` in
 `rizzdb-lsm`) and public APIs (`rizzdb_core::Error`) already use typed enums, creating an

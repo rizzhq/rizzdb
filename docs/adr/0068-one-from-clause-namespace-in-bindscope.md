@@ -1,11 +1,7 @@
----
-id: ADR-0068
-title: "One FROM-clause namespace in BindScope"
-status: accepted
-created: 2026-12-14
----
-
 # ADR-0068 — One FROM-clause namespace in BindScope
+
+- **Status:** accepted
+- **Created:** 2026-12-14
 
 ## Context
 

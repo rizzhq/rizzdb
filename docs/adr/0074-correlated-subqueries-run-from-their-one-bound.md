@@ -1,11 +1,7 @@
----
-id: ADR-0074
-title: "Correlated subqueries run from their one bound statement"
-status: accepted
-created: 2026-12-14
----
-
 # ADR-0074 — Correlated subqueries run from their one bound statement
+
+- **Status:** accepted
+- **Created:** 2026-12-14
 
 ## Context
 
@@ -82,7 +78,7 @@ own column-alias and scoping rules.
 - `LIMIT` / `OFFSET` are folded to counts once they hold no subquery. The binder rejects a
   column or aggregate of the statement's own level in them, and an alias list longer than
   its item's columns (a shorter list renames the leading columns), as PostgreSQL does.
-- The binder resolves the JSON dot-path sugar (`col.key`) of ADR-0049 at every level, so a
+- The binder resolves the JSON dot-path sugar (`col.key`) of [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md) at every level, so a
   subquery no longer needs an AST rewrite for it.
 
 ### 2026-12-14

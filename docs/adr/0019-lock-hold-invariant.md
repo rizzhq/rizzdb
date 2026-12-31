@@ -1,18 +1,11 @@
----
-id: ADR-0019
-title: "Lock-hold invariant"
-status: accepted
-created: 2026-11-02
-amended-by: [ADR-0034, ADR-0035, ADR-0041]
----
-
 # ADR-0019 — Lock-hold invariant
 
-- **Status:** Accepted (2026-11-02)
-- **Audit (2026-11-26):** Amended by ADR-0034, ADR-0035. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-02
+- **Amended by:** [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md)
+- **Audit (2026-11-26):** Amended by [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-11-02
-- **Related:** ADR-0003, ADR-0016; P0 finding F3
+- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md); P0 finding F3
 
 ## Context
 
@@ -32,7 +25,7 @@ flaky (several P0 stress tests flaked on fixed time thresholds).
   time ≤ 1 ms per lock, single-row commit p99 ≤ 5 ms. On `SimVfs` this excludes real `fsync`
   cost; real-disk figures are reported separately.
 - **Outside the invariant:** the commit section itself, including the tail of at most N records
-  it copies at a generation swap or handover (ADR-0016).
+  it copies at a generation swap or handover ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
 - Values are revisited after the first measurements.
 
 ## Alternatives considered
@@ -43,7 +36,7 @@ flaky (several P0 stress tests flaked on fixed time thresholds).
 ## Consequences
 
 - Every maintenance operation needs a batch boundary and per-hold counters.
-- The invariant gates synchronous maintenance (ADR-0016).
+- The invariant gates synchronous maintenance ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
 
 ## Amendments (2026-11-02)
 
@@ -61,7 +54,7 @@ Accepted with these clarifications:
    hold targets are enforced subsequently and expected to be missed before it.
 4. **Single-row commit latency** in the latency run is the duration of the `commit()` call of a
    one-mutation transaction; the from-intended-start figure is reported beside it.
-5. As ADR-0017 amendment 8: row-level record validation moves to a shadow validator in every
+5. As [ADR-0017](0017-conflict-table-and-two-horizons.md) amendment 8: row-level record validation moves to a shadow validator in every
    test and bench harness; recovery fails hard on a violating record; a skip option is a
    the earlier amendment.
 
@@ -95,7 +88,7 @@ the design spec:
 
 ## Amendments (2026-11-15)
 
-Recorded with the the design spec (ADR-0023 decision 8):
+Recorded with the the design spec ([ADR-0023](0023-group-commit-and-watermarks.md) decision 8):
 
 1. **New lock class `Durability`** (rank: leaf): the durability leader's state, that is the
    published WAL sync point and the in-progress flag. Holds are O(1) and report no work;
@@ -110,7 +103,7 @@ Recorded with the the design spec (ADR-0023 decision 8):
 
 ### 2026-11-19
 
-ADR-0034 changes two of the work items listed under "Decision":
+[ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) changes two of the work items listed under "Decision":
 
 - **Compaction.** The item "one block of at most 1 024 rows for compaction" becomes, for format-2
   column runs, one step: at most one input group decoded per source plus one output group
@@ -119,7 +112,7 @@ ADR-0034 changes two of the work items listed under "Decision":
   step. Flush and compaction steps hold no lock
   that the commit section waits for: the `rizzdb-lsm` crate takes none, and the install is the
   manifest switch. The change affects maintenance pacing only, not the invariant. The "segment
-  builds" item goes with projections (ADR-0035).
+  builds" item goes with projections ([ADR-0035](0035-resident-projections-retired.md)).
 - **Read holds.** A column-primary scan's chunk under the transaction's read guard examines at
   most `work_batch` units. A unit is one row chain, or one group skipped whole by its zone. A
   skip reads no chunk, so its cost per unit is constant.
@@ -129,7 +122,7 @@ ADR-0034 changes two of the work items listed under "Decision":
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The `Projection` hold class and the commit-section installs for the follower tail, tail seal and run merge are deleted with projections; the handover tail and the prune install remain (ADR-0035 decision 4).
+- The `Projection` hold class and the commit-section installs for the follower tail, tail seal and run merge are deleted with projections; the handover tail and the prune install remain ([ADR-0035](0035-resident-projections-retired.md) decision 4).
 - Compaction steps are group steps for format-2 runs; segment builds are gone.
 
 ## Amendments (2026-11-28)
@@ -137,14 +130,14 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-28 — the commit-section flag and the lock classes live in the foundation
 
 The items this ADR's checks rest on left `rizzdb-txn` for the
-foundation crate `rizzdb-base` (ADR-0041), unchanged: the commit-section flag
+foundation crate `rizzdb-base` ([ADR-0041](0041-foundation-crate-and-index-crate.md)), unchanged: the commit-section flag
 (`SECTION`, `SectionGuard`, `enter_commit_section`, `enter_cross_check`,
 `in_commit_section`) with the WAL-rollover state its guard resets, `LockClass`, the rank
 checks (`rank`, `ranked`, `assert_not_held`), `WORK_BOUND` and the lock statistics
 (`rizzdb_base::locks`). The work bound, the hold classes and the debug checks are the same; only
 their crate changed. The flag's functions are `pub` there (they were `pub(crate)` in one
 crate) and `#[doc(hidden)]`: any crate that depends on the foundation could mark a thread as
-inside the commit section. The dependency lint of ADR-0041 decisions 2 and 7
+inside the commit section. The dependency lint of [ADR-0041](0041-foundation-crate-and-index-crate.md) decisions 2 and 7
 (`scripts/check-disallowed.sh`) keeps those crates to `rizzdb-index` and `rizzdb-txn`, and
 `rizzdb_txn::locks` re-exports only `BUCKETS`, `LockClass`, `LockStats`, `LockStatsSnapshot`,
 `WORK_BOUND` and `rank`, so the engine's API does not carry the flag's functions.
@@ -157,7 +150,7 @@ Added the token-level `std_locks` rule to `cargo xtask check-disallowed`
 engine crates (`rizzdb-core`, `rizzdb-log`, `rizzdb-lsm`, `rizzdb-index`, `rizzdb-txn`,
 `rizzdb-query`) must either use `rizzdb_base::sync` or carry an explicit `// lock: <rank or leaf
 justification>` marker on the line itself or the line above. Existing engine locks were audited
-and annotated (flagging `bulk_gate` explicitly as a temporary unranked gate under `ADR-0051`).
+and annotated (flagging `bulk_gate` explicitly as a temporary unranked gate under [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)).
 
 ### 2026-12-23
 

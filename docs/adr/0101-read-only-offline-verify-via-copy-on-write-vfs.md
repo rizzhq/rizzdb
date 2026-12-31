@@ -1,11 +1,7 @@
----
-id: ADR-0101
-title: "Read-only offline verify via copy-on-write VFS overlay and release overflow checks"
-status: accepted
-created: 2026-12-22
----
-
 # ADR-0101 — Read-only offline verify via copy-on-write VFS overlay and release overflow checks
+
+- **Status:** accepted
+- **Created:** 2026-12-22
 
 ## Context
 

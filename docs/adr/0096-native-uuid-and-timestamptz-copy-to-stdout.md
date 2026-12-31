@@ -1,11 +1,7 @@
----
-id: ADR-0096
-title: "Native UUID and TIMESTAMPTZ, COPY TO STDOUT, Persistent Schemas, and Sequences"
-status: accepted
-created: 2026-12-20
----
-
 # ADR-0096 — Native UUID and TIMESTAMPTZ, COPY TO STDOUT, Persistent Schemas, and Sequences
+
+- **Status:** accepted
+- **Created:** 2026-12-20
 
 ## Context
 

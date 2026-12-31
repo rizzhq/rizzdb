@@ -1,19 +1,12 @@
----
-id: ADR-0017
-title: "Recent-change table for conflicts, and two horizons"
-status: accepted
-created: 2026-11-02
-amended-by: [ADR-0023, ADR-0025, ADR-0029, ADR-0037]
-note: "(table part,; horizons and pin policy, )"
----
-
 # ADR-0017 — Recent-change table for conflicts, and two horizons
 
-- **Status:** Accepted (2026-11-02)
-- **Audit (2026-11-26):** Amended by ADR-0023, ADR-0025, ADR-0029, ADR-0037. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-02
+- **Amended by:** [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0037](0037-change-driven-storage-policy.md)
+- **Note:** (table part,; horizons and pin policy, )
+- **Audit (2026-11-26):** Amended by [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0037](0037-change-driven-storage-policy.md). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-11-02
-- **Related:** amends ADR-0005, ADR-0006, ADR-0011
+- **Related:** amends [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0011](0011-deterministic-io-and-simulation.md)
 
 ## Context
 
@@ -55,7 +48,7 @@ lets one long-lived snapshot hold every resource, memory included.
   - **Flushing:** in-memory parts (deltas, memtables, old generations) retained only by
     read-only snapshots or maintenance pins older than 60 seconds are flushed to disk as runs
     or segments and released.
-- **Clock seam** (amends ADR-0011): pin ages use a **monotonic** `Clock` from the engine
+- **Clock seam** (amends [ADR-0011](0011-deterministic-io-and-simulation.md)): pin ages use a **monotonic** `Clock` from the engine
   configuration (`Instant`-like: never steps back), a deterministic simulated clock in tests.
   Wall-clock time is used for nothing that decides correctness.
 
@@ -116,9 +109,9 @@ not change.
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The table's keys are encoded `Key`s, plus the tuples of unique ordered indexes (`KeySpace::{Primary, Index}`) (ADR-0025, ADR-0029 decision 4).
-- With three watermarks the table is written in the sequence step (ADR-0023 decisions 1–2).
-- The flushing bullet (pins older than 60 s) is replaced by ADR-0037's rules (already noted below).
+- The table's keys are encoded `Key`s, plus the tuples of unique ordered indexes (`KeySpace::{Primary, Index}`) ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 4).
+- With three watermarks the table is written in the sequence step ([ADR-0023](0023-group-commit-and-watermarks.md) decisions 1–2).
+- The flushing bullet (pins older than 60 s) is replaced by [ADR-0037](0037-change-driven-storage-policy.md)'s rules (already noted below).
 - **Unstated condition:** the horizons advance, and the table is pruned, only when `gc()` is called; no engine task calls it. An engine-owned maintenance driver is a future item.
 
 ### 2026-12-10

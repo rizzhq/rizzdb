@@ -1,11 +1,7 @@
----
-id: ADR-0131
-title: "Partial and expression ordered indexes: IR, purity, WAL codec, and implication"
-status: accepted
-created: 2026-12-30
----
-
 # ADR-0131 — Partial and expression ordered indexes: IR, purity, WAL codec, and implication
+
+- **Status:** accepted
+- **Created:** 2026-12-30
 
 ## Context
 
@@ -14,7 +10,7 @@ and expression indexes (`CREATE [UNIQUE] INDEX ... (lower(email))`, `((a + b))`)
 uniqueness, case-insensitive lookups, computed sort orders, reflection, planner pruning, and
 `INSERT ... ON CONFLICT` inference. Maintaining these indexes across live writes, MVCC overlays,
 online background builds, WAL crash recovery, and offline `VERIFY` requires deterministic
-evaluation at the storage/transaction layer without breaking `ADR-0058` Layer 0
+evaluation at the storage/transaction layer without breaking [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md) Layer 0
 PostgreSQL-agnosticism, `#![no_std]` in `rizzdb-core`, or existing plain-index binary encodings.
 
 ## Decision
@@ -50,7 +46,7 @@ PostgreSQL-agnosticism, `#![no_std]` in `rizzdb-core`, or existing plain-index b
 ## Alternatives considered
 
 - **Storing raw SQL text on `IndexKind::Ordered`:** Breaks silently on `RENAME COLUMN` and would
-  force the SQL parser into Layer 0 (`rizzdb-index`/`rizzdb-txn`), violating `ADR-0058`.
+  force the SQL parser into Layer 0 (`rizzdb-index`/`rizzdb-txn`), violating [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md).
 - **Keeping `columns: Vec<ColumnId>` with dummy `ColumnId::ZERO` sentinels:** Error-prone at every
   downstream match site (`choose.rs`, `join`, `fk`, `pg_catalog`, `verify`); replacing the field
   forces compile-time auditing.

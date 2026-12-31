@@ -1,15 +1,8 @@
----
-id: ADR-0043
-title: "A bound on open run files"
-status: accepted
-created: 2026-12-02
----
-
 # ADR-0043 — A bound on open run files
 
-- **Status:** Accepted
-- **Date:** 2026-12-02
-- **Related:** ADR-0014 (LSM row store), ADR-0011 (I/O only through `Vfs`), decision log row
+- **Status:** accepted
+- **Created:** 2026-12-02
+- **Related:** [ADR-0014](0014-lsm-row-store.md) (LSM row store), [ADR-0011](0011-deterministic-io-and-simulation.md) (I/O only through `Vfs`), decision log row
   33(d), roadmap earlier work
 
 ## Context

@@ -1,23 +1,16 @@
----
-id: ADR-0038
-title: "A directory lock and a link-or-copy export in the `Vfs`"
-status: accepted
-created: 2026-11-22
-note: "superseded in part: the hard-link export was cut; amended; amended"
----
-
 # ADR-0038 — A directory lock and a link-or-copy export in the `Vfs`
 
-- **Status:** Accepted (2026-11-22)
+- **Status:** accepted
+- **Created:** 2026-11-22
+- **Note:** superseded in part: the hard-link export was cut; amended; amended
 - **Audit (2026-11-26):** Superseded in part: the hard-link export (decision 3) was cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: the export vestiges (`ExportMode`, `Exported`,
   `Vfs::local_dir`) are removed; `Vfs::export` returns the bytes copied ([Amendments](#amendments-2026-11-26)).
 - **Amended:** 2026-11-27, the earlier amendment: bootstrap removes only the names an interrupted
   `create` writes; any other name fails `create` with `DirectoryNotEmpty` ([Amendments](#amendments-2026-11-27)).
-- **Date:** 2026-11-22
-- **Related:** amends ADR-0011 (the I/O seam) and ADR-0012 (bootstrap leftovers) on acceptance;
-  ADR-0039 (the lock's lifetime); ADR-0040 (backup); architecture review P11
+- **Related:** amends [ADR-0011](0011-deterministic-io-and-simulation.md) (the I/O seam) and [ADR-0012](0012-catalog-ddl-and-manifest.md) (bootstrap leftovers) on acceptance;
+  [ADR-0039](0039-owned-sessions-and-engine-close.md) (the lock's lifetime); [ADR-0040](0040-online-backup.md) (backup); architecture review P11
 
 ## Context
 
@@ -115,7 +108,7 @@ replication, P2 decision log row 63).
 
 ### 2026-11-27 — item 2: bootstrap removes only the names `create` writes
 
-Decision 1's "bootstrap's leftover removal" (and ADR-0012's "`create` removes" the leftovers of
+Decision 1's "bootstrap's leftover removal" (and [ADR-0012](0012-catalog-ddl-and-manifest.md)'s "`create` removes" the leftovers of
 an interrupted bootstrap) removed every name but `LOCK` from a directory without data, a user's
 file included. It now removes only an allow-list of the names an interrupted `create` can leave: `LOCK` (kept), a `.sys` file
 with id 0 or 1, a manifest name, a P0 checkpoint at timestamp 0, a WAL segment name without

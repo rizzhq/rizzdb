@@ -1,11 +1,7 @@
----
-id: ADR-0094
-title: "SQL window functions and aggregate FILTER clauses"
-status: accepted
-created: 2026-12-20
----
-
 # ADR-0094 — SQL window functions and aggregate FILTER clauses
+
+- **Status:** accepted
+- **Created:** 2026-12-20
 
 ## Context
 
@@ -14,7 +10,7 @@ standard window functions (`OVER (...)`, named `WINDOW` clauses, `ROWS`/`RANGE`/
 and aggregate `FILTER (WHERE ...)` clauses. The binder and executor must preserve PostgreSQL's
 clause ordering (`FROM`/`JOIN` -> `WHERE` -> `GROUP BY`/`HAVING` -> window evaluation ->
 `SELECT`/`DISTINCT` -> `ORDER BY`/`LIMIT`/`OFFSET`), enforce placement restrictions, and meter
-window buffering through `MemoryManager` with cooperative cancellation (`ADR-0080`).
+window buffering through `MemoryManager` with cooperative cancellation ([ADR-0080](0080-explicit-query-context-one-memory-reservation.md)).
 
 ## Decision
 

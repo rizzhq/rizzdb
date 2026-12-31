@@ -1,19 +1,12 @@
----
-id: ADR-0023
-title: "Group commit, three watermarks and an ordered publish stage"
-status: accepted
-created: 2026-11-14
-amended-by: [ADR-0024, ADR-0035, ADR-0039]
----
-
 # ADR-0023 — Group commit, three watermarks and an ordered publish stage
 
-- **Status:** Accepted (2026-11-14)
-- **Audit (2026-11-26):** Amended by ADR-0024, ADR-0035, ADR-0039. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-14
+- **Amended by:** [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0039](0039-owned-sessions-and-engine-close.md)
+- **Audit (2026-11-26):** Amended by [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0039](0039-owned-sessions-and-engine-close.md). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-11-14
-- **Related:** ADR-0002 (WAL), ADR-0005 (snapshot isolation), ADR-0016 (synchronous
-  maintenance), ADR-0017 (recent-change table), ADR-0019 (lock-hold invariant); the earlier
+- **Related:** [ADR-0002](0002-logical-only-wal.md) (WAL), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md) (snapshot isolation), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) (synchronous
+  maintenance), [ADR-0017](0017-conflict-table-and-two-horizons.md) (recent-change table), [ADR-0019](0019-lock-hold-invariant.md) (lock-hold invariant); the earlier
   group-commit decision
 
 ## Context
@@ -136,7 +129,7 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
      the frame was appended. Decision D2 means no format-2 compatibility is kept.
    - **Accepted tear:** recovery treats an invalid frame N + 1 as a torn tail only if every
      valid frame after it in the segment has `synced_through < N + 1`. Then frame N + 1 was
-     never known durable. Everything else is corruption, as today, so ADR-0011's bit-rot
+     never known durable. Everything else is corruption, as today, so [ADR-0011](0011-deterministic-io-and-simulation.md)'s bit-rot
      detection holds for every frame a sync covered.
    - **Cleanup before new commits:** the valid frames after an accepted tear are counted as
      `lost_after_tear`. Before any new commit, recovery installs the manifest at N, then
@@ -150,12 +143,12 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
    sequence or publish step poisons through the existing unwind guard and releases the
    section.
 
-7. **Fairness.** The section stays a `std::sync::Mutex`, which keeps ADR-0016's maintenance
+7. **Fairness.** The section stays a `std::sync::Mutex`, which keeps [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)'s maintenance
    priority gate. Group commit shortens holds to validation, append and apply. Writer fairness
    under saturation is measured. A FIFO lock with a priority class is left for later if the
    measurement asks for it.
 
-8. **Lock ranks (ADR-0019).** One new class, **`Durability`** (leader state). It is a leaf: no
+8. **Lock ranks ([ADR-0019](0019-lock-hold-invariant.md)).** One new class, **`Durability`** (leader state). It is a leaf: no
    other lock is taken while holding it.
    - The WAL stays inside the commit section's state, as today.
    - The sync-point cell and the leader state are `Durability` leaves, taken briefly with
@@ -229,7 +222,7 @@ Every ADR was checked against the code on `main` and against later ADRs (P2 deci
 The body above is unchanged. What it says that is no longer true:
 
 - The WAL segment format and the payload format are 6, not 3; frames keep `synced_through` and formats 2–5 are refused.
-- Publish applies only the tables a commit touched, not every authority (ADR-0024 decision 3).
-- `Closed` is also checked in the section before a timestamp is assigned, and the WAL seal is part of the close (ADR-0039 decision 3).
-- The drain list's "projection installs" are gone (ADR-0035).
+- Publish applies only the tables a commit touched, not every authority ([ADR-0024](0024-narrow-table-storage-traits.md) decision 3).
+- `Closed` is also checked in the section before a timestamp is assigned, and the WAL seal is part of the close ([ADR-0039](0039-owned-sessions-and-engine-close.md) decision 3).
+- The drain list's "projection installs" are gone ([ADR-0035](0035-resident-projections-retired.md)).
 - Checked and unchanged: `Txn::prepare` runs outside the commit section; the record's byte encoding and size check run inside it, as decision 2.2 says.

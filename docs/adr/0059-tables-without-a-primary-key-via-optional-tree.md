@@ -1,16 +1,12 @@
----
-id: ADR-0059
-title: "Tables without a primary key via optional Tree::Keys"
-status: accepted
-created: 2026-12-11
----
-
 # ADR-0059 — Tables without a primary key via optional Tree::Keys
+
+- **Status:** accepted
+- **Created:** 2026-12-11
 
 ## Context
 
-RizzDB previously required every table to declare 1 to 16 `PRIMARY KEY` columns (`ADR-0025`
-decision 3, `ADR-0058`). However, physical row identity in the storage engine has always been an
+RizzDB previously required every table to declare 1 to 16 `PRIMARY KEY` columns ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)
+decision 3, [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md)). However, physical row identity in the storage engine has always been an
 internal monotonic 8-byte `RowId` (`Tree::Rows: RowId → row`), with `Tree::Keys` (`primary key →
 RowId`) acting solely as an auxiliary unique index. Requiring an explicit primary key creates
 unnecessary friction for PostgreSQL migrations, staging/event/log tables, and join tables, and

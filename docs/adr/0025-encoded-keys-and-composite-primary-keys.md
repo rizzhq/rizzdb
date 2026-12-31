@@ -1,24 +1,17 @@
----
-id: ADR-0025
-title: "Encoded keys, composite primary keys and a `RowId` without a partition"
-status: accepted
-created: 2026-11-15
-amended-by: [ADR-0029]
-note: "amended"
----
-
 # ADR-0025 — Encoded keys, composite primary keys and a `RowId` without a partition
 
-- **Status:** Accepted (2026-11-15)
-- **Audit (2026-11-26):** Amended by ADR-0029 and P2 decision log row 18. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-15
+- **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)
+- **Note:** amended
+- **Audit (2026-11-26):** Amended by [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) and P2 decision log row 18. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: databases of an earlier format are refused with
   `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
-- **Date:** 2026-11-15
 - **Related:** replaces the key-tree key encoding of the spec ("Entries and key
-  encoding", ADR-0014) and the single-column primary-key rule of ADR-0010; amends the key
-  signatures of ADR-0024 (`get_by_key`, `key_owner`, `key_range`) and the key part of ADR-0017's
-  recent-change table; ADR-0004; README invariants 1 and 4
+  encoding", [ADR-0014](0014-lsm-row-store.md)) and the single-column primary-key rule of [ADR-0010](0010-p0-data-types.md); amends the key
+  signatures of [ADR-0024](0024-narrow-table-storage-traits.md) (`get_by_key`, `key_owner`, `key_range`) and the key part of [ADR-0017](0017-conflict-table-and-two-horizons.md)'s
+  recent-change table; [ADR-0004](0004-timestamps-and-identifiers.md); README invariants 1 and 4
 
 ## Context
 
@@ -52,7 +45,7 @@ public API in about 140 places (architecture review P7).
    only in `rizzdb-core` (`key.rs`).
 2. **Encoding of a component** (one per key column; no type tag, since the table's definition
    fixes each column's type; the column is NOT NULL):
-   - `Int64`, and every type stored as a 64-bit integer (ADR-0026: `Decimal`, `Date`,
+   - `Int64`, and every type stored as a 64-bit integer ([ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md): `Decimal`, `Date`,
      `Timestamp`): 8 bytes big-endian of `(v as u64) ^ (1 << 63)`.
    - `Bool`: one byte, `0x00` or `0x01`.
    - `Text`: the UTF-8 bytes with every `0x00` written as `0x00 0xFF`, then the terminator
@@ -71,7 +64,7 @@ public API in about 140 places (architecture review P7).
 3. **Composite primary keys.** `TableDef::primary_key` becomes `Vec<ColumnId>`: 1 to 16
    distinct, live, NOT NULL columns, each of a key type (`Int64`, `Bool`, `Text`, `Decimal`,
    `Date`, `Timestamp`). No key column can be dropped or changed. Uniqueness, the key-conflict
-   rule of first-committer-wins (ADR-0005, ADR-0017) and the "primary key must not change" rule of
+   rule of first-committer-wins ([ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0017](0017-conflict-table-and-two-horizons.md)) and the "primary key must not change" rule of
    updates apply to the whole key.
 4. **Key ranges are ranges of encoded keys.** `KeyRange { lower: Bound<Key>, upper: Bound<Key> }`
    is built from value tuples of length 1 to the key's arity: a bound on a prefix means the
@@ -109,7 +102,7 @@ public API in about 140 places (architecture review P7).
 
 ## Consequences
 
-- `TableReader::get_by_key`, `key_owner` and `key_range` (ADR-0024) take `&Key` and
+- `TableReader::get_by_key`, `key_owner` and `key_range` ([ADR-0024](0024-narrow-table-storage-traits.md)) take `&Key` and
   `&KeyRange` of encoded keys; `ConflictTarget::Key` holds a `Key` (decoded for display with the
   table's definition).
 - Key hashing and comparison are byte operations. A text key costs two bytes more than today
@@ -129,17 +122,17 @@ Every ADR was checked against the code on `main` and against later ADRs (P2 deci
 The body above is unchanged. What it says that is no longer true:
 
 - `Key` is not always an `Arc<[u8]>`: it is inline up to `Key::INLINE` = 22 bytes and shared above that.
-- Nullable and `Float64` key components are implemented for ordered-index keys only (ADR-0029 decision 2).
+- Nullable and `Float64` key components are implemented for ordered-index keys only ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 2).
 
 ### 2026-11-26
 
 Decision 6's "refused at open with `Unsupported`" no longer holds: a manifest, WAL segment or
 record payload of another format is refused with `Error::UnsupportedFormat { file, kind, found,
-expected }` (ADR-0036).
+expected }` ([ADR-0036](0036-manifest-edit-log.md)).
 
 ### 2026-12-07
 
-Ordered-index keys (`ADR-0029`) now support per-column `DESC` sort direction in
+Ordered-index keys ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)) now support per-column `DESC` sort direction in
 `crates/rizzdb-core/src/key.rs`: a `DESC` component bitwise-inverts every encoded byte (`!b`)
 while preserving prefix-free framing, and nullable `DESC` `NULL`s encode as `0xFF` (sorting last
 in forward `DESC` scans and first in reverse `ASC` scans, matching `Order::Desc`). Primary keys
@@ -147,7 +140,7 @@ remain ascending.
 
 ### 2026-12-11
 
-Decision 3 is amended by `ADR-0059`: `TableDef::primary_key` now permits `0` to `16` columns
+Decision 3 is amended by [ADR-0059](0059-tables-without-a-primary-key-via-optional-tree.md): `TableDef::primary_key` now permits `0` to `16` columns
 (empty for tables without a primary key), persisted via additive `CATALOG_KIND_VERSION_5`.
 `Key::of_row` and `TableDef::key_of` return `Option<Key>` (`None` when keyless), and `Key::encode`
 rejects keyless tables with `Error::InvalidQuery`.

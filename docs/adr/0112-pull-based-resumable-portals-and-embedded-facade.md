@@ -1,11 +1,7 @@
----
-id: ADR-0112
-title: "Pull-based resumable portals and embedded facade parity"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0112 — Pull-based resumable portals and embedded facade parity
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 

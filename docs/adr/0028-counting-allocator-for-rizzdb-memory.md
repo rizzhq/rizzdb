@@ -1,16 +1,9 @@
----
-id: ADR-0028
-title: "A counting allocator for `rizzdb-memory`"
-status: accepted
-created: 2026-11-16
----
-
 # ADR-0028 — A counting allocator for `rizzdb-memory`
 
-- **Status:** Accepted (2026-11-16)
+- **Status:** accepted
+- **Created:** 2026-11-16
 - **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code.
-- **Date:** 2026-11-16
-- **Related:** ADR-0011 (disallowed APIs; no `unsafe` without an ADR)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md) (disallowed APIs; no `unsafe` without an ADR)
 
 ## Context
 
@@ -95,7 +88,7 @@ comparable.
 allocation that would take them past it fails (returns null, so the process aborts with Rust's
 allocation-failure message), and that failure removes the cap, so the abort's message and
 backtrace can still allocate. A failed `realloc` leaves its block allocated, as its contract
-requires. The resource oracle (ADR-0085) is its second user, as its test binary's global
+requires. The resource oracle ([ADR-0085](0085-resource-oracle-generated-statements-under-a.md)) is its second user, as its test binary's global
 allocator; `rizzdb-memory` never sets a cap, so its figures are unchanged. Still the only
 `unsafe` code of the repository.
 
@@ -104,7 +97,7 @@ allocator; `rizzdb-memory` never sets a cap, so its figures are unchanged. Still
 Moved `CountingAlloc` (now generic `CountingAlloc<A = std::alloc::System>`) into
 `crates/rizzdb-core/src/memory/alloc.rs` alongside the Rust `1.100.1` `std::alloc::Allocator`
 implementations (`AccountingAlloc` and private `BoundedAlloc`, wrapped safely by `TrackedVec`,
-`TrackedBuf`, `AccountingVec`, and `AccountingBuf`; `ADR-0113`). `crates/rizzdb-bench/src/peak.rs`
+`TrackedBuf`, `AccountingVec`, and `AccountingBuf`; [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)). `crates/rizzdb-bench/src/peak.rs`
 is now a safe re-export with zero `unsafe` code, so `crates/rizzdb-core/src/memory/alloc.rs` is the
 **sole** `#![allow(unsafe_code)]` file in the repository (enforced by
 `cargo xtask check-disallowed`). Every `unsafe` block and `unsafe impl` delegates unchanged to
@@ -123,7 +116,7 @@ realloc accounting implementation in `crates/rizzdb-core/src/memory/alloc.rs`.
 
 Expanded the audited `#![allow(unsafe_code)]` allowlist in `tools/xtask/src/lint/runner.rs` to
 include a second isolated module: `crates/rizzdb-log/src/vfs/io_uring.rs` (Linux-only, pure-Rust
-`io-uring = "0.7"`, `ADR-0123`). `unsafe` in that file is strictly confined to `io_uring` SQE
+`io-uring = "0.7"`, [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)). `unsafe` in that file is strictly confined to `io_uring` SQE
 submission (`sq.push`) over caller-borrowed buffers pinned for the full closure scope, guarded by
 an RAII 2-CQE cancel-and-drain barrier (including on early exit and unwind), generation-tagged +
 poisoned `user_data`, and an `FdDrainBarrier` on `StdFile`. Every `unsafe` block carries a

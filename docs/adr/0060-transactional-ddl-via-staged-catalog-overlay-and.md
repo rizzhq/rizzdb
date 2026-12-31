@@ -1,16 +1,12 @@
----
-id: ADR-0060
-title: "Transactional DDL via staged catalog overlay and atomic WAL framing"
-status: accepted
-created: 2026-12-12
----
-
 # ADR-0060 — Transactional DDL via staged catalog overlay and atomic WAL framing
+
+- **Status:** accepted
+- **Created:** 2026-12-12
 
 ## Context
 
 Previously, `pgwire` executed catalog DDL inside an explicit transaction block with no prior writes
-by dropping the read snapshot and running auto-commit DDL (`ADR-0058`). As a result,
+by dropping the read snapshot and running auto-commit DDL ([ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md)). As a result,
 `BEGIN; DROP TABLE t; ROLLBACK;` permanently destroyed `t` while returning `ROLLBACK` with success,
 and DDL after DML or active savepoints was rejected with `25001`. ORM migration tools (`sqlx`,
 Alembic, Drizzle) routinely wrap multi-statement schema changes and seed writes inside
@@ -38,7 +34,7 @@ DDL atomically just like DML.
    `TableId` and `IndexId` allocated during staging matches the committed ID identically.
 4. **Single-frame atomic WAL durability:**
    - Pure-DDL transactions commit in one `Record::Catalog` WAL frame (`CatalogChange::Batch` v7,
-     `ADR-0012` amendment).
+     [ADR-0012](0012-catalog-ddl-and-manifest.md) amendment).
    - Mixed DDL+DML transactions commit in one `KIND_CATALOG_AND_COMMIT` (`kind = 3, version = 1`)
      WAL frame protected by a single CRC32C and fsync, carrying both the `CatalogRecord` (`ts = T`)
      and `CommitRecord` (`ts = T + 1`, `catalog_version = cat.catalog_version`). Both records are

@@ -1,11 +1,7 @@
----
-id: ADR-0078
-title: "Physical execution is push pipelines of sources, transforms and sinks"
-status: accepted
-created: 2026-12-15
----
-
 # ADR-0078 — Physical execution is push pipelines of sources, transforms and sinks
+
+- **Status:** accepted
+- **Created:** 2026-12-15
 
 ## Context
 
@@ -48,7 +44,7 @@ same kernels measured bench-host medians across 13 queries over 1 000 000 rows:
     per-value reference-counted strings;
   - a sink whose state grows with the number of groups or rows partitions it by hash, so the
     combine step is per partition.
-- Storage row cursors (ADR-0067) stay pull-based; a source adapts them.
+- Storage row cursors ([ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md)) stay pull-based; a source adapts them.
 
 ## Alternatives considered
 
@@ -57,7 +53,7 @@ same kernels measured bench-host medians across 13 queries over 1 000 000 rows:
   each stateful operator, and control flow is hidden in call stacks, which makes suspension
   at a batch boundary and per-pipeline scheduling harder.
 - **Async streams:** suspension for free, but an executor dependency in the query path
-  (ADR-0050) and no gain for CPU-bound work.
+  ([ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)) and no gain for CPU-bound work.
 - **Keep both models:** preserves the split pull/push execution surface this unification removes.
 
 ## Consequences

@@ -1,11 +1,7 @@
----
-id: ADR-0122
-title: "SizeClassSlabCache and unified BlockCache/RowCache sharded LRU"
-status: accepted
-created: 2026-12-28
----
-
 # ADR-0122 — SizeClassSlabCache and unified BlockCache/RowCache sharded LRU
+
+- **Status:** accepted
+- **Created:** 2026-12-28
 
 ## Context
 
@@ -13,7 +9,7 @@ created: 2026-12-28
 (`crates/rizzdb-store/src/lsm/row_cache.rs`) maintained two duplicated 16-shard intrusive LRU
 implementations (a 272-shingle DRY clone pair), `RowCache` dropped evicted/removed `Row` payloads
 while holding shard mutexes, and raw block/chunk/metadata/segment/row byte caching lacked a
-physical-slab cache backed by `MemoryArbitrator` (`ADR-0121`) capable of avoiding per-entry heap
+physical-slab cache backed by `MemoryArbitrator` ([ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)) capable of avoiding per-entry heap
 allocations and compaction copies under heavy concurrent pin/eviction churn.
 
 ## Decision

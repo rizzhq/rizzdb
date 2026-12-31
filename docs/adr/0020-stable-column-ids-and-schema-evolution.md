@@ -1,20 +1,13 @@
----
-id: ADR-0020
-title: "Stable column identifiers and schema evolution"
-status: accepted
-created: 2026-11-02
-amended-by: [ADR-0025, ADR-0027, ADR-0030, ADR-0035]
-note: "(identity part, DDL part )"
----
-
 # ADR-0020 — Stable column identifiers and schema evolution
 
-- **Status:** Accepted
-- **Audit (2026-11-26):** Amended by ADR-0025, ADR-0027, ADR-0030, ADR-0035. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-02
+- **Amended by:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md)
+- **Note:** (identity part, DDL part )
+- **Audit (2026-11-26):** Amended by [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   2026-11-14)
-- **Date:** 2026-11-02
-- **Related:** amends ADR-0002, ADR-0012; ADR-0004
+- **Related:** amends [ADR-0002](0002-logical-only-wal.md), [ADR-0012](0012-catalog-ddl-and-manifest.md); [ADR-0004](0004-timestamps-and-identifiers.md)
 
 ## Context
 
@@ -41,7 +34,7 @@ introduces.
 - **DDL and running transactions:** a read-write transaction whose snapshot's catalog version
   predates an `ADD COLUMN` or `DROP COLUMN` on a table it writes fails at commit with
   `Error::SchemaChanged` and is retried by the application; a rename does not affect writes.
-  This amends ADR-0012's "DDL never invalidates a write set".
+  This amends [ADR-0012](0012-catalog-ddl-and-manifest.md)'s "DDL never invalidates a write set".
 - Type changes are out of P1.
 - The change of identity lands before any P1 format is persisted.
 
@@ -75,6 +68,6 @@ an `ADD` or `DROP` of a table it put rows into fails with `SchemaChanged` (delet
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- Only indexes block a column drop (`ColumnInUse`); `drop_index` exists and projections are gone (ADR-0030 decision 7, ADR-0035).
-- No column of a composite primary key can be dropped (ADR-0025 decision 3).
-- WAL records are not always positional after-images: `MutationOp::Patch` logs only the changed slots (ADR-0027).
+- Only indexes block a column drop (`ColumnInUse`); `drop_index` exists and projections are gone ([ADR-0030](0030-online-index-build-and-representation-drops.md) decision 7, [ADR-0035](0035-resident-projections-retired.md)).
+- No column of a composite primary key can be dropped ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md) decision 3).
+- WAL records are not always positional after-images: `MutationOp::Patch` logs only the changed slots ([ADR-0027](0027-partial-column-update-records.md)).

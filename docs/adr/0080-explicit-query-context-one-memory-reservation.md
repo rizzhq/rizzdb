@@ -1,33 +1,29 @@
----
-id: ADR-0080
-title: "Explicit query context, one memory-reservation interface and byte-capped batches"
-status: accepted
-created: 2026-12-15
----
-
 # ADR-0080 — Explicit query context, one memory-reservation interface and byte-capped batches
+
+- **Status:** accepted
+- **Created:** 2026-12-15
 
 ## Context
 
-ADR-0064 introduced `ExecCtx` inside `rizzdb-query` and kept thread-locals as the bridge between
+[ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md) introduced `ExecCtx` inside `rizzdb-query` and kept thread-locals as the bridge between
 crates. That bridge is still how most code finds its budget and cancel state: `CURRENT` and
 `CONTROL`, a cancel hook, process-wide memory hooks, the statement time, a catalog snapshot.
 About 143 `check_cancel` calls, 56 `charge_checked` calls, 60 `BudgetGuard::new` sites and 98
 `reserve` calls are placed by hand, and many charge memory after it is allocated. Batches are
 capped in three unrelated ways (256 rows first, 256 KiB, 8192 stream rows). Tree depth is
-bounded by frontend limits (ADR-0066); a tree a rewrite builds later has no check. A
-thread-local context also cannot follow a pipeline onto worker threads (ADR-0078).
+bounded by frontend limits ([ADR-0066](0066-frontend-query-limits-table-and-iterative.md)); a tree a rewrite builds later has no check. A
+thread-local context also cannot follow a pipeline onto worker threads ([ADR-0078](0078-physical-execution-is-push-pipelines-of-sources.md)).
 
 ## Decision
 
 **`QueryCtx`.** One value per statement execution, created by the entry point of `rizzdb-exec`
-(ADR-0079) and passed by reference to every optimizer stage, source, transform, sink and
+([ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)) and passed by reference to every optimizer stage, source, transform, sink and
 storage call. It is `Sync`. It holds:
 
 - the memory account of the statement (child of the connection and engine pools);
-- the cancel state: atomic flag, deadline read from the `Clock` seam (ADR-0011), disconnect
+- the cancel state: atomic flag, deadline read from the `Clock` seam ([ADR-0011](0011-deterministic-io-and-simulation.md)), disconnect
   hook, latched reason;
-- the limits table (ADR-0066) and per-statement settings;
+- the limits table ([ADR-0066](0066-frontend-query-limits-table-and-iterative.md)) and per-statement settings;
 - the statement time and the catalog snapshot;
 - trace and counters.
 
@@ -54,7 +50,7 @@ first batch of a statement at 256 rows so point reads stay cheap.
 
 **Cancellation.** The pipeline driver checks the context at every batch handover. An operator
 checks only inside a loop that can run longer than one batch without a handover (hash build,
-merge, sort); the plan checker's cooperative pass of ADR-0064 is replaced by this rule.
+merge, sort); the plan checker's cooperative pass of [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md) is replaced by this rule.
 
 **Depth.** Plan and expression trees keep their children private and are walked only through one
 visitor (`visit`, `rewrite`) that counts depth against `Limit::TreeDepth` and returns the
@@ -65,7 +61,7 @@ that overflows the stack, whatever the frontend admitted.
 
 - **Keep thread-locals and add scoped inheritance for worker threads:** every spawn site must
   copy the state by hand, and tests under the deterministic executor cannot see who reads it.
-- **A tracking global allocator:** rejected in ADR-0064 for the same reasons.
+- **A tracking global allocator:** rejected in [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md) for the same reasons.
 - **Charge batches when they reach a sink:** a transform chain can hold several batches that
   nobody has charged; charging at creation bounds them by construction.
 - **A runtime stack probe instead of a depth counter:** platform-dependent and not
@@ -122,7 +118,7 @@ Blocking operators (sort, hash aggregate, `DISTINCT`/`UNION`, and hash join) now
 `MemoryBudgetExceeded` on the statement) instead of failing when their state exceeds the query
 memory budget:
 
-- **VFS-backed spill files (`ADR-0011`).** `Txn::create_spill_file` / `Storage::create_spill_file`
+- **VFS-backed spill files ([ADR-0011](0011-deterministic-io-and-simulation.md)).** `Txn::create_spill_file` / `Storage::create_spill_file`
   allocate private `query-spill-<16hex>-<8hex>.tmp` files on the engine's `Vfs`. Rows are encoded
   with `rizzdb_log::codec::{put_row, get_row}` into CRC-32C-checked framed chunks and streamed
   back one chunk at a time. `Drop for SpillFile` deletes the file on completion, early `LIMIT`,

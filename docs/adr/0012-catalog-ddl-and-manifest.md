@@ -1,22 +1,15 @@
----
-id: ADR-0012
-title: "Catalog durability, DDL and the manifest"
-status: accepted
-created: 2026-10-31
-superseded-in-part-by: [ADR-0036]
-amended-by: [ADR-0018, ADR-0020, ADR-0022, ADR-0029, ADR-0030, ADR-0035, ADR-0038]
-note: "amended"
----
-
 # ADR-0012 — Catalog durability, DDL and the manifest
 
-- **Status:** Accepted (2026-10-31)
-- **Audit (2026-11-26):** Superseded in part by ADR-0036; amended by ADR-0018, ADR-0020, ADR-0022, ADR-0029, ADR-0030, ADR-0035, ADR-0038. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-10-31
+- **Superseded in part by:** [ADR-0036](0036-manifest-edit-log.md)
+- **Amended by:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0022](0022-persisted-representations.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0038](0038-vfs-directory-lock-and-export.md)
+- **Note:** amended
+- **Audit (2026-11-26):** Superseded in part by [ADR-0036](0036-manifest-edit-log.md); amended by [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0022](0022-persisted-representations.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0038](0038-vfs-directory-lock-and-export.md). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: manifests of another format are refused with
   `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
-- **Date:** 2026-10-31
-- **Related:** ADR-0002, ADR-0003, ADR-0004, ADR-0007, ADR-0008, ADR-0011, README invariants 3 and 7
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0011](0011-deterministic-io-and-simulation.md), README invariants 3 and 7
 
 ## Context
 
@@ -34,13 +27,13 @@ missing from the original set and came up in the first design review.
   There is no `alter_table` or `drop_table` in P0, so a DDL statement never invalidates an open
   transaction's write set.
 - DDL is written to the WAL as a
-  `CatalogRecord` (ADR-0002) through the commit section (ADR-0003). It consumes a `commit_ts`
+  `CatalogRecord` ([ADR-0002](0002-logical-only-wal.md)) through the commit section ([ADR-0003](0003-single-commit-sequencer.md)). It consumes a `commit_ts`
   and increments `catalog_version`.
 - DDL is auto-commit in P0: it cannot be mixed with row mutations in one transaction.
 - A DDL statement is durable and visible under the same rules as a row commit.
 - A transaction binds tables against its snapshot's catalog. A table created after its
   snapshot is not visible to it.
-- A `CommitRecord` carries the catalog version current at its `commit_ts` (ADR-0002). Recovery
+- A `CommitRecord` carries the catalog version current at its `commit_ts` ([ADR-0002](0002-logical-only-wal.md)). Recovery
   fails with `WalCorrupted` if that version is not the one produced by the checkpoint and the
   `CatalogRecord`s replayed before it.
 - The catalog holds **definitions** only: tables, columns, primary keys, projections, indexes.
@@ -49,7 +42,7 @@ missing from the original set and came up in the first design review.
 ### Manifest
 
 - The manifest names exactly one checkpoint: its file name, `checkpoint_ts`, length and
-  CRC32C. It does not list WAL segments (ADR-0002).
+  CRC32C. It does not list WAL segments ([ADR-0002](0002-logical-only-wal.md)).
 - **Bootstrap:** creating a database durably writes `MANIFEST-1` with an empty checkpoint at
   `checkpoint_ts = 0` before any write is accepted. A directory with no valid manifest but a
   WAL segment holding a valid frame is an error (`ManifestMissing`). Without such a frame,
@@ -71,7 +64,7 @@ missing from the original set and came up in the first design review.
   - WAL segments whose successor segment starts at or below `checkpoint_ts + 1` (so all their
     records are `<= checkpoint_ts`; the last segment is never deleted by this rule).
 - Before cleanup, recovery re-persists replayed records with a new checkpoint and a fresh WAL
-  segment (ADR-0002).
+  segment ([ADR-0002](0002-logical-only-wal.md)).
 - If the newest manifest is invalid (for example torn by a crash during step 2), recovery uses
   the highest valid one. This is safe, because step 3 deletes nothing before the new manifest
   is durable. Files **newer** than the chosen manifest (the invalid manifest and the checkpoint
@@ -90,7 +83,7 @@ missing from the original set and came up in the first design review.
 - **DDL only in the manifest:** needs a second durable write per DDL, and the ordering
   against WAL records becomes a cross-file problem.
 - **Multiple manifest writers with compare-and-swap:** more concurrency than P0 needs.
-- **Persisting representation state:** see ADR-0007 and ADR-0008. Deferred to P1.
+- **Persisting representation state:** see [ADR-0007](0007-column-segments-with-delta-merge.md) and [ADR-0008](0008-bitmap-index-candidate-superset.md). Deferred to P1.
 
 ## Consequences
 
@@ -106,30 +99,30 @@ missing from the original set and came up in the first design review.
 
 ## Amendment note (2026-11-14)
 
-Manifest format 1 (one P0 checkpoint) is no longer read: the format 1 upgrade (ADR-0018) was
+Manifest format 1 (one P0 checkpoint) is no longer read: the format 1 upgrade ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) was
 removed. A CRC-valid format 1 manifest is unsupported
 like a newer binary's (recovery never falls back past it): `open` fails with `Unsupported`
 naming it and `create` refuses the directory; no file is removed. The manifest rules of this ADR
-hold for manifest v2 as ADR-0018 amends them.
+hold for manifest v2 as [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) amends them.
 
 ## Amendments (ADR audit, 2026-11-26)
 
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The manifest is not one full `MANIFEST-<n>` per install naming one checkpoint: manifest v8 is a snapshot frame plus appended edit frames, rolled by volume, over per-component state (ADR-0018, ADR-0036 decisions 1–3).
-- Recovery falls back to an older manifest only for an invalid snapshot frame; an invalid edit is `CheckpointCorrupted`; v1–v7 are refused (ADR-0036 decisions 4 and 7).
-- DDL is `create_table`, `add_column`, `rename_column`, `drop_column`, `create_bitmap_index`, `create_ordered_index`, `drop_index`; there are no projections; DDL can invalidate a write set (`SchemaChanged`) (ADR-0020, ADR-0030, ADR-0035).
-- The catalog holds one piece of lifecycle state: `IndexReady` for an ordered index (ADR-0030 decisions 1 and 6).
-- Representations are not all memory-only: bitmap indexes are persisted and loaded (ADR-0022) and ordered indexes are table trees (ADR-0029).
-- Bootstrap and cleanup skip the `LOCK` file (ADR-0038); runtime cleanup does not list the directory (ADR-0036 decision 6).
+- The manifest is not one full `MANIFEST-<n>` per install naming one checkpoint: manifest v8 is a snapshot frame plus appended edit frames, rolled by volume, over per-component state ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0036](0036-manifest-edit-log.md) decisions 1–3).
+- Recovery falls back to an older manifest only for an invalid snapshot frame; an invalid edit is `CheckpointCorrupted`; v1–v7 are refused ([ADR-0036](0036-manifest-edit-log.md) decisions 4 and 7).
+- DDL is `create_table`, `add_column`, `rename_column`, `drop_column`, `create_bitmap_index`, `create_ordered_index`, `drop_index`; there are no projections; DDL can invalidate a write set (`SchemaChanged`) ([ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md)).
+- The catalog holds one piece of lifecycle state: `IndexReady` for an ordered index ([ADR-0030](0030-online-index-build-and-representation-drops.md) decisions 1 and 6).
+- Representations are not all memory-only: bitmap indexes are persisted and loaded ([ADR-0022](0022-persisted-representations.md)) and ordered indexes are table trees ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)).
+- Bootstrap and cleanup skip the `LOCK` file ([ADR-0038](0038-vfs-directory-lock-and-export.md)); runtime cleanup does not list the directory ([ADR-0036](0036-manifest-edit-log.md) decision 6).
 - Still holds: DDL as an auto-commit catalog record through the commit section; a single manifest writer.
 
 ### 2026-11-26
 
 The earlier amendment's "`open` fails with `Unsupported`" no longer holds: a manifest
 of another format is refused with `Error::UnsupportedFormat { file, kind, found, expected }`
-(format byte 0 only when CRC-valid), and `create` says `DatabaseExists` for an older one (ADR-0036, ADR-0018).
+(format byte 0 only when CRC-valid), and `create` says `DatabaseExists` for an older one ([ADR-0036](0036-manifest-edit-log.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)).
 
 ### 2026-12-12
 

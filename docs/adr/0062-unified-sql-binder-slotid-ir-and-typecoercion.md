@@ -1,11 +1,7 @@
----
-id: ADR-0062
-title: "Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer"
-status: accepted
-created: 2026-12-14
----
-
 # ADR-0062 — Unified SQL Binder, SlotId IR, and TypeCoercion Analyzer
+
+- **Status:** accepted
+- **Created:** 2026-12-14
 
 ## Context
 
@@ -18,7 +14,7 @@ sync and forced correlated subqueries to rely on fragile synthetic column rename
 ## Decision
 
 Introduce a single typed frontend IR and coercion pass in `rizzdb-sql` (`ir.rs` and `coercion.rs`,
-sitting below storage and transaction crates per `ADR-0041`):
+sitting below storage and transaction crates per [ADR-0041](0041-foundation-crate-and-index-crate.md)):
 
 1. **Integer slot binding (`SqlBinder` -> `BoundSelect` / `TypedExpr`):** Every resolved column
    reference becomes a `ColumnBinding { scope: ScopeId, slot: SlotId, depth: u16, data_type }`
@@ -36,7 +32,7 @@ sitting below storage and transaction crates per `ADR-0041`):
      `CastTarget::UnboundedNumeric` when wide decimals exceed `DECIMAL(38, 19)`).
    - Coerces only **lossless** comparison literals (`Value::try_coerce_cmp_literal`) and never
      inserts lossy `Int64 -> Float64` casts inside `Cmp` (preserving exact `sql_cmp_mixed`
-     comparisons above `2^53` per `ADR-0026`).
+     comparisons above `2^53` per [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)).
    - Unifies `UNION [ALL]` output schemas column-by-column and inserts explicit arm casts.
    - Recomputes `BoundSelect::output_schema` so `DESCRIBE`, empty-result metadata, logical
      planning, vectorized evaluation, and row evaluation observe identical output types.

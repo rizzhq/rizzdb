@@ -1,14 +1,8 @@
----
-id: ADR-NNNN
-title: "Title of the decision"
-status: proposed           # proposed | accepted | superseded | deprecated
-created: YYYY-MM-DD
-# superseded-by: [ADR-NNNN]; superseded-in-part-by: [...]; amended-by: [...]; note: "..."
----
-
 # ADR-NNNN — Title of the decision
 
-- **Related:** ADR-NNNN
+- **Status:** proposed
+- **Created:** YYYY-MM-DD
+- **Related:** `[ADR-NNNN](NNNN-slug.md)`
 
 ## Context
 
@@ -30,5 +24,5 @@ What becomes easier, what becomes harder, what must be revisited and when.
 ## Amendments
 
 Added after acceptance, never before: one dated entry per change (`### YYYY-MM-DD`),
-saying what no longer holds and what replaced it; the front matter gets `amended-by` or
-`superseded-in-part-by` when another ADR makes the change. Cite symbols, not line numbers.
+saying what no longer holds and what replaced it; the metadata header gets `- **Amended by:**` or
+`- **Superseded in part by:**` when another ADR makes the change. Cite symbols, not line numbers.

@@ -1,11 +1,7 @@
----
-id: ADR-0105
-title: "Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0105 — Security invariants: trust boundaries, pre-auth isolation, and cache/quoting safety
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 
@@ -22,7 +18,7 @@ vulnerabilities (96 CVEs in 2026 alone) across four recurring structural fault l
    missing authorization in logical decoding, `CVE-2026-14661` arbitrary file append via
    `sslkeylogfile`, and unsandboxed native C extensions).
 
-RizzDB's workspace-wide `#![deny(unsafe_code)]` (`ADR-0028`) and release `overflow-checks = true`
+RizzDB's workspace-wide `#![deny(unsafe_code)]` ([ADR-0028](0028-counting-allocator-for-rizzdb-memory.md)) and release `overflow-checks = true`
 eliminate the C memory-corruption-to-RCE escalation path, but the underlying logical, cache-drift,
 DoS, quoting, and trust-boundary defect classes still apply as silent wrong results, panics, or
 availability/isolation failures.
@@ -35,7 +31,7 @@ replication, RBAC, and extension milestones:
 1. **Version-gated caches, never caller-driven invalidation:** Every cached SQL plan, write
    template, prepared-statement memo, and view expansion validates `(engine_id, CatalogVersion)`
    (plus `ColumnId` / schema metadata where applicable) at a single execution entry gate
-   (`ADR-0103`), rather than relying on every DDL path to manually invalidate caches. Stateful SQL
+   ([ADR-0103](0103-engine-scoped-sql-plan-and-write-template-caches.md)), rather than relying on every DDL path to manually invalidate caches. Stateful SQL
    fuzzing (`sql_structured`) must cover `prepare/cache → ALTER/DROP/REPLACE VIEW/ROLLBACK TO
    SAVEPOINT → execute` sequences against an uncached oracle.
 2. **Pre-auth isolation:** Pre-authentication wire paths (`Startup`, `SSLRequest`, `CancelRequest`,
@@ -67,7 +63,7 @@ replication, RBAC, and extension milestones:
 ## Consequences
 
 - Subsystem robustness reviews explicitly gate on these invariants, and the server runtime
-  incorporates pre-auth lock/timeout isolation and adversarial pre-auth testing (`ADR-0110`).
+  incorporates pre-auth lock/timeout isolation and adversarial pre-auth testing ([ADR-0110](0110-event-driven-server-runtime-pre-auth.md)).
 - New cache, quoting, wire-protocol, or privilege surfaces require a single entry gate and
   corresponding hostile-input/fuzz coverage before reaching `Readiness >= 7.0`.
 
@@ -85,7 +81,7 @@ deterministic `default_random_u64()` counter.
 ### 2026-12-30
 
 Established a three-tier hybrid hashing invariant against algorithmic-complexity HashDoS while
-preserving `ADR-0011` simulation determinism and zero new dependencies:
+preserving [ADR-0011](0011-deterministic-io-and-simulation.md) simulation determinism and zero new dependencies:
 
 1. **Shared cross-session `PlanCache`:** Uses pure-Rust `#![no_std]` keyed SipHash-1-3 (`SipMap`)
    seeded from the engine's 128-bit `Vfs::random_u64()` seed and skips caching SQL texts longer
@@ -110,7 +106,7 @@ unbounded execution:
    (`check_maintenance_allowed`, SQLSTATE `42501`) and `--backup-root` (SQLSTATE `0A000`).
 2. **Symlink-free Unix destination confinement:** Replaced `resolve_backup_dest` and post-creation
    `canonicalize` in `control.rs` (removing it from `DISALLOWED_ALLOW_FILES`) with
-   `StdVfs::open_confined_backup_dir` inside `rizzdb-log`'s single `Vfs` seam (`ADR-0011`, zero
+   `StdVfs::open_confined_backup_dir` inside `rizzdb-log`'s single `Vfs` seam ([ADR-0011](0011-deterministic-io-and-simulation.md), zero
    `unsafe`). Paths are traversed component-wise via `openat(..., O_DIRECTORY | O_NOFOLLOW |
    O_CLOEXEC)` and `mkdirat` rooted at `backup_root`'s open directory descriptor; subsequent `Vfs`
    calls operate on that descriptor directly, `HELD_LOCKS` is keyed by `(dev, ino)`, and non-empty

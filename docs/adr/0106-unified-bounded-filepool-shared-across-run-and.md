@@ -1,18 +1,14 @@
----
-id: ADR-0106
-title: "Unified bounded FilePool shared across .run and .seg files"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0106 — Unified bounded FilePool shared across .run and .seg files
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 
-`RunFiles` (`ADR-0043`) previously bounded open `.run` file descriptors using a single `Mutex`
+`RunFiles` ([ADR-0043](0043-bounded-open-run-files.md)) previously bounded open `.run` file descriptors using a single `Mutex`
 over a `HashMap` with an $O(N)$ linear scan on every eviction, and did not deduplicate concurrent
 reopens of an evicted file. Meanwhile, derived-index segment readers (`BitmapSegmentReader`,
-`JsonBitmapSegmentReader`, and `FtsSegmentReader`, `ADR-0083`) each held an owned
+`JsonBitmapSegmentReader`, and `FtsSegmentReader`, [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)) each held an owned
 `Option<Box<dyn VfsReadFile>>` directly, leaving `.seg` OS file descriptors completely unbounded
 across tables and indexes.
 
@@ -44,7 +40,7 @@ while keeping compact reader metadata resident and performing singleflight reope
      `SegmentFile` abstraction (`Pooled { pool, id, len }` when `cache.file_pool()` is `Some`,
      falling back to `Owned` for standalone unit tests), keeping `SegmentMeta` resident in memory
      and calling `pool.forget(id, FileKind::IndexSegment)` in `Drop` before queuing deferred
-     retirement (`ADR-0036`).
+     retirement ([ADR-0036](0036-manifest-edit-log.md)).
 
 ## Consequences
 

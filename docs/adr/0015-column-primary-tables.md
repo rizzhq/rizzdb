@@ -1,19 +1,13 @@
----
-id: ADR-0015
-title: "Column-primary tables"
-status: accepted
-created: 2026-11-02
-amended-by: [ADR-0024, ADR-0034]
----
-
 # ADR-0015 — Column-primary tables
 
-- **Status:** Accepted (2026-11-13)
-- **Audit (2026-11-26):** Amended by ADR-0024, ADR-0034. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-02
+- **Amended by:** [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)
+- **Note:** 2026-11-02 (proposed), 2026-11-13 (rewritten)
+- **Audit (2026-11-26):** Amended by [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   "History")
-- **Date:** 2026-11-02 (proposed), 2026-11-13 (rewritten)
-- **Related:** ADR-0007, ADR-0013, ADR-0014, ADR-0016, ADR-0017, ADR-0018, ADR-0020
+- **Related:** [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
 
 ## Context
 
@@ -21,16 +15,16 @@ P0 review decision 6 makes column-primary tables a P1 goal: a table whose author
 are stored column-wise, with inserts, updates and deletes, larger than memory, crash-safe. ADR
 0007 defines segments and a delta for a *derived* projection that may lag, be dropped and
 rebuilt, and falls back to the row store below its coverage; an authority can do none of that.
-By the time an earlier revision was designed, the LSM row store (ADR-0014) and persisted
-representations (ADR-0022) existed and were crash-tested; RFC 0001 section 8.3 already
+By the time an earlier revision was designed, the LSM row store ([ADR-0014](0014-lsm-row-store.md)) and persisted
+representations ([ADR-0022](0022-persisted-representations.md)) existed and were crash-tested; RFC 0001 section 8.3 already
 noted that the column-primary design "is an LSM in shape".
 
 ## Decision
 
-- A column-primary table (`TableStorage::Column`) is an **LSM table** (ADR-0014) whose
+- A column-primary table (`TableStorage::Column`) is an **LSM table** ([ADR-0014](0014-lsm-row-store.md)) whose
   **row-tree runs store their data blocks column-wise** (PAX: the entries of a block grouped by
   column, ≤ 1 024 entries or ≤ 16 KiB per block, FOR packing, per-block dictionaries, validity
-  bitmaps, per-block zone maps). The key tree, the memtable (the ADR-0016 delta), freezes,
+  bitmaps, per-block zone maps). The key tree, the memtable (the [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) delta), freezes,
   flushes, leveled compaction, checkpoints, the manifest entry and recovery are the LSM's.
 - MVCC: versions and tombstones carry their `commit_ts` and are resolved by newest-wins merge
   by `(RowId, ts)`; a later version or tombstone is the "timestamped delete" of the earlier one.
@@ -38,7 +32,7 @@ noted that the column-primary design "is an LSM in shape".
   (13b retire queue); the authority's lower bound never rises above the version horizon.
 - Compaction is forced by memtable size and WAL volume (13b freezes and rule A), so memory and
   WAL retention stay bounded.
-- Columnar reads go through `Authority::column_scan` (ADR-0013 extension): only the requested
+- Columnar reads go through `Authority::column_scan` ([ADR-0013](0013-authority-interface-and-table-storage.md) extension): only the requested
   columns are decoded; a block whose zone map excludes the filter skips its value decoding but
   still takes part in the merge (its versions hide older ones).
 - Inserts, updates and deletes from the first phase.
@@ -66,7 +60,7 @@ noted that the column-primary design "is an LSM in shape".
   shared code (the codec and the columnar scan carry the column-specific evidence).
 - Every columnar scan merges the sequence, ts and kind sections of every source (memtables,
   level-0 runs, one cursor per level); zone maps save decode CPU, never I/O.
-- Point reads probe runs as in ADR-0014 and decode one row of a column block (lazily).
+- Point reads probe runs as in [ADR-0014](0014-lsm-row-store.md) and decode one row of a column block (lazily).
 - The segment reader that the an earlier revision narrowing expected for paging projections and indexes is
   not built; representation paging moves to P2.
 - Old runs retain disk space while a reader's root holds them.
@@ -80,7 +74,7 @@ Proposed 2026-11-02 with the segment design above and revised before acceptance 
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- The PAX blocks of at most 1 024 entries or 16 KiB are replaced by run format 2: row groups with per-chunk CRCs, typed encodings and a group directory; an earlier revision blocks are refused (ADR-0034 decisions 1–4).
-- A columnar scan no longer merges every source: it merges only overlapping ranges, and zone maps skip I/O for isolated groups (ADR-0034).
-- Reads go through `TableReader::scan` with a projection (ADR-0024).
+- The PAX blocks of at most 1 024 entries or 16 KiB are replaced by run format 2: row groups with per-chunk CRCs, typed encodings and a group directory; an earlier revision blocks are refused ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) decisions 1–4).
+- A columnar scan no longer merges every source: it merges only overlapping ranges, and zone maps skip I/O for isolated groups ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)).
+- Reads go through `TableReader::scan` with a projection ([ADR-0024](0024-narrow-table-storage-traits.md)).
 - Still holds: a column-primary table is an LSM table with the LSM's key tree, memtable, compaction and recovery.

@@ -1,15 +1,9 @@
----
-id: ADR-0035
-title: "Resident column projections retired: column-primary tables and secondary indexes instead"
-status: accepted
-created: 2026-11-19
-amended-by: [ADR-0041]
-note: "amended; amended"
----
-
 # ADR-0035 — Resident column projections retired: column-primary tables and secondary indexes instead
 
-- **Status:** Accepted (2026-11-22)
+- **Status:** accepted
+- **Created:** 2026-11-19
+- **Amended by:** [ADR-0041](0041-foundation-crate-and-index-crate.md)
+- **Note:** amended; amended
 - **Audit (2026-11-26):** Amended (wording only). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26: databases that could hold a projection are refused with
@@ -17,16 +11,15 @@ note: "amended; amended"
 - **Amended:** 2026-11-26: decision 3's crate `rizzdb-column` is folded into `rizzdb-lsm`
   as `rizzdb_lsm::memtable`; the oracle is behind `rizzdb-lsm`'s `testing` feature
   ([Amendments](#2026-11-26-1)).
-- **Date:** 2026-11-19
 - **Related:** P2 plan decision D4 (the user, 2026-11-14) and D2 (no compatibility); supersedes
-  ADR-0007 on acceptance; amends ADR-0016, ADR-0022, ADR-0030 and ADR-0032; ADR-0015, ADR-0029, ADR-0034; README
+  [ADR-0007](0007-column-segments-with-delta-merge.md) on acceptance; amends [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0022](0022-persisted-representations.md), [ADR-0030](0030-online-index-build-and-representation-drops.md) and [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md); [ADR-0015](0015-column-primary-tables.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md); README
   invariants 1, 5 and 7; architecture review P4
 
 ## Context
 
-A projection (ADR-0007, persisted by ADR-0022) is a resident column copy of some columns of a
+A projection ([ADR-0007](0007-column-segments-with-delta-merge.md), persisted by [ADR-0022](0022-persisted-representations.md)) is a resident column copy of some columns of a
 row-primary table. It consists of an in-memory segment at `T0` and the synchronous delta log of
-newer versions (ADR-0016). Compactions and rewrites swap generations, and every checkpoint
+newer versions ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)). Compactions and rewrites swap generations, and every checkpoint
 writes the whole segment again (`<id>.seg`). The P2 architecture review (P4) found two column
 stacks with two encodings, two zone-map implementations and two scan paths. It found 145 bytes
 of memory per row, and whole-segment rewrites at checkpoints that cause the 58 × write
@@ -41,9 +34,9 @@ projections:** retired if the an earlier revision and an earlier revision measur
 - **The one measured use** is the earlier `facet-sel` table "row with a projection" (reported,
   not gated). There a bitmap scan fetches rows from the projection, not from the row store.
 - **the earlier part** is the earlier measurement (its spec, exit 5). It runs the column-primary
-  table on the same sweep with column run format 2 (ADR-0034), next to the projection table.
+  table on the same sweep with column run format 2 ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)), next to the projection table.
 
-The LSM memtable is the delta log over an empty segment (ADR-0014 amendment 2). It must stay.
+The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row-store.md) amendment 2). It must stay.
 
 ## Decision
 
@@ -60,19 +53,19 @@ The LSM memtable is the delta log over an empty segment (ADR-0014 amendment 2). 
    loaded segments, the planner's `Scan::Column` and `AccessPath::Column`, the bitmap scan's
    "fetch from a covering projection" source, and the projection statistics and accessors.
 2. **The replacement is the table's storage plus secondary indexes.** A table that needs
-   columnar scans is created column-primary (ADR-0015, with ADR-0034's format). A table that needs
-   ordered or selective access gets ordered (ADR-0029) or bitmap (ADR-0031–ADR-0033) indexes. Choosing
+   columnar scans is created column-primary ([ADR-0015](0015-column-primary-tables.md), with [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)'s format). A table that needs
+   ordered or selective access gets ordered ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)) or bitmap ([ADR-0031](0031-bitmap-dirty-only-on-change.md)–[ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)) indexes. Choosing
    a table's storage at creation stays the only way to get a column layout. Converting a table's
-   storage is not provided (ADR-0014 amendment 10 deferred it; it stays deferred).
+   storage is not provided ([ADR-0014](0014-lsm-row-store.md) amendment 10 deferred it; it stays deferred).
 3. **What stays in `rizzdb-column`:** the chunked delta log and its writer, roots, runs, arenas and
    `RowSet` (the memtable of every LSM table), the `SetOnce` cell, and the P0 delta store as the
    delta log's test oracle. The segment shrinks to the schema the log needs (column types). Segment
    blocks, their encodings and zone maps, `SegmentBuilder`, the merge-on-read with segment rows,
-   generation builds and segment files are deleted. After this, run format 2 (ADR-0034) is the
+   generation builds and segment files are deleted. After this, run format 2 ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)) is the
    one at-rest column encoding, written by both the memtable flush and compaction.
 4. **What stays in the maintenance framework:** the synchronous apply step, its failure semantics
-   and the lifecycle handover (ADR-0016) remain for bitmap indexes, which are their only
-   synchronous representation from now on. Generation swaps (ADR-0016 amendment 3) are deleted
+   and the lifecycle handover ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)) remain for bitmap indexes, which are their only
+   synchronous representation from now on. Generation swaps ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) amendment 3) are deleted
    with their only user.
 5. **Format.** The catalog changes `CreateProjection` (tag 1) and `DropProjection` (tag 7) and the
    manifest's projection key are no longer valid. The spec's format generation (Part B) bumps the
@@ -82,15 +75,15 @@ The LSM memtable is the delta log over an empty segment (ADR-0014 amendment 2). 
    migration). A `.seg` file name is no longer recognized as an id-named file, so no process
    deletes or reads one.
 6. **The planner.** With no projections, the bitmap scan's fetch source is the table's store.
-   The selectivity fractions keep their keys, row store 0.7 and column-primary store, minus the projection case of ADR-0032 decision 5.
+   The selectivity fractions keep their keys, row store 0.7 and column-primary store, minus the projection case of [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) decision 5.
 
 ## Alternatives considered
 
 - **Keep projections and persist them incrementally**. That
   would mean a second column store with its own compaction, its own checkpoint rules and its own
-  format next to ADR-0034's runs. This is the problem P4 names.
+  format next to [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)'s runs. This is the problem P4 names.
 - **Re-implement projections as a second LSM row tree in format 2** (a covering column copy kept
-  by the table's LSM). That is possible later as a covering index (ADR-0029 excluded covering
+  by the table's LSM). That is possible later as a covering index ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) excluded covering
   columns). No P2 workload needs it, and decision 0 makes the retirement depend on
   column-primary tables meeting the facet-sel evidence.
 - **Keep the code and stop creating projections.** It would leave the dead weight in every
@@ -109,10 +102,10 @@ The LSM memtable is the delta log over an empty segment (ADR-0014 amendment 2). 
 - Checkpoints no longer rewrite segment files. That removes the cause of P1's write-amplification
   figure that the architecture review names. the earlier change-driven checkpoints remain the rest
   of P2 exit criterion 6.
-- On acceptance: ADR-0007 becomes `Superseded by ADR-0035`. ADR-0016 gets an amendment note
-  (generation swaps deleted; synchronous representations are bitmap indexes). ADR-0022 gets one
-  (the projection component is deleted; the index component stays). ADR-0030 gets one
-  (`drop_projection` is deleted with the kind). ADR-0032 gets one (decision 5: no projection
+- On acceptance: [ADR-0007](0007-column-segments-with-delta-merge.md) becomes `Superseded by ADR-0035`. [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) gets an amendment note
+  (generation swaps deleted; synchronous representations are bitmap indexes). [ADR-0022](0022-persisted-representations.md) gets one
+  (the projection component is deleted; the index component stays). [ADR-0030](0030-online-index-build-and-representation-drops.md) gets one
+  (`drop_projection` is deleted with the kind). [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) gets one (decision 5: no projection
   fetch source).
 
 ## Amendments (ADR audit, 2026-11-26)
@@ -122,13 +115,13 @@ The body above is unchanged. What it says that is no longer true:
 
 - Decision 0's precondition was missed on runs `p25-post-1/2` and met on `p25-post-5` after the user-chosen change A10c, not on the medians of `p25-post-1.3` (P2 decision log rows 33(a), 34(c)).
 - Decision 6's "the earlier value" is 0.35.
-- This ADR amends ADR-0016, ADR-0022, ADR-0030 and ADR-0032 and supersedes ADR-0007; those now say so in their headers.
+- This ADR amends [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0022](0022-persisted-representations.md), [ADR-0030](0030-online-index-build-and-representation-drops.md) and [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) and supersedes [ADR-0007](0007-column-segments-with-delta-merge.md); those now say so in their headers.
 
 ### 2026-11-26
 
 Decision 5's "refused at open with `Unsupported`" no longer holds: a manifest or record payload
 of an older format is refused with `Error::UnsupportedFormat { file, kind, found, expected }`,
-and nothing is deleted (ADR-0036, ADR-0018).
+and nothing is deleted ([ADR-0036](0036-manifest-edit-log.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)).
 
 ### 2026-11-26
 
@@ -143,9 +136,9 @@ with `rizzdb-lsm`'s `testing` feature, which `rizzdb-txn`'s `testing` enables.
 Decision 4's framework, which kept its writers as trait objects that never named a
 representation type, now names the bitmap index writer in one place: a provided,
 `#[doc(hidden)]` method `SyncWriter::index_writer` (`None` for every other writer) replaces the
-downcast `as_any_mut`, for the prune install step and the engine's gated test support (ADR-0041 decision 3). Bitmap indexes stay
+downcast `as_any_mut`, for the prune install step and the engine's gated test support ([ADR-0041](0041-foundation-crate-and-index-crate.md) decision 3). Bitmap indexes stay
 the framework's only synchronous representation; the framework and the index writer move
-together to `rizzdb-index` (ADR-0041), so the trait naming the writer creates no dependency
+together to `rizzdb-index` ([ADR-0041](0041-foundation-crate-and-index-crate.md)), so the trait naming the writer creates no dependency
 between crates.
 
 ### 2026-11-29 — I3

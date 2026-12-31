@@ -1,11 +1,7 @@
----
-id: ADR-0093
-title: "Persisted SQL views, set operations, and recursive CTEs"
-status: accepted
-created: 2026-12-20
----
-
 # ADR-0093 — Persisted SQL views, set operations, and recursive CTEs
+
+- **Status:** accepted
+- **Created:** 2026-12-20
 
 ## Context
 

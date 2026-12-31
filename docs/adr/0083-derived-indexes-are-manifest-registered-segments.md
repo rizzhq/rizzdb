@@ -1,18 +1,14 @@
----
-id: ADR-0083
-title: "Derived indexes are manifest-registered segments with signed deltas"
-status: accepted
-created: 2026-12-15
----
-
 # ADR-0083 — Derived indexes are manifest-registered segments with signed deltas
+
+- **Status:** accepted
+- **Created:** 2026-12-15
 
 ## Context
 
 Bitmap, JSON path, and full-text indexes share one lifecycle of an in-memory delta and
 immutable segments, and leaves one question to a prototype: a separate segment per index, or
 an index section inside each data run. Today the bitmap index is fully resident, persisted as
-one whole-snapshot file registered in the manifest (ADR-0022), with a per-row latest-value
+one whole-snapshot file registered in the manifest ([ADR-0022](0022-persisted-representations.md)), with a per-row latest-value
 table in the writer; full-text and JSON indexes are sidecar files outside the manifest that
 are rebuilt after an unclean shutdown.
 
@@ -39,13 +35,13 @@ in the manifest. No index data is stored in data runs; the run format does not c
 
 - An in-memory delta with a fixed byte cap receives prepared changes at publish.
 - Flushing the delta writes a segment covering a commit-timestamp range. It is live once a
-  synced manifest edit (ADR-0036) references it; the edit names the index, the range and the
+  synced manifest edit ([ADR-0036](0036-manifest-edit-log.md)) references it; the edit names the index, the range and the
   segments it replaces.
 - Merging runs in maintenance beside compaction, by the index's own policy, independent of
   the row tree's shape.
 - Recovery loads the segments the manifest names and replays the WAL above the newest
   segment's range into the delta. Nothing is rebuilt by a table scan.
-- Backup, drop and retirement treat segments as they treat run files (ADR-0040).
+- Backup, drop and retirement treat segments as they treat run files ([ADR-0040](0040-online-backup.md)).
 - Segment blocks are read through the shared block cache; decoded bitmaps of hot values are
   cached, since decoding per query costs 1.6–2.9×.
 
@@ -59,7 +55,7 @@ written-row masks. A row whose value did not change is in neither set.
 bound: 4). Deltas merge among themselves; when they hold more than a fixed share of the
 base's rows (first value: 2 %), they merge into a new base.
 
-**Snapshots.** The rule of ADR-0008 stays: the index answers exactly for rows outside the
+**Snapshots.** The rule of [ADR-0008](0008-bitmap-index-candidate-superset.md) stays: the index answers exactly for rows outside the
 dirty set and rechecks dirty rows against the row version at the reader's snapshot. The
 dirty set covers changes above the version horizon and lives in the delta and in each
 segment's footer; a merge drops rows settled below the horizon.
@@ -106,7 +102,7 @@ Concrete storage, cache, and concurrency contracts adopted across all derived-in
   serialization (`io_lock`, acquired in ascending `IndexId` order) sits above `manifest`, which
   sits above leaf per-index `state`; `CommitSection` acquires only leaf `state`. Replaced `.seg`
   files are retired via `defer_retire(RetireQueue)` on `BitmapSegmentReader`, closing the file
-  handle in `Drop` before queuing deletion (`ADR-0036`) so active snapshots remain readable.
+  handle in `Drop` before queuing deletion ([ADR-0036](0036-manifest-edit-log.md)) so active snapshots remain readable.
 - **LSM GC coordination:** `cap_gc_horizon` caps LSM GC at `min(replay_from)` across all live
   segmented indexes, and maintenance unblocks stalled GC horizons by flushing or emitting
   `RaiseReplayFrom`.
@@ -182,7 +178,7 @@ validated 64-bit `Candidates` Roaring codec:
   48-byte `RZSF` footer + manifest `footer_crc`, metadata CRC, and `FilePool` registration),
   `read_crc_block`, and shared `key_block` / `dirty_by_ts` codecs replace the three divergent copies
   across `bitmap.rs`, `json_bitmap.rs`, and `fulltext/{mod,format}.rs`.
-- **Single validated, metered Roaring decode (`ADR-0113`):** The unmetered
+- **Single validated, metered Roaring decode ([ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)):** The unmetered
   `validate_and_deserialize_roaring` helper and `Candidates::set_chunk_bytes` are deleted. Both
   fixed-width (`get_candidates`) and varint (`decode_candidates_varint`) segment decoders route
   through `decode_validated_roaring_chunk` (`validate_and_deserialize_roaring_metered` charged to

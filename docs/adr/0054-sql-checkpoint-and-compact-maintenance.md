@@ -1,14 +1,9 @@
----
-id: ADR-0054
-title: "SQL CHECKPOINT and COMPACT maintenance statements"
-status: accepted
-created: 2026-12-10
----
-
 # ADR-0054 — SQL CHECKPOINT and COMPACT maintenance statements
 
-- **Related:** ADR-0034 (column row groups and deep compaction), ADR-0037 (flushing checkpoint and
-  idle push-down), ADR-0041 (zero-dependency `rizzdb-sql`), ADR-0042 (background maintenance)
+- **Status:** accepted
+- **Created:** 2026-12-10
+- **Related:** [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) (column row groups and deep compaction), [ADR-0037](0037-change-driven-storage-policy.md) (flushing checkpoint and
+  idle push-down), [ADR-0041](0041-foundation-crate-and-index-crate.md) (zero-dependency `rizzdb-sql`), [ADR-0042](0042-maintenance-driver.md) (background maintenance)
 
 ## Context
 

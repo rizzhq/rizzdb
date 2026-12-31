@@ -1,11 +1,7 @@
----
-id: ADR-0067
-title: "Pull-based row cursors for key and ordered-index ranges"
-status: accepted
-created: 2026-12-14
----
-
 # ADR-0067 — Pull-based row cursors for key and ordered-index ranges
+
+- **Status:** accepted
+- **Created:** 2026-12-14
 
 ## Context
 
@@ -84,6 +80,6 @@ A slice now takes at most the sequences whose output values fit in what is left 
 MiB, estimated from the group's stored output chunks times 8 (an FSST code decodes to at most 8
 bytes) spread over its entries; a group whose estimate fits is sliced as before (nearly every
 group, so the slices the fast paths rely on are unchanged), and the rows a slice adds count
-toward the chunk's bytes. Found by the resource oracle (ADR-0085): a key-range read and a
+toward the chunk's bytes. Found by the resource oracle ([ADR-0085](0085-resource-oracle-generated-statements-under-a.md)): a key-range read and a
 column-store full scan of 1 MiB rows each held about 105 MB under an 8 MiB pool; they now hold
 about 9 MB.

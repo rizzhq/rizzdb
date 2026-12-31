@@ -1,20 +1,13 @@
----
-id: ADR-0032
-title: "Filtered facet counts and bitmap selection in the planner"
-status: accepted
-created: 2026-11-18
-amended-by: [ADR-0033, ADR-0035, ADR-0041]
-note: "the column fraction is 0.35; amended"
----
-
 # ADR-0032 — Filtered facet counts and bitmap selection in the planner
 
-- **Status:** Accepted (2026-11-18)
-- **Audit (2026-11-26):** Amended by ADR-0033, ADR-0035 and P2 decision log rows 33(c), 59. The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-18
+- **Amended by:** [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md)
+- **Note:** the column fraction is 0.35; amended
+- **Audit (2026-11-26):** Amended by [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md) and P2 decision log rows 33(c), 59. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-11-18
-- **Related:** ADR-0008 (superset with recheck), ADR-0031 (dirty on change), ADR-0024
-  (`multi_get`), ADR-0029 (ordered indexes and their planner rule)
+- **Related:** [ADR-0008](0008-bitmap-index-candidate-superset.md) (superset with recheck), [ADR-0031](0031-bitmap-dirty-only-on-change.md) (dirty on change), [ADR-0024](0024-narrow-table-storage-traits.md)
+  (`multi_get`), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) (ordered indexes and their planner rule)
 
 ## Context
 
@@ -42,7 +35,7 @@ scan by selectivity) has been open since P0.
    request names each column through one index at most, so the exclusion is by column. Rows of `R − W` are read once
    (one projected `multi_get` at the snapshot); rows of `W` are taken from their own images
    (none if deleted), so own inserts and own updates moving a row into a selection count. Each
-   row of `R` is evaluated against every filter and selection. By ADR-0008's superset rule, no
+   row of `R` is evaluated against every filter and selection. By [ADR-0008](0008-bitmap-index-candidate-superset.md)'s superset rule, no
    other committed row can count. Each index's root is captured once per request; roots of
    different indexes need not be the same commit's, because each covers the snapshot.
 4. **Bitmap conditions in the planner.** Equalities and `OR`s of equalities on one bitmap
@@ -103,8 +96,8 @@ Every ADR was checked against the code on `main` and against later ADRs (P2 deci
 The body above is unchanged. What it says that is no longer true:
 
 - `BITMAP_MAX_FRACTION_COLUMN` is 0.35, not 0.002 (0.002 → 0.02 → 0.35, P2 decision log rows 33(c) and 59); `BITMAP_MAX_FRACTION_ROW` stays 0.7. The 50 % column lookup misses its 1.25 × gate (rows 34(b), 40(c), 59); a cost-based choice is a P4 item.
-- There is no projection fetch source or projection scan; the column fraction applies only against `Scan::TableColumns` (ADR-0035 decision 6).
-- "Single-column bitmap indexes" in decisions 2–4 now reads `(index, position)` of a multi-column index (ADR-0033).
+- There is no projection fetch source or projection scan; the column fraction applies only against `Scan::TableColumns` ([ADR-0035](0035-resident-projections-retired.md) decision 6).
+- "Single-column bitmap indexes" in decisions 2–4 now reads `(index, position)` of a multi-column index ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)).
 
 ### 2026-11-27
 
@@ -112,7 +105,7 @@ The body above is unchanged. What it says that is no longer true:
 
 ### 2026-11-29 — I4: the facet algebra is in `rizzdb-index`
 
-In the commit that moves it (ADR-0041). The request types (`FacetRequest`, `FacetSelect`,
+In the commit that moves it ([ADR-0041](0041-foundation-crate-and-index-crate.md)). The request types (`FacetRequest`, `FacetSelect`,
 `IndexColumn`, `FacetCounts`, `BitmapScan`, `Estimate`) and the algebra of decisions 1–4 are the module `rizzdb_index::facets`, unchanged;
 `rizzdb_txn` re-exports the request types at the same paths. The transaction's entry points
 (the Context's `Txn::facet_counts`, now `Txn::facet_counts_filtered` and its `try_` and

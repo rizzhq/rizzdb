@@ -1,11 +1,7 @@
----
-id: ADR-0108
-title: "Bounded CTE DAG, streaming/spilling Window, and RAII exec-subq operators"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0108 — Bounded CTE DAG, streaming/spilling Window, and RAII exec-subq operators
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 

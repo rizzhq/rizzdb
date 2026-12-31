@@ -1,11 +1,7 @@
----
-id: ADR-0111
-title: "Pre-derived SCRAM-SHA-256-PLUS verifiers, anti-enumeration mock salts, and metered Bind/Parse"
-status: accepted
-created: 2026-12-23
----
-
 # ADR-0111 — Pre-derived SCRAM-SHA-256-PLUS verifiers, anti-enumeration mock salts, and metered Bind/Parse
+
+- **Status:** accepted
+- **Created:** 2026-12-23
 
 ## Context
 
@@ -63,4 +59,4 @@ and GS2 downgrade protection, did not meter `Bind` parameter allocations against
   parsing alongside `COPY` framing.
 - Switched `handle_copy_to_stdout` (`crates/rizzdb-server/src/copy.rs`) to metered `TrackedBuf`
   buffers and eliminated the unmetered full-frame heap copy in `wire.rs::write_msg` for payloads
-  `> 512` bytes (`ADR-0100`).
+  `> 512` bytes ([ADR-0100](0100-atomic-pgwire-framing-poison-on-partial-write.md)).

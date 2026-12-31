@@ -1,11 +1,7 @@
----
-id: ADR-0099
-title: "ID-based catalog dependency graph, view expansion, and PG alias keywords"
-status: accepted
-created: 2026-12-22
----
-
 # ADR-0099 — ID-based catalog dependency graph, view expansion, and PG alias keywords
+
+- **Status:** accepted
+- **Created:** 2026-12-22
 
 ## Context
 
@@ -57,7 +53,7 @@ executor panics, and syntax incompatibilities:
 
 - **Re-parsing all catalog SQL on every DDL:** Fragile (an unrelated broken view blocks dropping
   other views), slow, and fails to distinguish renamed/recreated tables by identity.
-- **Per-value dynamic `Decimal` scale in multiplication:** Breaks `ADR-0026` single-scale-per-expression
+- **Per-value dynamic `Decimal` scale in multiplication:** Breaks [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) single-scale-per-expression
   agreement between `DESCRIBE` and execution.
 
 ## Consequences

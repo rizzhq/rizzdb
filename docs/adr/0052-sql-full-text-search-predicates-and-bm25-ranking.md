@@ -1,13 +1,8 @@
----
-id: ADR-0052
-title: "SQL full-text search predicates and bm25() ranking pushdown"
-status: accepted
-created: 2026-12-09
----
-
 # ADR-0052 — SQL full-text search predicates and bm25() ranking pushdown
 
-- **Related:** ADR-0046 (persistent full-text indexes), ADR-0049 (JSON path pushdown), ADR-0050
+- **Status:** accepted
+- **Created:** 2026-12-09
+- **Related:** [ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md) (persistent full-text indexes), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md) (JSON path pushdown), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)
   (zero-dependency SQL frontend)
 
 ## Context

@@ -1,11 +1,7 @@
----
-id: ADR-0132
-title: "Catalog WAL v15: persisted object comments and FK SET DEFAULT"
-status: accepted
-created: 2026-12-31
----
-
 # ADR-0132 — Catalog WAL v15: persisted object comments and FK SET DEFAULT
+
+- **Status:** accepted
+- **Created:** 2026-12-31
 
 ## Context
 

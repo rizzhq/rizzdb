@@ -1,25 +1,18 @@
----
-id: ADR-0034
-title: "Column run format 2: row groups, typed encodings and a scan that merges only overlaps"
-status: accepted
-created: 2026-11-19
-note: "amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column; deep groups close at 2 MiB; a scan of columns small against the cache fills it"
----
-
 # ADR-0034 — Column run format 2: row groups, typed encodings and a scan that merges only overlaps
 
-- **Status:** Accepted (2026-11-19)
+- **Status:** accepted
+- **Created:** 2026-11-19
+- **Note:** amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column; deep groups close at 2 MiB; a scan of columns small against the cache fills it
 - **Audit (2026-11-26):** Amended: RLE and the per-entry DICT filter were cut (P2 decision log rows 30(a), 58); a FOR code-domain filter was added (rows 45, 51). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-11-19
-- **Related:** ADR-0014, ADR-0015
-  (column-primary tables), ADR-0018 (run files in the manifest), ADR-0019 (lock-hold invariant
-  and work bound), ADR-0026 (one type-dispatch point); README invariants 1, 4, 5 and 6;
+- **Related:** [ADR-0014](0014-lsm-row-store.md), [ADR-0015](0015-column-primary-tables.md)
+  (column-primary tables), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) (run files in the manifest), [ADR-0019](0019-lock-hold-invariant.md) (lock-hold invariant
+  and work bound), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) (one type-dispatch point); README invariants 1, 4, 5 and 6;
   architecture review P4 and P5
 
 ## Context
 
-A column-primary table (ADR-0015) is an LSM table whose row-tree runs hold column blocks of at
+A column-primary table ([ADR-0015](0015-column-primary-tables.md)) is an LSM table whose row-tree runs hold column blocks of at
 most 1 024 entries or 16 KiB. Its columnar scan
 (`crates/rizzdb-txn/src/lsm/colscan.rs`) is a k-way merge by `(sequence, ts)` over every source
 of the root:
@@ -28,7 +21,7 @@ of the root:
 - a block whose zone map excludes the filter still decodes its key sections and takes part in
   the merge, because its versions may hide older ones.
 
-ADR-0015's consequences say as much: "every columnar scan merges the sequence, ts and kind
+[ADR-0015](0015-column-primary-tables.md)'s consequences say as much: "every columnar scan merges the sequence, ts and kind
 sections of every source … zone maps save decode CPU, never I/O".
 
 Early measurements on 10 M order lines showed Q2 and Q3 taking 1.9 s warm against ~36
@@ -89,7 +82,7 @@ work only for the few `RowId` ranges that more than one source holds.
    - RLE (`I64`, `Bool`): bit-packed run ends plus run values.
 
    Every encoding is random-access: one value is found in O(1), or in O(log runs) for RLE,
-   without decoding its neighbours. Dispatch is by `PhysicalType` only (ADR-0026).
+   without decoding its neighbours. Dispatch is by `PhysicalType` only ([ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)).
 
    The writer picks the smallest admissible encoding, with ties in a fixed order. That choice is
    a writer policy, not a decode rule. Within its encoding, a chunk must be canonical: minimal
@@ -165,7 +158,7 @@ work only for the few `RowId` ranges that more than one source holds.
 9. **Row cursors and writers over format 2.** `RunCursor`, which serves compaction and GC
    inputs, `RowId`-range scans and the whole-row path, holds one decoded group per run. Writer
    steps are bounded by one input group per source and one output group, instead of 1 024
-   entries and one 16 KiB block. No lock is held during a step (ADR-0019 is unaffected), and the
+   entries and one 16 KiB block. No lock is held during a step ([ADR-0019](0019-lock-hold-invariant.md) is unaffected), and the
    step bound only affects maintenance pacing.
 
 ## Alternatives considered
@@ -190,14 +183,14 @@ work only for the few `RowId` ranges that more than one source holds.
   than the cache would evict the point-read working set.
 - **Regrouping on push-down** (turning trivial moves into rewrites): it adds write amplification
   to insert-only tables for a per-group saving that the cost model puts at a few ms per 10 M rows.
-- **A separate segment-shaped column store beside the LSM** (ADR-0015's first alternative).
+- **A separate segment-shaped column store beside the LSM** ([ADR-0015](0015-column-primary-tables.md)'s first alternative).
   Still a second storage engine.
 
 ## Consequences
 
 - A scan of a compacted column-primary table merges nothing. Its cost is decoding the needed
   chunks, with the check fused into the decode. Zone maps now save I/O as well as CPU for
-  isolated groups. This replaces ADR-0015's consequence "zone maps save decode CPU, never I/O"
+  isolated groups. This replaces [ADR-0015](0015-column-primary-tables.md)'s consequence "zone maps save decode CPU, never I/O"
   for those groups.
 - The fast path's correctness depends on the directory's `clean`, `max_ts`, `first_seq`,
   continuation flags and zones. They are:
@@ -218,10 +211,10 @@ work only for the few `RowId` ranges that more than one source holds.
 - Revisit pages inside chunks if a P3 workload point-reads column-primary tables cold.
 
 On acceptance:
-- ADR-0015 receives an amendment note pointing here (block bounds, the zone-map consequence,
+- [ADR-0015](0015-column-primary-tables.md) receives an amendment note pointing here (block bounds, the zone-map consequence,
   decision 9's cached block);
-- ADR-0014's an earlier revision amendment note is extended with header byte 17 = 2;
-- ADR-0019 gets an amendment note: a skipped group counts as one unit of a read hold, and
+- [ADR-0014](0014-lsm-row-store.md)'s an earlier revision amendment note is extended with header byte 17 = 2;
+- [ADR-0019](0019-lock-hold-invariant.md) gets an amendment note: a skipped group counts as one unit of a read hold, and
   compaction is counted in groups (drafted there as proposed).
 
 ## Amendments (ADR audit, 2026-11-26)
@@ -260,7 +253,7 @@ The body above is unchanged. What it says that is no longer true:
   by row id, a group read whole by a cursor) finds its chunks in as many places as columns,
   where they lay side by side; the writer holds one cluster in memory per run being written.
 - **Alternatives considered:** larger groups; a file per column (many more files to
-  open, name and retire, against ADR-0043's bound on open run files); a format of column
+  open, name and retire, against [ADR-0043](0043-bounded-open-run-files.md)'s bound on open run files); a format of column
   blocks allocated from the file (requiring a new format and a block allocator); no bound on a
   cluster (the writer's memory would follow the run's size).
 
@@ -317,7 +310,7 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-12-07
 
 - **Changed (decision 4, typed encodings):**
-  - Adds **`Encoding::JsonShredded` (byte 9)** for `PhysicalType::Json` (`q > 0`; `ADR-0049`): `subcol_count u16 (1.=128) | [path_len u16 | path_bytes | type_tag u8 | Zone | chunk_len u32 | ValueChunk(q)]* | residual_len u32 | [ValueChunk(q)]`, with subcolumn paths strictly ascending and prefix-free. Each shredded subcolumn is a standard nullable `ValueChunk` (`Int64`, `Float64`, `Bool`, or `Text`, inheriting `FOR`, `RLE`, `DICT`, `DICT_FSST`, `FSST`, `BOOL`, `FLOAT`, and per-subcolumn `Zone` maps checked under G13); unshreddable values (explicit JSON `null`, mixed-type keys, arrays, non-object roots, empty nested objects, `-0.0`, non-roundtripping numbers, overflow paths) stay in the optional `residual` `DataType::Json` `ValueChunk` (omitted when empty, never recursively shredded).
+  - Adds **`Encoding::JsonShredded` (byte 9)** for `PhysicalType::Json` (`q > 0`; [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md)): `subcol_count u16 (1.=128) | [path_len u16 | path_bytes | type_tag u8 | Zone | chunk_len u32 | ValueChunk(q)]* | residual_len u32 | [ValueChunk(q)]`, with subcolumn paths strictly ascending and prefix-free. Each shredded subcolumn is a standard nullable `ValueChunk` (`Int64`, `Float64`, `Bool`, or `Text`, inheriting `FOR`, `RLE`, `DICT`, `DICT_FSST`, `FSST`, `BOOL`, `FLOAT`, and per-subcolumn `Zone` maps checked under G13); unshreddable values (explicit JSON `null`, mixed-type keys, arrays, non-object roots, empty nested objects, `-0.0`, non-roundtripping numbers, overflow paths) stay in the optional `residual` `DataType::Json` `ValueChunk` (omitted when empty, never recursively shredded).
   - Tie-break order in `encode_slot` (smallest byte length always wins first): `For | Float | Bool < Rle | JsonShredded < Dict < DictFsst < Fsst < Plain`.
   - `ValueChunk::extra_heap_bytes` accounts for all nested subcolumn and residual chunks; `ValueChunk::decode_json_subcolumn`, `gather_json_subcolumn`, `select_json_subcolumn`, and `json_subcolumn_may_match` allow `colscan` to prune groups on subcolumn zones and decode/filter single shredded subcolumns without reconstructing or parsing full JSON documents.
 - **Why:** Semi-structured `DataType::Json` columns previously stored opaque JSON blobs, forcing analytical queries over JSON paths to decode and parse entire documents for every row without zone pruning.
@@ -337,8 +330,8 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-12-09
 
 - **Changed (decision 4, typed encodings):**
-  - Adds pure-Rust zero-dependency **`Encoding::Delta2` (byte 10)** for `PhysicalType::I64` (`q >= 3`; `ADR-0050`): `FOR_u64(n_blocks + 1) block_offsets | blocks`, where each block of up to 128 values stores `v0 i64 | [d0 i64 | [width u8 | packed(m - 2 zigzag(d2), width)]]`. Supports O(1) block-indexed random access, fast block-wise `decode_range`, and vectorized `select_i64` with full G7 (minimal block width, zero padding, canonical offsets), G12 (type range), and G13 (zone) validation.
-  - Adds pure-Rust zero-dependency **`Encoding::FloatXor` (byte 11)** for `PhysicalType::F64` (`q >= 2`; `ADR-0050`): `FOR_u64(n_blocks + 1) block_offsets | blocks`, where each block of up to 128 values stores `v0 u64` followed by an MSB-first Gorilla/Chimp XOR bitstream (`0` for equal, `10` + reused window, `11` + 5-bit lead + 6-bit `(sig_len - 1)` + significant bits), verifying canonical `F64` bits (G12), exact byte consumption and zero trailing padding bits (G7), and exact zone bounds (G13).
+  - Adds pure-Rust zero-dependency **`Encoding::Delta2` (byte 10)** for `PhysicalType::I64` (`q >= 3`; [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)): `FOR_u64(n_blocks + 1) block_offsets | blocks`, where each block of up to 128 values stores `v0 i64 | [d0 i64 | [width u8 | packed(m - 2 zigzag(d2), width)]]`. Supports O(1) block-indexed random access, fast block-wise `decode_range`, and vectorized `select_i64` with full G7 (minimal block width, zero padding, canonical offsets), G12 (type range), and G13 (zone) validation.
+  - Adds pure-Rust zero-dependency **`Encoding::FloatXor` (byte 11)** for `PhysicalType::F64` (`q >= 2`; [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)): `FOR_u64(n_blocks + 1) block_offsets | blocks`, where each block of up to 128 values stores `v0 u64` followed by an MSB-first Gorilla/Chimp XOR bitstream (`0` for equal, `10` + reused window, `11` + 5-bit lead + 6-bit `(sig_len - 1)` + significant bits), verifying canonical `F64` bits (G12), exact byte consumption and zero trailing padding bits (G7), and exact zone bounds (G13).
   - Updated strict tie-breaking rank in `encode_slot` (smallest byte length always wins first): `For | Float | Bool (0) < Rle | JsonShredded (1) < Delta2 | FloatXor (2) < Dict (3) < DictFsst (4) < Fsst (5) < Plain (6)`. Both codecs use zero-allocation exact length estimators (`delta2_encoded_len`, `float_xor_encoded_len`) in the Analyze-then-Encode selector so losing codecs are never materialized.
 - **Why:** Monotonic/regularly spaced timestamps (`start_ns`, `end_ns`, `timestamp_ns`, sequential `id`) previously fell back to ~32–40 bit/value `FOR`, and smooth `Float64` metrics/measurements stored raw 64-bit IEEE words; adding pure-Rust blocked `Delta2` and `FloatXor` compresses both dramatically with zero new C dependencies.
 

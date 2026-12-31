@@ -1,22 +1,17 @@
----
-id: ADR-0051
-title: "Direct-run bulk load and Executor-based parallel encoding and index builds"
-status: accepted
-created: 2026-12-09
----
-
 # ADR-0051 — Direct-run bulk load and Executor-based parallel encoding and index builds
 
-- **Related:** amends ADR-0002 (logical-only WAL), amends ADR-0040 (online backup); relates to
-  ADR-0011 (`Executor` seam), ADR-0015 (column-primary tables), ADR-0034 (column run format v2),
-  ADR-0036 (manifest edit log).
+- **Status:** accepted
+- **Created:** 2026-12-09
+- **Related:** amends [ADR-0002](0002-logical-only-wal.md) (logical-only WAL), amends [ADR-0040](0040-online-backup.md) (online backup); relates to
+  [ADR-0011](0011-deterministic-io-and-simulation.md) (`Executor` seam), [ADR-0015](0015-column-primary-tables.md) (column-primary tables), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) (column run format v2),
+  [ADR-0036](0036-manifest-edit-log.md) (manifest edit log).
 
 ## Context
 
 Bulk-ingesting 1M+ rows into an empty table through normal OLTP transactions pays WAL
 serialization, memtable insertion, L0 flush, and compaction amplification twice (rows + keys) and
 single-threaded column encoding / secondary index construction. We needed high-throughput initial
-loading without introducing an out-of-band offline loader tool or violating `ADR-0011` (all
+loading without introducing an out-of-band offline loader tool or violating [ADR-0011](0011-deterministic-io-and-simulation.md) (all
 concurrency through `Executor`).
 
 ## Decision
@@ -29,8 +24,8 @@ concurrency through `Executor`).
      installs a single atomic `ManifestEdit` (`Checkpoint { checkpoint_ts: load_ts }`, table runs,
      and `RaiseReplayFrom` on other tables), and advances the WAL watermark via
      `Durable::advance_for_bulk_load` under an exclusive `bulk_gate` write lock + `COMMIT` section.
-   - Because direct `bulk_load` bypasses per-row WAL logging (`ADR-0002` amendment), it must never
-     interleave with an active `ADR-0040` online backup manifest hold (fall
+   - Because direct `bulk_load` bypasses per-row WAL logging ([ADR-0002](0002-logical-only-wal.md) amendment), it must never
+     interleave with an active [ADR-0040](0040-online-backup.md) online backup manifest hold (fall
      back to WAL-logged batched transactions or serialize against backup holds).
    - For non-empty, indexed, `Reference`, or in-memory tables, `bulk_load` falls back automatically
      to batched 5,000-row MVCC transactions (`bulk_load_batched`).
@@ -40,13 +35,13 @@ concurrency through `Executor`).
      work-stealing fallback mutex so 0-worker or `SimExecutor` environments never deadlock.
    - Bulk `FtsIndex` and `JsonBitmapIndex` builds similarly shard input row-group batches across
      `Executor` workers and deterministically merge sorted per-worker shards before writing the
-     persisted index file, keeping `ADR-0011` deterministic simulation intact.
+     persisted index file, keeping [ADR-0011](0011-deterministic-io-and-simulation.md) deterministic simulation intact.
 
 ## Alternatives considered
 
 - **Streaming all bulk rows through WAL + memtable:** simpler crash/backup coupling, but ~3–5×
   slower ingestion and double write amplification on initial database seeding.
-- **Spawning ad-hoc `std::thread` / `rayon` pools:** violates `ADR-0011` (disallowed `std::thread`)
+- **Spawning ad-hoc `std::thread` / `rayon` pools:** violates [ADR-0011](0011-deterministic-io-and-simulation.md) (disallowed `std::thread`)
   and breaks deterministic simulation and bounded worker budgets on small containers.
 
 ## Consequences
@@ -54,7 +49,7 @@ concurrency through `Executor`).
 - Initial 1M-row column-primary seeding runs at multi-core speed with zero L0 compaction churn
   while preserving MVCC snapshot isolation (`commit_ts = t0 + 1` is invisible to snapshots `<= t0`).
 - Direct-run `bulk_load` is the sole WAL-bypassing write path in the engine; any feature assuming
-  every state transition after an older manifest is WAL-replayed (specifically `ADR-0040` online
+  every state transition after an older manifest is WAL-replayed (specifically [ADR-0040](0040-online-backup.md) online
   backup) must coordinate with it.
 
 ## Amendments
@@ -118,7 +113,7 @@ Added all-or-nothing atomic fallback mode for `COPY FROM STDIN` and unified cons
 ### 2026-12-23
 
 Hardened coordination between direct `bulk_load` (`ExclusiveCommitFence`) and chunked commits
-(`ADR-0081`):
+([ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)):
 
 1. **Non-blocking `bulk_gate` yield during chunked drain:** `CommitFence::enter_exclusive_manifest`
    calls `EngineInner::try_commit_section_under_bulk_gate`; whenever a chunked commit is queued or

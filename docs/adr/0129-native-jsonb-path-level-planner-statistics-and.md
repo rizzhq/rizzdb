@@ -1,11 +1,7 @@
----
-id: ADR-0129
-title: "Native JSONB path-level planner statistics and ANALYZE"
-status: accepted
-created: 2026-12-30
----
-
 # ADR-0129 — Native JSONB path-level planner statistics and ANALYZE
+
+- **Status:** accepted
+- **Created:** 2026-12-30
 
 ## Context
 

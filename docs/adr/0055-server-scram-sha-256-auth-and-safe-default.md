@@ -1,11 +1,7 @@
----
-id: ADR-0055
-title: "Server SCRAM-SHA-256 auth and safe default limits"
-status: accepted
-created: 2026-12-11
----
-
 # ADR-0055 — Server SCRAM-SHA-256 auth and safe default limits
+
+- **Status:** accepted
+- **Created:** 2026-12-11
 
 ## Context
 
@@ -28,7 +24,7 @@ created: 2026-12-11
 
 ## Alternatives considered
 
-- **Pulling external `scram`/`sha2`/`hmac`/`pbkdf2`/`base64` crates:** Adds multiple third-party dependencies for ~200 lines of standard RFC 7677 primitives; keeping it in-crate preserves ADR-0050's minimal dependency surface and compiles identically with `--no-default-features`.
+- **Pulling external `scram`/`sha2`/`hmac`/`pbkdf2`/`base64` crates:** Adds multiple third-party dependencies for ~200 lines of standard RFC 7677 primitives; keeping it in-crate preserves [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)'s minimal dependency surface and compiles identically with `--no-default-features`.
 - **Refusing to start without auth on non-loopback:** Breaks containerized local/private-VPC setups that rely on network policy; warning loudly while keeping loopback default preserves ergonomics without hiding risk.
 
 ## Consequences

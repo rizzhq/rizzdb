@@ -1,18 +1,14 @@
----
-id: ADR-0088
-title: "Unified MemoryManager for engine, query, txn-spill, and recovery budgets"
-status: accepted
-created: 2026-12-17
----
-
 # ADR-0088 — Unified MemoryManager for engine, query, txn-spill, and recovery budgets
+
+- **Status:** accepted
+- **Created:** 2026-12-17
 
 ## Context
 
 RizzDB previously enforced memory limits through three uncoordinated mechanisms:
-`LsmConfig::memory_budget` (`ADR-0014`, reconciling caches against resident metadata/index/conflict
-bytes), `QueryMemoryPool` (`ADR-0080`, metering SQL operators, portals, and `COPY`), and local
-constants for transaction write-set spill buffers (`ADR-0081`), `BulkKeySorter`, WAL replay, and
+`LsmConfig::memory_budget` ([ADR-0014](0014-lsm-row-store.md), reconciling caches against resident metadata/index/conflict
+bytes), `QueryMemoryPool` ([ADR-0080](0080-explicit-query-context-one-memory-reservation.md), metering SQL operators, portals, and `COPY`), and local
+constants for transaction write-set spill buffers ([ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)), `BulkKeySorter`, WAL replay, and
 flush/compaction cluster buffers. Because these budgets did not coordinate against one engine
 ceiling, overlapping workloads (such as large chunked DML with active background compaction, WAL
 replay, or concurrent queries) could stack caches and working buffers past `memory_budget`.
@@ -44,7 +40,7 @@ replay, or concurrent queries) could stack caches and working buffers past `memo
 
 ## Alternatives considered
 
-- **Global tracking `#[global_allocator]`:** Rejected in `ADR-0064`; couples
+- **Global tracking `#[global_allocator]`:** Rejected in [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md); couples
   per-engine limits to process-wide state, breaks multi-instance isolation and `loom`/`shuttle`
   schedules, and cannot separate evictable caches from mandatory working memory.
 - **Per-subsystem static fractions of `memory_budget`:** Wastes cache capacity during read-heavy
@@ -104,7 +100,7 @@ Hardened `MemoryManager` accounting against concurrent drift and global over-com
 
 ### 2026-12-28
 
-Adopted dynamic physical slab cache arbitration (`ADR-0121`): `MemoryManager` embeds a lock-free
+Adopted dynamic physical slab cache arbitration ([ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)): `MemoryManager` embeds a lock-free
 128 KiB `MemoryArbitrator` so evictable caches (`MemoryClass::Cache`) opportunistically expand up
 to `90%` (`total_budget - total_budget / 10`) when non-cache classes are idle and yield memory
 immediately when non-cache pressure rises, governed by `3/4` hysteresis and a monotonic release

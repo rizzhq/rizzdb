@@ -53,8 +53,8 @@ oracles alongside ordinary unit tests.
 - **`cargo-kani` (`#[cfg(kani)]`, CBMC):** Bit-precise bounded model checking directly over
   production kernels — binary/wire/SCRAM/DER decoders, `Value` & key-codec order invariants,
   tracked memory & slab-arbitrator accounting, column bit-packing & safe-Rust LZ4, FTS WAND/BM25
-  bounds, window/join/GUC state machines, and manifest format gates (`ADR-0118`, `ADR-0121`,
-  `ADR-0122`).
+  bounds, window/join/GUC state machines, and manifest format gates ([ADR-0118](../adr/0118-offline-cargo-kani-formal-verification-scope-and.md), [ADR-0121](../adr/0121-dynamic-physical-slab-memoryarbitrator-and-cache.md),
+  [ADR-0122](../adr/0122-sizeclassslabcache-and-unified-blockcache.md)).
 - **`ASan` / `LSan` / `TSan` & `Miri`:** Nightly sanitizers for bounds/leak/race detection, plus
   `Miri` abstract-machine UB/aliasing checks over low-level allocator code (`memory/alloc.rs`).
 
@@ -109,7 +109,7 @@ oracles alongside ordinary unit tests.
   (`fuzz-smoke.py --check-coverage`) verifying corpora penetrate past header/CRC gates into payload
   decoding.
 - **Static guardrails (`cargo xtask check-disallowed`, `cargo xtask health --check`):** AST/token
-  push gates enforcing `unsafe` confinement, deterministic seams, `ADR-0113` memory rules, crate
+  push gates enforcing `unsafe` confinement, deterministic seams, [ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md) memory rules, crate
   dependency direction, and structural health ratchets.
 - **On-demand test strength (`test-strength-weekly.yml`):** Manual `workflow_dispatch` workflow
   for branch coverage (`llvm-cov --branch`) and mutation testing (`cargo-mutants`).

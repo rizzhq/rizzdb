@@ -6,13 +6,16 @@ decisions: storage and wire formats, transaction/MVCC semantics, SQL/planner/exe
 server runtime and security boundaries, and workspace crate boundaries. Demos, web UI, benchmarks,
 and internal tooling do not belong here.
 
-An ADR's state is recorded in its YAML front matter:
+An ADR's state is recorded in a metadata list directly below its `# ADR-NNNN — <title>` heading:
 
-- `id`: `ADR-NNNN` (numbers are permanent and never reused or renumbered when an older ADR is retired)
-- `title`: short decision title
-- `status`: `proposed` | `accepted` | `superseded` | `deprecated`
-- `created`: `YYYY-MM-DD`
-- Optional lineage fields: `superseded-by`, `superseded-in-part-by`, `amended-by`, `note`
+- `- **Status:**` `proposed` | `accepted` | `superseded` | `deprecated`
+- `- **Created:**` `YYYY-MM-DD`
+- Optional lineage fields (clickable relative links): `- **Superseded by:**`,
+  `- **Superseded in part by:**`, `- **Amended by:**`, `- **Note:**`
+
+Numbers are permanent and never reused or renumbered when an older ADR is retired. References to
+other ADRs in Markdown documentation are written as clickable relative links
+(`[ADR-NNNN](NNNN-<slug>.md)`).
 
 The body of an accepted ADR is never rewritten: a reversed decision gets a new ADR and the old one
 is marked `superseded`; smaller changes or refinements are appended as dated entries (`### YYYY-MM-DD`)

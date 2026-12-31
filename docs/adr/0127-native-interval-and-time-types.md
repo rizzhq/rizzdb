@@ -1,11 +1,7 @@
----
-id: ADR-0127
-title: "Native INTERVAL and TIME types"
-status: accepted
-created: 2026-12-30
----
-
 # ADR-0127 — Native INTERVAL and TIME types
+
+- **Status:** accepted
+- **Created:** 2026-12-30
 
 ## Context
 

@@ -1,15 +1,11 @@
----
-id: ADR-0090
-title: "Consolidate primary key onto ordered unique index machinery"
-status: accepted
-created: 2026-12-18
----
-
 # ADR-0090 — Consolidate primary key onto ordered unique index machinery
+
+- **Status:** accepted
+- **Created:** 2026-12-18
 
 ## Context
 
-Primary keys previously lived in a dedicated LSM tree (`Tree::Keys` / `LsmTreeKind::Keys`, `enc(pk) -> RowId`) with parallel code paths across `rizzdb-lsm`, `rizzdb-txn` (`TableReader`, `ConflictTable`, `Txn::own_keys`, `bulk_load`), `rizzdb-exec`, and `pg_catalog` (synthetic `_pkey` rows). Ordered `UNIQUE` indexes (`ADR-0029`, `Tree::Index(IndexId)`) already maintain the exact same sorted key-to-`RowId` mapping (`enc(tuple) || seq_be_8 -> seq_le_8`) with Bloom filters on the tuple prefix. Keeping both trees duplicates storage, compaction, manifest, recovery, conflict, and planner code ahead of extracting the LSM authority crate.
+Primary keys previously lived in a dedicated LSM tree (`Tree::Keys` / `LsmTreeKind::Keys`, `enc(pk) -> RowId`) with parallel code paths across `rizzdb-lsm`, `rizzdb-txn` (`TableReader`, `ConflictTable`, `Txn::own_keys`, `bulk_load`), `rizzdb-exec`, and `pg_catalog` (synthetic `_pkey` rows). Ordered `UNIQUE` indexes ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), `Tree::Index(IndexId)`) already maintain the exact same sorted key-to-`RowId` mapping (`enc(tuple) || seq_be_8 -> seq_le_8`) with Bloom filters on the tuple prefix. Keeping both trees duplicates storage, compaction, manifest, recovery, conflict, and planner code ahead of extracting the LSM authority crate.
 
 ## Decision
 
@@ -27,4 +23,4 @@ Primary keys previously lived in a dedicated LSM tree (`Tree::Keys` / `LsmTreeKi
 
 - `Tree::Keys`, duplicate `TableReader`/`Storage`/`Reader` PK methods, and synthetic `pg_catalog` `_pkey` rows disappear, simplifying `LsmAuthority`, `RefAuthority`, `ConflictTable`, `rizzdb-exec`, `pg_catalog`, and the storage crate extraction.
 - Keyless tables pay zero memtable/run overhead for keys; keyed tables share one code path for ordered unique indexes and primary keys, including index-only `COUNT(*)` over PK ranges.
-- On-disk format bumps (`ManifestV10`, WAL segment v9, payload v8) cleanly reject older directories via `UnsupportedFormat` (per `ADR-0053`, pre-1.0 compatibility policy).
+- On-disk format bumps (`ManifestV10`, WAL segment v9, payload v8) cleanly reject older directories via `UnsupportedFormat` (per [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), pre-1.0 compatibility policy).

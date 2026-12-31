@@ -1,27 +1,20 @@
----
-id: ADR-0030
-title: "Online index build, and dropping indexes and projections"
-status: accepted
-created: 2026-11-16
-superseded-in-part-by: [ADR-0035]
-amended-by: [ADR-0041]
----
-
 # ADR-0030 — Online index build, and dropping indexes and projections
 
-- **Status:** Accepted (2026-11-16)
-- **Audit (2026-11-26):** Superseded in part by ADR-0035; amended (P2 decision log row 17). The body below is the decision as accepted; what no longer
+- **Status:** accepted
+- **Created:** 2026-11-16
+- **Superseded in part by:** [ADR-0035](0035-resident-projections-retired.md)
+- **Amended by:** [ADR-0041](0041-foundation-crate-and-index-crate.md)
+- **Audit (2026-11-26):** Superseded in part by [ADR-0035](0035-resident-projections-retired.md); amended (P2 decision log row 17). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Date:** 2026-11-16
-- **Related:** ADR-0029 (ordered indexes as table trees), ADR-0012 (catalog DDL and the
-  manifest), ADR-0016 (synchronous maintenance, non-blocking reads), ADR-0019 (lock-hold
-  invariant), ADR-0020 (schema evolution: `ColumnInUse`), ADR-0022 (persisted
-  representations), ADR-0023 (the commit section and drained DDL); README invariants 1–3
+- **Related:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) (ordered indexes as table trees), [ADR-0012](0012-catalog-ddl-and-manifest.md) (catalog DDL and the
+  manifest), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) (synchronous maintenance, non-blocking reads), [ADR-0019](0019-lock-hold-invariant.md) (lock-hold
+  invariant), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md) (schema evolution: `ColumnInUse`), [ADR-0022](0022-persisted-representations.md) (persisted
+  representations), [ADR-0023](0023-group-commit-and-watermarks.md) (the commit section and drained DDL); README invariants 1–3
 
 ## Context
 
 `CREATE INDEX` on a table of millions of rows cannot run in the drained DDL section: the
-section blocks every commit (ADR-0023), and ADR-0019 bounds the work done under any lock
+section blocks every commit ([ADR-0023](0023-group-commit-and-watermarks.md)), and [ADR-0019](0019-lock-hold-invariant.md) bounds the work done under any lock
 hold. The build must be online. Commits continue while the index is filled, and an index
 larger than memory is written as runs without holding it in memory.
 
@@ -43,7 +36,7 @@ review). an earlier revision retires projections, so it needs a way to remove th
    Otherwise index reads answer `NotCovered`, and the automatic planner falls back to the
    table.
 2. **Write-only from `T0`.** From the `CreateIndex` commit on, in the DDL's drained section
-   (`ApplySink::index_added`), every commit of the table writes the index's entries (ADR-0029
+   (`ApplySink::index_added`), every commit of the table writes the index's entries ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)
    decision 2), including during recovery's replay. No read uses the tree yet.
 3. **Backfill at entry timestamp `T0`.** A maintenance step of the table scans the table at a
    snapshot `S ≥ T0` (normally the current one, or a new one when a build restarts after a
@@ -64,12 +57,12 @@ review). an earlier revision retires projections, so it needs a way to remove th
    them to the orphan scan.
 4. **Completion flag, flipped in the commit section.** After the install, the builder holds
    the commit section for an O(1) step. It sets the table's `complete(i)` flag and notes `F`,
-   the last assigned commit timestamp. A transaction's uniqueness probe (ADR-0029 decision 4)
+   the last assigned commit timestamp. A transaction's uniqueness probe ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 4)
    records whether it ran with `complete(i)` set. **Every** commit's validation (not only a
    commit whose catalog version is stale) checks each write that takes a tuple of a unique
    index `i`. If `complete(i)` is now set and the write's probe ran before it, the commit fails
    with `SchemaChanged` (retryable). Writes that take no tuple of `i` are not affected. A
-   snapshot whose catalog lacks `i` cannot reach this check: ADR-0029's `index_version` rule
+   snapshot whose catalog lacks `i` cannot reach this check: [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)'s `index_version` rule
    has already refused it. The recent-change table records `i`'s tuples from `T0` on.
 5. **Validation, once.** For a unique index, the builder waits until `visible_ts ≥ F`, then
    scans the complete tree at `V = visible_ts` for two visible entries with one non-NULL
@@ -82,7 +75,7 @@ review). an earlier revision retires projections, so it needs a way to remove th
    decision 4, and anything else restarts the backfill at a new snapshot.
 7. **Drops.** `drop_index` (bitmap or ordered) and `drop_projection` are DDL records
    (`DropIndex`, `DropProjection`) in a drained section, and a drop of an ordered index bumps
-   its table's `index_version` (ADR-0029 decision 5). From the drop on, the representation is
+   its table's `index_version` ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 5). From the drop on, the representation is
    gone for every snapshot, older ones included (review round 1, finding 5):
    - a read checks the **latest** catalog, or the table's tree set, not only the snapshot's
      list, and answers `NotCovered`. The planner falls back to the table, so results stay
@@ -100,7 +93,7 @@ review). an earlier revision retires projections, so it needs a way to remove th
 ## Alternatives considered
 
 - **Build inside the drained section.** It is simple, but it stops every commit for the
-  build's duration and breaks ADR-0019's work bound.
+  build's duration and breaks [ADR-0019](0019-lock-hold-invariant.md)'s work bound.
 - **Backfill entries at their row versions' timestamps.** Exact for every snapshot, but a
   row updated after `T0` without touching the indexed columns has no write-only entry and a
   version newer than `T0`. Its backfilled entry would then sit below an older one, breaking
@@ -112,7 +105,7 @@ review). an earlier revision retires projections, so it needs a way to remove th
   validation pass sufficient. The cost is that writers whose probe predates it retry with
   `SchemaChanged`.
 - **A final duplicate check of recent changes inside the drained section.** Bounded only by
-  the write rate during validation, so it can violate ADR-0019 under load.
+  the write rate during validation, so it can violate [ADR-0019](0019-lock-hold-invariant.md) under load.
 - **Dropped representations stay readable for older snapshots until the horizon passes.**
   This is exact, but every representation would need a retirement horizon of its own. With
   `NotCovered` and the planner's fallback, older readers get correct results through the
@@ -138,16 +131,16 @@ review). an earlier revision retires projections, so it needs a way to remove th
 Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
 The body above is unchanged. What it says that is no longer true:
 
-- `drop_projection`, `DropProjection` and the projection half of `ColumnInUse` (decision 7) are deleted; only `drop_index` remains (ADR-0035 decisions 1 and 5).
+- `drop_projection`, `DropProjection` and the projection half of `ColumnInUse` (decision 7) are deleted; only `drop_index` remains ([ADR-0035](0035-resident-projections-retired.md) decisions 1 and 5).
 - The build is an engine-side state machine with its own task (`StorageTask::Build`, `build_step`), not a maintenance step of the table (P2 decision log row 17).
-- Before the install, a flushing checkpoint raises the table's `replay_from` to `T0` (ADR-0037 implementation note).
+- Before the install, a flushing checkpoint raises the table's `replay_from` to `T0` ([ADR-0037](0037-change-driven-storage-policy.md) implementation note).
 
 ### 2026-11-29 — I4
 
 The online build of an ordered index and the replay of its deltas stay in the engine
 (`crates/rizzdb-txn/src/build.rs`, `recovery.rs`); the entry encoding they use (`OrderedIx`) and
 the deltas (`IndexDelta`, `replay_deltas`) are `rizzdb_index::ordered` since the earlier I4,
-unchanged (ADR-0041 decisions 3 and 4).
+unchanged ([ADR-0041](0041-foundation-crate-and-index-crate.md) decisions 3 and 4).
 
 ### 2026-12-10
 

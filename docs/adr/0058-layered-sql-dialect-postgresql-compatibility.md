@@ -1,16 +1,12 @@
----
-id: ADR-0058
-title: "Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server"
-status: accepted
-created: 2026-12-11
----
-
 # ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
+
+- **Status:** accepted
+- **Created:** 2026-12-11
 
 ## Context
 
 RizzDB provides drop-in PostgreSQL v3.0 wire compatibility, `COPY FROM STDIN`, pooler session
-commands, virtual `pg_catalog`/`information_schema` introspection (`ADR-0057`), and verified ORM
+commands, virtual `pg_catalog`/`information_schema` introspection ([ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md)), and verified ORM
 support (SQLAlchemy, Drizzle, `sqlx`, `psql`, `psycopg`). Strong PostgreSQL compatibility removes
 adoption friction by unlocking existing drivers, ORMs, and BI tools — yet promising 100% PostgreSQL
 cloning would constrain RizzDB's single-node HTAP + Search architecture (LSM/column storage without
@@ -27,7 +23,7 @@ without leaking into the storage engine or causing SQL syntax conflicts with Riz
      `rizzdb-txn`, `rizzdb`):** Completely PostgreSQL-agnostic MVCC, LSM/column storage, and index
      engine. No PostgreSQL OIDs, catalog tables, wire framing, or PG-specific isolation semantics
      may leak below `rizzdb-sql` / `rizzdb-query` (type-to-OID metadata stays a pure formatting
-     method in `rizzdb-core` per `ADR-0026`).
+     method in `rizzdb-core` per [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)).
    - **Layer 1 — RizzDB SQL (`rizzdb-sql`, `rizzdb-query`):** A single coherent SQL dialect rooted
      in standard SQL with PostgreSQL conventions (`$1`, `::`, `->`/`->>`, `ILIKE`, `ON CONFLICT`,
      `RETURNING`, `COPY`) plus **syntactically non-conflicting** RizzDB-native extensions
@@ -37,7 +33,7 @@ without leaking into the storage engine or causing SQL syntax conflicts with Riz
      `schema.table.column`, preferring PG `->`/`->>` for JSON paths).
    - **Layer 2 — PostgreSQL compatibility adapter (`rizzdb-server` + `pg_catalog.rs` overlay):**
      Sits on top of Layer 1 to provide the default client wire protocol (`pgwire` v3.0), virtual
-     `pg_catalog` / `information_schema` views (`ADR-0057`), PG catalog helper functions
+     `pg_catalog` / `information_schema` views ([ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md)), PG catalog helper functions
      (`to_regtype`, `::regclass`, `pg_get_expr`, etc.), and pooler session GUC handling.
 2. **PostgreSQL-compatible, not a PostgreSQL clone:**
    - RizzDB explicitly rejects features that conflict with its core architecture with clear errors
@@ -72,7 +68,7 @@ without leaking into the storage engine or causing SQL syntax conflicts with Riz
 ### 2026-12-11
 
 Decision 2 no longer lists tables without `PRIMARY KEY` as a non-goal: RizzDB now supports keyless
-tables natively via optional `Tree::Keys` (`ADR-0059`), leaving `Tree::Keys` empty and preserving
+tables natively via optional `Tree::Keys` ([ADR-0059](0059-tables-without-a-primary-key-via-optional-tree.md)), leaving `Tree::Keys` empty and preserving
 `RowId`-based MVCC Snapshot Isolation and multiset SQL semantics without introducing PostgreSQL
 `ctid` or hidden columns.
 
@@ -179,7 +175,7 @@ single coherent SQL dialect:
   lossless integer/float widening remain accepted.
 - **`ARRAY(SELECT ...)` (`DIFF-08`):** continues to serialize as PostgreSQL
   `{...}` text (`OID 25`) until native typed SQL `ARRAY` columns and wire OIDs (`_int4`, `_text`,
-  etc.) land with native array support (`ADR-0104`).
+  etc.) land with native array support ([ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)).
 
 ### 2026-12-20
 
