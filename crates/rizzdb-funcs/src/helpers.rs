@@ -211,7 +211,7 @@ pub fn format_pg_array_element(val: Option<&str>) -> String {
 
 /// Parses a PostgreSQL array literal (`{...}`) via [`rizzdb_core::parse_pg_array_elements`],
 /// metering element memory against the active query budget.
-pub(super) fn parse_pg_array<'a>(
+pub(super) fn parse_pg_array_elems_metered<'a>(
     rc: &'a dyn Resources,
     raw: &str,
 ) -> Result<(Vec<Option<String>>, Reservation<'a>)> {
@@ -231,27 +231,22 @@ pub(super) fn parse_pg_array<'a>(
 }
 
 /// Parses a (possibly multi-dimensional) PostgreSQL array literal via
-/// [`rizzdb_core::array::parse_pg_array`], metering amplification against the active query budget
-/// and checking cancellation before allocating.
+/// [`rizzdb_core::array::parse_pg_array_with_hooks`], metering amplification against the active
+/// query budget and polling cancellation during parsing (`ADR-0105`, `ADR-0113`).
 pub fn parse_pg_array_metered<'a>(
     rc: &'a dyn Resources,
     raw: &str,
 ) -> Result<(rizzdb_core::array::PgArray, Reservation<'a>)> {
-    rc.check_cancel()?;
     let mut guard = Reservation::new(rc);
-    if rc.metered() {
-        let est_elems = raw
-            .bytes()
-            .filter(|&b| b == b',' || b.is_ascii_whitespace())
-            .count()
-            .saturating_add(1);
-        let est_bytes = raw
-            .len()
-            .saturating_add(est_elems.saturating_mul(std::mem::size_of::<Option<String>>()));
-        guard.grow(est_bytes)?;
-    }
-    let parsed = rizzdb_core::array::parse_pg_array(raw)?;
-    rc.check_cancel()?;
+    let metered = rc.metered();
+    let mut cancel = || rc.check_cancel();
+    let mut reserve = |bytes: usize| -> Result<()> {
+        if metered {
+            guard.grow(bytes)?;
+        }
+        Ok(())
+    };
+    let parsed = rizzdb_core::array::parse_pg_array_with_hooks(raw, &mut cancel, &mut reserve)?;
     Ok((parsed, guard))
 }
 
@@ -318,7 +313,7 @@ pub(super) fn eval_pg_array_cmp(
             )));
         }
     };
-    let (elems, _parse_guard) = parse_pg_array(rc, rhs_str)?;
+    let (elems, _parse_guard) = parse_pg_array_elems_metered(rc, rhs_str)?;
     if elems.is_empty() {
         return Ok(Value::Bool(is_all));
     }

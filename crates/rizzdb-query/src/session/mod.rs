@@ -29,6 +29,8 @@ pub const MAX_GUC_VALUE_BYTES: usize = 4096;
 
 mod gucs;
 pub use gucs::{GucAction, GucValues, SessionGucs};
+#[cfg(kani)]
+pub(crate) use gucs::{GucStackEntry, GucStackState};
 
 /// PostgreSQL-style transaction block state (`TBlockState` in `xact.c`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

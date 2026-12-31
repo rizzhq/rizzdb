@@ -60,6 +60,79 @@ impl<K, V> LruIndex<K, V> {
         self.bytes
     }
 
+    #[inline]
+    fn map_heap_bytes(map_cap: usize) -> usize {
+        if map_cap == 0 {
+            0
+        } else {
+            // `hashbrown` allocates power-of-two bucket arrays (minimum 4 buckets) at 7/8 load
+            // factor plus 1 control byte per bucket and a 16-byte SIMD control tail.
+            let buckets = (map_cap.saturating_mul(8) / 7)
+                .max(map_cap.saturating_add(1))
+                .max(4)
+                .next_power_of_two();
+            buckets
+                .saturating_mul(std::mem::size_of::<(K, usize)>().saturating_add(1))
+                .saturating_add(16)
+        }
+    }
+
+    /// Approximate live heap bytes owned by this index's backing containers (`nodes`, `free`, and
+    /// `map` bucket/control-byte table), excluding the cached `K`/`V` heap payloads themselves
+    /// (`ADR-0113`, `ADR-0122`).
+    #[must_use]
+    pub fn container_heap_bytes(&self) -> u64 {
+        let nodes_bytes = self
+            .nodes
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Option<LruNode<K, V>>>());
+        let free_bytes = self
+            .free
+            .capacity()
+            .saturating_mul(std::mem::size_of::<usize>());
+        let map_bytes = Self::map_heap_bytes(self.map.capacity());
+        nodes_bytes
+            .saturating_add(free_bytes)
+            .saturating_add(map_bytes) as u64
+    }
+
+    /// Minimum backing-container heap bytes of a non-empty [`LruIndex`] (1 entry: 4-slot `nodes`
+    /// allocation + 4-bucket `hashbrown` table).
+    #[must_use]
+    pub fn min_non_empty_container_bytes() -> u64 {
+        let nodes_bytes = 4usize.saturating_mul(std::mem::size_of::<Option<LruNode<K, V>>>());
+        let map_bytes = Self::map_heap_bytes(1);
+        nodes_bytes.saturating_add(map_bytes) as u64
+    }
+
+    /// Projected backing-container heap growth in bytes for the next [`Self::insert`], allowing
+    /// callers to pre-evict LRU entries so freed slots are reused instead of doubling containers
+    /// past a shard memory budget (`ADR-0113`, `ADR-0122`).
+    #[must_use]
+    pub fn projected_insert_growth(&self, replacing_existing: bool) -> u64 {
+        if replacing_existing {
+            return 0;
+        }
+        let nodes_growth = if self.free.is_empty() && self.nodes.len() == self.nodes.capacity() {
+            let added_cap = if self.nodes.capacity() == 0 {
+                4
+            } else {
+                self.nodes.capacity()
+            };
+            added_cap.saturating_mul(std::mem::size_of::<Option<LruNode<K, V>>>())
+        } else {
+            0
+        };
+        let map_growth = if self.map.len() == self.map.capacity() {
+            let cur = Self::map_heap_bytes(self.map.capacity());
+            let next = Self::map_heap_bytes(self.map.len().saturating_add(1));
+            next.saturating_sub(cur)
+        } else {
+            0
+        };
+        nodes_growth.saturating_add(map_growth) as u64
+    }
+
     /// Number of live entries currently stored in this shard.
     #[inline]
     #[must_use]
@@ -72,6 +145,22 @@ impl<K, V> LruIndex<K, V> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+
+    #[inline]
+    fn shrink_if_empty(&mut self) {
+        if self.map.is_empty()
+            && (!self.nodes.is_empty()
+                || self.nodes.capacity() > 0
+                || self.free.capacity() > 0
+                || self.map.capacity() > 0)
+        {
+            self.nodes = Vec::new();
+            self.free = Vec::new();
+            self.map = FxMap::new();
+            self.head = LRU_NONE;
+            self.tail = LRU_NONE;
+        }
     }
 
     #[inline]
@@ -140,6 +229,17 @@ impl<K, V> LruIndex<K, V> {
         self.nodes[idx].as_ref().map(|n| &n.value)
     }
 
+    /// Looks up `key` without mutating LRU order, returning `(&value, recorded_charge)`.
+    #[inline]
+    pub fn peek_with_charge<Q>(&self, key: &Q) -> Option<(&V, u64)>
+    where
+        K: Borrow<Q> + Eq + Hash,
+        Q: Hash + Eq + ?Sized,
+    {
+        let &idx = self.map.get(key)?;
+        self.nodes[idx].as_ref().map(|n| (&n.value, n.charged))
+    }
+
     /// Looks up `key`, promotes it to MRU, and passes `(&mut value, old_charge)` to `on_hit` which
     /// returns `(new_charge, result)`.
     pub fn touch_with<Q, R>(
@@ -200,7 +300,17 @@ impl<K, V> LruIndex<K, V> {
     where
         K: Eq + Hash + Clone,
     {
-        let replaced = self.remove(&key);
+        if let Some(&idx) = self.map.get(&key) {
+            if idx != self.tail {
+                self.unlink(idx);
+                self.push_tail(idx);
+            }
+            let node = self.nodes[idx].as_mut().expect("mapped lru node exists");
+            let old_val = std::mem::replace(&mut node.value, value);
+            let old_charged = std::mem::replace(&mut node.charged, charged);
+            self.bytes = self.bytes - old_charged + charged;
+            return Some((old_val, old_charged));
+        }
         let node = LruNode {
             key: key.clone(),
             value,
@@ -219,7 +329,22 @@ impl<K, V> LruIndex<K, V> {
         self.push_tail(idx);
         self.map.insert(key, idx);
         self.bytes += charged;
-        replaced
+        None
+    }
+
+    fn remove_inner<Q>(&mut self, key: &Q) -> Option<(V, u64)>
+    where
+        K: Borrow<Q> + Eq + Hash,
+        Q: Hash + Eq + ?Sized,
+    {
+        let idx = self.map.remove(key)?;
+        self.unlink(idx);
+        let node = self.nodes[idx].take().expect("mapped lru node exists");
+        if !self.map.is_empty() {
+            self.free.push(idx);
+        }
+        self.bytes -= node.charged;
+        Some((node.value, node.charged))
     }
 
     /// Removes `key` if present and returns `(value, charged)` to be dropped outside the lock.
@@ -228,12 +353,9 @@ impl<K, V> LruIndex<K, V> {
         K: Borrow<Q> + Eq + Hash,
         Q: Hash + Eq + ?Sized,
     {
-        let idx = self.map.remove(key)?;
-        self.unlink(idx);
-        let node = self.nodes[idx].take().expect("mapped lru node exists");
-        self.free.push(idx);
-        self.bytes -= node.charged;
-        Some((node.value, node.charged))
+        let removed = self.remove_inner(key)?;
+        self.shrink_if_empty();
+        Some(removed)
     }
 
     /// Removes every entry whose key satisfies `pred` and returns all removed `(value, charged)`
@@ -253,34 +375,62 @@ impl<K, V> LruIndex<K, V> {
                 self.unlink(cur);
                 let node = self.nodes[cur].take().expect("valid lru node index");
                 self.map.remove(&node.key);
-                self.free.push(cur);
+                if !self.map.is_empty() {
+                    self.free.push(cur);
+                }
                 self.bytes -= node.charged;
                 removed.push((node.value, node.charged));
             }
             cur = next;
         }
+        self.shrink_if_empty();
         removed
     }
 
-    /// Evicts least-recently-used entries until `self.bytes <= capacity`, returning evicted
-    /// `(value, charged)` pairs to be dropped outside the shard lock.
+    /// Removes and returns the least-recently-used `(value, charged)` entry, shrinking backing
+    /// containers when the last entry is removed (`ADR-0122`).
+    pub fn pop_lru(&mut self) -> Option<(V, u64)>
+    where
+        K: Eq + Hash,
+    {
+        let lru = self.head;
+        if lru == LRU_NONE {
+            return None;
+        }
+        self.unlink(lru);
+        let node = self.nodes[lru].take().expect("lru head exists");
+        self.map.remove(&node.key);
+        if !self.map.is_empty() {
+            self.free.push(lru);
+        }
+        self.bytes -= node.charged;
+        self.shrink_if_empty();
+        Some((node.value, node.charged))
+    }
+
+    /// Evicts least-recently-used entries until `self.bytes <= capacity` (or all entries when
+    /// `capacity == 0`, including zero-charge entries), returning evicted `(value, charged)` pairs
+    /// to be dropped outside the shard lock.
     pub fn evict_to(&mut self, capacity: u64) -> Vec<(V, u64)>
     where
         K: Eq + Hash,
     {
-        if self.bytes <= capacity {
+        if capacity > 0 && self.bytes <= capacity {
             return Vec::new();
         }
         let mut evicted = Vec::new();
-        while self.bytes > capacity && self.head != LRU_NONE {
+        while self.head != LRU_NONE && (capacity == 0 || self.bytes > capacity) {
             let lru = self.head;
             self.unlink(lru);
             let node = self.nodes[lru].take().expect("lru head exists");
             self.map.remove(&node.key);
-            self.free.push(lru);
+            if !self.map.is_empty() {
+                self.free.push(lru);
+            }
             self.bytes -= node.charged;
             evicted.push((node.value, node.charged));
         }
+        self.shrink_if_empty();
         evicted
     }
 }

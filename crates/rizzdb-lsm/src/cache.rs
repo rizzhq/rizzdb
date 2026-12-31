@@ -83,6 +83,9 @@ impl std::fmt::Debug for Entry {
     }
 }
 
+/// `ArcInner` strong + weak atomic reference-count header bytes (`2 * size_of::<usize>()`).
+const ARC_CONTROL_BLOCK_BYTES: u64 = (2 * std::mem::size_of::<usize>()) as u64;
+
 impl Entry {
     fn charge(&self) -> u64 {
         match self {
@@ -92,19 +95,30 @@ impl Entry {
         }
     }
 
+    /// `Arc` control-block bytes not already folded into [`Self::charge`] (`Block::charge`
+    /// already includes its 16-byte `Arc` header).
+    #[inline]
+    fn arc_overhead(&self) -> u64 {
+        match self {
+            Entry::Block(_) => 0,
+            Entry::Chunk(_) | Entry::Custom { .. } | Entry::Meta { .. } => ARC_CONTROL_BLOCK_BYTES,
+        }
+    }
+
     #[inline]
     fn is_meta(&self) -> bool {
         matches!(self, Entry::Meta { .. })
     }
 }
 
-/// Per-shard wrapper over the shared O(1) intrusive [`LruIndex`] tracking metadata subtotals
-/// (`ADR-0122`).
+/// Per-shard wrapper over the shared O(1) intrusive [`LruIndex`] tracking metadata subtotals and
+/// container/`Arc` heap overhead (`ADR-0113`, `ADR-0122`).
 #[derive(Default)]
 struct Shard {
     lru: LruIndex<Key, Entry>,
     meta_bytes: u64,
     meta_entries: u64,
+    arc_overhead_bytes: u64,
 }
 
 impl Shard {
@@ -113,9 +127,36 @@ impl Shard {
         self.lru.bytes()
     }
 
+    /// Backing `LruIndex` container heap + per-entry `Arc` control-block overhead not counted in
+    /// payload [`Self::bytes`].
+    #[inline]
+    fn overhead_bytes(&self) -> u64 {
+        self.lru
+            .container_heap_bytes()
+            .saturating_add(self.arc_overhead_bytes)
+    }
+
+    /// Total live heap bytes (`payload + LruIndex containers + Arc headers`) reported to
+    /// `MemoryClass::Cache`.
+    #[inline]
+    fn memory_bytes(&self) -> u64 {
+        self.lru.bytes().saturating_add(self.overhead_bytes())
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.lru.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.lru.is_empty()
+    }
+
+    #[inline]
+    fn existing_entry_cost(&self, key: &Key) -> Option<u64> {
+        let (entry, charged) = self.lru.peek_with_charge(key)?;
+        Some(charged.saturating_add(entry.arc_overhead()))
     }
 
     /// Makes `key` the most recently used and reconciles its charge (it may have grown).
@@ -154,13 +195,16 @@ impl Shard {
 
     fn insert(&mut self, key: Key, entry: Entry, charged: u64) -> Option<Entry> {
         let is_meta = entry.is_meta();
+        let added_arc = entry.arc_overhead();
         let replaced = self.lru.insert(key, entry, charged);
-        if let Some((ref old, old_c)) = replaced
-            && old.is_meta()
-        {
-            self.meta_bytes -= old_c;
-            self.meta_entries -= 1;
+        if let Some((ref old, old_c)) = replaced {
+            self.arc_overhead_bytes -= old.arc_overhead();
+            if old.is_meta() {
+                self.meta_bytes -= old_c;
+                self.meta_entries -= 1;
+            }
         }
+        self.arc_overhead_bytes += added_arc;
         if is_meta {
             self.meta_bytes += charged;
             self.meta_entries += 1;
@@ -170,6 +214,7 @@ impl Shard {
 
     fn remove(&mut self, key: &Key) -> Option<Entry> {
         let (entry, charged) = self.lru.remove(key)?;
+        self.arc_overhead_bytes -= entry.arc_overhead();
         if entry.is_meta() {
             self.meta_bytes -= charged;
             self.meta_entries -= 1;
@@ -183,6 +228,7 @@ impl Shard {
         let removed = self.lru.remove_where(|k| k.0 == file);
         let mut out = Vec::with_capacity(removed.len());
         for (entry, charged) in removed {
+            self.arc_overhead_bytes -= entry.arc_overhead();
             if entry.is_meta() {
                 self.meta_bytes -= charged;
                 self.meta_entries -= 1;
@@ -192,17 +238,30 @@ impl Shard {
         out
     }
 
-    /// Evicts least recently used blocks until the shard is within `capacity` (the most
-    /// recently used last: a block grown past the capacity on its own goes too; its readers
-    /// keep it). Returns the evicted blocks, to drop after the lock is released.
-    fn evict_to(&mut self, capacity: u64) -> Vec<Entry> {
-        let evicted = self.lru.evict_to(capacity);
-        let mut out = Vec::with_capacity(evicted.len());
-        for (entry, charged) in evicted {
-            if entry.is_meta() {
-                self.meta_bytes -= charged;
-                self.meta_entries -= 1;
-            }
+    fn pop_lru(&mut self) -> Option<Entry> {
+        let (entry, charged) = self.lru.pop_lru()?;
+        self.arc_overhead_bytes -= entry.arc_overhead();
+        if entry.is_meta() {
+            self.meta_bytes -= charged;
+            self.meta_entries -= 1;
+        }
+        Some(entry)
+    }
+
+    /// Evicts least recently used entries until total shard memory (`payload + LruIndex
+    /// containers + Arc headers`) is at most `capacity` (or all entries when `capacity == 0`,
+    /// including zero-charge entries). Because `LruIndex::shrink_if_empty` zeroes backing
+    /// allocations when the last entry is removed, this loop always terminates with
+    /// `self.memory_bytes() <= capacity` (`ADR-0113`, `ADR-0122`).
+    fn evict_to_memory(&mut self, capacity: u64) -> Vec<Entry> {
+        if capacity > 0 && self.memory_bytes() <= capacity {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        while !self.is_empty() && (capacity == 0 || self.memory_bytes() > capacity) {
+            let Some(entry) = self.pop_lru() else {
+                break;
+            };
             out.push(entry);
         }
         out
@@ -423,25 +482,37 @@ impl BlockCache {
             .peek_pinned(SlabCacheKey::for_file(file, offset, part))
     }
 
-    /// O(1) live charged bytes currently held across all shards.
+    /// O(1) live charged payload bytes currently held across all shards.
     #[must_use]
     pub fn used_bytes(&self) -> u64 {
         self.used_bytes.load(Ordering::Relaxed)
     }
 
+    /// Live `LruIndex` container + per-entry `Arc` overhead bytes currently held across all shards
+    /// (counted alongside [`Self::used_bytes`] in `MemoryClass::Cache`).
+    #[must_use]
+    pub fn overhead_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| lock(s).overhead_bytes())
+            .fold(0u64, u64::saturating_add)
+    }
+
     #[inline]
-    fn adjust_used_bytes(&self, before: u64, after: u64) {
-        if after == before {
-            return;
+    fn adjust_used_bytes(&self, before: (u64, u64), after: (u64, u64)) {
+        let (before_payload, before_mem) = before;
+        let (after_payload, after_mem) = after;
+        if after_payload > before_payload {
+            self.used_bytes
+                .fetch_add(after_payload - before_payload, Ordering::Relaxed);
+        } else if before_payload > after_payload {
+            self.used_bytes
+                .fetch_sub(before_payload - after_payload, Ordering::Relaxed);
         }
-        if after > before {
-            let delta = after - before;
-            self.used_bytes.fetch_add(delta, Ordering::Relaxed);
-            self.memory_slot.add(delta);
-        } else {
-            let delta = before - after;
-            self.used_bytes.fetch_sub(delta, Ordering::Relaxed);
-            self.memory_slot.sub(delta);
+        if after_mem > before_mem {
+            self.memory_slot.add(after_mem - before_mem);
+        } else if before_mem > after_mem {
+            self.memory_slot.sub(before_mem - after_mem);
         }
     }
 
@@ -572,15 +643,15 @@ impl BlockCache {
         self.check_allowed();
         let (found, evicted) = {
             let mut s = self.shard(&key);
-            let before = s.bytes();
+            let before = (s.bytes(), s.memory_bytes());
             let shard_cap = self.shard_capacity();
             let found = s.touch(key);
-            let evicted = if s.bytes() > shard_cap {
-                s.evict_to(shard_cap)
+            let evicted = if (shard_cap == 0 && !s.is_empty()) || s.memory_bytes() > shard_cap {
+                s.evict_to_memory(shard_cap)
             } else {
                 Vec::new()
             };
-            self.adjust_used_bytes(before, s.bytes());
+            self.adjust_used_bytes(before, (s.bytes(), s.memory_bytes()));
             (found, evicted)
         };
         if is_meta {
@@ -690,21 +761,43 @@ impl BlockCache {
         self.check_allowed();
         let is_meta = entry.is_meta();
         let c = entry.charge();
-        let evicted;
+        let entry_direct = c.saturating_add(entry.arc_overhead());
+        let min_entry_mem =
+            entry_direct.saturating_add(LruIndex::<Key, Entry>::min_non_empty_container_bytes());
+        let mut evicted = Vec::new();
         let replaced;
         {
             let mut s = self.shard(&key);
-            let before = s.bytes();
+            let before = (s.bytes(), s.memory_bytes());
             let shard_cap = self.shard_capacity();
-            if c > shard_cap {
+            if shard_cap == 0 || min_entry_mem > shard_cap {
                 return;
             }
             // Reconcile the most recently cached block's charge in O(1): sequential scans decode
             // lazy rows after `insert` without re-touching the block via `get`.
             s.reconcile_tail();
+            // Pre-evict LRU entries before inserting so `LruIndex` reuses freed `nodes`/`map`
+            // slots instead of doubling backing containers past `shard_cap` and flushing the
+            // shard.
+            while !s.is_empty() {
+                let existing = s.existing_entry_cost(&key);
+                let growth = s.lru.projected_insert_growth(existing.is_some());
+                let projected = s
+                    .memory_bytes()
+                    .saturating_sub(existing.unwrap_or(0))
+                    .saturating_add(entry_direct)
+                    .saturating_add(growth);
+                if projected <= shard_cap {
+                    break;
+                }
+                let Some(ev) = s.pop_lru() else {
+                    break;
+                };
+                evicted.push(ev);
+            }
             replaced = s.insert(key, entry, c);
-            evicted = s.evict_to(shard_cap);
-            self.adjust_used_bytes(before, s.bytes());
+            evicted.extend(s.evict_to_memory(shard_cap));
+            self.adjust_used_bytes(before, (s.bytes(), s.memory_bytes()));
         }
         if is_meta {
             self.meta_inserts.fetch_add(1, Ordering::Relaxed);
@@ -727,9 +820,9 @@ impl BlockCache {
             // Dropped after the shard lock is released.
             let removed = {
                 let mut s = self.shard(&key);
-                let before = s.bytes();
+                let before = (s.bytes(), s.memory_bytes());
                 let removed = s.remove(&key);
-                self.adjust_used_bytes(before, s.bytes());
+                self.adjust_used_bytes(before, (s.bytes(), s.memory_bytes()));
                 removed
             };
             drop(removed);
@@ -747,9 +840,9 @@ impl BlockCache {
         for shard in &self.shards {
             let removed = {
                 let mut s = lock(shard);
-                let before = s.bytes();
+                let before = (s.bytes(), s.memory_bytes());
                 let removed = s.remove_file(file);
-                self.adjust_used_bytes(before, s.bytes());
+                self.adjust_used_bytes(before, (s.bytes(), s.memory_bytes()));
                 removed
             };
             drop(removed);
@@ -765,7 +858,9 @@ impl BlockCache {
         let _pause = rizzdb_core::QueryAllocScope::pause();
         let target_shard =
             (capacity / self.shards.len() as u64).min(self.configured_shard_capacity);
-        if self.effective_shard_capacity.load(Ordering::Acquire) == target_shard {
+        let target_total = target_shard.saturating_mul(self.shards.len() as u64);
+        let prev_cap = self.effective_shard_capacity.load(Ordering::Acquire);
+        if prev_cap == target_shard && self.memory_slot.get() <= target_total {
             return;
         }
         self.check_allowed();
@@ -774,18 +869,18 @@ impl BlockCache {
         let prev = self
             .effective_shard_capacity
             .swap(target_shard, Ordering::AcqRel);
-        if target_shard < prev {
+        if target_shard < prev || target_shard == 0 || self.memory_slot.get() > target_total {
             for shard in &self.shards {
                 let evicted = {
                     let mut s = lock(shard);
-                    let before = s.bytes();
+                    let before = (s.bytes(), s.memory_bytes());
                     let cap = self.shard_capacity();
-                    let evicted = if s.bytes() > cap {
-                        s.evict_to(cap)
+                    let evicted = if (cap == 0 && !s.is_empty()) || s.memory_bytes() > cap {
+                        s.evict_to_memory(cap)
                     } else {
                         Vec::new()
                     };
-                    self.adjust_used_bytes(before, s.bytes());
+                    self.adjust_used_bytes(before, (s.bytes(), s.memory_bytes()));
                     evicted
                 };
                 if !evicted.is_empty() {
@@ -926,6 +1021,16 @@ mod tests {
         rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache)
     }
 
+    /// Exact `LruIndex` container bytes for a 1-shard cache holding `n` entries, plus one initial
+    /// 4-slot `free` allocation reserved for steady-state eviction reuse.
+    pub(crate) fn test_shard_overhead(n: usize) -> u64 {
+        let mut lru = LruIndex::<Key, Entry>::new();
+        for i in 0..n as u64 {
+            lru.insert((FileId(0), i, 0), Entry::Block(block(1)), 1);
+        }
+        lru.container_heap_bytes() + (4 * std::mem::size_of::<usize>()) as u64
+    }
+
     /// A lazy block's charge grows with each first decode (not with a repeated or a projected
     /// one), and the cache charges the growth at the next `get`.
     #[test]
@@ -980,7 +1085,8 @@ mod tests {
     #[test]
     fn a_block_grown_over_capacity_evicts_others() {
         let base = charge(&row_block(8));
-        let cache = BlockCache::with_shards(3 * base + base / 2, 1, test_slot());
+        let ov3 = test_shard_overhead(3);
+        let cache = BlockCache::with_shards(3 * base + base / 2 + ov3, 1, test_slot());
         let blocks: Vec<_> = (0..3).map(|_| row_block(8)).collect();
         for (off, b) in blocks.iter().enumerate() {
             cache.insert(FileId(1), off as u64, b.clone());
@@ -995,7 +1101,10 @@ mod tests {
         );
         assert!(cache.get(FileId(1), 2).is_some());
         let s = cache.stats();
-        assert!(s.bytes <= cache.shard_capacity(), "{s:?}");
+        assert!(
+            s.bytes + cache.overhead_bytes() <= cache.shard_capacity(),
+            "{s:?}"
+        );
         assert!(
             cache.get(FileId(1), 0).is_none(),
             "the least recently used went first"
@@ -1003,7 +1112,8 @@ mod tests {
         assert!(cache.get(FileId(1), 2).is_some());
         assert!(s.evictions >= 1);
         // Grown past the whole capacity: a get returns it and evicts it.
-        let small = BlockCache::with_shards(base + base / 4, 1, test_slot());
+        let ov1 = test_shard_overhead(1);
+        let small = BlockCache::with_shards(base + base / 4 + ov1, 1, test_slot());
         let big = row_block(8);
         small.insert(FileId(2), 0, big.clone());
         for i in 0..8 {
@@ -1012,6 +1122,7 @@ mod tests {
         assert!(small.get(FileId(2), 0).is_some(), "the reader gets it");
         let s = small.stats();
         assert_eq!((s.blocks, s.bytes), (0, 0));
+        assert_eq!(small.overhead_bytes(), 0);
         assert!(small.get(FileId(2), 0).is_none());
     }
 
@@ -1024,7 +1135,9 @@ mod tests {
         // zero-copy in `raw`, their `u32` offsets, and the `Arc<Block>`.
         let slots = 4 * ((4 + 13 + 8 + 1) + std::mem::size_of::<u32>()) + 8;
         assert_eq!(c, (16 + std::mem::size_of::<Block>() + slots) as u64);
-        let cache = BlockCache::with_shards(3 * c, 1, test_slot());
+        let ov = test_shard_overhead(3);
+        let cap = 3 * c + ov;
+        let cache = BlockCache::with_shards(cap, 1, test_slot());
         let f = FileId(1);
         for off in [10, 20, 30] {
             cache.insert(f, off, block(4));
@@ -1041,10 +1154,14 @@ mod tests {
         let s = cache.stats();
         assert_eq!((s.blocks, s.bytes, s.evictions), (3, 3 * c, 1));
         assert_eq!((s.hits, s.misses, s.inserts), (4, 1, 5));
+        assert!(s.bytes + cache.overhead_bytes() <= cap);
         // A larger block evicts as many as needed.
         cache.insert(f, 50, block(9));
         let s = cache.stats();
-        assert!(s.bytes <= 3 * c, "{s:?}");
+        assert!(
+            s.bytes <= 3 * c && s.bytes + cache.overhead_bytes() <= cap,
+            "{s:?}"
+        );
         assert!(cache.get(f, 50).is_some());
         // A block above the shard capacity is not cached.
         cache.insert(f, 60, block(40));
@@ -1074,7 +1191,10 @@ mod tests {
             small.insert(FileId(3), off, block(3));
         }
         let s = small.stats();
-        assert!(s.bytes <= 16 * 1024 && s.evictions > 0, "{s:?}");
+        assert!(
+            s.bytes + small.overhead_bytes() <= 16 * 1024 && s.evictions > 0,
+            "{s:?}"
+        );
         assert!(s.blocks >= 16, "every shard holds blocks: {s:?}");
     }
 
@@ -1082,7 +1202,10 @@ mod tests {
     fn set_effective_capacity_evicts_immediately_and_clamps_to_configured() {
         let b = block(4);
         let c = charge(&b);
-        let cache = BlockCache::with_shards(4 * c, 1, test_slot());
+        let ov4 = test_shard_overhead(4);
+        let cap4 = 4 * c + ov4;
+        let cap2 = 2 * c + ov4;
+        let cache = BlockCache::with_shards(cap4, 1, test_slot());
         let f = FileId(7);
         for off in [1, 2, 3, 4] {
             cache.insert(f, off, block(4));
@@ -1090,9 +1213,10 @@ mod tests {
         assert_eq!((cache.stats().blocks, cache.stats().bytes), (4, 4 * c));
 
         // Shrinking effective capacity to 2 blocks evicts the 2 oldest blocks (1 and 2) immediately.
-        cache.set_effective_capacity(2 * c);
-        assert_eq!(cache.capacity(), 2 * c);
+        cache.set_effective_capacity(cap2);
+        assert_eq!(cache.capacity(), cap2);
         assert_eq!((cache.stats().blocks, cache.stats().bytes), (2, 2 * c));
+        assert!(cache.used_bytes() + cache.overhead_bytes() <= cap2);
         assert!(cache.get(f, 1).is_none());
         assert!(cache.get(f, 2).is_none());
         assert!(cache.get(f, 3).is_some());
@@ -1101,20 +1225,22 @@ mod tests {
         // Shrinking to 0 evicts everything and refuses new inserts.
         cache.set_effective_capacity(0);
         assert_eq!((cache.stats().blocks, cache.stats().bytes), (0, 0));
+        assert_eq!(cache.overhead_bytes(), 0);
         cache.insert(f, 5, block(4));
         assert_eq!(cache.stats().blocks, 0);
 
-        // Raising past configured_capacity clamps back to configured_capacity (4 * c).
+        // Raising past configured_capacity clamps back to configured_capacity.
         cache.set_effective_capacity(100 * c);
-        assert_eq!(cache.capacity(), 4 * c);
-        assert_eq!(cache.configured_capacity(), 4 * c);
+        assert_eq!(cache.capacity(), cap4);
+        assert_eq!(cache.configured_capacity(), cap4);
         cache.insert(f, 5, block(4));
         assert_eq!(cache.stats().blocks, 1);
     }
 
     #[test]
     fn custom_entries_lru_charge_and_eviction() {
-        let cache = BlockCache::with_shards(256, 1, test_slot());
+        let cap = 256 + 2 * ARC_CONTROL_BLOCK_BYTES + test_shard_overhead(2);
+        let cache = BlockCache::with_shards(cap, 1, test_slot());
         let f = FileId(77);
         assert!(cache.get_custom::<Vec<u8>>(f, 0, 1).is_none());
 
@@ -1127,12 +1253,14 @@ mod tests {
         // Inserting a 3rd 100-byte entry evicts LRU (offset 100, since offset 0 was touched).
         cache.insert_custom(f, 200, 1, Arc::new(vec![3u8; 64]), 100);
         assert_eq!(cache.used_bytes(), 200);
+        assert!(cache.used_bytes() + cache.overhead_bytes() <= cap);
         assert!(cache.get_custom::<Vec<u8>>(f, 100, 1).is_none());
         assert!(cache.get_custom::<Vec<u8>>(f, 0, 1).is_some());
         assert!(cache.get_custom::<Vec<u8>>(f, 200, 1).is_some());
 
         cache.evict_file(f, [(0, 1), (200, 1)]);
         assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.overhead_bytes(), 0);
         assert!(cache.get_custom::<Vec<u8>>(f, 0, 1).is_none());
     }
 
@@ -1142,7 +1270,8 @@ mod tests {
         let slot = mgr.slot(rizzdb_core::MemoryClass::Cache);
         let b = block(4);
         let b_charge = charge(&b);
-        let cache = BlockCache::with_shards(2 * b_charge, 1, slot);
+        let cap = 2 * b_charge + 2 * ARC_CONTROL_BLOCK_BYTES + test_shard_overhead(2);
+        let cache = BlockCache::with_shards(cap, 1, slot);
         let f1 = FileId(10);
         let f2 = FileId(11);
 
@@ -1154,7 +1283,12 @@ mod tests {
         assert_eq!(s.meta_bytes, b_charge);
         assert_eq!(s.bytes, 2 * b_charge);
         assert_eq!(cache.used_bytes(), 2 * b_charge);
-        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), 2 * b_charge);
+        assert!(cache.overhead_bytes() > 0);
+        assert_eq!(
+            mgr.used(rizzdb_core::MemoryClass::Cache),
+            cache.used_bytes() + cache.overhead_bytes()
+        );
+        assert!(mgr.used(rizzdb_core::MemoryClass::Cache) <= cap);
         assert_eq!(s.inserts, 1);
         assert_eq!(s.meta_inserts, 1);
 
@@ -1188,12 +1322,153 @@ mod tests {
             (s.blocks, s.meta_entries, s.meta_bytes, s.bytes),
             (0, 1, b_charge, b_charge)
         );
-        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), b_charge);
+        assert_eq!(
+            mgr.used(rizzdb_core::MemoryClass::Cache),
+            cache.used_bytes() + cache.overhead_bytes()
+        );
 
         cache.evict_all_of_file(f2);
         assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.overhead_bytes(), 0);
         assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), 0);
         assert_eq!(cache.stats().meta_entries, 0);
+    }
+
+    #[test]
+    fn small_entries_report_lru_container_and_arc_overhead_in_memory_slot() {
+        let mgr = rizzdb_core::MemoryManager::new(64 << 20);
+        let cache = BlockCache::new(32 << 20, mgr.slot(rizzdb_core::MemoryClass::Cache));
+        let f = FileId(42);
+        let count = 4_000u64;
+        for i in 0..count {
+            cache.insert_custom(f, i, 1, Arc::new([0u8; 64]), 64);
+        }
+        let payload = cache.used_bytes();
+        let overhead = cache.overhead_bytes();
+        let reported = mgr.used(rizzdb_core::MemoryClass::Cache);
+        assert_eq!(payload, count * 64);
+        assert!(
+            overhead >= count * (ARC_CONTROL_BLOCK_BYTES + 80),
+            "expected LruIndex + Arc overhead for {count} small entries, got {overhead}"
+        );
+        assert_eq!(reported, payload + overhead);
+
+        cache.evict_all_of_file(f);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.overhead_bytes(), 0);
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), 0);
+    }
+
+    #[test]
+    fn tight_budget_small_entries_reclaim_keeps_cache_within_ceiling_and_unblocks_query() {
+        let budget = 2u64 << 20;
+        let mgr = rizzdb_core::MemoryManager::new(budget);
+        let max_cache = mgr.dynamic_cache_ceiling();
+        let arb = rizzdb_core::MemoryArbitrator::new(
+            budget,
+            rizzdb_core::DEFAULT_SLAB_BYTES,
+            rizzdb_core::default_work_reserve(budget),
+        );
+        let cache = Arc::new(BlockCache::with_arbitrator(
+            max_cache,
+            arb,
+            mgr.slot(rizzdb_core::MemoryClass::Cache),
+        ));
+        let weak_cache = Arc::downgrade(&cache);
+        let weak_mgr = Arc::downgrade(&mgr);
+        mgr.set_reclaim_hook(Arc::new(move || {
+            if let (Some(c), Some(m)) = (weak_cache.upgrade(), weak_mgr.upgrade()) {
+                c.set_effective_capacity(m.cache_target(max_cache, 0));
+            }
+        }));
+
+        let f = FileId(99);
+        for i in 0..30_000u64 {
+            cache.insert_custom(f, i, 1, Arc::new([0u8; 64]), 64);
+        }
+
+        let used_cache = mgr.used(rizzdb_core::MemoryClass::Cache);
+        assert_eq!(used_cache, cache.used_bytes() + cache.overhead_bytes());
+        assert!(
+            used_cache <= max_cache,
+            "MemoryClass::Cache ({used_cache}) breached dynamic_cache_ceiling ({max_cache})"
+        );
+        assert!(
+            cache.stats().blocks > 1000,
+            "cache should stay warmly populated under steady-state eviction: {:?}",
+            cache.stats()
+        );
+
+        // 1-byte Query reservation MUST succeed immediately without OOM lockout.
+        let q1 = mgr.reserve_hard(rizzdb_core::MemoryClass::Query, 1);
+        assert!(q1.is_ok(), "1-byte Query reservation failed: {q1:?}");
+        drop(q1);
+
+        // Larger Query reservation exceeding the 10% work_reserve (~204 KiB) while within the
+        // per-class Query cap (256 KiB) MUST trigger cache reclaim and succeed.
+        let q_big = mgr.reserve_hard(rizzdb_core::MemoryClass::Query, 240 * 1024);
+        assert!(
+            q_big.is_ok(),
+            "240 KiB Query reservation should succeed via cache reclaim: {q_big:?}"
+        );
+        assert!(
+            mgr.used(rizzdb_core::MemoryClass::Cache) <= cache.capacity(),
+            "reclaimed cache must stay within shrunken capacity"
+        );
+        drop(q_big);
+
+        cache.set_effective_capacity(max_cache / 2);
+        assert!(mgr.used(rizzdb_core::MemoryClass::Cache) <= max_cache / 2);
+    }
+
+    #[test]
+    fn zero_capacity_and_zero_charge_entries_never_leak_overhead() {
+        // Verify min_non_empty_container_bytes is a sound lower bound for a 1-entry LruIndex.
+        let mut single = LruIndex::<Key, Entry>::new();
+        single.insert((FileId(0), 0, 0), Entry::Block(block(1)), 1);
+        assert!(
+            LruIndex::<Key, Entry>::min_non_empty_container_bytes()
+                <= single.container_heap_bytes()
+        );
+
+        // 1. Zero-capacity cache rejects charge == 0 entries completely.
+        let mgr = rizzdb_core::MemoryManager::new(1 << 20);
+        let zero_cache = BlockCache::with_shards(0, 1, mgr.slot(rizzdb_core::MemoryClass::Cache));
+        for i in 0..1_000u64 {
+            zero_cache.insert_custom(FileId(1), i, 1, Arc::new(()), 0);
+            zero_cache.insert_meta(FileId(1), i, 2, Arc::new(()), 0);
+        }
+        assert_eq!(zero_cache.stats().blocks, 0);
+        assert_eq!(zero_cache.stats().meta_entries, 0);
+        assert_eq!(zero_cache.used_bytes(), 0);
+        assert_eq!(zero_cache.overhead_bytes(), 0);
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), 0);
+        drop(zero_cache);
+
+        // 2. Non-zero capacity bounds charge == 0 entries by overhead, and set_effective_capacity(0)
+        //    evicts all of them leaving 0 blocks, 0 overhead, and 0 MemoryClass::Cache.
+        let cache = BlockCache::with_shards(4096, 1, mgr.slot(rizzdb_core::MemoryClass::Cache));
+        for i in 0..500u64 {
+            cache.insert_custom(FileId(2), i, 1, Arc::new(()), 0);
+        }
+        assert!(mgr.used(rizzdb_core::MemoryClass::Cache) <= 4096);
+        assert!(cache.stats().blocks > 0);
+        cache.set_effective_capacity(0);
+        assert_eq!(cache.stats().blocks, 0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.overhead_bytes(), 0);
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), 0);
+
+        // 3. Direct LruIndex::evict_to(0) evicts charge == 0 entries and frees containers.
+        let mut lru = LruIndex::<u64, ()>::new();
+        for i in 0..100u64 {
+            lru.insert(i, (), 0);
+        }
+        assert_eq!(lru.len(), 100);
+        let evicted = lru.evict_to(0);
+        assert_eq!(evicted.len(), 100);
+        assert!(lru.is_empty());
+        assert_eq!(lru.container_heap_bytes(), 0);
     }
 }
 
@@ -1212,9 +1487,10 @@ mod loom_tests {
                 let b0 = super::tests::block(4);
                 let b1 = super::tests::block(4);
                 let c = charge(&b0);
+                let ov = super::tests::test_shard_overhead(2);
                 let slot =
                     rizzdb_core::MemoryManager::unlimited().slot(rizzdb_core::MemoryClass::Cache);
-                let cache = loom::sync::Arc::new(BlockCache::with_shards(2 * c, 1, slot));
+                let cache = loom::sync::Arc::new(BlockCache::with_shards(2 * c + ov, 1, slot));
 
                 let c1 = loom::sync::Arc::clone(&cache);
                 let reader_inserter = loom::thread::spawn(move || {
@@ -1228,7 +1504,7 @@ mod loom_tests {
 
                 let c2 = loom::sync::Arc::clone(&cache);
                 let evictor_and_shrinker = loom::thread::spawn(move || {
-                    c2.set_effective_capacity(c);
+                    c2.set_effective_capacity(c + ov);
                     c2.evict_file(FileId(1), [(0, 0)]);
                 });
 
@@ -1236,10 +1512,11 @@ mod loom_tests {
                 evictor_and_shrinker.join().unwrap();
 
                 let s = cache.stats();
-                assert_eq!(cache.capacity(), c);
+                assert_eq!(cache.capacity(), c + ov);
                 assert!(
-                    s.bytes <= c && s.blocks <= 1,
-                    "cache exceeded shrunk effective capacity: {s:?} vs {c}"
+                    s.bytes + cache.overhead_bytes() <= c + ov && s.blocks <= 1,
+                    "cache exceeded shrunk effective capacity: {s:?} vs {}",
+                    c + ov
                 );
                 assert_eq!(s.bytes, s.blocks * c, "exact shard byte accounting: {s:?}");
             },

@@ -846,10 +846,17 @@ pub fn build_multidim_array(
         let sub = match v {
             Value::Array(a) => a.clone(),
             Value::Text(s) => {
-                let _parse_guard = reserve_scalar_bytes(rc, s.len().saturating_mul(2))?;
-                rizzdb_core::ArrayVal::parse_pg_text_with_enums(elem, s, rc.time_zone(), &|id| {
-                    rc.enum_def(id)
-                })?
+                let mut parse_guard = Reservation::new(rc);
+                let mut check_cancel = || rc.check_cancel();
+                let mut reserve_bytes = |bytes: usize| parse_guard.grow(bytes);
+                rizzdb_core::ArrayVal::parse_pg_text_with_hooks(
+                    elem,
+                    s,
+                    rc.time_zone(),
+                    &|id| rc.enum_def(id),
+                    &mut check_cancel,
+                    &mut reserve_bytes,
+                )?
             }
             Value::Null => {
                 return Err(invalid(

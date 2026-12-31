@@ -5773,11 +5773,12 @@ fn round_nine_trim_array_json_budget_and_like_escape() {
             "{storage:?}: LTRIM must honor cancellation, got {err:?}"
         );
 
-        // 2. parse_pg_array and JSON_BUILD_OBJECT meter amplification against QueryMemoryPool,
-        //    and SUBSTR slices UTF-8 directly without Vec<char>.
+        // 2. parse_pg_array_with_hooks (ARRAY_UPPER and TEXT::TEXT[] casts) and JSON_BUILD_OBJECT
+        //    meter amplification against QueryMemoryPool, and SUBSTR slices UTF-8 directly without
+        //    Vec<char>.
         let pool_512k = QueryMemoryPool::new(512 * 1024);
         for sql in [
-            "SELECT ARRAY_UPPER(REPEAT('a ', 100000), 1)",
+            "SELECT ('{' || REPEAT('a,', 100000) || 'a}')::TEXT[]",
             "SELECT ARRAY_UPPER('{' || REPEAT('a,', 100000) || 'a}', 1)",
             "SELECT JSON_BUILD_OBJECT('k', REPEAT('\x01', 300000))",
         ] {
@@ -5795,6 +5796,25 @@ fn round_nine_trim_array_json_budget_and_like_escape() {
             );
             assert_eq!(pool_512k.used(), 0);
         }
+        // Malformed non-brace input rejects immediately as InvalidValue without allocating.
+        let malformed_err = {
+            let st = pool_512k.statement();
+            {
+                let ro = engine.begin_read_only();
+                st.run(&ro, || {
+                    rizzdb_query::execute_sql_query(
+                        &ro,
+                        "SELECT ARRAY_UPPER(REPEAT('a ', 100000), 1)",
+                    )
+                })
+            }
+        }
+        .unwrap_err();
+        assert!(
+            matches!(malformed_err, rizzdb_core::Error::InvalidValue { .. }),
+            "{storage:?}: expected InvalidValue for non-brace array text, got {malformed_err:?}"
+        );
+        assert_eq!(pool_512k.used(), 0);
         let err = {
             let st =
                 std::sync::Arc::new(rizzdb_query::Statement::new().with_cancel_flag(cancelled));

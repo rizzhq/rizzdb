@@ -651,6 +651,10 @@ impl UnmeteredDecodeVisitor<'_> {
         }
     }
 
+    fn is_array_def_file(&self) -> bool {
+        self.src.rel.ends_with("crates/rizzdb-core/src/array.rs")
+    }
+
     fn scan_macro_tokens(&mut self, tokens: proc_macro2::TokenStream) {
         use proc_macro2::TokenTree;
         let flat: Vec<TokenTree> = tokens.into_iter().collect();
@@ -661,6 +665,9 @@ impl UnmeteredDecodeVisitor<'_> {
                     self.scan_macro_tokens(g.stream());
                 }
                 TokenTree::Ident(id) if id == "decode_values" => {
+                    self.record(id.span().start().line);
+                }
+                TokenTree::Ident(id) if id == "parse_pg_array" && !self.is_array_def_file() => {
                     self.record(id.span().start().line);
                 }
                 TokenTree::Ident(ty) if ty == "JsonTape" => {
@@ -719,29 +726,73 @@ impl<'ast> Visit<'ast> for UnmeteredDecodeVisitor<'_> {
         visit::visit_impl_item_fn(self, node);
     }
 
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if let syn::Expr::Path(ep) = node.func.as_ref() {
-            let mut segs = ep.path.segments.iter().rev();
-            if let Some(func) = segs.next() {
-                let prev = segs.next();
-                let is_json_tape_parse = func.ident == "parse"
-                    && (prev.is_some_and(|s| s.ident == "JsonTape")
-                        || ep
-                            .qself
-                            .as_ref()
-                            .is_some_and(|qs| type_ends_with(&qs.ty, "JsonTape")));
-                let is_ufcs_decode_values = func.ident == "decode_values"
-                    && (prev.is_some_and(|s| s.ident == "ArrayVal")
-                        || ep
-                            .qself
-                            .as_ref()
-                            .is_some_and(|qs| type_ends_with(&qs.ty, "ArrayVal")));
-                if is_json_tape_parse || is_ufcs_decode_values {
-                    self.record(func.ident.span().start().line);
-                }
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_use(self, node);
+    }
+
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_item_macro(self, node);
+    }
+
+    fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_stmt_macro(self, node);
+    }
+
+    fn visit_impl_item_macro(&mut self, node: &'ast syn::ImplItemMacro) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_impl_item_macro(self, node);
+    }
+
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        if is_test_or_testing_attr(&node.attrs) {
+            return;
+        }
+        visit::visit_expr_macro(self, node);
+    }
+
+    fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
+        let is_banned = node.ident == "decode_values"
+            || node.ident == "JsonTape"
+            || (node.ident == "parse_pg_array" && !self.is_array_def_file());
+        if is_banned {
+            self.record(node.ident.span().start().line);
+        }
+        visit::visit_use_rename(self, node);
+    }
+
+    fn visit_expr_path(&mut self, ep: &'ast syn::ExprPath) {
+        let mut segs = ep.path.segments.iter().rev();
+        if let Some(func) = segs.next() {
+            let prev = segs.next();
+            let is_json_tape_parse = func.ident == "parse"
+                && (prev.is_some_and(|s| s.ident == "JsonTape")
+                    || ep
+                        .qself
+                        .as_ref()
+                        .is_some_and(|qs| type_ends_with(&qs.ty, "JsonTape")));
+            let is_ufcs_decode_values = func.ident == "decode_values"
+                && (prev.is_some_and(|s| s.ident == "ArrayVal")
+                    || ep
+                        .qself
+                        .as_ref()
+                        .is_some_and(|qs| type_ends_with(&qs.ty, "ArrayVal")));
+            let is_parse_pg_array = func.ident == "parse_pg_array" && !self.is_array_def_file();
+            if is_json_tape_parse || is_ufcs_decode_values || is_parse_pg_array {
+                self.record(func.ident.span().start().line);
             }
         }
-        visit::visit_expr_call(self, node);
+        visit::visit_expr_path(self, ep);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
@@ -751,15 +802,17 @@ impl<'ast> Visit<'ast> for UnmeteredDecodeVisitor<'_> {
         visit::visit_expr_method_call(self, node);
     }
 
-    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
-        self.scan_macro_tokens(node.mac.tokens.clone());
-        visit::visit_expr_macro(self, node);
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.scan_macro_tokens(node.tokens.clone());
+        visit::visit_macro(self, node);
     }
 }
 
-/// `ADR-0105` / `ADR-0113`: forbids unmetered `JsonTape::parse(...)` and `.decode_values()` calls
-/// in production code (including `<T>::` qself, UFCS, and macro inputs) unless explicitly bounded
-/// and annotated with `// alloc-bounded: <reason>`. Fails closed on `syn` parse errors.
+/// `ADR-0105` / `ADR-0113`: forbids unmetered `JsonTape::parse(...)`, `.decode_values()`, and
+/// `parse_pg_array(...)` calls/references in production code (including `<T>::` qself, UFCS,
+/// parenthesized callees, function-item values, `use ... as` renames, and expression/statement/item
+/// macro inputs) unless explicitly bounded and annotated with `// alloc-bounded: <reason>`. Fails
+/// closed on `syn` parse errors.
 pub(crate) fn unmetered_decode_calls(src: &Source) -> Res<BTreeSet<usize>> {
     let file = parse_syn_file(src)?;
     let mut visitor = UnmeteredDecodeVisitor {

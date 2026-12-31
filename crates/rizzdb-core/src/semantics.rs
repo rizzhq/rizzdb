@@ -383,6 +383,24 @@ impl<'a> CastContext<'a> {
         }
         Ok(())
     }
+
+    fn with_hook_pair<T>(
+        &mut self,
+        f: impl FnOnce(&mut dyn FnMut() -> Result<()>, &mut dyn FnMut(usize) -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        let mut noop_cancel = || Ok(());
+        let mut noop_reserve = |_b: usize| Ok(());
+        let cancel_hook: &mut dyn FnMut() -> Result<()> = match self.check_cancel.as_deref_mut() {
+            Some(cb) => cb,
+            None => &mut noop_cancel,
+        };
+        let reserve_hook: &mut dyn FnMut(usize) -> Result<()> =
+            match self.reserve_bytes.as_deref_mut() {
+                Some(rb) => rb,
+                None => &mut noop_reserve,
+            };
+        f(cancel_hook, reserve_hook)
+    }
 }
 
 /// Single canonical SQL cast registry handling scalar conversions, type bounds, unbounded
@@ -706,33 +724,23 @@ impl CastRegistry {
             }
         })?;
         ctx.check_cancel()?;
-        let (dims, lbounds, raw_vals): (Vec<usize>, Vec<i32>, Vec<Value>) = match v {
+        enum ArraySource {
+            Values(Vec<Value>),
+            Text(Vec<Option<String>>),
+        }
+        let (dims, lbounds, source) = match v {
             Value::Array(arr) => {
-                let mut noop_cancel = || Ok(());
-                let mut noop_reserve = |_b: usize| Ok(());
-                let vals = {
-                    let cancel_hook: &mut dyn FnMut() -> Result<()> =
-                        match ctx.check_cancel.as_deref_mut() {
-                            Some(f) => f,
-                            None => &mut noop_cancel,
-                        };
-                    let reserve_hook: &mut dyn FnMut(usize) -> Result<()> =
-                        match ctx.reserve_bytes.as_deref_mut() {
-                            Some(f) => f,
-                            None => &mut noop_reserve,
-                        };
-                    arr.decode_values_with_hooks(cancel_hook, reserve_hook)?
-                };
-                (arr.dims(), arr.lbounds(), vals)
+                let vals = ctx.with_hook_pair(|c, r| arr.decode_values_with_hooks(c, r))?;
+                (arr.dims(), arr.lbounds(), ArraySource::Values(vals))
             }
             Value::Text(raw) => {
-                let parsed = crate::array::parse_pg_array(&raw)?;
-                let vals = parsed
-                    .elems
-                    .into_iter()
-                    .map(|e| e.map_or(Value::Null, |s| Value::text(&s)))
-                    .collect();
-                (parsed.dims, parsed.lower_bounds, vals)
+                let parsed =
+                    ctx.with_hook_pair(|c, r| crate::array::parse_pg_array_with_hooks(&raw, c, r))?;
+                (
+                    parsed.dims,
+                    parsed.lower_bounds,
+                    ArraySource::Text(parsed.elems),
+                )
             }
             other => {
                 return Err(Error::InvalidQuery {
@@ -741,9 +749,52 @@ impl CastRegistry {
                 });
             }
         };
-        let mut total_bytes = 4 + 8 * dims.len();
-        let mut casted_vals = Vec::with_capacity(raw_vals.len());
-        for (idx, item) in raw_vals.into_iter().enumerate() {
+        let (casted_vals, out_payload_bytes) = match source {
+            ArraySource::Values(vals) => {
+                Self::cast_array_elems(vals.into_iter(), dims.len(), leaf_target, ctx)?
+            }
+            ArraySource::Text(elems) => Self::cast_array_elems(
+                elems
+                    .into_iter()
+                    .map(|e| e.map_or(Value::Null, |s| Value::Text(s.into()))),
+                dims.len(),
+                leaf_target,
+                ctx,
+            )?,
+        };
+        let out_est = 8usize
+            .saturating_add(8usize.saturating_mul(dims.len()))
+            .saturating_add(casted_vals.len().div_ceil(8))
+            .saturating_add(casted_vals.len().saturating_mul(4))
+            .saturating_add(out_payload_bytes);
+        ctx.reserve(out_est)?;
+        let out =
+            crate::array_val::ArrayVal::from_values(elem_type, &dims, &lbounds, &casted_vals)?;
+        if out.byte_len() > out_est {
+            ctx.reserve(out.byte_len() - out_est)?;
+        }
+        if out.byte_len() > ctx.max_string_bytes {
+            return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
+                message: format!(
+                    "ARRAY result exceeds maximum allowed string size ({} bytes)",
+                    ctx.max_string_bytes
+                ),
+            });
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn cast_array_elems(
+        iter: impl ExactSizeIterator<Item = Value>,
+        ndims: usize,
+        leaf_target: &CastTarget,
+        ctx: &mut CastContext<'_>,
+    ) -> Result<(Vec<Value>, usize)> {
+        let mut total_bytes = 4 + 8 * ndims;
+        let mut payload_bytes = 0usize;
+        let mut casted_vals = Vec::with_capacity(iter.len().min(4096));
+        for (idx, item) in iter.enumerate() {
             if (idx & 0xff) == 0 {
                 ctx.check_cancel()?;
             }
@@ -753,6 +804,7 @@ impl CastRegistry {
                 Self::cast(item, leaf_target, ctx)?
             };
             let added = crate::query_memory::value_bytes(&casted);
+            payload_bytes = payload_bytes.saturating_add(casted.heap_bytes());
             total_bytes = total_bytes.saturating_add(added);
             if total_bytes > ctx.max_string_bytes {
                 return Err(Error::InvalidQuery {
@@ -766,18 +818,7 @@ impl CastRegistry {
             ctx.reserve(added)?;
             casted_vals.push(casted);
         }
-        let out =
-            crate::array_val::ArrayVal::from_values(elem_type, &dims, &lbounds, &casted_vals)?;
-        if out.byte_len() > ctx.max_string_bytes {
-            return Err(Error::InvalidQuery {
-                kind: crate::QueryErrorKind::Syntax,
-                message: format!(
-                    "ARRAY result exceeds maximum allowed string size ({} bytes)",
-                    ctx.max_string_bytes
-                ),
-            });
-        }
-        Ok(Value::Array(out))
+        Ok((casted_vals, payload_bytes))
     }
 }
 
@@ -1215,5 +1256,62 @@ mod tests {
             Err(Error::MemoryBudgetExceeded { .. })
         ));
         assert!(charged > 64);
+    }
+
+    #[test]
+    fn cast_text_to_text_array_meters_parse_and_polls_cancel() {
+        let mut raw = String::from("{");
+        for i in 0..600usize {
+            if i > 0 {
+                raw.push(',');
+            }
+            raw.push_str("item-payload-abcdefghij");
+        }
+        raw.push('}');
+        let text_arr = CastTarget::array(CastTarget::scalar(DataType::Text));
+
+        // 1. Tight memory budget rejects during parse_pg_array_with_hooks before materializing.
+        let mut charged = 0usize;
+        let mut cancel_ok = || Ok(());
+        let mut tight_budget = |bytes: usize| {
+            charged += bytes;
+            if charged > 2_048 {
+                Err(Error::MemoryBudgetExceeded {
+                    used: charged,
+                    budget: 2_048,
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let mut ctx = CastContext::with_hooks(1 << 20, &mut cancel_ok, &mut tight_budget);
+        assert!(matches!(
+            CastRegistry::cast(Value::text(&raw), &text_arr, &mut ctx),
+            Err(Error::MemoryBudgetExceeded { budget: 2_048, .. })
+        ));
+        assert!(
+            charged > 2_048 && charged < raw.len(),
+            "parse must fail early once budget exceeded, charged={charged}, raw={}",
+            raw.len()
+        );
+
+        // 2. Cooperative cancellation fires mid-parse on the 256-element cadence.
+        let mut polls = 0usize;
+        let mut cancel_after_three = || {
+            polls += 1;
+            if polls >= 3 {
+                Err(Error::cancelled(crate::CancelKind::UserRequest))
+            } else {
+                Ok(())
+            }
+        };
+        let mut allow_all = |_bytes: usize| Ok(());
+        let mut cancel_ctx =
+            CastContext::with_hooks(1 << 20, &mut cancel_after_three, &mut allow_all);
+        assert!(matches!(
+            CastRegistry::cast(Value::text(&raw), &text_arr, &mut cancel_ctx),
+            Err(Error::QueryCancelled { .. })
+        ));
+        assert_eq!(polls, 3);
     }
 }

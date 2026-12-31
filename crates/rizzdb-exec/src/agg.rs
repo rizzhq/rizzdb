@@ -36,6 +36,36 @@ pub trait Charge {
     ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
         None
     }
+
+    /// Parses a PostgreSQL `{...}` array literal into an [`rizzdb_core::ArrayVal`] while
+    /// enforcing cooperative cancellation and memory accounting (`ADR-0105`, `ADR-0113`).
+    fn parse_pg_array_val(
+        &mut self,
+        elem: rizzdb_core::ArrayElemType,
+        raw: &str,
+    ) -> Result<rizzdb_core::ArrayVal> {
+        let tz = self.time_zone().clone();
+        let enum_def = match elem {
+            rizzdb_core::ArrayElemType::Enum(id) => self.enum_def(id),
+            _ => None,
+        };
+        let metered = self.metered();
+        let mut cancel = || Ok(());
+        let mut reserve = |bytes: usize| {
+            if metered && bytes > 0 {
+                self.charge(bytes)?;
+            }
+            Ok(())
+        };
+        rizzdb_core::ArrayVal::parse_pg_text_with_hooks(
+            elem,
+            raw,
+            &tz,
+            &|_| enum_def.clone(),
+            &mut cancel,
+            &mut reserve,
+        )
+    }
 }
 
 impl Charge for Reservation<'_> {
@@ -56,6 +86,24 @@ impl Charge for Reservation<'_> {
         id: rizzdb_core::EnumTypeId,
     ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
         self.resources().enum_def(id)
+    }
+
+    fn parse_pg_array_val(
+        &mut self,
+        elem: rizzdb_core::ArrayElemType,
+        raw: &str,
+    ) -> Result<rizzdb_core::ArrayVal> {
+        let rc = self.resources();
+        let mut cancel = || rc.check_cancel();
+        let mut reserve = |bytes: usize| self.grow(bytes);
+        rizzdb_core::ArrayVal::parse_pg_text_with_hooks(
+            elem,
+            raw,
+            rc.time_zone(),
+            &|id| rc.enum_def(id),
+            &mut cancel,
+            &mut reserve,
+        )
     }
 }
 
@@ -109,6 +157,24 @@ impl Charge for SoftCharge<'_, '_> {
         id: rizzdb_core::EnumTypeId,
     ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
         self.held.resources().enum_def(id)
+    }
+
+    fn parse_pg_array_val(
+        &mut self,
+        elem: rizzdb_core::ArrayElemType,
+        raw: &str,
+    ) -> Result<rizzdb_core::ArrayVal> {
+        let rc = self.held.resources();
+        let mut cancel = || rc.check_cancel();
+        let mut reserve = |bytes: usize| self.charge(bytes);
+        rizzdb_core::ArrayVal::parse_pg_text_with_hooks(
+            elem,
+            raw,
+            rc.time_zone(),
+            &|id| rc.enum_def(id),
+            &mut cancel,
+            &mut reserve,
+        )
     }
 }
 
@@ -922,15 +988,7 @@ impl Kind {
                                 budget: MAX_SCALAR_STRING_BYTES,
                             });
                         }
-                        if mem.metered() && !s.is_empty() {
-                            mem.charge(s.len())?;
-                        }
-                        rizzdb_core::ArrayVal::parse_pg_text_with_enums(
-                            elem,
-                            &s,
-                            mem.time_zone(),
-                            &|id| mem.enum_def(id),
-                        )?
+                        mem.parse_pg_array_val(elem, &s)?
                     }
                     other => {
                         return Err(invalid(format!(

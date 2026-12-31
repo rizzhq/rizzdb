@@ -112,51 +112,33 @@ fn malformed(raw: &str, detail: &str) -> Error {
     }
 }
 
-/// Parses a PostgreSQL array literal (`{...}`, `[lb:ub]={...}`, or whitespace-separated
-/// `int2vector`/`oidvector` text) into a structured [`PgArray`].
+/// Parses a PostgreSQL array literal (`{...}` or `[lb:ub]={...}`) into a structured [`PgArray`].
 pub fn parse_pg_array(raw: &str) -> Result<PgArray> {
+    let mut noop_cancel = || Ok(());
+    let mut noop_reserve = |_bytes: usize| Ok(());
+    parse_pg_array_with_hooks(raw, &mut noop_cancel, &mut noop_reserve)
+}
+
+/// Parses a PostgreSQL array literal (`{...}` or `[lb:ub]={...}`) directly from `&str` while
+/// polling `check_cancel` every 256 elements and reserving element/container heap bytes via
+/// `reserve_bytes` (`ADR-0105`, `ADR-0113`).
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidValue`] for malformed array literals, or any refusal from
+/// `check_cancel` / `reserve_bytes`.
+pub fn parse_pg_array_with_hooks(
+    raw: &str,
+    check_cancel: &mut dyn FnMut() -> Result<()>,
+    reserve_bytes: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<PgArray> {
+    check_cancel()?;
     let s = raw.trim();
     if s.is_empty() {
         return Err(malformed(raw, "empty input"));
     }
 
-    // Optional explicit dimension header: `[lb:ub][lb2:ub2]={...}`.
-    let mut header_bounds: Vec<(i32, usize)> = Vec::new();
-    let mut rest = s;
-    if rest.starts_with('[') {
-        while rest.starts_with('[') {
-            let Some(close) = rest.find(']') else {
-                return Err(malformed(raw, "unterminated dimension header"));
-            };
-            let spec = &rest[1..close];
-            let Some((lb_s, ub_s)) = spec.split_once(':') else {
-                return Err(malformed(raw, "dimension header missing ':'"));
-            };
-            let lb: i32 = lb_s
-                .trim()
-                .parse()
-                .map_err(|_| malformed(raw, "invalid lower bound"))?;
-            let ub: i32 = ub_s
-                .trim()
-                .parse()
-                .map_err(|_| malformed(raw, "invalid upper bound"))?;
-            if ub < lb {
-                return Err(malformed(raw, "upper bound less than lower bound"));
-            }
-            let len = usize::try_from(i64::from(ub) - i64::from(lb) + 1)
-                .map_err(|_| malformed(raw, "dimension length overflow"))?;
-            header_bounds.push((lb, len));
-            if header_bounds.len() > MAX_ARRAY_DIMS {
-                return Err(malformed(raw, "exceeds maximum array dimensions"));
-            }
-            rest = rest[close + 1..].trim_start();
-        }
-        let Some(after_eq) = rest.strip_prefix('=') else {
-            return Err(malformed(raw, "expected '=' after dimension header"));
-        };
-        rest = after_eq.trim_start();
-    }
-
+    let (header_bounds, rest) = parse_dim_headers(raw, s)?;
     if !rest.starts_with('{') {
         return Err(malformed(
             raw,
@@ -164,17 +146,21 @@ pub fn parse_pg_array(raw: &str) -> Result<PgArray> {
         ));
     }
 
-    let chars: Vec<char> = rest.chars().collect();
-    let mut pos = 0usize;
-    let node = parse_brace_node(&chars, &mut pos, 0, raw)?;
-    while pos < chars.len() && chars[pos].is_whitespace() {
-        pos += 1;
-    }
-    if pos != chars.len() {
+    let mut ctx = ArrayParseCtx {
+        src: rest,
+        raw,
+        pos: 0,
+        elem_count: 0,
+        check_cancel,
+        reserve_bytes,
+    };
+    let mut elems = Vec::new();
+    let dims = ctx.parse_brace(0, &mut elems)?;
+    ctx.skip_ws()?;
+    if ctx.pos != rest.len() {
         return Err(malformed(raw, "trailing characters after array literal"));
     }
 
-    let (dims, elems) = flatten_node(node, raw)?;
     if dims.is_empty() {
         if !header_bounds.is_empty() {
             return Err(malformed(
@@ -189,20 +175,7 @@ pub fn parse_pg_array(raw: &str) -> Result<PgArray> {
         });
     }
 
-    let lower_bounds = if header_bounds.is_empty() {
-        vec![1; dims.len()]
-    } else {
-        if header_bounds.len() != dims.len() {
-            return Err(malformed(raw, "dimension header rank mismatch"));
-        }
-        for ((_, hlen), &dlen) in header_bounds.iter().zip(&dims) {
-            if *hlen != dlen {
-                return Err(malformed(raw, "dimension header length mismatch"));
-            }
-        }
-        header_bounds.into_iter().map(|(lb, _)| lb).collect()
-    };
-
+    let lower_bounds = validate_header_bounds(raw, header_bounds, &dims)?;
     Ok(PgArray {
         dims,
         lower_bounds,
@@ -210,167 +183,338 @@ pub fn parse_pg_array(raw: &str) -> Result<PgArray> {
     })
 }
 
-enum ArrayNode {
-    Leaf(Option<String>),
-    List(Vec<ArrayNode>),
+fn parse_dim_headers<'a>(raw: &str, mut rest: &'a str) -> Result<(Vec<(i32, usize)>, &'a str)> {
+    let mut header_bounds: Vec<(i32, usize)> = Vec::new();
+    if !rest.starts_with('[') {
+        return Ok((header_bounds, rest));
+    }
+    while rest.starts_with('[') {
+        let Some(close) = rest.find(']') else {
+            return Err(malformed(raw, "unterminated dimension header"));
+        };
+        let Some((lb_s, ub_s)) = rest[1..close].split_once(':') else {
+            return Err(malformed(raw, "dimension header missing ':'"));
+        };
+        let lb: i32 = lb_s
+            .trim()
+            .parse()
+            .map_err(|_| malformed(raw, "invalid lower bound"))?;
+        let ub: i32 = ub_s
+            .trim()
+            .parse()
+            .map_err(|_| malformed(raw, "invalid upper bound"))?;
+        if ub < lb {
+            return Err(malformed(raw, "upper bound less than lower bound"));
+        }
+        let len = usize::try_from(i64::from(ub) - i64::from(lb) + 1)
+            .map_err(|_| malformed(raw, "dimension length overflow"))?;
+        header_bounds.push((lb, len));
+        if header_bounds.len() > MAX_ARRAY_DIMS {
+            return Err(malformed(raw, "exceeds maximum array dimensions"));
+        }
+        rest = rest[close + 1..].trim_start();
+    }
+    let Some(after_eq) = rest.strip_prefix('=') else {
+        return Err(malformed(raw, "expected '=' after dimension header"));
+    };
+    Ok((header_bounds, after_eq.trim_start()))
 }
 
-fn parse_brace_node(chars: &[char], pos: &mut usize, depth: usize, raw: &str) -> Result<ArrayNode> {
-    if depth >= MAX_ARRAY_DIMS {
-        return Err(malformed(raw, "exceeds maximum array dimensions"));
+fn validate_header_bounds(
+    raw: &str,
+    header_bounds: Vec<(i32, usize)>,
+    dims: &[usize],
+) -> Result<Vec<i32>> {
+    if header_bounds.is_empty() {
+        return Ok(vec![1; dims.len()]);
     }
-    if chars.get(*pos) != Some(&'{') {
-        return Err(malformed(raw, "expected '{'"));
+    if header_bounds.len() != dims.len() {
+        return Err(malformed(raw, "dimension header rank mismatch"));
     }
-    *pos += 1;
-    skip_ws(chars, pos);
-    if chars.get(*pos) == Some(&'}') {
-        *pos += 1;
-        return Ok(ArrayNode::List(Vec::new()));
+    for ((_, hlen), &dlen) in header_bounds.iter().zip(dims) {
+        if *hlen != dlen {
+            return Err(malformed(raw, "dimension header length mismatch"));
+        }
+    }
+    Ok(header_bounds.into_iter().map(|(lb, _)| lb).collect())
+}
+
+const CANCEL_SCAN_STRIDE: usize = 4096;
+
+struct ArrayParseCtx<'a> {
+    src: &'a str,
+    raw: &'a str,
+    pos: usize,
+    elem_count: usize,
+    check_cancel: &'a mut dyn FnMut() -> Result<()>,
+    reserve_bytes: &'a mut dyn FnMut(usize) -> Result<()>,
+}
+
+impl ArrayParseCtx<'_> {
+    #[inline]
+    fn peek_char(&self) -> Option<char> {
+        self.src.get(self.pos..)?.chars().next()
     }
 
-    let mut items = Vec::new();
-    loop {
-        skip_ws(chars, pos);
-        match chars.get(*pos) {
-            Some(&'{') => {
-                items.push(parse_brace_node(chars, pos, depth + 1, raw)?);
-            }
-            Some(&'"') => {
-                *pos += 1;
-                let mut val = String::new();
-                let mut closed = false;
-                while let Some(&c) = chars.get(*pos) {
-                    *pos += 1;
-                    if c == '\\' {
-                        let Some(&esc) = chars.get(*pos) else {
-                            return Err(malformed(raw, "unterminated escape in quoted element"));
-                        };
-                        *pos += 1;
-                        val.push(esc);
-                    } else if c == '"' {
-                        closed = true;
-                        break;
-                    } else {
-                        val.push(c);
-                    }
-                }
-                if !closed {
-                    return Err(malformed(raw, "unterminated quoted element"));
-                }
-                items.push(ArrayNode::Leaf(Some(val)));
-            }
-            Some(&'}') | Some(&',') | None => {
-                return Err(malformed(raw, "unexpected empty element"));
-            }
-            Some(_) => {
-                let mut val = String::new();
-                while let Some(&c) = chars.get(*pos) {
-                    if c == ',' || c == '}' {
-                        break;
-                    }
-                    if c == '{' || c == '"' {
-                        return Err(malformed(
-                            raw,
-                            "unexpected quote or brace in unquoted element",
-                        ));
-                    }
-                    *pos += 1;
-                    if c == '\\' {
-                        let Some(&esc) = chars.get(*pos) else {
-                            return Err(malformed(raw, "trailing backslash in element"));
-                        };
-                        *pos += 1;
-                        val.push(esc);
-                    } else {
-                        val.push(c);
-                    }
-                }
-                let trimmed = val.trim();
-                if trimmed.eq_ignore_ascii_case("NULL") {
-                    items.push(ArrayNode::Leaf(None));
-                } else {
-                    items.push(ArrayNode::Leaf(Some(trimmed.to_owned())));
-                }
-            }
-        }
-        skip_ws(chars, pos);
-        match chars.get(*pos) {
-            Some(&',') => {
-                *pos += 1;
-            }
-            Some(&'}') => {
-                *pos += 1;
+    #[inline]
+    fn next_char(&mut self) -> Option<char> {
+        let c = self.peek_char()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) -> Result<()> {
+        let mut next_cancel = self.pos.saturating_add(CANCEL_SCAN_STRIDE);
+        while let Some(c) = self.peek_char() {
+            if !c.is_whitespace() {
                 break;
             }
-            _ => return Err(malformed(raw, "expected ',' or '}'")),
+            self.pos += c.len_utf8();
+            if self.pos >= next_cancel {
+                (self.check_cancel)()?;
+                next_cancel = self.pos.saturating_add(CANCEL_SCAN_STRIDE);
+            }
         }
+        Ok(())
     }
-    Ok(ArrayNode::List(items))
-}
 
-fn skip_ws(chars: &[char], pos: &mut usize) {
-    while matches!(chars.get(*pos), Some(c) if c.is_whitespace()) {
-        *pos += 1;
+    fn reserve_elem(&mut self, elems: &[Option<String>], cap: usize, payload: usize) -> Result<()> {
+        self.elem_count = self.elem_count.saturating_add(1);
+        if (self.elem_count & 0xff) == 0 {
+            (self.check_cancel)()?;
+        }
+        let vec_delta = if elems.len() == cap {
+            let next = if cap == 0 { 4 } else { cap.saturating_mul(2) };
+            next.saturating_sub(cap)
+                .saturating_mul(core::mem::size_of::<Option<String>>())
+        } else {
+            0
+        };
+        let bytes = payload.saturating_add(vec_delta);
+        if bytes > 0 {
+            (self.reserve_bytes)(bytes)?;
+        }
+        Ok(())
     }
-}
 
-fn flatten_node(node: ArrayNode, raw: &str) -> Result<(Vec<usize>, Vec<Option<String>>)> {
-    let ArrayNode::List(items) = node else {
-        return Err(malformed(raw, "expected top-level array list"));
-    };
-    if items.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+    fn push_escaped(&mut self, buf: &mut String, reserved: &mut usize, c: char) -> Result<()> {
+        let need = buf.len().saturating_add(c.len_utf8());
+        if need > *reserved {
+            (self.check_cancel)()?;
+            let next = need.max(buf.capacity().saturating_mul(2)).max(64);
+            (self.reserve_bytes)(next.saturating_sub(*reserved))?;
+            *reserved = next;
+        }
+        buf.push(c);
+        Ok(())
     }
-    let mut dims = Vec::new();
-    let mut elems = Vec::new();
-    let sub_dims = collect_dims(&items, &mut elems, raw)?;
-    dims.push(items.len());
-    dims.extend(sub_dims);
-    Ok((dims, elems))
-}
 
-fn collect_dims(
-    items: &[ArrayNode],
-    elems: &mut Vec<Option<String>>,
-    raw: &str,
-) -> Result<Vec<usize>> {
-    let first_is_list = matches!(items.first(), Some(ArrayNode::List(_)));
-    if !first_is_list {
-        for it in items {
-            match it {
-                ArrayNode::Leaf(v) => elems.push(v.clone()),
-                ArrayNode::List(_) => {
-                    return Err(malformed(raw, "mixed scalar and nested array elements"));
+    fn init_escaped(&mut self, slice: &str, reserved: &mut usize) -> Result<String> {
+        if !slice.is_empty() {
+            (self.reserve_bytes)(slice.len())?;
+            *reserved = slice.len();
+        }
+        Ok(slice.to_owned())
+    }
+
+    fn parse_quoted(&mut self, elems: &mut Vec<Option<String>>) -> Result<()> {
+        self.pos += 1; // opening '"'
+        let start = self.pos;
+        let mut next_cancel = self.pos.saturating_add(CANCEL_SCAN_STRIDE);
+        let mut escaped: Option<String> = None;
+        let mut escaped_reserved = 0usize;
+        while let Some(c) = self.next_char() {
+            if c == '\\' {
+                let slash_at = self.pos - 1;
+                if escaped.is_none() {
+                    escaped =
+                        Some(self.init_escaped(&self.src[start..slash_at], &mut escaped_reserved)?);
+                }
+                let Some(esc) = self.next_char() else {
+                    return Err(malformed(self.raw, "unterminated escape in quoted element"));
+                };
+                if let Some(buf) = &mut escaped {
+                    self.push_escaped(buf, &mut escaped_reserved, esc)?;
+                }
+            } else if c == '"' {
+                let end = self.pos - 1;
+                let val = match escaped {
+                    Some(buf) => {
+                        let extra = buf.len().saturating_sub(escaped_reserved);
+                        self.reserve_elem(elems, elems.capacity(), extra)?;
+                        buf
+                    }
+                    None => {
+                        let slice = &self.src[start..end];
+                        self.reserve_elem(elems, elems.capacity(), slice.len())?;
+                        slice.to_owned()
+                    }
+                };
+                elems.push(Some(val));
+                return Ok(());
+            } else if let Some(buf) = &mut escaped {
+                self.push_escaped(buf, &mut escaped_reserved, c)?;
+            }
+            if self.pos >= next_cancel {
+                (self.check_cancel)()?;
+                next_cancel = self.pos.saturating_add(CANCEL_SCAN_STRIDE);
+            }
+        }
+        Err(malformed(self.raw, "unterminated quoted element"))
+    }
+
+    fn parse_unquoted(&mut self, elems: &mut Vec<Option<String>>) -> Result<()> {
+        let start = self.pos;
+        let mut next_cancel = self.pos.saturating_add(CANCEL_SCAN_STRIDE);
+        let mut escaped: Option<String> = None;
+        let mut escaped_reserved = 0usize;
+        while let Some(c) = self.peek_char() {
+            if c == ',' || c == '}' {
+                break;
+            }
+            if c == '{' || c == '"' {
+                return Err(malformed(
+                    self.raw,
+                    "unexpected quote or brace in unquoted element",
+                ));
+            }
+            let ch_start = self.pos;
+            self.pos += c.len_utf8();
+            if c == '\\' {
+                if escaped.is_none() {
+                    escaped =
+                        Some(self.init_escaped(&self.src[start..ch_start], &mut escaped_reserved)?);
+                }
+                let Some(esc) = self.next_char() else {
+                    return Err(malformed(self.raw, "trailing backslash in element"));
+                };
+                if let Some(buf) = &mut escaped {
+                    self.push_escaped(buf, &mut escaped_reserved, esc)?;
+                }
+            } else if let Some(buf) = &mut escaped {
+                self.push_escaped(buf, &mut escaped_reserved, c)?;
+            }
+            if self.pos >= next_cancel {
+                (self.check_cancel)()?;
+                next_cancel = self.pos.saturating_add(CANCEL_SCAN_STRIDE);
+            }
+        }
+        match escaped {
+            Some(mut buf) => {
+                let trimmed = buf.as_str().trim();
+                if trimmed.eq_ignore_ascii_case("NULL") {
+                    self.reserve_elem(elems, elems.capacity(), 0)?;
+                    elems.push(None);
+                } else {
+                    let trim_start = trimmed.as_ptr() as usize - buf.as_ptr() as usize;
+                    let trim_end = trim_start + trimmed.len();
+                    if trim_end < buf.len() {
+                        buf.truncate(trim_end);
+                    }
+                    if trim_start > 0 {
+                        buf.drain(..trim_start);
+                    }
+                    let extra = buf.len().saturating_sub(escaped_reserved);
+                    self.reserve_elem(elems, elems.capacity(), extra)?;
+                    elems.push(Some(buf));
+                }
+            }
+            None => {
+                let trimmed = self.src[start..self.pos].trim();
+                if trimmed.eq_ignore_ascii_case("NULL") {
+                    self.reserve_elem(elems, elems.capacity(), 0)?;
+                    elems.push(None);
+                } else {
+                    self.reserve_elem(elems, elems.capacity(), trimmed.len())?;
+                    elems.push(Some(trimmed.to_owned()));
                 }
             }
         }
-        return Ok(Vec::new());
+        Ok(())
     }
-    let mut expected_sub: Option<Vec<usize>> = None;
-    for it in items {
-        let ArrayNode::List(sub) = it else {
-            return Err(malformed(raw, "mixed nested array and scalar elements"));
-        };
-        if sub.is_empty() {
-            return Err(malformed(raw, "nested empty sub-arrays are not allowed"));
+
+    fn parse_brace(&mut self, depth: usize, elems: &mut Vec<Option<String>>) -> Result<Vec<usize>> {
+        if depth >= MAX_ARRAY_DIMS {
+            return Err(malformed(self.raw, "exceeds maximum array dimensions"));
         }
-        let inner = collect_dims(sub, elems, raw)?;
-        let mut this_dims = Vec::with_capacity(1 + inner.len());
-        this_dims.push(sub.len());
-        this_dims.extend(inner);
-        match &expected_sub {
-            None => expected_sub = Some(this_dims),
-            Some(prev) if *prev != this_dims => {
+        if self.next_char() != Some('{') {
+            return Err(malformed(self.raw, "expected '{'"));
+        }
+        self.skip_ws()?;
+        if self.peek_char() == Some('}') {
+            self.pos += 1;
+            if depth > 0 {
                 return Err(malformed(
-                    raw,
-                    "multidimensional arrays must have sub-arrays with matching dimensions",
+                    self.raw,
+                    "nested empty sub-arrays are not allowed",
                 ));
             }
-            Some(_) => {}
+            return Ok(Vec::new());
         }
+
+        let mut count = 0usize;
+        let mut is_nested: Option<bool> = None;
+        let mut expected_sub: Option<Vec<usize>> = None;
+        loop {
+            self.skip_ws()?;
+            match self.peek_char() {
+                Some('{') => {
+                    if is_nested == Some(false) {
+                        return Err(malformed(
+                            self.raw,
+                            "mixed scalar and nested array elements",
+                        ));
+                    }
+                    is_nested = Some(true);
+                    let sub = self.parse_brace(depth + 1, elems)?;
+                    match &expected_sub {
+                        None => expected_sub = Some(sub),
+                        Some(prev) if *prev != sub => {
+                            return Err(malformed(
+                                self.raw,
+                                "multidimensional arrays must have sub-arrays with matching dimensions",
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                Some('}') | Some(',') | None => {
+                    return Err(malformed(self.raw, "unexpected empty element"));
+                }
+                Some(ch) => {
+                    if is_nested == Some(true) {
+                        return Err(malformed(
+                            self.raw,
+                            "mixed nested array and scalar elements",
+                        ));
+                    }
+                    is_nested = Some(false);
+                    if ch == '"' {
+                        self.parse_quoted(elems)?;
+                    } else {
+                        self.parse_unquoted(elems)?;
+                    }
+                }
+            }
+            count += 1;
+            self.skip_ws()?;
+            match self.peek_char() {
+                Some(',') => self.pos += 1,
+                Some('}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(malformed(self.raw, "expected ',' or '}'")),
+            }
+        }
+        let mut dims = Vec::with_capacity(1 + expected_sub.as_ref().map_or(0, Vec::len));
+        dims.push(count);
+        if let Some(sub) = expected_sub {
+            dims.extend(sub);
+        }
+        Ok(dims)
     }
-    Ok(expected_sub.unwrap_or_default())
 }
 
 /// Parses one array element string according to `elem_dt`, preserving full precision/scale for
@@ -1039,5 +1183,156 @@ mod tests {
             decode_pg_binary_array(&varchar_arr, Some(DataType::Text)).unwrap(),
             "{hi}"
         );
+    }
+
+    #[test]
+    fn parse_pg_array_with_hooks_utf8_escapes_dims_and_rejections() {
+        // Multi-byte UTF-8 with quotes, backslashes, and unquoted escaped whitespace trimming.
+        let mut reserved = 0usize;
+        let arr = parse_pg_array_with_hooks(
+            r#"[2:3][-1:0]={{"é\"é\\é","🎉"},{  \éa\  ,NULL}}"#,
+            &mut || Ok(()),
+            &mut |b| {
+                reserved += b;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(arr.dims, vec![2, 2]);
+        assert_eq!(arr.lower_bounds, vec![2, -1]);
+        assert_eq!(
+            arr.elems,
+            vec![
+                Some("é\"é\\é".to_owned()),
+                Some("🎉".to_owned()),
+                Some("éa".to_owned()),
+                None,
+            ]
+        );
+        assert!(reserved > 0);
+
+        // Unquoted escaped token without outer whitespace moves buffer in place cleanly.
+        let esc = parse_pg_array_with_hooks(r"{a\b\c,  \x\y  }", &mut || Ok(()), &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(
+            esc.elems,
+            vec![Some("abc".to_owned()), Some("xy".to_owned())]
+        );
+
+        // MAX_ARRAY_DIMS (6D) succeeds, 7D fails immediately.
+        let d6 =
+            parse_pg_array_with_hooks("{{{{{{1}}}}}}", &mut || Ok(()), &mut |_| Ok(())).unwrap();
+        assert_eq!(d6.dims, vec![1, 1, 1, 1, 1, 1]);
+        assert!(matches!(
+            parse_pg_array_with_hooks("{{{{{{{1}}}}}}}", &mut || Ok(()), &mut |_| Ok(())),
+            Err(Error::InvalidValue { .. })
+        ));
+
+        // Nested empty and non-rectangular arrays are rejected cleanly.
+        for bad in ["{{}}", "{{},{}}", "{{1,2},{3}}", "[1:3]={1,2}"] {
+            assert!(
+                matches!(
+                    parse_pg_array_with_hooks(bad, &mut || Ok(()), &mut |_| Ok(())),
+                    Err(Error::InvalidValue { .. })
+                ),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_pg_array_with_hooks_budget_and_cancel_cadence() {
+        // 1. Tight budget fails early on escaped-string buffer doubling.
+        let escaped_big = format!("{{\"{}\"}}", "\\a".repeat(2048));
+        let mut used = 0usize;
+        let err = parse_pg_array_with_hooks(&escaped_big, &mut || Ok(()), &mut |b| {
+            used += b;
+            if used > 512 {
+                Err(Error::MemoryBudgetExceeded { used, budget: 512 })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }), "{err:?}");
+
+        // 2. Long whitespace run polls check_cancel every 4,096 bytes and cancels mid-scan.
+        let long_ws = format!("{{{}}}", " ".repeat(20_000));
+        let mut ws_polls = 0usize;
+        let ws_err = parse_pg_array_with_hooks(
+            &long_ws,
+            &mut || {
+                ws_polls += 1;
+                if ws_polls >= 3 {
+                    Err(Error::cancelled(crate::CancelKind::UserRequest))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(ws_err, Error::QueryCancelled { .. }), "{ws_err:?}");
+        assert_eq!(ws_polls, 3);
+
+        // 3. Long unescaped quoted token polls check_cancel every 4,096 bytes.
+        let long_quoted = format!("{{\"{}\"}}", "a".repeat(20_000));
+        let mut q_polls = 0usize;
+        let q_err = parse_pg_array_with_hooks(
+            &long_quoted,
+            &mut || {
+                q_polls += 1;
+                if q_polls >= 3 {
+                    Err(Error::cancelled(crate::CancelKind::UserRequest))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(q_err, Error::QueryCancelled { .. }), "{q_err:?}");
+        assert_eq!(q_polls, 3);
+
+        // 4. Long unescaped unquoted token polls check_cancel every 4,096 bytes.
+        let long_unquoted = format!("{{{}}}", "a".repeat(20_000));
+        let mut u_polls = 0usize;
+        let u_err = parse_pg_array_with_hooks(
+            &long_unquoted,
+            &mut || {
+                u_polls += 1;
+                if u_polls >= 3 {
+                    Err(Error::cancelled(crate::CancelKind::UserRequest))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(u_err, Error::QueryCancelled { .. }), "{u_err:?}");
+        assert_eq!(u_polls, 3);
+
+        // 5. Many-element array polls check_cancel every 256 elements.
+        let many = format!("{{{}}}", vec!["x"; 600].join(","));
+        let mut elem_polls = 0usize;
+        let elem_err = parse_pg_array_with_hooks(
+            &many,
+            &mut || {
+                elem_polls += 1;
+                if elem_polls >= 3 {
+                    Err(Error::cancelled(crate::CancelKind::UserRequest))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(elem_err, Error::QueryCancelled { .. }),
+            "{elem_err:?}"
+        );
+        assert_eq!(elem_polls, 3);
     }
 }

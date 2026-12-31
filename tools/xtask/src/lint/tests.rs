@@ -403,3 +403,59 @@ fn dyn_cases(n: usize, rows: &[u8], pool: &Pool, mem: &mut Mem) -> Result<(), ()
         vec![4, 5, 7, 8, 9, 10]
     );
 }
+
+#[test]
+fn unmetered_parse_pg_array_exempts_array_rs_only() {
+    let code = r#"
+fn helper(raw: &str) {
+    let _ = parse_pg_array(raw);
+}
+"#;
+    assert_eq!(
+        unmetered_decode_calls(
+            &Source::from_rust("crates/rizzdb-core/src/other.rs", code).unwrap()
+        )
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert!(
+        unmetered_decode_calls(
+            &Source::from_rust("crates/rizzdb-core/src/array.rs", code).unwrap()
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn unmetered_decode_calls_catches_macros_renames_and_fn_items() {
+    let code = r#"
+use rizzdb_core::array::parse_pg_array as p;
+use rizzdb_core::JsonTape as J;
+top_macro!(parse_pg_array(raw));
+fn f(raw: &str, arr: &ArrayVal) {
+    stmt_macro!(parse_pg_array(raw));
+    stmt_macro!(JsonTape::parse(raw));
+    stmt_macro!(arr.decode_values());
+    let _ = (parse_pg_array)(raw);
+    let _ = [raw].into_iter().map(parse_pg_array);
+    let _ = [raw].into_iter().map(JsonTape::parse);
+    let _ = [arr].into_iter().map(ArrayVal::decode_values);
+}
+#[cfg(test)]
+use rizzdb_core::array::parse_pg_array as test_p;
+#[cfg(test)]
+top_macro!(parse_pg_array(raw));
+"#;
+    assert_eq!(
+        unmetered_decode_calls(
+            &Source::from_rust("crates/rizzdb-exec/src/sample.rs", code).unwrap()
+        )
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>(),
+        vec![2, 3, 4, 6, 7, 8, 9, 10, 11, 12]
+    );
+}

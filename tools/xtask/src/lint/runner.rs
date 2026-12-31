@@ -1246,7 +1246,8 @@ impl Lint<'_> {
             &unbounded_dynamic_allocations,
         )?;
 
-        // 4. Unmetered `JsonTape::parse(...)` and `.decode_values()` calls across production code.
+        // 4. Unmetered `JsonTape::parse(...)`, `.decode_values()`, and `parse_pg_array(...)` calls
+        //    across production code.
         let decode_fixture = self.fixture_fallible(
             "unmetered-decodes",
             &["memory/unmetered_decodes.rs"],
@@ -1254,7 +1255,7 @@ impl Lint<'_> {
         )?;
         self.scan_fallible(
             &estimator_paths,
-            "unmetered `JsonTape::parse(...)` or `.decode_values()` in production code (use `parse_tracked` / `decode_values_metered` / `decode_values_with_hooks`, or bound and mark `// alloc-bounded: <reason>`; ADR-0105, ADR-0113)",
+            "unmetered `JsonTape::parse(...)`, `.decode_values()`, or `parse_pg_array(...)` in production code (use `parse_tracked` / `decode_values_metered` / `decode_values_with_hooks` / `parse_pg_array_with_hooks` / `parse_pg_array_metered`, or bound and mark `// alloc-bounded: <reason>`; ADR-0105, ADR-0113)",
             &unmetered_decode_calls,
         )?;
 

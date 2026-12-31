@@ -348,8 +348,9 @@ fn exhaustive_datatype_and_query_operators_n_vs_4n_drift_oracle() {
     // windows (1-row output, staying well below Statement::FREE_BYTES) so neither Row nor Column
     // storage (even under RIZZDB_LSM_TINY=1 with 1 KiB blocks) incurs lazy BlockCache growth during
     // the measured query.
-    let all_col_counts = (0..ALL_DATA_TYPES.len())
-        .map(|i| format!("COUNT(c{i})"))
+    let all_col_counts = std::iter::once("COUNT(id)".to_owned())
+        .chain(std::iter::once("COUNT(grp)".to_owned()))
+        .chain((0..ALL_DATA_TYPES.len()).map(|i| format!("COUNT(c{i})")))
         .collect::<Vec<_>>()
         .join(", ");
     let warm_all_owned: Vec<String> = (0..n_large)
@@ -655,6 +656,46 @@ fn block_cache_txn_writeset_bulk_load_and_blob_n_vs_4n_drift_oracle() {
         assert!(
             live_after.saturating_sub(live_before) < 64 * 1024,
             "block_cache_warmup leaked after close"
+        );
+    }
+
+    // 1b. Many cold small BlockCache entries N vs 4N crossing LruIndex Vec/FxMap doubling cliffs
+    //     (verifies LruIndex container + Arc overhead accounting in MemoryClass::Cache; ADR-0113).
+    {
+        let measure_small_chunks = |count: u64| -> (u64, u64) {
+            let mgr = MemoryManager::new(128 * 1024 * 1024);
+            let cache = rizzdb_lsm::BlockCache::new(64 * 1024 * 1024, mgr.slot(MemoryClass::Cache));
+            let base = ALLOC.live();
+            for i in 0..count {
+                cache.insert_custom(FileId(1), i, 1, Arc::new([0u8; 64]), 64);
+            }
+            let actual = ALLOC.live().saturating_sub(base) as u64;
+            let tracked = mgr.used(MemoryClass::Cache);
+            cache.evict_all_of_file(FileId(1));
+            assert_eq!(
+                mgr.used(MemoryClass::Cache),
+                0,
+                "block_cache_small_chunks_lru_overhead leaked Cache bytes after full file eviction"
+            );
+            drop(cache);
+            (actual, tracked)
+        };
+        let _ = measure_small_chunks(1_000);
+        let live_before = ALLOC.live();
+        let (a_n, t_n) = measure_small_chunks(8_000);
+        let (a_4n, t_4n) = measure_small_chunks(32_000);
+        let live_after = ALLOC.live();
+        check_drift_ratio(
+            &mut failures,
+            "block_cache_small_chunks_lru_overhead",
+            a_n,
+            a_4n,
+            t_n,
+            t_4n,
+        );
+        assert!(
+            live_after.saturating_sub(live_before) < 64 * 1024,
+            "block_cache_small_chunks_lru_overhead leaked after drop"
         );
     }
 

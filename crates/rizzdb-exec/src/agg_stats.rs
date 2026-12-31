@@ -401,8 +401,14 @@ fn decode_fraction(
             if n == 0 {
                 return Ok(ParsedFraction::Null);
             }
-            reserve_fn(s.len().saturating_mul(4))?;
-            let arr = ArrayVal::parse_pg_text(ArrayElemType::Float64, s)?;
+            let arr = ArrayVal::parse_pg_text_with_hooks(
+                ArrayElemType::Float64,
+                s,
+                &rizzdb_core::TimeZone::UTC,
+                &|_| None,
+                &mut cancel_fn,
+                &mut reserve_fn,
+            )?;
             let raw = arr.decode_values_with_hooks(&mut cancel_fn, &mut reserve_fn)?;
             let mut elems = Vec::with_capacity(raw.len().min(4096));
             for v in raw {

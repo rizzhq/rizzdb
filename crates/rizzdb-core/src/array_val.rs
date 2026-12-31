@@ -24,7 +24,7 @@ use alloc::sync::Arc;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
-use crate::array::{MAX_ARRAY_DIMS, PgArray, parse_pg_array};
+use crate::array::{MAX_ARRAY_DIMS, PgArray, parse_pg_array, parse_pg_array_with_hooks};
 use crate::error::{Error, Result};
 use crate::ids::EnumTypeId;
 use crate::semantics::format_pg_array_element;
@@ -162,6 +162,74 @@ impl ArrayVal {
         Ok(Self(Arc::from(buf)))
     }
 
+    /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`] with enum catalog lookup,
+    /// cooperative cancellation (every 256 elements), and memory reservation hooks covering the
+    /// intermediate `Vec<Value>`, element heap payloads, and output [`ArrayVal`] buffer
+    /// (`ADR-0105`, `ADR-0113`, `ADR-0130`).
+    pub fn from_pg_array_with_hooks(
+        elem: ArrayElemType,
+        arr: &PgArray,
+        tz: &crate::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+        check_cancel: &mut dyn FnMut() -> Result<()>,
+        reserve_bytes: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<Self> {
+        let elem_dt = elem.to_data_type();
+        let vec_bytes = arr
+            .elems
+            .len()
+            .saturating_mul(core::mem::size_of::<Value>());
+        if vec_bytes > 0 {
+            reserve_bytes(vec_bytes)?;
+        }
+        let mut values = Vec::with_capacity(arr.elems.len());
+        let mut has_nulls = false;
+        let mut encoded_bytes = 0usize;
+        for (idx, e) in arr.elems.iter().enumerate() {
+            if (idx & 0xff) == 0 {
+                check_cancel()?;
+            }
+            let v = match e {
+                None => {
+                    has_nulls = true;
+                    Value::Null
+                }
+                Some(s) => match elem_dt {
+                    DataType::Enum(id) => {
+                        let def = enums(id).ok_or_else(|| Error::InvalidValue {
+                            message: format!("unknown enum type id {}", id.get()),
+                        })?;
+                        def.parse_value(s)?
+                    }
+                    _ => elem_dt.parse_array_element_in_tz(s, tz)?,
+                },
+            };
+            let hb = v.heap_bytes();
+            if hb > 0 {
+                reserve_bytes(hb)?;
+            }
+            encoded_bytes = encoded_bytes.saturating_add(encoded_elem_bytes(&v));
+            values.push(v);
+        }
+        let bitmap_len = if has_nulls {
+            arr.elems.len().div_ceil(8)
+        } else {
+            0
+        };
+        let out_est = base_header_len(elem.tag())
+            .saturating_add(arr.dims.len().saturating_mul(8))
+            .saturating_add(bitmap_len)
+            .saturating_add(encoded_bytes);
+        if out_est > 0 {
+            reserve_bytes(out_est)?;
+        }
+        let out = Self::from_values(elem, &arr.dims, &arr.lower_bounds, &values)?;
+        if out.byte_len() > out_est {
+            reserve_bytes(out.byte_len() - out_est)?;
+        }
+        Ok(out)
+    }
+
     /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`] with enum catalog lookup (`ADR-0130`).
     pub fn from_pg_array_with_enums(
         elem: ArrayElemType,
@@ -169,23 +237,9 @@ impl ArrayVal {
         tz: &crate::TimeZone,
         enums: crate::ctx::EnumLookup<'_>,
     ) -> Result<Self> {
-        let elem_dt = elem.to_data_type();
-        let mut values = Vec::with_capacity(arr.elems.len());
-        for e in &arr.elems {
-            match e {
-                None => values.push(Value::Null),
-                Some(s) => match elem_dt {
-                    DataType::Enum(id) => {
-                        let def = enums(id).ok_or_else(|| Error::InvalidValue {
-                            message: format!("unknown enum type id {}", id.get()),
-                        })?;
-                        values.push(def.parse_value(s)?);
-                    }
-                    _ => values.push(elem_dt.parse_array_element_in_tz(s, tz)?),
-                },
-            }
-        }
-        Self::from_values(elem, &arr.dims, &arr.lower_bounds, &values)
+        let mut noop_cancel = || Ok(());
+        let mut noop_reserve = |_bytes: usize| Ok(());
+        Self::from_pg_array_with_hooks(elem, arr, tz, enums, &mut noop_cancel, &mut noop_reserve)
     }
 
     /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`], resolving `TIMESTAMPTZ` elements
@@ -204,6 +258,21 @@ impl ArrayVal {
     }
 
     /// Parses a canonical PostgreSQL `{...}` array literal into an [`ArrayVal`] in `tz` with
+    /// enum catalog lookup, cooperative cancellation, and memory reservation hooks (`ADR-0105`,
+    /// `ADR-0113`, `ADR-0130`).
+    pub fn parse_pg_text_with_hooks(
+        elem: ArrayElemType,
+        raw: &str,
+        tz: &crate::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+        check_cancel: &mut dyn FnMut() -> Result<()>,
+        reserve_bytes: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<Self> {
+        let arr = parse_pg_array_with_hooks(raw, check_cancel, reserve_bytes)?;
+        Self::from_pg_array_with_hooks(elem, &arr, tz, enums, check_cancel, reserve_bytes)
+    }
+
+    /// Parses a canonical PostgreSQL `{...}` array literal into an [`ArrayVal`] in `tz` with
     /// enum catalog lookup (`ADR-0130`).
     pub fn parse_pg_text_with_enums(
         elem: ArrayElemType,
@@ -211,6 +280,7 @@ impl ArrayVal {
         tz: &crate::TimeZone,
         enums: crate::ctx::EnumLookup<'_>,
     ) -> Result<Self> {
+        // alloc-bounded: public constructor for bounded SQL literals/wire params; query data paths use parse_pg_text_with_hooks
         let arr = parse_pg_array(raw)?;
         Self::from_pg_array_with_enums(elem, &arr, tz, enums)
     }
@@ -1050,6 +1120,26 @@ fn cmp_array_elem(a: &Value, b: &Value) -> Ordering {
     }
 }
 
+fn encoded_elem_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Int16(_) => 2,
+        Value::Int32(_) | Value::Float32(_) | Value::Date(_) | Value::Enum(_) => 4,
+        Value::Int64(_)
+        | Value::Float64(_)
+        | Value::Timestamp(_)
+        | Value::Timestamptz(_)
+        | Value::Time(_) => 8,
+        Value::Uuid(_) | Value::Interval(_) => 16,
+        Value::Decimal(_) => 17,
+        Value::Text(s) => 4usize.saturating_add(s.len()),
+        Value::Json(j) => 4usize.saturating_add(j.as_str().len()),
+        Value::Bytes(b) => 4usize.saturating_add(b.len()),
+        Value::Array(a) => a.byte_len(),
+    }
+}
+
 fn encode_elem(out: &mut Vec<u8>, elem: ArrayElemType, v: &Value) -> Result<()> {
     match (elem, v) {
         (ArrayElemType::Bool, Value::Bool(b)) => out.push(u8::from(*b)),
@@ -1622,5 +1712,102 @@ mod tests {
         let (dec_desc, rem_desc) = decode_array_key_xor(&b_low_desc, elem1, 0xFF).unwrap();
         assert!(rem_desc.is_empty());
         assert_eq!(dec_desc, k_low);
+    }
+
+    #[test]
+    fn parse_pg_text_with_hooks_meters_stage2_and_polls_cancel() {
+        // 600 text elements: stage 1 parses into PgArray, stage 2 builds Vec<Value> + ArrayVal.
+        let mut raw = String::from("{");
+        for i in 0..600 {
+            if i > 0 {
+                raw.push(',');
+            }
+            raw.push_str("abcd");
+        }
+        raw.push('}');
+
+        // Measure stage-1-only bytes first so we can place the budget strictly between stage 1
+        // and stage 1 + stage 2.
+        let mut stage1_bytes = 0usize;
+        let arr = crate::array::parse_pg_array_with_hooks(&raw, &mut || Ok(()), &mut |b| {
+            stage1_bytes += b;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(arr.elems.len(), 600);
+
+        let mut total_bytes = 0usize;
+        let mut total_polls = 0usize;
+        let parsed = ArrayVal::parse_pg_text_with_hooks(
+            ArrayElemType::Text,
+            &raw,
+            &crate::TimeZone::UTC,
+            &|_| None,
+            &mut || {
+                total_polls += 1;
+                Ok(())
+            },
+            &mut |b| {
+                total_bytes += b;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(parsed.cardinality(), 600);
+        // Stage 2 must reserve Vec<Value> + element heap payloads + output ArrayVal bytes.
+        assert!(
+            total_bytes >= stage1_bytes + 600 * core::mem::size_of::<Value>() + parsed.byte_len(),
+            "stage 2 under-reserved: total={total_bytes}, stage1={stage1_bytes}, out={}",
+            parsed.byte_len()
+        );
+        // Stage 1 polls on entry + every 256 elems (3 polls); stage 2 polls at idx 0, 256, 512 (+3).
+        assert!(
+            total_polls >= 6,
+            "expected stage-2 cancel polls, got {total_polls}"
+        );
+
+        // Tight budget just above stage 1 must fail in stage 2 with MemoryBudgetExceeded.
+        let budget = stage1_bytes + 64;
+        let mut used = 0usize;
+        let err = ArrayVal::parse_pg_text_with_hooks(
+            ArrayElemType::Text,
+            &raw,
+            &crate::TimeZone::UTC,
+            &|_| None,
+            &mut || Ok(()),
+            &mut |b| {
+                used = used.saturating_add(b);
+                if used > budget {
+                    Err(Error::MemoryBudgetExceeded { used, budget })
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }), "{err:?}");
+
+        // Cancelling on the 5th poll aborts inside stage 2 with QueryCancelled.
+        let mut polls = 0usize;
+        let cancel_err = ArrayVal::parse_pg_text_with_hooks(
+            ArrayElemType::Text,
+            &raw,
+            &crate::TimeZone::UTC,
+            &|_| None,
+            &mut || {
+                polls += 1;
+                if polls >= 5 {
+                    Err(Error::cancelled(crate::CancelKind::UserRequest))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(cancel_err, Error::QueryCancelled { .. }),
+            "{cancel_err:?}"
+        );
     }
 }
