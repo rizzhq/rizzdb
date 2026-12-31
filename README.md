@@ -59,19 +59,24 @@ LIMIT 20;
 
 ## Documentation
 
-- **Using RizzDB** ([User Documentation](docs/user/README.md)):
-  [Quickstart](docs/user/quickstart.md) · [Concepts](docs/user/concepts.md) ·
-  [PostgreSQL Clients](docs/user/guides/postgresql-clients.md) ·
-  [Search & Facets](docs/user/guides/search-and-facets.md) ·
-  [Operating](docs/user/guides/operating.md) ·
-  [Embedded Rust](docs/user/guides/embedded-rust.md) ·
-  [SQL Reference](docs/user/reference/sql.md) ·
-  [PostgreSQL Compatibility](docs/user/reference/postgresql-compatibility.md)
-- **Under the hood** ([Engine Internals](docs/internals/README.md)):
-  [Architecture](docs/internals/architecture.md) ·
-  [Testing & Verification](docs/internals/testing.md) ·
-  [ADRs](docs/adr/README.md) ·
-  [Roadmap](https://github.com/rizzhq/rizzdb/issues/views/MDQ6VmlldzQ3NDkw)
+### Using RizzDB
+
+Browse the [User Documentation index](docs/user/README.md) or jump directly to a guide:
+
+- [Quickstart](docs/user/quickstart.md) — build, start `rizzdb-server`, and run your first queries.
+- [Concepts](docs/user/concepts.md) — row vs. column storage, MVCC snapshots, and current alpha scope.
+- [PostgreSQL Clients](docs/user/guides/postgresql-clients.md) — connecting with `psql`, `psycopg`, `pg`, `sqlx`, SQLAlchemy, and Drizzle.
+- [Search & Facets](docs/user/guides/search-and-facets.md) — BM25 full-text search and bitmap facet indexes.
+- [Operating](docs/user/guides/operating.md) — configuration, backups, metrics, and offline verification.
+- [Embedded Rust](docs/user/guides/embedded-rust.md) — running RizzDB in-process from Rust.
+- [SQL Reference](docs/user/reference/sql.md) & [PostgreSQL Compatibility](docs/user/reference/postgresql-compatibility.md) — supported syntax, types, and compatibility matrix.
+
+### Engine Internals & Roadmap
+
+- [Architecture](docs/internals/architecture.md) — storage layout, LSM/column runs, MVCC, and query execution ([Engine Internals index](docs/internals/README.md)).
+- [Testing & Verification](docs/internals/testing.md) — simulation, crash testing, Loom/Shuttle, Kani, and PostgreSQL differential suites.
+- [Architecture Decision Records](docs/adr/README.md) — engine design decisions and trade-offs.
+- [Public Roadmap](https://github.com/rizzhq/rizzdb/issues/views/MDQ6VmlldzQ3NDkw) — upcoming `v1.0` and `v1.1` milestones and live progress.
 
 ## Contributing & Security
 
