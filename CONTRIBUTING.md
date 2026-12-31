@@ -6,11 +6,9 @@ Thank you for your interest in RizzDB!
 
 RizzDB is open-source (dual-licensed under Apache-2.0 or MIT). We welcome contributions in the form
 of **bug reports, minimal reproducers, compatibility reports, and feature or design feedback** via
-GitHub Issues. However, **we do not currently accept code contributions (pull requests)**.
+GitHub Issues. We do not currently accept code contributions (pull requests).
 
-Because RizzDB's day-to-day implementation is AI-driven under tight human architectural direction,
-unsolicited pull requests will be closed without merge. The highest-leverage ways to help improve
-RizzDB are:
+The highest-leverage ways to help improve RizzDB are:
 
 - **Bug reports & minimal reproducers:** SQL edge cases, PostgreSQL driver or ORM
   incompatibilities, unexpected query plans, performance surprises, or crash/data-integrity bugs.
