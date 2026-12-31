@@ -17,7 +17,7 @@ reproducible.
 ### Vfs
 
 - All file I/O goes through a `Vfs` trait (open, create, read, append, fsync, rename, delete,
-  directory fsync, list). P0 needs no truncate: torn WAL tails are never truncated in place
+  directory fsync, list). No file-truncate primitive is needed: torn WAL tails are never truncated in place
   ([ADR-0002](0002-logical-only-wal.md)). Production uses `StdVfs`.
 - `SimVfs` keeps files in memory and models durability like a conservative POSIX filesystem:
   - file contents are durable only after fsync of that file,
@@ -51,9 +51,9 @@ reproducible.
   `ThreadExecutor` in `rizzdb-txn`. Reviews check this, and a
   clippy `disallowed_methods` lint enforces it.
 - Engine code that blocks (locks, waiting on a queue) must be usable from the deterministic
-  executor. The an earlier revision spec defines how blocking maps onto it.
+  executor, with explicit mapping rules for blocking operations.
 - `SimVfs` is a meaningful amount of code. It is built minimally and extended only
-  when a phase needs it.
+  as new storage capabilities require it.
 
 ## Amendments
 

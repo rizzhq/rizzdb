@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-15
-- **Amends:** [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0010](0010-p0-data-types.md), [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0024](0024-narrow-table-storage-traits.md)
+- **Amends:** [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0010](0010-scalar-data-types.md), [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0024](0024-narrow-table-storage-traits.md)
 - **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0059](0059-tables-without-a-primary-key-via-optional-tree.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0127](0127-native-interval-and-time-types.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
 
 ## Context
@@ -14,16 +14,16 @@ and `get_by_key`, the recent-change table (`HashMap<Value, Timestamp>`), `WriteO
 recovery lookups. Only the LSM key tree encodes them, in `rizzdb_lsm::key::encode_pk`, as bytes
 whose order equals `Value` order for one key type; a text key is its raw UTF-8 bytes.
 
-The e-shop needs composite keys. Order lines are keyed by `(order, line)`; an earlier revision emulates it
-as `order * 8 + line` (results, emulation list). an earlier revision builds ordered secondary indexes
+Composite keys are required by relational schemas such as order lines keyed by `(order, line)` rather than
+synthetic integer packing (`order * 8 + line`). Ordered secondary indexes
 (encoded key → `RowId`) from the same mechanism, and they are composite by nature. Raw UTF-8
 bytes do not compose: `("a", x)` and `("a\0", y)` cannot be ordered by concatenation, because
 the boundary between the components is lost.
 
-Separately, `RowId` carries `partition_id: PartitionId`, which is always zero (P0 has no
-partitions). It costs four bytes in every encoded row id and a "partition is not 0" rule in
+Separately, `RowId` carries `partition_id: PartitionId`, which is always zero because tables are
+unpartitioned. It costs four bytes in every encoded row id and a "partition is not 0" rule in
 every validator (`meta.rs`, `state.rs`, `components.rs`, `segment.rs`), and it leaks into the
-public API in about 140 places (architecture review P7).
+public API in about 140 places.
 
 ## Decision
 
@@ -68,9 +68,9 @@ public API in about 140 places (architecture review P7).
    values", which is how order lines of one order are read.
 5. **`RowId` loses its partition.** `RowId { sequence: u64 }`, constructed with
    `RowId::new(sequence)`, encoded as 8 bytes. `PartitionId` is deleted from `rizzdb-core`. When
-   partitions exist (P3 or later), they get their own identity in a new ADR; nothing persisted
+   partitions are added in the future, they get their own identity in a new ADR; nothing persisted
    now depends on their absence except the row-id encoding, which that ADR will version.
-6. **No compatibility** (P2 decision D2): the key-tree key bytes (text keys now escaped and
+6. **Clean format break (no legacy migration):** the key-tree key bytes (text keys now escaped and
    terminated), the row-id encoding and the catalog's primary-key field change. A database of
    an earlier format is refused at open with `Unsupported`.
 
@@ -104,7 +104,7 @@ public API in about 140 places (architecture review P7).
 - the earlier secondary indexes reuse the encoding and the prefix-range rule; their nullable and
   float components are already specified (decision 2).
 - The query planner pushes predicates on the **leading** key column into a key range (a
-  one-component prefix bound). Ranges over later components are a P3 planner concern.
+  one-component prefix bound). Multi-column range bounds over trailing key components are left to the SQL planner.
 - README's illustrative `RowId { partition_id, sequence }` stays illustrative; invariant 4 is
   unchanged (the sequence is still independent of physical location).
 

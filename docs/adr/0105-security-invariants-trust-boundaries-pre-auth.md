@@ -28,8 +28,8 @@ availability/isolation failures.
 
 ## Decision
 
-Codify five architectural security invariants enforced across core subsystems and upcoming server,
-replication, RBAC, and extension milestones:
+Codify five architectural security invariants enforced across core subsystems and future server,
+replication, RBAC, and extension work:
 
 1. **Version-gated caches, never caller-driven invalidation:** Every cached SQL plan, write
    template, prepared-statement memo, and view expansion validates `(engine_id, CatalogVersion)`
@@ -50,7 +50,7 @@ replication, RBAC, and extension milestones:
    write, or execute arbitrary host filesystem paths (no `COPY ... PROGRAM`, no user-controlled
    keylog/output paths). Future extensions must never load unsandboxed native code
    into the database process.
-5. **Adversarial trust-boundary audits:** Every milestone that introduces or rewrites a trust
+5. **Adversarial trust-boundary audits:** Every major change that introduces or rewrites a trust
    boundary (network/auth runtime, replication, future RBAC/extensions)
    and the v1.0 release gate require a dedicated adversarial security review alongside automated
    fuzzing.

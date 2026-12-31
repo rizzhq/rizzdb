@@ -76,7 +76,7 @@ Accepted in full with these clarifications:
    re-checks exclusion after reading (read guard) instead of revocation waiting for readers.
 2. Revocation targets the read-only pins at the version horizon only; if the horizon is held by
    a read-write, maintenance or protected read-only pin, nothing is revoked.
-3. Retained bytes are defined per component. an earlier revision defines the reference authority's: the
+3. Retained bytes are defined per component. For the reference authority, retained bytes are the
    encoded sizes of the versions superseded by updates and deletes committed in
    `(version horizon, conflict horizon]`. Other components add theirs when they arrive.
 4. The flushing rule is deferred until on-disk LSM and columnar storage exist.
@@ -96,8 +96,7 @@ Accepted in full with these clarifications:
 ### 2026-11-23
 
 The **flushing** bullet ("in-memory parts retained only by read-only snapshots or maintenance
-pins older than 60 seconds are flushed") is replaced by [ADR
-0037](0037-change-driven-storage-policy.md) decision 3: memory retained by pins is bounded by
+pins older than 60 seconds are flushed") is replaced by [ADR-0037](0037-change-driven-storage-policy.md) decision 3: memory retained by pins is bounded by
 the write buffer and its budget rule, not by pin age. A quiet table's memtable under a long pin
 is frozen by the WAL-retention rule (`checkpoint_wal_bytes` of WAL since its first entry) or the
 budget rule. Pin ages still read the clock for the horizons and revocation, which this note does

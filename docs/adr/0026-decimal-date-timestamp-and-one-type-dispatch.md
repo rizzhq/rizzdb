@@ -2,15 +2,15 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-15
-- **Amends:** [ADR-0009](0009-own-batch-type-arrow-later.md), [ADR-0010](0010-p0-data-types.md)
+- **Amends:** [ADR-0009](0009-own-batch-type-arrow-later.md), [ADR-0010](0010-scalar-data-types.md)
 - **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0084](0084-type-and-value-agreement-oracle-in-testing.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md), [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0127](0127-native-interval-and-time-types.md), [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
 - **Related:** [ADR-0021](0021-columnar-query-results.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)
 
 ## Context
 
-[ADR-0010](0010-p0-data-types.md) deferred decimal, date and timestamp types ("Added with the SQL frontend"). The
+[ADR-0010](0010-scalar-data-types.md) deferred decimal, date and timestamp types ("Added with the SQL frontend"). The
 e-shop needs them now: prices and amounts are money, and
-orders and carts carry times. an earlier revision of the P2 plan adds `Decimal(p, s)`, `Date` and `Timestamp` "through one
+orders and carts carry times. This decision adds `Decimal(p, s)`, `Date` and `Timestamp` "through one
 type-dispatch point (codec, column block, kernels, key encoding)".
 
 Today each place that handles values matches on `Value` or `DataType` itself: the row codec
@@ -18,7 +18,7 @@ Today each place that handles values matches on `Value` or `DataType` itself: th
 maps), the projection segments and delta logs (`rizzdb-column`), `ColumnVec` and `Column`
 (`rizzdb-core/src/batch.rs`), the kernels (`rizzdb-query`), the bitmap index's value codes, the
 key encoding, and the schema rules. Adding a type by adding arms to every match is about eight
-edits per type and eight places to get wrong (architecture review P7).
+edits per type and eight places to get wrong.
 
 ## Decision
 
@@ -26,17 +26,17 @@ edits per type and eight places to get wrong (architecture review P7).
    - `DataType::Decimal { precision: u8, scale: u8 }` with `1 ≤ precision ≤ 18` and
      `0 ≤ scale ≤ precision`. A value is `Decimal { units: i64, scale: u8 }` meaning
      `units × 10^-scale`, with `|units| ≤ 10^precision − 1`. A column admits only values of its
-     own scale (no implicit rescaling: [ADR-0010](0010-p0-data-types.md)'s "no implicit casts").
+     own scale (no implicit rescaling: [ADR-0010](0010-scalar-data-types.md)'s "no implicit casts").
    - `DataType::Date`: days since 1970-01-01 in the proleptic Gregorian calendar, from
      0001-01-01 to 9999-12-31.
    - `DataType::Timestamp`: microseconds since 1970-01-01T00:00:00, without a time zone (by
      convention UTC), over the same calendar range.
    `Value` gains `Decimal(Decimal)`, `Date(Date)` and `Timestamp(TimestampMicros)`. They sort
-   after the P0 variants in `Value`'s internal cross-type order; within one column, order is
+   after the initial five variants in `Value`'s internal cross-type order; within one column, order is
    numeric (decimals of one scale by `units`, dates and timestamps by their integer).
 2. **Physical types.** Every data type maps to one of five physical types:
    `PhysicalType::{I64, F64, Bool, Text, Json}`. `Int64`, `Decimal`, `Date` and `Timestamp` are
-   `I64` (the integer above); the other P0 types map to themselves. Physical order equals
+   `I64` (the integer above); the other scalar types map to themselves. Physical order equals
    logical order for every type (decision 1), so zone maps, key encoding ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)), sorting,
    grouping, MIN/MAX and filters work on the physical value.
 3. **One dispatch point.** `rizzdb-core/src/types.rs` holds everything type-specific:
@@ -78,8 +78,8 @@ edits per type and eight places to get wrong (architecture review P7).
 ## Alternatives considered
 
 - **`i128` decimals (precision up to 38).** Twice the width
-  for every value and a sixth physical type, for no e-shop need. Revisit with the SQL frontend
-  (P3), where `numeric` semantics are expected; widening is a new physical type behind the same
+  for every value and a sixth physical type before wide decimals are needed. Revisit with the SQL frontend,
+  where full `NUMERIC` precision is expected; widening is a new physical type behind the same
   dispatch point.
 - **Arbitrary-precision decimals (PostgreSQL `numeric`).** Variable length, no FOR encoding,
   slow aggregates.
@@ -94,8 +94,8 @@ edits per type and eight places to get wrong (architecture review P7).
 - Adding a type that is physically an integer touches only `types.rs` and the codec tags.
 - `Value::data_type()` goes; its eleven call sites use `DataType::admits` or
   `Value::kind()`.
-- Query literals must be built at the column's scale (`Decimal::parse("12.50", 2)`); P3's SQL
-  layer will add casts.
+- Query literals must be built at the column's scale (`Decimal::parse("12.50", 2)`); the SQL
+  binder adds scale coercion and explicit casts.
 - The column-primary scan and the kernels handle money and time at the cost of `Int64`.
 
 ## Amendments
@@ -106,7 +106,7 @@ Changes from the initial decision:
 
 - Decision 6 (resident projections reject the three types) is moot: projections are removed ([ADR-0035](0035-resident-projections-retired.md)).
 - The predicate `is_projectable` no longer exists; `types.rs` gained `is_bandable`, `is_ordered_index_type` and others ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md) decision 3, [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)).
-- 2026-11-26, an earlier revision: the crate `rizzdb-column` named in the context and in decision 6 is folded into `rizzdb-lsm`; the delta log is `rizzdb_lsm::memtable`.
+- 2026-11-26 ([ADR-0035](0035-resident-projections-retired.md)): the crate `rizzdb-column` named in the context and in decision 6 is folded into `rizzdb-lsm`; the delta log is `rizzdb_lsm::memtable`.
 
 ### 2026-12-11
 

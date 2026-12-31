@@ -63,12 +63,12 @@ projection's structure.
   tombstones included, is kept until compaction replaces the segment with one built at
   `T0' >= ` its `commit_ts`. This prevents a deleted row from reappearing from the old segment.
   Delta GC runs under the apply lock, and the coverage lower bound becomes `max(T0, H)`.
-- Snapshots below `T0'` are no longer covered after the swap. In P0 they fall back to the row
+- Snapshots below `T0'` are no longer covered after the swap; they fall back to the row
   store.
 
 ### Durability
 
-- In P0, segments and delta stores are **in memory only**. After recovery every projection
+- Segments and delta stores are initially **in memory only**. After recovery every projection
   is rebuilt from the recovered row store ([ADR-0012](0012-catalog-ddl-and-manifest.md)).
 
 ### Encodings
@@ -81,9 +81,9 @@ projection's structure.
 - **Position-based delete vectors without `RowId`:** smaller, but breaks when rows move
   between segments and makes delta reconciliation position-dependent.
 - **Serving older snapshots from segment plus "undo" deltas:** extends coverage backwards,
-  but doubles the merge logic. Not needed for P0.
-- **Persisting segments in P0:** faster restarts, but requires WAL retention tied to segment
-  coverage and a reconciliation path at recovery. Deferred to P1.
+  but doubles the merge logic. Unnecessary while the row store can serve older snapshots.
+- **Persisting segments immediately:** faster restarts, but requires WAL retention tied to segment
+  coverage and a reconciliation path at recovery. Deferred to a separate persistence design.
 
 ## Consequences
 

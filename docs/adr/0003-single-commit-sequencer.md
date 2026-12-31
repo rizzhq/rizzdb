@@ -10,7 +10,7 @@
 Readers must never see part of a transaction (invariant 2), and a representation's
 `complete_through` watermark must be a contiguous prefix of the commit stream. With
 concurrent committers, timestamps can be assigned in one order and become durable in
-another, which makes "what is visible" hard to define. P0 values a simple, provable
+another, which makes "what is visible" hard to define. The initial design values a simple, provable
 publication rule over commit throughput.
 
 ## Decision
@@ -61,7 +61,7 @@ publication rule over commit throughput.
 - **Group commit:** a contained optimization inside the same section (batch several
   validated transactions per fsync). Deferred, not excluded.
 - **Publish before fsync (asynchronous durability):** violates "durable before visible",
-  which P0 tests explicitly.
+  which the engine tests explicitly.
 - **Consumers re-reading the WAL:** survives restarts, but ties WAL retention to consumer
   progress. Not needed while secondary representations are rebuilt on recovery ([ADR-0012](0012-catalog-ddl-and-manifest.md)).
 

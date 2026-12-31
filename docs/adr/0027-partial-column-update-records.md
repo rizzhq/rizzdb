@@ -11,7 +11,7 @@
 A WAL commit record carries, per mutated row, `MutationOp::Put(full after-image)` or
 `Delete` ([ADR-0002](0002-logical-only-wal.md)). A stock decrement therefore logs the whole product row: about 20 integer
 attributes, a name and a JSON description, roughly 500 encoded bytes, to change one 9-byte
-value. an earlier revision lists it as an emulation ("stock decrement rewrites the whole product row";
+value ("stock decrement rewrites the whole product row";
 price changes likewise). The full image also tells every representation that "the row
 changed" without saying which columns: a bitmap index on `brand` re-derives a row whose stock
 moved.
@@ -74,7 +74,7 @@ moved.
   predictable in tests and benchmarks.
 - **Commutative deltas (`stock -= 3`) that do not conflict.** Avoids conflicts between
   concurrent checkouts of one product, but changes snapshot isolation's first-committer-wins
-  rule for those rows (escrow semantics). Out of P2; a patch here is an absolute value and
+  rule for those rows (escrow semantics). Out of scope here; a patch is an absolute value and
   conflicts at row level like any update.
 - **A patch without `base_ts`.** Eight bytes smaller, and correct whenever replay reads the
   base at the right timestamp, which the routing argument says it does. But a mistake there

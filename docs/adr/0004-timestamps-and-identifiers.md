@@ -41,8 +41,8 @@ independent of physical location. These types appear in every crate, so they mus
 
 ## Alternatives considered
 
-- **Hybrid logical clocks or wall-clock timestamps:** needed for the distributed runtime, not
-  for P0. A newtype makes a later change local.
+- **Hybrid logical clocks or wall-clock timestamps:** needed for a distributed runtime, not
+  a single-node engine. A newtype makes a later change local.
 - **Using `TxnId` as the commit order:** conflates start order with commit order and breaks
   SI reasoning.
 - **Recovering counters as `max(live) + 1`:** reuses IDs after delete and GC, which violates
@@ -50,7 +50,7 @@ independent of physical location. These types appear in every crate, so they mus
 
 ## Consequences
 
-- P0 runs a single partition per table (`partition_id = 0`), but the type is ready for more.
+- Each table initially runs a single partition (`partition_id = 0`), while keeping the type ready for partitioning.
 - Changing to HLC timestamps later changes how timestamps are produced, not the visibility
   rule.
 - Allocated but never committed sequences (aborted inserts) leave gaps. That is fine.

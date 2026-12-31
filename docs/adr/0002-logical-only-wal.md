@@ -9,7 +9,7 @@
 
 The README asks whether to log only logical commits or to combine them with physical
 page/manifest logging. With an in-memory authoritative store ([ADR-0001](0001-in-memory-authoritative-row-store.md)) there are no pages
-to protect, so physical logging has nothing to do in P0. We still need an exact definition
+to protect, so physical logging has nothing to do. We still need an exact definition
 of when a commit is durable, how a torn write is detected, and what a checkpoint contains.
 
 ## Decision
@@ -80,11 +80,11 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
 - The manifest references exactly one checkpoint. A WAL segment may be deleted only if all of
   its records are `<= checkpoint_ts` of that checkpoint, which is the case when the next
   segment's `first_commit_ts <= checkpoint_ts + 1`. Secondary representations do not hold back
-  WAL deletion, because in P0 they are rebuilt after recovery ([ADR-0012](0012-catalog-ddl-and-manifest.md)).
+  WAL deletion, because initially they are rebuilt after recovery ([ADR-0012](0012-catalog-ddl-and-manifest.md)).
 
 ## Alternatives considered
 
-- **Logical plus physical page logging:** needed only with a paged store, so not in P0.
+- **Logical plus physical page logging:** needed only with a paged store, not an in-memory row map.
 - **Separate commit-marker record:** two writes per commit and an extra recovery case, with
   no benefit when the whole record is checksummed.
 - **Logging every statement or intent before commit:** useful for long transactions and
@@ -105,7 +105,7 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
 
 ### 2026-11-14
 
-The P0 WAL format (format 1: no segment salt, no `kind_version`) and the P0 checkpoints are no
+The initial WAL format (format 1: no segment salt, no `kind_version`) and format 1 checkpoints are no
 longer read: the format 1 upgrade ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) was removed.
 A database holding them is refused with `Unsupported` naming the file and its format, and
 `create` refuses its directory; no file is removed. The record layout and recovery rules of this

@@ -17,3 +17,7 @@ See ADR 0034. // VIOLATION: the old form of ADR-0034
 ADRs 0013–0021 // VIOLATION: the old form
 Filed as `#44`. // VIOLATION: old issue form
 Filed as ISS-0044. // VIOLATION: legacy ISS- prefix
+Wrapped across newline: Phase
+19 was legacy. // VIOLATION: line-wrapped internal phase ref
+Wrapped old ADR across newline: ADR
+  0034 decision. // VIOLATION: line-wrapped old ADR form

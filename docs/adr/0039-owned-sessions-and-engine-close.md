@@ -72,11 +72,11 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
 
 ## Consequences
 
-- A server (P3) can hold owned transactions per connection, and tests can move them between
+- A multi-connection server can hold owned transactions per connection, and tests can move them between
   threads.
 - Each access to the engine through a transaction pays one enum branch. The commit p50 gate
   checks it.
-- `BatchStream<'t>` still borrows its transaction. An owned stream is P3 server work.
+- `BatchStream<'t>` still borrows its transaction; owned streaming cursors are left to server portal execution.
 - A loom model of commit against close, in a `*_loom` module, joins the definition of done.
   A stress test covers a committer stalled at the close.
 

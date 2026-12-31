@@ -11,7 +11,7 @@
 Every open `RunHandle` kept its run file open for its whole life: one file descriptor per run,
 about 24 per million rows. The 50 M-row load needed a raised `ulimit -n`, and a
 database with enough runs fails with `EMFILE` on the usual soft limit of 1024, which the WAL,
-the manifest and the server's sockets share. The bound has been open since P2 (row 33(d)),
+the manifest and the server's sockets share. Bounding open run descriptors has remained an open operational requirement,
 with two candidate fixes: an fd cache or coalescing small runs.
 
 ## Decision

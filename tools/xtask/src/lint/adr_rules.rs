@@ -125,6 +125,202 @@ fn parse_adr_link_list(
     out
 }
 
+/// Case-insensitive phrases that leak project timelines, milestones, phases, or internal planning
+/// artifacts into public ADRs (checked at ASCII word boundaries on non-fenced lines).
+const DISALLOWED_PLANNING_PHRASES: &[&str] = &[
+    "milestone",
+    "milestones",
+    "epic",
+    "epics",
+    "sprint",
+    "sprints",
+    "roadmap",
+    "roadmaps",
+    "decision log",
+    "decision-log",
+    "phase spec",
+    "phase-spec",
+    "phase log",
+    "phase-log",
+    "phase plan",
+    "phase-plan",
+    "first phase",
+    "later phase",
+    "next phase",
+    "earlier phase",
+    "earlier phases",
+    "this phase",
+    "when a phase",
+    "the phase",
+    "each phase",
+    "phase's",
+    "exit criterion",
+    "exit criteria",
+    "work item",
+    "work-item",
+    "joint-review item",
+    "an earlier revision",
+];
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_disallowed_planning_marker(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    // 1. Case-sensitive milestone / phase / internal-RFC codes (`P0`..`P9`, `M0`..`M9`, `RFC 0xxx`).
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_ascii_word_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ascii_word_byte(bytes[i]) {
+                i += 1;
+            }
+            let tok = &bytes[start..i];
+            if tok.len() == 2 && matches!(tok[0], b'P' | b'M') && tok[1].is_ascii_digit() {
+                return Some(line[start..i].to_owned());
+            }
+            if tok == b"RFC"
+                && bytes.get(i) == Some(&b' ')
+                && bytes.get(i + 1) == Some(&b'0')
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_digit)
+            {
+                let mut end = i + 2;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                return Some(line[start..end].to_owned());
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // 2. Case-insensitive project-planning phrases and `p<N>-plan`/`pre`/`post` markers.
+    let lower = line.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    for &phrase in DISALLOWED_PLANNING_PHRASES {
+        for (at, _) in lower.match_indices(phrase) {
+            let before_ok = at == 0 || !is_ascii_word_byte(lb[at - 1]);
+            let end = at + phrase.len();
+            let after_ok = end == lb.len() || !is_ascii_word_byte(lb[end]);
+            if before_ok && after_ok {
+                return Some(phrase.to_owned());
+            }
+        }
+    }
+    for (at, _) in lower.match_indices("docs/p") {
+        if (at == 0 || !is_ascii_word_byte(lb[at - 1]))
+            && lb.get(at + 6).is_some_and(u8::is_ascii_digit)
+        {
+            return Some(lower[at..at + 7].to_owned());
+        }
+    }
+    let mut j = 0;
+    while j < lb.len() {
+        if lb[j] == b'p' && (j == 0 || !is_ascii_word_byte(lb[j - 1])) {
+            let digits = lb[j + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if (1..=2).contains(&digits) && lb.get(j + 1 + digits) == Some(&b'-') {
+                let rest = &lower[j + 2 + digits..];
+                for tag in ["plan", "pre", "post"] {
+                    if rest.starts_with(tag)
+                        && rest
+                            .as_bytes()
+                            .get(tag.len())
+                            .is_none_or(|&b| !is_ascii_word_byte(b))
+                    {
+                        let end = j + 2 + digits + tag.len();
+                        return Some(lower[j..end].to_owned());
+                    }
+                }
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn check_adr_planning_markers(
+    rel: &str,
+    file_name: &str,
+    lines: &[&str],
+    errors: &mut Vec<String>,
+) {
+    let slug = &file_name[5..file_name.len() - 3];
+    let segs: Vec<&str> = slug.split('-').collect();
+    for (idx, &seg) in segs.iter().enumerate() {
+        let is_pm_code = seg.len() == 2
+            && matches!(seg.as_bytes()[0], b'p' | b'm')
+            && seg.as_bytes()[1].is_ascii_digit();
+        let is_plan_noun = matches!(
+            seg,
+            "milestone"
+                | "milestones"
+                | "epic"
+                | "epics"
+                | "sprint"
+                | "sprints"
+                | "roadmap"
+                | "roadmaps"
+        );
+        let is_plan_phase = matches!(seg, "phase" | "phases")
+            && !(idx > 0 && matches!(segs[idx - 1], "two" | "2" | "three" | "3" | "multi"));
+        if is_pm_code || is_plan_noun || is_plan_phase {
+            errors.push(format!(
+                "{rel}: ADR file slug `{file_name}` contains disallowed milestone/phase marker `{seg}`"
+            ));
+        }
+    }
+
+    let mut in_fence = false;
+    let mut prev_prose: Option<&str> = None;
+    for (idx, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            prev_prose = None;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(marker) = find_disallowed_planning_marker(line) {
+            errors.push(format!(
+                "{rel}:{}: ADR contains disallowed milestone/planning marker `{marker}`",
+                idx + 1
+            ));
+        } else if let Some(prev) = prev_prose
+            && !prev.trim().is_empty()
+            && !trimmed.is_empty()
+        {
+            let tail: String = prev
+                .trim_end()
+                .chars()
+                .rev()
+                .take(24)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let head: String = trimmed.chars().take(24).collect();
+            let joined = format!("{tail} {head}");
+            if find_disallowed_planning_marker(&tail).is_none()
+                && find_disallowed_planning_marker(&head).is_none()
+                && let Some(marker) = find_disallowed_planning_marker(&joined)
+            {
+                errors.push(format!(
+                    "{rel}:{}: ADR contains line-wrapped milestone/planning marker `{marker}`",
+                    idx + 1
+                ));
+            }
+        }
+        prev_prose = Some(line);
+    }
+}
+
 fn collect_adr_mentions(line: &str, out: &mut BTreeSet<String>) {
     for r in crate::refs::refs(line) {
         if let crate::refs::Ref::Adr(n) = r {
@@ -167,6 +363,7 @@ pub(crate) fn parse_adr(
     if title.trim().is_empty() {
         errors.push(format!("{rel}: empty ADR title in H1 heading"));
     }
+    check_adr_planning_markers(rel, file_name, &lines, errors);
 
     // Parse metadata header block before the first `## ` heading.
     let first_h2 = lines
@@ -777,5 +974,50 @@ mod tests {
                 .any(|e| e.contains("missing from `Amended by` / `Superseded by` in header")),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn catches_milestone_and_planning_markers_without_flagging_technical_terms() {
+        // Technical multi-phase / percentile / IETF RFC terms pass cleanly.
+        let clean = check_docs(&[(
+            "0001-two-phase-drain.md",
+            "# ADR-0001 — Two-phase SIGTERM drain and RFC 5802 SCRAM\n\n\
+             - **Status:** accepted\n\
+             - **Created:** 2026-10-01\n\n\
+             ## Decision\n\n\
+             Enforces 2-phase `RESTRICT`/`CASCADE`, three phases of commit, p50/p99.9 latency, \
+             1M rows before row 0, and workload phase shifts.\n",
+        )]);
+        assert!(clean.is_empty(), "unexpected false positive: {clean:?}");
+
+        // Milestone / phase / decision-log / P0 slug and prose markers are rejected.
+        for (name, body, needle) in [
+            (
+                "0010-p0-data-types.md",
+                "# ADR-0010 — Scalar data types\n\n- **Status:** accepted\n- **Created:** 2026-10-01\n\n## Decision\n\nTypes.\n",
+                "slug `0010-p0-data-types.md` contains disallowed milestone/phase marker `p0`",
+            ),
+            (
+                "0010-scalar-data-types.md",
+                "# ADR-0010 — Data types for P0\n\n- **Status:** accepted\n- **Created:** 2026-10-01\n\n## Decision\n\nTypes.\n",
+                "disallowed milestone/planning marker `P0`",
+            ),
+            (
+                "0011-sim.md",
+                "# ADR-0011 — Simulation\n\n- **Status:** accepted\n- **Created:** 2026-10-01\n\n## Decision\n\nExtended when a phase needs it.\n",
+                "disallowed milestone/planning marker `when a phase`",
+            ),
+            (
+                "0012-audit.md",
+                "# ADR-0012 — Audit\n\n- **Status:** accepted\n- **Created:** 2026-10-01\n\n## Decision\n\nEvery milestone requires an audit (decision log row 9).\n",
+                "disallowed milestone/planning marker `milestone`",
+            ),
+        ] {
+            let errs = check_docs(&[(name, body)]);
+            assert!(
+                errs.iter().any(|e| e.contains(needle)),
+                "expected `{needle}` in {errs:?}"
+            );
+        }
     }
 }

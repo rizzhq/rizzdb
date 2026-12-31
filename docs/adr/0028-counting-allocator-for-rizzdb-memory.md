@@ -22,7 +22,7 @@ bytes so far, resettable before each build. `stats_alloc` keeps no peak. A globa
 is an `unsafe impl GlobalAlloc`, and the workspace forbids `unsafe` code without an ADR.
 
 The other subcommands of the same binary (V4 memory, `larger-than-memory`,
-`oversized-reopen`, `rep-bytes`, `--workload`) report live-heap figures that earlier phases
+`oversized-reopen`, `rep-bytes`, `--workload`) report live-heap figures previously
 measured with `stats_alloc` over `System`; they must keep `System`'s behaviour (in-place
 `realloc`, lazily zeroed `alloc_zeroed`) and the same accounting, so their figures stay
 comparable.

@@ -10,7 +10,7 @@
 
 The `Txn` range reads (`scan_range*`, `index_range*`) returned a whole range as one `Vec` or
 `Batch`. Every caller in `rizzdb-query` had to chunk, meter and cancel-check around them, and
-each caller that did not was a P0 (an allocation the query memory pool never saw, a loop that
+each caller that did not was an unbounded-memory or uncooperative-loop defect (an allocation the query memory pool never saw, a loop that
 ignored cancellation). The executor also needs its batches in ascending `RowId` order (float
 aggregates depend on row order), which a key-ordered stream would not give.
 

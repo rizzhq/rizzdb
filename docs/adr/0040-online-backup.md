@@ -9,8 +9,7 @@
 
 README invariant 6 names backups among the things compaction and GC must never discard data for,
 but RizzDB has no backup. A database is a manifest, immutable files (runs, `.sys`, `.idx`, `.tbl`)
-and WAL segments. Segments are append-only and never reused once sealed (P2 decision log row
-36(b)). Copying the directory while the engine runs would race with cleanup, which deletes files
+and WAL segments. Segments are append-only and never reused once sealed. Copying the directory while the engine runs would race with cleanup, which deletes files
 as soon as an install stops referencing them. It would also race with the active segment's
 appends.
 
@@ -81,8 +80,8 @@ and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpo
 
 Changes from the initial decision:
 
-- The export is always a copy, never a link (decision 3 and the consequences); `BackupReport.linked_bytes` is always 0 (P2 decision log rows 41, 60).
-- Known cost: each backup exports one full preallocated 4 MiB WAL segment (rows 42(b), 55); the trim is P4 an earlier revision.
+- The export is always a copy, never a link (decision 3 and the consequences); `BackupReport.linked_bytes` is always 0.
+- Known cost: each backup exports one full preallocated 4 MiB WAL segment; trimming exported WAL tails is deferred.
 
 ### 2026-11-26
 

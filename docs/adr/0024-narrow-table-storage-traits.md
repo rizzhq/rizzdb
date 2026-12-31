@@ -8,9 +8,9 @@
 
 ## Context
 
-[ADR-0013](0013-authority-interface-and-table-storage.md) gave every table one authority behind one trait, `Authority`. By P2 that trait has 29
-methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test probes
-(architecture review P3). Three problems follow from it.
+[ADR-0013](0013-authority-interface-and-table-storage.md) gave every table one authority behind one trait, `Authority`. That trait grew to 29
+methods spanning reads, commit apply, GC, the checkpoint protocol, recovery and test probes.
+Three problems follow from that wide surface.
 
 1. **The engine bypasses it.** Background LSM work (flushes, compactions, stalls, freezes) and
    the LSM test hooks are not in the trait. So the engine keeps a second registry of typed
@@ -44,8 +44,8 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
    - **`TableStorage`**: the background storage of an LSM table (freeze, flush, compaction,
      stall view, recovery spill). It is optional per table.
    - **`TableProbe`**: test and measurement probes (`version_count`, `key_count`, `latest`,
-     the P0 `changed_after` checks, LSM hooks). It is `#[doc(hidden)] pub` in every build, like
-     `TestHooks` (P2 decision log row 9). Engine code calls it only on lines marked
+     the reference `changed_after` checks, LSM hooks). It is `#[doc(hidden)] pub` in every build, like
+     `TestHooks`. Engine code calls it only on lines marked
      `// probe:`, and `scripts/check-disallowed.sh` enforces this.
 2. **One registry.** The engine holds each table as one `Table` value: the trait objects, all
    built from one implementation `Arc`, and the table's last-mutation timestamp. The values sit
@@ -147,7 +147,7 @@ code review of this change): `Table.storage` hands engine code the whole `LsmAut
 `set_install_hook`, `set_flush_hook`, `row_runs`, `run_ids`, `status` and the compaction
 steps are reachable without `.probe` on a `// probe:` line, and the same handle exposes the
 four production traits of the unwrapped authority (a way around the read-fault wrapper). No
-call site does either today. an earlier revision closes it with visibility (its item 8: `Table.storage`
+call site does either today; module visibility closes it (`Table.storage`
 becomes private to `table.rs` behind named delegates, as `Table.probe` does).
 
 ### 2026-11-27
@@ -204,7 +204,7 @@ from `authority`; the amendment for their change of crate follows with the move.
 `RowChunk` are `rizzdb_index::source`, and `RetainedValues` and `RetainedBatch` (which
 `Gc::retained_values` returns) are `rizzdb_index::keep`, unchanged; `authority` keeps
 re-exporting the two data types, so the storage traits and the three storages that build
-them are unchanged. `IndexDelta` follows with the ordered core (I4).
+them are unchanged. `IndexDelta` moves with `rizzdb_index::ordered`.
 
 ### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
 

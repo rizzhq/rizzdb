@@ -2,12 +2,12 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-07
-- **Amends:** [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0010](0010-p0-data-types.md), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md)
+- **Amends:** [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0010](0010-scalar-data-types.md), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md)
 - **Amended by:** [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0074](0074-correlated-subqueries-run-from-their-one-bound.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0129](0129-native-jsonb-path-level-planner-statistics-and.md)
 
 ## Context
 
-RizzDB stores validated, canonicalized `DataType::Json` columns ([ADR-0010](0010-p0-data-types.md)), compressed per chunk with `DICT`/`FSST`/`DICT_FSST` ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)). However:
+RizzDB stores validated, canonicalized `DataType::Json` columns ([ADR-0010](0010-scalar-data-types.md)), compressed per chunk with `DICT`/`FSST`/`DICT_FSST` ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)). However:
 
 1. SQL has no JSON path operators (`->`, `->>`, dot-path `col.key`), typed JSON accessors (`JSON_TEXT`, `JSON_INT`, `JSON_FLOAT`, `JSON_BOOL`, `JSON_EXTRACT`), or `CAST(expr AS TYPE)`. Queries cannot filter, group, sort, or aggregate over keys inside a `JSON` column.
 2. In column-primary tables (`WITH (storage = 'column')`), every `JSON` column is stored as opaque text blobs without per-key subcolumns or zone maps: reading one attribute requires decoding and parsing the entire JSON document per row.
@@ -23,7 +23,7 @@ RizzDB adds end-to-end semi-structured JSON support across four cooperating laye
   - `expr -> 'key'` extracts child `'key'` from a `Json` object as `DataType::Json` (`NULL` if missing, non-object, or input is `NULL`; JSON `null` returns `Json("null")` as in PostgreSQL).
   - `expr ->> 'key'` extracts child `'key'` as `DataType::Text` (`NULL` if missing, non-object, JSON `null`, or input is `NULL`; JSON strings are unquoted, numbers/booleans/objects/arrays are formatted as compact text).
   - `JSON_EXTRACT(expr, 'a.b')` extracts nested dot-path `'a.b'` as `DataType::Json`.
-  - Typed accessors `JSON_TEXT(expr, 'path')` (`Text`), `JSON_INT(expr, 'path')` (`Int64`), `JSON_FLOAT(expr, 'path')` (`Float64`), and `JSON_BOOL(expr, 'path')` (`Bool`) return typed SQL values directly (returning `NULL` on missing path, JSON `null`, or incompatible JSON value kind — matching typed subcolumn semantics while preserving [ADR-0010](0010-p0-data-types.md) static typing).
+  - Typed accessors `JSON_TEXT(expr, 'path')` (`Text`), `JSON_INT(expr, 'path')` (`Int64`), `JSON_FLOAT(expr, 'path')` (`Float64`), and `JSON_BOOL(expr, 'path')` (`Bool`) return typed SQL values directly (returning `NULL` on missing path, JSON `null`, or incompatible JSON value kind — matching typed subcolumn semantics while preserving [ADR-0010](0010-scalar-data-types.md) static typing).
   - `CAST(expr AS TYPE)` and PostgreSQL `expr::TYPE` cast between `Text`, `Int64`, `Float64`, `Bool`, and `Json` (strict parsing; `NULL` propagates `NULL`).
   - Dot-path column sugar `col.key` (or `alias.col.key`) resolves to `JSON_TEXT(col, 'key')` when `col` is a live `DataType::Json` column in scope and no table/alias matches `col`.
 - Every JSON path expression is a first-class scalar expression usable in `SELECT`, `WHERE`, `GROUP BY`, `ORDER BY`, `HAVING`, `JOIN ON`, and aggregate arguments (`SUM`, `AVG`, `MIN`, `MAX`, `COUNT`).

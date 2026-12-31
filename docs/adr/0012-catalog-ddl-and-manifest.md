@@ -17,13 +17,13 @@ missing from the original set and came up in the first design review.
 
 ### DDL
 
-- P0 supports exactly `create_table`, `create_index`, `drop_index` and `rebuild_index`.
-  There is no `alter_table` or `drop_table` in P0, so a DDL statement never invalidates an open
+- The initial DDL surface supports `create_table`, `create_index`, `drop_index` and `rebuild_index`.
+  Without `alter_table` or `drop_table`, a DDL statement never invalidates an open
   transaction's write set.
 - DDL is written to the WAL as a
   `CatalogRecord` ([ADR-0002](0002-logical-only-wal.md)) through the commit section ([ADR-0003](0003-single-commit-sequencer.md)). It consumes a `commit_ts`
   and increments `catalog_version`.
-- DDL is auto-commit in P0: it cannot be mixed with row mutations in one transaction.
+- DDL is initially auto-commit: it cannot be mixed with row mutations in one transaction.
 - A DDL statement is durable and visible under the same rules as a row commit.
 - A transaction binds tables against its snapshot's catalog. A table created after its
   snapshot is not visible to it.
@@ -67,7 +67,7 @@ missing from the original set and came up in the first design review.
 
 ### Secondary representations after recovery
 
-- Column projections and indexes are in memory only in P0. After recovery each one starts at
+- Column projections and indexes are initially in memory only. After recovery each one starts at
   `REGISTERED`, or not covered, and is rebuilt from the recovered row store through
   `subscribe_at_current()`.
 - Queries fall back to the row store until a rebuild completes.
@@ -76,26 +76,26 @@ missing from the original set and came up in the first design review.
 
 - **DDL only in the manifest:** needs a second durable write per DDL, and the ordering
   against WAL records becomes a cross-file problem.
-- **Multiple manifest writers with compare-and-swap:** more concurrency than P0 needs.
-- **Persisting representation state:** see [ADR-0007](0007-column-segments-with-delta-merge.md) and [ADR-0008](0008-bitmap-index-candidate-superset.md). Deferred to P1.
+- **Multiple manifest writers with compare-and-swap:** more concurrency than single-checkpointer manifest updates need.
+- **Persisting representation state:** see [ADR-0007](0007-column-segments-with-delta-merge.md) and [ADR-0008](0008-bitmap-index-candidate-superset.md). Deferred to a follow-up persistence design.
 
 ## Consequences
 
 - One ordered log defines both data and schema, so recovery is one replay loop.
 - Restart time includes rebuilding projections and indexes, which is measured.
-- Persisting representations in P1 will add manifest entries and a WAL retention rule tied to
+- Persisting derived representations later adds manifest entries and a WAL retention rule tied to
   representation coverage.
 
 ## Amendments
 
 ### 2026-11-01
 
-- P0 DDL is `create_table`, `create_projection` and `create_index`. `drop_index` is not
-  in P0; `rebuild_index` is an engine operation (an in-memory reset), not DDL.
+- The initial DDL surface as built is `create_table`, `create_projection` and `create_index`; `drop_index` is
+  omitted initially, and `rebuild_index` is an engine operation (an in-memory reset), not DDL.
 
 ### 2026-11-14
 
-Manifest format 1 (one P0 checkpoint) is no longer read: the format 1 upgrade ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) was
+Manifest format 1 (one monolithic full-state checkpoint) is no longer read: the format 1 upgrade ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) was
 removed. A CRC-valid format 1 manifest is unsupported
 like a newer binary's (recovery never falls back past it): `open` fails with `Unsupported`
 naming it and `create` refuses the directory; no file is removed. The manifest rules of this ADR

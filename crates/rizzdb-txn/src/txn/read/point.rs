@@ -161,8 +161,8 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// The overlaid row with this primary key: one value per key column, in key order (ADR
-    /// 0025).
+    /// The overlaid row with this primary key: one value per key column, in key order
+    /// (ADR-0025).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///

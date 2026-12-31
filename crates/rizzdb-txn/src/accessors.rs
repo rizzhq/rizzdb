@@ -526,8 +526,8 @@ impl CheckpointSource for EngineSource<'_> {
 /// A session keeps the engine's shared state alive, not the engine open: once the `Engine`
 /// handle drops (the close), `begin*` and every commit return `Error::Closed`, while the reads
 /// of a live transaction keep working until it drops. The directory lock is released when the
-/// last session and transaction drop (ADR-0039 decision 4). Its transactions' pins follow ADR
-/// 0017's age limits unchanged (invariant 6: a pin keeps its snapshot readable).
+/// last session and transaction drop (ADR-0039 decision 4). Its transactions' pins follow
+/// ADR-0017's age limits unchanged (invariant 6: a pin keeps its snapshot readable).
 #[derive(Clone)]
 pub struct Session {
     inner: std::sync::Arc<EngineInner>,

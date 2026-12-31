@@ -16,7 +16,7 @@ the authority at read time, and the prune removes them later.
 A put that keeps the indexed value still makes the row dirty: the e-shop's `price_stock` patches
 `price` and `price_band` together (`crates/rizzdb-bench/src/eshop.rs:719–722`), and about a
 quarter of its new prices keep the band, so those rows are rechecked by every facet query until
-pruned. The P2 plan asks that an index become dirty only when an indexed value changes, folding
+pruned. A bitmap index should mark a row dirty only when its indexed value actually changes, folding
 the earlier patch rule into the comparison.
 
 ## Decision
@@ -70,7 +70,7 @@ Changes from the initial decision:
 ### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
 
 The bitmap index's writer (the Context's `crates/rizzdb-txn/src/index.rs:463`) is
-`rizzdb_index::writer::IndexWriter` (`crates/rizzdb-index/src/writer.rs`) since the earlier I3,
+`rizzdb_index::writer::IndexWriter` (`crates/rizzdb-index/src/writer.rs`),
 unchanged; the dirty-on-change rule is `IndexWriter::unchanged` and the patch rule
 (the Context's `affected_by`, `index.rs:927`) `IndexWriter::names_column`, in the same file ([ADR-0041](0041-foundation-crate-and-index-crate.md)).
 

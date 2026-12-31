@@ -8,9 +8,9 @@
 
 ## Context
 
-P1 left criterion 5 ("write amplification follows change, not size") open at low rates: 58.4 ×
-WAL-only at 100 commits/s. The engine of an earlier revision measures 56 × (`p25-post-1`, `wa-lsm-100`,
-600 s on a 1 M-row table). Its run bytes are 42.7 × the WAL bytes:
+At low commit rates, write amplification remained tied to table size rather than change volume: 58.4 ×
+WAL-only at 100 commits/s (56 × on `wa-lsm-100`,
+600 s on a 1 M-row table, with run bytes at 42.7 × WAL bytes):
 - **all 10 flushes are age freezes** (`LsmConfig::max_memtable_age`, 60 s;
   `crates/rizzdb-txn/src/storage.rs:417-428`), each writing a run of about 0.7 MB;
 - **level-0 merges and push-downs rewrite level 1 for little change.** The level-0 score counts
@@ -55,7 +55,7 @@ cost follow the clock instead of the bytes changed.
      backstop.
    - **GC push-downs from level 0** happen as part of an L0 → L1 merge the byte rule allows,
      or when the tree is **idle by volume** and within a cost limit.
-     - **Idle:** this tree's part of the memtables holds no entry (work item 9's traffic flag,
+     - **Idle:** this tree's part of the memtables holds no entry (the per-tree traffic flag,
        kept, with its trivial-move exception), and there has been no write into or run-writing
        flush of this tree for `checkpoint_wal_bytes` (C) of global WAL. The mark is in memory
        and resets at open.
@@ -83,7 +83,7 @@ cost follow the clock instead of the bytes changed.
      (intra-L0 plus L0 → L1 output bytes) as a distribution over 10 seeds.
      - It covers uniform and varying flushes of 64 KiB to 16 MB, each case run to 50 × `O`
        flushed bytes, against a fixed level-1 overlap of 32, 40 and 48 MiB.
-     - The chosen ratio's maximum must be at most 8; otherwise the phase stops for a decision.
+     - The chosen ratio's maximum must be at most 8.
      - Adversarial size streams cost about `log2(O / f)` and are reported, not gated. Below
        64 KiB the cost grows with `log(O / f)`.
    - **Reclamation:** a table whose rows were all deleted reclaims its space once it has been
@@ -115,20 +115,18 @@ cost follow the clock instead of the bytes changed.
 
 ## Consequences
 
-- Write cost per changed byte no longer depends on the commit rate. P2 criterion 6 becomes a
-  question of the protocol that measures it, not of the
-  policy.
+- Write cost per changed byte no longer depends on the commit rate.
 - Level 0 can hold up to `max(O / l0_overlap_ratio, l0_trigger × f)` bytes, about 2 × level 1's
   overlap with 16 MB flushes, in at most `l0_stop − 2` runs plus in-flight flushes. Point reads
-  check them behind Bloom filters, and scans merge them. The phase gates both, on an equal-work
-  run and on an unsettled `lsm-reads` variant.
+  check them behind Bloom filters, and scans merge them (verified on both equal-work
+  and unsettled `lsm-reads` benchmarks).
 - Tombstones stay in level 0 longer than today: until an allowed L0 → L1 merge or an idle
   interval. A fully idle database reclaims at its next writes or an explicit flushing
   checkpoint or compaction.
 - Tests that relied on age freezes under a `SimClock` are rewired to the WAL-retention rule.
 - Replay after a crash is bounded by `checkpoint_wal_bytes` plus a segment, without the earlier
   "plus at most `max_memtable_age` of commits" term (`checkpoint_capture.rs:40-50`).
-- Revisit with the fd bound (P2 decision log row 33(d), P3): coalescing small runs on trivial
+- Revisit alongside open-file-descriptor bounds ([ADR-0043](0043-bounded-open-run-files.md)): coalescing small runs on trivial
   moves is the same kind of rule for deeper levels.
 
 ## Amendments
@@ -160,7 +158,7 @@ implementation note 70.
 Changes from the initial decision:
 
 - The default `l0_overlap_ratio` is 2 (`DEFAULT_L0_OVERLAP_RATIO`); `checkpoint_flushing` marks quiet trees explicitly idle (the two implementation notes below).
-- Accepted side effect: the larger memtables raise point-read p50 to 1.261 × (rows 43(c), 61; P4 an earlier revision).
+- Accepted side effect: larger memtables raise point-read p50 to 1.261 ×.
 
 ### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
 

@@ -8,9 +8,9 @@
 
 ## Context
 
-The e-shop needs the orders of one customer in time order (an earlier revision emulation list: "no range
-index on (customer, created)"), and P2 exit criterion 5 asks for unique and range secondary
-indexes. The engine has two index-like structures:
+Transactional workloads need range and uniqueness lookups on secondary attributes (such as
+the orders of one customer ordered by `(customer, created)`).
+The engine currently has two index-like structures:
 
 - the **key tree** of an LSM table (`Tree::Keys`, `crates/rizzdb-lsm/src/run.rs:63`): encoded
   primary key → owner `RowId.sequence`, versioned per entry by commit timestamp, with its own
@@ -35,8 +35,8 @@ table, in the same apply as the key tree.
    manifest edit), the block cache, the compaction machinery and the root a reader loads.
    Commits write index entries in the same apply step as the key tree, under the same lock,
    at the commit's timestamp. A reader at `ts` sees every tree of one root at `ts`, so index
-   and rows agree by construction, and **no recheck** against the row is needed (unlike ADR
-   0008). The key tree stays as it is: it is the primary-key instance of the same mechanism,
+   and rows agree by construction, and **no recheck** against the row is needed (unlike
+   [ADR-0008](0008-bitmap-index-candidate-superset.md)). The key tree stays as it is: it is the primary-key instance of the same mechanism,
    in the *unique point form* below.
 
    Index trees are **authority, not representations**: they share the table's `replay_from`
@@ -119,8 +119,8 @@ table, in the same apply as the key tree.
   are 8 bytes against up to 16 key components.
 - **Covering columns (`INCLUDE`).** They would make history and similar reads index-only.
   But they need a value format per index, they make every update of an included column write
-  the index, and the only consumer (history) fetches 20 rows. Recorded as the alternative for
-  P3's planner.
+  the index, and typical paginated point-prefix queries fetch ~20 rows. Recorded as a future
+  planner extension.
 - **A separate index file format** (a B+tree). It would duplicate flush, compaction, caching,
   manifest and recovery, which the LSM already has for the key tree, and [ADR-0014](0014-lsm-row-store.md) chose the
   LSM for the row store for the same reasons.
@@ -142,7 +142,7 @@ table, in the same apply as the key tree.
 - Creating or dropping an ordered index makes in-flight writers of that table retry once with
   `SchemaChanged` (the `index_version` rule).
 - The query planner can push an equality prefix plus one range of an index into a key range.
-  The same rule for composite primary keys stays out of an earlier revision.
+  Extending that prefix-scan rule to composite primary keys is left to a follow-up change.
 
 ## Amendments
 

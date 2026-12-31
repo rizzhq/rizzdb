@@ -49,7 +49,7 @@ window buffering through `MemoryManager` with cooperative cancellation ([ADR-008
 - **Lower windows in `rizzdb-query` via AST rewrites or self-joins:** Cannot express general
   `ROWS`/`RANGE`/`GROUPS` frames, multi-window orders, or post-`GROUP BY` windows without severe
   complexity and quadratic plans.
-- **External disk spill for `Window` in this phase:** Deferred; `Window` strictly enforces
+- **Immediate external disk spill for `Window`:** Deferred initially; `Window` strictly enforces
   `MemoryManager` reservations so oversized partitions fail cleanly with `MemoryBudgetExceeded`
   instead of unbounded heap growth.
 

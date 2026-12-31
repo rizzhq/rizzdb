@@ -16,8 +16,8 @@ B+tree, writes as fast or faster).
 
 ## Decision
 
-- The row-primary store is an **LSM tree implemented in RizzDB** (no embedded library: ADR
-  0001's reason, owning and simulating recovery, holds).
+- The row-primary store is an **LSM tree implemented in RizzDB** (no embedded library:
+  [ADR-0001](0001-in-memory-authoritative-row-store.md)'s reason, owning and simulating recovery, holds).
 - **Memtable** = the in-memory part, applied synchronously in the commit section, readable
   without blocking ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
 - **Runs** = immutable sorted files of entries keyed by `(RowId, commit_ts)` holding the row
@@ -50,8 +50,8 @@ B+tree, writes as fast or faster).
 - One durability model for both authorities: files in the manifest plus logical WAL replay.
 - Point reads and short ranges cost more than in a B+tree. Key ranges cost an extra lookup per
   row on top (above); the public "1.5–3×" figure for short ranges is for key-ordered LSMs and
-  does not cover this. measures point reads, `RowId` ranges and key ranges against the
-  P0 store; an earlier revision against a B+tree library baseline.
+  does not cover this; benchmarks measure point reads, `RowId` ranges and key ranges against the
+  in-memory reference store and a B+tree baseline.
 - Compaction must respect the lock-hold invariant to avoid latency spikes.
 
 ## Amendments
@@ -62,12 +62,12 @@ Accepted with these clarifications:
 
 1. **Two trees per table** (row and key) in one authority component, frozen, flushed and published
    together, compacted independently; the key tree maps keys to `RowId`s.
-2. **Memtable** = the an earlier revision delta log over an empty segment (row tree) and a key log with the
+2. **Memtable** = the chunked delta log over an empty segment (row tree) and a key log with the
    same single-writer discipline; one root per table published per commit; a root-publication
    mutex (`install`) serializes the writer and the installers.
 3. **Entries** sorted by key ascending and `commit_ts` descending; runs with 4 KiB blocks carrying
    CRCs, an index of last keys, one Bloom filter per run (in-house XXH64, 10 bits per key) and
-   properties; no compression in P1.
+   properties; block compression is omitted initially.
 4. **Leveled compaction** with L0 trigger 4 (stop 12), ratio 10, L1 32 MiB, 7 levels; an L0
    compaction takes every L0 run; outputs split only between keys; trivial moves only for runs
    without shadowed entries or tombstones; GC compactions for runs whose old versions no longer
@@ -81,7 +81,7 @@ Accepted with these clarifications:
 9. **The flushing rule** for bounded WAL retention is met by size- and age-based flushes (60 s).
 10. **The reference authority** stays an engine configuration and the oracle; new tables are LSM
     tables; existing full-state tables stay on the reference authority (mixed databases).
-    **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
+    **In-place storage conversion of existing tables is deferred.**
 11. **No I/O but the WAL in the commit section**, asserted by a checking `Vfs` in debug test builds.
 
 ### 2026-11-03
@@ -101,8 +101,8 @@ Accepted with these clarifications:
 
 ### 2026-11-03
 
-Item 8 measured write amplification 43–45× the WAL-only figure in the L1 run (P1 exit criterion
-5: at most 10×). 90–96 % of the run bytes were level-0 compactions rewriting the whole L1 of a
+Initial benchmarks measured write amplification at 43–45× the WAL-only figure in the L1 run
+(against a target of at most 10×). 90–96 % of the run bytes were level-0 compactions rewriting the whole L1 of a
 tree after small flushes. Write-amplification policy with checkpoints:
 
 13. **Engine checkpoints do not force the flush of a small LSM memtable.** The WAL keeps it: the
@@ -121,23 +121,23 @@ tree after small flushes. Write-amplification policy with checkpoints:
     while the table's memtables are empty or when the push-down is a trivial move (amendment 4's
     GC compactions); under traffic the
     level-0 score takes it down, at most `l0_trigger − 1` flushes later. The drop rule, its
-    base-level check and GC termination without writes are unchanged. *Refined by the code review
-    of item 9 (M1):* traffic is per tree (the tree's part of the memtables holds
+    base-level check and GC termination without writes are unchanged. *Refinement:*
+    traffic is tracked per tree (the tree's part of the memtables holds
     entries), and "at most `l0_trigger − 1` flushes" counts the tree's own flushes; a tree
     without flushes has no traffic and is pushed down as before.
 
 ### 2026-11-04
 
-Amendment 12's helper checkpoint is a full engine checkpoint, so since an earlier revision it would also
+Amendment 12's helper checkpoint is a full engine checkpoint, so with persisted secondary representations it would also
 write the files of changed projections and indexes (0.3–0.6 s per million projected rows)
 inside `commit()`. Checkpoint rule: a helper's
 checkpoint never writes a representation file; it keeps a persisted entry (which keeps holding
 the WAL after it) or turns the representation `rebuild-required`, and the next regular
-checkpoint writes it. Since the code review of item 6 (M1, L5) the kept entry may be of
-an earlier incarnation, and the keep is capped: an entry holding back at least `2 ×
+checkpoint writes it. The kept entry may belong to
+an earlier incarnation, and retention is capped: an entry holding back at least `2 ×
 max(checkpoint_wal_bytes / 2, F)` of WAL is turned `rebuild-required`, so help checkpoints
-without an executor never let a representation hold the WAL without limit. The helper's cost is then the
-table part of the checkpoint, as before an earlier revision.
+without an executor never let a representation hold the WAL without limit. The helper's cost is then just the
+table part of the checkpoint.
 
 ### 2026-11-13
 
@@ -154,8 +154,7 @@ insert; its charge is fixed at insert as an upper bound.
 
 - **Decision 4, level-0 compaction.** Level 0 is merged into level 1 by bytes: when level 1
   holds nothing under its key hull, or with at least `l0_trigger` runs once `bytes(L0) ×
-  l0_overlap_ratio` reaches the overlapping level-1 bytes (default ratio 2, set by the phase's
-  pre-registered selection). Below that, a tiered group of at least `l0_trigger` similar runs
+  l0_overlap_ratio` reaches the overlapping level-1 bytes (default ratio 2). Below that, a tiered group of at least `l0_trigger` similar runs
   (largest at most 4 × smallest) is merged into one level-0 run, and at `l0_stop − 2` runs the
   adjacent pair with the smallest sum is; intra-L0 outputs are never split. Level-0 push-downs
   of tombstones happen with that byte rule's merge or when the tree is idle by volume, within a

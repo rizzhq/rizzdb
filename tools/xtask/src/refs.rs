@@ -199,6 +199,45 @@ pub(crate) fn history_refs(line: &str) -> usize {
         .count()
 }
 
+/// References split across a line wrap where `prev` ends with a reference prefix (`ADR`, `ADRs`,
+/// `ADR-`, `Phase`, `Phases`, `MS-`, `EP-`, `IS-`, `TK-`, `ISS-`) and `next` begins with the
+/// identifier (after optional indentation or comment markers).
+pub(crate) fn cross_line_refs(prev: &str, next: &str) -> Vec<Ref> {
+    let pt = prev.trim_end();
+    let matched_kw = [
+        "ADRs", "ADR-", "ADR", "Phases", "Phase", "ISS-", "MS-", "EP-", "IS-", "TK-",
+    ]
+    .into_iter()
+    .find(|&kw| pt.ends_with(kw) && boundary_before(pt, pt.len() - kw.len()));
+    let Some(kw) = matched_kw else {
+        return Vec::new();
+    };
+    let nt = next
+        .trim_start_matches([' ', '\t'])
+        .trim_start_matches(['/', '!', '*', '#'])
+        .trim_start_matches([' ', '\t']);
+    if nt.is_empty() {
+        return Vec::new();
+    }
+    let sep = if kw.ends_with('-') { "" } else { " " };
+    let head: String = nt.chars().take(16).collect();
+    let synthetic = format!("{kw}{sep}{head}");
+    refs(&synthetic)
+}
+
+/// How many cross-line references between `prev` and `next` cite history or internal planning IDs.
+pub(crate) fn cross_line_history_refs(prev: &str, next: &str) -> usize {
+    cross_line_refs(prev, next)
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                Ref::Milestone(_) | Ref::Issue(_) | Ref::Phase(_) | Ref::OldIssue(_)
+            )
+        })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +278,27 @@ mod tests {
             history_refs("Phase 61 (IS-0036, IS-4k9m, MS-0006, TK-4k9m, EP-0058) per ADR-0029"),
             6
         );
+    }
+
+    #[test]
+    fn cross_line_references_are_caught_across_newlines() {
+        assert_eq!(
+            cross_line_refs("was removed in Phase", "19 by decision"),
+            [Ref::Phase("19".into())]
+        );
+        assert_eq!(
+            cross_line_history_refs("/// removed in Phase", "/// 19 by decision"),
+            1
+        );
+        assert_eq!(
+            cross_line_refs("replaced by [ADR", "0037](0037-change-driven.md)"),
+            [Ref::OldAdr("0037".into())]
+        );
+        assert_eq!(
+            cross_line_refs("see ADR-", "  0001 for details"),
+            [Ref::Adr("0001".into())]
+        );
+        assert!(cross_line_refs("the ADR", "hold rule applies").is_empty());
     }
 
     #[test]

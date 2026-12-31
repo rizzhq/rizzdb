@@ -181,8 +181,8 @@ pub struct Estimate {
     /// The read's candidates (rows it can return or fetch), own writes included.
     pub candidates: u64,
     /// The table's rows: the smallest total of a captured position's bitmap lengths (every
-    /// row visible at a covered snapshot has a bit at every position of every index, ADR
-    /// 0008) plus the write set's rows of the table.
+    /// row visible at a covered snapshot has a bit at every position of every index,
+    /// ADR-0008) plus the write set's rows of the table.
     pub rows: u64,
 }
 

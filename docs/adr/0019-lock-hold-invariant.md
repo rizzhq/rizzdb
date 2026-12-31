@@ -7,9 +7,9 @@
 
 ## Context
 
-P0 commits had a 155 ms p95 because GC walked every chain under the store write lock and the
-checkpoint encoded the full state under the commit mutex. Shared CI runners make time limits
-flaky (several P0 stress tests flaked on fixed time thresholds).
+Early commits had a 155 ms p95 because GC walked every chain under the store write lock and the
+checkpoint encoded the full state under the commit mutex. Shared CI runners also make wall-clock
+assertions flaky (stress tests flaked on fixed time thresholds).
 
 ## Decision
 
@@ -19,7 +19,7 @@ flaky (several P0 stress tests flaked on fixed time thresholds).
   instrumentation and asserted by tests. An item is one row (or row chain) for GC, prunes,
   keep-sets and checkpoint reads; one block of at most 1 024 rows for compaction and segment
   builds; one record for catch-up and handover.
-- **Measured in a latency run** (manual or nightly, `SimVfs`, the P0 L1 workload): p99.9 hold
+- **Measured in a latency run** (manual or nightly, `SimVfs`, the L1 commit-latency workload): p99.9 hold
   time ≤ 1 ms per lock, single-row commit p99 ≤ 5 ms. On `SimVfs` this excludes real `fsync`
   cost; real-disk figures are reported separately.
 - **Outside the invariant:** the commit section itself, including the tail of at most N records
@@ -66,7 +66,7 @@ the design spec:
 1. **the earlier amendment (exempt work) is closed:** `Timed::exempt_work` and its counters are
    deleted; every row of the exempt-work table is gone. `Projection` and `Index` holds are
    root-cell clones and swaps (O(1)), and their targets apply: p99.9 under 1 µs in both
-   an earlier revision latency runs (earlier latency runs).
+   simulated latency runs.
 2. **Commit-section installs** of synchronous representations (handover tail, follower tail,
    tail seal, run-merge install, prune install) are commit-section work, outside the
    invariant, but bounded: at most N records (attach), N entries (follower registration, tail

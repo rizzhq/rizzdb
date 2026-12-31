@@ -7,7 +7,7 @@
 
 ## Context
 
-The P0 WAL leaves a known limitation (a crafted value can form a valid frame inside a torn
+WAL format 1 leaves a known limitation (a crafted value can form a valid frame inside a torn
 tail, so a database may refuse to open). Persisted representations and two authorities need a
 manifest that names several components with their own replay points. Data larger than memory
 needs block reads from real files.
@@ -46,7 +46,7 @@ needs block reads from real files.
 - The manifest records `next_file_id`; every data file is named by a file id. At recovery,
   files with ids below `next_file_id` that the chosen manifest does not reference are orphans,
   deleted after recovery's own checkpoint (this covers compaction outputs never installed);
-  files with higher ids belong to a torn newer manifest and are left and reported, as in P0.
+  files with higher ids belong to a torn newer manifest and are left and reported.
 - One checkpointer writes manifests ([ADR-0012](0012-catalog-ddl-and-manifest.md)); compactions and representation checkpoints go
   through it.
 
@@ -59,11 +59,11 @@ needs block reads from real files.
    catalog history) and to every component whose `replay_from` is below its timestamp.
 3. Rebuild components marked `rebuild-required` (derived representations only).
 4. Re-persist: checkpoint every component that replayed records, create a fresh WAL segment
-   (as P0's step 4), then clean up orphans.
+   (matching format 1 recovery), then clean up orphans.
 
 ### Upgrade and replay details
 
-- A P0 database (manifest v1 naming one `DurableState` checkpoint) opens as a system component
+- A format 1 database (manifest v1 naming one `DurableState` checkpoint) opens as a system component
   plus one reference authority component per table, all with `replay_from = checkpoint_ts`;
   its first checkpoint writes manifest v2.
 - Replay raises each table's `next_sequence` above every replayed `RowId`.
@@ -124,14 +124,14 @@ Manifest part accepted with these clarifications:
    checked against it.
 6. **Carry-forward:** a table component unchanged since its `replay_from` keeps its files and its
    entry's `replay_from` is raised by the checkpoint.
-7. In an earlier revision every derived representation is listed as `rebuild-required`.
+7. Initially, every derived representation is listed in `ManifestV2` as `rebuild-required`.
 8. **Row-level validation at recovery** reads the recovering authority at `commit_ts − 1`; no
    full state is built.
 9. **Operator option** `InvalidRecordPolicy::StopBefore` ([ADR-0017](0017-conflict-table-and-two-horizons.md) amendment 8's follow-up),
    with the WAL suffix moved to `lost-*.wal` after the re-persist; default `Fail`.
 10. **Replay streams** one segment at a time.
 11. A format 1 database always gets a format 2 manifest at its first recovery (forced
-    re-persist), after which its P0 files are deleted.
+    re-persist), after which its format 1 checkpoint files are deleted.
 12. The storage kind of a table is recorded in `CreateTable` (`kind_version` 2) onward; version 1 records mean the reference authority.
 13. A CRC-valid manifest with an unknown format byte, entry kind or `kind_version` is
     unsupported: recovery fails with `Unsupported` instead of falling back past a manifest a
@@ -162,8 +162,8 @@ while it holds back less than `2 × max(checkpoint_wal_bytes / 2, F)` of WAL and
 
 ### 2026-11-14
 
-The P0 upgrade ("Upgrade and replay details", first rule, and amendment 11) was removed in Phase
-19 by decision D2: manifest v1, P0 checkpoints and WAL format 1
+The format 1 upgrade ("Upgrade and replay details", first rule, and amendment 11) was removed:
+manifest v1, format 1 checkpoints and WAL format 1
 are no longer read. `open` refuses such a database with `Unsupported` naming the file and its
 format (the manifest checked first), and `create` refuses its directory as one holding data; no
 file is removed. A format 2 header whose format byte is corrupted to 1 stays `WalCorrupted`, and
@@ -220,9 +220,9 @@ directories:
   leftover**: `create` refuses the directory (`DatabaseExists`) and deletes nothing. Format
   byte 0 keeps the CRC-first rule (a torn file unless its CRC is valid; [ADR-0036](0036-manifest-edit-log.md)'s amendment
   says why).
-- Without a valid manifest, `open` refuses a directory that holds data (`holds_data`: a P0
+- Without a valid manifest, `open` refuses a directory that holds data (`holds_data`: a format 1
   checkpoint name above timestamp 0, a `.seg` leftover, a WAL segment that holds data) with
-  `ManifestMissing`; the P0-specific `Unsupported` texts (`legacy_database`) are gone. `create`
+  `ManifestMissing`; the format-1-specific `Unsupported` texts (`legacy_database`) are gone. `create`
   refuses it with `DatabaseExists`, as before.
 
 ### 2026-11-26
@@ -232,10 +232,10 @@ directories:
 One classifier of a segment's first bytes replaces per-version recognition. Every reader runs it before the name and contiguity checks:
 
 - Magic, format byte 6, a valid 28-byte header CRC: current, read as before.
-- Magic, format byte 2–5 or above 6 with a valid header CRC, or format byte 1 (a P0 header,
+- Magic, format byte 2–5 or above 6 with a valid header CRC, or format byte 1 (a format 1 header,
   16 bytes, no CRC): `Error::UnsupportedFormat { kind: FormatKind::WalSegment, found,
   expected: 6 }`, whatever follows the header (never a torn tail), and the segment holds data
-  for `holds_data` (a P0 one if any byte after byte 16 is non-zero). The earlier amendment's "a
+  for `holds_data` (for format 1, if any byte after byte 16 is non-zero). The earlier amendment's "a
   format 2 header whose format byte is corrupted to 1 stays `WalCorrupted`" no longer holds:
   it is `UnsupportedFormat { found: 1 }`; refused either way.
 - Anything else (no magic, a bad header CRC, format byte 0): invalid, torn or `WalCorrupted`

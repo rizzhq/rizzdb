@@ -51,7 +51,7 @@ interleave with the application of a new commit.
 
 ### Lifetime
 
-- P0 does not expire pins automatically. A configurable maximum pin age is a P1 item.
+- Pins do not expire automatically at first; a configurable maximum pin age is deferred.
 - Pins are in-memory only. After recovery, `horizon = visible_ts` and no older snapshots are
   available.
 
@@ -62,13 +62,13 @@ interleave with the application of a new commit.
 - **Time-based retention (keep N seconds):** simpler to operate, but makes correctness depend
   on timing. Can be layered on top as a pin policy later.
 - **Lock-free pin registration:** possible with epoch schemes, but the "load `visible_ts`, then
-  register" race is easy to get wrong. A lock is enough for P0.
+  register" race is easy to get wrong. A mutex is sufficient initially.
 
 ## Consequences
 
 - A forgotten pin stops GC. measures pin duration and version backlog.
 - All reclaiming components query one function, which makes the invariant testable.
-- The registry lock is on the transaction-begin path. That is acceptable for P0.
+- The registry lock is on the transaction-begin path, which is acceptable at single-node commit rates.
 
 ## Amendments
 

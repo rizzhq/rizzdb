@@ -19,7 +19,7 @@ On honest disks this caps throughput at one commit per fsync, whatever the numbe
 - latency grows linearly with W.
 
 These figures are from the GCP smoke run of 2026-11-14 and the earlier baseline. The fsync
-share of the section is 95–98 %. an earlier revision left group commit undecided for lack of an honest
+share of the section is 95–98 %. [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) left group commit open pending real-disk
 device; that is now settled. The e-shop goal needs short, durable commits at high concurrency.
 
 ## Decision
@@ -162,7 +162,7 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
 - **Publish inside the section without releasing it across the fsync.** That holds the mutex
   across the fsync, which is the problem.
 - **Parallel apply with out-of-order visibility masks** (Hekaton style). More throughput, but
-  every authority and representation would need to tolerate holes. Out of scope for P2; the
+  every authority and representation would need to tolerate holes. Deferred; the
   ordered publish stage is measured first.
 - **`O_DSYNC` writes or `io_uring`.** Orthogonal. The leader can switch its sync primitive
   later.
@@ -173,7 +173,7 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
 
 - **Throughput** scales with concurrent committers up to the section's serial work per commit:
   validation, append and apply, about 50–80 µs on LSM. That is roughly
-  12–20 k commits/s before the section saturates, against one commit per fsync today. an earlier revision (apply only touched tables) and later work
+  12–20 k commits/s before the section saturates, against one commit per fsync today. Applying commits only to touched tables ([ADR-0024](0024-narrow-table-storage-traits.md)) and later work
   on the apply raise that.
 - **Commits in flight** are a new state. The debug cross-check, which reads storage, skips the
   comparison when the recent-change table's conflict is newer than the `visible_ts` loaded

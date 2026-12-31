@@ -19,8 +19,8 @@ pub(super) struct MemWriter {
     pub(super) rows: DeltaWriter,
     pub(super) logs: Vec<(Tree, KeyLogWriter)>,
     pub(super) first_ts: Option<Timestamp>,
-    /// The WAL append counter when the oldest entry was applied (the WAL-retention rule; ADR
-    /// 0037 decision 1).
+    /// The WAL append counter when the oldest entry was applied (the WAL-retention rule;
+    /// ADR-0037 decision 1).
     pub(super) first_wal: Option<u64>,
 }
 

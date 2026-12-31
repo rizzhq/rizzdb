@@ -7,12 +7,12 @@
 ## Context
 
 `ResultSet` is `Vec<Vec<Value>>`. At 1 % selectivity, building it costs about 400 µs for
-~10 000 rows on every path, half of the index lookup time (P0 review, V3).
+~10 000 rows on every path, half of the index lookup time.
 
 ## Decision
 
-- `ResultSet` becomes column metadata plus a `Vec` of **result batches**: typed columns (ADR
-  0009 `Column`, with `Dict` text) **without `row_ids`**, since projections and aggregates have
+- `ResultSet` becomes column metadata plus a `Vec` of **result batches**: typed columns
+  ([ADR-0009](0009-own-batch-type-arrow-later.md) `Column`, with `Dict` text) **without `row_ids`**, since projections and aggregates have
   no row identity. This amends [ADR-0009](0009-own-batch-type-arrow-later.md)'s "every batch carries `row_ids`" for results only;
   scan batches keep them. A stream instead of a `Vec` comes with the wire protocol.
 - Rows are assembled only at an API boundary that needs them (a row iterator on the result).

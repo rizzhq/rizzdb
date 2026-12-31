@@ -94,9 +94,9 @@ a change of one entry, because flushes and checkpoints race on the same entry.
      listing.
    - Older manifests are those this process knows of (recovery's listing and its own rolls).
    - WAL segments come from the WAL writer's in-memory segment list.
-   - P0 checkpoints and temporary files are removed only by recovery.
+   - Legacy format 1 checkpoints and temporary files are removed only by recovery.
    - Listing remains in recovery, in backup ([ADR-0040](0040-online-backup.md)), and on error paths.
-7. **Generation C.** A v7 manifest is refused with `Unsupported` naming an earlier revision, and nothing is
+7. **Generation C.** A v7 manifest is refused with `Unsupported`, and nothing is
    deleted (decision D2, no migration). The WAL, record payload, run and index formats are
    unchanged.
 
@@ -125,7 +125,7 @@ a change of one entry, because flushes and checkpoints race on the same entry.
 - Recovery gains a new failure class (an invalid edit inside a valid file). It is reported, never
   repaired, and the crash loop and the fault tests must cover it.
 - The test fixtures move one generation (≈ 200 mechanical lines).
-- Revisit if a future manifest needs a second writer (replication, P3): one writer per file is
+- Revisit if replication later needs a second manifest writer: one writer per file is
   assumed throughout.
 
 ## Amendments
@@ -147,15 +147,14 @@ leftover as before; only a CRC-valid file is `UnsupportedFormat { found: 0 }`. T
 bytes 5 and 6 are zero, so a manifest whose first bytes were written and whose rest reads as
 zeros (a crash that tore it inside its first sector) has the magic prefix with byte 7 = 0;
 refusing it on the magic alone would leave the database unopenable although an older valid
-manifest exists (contract change of 2026-11-26, from the `ultra` review of the phase's items
-2–3). `bootstrap` returns `DatabaseExists` for `found < 8` and the error for `found > 8`.
+manifest exists (contract refinement of 2026-11-26). `bootstrap` returns `DatabaseExists` for `found < 8` and the error for `found > 8`.
 
 What no longer holds:
 
 - Decision 4: "the highest-numbered file whose snapshot frame is complete and CRC-valid" is
   chosen among files of format 8; a higher-numbered file of format byte 1–7 or above 8, or a
   CRC-valid one of format byte 0, refuses recovery instead of being skipped.
-- Decision 7: a v7 manifest is not refused with `Unsupported` naming an earlier revision; it is
+- Decision 7: a v7 manifest is not refused with a bespoke `Unsupported` message; it returns
   `UnsupportedFormat { found: 7 }` like every other format byte. `AnyManifest`, the format 1
   `Manifest` struct, the magics of formats 1–7 and their reason strings are gone.
 - A CRC-valid format 8 snapshot with an entry, edit payload version or op of a newer binary is

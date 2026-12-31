@@ -12,8 +12,8 @@ index's values with no filter. A filtered facet query is emulated in the e-shop 
 (`crates/rizzdb-bench/src/eshop.rs:747`): one bitmap lookup on the more selective filter, the
 rows' columns fetched, the other filters and the counts computed in the client, about 14 ms at
 p50. The planner (`crates/rizzdb-query/src/plan.rs:221`) uses the first bitmap index with an
-equality conjunct, whatever its selectivity, and never intersects two. V3 (index against column
-scan by selectivity) has been open since P0.
+equality conjunct, whatever its selectivity, and never intersects two; choosing between a bitmap
+index lookup and a column scan by selectivity has remained open.
 
 ## Decision
 
@@ -44,8 +44,8 @@ scan by selectivity) has been open since P0.
    against a projection or table-columns scan (the alternatives' costs per row differ: a row
    scan ≈ 0.33 µs a row, a column scan a few times less; a fetch ≈ 1.3 µs a row for scattered
    candidates and ≈ 0.54 µs when they share blocks). Defaults 0.3 and 0.1, from that
-   density-aware cost model; an earlier revision may set them once from its local sweep before its post
-   runs. **Amended by the earlier amendment** (spec note 11, from the `p24-pre` sweep): the
+   density-aware cost model, calibrated from a selectivity sweep.
+   **Refinement from selectivity calibration:** the
    fraction is chosen by the bitmap path's fetch source, where the bitmap scan reads its rows
    at run time, not by the alternative's format. `BITMAP_MAX_FRACTION_ROW = 0.7` when the
    rows come from the row store or from a projection that holds the needed columns and covers
@@ -72,7 +72,7 @@ scan by selectivity) has been open since P0.
   commit section; per-index coverage of the snapshot already gives exact results.
 - **One fraction for every storage:** simpler, but the crossover against a row scan (≈ 40–60 %)
   and against a column scan (≈ 8–15 %, from V3 and the density effect) differ several times.
-- **A cost model with statistics:** P3's planner; the bitmap cardinality bound is exact,
+- **A cost model with table statistics:** deferred to the SQL cost-based optimizer; the bitmap cardinality bound is exact,
   available without statistics, and enough to answer V3.
 
 ## Consequences
@@ -82,8 +82,8 @@ scan by selectivity) has been open since P0.
 - Plans on tables with bitmap indexes capture their roots at plan time, a fixed cost only when
   no key or ordered rule answers.
 - The estimate overestimates intersections of unselective conditions, and the ordered-index
-  rule keeps precedence; both are accepted until P3's statistics.
-- Revisit the two fractions with statistics in P3, and when the earlier scan changes the column
+  rule keeps precedence; both are accepted until table statistics are available.
+- Revisit the two fractions once column statistics exist, and when format-v2 column scans change the column
   path's cost per row.
 
 ## Amendments
@@ -92,7 +92,7 @@ scan by selectivity) has been open since P0.
 
 Changes from the initial decision:
 
-- `BITMAP_MAX_FRACTION_COLUMN` is 0.35, not 0.002 (0.002 → 0.02 → 0.35, P2 decision log rows 33(c) and 59); `BITMAP_MAX_FRACTION_ROW` stays 0.7. The 50 % column lookup misses its 1.25 × gate (rows 34(b), 40(c), 59); a cost-based choice is a P4 item.
+- `BITMAP_MAX_FRACTION_COLUMN` is 0.35, not 0.002 (0.002 → 0.02 → 0.35); `BITMAP_MAX_FRACTION_ROW` stays 0.7. At 50 % selectivity on column storage, fixed thresholds remain coarser than a cost-based access-path comparison.
 - There is no projection fetch source or projection scan; the column fraction applies only against `Scan::TableColumns` ([ADR-0035](0035-resident-projections-retired.md) decision 6).
 - "Single-column bitmap indexes" in decisions 2–4 now reads `(index, position)` of a multi-column index ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)).
 
@@ -116,7 +116,7 @@ the write-set walk, the fetch from the store and the merge.
 
 **A correction of the amendment above.**
 
-Review of item 7, F6. The amendment above says
+The amendment above says
 that the Context's `Txn::facet_counts` is "now `Txn::facet_counts_filtered`". It is not a
 renaming: the Context's `Txn::facet_counts` (one index) still exists under that name in
 `crates/rizzdb-txn/src/txn.rs`, with its body `Txn::facet_counts_unguarded` in
@@ -129,19 +129,19 @@ renaming: the Context's `Txn::facet_counts` (one index) still exists under that 
 
 **Cost-based access-path selection replaces fixed selectivity fractions.**
 
-In an earlier revision, `BITMAP_MAX_FRACTION_ROW`
+`BITMAP_MAX_FRACTION_ROW`
 and `BITMAP_MAX_FRACTION_COLUMN` are removed and replaced by `rizzdb_query::cost::choose_bitmap_vs_scan`.
 Both `Scan::Bitmap` and `FacetPath::Fetch` now compare an explicit per-row / per-column fetch cost
 against the alternative scan cost (`RowScan` or `TableColumnsScan`), accounting for storage format,
 scanned vs. fetched column counts, eliminated filter conjuncts, and facet fetch overhead. On a
-column-primary table at 50 % selectivity, query bitmap lookups now choose `Scan::Bitmap` (closing
-P2 decision log row 59) while facet `Fetch` with a residual filter chooses `FacetPath::Scan`.
+column-primary table at 50 % selectivity, query bitmap lookups now choose `Scan::Bitmap`
+while facet `Fetch` with a residual filter chooses `FacetPath::Scan`.
 
 ### 2026-12-02
 
 **Range conjuncts as row sets from ordered indexes.**
 
-In an earlier revision, an automatic facet
+An automatic facet
 query answers a `<`, `<=`, `>`, `>=` conjunct whose column an ordered index holds after an
 equality prefix of single-value filter conditions as a set of row sequences (the index entries
 in the range, no row read): `FacetRequest::rows` (intersected with the full-text match), or,
@@ -154,7 +154,7 @@ conjunct leaves the residual, so a request whose other conjuncts are conditions 
 
 **The matched rows as a set; a wide range from the column.**
 
-In an earlier revision:
+Matched-row set and wide-range column scan:
 
 - `Txn::try_facet_matched_rows` returns the rows a request matches (the rows `matched` counts)
   as a set of row sequences: `E_all − ⋃D` from the captured bitmaps, and the rows of
@@ -162,7 +162,7 @@ In an earlier revision:
   only a transaction without writes on the table (`None` otherwise: the set holds committed
   rows). `facet_rows` pages from this set when the request is the whole query (decision 4's
   candidates read, `Txn::facet_candidates`, stays for a query with a residual).
-- A range conjunct of the an earlier revision amendment above is read from the column instead of the
+- A range conjunct from the 2026-12-02 ordered-index range rule above is read from the column instead of the
   ordered index when the table is column-primary and the entries to read are more than an
   eighth of its rows: one filtered scan of the column (`Txn::table_columns` with the range),
   whose rows are the same set.

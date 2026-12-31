@@ -8,13 +8,13 @@
 
 ## Context
 
-P0 review decision 6 makes column-primary tables a P1 goal: a table whose authoritative rows
-are stored column-wise, with inserts, updates and deletes, larger than memory, crash-safe. ADR
-0007 defines segments and a delta for a *derived* projection that may lag, be dropped and
+Analytical workloads need column-primary tables: tables whose authoritative rows
+are stored column-wise, with inserts, updates and deletes, larger than memory, and crash-safe.
+[ADR-0007](0007-column-segments-with-delta-merge.md) defines segments and a delta for a *derived* projection that may lag, be dropped and
 rebuilt, and falls back to the row store below its coverage; an authority can do none of that.
-By the time an earlier revision was designed, the LSM row store ([ADR-0014](0014-lsm-row-store.md)) and persisted
-representations ([ADR-0022](0022-persisted-representations.md)) existed and were crash-tested; RFC 0001 section 8.3 already
-noted that the column-primary design "is an LSM in shape".
+With the LSM row store ([ADR-0014](0014-lsm-row-store.md)) and persisted
+representations ([ADR-0022](0022-persisted-representations.md)) already in place and crash-tested, a column-primary table
+naturally shares the same LSM lifecycle.
 
 ## Decision
 
@@ -32,7 +32,7 @@ noted that the column-primary design "is an LSM in shape".
 - Columnar reads go through `Authority::column_scan` ([ADR-0013](0013-authority-interface-and-table-storage.md) extension): only the requested
   columns are decoded; a block whose zone map excludes the filter skips its value decoding but
   still takes part in the merge (its versions hide older ones).
-- Inserts, updates and deletes from the first phase.
+- Full support for inserts, updates and deletes from the outset.
 
 ## Alternatives considered
 
@@ -43,10 +43,10 @@ noted that the column-primary design "is an LSM in shape".
   append-only first. Not chosen: it is a second storage engine (segments, a row locator to find
   the position an update deletes, a delete-bitmap compaction beside the segment compaction,
   generation lists, its own checkpoint and recovery path), while the LSM with columnar runs
-  gives the same guarantees with machinery already crash-tested in P1. Its advantages
-  (segment-scale scans of 100 k-row groups, I/O skipping by zone maps, key → segment position
-  point reads) are recorded as P2 candidates, measured against.
-- **Append-only only in P1:** fulfils decision 6 only in part.
+  gives the same guarantees with existing crash-tested LSM machinery. Larger row groups
+  (100k-row groups, zone-map I/O skipping, direct position lookups)
+  can be layered onto the run format subsequently.
+- **Append-only column tables:** fails workloads requiring point updates and deletes.
 - **Key index in memory or inside segments:** memory grows with the table (F7), or lookups
   visit every segment.
 
@@ -58,8 +58,8 @@ noted that the column-primary design "is an LSM in shape".
 - Every columnar scan merges the sequence, ts and kind sections of every source (memtables,
   level-0 runs, one cursor per level); zone maps save decode CPU, never I/O.
 - Point reads probe runs as in [ADR-0014](0014-lsm-row-store.md) and decode one row of a column block (lazily).
-- The segment reader that the an earlier revision narrowing expected for paging projections and indexes is
-  not built; representation paging moves to P2.
+- A separate paged segment reader for projections and indexes is
+  not built here; derived-representation paging is handled separately.
 - Old runs retain disk space while a reader's root holds them.
 
 ## History
@@ -72,7 +72,7 @@ Proposed 2026-11-02 with the segment design above and revised before acceptance 
 
 Changes from the initial decision:
 
-- The PAX blocks of at most 1 024 entries or 16 KiB are replaced by run format 2: row groups with per-chunk CRCs, typed encodings and a group directory; an earlier revision blocks are refused ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) decisions 1–4).
+- The PAX blocks of at most 1 024 entries or 16 KiB are replaced by run format 2: row groups with per-chunk CRCs, typed encodings and a group directory; format 1 PAX blocks are refused ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) decisions 1–4).
 - A columnar scan no longer merges every source: it merges only overlapping ranges, and zone maps skip I/O for isolated groups ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)).
 - Reads go through `TableReader::scan` with a projection ([ADR-0024](0024-narrow-table-storage-traits.md)).
 - Still holds: a column-primary table is an LSM table with the LSM's key tree, memtable, compaction and recovery.

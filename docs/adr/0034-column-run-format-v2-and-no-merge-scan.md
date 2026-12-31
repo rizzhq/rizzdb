@@ -54,12 +54,12 @@ work only for the few `RowId` ranges that more than one source holds.
    - `min_ts` and `max_ts`;
    - the chunk lengths and the zone maps.
 
-   It is stored where the an earlier revision zone block was (footer bytes 24–28 give its length), it is
+   It is stored where the format 1 zone block was (footer bytes 24–28 give its length), it is
    covered by `meta_crc`, and it is pinned in the `RunHandle` like the index and the filter. At
    open, `Σ entries` must equal the properties' `entries` and `Σ distinct` must equal
    `distinct_keys` minus the number of groups with `continues`. Per group, `first_seq ≤` the
    index's `last_key` and `last_key − first_seq + 1 ≥ distinct`.
-   - **Trust.** A reader trusts the directory under `meta_crc`, as an earlier revision trusted zone maps.
+   - **Trust.** A reader trusts the directory under `meta_crc`, just as format 1 trusted zone maps.
      Every field is checked against the chunks whenever those chunks are decoded.
    - **Debug builds** also check, with uncounted, uncached reads, the fields that a skip or a bulk
      read relied on without decoding.
@@ -142,7 +142,7 @@ work only for the few `RowId` ranges that more than one source holds.
    the filter once per dictionary entry, and RLE chunks once per run. The other needed chunks are
    then decoded only at the selected positions. When the selection is dense (at least 1/8 of the
    candidates), they are decoded in full and gathered instead.
-8. **Scan memory is bounded per scan** (revised after review round 3, M3).
+8. **Scan memory is bounded per scan.**
    - **Per source** (≤ 21), a scan holds at most one group's needed chunks: at most `group_bytes`
      plus the encoded bytes of the group's last sequence, which may run past the target up to
      `max_group_entries`. It also holds the source's fused checks and its unflushed merge
@@ -166,8 +166,8 @@ work only for the few `RowId` ranges that more than one source holds.
 - **Pages inside chunks** (Parquet-style data pages or segmented column blocks in
   256 KiB blocks, while its 2 048-value vectors are only its processing unit). A cold point read
   would then read one page instead of one chunk, for the price of a second index level and a
-  second CRC granularity. This is deferred: column-primary tables serve analytics and inserts in
-  P2, and the e-shop does no point reads on `order_lines`. A cold point read reads up to one chunk
+  second CRC granularity. This is deferred: column-primary tables primarily serve analytical scans and bulk appends,
+  rather than cold point lookups. A cold point read reads up to one chunk
   per needed column (≤ 512 KiB per group in all). This is a known limit.
 - **Requiring the canonical encoding choice at decode**. That
   would encode every alternative at every cache insert. Golden tests pin the writer's choice
@@ -204,12 +204,12 @@ work only for the few `RowId` ranges that more than one source holds.
   output group. The spec gives the bound.
 - Format 1 column runs are refused. Under decision D2 there is no migration: a database written
   before this generation is refused at open by its manifest magic.
-- Revisit pages inside chunks if a P3 workload point-reads column-primary tables cold.
+- Revisit sub-chunk pages if a future workload point-reads column-primary tables cold.
 
 On acceptance:
 - [ADR-0015](0015-column-primary-tables.md) receives an amendment note pointing here (block bounds, the zone-map consequence,
   decision 9's cached block);
-- [ADR-0014](0014-lsm-row-store.md)'s an earlier revision amendment note is extended with header byte 17 = 2;
+- [ADR-0014](0014-lsm-row-store.md)'s column-run header rule is extended with header byte 17 = 2;
 - [ADR-0019](0019-lock-hold-invariant.md) gets an amendment note: a skipped group counts as one unit of a read hold, and
   compaction is counted in groups (drafted there as proposed).
 
@@ -219,8 +219,8 @@ On acceptance:
 
 Changes from the initial decision:
 
-- **Cut:** RLE (decision 4) is not written and is refused on read; `Encoding::Rle` is a reserved tag only (P2 decision log rows 30(a), 58; a P4 item if a query needs it).
-- **Cut:** filters do not evaluate once per dictionary entry or once per run (decision 7); `ValueChunk::select` decodes and tests per value (rows 30(a), 58).
+- **Cut:** RLE (decision 4) is not written and is refused on read; `Encoding::Rle` is a reserved tag only.
+- **Cut:** filters do not evaluate once per dictionary entry or once per run (decision 7); `ValueChunk::select` decodes and tests per value.
 - **Added:** a code-domain filter for FOR slots without NULLs, `ValueChunk::select_i64`.
 
 ### 2026-11-27

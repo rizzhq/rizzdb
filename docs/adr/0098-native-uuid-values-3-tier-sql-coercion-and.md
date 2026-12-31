@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-22
-- **Amends:** [ADR-0010](0010-p0-data-types.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
+- **Amends:** [ADR-0010](0010-scalar-data-types.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
 - **Amended by:** [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
 - **Related:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
 

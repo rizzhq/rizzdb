@@ -33,8 +33,8 @@ pub const SEGMENT_MAGIC: [u8; 7] = *b"RZWAL\0\0";
 /// Pre-rename segment magic prefix (formats 1–6; ADR-0053): refused as `UnsupportedFormat`
 /// so older `NX*` WAL segments are never treated as empty or deleted by `bootstrap`.
 const LEGACY_NX_SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
-/// Segment format this binary writes and reads (ADR-0018; frames carry `synced_through`, ADR
-/// 0023 decision 5; ADR-0033; ADR-0053; ADR-0081 chunked transactions). A segment of any other
+/// Segment format this binary writes and reads (ADR-0018; frames carry `synced_through`,
+/// ADR-0023 decision 5; ADR-0033; ADR-0053; ADR-0081 chunked transactions). A segment of any other
 /// format is refused with `Error::UnsupportedFormat`, never read (via one classifier,
 /// `segment_format_error`).
 /// Segment format version written by this binary (`ADR-0053`, `ADR-0090`).

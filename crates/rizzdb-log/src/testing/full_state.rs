@@ -358,8 +358,8 @@ impl MirroredDurable {
     }
 
     /// [`MirroredDurable::checkpoint`], returning the number of rows written (0 when nothing
-    /// changed since the last checkpoint): the work done under the caller's commit lock (ADR
-    /// 0019).
+    /// changed since the last checkpoint): the work done under the caller's commit lock
+    /// (ADR-0019).
     pub fn checkpoint_rows(&mut self) -> Result<usize> {
         if self.durable.poisoned() {
             return Err(Error::Poisoned);

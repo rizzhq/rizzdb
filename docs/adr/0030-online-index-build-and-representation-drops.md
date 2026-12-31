@@ -18,9 +18,9 @@ checked, and rows committed during the build cannot be checked against an index 
 yet complete. Something has to prove, once, that the finished index has no duplicate, and
 from then on every commit must be checked.
 
-P1 has no drops. an earlier revision refused `DROP COLUMN` of a referenced column (`ColumnInUse`) because
-neither `DROP INDEX` nor `DROP PROJECTION` existed (P1 decision log row 22, flagged for the P1
-review). an earlier revision retires projections, so it needs a way to remove them.
+[ADR-0020](0020-stable-column-ids-and-schema-evolution.md) refused `DROP COLUMN` of a referenced column (`ColumnInUse`) because
+neither `DROP INDEX` nor `DROP PROJECTION` existed yet.
+Retiring projections ([ADR-0035](0035-resident-projections-retired.md)) and evolving indexed schemas require online index creation and drop.
 
 ## Decision
 
@@ -114,8 +114,8 @@ review). an earlier revision retires projections, so it needs a way to remove th
   drop of an ordered index (`index_version`), and, for a unique index, writers that take one
   of its tuples see one more at the flag flip. The bench and model retry it as they retry
   conflicts.
-- The manifest's LSM entry records each index tree's state, so a database written by this
-  phase is a new format generation.
+- The manifest's LSM entry records each index tree's state, advancing the on-disk manifest
+  format generation.
 - `DROP COLUMN` of a column that an index or projection referenced works after their drop.
   the earlier retirement of projections uses `drop_projection`.
 - A build that cannot finish (for example, an `Io` error in its scan) leaves the index
@@ -128,14 +128,14 @@ review). an earlier revision retires projections, so it needs a way to remove th
 Changes from the initial decision:
 
 - `drop_projection`, `DropProjection` and the projection half of `ColumnInUse` (decision 7) are deleted; only `drop_index` remains ([ADR-0035](0035-resident-projections-retired.md) decisions 1 and 5).
-- The build is an engine-side state machine with its own task (`StorageTask::Build`, `build_step`), not a maintenance step of the table (P2 decision log row 17).
+- The build is an engine-side state machine with its own task (`StorageTask::Build`, `build_step`), not a table-local maintenance step.
 - Before the install, a flushing checkpoint raises the table's `replay_from` to `T0` ([ADR-0037](0037-change-driven-storage-policy.md) implementation note).
 
 ### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
 
 The online build of an ordered index and the replay of its deltas stay in the engine
 (`crates/rizzdb-txn/src/build.rs`, `recovery.rs`); the entry encoding they use (`OrderedIx`) and
-the deltas (`IndexDelta`, `replay_deltas`) are `rizzdb_index::ordered` since the earlier I4,
+the deltas (`IndexDelta`, `replay_deltas`) live in `rizzdb_index::ordered`,
 unchanged ([ADR-0041](0041-foundation-crate-and-index-crate.md) decisions 3 and 4).
 
 ### 2026-12-10

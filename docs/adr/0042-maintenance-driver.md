@@ -13,7 +13,7 @@ checkpoints or preallocates WAL segments unless the embedder calls `maintain()`,
 in the engine calls `gc()` at all. With an executor, `ThreadExecutor` gives every task its own
 OS thread that polls every millisecond, never prunes a finished task, and the storage task
 maps every error to "idle". Dropping the engine discards the WAL seal error and abandons a
-compaction in progress. Four of the five post-P2 reviews name this as the reason the engine
+compaction in progress. Multiple architecture reviews identified this as the reason the engine
 cannot be operated. [ADR-0011](0011-deterministic-io-and-simulation.md) decided that background work runs on a seeded deterministic
 executor; no such executor exists (its 2026-11-26 audit amendment).
 
@@ -61,7 +61,7 @@ executor; no such executor exists (its 2026-11-26 audit amendment).
 
 ## Alternatives considered
 
-- **Keep the default without an executor and document `maintain()`:** fails criterion 4.
+- **Keep the default without an executor and document `maintain()`:** leaves background maintenance unscheduled by default.
 - **Pure event-driven wake-ups with no tick:** a lost wake-up is a liveness defect that only
   shows under load; the tick bounds it at 100 ms for ten wake-ups per second per engine.
 - **An async runtime:** a dependency and a colouring of the engine's API for five tasks.
@@ -70,7 +70,7 @@ executor; no such executor exists (its 2026-11-26 audit amendment).
 - **The `log` crate:** small, but events are typed, testable and free of a global logger.
 - **[ADR-0011](0011-deterministic-io-and-simulation.md) in full (transaction drivers on a seeded executor):** a rewrite of the test
   suite's concurrency for a property loom and the model already cover at the points that
-  matter; reconsidered with the server in P4.
+  matter; reconsidered alongside multi-connection server scheduling.
 
 ## Consequences
 
@@ -80,7 +80,7 @@ executor; no such executor exists (its 2026-11-26 audit amendment).
   through `Maintenance::Executor`.
 - GC runs concurrently with everything by default, which the reviews' benchmarks never did;
   the close measurement shows its cost.
-- Revisit the worker count and the GC policy with P4's server (admission, priorities).
+- Revisit the worker count and the GC policy alongside server admission control and priorities.
 
 ## Amendments
 

@@ -72,8 +72,8 @@ const TREE_INDEX: u8 = 3;
 /// Smallest encoded `RunRef` (see `MIN_RUN_REF_LEN` of the snapshot codec).
 const MIN_RUN_REF_LEN: usize = 20 + 4 * 8 + 2 * 4;
 
-/// One atomic change of the manifest: every op applies, or the record is not installed (ADR
-/// 0036 decision 1).
+/// One atomic change of the manifest: every op applies, or the record is not installed
+/// (ADR-0036 decision 1).
 ///
 /// Invariant: applying a durable edit to the manifest it was validated against yields a
 /// manifest that satisfies every rule of [`ManifestV2::decode_checked`] (README invariant 3:

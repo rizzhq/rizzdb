@@ -3,13 +3,13 @@
 - **Status:** accepted
 - **Created:** 2026-10-31
 - **Amended by:** [ADR-0021](0021-columnar-query-results.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0127](0127-native-interval-and-time-types.md)
-- **Related:** [ADR-0010](0010-p0-data-types.md)
+- **Related:** [ADR-0010](0010-scalar-data-types.md)
 
 ## Context
 
 Operators and representations exchange data in batches. Apache Arrow is the obvious
 interchange format and third-party query frameworks are worth evaluating, but both are large dependencies with
-their own memory model, and P0 needs only a handful of operators.
+their own memory model, whereas the initial engine needs only a handful of operators.
 
 ## Decision
 
@@ -33,7 +33,7 @@ their own memory model, and P0 needs only a handful of operators.
 ## Consequences
 
 - Conversion to Arrow later is mechanical, since the layouts are similar.
-- We write our own simple operators, which is a small amount of code at P0 scope.
+- We write our own simple operators, which keeps the initial operator surface small.
 
 ## Amendments
 
@@ -59,7 +59,7 @@ Changes from the initial decision:
 
 - `ColumnVec` is the physical vector; `Column` carries the logical `data_type`, and `ColumnVec::Int64` also holds decimal units, days and microseconds ([ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) decision 4).
 - **Differs from the code, with no later decision:** the "separate validity bitmap" is `Column.validity: Vec<bool>`, one byte per slot.
-- **Consequence:** conversion to Arrow is not mechanical as stated; validity needs packing and the logical type sits outside the vector. Whether Arrow is offered is an open P4 question (P2 decision log row 64).
+- **Consequence:** conversion to Arrow is not mechanical as stated; validity needs packing and the logical type sits outside the vector. Whether an Arrow interchange layer is offered remains an open future question.
 - Still holds: no Arrow or external query-engine dependency; `Batch { row_ids, columns }`.
 
 ### 2026-12-15 — [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)

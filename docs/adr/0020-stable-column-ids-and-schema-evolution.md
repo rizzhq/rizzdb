@@ -9,8 +9,7 @@
 ## Context
 
 `ColumnId` is a column's position in `TableDef.columns`. Segments, projections, indexes and
-plans refer to it. Dropping a column would shift positions under persisted data, which P1
-introduces.
+plans refer to it. Dropping a column would shift positions under persisted on-disk runs and segments.
 
 ## Decision
 
@@ -21,10 +20,10 @@ introduces.
   `Null`); every record carries a `catalog_version` (the latest at commit time, which equals
   the writer's snapshot version for every table it wrote, because a transaction whose
   snapshot predates a column change of such a table fails with `SchemaChanged`), which gives
-  its schema. A slot index is still a position, but in a list that only grows; RFC 0001's
+  its schema. A slot index is still a position, but in an append-only list that only grows:
   "no longer the column's position" means no longer the position among *live* columns, which
   this satisfies.
-- Supported in P1, all as catalog records (metadata only): **add column** with a default (data
+- Supported initially as metadata-only catalog records: **add column** with a default (data
   written earlier reads the default; segments and runs record their schema version),
   **rename column**, **drop column** (projections and indexes on it must be dropped first;
   compaction removes its data). The primary-key column cannot be dropped.
@@ -32,13 +31,13 @@ introduces.
   predates an `ADD COLUMN` or `DROP COLUMN` on a table it writes fails at commit with
   `Error::SchemaChanged` and is retried by the application; a rename does not affect writes.
   This amends [ADR-0012](0012-catalog-ddl-and-manifest.md)'s "DDL never invalidates a write set".
-- Type changes are out of P1.
-- The change of identity lands before any P1 format is persisted.
+- Column type changes are deferred.
+- Stable column identity lands before any multi-run on-disk table format is frozen.
 
 ## Alternatives considered
 
 - **Add column only:** keeps positions; a later drop would change identity over persisted data.
-- **Type changes in P1:** segment rewrites and conversion-failure rules; deferred.
+- **Immediate column type changes:** require table/segment rewrites and conversion-failure rules; deferred.
 
 ## Consequences
 
@@ -57,7 +56,7 @@ Accepted as specified in the the design spec, with:
 runs and representation files record their slot count (`schema_columns`) as the schema
 version, and the drop state lives in the catalog (`TableDef::evolution`); stored rows keep
 their slot count and readers conform them to their snapshot's definition; a column a
-projection or an index references cannot be dropped in P1 (`ColumnInUse`; no `DROP
+projection or an index references cannot be dropped (`ColumnInUse`; no `DROP
 PROJECTION`/`DROP INDEX` yet); compaction removes a dropped column's data once the drop is
 durable and below the version horizon (no dedicated trigger); a writer whose snapshot predates
 an `ADD` or `DROP` of a table it put rows into fails with `SchemaChanged` (deletes do not).

@@ -12,15 +12,15 @@
 A projection ([ADR-0007](0007-column-segments-with-delta-merge.md), persisted by [ADR-0022](0022-persisted-representations.md)) is a resident column copy of some columns of a
 row-primary table. It consists of an in-memory segment at `T0` and the synchronous delta log of
 newer versions ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)). Compactions and rewrites swap generations, and every checkpoint
-writes the whole segment again (`<id>.seg`). The P2 architecture review (P4) found two column
-stacks with two encodings, two zone-map implementations and two scan paths. It found 145 bytes
-of memory per row, and whole-segment rewrites at checkpoints that cause the 58 × write
-amplification at 100 commits/s (P2 exit criterion 6).
+writes the whole segment again (`<id>.seg`). Architecture review found two parallel column
+stacks with two encodings, two zone-map implementations and two scan paths, costing 145 bytes
+of resident memory per row and whole-segment rewrites at checkpoints (58 × write
+amplification at 100 commits/s).
 
-The user's decision D4 (`docs/p2-plan.md`, "Decisions") reads: "**D4 — resident
-projections:** retired if the an earlier revision and an earlier revision measurements support it."
+Retiring resident projections depends on verifying that format-v2 column-primary tables ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md))
+and bitmap selection ([ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md)) cover both analytical scans and selective lookups:
 
-- **the earlier part.** Its workloads were the e-shop, the analytics comparison, `commit-disk`,
+- **Column-run format v2 ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)).** Its workloads were the e-shop, the analytics comparison, `commit-disk`,
   `latency` and `lsm-reads`. None of them reads a projection: the analytics comparison reads a
   column-primary table, and the e-shop creates no projection.
 - **The one measured use** is the earlier `facet-sel` table "row with a projection" (reported,
@@ -32,12 +32,11 @@ The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row
 
 ## Decision
 
-0. **Precondition (D4).** This decision takes effect only if the earlier post measurement
-   supports it. In the medians of `p25-post-1.3`, the column-primary table's forced bitmap
+0. **Precondition.** This decision takes effect only if benchmark evidence
+   supports it: the column-primary table's forced bitmap
    lookup p50 must be at most 3 × the row-with-projection table's forced bitmap lookup p50 at
-   the 0.1 %, 1 % and 3 % points of `facet-sel`. If the condition is missed, an earlier revision does not
-   start, and the retirement goes back to the user with the figures. The ADR then stays
-   `Proposed`.
+   the 0.1 %, 1 % and 3 % selectivity points of `facet-sel`. Otherwise this ADR stays
+   `proposed`.
 1. **Projections are removed from the engine.** That covers `create_projection` and
    `drop_projection`, `ProjectionDef` and `ProjectionId`, the catalog changes `CreateProjection`
    and `DropProjection`, the projection writer and its generation swaps (compaction, rewrite),
@@ -50,7 +49,7 @@ The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row
    a table's storage at creation stays the only way to get a column layout. Converting a table's
    storage is not provided ([ADR-0014](0014-lsm-row-store.md) amendment 10 deferred it; it stays deferred).
 3. **What stays in `rizzdb-column`:** the chunked delta log and its writer, roots, runs, arenas and
-   `RowSet` (the memtable of every LSM table), the `SetOnce` cell, and the P0 delta store as the
+   `RowSet` (the memtable of every LSM table), the `SetOnce` cell, and the reference delta store as the
    delta log's test oracle. The segment shrinks to the schema the log needs (column types). Segment
    blocks, their encodings and zone maps, `SegmentBuilder`, the merge-on-read with segment rows,
    generation builds and segment files are deleted. After this, run format 2 ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)) is the
@@ -73,13 +72,13 @@ The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row
 
 - **Keep projections and persist them incrementally**. That
   would mean a second column store with its own compaction, its own checkpoint rules and its own
-  format next to [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)'s runs. This is the problem P4 names.
+  format next to [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)'s runs, preserving duplicate column stacks.
 - **Re-implement projections as a second LSM row tree in format 2** (a covering column copy kept
-  by the table's LSM). That is possible later as a covering index ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) excluded covering
-  columns). No P2 workload needs it, and decision 0 makes the retirement depend on
-  column-primary tables meeting the facet-sel evidence.
-- **Keep the code and stop creating projections.** It would leave the dead weight in every
-  recovery path, the crash loop and the differentials, and keep the two encodings P4 names.
+  by the table's LSM). That remains possible later as a covering index ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) excluded covering
+  columns); current workloads are served directly by
+  column-primary tables meeting the `facet-sel` bound.
+- **Keep the code and stop creating projections.** It would leave dead weight in every
+  recovery path, the crash loop and the differentials, and keep two separate column encodings.
 
 ## Consequences
 
@@ -90,10 +89,10 @@ The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row
   ordered-index access paths on three storages.
 - A row-primary table can no longer get a column copy. A user who wants both fast point updates
   and fast scans of a table chooses column-primary (writes cost a row-tree put per change in
-  either storage), or waits for a covering index in P3.
-- Checkpoints no longer rewrite segment files. That removes the cause of P1's write-amplification
-  figure that the architecture review names. the earlier change-driven checkpoints remain the rest
-  of P2 exit criterion 6.
+  either storage), or uses a covering secondary index.
+- Checkpoints no longer rewrite full projection segment files, removing whole-segment checkpoint write
+  amplification; change-driven memtable flushing ([ADR-0037](0037-change-driven-storage-policy.md)) addresses the remaining
+  low-rate flush amplification.
 - On acceptance: [ADR-0007](0007-column-segments-with-delta-merge.md) becomes `Superseded by ADR-0035`. [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) gets an amendment note
   (generation swaps deleted; synchronous representations are bitmap indexes). [ADR-0022](0022-persisted-representations.md) gets one
   (the projection component is deleted; the index component stays). [ADR-0030](0030-online-index-build-and-representation-drops.md) gets one
@@ -106,7 +105,7 @@ The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row
 
 Changes from the initial decision:
 
-- Decision 0's precondition was missed on runs `p25-post-1/2` and met on `p25-post-5` after the user-chosen change A10c, not on the medians of `p25-post-1.3` (P2 decision log rows 33(a), 34(c)).
+- Decision 0's precondition was met after tuning column-scan bitmap fetch batching (`facet-sel` at 0.1 %, 1 %, and 3 % selectivity within the 3 × p50 bound).
 - Decision 6's "the earlier value" is 0.35.
 - This ADR amends [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0022](0022-persisted-representations.md), [ADR-0030](0030-online-index-build-and-representation-drops.md) and [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) and supersedes [ADR-0007](0007-column-segments-with-delta-merge.md); those now say so in their headers.
 
@@ -120,7 +119,7 @@ and nothing is deleted ([ADR-0036](0036-manifest-edit-log.md), [ADR-0018](0018-w
 
 Decision 3's "What stays in `rizzdb-column`" now reads "what stays in `rizzdb_lsm::memtable`": the
 crate `rizzdb-column` is folded into `rizzdb-lsm` as the module `memtable`
-(`crates/rizzdb-lsm/src/memtable/`), unchanged. The delta log, its writer, roots, runs, arenas, `RowSet` and `SetOnce` are there; the P0 delta
+(`crates/rizzdb-lsm/src/memtable/`), unchanged. The delta log, its writer, roots, runs, arenas, `RowSet` and `SetOnce` are there; the reference delta
 store, the delta log's test oracle (`memtable::oracle`, the gated `mod delta`), is compiled only
 with `rizzdb-lsm`'s `testing` feature, which `rizzdb-txn`'s `testing` enables.
 

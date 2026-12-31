@@ -7,8 +7,8 @@
 
 ## Context
 
-The README names snapshot isolation as the initial target and serializable as a later
-milestone. The reference model and the engine must implement exactly the same rule, so it
+Snapshot isolation is the initial isolation level, leaving full serializability as a separate
+future extension. The reference model and the engine must implement exactly the same rule, so it
 must be precise. That includes primary keys and how a transaction sees its own writes on
 every access path.
 

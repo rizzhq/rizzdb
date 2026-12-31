@@ -62,8 +62,8 @@ immutable files and copies the rest, falling back to copies when a hard link fai
   pitfall is why SQLite's `os_unix.c` tracks every open of a file; `flock` avoids it.
 - **A lock file created with `create_new` and deleted on close.** A crash leaves it behind, and
   telling a stale file from a live holder needs pids and clocks.
-- **A copy-only export.** It is correct, but it doubles a backup's I/O for files that never
-  change. It is the spec's first cut if the phase runs long.
+- **A copy-only export.** It is correct, though it doubles backup I/O for immutable files that never
+  change, and serves as the simple fallback.
 - **Links across `Vfs` instances in `SimVfs`.** Both copies have the same durability in the crash
   model, so a link model would test nothing more.
 
@@ -85,7 +85,7 @@ immutable files and copies the rest, falling back to copies when a hard link fai
 
 Changes from the initial decision:
 
-- **Cut:** `StdVfs::export` does not hard-link. Every `Vfs` copies in every mode; `ExportMode::LinkOrCopy`, `Exported::Linked` and `Vfs::local_dir` remain as unused vestiges, to be removed in P3 an earlier revision. Exported files never share inodes (P2 decision log rows 41, 60; the link returns with replication in P5 if seeding needs it, row 63).
+- **Cut:** `StdVfs::export` does not hard-link. Every `Vfs` copies in every mode; `ExportMode::LinkOrCopy`, `Exported::Linked` and `Vfs::local_dir` remain only as unused vestiges to be removed. Exported files never share inodes.
 - Still holds: the directory lock (`flock` plus a process-wide path set) and `exists`.
 
 ### 2026-11-26
@@ -96,8 +96,7 @@ The vestiges the audit amendment above names are deleted: `ExportMode`, `Exporte
 `Vfs::local_dir` are gone from the trait and every implementor and wrapper.
 `Vfs::export(name, len, dest, to)` takes no mode and returns `Result<u64>`, the bytes copied
 (`len`); `copy_export` likewise. Decision 3's link-or-copy choice and decision 4's
-`local_dir` no longer exist in the code; a link returns, if ever, with its own decision (P5
-replication, P2 decision log row 63).
+`local_dir` no longer exist in the code; hard-link export returns, if ever, with a dedicated replication decision.
 
 ### 2026-11-27
 
@@ -106,7 +105,7 @@ replication, P2 decision log row 63).
 Decision 1's "bootstrap's leftover removal" (and [ADR-0012](0012-catalog-ddl-and-manifest.md)'s "`create` removes" the leftovers of
 an interrupted bootstrap) removed every name but `LOCK` from a directory without data, a user's
 file included. It now removes only an allow-list of the names an interrupted `create` can leave: `LOCK` (kept), a `.sys` file
-with id 0 or 1, a manifest name, a P0 checkpoint at timestamp 0, a WAL segment name without
+with id 0 or 1, a manifest name, a format 1 checkpoint at timestamp 0, a WAL segment name without
 data, and a spare (`wal-spare-<n>.spare`); no writer on the create path uses a temporary name.
 Any other name fails `create` with `Error::DirectoryNotEmpty { name }` before anything is
 removed. `LOCK` is still never deleted.

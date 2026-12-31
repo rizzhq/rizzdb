@@ -39,7 +39,7 @@ locks would make commits wait for scans and whole-bitmap copies.
   copy a tail of at most N = 1 024 records under it. This replaces [ADR-0006](0006-snapshot-registry-and-gc-horizon.md)'s and [ADR-0008](0008-bitmap-index-candidate-superset.md)'s
   reclamation and pruning under a representation's apply lock, and [ADR-0007](0007-column-segments-with-delta-merge.md)'s two-step
   compaction (Begin from the row store, Finish under the apply lock) for synchronous deltas.
-- **Derived projections keep P0's coverage rule:** a compaction raises their lower bound to
+- **Derived projections keep the lower-bound coverage rule:** a compaction raises their lower bound to
   `T0'` and older snapshots go to the authority ([ADR-0007](0007-column-segments-with-delta-merge.md)). Only authorities keep old
   generations ([ADR-0015](0015-column-primary-tables.md)), because nothing is below them.
 - **Reclamation:** `Arc` generations, published by a lock held only for the swap or clone (no
@@ -58,7 +58,7 @@ locks would make commits wait for scans and whole-bitmap copies.
 ## Consequences
 
 - F5 disappears for synchronous representations; the commit section gets longer (group commit
-  is decided after measurement, RFC 0001 question 8).
+  is evaluated separately once commit-section latency is measured).
 - The commit pipeline is built in three phases (validate and assign the timestamp; write and
   confirm durably; apply and publish), so group commit can batch the middle phase later
   without changing the others.
@@ -92,10 +92,9 @@ Accepted with these clarifications:
    `Failed` after `max_rebuilds` consecutive failed attempts (with backoff); only `Attached`
    answers queries; attach stores the lifecycle before `applied`; a disconnect publishes an
    empty root.
-8. **Fresh-snapshot coverage is guaranteed while `Attached`** (narrowing P1 exit criterion
-   3): during a rebuild after a disconnect, forced queries wait up to `reattach_wait` for the
-   re-attach and then return `NotCovered`; snapshots below the lower bound are not covered
-   (P0 rule).
+8. **Fresh-snapshot coverage is guaranteed while `Attached`:**
+   during a rebuild after a disconnect, forced queries wait up to `reattach_wait` for the
+   re-attach and then return `NotCovered`; snapshots below the lower bound are not covered.
 9. **Compaction cancellation is asynchronous:** GC sets a flag and the horizon advances on its
    next pass.
 10. **Maintenance priority:** follower registrations and handover attaches signal a waiting
@@ -106,7 +105,7 @@ Accepted with these clarifications:
 
 ### 2026-11-03
 
-- Amendments 3 and 10 are bounded further by the code review of items 6 and 7 (finding 2): a
+- Amendments 3 and 10 are bounded further: a
   follower registration and a handover attach retry at most twice and then copy the whole
   remaining tail under the commit section (counted); index prune installs and run-merge
   installs take the commit section with maintenance priority as well.
@@ -191,7 +190,7 @@ behind the `testing` feature.
 The handover's catch-up outside the section was bounded by rounds
 (eight per attach attempt, each applying what was queued when it started), which bounds
 neither the work nor the time of a handover step under commits that arrive faster than they
-are applied (decision-log row 37(d)). It is now: one round of what the build left queued; then,
+are applied. It is now: one round of what the build left queued; then,
 if more than N records are behind, batches of N with the **maintenance priority gate held
 raised** (amendment 10: each committer waits up to `maintenance_priority_wait` before its
 section) until at most N are behind or `EngineConfig::catch_up_slowdown` (200 ms, clock

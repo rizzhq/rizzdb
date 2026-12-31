@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-11
-- **Amends:** [ADR-0010](0010-p0-data-types.md)
+- **Amends:** [ADR-0010](0010-scalar-data-types.md)
 - **Amended by:** [ADR-0059](0059-tables-without-a-primary-key-via-optional-tree.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md), [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
 
 ## Context

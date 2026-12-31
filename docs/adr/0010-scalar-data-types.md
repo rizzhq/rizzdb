@@ -1,4 +1,4 @@
-# ADR-0010 — Data types for P0
+# ADR-0010 — Scalar data types
 
 - **Status:** accepted
 - **Created:** 2026-10-31
@@ -19,7 +19,7 @@ results must be identical across access paths.
 - `Int64`, `Float64`, `Bool`, `Text` (UTF-8), `Json`. All columns are nullable unless
   declared `NOT NULL`.
 - `Json` is stored as validated, normalized text (parsed with `serde_json` on write and
-  serialized compactly). It is opaque to the planner in P0. Only equality on the normalized
+  serialized compactly). It is initially opaque to the planner: only equality on the normalized
   text and extraction functions in projections are supported.
 
 ### Floats
@@ -43,19 +43,19 @@ results must be identical across access paths.
   with the expected `b` as `|a - b| <= 1e-9 * Σ|x| + 1e-12`, where `Σ|x|` is the sum of
   absolute input values (computed by the model). This stays valid under cancellation.
   Everything else is compared exactly.
-- The an earlier revision experiment column `value` is `Int64`, so its aggregates are compared exactly.
+- Integer `value` columns use `Int64`, so their aggregates are compared exact bit-for-bit.
 
 ### Casts
 
-- No implicit casts in P0. Mismatched types are an error at query build time.
+- No implicit casts initially. Mismatched types are an error at query build time.
 
 ## Alternatives considered
 
-- **Binary JSON (JSONB-like):** faster path access, but nothing in P0 uses JSON paths.
+- **Binary JSON (JSONB-like):** faster path access, deferred until JSON path expressions and indexing are added.
 - **Decimal, timestamp and date types:** not needed for the experiment. Added with the SQL
   frontend.
 - **Deterministic float summation (sort by `RowId` first):** exact cross-path equality, but
-  adds a sort to every float aggregate. Not worth it for P0.
+  adds a sort to every float aggregate, which is too expensive for general scans.
 
 ## Consequences
 

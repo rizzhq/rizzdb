@@ -709,6 +709,10 @@ impl Lint<'_> {
                     crate::refs::refs(&src.lines[l - 1])
                         .iter()
                         .any(|r| !known.exists_active(r))
+                        || (l > 1
+                            && crate::refs::cross_line_refs(&src.lines[l - 2], &src.lines[l - 1])
+                                .iter()
+                                .any(|r| !known.exists_active(r)))
                 })
                 .collect()
         };
@@ -718,6 +722,10 @@ impl Lint<'_> {
                     crate::refs::refs(&src.lines[l - 1])
                         .iter()
                         .any(|r| !known.exists(r))
+                        || (l > 1
+                            && crate::refs::cross_line_refs(&src.lines[l - 2], &src.lines[l - 1])
+                                .iter()
+                                .any(|r| !known.exists(r)))
                 })
                 .collect()
         };
@@ -759,7 +767,14 @@ impl Lint<'_> {
             report.extend(bad.into_iter().map(|l| src.report(l)));
             history.extend(
                 (1..=src.lines.len())
-                    .filter(|&l| crate::refs::history_refs(&src.lines[l - 1]) > 0)
+                    .filter(|&l| {
+                        crate::refs::history_refs(&src.lines[l - 1]) > 0
+                            || (l > 1
+                                && crate::refs::cross_line_history_refs(
+                                    &src.lines[l - 2],
+                                    &src.lines[l - 1],
+                                ) > 0)
+                    })
                     .map(|l| src.report(l)),
             );
         }
@@ -775,10 +790,17 @@ impl Lint<'_> {
         for path in &script_files {
             let src = Source::text(self.root, path)?;
             for l in 1..=src.lines.len() {
-                let bad_adr = crate::refs::refs(&src.lines[l - 1]).iter().any(|r| {
-                    matches!(r, crate::refs::Ref::Adr(_) | crate::refs::Ref::OldAdr(_))
-                        && !known.exists_active(r)
-                });
+                let bad_adr = crate::refs::refs(&src.lines[l - 1])
+                    .into_iter()
+                    .chain(if l > 1 {
+                        crate::refs::cross_line_refs(&src.lines[l - 2], &src.lines[l - 1])
+                    } else {
+                        Vec::new()
+                    })
+                    .any(|r| {
+                        matches!(r, crate::refs::Ref::Adr(_) | crate::refs::Ref::OldAdr(_))
+                            && !known.exists_active(&r)
+                    });
                 if bad_adr {
                     report.push(src.report(l));
                 }

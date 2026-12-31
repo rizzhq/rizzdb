@@ -8,36 +8,36 @@
 
 ## Context
 
-[ADR-0001](0001-in-memory-authoritative-row-store.md) made an in-memory row map the only authoritative representation for P0. P1 needs data
-larger than memory and, by the P0 review (decision 6), column-primary tables. Commit
-validation, representation builds, checkpoints, recovery and the query fallback all name the
-P0 row store directly (RFC 0001, review question 6).
+[ADR-0001](0001-in-memory-authoritative-row-store.md) made an in-memory row map the only authoritative representation. Supporting datasets
+larger than memory and column-primary tables requires decoupling the engine from that map: commit
+validation, representation builds, checkpoints, recovery and query fallback previously named the
+in-memory row store directly.
 
 ## Decision
 
 - Every table has exactly one **authority**, chosen at `CREATE TABLE` with
-  `storage = 'row' | 'columnar'` (default `row`). One partition per table in P1.
-- The authority implements one trait (RFC 0001 section 8.1): coverage `[lower,
+  `storage = 'row' | 'columnar'` (default `row`), with a single partition per table.
+- The authority implements one trait: coverage `[lower,
   applied_through]` with `lower` never above the version horizon (ADR-0017); `key_owner(ts,
   key)` for uniqueness checks outside the commit section; `next_sequence`; an infallible
   synchronous `apply` of commit records in dense commit order (DDL is applied to the catalog,
   [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)); `scan`, `fetch`, `get_by_key` at any covered snapshot; durability as a manifest
   component (`durable_state`, `checkpoint`, `recover`, `replay_from`; [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)); incremental
   `prune`. All methods take `&self`; implementations synchronize internally. The trait's
-  shape is refined per phase spec; these responsibilities are fixed.
+  exact method signatures may evolve, while these responsibilities remain fixed.
 - The authority's memtables and key index are **part of the authority**: a failure there is an
   authority failure and poisons the engine ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
-- Everything that names the P0 row store goes through the trait: representation builds read
+- Everything that previously named the in-memory row store goes through the trait: representation builds read
   `Authority::scan`; the automatic query fallback on `NotCovered` goes to the authority.
-- Commit conflict checks do **not** go through the authority: the P0 review's requirement that
+- Commit conflict checks do **not** go through the authority: the requirement that
   every authority answer "changed after" by row and key is met by the engine's recent-change
   table ([ADR-0017](0017-conflict-table-and-two-horizons.md)), which works the same for every authority.
-- A **reference implementation** (the P0 version map behind the trait) stays in the codebase;
-  an engine configuration runs on references only; row- and column-primary authorities are
-  tested against it and against each other (P0 review decision 7). Its durability is a
+- A **reference implementation** ([ADR-0001](0001-in-memory-authoritative-row-store.md)'s version map behind the trait) stays in the codebase;
+  an engine configuration runs on references only, and row- and column-primary authorities are
+  tested against it and against each other. Its durability is a
   full-state checkpoint wrapped as one component; subsequently it is encoded from a pinned
-  snapshot in bounded chunks ([ADR-0019](0019-lock-hold-invariant.md)) and the `DurableState` mirror is removed (RFC 0001
-  section 8.5). The reference is production code initially and obeys [ADR-0019](0019-lock-hold-invariant.md).
+  snapshot in bounded chunks ([ADR-0019](0019-lock-hold-invariant.md)) and the `DurableState` mirror is removed.
+  The reference store obeys [ADR-0019](0019-lock-hold-invariant.md).
 - **Every commit reaches every authority:** the engine applies each commit to every table's
   authority (an empty slice for untouched tables), so every authority's `applied_through`
   equals the last published commit. DDL creating a table creates its authority in the same
@@ -45,15 +45,15 @@ P0 row store directly (RFC 0001, review question 6).
 
 ## Alternatives considered
 
-- **Keep the row store as the only authority** and columns always derived: rejected by the P0
-  review (decision 6).
-- **Column-primary later behind a generic interface:** lower risk; the user chose
-  column-primary as a P1 goal.
+- **Keep the row store as the only authority** and columns always derived: forces analytical tables
+  to pay full row-store storage and write amplification.
+- **Defer column-primary tables behind a generic interface:** lower immediate risk, but validating the
+  trait boundary against both row-primary and column-primary authorities immediately prevents row-biased assumptions.
 
 ## Consequences
 
 - Two authority implementations share one test suite and the crash loop.
-- The P0 row store becomes the reference implementation, not production code.
+- The in-memory row store becomes the reference implementation rather than the default production store.
 - Multiple partitions per table (and cross-partition key uniqueness) are deferred.
 
 ## Amendments

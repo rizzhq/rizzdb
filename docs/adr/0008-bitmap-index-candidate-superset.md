@@ -68,7 +68,7 @@ by recheck. So the superset rule and the coverage rule must be precise.
 - **B-tree on `(category, RowId)`:** better for high cardinality, worse for set operations
   and facets.
 - **Persisting bitmaps and `READY` state:** faster restarts, but a persisted `READY` without
-  matching durable contents produces false negatives after a crash. Deferred to P1.
+  matching durable contents produces false negatives after a crash. Deferred to a dedicated persistence design.
 
 ## Consequences
 
@@ -85,11 +85,11 @@ by recheck. So the superset rule and the coverage rule must be precise.
 - Coverage, not `READY`, decides whether a query may use the index (`CatchingUp` or `Ready`),
   as for projections. Coverage is `[max(Tb, pruned), complete_through]`.
 - Lifecycle is the shared `Registered → CatchingUp → Ready`; `BUILDING` is the synchronous build
-  step; `FAILED` and `DROPPED` are not in P0 (no `drop_index`).
+  step; `FAILED` and `DROPPED` are omitted initially (no `drop_index`).
 - Pruning is two-step: compute per-row keep-sets under the store read lock (recording
   `applied_through`), then apply under the index write lock only if nothing newer was applied
   and no reset happened. The store lock and an index lock are never held together.
-- Indexed columns are `NOT NULL` in P0.
+- Indexed columns are initially restricted to `NOT NULL`.
 
 ### 2026-11-01
 

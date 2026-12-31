@@ -8,14 +8,14 @@
 
 ## Context
 
-an earlier revision made facet counts one engine call over single-column bitmap indexes. The e-shop
+[ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) made facet counts one engine call over single-column bitmap indexes. The e-shop
 therefore runs six indexes on `products`. Each is its own writer in the commit section, so a
 products commit is six applies, and a facet request makes about six root captures. A numeric
 facet (price range, in stock) needs a derived column, such as `price_band`, that the workload
 computes and patches next to the raw value. The e-shop's in-stock selection would need another
-one, `stock_band`, patched by every checkout. The an earlier revision spec moved multi-column indexes and
-bands to an earlier revision, with carried rules M3 (no persisted form before its recovery rule) and M5
-(every site that reads an indexed value takes the band).
+one, `stock_band`, patched by every checkout. Generalizing bitmap indexes to multiple columns and
+numeric bands must preserve two invariants: no persisted format lands without its recovery rule, and
+every site that reads an indexed value applies the band mapping.
 
 ## Decision
 
@@ -77,7 +77,7 @@ bounds never change; a new definition is a drop and a create.
 ## Alternatives considered
 
 - **One dirty set shared by all positions:** simpler, but a price change would make every
-  count of every other position recheck that row. That is the cost an earlier revision removed.
+  count of every other position recheck that row — reintroducing the unnecessary rechecks that [ADR-0031](0031-bitmap-dirty-only-on-change.md) eliminated.
 - **Keep single-column indexes and derived columns:** no format change, but the workload must
   compute and patch derived values in every writer, and a facet still costs one capture and one
   apply per column.
@@ -97,7 +97,7 @@ bounds never change; a new definition is a drop and a create.
   the model and the crash loop carry banded indexes.
 - A disconnect at one position takes every position of that index off the bitmap path until
   the rebuild.
-- Revisit range predicates over bands, and BSI, with P3's planner and statistics.
+- Revisit range predicates over bands, and bit-sliced indexing (BSI), once cost-based statistics are available.
 
 ## Amendments
 

@@ -8,9 +8,9 @@
 
 ## Context
 
-P0 keeps only the definitions of projections and indexes durable and rebuilds them after
-recovery (0.59 s at 1M rows, growing linearly). The prototype plan made persisted secondary
-representations with recovery reconciliation the first P1 item.
+Keeping only the catalog definitions of projections and indexes durable forces a full rebuild after
+recovery (0.59 s at 1M rows, growing linearly). Persisted secondary
+representations with WAL recovery reconciliation avoid rebuilding from scratch on every open.
 
 ## Decision
 
@@ -27,7 +27,7 @@ representations with recovery reconciliation the first P1 item.
 - A representation checkpoint happens at a pinned snapshot outside the commit section, in
   bounded steps ([ADR-0019](0019-lock-hold-invariant.md)).
 - A derived component that holds back WAL retention too long is marked `rebuild-required`
-  ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) and rebuilt after recovery, as in P0.
+  ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) and rebuilt after recovery.
 
 ### Prior rules replaced
 
@@ -67,10 +67,9 @@ Accepted with these clarifications:
    ones are raised; re-persist and `checkpoint_flushing` force a write (decisions 4, 8).
 4. **Laggard** = not attached at a capture → `rebuild-required` at that install (decision 5).
 5. **Derived content failures rebuild** (file checks, replay panic); manifest-structure
-   violations, WAL gaps and truncations are decided as for the other components (decision 6,
-   P3).
+   violations, WAL gaps and truncations are decided as for the other components (decision 6).
 6. **Loaded representations attach at open** without the handover (decision 7).
-7. **Resident in P1** (decision 2); the segment format is pageable; paging is later.
+7. **Resident in memory on load** (decision 2); the segment format is pageable, while on-demand paging is deferred.
 8. Formats: `<id>.seg` (blocks with CRCs, meta region, footer), `<id>.idx` (small-file envelope,
    portable Roaring), manifest kind 5; `ColumnId`s and `schema_columns` recorded ([ADR-0020](0020-stable-column-ids-and-schema-evolution.md)).
 
@@ -92,7 +91,7 @@ writers (`read_index_file`, `write_index_file_buffered`; formerly
 with the checkpoint's decisions (`decide`, `decide_capture`, `write_rep_file`; formerly
 `crates/rizzdb-txn/src/persist.rs`) the module `rizzdb_index::persist`, both unchanged. The
 engine's checkpoint capture (which pins the snapshot and takes the commit section) calls
-them. The load, the exact replay and the settle at open move with the index writer (I3).
+them. The load, the exact replay and the settle at open move with the index writer.
 
 ### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
 

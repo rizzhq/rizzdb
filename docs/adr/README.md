@@ -8,9 +8,11 @@ and internal tooling do not belong here, and routine extensions within an establ
 another built-in function, SQL type, or ordinary crate dependency edge) update code and
 [`docs/internals/architecture.md`](../internals/architecture.md) without ADR churn.
 
-Numbers are permanent and never reused or renumbered when an older ADR is retired. Every
-cross-reference to another ADR in Markdown documentation uses a clickable relative link
-(`[ADR-NNNN](NNNN-<slug>.md)`).
+Numbers are permanent and never reused or renumbered when an older ADR is retired. Write ADRs as
+timeless architectural records: state technical constraints, formats, and invariants directly, and
+never frame titles, filenames, or prose around project milestones (`P0`, `M1`, "first milestone"),
+planning phases, roadmaps, epics, tasks, or decision logs. Every cross-reference to another ADR in
+Markdown documentation uses a clickable relative link (`[ADR-NNNN](NNNN-<slug>.md)`).
 
 ## Metadata header
 
