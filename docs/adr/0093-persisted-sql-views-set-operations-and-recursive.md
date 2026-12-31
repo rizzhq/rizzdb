@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-20
+- **Amends:** [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md), [ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+- **Amended by:** [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md), [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+- **Related:** [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
 
 ## Context
 
@@ -61,3 +64,17 @@ evaluation.
   versioned WAL frame pattern.
 - Updatable views (`INSERT`/`UPDATE`/`DELETE` through views) and `SEARCH`/`CYCLE` recursive CTE
   clauses remain out of scope unless demanded later.
+
+## Amendments
+
+### 2026-12-22 — [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md)
+
+Expands `SELECT *` / `t.*` at `CREATE VIEW` time and persists ID-based `ViewDep` edges with 2-phase `RESTRICT`/`CASCADE` enforcement.
+
+### 2026-12-23 — [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md)
+
+Replaces in-memory `INTERSECT`/`EXCEPT` right-side maps and eager `WithRecursive` buffers with external-sort spilling and RAII `CteSpool`.
+
+### 2026-12-23 — [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+
+Qualifies sequence literals at `CREATE VIEW` bind time, quotes deparsed view identifiers canonically, and bounds view expansion at 64 / 32,768 nodes.

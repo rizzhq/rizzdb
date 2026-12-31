@@ -2,11 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-02
-- **Superseded in part by:** [ADR-0024](0024-narrow-table-storage-traits.md)
-- **Amended by:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)
-- **Audit (2026-11-26):** Superseded in part by [ADR-0024](0024-narrow-table-storage-traits.md); amended by [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** supersedes [ADR-0001](0001-in-memory-authoritative-row-store.md); [ADR-0002](0002-logical-only-wal.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0012](0012-catalog-ddl-and-manifest.md); README invariants 1, 3, 4, 5
+- **Supersedes:** [ADR-0001](0001-in-memory-authoritative-row-store.md)
+- **Amended by:** [ADR-0015](0015-column-primary-tables.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0012](0012-catalog-ddl-and-manifest.md)
 
 ## Context
 
@@ -58,7 +56,9 @@ P0 row store directly (RFC 0001, review question 6).
 - The P0 row store becomes the reference implementation, not production code.
 - Multiple partitions per table (and cross-partition key uniqueness) are deferred.
 
-## Amendment note (2026-11-13)
+## Amendments
+
+### 2026-11-13
 
 The trait gains `column_scan(ts, columns, filter) -> Box<dyn ColumnScan>` with a default over
 `scan_chunk` (projection and filtering), so a columnar read works on every table; the LSM
@@ -67,13 +67,16 @@ table storage, `TableStorage::Column` (catalog tag 3), is an LSM table with colu
 runs ([ADR-0015](0015-column-primary-tables.md) as rewritten); like LSM tables it is `Unsupported` in an engine configured for
 references only.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - The single `Authority` trait is replaced by `TableReader`, `ApplySink`, `DurableComponent` and `Gc`, plus `TableStorage` and the probes ([ADR-0024](0024-narrow-table-storage-traits.md) decision 1).
 - A commit reaches only the tables it touches; the coverage upper bound is the engine's `visible_ts`, not each authority's `applied_through` ([ADR-0024](0024-narrow-table-storage-traits.md) decision 3).
 - Storage is chosen from `EngineConfig` (`RowStorage::{Lsm, Reference, Column}`, `column_primary_tables`), not by `storage = 'row' | 'columnar'` in the definition.
 - `Authority::column_scan` is `TableReader::scan` with a projection. Keys are encoded `Key`s and `PartitionId` is removed ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)).
 - Still holds: one authority per table, conflicts through the recent-change table, the reference authority as the oracle.
+
+### 2026-12-18 — [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
+
+Extracts `LsmAuthority` into `crates/rizzdb-store` and gates `RefAuthority` (`RowStorage::Reference`) behind `#[cfg(feature = "testing")]`.

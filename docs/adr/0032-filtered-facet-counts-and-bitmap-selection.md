@@ -2,12 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-18
-- **Amended by:** [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Note:** the column fraction is 0.35; amended
-- **Audit (2026-11-26):** Amended by [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md) and P2 decision log rows 33(c), 59. The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0008](0008-bitmap-index-candidate-superset.md) (superset with recheck), [ADR-0031](0031-bitmap-dirty-only-on-change.md) (dirty on change), [ADR-0024](0024-narrow-table-storage-traits.md)
-  (`multi_get`), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) (ordered indexes and their planner rule)
+- **Amended by:** [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0044](0044-a-facet-request-s-range-answered-by-a-banded.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+- **Related:** [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md)
 
 ## Context
 
@@ -90,10 +86,11 @@ scan by selectivity) has been open since P0.
 - Revisit the two fractions with statistics in P3, and when the earlier scan changes the column
   path's cost per row.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - `BITMAP_MAX_FRACTION_COLUMN` is 0.35, not 0.002 (0.002 → 0.02 → 0.35, P2 decision log rows 33(c) and 59); `BITMAP_MAX_FRACTION_ROW` stays 0.7. The 50 % column lookup misses its 1.25 × gate (rows 34(b), 40(c), 59); a cost-based choice is a P4 item.
 - There is no projection fetch source or projection scan; the column fraction applies only against `Scan::TableColumns` ([ADR-0035](0035-resident-projections-retired.md) decision 6).
@@ -103,7 +100,9 @@ The body above is unchanged. What it says that is no longer true:
 
 - `rizzdb-txn`'s `index.rs` is split by ownership: the body of `Txn::facet_counts` (the Context's `index.rs:2183`) is `Txn::facet_counts_unguarded` in `crates/rizzdb-txn/src/index/read.rs`, unchanged.
 
-### 2026-11-29 — I4: the facet algebra is in `rizzdb-index`
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
+
+**The facet algebra is in `rizzdb-index`.**
 
 In the commit that moves it ([ADR-0041](0041-foundation-crate-and-index-crate.md)). The request types (`FacetRequest`, `FacetSelect`,
 `IndexColumn`, `FacetCounts`, `BitmapScan`, `Estimate`) and the algebra of decisions 1–4 are the module `rizzdb_index::facets`, unchanged;
@@ -113,9 +112,11 @@ In the commit that moves it ([ADR-0041](0041-foundation-crate-and-index-crate.md
 in `crates/rizzdb-txn/src/facets.rs`: the read guard, the catalog lookups, the root capture,
 the write-set walk, the fetch from the store and the merge.
 
-### 2026-11-29 — item 7 review: a correction of the amendment above
+### 2026-11-29
 
-Review of item 7, F6 ([phase log]). The amendment above says
+**A correction of the amendment above.**
+
+Review of item 7, F6. The amendment above says
 that the Context's `Txn::facet_counts` is "now `Txn::facet_counts_filtered`". It is not a
 renaming: the Context's `Txn::facet_counts` (one index) still exists under that name in
 `crates/rizzdb-txn/src/txn.rs`, with its body `Txn::facet_counts_unguarded` in
@@ -124,9 +125,11 @@ renaming: the Context's `Txn::facet_counts` (one index) still exists under that 
 `Txn::try_facet_counts_filtered` and `Txn::facet_counts_filtered_unguarded`, beside
 `Txn::bitmap_scan`, `Txn::facet_candidates` and the two estimates.
 
-### 2026-11-30 — cost-based access-path selection replaces fixed selectivity fractions
+### 2026-11-30
 
-In an earlier revision ([spec]), `BITMAP_MAX_FRACTION_ROW`
+**Cost-based access-path selection replaces fixed selectivity fractions.**
+
+In an earlier revision, `BITMAP_MAX_FRACTION_ROW`
 and `BITMAP_MAX_FRACTION_COLUMN` are removed and replaced by `rizzdb_query::cost::choose_bitmap_vs_scan`.
 Both `Scan::Bitmap` and `FacetPath::Fetch` now compare an explicit per-row / per-column fetch cost
 against the alternative scan cost (`RowScan` or `TableColumnsScan`), accounting for storage format,
@@ -134,9 +137,11 @@ scanned vs. fetched column counts, eliminated filter conjuncts, and facet fetch 
 column-primary table at 50 % selectivity, query bitmap lookups now choose `Scan::Bitmap` (closing
 P2 decision log row 59) while facet `Fetch` with a residual filter chooses `FacetPath::Scan`.
 
-### 2026-12-02 — range conjuncts as row sets from ordered indexes
+### 2026-12-02
 
-In an earlier revision ([spec]), an automatic facet
+**Range conjuncts as row sets from ordered indexes.**
+
+In an earlier revision, an automatic facet
 query answers a `<`, `<=`, `>`, `>=` conjunct whose column an ordered index holds after an
 equality prefix of single-value filter conditions as a set of row sequences (the index entries
 in the range, no row read): `FacetRequest::rows` (intersected with the full-text match), or,
@@ -145,9 +150,11 @@ entries outside it as the new `FacetRequest::rows_not` (left out of the visible 
 conjunct leaves the residual, so a request whose other conjuncts are conditions takes the
 `Bitmap` path instead of `Fetch` or `Scan`. A forced path keeps the conjunct residual.
 
-### 2026-12-02 — the matched rows as a set; a wide range from the column
+### 2026-12-02
 
-In an earlier revision ([spec]):
+**The matched rows as a set; a wide range from the column.**
+
+In an earlier revision:
 
 - `Txn::try_facet_matched_rows` returns the rows a request matches (the rows `matched` counts)
   as a set of row sequences: `E_all − ⋃D` from the captured bitmaps, and the rows of
@@ -160,7 +167,9 @@ In an earlier revision ([spec]):
   eighth of its rows: one filtered scan of the column (`Txn::table_columns` with the range),
   whose rows are the same set.
 
-### 2026-12-08 — keyset cursor pagination for `facet_rows`
+### 2026-12-08
+
+**Keyset cursor pagination for `facet_rows`.**
 
 `Database::facet_rows_after` (`rizzdb_query::facet_rows_after`) extends `facet_rows` with an
 exclusive sort-key cursor `after: &[Value]` (matching `order_by` in arity and column types) so
@@ -174,3 +183,19 @@ callers can paginate sorted facet results in O(limit) without `OFFSET`:
   (`dir_above = !reverse`, `inclusive = false`) so the seek jumps directly past `after`.
 - Column-only and residual-filter fallbacks skip rows not strictly after `after` while still
   reporting the query's full `total`.
+
+### 2026-12-03 — [ADR-0044](0044-a-facet-request-s-range-answered-by-a-banded.md)
+
+Answers numeric/temporal range conjuncts in facet queries via banded bitmap positions and `FacetRequest::rows_not` exclusions.
+
+### 2026-12-07 — [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md)
+
+Extends facet counting and bitmap scan selection to dynamic JSON path bitmap indexes.
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Moves SQL `BitmapScan` / `JsonBitmapScan` access-path costing and execution into `rizzdb-exec`.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Evaluates filtered facet counts and `BitmapScan` over multi-layer `.seg` `BitmapSnapshot`s (including hierarchical level-trees).

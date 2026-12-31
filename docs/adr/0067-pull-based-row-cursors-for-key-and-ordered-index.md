@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-14
+- **Amends:** [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md)
+- **Amended by:** [ADR-0085](0085-resource-oracle-generated-statements-under-a.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+- **Related:** [ADR-0078](0078-physical-execution-is-push-pipelines-of-sources.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
 
 ## Context
 
@@ -83,3 +86,11 @@ group, so the slices the fast paths rely on are unchanged), and the rows a slice
 toward the chunk's bytes. Found by the resource oracle ([ADR-0085](0085-resource-oracle-generated-statements-under-a.md)): a key-range read and a
 column-store full scan of 1 MiB rows each held about 105 MB under an 8 MiB pool; they now hold
 about 9 MB.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Routes primary-key `RowCursor` scans through the unified `Tree::Index(pk_id)` ordered-index cursor path.
+
+### 2026-12-28 — [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+
+Expands `xtask` `whole_range_reads` enforcement to `rizzdb-exec` alongside `rizzdb-query`, `rizzdb-server`, and `rizzdb`.

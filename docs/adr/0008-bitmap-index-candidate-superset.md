@@ -2,10 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Amended by:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0022](0022-persisted-representations.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md)
-- **Audit (2026-11-26):** Amended by [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0022](0022-persisted-representations.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), README invariants 1 and 7, README "Unified index framework"
+- **Amended by:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0022](0022-persisted-representations.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0012](0012-catalog-ddl-and-manifest.md)
 
 ## Context
 
@@ -80,7 +78,9 @@ by recheck. So the superset rule and the coverage rule must be precise.
   whether exact bitmaps are worth it.
 - Restart cost includes rebuilding all indexes.
 
-## Amendments (2026-11-01)
+## Amendments
+
+### 2026-11-01
 
 - Coverage, not `READY`, decides whether a query may use the index (`CatchingUp` or `Ready`),
   as for projections. Coverage is `[max(Tb, pruned), complete_through]`.
@@ -91,7 +91,7 @@ by recheck. So the superset rule and the coverage rule must be precise.
   and no reset happened. The store lock and an index lock are never held together.
 - Indexed columns are `NOT NULL` in P0.
 
-## Amendments (2026-11-01)
+### 2026-11-01
 
 - The bitmaps stay a candidate superset, but the index also keeps a **dirty set** D: rows
   touched by a pumped commit since the last prune that settled them. Invariant: for every
@@ -106,10 +106,9 @@ by recheck. So the superset rule and the coverage rule must be precise.
   write-set overlay; "never from raw bitmap cardinality" above is superseded for rows outside
   D.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - The index is applied synchronously in the commit section on a persistent root, not fed from the commit stream and pruned under an apply lock; the lifecycle is `Registered`, `Building`, `CatchingUp`, `Attached`, `Disconnected`, `Failed` ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
 - Bitmaps are persisted as manifest components and replayed, not rebuilt after every recovery ([ADR-0022](0022-persisted-representations.md)).
@@ -118,3 +117,15 @@ The body above is unchanged. What it says that is no longer true:
 - An index covers 1–16 column positions with optional numeric bands, not one NOT NULL column ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)).
 - `drop_index` exists ([ADR-0030](0030-online-index-build-and-representation-drops.md)). The recheck through the column projection is gone ([ADR-0035](0035-resident-projections-retired.md)).
 - Still holds: the bitmap is a candidate superset and every answer is rechecked for exactness.
+
+### 2026-12-07 — [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md)
+
+Extends candidate-superset roaring bitmaps and dirty-set rechecks to dynamic JSON path indexes (`IndexKind::JsonBitmap`).
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Replaces resident `PBitmap` roots and `.idx` snapshots with manifest-registered `.seg` base and signed-delta segments.
+
+### 2026-12-23 — [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+
+Unifies bitmap index build/retry lifecycle (`BuildState`) and `ENOSPC` fallback into `SegmentedIndexStore`.

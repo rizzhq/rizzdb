@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-20
+- **Amends:** [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md), [ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md)
+- **Amended by:** [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md), [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md), [ADR-0103](0103-engine-scoped-sql-plan-and-write-template-caches.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0111](0111-pre-derived-scram-sha-256-plus-verifiers-anti.md), [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+- **Related:** [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
 
 ## Context
 
@@ -59,3 +62,33 @@ without breaking forward/backward WAL format gates or existing single-schema pla
 - Every `nextval`/`setval` on a committed sequence appends a small `AlterSequence` WAL record;
   high-throughput sequence batching (`CACHE > 1` pre-allocation) can be added later inside
   `EngineInner` without changing the WAL v10 format or SQL semantics.
+
+## Amendments
+
+### 2026-12-22 — [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md)
+
+Centralizes per-session `SessionSeqState` and `SessionGucs` (`search_path`) inside `rizzdb_query::SqlSession`.
+
+### 2026-12-22 — [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md)
+
+Replaces `Value::Text` UUID backing with 16-byte `Value::Uuid([u8; 16])` on `PhysicalType::I128` (WAL value tag 17).
+
+### 2026-12-22 — [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md)
+
+Persists `SequenceDef::owned_by_id: Option<(TableId, ColumnId)>` and enforces 2-phase `RESTRICT`/`CASCADE` across `DROP SCHEMA` and `DROP SEQUENCE`.
+
+### 2026-12-23 — [ADR-0103](0103-engine-scoped-sql-plan-and-write-template-caches.md)
+
+Bypasses plan/write-shape caching whenever multiple user schemas exist unless `search_path` is single-schema default.
+
+### 2026-12-23 — [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
+
+Separates `DataType::Timestamptz` runtime values into a distinct `Value::Timestamptz(TimestampMicros)` variant.
+
+### 2026-12-23 — [ADR-0111](0111-pre-derived-scram-sha-256-plus-verifiers-anti.md)
+
+Switches `COPY ... TO STDOUT` (`handle_copy_to_stdout`) buffers to `BoundedAlloc`-metered `TrackedBuf`.
+
+### 2026-12-30 — [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+
+Generalizes `TIMESTAMPTZ` text formatting and parsing from fixed `+00` UTC to the active session `TimeZone`.

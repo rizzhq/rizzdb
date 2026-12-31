@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-16
+- **Amended by:** [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+- **Related:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0129](0129-native-jsonb-path-level-planner-statistics-and.md)
 
 ## Context
 
@@ -66,3 +68,7 @@ The new engine gained the reads the old engine had and it lacked, and prints the
   `candidates=0` or `JsonOrderedTopNScan empty`.
 
 An `OR` of keyset bounds reads one side of the key, and prints as that range.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Extends `EXPLAIN ANALYZE` with per-query heap allocation counters (`alloc_bytes`, `alloc_count`, `peak_live_bytes`) via `QueryAllocScope`.

@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-28
+- **Amends:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0066](0066-frontend-query-limits-table-and-iterative.md), [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+- **Related:** [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0126](0126-compact-32-byte-error-layout-enum-generated.md)
 
 ## Context
 

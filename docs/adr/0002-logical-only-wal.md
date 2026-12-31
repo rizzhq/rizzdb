@@ -2,14 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Amended by:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0022](0022-persisted-representations.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)
-- **Note:** amended
-- **Audit (2026-11-26):** Amended by [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0022](0022-persisted-representations.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0036](0036-manifest-edit-log.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26: WAL segments and record payloads of another format are refused
-  with `Error::UnsupportedFormat { file, kind, found, expected }`
-  ([Amendments](#2026-11-26)).
-- **Related:** [ADR-0001](0001-in-memory-authoritative-row-store.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), README invariants 2 and 3, README open question 2
+- **Amended by:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0022](0022-persisted-representations.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+- **Related:** [ADR-0001](0001-in-memory-authoritative-row-store.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0012](0012-catalog-ddl-and-manifest.md)
 
 ## Context
 
@@ -107,7 +101,9 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
 - A paged store or distributed 2PC will require new record kinds. `format_version` in each
   record allows that without breaking existing logs.
 
-## Amendment note (2026-11-14)
+## Amendments
+
+### 2026-11-14
 
 The P0 WAL format (format 1: no segment salt, no `kind_version`) and the P0 checkpoints are no
 longer read: the format 1 upgrade ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) was removed.
@@ -115,10 +111,9 @@ A database holding them is refused with `Unsupported` naming the file and its fo
 `create` refuses its directory; no file is removed. The record layout and recovery rules of this
 ADR hold for format 2 as [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) amends them.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - Update records: besides full after-images there is a partial-column record, `MutationOp::Patch { base_ts, slots }` ([ADR-0027](0027-partial-column-update-records.md)).
 - Framing: segments have a salted header and frames carry `synced_through`; the segment format is 6 (`SEGMENT_FORMAT`) and older formats are refused ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0023](0023-group-commit-and-watermarks.md) decision 5).
@@ -134,10 +129,30 @@ no longer holds: a WAL segment or record payload of another format, older or new
 with `Error::UnsupportedFormat { file, kind, found, expected }`, and a manifest-less directory
 that holds data with `ManifestMissing` ([ADR-0036](0036-manifest-edit-log.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)).
 
-### 2026-12-09 — ADR-0051
+### 2026-12-09 — [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)
 
 Direct-run `Engine::bulk_load` on an empty, unindexed LSM table ([ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)) is the sole
 WAL-bypassing write path: it installs deep runs directly in an atomic manifest checkpoint at
 `load_ts = t0 + 1` and advances the WAL watermark (`Durable::advance_for_bulk_load`) without
 emitting per-row WAL records. Every normal OLTP transaction, DDL change, and fallback
 `bulk_load_batched` write remains logical-WAL-only.
+
+### 2026-11-02 — [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
+
+Encodes WAL row mutations over stable append-only `ColumnId` slots validated against `catalog_version`.
+
+### 2026-12-12 — [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
+
+Adds atomic `KIND_CATALOG_AND_COMMIT` WAL frames committing staged DDL (`T`) and DML (`T + 1`) together.
+
+### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+
+Extends the logical WAL with untimestamped `KIND_TXN_CHUNK` frames finalized by `KIND_TXN_COMMIT` or `KIND_TXN_ABORT` for arbitrarily large transactions.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Governs derived-index WAL retention via manifest-registered `.seg` `min_replay_from` timestamps.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Stores values above 4 KiB (up to 1 GiB) in pre-synced immutable `.blb` files and logs 24-byte `BlobRef` descriptors in WAL mutations.

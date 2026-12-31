@@ -2,12 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-22
-- **Note:** superseded in part: `Session::read_at`, `Session::sync` and `sealed` were cut
-- **Audit (2026-11-26):** Superseded in part: `Session::read_at`, `Session::sync` and the `sealed` flag were cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0003](0003-single-commit-sequencer.md) (single commit sequencer), [ADR-0017](0017-conflict-table-and-two-horizons.md) (pin age limits), [ADR-0019](0019-lock-hold-invariant.md) (lock
-  hold), [ADR-0023](0023-group-commit-and-watermarks.md) (sealing the WAL on close), [ADR-0038](0038-vfs-directory-lock-and-export.md) (the lock's lifetime); README invariants 2
-  and 3; architecture review P11
+- **Amends:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0023](0023-group-commit-and-watermarks.md)
+- **Amended by:** [ADR-0042](0042-maintenance-driver.md), [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md), [ADR-0112](0112-pull-based-resumable-portals-and-embedded-facade.md)
+- **Related:** [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0038](0038-vfs-directory-lock-and-export.md)
 
 ## Context
 
@@ -83,12 +80,29 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
 - A loom model of commit against close, in a `*_loom` module, joins the definition of done.
   A stress test covers a committer stalled at the close.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - **Cut:** `Session` offers only `begin`, `begin_read_only` and `is_closed`; `read_at` and `sync` (decision 2) do not exist.
 - **Cut:** `CloseState` has `closed` and `gate` only; there is no `sealed` flag (decision 3).
 - Close runs only in `Drop` and discards a seal error; a fallible `Engine::close` is a future item.
 - Still holds: `EngineRef`, `OwnedTxn`, the storage-gate close barrier.
+
+### 2026-11-28 — [ADR-0042](0042-maintenance-driver.md)
+
+Adds explicit fallible `Engine::close(self) -> Result<()>` joining background maintenance workers and surfacing WAL seal errors.
+
+### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
+
+Enforces `CloseState` and `poisoned` checks uniformly inside `CommitFence` entry constructors.
+
+### 2026-12-23 — [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+
+Registers post-commit background derived-index base builds with `CloseState::enter()` and polls `is_closed()` per scan chunk.
+
+### 2026-12-23 — [ADR-0112](0112-pull-based-resumable-portals-and-embedded-facade.md)
+
+Restores `Session::read_at(ts) -> Result<OwnedTxn>` so resumable `StreamingPortal`s read an owned `'static` snapshot at the active transaction's timestamp.

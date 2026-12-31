@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-30
+- **Amends:** [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md), [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
+- **Related:** [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
 
 ## Context
 

@@ -2,13 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-19
-- **Note:** amended: RLE and the DICT filter cut, a FOR filter added; groups written in clusters, column by column; deep groups close at 2 MiB; a scan of columns small against the cache fills it
-- **Audit (2026-11-26):** Amended: RLE and the per-entry DICT filter were cut (P2 decision log rows 30(a), 58); a FOR code-domain filter was added (rows 45, 51). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0014](0014-lsm-row-store.md), [ADR-0015](0015-column-primary-tables.md)
-  (column-primary tables), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) (run files in the manifest), [ADR-0019](0019-lock-hold-invariant.md) (lock-hold invariant
-  and work bound), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) (one type-dispatch point); README invariants 1, 4, 5 and 6;
-  architecture review P4 and P5
+- **Amends:** [ADR-0014](0014-lsm-row-store.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0019](0019-lock-hold-invariant.md)
+- **Amended by:** [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md), [ADR-0127](0127-native-interval-and-time-types.md)
+- **Related:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)
 
 ## Context
 
@@ -217,10 +213,11 @@ On acceptance:
 - [ADR-0019](0019-lock-hold-invariant.md) gets an amendment note: a skipped group counts as one unit of a read hold, and
   compaction is counted in groups (drafted there as proposed).
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - **Cut:** RLE (decision 4) is not written and is refused on read; `Encoding::Rle` is a reserved tag only (P2 decision log rows 30(a), 58; a P4 item if a query needs it).
 - **Cut:** filters do not evaluate once per dictionary entry or once per run (decision 7); `ValueChunk::select` decodes and tests per value (rows 30(a), 58).
@@ -253,7 +250,7 @@ The body above is unchanged. What it says that is no longer true:
   by row id, a group read whole by a cursor) finds its chunks in as many places as columns,
   where they lay side by side; the writer holds one cluster in memory per run being written.
 - **Alternatives considered:** larger groups; a file per column (many more files to
-  open, name and retire, against [ADR-0043](0043-bounded-open-run-files.md)'s bound on open run files); a format of column
+  open, name and retire, against the engine's open-run-file bound); a format of column
   blocks allocated from the file (requiring a new format and a block allocator); no bound on a
   cluster (the writer's memory would follow the run's size).
 
@@ -341,3 +338,23 @@ The body above is unchanged. What it says that is no longer true:
   - Adds a format-level hard cap **`MAX_GROUP_BYTES = 64 MiB`** enforced at directory decode in `GroupMeta::check_local` via checked summation of `chunk_lens`, plus a configurable writer bound **`max_group_bytes`** on `GroupBounds`, `RunOptions`, and `LsmConfig` (`16 MiB` standard, `16 KiB` tiny, validated to satisfy `1 <= shallow group_bytes <= deep group_bytes <= max_group_bytes <= MAX_GROUP_BYTES`).
   - `GroupBuilder::close_before_with_bytes` (computing `self.estimate()` at most once per entry) now closes a non-empty group inside a single `RowId` sequence with `Close::Continuation` (`continued` / `continues`) when the group's byte estimate (or adding the incoming entry's byte hint) reaches `max_group_bytes`, and closes across sequences with `Close::Boundary` before overshooting `max_group_bytes`, while still admitting single oversized rows into 1-entry groups.
 - **Why:** Previously a single `RowId` with many large `Text`/`Json` MVCC versions could accumulate up to `max_group_entries` (`2^20`) versions in one row group without bound, creating multi-gigabyte groups during flush, compaction, and scan.
+
+### 2026-12-14 — [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md)
+
+Bounds format-v2 variable-length column, dictionary, and FSST decompression pre-allocation via `BoundedDecodeSink` / `BoundedColumnSink`.
+
+### 2026-12-14 — [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md)
+
+Caps column-group scan slices to ~4 MiB of decoded value bytes inside pull-based `RowCursor` batches.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Adds `Encoding::BlobMixed = 13` for format-v2 column chunks containing out-of-row `BlobRef` descriptors.
+
+### 2026-12-28 — [ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md)
+
+Caches encoded format-v2 column chunks and group directories inside `BlockCache`'s physical-slab `SizeClassSlabCache`.
+
+### 2026-12-30 — [ADR-0127](0127-native-interval-and-time-types.md)
+
+Adds 16-byte fixed-width columnar chunk `Encoding::Interval = 15` with `ZoneValue::Int128(span_micros)` zone-map pruning.

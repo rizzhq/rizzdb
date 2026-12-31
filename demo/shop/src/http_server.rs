@@ -1,5 +1,5 @@
 //! Zero-dependency, resource-bounded HTTP/1.1 keep-alive server for the RizzDB showcase app
-//! (`demo/shop`; ADR-0041, ADR-0114).
+//! (`demo/shop`; ADR-0041).
 //!
 //! Enforces strict per-connection and server-wide bounds:
 //! - Bounded request-line, header-line, header-count, total-header, and request-body limits (never

@@ -2,9 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Amended by:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)
-- **Audit (2026-11-26):** Amended by [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
+- **Amended by:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
 - **Related:** [ADR-0009](0009-own-batch-type-arrow-later.md)
 
 ## Context
@@ -65,10 +63,11 @@ results must be identical across access paths.
   rules are tested.
 - Adding types later is additive to `Value` and `ColumnVec`.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - `Decimal { precision, scale }`, `Date` and `Timestamp` exist, mapped onto the five physical types; they did not wait for the SQL frontend ([ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)).
 - Aggregates: `SUM(Decimal)` returns `Decimal(18, s)` with `NumericOverflow`, `AVG(Decimal)` returns `Float64`, SUM and AVG of dates and timestamps are rejected ([ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) decision 5).
@@ -82,3 +81,19 @@ implicit numeric promotion along `Int64 -> Decimal -> Float64`, with exact `i64`
 128-bit `i64` vs `Decimal` comparisons and pushdown-preserving lossless literal coercion in the
 binder (`float_col > 0`, `dec_col > 10`, `int_col = 1.0`). Non-numeric implicit casts (e.g.
 `INT = TEXT`, `INT LIKE '..'`) remain strictly rejected.
+
+### 2026-12-07 — [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md)
+
+Adds typed SQL JSON path extractors (`->`, `->>`, `JSON_*`), `Encoding::JsonShredded`, and JSON path indexing over `DataType::Json`.
+
+### 2026-12-11 — [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md)
+
+Aligns SQL scalar types, IEEE-754 float semantics, `i128`-accumulated `SUM`, and `SQLSTATE` error codes with PostgreSQL Layer 1 compatibility.
+
+### 2026-12-22 — [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md)
+
+Replaces 'no implicit casts' with PostgreSQL's 3-tier `CoercionContext::{Implicit, Assignment, Explicit}` lattice and bind-time `unknown` literal resolution.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Replaces `serde_json` DOM parsing in `rizzdb-core` with a pure-Rust streaming JSON normalizer and `TrackedVec`-backed `JsonTape`.

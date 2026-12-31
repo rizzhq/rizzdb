@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-31
+- **Amends:** [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md), [ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md)
+- **Related:** [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
 
 ## Context
 

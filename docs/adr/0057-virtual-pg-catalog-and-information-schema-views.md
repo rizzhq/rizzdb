@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-11
+- **Amended by:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md), [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md), [ADR-0132](0132-catalog-wal-v15-persisted-object-comments-and-fk.md)
 
 ## Context
 
@@ -44,3 +45,41 @@ synchronization complexity, and risk drift across DDL and crash recovery.
   mutable tables in `Txn`.
 - Array-typed PG catalog columns (`pg_index.indkey`, `pg_constraint.conkey`, `confkey`) are surfaced
   as PostgreSQL-formatted text (`"1 2"` / `"{1,2}"`) until native SQL array types exist.
+
+## Amendments
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Exposes virtual `pg_catalog` and `information_schema` views as `Storage` scan sources in `rizzdb-exec`.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Exposes the real catalog `IndexDef` for `<table_name>_pkey` in `pg_catalog` and `information_schema` instead of synthetic `_pkey` rows.
+
+### 2026-12-20 — [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md)
+
+Exposes persisted views across `pg_class` (`relkind = 'v'`), `pg_attribute`, `pg_views`, and `information_schema`.
+
+### 2026-12-20 — [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md)
+
+Exposes `pg_index.indkey`/`indclass`, `pg_constraint.conkey`/`confkey`, and `pg_class.reloptions` as native SQL arrays and populates `_type` rows in `pg_type`.
+
+### 2026-12-20 — [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
+
+Exposes user schemas in `pg_namespace` and persistent sequences/identity columns across `pg_sequences`, `pg_class`, and `pg_attribute`.
+
+### 2026-12-23 — [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+
+Replaces `* 1000` synthetic OID strides with disjoint 64-bit tagged OIDs, preserves explicit `public.` qualification, and quotes catalog defs via canonical quoters.
+
+### 2026-12-30 — [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+
+Exposes `pg_catalog.pg_enum`, dynamic enum/array rows in `pg_type` (`ENUM_OID_BASE = 200_000`), and `udt_name` in `information_schema.columns`.
+
+### 2026-12-30 — [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
+
+Exposes expression slots (`indkey = 0`) and deparsed `indexprs`/`indpred` in `pg_catalog.pg_index` while excluding them from `pg_constraint`.
+
+### 2026-12-31 — [ADR-0132](0132-catalog-wal-v15-persisted-object-comments-and-fk.md)
+
+Materializes `pg_catalog.pg_description` and `obj_description`/`col_description`/`shobj_description` from persisted catalog comments.

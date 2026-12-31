@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-19
+- **Amends:** [ADR-0042](0042-maintenance-driver.md), [ADR-0054](0054-sql-checkpoint-and-compact-maintenance.md)
+- **Amended by:** [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+- **Related:** [ADR-0036](0036-manifest-edit-log.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
 
 ## Context
 
@@ -55,3 +58,17 @@ checkpoints, compactions, or blob GC.
   simulator and crash campaign.
 - `verify` holds `FileHold` + blob-GC hold for its duration, deferring physical deletion of retired
   files until the scan completes (same bounded contract as online `backup`).
+
+## Amendments
+
+### 2026-12-22 — [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md)
+
+Switches offline `rizzdb-server verify --data` to a two-phase read-only verifier over `StdVfs::open_read_only` + `ReadOnlyOverlayVfs`.
+
+### 2026-12-23 — [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+
+Threads cooperative cancellation and `statement_timeout` through online `VERIFY DATABASE` (`EngineInner::verify_with_cancel`).
+
+### 2026-12-23 — [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+
+Fixes `scrub_step` to resolve dropped column tables via `latest_table_def` / `latest_index_def`.

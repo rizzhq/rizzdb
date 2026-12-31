@@ -2,8 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-02
-- **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code.
-- **Related:** amends [ADR-0009](0009-own-batch-type-arrow-later.md)
+- **Amends:** [ADR-0009](0009-own-batch-type-arrow-later.md)
 
 ## Context
 

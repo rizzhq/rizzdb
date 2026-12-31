@@ -2,10 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Amended by:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0023](0023-group-commit-and-watermarks.md)
-- **Audit (2026-11-26):** Amended by [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0023](0023-group-commit-and-watermarks.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), README invariant 2, README open question 3
+- **Amended by:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0039](0039-owned-sessions-and-engine-close.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md)
 
 ## Context
 
@@ -74,12 +72,33 @@ publication rule over commit throughput.
   prototype and is measured.
 - Fsync failure handling is explicit and testable through the simulated Vfs ([ADR-0011](0011-deterministic-io-and-simulation.md)).
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - Group commit is implemented, not deferred: the record is appended in the commit section, a leader fsyncs outside it, and an ordered stage publishes. There are three watermarks, `assigned_ts`, `durable_ts` and `visible_ts`, and `commit_ts = assigned_ts + 1` ([ADR-0023](0023-group-commit-and-watermarks.md)).
 - Not every panic after the WAL write poisons the engine: a failing synchronous representation is disconnected and rebuilt; authority or publication failure still poisons ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
 - Cheap secondary representations are applied synchronously in the commit section, not only fed by the commit stream ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
 - Still holds: one commit section, dense timestamps, DDL through the same section, a bounded commit stream that disconnects slow subscribers.
+
+### 2026-11-22 — [ADR-0039](0039-owned-sessions-and-engine-close.md)
+
+Checks `CloseState` inside the commit section before timestamp assignment and seals the WAL atomically on close.
+
+### 2026-12-12 — [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
+
+Assigns paired `(T, T + 1)` timestamps in one drained commit section for mixed transactional DDL+DML commits.
+
+### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
+
+Unifies all transaction, DDL, and direct manifest-install commit-section entry behind `CommitFence`.
+
+### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+
+Streams WAL chunks and pre-validates conflicts outside the commit lock, publishing chunked commits by installing direct L0 runs.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Applies bounded signed deltas to derived indexes at publish and flushes/merges `.seg` files asynchronously in maintenance.

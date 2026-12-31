@@ -1,4 +1,4 @@
-//! The durable state: catalog, latest committed rows and high-water marks (ADR-0001, ADR-0004).
+//! The durable state: catalog, latest committed rows and high-water marks (ADR-0004, ADR-0013, ADR-0091).
 
 use std::collections::BTreeMap;
 

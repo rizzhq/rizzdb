@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-29
+- **Amends:** [ADR-0036](0036-manifest-edit-log.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0084](0084-type-and-value-agreement-oracle-in-testing.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)
+- **Amended by:** [ADR-0126](0126-compact-32-byte-error-layout-enum-generated.md)
+- **Related:** [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md), [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
 
 ## Context
 
@@ -80,3 +83,7 @@ excluding `rizzdb-bench`, `demo/shop`, CLI `src/bin/`, `testing.rs`/`testing/`, 
 production `Result<_, String>` helpers (`rizzdb_core::result::TypeAgreementError`,
 `rizzdb_query::sql::agreement::AgreementError`, and `rizzdb_seg::recovery::SegmentMonotonicityError`)
 so zero production library modules return `Result<_, String>`.
+
+### 2026-12-30 — [ADR-0126](0126-compact-32-byte-error-layout-enum-generated.md)
+
+Enforces compile-time byte-size ceilings (`ManifestError <= 56 B`, `EditDecodeError <= 64 B`, `large-error-threshold = 65`) across typed error enums.

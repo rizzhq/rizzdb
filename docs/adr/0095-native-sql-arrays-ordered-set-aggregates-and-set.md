@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-20
+- **Amends:** [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0069](0069-one-bound-aggregate-plan-for-grouped-selects.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+- **Amended by:** [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0127](0127-native-interval-and-time-types.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+- **Related:** [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
 
 ## Context
 
@@ -60,3 +63,21 @@ pipeline, storage engine, and columnar batch kernels.
   subscript/SRF/binary-wire operations) rather than a dedicated binary array column vector; this
   keeps storage simple and can be specialized later behind `DataType::Array` without changing SQL
   or wire contracts.
+
+## Amendments
+
+### 2026-12-22 — [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md)
+
+Adds distinct `TypeKind::Array` with element-checked `DataType::admits` and lowers array `||` to `ARRAY_CAT`/`ARRAY_APPEND`/`ARRAY_PREPEND`.
+
+### 2026-12-23 — [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
+
+Replaces stringified `Value::Text` array backing with binary `ArrayVal(Arc<[u8]>)`, `ColumnVec::Array`, and order-preserving array keys.
+
+### 2026-12-30 — [ADR-0127](0127-native-interval-and-time-types.md)
+
+Extends `ArrayElemType` with `Interval` (`_interval` OID 1187) and `Time` (`_time` OID 1183).
+
+### 2026-12-30 — [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+
+Extends `ArrayElemType` with `Enum(EnumTypeId)` (`TAG_ENUM = 17`) for native `ENUM[]` arrays.

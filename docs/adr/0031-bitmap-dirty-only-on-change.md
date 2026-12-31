@@ -2,12 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-18
-- **Amended by:** [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Audit (2026-11-26):** Amended by [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0008](0008-bitmap-index-candidate-superset.md) (bitmap index as candidate superset with recheck), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)
-  (synchronous maintenance), [ADR-0027](0027-partial-column-update-records.md) (patches); an earlier revision (multi-column indexes and bands,
-  which extend this rule per column and to bands)
+- **Amends:** [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0027](0027-partial-column-update-records.md)
+- **Amended by:** [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+- **Related:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)
 
 ## Context
 
@@ -58,10 +55,11 @@ the earlier patch rule into the comparison.
   and bands compare band numbers.
 - Revisit if a row in D with a same-value put becomes common enough to matter (alternative 3).
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - The dirty rule and the patch-name rule apply per index position, not per index, and a banded position compares band numbers, not values ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md) decision 6).
 
@@ -69,9 +67,13 @@ The body above is unchanged. What it says that is no longer true:
 
 - `rizzdb-txn`'s `index.rs` is split by ownership: the bitmap index's writer (the Context's `crates/rizzdb-txn/src/index.rs:463`) is `IndexWriter` in `crates/rizzdb-txn/src/index/writer.rs`, unchanged; the Context's `affected_by` (`index.rs:927`) had no function of that name before the split either, and the patch rule it describes is `IndexWriter::names_column` in the same file.
 
-### 2026-11-29 — I3
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
 
 The bitmap index's writer (the Context's `crates/rizzdb-txn/src/index.rs:463`) is
 `rizzdb_index::writer::IndexWriter` (`crates/rizzdb-index/src/writer.rs`) since the earlier I3,
 unchanged; the dirty-on-change rule is `IndexWriter::unchanged` and the patch rule
 (the Context's `affected_by`, `index.rs:927`) `IndexWriter::names_column`, in the same file ([ADR-0041](0041-foundation-crate-and-index-crate.md)).
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Enforces dirty-only-on-change (`old_code == new_code`) directly in `BitmapDelta` without a resident per-row value table.

@@ -2,16 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-16
-- **Amended by:** [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Note:** amended
-- **Audit (2026-11-26):** Amended (context only) by [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26: databases of an earlier format are refused with
-  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
-- **Related:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md) (encoded keys; its reserved nullable and float components are
-  implemented here), [ADR-0014](0014-lsm-row-store.md) (LSM row store, the key tree), [ADR-0017](0017-conflict-table-and-two-horizons.md) (recent-change table),
-  [ADR-0005](0005-snapshot-isolation-first-committer-wins.md) (first-committer-wins), [ADR-0024](0024-narrow-table-storage-traits.md) (table traits), [ADR-0019](0019-lock-hold-invariant.md) (lock-hold invariant),
-  [ADR-0008](0008-bitmap-index-candidate-superset.md) (bitmap indexes, which stay as they are); README invariants 1, 2 and 4
+- **Amends:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0027](0027-partial-column-update-records.md)
+- **Amended by:** [ADR-0036](0036-manifest-edit-log.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0127](0127-native-interval-and-time-types.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md), [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
+- **Related:** [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0019](0019-lock-hold-invariant.md)
 
 ## Context
 
@@ -151,12 +144,7 @@ table, in the same apply as the key tree.
 - The query planner can push an equality prefix plus one range of an index into a key range.
   The same rule for composite primary keys stays out of an earlier revision.
 
-## Amendments (ADR audit, 2026-11-26)
-
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
-
-- The Context's "bitmap indexes of one NOT NULL column" is outdated: 1–16 positions ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)). The Decision is unchanged.
+## Amendments
 
 ### 2026-11-26
 
@@ -170,7 +158,9 @@ is unchanged.
 - `run.rs` is split by ownership: `Tree` (the Context's `crates/rizzdb-lsm/src/run.rs:63`) is in `crates/rizzdb-lsm/src/run/format.rs`, unchanged.
 - `rizzdb-txn`'s `lsm.rs` is split by ownership: the commit's apply step (the Context's `lsm.rs:2617`) is `impl ApplySink`'s `apply` in `crates/rizzdb-txn/src/lsm/apply.rs`, the read from one root (`lsm.rs:2285`) is `impl TableReader` in `crates/rizzdb-txn/src/lsm/read.rs`, both unchanged.
 
-### 2026-11-29 — I4: the ordered core is in `rizzdb-index`
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
+
+**The ordered core is in `rizzdb-index`.**
 
 The write path's ordered-index core
 (decisions 4 and 5: `OrderedIx`, the entry and prefix keys, the transaction's bookkeeping
@@ -213,3 +203,19 @@ and primary-key columns match both).
 ### 2026-12-18
 
 Per [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), every keyed table's primary key now uses the same `Tree::Index(IndexId)` ordered unique index machinery (`TableDef::primary_key_index`). `IndexDef::validate` permits the table's own primary-key index while continuing to reject user-created indexes duplicating the primary key, `TableReader` and `ConflictTable` unify PK and ordered-index paths, and `rizzdb-lsm` adds zero-allocation `prefix_probe` / `multi_prefix_probe` for point/uniqueness probes without constructing a `MergeCursor`.
+
+### 2026-12-23 — [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
+
+Supports ordered and unique secondary indexes on `DataType::Array(T)` (`T != Json`) columns.
+
+### 2026-12-30 — [ADR-0127](0127-native-interval-and-time-types.md)
+
+Supports ordered indexes on `DataType::Time` and `DataType::Interval` (disabling `IndexOnly` decode on non-injective `Interval` keys).
+
+### 2026-12-30 — [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+
+Supports ordered and unique secondary indexes on user-defined `DataType::Enum` columns via `sort_order: i64` keys.
+
+### 2026-12-30 — [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
+
+Generalizes `IndexKind::Ordered` to `keys: Vec<IndexKey>` (columns or pure `IndexExpr`s) plus optional partial `predicate: Option<IndexExpr>`.

@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-22
+- **Amends:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0038](0038-vfs-directory-lock-and-export.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0092](0092-online-consistency-checker-and-background.md)
+- **Amended by:** [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+- **Related:** [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)
 
 ## Context
 
@@ -74,3 +77,9 @@ resolution, split manifest/read-only snapshots, and unpinned/active-tail WAL sca
   eliminates false positives on healthy JSON/FTS/online-build databases.
 - Release builds check integer arithmetic for overflow with measured benchmark impact recorded in
   the dedicated online verification command.
+
+## Amendments
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Switches `VerifyResources` to lock-free atomic counters and allowlists standalone `verify/offline.rs` for `MemoryManager::new`.

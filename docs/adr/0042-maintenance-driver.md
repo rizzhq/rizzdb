@@ -2,7 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-28
-- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md) (amended by this ADR), [ADR-0019](0019-lock-hold-invariant.md), P3 exit criterion 4
+- **Amends:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0039](0039-owned-sessions-and-engine-close.md)
+- **Amended by:** [ADR-0092](0092-online-consistency-checker-and-background.md), [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md)
+- **Related:** [ADR-0019](0019-lock-hold-invariant.md)
 
 ## Context
 
@@ -79,3 +81,13 @@ executor; no such executor exists (its 2026-11-26 audit amendment).
 - GC runs concurrently with everything by default, which the reviews' benchmarks never did;
   the close measurement shows its cost.
 - Revisit the worker count and the GC policy with P4's server (admission, priorities).
+
+## Amendments
+
+### 2026-12-19 — [ADR-0092](0092-online-consistency-checker-and-background.md)
+
+Adds opt-in rate-limited background storage scrubbing (`TaskName::Scrub` / `Engine::scrub_step`) on `WorkerPool`.
+
+### 2026-12-28 — [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md)
+
+Auto-sizes `rizzdb-server` CLI background maintenance workers to `floor(effective_cpus).clamp(1, 4)` from cgroup/host CPU limits.

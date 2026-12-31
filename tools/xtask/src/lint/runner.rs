@@ -697,139 +697,22 @@ impl Lint<'_> {
     /// Validates `docs/adr/NNNN-*.md` Markdown metadata headers (`# ADR-NNNN — <title>` followed
     /// by `- **Status:**`, `- **Created:**`, and optional clickable lineage fields; no YAML front
     /// matter and no `Issues:`/`Tasks:` leak).
-    fn check_adr_frontmatter(&self) -> Res<()> {
-        let adr_dir = self.root.join("docs/adr");
-        let mut seen = BTreeSet::new();
-        let mut errors = Vec::new();
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&adr_dir)
-            .map_err(|e| format!("cannot list docs/adr: {e}"))?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.len() > 5
-                        && n.ends_with(".md")
-                        && n.as_bytes()[..4].iter().all(u8::is_ascii_digit)
-                        && n.as_bytes()[4] == b'-'
-                })
-            })
-            .collect();
-        entries.sort();
-        for path in entries {
-            let rel = super::rel(self.root, &path);
-            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let num = &fname[..4];
-            if !seen.insert(num.to_owned()) {
-                errors.push(format!("{rel}: duplicate ADR number ADR-{num}"));
-            }
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("cannot read {rel}: {e}"))?;
-            if text.starts_with("---\n") {
-                errors.push(format!(
-                    "{rel}: ADR must use Markdown metadata header, not YAML front matter"
-                ));
-                continue;
-            }
-            let mut lines = text.lines();
-            let first = lines.next().unwrap_or("");
-            let expected_h1 = format!("# ADR-{num} — ");
-            let Some(title) = first.strip_prefix(&expected_h1) else {
-                errors.push(format!(
-                    "{rel}: first line must start with `{expected_h1}<title>`"
-                ));
-                continue;
-            };
-            if title.trim().is_empty() {
-                errors.push(format!("{rel}: empty ADR title in H1 heading"));
-            }
-
-            let mut status_val: Option<String> = None;
-            let mut has_created = false;
-            let mut has_superseded_by = false;
-            let mut started_meta = false;
-            for line in lines {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    if started_meta {
-                        break;
-                    }
-                    continue;
-                }
-                if trimmed.starts_with("## ") {
-                    break;
-                }
-                if !trimmed.starts_with("- **") {
-                    if started_meta && line.starts_with("  ") {
-                        continue;
-                    }
-                    break;
-                }
-                started_meta = true;
-                let Some(rest) = trimmed.strip_prefix("- **") else {
-                    continue;
-                };
-                let Some((key, raw_val)) = rest.split_once(":**") else {
-                    continue;
-                };
-                let val = raw_val.trim();
-                match key.to_ascii_lowercase().as_str() {
-                    "status" => {
-                        if !matches!(val, "proposed" | "accepted" | "superseded" | "deprecated") {
-                            errors.push(format!("{rel}: invalid status `{val}`"));
-                        }
-                        status_val = Some(val.to_owned());
-                    }
-                    "created" => {
-                        let b = val.as_bytes();
-                        let ok = b.len() == 10
-                            && b[4] == b'-'
-                            && b[7] == b'-'
-                            && b[..4].iter().all(u8::is_ascii_digit)
-                            && b[5..7].iter().all(u8::is_ascii_digit)
-                            && b[8..10].iter().all(u8::is_ascii_digit);
-                        if !ok {
-                            errors.push(format!("{rel}: invalid created date `{val}`"));
-                        }
-                        has_created = true;
-                    }
-                    "superseded by" => {
-                        has_superseded_by = !val.is_empty();
-                    }
-                    "issues" | "issue" | "tasks" | "task" => {
-                        errors.push(format!("{rel}: ADR header must not contain `{key}`"));
-                    }
-                    _ => {}
-                }
-            }
-            if status_val.is_none() || !has_created {
-                errors.push(format!(
-                    "{rel}: header must include `- **Status:**` and `- **Created:**`"
-                ));
-            }
-            if status_val.as_deref() == Some("superseded") && !has_superseded_by {
-                errors.push(format!(
-                    "{rel}: status is `superseded` without `- **Superseded by:**`"
-                ));
-            }
-            if status_val.as_deref() != Some("superseded") && has_superseded_by {
-                errors.push(format!(
-                    "{rel}: `- **Superseded by:**` requires `- **Status:** superseded`"
-                ));
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("invalid ADR header:\n{}", errors.join("\n")))
-        }
-    }
-
-    /// References name existing ADRs (`docs/adr/`), and neither code nor docs cite internal
-    /// planning/history identifiers ([`crate::refs`]).
+    /// References name existing ADRs (`docs/adr/`), code/scripts/living docs never cite
+    /// `superseded` ADRs, and neither code nor docs cite internal planning/history identifiers
+    /// ([`crate::refs`]).
     pub(super) fn references(&self) -> Res<()> {
-        self.check_adr_frontmatter()?;
+        super::adr_rules::check_adr_directory(self.root)?;
         let known = crate::refs::Known::read(self.root)?;
-        let dangling = |src: &Source| -> BTreeSet<usize> {
+        let dangling_or_superseded = |src: &Source| -> BTreeSet<usize> {
+            (1..=src.lines.len())
+                .filter(|&l| {
+                    crate::refs::refs(&src.lines[l - 1])
+                        .iter()
+                        .any(|r| !known.exists_active(r))
+                })
+                .collect()
+        };
+        let dangling_any_status = |src: &Source| -> BTreeSet<usize> {
             (1..=src.lines.len())
                 .filter(|&l| {
                     crate::refs::refs(&src.lines[l - 1])
@@ -838,11 +721,18 @@ impl Lint<'_> {
                 })
                 .collect()
         };
-        let fixture = self.fixture("reference", &["references/references.txt"], &dangling)?;
+        let fixture = self.fixture(
+            "reference",
+            &["references/references.txt"],
+            &dangling_or_superseded,
+        )?;
         let fixtures = self.root.join("tests/fixtures");
-        let code = files(&[self.root.join("crates"), self.root.join("tests")], &|p| {
-            is_rust(p) && !p.starts_with(&fixtures)
-        })?;
+        let mut code_dirs = vec![self.root.join("crates"), self.root.join("tests")];
+        let demo_dir = self.root.join("demo");
+        if demo_dir.is_dir() {
+            code_dirs.push(demo_dir);
+        }
+        let code = files(&code_dirs, &|p| is_rust(p) && !p.starts_with(&fixtures))?;
         let mut docs = files(&[self.root.join("docs")], &|p| {
             p.extension().is_some_and(|e| e == "md")
         })?;
@@ -857,19 +747,46 @@ impl Lint<'_> {
                 docs.push(p);
             }
         }
+        let adr_dir = self.root.join("docs/adr");
         let (mut report, mut history) = (Vec::new(), Vec::new());
         for path in code.iter().chain(&docs) {
             let src = Source::text(self.root, path)?;
-            report.extend(dangling(&src).into_iter().map(|l| src.report(l)));
+            let bad = if path.starts_with(&adr_dir) {
+                dangling_any_status(&src)
+            } else {
+                dangling_or_superseded(&src)
+            };
+            report.extend(bad.into_iter().map(|l| src.report(l)));
             history.extend(
                 (1..=src.lines.len())
                     .filter(|&l| crate::refs::history_refs(&src.lines[l - 1]) > 0)
                     .map(|l| src.report(l)),
             );
         }
+        let scripts_dir = self.root.join("scripts");
+        let script_tests_dir = scripts_dir.join("tests");
+        let script_files = if scripts_dir.is_dir() {
+            files(&[scripts_dir], &|p| {
+                p.extension().is_some_and(|e| e == "py") && !p.starts_with(&script_tests_dir)
+            })?
+        } else {
+            Vec::new()
+        };
+        for path in &script_files {
+            let src = Source::text(self.root, path)?;
+            for l in 1..=src.lines.len() {
+                let bad_adr = crate::refs::refs(&src.lines[l - 1]).iter().any(|r| {
+                    matches!(r, crate::refs::Ref::Adr(_) | crate::refs::Ref::OldAdr(_))
+                        && !known.exists_active(r)
+                });
+                if bad_adr {
+                    report.push(src.report(l));
+                }
+            }
+        }
         if !report.is_empty() {
             return Err(format!(
-                "a reference to a missing ADR, old form (`ADR NNNN`, `ISS-XXXX`, `#N`), or internal planning ID ({}):\n{}",
+                "a reference to a missing or superseded ADR, old form (`ADR NNNN`, `ISS-XXXX`, `#N`), or internal planning ID ({}):\n{}",
                 known.summary(),
                 report.join("\n")
             ));
@@ -882,7 +799,7 @@ impl Lint<'_> {
         }
         println!(
             "check-disallowed: references ok ({} files, {}; fixture: {fixture} flagged)",
-            code.len() + docs.len(),
+            code.len() + docs.len() + script_files.len(),
             known.summary()
         );
         Ok(())

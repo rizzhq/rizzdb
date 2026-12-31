@@ -2,16 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-18
-- **Amended by:** [ADR-0035](0035-resident-projections-retired.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0044](0044-a-facet-request-s-range-answered-by-a-banded.md)
-- **Note:** amended
-- **Audit (2026-11-26):** Amended by [ADR-0035](0035-resident-projections-retired.md), [ADR-0036](0036-manifest-edit-log.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26: older databases are refused with `Error::UnsupportedFormat {
-  file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
-- **Related:** amends [ADR-0031](0031-bitmap-dirty-only-on-change.md) and [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) (below); [ADR-0008](0008-bitmap-index-candidate-superset.md) (superset with recheck), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
-  (stable column ids), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) (synchronous maintenance), [ADR-0022](0022-persisted-representations.md)
-  (persisted representations, index files), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) (decimal, date, timestamp), [ADR-0031](0031-bitmap-dirty-only-on-change.md) (dirty
-  on change), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) (filtered facet counts); README invariants 1, 3, 5 and 7
+- **Amends:** [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0022](0022-persisted-representations.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md)
+- **Amended by:** [ADR-0035](0035-resident-projections-retired.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0044](0044-a-facet-request-s-range-answered-by-a-banded.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0127](0127-native-interval-and-time-types.md)
+- **Related:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
 
 ## Context
 
@@ -106,10 +99,11 @@ bounds never change; a new definition is a drop and a create.
   the rebuild.
 - Revisit range predicates over bands, and BSI, with P3's planner and statistics.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - The format generation moved on: the manifest is v8 and the record payload format is 6; v5–v7 are refused ([ADR-0035](0035-resident-projections-retired.md) decision 5, [ADR-0036](0036-manifest-edit-log.md) decision 7).
 - Decision 5's interim rule (refused or `rebuild-required` until the index-file format lands) has expired: index file version 2 exists.
@@ -126,3 +120,15 @@ Decision 4 is amended by [ADR-0044](0044-a-facet-request-s-range-answered-by-a-b
 on the raw column are answered by its banded position (the bands the range touches, the edge
 bands' rows outside the range left out). Equality conditions still resolve to an unbanded
 position only. SQL declares bands with `BANDS (..)` on a bitmap index's column.
+
+### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+
+Moves persisted bitmap index file magic to `RZIDX  `.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Replaces `.idx` body-v2 files with multi-position `.seg` base and signed-delta segments (and `FORMAT_VERSION = 2` band level-trees).
+
+### 2026-12-30 — [ADR-0127](0127-native-interval-and-time-types.md)
+
+Adds `DataType::Time` (`PhysicalType::I64`) to bandable bitmap index types (`DataType::is_bandable`).

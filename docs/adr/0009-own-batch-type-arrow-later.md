@@ -2,11 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Amended by:** [ADR-0021](0021-columnar-query-results.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)
-- **Note:** validity and Arrow conversion differ from the code
-- **Audit (2026-11-26):** Amended by [ADR-0021](0021-columnar-query-results.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md); two points differ from the code. The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0010](0010-p0-data-types.md), README "Query engine", README open question 9
+- **Amended by:** [ADR-0021](0021-columnar-query-results.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0127](0127-native-interval-and-time-types.md)
+- **Related:** [ADR-0010](0010-p0-data-types.md)
 
 ## Context
 
@@ -38,7 +35,9 @@ their own memory model, and P0 needs only a handful of operators.
 - Conversion to Arrow later is mechanical, since the layouts are similar.
 - We write our own simple operators, which is a small amount of code at P0 scope.
 
-## Amendments (2026-11-01)
+## Amendments
+
+### 2026-11-01
 
 - `ColumnVec` gains `Dict`: text as `u32` codes into a shared sorted dictionary (a segment's)
   plus batch-local extra strings, so the column path can hand encoded text to kernels
@@ -47,19 +46,30 @@ their own memory model, and P0 needs only a handful of operators.
 - `Column` equality is logical (same validity, equal values in valid slots), so a `Dict`
   column equals a `Text` column with the same strings.
 
-## Amendments (2026-11-03)
+### 2026-11-03
 
 - Query results are amended by [ADR-0021](0021-columnar-query-results.md): a `ResultSet` is a
   list of result batches, typed `Column`s **without `row_ids`** (projections and aggregates
   have no row identity). "Every batch carries `row_ids`" now applies to scan batches only;
   `Batch` and the `Reader` trait are unchanged.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - `ColumnVec` is the physical vector; `Column` carries the logical `data_type`, and `ColumnVec::Int64` also holds decimal units, days and microseconds ([ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) decision 4).
 - **Differs from the code, with no later decision:** the "separate validity bitmap" is `Column.validity: Vec<bool>`, one byte per slot.
 - **Consequence:** conversion to Arrow is not mechanical as stated; validity needs packing and the logical type sits outside the vector. Whether Arrow is offered is an open P4 question (P2 decision log row 64).
 - Still holds: no Arrow or external query-engine dependency; `Batch { row_ids, columns }`.
+
+### 2026-12-15 — [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
+
+Caps execution `Batch`es at `8192` rows or `256 KiB` of value bytes via `QueryCtx::batch_builder` with attached RAII memory reservations.
+
+### 2026-12-23 — [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
+
+Adds `ColumnVec::Array` storing compact binary `ArrayVal` values inside execution `Batch`es.
+
+### 2026-12-30 — [ADR-0127](0127-native-interval-and-time-types.md)
+
+Adds `ColumnVec::Interval` and `PhysicalType::Interval` for 16-byte `(micros, days, months)` calendar intervals.

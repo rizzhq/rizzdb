@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-30
+- **Amends:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md), [ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
+- **Related:** [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
 
 ## Context
 

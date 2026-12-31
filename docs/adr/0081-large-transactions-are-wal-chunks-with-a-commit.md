@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0037](0037-change-driven-storage-policy.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
+- **Amended by:** [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0102](0102-unified-transaction-write-overlay-for-spilled.md), [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+- **Related:** [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
 
 ## Context
 
@@ -104,3 +107,23 @@ Clarifies and completes four implementation contracts for chunked transactions:
    pinned to exact `(write_runs, key_runs)` boundaries in `SpilledWriteSet`; subsequent spills
    under the topmost savepoint compact only above its boundary, and `rollback_to` truncates both
    in-memory undo and spilled runs past the savepoint's boundary.
+
+### 2026-12-17 — [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)
+
+Charges transaction write-set spill buffers against `MemoryManager` (`MemoryClass::TxnSpill`).
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Builds chunked-transaction primary-key L0 runs on `Tree::Index(pk_id)` under WAL segment v9 / payload v8.
+
+### 2026-12-23 — [ADR-0102](0102-unified-transaction-write-overlay-for-spilled.md)
+
+Replaces separate `writes` + `SpilledWriteSet` read paths with a private `WriteOverlay` / streaming `TableWriteIter` across all transaction reads.
+
+### 2026-12-23 — [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md)
+
+Routes `txn-spill-*.tmp` write-set spill readers through the shared bounded `FilePool`.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Drives concurrent `TxnSpill` thresholds from `ConsumerGuard::fair_budget()` and `MemoryGuard::try_grow`.

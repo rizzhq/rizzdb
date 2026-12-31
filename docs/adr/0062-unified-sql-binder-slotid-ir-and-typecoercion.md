@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-14
+- **Amended by:** [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md), [ADR-0069](0069-one-bound-aggregate-plan-for-grouped-selects.md), [ADR-0074](0074-correlated-subqueries-run-from-their-one-bound.md), [ADR-0076](0076-column-names-of-the-parsed-ast-are-resolved-only.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0084](0084-type-and-value-agreement-oracle-in-testing.md), [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md), [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
 
 ## Context
 
@@ -138,3 +139,39 @@ Clarified the `Alternatives considered` note on mixed `Int64`/`Float64` comparis
 RizzDB intentionally keeps exact mathematical comparison via `sql_cmp_mixed` across `Int64` and
 `Float64` above $2^{53}$ (`9007199254740993 = 9007199254740992.0::float8` evaluates to `false`),
 avoiding silent precision loss in mixed numeric predicates.
+
+### 2026-12-14 — [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md)
+
+Consolidates `FROM`-clause namespace scoping (`NATURAL JOIN`, `SEMI`/`ANTI` closing, wildcard expansion) and `Describe` into `BindScope`.
+
+### 2026-12-14 — [ADR-0069](0069-one-bound-aggregate-plan-for-grouped-selects.md)
+
+Decomposes grouped `SELECT`s into `AggregatePlan` / `PlanAgg` over bound `TypedExpr` slots inside `SqlBinder`.
+
+### 2026-12-14 — [ADR-0074](0074-correlated-subqueries-run-from-their-one-bound.md)
+
+Binds correlated subqueries, `LIMIT`/`OFFSET` expressions, and `FROM` alias lists once into `BoundSelect`.
+
+### 2026-12-15 — [ADR-0076](0076-column-names-of-the-parsed-ast-are-resolved-only.md)
+
+Confines parsed-AST column-name resolution exclusively to `rizzdb-sql`.
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Finalizes all parameter/`NULL` types in `rizzdb_sql::bind` (`check_final_types`) and makes parser AST types `pub(crate)`.
+
+### 2026-12-15 — [ADR-0084](0084-type-and-value-agreement-oracle-in-testing.md)
+
+Checks `Describe` output types and nullability against executed `ResultSet`s in `testing` builds and rejects indeterminate untyped expressions.
+
+### 2026-12-22 — [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md)
+
+Integrates PostgreSQL 3-tier `CoercionContext` and exact-scale `Decimal` parameter binding (`bind_param_value`) into `SqlBinder` and `TypeCoercer`.
+
+### 2026-12-22 — [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md)
+
+Enforces bind-time subquery/set-op column-arity checks and strict boolean `CASE WHEN` condition typing in `SqlBinder`.
+
+### 2026-12-30 — [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+
+Defers untyped string-literal comparisons against `TIMESTAMPTZ` to runtime `Cast` nodes so prepared plans obey the session `TimeZone`.

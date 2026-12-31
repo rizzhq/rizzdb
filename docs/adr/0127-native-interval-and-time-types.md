@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-30
+- **Amends:** [ADR-0009](0009-own-batch-type-arrow-later.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0094](0094-sql-window-functions-and-aggregate-filter.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
+- **Amended by:** [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+- **Related:** [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
 
 ## Context
 
@@ -79,3 +82,9 @@ Constraints:
   comparison, hashing, uniqueness, and zone-map pruning (`1 month = 30 days = 720 hours`).
 - Revisit `timestamptz ± interval` DST wall-clock day/month addition once IANA
   session `TimeZone` is available in `Resources`.
+
+## Amendments
+
+### 2026-12-30 — [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+
+Upgrades `timestamptz ± interval` month/day addition from UTC arithmetic to DST-aware wall-clock arithmetic in the session `TimeZone`.

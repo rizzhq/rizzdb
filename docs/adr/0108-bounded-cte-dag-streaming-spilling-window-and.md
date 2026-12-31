@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Supersedes:** [ADR-0065](0065-slotid-ir-subquery-decorrelation-physical-plan.md)
+- **Amends:** [ADR-0074](0074-correlated-subqueries-run-from-their-one-bound.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md), [ADR-0094](0094-sql-window-functions-and-aggregate-filter.md)
+- **Related:** [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)
 
 ## Context
 

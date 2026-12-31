@@ -2,14 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Superseded in part by:** [ADR-0036](0036-manifest-edit-log.md)
-- **Amended by:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0022](0022-persisted-representations.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0038](0038-vfs-directory-lock-and-export.md)
-- **Note:** amended
-- **Audit (2026-11-26):** Superseded in part by [ADR-0036](0036-manifest-edit-log.md); amended by [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0022](0022-persisted-representations.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0038](0038-vfs-directory-lock-and-export.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26: manifests of another format are refused with
-  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
-- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0011](0011-deterministic-io-and-simulation.md), README invariants 3 and 7
+- **Amended by:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0022](0022-persisted-representations.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0038](0038-vfs-directory-lock-and-export.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0072](0072-table-definitions-are-shared-not-copied-across.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0011](0011-deterministic-io-and-simulation.md)
 
 ## Context
 
@@ -92,12 +86,14 @@ missing from the original set and came up in the first design review.
 - Persisting representations in P1 will add manifest entries and a WAL retention rule tied to
   representation coverage.
 
-## Amendments (2026-11-01)
+## Amendments
+
+### 2026-11-01
 
 - P0 DDL is `create_table`, `create_projection` and `create_index`. `drop_index` is not
   in P0; `rebuild_index` is an engine operation (an in-memory reset), not DDL.
 
-## Amendment note (2026-11-14)
+### 2026-11-14
 
 Manifest format 1 (one P0 checkpoint) is no longer read: the format 1 upgrade ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) was
 removed. A CRC-valid format 1 manifest is unsupported
@@ -105,10 +101,9 @@ like a newer binary's (recovery never falls back past it): `open` fails with `Un
 naming it and `create` refuses the directory; no file is removed. The manifest rules of this ADR
 hold for manifest v2 as [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) amends them.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - The manifest is not one full `MANIFEST-<n>` per install naming one checkpoint: manifest v8 is a snapshot frame plus appended edit frames, rolled by volume, over per-component state ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0036](0036-manifest-edit-log.md) decisions 1–3).
 - Recovery falls back to an older manifest only for an invalid snapshot frame; an invalid edit is `CheckpointCorrupted`; v1–v7 are refused ([ADR-0036](0036-manifest-edit-log.md) decisions 4 and 7).
@@ -137,3 +132,27 @@ a prefix that left a table missing some of its `UNIQUE` indexes (and allowing a 
 `Batch` is non-empty, disallows nested `Batch` entries, validates each sub-operation sequentially
 against an incrementally updated catalog view, and replays all-or-nothing during recovery. Single-op
 DDL records keep versions `1.=6` unchanged.
+
+### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+
+Unifies catalog `.sys` and `MANIFEST` magic headers under `RZSYS` / `RZMAN` and rejects legacy `NX*` files with `UnsupportedFormat`.
+
+### 2026-12-11 — [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md)
+
+Persists column `DEFAULT` expressions, `CHECK`/`FOREIGN KEY` constraints, and `ColumnTypeBound`s in `CatalogHistory` (`CATALOG_KIND_VERSION_3..12`).
+
+### 2026-12-12 — [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
+
+Replaces autocommit-only DDL with transactional `StagedCatalog` overlays supporting `ROLLBACK` and `SAVEPOINT`.
+
+### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
+
+Routes all autocommit DDL methods through `EngineInner::run_autocommit_ddl` over the transactional DDL engine.
+
+### 2026-12-14 — [ADR-0072](0072-table-definitions-are-shared-not-copied-across.md)
+
+Stores catalog table definitions as `Arc<TableDef>` (`CatalogEntry::def`) shared zero-copy across catalog and transaction readers.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Replaces [ADR-0022](0022-persisted-representations.md) manifest representation entries with `KIND_INDEX_SEGMENTS` tracking `.seg` files per derived index.

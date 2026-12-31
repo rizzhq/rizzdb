@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0039](0039-owned-sessions-and-engine-close.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md)
+- **Related:** [ADR-0078](0078-physical-execution-is-push-pipelines-of-sources.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
 
 ## Context
 

@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-27
+- **Amends:** [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md)
+- **Related:** [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)
 
 ## Context
 

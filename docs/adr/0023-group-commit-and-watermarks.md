@@ -2,12 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-14
-- **Amended by:** [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0039](0039-owned-sessions-and-engine-close.md)
-- **Audit (2026-11-26):** Amended by [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0039](0039-owned-sessions-and-engine-close.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0002](0002-logical-only-wal.md) (WAL), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md) (snapshot isolation), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) (synchronous
-  maintenance), [ADR-0017](0017-conflict-table-and-two-horizons.md) (recent-change table), [ADR-0019](0019-lock-hold-invariant.md) (lock-hold invariant); the earlier
-  group-commit decision
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0019](0019-lock-hold-invariant.md)
+- **Amended by:** [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0039](0039-owned-sessions-and-engine-close.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md)
+- **Related:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md)
 
 ## Context
 
@@ -196,7 +193,9 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
   - the crash loop crashes between append, sync and publish;
   - loom covers the leader handoff and the publish turnstile.
 
-## Amendments (2026-11-15)
+## Amendments
+
+### 2026-11-15
 
 1. **Decision 5's bit-rot claim is narrowed.** `synced_through` protects a frame only once a
    later frame, appended after the sync that covered it, carries the higher value. The
@@ -216,13 +215,32 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
    another consumed the error. A drainer or rollover holding the commit section may wait for
    one in-progress sync there.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - The WAL segment format and the payload format are 6, not 3; frames keep `synced_through` and formats 2–5 are refused.
 - Publish applies only the tables a commit touched, not every authority ([ADR-0024](0024-narrow-table-storage-traits.md) decision 3).
 - `Closed` is also checked in the section before a timestamp is assigned, and the WAL seal is part of the close ([ADR-0039](0039-owned-sessions-and-engine-close.md) decision 3).
 - The drain list's "projection installs" are gone ([ADR-0035](0035-resident-projections-retired.md)).
 - Checked and unchanged: `Txn::prepare` runs outside the commit section; the record's byte encoding and size check run inside it, as decision 2.2 says.
+
+### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+
+Preserves `synced_through` group-commit recovery across the `RZWAL  ` segment format bump.
+
+### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
+
+Centralizes WAL sync, watermark updates, and `CommitOutcomeUnknown`/`Poisoned` transitions in `CommitFence`.
+
+### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+
+Appends `KIND_TXN_CHUNK` frames outside `CommitSection` while preserving group-commit `durable_ts`/`visible_ts` ordering on `KIND_TXN_COMMIT`.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Replaces `SyncReps` publish apply with bounded signed-delta updates on derived segment indexes.
+
+### 2026-12-22 — [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md)
+
+Exposes `RecoveryReport::discarded_tail_bytes` and verifies raw WAL tails (`require_clean_tail = true`) during read-only offline `verify`.

@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-11
+- **Amends:** [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
+- **Amended by:** [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md), [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md), [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md), [ADR-0132](0132-catalog-wal-v15-persisted-object-comments-and-fk.md)
 
 ## Context
 
@@ -110,3 +112,39 @@ change a column's physical `DataType`, `nullable` bit, or `primary_key` (`ALTER 
 onto a fresh `TableId` (same `DropTable` + `CreateTableWithIndexes` + FK/sequence-ownership remap
 mechanism as `TRUNCATE`), preserving the `columns_extend` ([ADR-0020](0020-stable-column-ids-and-schema-evolution.md)) and `Column` storage `G2`
 nullability invariants across historical MVCC snapshots and crash recovery.
+
+### 2026-12-12 — [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
+
+Extends `TxnSavepoint` (`SAVEPOINT` / `ROLLBACK TO`) to roll back staged transactional DDL alongside DML.
+
+### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
+
+Shares `CompiledTableConstraints` and `InsertFkValidator` across `INSERT` and `COPY FROM STDIN`.
+
+### 2026-12-20 — [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md)
+
+Persists SQL view definitions (`CatalogChange::{CreateView, DropView}`) in `CatalogHistory` (`CATALOG_KIND_VERSION_9`).
+
+### 2026-12-20 — [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
+
+Persists multi-schema namespaces and sequences (`CreateSchema`, `DropSchema`, `CreateSequence`, `AlterSequence`, `DropSequence`, `CATALOG_KIND_VERSION_10`).
+
+### 2026-12-22 — [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md)
+
+Consolidates named SQL savepoint stacks and transaction-block state machines from `rizzdb` and `rizzdb-server` into `rizzdb_query::SqlSession`.
+
+### 2026-12-23 — [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+
+Unifies runtime row-level `FOREIGN KEY` validation in `rizzdb_exec::check_row_foreign_keys` and guards statement savepoints with RAII `StmtSavepointGuard`.
+
+### 2026-12-30 — [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+
+Persists `CreateEnum`, `AlterEnum`, and `DropEnum` (`CATALOG_KIND_VERSION_13`) across WAL, checkpoints, and transactional DDL.
+
+### 2026-12-30 — [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
+
+Persists partial and expression ordered indexes via `CATALOG_KIND_VERSION_14` (ordered index kind tag 6).
+
+### 2026-12-31 — [ADR-0132](0132-catalog-wal-v15-persisted-object-comments-and-fk.md)
+
+Advances catalog WAL persistence to `CATALOG_KIND_VERSION_15` for `ForeignKeyAction::SetDefault` and persisted `COMMENT ON` metadata.

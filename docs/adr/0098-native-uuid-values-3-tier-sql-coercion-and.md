@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-22
+- **Amends:** [ADR-0010](0010-p0-data-types.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
+- **Amended by:** [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+- **Related:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
 
 ## Context
 
@@ -25,3 +28,9 @@
 - Existing databases with pre-`ADR-0098` text-encoded UUID rows require format migration (not a concern pre-v1; WAL codec tag `17` is backward-compatible for tables without UUIDs).
 - Prepared queries with explicit casts or cross-width integer parameters (`int2`/`int4`/`int8`) consistently hit primary-key, secondary-index, zone-map, and `LookupJoin` paths across LSM and Column engines.
 - Revisit UTC-only `TimeZone` rejection when IANA timezone support is implemented ([ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)).
+
+## Amendments
+
+### 2026-12-30 — [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+
+Replaces UTC-only `SET TIME ZONE` (`0A000` rejection) with full embedded IANA TZif and POSIX TZ support.

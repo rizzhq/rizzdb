@@ -2,8 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-09
-- **Related:** [ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md) (persistent full-text indexes), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md) (JSON path pushdown), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)
-  (zero-dependency SQL frontend)
+- **Amended by:** [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+- **Related:** [ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)
 
 ## Context
 
@@ -48,3 +48,17 @@ sessions and the embedded SQL playground — could not filter or rank rows by BM
   full table scans.
 - Multi-table `JOIN`s combining `fts_match` / `bm25` currently return an explicit `InvalidQuery`
   error; extend `fts_pushdown` into the logical planner if joined FTS queries are needed later.
+
+## Amendments
+
+### 2026-12-14 — [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md)
+
+Replaces standalone `describe.rs` FTS type walking with single-pass `SqlBinder` + `TypeCoercer` resolution.
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Moves SQL `FtsIndexScan` Block-Max WAND pushdown and `fts_match`/`bm25` execution into `rizzdb-exec`.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Evaluates SQL FTS pushdown over 64-bit multi-segment `.seg` `FtsSnapshot`s and returns `Error::NotCovered` when no live FTS index exists.

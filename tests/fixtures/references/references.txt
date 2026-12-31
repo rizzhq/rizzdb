@@ -1,11 +1,12 @@
-Fixture of `cargo xtask check-disallowed` (the reference rule): only existing `ADR-NNNN`
-references are accepted; missing ADRs, old forms, and internal planning IDs (`MS-NNNN`,
-`IS-XXXX`, `ISS-XXXX`, `Phase N`, `` `#N` ``) are refused. The rule must report exactly
-the lines that end with a VIOLATION comment.
+Fixture of `cargo xtask check-disallowed` (the reference rule): only existing non-superseded
+`ADR-NNNN` references are accepted outside `docs/adr/`; missing ADRs, superseded ADRs, old forms,
+and internal planning IDs (`MS-NNNN`, `IS-XXXX`, `ISS-XXXX`, `Phase N`, `` `#N` ``) are refused.
+The rule must report exactly the lines that end with a VIOLATION comment.
 
-See ADR-0034 decision 5 and ADR-0001.
+See ADR-0034 decision 5 and ADR-0002.
 Not references: ADR-12, IS-00451, IS-4k9m1, IS-ilou, IS-XXXX, ISS-XXXX, XPhase 999, "#9999", {closure#0}, Phase N, ADR-NNNN.
 See ADR-0999. // VIOLATION: no such ADR
+See ADR-0001. // VIOLATION: superseded ADR
 Delivered by IS-0044 after IS-0001, toward MS-0006. // VIOLATION: internal issue and milestone IDs
 Phase 25b, Phase 13, Phases 67–69 and Phase 0. // VIOLATION: internal phase refs
 Filed as IS-9999. // VIOLATION: internal issue ID

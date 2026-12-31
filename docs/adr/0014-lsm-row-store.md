@@ -2,10 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-02
-- **Amended by:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0037](0037-change-driven-storage-policy.md)
-- **Audit (2026-11-26):** Amended by [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0037](0037-change-driven-storage-policy.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md); README open question 1
+- **Amended by:** [ADR-0015](0015-column-primary-tables.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0037](0037-change-driven-storage-policy.md), [ADR-0043](0043-bounded-open-run-files.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md), [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md), [ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md)
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)
 
 ## Context
 
@@ -56,7 +54,9 @@ B+tree, writes as fast or faster).
   P0 store; an earlier revision against a B+tree library baseline.
 - Compaction must respect the lock-hold invariant to avoid latency spikes.
 
-## Amendments (2026-11-03)
+## Amendments
+
+### 2026-11-03
 
 Accepted with these clarifications:
 
@@ -78,13 +78,13 @@ Accepted with these clarifications:
 7. **Authority reads are fallible** (`StorageCorrupted`, `Io`); writes stall before the commit
    section (`WriteStalled` after `stall_timeout`).
 8. **Retained bytes** from the superseded lengths the transaction knows, in a bucketed prefix log.
-9. **The flushing rule** of [ADR-0017](0017-conflict-table-and-two-horizons.md) is met by size- and age-based flushes (60 s).
+9. **The flushing rule** for bounded WAL retention is met by size- and age-based flushes (60 s).
 10. **The reference authority** stays an engine configuration and the oracle; new tables are LSM
     tables; existing full-state tables stay on the reference authority (mixed databases).
     **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
 11. **No I/O but the WAL in the commit section**, asserted by a checking `Vfs` in debug test builds.
 
-### Amendment note (code review, 2026-11-03)
+### 2026-11-03
 
 12. **A stalled helper may checkpoint.** Without an executor, a table without a manifest entry
     accumulates uninstalled level-0 runs (and keeps its WAL) until a checkpoint names them. When a
@@ -115,7 +115,7 @@ tree after small flushes. Write-amplification policy with checkpoints:
     `Engine::checkpoint_flushing()` flushes every memtable. This narrows the Decision's "a
     memtable flush is a checkpoint of this component" ("Runs"): a flush is still the only thing
     that raises an LSM table's `replay_from` past data, but an engine checkpoint is no longer
-    always a flush ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md) amendment note). Known limitation: at low write rates the 60-s
+    always a flush (matching the `ManifestV2` `replay_from` rule). Known limitation: at low write rates the 60-s
     flushes stay small, so write amplification still follows the L1 size there.
 14. **No level-0 tombstone push-down under write traffic.** GC picking pushes level 0 down only
     while the table's memtables are empty or when the push-down is a trivial move (amendment 4's
@@ -164,10 +164,9 @@ insert; its charge is fixed at insert as an upper bound.
   budget rule, or once `checkpoint_wal_bytes` of WAL was appended since their first entry (the
   WAL-retention rule). No storage decision reads the clock.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - A table has one more tree per ordered index, besides the row and key trees ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decisions 1–2).
 - Keys are memcomparable `Key`s with an 8-byte `RowId` ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)).
@@ -234,3 +233,35 @@ Amends the pinned run-metadata design ("the index, filter and properties stay in
 ### 2026-12-18
 
 Per [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), `Tree::Keys` is retired: keyed tables store their primary key in a catalog-owned ordered unique index tree (`Tree::Index(primary_key_index)`) using the same format-3/4 index run layout, prefix Bloom filters, and `prefix_probe` / `multi_prefix_probe` lookup path as secondary ordered unique indexes, while preserving the shared `RowCache` for primary-key lookups.
+
+### 2026-12-02 — [ADR-0043](0043-bounded-open-run-files.md)
+
+Bounds open `.run` file descriptors per engine via `RunFiles` (`max_open_runs`) with length-checked reopen outside locks.
+
+### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+
+Unifies `.run` headers/footers under `RZRUN  ` / `RZRF` with mandatory header CRC-32C verification.
+
+### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+
+Installs pre-built L0 `.run` files directly via `AddL0Runs` on chunked commit publish instead of buffering large transactions in memtables.
+
+### 2026-12-17 — [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)
+
+Replaces standalone `LsmConfig::memory_budget` cache reconciliation with engine-wide `MemoryManager` class budgets.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Stores 24-byte `BlobRef` descriptors in memtables and row runs (`RunProps::blob_ids`) to avoid wide-value compaction amplification.
+
+### 2026-12-18 — [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
+
+Moves `LsmAuthority`, `LsmEnv`, `LsmConfig`, and `RowCache` out of `rizzdb-txn` into `crates/rizzdb-store`.
+
+### 2026-12-27 — [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md)
+
+Decodes `.run` headers/footers (`RunHeaderWire`, `RunFooterWire`) and `BloomView` blocks via panic-free `zerocopy` wire layouts.
+
+### 2026-12-28 — [ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md)
+
+Backs `BlockCache` raw bytes with a 5-class 128 KiB physical-slab `SizeClassSlabCache` and unifies `BlockCache` and `RowCache` onto `LruIndex`.

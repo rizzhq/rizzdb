@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-30
+- **Amends:** [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md), [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md), [ADR-0127](0127-native-interval-and-time-types.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
 
 ## Context
 

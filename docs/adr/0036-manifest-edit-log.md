@@ -2,14 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-22
-- **Note:** amended
-- **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code (decisions 4–6 were not traced line by line).
-- **Amended:** 2026-11-26: a manifest of format 1–7 or above 8 is
-  `UnsupportedFormat` on its magic alone, never a fallback or a leftover; format byte 0 keeps
-  the CRC-first rule (decisions 4 and 7; [Amendments](#amendments)).
-- **Related:** amends [ADR-0012](0012-catalog-ddl-and-manifest.md) ("Manifest") and [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) ("Manifest v2 and components", the
-  install order) on acceptance; [ADR-0019](0019-lock-hold-invariant.md) (the manifest mutex, rank 6); [ADR-0040](0040-online-backup.md) (backups write a
-  snapshot); README invariants 3 and 6; architecture review P9
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md)
+- **Amended by:** [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
+- **Related:** [ADR-0019](0019-lock-hold-invariant.md), [ADR-0040](0040-online-backup.md)
 
 ## Context
 
@@ -176,3 +171,24 @@ What no longer holds:
 - **Changed (decisions 2, 3, and 5 — hard 64 MiB snapshot cap enforced before disk writes):**
   - `ManifestV2::encoded_len(&self) -> usize` computes the exact v8 snapshot frame byte length in `O(entries + runs)` without allocating a snapshot buffer (`debug_assert_eq!` against `serialize` in `ManifestV2::encode`, which also rejects `> MAX_MANIFEST_LEN` before allocating).
   - `Checkpointer::install_edit` and `Checkpointer::install` check `next.encoded_len() <= max_manifest_len` (default `MAX_MANIFEST_LEN = 64 MiB`) **before** appending any edit frame or rolling to a new manifest file. If an edit would push the resulting snapshot past `64 MiB`, `current` is restored in memory, nothing is written to disk, the open manifest edit log stays healthy and rollable, and `Error::Unsupported` is returned (preventing an appended edit from creating an unrollable durable state or misreporting size overflow as `CheckpointCorrupted`). Shrinking edits (such as compactions merging runs or `RemoveTable`) continue to succeed and roll cleanly.
+
+### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+
+Advances the edit-log manifest header to `RZMAN  	` and classifies formats `1..=8` as `UnsupportedFormat`.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Adds `KIND_INDEX_SEGMENTS = 6` and `OP_INDEX_SEGMENTS = 6` (`Set`, `Flush`, `Merge`, `RaiseReplayFrom`, `Remove`) to `ManifestEdit`.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Adds `KIND_BLOBS = 7` and `EditOp::{AddBlobs, RemoveBlobs}` to `ManifestEdit`.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Advances `MANIFEST` snapshot/edit magic to `MANIFEST_V10_MAGIC` (`RZMAN  
+`) without `LsmEntry::keys`.
+
+### 2026-12-29 — [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
+
+Replaces `Result<_, String>` manifest snapshot and edit-frame decode errors with `Copy` zero-allocation `ManifestError` and `EditDecodeError` enums.

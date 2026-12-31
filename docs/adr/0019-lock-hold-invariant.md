@@ -2,10 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-02
-- **Amended by:** [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Audit (2026-11-26):** Amended by [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md); P0 finding F3
+- **Amended by:** [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)
 
 ## Context
 
@@ -38,7 +36,9 @@ flaky (several P0 stress tests flaked on fixed time thresholds).
 - Every maintenance operation needs a batch boundary and per-hold counters.
 - The invariant gates synchronous maintenance ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
 
-## Amendments (2026-11-02)
+## Amendments
+
+### 2026-11-02
 
 Accepted with these clarifications:
 
@@ -58,7 +58,7 @@ Accepted with these clarifications:
    test and bench harness; recovery fails hard on a violating record; a skip option is a
    the earlier amendment.
 
-## Amendments (2026-11-03)
+### 2026-11-03
 
 Recorded at the close of the measurement item of the
 the design spec:
@@ -86,7 +86,7 @@ the design spec:
      100-row commits (debug build), which asserts at most 20 400 (`max_forced_tail`); no
      forced registration in the latency runs.
 
-## Amendments (2026-11-15)
+### 2026-11-15
 
 Recorded with the the design spec ([ADR-0023](0023-group-commit-and-watermarks.md) decision 8):
 
@@ -117,17 +117,16 @@ Recorded with the the design spec ([ADR-0023](0023-group-commit-and-watermarks.m
   most `work_batch` units. A unit is one row chain, or one group skipped whole by its zone. A
   skip reads no chunk, so its cost per unit is constant.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - The `Projection` hold class and the commit-section installs for the follower tail, tail seal and run merge are deleted with projections; the handover tail and the prune install remain ([ADR-0035](0035-resident-projections-retired.md) decision 4).
 - Compaction steps are group steps for format-2 runs; segment builds are gone.
 
-## Amendments (2026-11-28)
+### 2026-11-28
 
-### 2026-11-28 — the commit-section flag and the lock classes live in the foundation
+**The commit-section flag and the lock classes live in the foundation.**
 
 The items this ADR's checks rest on left `rizzdb-txn` for the
 foundation crate `rizzdb-base` ([ADR-0041](0041-foundation-crate-and-index-crate.md)), unchanged: the commit-section flag
@@ -210,3 +209,15 @@ Eliminated all remaining unranked `rizzdb_sync::sync` production locks across `r
    forbidding direct production calls to `rizzdb_sync::sync::{lock, engine_lock, read, write}`
    and raw `EngineMutex` declarations outside `rizzdb-sync` (except the `LockStats`-managed
    `CommitPipeline::section` field in `rizzdb-txn/src/{lib,open}.rs`).
+
+### 2026-12-15 — [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md)
+
+Adds sharded leaf `TABLE_LOCK_SHARD`, `ROW_LOCK_SHARD`, and `WAIT_GRAPH` lock ranks, parking row-lock waiters outside all engine locks.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Replaces `SyncReps` commit-section handover locks with per-index `SEG_IO` and leaf `SEG_REGISTRY`/`SEG_STATE`/`SEG_PUBLISHED` ranks.
+
+### 2026-12-28 — [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+
+Expands `xtask` `std_locks` enforcement across all 14 engine/server production crates.

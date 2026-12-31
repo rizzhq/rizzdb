@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0043](0043-bounded-open-run-files.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+- **Amended by:** [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+- **Related:** [ADR-0036](0036-manifest-edit-log.md)
 
 ## Context
 
@@ -67,3 +70,7 @@ Extended `FilePool` to cover `.blb` out-of-row blob files and transaction/query 
   `MergedWriteIter`, `IdSpillBuffer`, `RowSpillBuffer`, `SpillFile`, `SpillReader`) acquire short-
   lived `Arc<dyn VfsReadFile>` handles via `pool.get_named` per block/frame instead of holding raw
   owned `Box<dyn VfsReadFile>` handles open, and call `pool.forget_named` before every `vfs.remove`.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Ratchets `direct_vfs_handles` per subsystem in `cargo xtask health --check` to prevent raw `vfs.open_read()` bypasses outside `FilePool`.

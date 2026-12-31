@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-12
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md)
+- **Amended by:** [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
 
 ## Context
 
@@ -61,3 +63,13 @@ DDL atomically just like DML.
   histories; future work could relax non-conflicting concurrent `CREATE TABLE` if needed.
 - WAL readers recognize `KIND_CATALOG_AND_COMMIT = 3` (`MIXED_KIND_VERSION_1 = 1`); single-record
   `KIND_COMMIT` and `KIND_CATALOG` frames remain byte-identical.
+
+## Amendments
+
+### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
+
+Eliminates parallel autocommit DDL execution paths by routing autocommit DDL and transactional `TRUNCATE` through `StagedCatalog` and `CommitFence`.
+
+### 2026-12-18 — [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
+
+Replaces `RefAuthority` with `EphemeralTable` for uncommitted tables in `StagedCatalog` overlays.

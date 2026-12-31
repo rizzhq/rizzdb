@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0054](0054-sql-checkpoint-and-compact-maintenance.md), [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md), [ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md), [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md), [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+- **Amended by:** [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+- **Related:** [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md), [ADR-0112](0112-pull-based-resumable-portals-and-embedded-facade.md)
 
 ## Context
 
@@ -70,3 +73,7 @@ RAII unwind guard.
   tagged OIDs and wired `check_cancel()` into catalog view materialization and `SqlBinder`
   (alongside `MAX_VIEW_EXPANSIONS = 64` and `MAX_BOUND_NODES = 32_768` caps against exponential
   view-DAG expansion).
+
+### 2026-12-30 — [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+
+Integrates parsed `TimeZone` (`GucKey::TimeZone`) into `SessionGucs`'s 4-state transactional `GucStack`.

@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-28
+- **Amends:** [ADR-0042](0042-maintenance-driver.md), [ADR-0055](0055-server-scram-sha-256-auth-and-safe-default.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+- **Amended by:** [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0110](0110-event-driven-server-runtime-pre-auth.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
 
 ## Context
 
@@ -97,3 +100,7 @@ working-set measurement (`crates/rizzdb-server/src/system.rs`):
    `rizzdb_memory_pressure_level` (`0=normal..3=critical`),
    `rizzdb_memory_pressure_evictions_total`, `rizzdb_memory_pressure_rejections_total`, and
    `rizzdb_memory_pressure_cancellations_total`.
+
+### 2026-12-29 — [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
+
+Replaces `CancelReason::MemoryPressure` with `rizzdb_core::CancelKind::MemoryPressure` (`53200`) on `Error::QueryCancelled`.

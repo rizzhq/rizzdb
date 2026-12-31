@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-07
+- **Amends:** [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0010](0010-p0-data-types.md), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md)
+- **Amended by:** [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0074](0074-correlated-subqueries-run-from-their-one-bound.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0129](0129-native-jsonb-path-level-planner-statistics-and.md)
 
 ## Context
 
@@ -54,3 +56,37 @@ RizzDB adds end-to-end semi-structured JSON support across four cooperating laye
 - **Easier:** Semi-structured workloads (e-commerce catalogs, OTel spans/logs, event payloads, multi-tenant custom fields) store clean `JSON` documents with real semantic keys while retaining native columnar compression, zone-map pruning, roaring-bitmap disjunctive facets, and full-text search.
 - **Harder:** `Encoding::JsonShredded` adds a nested chunk decoder and lossless canonical reconstruction path that must be tested across compaction, crash recovery, and corruption injection; JSON bitmap indexes require bounded cardinality guards and MVCC dirty-set rechecks.
 - **Follow-up / revisit:** Array element indexing (`col @> ...` / GIN-style array containment) and explicit `ORDERED` expression indexes over high-cardinality JSON paths remain future extensions if needed.
+
+## Amendments
+
+### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+
+Assigns `RZJBM  ` magic headers to JSON path bitmap index files.
+
+### 2026-12-14 — [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md)
+
+Enforces `MAX_DECOMPRESSED_BYTES` via `BoundedDecodeSink` during `JsonShredded` subcolumn decoding and JSON reconstruction.
+
+### 2026-12-14 — [ADR-0074](0074-correlated-subqueries-run-from-their-one-bound.md)
+
+Resolves `col.key` JSON dot-path sugar directly inside `SqlBinder` at every query and subquery nesting depth.
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Integrates `JsonBitmapScan` and `JsonShredded` column-scan pushdowns into `rizzdb-exec`'s unified optimizer.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Replaces `.jbm` sidecar files with manifest-registered `JsonBitmap` `.seg` base and signed-delta segments.
+
+### 2026-12-23 — [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+
+Consolidates `JsonBitmap` `.seg` store orchestration, retryable online builds, and `ENOSPC` recovery fallback into `SegmentedIndexStore`.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Replaces `serde_json` DOM parsing across JSON path extraction and `JsonShredded` with streaming extractors and `TrackedVec`-backed `JsonTape`.
+
+### 2026-12-30 — [ADR-0129](0129-native-jsonb-path-level-planner-statistics-and.md)
+
+Adds `ANALYZE`-collected `JsonbPathStats` (selectivity, MCV, `ndistinct`, histograms, `untracked_frac`) for JSONB predicates.

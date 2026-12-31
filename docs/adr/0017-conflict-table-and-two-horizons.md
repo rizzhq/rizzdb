@@ -2,11 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-02
-- **Amended by:** [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0037](0037-change-driven-storage-policy.md)
-- **Note:** (table part,; horizons and pin policy, )
-- **Audit (2026-11-26):** Amended by [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0037](0037-change-driven-storage-policy.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** amends [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0011](0011-deterministic-io-and-simulation.md)
+- **Amends:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0011](0011-deterministic-io-and-simulation.md)
+- **Amended by:** [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0037](0037-change-driven-storage-policy.md), [ADR-0042](0042-maintenance-driver.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
 
 ## Context
 
@@ -68,7 +65,9 @@ lets one long-lived snapshot hold every resource, memory included.
 - Disks must hold up to a day of version churn in the worst case; metrics show the oldest
   snapshot's age and the retained bytes.
 
-## Amendments (2026-11-02)
+## Amendments
+
+### 2026-11-02
 
 Accepted in full with these clarifications:
 
@@ -94,7 +93,7 @@ Accepted in full with these clarifications:
    record violates them. An operator option to stop replay before such a record and report the
    lost suffix is a follow-up for later work (recovery v2).
 
-## Amendment note (2026-11-23)
+### 2026-11-23
 
 The **flushing** bullet ("in-memory parts retained only by read-only snapshots or maintenance
 pins older than 60 seconds are flushed") is replaced by [ADR
@@ -104,10 +103,9 @@ is frozen by the WAL-retention rule (`checkpoint_wal_bytes` of WAL since its fir
 budget rule. Pin ages still read the clock for the horizons and revocation, which this note does
 not change.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - The table's keys are encoded `Key`s, plus the tuples of unique ordered indexes (`KeySpace::{Primary, Index}`) ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 4).
 - With three watermarks the table is written in the sequence step ([ADR-0023](0023-group-commit-and-watermarks.md) decisions 1–2).
@@ -138,3 +136,27 @@ check runs in the commit section next to the `CREATE UNIQUE INDEX` rule and uses
 per-table `last_mutation`. Before it, the drop discarded rows another session had committed (and
 been acknowledged for) after the snapshot; PostgreSQL blocks such a writer on the table lock, and
 first-committer-wins aborts the later committer instead.
+
+### 2026-11-28 — [ADR-0042](0042-maintenance-driver.md)
+
+Schedules periodic background `Engine::gc` ticks automatically on `WorkerPool` whenever commits or pin releases occur.
+
+### 2026-12-09 — [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)
+
+Records `(table, load_ts)` in `ConflictTable::record_bulk_load` so concurrent writers predating a direct-run bulk load abort under FCW.
+
+### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+
+Tracks chunked transactions in `ConflictTable` via compact per-table `RowId` bitmaps and key filters.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Replaces resident `max_index_dirty_bytes` shedding with `.seg` `min_replay_from` GC capping and merge-time dirty-bit settlement.
+
+### 2026-12-17 — [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)
+
+Accounts `ConflictTable` under `MemoryClass::ResidentMeta` in `MemoryManager` with pressure-scaled pruning.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Unifies `ConflictTable` onto `KeySpace::Index*`, mapping primary-key index conflicts back to `ConflictTarget::Key`.

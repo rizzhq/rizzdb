@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Amends:** [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md)
+- **Amended by:** [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md)
+- **Related:** [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
 
 ## Context
 
@@ -120,3 +123,7 @@ isolation.
 - **`Txn::lock_row` post-acquire check:** Checks `assigned_ts` (not just `visible_ts`) and
   acquires the commit section through `EngineInner::sequence_section()` so already-sequenced
   un-published commits are observed and lock statistics / rank tracking are preserved.
+
+### 2026-12-22 — [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md)
+
+Centralizes lock-wait fresh-snapshot retry in `SqlSession` via `Txn::can_retry_fresh_snapshot()`.

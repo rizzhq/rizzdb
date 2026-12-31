@@ -3,11 +3,8 @@
 - **Status:** superseded
 - **Created:** 2026-11-02
 - **Superseded by:** [ADR-0035](0035-resident-projections-retired.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
-- **Superseded in part by:** [ADR-0035](0035-resident-projections-retired.md)
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)
 - **Amended by:** [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Audit (2026-11-26):** Superseded in part by [ADR-0035](0035-resident-projections-retired.md); amended by [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** amends [ADR-0002](0002-logical-only-wal.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0012](0012-catalog-ddl-and-manifest.md); [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)
 
 ## Context
 
@@ -32,7 +29,7 @@ representations with recovery reconciliation the first P1 item.
 - A derived component that holds back WAL retention too long is marked `rebuild-required`
   ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) and rebuilt after recovery, as in P0.
 
-## What no longer holds
+### Prior rules replaced
 
 - [ADR-0007](0007-column-segments-with-delta-merge.md), "Durability": projections are no longer rebuilt after every recovery.
 - [ADR-0008](0008-bitmap-index-candidate-superset.md): the lifecycle rule that an index starts `REGISTERED` and is rebuilt after recovery.
@@ -51,7 +48,9 @@ representations with recovery reconciliation the first P1 item.
 - Recovery time follows the WAL since the last representation checkpoint, not the data size.
 - Every representation needs a stable on-disk format with a version byte.
 
-## Amendments (2026-11-03)
+## Amendments
+
+### 2026-11-03
 
 Accepted with these clarifications:
 
@@ -75,18 +74,17 @@ Accepted with these clarifications:
 8. Formats: `<id>.seg` (blocks with CRCs, meta region, footer), `<id>.idx` (small-file envelope,
    portable Roaring), manifest kind 5; `ColumnId`s and `schema_columns` recorded ([ADR-0020](0020-stable-column-ids-and-schema-evolution.md)).
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - Column projections as manifest components with `<id>.seg` files are deleted; the manifest refuses the retired representation kind ([ADR-0035](0035-resident-projections-retired.md) decisions 1 and 5).
 - The index file is body version 2 with one section per position ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)).
 - Still holds for bitmap indexes: a manifest component with its own `replay_from`, `rebuild-required`, the rewrite rule, and load, exact replay and settle at open.
 
-## Amendments (2026-11-29)
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
 
-### 2026-11-29 — I2: the index file and the checkpoint decisions are in `rizzdb-index`
+**The index file and the checkpoint decisions are in `rizzdb-index`.**
 
 The index component's file format, its reader with the decode rules X1–X11 and its
 writers (`read_index_file`, `write_index_file_buffered`; formerly
@@ -96,13 +94,14 @@ with the checkpoint's decisions (`decide`, `decide_capture`, `write_rep_file`; f
 engine's checkpoint capture (which pins the snapshot and takes the commit section) calls
 them. The load, the exact replay and the settle at open move with the index writer (I3).
 
-### 2026-11-29 — I3: load, exact replay and settle are in `rizzdb-index`
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
+
+**Load, exact replay and settle are in `rizzdb-index`.**
 
 The loading of persisted
 representations at recovery (`load`, `apply`, `end_replay`, `finish_report`; formerly
 `crates/rizzdb-txn/src/loaded.rs`) is the module `rizzdb_index::recovery`, and the loaded
 writer's inversion, exact replay and end-of-replay settle (`LoadedIndexWriter`) are in
-`rizzdb_index::writer`, unchanged; they read the recovered tables through `RowSource` (ADR
-0024's amendment of 2026-11-28). The engine's recovery builds their options from its
+`rizzdb_index::writer`, unchanged; they read the recovered tables through `RowSource` ([ADR-0041](0041-foundation-crate-and-index-crate.md) decision 5). The engine's recovery builds their options from its
 configuration (`LoadOptions`), calls them at the same points of replay and attaches the
 survivors. The decode tests of the index file run in `rizzdb-index` (`file_tests`).

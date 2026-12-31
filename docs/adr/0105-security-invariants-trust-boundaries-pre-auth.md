@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0038](0038-vfs-directory-lock-and-export.md), [ADR-0040](0040-online-backup.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0054](0054-sql-checkpoint-and-compact-maintenance.md), [ADR-0055](0055-server-scram-sha-256-auth-and-safe-default.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0092](0092-online-consistency-checker-and-background.md), [ADR-0103](0103-engine-scoped-sql-plan-and-write-template-caches.md)
+- **Amended by:** [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+- **Related:** [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md), [ADR-0100](0100-atomic-pgwire-framing-poison-on-partial-write.md), [ADR-0110](0110-event-driven-server-runtime-pre-auth.md), [ADR-0111](0111-pre-derived-scram-sha-256-plus-verifiers-anti.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md)
 
 ## Context
 
@@ -177,6 +180,10 @@ Unified maintenance control-command tracking and cooperative cancellation across
    `VerifyResources::try_claim_lock_free` strictly atomic (never invoking `check_cancel`, which may
    read the mutex-guarded cancellation reason) and avoiding mutation of caller-owned
    `cancel_flag` via `cancel_mirror` when `check_cancel` fails.
+
+### 2026-12-23 — [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+
+Establishes the single canonical SQL identifier quoting authority (`quote_sql_ident*`) across view deparsing, `pg_catalog`, and `COPY`.
 
 ### 2026-12-31
 

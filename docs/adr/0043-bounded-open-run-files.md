@@ -2,8 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-02
-- **Related:** [ADR-0014](0014-lsm-row-store.md) (LSM row store), [ADR-0011](0011-deterministic-io-and-simulation.md) (I/O only through `Vfs`), decision log row
-  33(d), roadmap earlier work
+- **Amends:** [ADR-0014](0014-lsm-row-store.md)
+- **Amended by:** [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md)
 
 ## Context
 
@@ -48,3 +49,9 @@ with two candidate fixes: an fd cache or coalescing small runs.
   file descriptor is bounded.
 - A reopen that fails (`EMFILE` from other files, a removed file) fails the read with its
   `Io` error, as a failed read did before.
+
+## Amendments
+
+### 2026-12-23 — [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md)
+
+Backs `RunFiles` with the sharded engine-wide `rizzdb_log::FilePool` (`O(1)` intrusive LRU + singleflight reopen) shared across `.run`, `.seg`, `.blb`, and spill files.

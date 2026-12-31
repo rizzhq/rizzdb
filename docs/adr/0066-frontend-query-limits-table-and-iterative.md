@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-14
+- **Amended by:** [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+- **Related:** [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md)
 
 ## Context
 
@@ -70,3 +72,11 @@ evaluation, and storage state-machine boundaries:
   fixture-verified `cargo xtask check-disallowed` rule scanning AST/JSON/SQL/eval modules so every
   direct or intra-file mutually recursive function must either pass through a `DepthBudget` guard
   on every cycle or carry an auditable `// recursion-bounded: <reason>` marker.
+
+### 2026-12-15 — [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
+
+Enforces `Limit::TreeDepth` and iterative `Drop` across post-frontend plan and expression rewrites.
+
+### 2026-12-28 — [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+
+Adds `MAX_WINDOWS` to `xtask` `query_limits` (`LIMIT_CONSTS`) enforcement.

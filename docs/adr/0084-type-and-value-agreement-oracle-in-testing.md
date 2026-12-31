@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Amends:** [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md)
+- **Amended by:** [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
+- **Related:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0085](0085-resource-oracle-generated-statements-under-a.md)
 
 ## Context
 
@@ -51,3 +54,7 @@ parameters kept as `Param` nodes typed by its values (text and `NULL` untyped). 
 must succeed, pass `check_final_types` and give exactly the described columns. A
 difference is reported like any other disagreement: as a failed describe of a statement that
 ran, with its SQL.
+
+### 2026-12-29 — [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
+
+Replaces `Result<(), String>` in `check_type_agreement` with typed `TypeAgreementError` / `AgreementError` enums.

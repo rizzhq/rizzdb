@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-20
+- **Amends:** [ADR-0069](0069-one-bound-aggregate-plan-for-grouped-selects.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+- **Amended by:** [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md), [ADR-0127](0127-native-interval-and-time-types.md)
+- **Related:** [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
 
 ## Context
 
@@ -56,3 +59,13 @@ window buffering through `MemoryManager` with cooperative cancellation ([ADR-008
   operations, `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`, and `EXPLAIN`.
 - Future work (frame `EXCLUDE` clauses, `RESPECT`/`IGNORE NULLS`, or disk-spilling partition
   buffers) extends `BoundWindowSpec` and `window.rs` without changing the IR boundary.
+
+## Amendments
+
+### 2026-12-23 — [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md)
+
+Upgrades `Source::Window` from full-input RAM buffering and `O(m^2)` frames to streaming/spilling `WindowSpecStream` with `O(m)` sliding frames.
+
+### 2026-12-30 — [ADR-0127](0127-native-interval-and-time-types.md)
+
+Replaces ad-hoc interval string parsing in window `RANGE` frame offsets with native `DataType::Interval` and `DataType::Time` values.

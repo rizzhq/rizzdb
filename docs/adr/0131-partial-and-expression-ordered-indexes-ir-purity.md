@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-30
+- **Amends:** [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md), [ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
+- **Related:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md), [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
 
 ## Context
 

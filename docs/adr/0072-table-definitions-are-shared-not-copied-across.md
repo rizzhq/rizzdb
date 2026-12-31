@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-14
+- **Amends:** [ADR-0012](0012-catalog-ddl-and-manifest.md)
+- **Amended by:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+- **Related:** [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md)
 
 ## Context
 
@@ -41,3 +44,9 @@ of the catalog adds one.
   a pointer comparison when the catalog has not changed.
 - `Reader` and `CatalogLookup` implementations return `Arc<TableDef>`; one that holds a plain
   definition wraps it.
+
+## Amendments
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Propagates shared `Arc<TableDef>` through `rizzdb-exec::storage::Storage::table_def` and `TableSource::def`.

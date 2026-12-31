@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-27
+- **Amended by:** [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md), [ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md), [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
+- **Related:** [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md)
 
 ## Context
 
@@ -88,3 +90,15 @@ into `scripts/check-kani.py` (enforced by `.github/workflows/nightly.yml` and `k
   `read_i32_opt`), constant-time SCRAM proof comparison (`constant_time_eq`), strict Base64
   decoding (`base64_decode_bytes`), and X.509 DER `signatureAlgorithm` OID parsing
   (`x509_signature_algorithm_oid`).
+
+### 2026-12-28 — [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
+
+Adds an unbounded `cargo kani` induction harness over the production `no_std` `ArbitratorAccounting` slab-conservation kernel.
+
+### 2026-12-28 — [ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md)
+
+Adds an unbounded `cargo kani` induction harness (`kani_slab_slot_bitmap_and_pin_invariants`) over `SlabSlotBitmap`.
+
+### 2026-12-29 — [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
+
+Eliminates `Result<_, String>` across low-level storage and wire decoders so Kani verifies production decoders directly without formatting blowups.

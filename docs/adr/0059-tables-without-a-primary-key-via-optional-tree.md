@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-11
+- **Amends:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md)
+- **Amended by:** [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
 
 ## Context
 

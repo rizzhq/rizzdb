@@ -2,8 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-10
-- **Related:** [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) (column row groups and deep compaction), [ADR-0037](0037-change-driven-storage-policy.md) (flushing checkpoint and
-  idle push-down), [ADR-0041](0041-foundation-crate-and-index-crate.md) (zero-dependency `rizzdb-sql`), [ADR-0042](0042-maintenance-driver.md) (background maintenance)
+- **Amended by:** [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md), [ADR-0092](0092-online-consistency-checker-and-background.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md), [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md), [ADR-0129](0129-native-jsonb-path-level-planner-statistics-and.md)
+- **Related:** [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0037](0037-change-driven-storage-policy.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0042](0042-maintenance-driver.md)
 
 ## Context
 
@@ -55,3 +55,29 @@ compaction to unprivileged `pgwire` clients would allow trivial write-amplificat
   memtable->L0 flush and L0->deep-run compaction transitions directly in SQL.
 - Default `rizzdb-server` deployments reject wire-triggered flush/compaction amplification with
   standard SQLSTATE `42501`.
+
+## Amendments
+
+### 2026-12-18 — [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
+
+Gates `RowStorage::Reference` behind `#[cfg(feature = "testing")]` so production builds compile only LSM/column tables.
+
+### 2026-12-19 — [ADR-0092](0092-online-consistency-checker-and-background.md)
+
+Adds `VERIFY [DATABASE]` as an `allow_maintenance`-gated non-transactional SQL maintenance statement.
+
+### 2026-12-23 — [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+
+Extends maintenance authorization, memory-pressure tracking, and cooperative cancellation across `pgwire` `BACKUP TO` and `VERIFY DATABASE`.
+
+### 2026-12-23 — [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+
+Centralizes `check_maintenance_allowed` (`42501`) across `CHECKPOINT`, `COMPACT`, and `VERIFY` in `rizzdb_query::guc_sql`.
+
+### 2026-12-29 — [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
+
+Replaces `COMPACT`'s `Error::Unsupported` suffix string matching with a dedicated `Error::NotAnLsmTable { table }` variant.
+
+### 2026-12-30 — [ADR-0129](0129-native-jsonb-path-level-planner-statistics-and.md)
+
+Adds `ANALYZE [VERBOSE] [table [(col, ...)]]` SQL maintenance execution populating engine-owned `JsonbPathStats`.

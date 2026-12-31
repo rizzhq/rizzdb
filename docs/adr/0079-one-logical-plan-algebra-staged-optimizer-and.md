@@ -2,6 +2,10 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Supersedes:** [ADR-0065](0065-slotid-ir-subquery-decorrelation-physical-plan.md)
+- **Amends:** [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0052](0052-sql-full-text-search-predicates-and-bm25-ranking.md), [ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md), [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md), [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md), [ADR-0069](0069-one-bound-aggregate-plan-for-grouped-selects.md), [ADR-0072](0072-table-definitions-are-shared-not-copied-across.md), [ADR-0074](0074-correlated-subqueries-run-from-their-one-bound.md), [ADR-0076](0076-column-names-of-the-parsed-ast-are-resolved-only.md), [ADR-0078](0078-physical-execution-is-push-pipelines-of-sources.md)
+- **Amended by:** [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md), [ADR-0094](0094-sql-window-functions-and-aggregate-filter.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0103](0103-engine-scoped-sql-plan-and-write-template-caches.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md), [ADR-0129](0129-native-jsonb-path-level-planner-statistics-and.md), [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
+- **Related:** [ADR-0084](0084-type-and-value-agreement-oracle-in-testing.md), [ADR-0086](0086-explain-text-of-the-new-engine-s-plans.md)
 
 ## Context
 
@@ -233,3 +237,47 @@ What the execution layer needs comes out of `Parsed` without the tree:
 
 Functions of the binder that took syntax tree nodes are `pub(crate)`; those only the old engine
 called are deleted.
+
+### 2026-12-15 — [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
+
+Adds VFS-backed external disk spilling (`query-spill-*.tmp`) behind `Reservation::try_grow` across sort, hash aggregate, `DISTINCT`/`UNION`, and hash join.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Removes `Storage::pk_range`, `Storage::pk_extreme`, `Read::Pk`, and `Extreme::Pk` in favor of the unified ordered-index planner path.
+
+### 2026-12-20 — [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md)
+
+Adds `INTERSECT [ALL]`, `EXCEPT [ALL]`, `WITH RECURSIVE` fixpoint evaluation, and persisted view expansion to `rizzdb-sql` and `rizzdb-exec`.
+
+### 2026-12-20 — [ADR-0094](0094-sql-window-functions-and-aggregate-filter.md)
+
+Adds `Source::Window` (`OVER (...)`, `WINDOW`, `ROWS`/`RANGE`/`GROUPS`) and aggregate `FILTER` execution to `rizzdb-exec`.
+
+### 2026-12-20 — [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md)
+
+Adds streaming `Source::ProjectSet` for target-list set-returning functions (`UNNEST`, `GENERATE_SUBSCRIPTS`, `GENERATE_SERIES`).
+
+### 2026-12-23 — [ADR-0103](0103-engine-scoped-sql-plan-and-write-template-caches.md)
+
+Moves `PlanCache` and `WriteShapeCache` from process-global `OnceLock` statics into per-engine `EngineInner::sql_caches` scoped by `engine_id`.
+
+### 2026-12-23 — [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+
+Keys `rizzdb-exec` operator hash tables with per-statement `FoldHasher` (`FoldMap`/`FoldSet`) and seeds `PlanCache` with CSPRNG SipHash-1-3.
+
+### 2026-12-23 — [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md)
+
+Upgrades `rizzdb-exec` CTEs, `Window`, and `INTERSECT`/`EXCEPT` to bounded CTE DAGs, streaming/spilling `WindowSpecStream`, and external-sort `set_op.rs`.
+
+### 2026-12-23 — [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+
+Exports `rizzdb_exec::check_row_foreign_keys` as the single runtime foreign-key validator across `rizzdb-exec` and `rizzdb-query`.
+
+### 2026-12-30 — [ADR-0129](0129-native-jsonb-path-level-planner-statistics-and.md)
+
+Feeds `Storage::jsonb_path_stats` selectivity and `ndistinct` estimates into `Leaf::rows`, `JoinPlan::order`, and `access/choose.rs`.
+
+### 2026-12-30 — [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
+
+Adds 3VL predicate implication and expression-key matching across `rizzdb-exec` access-path selection, join lookups, and `ON CONFLICT` inference.

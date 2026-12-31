@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+- **Related:** [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md)
 
 ## Context
 

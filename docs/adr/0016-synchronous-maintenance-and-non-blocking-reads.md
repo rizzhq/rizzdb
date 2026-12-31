@@ -2,10 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-02
-- **Amended by:** [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Audit (2026-11-26):** Amended by [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** amends [ADR-0003](0003-single-commit-sequencer.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md); README invariants 2, 5, 7
+- **Amends:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md)
+- **Amended by:** [ADR-0022](0022-persisted-representations.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
 
 ## Context
 
@@ -66,7 +64,9 @@ locks would make commits wait for scans and whole-bitmap copies.
   without changing the others.
 - Loom models are required for the generation swap and the root publication.
 
-## Amendments (2026-11-03)
+## Amendments
+
+### 2026-11-03
 
 Accepted with these clarifications:
 
@@ -104,7 +104,7 @@ Accepted with these clarifications:
 11. **Empty root:** a disconnect stores `Disconnected`, then publishes `Root::Empty`, which is
     never covered, so the failed generation's memory is released.
 
-## Amendment (2026-11-03)
+### 2026-11-03
 
 - Amendments 3 and 10 are bounded further by the code review of items 6 and 7 (finding 2): a
   follower registration and a handover attach retry at most twice and then copy the whole
@@ -115,16 +115,15 @@ Accepted with these clarifications:
   0.5 ms with all maintenance at load; synchronous apply about 1.9 µs per mutation for a
   projection and 7–11 µs for an index.
 
-## Amendment (2026-11-03)
+### 2026-11-03
 
 A representation loaded from its persisted component at recovery is attached at open, before
 the first commit, without the handover (amendment 7's lifecycle gains `Attached` at open); the
 handover stays the path for new and rebuilt representations ([ADR-0022](0022-persisted-representations.md) amendment 6).
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - Projections are removed, so bitmap indexes are the only synchronous representation; generation swaps and followers are deleted ([ADR-0035](0035-resident-projections-retired.md) decisions 1 and 4).
 - Coverage's upper bound is `visible_ts` while attached, not the representation's own `applied_through`; only writers of touched tables apply ([ADR-0024](0024-narrow-table-storage-traits.md) decision 5).
@@ -132,9 +131,9 @@ The body above is unchanged. What it says that is no longer true:
 - Not every expensive index is an asynchronous representation: ordered indexes are authority trees with an online backfill ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 1, [ADR-0030](0030-online-index-build-and-representation-drops.md)).
 - Still holds: `catch_unwind` per apply, the lifecycle states, the handover, the work bound of 1 024.
 
-## Amendments (2026-11-28)
+### 2026-11-28
 
-### 2026-11-28 — the prune install step, and the framework names the index writer
+**The prune install step, and the framework names the index writer.**
 
 The prune install of amendment 1 ("background work installs through commit-section steps of at
 most N items") is one function, `install_step`, beside the index writer's prune code; it moves
@@ -155,7 +154,9 @@ concrete writer it serves through a provided, `#[doc(hidden)]` method `SyncWrite
 used by the install step and by the engine's gated test support. The apply, publish, attach
 and disconnect paths stay generic over the trait.
 
-### 2026-11-29 — I2: the publication protocol is in `rizzdb-index`
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
+
+**The publication protocol is in `rizzdb-index`.**
 
 The representation contract this ADR's publication rules describe, the root cell
 holder and coverage (`RepShared`, `RepControl`, `Root`, `LiveRoot`, `HasLower`, `Lifecycle`,
@@ -167,7 +168,9 @@ stream are in `rizzdb-base` ([ADR-0041](0041-foundation-crate-and-index-crate.md
 one crate (`RepShared`'s attach, disconnect and reset) are `pub` between the crates and kept
 inside `rizzdb-index` and `rizzdb-txn` by the dependency lint ([ADR-0041](0041-foundation-crate-and-index-crate.md) decision 7).
 
-### 2026-11-29 — I3: the framework is in `rizzdb-index`
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
+
+**The framework is in `rizzdb-index`.**
 
 The synchronous framework this ADR decides
 (`SyncWriter`, `SyncReps` with its apply under `catch_unwind`, `Retired`, `SyncStats`,
@@ -181,7 +184,9 @@ backoff, `SyncBuild`), the prune pass and the commit path that calls `SyncReps::
 in the engine ([ADR-0041](0041-foundation-crate-and-index-crate.md) decision 4); the test writer (`LogWriter`) is `rizzdb_index::testing`,
 behind the `testing` feature.
 
-### 2026-12-03 — the catch-up is bounded by work and time, and slows committers
+### 2026-12-03
+
+**The catch-up is bounded by work and time, and slows committers.**
 
 The handover's catch-up outside the section was bounded by rounds
 (eight per attach attempt, each applying what was queued when it started), which bounds
@@ -204,3 +209,7 @@ index that never attaches under a sustained load).
 Not decided here: a load that outruns the catch-up even with every commit delayed (many
 writer threads with large commits) still restarts the handover after each third attach;
 `attach_overflows` and `catch_up_timeouts` count it.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Deletes `SyncReps` / `SyncWriter` resident bitmap handover in favor of bounded signed in-memory deltas over `.seg` segments.

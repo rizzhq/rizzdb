@@ -2,15 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-22
-- **Note:** superseded in part: the hard-link export was cut; amended; amended
-- **Audit (2026-11-26):** Superseded in part: the hard-link export (decision 3) was cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26: the export vestiges (`ExportMode`, `Exported`,
-  `Vfs::local_dir`) are removed; `Vfs::export` returns the bytes copied ([Amendments](#amendments-2026-11-26)).
-- **Amended:** 2026-11-27, the earlier amendment: bootstrap removes only the names an interrupted
-  `create` writes; any other name fails `create` with `DirectoryNotEmpty` ([Amendments](#amendments-2026-11-27)).
-- **Related:** amends [ADR-0011](0011-deterministic-io-and-simulation.md) (the I/O seam) and [ADR-0012](0012-catalog-ddl-and-manifest.md) (bootstrap leftovers) on acceptance;
-  [ADR-0039](0039-owned-sessions-and-engine-close.md) (the lock's lifetime); [ADR-0040](0040-online-backup.md) (backup); architecture review P11
+- **Amends:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)
+- **Amended by:** [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+- **Related:** [ADR-0039](0039-owned-sessions-and-engine-close.md), [ADR-0040](0040-online-backup.md)
 
 ## Context
 
@@ -85,17 +79,18 @@ immutable files and copies the rest, falling back to copies when a hard link fai
 - Rust opens files with `O_CLOEXEC`, so the lock does not pass through `exec`. A `fork` without
   `exec` shares the open file description, and with it the lock; RizzDB never forks.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - **Cut:** `StdVfs::export` does not hard-link. Every `Vfs` copies in every mode; `ExportMode::LinkOrCopy`, `Exported::Linked` and `Vfs::local_dir` remain as unused vestiges, to be removed in P3 an earlier revision. Exported files never share inodes (P2 decision log rows 41, 60; the link returns with replication in P5 if seeding needs it, row 63).
 - Still holds: the directory lock (`flock` plus a process-wide path set) and `exists`.
 
-## Amendments (2026-11-26)
+### 2026-11-26
 
-### 2026-11-26 — export vestiges removed
+**Export vestiges removed.**
 
 The vestiges the audit amendment above names are deleted: `ExportMode`, `Exported` and
 `Vfs::local_dir` are gone from the trait and every implementor and wrapper.
@@ -104,9 +99,9 @@ The vestiges the audit amendment above names are deleted: `ExportMode`, `Exporte
 `local_dir` no longer exist in the code; a link returns, if ever, with its own decision (P5
 replication, P2 decision log row 63).
 
-## Amendments (2026-11-27)
+### 2026-11-27
 
-### 2026-11-27 — item 2: bootstrap removes only the names `create` writes
+**Bootstrap removes only the names `create` writes.**
 
 Decision 1's "bootstrap's leftover removal" (and [ADR-0012](0012-catalog-ddl-and-manifest.md)'s "`create` removes" the leftovers of
 an interrupted bootstrap) removed every name but `LOCK` from a directory without data, a user's
@@ -115,3 +110,11 @@ with id 0 or 1, a manifest name, a P0 checkpoint at timestamp 0, a WAL segment n
 data, and a spare (`wal-spare-<n>.spare`); no writer on the create path uses a temporary name.
 Any other name fails `create` with `Error::DirectoryNotEmpty { name }` before anything is
 removed. `LOCK` is still never deleted.
+
+### 2026-12-22 — [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md)
+
+Allows read-only offline `verify` to run via `ReadOnlyOverlayVfs` without creating or mutating `LOCK` on disk.
+
+### 2026-12-23 — [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+
+Keys `StdVfs` in-process `HELD_LOCKS` by `(dev, ino)` and confines backup exports via `O_DIRECTORY | O_NOFOLLOW` descriptor walks.

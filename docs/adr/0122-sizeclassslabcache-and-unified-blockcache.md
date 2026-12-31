@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-28
+- **Amends:** [ADR-0014](0014-lsm-row-store.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)
+- **Related:** [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
 
 ## Context
 

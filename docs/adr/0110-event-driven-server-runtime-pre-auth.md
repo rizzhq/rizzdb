@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0055](0055-server-scram-sha-256-auth-and-safe-default.md), [ADR-0100](0100-atomic-pgwire-framing-poison-on-partial-write.md)
+- **Related:** [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0111](0111-pre-derived-scram-sha-256-plus-verifiers-anti.md), [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md)
 
 ## Context
 

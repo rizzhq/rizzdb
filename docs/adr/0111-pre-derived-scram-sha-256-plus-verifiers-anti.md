@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0055](0055-server-scram-sha-256-auth-and-safe-default.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md), [ADR-0100](0100-atomic-pgwire-framing-poison-on-partial-write.md)
+- **Related:** [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0110](0110-event-driven-server-runtime-pre-auth.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
 
 ## Context
 

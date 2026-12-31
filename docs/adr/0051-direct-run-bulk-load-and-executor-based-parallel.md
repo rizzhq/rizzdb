@@ -2,9 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-09
-- **Related:** amends [ADR-0002](0002-logical-only-wal.md) (logical-only WAL), amends [ADR-0040](0040-online-backup.md) (online backup); relates to
-  [ADR-0011](0011-deterministic-io-and-simulation.md) (`Executor` seam), [ADR-0015](0015-column-primary-tables.md) (column-primary tables), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) (column run format v2),
-  [ADR-0036](0036-manifest-edit-log.md) (manifest edit log).
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0040](0040-online-backup.md)
+- **Amended by:** [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0112](0112-pull-based-resumable-portals-and-embedded-facade.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0036](0036-manifest-edit-log.md)
 
 ## Context
 
@@ -125,3 +125,19 @@ Hardened coordination between direct `bulk_load` (`ExclusiveCommitFence`) and ch
    and `manifest`. This prevents a direct `bulk_load` from advancing WAL across a timestamp gap in
    the middle of an in-flight `KIND_TXN_CHUNK..KIND_TXN_COMMIT` span while keeping post-commit
    `WalHold`s (`release_at: Some(ts)`) non-blocking.
+
+### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
+
+Wraps direct-run `bulk_load` manifest installation in `CommitFence::enter_exclusive_manifest` and shares `CompiledTableConstraints` across `COPY` and `INSERT`.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Writes values above 4 KiB to `.blb` files during direct-run `bulk_load` and installs their `BlobEntry` records atomically in the manifest.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Allows direct-run `bulk_load` on tables with a `primary_key_index`, writing `Tree::Index(pk_id)` runs directly.
+
+### 2026-12-23 — [ADR-0112](0112-pull-based-resumable-portals-and-embedded-facade.md)
+
+Meters embedded `Database::bulk_load_with_mode` and `insert_rows_with_durability` against `QueryMemoryPool` and `statement_timeout`.

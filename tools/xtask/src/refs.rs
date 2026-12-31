@@ -24,17 +24,19 @@ fn is_crockford_base32_lower(b: u8) -> bool {
     b.is_ascii_digit() || (b.is_ascii_lowercase() && !matches!(b, b'i' | b'l' | b'o' | b'u'))
 }
 
-/// Known ADR numbers under `docs/adr/`.
+/// Known ADR numbers under `docs/adr/`, including which ones are `Status: superseded`.
 pub(crate) struct Known {
     adrs: BTreeSet<String>,
+    superseded: BTreeSet<String>,
 }
 
 impl Known {
-    /// Reads the ADR files in `docs/adr/`.
+    /// Reads the ADR files in `docs/adr/` and records which ADRs are `superseded`.
     pub(crate) fn read(root: &Path) -> Res<Self> {
         let dir = "docs/adr";
         let path = root.join(dir);
         let mut adrs = BTreeSet::new();
+        let mut superseded = BTreeSet::new();
         for entry in std::fs::read_dir(&path).map_err(|e| format!("cannot list {dir}: {e}"))? {
             let entry = entry.map_err(|e| format!("cannot list {dir}: {e}"))?;
             let n = entry.file_name().to_string_lossy().into_owned();
@@ -43,17 +45,32 @@ impl Known {
                 && n.as_bytes()[..4].iter().all(u8::is_ascii_digit)
                 && n.as_bytes()[4] == b'-'
             {
-                adrs.insert(n[..4].to_owned());
+                let num = n[..4].to_owned();
+                let text = std::fs::read_to_string(entry.path())
+                    .map_err(|e| format!("cannot read {dir}/{n}: {e}"))?;
+                let is_sup = text
+                    .lines()
+                    .take_while(|l| !l.starts_with("## "))
+                    .any(|l| l.trim() == "- **Status:** superseded");
+                if is_sup {
+                    superseded.insert(num.clone());
+                }
+                adrs.insert(num);
             }
         }
-        Ok(Self::new(adrs))
+        Ok(Self::with_superseded(adrs, superseded))
     }
 
+    #[cfg(test)]
     pub(crate) fn new(adrs: BTreeSet<String>) -> Self {
-        Self { adrs }
+        Self::with_superseded(adrs, BTreeSet::new())
     }
 
-    /// Whether `r` names an existing ADR in its canonical `ADR-NNNN` form.
+    pub(crate) fn with_superseded(adrs: BTreeSet<String>, superseded: BTreeSet<String>) -> Self {
+        Self { adrs, superseded }
+    }
+
+    /// Whether `r` names an existing ADR in its canonical `ADR-NNNN` form (any status).
     pub(crate) fn exists(&self, r: &Ref) -> bool {
         match r {
             Ref::Adr(n) => self.adrs.contains(n),
@@ -65,8 +82,24 @@ impl Known {
         }
     }
 
+    /// Whether `r` names an existing non-`superseded` ADR in its canonical `ADR-NNNN` form.
+    pub(crate) fn exists_active(&self, r: &Ref) -> bool {
+        match r {
+            Ref::Adr(n) => self.adrs.contains(n) && !self.superseded.contains(n),
+            Ref::Milestone(_)
+            | Ref::Issue(_)
+            | Ref::Phase(_)
+            | Ref::OldAdr(_)
+            | Ref::OldIssue(_) => false,
+        }
+    }
+
     pub(crate) fn summary(&self) -> String {
-        format!("{} ADRs", self.adrs.len())
+        format!(
+            "{} ADRs ({} superseded)",
+            self.adrs.len(),
+            self.superseded.len()
+        )
     }
 }
 

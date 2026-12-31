@@ -2,16 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-15
-- **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)
-- **Note:** amended
-- **Audit (2026-11-26):** Amended by [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) and P2 decision log row 18. The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26: databases of an earlier format are refused with
-  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
-- **Related:** replaces the key-tree key encoding of the spec ("Entries and key
-  encoding", [ADR-0014](0014-lsm-row-store.md)) and the single-column primary-key rule of [ADR-0010](0010-p0-data-types.md); amends the key
-  signatures of [ADR-0024](0024-narrow-table-storage-traits.md) (`get_by_key`, `key_owner`, `key_range`) and the key part of [ADR-0017](0017-conflict-table-and-two-horizons.md)'s
-  recent-change table; [ADR-0004](0004-timestamps-and-identifiers.md); README invariants 1 and 4
+- **Amends:** [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0010](0010-p0-data-types.md), [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0024](0024-narrow-table-storage-traits.md)
+- **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0059](0059-tables-without-a-primary-key-via-optional-tree.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0127](0127-native-interval-and-time-types.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
 
 ## Context
 
@@ -116,10 +108,11 @@ public API in about 140 places (architecture review P7).
 - README's illustrative `RowId { partition_id, sequence }` stays illustrative; invariant 4 is
   unchanged (the sequence is still independent of physical location).
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - `Key` is not always an `Arc<[u8]>`: it is inline up to `Key::INLINE` = 22 bytes and shared above that.
 - Nullable and `Float64` key components are implemented for ordered-index keys only ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 2).
@@ -148,3 +141,23 @@ rejects keyless tables with `Error::InvalidQuery`.
 ### 2026-12-13
 
 Caps stored encoded primary-key and ordered-index keys at `MAX_ENCODED_KEY_BYTES = 16 * 1024` (16 KiB) in `rizzdb-core::key::check_encoded_key_len`, rejecting oversized keys with `Error::InvalidValue` on all write and index-creation paths (`TableDef::check_row`, `Txn::insert*`, `Txn::update*`, `bulk_load`, transactional `create_index`, online `BuildJob` backfill, and `Txn::commit`). Because LSM run metadata stores `min_key` and `max_key` inside the manifest (`MAX_MANIFEST_LEN = 64 MiB`), bounding stored key length guarantees that valid committed rows cannot permanently brick flushing, checkpointing, or recovery. Read/lookup probe key encoding (`Key::encode`, `Key::encode_index_prefix`) remains unrestricted so queries with oversized literals cleanly return no match.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Caps encoded primary keys at `MAX_ENCODED_KEY_BYTES - 8` (`16,376` bytes) to accommodate the 8-byte `RowId` suffix in `Tree::Index(pk_id)`.
+
+### 2026-12-22 — [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md)
+
+Encodes `DataType::Uuid` keys as 16-byte big-endian RFC 4122 bytes via `PhysicalType::I128`.
+
+### 2026-12-23 — [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
+
+Adds prefix-free order-preserving key encoding for `DataType::Array(T)` (`T != Json`) matching PostgreSQL `array_cmp` (`NULLS LAST`).
+
+### 2026-12-30 — [ADR-0127](0127-native-interval-and-time-types.md)
+
+Adds sign-flipped 8-byte `DataType::Time` key encoding and 16-byte `span_micros` ordered-index key encoding for `DataType::Interval`.
+
+### 2026-12-30 — [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+
+Encodes `DataType::Enum` keys as 8-byte sign-flipped big-endian gap-spaced `sort_order: i64` values preserving definition order.

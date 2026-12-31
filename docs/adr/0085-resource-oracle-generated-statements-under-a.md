@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Amends:** [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md), [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md)
+- **Amended by:** [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+- **Related:** [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0084](0084-type-and-value-agreement-oracle-in-testing.md)
 
 ## Context
 
@@ -67,3 +70,9 @@ it.
 - The cap and the deadline grace are fixed constants; a slow machine can only make a statement
   later, so a `late` finding on a loaded host is checked again before it is filed.
 - Revisit the cap multiple when the transaction size limit or the chunk bounds change.
+
+## Amendments
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Pairs the hard-cap resource oracle with the `N`-vs-`4N` allocator Drift Oracle (`delta_tracked >= 0.75 * delta_actual`).

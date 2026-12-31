@@ -2,8 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-03
-- **Related:** amends [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md) decision 4; [ADR-0008](0008-bitmap-index-candidate-superset.md) (superset with recheck), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md)
-  (filtered facet counts)
+- **Amends:** [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)
+- **Amended by:** [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+- **Related:** [ADR-0008](0008-bitmap-index-candidate-superset.md)
 
 ## Context
 
@@ -74,3 +75,7 @@ Decision 1: when an ordered index leading with the banded column is readable, th
 outside the range are the edge rows less that index's entries in the edge bands' parts of the
 range, with no row read; otherwise they are read by row as decided. Decision 2's half-table
 limit is unchanged.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Adds hierarchical roaring-bitmap level-trees (`LEVEL_FANOUT = 4`) on `.seg` base segments so contiguous band ranges evaluate in `O(log N)`.

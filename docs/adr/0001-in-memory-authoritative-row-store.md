@@ -3,8 +3,7 @@
 - **Status:** superseded
 - **Created:** 2026-10-31
 - **Superseded by:** [ADR-0013](0013-authority-interface-and-table-storage.md)
-- **Audit (2026-11-26):** checked against the code and later ADRs: superseded by [ADR-0013](0013-authority-interface-and-table-storage.md) (header already says so); the P0 map survives only as the reference authority and test oracle.
-- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), README invariants 3 and 4, README open question 1
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md)
 
 ## Context
 

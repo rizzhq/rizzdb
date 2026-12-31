@@ -2,12 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-02
-- **Amended by:** [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)
-- **Note:** 2026-11-02 (proposed), 2026-11-13 (rewritten)
-- **Audit (2026-11-26):** Amended by [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-  "History")
-- **Related:** [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
+- **Amends:** [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0014](0014-lsm-row-store.md)
+- **Amended by:** [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
+- **Related:** [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
 
 ## Context
 
@@ -69,12 +66,25 @@ noted that the column-primary design "is an LSM in shape".
 
 Proposed 2026-11-02 with the segment design above and revised before acceptance on 2026-11-13.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - The PAX blocks of at most 1 024 entries or 16 KiB are replaced by run format 2: row groups with per-chunk CRCs, typed encodings and a group directory; an earlier revision blocks are refused ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) decisions 1–4).
 - A columnar scan no longer merges every source: it merges only overlapping ranges, and zone maps skip I/O for isolated groups ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)).
 - Reads go through `TableReader::scan` with a projection ([ADR-0024](0024-narrow-table-storage-traits.md)).
 - Still holds: a column-primary table is an LSM table with the LSM's key tree, memtable, compaction and recovery.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Stores large column-primary `Text`/`Json`/`Bytes`/`Array` values out-of-row in `.blb` files via `Encoding::BlobMixed = 13`.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Replaces `Tree::Keys` on keyed column-primary tables with `Tree::Index(primary_key_index)` (`None` on keyless tables).
+
+### 2026-12-18 — [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
+
+Moves column-primary `LsmAuthority` storage execution into `crates/rizzdb-store` behind the 11-method `TableReader` trait.

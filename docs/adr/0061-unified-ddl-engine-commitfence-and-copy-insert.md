@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-13
+- **Amends:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0039](0039-owned-sessions-and-engine-close.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0056](0056-catalog-persistence-for-sql-defaults-and-check.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
+- **Amended by:** [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md), [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
 
 ## Context
 
@@ -27,3 +29,17 @@ Autocommit DDL (`crates/rizzdb-txn/src/ddl.rs`) and transactional DDL (`crates/r
 - `TRUNCATE TABLE` is now also available transactionally (`Txn::truncate_table`) with full savepoint rollback.
 - Direct-atomic `bulk_load`, `Txn::commit`, and DDL share one auditable lock-rank and `CommitOutcomeUnknown` implementation (`commit_fence.rs`).
 - `COPY FROM STDIN` cannot drift from `INSERT` on `CHECK`, `NOT NULL`, type bounds, or foreign keys, and uses `O(8 bytes/row)` `RowId` tracking instead of cloning rows for self-referential FKs.
+
+## Amendments
+
+### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+
+Extends `CommitFence::enter_exclusive_manifest` to drain queued chunked commits and respect active `KIND_TXN_CHUNK` `WalHold`s.
+
+### 2026-12-22 — [ADR-0097](0097-unified-sqlsession-state-machine-in-rizzdb-query.md)
+
+Narrows `COPY` catalog-stability checks to target-table-scoped `Catalog::table_schema_unchanged_since`.
+
+### 2026-12-23 — [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+
+Consolidates runtime `FOREIGN KEY` checks across SQL DML and `COPY FROM STDIN` onto `rizzdb_exec::check_row_foreign_keys`.

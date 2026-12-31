@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0009](0009-own-batch-type-arrow-later.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
+- **Amended by:** [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0127](0127-native-interval-and-time-types.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+- **Related:** [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0126](0126-compact-32-byte-error-layout-enum-generated.md)
 
 ## Context
 
@@ -57,3 +60,17 @@ Previously, `DataType::Array(T)` values were stored as stringified `Value::Text(
   one typed binary representation with exact PostgreSQL semantics.
 - Existing `Value::Timestamp` and `Value::Text` match sites must handle `Value::Timestamptz` and
   `Value::Array`; exhaustive matches enforce completeness at compile time.
+
+## Amendments
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Covers `ColumnVec::Array` in exhaustive `columns_bytes` estimators and enforces metered `ArrayVal` decoding in `xtask`.
+
+### 2026-12-30 — [ADR-0127](0127-native-interval-and-time-types.md)
+
+Extends binary `ArrayVal` payloads and array key encoding with fixed-width 16-byte `Interval` and 8-byte `Time` elements.
+
+### 2026-12-30 — [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+
+Extends `ArrayVal` binary headers with a 4-byte `EnumTypeId` prefix for `TAG_ENUM = 17` and stores elements as 8-byte `sort_order: i64`.

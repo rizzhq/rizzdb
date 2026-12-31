@@ -1,4 +1,4 @@
-//! Test-oracle delta store (ADR-0007): the reference model for the delta log
+//! Test-oracle delta store: the reference model for the delta log
 //! ([`crate::memtable::DeltaRoot`]), without segment merge (ADR-0035 decision 3).
 
 use std::collections::{BTreeMap, VecDeque};

@@ -2,20 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-26
-- **Related:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) (synchronous maintenance, non-blocking reads), [ADR-0019](0019-lock-hold-invariant.md) (lock-hold
-  invariant), [ADR-0022](0022-persisted-representations.md) (persisted representations), [ADR-0024](0024-narrow-table-storage-traits.md) (narrow table traits), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)
-  and 0030 (ordered indexes and their build), [ADR-0035](0035-resident-projections-retired.md) (bitmap indexes are the only
-  synchronous representation); README invariants 1, 2, 5 and 7; P2 decision log rows 82, 87
-  and 90
-- **Amends** (a dated entry in each, in the commit that makes the change: the cut where a cut
-  changes what the ADR describes, else the move): 0016 and 0035 (where the synchronous
-  framework lives; the framework trait names the one concrete writer through a provided
-  method `index_writer`), 0019 (the commit-section flag, `LockClass`, `rank` and
-  `WORK_BOUND` live in the foundation; the flag's functions are public there), 0022 (the
-  rewrite rule, load, replay and settle live in the index crate), 0024 (a second, narrower
-  read contract `RowSource`; `Gc::retained_values` and `Applied` name two plain data types of
-  the index crate), 0029 and 0030 (the ordered core and `IndexDelta` live in the index crate),
-  0031 and 0032 (line-number citations become symbols; 0032's facet algebra changes crate)
+- **Amends:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0022](0022-persisted-representations.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0035](0035-resident-projections-retired.md)
+- **Amended by:** [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md), [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md), [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
 
 ## Context
 
@@ -167,9 +155,11 @@ index code reads rows through a generic parameter.
 
 ## Amendments
 
-### 2026-11-28 — items 4–5 review: the lint as built
+### 2026-11-28
 
-Review of items 4–5, findings 1, 4, 5 and 12 ([phase log]).
+**The lint as built.**
+
+Review of items 4–5, findings 1, 4, 5 and 12.
 The body is unchanged; what it says differently from the lint as built:
 
 - **Decision 2 says `cargo tree`;** the lint reads the direct edges of every workspace member
@@ -339,3 +329,7 @@ used by `rizzdb-store`'s `RefIndex` reference oracle) so partial and expression 
 evaluate deterministic `IndexExpr` predicates and key expressions via `rizzdb-funcs::index_eval`
 directly in Layer 0 without coupling storage or index maintenance to `rizzdb-sql` or `rizzdb-exec`
 ([ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)). Updated `docs/internals/architecture.md` crate layering accordingly.
+
+### 2026-12-08 — [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)
+
+Removes `crc32c` from `rizzdb-index` (`INDEX_OUT`), routing all CRC-32C computation through `rizzdb-log`.

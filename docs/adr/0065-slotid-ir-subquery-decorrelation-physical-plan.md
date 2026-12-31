@@ -1,7 +1,9 @@
 # ADR-0065 — SlotId IR subquery decorrelation, physical-plan optimizer rules, and sanity checker
 
-- **Status:** accepted
+- **Status:** superseded
 - **Created:** 2026-12-14
+- **Superseded by:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md)
+- **Related:** [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md)
 
 ## Context
 

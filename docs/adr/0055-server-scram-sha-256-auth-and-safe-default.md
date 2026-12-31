@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-11
+- **Amended by:** [ADR-0100](0100-atomic-pgwire-framing-poison-on-partial-write.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0110](0110-event-driven-server-runtime-pre-auth.md), [ADR-0111](0111-pre-derived-scram-sha-256-plus-verifiers-anti.md), [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md)
 
 ## Context
 
@@ -52,3 +53,23 @@ Hardened server accept loops and expanded default resource bounds:
    `connection_timeout = Some(3600s)` (`DEFAULT_CONNECTION_TIMEOUT`) (CLI accepts `0` to disable),
    and per-connection prepared statements are bounded to `4 MiB` (`MAX_PREPARED_BYTES_PER_CONN`,
    returning `SQLSTATE 53200`) in addition to the 256-statement count limit.
+
+### 2026-12-22 — [ADR-0100](0100-atomic-pgwire-framing-poison-on-partial-write.md)
+
+Rejects empty password configs fail-closed at startup, warns on `cleartext` without `require_tls`, and hardens atomic `pgwire` framing.
+
+### 2026-12-23 — [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+
+Pre-hashes expected usernames and `Cleartext` passwords into fixed 32-byte SHA-256 digests and enforces strict RFC 5802 §5.1 SCRAM parsing.
+
+### 2026-12-23 — [ADR-0110](0110-event-driven-server-runtime-pre-auth.md)
+
+Replaces blocking accept loops and 100 ms `SO_RCVTIMEO` ticks with a `rustix::event::poll` reactor, pre-auth `CancelRequest` fast-path, and two-phase `SIGTERM` drain.
+
+### 2026-12-23 — [ADR-0111](0111-pre-derived-scram-sha-256-plus-verifiers-anti.md)
+
+Pre-derives `ScramVerifier` at startup (dropping plaintext SCRAM passwords), adds anti-enumeration mock salts, and supports `SCRAM-SHA-256-PLUS`.
+
+### 2026-12-28 — [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md)
+
+Auto-sizes `rizzdb-server` CLI `memory_budget` (60%), `soft_memory_limit_bytes` (80% with memory-pressure watchdog), and maintenance workers from cgroup/host limits.

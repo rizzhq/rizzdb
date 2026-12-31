@@ -2,12 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-15
-- **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md)
-- **Audit (2026-11-26):** Amended by [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0002](0002-logical-only-wal.md) (logical WAL), 0005 (first-committer-wins), 0016 (synchronous
-  representations), 0018 (WAL format), 0020 (schema evolution), 0022 (persisted
-  representations), 0023 (publish step), 0024 (`ApplySink::apply`); README invariants 1, 2, 3, 7
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
+- **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
+- **Related:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0022](0022-persisted-representations.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0024](0024-narrow-table-storage-traits.md)
 
 ## Context
 
@@ -98,12 +95,25 @@ moved.
   derived-only record; this goes away with projections.
 - Memtables and runs still hold full rows, so write amplification below the WAL is unchanged.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - A patch that names an indexed column dirties the row only when the indexed code changes, per position ([ADR-0031](0031-bitmap-dirty-only-on-change.md) decision 1, [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)).
 - The projection parts of decision 4 are removed ([ADR-0035](0035-resident-projections-retired.md)).
 - The WAL payload format is 6, not 3; the op tag is unchanged.
 - `Applied` also carries the index deltas ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 5).
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Computes derived-index signed `Add`/`Remove` deltas from transaction old/new images and replays WAL above each index's `.seg` `replay_from`.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Allows `MutationOp::Patch` slots above 4 KiB to carry 24-byte out-of-row `BlobRef` descriptors resolved lazily on projected reads.
+
+### 2026-12-30 — [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
+
+Checks `IndexDef::referenced_columns()` across key expressions and `WHERE` predicates when applying `MutationOp::Patch` updates.

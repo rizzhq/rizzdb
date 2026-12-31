@@ -2,11 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Superseded in part by:** [ADR-0017](0017-conflict-table-and-two-horizons.md)
-- **Amended by:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0035](0035-resident-projections-retired.md)
-- **Audit (2026-11-26):** Superseded in part by [ADR-0017](0017-conflict-table-and-two-horizons.md); amended by [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), README invariant 6, README open question 6
+- **Amended by:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md)
 
 ## Context
 
@@ -73,13 +70,22 @@ interleave with the application of a new commit.
 - All reclaiming components query one function, which makes the invariant testable.
 - The registry lock is on the transaction-begin path. That is acceptable for P0.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - The single horizon `min(pinned read_ts)` is replaced by two: a conflict horizon (oldest read-write pin) and a version horizon (oldest pin of any kind) ([ADR-0017](0017-conflict-table-and-two-horizons.md)).
 - Pins do expire: a read-write age limit (15 minutes by default) and revocation of read-only pins under a retention budget ([ADR-0017](0017-conflict-table-and-two-horizons.md)).
 - Reclamation no longer runs under a representation's apply lock; it uses `Arc` generations and per-row prunes installed under the commit section ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)).
-- The delta-store rule that defers to [ADR-0007](0007-column-segments-with-delta-merge.md) is void: projections are retired ([ADR-0035](0035-resident-projections-retired.md)).
+- The delta-store rule for resident column projections is void: projections are retired ([ADR-0035](0035-resident-projections-retired.md)).
 - Still holds: `SnapshotRegistry`, RAII `SnapshotPin`, pinning under one lock, pins in memory only.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Caps LSM GC at `min(replay_from)` across live segmented derived indexes and prunes settled dirty bits during `.seg` merges.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Reclaims unreferenced `.blb` files only after `version_horizon` and `manifest.min_replay_from()` pass their creation/retirement window.

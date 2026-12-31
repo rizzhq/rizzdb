@@ -2,11 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-15
-- **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md)
-- **Audit (2026-11-26):** Amended by [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** extends [ADR-0010](0010-p0-data-types.md) (P0 data types; its rules stay for the five P0 types); [ADR-0009](0009-own-batch-type-arrow-later.md)
-  (batches), 0021 (columnar results), 0025 (key encoding); README invariant 1
+- **Amends:** [ADR-0009](0009-own-batch-type-arrow-later.md), [ADR-0010](0010-p0-data-types.md)
+- **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0084](0084-type-and-value-agreement-oracle-in-testing.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md), [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md), [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0127](0127-native-interval-and-time-types.md), [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+- **Related:** [ADR-0021](0021-columnar-query-results.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)
 
 ## Context
 
@@ -100,10 +98,11 @@ edits per type and eight places to get wrong (architecture review P7).
   layer will add casts.
 - The column-primary scan and the kernels handle money and time at the cost of `Int64`.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - Decision 6 (resident projections reject the three types) is moot: projections are removed ([ADR-0035](0035-resident-projections-retired.md)).
 - The predicate `is_projectable` no longer exists; `types.rs` gained `is_bandable`, `is_ordered_index_type` and others ([ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md) decision 3, [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)).
@@ -228,3 +227,39 @@ single type-dispatch point in `rizzdb-core/src/types.rs` (decision 3):
   8-byte binary parameters and results in `pgwire`. Cross-width integer foreign keys
   (`SMALLINT REFERENCES BIGINT`, etc.) are supported with checked widening/narrowing (`22003` on
   `ON UPDATE CASCADE` overflow).
+
+### 2026-12-20 — [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md)
+
+Adds `DataType::Array(ArrayElemType)` (`Copy`, WAL type tag 12) and PostgreSQL v3 array wire codecs in `rizzdb-core`.
+
+### 2026-12-20 — [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
+
+Adds `DataType::Uuid` (OID 2950) and `DataType::Timestamptz` (OID 1184) to `rizzdb-core`.
+
+### 2026-12-22 — [ADR-0098](0098-native-uuid-values-3-tier-sql-coercion-and.md)
+
+Moves `Value::Uuid([u8; 16])` onto `PhysicalType::I128` and centralizes `CoercionContext` and `is_lossless_order_preserving_cast` in `rizzdb-core::types`.
+
+### 2026-12-22 — [ADR-0099](0099-id-based-catalog-dependency-graph-view-expansion.md)
+
+Caps `Decimal` multiplication result scale at `s1.max(s2).max(16)` within 38 digits.
+
+### 2026-12-23 — [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
+
+Adds binary `Value::Array(ArrayVal)` (WAL tag 19) and distinct `Value::Timestamptz(TimestampMicros)` (WAL tag 18) within `size_of::<Value>() == 24`.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Enforces exhaustive wildcard-free `value_bytes` and `columns_bytes` estimators across all `Value` and `ColumnVec` variants via `xtask`.
+
+### 2026-12-30 — [ADR-0127](0127-native-interval-and-time-types.md)
+
+Adds `DataType::Interval` (OID 1186) and `DataType::Time` (OID 1083) while keeping `size_of::<Value>() == 24`.
+
+### 2026-12-30 — [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+
+Adds `#![no_std]` `TimeZone` in `rizzdb-core` and marks `Date`/`Timestamp` <-> `Timestamptz` casts non-order-preserving across DST zones.
+
+### 2026-12-30 — [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+
+Adds `DataType::Enum(EnumTypeId)` and `Value::Enum(EnumVal)` (`PhysicalType::I64`) within `size_of::<Value>() == 24`.

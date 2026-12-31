@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Amends:** [ADR-0009](0009-own-batch-type-arrow-later.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0066](0066-frontend-query-limits-table-and-iterative.md), [ADR-0078](0078-physical-execution-is-push-pipelines-of-sources.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+- **Amended by:** [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md), [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0085](0085-resource-oracle-generated-statements-under-a.md)
 
 ## Context
 
@@ -132,3 +135,27 @@ memory budget:
   (with external sort-deduplication fallback for ungrouped/single-group `DISTINCT` aggregates);
   and hash join runs Grace/partitioned hash join with recursive re-partitioning and chunked
   block-nested-loop fallback for skewed single-key or cross-join partitions.
+
+### 2026-12-17 — [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)
+
+Backs `QueryMemoryPool` (`MemoryClass::Query`) with the engine-wide `MemoryManager` ceiling and cache-reclamation hook.
+
+### 2026-12-23 — [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md)
+
+Routes `query-spill-*.tmp` (`SpillFile` / `SpillReader`) reads through the shared bounded `FilePool`.
+
+### 2026-12-23 — [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md)
+
+Extends VFS-backed disk spilling and RAII `SpillableBatchIter` reservation lifetimes to `CteSpool`, `Window`, and `INTERSECT`/`EXCEPT`.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Adds lock-free `Resources` allocator hooks, lock-free `Statement` atomics, `Tracked*` containers, and mandatory `QueryMemoryPool::from_manager` wiring.
+
+### 2026-12-30 — [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+
+Adds `Resources::time_zone(&self) -> &TimeZone` for explicit session-timezone propagation without thread-locals.
+
+### 2026-12-30 — [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+
+Adds `Resources::enum_def(&self, EnumTypeId)` for transaction-visible enum label resolution without global state.

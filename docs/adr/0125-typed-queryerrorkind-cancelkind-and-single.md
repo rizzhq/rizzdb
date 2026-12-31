@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-29
+- **Amends:** [ADR-0054](0054-sql-checkpoint-and-compact-maintenance.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0100](0100-atomic-pgwire-framing-poison-on-partial-write.md), [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md)
+- **Amended by:** [ADR-0126](0126-compact-32-byte-error-layout-enum-generated.md)
+- **Related:** [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md), [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
 
 ## Context
 
@@ -67,3 +70,9 @@ unstructured prose that downstream layers re-parsed with substring predicates:
   aggregate operand types (`SUM(text)` / `AVG(text)`).
 - Any future error classification must add a variant or `*ErrorKind` member instead of inspecting
   formatted error text.
+
+## Amendments
+
+### 2026-12-30 — [ADR-0126](0126-compact-32-byte-error-layout-enum-generated.md)
+
+Compacts `Error::QueryCancelled` to 32-byte `Error` layout, moves exhaustive `Error::sqlstate(&self)` onto `rizzdb_core::Error`, and bans classifier wildcards.

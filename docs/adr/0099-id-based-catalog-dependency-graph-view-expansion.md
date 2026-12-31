@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-22
+- **Amends:** [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md), [ADR-0093](0093-persisted-sql-views-set-operations-and-recursive.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
+- **Amended by:** [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md), [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+- **Related:** [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
 
 ## Context
 
@@ -62,3 +65,13 @@ executor panics, and syntax incompatibilities:
   WAL/checkpoint records remain readable with empty `deps` and name-resolved fallback ownership.
 - `ALTER TABLE RENAME COLUMN` refuses renaming a column referenced by a persisted view with `2BP01`
   until SQL AST rewriting is introduced, preventing silent view breakage.
+
+## Amendments
+
+### 2026-12-23 — [ADR-0109](0109-transactional-guc-stack-unified-constraints-and.md)
+
+Extends bind-time view qualification to unqualified sequence literals in `nextval`/`currval`/`setval`.
+
+### 2026-12-30 — [ADR-0130](0130-user-defined-enum-types-storage-ordering-oids.md)
+
+Adds `ViewDep::Enum(EnumTypeId)` and enforces 2-phase `RESTRICT`/`CASCADE` (`2BP01`) on `DROP TYPE`.

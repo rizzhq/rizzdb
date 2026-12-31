@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0039](0039-owned-sessions-and-engine-close.md), [ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0092](0092-online-consistency-checker-and-background.md)
+- **Amended by:** [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md), [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
+- **Related:** [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0042](0042-maintenance-driver.md), [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md)
 
 ## Context
 
@@ -53,3 +56,13 @@ binary codec, delta algebra, and query evaluation differ per family.
   intra-duplication below 15% and bringing `Det-Struct >= 6.5`.
 - Every lifecycle, durability, memory-bound, and `ENOSPC` invariant is implemented once and
   enforced uniformly across Bitmap, JsonBitmap, and Fulltext.
+
+## Amendments
+
+### 2026-12-28 — [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+
+Enrolls `SegmentDelta`, `SegmentReader`, `SegmentCache`, `SegmentFamily`, and `DerivedIndexStore` in `xtask` `REGULATED_TRAITS`.
+
+### 2026-12-29 — [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
+
+Replaces `Result<_, String>` in derived-segment recovery monotonicity checks with typed `SegmentMonotonicityError`.

@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-22
+- **Amends:** [ADR-0055](0055-server-scram-sha-256-auth-and-safe-default.md)
+- **Amended by:** [ADR-0110](0110-event-driven-server-runtime-pre-auth.md), [ADR-0111](0111-pre-derived-scram-sha-256-plus-verifiers-anti.md), [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
+- **Related:** [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
 
 ## Context
 
@@ -67,3 +70,17 @@
   statement metadata tracks `search_path`; loopback connect latency drops from ~10 ms to <1 ms.
 - Callers that previously relied on `RIZZDB_PASSWORD=""` meaning "disable auth" must unset the
   variable instead of exporting an empty string.
+
+## Amendments
+
+### 2026-12-23 — [ADR-0110](0110-event-driven-server-runtime-pre-auth.md)
+
+Replaces loopback self-connect accept wakeups with a `rustix::event::poll` + Unix self-pipe reactor and splits `protocol.rs` into `protocol/*` modules.
+
+### 2026-12-23 — [ADR-0111](0111-pre-derived-scram-sha-256-plus-verifiers-anti.md)
+
+Eliminates the unmetered full-frame heap copy in `wire.rs::write_msg` for payloads `> 512` bytes while preserving atomic framing.
+
+### 2026-12-29 — [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
+
+Replaces string-smuggled `COPY` desync and stream timeout checks with typed `CopyError` and `ClientStream::statement_timed_out()`.

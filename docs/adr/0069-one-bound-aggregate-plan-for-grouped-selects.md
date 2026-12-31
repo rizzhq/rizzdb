@@ -2,7 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-14
-- **Related:** [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md), [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md)
+- **Amends:** [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md)
+- **Amended by:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0094](0094-sql-window-functions-and-aggregate-filter.md), [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md)
+- **Related:** [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md)
 
 ## Context
 
@@ -55,3 +57,17 @@ that bound branch expressions, coerced them and lowered them back to `SqlExpr` b
   expressions and correlated subqueries still use the `SqlExpr` interpreter; subsequent
   slices move them onto bound plans, and the interpreter goes with
   the last of them.
+
+## Amendments
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Moves grouped-query `AggregatePlan` execution from `rizzdb-query` into `rizzdb-exec::aggregate::Aggregate`.
+
+### 2026-12-20 — [ADR-0094](0094-sql-window-functions-and-aggregate-filter.md)
+
+Extends `TypedExpr::Agg` and `PlanAgg` with optional boolean `FILTER (WHERE ...)` predicates.
+
+### 2026-12-20 — [ADR-0095](0095-native-sql-arrays-ordered-set-aggregates-and-set.md)
+
+Extends `PlanAgg` with intra-aggregate `ORDER BY` and `BoolAnd`, `BoolOr`, `ArrayAgg`, `ArrayAggDistinct`, and `StringAggDistinct`.

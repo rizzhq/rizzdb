@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
+- **Amends:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0096](0096-native-uuid-and-timestamptz-copy-to-stdout.md)
+- **Amended by:** [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+- **Related:** [ADR-0041](0041-foundation-crate-and-index-crate.md)
 
 ## Context
 
@@ -44,3 +47,9 @@ multi-schema catalogs to reuse ambiguous unqualified plans.
   statements, with zero cross-engine lock contention and immediate memory reclamation on drop.
 - No crate dependency edges change (`rizzdb-txn` exposes only an opaque `'static + Send + Sync`
   extension slot).
+
+## Amendments
+
+### 2026-12-23 — [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+
+Seeds per-engine `PlanCache` with CSPRNG SipHash-1-3 (`SipMap`) and skips caching SQL texts above 64 KiB.

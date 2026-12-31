@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-18
+- **Amends:** [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0054](0054-sql-checkpoint-and-compact-maintenance.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+- **Amended by:** [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
 
 ## Context
 
@@ -66,3 +68,9 @@ only the LSM row/column authority.
 - `FaultyTable` and any future storage wrappers implement 11 reader methods instead of 20.
 - Production binaries compile zero reference-store code while preserving full differential test
   coverage under `testing`.
+
+## Amendments
+
+### 2026-12-30 — [ADR-0131](0131-partial-and-expression-ordered-indexes-ir-purity.md)
+
+Adds `rizzdb-funcs` to `rizzdb-store` so `RefIndex` evaluates partial predicates and expression keys identically to `LsmAuthority`.

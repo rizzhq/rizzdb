@@ -2,17 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-15
-- **Amended by:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Note:** amended and
-- **Audit (2026-11-26):** Amended by [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-  delegation, P2 decision log row 11)
-- **Amended:** 2026-11-26: `TableStorage` and `LsmProbe` are retired; the LSM
-  table is held and called as `LsmAuthority` ([Amendments](#amendments-2026-11-26)).
-- **Amended:** 2026-11-27: visibility replaces decision 1's `// probe:` lint
-  ([Amendments](#amendments-2026-11-27)).
-- **Related:** supersedes two rules of [ADR-0013](0013-authority-interface-and-table-storage.md) (the single trait's shape, and "every commit
-  reaches every authority"); [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0023](0023-group-commit-and-watermarks.md); README invariants 1, 4, 5
+- **Amends:** [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0023](0023-group-commit-and-watermarks.md)
+- **Amended by:** [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+- **Related:** [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0019](0019-lock-hold-invariant.md)
 
 ## Context
 
@@ -120,19 +112,20 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
   memtables and key index as part of the authority.
 - On acceptance, [ADR-0013](0013-authority-interface-and-table-storage.md) gets an amendment note that points here.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - The traits have grown: `TableReader` gained `index_probe` and `index_entries`; `ApplySink` gained eight ordered-index methods; `DurableComponent` gained `checkpoint_installed`; `TableStorage` gained the `backfill_*` methods; the LSM hooks moved to `LsmProbe` ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md)).
 - Key parameters are `&Key` ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)). `FaultyAuthority` is now `FaultyTable`.
 - "Synchronous representations" in decision 5 means bitmap indexes only ([ADR-0035](0035-resident-projections-retired.md) decision 4).
 - `LsmAuthority` is the only implementor of `TableStorage` and `LsmProbe`; retiring single-implementor traits is a future item.
 
-## Amendments (2026-11-26)
+### 2026-11-26
 
-### 2026-11-26 — the single-implementor traits are retired
+**The single-implementor traits are retired.**
 
 `TableStorage` (decision 1's background storage of an LSM table) and `LsmProbe` (the LSM test
 and measurement hooks) had one implementor, `LsmAuthority`, and no test double. Both traits
@@ -157,9 +150,9 @@ four production traits of the unwrapped authority (a way around the read-fault w
 call site does either today. an earlier revision closes it with visibility (its item 8: `Table.storage`
 becomes private to `table.rs` behind named delegates, as `Table.probe` does).
 
-## Amendments (2026-11-27)
+### 2026-11-27
 
-### 2026-11-27 — visibility replaces the probe lint
+**Visibility replaces the probe lint.**
 
 Decision 1's rule "engine code calls `TableProbe` only on lines marked `// probe:`, and
 `scripts/check-disallowed.sh` enforces this" is replaced by visibility.
@@ -186,9 +179,9 @@ call the `Table` delegates and `Table::lsm()` (and `Table::storage`) without a m
 they reach is bounded by what the delegates and the two handles forward, and review, not a
 lint, guards new uses.
 
-## Amendments (2026-11-28)
+### 2026-11-28
 
-### 2026-11-28 — a narrower read contract for the index code
+**A narrower read contract for the index code.**
 
 The index code (the end-of-replay settle of a loaded index and the handover build's row loop)
 no longer calls `TableReader` itself: it reads through `RowSource` (`row`, `rows`, `columns`,
@@ -203,7 +196,9 @@ types that `Gc::retained_values` and `ApplySink::apply` name (`RetainedValues`,
 `RetainedBatch`, `IndexDelta`) are defined beside the index code since cut B4 and re-exported
 from `authority`; the amendment for their change of crate follows with the move.
 
-### 2026-11-29 — I3: the read contract and the keep-set types change crate
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
+
+**The read contract and the keep-set types change crate.**
 
 `RowSource`, `RowChunks` and
 `RowChunk` are `rizzdb_index::source`, and `RetainedValues` and `RetainedBatch` (which
@@ -211,7 +206,9 @@ from `authority`; the amendment for their change of crate follows with the move.
 re-exporting the two data types, so the storage traits and the three storages that build
 them are unchanged. `IndexDelta` follows with the ordered core (I4).
 
-### 2026-11-29 — I4: `IndexDelta` changes crate
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
+
+**`IndexDelta` changes crate.**
 
 In the commit that moves it: `IndexDelta`, which `ApplySink::apply`
 names through `Applied`, is `rizzdb_index::ordered::IndexDelta`, unchanged; `authority` keeps
@@ -227,3 +224,11 @@ table authorities (`LsmAuthority`, plus test-only `RefAuthority`) out of `rizzdb
 with `TableReaderExt::index_probe` (and an inherent `dyn TableReader::index_probe`) as a single-key
 convenience helper. `rizzdb-txn` keeps `Table`, `LsmStorage`, `EphemeralTable` (for staged DDL
 without `RefAuthority`), and the `ReaderSource` orphan-rule bridge to `rizzdb-index`.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Retires `SyncReps` writers in favor of `SegmentedIndexStore` signed deltas prepared from transaction old/new images.
+
+### 2026-12-28 — [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+
+Enrolls `TableReader`, `ApplySink`, and `Gc` in `xtask`'s static `REGULATED_TRAITS` conformance registry.

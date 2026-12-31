@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Amended by:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
+- **Related:** [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md), [ADR-0112](0112-pull-based-resumable-portals-and-embedded-facade.md)
 
 ## Context
 
@@ -67,3 +69,13 @@ same kernels measured bench-host medians across 13 queries over 1 000 000 rows:
   inside the column scan. The unified executor must keep those scan-level kernels as source
   capabilities.
 - Not measured: sort, limit, outer joins, spill, a parallel storage scan.
+
+## Amendments
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Implements single-threaded resumable batch-streaming pipelines and scan pushdown capabilities in `rizzdb-exec`.
+
+### 2026-12-15 — [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
+
+Threads explicit `&QueryCtx` / `&dyn Resources` through every pipeline operator for memory reservations, spilling, and cancellation.

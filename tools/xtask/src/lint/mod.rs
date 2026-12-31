@@ -9,6 +9,7 @@
 //! Every rule has a fixture under `tests/fixtures/`; a run first proves on it that the rule
 //! fires: the rule must report exactly the fixture's lines marked `// VIOLATION:`.
 
+mod adr_rules;
 mod deps_rules;
 mod doc_rules;
 mod error_rules;

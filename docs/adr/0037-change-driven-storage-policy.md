@@ -2,13 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-22
-- **Note:** amended by its implementation notes
-- **Audit (2026-11-26):** Amended (implementation notes in this file; P2 decision log rows 43(c), 61). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** amends [ADR-0014](0014-lsm-row-store.md) decisions 4 (level-0 compaction) and 9 (size- and age-based
-  flushes) and [ADR-0017](0017-conflict-table-and-two-horizons.md)'s flushing bullet on acceptance; [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) (WAL retention); [ADR-0022](0022-persisted-representations.md)
-  (persisted representations, already volume-driven); P1 exit criterion 5 and P2 exit
-  criterion 6
+- **Amends:** [ADR-0014](0014-lsm-row-store.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0030](0030-online-index-build-and-representation-drops.md)
+- **Amended by:** [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+- **Related:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0022](0022-persisted-representations.md)
 
 ## Context
 
@@ -135,7 +131,9 @@ cost follow the clock instead of the bytes changed.
 - Revisit with the fd bound (P2 decision log row 33(d), P3): coalescing small runs on trivial
   moves is the same kind of rule for deeper levels.
 
-## Implementation note
+## Amendments
+
+### 2026-11-23
 
 The pre-registered selection ran on the picker's own level-0 rules
 (`crates/rizzdb-lsm/tests/l0_policy.rs`, `l0_cost_per_flushed_byte`; spec implementation note
@@ -143,10 +141,9 @@ The pre-registered selection ran on the picker's own level-0 rules
 ratio 1, **7.369 at ratio 2** and 8.698 at ratio 4. Ratio 1 is more than 5 % above ratio 2, so
 the default `l0_overlap_ratio` is **2**. Its maximum is at most 8, so the gate passes. The three
 adversarial streams cost 6.2–9.4 rewrites per byte at ratio 2 (6.2–10.5 over the three ratios;
-reported, not gated). Decisions 1 to 3 are recorded in [ADR-0014](0014-lsm-row-store.md) (decisions 4 and 9) and ADR
-0017 (the flushing bullet) as amendment notes there.
+reported, not gated). Decisions 1 to 3 are recorded in [ADR-0014](0014-lsm-row-store.md) (decisions 4 and 9) and [ADR-0017](0017-conflict-table-and-two-horizons.md) (the flushing bullet) as amendment notes there.
 
-## Implementation note
+### 2026-11-23
 
 The consequence "a fully idle database reclaims at … an explicit flushing checkpoint" did not
 hold: `checkpoint_flushing`'s own flushes reset the trees' idle marks, so rule 4's idle
@@ -158,10 +155,13 @@ plain checkpoints do not mark, so the gated write-cost paths are unchanged; the 
 internal flushing checkpoint counts (rare, at most one push-down per quiet tree). Spec
 implementation note 70.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - The default `l0_overlap_ratio` is 2 (`DEFAULT_L0_OVERLAP_RATIO`); `checkpoint_flushing` marks quiet trees explicitly idle (the two implementation notes below).
 - Accepted side effect: the larger memtables raise point-read p50 to 1.261 × (rows 43(c), 61; P4 an earlier revision).
+
+### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+
+Expands `Picker::intra_l0` merge ranges across same-timestamp L0 run boundaries installed by chunked transactions.

@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Amends:** [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md)
+- **Amended by:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+- **Related:** [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md), [ADR-0074](0074-correlated-subqueries-run-from-their-one-bound.md)
 
 ## Context
 

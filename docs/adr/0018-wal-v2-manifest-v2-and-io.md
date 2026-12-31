@@ -2,14 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-02
-- **Superseded in part by:** [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0036](0036-manifest-edit-log.md)
-- **Amended by:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0038](0038-vfs-directory-lock-and-export.md)
-- **Note:** amended
-- **Audit (2026-11-26):** Superseded in part by [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0036](0036-manifest-edit-log.md); amended by [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0038](0038-vfs-directory-lock-and-export.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26: manifests, WAL segments and record payloads of another
-  format, and manifest-less directories (the note no longer holds; [Amendments](#amendments-2026-11-26)).
-- **Related:** amends [ADR-0002](0002-logical-only-wal.md), [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0012](0012-catalog-ddl-and-manifest.md)
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0012](0012-catalog-ddl-and-manifest.md)
+- **Amended by:** [ADR-0022](0022-persisted-representations.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0038](0038-vfs-directory-lock-and-export.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md), [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
 
 ## Context
 
@@ -110,7 +104,9 @@ measurement.
 - Recovery handles components at different points; tests cover every mix.
 - Format 1 databases open and are rewritten to format 2 at their first checkpoint.
 
-## Amendments (2026-11-03)
+## Amendments
+
+### 2026-11-03
 
 Manifest part accepted with these clarifications:
 
@@ -199,10 +195,9 @@ Amendment 2's "orphan deletion runs at recovery only" gains one runtime case.
   the remaining names, which the next recovery reports again, and does not suspend the general
   deletions, since the frozen names belong to no manifest a restart could choose.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - The engine writes and reads only WAL segment format 6 and payload format 6; formats 1–5 are refused; the frame header adds `synced_through` ([ADR-0023](0023-group-commit-and-watermarks.md) decision 5).
 - Manifest v2 with full-snapshot manifests and "no edit log" is replaced by the manifest v8 edit log; v2–v7 are refused ([ADR-0036](0036-manifest-edit-log.md)).
@@ -211,9 +206,9 @@ The body above is unchanged. What it says that is no longer true:
 - The `Vfs` also has the lock, `exists`, export and preallocation ([ADR-0038](0038-vfs-directory-lock-and-export.md)).
 - Still holds: components with `replay_from`, the `next_file_id` lease, the recovery steps, no `mmap`, the decoded-block cache.
 
-## Amendments (2026-11-26)
+### 2026-11-26
 
-### 2026-11-26 — manifests
+**Manifests.**
 
 One typed error replaces per-version recognition ([ADR-0036](0036-manifest-edit-log.md)).
 The earlier amendment no longer holds for manifests and manifest-less
@@ -230,7 +225,9 @@ directories:
   `ManifestMissing`; the P0-specific `Unsupported` texts (`legacy_database`) are gone. `create`
   refuses it with `DatabaseExists`, as before.
 
-### 2026-11-26 — WAL segments and record payloads
+### 2026-11-26
+
+**WAL segments and record payloads.**
 
 One classifier of a segment's first bytes replaces per-version recognition. Every reader runs it before the name and contiguity checks:
 
@@ -266,3 +263,32 @@ WAL segment preallocation (`DurableConfig::preallocate = true`) now sizes segmen
   (zero commit-path size-growth `sync_data`), `WalReader` already accepts heterogeneous segment
   lengths, and configurations with `preallocate == false` or `segment_size <= 1 MiB` keep exact
   fixed sizing.
+
+### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+
+Moves `WAL v2` and `ManifestV2` magics to `RZWAL  `, `RZMAN  	`, `RZTBL`, and `RZLOST` (generation D).
+
+### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+
+Retains WAL segments containing in-flight or unmanifested `KIND_TXN_CHUNK` frames and indexes chunks by `txn_id` on replay.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Adds `FileKind::IndexSegment` (`<id:020>.seg`) and `KIND_INDEX_SEGMENTS = 6` to `ManifestV2` retention and orphan cleanup.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Adds `FileKind::Blob` (`<id:020>.blb`) to `ManifestV2` and defers `.blb` orphan cleanup until WAL replay validates committed blob refs.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Bumps `ManifestV2` to `MANIFEST_V10_MAGIC` (`RZMAN  
+`), WAL segment format to 9, and payload format to 8 after removing `LsmEntry::keys`.
+
+### 2026-12-27 — [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md)
+
+Decodes `WalSegmentHeaderWire` and `WalFrameHeaderWire` via panic-free `zerocopy` wire layouts.
+
+### 2026-12-29 — [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
+
+Upgrades `StdVfs` multi-block read fan-out to Linux `io_uring` over `WorkSlab`s with 2-CQE cancel-and-drain barriers and `pread` fallback.

@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-14
+- **Amends:** [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md)
+- **Amended by:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md)
+- **Related:** [ADR-0068](0068-one-from-clause-namespace-in-bindscope.md), [ADR-0076](0076-column-names-of-the-parsed-ast-are-resolved-only.md)
 
 ## Context
 
@@ -93,3 +96,11 @@ and does not group, aggregate, deduplicate, order or cut its rows, and the outer
 no join, `UNION`, subquery or full-text predicate. A grouped or deduplicated relation is
 materialized and the outer statement filters, orders and limits its rows; pushing an outer
 filter into its `HAVING` is not done.
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Replaces `rizzdb-query`'s correlated `BoundSelect` interpreter with `rizzdb-exec::subquery` (`Apply`, semi/anti-join `decorrelate`, and `flatten_derived`).
+
+### 2026-12-23 — [ADR-0108](0108-bounded-cte-dag-streaming-spilling-window-and.md)
+
+Replaces unconditional CTE inlining and unguarded memoization with bounded CTE DAGs (`CteSpool`), RAII `SpillableBatchIter`, and recursive `is_volatile()` guards.

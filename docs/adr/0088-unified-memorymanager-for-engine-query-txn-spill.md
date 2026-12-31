@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-17
+- **Amends:** [ADR-0014](0014-lsm-row-store.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+- **Amended by:** [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
+- **Related:** [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md), [ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md)
 
 ## Context
 
@@ -108,3 +111,7 @@ delay (`Clock` / `SimClock`). Non-cache classes (`WriteBuffer`, `IndexDelta`, `Q
 `ResidentMeta`, `TxnSpill`, `MaintenanceRecovery`) retain their `MemoryShares` backpressure caps
 and `total_budget` enforcement; bounded reservations now reclaim expanded cache capacity before
 rejecting on `total_budget`.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Integrates Rust 1.100 `Allocator` containers, `ConsumerGuard` fair-share brakes, exhaustive `*_bytes` estimators, and `xtask` bans on `MemoryManager::unlimited`.

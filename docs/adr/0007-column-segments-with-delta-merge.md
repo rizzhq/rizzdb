@@ -4,8 +4,7 @@
 - **Created:** 2026-10-31
 - **Superseded by:** [ADR-0035](0035-resident-projections-retired.md)
 - **Amended by:** [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0022](0022-persisted-representations.md)
-- **Audit (2026-11-26):** checked against the code and later ADRs: superseded by [ADR-0035](0035-resident-projections-retired.md) (header already says so).
-- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), README invariants 1 and 5, README "Snapshot-aware column reads", open questions 4 and 5
+- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0012](0012-catalog-ddl-and-manifest.md)
 
 ## Context
 

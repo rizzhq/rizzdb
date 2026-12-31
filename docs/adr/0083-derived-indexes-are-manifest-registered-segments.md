@@ -2,6 +2,10 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Supersedes:** [ADR-0022](0022-persisted-representations.md)
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0031](0031-bitmap-dirty-only-on-change.md), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0040](0040-online-backup.md), [ADR-0044](0044-a-facet-request-s-range-answered-by-a-banded.md), [ADR-0046](0046-persistent-full-text-indexes-and-lazy-disk.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0052](0052-sql-full-text-search-predicates-and-bm25-ranking.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+- **Amended by:** [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md)
+- **Related:** [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)
 
 ## Context
 
@@ -188,3 +192,15 @@ validated 64-bit `Candidates` Roaring codec:
   the engine `Arc<MemoryManager>` for transient segment decoding, and `JsonBitmapSnapshot::match_values`,
   `match_range`, and `clean_path_counts` enforce `&dyn Resources` (`check_cancel()` and RAII
   `Reservation` accounting) throughout overlay and block scans.
+
+### 2026-12-23 — [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md)
+
+Replaces owned `VfsReadFile` handles on `.seg` segment readers with pooled `SegmentFile::Pooled` reads through `FilePool`.
+
+### 2026-12-23 — [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+
+Consolidates per-family `.seg` store orchestration (`Bitmap`, `JsonBitmap`, `Fulltext`) into generic `SegmentedIndexStore<F: SegmentFamily>`.
+
+### 2026-12-27 — [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md)
+
+Decodes `.seg` headers (`SegHeaderWire`), footers (`SegFooterWire`), and block trailers (`SegBlockTrailerWire`) via `zerocopy`.

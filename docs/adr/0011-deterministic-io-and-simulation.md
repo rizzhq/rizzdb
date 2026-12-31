@@ -2,10 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Amended by:** [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0038](0038-vfs-directory-lock-and-export.md), [ADR-0042](0042-maintenance-driver.md)
-- **Audit (2026-11-26):** Amended by [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0038](0038-vfs-directory-lock-and-export.md); the deterministic executor differs from the code. The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), README "Correctness and testing strategy"
+- **Amended by:** [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0038](0038-vfs-directory-lock-and-export.md), [ADR-0042](0042-maintenance-driver.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md), [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0012](0012-catalog-ddl-and-manifest.md)
 
 ## Context
 
@@ -57,15 +55,16 @@ reproducible.
 - `SimVfs` is a meaningful amount of code. It is built minimally and extended only
   when a phase needs it.
 
-## Amendments (2026-11-01)
+## Amendments
+
+### 2026-11-01
 
 - The experiment binary `rizzdb-experiment` (crate `rizzdb-bench`) may spawn threads. It is a test
   harness, not engine code; its crate-level `allow` names this amendment.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - **Differs from the code, with no later decision:** there is no seeded deterministic executor that runs all simulation concurrency. Deterministic tests use no executor and call `Engine::maintain`, or step hand-written manual executors; `ThreadExecutor` is the only `Executor` in engine code.
 - The `Vfs` has grown: `read_at`, `sync_data`, `random_u64` ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)), `create_preallocated`, and `lock`, `exists`, `export`, `local_dir` ([ADR-0038](0038-vfs-directory-lock-and-export.md)).
@@ -216,3 +215,23 @@ The seeded deterministic executor of the decision exists, under `--cfg shuttle` 
   identical engine and per-statement hash seeds, identical hash-table iteration orders, and
   bit-for-bit identical query outputs (`HashJoin`, `GROUP BY`, `PlanCache`), with zero `RandomState`
   or OS entropy in simulation.
+
+### 2026-11-02 — [ADR-0017](0017-conflict-table-and-two-horizons.md)
+
+Adds the injectable monotonic `Clock` seam (`SimClock` in simulation) alongside `Vfs`.
+
+### 2026-12-22 — [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md)
+
+Adds `StdVfs::open_read_only` and copy-on-write `ReadOnlyOverlayVfs` so offline verification cannot mutate the backing directory.
+
+### 2026-12-23 — [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+
+Backs `StdVfs::random_u64` and `SimVfs::new_ephemeral()` with OS CSPRNG (`getrandom`) and adds descriptor-confined `StdVfs::open_confined_backup_dir`.
+
+### 2026-12-28 — [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+
+Enforces static `REGULATED_TRAITS` conformance enrollment and `FORWARDING_WRAPPERS` completeness across `Vfs`/`Clock`/`Executor` implementations.
+
+### 2026-12-29 — [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
+
+Adds closure-scoped batched multi-file reads (`VfsReadFile::read_batch_unordered` / `IoBatch`) with deterministic `SimBatchFaults` on `SimVfs`.

@@ -2,18 +2,10 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-19
-- **Amended by:** [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Note:** amended; amended
-- **Audit (2026-11-26):** Amended (wording only). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26: databases that could hold a projection are refused with
-  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26)).
-- **Amended:** 2026-11-26: decision 3's crate `rizzdb-column` is folded into `rizzdb-lsm`
-  as `rizzdb_lsm::memtable`; the oracle is behind `rizzdb-lsm`'s `testing` feature
-  ([Amendments](#2026-11-26-1)).
-- **Related:** P2 plan decision D4 (the user, 2026-11-14) and D2 (no compatibility); supersedes
-  [ADR-0007](0007-column-segments-with-delta-merge.md) on acceptance; amends [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0022](0022-persisted-representations.md), [ADR-0030](0030-online-index-build-and-representation-drops.md) and [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md); [ADR-0015](0015-column-primary-tables.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md); README
-  invariants 1, 5 and 7; architecture review P4
+- **Supersedes:** [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0022](0022-persisted-representations.md)
+- **Amends:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)
+- **Amended by:** [ADR-0036](0036-manifest-edit-log.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+- **Related:** [ADR-0015](0015-column-primary-tables.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)
 
 ## Context
 
@@ -108,10 +100,11 @@ The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row
   (`drop_projection` is deleted with the kind). [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) gets one (decision 5: no projection
   fetch source).
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - Decision 0's precondition was missed on runs `p25-post-1/2` and met on `p25-post-5` after the user-chosen change A10c, not on the medians of `p25-post-1.3` (P2 decision log rows 33(a), 34(c)).
 - Decision 6's "the earlier value" is 0.35.
@@ -141,8 +134,12 @@ the framework's only synchronous representation; the framework and the index wri
 together to `rizzdb-index` ([ADR-0041](0041-foundation-crate-and-index-crate.md)), so the trait naming the writer creates no dependency
 between crates.
 
-### 2026-11-29 — I3
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
 
 In the commit that moves it: decision 4's framework and the bitmap
 index writer it names (`SyncWriter::index_writer`) are both in `rizzdb-index`
 (`rizzdb_index::sync_rep`, `rizzdb_index::writer`), as the amendment of 2026-11-28 expected.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Retires `SyncReps` bitmap maintenance and reintroduces `<id:020>.seg` files as `FileKind::IndexSegment` for derived indexes.

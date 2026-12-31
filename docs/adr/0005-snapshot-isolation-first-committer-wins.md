@@ -2,10 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Amended by:** [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0035](0035-resident-projections-retired.md)
-- **Audit (2026-11-26):** Amended by [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0035](0035-resident-projections-retired.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), README open question 7
+- **Amended by:** [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0059](0059-tables-without-a-primary-key-via-optional-tree.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0102](0102-unified-transaction-write-overlay-for-spilled.md)
+- **Related:** [ADR-0003](0003-single-commit-sequencer.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0008](0008-bitmap-index-candidate-superset.md)
 
 ## Context
 
@@ -74,7 +72,9 @@ every access path.
 - Long transactions with many writes have a higher abort rate under contention, which is
   measured.
 
-## Amendments (2026-11-01)
+## Amendments
+
+### 2026-11-01
 
 - The write-set overlay lives in the transaction's access methods (row scan, range scan, point
   lookup, projection scan, index lookup). Each uses the path's narrowing predicate as the
@@ -82,13 +82,32 @@ every access path.
   This replaces "the executor applies one overlay". The forced-path differential
   checks that every path agrees with the transaction's own writes.
 
-## Amendments (ADR audit, 2026-11-26)
+### 2026-11-26
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+Changes from the initial decision:
 
 - Validation reads an in-memory recent-change table (`ConflictTable`), not committed versions in the row store ([ADR-0017](0017-conflict-table-and-two-horizons.md)).
 - "Read-only transactions never abort" no longer holds without qualification: a read-only snapshot can be revoked under the retention budget and a read-write one expires (`SnapshotTooOld`) ([ADR-0017](0017-conflict-table-and-two-horizons.md)).
 - The primary key is a composite encoded `Key`; unique ordered indexes add `UniqueViolation` and their own conflict key space ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) decision 4).
 - The column projection is no longer an access path ([ADR-0035](0035-resident-projections-retired.md)).
 - Still holds: snapshot isolation with first-committer-wins, `WriteConflict`, `DuplicateKey`, `PrimaryKeyChanged`.
+
+### 2026-12-11 — [ADR-0059](0059-tables-without-a-primary-key-via-optional-tree.md)
+
+Allows keyless multiset tables (`0` primary-key columns) using `RowId` FCW conflict detection without primary-key uniqueness checks.
+
+### 2026-12-12 — [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
+
+Extends Snapshot Isolation read-your-writes and FCW `40001` conflict detection to transactional DDL via `StagedCatalog`.
+
+### 2026-12-15 — [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md)
+
+Adds pessimistic row/table locks (`FOR UPDATE`/`FOR SHARE`, `UPDATE`/`DELETE`, deadlock detection, and fresh-snapshot retry) ahead of FCW validation.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Enforces primary-key uniqueness through each keyed table's catalog-owned ordered unique index (`Tree::Index(pk_id)`).
+
+### 2026-12-23 — [ADR-0102](0102-unified-transaction-write-overlay-for-spilled.md)
+
+Encapsulates in-memory and spilled uncommitted writes behind `WriteOverlay` so read-your-writes holds uniformly for spilled transactions.

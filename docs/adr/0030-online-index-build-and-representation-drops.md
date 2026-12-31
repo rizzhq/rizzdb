@@ -2,14 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-16
-- **Superseded in part by:** [ADR-0035](0035-resident-projections-retired.md)
-- **Amended by:** [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Audit (2026-11-26):** Superseded in part by [ADR-0035](0035-resident-projections-retired.md); amended (P2 decision log row 17). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) (ordered indexes as table trees), [ADR-0012](0012-catalog-ddl-and-manifest.md) (catalog DDL and the
-  manifest), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) (synchronous maintenance, non-blocking reads), [ADR-0019](0019-lock-hold-invariant.md) (lock-hold
-  invariant), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md) (schema evolution: `ColumnInUse`), [ADR-0022](0022-persisted-representations.md) (persisted
-  representations), [ADR-0023](0023-group-commit-and-watermarks.md) (the commit section and drained DDL); README invariants 1–3
+- **Amends:** [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0024](0024-narrow-table-storage-traits.md)
+- **Amended by:** [ADR-0035](0035-resident-projections-retired.md), [ADR-0037](0037-change-driven-storage-policy.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+- **Related:** [ADR-0019](0019-lock-hold-invariant.md), [ADR-0022](0022-persisted-representations.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)
 
 ## Context
 
@@ -126,16 +121,17 @@ review). an earlier revision retires projections, so it needs a way to remove th
 - A build that cannot finish (for example, an `Io` error in its scan) leaves the index
   `Building` and retries with the storage task's backoff. It never blocks commits.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - `drop_projection`, `DropProjection` and the projection half of `ColumnInUse` (decision 7) are deleted; only `drop_index` remains ([ADR-0035](0035-resident-projections-retired.md) decisions 1 and 5).
 - The build is an engine-side state machine with its own task (`StorageTask::Build`, `build_step`), not a maintenance step of the table (P2 decision log row 17).
 - Before the install, a flushing checkpoint raises the table's `replay_from` to `T0` ([ADR-0037](0037-change-driven-storage-policy.md) implementation note).
 
-### 2026-11-29 — I4
+### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
 
 The online build of an ordered index and the replay of its deltas stay in the engine
 (`crates/rizzdb-txn/src/build.rs`, `recovery.rs`); the entry encoding they use (`OrderedIx`) and
@@ -160,7 +156,7 @@ Amends decision 5 and Consequences for permanent non-retryable ordered-index bui
   for automatic table fallback, `wait_index_ready` immediately returns `Error::IndexBuildFailed`,
   and `drop_index` removes the failed definition and releases its name and `ColumnInUse`.
 
-### 2026-12-12 — backfilled 2026-12-19
+### 2026-12-12
 
 Amends Consequences for the SQL layer (`CREATE [UNIQUE] INDEX`, embedded `Connection` and
 `pgwire`):
@@ -173,3 +169,23 @@ Amends Consequences for the SQL layer (`CREATE [UNIQUE] INDEX`, embedded `Connec
   index via `drop_index` and returns the error directly from `CREATE [UNIQUE] INDEX`.
 - Once SQL `CREATE UNIQUE INDEX` returns `Ok`, the index is `Ready` and immediately enforces
   uniqueness on the next statement with zero race window.
+
+### 2026-12-12 — [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
+
+Allows `CREATE INDEX` and `DROP INDEX` inside explicit transactions with savepoint rollback.
+
+### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
+
+Routes synchronous autocommit index DDL through `run_autocommit_ddl` while keeping `create_ordered_index` asynchronous at `T0`.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Builds and drops Bitmap, JsonBitmap, and Fulltext indexes as manifest-registered `.seg` segment sets with deferred file retirement.
+
+### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
+
+Forbids standalone `DROP INDEX` on a table's `primary_key_index` outside atomic `DropTable` batches.
+
+### 2026-12-23 — [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+
+Replaces derived-index boolean build flags with retryable `BuildState::{Live, ActiveScan, PendingRetry}` gated by `CloseState::enter()`.

@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-14
+- **Amends:** [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md)
+- **Amended by:** [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
 
 ## Context
 
@@ -85,3 +87,23 @@ query's `QueryMemoryPool` through a crate-boundary bridge, mirroring the cancell
 
 This is a bridge for the `Vec`-returning `Txn` read API; streaming cursors that are bounded
 inside `next_batch()` replace it where the query layer pulls chunks itself.
+
+### 2026-12-14 — [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md)
+
+Replaces `Vec`-returning `Txn` key and ordered-index range scans with pull-based `RowCursor` streaming enforced by `xtask`.
+
+### 2026-12-15 — [ADR-0080](0080-explicit-query-context-one-memory-reservation.md)
+
+Replaces `ExecCtx`, thread-local memory/cancel hooks, and `EnsureCooperative` with explicit `&QueryCtx` / `Resources` and batch-handover cancellation.
+
+### 2026-12-17 — [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)
+
+Unifies query, cache, write-buffer, resident-meta, spill, and recovery memory budgets under one engine `MemoryManager`.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Replaces manual `VecAllocExt`/`HashMapAllocExt` pre-checks with Rust 1.100 `BoundedAlloc`-backed `TrackedVec`, `TrackedBuf`, and `TrackedHashMap`.
+
+### 2026-12-29 — [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
+
+Replaces `Result<_, String>` on `BoundedDecodeSink` and `rizzdb-lsm` decoders with `Copy` error enums (`ColumnDecodeError`, `BlockDecodeError`, `FsstDecodeError`).

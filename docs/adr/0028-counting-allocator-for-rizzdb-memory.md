@@ -2,8 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-16
-- **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code.
-- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md) (disallowed APIs; no `unsafe` without an ADR)
+- **Amended by:** [ADR-0085](0085-resource-oracle-generated-statements-under-a.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md)
 
 ## Context
 

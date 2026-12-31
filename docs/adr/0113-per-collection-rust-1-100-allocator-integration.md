@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-24
+- **Amends:** [ADR-0010](0010-p0-data-types.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0085](0085-resource-oracle-generated-statements-under-a.md), [ADR-0086](0086-explain-text-of-the-new-engine-s-plans.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md)
+- **Amended by:** [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md), [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md), [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
+- **Related:** [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)
 
 ## Context
 
@@ -195,3 +198,19 @@ guardrails and adversarial runtime enforcement:
    compile-time constant, `.min`/`.clamp`, a linearly bounded already-resident `.len()`, a
    `Tracked*`/`Accounting*` container, or a narrow `// alloc-bounded: <reason>` marker for verified
    pre-bounded sites.
+
+### 2026-12-28 — [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+
+Makes `syn`-based `memory_rules.rs` checks fail-closed on parse errors, catches ident wildcards in byte estimators, and enrolls `Resources` in `REGULATED_TRAITS`.
+
+### 2026-12-28 — [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md)
+
+Combines `CountingAlloc` live bytes with non-reclaimable cgroup/OS working-set bytes in a 3-tier hysteresis server memory-pressure watchdog.
+
+### 2026-12-28 — [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
+
+Adds 128 KiB physical `Slab` / `WorkSlab` / `SlabSlice` accounting and gap-free cross-class slab transfers alongside `Tracked*` collections.
+
+### 2026-12-29 — [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
+
+Packs batched storage reads directly into `MemoryArbitrator` `WorkSlab`s and updates `xtask`'s audited `unsafe_code` allowlist.

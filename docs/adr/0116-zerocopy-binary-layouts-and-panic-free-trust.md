@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-27
+- **Amends:** [ADR-0014](0014-lsm-row-store.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+- **Amended by:** [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md)
+- **Related:** [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md), [ADR-0100](0100-atomic-pgwire-framing-poison-on-partial-write.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)
 
 ## Context
 
@@ -49,3 +52,9 @@ and decoding Bloom filter blocks into heap `Box<[u64]>` allocates per cache miss
   boundary fails `cargo clippy -- -D warnings`.
 - Zero-copy `no_std`-compatible wire layouts directly enable Tier 1 `#![no_std]` isolation and
   `cargo-kani` formal verification of binary decoders in follow-up work.
+
+## Amendments
+
+### 2026-12-27 — [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md)
+
+Moves `.run`, `.seg`, WAL, and `BloomView` `zerocopy` wire layouts and decoders into pure `#![no_std]` (zero `alloc`) `crates/rizzdb-wire`.

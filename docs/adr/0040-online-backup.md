@@ -2,17 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-22
-- **Amended by:** [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)
-- **Note:** amended: the export always copies; amended; amended
-- **Audit (2026-11-26):** Amended: the export always copies (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26: `BackupOptions.mode` and `BackupReport.linked_bytes`
-  are removed ([Amendments](#amendments-2026-11-26)).
-- **Amended:** 2026-11-27, the earlier amendment: a failed backup's cleanup stops at a failed
-  barrier, so it may leave a complete backup behind; no barrier when the manifest was never
-  created ([Amendments](#amendments-2026-11-27)).
-- **Related:** [ADR-0012](0012-catalog-ddl-and-manifest.md) and [ADR-0036](0036-manifest-edit-log.md) (manifest), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) (WAL retention), [ADR-0023](0023-group-commit-and-watermarks.md) (sealing the WAL),
-  [ADR-0038](0038-vfs-directory-lock-and-export.md) (lock and export); README invariants 2, 3 and 6; architecture review P11
+- **Amended by:** [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+- **Related:** [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0038](0038-vfs-directory-lock-and-export.md)
 
 ## Context
 
@@ -84,26 +75,27 @@ and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpo
 - Incremental and point-in-time backups, and backups to object storage, are not provided. An
   incremental backup could reuse holds and the edit log ([ADR-0036](0036-manifest-edit-log.md)) later.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - The export is always a copy, never a link (decision 3 and the consequences); `BackupReport.linked_bytes` is always 0 (P2 decision log rows 41, 60).
 - Known cost: each backup exports one full preallocated 4 MiB WAL segment (rows 42(b), 55); the trim is P4 an earlier revision.
 
-## Amendments (2026-11-26)
+### 2026-11-26
 
-### 2026-11-26 — export mode and linked bytes removed
+**Export mode and linked bytes removed.**
 
 With [ADR-0038](0038-vfs-directory-lock-and-export.md)'s amendment of the same date: `BackupOptions` has no field (`mode` is gone; the struct stays, so
 `Engine::backup(dest, options)` keeps its signature), and `BackupReport.linked_bytes` is gone:
 `copied_bytes` counts every byte the backup wrote. The bench's `backup` subcommand loses its
 `--copy` flag and its "linked" figures (`gce-startup.sh` drops the flag in the same commit).
 
-## Amendments (2026-11-27)
+### 2026-11-27
 
-### 2026-11-27 — item 5: the cleanup stops at a failed barrier
+**The cleanup stops at a failed barrier.**
 
 Decision 4's "on an error without a crash, the backup drops the hold and removes what it
 created" holds only while the manifest's removal is durable. The cleanup removes the manifest
@@ -112,17 +104,31 @@ its files stay. A failed backup may then leave a complete backup behind, which `
 to its `T`; after a crash the directory may instead hold no manifest (an interrupted backup).
 A manifest that was never created (its `create` failed) counts as removed.
 
-### 2026-11-27 — batch A review, finding 3: no barrier without a manifest
+### 2026-11-27
+
+**No barrier without a manifest.**
 
 The barrier above is needed only when a manifest may exist. When the manifest's `create`
 failed, no file can hold its snapshot (at most an empty one, which `open` skips as torn), so
 the cleanup removes that name best effort and then every data file, whatever `sync_dir` and
 `exists` return. A destination that holds a manifest is still always a complete backup.
 
-### 2026-12-09 — ADR-0051
+### 2026-12-09 — [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)
 
 Because direct-run `Engine::bulk_load` ([ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)) installs a checkpoint at `t0 + 1` and
 advances the WAL watermark without writing a WAL frame for `t0 + 1`, an active backup hold
 (`BackupPoint::Held` through `BackupPoint::Sealed`) cannot straddle a direct `bulk_load` without
 breaking recovery from the held manifest + WAL tail. Direct `bulk_load` must fall back to
 WAL-logged `bulk_load_batched` while a backup hold is active.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Pins and exports manifest-registered `<id:020>.seg` files during online backup identically to `.run` files.
+
+### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
+
+Exports manifest-held and committed `BlobCatalog` `.blb` files (`created_ts <= backup_ts`) during online backup.
+
+### 2026-12-23 — [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
+
+Confines `pgwire` `BACKUP TO` under `--backup-root` + `--allow-maintenance` via `open_confined_backup_dir` with cooperative cancellation.

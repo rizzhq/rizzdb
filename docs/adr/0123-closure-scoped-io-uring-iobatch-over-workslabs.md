@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-29
+- **Amends:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+- **Related:** [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
 
 ## Context
 

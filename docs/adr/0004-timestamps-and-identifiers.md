@@ -2,10 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Amended by:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md)
-- **Audit (2026-11-26):** Amended by [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md). The body below is the decision as accepted; what no longer
-  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), README invariant 4, README "Logical identity and MVCC"
+- **Amended by:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md)
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md)
 
 ## Context
 
@@ -57,11 +55,20 @@ independent of physical location. These types appear in every crate, so they mus
   rule.
 - Allocated but never committed sequences (aborted inserts) leave gaps. That is fine.
 
-## Amendments (ADR audit, 2026-11-26)
+## Amendments
 
-Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
-The body above is unchanged. What it says that is no longer true:
+### 2026-11-26
+
+Changes from the initial decision:
 
 - `RowId` is `{ sequence: u64 }`, 8 bytes, allocated per table; `PartitionId` is deleted until partitions exist ([ADR-0025](0025-encoded-keys-and-composite-primary-keys.md) decision 5).
 - `next_sequence` is stored in each table's manifest component and `next_txn_id` in the system component, not in one checkpoint ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)).
 - Still holds: the `Timestamp`, `TxnId` and `CatalogVersion` newtypes and `Snapshot { read_ts, catalog_version }`.
+
+### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
+
+Advances `next_txn_id` past untimestamped `KIND_TXN_CHUNK` and `KIND_TXN_ABORT` WAL frames during recovery.
+
+### 2026-12-15 — [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md)
+
+Allocates a fresh `TxnId` on `Txn::rollback_to_fresh_snapshot` during first-statement row-lock wait retries.

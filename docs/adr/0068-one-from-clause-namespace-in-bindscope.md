@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-14
+- **Amends:** [ADR-0052](0052-sql-full-text-search-predicates-and-bm25-ranking.md), [ADR-0062](0062-unified-sql-binder-slotid-ir-and-typecoercion.md)
+- **Amended by:** [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+- **Related:** [ADR-0069](0069-one-bound-aggregate-plan-for-grouped-selects.md), [ADR-0076](0076-column-names-of-the-parsed-ast-are-resolved-only.md)
 
 ## Context
 
@@ -87,3 +90,7 @@ names an output column first, `order_output_hits`). A reference that does not re
 column that is not the key, sends the statement down the full path, which reports the error.
 Binding the statement for each execution instead was rejected: it would add the binder's cost
 to every ad hoc point read, which the shortcut exists to avoid.
+
+### 2026-12-15 — [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+
+Deletes legacy `binder.rs`, AST evaluators, and `rizzdb_sql::key_lookup` once all execution routes through `rizzdb-exec`.

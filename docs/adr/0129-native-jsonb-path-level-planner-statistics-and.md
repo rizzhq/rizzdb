@@ -2,6 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-30
+- **Amends:** [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0054](0054-sql-checkpoint-and-compact-maintenance.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md)
+- **Related:** [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0086](0086-explain-text-of-the-new-engine-s-plans.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
 
 ## Context
 

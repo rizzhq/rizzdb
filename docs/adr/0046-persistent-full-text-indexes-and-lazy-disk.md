@@ -2,8 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-07
-- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md) (I/O only through `Vfs`), [ADR-0022](0022-persisted-representations.md) (persisted secondary representations),
-  [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) (filtered facet counts)
+- **Amended by:** [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0022](0022-persisted-representations.md), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md)
 
 ## Context
 
@@ -143,3 +143,19 @@ every term and roaring bitmap into an in-memory `BTreeMap` on `Engine::open()`, 
   with 64-bit `rizzdb_index::Candidates`. Tables with `RowId.sequence > u32::MAX` now match and
   filter cleanly on `Txn::fts_scan_fallback_u64` without silent truncation, while tables fitting in
   `u32` keep an O(1) single-chunk `Candidates::to_u32` / `from_u32` fast path.
+
+### 2026-12-07 — [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md)
+
+Extends `IndexKind::Fulltext` to tokenize and index all string leaf values inside `DataType::Json` columns.
+
+### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+
+Moves persistent full-text index file magic to `RZFTS  `.
+
+### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
+
+Replaces standalone `.fts` sidecar files and table-scan fallback with 64-bit `RowId` manifest-registered `.seg` base/delta segments.
+
+### 2026-12-23 — [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md)
+
+Consolidates full-text `.seg` store orchestration, retryable online builds, and `ENOSPC` recovery fallback into `SegmentedIndexStore`.

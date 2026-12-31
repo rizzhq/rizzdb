@@ -1,0 +1,781 @@
+//! Strict schema, bidirectional lineage symmetry, and `## Amendments` consistency rules for
+//! Architecture Decision Records (`docs/adr/NNNN-<slug>.md`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use super::Res;
+
+/// Canonical ADR metadata header keys in required order.
+const HEADER_KEYS: &[&str] = &[
+    "Status",
+    "Created",
+    "Supersedes",
+    "Superseded by",
+    "Amends",
+    "Amended by",
+    "Related",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdrLink {
+    pub(crate) num: String,
+    pub(crate) target: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct AdrFile {
+    pub(crate) rel: String,
+    pub(crate) file_name: String,
+    pub(crate) num: String,
+    pub(crate) status: String,
+    pub(crate) supersedes: Vec<AdrLink>,
+    pub(crate) superseded_by: Vec<AdrLink>,
+    pub(crate) amends: Vec<AdrLink>,
+    pub(crate) amended_by: Vec<AdrLink>,
+    pub(crate) related: Vec<AdrLink>,
+    pub(crate) has_amendments_section: bool,
+    pub(crate) amendment_heading_links: Vec<AdrLink>,
+    pub(crate) amendment_adr_mentions: BTreeSet<String>,
+}
+
+fn is_four_digits(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_valid_adr_slug_filename(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".md") else {
+        return false;
+    };
+    if stem.len() < 6 || !is_four_digits(&stem[..4]) || stem.as_bytes()[4] != b'-' {
+        return false;
+    }
+    let slug = &stem[5..];
+    !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Parses a non-empty comma-separated list of `[ADR-NNNN](NNNN-<slug>.md)` links, enforcing
+/// strictly ascending ADR numbers and rejecting self-references.
+fn parse_adr_link_list(
+    rel: &str,
+    field_label: &str,
+    self_num: &str,
+    raw: &str,
+    errors: &mut Vec<String>,
+) -> Vec<AdrLink> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        errors.push(format!(
+            "{rel}: `{field_label}` must not be empty (omit the line when unused)"
+        ));
+        return Vec::new();
+    }
+    let mut out: Vec<AdrLink> = Vec::new();
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        let parsed = (|| -> Option<AdrLink> {
+            let rest = item.strip_prefix("[ADR-")?;
+            let (num, tail) = rest.split_once("](")?;
+            let target = tail.strip_suffix(')')?;
+            if !is_four_digits(num) || !is_valid_adr_slug_filename(target) || &target[..4] != num {
+                return None;
+            }
+            Some(AdrLink {
+                num: num.to_owned(),
+                target: target.to_owned(),
+            })
+        })();
+        let Some(link) = parsed else {
+            errors.push(format!(
+                "{rel}: `{field_label}` item `{item}` must be a clean relative link `[ADR-NNNN](NNNN-<slug>.md)`"
+            ));
+            continue;
+        };
+        if link.num == self_num {
+            errors.push(format!(
+                "{rel}: `{field_label}` must not reference itself (ADR-{self_num})"
+            ));
+            continue;
+        }
+        if let Some(prev) = out.last()
+            && prev.num >= link.num
+        {
+            errors.push(format!(
+                "{rel}: `{field_label}` links must be strictly ascending without duplicates (saw ADR-{} after ADR-{})",
+                link.num, prev.num
+            ));
+            continue;
+        }
+        out.push(link);
+    }
+    out
+}
+
+fn collect_adr_mentions(line: &str, out: &mut BTreeSet<String>) {
+    for r in crate::refs::refs(line) {
+        if let crate::refs::Ref::Adr(n) = r {
+            out.insert(n);
+        }
+    }
+}
+
+/// Parses and validates a single ADR markdown document (`rel` is used in error messages;
+/// `file_name` is the basename `NNNN-<slug>.md`).
+pub(crate) fn parse_adr(
+    rel: &str,
+    file_name: &str,
+    text: &str,
+    errors: &mut Vec<String>,
+) -> Option<AdrFile> {
+    if !is_valid_adr_slug_filename(file_name) {
+        errors.push(format!(
+            "{rel}: ADR file name `{file_name}` must match `NNNN-<lowercase-slug>.md`"
+        ));
+        return None;
+    }
+    let num = file_name[..4].to_owned();
+    if text.starts_with("---\n") {
+        errors.push(format!(
+            "{rel}: ADR must use Markdown metadata header, not YAML front matter"
+        ));
+        return None;
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let first = lines.first().copied().unwrap_or("");
+    let expected_h1 = format!("# ADR-{num} — ");
+    let Some(title) = first.strip_prefix(&expected_h1) else {
+        errors.push(format!(
+            "{rel}: first line must start with `{expected_h1}<title>`"
+        ));
+        return None;
+    };
+    if title.trim().is_empty() {
+        errors.push(format!("{rel}: empty ADR title in H1 heading"));
+    }
+
+    // Parse metadata header block before the first `## ` heading.
+    let first_h2 = lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, l)| l.starts_with("## "))
+        .map(|(idx, _)| idx)
+        .unwrap_or(lines.len());
+
+    let mut raw_entries: Vec<(String, String)> = Vec::new();
+    let mut started_meta = false;
+    let mut ended_meta = false;
+    for &line in &lines[1..first_h2] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if started_meta {
+                ended_meta = true;
+            }
+            continue;
+        }
+        if ended_meta {
+            errors.push(format!(
+                "{rel}: unexpected content `{trimmed}` between metadata header and first `## ` section"
+            ));
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- **") {
+            let Some((key, raw_val)) = rest.split_once(":**") else {
+                errors.push(format!(
+                    "{rel}: malformed metadata bullet `{trimmed}` (expected `- **Key:** value`)"
+                ));
+                continue;
+            };
+            started_meta = true;
+            raw_entries.push((key.trim().to_owned(), raw_val.trim().to_owned()));
+        } else if started_meta && line.starts_with("  ") {
+            if let Some(last) = raw_entries.last_mut() {
+                if !last.1.is_empty() {
+                    last.1.push(' ');
+                }
+                last.1.push_str(trimmed);
+            }
+        } else {
+            errors.push(format!(
+                "{rel}: unexpected line `{trimmed}` in ADR header before first `## ` section"
+            ));
+            break;
+        }
+    }
+
+    let mut status_val: Option<String> = None;
+    let mut has_created = false;
+    let mut supersedes = Vec::new();
+    let mut superseded_by = Vec::new();
+    let mut amends = Vec::new();
+    let mut amended_by = Vec::new();
+    let mut related = Vec::new();
+    let mut prev_order: Option<usize> = None;
+
+    for (key, val) in &raw_entries {
+        let Some(order) = HEADER_KEYS.iter().position(|&k| k == key) else {
+            errors.push(format!(
+                "{rel}: unknown ADR header key `{key}` (allowed in order: {})",
+                HEADER_KEYS.join(", ")
+            ));
+            continue;
+        };
+        if let Some(prev) = prev_order
+            && order <= prev
+        {
+            errors.push(format!(
+                "{rel}: ADR header key `{key}` is duplicated or out of canonical order ({})",
+                HEADER_KEYS.join(" -> ")
+            ));
+        }
+        prev_order = Some(order);
+
+        match key.as_str() {
+            "Status" => {
+                if !matches!(val.as_str(), "proposed" | "accepted" | "superseded") {
+                    errors.push(format!(
+                        "{rel}: invalid status `{val}` (expected `proposed`, `accepted`, or `superseded`)"
+                    ));
+                }
+                status_val = Some(val.clone());
+            }
+            "Created" => {
+                if !is_iso_date(val) {
+                    errors.push(format!(
+                        "{rel}: invalid created date `{val}` (expected YYYY-MM-DD)"
+                    ));
+                }
+                has_created = true;
+            }
+            "Supersedes" => {
+                supersedes = parse_adr_link_list(rel, "Supersedes", &num, val, errors);
+            }
+            "Superseded by" => {
+                superseded_by = parse_adr_link_list(rel, "Superseded by", &num, val, errors);
+            }
+            "Amends" => {
+                amends = parse_adr_link_list(rel, "Amends", &num, val, errors);
+            }
+            "Amended by" => {
+                amended_by = parse_adr_link_list(rel, "Amended by", &num, val, errors);
+            }
+            "Related" => {
+                related = parse_adr_link_list(rel, "Related", &num, val, errors);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    if status_val.is_none() || !has_created {
+        errors.push(format!(
+            "{rel}: header must include `- **Status:**` and `- **Created:**`"
+        ));
+    }
+    let status = status_val.unwrap_or_default();
+    if status == "superseded" && superseded_by.is_empty() {
+        errors.push(format!(
+            "{rel}: status is `superseded` without `- **Superseded by:**`"
+        ));
+    }
+    if status != "superseded" && !superseded_by.is_empty() {
+        errors.push(format!(
+            "{rel}: `- **Superseded by:**` requires `- **Status:** superseded`"
+        ));
+    }
+    if status == "proposed" && (!supersedes.is_empty() || !amends.is_empty()) {
+        errors.push(format!(
+            "{rel}: `proposed` reservation ADR must not declare `Supersedes` or `Amends` before acceptance"
+        ));
+    }
+
+    // Disjointness across header link fields on the same ADR.
+    let mut seen_targets: BTreeMap<String, &'static str> = BTreeMap::new();
+    for (label, list) in [
+        ("Supersedes", &supersedes),
+        ("Superseded by", &superseded_by),
+        ("Amends", &amends),
+        ("Amended by", &amended_by),
+        ("Related", &related),
+    ] {
+        for link in list {
+            if let Some(prev_label) = seen_targets.insert(link.num.clone(), label) {
+                errors.push(format!(
+                    "{rel}: ADR-{} appears in both `{prev_label}` and `{label}`",
+                    link.num
+                ));
+            }
+        }
+    }
+
+    // Directionality on lineage fields.
+    for link in &supersedes {
+        if link.num >= num {
+            errors.push(format!(
+                "{rel}: `Supersedes` target ADR-{} must be older than ADR-{num}",
+                link.num
+            ));
+        }
+    }
+    for link in &superseded_by {
+        if link.num <= num {
+            errors.push(format!(
+                "{rel}: `Superseded by` target ADR-{} must be newer than ADR-{num}",
+                link.num
+            ));
+        }
+    }
+    for link in &amends {
+        if link.num >= num {
+            errors.push(format!(
+                "{rel}: `Amends` target ADR-{} must be older than ADR-{num}",
+                link.num
+            ));
+        }
+    }
+    for link in &amended_by {
+        if link.num <= num {
+            errors.push(format!(
+                "{rel}: `Amended by` target ADR-{} must be newer than ADR-{num}",
+                link.num
+            ));
+        }
+    }
+
+    // Body section structure & `## Amendments` parsing (skipping fenced code blocks).
+    let mut in_fence = false;
+    let mut has_decision = false;
+    let mut amendments_start: Option<usize> = None;
+    let mut h2_sections: Vec<(usize, &str)> = Vec::new();
+    for (idx, &line) in lines.iter().enumerate().skip(first_h2) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix("## ") {
+            let sec_trimmed = sec.trim();
+            h2_sections.push((idx, sec_trimmed));
+            if sec_trimmed == "Decision" {
+                has_decision = true;
+            } else if sec_trimmed == "Amendments" {
+                if amendments_start.is_some() {
+                    errors.push(format!("{rel}: duplicate `## Amendments` section"));
+                } else {
+                    amendments_start = Some(idx);
+                }
+            } else if sec_trimmed.starts_with("Amendments") {
+                errors.push(format!(
+                    "{rel}: non-standard amendments heading `## {sec_trimmed}` (use exact `## Amendments`)"
+                ));
+            } else if sec_trimmed.eq_ignore_ascii_case("What no longer holds") {
+                errors.push(format!(
+                    "{rel}: `## {sec_trimmed}` is disallowed (record changes under `## Amendments` on the older ADR)"
+                ));
+            }
+        }
+    }
+
+    if !has_decision {
+        errors.push(format!("{rel}: missing `## Decision` section"));
+    }
+    if let Some(am_idx) = amendments_start
+        && let Some(&(_, last_sec)) = h2_sections.last()
+        && last_sec != "Amendments"
+    {
+        let _ = am_idx;
+        errors.push(format!(
+            "{rel}: `## Amendments` must be the final `## ` section (found `## {last_sec}` after it)"
+        ));
+    }
+
+    let mut amendment_heading_links = Vec::new();
+    let mut amendment_adr_mentions = BTreeSet::new();
+    if let Some(am_idx) = amendments_start {
+        let mut in_am_fence = false;
+        let mut h3_count = 0usize;
+        for &line in &lines[am_idx + 1..] {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_am_fence = !in_am_fence;
+                continue;
+            }
+            if in_am_fence {
+                continue;
+            }
+            collect_adr_mentions(line, &mut amendment_adr_mentions);
+            if let Some(h3) = line.strip_prefix("### ") {
+                h3_count += 1;
+                let h3_trimmed = h3.trim();
+                if let Some((date_part, links_part)) = h3_trimmed.split_once(" — ") {
+                    if !is_iso_date(date_part.trim()) {
+                        errors.push(format!(
+                            "{rel}: invalid date in amendment heading `### {h3_trimmed}` (expected `### YYYY-MM-DD` or `### YYYY-MM-DD — [ADR-NNNN](...)`)"
+                        ));
+                    }
+                    let links =
+                        parse_adr_link_list(rel, "### Amendments entry", &num, links_part, errors);
+                    amendment_heading_links.extend(links);
+                } else if !is_iso_date(h3_trimmed) {
+                    errors.push(format!(
+                        "{rel}: invalid amendment heading `### {h3_trimmed}` (expected `### YYYY-MM-DD` or `### YYYY-MM-DD — [ADR-NNNN](...)`)"
+                    ));
+                }
+            }
+        }
+        if h3_count == 0 {
+            errors.push(format!(
+                "{rel}: `## Amendments` section has no dated `### YYYY-MM-DD` entry"
+            ));
+        }
+    }
+
+    Some(AdrFile {
+        rel: rel.to_owned(),
+        file_name: file_name.to_owned(),
+        num,
+        status,
+        supersedes,
+        superseded_by,
+        amends,
+        amended_by,
+        related,
+        has_amendments_section: amendments_start.is_some(),
+        amendment_heading_links,
+        amendment_adr_mentions,
+    })
+}
+
+/// Validates cross-record ADR graph invariants across a parsed set of ADRs.
+pub(crate) fn validate_adr_graph(adrs: &[AdrFile], errors: &mut Vec<String>) {
+    let mut by_num: BTreeMap<&str, &AdrFile> = BTreeMap::new();
+    for adr in adrs {
+        if let Some(prev) = by_num.insert(&adr.num, adr) {
+            errors.push(format!(
+                "{}: duplicate ADR number ADR-{} (also {})",
+                adr.rel, adr.num, prev.rel
+            ));
+        }
+    }
+
+    for adr in adrs {
+        // 1. Every link points to an existing ADR with the exact matching filename.
+        for (label, list) in [
+            ("Supersedes", &adr.supersedes),
+            ("Superseded by", &adr.superseded_by),
+            ("Amends", &adr.amends),
+            ("Amended by", &adr.amended_by),
+            ("Related", &adr.related),
+            ("### Amendments entry", &adr.amendment_heading_links),
+        ] {
+            for link in list {
+                match by_num.get(link.num.as_str()) {
+                    None => errors.push(format!(
+                        "{}: `{label}` references missing ADR-{}",
+                        adr.rel, link.num
+                    )),
+                    Some(target) if target.file_name != link.target => errors.push(format!(
+                        "{}: `{label}` link target `{}` does not match `{}`",
+                        adr.rel, link.target, target.file_name
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+
+        // 2. Bidirectional symmetry: `Supersedes` <-> `Superseded by`, `Amends` <-> `Amended by`.
+        for link in &adr.supersedes {
+            if let Some(older) = by_num.get(link.num.as_str())
+                && !older.superseded_by.iter().any(|b| b.num == adr.num)
+            {
+                errors.push(format!(
+                    "{}: ADR-{} lists `Supersedes: ADR-{}` so {} must have `Status: superseded` and list ADR-{} in `Superseded by`",
+                    older.rel, adr.num, older.num, older.file_name, adr.num
+                ));
+            }
+        }
+        for link in &adr.superseded_by {
+            if let Some(newer) = by_num.get(link.num.as_str())
+                && !newer.supersedes.iter().any(|s| s.num == adr.num)
+            {
+                errors.push(format!(
+                    "{}: ADR-{} lists `Superseded by: ADR-{}` so {} must list ADR-{} in `Supersedes`",
+                    newer.rel, adr.num, newer.num, newer.file_name, adr.num
+                ));
+            }
+        }
+        for link in &adr.amends {
+            if let Some(older) = by_num.get(link.num.as_str())
+                && !older.amended_by.iter().any(|b| b.num == adr.num)
+            {
+                errors.push(format!(
+                    "{}: ADR-{} lists `Amends: ADR-{}` so {} must list ADR-{} in `Amended by`",
+                    older.rel, adr.num, older.num, older.file_name, adr.num
+                ));
+            }
+        }
+        for link in &adr.amended_by {
+            if let Some(newer) = by_num.get(link.num.as_str())
+                && !newer.amends.iter().any(|a| a.num == adr.num)
+            {
+                errors.push(format!(
+                    "{}: ADR-{} lists `Amended by: ADR-{}` so {} must list ADR-{} in `Amends`",
+                    newer.rel, adr.num, newer.num, newer.file_name, adr.num
+                ));
+            }
+        }
+
+        // 3. `## Amendments` <-> header consistency.
+        if adr.status == "accepted" {
+            for link in &adr.amended_by {
+                if !adr.has_amendments_section || !adr.amendment_adr_mentions.contains(&link.num) {
+                    errors.push(format!(
+                        "{}: lists ADR-{} in `Amended by` but does not cite ADR-{} under `## Amendments`",
+                        adr.rel, link.num, link.num
+                    ));
+                }
+            }
+        }
+        let header_later: BTreeSet<&str> = adr
+            .amended_by
+            .iter()
+            .chain(&adr.superseded_by)
+            .map(|l| l.num.as_str())
+            .collect();
+        for mentioned in &adr.amendment_adr_mentions {
+            if mentioned.as_str() > adr.num.as_str()
+                && by_num.contains_key(mentioned.as_str())
+                && !header_later.contains(mentioned.as_str())
+            {
+                errors.push(format!(
+                    "{}: `## Amendments` cites newer ADR-{mentioned}, which is missing from `Amended by` / `Superseded by` in header",
+                    adr.rel
+                ));
+            }
+        }
+    }
+}
+
+/// Validates every ADR file under `root/docs/adr/`.
+pub(crate) fn check_adr_directory(root: &Path) -> Res<usize> {
+    let adr_dir = root.join("docs/adr");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&adr_dir)
+        .map_err(|e| format!("cannot list docs/adr: {e}"))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".md") && n != "README.md" && n != "template.md")
+        })
+        .collect();
+    entries.sort();
+
+    let mut errors = Vec::new();
+    let mut parsed = Vec::with_capacity(entries.len());
+    for path in &entries {
+        let rel = super::rel(root, path);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {rel}: {e}"))?;
+        if let Some(adr) = parse_adr(&rel, file_name, &text, &mut errors) {
+            parsed.push(adr);
+        }
+    }
+    validate_adr_graph(&parsed, &mut errors);
+    if errors.is_empty() {
+        Ok(parsed.len())
+    } else {
+        Err(format!(
+            "ADR schema / lineage violations:\n{}",
+            errors.join("\n")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_docs(files: &[(&str, &str)]) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut parsed = Vec::new();
+        for &(name, text) in files {
+            let rel = format!("docs/adr/{name}");
+            if let Some(adr) = parse_adr(&rel, name, text, &mut errors) {
+                parsed.push(adr);
+            }
+        }
+        validate_adr_graph(&parsed, &mut errors);
+        errors
+    }
+
+    #[test]
+    fn valid_symmetric_adr_graph_passes() {
+        let errs = check_docs(&[
+            (
+                "0001-initial.md",
+                "# ADR-0001 — Initial store\n\n\
+                 - **Status:** superseded\n\
+                 - **Created:** 2026-10-01\n\
+                 - **Superseded by:** [ADR-0003](0003-replacement.md)\n\
+                 - **Amended by:** [ADR-0002](0002-tweak.md)\n\n\
+                 ## Decision\n\nInitial.\n",
+            ),
+            (
+                "0002-tweak.md",
+                "# ADR-0002 — Tweak store\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-02\n\
+                 - **Amends:** [ADR-0001](0001-initial.md)\n\
+                 - **Amended by:** [ADR-0003](0003-replacement.md)\n\n\
+                 ## Decision\n\nTweak.\n\n\
+                 ## Amendments\n\n\
+                 ### 2026-10-03 — [ADR-0003](0003-replacement.md)\n\n\
+                 Adjusted by [ADR-0003](0003-replacement.md).\n\n\
+                 ### 2026-10-04\n\n\
+                 In-place bound refinement.\n",
+            ),
+            (
+                "0003-replacement.md",
+                "# ADR-0003 — Replacement store\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-03\n\
+                 - **Supersedes:** [ADR-0001](0001-initial.md)\n\
+                 - **Amends:** [ADR-0002](0002-tweak.md)\n\
+                 - **Related:** [ADR-0004](0004-related.md)\n\n\
+                 ## Decision\n\nReplacement.\n",
+            ),
+            (
+                "0004-related.md",
+                "# ADR-0004 — Related contract\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-04\n\
+                 - **Related:** [ADR-0003](0003-replacement.md)\n\n\
+                 ## Decision\n\nContract.\n",
+            ),
+        ]);
+        assert!(errs.is_empty(), "unexpected errors: {errs:#?}");
+    }
+
+    #[test]
+    fn catches_asymmetric_lineage_unknown_keys_and_amendment_drift() {
+        // 1. Unknown header key (`Audit`, `Note`, `deprecated`).
+        let errs = check_docs(&[(
+            "0001-bad.md",
+            "# ADR-0001 — Bad\n\n\
+             - **Status:** deprecated\n\
+             - **Created:** 2026-10-01\n\
+             - **Note:** amended\n\n\
+             ## Decision\n\nText.\n",
+        )]);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("invalid status `deprecated`")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("unknown ADR header key `Note`")),
+            "{errs:?}"
+        );
+
+        // 2. Header keys out of order.
+        let errs = check_docs(&[(
+            "0001-order.md",
+            "# ADR-0001 — Order\n\n\
+             - **Created:** 2026-10-01\n\
+             - **Status:** accepted\n\n\
+             ## Decision\n\nText.\n",
+        )]);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("duplicated or out of canonical order")),
+            "{errs:?}"
+        );
+
+        // 3. Asymmetric Supersedes / Amends and missing `## Amendments` back-citation.
+        let errs = check_docs(&[
+            (
+                "0001-old.md",
+                "# ADR-0001 — Old\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-01\n\n\
+                 ## Decision\n\nOld.\n",
+            ),
+            (
+                "0002-mid.md",
+                "# ADR-0002 — Mid\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-02\n\
+                 - **Amended by:** [ADR-0003](0003-new.md)\n\n\
+                 ## Decision\n\nMid.\n",
+            ),
+            (
+                "0003-new.md",
+                "# ADR-0003 — New\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-03\n\
+                 - **Supersedes:** [ADR-0001](0001-old.md)\n\
+                 - **Amends:** [ADR-0002](0002-mid.md)\n\n\
+                 ## Decision\n\nNew.\n",
+            ),
+        ]);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("0001-old.md") && e.contains("Superseded by")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("0002-mid.md") && e.contains("does not cite ADR-0003")),
+            "{errs:?}"
+        );
+
+        // 4. `## Amendments` cites newer ADR missing from header.
+        let errs = check_docs(&[
+            (
+                "0001-old.md",
+                "# ADR-0001 — Old\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-01\n\n\
+                 ## Decision\n\nOld.\n\n\
+                 ## Amendments\n\n\
+                 ### 2026-10-02\n\n\
+                 Changed by [ADR-0002](0002-new.md).\n",
+            ),
+            (
+                "0002-new.md",
+                "# ADR-0002 — New\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-02\n\n\
+                 ## Decision\n\nNew.\n",
+            ),
+        ]);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("missing from `Amended by` / `Superseded by` in header")),
+            "{errs:?}"
+        );
+    }
+}

@@ -2,6 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-18
+- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0040](0040-online-backup.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
+- **Amended by:** [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+- **Related:** [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0092](0092-online-consistency-checker-and-background.md)
 
 ## Context
 
@@ -25,3 +28,25 @@ Rows are encoded inline into WAL frames (capped at `MAX_RECORD = 16 MiB` and `MA
 - Rows with values up to 1 GiB commit through tiny WAL frames, stay compact in memtables/`RowCache`/runs/compaction, and never load unprojected wide columns during scans.
 - On-disk format adds `FileKind::Blob` (`.blb`), `ManifestV2` entry kind 7, `EditOp` tags 7–8, `codec` value tags 11–13, `RunProps` optional trailing `blob_ids`, and column `Encoding::BlobMixed = 13` (all byte-identical when no blobs are stored).
 - Multi-blob `.blb` files are reclaimed as a unit once all blobs in the file are dead; per-blob compaction of partially dead `.blb` files can be added later if workloads update small fractions of large multi-blob files.
+
+## Amendments
+
+### 2026-12-22 — [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md)
+
+Verifies raw unresolved `row.blobs()` via `Txn::scan_chunks_raw` before blob resolution during consistency checks.
+
+### 2026-12-23 — [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md)
+
+Adds `BlobKind::Array = 4` (`TAG_BLOB_ARRAY = 20`) for zero-copy out-of-row `.blb` storage of large `ArrayVal` payloads.
+
+### 2026-12-23 — [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md)
+
+Routes `VfsBlobReader` `.blb` reads through `FilePool` (`get_unverified_len`) and forgets `.blb` entries before deletion.
+
+### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+
+Bounds `read_blob_metered` allocations with `MemoryManager::reserve_hard` rather than unbounded `reserve_tracked`.
+
+### 2026-12-28 — [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
+
+Switches `xtask` `budgeted_blob_reads` to crate-wide opt-out across 9 production crates and enrolls `BudgetedBlobReader` in `FORWARDING_WRAPPERS`.
