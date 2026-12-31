@@ -108,7 +108,13 @@ fn outside_aggregates(e: &TypedExpr, in_guard: bool) -> bool {
         if q.outer_refs.is_empty() && (in_guard || q.is_volatile()) {
             return true;
         }
-        return matches!(e, TypedExpr::InSubquery { expr, .. } if outside_aggregates(expr, in_guard));
+        return match e {
+            TypedExpr::InSubquery { expr, .. } => outside_aggregates(expr, in_guard),
+            TypedExpr::RowInSubquery { exprs, .. } => {
+                exprs.iter().any(|x| outside_aggregates(x, in_guard))
+            }
+            _ => false,
+        };
     }
     if matches!(e, TypedExpr::Agg { .. })
         || matches!(e, TypedExpr::Func { name, .. } if rizzdb_sql::grouping::is_agg_func(name))
@@ -182,6 +188,7 @@ fn split_join_prefix(
     s0.limit_expr = None;
     s0.offset_expr = None;
     s0.distinct = false;
+    s0.distinct_on.clear();
     s0.wildcard = false;
     let prefix_types = crate::decorrelate::slot_types(&s0)?;
     let projections: Vec<BoundProjection> = prefix_types
@@ -387,6 +394,7 @@ pub(crate) fn split_correlated(
         s0.limit_expr = None;
         s0.offset_expr = None;
         s0.distinct = false;
+        s0.distinct_on.clear();
         s0.wildcard = false;
         s0.output_schema = s0_columns.clone();
 
@@ -407,6 +415,11 @@ pub(crate) fn split_correlated(
     if (in_select || in_having) && aggregates && per_group {
         return split_aggregate(s, columns);
     }
+    let distinct_on_order_idx: Vec<Option<usize>> = s1
+        .distinct_on
+        .iter()
+        .map(|d| s1.order_by.iter().position(|o| o.target == *d))
+        .collect();
     for p in &mut s1.projections {
         pull(&mut p.expr, &mut ok);
     }
@@ -415,6 +428,13 @@ pub(crate) fn split_correlated(
     }
     for o in &mut s1.order_by {
         if let BoundOrderTarget::Expr(e) = &mut o.target {
+            pull(e, &mut ok);
+        }
+    }
+    for (d, ord_idx) in s1.distinct_on.iter_mut().zip(distinct_on_order_idx) {
+        if let Some(i) = ord_idx {
+            *d = s1.order_by[i].target.clone();
+        } else if let BoundOrderTarget::Expr(e) = d {
             pull(e, &mut ok);
         }
     }
@@ -456,6 +476,7 @@ pub(crate) fn split_correlated(
     s0.limit_expr = None;
     s0.offset_expr = None;
     s0.distinct = false;
+    s0.distinct_on.clear();
     s0.wildcard = false;
     s0.output_schema = derived_columns.clone();
     s1.set_derived_from(s0, "\u{0}apply", derived_columns);
@@ -481,6 +502,7 @@ fn split_aggregate(
     agg.limit_expr = None;
     agg.offset_expr = None;
     agg.distinct = false;
+    agg.distinct_on.clear();
     agg.wildcard = false;
     let column = |slot: usize, data_type: DataType| {
         TypedExpr::Column(ColumnBinding {
@@ -631,6 +653,28 @@ fn split_aggregate(
             order: o.order,
         });
     }
+    let mut distinct_on = Vec::with_capacity(s.distinct_on.len());
+    for d in &s.distinct_on {
+        if let Some(i) = s.order_by.iter().position(|o| o.target == *d) {
+            distinct_on.push(order_by[i].target.clone());
+        } else {
+            let target = match d {
+                BoundOrderTarget::OutputSlot(k) => BoundOrderTarget::OutputSlot(*k),
+                BoundOrderTarget::Expr(e) if has_any(e) || defer_post_having => {
+                    let mut e = e.clone();
+                    if !rebind_expr(&mut agg, &mut carried, &mut e, defer_post_having) {
+                        return None;
+                    }
+                    BoundOrderTarget::Expr(e)
+                }
+                BoundOrderTarget::Expr(e) => {
+                    let data_type = e.data_type().unwrap_or(DataType::Int64);
+                    BoundOrderTarget::Expr(carry(&mut agg, e.clone(), data_type))
+                }
+            };
+            distinct_on.push(target);
+        }
+    }
     let derived_columns: Vec<(String, DataType)> = agg
         .projections
         .iter()
@@ -643,6 +687,7 @@ fn split_aggregate(
     s2.group_by.clear();
     s2.having = None;
     s2.projections = projections;
+    s2.distinct_on = distinct_on;
     s2.order_by = order_by;
     debug_assert!(
         s2.verify_invariants().is_ok(),
@@ -685,11 +730,22 @@ fn rebind_group_expr<F>(
         return;
     }
     if is_correlated(e) {
-        if let TypedExpr::InSubquery { expr, .. } = e {
-            rebind_group_expr(expr, agg, carried, rebind_sub, in_guard, defer_post_agg, ok);
-            if !*ok {
-                return;
+        match e {
+            TypedExpr::InSubquery { expr, .. } => {
+                rebind_group_expr(expr, agg, carried, rebind_sub, in_guard, defer_post_agg, ok);
+                if !*ok {
+                    return;
+                }
             }
+            TypedExpr::RowInSubquery { exprs, .. } => {
+                for ex in exprs.iter_mut() {
+                    rebind_group_expr(ex, agg, carried, rebind_sub, in_guard, defer_post_agg, ok);
+                    if !*ok {
+                        return;
+                    }
+                }
+            }
+            _ => {}
         }
         match rebind_sub(agg, carried, e) {
             Some(r) => *e = r,
@@ -698,8 +754,19 @@ fn rebind_group_expr<F>(
         return;
     }
     if subquery_of(e).is_some() {
-        if let TypedExpr::InSubquery { expr, .. } = e {
-            rebind_group_expr(expr, agg, carried, rebind_sub, in_guard, defer_post_agg, ok);
+        match e {
+            TypedExpr::InSubquery { expr, .. } => {
+                rebind_group_expr(expr, agg, carried, rebind_sub, in_guard, defer_post_agg, ok);
+            }
+            TypedExpr::RowInSubquery { exprs, .. } => {
+                for ex in exprs.iter_mut() {
+                    rebind_group_expr(ex, agg, carried, rebind_sub, in_guard, defer_post_agg, ok);
+                    if !*ok {
+                        return;
+                    }
+                }
+            }
+            _ => {}
         }
         return;
     }
@@ -874,6 +941,10 @@ pub(crate) fn select_is_pure_infallible(q: &BoundSelect) -> bool {
     q.projections
         .iter()
         .all(|p| expr_is_pure_infallible(&p.expr))
+        && q.distinct_on.iter().all(|t| match t {
+            BoundOrderTarget::OutputSlot(_) => true,
+            BoundOrderTarget::Expr(e) => expr_is_pure_infallible(e),
+        })
         && q.order_by.iter().all(|o| match &o.target {
             BoundOrderTarget::OutputSlot(_) => true,
             BoundOrderTarget::Expr(e) => expr_is_pure_infallible(e),
@@ -883,7 +954,9 @@ pub(crate) fn select_is_pure_infallible(q: &BoundSelect) -> bool {
 fn uncorrelated_needs_lazy_in_guard(e: &TypedExpr, q: &BoundSelect) -> bool {
     match e {
         TypedExpr::ScalarSubquery { .. } | TypedExpr::ArraySubquery { .. } => true,
-        TypedExpr::Exists { .. } | TypedExpr::InSubquery { .. } => !select_is_pure_infallible(q),
+        TypedExpr::Exists { .. }
+        | TypedExpr::InSubquery { .. }
+        | TypedExpr::RowInSubquery { .. } => !select_is_pure_infallible(q),
         _ => true,
     }
 }
@@ -895,7 +968,13 @@ fn expr_has_lazy_uncorrelated(e: &TypedExpr, in_guard: bool) -> bool {
         {
             return true;
         }
-        return matches!(e, TypedExpr::InSubquery { expr, .. } if expr_has_lazy_uncorrelated(expr, in_guard));
+        return match e {
+            TypedExpr::InSubquery { expr, .. } => expr_has_lazy_uncorrelated(expr, in_guard),
+            TypedExpr::RowInSubquery { exprs, .. } => exprs
+                .iter()
+                .any(|x| expr_has_lazy_uncorrelated(x, in_guard)),
+            _ => false,
+        };
     }
     let mut found = false;
     for_each_short_circuit_child(e, in_guard, &mut |c, g| {
@@ -960,11 +1039,22 @@ impl PullMode {
             return;
         }
         if (self.pull_all && subquery_of(e).is_some()) || is_apply_subquery(e, in_guard) {
-            if let TypedExpr::InSubquery { expr, .. } = e {
-                self.with_pull_all().pull(expr, pulled, guard, ok);
-                if !*ok {
-                    return;
+            match e {
+                TypedExpr::InSubquery { expr, .. } => {
+                    self.with_pull_all().pull(expr, pulled, guard, ok);
+                    if !*ok {
+                        return;
+                    }
                 }
+                TypedExpr::RowInSubquery { exprs, .. } => {
+                    for ex in exprs.iter_mut() {
+                        self.with_pull_all().pull(ex, pulled, guard, ok);
+                        if !*ok {
+                            return;
+                        }
+                    }
+                }
+                _ => {}
             }
             let (Some(data_type), Some(guard)) = (correlated_type(e), guard) else {
                 *ok = false;
@@ -1253,7 +1343,9 @@ fn taken_unless(a: &TypedExpr, value: bool) -> Option<TypedExpr> {
 /// The type of a correlated subquery's value; `None` for one the apply does not run.
 pub(crate) fn correlated_type(e: &TypedExpr) -> Option<DataType> {
     match e {
-        TypedExpr::Exists { .. } | TypedExpr::InSubquery { .. } => Some(DataType::Bool),
+        TypedExpr::Exists { .. }
+        | TypedExpr::InSubquery { .. }
+        | TypedExpr::RowInSubquery { .. } => Some(DataType::Bool),
         TypedExpr::ArraySubquery { ty, .. } => Some(*ty),
         TypedExpr::ScalarSubquery { subquery, ty } => match ty {
             ExprType::Known(dt) => Some(*dt),

@@ -19,15 +19,18 @@ use rizzdb_core::{
 
 use crate::CatalogLookup;
 use crate::parser::{
-    ColRef, InValueSet, OrderItem, OrderTarget, SelectItem, SelectStmt, SqlArithOp, SqlCastTarget,
-    SqlExpr, SqlWindowFrame, SqlWindowFrameBound, SqlWindowOver, SqlWindowSpec, TableRef,
+    ColRef, InValueSet, OrderItem, OrderTarget, RowInValueSet, SelectItem, SelectStmt, SqlArithOp,
+    SqlCastTarget, SqlExpr, SqlWindowFrame, SqlWindowFrameBound, SqlWindowOver, SqlWindowSpec,
+    TableRef,
 };
 
 mod bind_expr;
 mod bind_query;
+mod distinct_on;
 mod enums;
 mod expr;
 mod helpers;
+mod row_cmp;
 mod scope;
 mod select;
 

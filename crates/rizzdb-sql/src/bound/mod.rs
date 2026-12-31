@@ -465,6 +465,7 @@ fn select_has_locking(s: &crate::parser::SelectStmt) -> bool {
     if s.filter.as_ref().is_some_and(expr_has_locking)
         || s.group_by.iter().any(expr_has_locking)
         || s.having.as_ref().is_some_and(expr_has_locking)
+        || s.distinct_on.iter().any(expr_has_locking)
         || s.windows.iter().any(|(_, w)| window_spec_has_locking(w))
         || s.order_by.iter().any(|o| match &o.target {
             crate::parser::OrderTarget::Expr(e) => expr_has_locking(e),
@@ -531,9 +532,12 @@ fn expr_has_locking(e: &crate::parser::SqlExpr) -> bool {
         | SqlExpr::And(a, b)
         | SqlExpr::Or(a, b)
         | SqlExpr::BinOp(_, a, b) => expr_has_locking(a) || expr_has_locking(b),
-        SqlExpr::Not(x) | SqlExpr::IsNull(x) | SqlExpr::Neg(x) | SqlExpr::Cast { expr: x, .. } => {
-            expr_has_locking(x)
-        }
+        SqlExpr::Not(x)
+        | SqlExpr::IsNull(x)
+        | SqlExpr::IsNotNull(x)
+        | SqlExpr::Neg(x)
+        | SqlExpr::Cast { expr: x, .. } => expr_has_locking(x),
+        SqlExpr::Row(elems) => elems.iter().any(expr_has_locking),
         SqlExpr::Like { expr, pattern, .. } => expr_has_locking(expr) || expr_has_locking(pattern),
         SqlExpr::Case {
             operand,

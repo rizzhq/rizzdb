@@ -26,6 +26,7 @@ mod ordered_set_spill;
 mod partial_and_expr_indexes;
 mod pk_pushdown;
 mod pre_agg_join_and_blob_oracle;
+mod row_distinct_on;
 mod scope_limits;
 mod scope_table;
 mod spill;

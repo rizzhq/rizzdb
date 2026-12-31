@@ -286,6 +286,8 @@ pub(crate) struct SelectStmt {
     pub recursive: bool,
     /// `SELECT DISTINCT`.
     pub distinct: bool,
+    /// `SELECT DISTINCT ON (expr, ...)` expressions (mutually exclusive with `distinct`).
+    pub distinct_on: Vec<SqlExpr>,
     /// Projection / aggregate items.
     pub items: Vec<SelectItem>,
     /// Optional base table in `FROM` (`None` for constant/expression `SELECT`).
@@ -558,6 +560,12 @@ pub(crate) enum SqlExpr {
     Not(Box<SqlExpr>),
     /// `IS NULL`.
     IsNull(Box<SqlExpr>),
+    /// `IS NOT NULL` / `NOTNULL` (kept distinct from `Not(IsNull(..))` until bind time because
+    /// composite `(1, NULL) IS NOT NULL` is `FALSE` while `NOT ((1, NULL) IS NULL)` is `TRUE`).
+    IsNotNull(Box<SqlExpr>),
+    /// Explicit `ROW(e1, ...)` (0+ elements) or implicit `(e1, e2, ...)` (2+ elements) row
+    /// constructor.
+    Row(Vec<SqlExpr>),
     /// `[NOT] LIKE`.
     Like {
         /// Subject expression.
@@ -756,9 +764,11 @@ impl SqlExpr {
             }
             SqlExpr::Not(a)
             | SqlExpr::IsNull(a)
+            | SqlExpr::IsNotNull(a)
             | SqlExpr::Neg(a)
             | SqlExpr::Cast { expr: a, .. }
             | SqlExpr::InSubquery { expr: a, .. } => f(a),
+            SqlExpr::Row(elems) => elems.iter_mut().for_each(f),
             SqlExpr::Case {
                 operand,
                 branches,
@@ -833,9 +843,11 @@ impl SqlExpr {
             }
             SqlExpr::Not(a)
             | SqlExpr::IsNull(a)
+            | SqlExpr::IsNotNull(a)
             | SqlExpr::Neg(a)
             | SqlExpr::Cast { expr: a, .. }
             | SqlExpr::InSubquery { expr: a, .. } => f(a),
+            SqlExpr::Row(elems) => elems.iter().for_each(f),
             SqlExpr::Case {
                 operand,
                 branches,
@@ -987,8 +999,18 @@ impl InValueSet {
         Some(out)
     }
 
-    /// Evaluates `lv [NOT] IN self` with full SQL 3-valued NULL semantics and type checks.
+    /// Evaluates `lv [NOT] IN self` in UTC with full SQL 3-valued NULL semantics and type checks.
     pub fn eval(&self, lv: &Value, negated: bool) -> Result<Value> {
+        self.eval_in_tz(lv, negated, &rizzdb_core::TimeZone::Utc)
+    }
+
+    /// Evaluates `lv [NOT] IN self` in `tz` with full SQL 3-valued NULL semantics and type checks.
+    pub fn eval_in_tz(
+        &self,
+        lv: &Value,
+        negated: bool,
+        tz: &rizzdb_core::TimeZone,
+    ) -> Result<Value> {
         if self.is_empty() {
             return Ok(Value::Bool(negated));
         }
@@ -1008,6 +1030,15 @@ impl InValueSet {
             }
             if self.values.is_empty() || lv.sql_cmp(lv).is_none() {
                 false
+            } else if !tz.is_utc() && lv_dt.is_tz_dependent_cmp_with(set_dt) {
+                let mut matched = false;
+                for v in &self.values {
+                    if lv.sql_cmp_mixed_in_tz(v, tz)? == Some(core::cmp::Ordering::Equal) {
+                        matched = true;
+                        break;
+                    }
+                }
+                matched
             } else if matches!(set_dt, DataType::Float32 | DataType::Float64)
                 && let Some(f) = lv.decimal_to_f64()
             {

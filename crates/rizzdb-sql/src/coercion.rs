@@ -95,6 +95,11 @@ impl TypeCoercer {
                 p.data_type = dt;
             }
         }
+        for target in &mut select.distinct_on {
+            if let BoundOrderTarget::Expr(e) = target {
+                Self::coerce_in_place::<RECURSE>(e);
+            }
+        }
         for item in &mut select.order_by {
             if let BoundOrderTarget::Expr(e) = &mut item.target {
                 Self::coerce_in_place::<RECURSE>(e);
@@ -199,6 +204,29 @@ impl TypeCoercer {
                 // `int_col > 1.0`, `ts_col = DATE '2024-01-01'`) without ever introducing lossy
                 // `Int64 -> Float64` casts that would lose precision above 2^53.
                 coerce_lossless_cmp_literals(lhs, rhs);
+            }
+            TypedExpr::RowCompare { lhs, rhs, .. } => {
+                for (l, r) in lhs.iter_mut().zip(rhs.iter_mut()) {
+                    Self::coerce_in_place::<RECURSE>(l);
+                    Self::coerce_in_place::<RECURSE>(r);
+                    coerce_lossless_cmp_literals(l, r);
+                }
+            }
+            TypedExpr::RowInList { lhs, rows, .. } => {
+                for l in lhs.iter_mut() {
+                    Self::coerce_in_place::<RECURSE>(l);
+                }
+                for row in rows.iter_mut() {
+                    for (l, r) in lhs.iter_mut().zip(row.iter_mut()) {
+                        Self::coerce_in_place::<RECURSE>(r);
+                        coerce_lossless_cmp_literals(l, r);
+                    }
+                }
+            }
+            TypedExpr::RowInSet { exprs, .. } => {
+                for ex in exprs.iter_mut() {
+                    Self::coerce_in_place::<RECURSE>(ex);
+                }
             }
             TypedExpr::And(a, b) | TypedExpr::Or(a, b) => {
                 Self::coerce_in_place::<RECURSE>(a);
@@ -342,6 +370,14 @@ impl TypeCoercer {
             TypedExpr::InSubquery { expr, subquery, .. } => {
                 Self::coerce_subquery_in_place::<RECURSE>(subquery);
                 Self::coerce_in_place::<RECURSE>(expr);
+            }
+            TypedExpr::RowInSubquery {
+                exprs, subquery, ..
+            } => {
+                Self::coerce_subquery_in_place::<RECURSE>(subquery);
+                for ex in exprs.iter_mut() {
+                    Self::coerce_in_place::<RECURSE>(ex);
+                }
             }
             TypedExpr::ScalarSubquery { subquery, ty } => {
                 Self::coerce_subquery_in_place::<RECURSE>(subquery);

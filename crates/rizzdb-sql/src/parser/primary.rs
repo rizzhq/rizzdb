@@ -33,6 +33,26 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
+    pub(super) fn parse_row_expr(&mut self) -> Result<SqlExpr> {
+        self.pos += 2; // consume ROW and '('
+        let mut elems = Vec::new();
+        let mut max_h = 0usize;
+        if self.peek() != Some(&Token::RParen) {
+            loop {
+                Limit::Columns.check(elems.len() + 1, || "row constructor".into())?;
+                elems.push(self.parse_expr()?);
+                max_h = max_h.max(self.last_height);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RParen)?;
+        self.check_height(max_h + 1)?;
+        Ok(SqlExpr::Row(elems))
+    }
+
+    #[inline(never)]
     pub(super) fn parse_array_literal_expr(&mut self) -> Result<SqlExpr> {
         self.pos += 2; // consume ARRAY and '['
         let mut args = Vec::new();
@@ -794,6 +814,21 @@ impl<'a> Parser<'a> {
                 return self.parse_paren_subquery();
             }
             let inner = self.parse_expr()?;
+            if self.consume_if(&Token::Comma) {
+                let mut max_h = self.last_height;
+                let mut elems = vec![inner];
+                loop {
+                    Limit::Columns.check(elems.len() + 1, || "row constructor".into())?;
+                    elems.push(self.parse_expr()?);
+                    max_h = max_h.max(self.last_height);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                self.check_height(max_h + 1)?;
+                return Ok(SqlExpr::Row(elems));
+            }
             self.expect(&Token::RParen)?;
             return Ok(inner);
         }
@@ -802,6 +837,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("CASE") {
             return self.parse_case();
+        }
+        if self.is_kw("ROW") && self.peek_next() == Some(&Token::LParen) {
+            return self.parse_row_expr();
         }
         if self.is_kw("ARRAY") && self.peek_next() == Some(&Token::LBracket) {
             return self.parse_array_literal_expr();

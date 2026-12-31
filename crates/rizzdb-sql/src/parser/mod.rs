@@ -9,11 +9,13 @@ mod ddl;
 mod expr;
 mod primary;
 mod query;
+mod row_set;
 #[cfg(test)]
 mod tests;
 mod type_ddl;
 
 pub use ast::*;
+pub use row_set::{RowInValueSet, eval_tuple_eq};
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
 use rizzdb_core::{
@@ -899,6 +901,7 @@ pub(super) fn fuse_json_step(mut lhs: SqlExpr, key: SqlExpr, is_text: bool) -> S
 
 pub(super) fn has_branch_modifiers(s: &SelectStmt) -> bool {
     !s.order_by.is_empty()
+        || !s.distinct_on.is_empty()
         || s.limit.is_some()
         || s.offset.is_some()
         || s.limit_expr.is_some()
@@ -912,6 +915,7 @@ pub(super) fn wrap_as_derived_placeholder() -> SelectStmt {
         ctes: Vec::new(),
         recursive: false,
         distinct: false,
+        distinct_on: Vec::new(),
         items: Vec::new(),
         from: None,
         joins: Vec::new(),
@@ -934,6 +938,7 @@ pub(super) fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
         ctes: Vec::new(),
         recursive: false,
         distinct: false,
+        distinct_on: Vec::new(),
         items: vec![SelectItem::Wildcard(None)],
         from: Some(TableRef {
             name: "__set_branch".to_owned(),

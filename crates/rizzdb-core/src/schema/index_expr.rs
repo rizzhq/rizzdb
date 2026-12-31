@@ -634,6 +634,7 @@ impl IndexExpr {
                 | "PG_IS_UNKNOWN"
                 | "PG_IS_NOT_UNKNOWN"
                 | "PG_BETWEEN"
+                | "PG_BETWEEN_SYMMETRIC"
                 | "PG_IN_LIST"
                 | "PG_AT_TIME_ZONE"
                 | "PG_LIKE_ESCAPE"
@@ -725,7 +726,10 @@ impl IndexExpr {
                     | "PG_IS_UNKNOWN" | "PG_IS_NOT_UNKNOWN" | "BIT_NOT",
                     [_],
                 )
-                | ("PG_BETWEEN" | "PG_LIKE_ESCAPE" | "PG_ILIKE_ESCAPE", [_, _, _])
+                | (
+                    "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC" | "PG_LIKE_ESCAPE" | "PG_ILIKE_ESCAPE",
+                    [_, _, _],
+                )
                 | (
                     "PG_CMP_ANY_ARRAY" | "PG_CMP_ALL_ARRAY",
                     [Self::Literal(Value::Text(_)), _, _],
@@ -1002,6 +1006,15 @@ fn write_func_sql(
             hi.write_sql(table, enums, out);
             out.push(')');
         }
+        ("PG_BETWEEN_SYMMETRIC", [e, lo, hi]) => {
+            out.push('(');
+            e.write_sql(table, enums, out);
+            out.push_str(" BETWEEN SYMMETRIC ");
+            lo.write_sql(table, enums, out);
+            out.push_str(" AND ");
+            hi.write_sql(table, enums, out);
+            out.push(')');
+        }
         ("PG_LIKE_ESCAPE", [subj, pat, esc]) => {
             out.push('(');
             subj.write_sql(table, enums, out);
@@ -1237,7 +1250,7 @@ fn write_cast_target_sql_with_enums(
 /// Conditionally immutable temporal functions (`DATE_BIN`, `DATE_TRUNC`, `DATE_PART`, `EXTRACT`,
 /// `PG_AT_TIME_ZONE`, `TO_TIMESTAMP`) are checked with their argument types by
 /// [`is_immutable_index_func`].
-pub const IMMUTABLE_INDEX_FUNCS: [&str; 123] = [
+pub const IMMUTABLE_INDEX_FUNCS: [&str; 124] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
@@ -1324,6 +1337,7 @@ pub const IMMUTABLE_INDEX_FUNCS: [&str; 123] = [
     "PG_ARRAY",
     "PG_ARRAY_INDEX",
     "PG_BETWEEN",
+    "PG_BETWEEN_SYMMETRIC",
     "PG_CMP_ALL_ARRAY",
     "PG_CMP_ALL_LIST",
     "PG_CMP_ANY_ARRAY",

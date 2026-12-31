@@ -697,108 +697,25 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
         }
 
-        // Bind non-set-op ORDER BY against projections + FROM scope; set-operation ORDER BY is
-        // bound after `unions` strictly against the unified `output_schema`.
+        // Bind non-set-op ORDER BY and DISTINCT ON against projections + FROM scope; set-operation
+        // ORDER BY is bound after `unions` strictly against the unified `output_schema`.
         let mut order_by = Vec::with_capacity(select.order_by.len());
+        let mut distinct_on = Vec::new();
         if select.unions.is_empty() {
             let bind_order_res: Result<()> = (|| {
                 for OrderItem { target, order } in &select.order_by {
-                    let bound_target = match target {
-                        OrderTarget::Ordinal(ord) => {
-                            if *ord == 0 || *ord > projections.len() {
-                                if self.mode == BindMode::Strict {
-                                    return Err(Error::query_error(
-                                        rizzdb_core::QueryErrorKind::InvalidColumnReference,
-                                        format!(
-                                            "ORDER BY position {ord} is out of range (1..={})",
-                                            projections.len()
-                                        ),
-                                    ));
-                                }
-                                BoundOrderTarget::OutputSlot(SlotId(0))
-                            } else {
-                                BoundOrderTarget::OutputSlot(SlotId(*ord - 1))
-                            }
-                        }
-                        OrderTarget::Col(col) => {
-                            let alias_hits =
-                                order_output_hits(col, projections.iter().map(|p| p.name.as_str()));
-                            if let [pos, rest @ ..] = alias_hits.as_slice() {
-                                if self.mode == BindMode::Strict
-                                    && rest
-                                        .iter()
-                                        .any(|&i| projections[i].expr != projections[*pos].expr)
-                                {
-                                    return Err(Error::query_error(
-                                        rizzdb_core::QueryErrorKind::AmbiguousColumn,
-                                        format!("ambiguous ORDER BY column {:?}", col.column),
-                                    ));
-                                }
-                                order_by.push(BoundOrderItem {
-                                    target: BoundOrderTarget::OutputSlot(SlotId(*pos)),
-                                    order: *order,
-                                });
-                                continue;
-                            }
-                            match self.resolve_col_expr(col) {
-                                Ok(Some(e)) => BoundOrderTarget::Expr(e),
-                                Ok(None)
-                                | Err(
-                                    Error::UnknownColumnName { .. }
-                                    | Error::InvalidQuery {
-                                        kind: rizzdb_core::QueryErrorKind::UndefinedTable,
-                                        ..
-                                    },
-                                ) if let Some(call) = self.json_dot_path(col)? => {
-                                    BoundOrderTarget::Expr(self.bind_expr_inner(&call, params)?)
-                                }
-                                Ok(None)
-                                | Err(
-                                    Error::UnknownColumnName { .. }
-                                    | Error::InvalidQuery {
-                                        kind: rizzdb_core::QueryErrorKind::UndefinedTable,
-                                        ..
-                                    },
-                                ) => {
-                                    if self.mode == BindMode::Permissive {
-                                        BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(
-                                            col.clone(),
-                                        ))
-                                    } else {
-                                        return Err(self.unresolved_col_err(col));
-                                    }
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        OrderTarget::Agg { func, col } => {
-                            let mut arg_expr = col
-                                .as_ref()
-                                .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
-                                .transpose()?;
-                            self.validate_agg_operand(*func, arg_expr.as_mut(), params)?;
-                            let out_ty = agg_output_type(
-                                *func,
-                                arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
-                            );
-                            BoundOrderTarget::Expr(TypedExpr::Agg {
-                                func: *func,
-                                arg: arg_expr.map(Box::new),
-                                delim: None,
-                                filter: None,
-                                order_by: None,
-                                ty: out_ty,
-                            })
-                        }
-                        OrderTarget::Expr(e) => {
-                            BoundOrderTarget::Expr(self.bind_expr_inner(e, params)?)
-                        }
-                    };
+                    let bound_target = self.bind_order_item_target(target, &projections, params)?;
                     order_by.push(BoundOrderItem {
                         target: bound_target,
                         order: *order,
                     });
                 }
+                distinct_on = self.bind_distinct_on(
+                    &select.distinct_on,
+                    &projections,
+                    &mut order_by,
+                    params,
+                )?;
                 Ok(())
             })();
             if let Some(prev) = saved_windows {
@@ -1043,9 +960,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
 
         let mut locking: Vec<BoundRowLock> = Vec::new();
         if !select.locking.is_empty() {
-            if select.distinct {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
+            if select.distinct || !select.distinct_on.is_empty() {
+                return Err(Error::Unsupported {
                     message: "FOR UPDATE/SHARE is not allowed with DISTINCT clause".into(),
                 });
             }
@@ -1142,6 +1058,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             input_scope: scope,
             ctes: bound_ctes,
             distinct: select.distinct,
+            distinct_on,
             from: bound_from,
             joins: bound_joins,
             filter,

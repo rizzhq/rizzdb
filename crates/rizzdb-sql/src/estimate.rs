@@ -73,9 +73,15 @@ fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
         SqlExpr::Like { expr, pattern, .. } => {
             estimate_expr_bytes(expr).saturating_add(estimate_expr_bytes(pattern))
         }
-        SqlExpr::Not(a) | SqlExpr::IsNull(a) | SqlExpr::Neg(a) | SqlExpr::Cast { expr: a, .. } => {
-            estimate_expr_bytes(a)
-        }
+        SqlExpr::Not(a)
+        | SqlExpr::IsNull(a)
+        | SqlExpr::IsNotNull(a)
+        | SqlExpr::Neg(a)
+        | SqlExpr::Cast { expr: a, .. } => estimate_expr_bytes(a),
+        SqlExpr::Row(elems) => elems
+            .iter()
+            .map(estimate_expr_bytes)
+            .fold(0usize, usize::saturating_add),
         SqlExpr::Case {
             operand,
             branches,
@@ -200,6 +206,9 @@ fn estimate_select_bytes(select: &SelectStmt) -> usize {
                     .saturating_add(estimate_str_bytes(c));
             }
         }
+    }
+    for d in &select.distinct_on {
+        b = b.saturating_add(estimate_expr_bytes(d));
     }
     for item in &select.items {
         b = b.saturating_add(estimate_select_item_bytes(item));

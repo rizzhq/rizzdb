@@ -9,6 +9,10 @@ fn statement_exprs(b: &BoundSelect) -> impl Iterator<Item = &TypedExpr> {
         .chain(&b.group_by)
         .chain(&b.having)
         .chain(b.projections.iter().map(|p| &p.expr))
+        .chain(b.distinct_on.iter().filter_map(|t| match t {
+            BoundOrderTarget::Expr(e) => Some(e),
+            BoundOrderTarget::OutputSlot(_) => None,
+        }))
         .chain(b.order_by.iter().filter_map(|o| match &o.target {
             BoundOrderTarget::Expr(e) => Some(e),
             BoundOrderTarget::OutputSlot(_) => None,
@@ -19,6 +23,7 @@ fn subquery_of(e: &TypedExpr) -> Option<&BoundSelect> {
     match e {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
+        | TypedExpr::RowInSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::ArraySubquery { subquery, .. } => Some(subquery),
         _ => None,
@@ -42,8 +47,14 @@ pub fn check_outer_aggregates(b: &BoundSelect) -> Result<()> {
     }
     fn walk_expr(e: &TypedExpr, in_sub: bool) -> Result<()> {
         if let Some(sub) = subquery_of(e) {
-            if let TypedExpr::InSubquery { expr, .. } = e {
-                walk_expr(expr, in_sub)?;
+            match e {
+                TypedExpr::InSubquery { expr, .. } => walk_expr(expr, in_sub)?,
+                TypedExpr::RowInSubquery { exprs, .. } => {
+                    for ex in exprs {
+                        walk_expr(ex, in_sub)?;
+                    }
+                }
+                _ => {}
             }
             return walk_select(sub, true);
         }

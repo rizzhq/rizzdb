@@ -131,19 +131,18 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("NOTNULL") {
             self.bump_nodes(1)?;
-            self.check_height(lhs_h + 2)?;
-            return Ok(SqlExpr::Not(Box::new(SqlExpr::IsNull(Box::new(lhs)))));
+            self.check_height(lhs_h + 1)?;
+            return Ok(SqlExpr::IsNotNull(Box::new(lhs)));
         }
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             if self.eat_kw("NULL") {
                 self.bump_nodes(1)?;
-                self.check_height(lhs_h + 1 + usize::from(negated))?;
-                let is_null = SqlExpr::IsNull(Box::new(lhs));
+                self.check_height(lhs_h + 1)?;
                 return Ok(if negated {
-                    SqlExpr::Not(Box::new(is_null))
+                    SqlExpr::IsNotNull(Box::new(lhs))
                 } else {
-                    is_null
+                    SqlExpr::IsNull(Box::new(lhs))
                 });
             }
             if self.eat_kw("TRUE") {
@@ -428,6 +427,75 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether the tokens at `self.pos` (immediately inside `IN (`, `ANY (`, or `ALL (`) start a
+    /// subquery or parenthesized subquery/set-operation rather than a value list, tuple list
+    /// (`((1, 2))`), or expression starting with a scalar subquery (`(SELECT 1) + 1`,
+    /// `(SELECT 1), 2`, `((SELECT 1), 2)`).
+    pub(super) fn starts_subquery(&self) -> bool {
+        if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
+            return true;
+        }
+        if self.peek() != Some(&Token::LParen) {
+            return false;
+        }
+        let mut i = self.pos;
+        let mut open_parens = 0usize;
+        while self.tokens.get(i) == Some(&Token::LParen) {
+            open_parens = open_parens.saturating_add(1);
+            i = i.saturating_add(1);
+        }
+        let is_query_kw = matches!(
+            self.tokens.get(i),
+            Some(Token::Ident(s))
+                if s.eq_ignore_ascii_case("SELECT")
+                    || s.eq_ignore_ascii_case("WITH")
+                    || s.eq_ignore_ascii_case("VALUES")
+        );
+        if !is_query_kw {
+            return false;
+        }
+        // Every closing `)` that matches one of the leading `open_parens` must be followed by
+        // either `)` (closing an enclosing paren/IN/ANY/ALL) or a query tail keyword (set-op,
+        // ORDER, LIMIT, OFFSET, FETCH, FOR) — never `,` or an infix operator like `+`.
+        let mut depth = open_parens;
+        let mut min_depth_seen = open_parens;
+        while let Some(tok) = self.tokens.get(i) {
+            match tok {
+                Token::LParen => depth = depth.saturating_add(1),
+                Token::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth < min_depth_seen {
+                        min_depth_seen = depth;
+                        let next = i.checked_add(1).and_then(|idx| self.tokens.get(idx));
+                        let valid_after = match next {
+                            Some(Token::RParen) => true,
+                            Some(Token::Ident(s)) => {
+                                s.eq_ignore_ascii_case("UNION")
+                                    || s.eq_ignore_ascii_case("INTERSECT")
+                                    || s.eq_ignore_ascii_case("EXCEPT")
+                                    || s.eq_ignore_ascii_case("ORDER")
+                                    || s.eq_ignore_ascii_case("LIMIT")
+                                    || s.eq_ignore_ascii_case("OFFSET")
+                                    || s.eq_ignore_ascii_case("FETCH")
+                                    || s.eq_ignore_ascii_case("FOR")
+                            }
+                            _ => false,
+                        };
+                        if !valid_after {
+                            return false;
+                        }
+                        if depth == 0 {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i = i.saturating_add(1);
+        }
+        false
+    }
+
     pub(super) fn parse_quantified_cmp(
         &mut self,
         lhs: SqlExpr,
@@ -436,7 +504,7 @@ impl<'a> Parser<'a> {
         is_all: bool,
     ) -> Result<SqlExpr> {
         self.expect(&Token::LParen)?;
-        if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
+        if self.starts_subquery() {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
             self.check_height(lhs_h.max(self.last_height).saturating_add(1))?;
@@ -604,12 +672,52 @@ impl<'a> Parser<'a> {
         lhs_h: usize,
         negated: bool,
     ) -> Result<SqlExpr> {
+        let symmetric = if self.eat_kw("SYMMETRIC") {
+            true
+        } else {
+            self.eat_kw("ASYMMETRIC");
+            false
+        };
         let low = self.parse_concat()?;
         let low_h = self.last_height;
         self.expect_kw("AND")?;
         let high = self.parse_concat()?;
         let max_h = lhs_h.max(low_h).max(self.last_height);
-        let pred = if is_leaf_expr(&lhs) {
+        let pred = if symmetric {
+            if is_leaf_expr(&lhs) && is_leaf_expr(&low) && is_leaf_expr(&high) {
+                self.bump_nodes(7)?;
+                self.check_height(max_h + 3 + usize::from(negated))?;
+                let fwd = SqlExpr::And(
+                    Box::new(SqlExpr::Cmp(
+                        CmpOp::Ge,
+                        Box::new(lhs.clone()),
+                        Box::new(low.clone()),
+                    )),
+                    Box::new(SqlExpr::Cmp(
+                        CmpOp::Le,
+                        Box::new(lhs.clone()),
+                        Box::new(high.clone()),
+                    )),
+                );
+                let rev = SqlExpr::And(
+                    Box::new(SqlExpr::Cmp(
+                        CmpOp::Ge,
+                        Box::new(lhs.clone()),
+                        Box::new(high),
+                    )),
+                    Box::new(SqlExpr::Cmp(CmpOp::Le, Box::new(lhs), Box::new(low))),
+                );
+                SqlExpr::Or(Box::new(fwd), Box::new(rev))
+            } else {
+                self.bump_nodes(1)?;
+                self.check_height(max_h + 1 + usize::from(negated))?;
+                SqlExpr::Func {
+                    name: "PG_BETWEEN_SYMMETRIC".to_owned(),
+                    args: vec![lhs, low, high],
+                    arg0_str_span: None,
+                }
+            }
+        } else if is_leaf_expr(&lhs) {
             self.bump_nodes(3)?;
             self.check_height(max_h + 2 + usize::from(negated))?;
             SqlExpr::And(
@@ -643,7 +751,7 @@ impl<'a> Parser<'a> {
         negated: bool,
     ) -> Result<SqlExpr> {
         self.expect(&Token::LParen)?;
-        if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
+        if self.starts_subquery() {
             let sub = self.parse_select()?;
             self.expect(&Token::RParen)?;
             self.check_height(lhs_h.max(self.last_height).saturating_add(1))?;

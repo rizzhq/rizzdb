@@ -3,18 +3,21 @@
 use std::cmp::Ordering;
 
 use rizzdb_core::ctx::{Reservation, Resources};
-use rizzdb_core::{ArrayElemType, DataType, Error, Result, SqlSetKey, TrackedHashSet, Value};
+use rizzdb_core::{
+    ArrayElemType, DataType, Error, Result, SqlSetKey, TimeZone, TrackedHashSet, Value,
+};
 
 use super::helpers::{decode_array_values_metered, parse_pg_array_metered};
 use super::{
     MAX_SCALAR_STRING_BYTES, invalid, reserve_scalar_bytes, safe_sql_cmp, value_data_type,
 };
 
-/// Whether `TrackedHashSet<SqlSetKey>` matches `safe_sql_cmp` for every non-NULL element pair
-/// between arrays of element types `h` and `n`. Excludes `(Decimal, Float*)` (where
-/// `sql_cmp_mixed` uses `canonical_dec_to_f64` while `SqlSetKey` uses exact `cmp_decimal_f64`)
-/// and incompatible families (where `safe_sql_cmp` raises `UndefinedFunction`).
-fn can_use_hash_contains(h: ArrayElemType, n: ArrayElemType) -> bool {
+/// Whether `TrackedHashSet<SqlSetKey>` matches `safe_sql_cmp(..., tz)` for every non-NULL element
+/// pair between arrays of element types `h` and `n`. Excludes `(Decimal, Float*)` (where
+/// `sql_cmp_mixed` uses `canonical_dec_to_f64` while `SqlSetKey` uses exact `cmp_decimal_f64`),
+/// cross-timezone `(Date | Timestamp, Timestamptz)` pairs when `!tz.is_utc()`, and incompatible
+/// families (where `safe_sql_cmp` raises `UndefinedFunction`).
+fn can_use_hash_contains(h: ArrayElemType, n: ArrayElemType, tz: &TimeZone) -> bool {
     use ArrayElemType::{
         Date, Decimal, Enum, Float32, Float64, Int16, Int32, Int64, Timestamp, Timestamptz,
     };
@@ -26,7 +29,8 @@ fn can_use_hash_contains(h: ArrayElemType, n: ArrayElemType) -> bool {
             true
         }
         (Int16 | Int32 | Int64 | Decimal { .. }, Int16 | Int32 | Int64 | Decimal { .. }) => true,
-        (Date | Timestamp | Timestamptz, Date | Timestamp | Timestamptz) => true,
+        (Date | Timestamp, Date | Timestamp) => true,
+        (Date | Timestamp | Timestamptz, Date | Timestamp | Timestamptz) => tz.is_utc(),
         _ => false,
     }
 }
@@ -66,7 +70,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 }
                 let (hvals, _hguard) = decode_array_values_metered(rc, h)?;
                 let (nvals, _nguard) = decode_array_values_metered(rc, n)?;
-                if can_use_hash_contains(h.elem_type(), n.elem_type())
+                if can_use_hash_contains(h.elem_type(), n.elem_type(), rc.time_zone())
                     && hvals.len() >= 32
                     && nvals.len() >= 16
                 {
@@ -113,7 +117,9 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                             rc.check_cancel()?;
                         }
                         comparisons = comparisons.wrapping_add(1);
-                        if *hv != Value::Null && safe_sql_cmp(hv, nv)? == Some(Ordering::Equal) {
+                        if *hv != Value::Null
+                            && safe_sql_cmp(hv, nv, rc.time_zone())? == Some(Ordering::Equal)
+                        {
                             found = true;
                             break;
                         }
@@ -684,7 +690,9 @@ pub fn eval_array_position(
             if (i & 0x3ff) == 0 {
                 rc.check_cancel()?;
             }
-            if elem != Value::Null && safe_sql_cmp(&elem, &target_val)? == Some(Ordering::Equal) {
+            if elem != Value::Null
+                && safe_sql_cmp(&elem, &target_val, rc.time_zone())? == Some(Ordering::Equal)
+            {
                 let pos = i32::try_from(lb + i as i64).map_err(|_| Error::NumericOverflow)?;
                 return Ok(Value::Int32(pos));
             }
@@ -735,7 +743,7 @@ pub fn eval_array_position(
             }
             if let Some(s) = elem {
                 let elem_val = dt.parse_array_element(s)?;
-                if safe_sql_cmp(&elem_val, &target_val)? == Some(Ordering::Equal) {
+                if safe_sql_cmp(&elem_val, &target_val, rc.time_zone())? == Some(Ordering::Equal) {
                     let pos = i32::try_from(lb + i as i64).map_err(|_| Error::NumericOverflow)?;
                     return Ok(Value::Int32(pos));
                 }

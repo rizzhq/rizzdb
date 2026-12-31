@@ -12,6 +12,7 @@ mod apply;
 mod cte;
 mod cte_spool;
 mod lateral;
+mod row_in;
 mod row_subs;
 mod split;
 mod table_func;
@@ -104,6 +105,11 @@ fn for_each_uncorrelated_with_scope(
     for p in &mut s.projections {
         uncorrelated_in(&mut p.expr, post_filter, ungrouped_agg, f)?;
     }
+    for t in &mut s.distinct_on {
+        if let rizzdb_sql::BoundOrderTarget::Expr(e) = t {
+            uncorrelated_in(e, post_filter, ungrouped_agg, f)?;
+        }
+    }
     for o in &mut s.order_by {
         if let rizzdb_sql::BoundOrderTarget::Expr(e) = &mut o.target {
             uncorrelated_in(e, post_filter, ungrouped_agg, f)?;
@@ -135,6 +141,16 @@ fn uncorrelated_in(
         && subquery.outer_refs.is_empty()
     {
         uncorrelated_in(expr, empty_skip, skip_inside_agg, f)?;
+        return f(e, empty_skip);
+    }
+    if let TypedExpr::RowInSubquery {
+        exprs, subquery, ..
+    } = e
+        && subquery.outer_refs.is_empty()
+    {
+        for ex in exprs.iter_mut() {
+            uncorrelated_in(ex, empty_skip, skip_inside_agg, f)?;
+        }
         return f(e, empty_skip);
     }
     if let Some(sub) = subquery_of(e) {
@@ -172,7 +188,15 @@ pub(crate) enum Kind {
     Scalar(ExprType),
     Exists(bool),
     In(bool),
+    RowIn(bool),
     Array,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum SubVal {
+    Value(Value),
+    Set(Vec<Value>),
+    RowSet(std::sync::Arc<rizzdb_sql::RowInValueSet>),
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +204,7 @@ pub(crate) struct Sub {
     pub(crate) kind: Kind,
     pub(crate) plan: Box<Statement>,
     pub(crate) column: DataType,
+    pub(crate) row_columns: Vec<DataType>,
     pub(crate) empty_skip: EmptySkip,
 }
 
@@ -357,10 +382,18 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
     if subs.is_empty() {
         return select::plan(s, columns).map(|p| Statement::Plan(Box::new(p)));
     }
-    let mut values: Vec<Value> = subs.iter().map(|_| Value::Null).collect();
-    let mut empty_sets: Vec<Vec<Value>> = Vec::new();
+    let mut dummy_vals: Vec<SubVal> = subs
+        .iter()
+        .map(|s| match s.kind {
+            Kind::In(_) => SubVal::Set(Vec::new()),
+            Kind::RowIn(_) => SubVal::RowSet(std::sync::Arc::new(rizzdb_sql::RowInValueSet::new(
+                s.row_columns.iter().copied().map(Some).collect(),
+            ))),
+            _ => SubVal::Value(Value::Null),
+        })
+        .collect();
     let probe = select::plan(
-        &substitute(&select, &subs, &mut values, &mut empty_sets, (0, 0)).ok()?,
+        &substitute(&select, &subs, &mut dummy_vals, (0, 0)).ok()?,
         columns,
     )?;
     Some(Statement::WithSubqueries {
@@ -378,6 +411,9 @@ fn sub_of(e: &TypedExpr, empty_skip: EmptySkip) -> Option<Sub> {
         TypedExpr::InSubquery {
             subquery, negated, ..
         } => (Kind::In(*negated), subquery),
+        TypedExpr::RowInSubquery {
+            subquery, negated, ..
+        } => (Kind::RowIn(*negated), subquery),
         TypedExpr::ArraySubquery { subquery, .. } => (Kind::Array, subquery),
         _ => return None,
     };
@@ -387,30 +423,28 @@ fn sub_of(e: &TypedExpr, empty_skip: EmptySkip) -> Option<Sub> {
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
     let column = columns.first().map_or(DataType::Int64, |c| c.1);
+    let row_columns: Vec<DataType> = columns.iter().map(|c| c.1).collect();
     Some(Sub {
         kind,
         plan: Box::new(plan(q, &columns)?),
         column,
+        row_columns,
         empty_skip,
     })
 }
 
-fn replace_sub_expr(
-    e: &mut TypedExpr,
-    sub: &Sub,
-    val: Value,
-    set: Vec<Value>,
-    hash_seed: (u64, u64),
-) {
-    let replacement = match sub.kind {
-        Kind::Scalar(ty) => TypedExpr::Literal(val, ty),
-        Kind::Exists(_) => TypedExpr::Literal(val, ExprType::Known(DataType::Bool)),
-        Kind::Array => {
+fn replace_sub_expr(e: &mut TypedExpr, sub: &Sub, val: SubVal, hash_seed: (u64, u64)) {
+    let replacement = match (sub.kind, val) {
+        (Kind::Scalar(ty), SubVal::Value(v)) => TypedExpr::Literal(v, ty),
+        (Kind::Exists(_), SubVal::Value(v)) => {
+            TypedExpr::Literal(v, ExprType::Known(DataType::Bool))
+        }
+        (Kind::Array, SubVal::Value(v)) => {
             let elem = rizzdb_core::ArrayElemType::from_data_type(sub.column)
                 .unwrap_or(rizzdb_core::ArrayElemType::Text);
-            TypedExpr::Literal(val, ExprType::Known(DataType::Array(elem)))
+            TypedExpr::Literal(v, ExprType::Known(DataType::Array(elem)))
         }
-        Kind::In(negated) => {
+        (Kind::In(negated), SubVal::Set(set)) => {
             let TypedExpr::InSubquery { expr, .. } = e else {
                 unreachable!("Kind::In came from InSubquery");
             };
@@ -420,6 +454,42 @@ fn replace_sub_expr(
             );
             TypedExpr::in_values_with_seed(lhs, set, sub.column, negated, hash_seed)
         }
+        (Kind::RowIn(negated), SubVal::RowSet(values)) => {
+            let TypedExpr::RowInSubquery { exprs, .. } = e else {
+                unreachable!("Kind::RowIn came from RowInSubquery");
+            };
+            let lhs = std::mem::take(exprs);
+            TypedExpr::RowInSet {
+                exprs: lhs,
+                values,
+                negated,
+            }
+        }
+        (Kind::In(negated), SubVal::Value(_)) => {
+            let TypedExpr::InSubquery { expr, .. } = e else {
+                unreachable!("Kind::In came from InSubquery");
+            };
+            let lhs = std::mem::replace(
+                expr.as_mut(),
+                TypedExpr::Literal(Value::Null, ExprType::Null),
+            );
+            TypedExpr::in_values_with_seed(lhs, Vec::new(), sub.column, negated, hash_seed)
+        }
+        (Kind::RowIn(negated), SubVal::Value(_)) => {
+            let TypedExpr::RowInSubquery { exprs, .. } = e else {
+                unreachable!("Kind::RowIn came from RowInSubquery");
+            };
+            let lhs = std::mem::take(exprs);
+            TypedExpr::RowInSet {
+                exprs: lhs,
+                values: std::sync::Arc::new(rizzdb_sql::RowInValueSet::new_with_seed(
+                    sub.row_columns.iter().copied().map(Some).collect(),
+                    hash_seed,
+                )),
+                negated,
+            }
+        }
+        _ => unreachable!("Sub::kind matched SubVal variant"),
     };
     *e = replacement;
 }
@@ -427,24 +497,22 @@ fn replace_sub_expr(
 fn substitute(
     select: &BoundSelect,
     subs: &[Sub],
-    values: &mut [Value],
-    sets: &mut [Vec<Value>],
+    values: &mut [SubVal],
     hash_seed: (u64, u64),
 ) -> Result<BoundSelect> {
     let mut out = select.clone();
     let mut k = 0;
     for_each_uncorrelated(&mut out, &mut |e| {
-        let val = std::mem::replace(&mut values[k], Value::Null);
-        let set = sets.get_mut(k).map(std::mem::take).unwrap_or_default();
-        replace_sub_expr(e, &subs[k], val, set, hash_seed);
+        let val = std::mem::replace(&mut values[k], SubVal::Value(Value::Null));
+        replace_sub_expr(e, &subs[k], val, hash_seed);
         k += 1;
         Ok(())
     })?;
     Ok(out)
 }
 
-enum SubEval<'a> {
-    Done(Value, Vec<Value>, rizzdb_core::ctx::Reservation<'a>),
+pub(super) enum SubEval<'a> {
+    Done(SubVal, rizzdb_core::ctx::Reservation<'a>),
     SpillIn {
         held: rizzdb_core::ctx::Reservation<'a>,
         oom: Option<Error>,
@@ -456,9 +524,9 @@ impl Sub {
         &self,
         env: Env<'a>,
         storage: &dyn Storage,
-    ) -> Result<(Value, Vec<Value>, rizzdb_core::ctx::Reservation<'a>)> {
+    ) -> Result<(SubVal, rizzdb_core::ctx::Reservation<'a>)> {
         match self.value_inner(env, storage, false)? {
-            SubEval::Done(v, vals, held) => Ok((v, vals, held)),
+            SubEval::Done(val, held) => Ok((val, held)),
             SubEval::SpillIn { oom, .. } => Err(oom.unwrap_or_else(|| Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "unexpected soft IN spill".into(),
@@ -484,8 +552,7 @@ impl Sub {
                     Ok(true)
                 })?;
                 Ok(SubEval::Done(
-                    Value::Bool(if negated { !found } else { found }),
-                    Vec::new(),
+                    SubVal::Value(Value::Bool(if negated { !found } else { found })),
                     held,
                 ))
             }
@@ -510,9 +577,12 @@ impl Sub {
                 if bytes > 0 {
                     held.grow(bytes)?;
                 }
-                Ok(SubEval::Done(v, Vec::new(), held))
+                Ok(SubEval::Done(SubVal::Value(v), held))
             }
             Kind::In(_) => self.eval_in_set(env, storage, soft_in, held),
+            Kind::RowIn(_) => {
+                row_in::eval_row_in_set(&self.plan, &self.row_columns, env, storage, soft_in, held)
+            }
             Kind::Array => {
                 let mut vals = Vec::new();
                 self.plan.for_each(env.clone(), storage, &mut |b| {
@@ -536,7 +606,7 @@ impl Sub {
                 } else {
                     held.shrink(held_now - arr_bytes);
                 }
-                Ok(SubEval::Done(val, Vec::new(), held))
+                Ok(SubEval::Done(SubVal::Value(val), held))
             }
         }
     }
@@ -598,7 +668,7 @@ impl Sub {
         if let Some(oom) = spill_oom {
             return Ok(SubEval::SpillIn { held, oom });
         }
-        Ok(SubEval::Done(Value::Null, vals, held))
+        Ok(SubEval::Done(SubVal::Set(vals), held))
     }
 }
 
@@ -789,8 +859,8 @@ impl Statement {
                         Kind::Scalar(_) => "InitPlan Scalar",
                         Kind::Exists(false) => "InitPlan Exists",
                         Kind::Exists(true) => "InitPlan NotExists",
-                        Kind::In(false) => "InitPlan In",
-                        Kind::In(true) => "InitPlan NotIn",
+                        Kind::In(false) | Kind::RowIn(false) => "InitPlan In",
+                        Kind::In(true) | Kind::RowIn(true) => "InitPlan NotIn",
                         Kind::Array => "InitPlan Array",
                     };
                     out.push(format!("{kind} #{i}"));
@@ -901,8 +971,7 @@ fn probe_is_empty(
     select: &BoundSelect,
     keep_filter: bool,
     subs: &[Sub],
-    values: &[Value],
-    sets: &[Vec<Value>],
+    values: &[SubVal],
     env: Env<'_>,
     storage: &dyn Storage,
 ) -> Result<bool> {
@@ -914,8 +983,7 @@ fn probe_is_empty(
         let mut k = 0;
         let _ = for_each_uncorrelated_with_scope(&mut probe, &mut |e, _| {
             if k < values.len() {
-                let set = sets.get(k).cloned().unwrap_or_default();
-                replace_sub_expr(e, &subs[k], values[k].clone(), set, env.rc.hash_seed());
+                replace_sub_expr(e, &subs[k], values[k].clone(), env.rc.hash_seed());
             }
             k += 1;
             Ok(())
@@ -940,6 +1008,7 @@ fn probe_is_empty(
     probe.having = None;
     probe.order_by.clear();
     probe.distinct = false;
+    probe.distinct_on.clear();
     probe.wildcard = false;
     probe.unions.clear();
     probe.limit = Some(1);
@@ -975,7 +1044,8 @@ fn probe_is_empty(
 }
 
 /// Rewrites top-level uncorrelated `WHERE expr IN (SELECT ...)` conjuncts into spillable
-/// `JoinKind::Semi` joins when `InValueSet` materialization exceeds `QueryMemoryPool`.
+/// `JoinKind::Semi` joins when `InValueSet` / `RowInValueSet` materialization exceeds
+/// `QueryMemoryPool`.
 fn try_rewrite_uncorrelated_in_to_semi(
     select: &BoundSelect,
     columns: &[(String, DataType)],
@@ -993,46 +1063,62 @@ fn try_rewrite_uncorrelated_in_to_semi(
     let mut rewrote = false;
     for (idx, part) in parts.into_iter().enumerate() {
         let mut rewritten_join = None;
-        if prior_infallible
-            && let TypedExpr::InSubquery {
-                expr,
-                subquery,
-                negated: false,
-            } = &part
-            && subquery.outer_refs.is_empty()
-            && !subquery.is_volatile()
-            && subquery.locking.is_empty()
-            && subquery.output_schema.len() == 1
-            && !expr.is_volatile()
-            && self::split::select_is_pure_infallible(subquery)
-            && !crate::decorrelate::has_subquery(expr)
-            && !crate::decorrelate::escapes(expr, 0)
-        {
-            let col_dt = subquery.output_schema[0].1;
-            let rhs_col = TypedExpr::Column(rizzdb_sql::ColumnBinding {
-                scope: rizzdb_sql::ScopeId(0),
-                slot: rizzdb_sql::SlotId(rhs_slot),
-                depth: 0,
-                data_type: col_dt,
-            });
-            let on = rizzdb_sql::TypeCoercer::coerce_expr(TypedExpr::Cmp {
-                op: rizzdb_core::ast::CmpOp::Eq,
-                lhs: expr.clone(),
-                rhs: Box::new(rhs_col),
-            });
-            if single_conjunct || self::split::expr_is_pure_infallible(&on) {
-                rewritten_join = Some(rizzdb_sql::BoundJoin {
-                    kind: rizzdb_sql::JoinKind::Semi,
-                    natural: false,
-                    using: Vec::new(),
-                    right: BoundFrom::Subquery {
-                        query: subquery.clone(),
-                        qualifier: format!("\u{0}insemi{idx}"),
-                        columns: subquery.output_schema.clone(),
-                    },
-                    on: Some(on),
-                    lateral: false,
-                });
+        if prior_infallible {
+            match &part {
+                TypedExpr::InSubquery {
+                    expr,
+                    subquery,
+                    negated: false,
+                } if subquery.outer_refs.is_empty()
+                    && !subquery.is_volatile()
+                    && subquery.locking.is_empty()
+                    && subquery.output_schema.len() == 1
+                    && !expr.is_volatile()
+                    && self::split::select_is_pure_infallible(subquery)
+                    && !crate::decorrelate::has_subquery(expr)
+                    && !crate::decorrelate::escapes(expr, 0) =>
+                {
+                    let col_dt = subquery.output_schema[0].1;
+                    let rhs_col = TypedExpr::Column(rizzdb_sql::ColumnBinding {
+                        scope: rizzdb_sql::ScopeId(0),
+                        slot: rizzdb_sql::SlotId(rhs_slot),
+                        depth: 0,
+                        data_type: col_dt,
+                    });
+                    let on = rizzdb_sql::TypeCoercer::coerce_expr(TypedExpr::Cmp {
+                        op: rizzdb_core::ast::CmpOp::Eq,
+                        lhs: expr.clone(),
+                        rhs: Box::new(rhs_col),
+                    });
+                    if single_conjunct || self::split::expr_is_pure_infallible(&on) {
+                        rewritten_join = Some(rizzdb_sql::BoundJoin {
+                            kind: rizzdb_sql::JoinKind::Semi,
+                            natural: false,
+                            using: Vec::new(),
+                            right: BoundFrom::Subquery {
+                                query: subquery.clone(),
+                                qualifier: format!("\u{0}insemi{idx}"),
+                                columns: subquery.output_schema.clone(),
+                            },
+                            on: Some(on),
+                            lateral: false,
+                        });
+                    }
+                }
+                TypedExpr::RowInSubquery {
+                    exprs,
+                    subquery,
+                    negated: false,
+                } => {
+                    rewritten_join = row_in::rewrite_row_in_to_semi(
+                        exprs,
+                        subquery,
+                        rhs_slot,
+                        idx,
+                        single_conjunct,
+                    );
+                }
+                _ => {}
             }
         }
         if let Some(join) = rewritten_join {
@@ -1058,13 +1144,12 @@ fn eval_with_subqueries<'a>(
     storage: &'a dyn Storage,
 ) -> Result<(Statement, Vec<rizzdb_core::ctx::Reservation<'a>>)> {
     let mut values = Vec::with_capacity(subs.len());
-    let mut sets = Vec::with_capacity(subs.len());
     let mut sub_held = Vec::with_capacity(subs.len());
     let mut empty_from_cache: Option<bool> = None;
     let mut empty_filtered_cache: Option<bool> = None;
     for sub in subs {
         env.rc.check_cancel()?;
-        let soft_in = matches!(sub.kind, Kind::In(false))
+        let soft_in = matches!(sub.kind, Kind::In(false) | Kind::RowIn(false))
             && select.from.is_some()
             && storage.create_spill_file().is_some();
         let eval_res = {
@@ -1072,9 +1157,8 @@ fn eval_with_subqueries<'a>(
             sub.value_inner(env.clone(), storage, soft_in)
         };
         match eval_res {
-            Ok(SubEval::Done(v, set, res)) => {
-                values.push(v);
-                sets.push(set);
+            Ok(SubEval::Done(val, res)) => {
+                values.push(val);
                 sub_held.push(res);
             }
             Ok(SubEval::SpillIn { held, oom }) => {
@@ -1087,9 +1171,8 @@ fn eval_with_subqueries<'a>(
                     return Err(err);
                 }
                 drop(held);
-                let (v, set, res) = sub.value(env.clone(), storage)?;
-                values.push(v);
-                sets.push(set);
+                let (val, res) = sub.value(env.clone(), storage)?;
+                values.push(val);
                 sub_held.push(res);
             }
             Err(e @ Error::MemoryBudgetExceeded { .. }) if soft_in => {
@@ -1110,15 +1193,8 @@ fn eval_with_subqueries<'a>(
                     EmptySkip::OnEmptyFrom => match empty_from_cache {
                         Some(v) => v,
                         None => {
-                            let v = probe_is_empty(
-                                select,
-                                false,
-                                subs,
-                                &values,
-                                &sets,
-                                env.clone(),
-                                storage,
-                            )?;
+                            let v =
+                                probe_is_empty(select, false, subs, &values, env.clone(), storage)?;
                             empty_from_cache = Some(v);
                             v
                         }
@@ -1126,15 +1202,8 @@ fn eval_with_subqueries<'a>(
                     EmptySkip::OnEmptyFiltered => match empty_filtered_cache {
                         Some(v) => v,
                         None => {
-                            let v = probe_is_empty(
-                                select,
-                                true,
-                                subs,
-                                &values,
-                                &sets,
-                                env.clone(),
-                                storage,
-                            )?;
+                            let v =
+                                probe_is_empty(select, true, subs, &values, env.clone(), storage)?;
                             empty_filtered_cache = Some(v);
                             v
                         }
@@ -1142,8 +1211,7 @@ fn eval_with_subqueries<'a>(
                     EmptySkip::Never => false,
                 };
                 if empty {
-                    values.push(Value::Null);
-                    sets.push(Vec::new());
+                    values.push(SubVal::Value(Value::Null));
                     sub_held.push(rizzdb_core::ctx::Reservation::new(env.rc));
                 } else {
                     return Err(e);
@@ -1152,7 +1220,7 @@ fn eval_with_subqueries<'a>(
             Err(e) => return Err(e),
         }
     }
-    let bound = substitute(select, subs, &mut values, &mut sets, env.rc.hash_seed())?;
+    let bound = substitute(select, subs, &mut values, env.rc.hash_seed())?;
     let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
         kind: rizzdb_core::QueryErrorKind::Syntax,
         message: "a statement with its subqueries' values did not plan".into(),

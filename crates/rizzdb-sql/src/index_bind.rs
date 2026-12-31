@@ -65,7 +65,13 @@ fn check_raw_index_expr_allowed(expr: &SqlExpr, place: &str) -> Result<()> {
             SqlExpr::Cast { expr, .. }
             | SqlExpr::Neg(expr)
             | SqlExpr::Not(expr)
-            | SqlExpr::IsNull(expr) => stack.push(expr),
+            | SqlExpr::IsNull(expr)
+            | SqlExpr::IsNotNull(expr) => stack.push(expr),
+            SqlExpr::Row(elems) => {
+                for el in elems.iter().rev() {
+                    stack.push(el);
+                }
+            }
             SqlExpr::BinOp(_, lhs, rhs)
             | SqlExpr::Cmp(_, lhs, rhs)
             | SqlExpr::And(lhs, rhs)
@@ -169,7 +175,7 @@ fn is_immutable_func_call(name: &str, arg_types: &[Option<DataType>]) -> bool {
             }
             true
         }
-        "PG_IN_LIST" | "PG_BETWEEN" => match arg_types.split_first() {
+        "PG_IN_LIST" | "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC" => match arg_types.split_first() {
             Some((lhs, rest)) => rest.iter().all(|r| is_immutable_index_cmp(*lhs, *r)),
             None => true,
         },
@@ -250,9 +256,15 @@ fn lower_typed_inner(
         ))),
         TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
+        | TypedExpr::RowInSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
         | TypedExpr::ArraySubquery { .. } => {
             Err(invalid_obj(format!("cannot use subquery in {place}")))
+        }
+        TypedExpr::RowCompare { .. } | TypedExpr::RowInList { .. } | TypedExpr::RowInSet { .. } => {
+            Err(invalid_obj(format!(
+                "row expressions are not supported in {place}"
+            )))
         }
         TypedExpr::Cast {
             expr: inner,
@@ -804,6 +816,10 @@ pub fn try_lower_query_expr(expr: &TypedExpr, slot_to_col: &[ColumnId]) -> Optio
         | TypedExpr::Window { .. }
         | TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
+        | TypedExpr::RowInSubquery { .. }
+        | TypedExpr::RowCompare { .. }
+        | TypedExpr::RowInList { .. }
+        | TypedExpr::RowInSet { .. }
         | TypedExpr::ScalarSubquery { .. }
         | TypedExpr::ArraySubquery { .. } => None,
     }

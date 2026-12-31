@@ -164,6 +164,44 @@ pub enum TypedExpr {
         /// Typed array output type (`DataType::Array(elem)`).
         ty: DataType,
     },
+    /// Ordered row-value comparison `(l0, l1, ...) < | <= | > | >= (r0, r1, ...)` (arity >= 2),
+    /// evaluated left-to-right with PostgreSQL NULL short-circuiting.
+    RowCompare {
+        /// Ordered comparison operator (`Lt`, `Le`, `Gt`, or `Ge`).
+        op: CmpOp,
+        /// Bound left-hand tuple elements (length >= 2, equal to `rhs.len()`).
+        lhs: Vec<TypedExpr>,
+        /// Bound right-hand tuple elements (length >= 2, equal to `lhs.len()`).
+        rhs: Vec<TypedExpr>,
+    },
+    /// Multi-column `(e0, e1, ...) [NOT] IN ((r0_0, r0_1, ...), ...)` value list, evaluating
+    /// `lhs` once per row and matching iteratively with exact 3VL NULL semantics.
+    RowInList {
+        /// Bound left-hand tuple elements (length >= 1).
+        lhs: Vec<TypedExpr>,
+        /// Bound right-hand tuple rows (each of length `lhs.len()`).
+        rows: Vec<Vec<TypedExpr>>,
+        /// `true` for `NOT IN`.
+        negated: bool,
+    },
+    /// Multi-column `(e0, e1, ...) [NOT] IN (SELECT c0, c1, ...)` (arity >= 2).
+    RowInSubquery {
+        /// Bound left-hand tuple elements (length >= 2, equal to `subquery.output_schema.len()`).
+        exprs: Vec<TypedExpr>,
+        /// Bound subquery returning `exprs.len()` columns.
+        subquery: Box<BoundSelect>,
+        /// `true` for `NOT IN`.
+        negated: bool,
+    },
+    /// Materialized multi-column `(e0, e1, ...) [NOT] IN (<hashed tuple set>)` (arity >= 2).
+    RowInSet {
+        /// Bound left-hand tuple elements (length >= 2).
+        exprs: Vec<TypedExpr>,
+        /// Materialized set of subquery tuples with exact 3VL NULL evaluation.
+        values: Arc<RowInValueSet>,
+        /// `true` for `NOT IN`.
+        negated: bool,
+    },
 }
 
 /// Window function kind in [`TypedExpr::Window`].
@@ -435,6 +473,19 @@ impl TypedExpr {
                     }
                 }
             }
+            Self::RowCompare { lhs, rhs, .. } => {
+                lhs.iter_mut().for_each(&mut f);
+                rhs.iter_mut().for_each(f);
+            }
+            Self::RowInList { lhs, rows, .. } => {
+                lhs.iter_mut().for_each(&mut f);
+                for row in rows {
+                    row.iter_mut().for_each(&mut f);
+                }
+            }
+            Self::RowInSubquery { exprs, .. } | Self::RowInSet { exprs, .. } => {
+                exprs.iter_mut().for_each(f);
+            }
         }
     }
 
@@ -516,6 +567,19 @@ impl TypedExpr {
                     }
                 }
             }
+            Self::RowCompare { lhs, rhs, .. } => {
+                lhs.iter().for_each(&mut f);
+                rhs.iter().for_each(f);
+            }
+            Self::RowInList { lhs, rows, .. } => {
+                lhs.iter().for_each(&mut f);
+                for row in rows {
+                    row.iter().for_each(&mut f);
+                }
+            }
+            Self::RowInSubquery { exprs, .. } | Self::RowInSet { exprs, .. } => {
+                exprs.iter().for_each(f);
+            }
         }
     }
 
@@ -543,7 +607,11 @@ impl TypedExpr {
             | Self::Like { .. }
             | Self::InSet { .. }
             | Self::Exists { .. }
-            | Self::InSubquery { .. } => ExprType::Known(DataType::Bool),
+            | Self::InSubquery { .. }
+            | Self::RowCompare { .. }
+            | Self::RowInList { .. }
+            | Self::RowInSubquery { .. }
+            | Self::RowInSet { .. } => ExprType::Known(DataType::Bool),
         }
     }
 
@@ -628,6 +696,7 @@ impl TypedExpr {
             | "PG_IS_UNKNOWN"
             | "PG_IS_NOT_UNKNOWN"
             | "PG_BETWEEN"
+            | "PG_BETWEEN_SYMMETRIC"
             | "PG_IN_LIST"
             | "PG_CMP_ANY_LIST"
             | "PG_CMP_ALL_LIST"

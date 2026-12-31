@@ -234,6 +234,48 @@ pub(crate) fn expr(e: &TypedExpr, name: &dyn Fn(usize) -> String) -> String {
             let op = if *negated { "NOT IN" } else { "IN" };
             format!("({} {op} (subquery))", x(expr))
         }
+        TypedExpr::RowCompare { op, lhs, rhs } => {
+            let l: Vec<String> = lhs.iter().map(x).collect();
+            let r: Vec<String> = rhs.iter().map(x).collect();
+            format!(
+                "(ROW({}) {} ROW({}))",
+                l.join(", "),
+                op.symbol(),
+                r.join(", ")
+            )
+        }
+        TypedExpr::RowInList { lhs, rows, negated } => {
+            let op = if *negated { "NOT IN" } else { "IN" };
+            let l: Vec<String> = lhs.iter().map(x).collect();
+            let list = if rows.len() > SHOWN {
+                let shown: Vec<String> = rows
+                    .iter()
+                    .take(SHOWN)
+                    .map(|r| format!("ROW({})", r.iter().map(x).collect::<Vec<_>>().join(", ")))
+                    .collect();
+                format!("{}, ... {} rows", shown.join(", "), rows.len())
+            } else {
+                rows.iter()
+                    .map(|r| format!("ROW({})", r.iter().map(x).collect::<Vec<_>>().join(", ")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!("(ROW({}) {op} ({list}))", l.join(", "))
+        }
+        TypedExpr::RowInSet {
+            exprs,
+            values,
+            negated,
+        } => {
+            let op = if *negated { "NOT IN" } else { "IN" };
+            let l: Vec<String> = exprs.iter().map(x).collect();
+            format!("(ROW({}) {op} ({} rows))", l.join(", "), values.len())
+        }
+        TypedExpr::RowInSubquery { exprs, negated, .. } => {
+            let op = if *negated { "NOT IN" } else { "IN" };
+            let l: Vec<String> = exprs.iter().map(x).collect();
+            format!("(ROW({}) {op} (subquery))", l.join(", "))
+        }
         TypedExpr::ScalarSubquery { .. } => "(subquery)".to_owned(),
         TypedExpr::ArraySubquery { .. } => "ARRAY(subquery)".to_owned(),
     }

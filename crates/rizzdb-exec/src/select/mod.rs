@@ -25,8 +25,10 @@ use crate::vector::{CompiledExpr, compile_typed_expr, eval_column, filter_batch}
 mod exec;
 mod fast_paths;
 mod iter;
+mod unique_on;
 
 pub(crate) use iter::*;
+use unique_on::UniqueOnIter;
 
 /// Rows handed out per output batch of a blocking operator.
 pub(crate) const OUT_BATCH_ROWS: usize = 1024;
@@ -43,6 +45,8 @@ pub(crate) struct SelectPlan {
     visible: usize,
     sort: Vec<(usize, Order)>,
     distinct: bool,
+    /// Output positions (`0..outputs.len()`) compared by [`UniqueOnIter`] for `DISTINCT ON`.
+    distinct_on: Vec<usize>,
     offset: Count,
     limit: Option<Count>,
     /// The compiled filter and outputs, each parameter `NULL`.
@@ -211,6 +215,14 @@ pub(super) fn plan_union(s: &BoundSelect, columns: &[(String, DataType)]) -> Opt
     let mut first = s.clone();
     first.unions.clear();
     first.order_by.clear();
+    if !first.distinct_on.is_empty() {
+        for t in &first.distinct_on {
+            first.order_by.push(rizzdb_sql::BoundOrderItem {
+                target: t.clone(),
+                order: Order::AscNullsLast,
+            });
+        }
+    }
     (
         first.limit,
         first.offset,
@@ -249,6 +261,7 @@ pub(super) fn plan_union(s: &BoundSelect, columns: &[(String, DataType)]) -> Opt
         .collect();
     let mut shape = s.clone();
     shape.distinct = false;
+    shape.distinct_on.clear();
     let exprs: Vec<&TypedExpr> = s.limit_expr.iter().chain(s.offset_expr.iter()).collect();
     if !exprs.iter().all(|e| covered(e)) {
         return None;
@@ -403,7 +416,9 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 .iter()
                 .map(|(pos, o)| (outputs[*pos].clone(), *o))
                 .collect();
-            let limited = !s.distinct && (s.limit.is_some() || s.limit_expr.is_some());
+            let limited = !s.distinct
+                && s.distinct_on.is_empty()
+                && (s.limit.is_some() || s.limit_expr.is_some());
             let facts = Facts::new(s.filter.as_ref(), order.clone(), order_exprs, limited);
             let columns: Vec<ColumnId> = read
                 .iter()
@@ -480,9 +495,11 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
         Some(_) => return None,
     };
     let point = match &source {
-        Source::Table(t) if t.fts.is_none() && !t.emit_row_id => {
-            PointGet::of(t, &outputs, s.distinct || !sort.is_empty())
-        }
+        Source::Table(t) if t.fts.is_none() && !t.emit_row_id => PointGet::of(
+            t,
+            &outputs,
+            s.distinct || !s.distinct_on.is_empty() || !sort.is_empty(),
+        ),
         _ => None,
     }
     .filter(|_| matches!(s.offset, None | Some(0)) && s.offset_expr.is_none())
@@ -521,7 +538,10 @@ pub(super) fn plan_join(
         .collect();
     let window = match (order, s.limit) {
         (Some(order), Some(limit))
-            if !order.is_empty() && !s.distinct && s.offset_expr.is_none() =>
+            if !order.is_empty()
+                && !s.distinct
+                && s.distinct_on.is_empty()
+                && s.offset_expr.is_none() =>
         {
             Some((order, s.offset.unwrap_or(0).saturating_add(limit)))
         }
@@ -556,6 +576,17 @@ pub(crate) fn finish(
     let visible = columns.len();
     let mut types: Vec<DataType> = columns.iter().map(|(_, t)| *t).collect();
     types.extend(outputs[visible..].iter().map(expr_type));
+    let mut distinct_on = Vec::with_capacity(s.distinct_on.len());
+    for target in &s.distinct_on {
+        let pos = match target {
+            BoundOrderTarget::OutputSlot(slot) => slot.0,
+            BoundOrderTarget::Expr(_) => {
+                let idx = s.order_by.iter().position(|o| o.target == *target)?;
+                sort.get(idx)?.0
+            }
+        };
+        distinct_on.push(pos);
+    }
     let count = |c: Option<usize>, e: &Option<TypedExpr>| match (c, e) {
         (_, Some(e)) => Some(Count::Expr(e.clone())),
         (Some(n), None) => Some(Count::Const(n)),
@@ -576,6 +607,7 @@ pub(crate) fn finish(
         visible,
         sort,
         distinct: s.distinct,
+        distinct_on,
         offset: count(s.offset, &s.offset_expr).unwrap_or(Count::Const(0)),
         limit: count(s.limit, &s.limit_expr),
         locking: s.locking.clone(),
@@ -641,6 +673,7 @@ pub(super) fn fts_of(
             if !wheres.is_empty()
                 && !non_fts_filter_has_fts
                 && !s.distinct
+                && s.distinct_on.is_empty()
                 && s.limit_expr.is_none()
                 && order.is_desc() =>
         {
@@ -697,6 +730,7 @@ pub(crate) fn covered(e: &TypedExpr) -> bool {
         | TypedExpr::Window { .. }
         | TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
+        | TypedExpr::RowInSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
         | TypedExpr::ArraySubquery { .. }
         | TypedExpr::UnresolvedColumn(_) => ok = false,

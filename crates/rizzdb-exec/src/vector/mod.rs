@@ -467,6 +467,7 @@ pub(super) fn row_evaluable(expr: &rizzdb_sql::TypedExpr) -> bool {
             | TypedExpr::Window { .. }
             | TypedExpr::Exists { .. }
             | TypedExpr::InSubquery { .. }
+            | TypedExpr::RowInSubquery { .. }
             | TypedExpr::ScalarSubquery { .. }
             | TypedExpr::ArraySubquery { .. } => return false,
             TypedExpr::Cast { expr, .. }
@@ -505,9 +506,27 @@ pub(super) fn row_evaluable(expr: &rizzdb_sql::TypedExpr) -> bool {
                     stack.push((el, next));
                 }
             }
-            TypedExpr::Func { args, .. } => {
+            TypedExpr::Func { args, .. } | TypedExpr::RowInSet { exprs: args, .. } => {
                 for a in args {
                     stack.push((a, next));
+                }
+            }
+            TypedExpr::RowCompare { lhs, rhs, .. } => {
+                for l in lhs {
+                    stack.push((l, next));
+                }
+                for r in rhs {
+                    stack.push((r, next));
+                }
+            }
+            TypedExpr::RowInList { lhs, rows, .. } => {
+                for l in lhs {
+                    stack.push((l, next));
+                }
+                for row in rows {
+                    for r in row {
+                        stack.push((r, next));
+                    }
                 }
             }
         }
@@ -783,6 +802,10 @@ pub(super) fn compile_typed_expr_hint(
         | TypedExpr::Param { .. }
         | TypedExpr::InSubquery { .. }
         | TypedExpr::InSet { .. }
+        | TypedExpr::RowCompare { .. }
+        | TypedExpr::RowInList { .. }
+        | TypedExpr::RowInSubquery { .. }
+        | TypedExpr::RowInSet { .. }
         | TypedExpr::Exists { .. }
         | TypedExpr::ScalarSubquery { .. }
         | TypedExpr::ArraySubquery { .. } => Err(CompileSkip::Unsupported),

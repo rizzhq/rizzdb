@@ -1433,3 +1433,175 @@ fn non_ascii_lower_upper_reserves_3x_expansion() {
     ));
     assert_eq!(tight_upper.used.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn between_json_rejection_and_non_utc_tz_comparisons() {
+    use rizzdb_core::array_val::ArrayVal;
+    use rizzdb_core::types::{ArrayElemType, Date, TimestampMicros};
+    use rizzdb_core::{Json, TimeZone};
+
+    struct TzRes(TimeZone);
+    impl Resources for TzRes {
+        fn check_cancel(&self) -> Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, _bytes: usize) -> Result<()> {
+            Ok(())
+        }
+        fn release(&self, _bytes: usize) {}
+        fn metered(&self) -> bool {
+            false
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+        fn time_zone(&self) -> &TimeZone {
+            &self.0
+        }
+    }
+
+    let utc = Unmetered { micros: 0 };
+    let tokyo = TzRes(TimeZone::parse("Asia/Tokyo").unwrap());
+    let ny = TzRes(TimeZone::parse("America/New_York").unwrap());
+
+    // 1. Runtime Value::Json rejection in PG_BETWEEN and PG_BETWEEN_SYMMETRIC (any operand slot,
+    //    even when peer operands are NULL).
+    let j1 = Value::Json(Json::parse("1").unwrap());
+    let j2 = Value::Json(Json::parse("2").unwrap());
+    let j3 = Value::Json(Json::parse("3").unwrap());
+    for fname in ["PG_BETWEEN", "PG_BETWEEN_SYMMETRIC"] {
+        for args in [
+            [j2.clone(), j1.clone(), j3.clone()],
+            [j1.clone(), Value::Null, Value::Null],
+            [Value::Null, j1.clone(), Value::Null],
+            [Value::Null, Value::Null, j1.clone()],
+        ] {
+            assert!(
+                matches!(
+                    eval_scalar(fname, &args, &utc),
+                    Err(Error::InvalidQuery { ref message, .. })
+                        if message == "Json supports only = and <>"
+                ),
+                "{fname} should reject runtime Value::Json"
+            );
+        }
+    }
+
+    // 2. Non-UTC rc.time_zone() respected by PG_BETWEEN_SYMMETRIC, PG_BETWEEN, NULLIF,
+    //    IS_DISTINCT_FROM, IS_NOT_DISTINCT_FROM, PG_IN_LIST, PG_CMP_ANY_LIST, GREATEST, LEAST,
+    //    and ARRAY_CONTAINS (including large-array hash-fallback path).
+    // 2024-01-01 09:30:00 JST == 2024-01-01 00:30:00+00 UTC.
+    let ts_jst = Value::Timestamp(TimestampMicros::parse("2024-01-01 09:30:00").unwrap());
+    let tz_00 = Value::Timestamptz(TimestampMicros::parse_pg_tz("2024-01-01 00:00:00+00").unwrap());
+    let tz_01 = Value::Timestamptz(TimestampMicros::parse_pg_tz("2024-01-01 01:00:00+00").unwrap());
+    assert_eq!(
+        eval_scalar(
+            "PG_BETWEEN_SYMMETRIC",
+            &[ts_jst.clone(), tz_01.clone(), tz_00.clone()],
+            &tokyo
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval_scalar(
+            "PG_BETWEEN_SYMMETRIC",
+            &[ts_jst.clone(), tz_01.clone(), tz_00.clone()],
+            &utc
+        )
+        .unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        eval_scalar(
+            "PG_BETWEEN",
+            &[ts_jst.clone(), tz_00.clone(), tz_01],
+            &tokyo
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval_scalar(
+            "PG_BETWEEN",
+            &[
+                ts_jst,
+                tz_00,
+                Value::Timestamptz(TimestampMicros::parse_pg_tz("2024-01-01 01:00:00+00").unwrap())
+            ],
+            &utc
+        )
+        .unwrap(),
+        Value::Bool(false)
+    );
+
+    // 2024-01-01 in America/New_York == 2024-01-01 05:00:00+00 UTC.
+    let d = Value::from_date(Date::from_ymd(2024, 1, 1).unwrap());
+    let tz_05 = Value::Timestamptz(TimestampMicros::parse_pg_tz("2024-01-01 05:00:00+00").unwrap());
+    let tz_03 = Value::Timestamptz(TimestampMicros::parse_pg_tz("2024-01-01 03:00:00+00").unwrap());
+    let tz_06 = Value::Timestamptz(TimestampMicros::parse_pg_tz("2024-01-01 06:00:00+00").unwrap());
+    assert_eq!(
+        eval_scalar("NULLIF", &[d.clone(), tz_05.clone()], &ny).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        eval_scalar("NULLIF", &[d.clone(), tz_05.clone()], &utc).unwrap(),
+        d
+    );
+    assert_eq!(
+        eval_scalar("IS_DISTINCT_FROM", &[d.clone(), tz_05.clone()], &ny).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        eval_scalar("IS_NOT_DISTINCT_FROM", &[d.clone(), tz_05.clone()], &ny).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval_scalar(
+            "PG_IN_LIST",
+            &[d.clone(), tz_03.clone(), tz_05.clone()],
+            &ny
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval_scalar(
+            "PG_CMP_ANY_LIST",
+            &[Value::text("="), d.clone(), tz_05.clone()],
+            &ny
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval_scalar("GREATEST", &[d.clone(), tz_03.clone()], &ny).unwrap(),
+        d
+    );
+    assert_eq!(eval_scalar("LEAST", &[d.clone(), tz_06], &ny).unwrap(), d);
+
+    // Large Date[] @> Timestamptz[] (>= 32 x >= 16) must bypass UTC SqlSetKey hash path under NY.
+    let hay: Vec<Value> = (1..=40)
+        .map(|day| {
+            let m = if day <= 31 { 1 } else { 2 };
+            let dd = if day <= 31 { day } else { day - 31 };
+            Value::from_date(Date::from_ymd(2024, m, dd).unwrap())
+        })
+        .collect();
+    let needle: Vec<Value> = (1..=16)
+        .map(|day| {
+            let s = format!("2024-01-{day:02} 05:00:00+00");
+            Value::Timestamptz(TimestampMicros::parse_pg_tz(&s).unwrap())
+        })
+        .collect();
+    let h_arr = Value::Array(ArrayVal::from_1d(ArrayElemType::Date, &hay).unwrap());
+    let n_arr = Value::Array(ArrayVal::from_1d(ArrayElemType::Timestamptz, &needle).unwrap());
+    assert_eq!(
+        eval_scalar("ARRAY_CONTAINS", &[h_arr.clone(), n_arr.clone()], &ny).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval_scalar("ARRAY_CONTAINS", &[h_arr, n_arr], &utc).unwrap(),
+        Value::Bool(false)
+    );
+}

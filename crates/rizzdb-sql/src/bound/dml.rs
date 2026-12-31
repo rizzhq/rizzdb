@@ -197,6 +197,7 @@ fn target_select(
         ctes: ctes.to_vec(),
         recursive,
         distinct: false,
+        distinct_on: Vec::new(),
         items: vec![crate::parser::SelectItem::Wildcard(None)],
         from,
         joins,
@@ -326,6 +327,14 @@ fn attach_outer_ctes_to_expr(expr: &mut TypedExpr, outer_ctes: &[crate::ir::Boun
             ..
         } => {
             attach_outer_ctes_to_expr(lhs, outer_ctes);
+            attach_outer_ctes_to_select(subquery, outer_ctes);
+        }
+        TypedExpr::RowInSubquery {
+            exprs, subquery, ..
+        } => {
+            for e in exprs {
+                attach_outer_ctes_to_expr(e, outer_ctes);
+            }
             attach_outer_ctes_to_select(subquery, outer_ctes);
         }
         _ => expr.for_each_child_mut(|c| attach_outer_ctes_to_expr(c, outer_ctes)),

@@ -39,6 +39,7 @@ pub(crate) fn plan_base_and_outputs(
             .collect();
         let mut shape = s.clone();
         shape.distinct = false;
+        shape.distinct_on.clear();
         shape.order_by.clear();
         (
             shape.limit,
@@ -65,6 +66,7 @@ pub(crate) fn plan_base_and_outputs(
         let mut inner = s.clone();
         inner.order_by.clear();
         inner.distinct = false;
+        inner.distinct_on.clear();
         inner.wildcard = false;
         (
             inner.limit,

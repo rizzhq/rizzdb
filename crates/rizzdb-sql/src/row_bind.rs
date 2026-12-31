@@ -721,6 +721,14 @@ fn collect_slots_at(e: &TypedExpr, target_depth: u16, out: &mut Vec<usize>) {
             collect_slots_at(expr, target_depth, out);
             collect_select_slots(subquery, target_depth + 1, out);
         }
+        TypedExpr::RowInSubquery {
+            exprs, subquery, ..
+        } => {
+            for ex in exprs {
+                collect_slots_at(ex, target_depth, out);
+            }
+            collect_select_slots(subquery, target_depth + 1, out);
+        }
         _ => e.for_each_child(|c| collect_slots_at(c, target_depth, out)),
     }
 }
@@ -753,6 +761,11 @@ fn collect_select_slots(s: &crate::ir::BoundSelect, target_depth: u16, out: &mut
     }
     for p in &s.projections {
         collect_slots_at(&p.expr, target_depth, out);
+    }
+    for target in &s.distinct_on {
+        if let crate::ir::BoundOrderTarget::Expr(e) = target {
+            collect_slots_at(e, target_depth, out);
+        }
     }
     for o in &s.order_by {
         if let crate::ir::BoundOrderTarget::Expr(e) = &o.target {
@@ -801,6 +814,14 @@ fn remap_slots_at(e: &mut TypedExpr, target_depth: u16, used: &[usize]) {
             remap_slots_at(expr, target_depth, used);
             remap_select_slots(subquery, target_depth + 1, used);
         }
+        TypedExpr::RowInSubquery {
+            exprs, subquery, ..
+        } => {
+            for ex in exprs {
+                remap_slots_at(ex, target_depth, used);
+            }
+            remap_select_slots(subquery, target_depth + 1, used);
+        }
         _ => e.for_each_child_mut(|c| remap_slots_at(c, target_depth, used)),
     }
 }
@@ -840,6 +861,11 @@ fn remap_select_slots(s: &mut crate::ir::BoundSelect, target_depth: u16, used: &
     }
     for p in &mut s.projections {
         remap_slots_at(&mut p.expr, target_depth, used);
+    }
+    for target in &mut s.distinct_on {
+        if let crate::ir::BoundOrderTarget::Expr(e) = target {
+            remap_slots_at(e, target_depth, used);
+        }
     }
     for o in &mut s.order_by {
         if let crate::ir::BoundOrderTarget::Expr(e) = &mut o.target {

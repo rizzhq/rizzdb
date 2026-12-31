@@ -51,6 +51,11 @@ pub(super) fn finalize_select(bs: &mut BoundSelect) {
             };
         }
     }
+    for target in &mut bs.distinct_on {
+        if let BoundOrderTarget::Expr(e) = target {
+            finalize_expr(e, None);
+        }
+    }
     for o in &mut bs.order_by {
         if let BoundOrderTarget::Expr(e) = &mut o.target {
             finalize_expr(e, None);
@@ -88,6 +93,30 @@ pub(super) fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
         TypedExpr::Cmp { lhs, rhs, .. } => {
             finalize_expr(lhs, rhs.data_type());
             finalize_expr(rhs, lhs.data_type());
+        }
+        TypedExpr::RowCompare { lhs, rhs, .. } => {
+            for (l, r) in lhs.iter_mut().zip(rhs.iter_mut()) {
+                finalize_expr(l, r.data_type());
+                finalize_expr(r, l.data_type());
+            }
+        }
+        TypedExpr::RowInList { lhs, rows, .. } => {
+            for (col_idx, l) in lhs.iter_mut().enumerate() {
+                let hint = rows
+                    .iter()
+                    .find_map(|r| r.get(col_idx).and_then(TypedExpr::data_type));
+                finalize_expr(l, hint);
+            }
+            for row in rows.iter_mut() {
+                for (l, r) in lhs.iter().zip(row.iter_mut()) {
+                    finalize_expr(r, l.data_type());
+                }
+            }
+        }
+        TypedExpr::RowInSet { exprs, values, .. } => {
+            for (col_idx, ex) in exprs.iter_mut().enumerate() {
+                finalize_expr(ex, values.column_type(col_idx));
+            }
         }
         TypedExpr::BinOp { lhs, rhs, ty, .. } => {
             let hint = ty.as_data_type().or(expected);
@@ -225,6 +254,15 @@ pub(super) fn finalize_expr(e: &mut TypedExpr, expected: Option<DataType>) {
             let col = subquery.output_schema.first().map(|(_, dt)| *dt);
             finalize_expr(expr, col);
         }
+        TypedExpr::RowInSubquery {
+            exprs, subquery, ..
+        } => {
+            finalize_select(subquery);
+            for (i, ex) in exprs.iter_mut().enumerate() {
+                let col = subquery.output_schema.get(i).map(|(_, dt)| *dt);
+                finalize_expr(ex, col);
+            }
+        }
         TypedExpr::ScalarSubquery { subquery, ty } => {
             finalize_select(subquery);
             if ty.as_data_type().is_none() {
@@ -261,6 +299,10 @@ pub fn check_final_types(bs: &BoundSelect) -> Result<()> {
         .chain(&bs.group_by)
         .chain(&bs.having)
         .chain(bs.projections.iter().map(|p| &p.expr))
+        .chain(bs.distinct_on.iter().filter_map(|t| match t {
+            BoundOrderTarget::Expr(e) => Some(e),
+            BoundOrderTarget::OutputSlot(_) => None,
+        }))
         .chain(bs.order_by.iter().filter_map(|o| match &o.target {
             BoundOrderTarget::Expr(e) => Some(e),
             BoundOrderTarget::OutputSlot(_) => None,
@@ -290,6 +332,7 @@ fn check_expr(e: &TypedExpr) -> Result<()> {
     match e {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
+        | TypedExpr::RowInSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::ArraySubquery { subquery, .. } => check_final_types(subquery)?,
         _ => {}

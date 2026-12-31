@@ -78,6 +78,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 }
                 return Ok(acc);
             }
+            SqlExpr::Cmp(op, a, b)
+                if matches!(a.as_ref(), SqlExpr::Row(_))
+                    || matches!(b.as_ref(), SqlExpr::Row(_)) =>
+            {
+                self.bind_row_cmp(*op, a, b, params)?
+            }
             SqlExpr::Cmp(op, a, b) => {
                 let mut lhs = self.bind_expr_inner(a, params)?;
                 let mut rhs = self.bind_expr_inner(b, params)?;
@@ -103,10 +109,34 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 );
             }
             SqlExpr::Not(a) => {
-                let inner = self.bind_expr_inner(a, params)?;
+                let mut inner = self.bind_expr_inner(a, params)?;
+                if let TypedExpr::RowInList { negated, .. } = &mut inner {
+                    *negated = !*negated;
+                    return Ok(inner);
+                }
                 return finish_not(self.mode, inner, params);
             }
-            SqlExpr::IsNull(a) => TypedExpr::IsNull(Box::new(self.bind_expr_inner(a, params)?)),
+            SqlExpr::IsNull(a) => {
+                if let SqlExpr::Row(elems) = a.as_ref() {
+                    self.bind_row_is_null(elems, false, params)?
+                } else {
+                    TypedExpr::IsNull(Box::new(self.bind_expr_inner(a, params)?))
+                }
+            }
+            SqlExpr::IsNotNull(a) => {
+                if let SqlExpr::Row(elems) = a.as_ref() {
+                    self.bind_row_is_null(elems, true, params)?
+                } else {
+                    TypedExpr::Not(Box::new(TypedExpr::IsNull(Box::new(
+                        self.bind_expr_inner(a, params)?,
+                    ))))
+                }
+            }
+            SqlExpr::Row(_) => {
+                return Err(Error::Unsupported {
+                    message: "standalone or nested row constructors are not supported".into(),
+                });
+            }
             SqlExpr::Like {
                 expr,
                 pattern,
@@ -117,6 +147,29 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 branches,
                 else_expr,
             } => self.bind_case_expr(operand.as_deref(), branches, else_expr.as_deref(), params)?,
+            SqlExpr::Func { name, args, .. }
+                if matches!(name.as_str(), "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM")
+                    && args.len() == 2
+                    && args.iter().any(|a| matches!(a, SqlExpr::Row(_))) =>
+            {
+                self.bind_row_distinct_from(
+                    &args[0],
+                    &args[1],
+                    name == "IS_NOT_DISTINCT_FROM",
+                    params,
+                )?
+            }
+            SqlExpr::Func { name, args, .. }
+                if name == "PG_IN_LIST" && args.iter().any(|a| matches!(a, SqlExpr::Row(_))) =>
+            {
+                self.bind_row_in_list(args, params)?
+            }
+            SqlExpr::Func { name, args, .. }
+                if matches!(name.as_str(), "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC")
+                    && args.iter().any(|a| matches!(a, SqlExpr::Row(_))) =>
+            {
+                self.bind_row_between(args, name == "PG_BETWEEN_SYMMETRIC", params)?
+            }
             SqlExpr::Func { name, args, .. } if name == "CONCAT_OP" && args.len() == 2 => {
                 // Flatten left-deep `||` concatenation chains iteratively so legal
                 // `Limit::ArithChain` chains consume O(1) call-stack depth during binding.
@@ -412,10 +465,12 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         {
             check_comparable_pair(&bound_args[0], &bound_args[1], name)?;
         }
-        if matches!(name, "PG_IN_LIST" | "PG_BETWEEN") && bound_args.len() >= 2 {
+        if matches!(name, "PG_IN_LIST" | "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC")
+            && bound_args.len() >= 2
+        {
             for rhs in &bound_args[1..] {
                 check_comparable_pair(&bound_args[0], rhs, name)?;
-                if name == "PG_BETWEEN" {
+                if matches!(name, "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC") {
                     check_ordered_json_cmp(&bound_args[0], rhs, true)?;
                 }
             }
@@ -1145,61 +1200,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     ) -> Result<TypedExpr> {
         let bound_sub = Box::new(self.bind_select(subquery, params)?);
         Ok(TypedExpr::Exists {
-            subquery: bound_sub,
-            negated,
-        })
-    }
-
-    #[inline(never)]
-    pub(super) fn bind_in_subquery_expr(
-        &mut self,
-        expr: &SqlExpr,
-        subquery: &SelectStmt,
-        negated: bool,
-        params: &mut [Option<DataType>],
-    ) -> Result<TypedExpr> {
-        let mut lhs = self.bind_expr_inner(expr, params)?;
-        let mut bound_sub = Box::new(self.bind_select(subquery, params)?);
-        if bound_sub.output_schema.len() != 1 {
-            return Err(invalid(format!(
-                "subquery must return only one column (returned {})",
-                bound_sub.output_schema.len()
-            )));
-        }
-        if bound_select_col_type(&bound_sub, 0).is_none()
-            && let Some(ldt) = lhs.data_type()
-        {
-            propagate_union_col_type(&mut bound_sub, 0, ldt, params, self.catalog)?;
-            if let Some((_, dt)) = bound_sub.output_schema.first_mut() {
-                *dt = ldt;
-            }
-        }
-        if let Some((_, sub_dt)) = bound_sub.output_schema.first() {
-            if let TypedExpr::Param { index, ty } = &mut lhs {
-                set_param(params, *index, *sub_dt);
-                if *ty == ExprType::Unknown {
-                    *ty = ExprType::Known(*sub_dt);
-                }
-            } else {
-                coerce_untyped_literal_to(&mut lhs, *sub_dt, self.catalog)?;
-            }
-            if !matches!(lhs, TypedExpr::Literal(Value::Null, _))
-                && let (Some(ldt), Some(rdt)) =
-                    (lhs.data_type(), bound_select_col_type(&bound_sub, 0))
-                && rizzdb_core::BinaryTypeCoercer::comparison_type(ldt, rdt).is_none()
-            {
-                return Err(Error::query_error(
-                    rizzdb_core::QueryErrorKind::UndefinedFunction,
-                    format!(
-                        "operator does not exist: {} IN {}",
-                        ldt.pg_type_name(),
-                        rdt.pg_type_name()
-                    ),
-                ));
-            }
-        }
-        Ok(TypedExpr::InSubquery {
-            expr: Box::new(lhs),
             subquery: bound_sub,
             negated,
         })

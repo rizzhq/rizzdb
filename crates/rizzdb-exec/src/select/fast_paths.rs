@@ -12,7 +12,7 @@ impl SelectPlan {
         let Source::Table(t) = &self.source else {
             return None;
         };
-        if self.distinct {
+        if self.distinct || !self.distinct_on.is_empty() {
             return None;
         }
         if let Some(f) = &t.fts
@@ -101,7 +101,7 @@ impl SelectPlan {
         let Source::Table(t) = &self.source else {
             return None;
         };
-        if self.distinct {
+        if self.distinct || !self.distinct_on.is_empty() {
             return None;
         }
         if let Some(f) = &t.fts
@@ -153,6 +153,7 @@ impl SelectPlan {
                 | TypedExpr::ArraySubquery { .. }
                 | TypedExpr::Exists { .. }
                 | TypedExpr::InSubquery { .. }
+                | TypedExpr::RowInSubquery { .. }
                 | TypedExpr::Window { .. } => bad = true,
                 TypedExpr::Func { name, .. }
                     if crate::fts::is_fts(name) || rizzdb_sql::is_volatile_func(name) =>
@@ -576,7 +577,12 @@ impl SelectPlan {
         let Source::Table(t) = &self.source else {
             return Ok(None);
         };
-        if self.distinct || self.sort.is_empty() || k == 0 || k > LATE_TOP_N_MAX_KEEP {
+        if self.distinct
+            || !self.distinct_on.is_empty()
+            || self.sort.is_empty()
+            || k == 0
+            || k > LATE_TOP_N_MAX_KEEP
+        {
             return Ok(None);
         }
         let has_unsafe = |e: &TypedExpr| -> bool {
@@ -586,6 +592,7 @@ impl SelectPlan {
                 | TypedExpr::ArraySubquery { .. }
                 | TypedExpr::Exists { .. }
                 | TypedExpr::InSubquery { .. }
+                | TypedExpr::RowInSubquery { .. }
                 | TypedExpr::Window { .. } => bad = true,
                 TypedExpr::Func { name, .. } if rizzdb_sql::is_volatile_func(name) => {
                     bad = true;

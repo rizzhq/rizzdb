@@ -218,7 +218,7 @@ pub(super) fn infer_func_params(
         }
         "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE" | "PG_IS_UNKNOWN"
         | "PG_IS_NOT_UNKNOWN" => param_slice(args, &[DataType::Bool], params),
-        "PG_BETWEEN" | "PG_IN_LIST" if args.len() >= 2 => {
+        "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC" | "PG_IN_LIST" if args.len() >= 2 => {
             if let Some(dt) = first_known(args) {
                 for a in args.iter_mut() {
                     param_as(a, dt, params);
@@ -755,7 +755,7 @@ pub(super) fn coerce_untyped_func_cmp_literals(
             let (l, r) = args.split_at_mut(1);
             coerce_untyped_cmp_pair(&mut l[0], &mut r[0], catalog)?;
         }
-        "PG_BETWEEN" | "PG_IN_LIST" if args.len() >= 2 => {
+        "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC" | "PG_IN_LIST" if args.len() >= 2 => {
             coerce_untyped_cmp_list(args, catalog)?;
         }
         "PG_CMP_ANY_LIST" | "PG_CMP_ALL_LIST" if args.len() >= 3 => {
@@ -1110,6 +1110,7 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
                 | "PG_CMP_ANY_LIST"
                 | "PG_CMP_ALL_LIST"
                 | "PG_BETWEEN"
+                | "PG_BETWEEN_SYMMETRIC"
                 | "PG_IN_LIST"
                 | "CONCAT_OP"
                 | "JSON_EXTRACT"
@@ -1142,6 +1143,8 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
         | SqlExpr::Or(_, _)
         | SqlExpr::Not(_)
         | SqlExpr::IsNull(_)
+        | SqlExpr::IsNotNull(_)
+        | SqlExpr::Row(_)
         | SqlExpr::Like { .. }
         | SqlExpr::BinOp(_, _, _)
         | SqlExpr::Neg(_)
@@ -1223,6 +1226,10 @@ pub(super) fn select_references_table(select: &SelectStmt, target: &str) -> bool
             .is_some_and(|e| expr_references_table(e, target))
         || select
             .group_by
+            .iter()
+            .any(|e| expr_references_table(e, target))
+        || select
+            .distinct_on
             .iter()
             .any(|e| expr_references_table(e, target))
         || select

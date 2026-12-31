@@ -48,6 +48,7 @@ pub(crate) fn select_is_aggregate(select: &SelectStmt) -> bool {
             SelectItem::Expr { expr, .. } => contains_agg(expr),
             _ => false,
         })
+        || select.distinct_on.iter().any(contains_agg)
         || select.order_by.iter().any(|o| match &o.target {
             OrderTarget::Agg { .. } => true,
             OrderTarget::Expr(e) => contains_agg(e),
@@ -310,6 +311,8 @@ pub struct AggregatePlan {
     pub items: Vec<(String, TypedExpr)>,
     /// `HAVING` over the aggregate row.
     pub having: Option<TypedExpr>,
+    /// `DISTINCT ON`; expressions read the aggregate row, slots name output items.
+    pub distinct_on: Vec<BoundOrderTarget>,
     /// `ORDER BY`; expressions read the aggregate row, slots name output items.
     pub order_by: Vec<BoundOrderItem>,
 }
@@ -332,6 +335,14 @@ impl AggregatePlan {
             .map(|p| Ok((p.name.clone(), b.rewrite(&p.expr)?)))
             .collect::<Result<Vec<_>>>()?;
         let having = bound.having.as_ref().map(|h| b.rewrite(h)).transpose()?;
+        let distinct_on = bound
+            .distinct_on
+            .iter()
+            .map(|t| match t {
+                BoundOrderTarget::OutputSlot(s) => Ok(BoundOrderTarget::OutputSlot(*s)),
+                BoundOrderTarget::Expr(e) => Ok(BoundOrderTarget::Expr(b.rewrite(e)?)),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let order_by = bound
             .order_by
             .iter()
@@ -351,6 +362,7 @@ impl AggregatePlan {
             aggs,
             items,
             having,
+            distinct_on,
             order_by,
         })
     }
@@ -500,6 +512,7 @@ impl PlanBuilder<'_> {
             }
             TypedExpr::Exists { subquery, .. }
             | TypedExpr::InSubquery { subquery, .. }
+            | TypedExpr::RowInSubquery { subquery, .. }
             | TypedExpr::ScalarSubquery { subquery, .. }
             | TypedExpr::ArraySubquery { subquery, .. } => {
                 // A subquery reads one row of its group: only grouped columns of it.
@@ -517,8 +530,14 @@ impl PlanBuilder<'_> {
                         )));
                     }
                 }
-                if let TypedExpr::InSubquery { expr, .. } = e {
-                    self.rewrite_in_place(expr)?;
+                match e {
+                    TypedExpr::InSubquery { expr, .. } => self.rewrite_in_place(expr)?,
+                    TypedExpr::RowInSubquery { exprs, .. } => {
+                        for ex in exprs {
+                            self.rewrite_in_place(ex)?;
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {

@@ -27,7 +27,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 }
                 let a = eval(&args[0])?;
                 let b = eval(&args[1])?;
-                if safe_sql_cmp(&a, &b)? == Some(Ordering::Equal) {
+                if safe_sql_cmp(&a, &b, rc.time_zone())? == Some(Ordering::Equal) {
                     Ok(Value::Null)
                 } else {
                     Ok(a)
@@ -202,7 +202,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 let distinct = match (&a, &b) {
                     (Value::Null, Value::Null) => false,
                     (Value::Null, _) | (_, Value::Null) => true,
-                    _ => safe_sql_cmp(&a, &b)? != Some(Ordering::Equal),
+                    _ => safe_sql_cmp(&a, &b, rc.time_zone())? != Some(Ordering::Equal),
                 };
                 Ok(Value::Bool(if name == "IS_NOT_DISTINCT_FROM" {
                     !distinct
@@ -244,11 +244,17 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 let v = eval(&args[0])?;
                 let lo = eval(&args[1])?;
                 let hi = eval(&args[2])?;
+                if matches!(v, Value::Json(_))
+                    || matches!(lo, Value::Json(_))
+                    || matches!(hi, Value::Json(_))
+                {
+                    return Err(invalid("Json supports only = and <>"));
+                }
                 let ge = if v == Value::Null || lo == Value::Null {
                     None
                 } else {
                     Some(matches!(
-                        safe_sql_cmp(&v, &lo)?,
+                        safe_sql_cmp(&v, &lo, rc.time_zone())?,
                         Some(Ordering::Greater | Ordering::Equal)
                     ))
                 };
@@ -256,7 +262,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     None
                 } else {
                     Some(matches!(
-                        safe_sql_cmp(&v, &hi)?,
+                        safe_sql_cmp(&v, &hi, rc.time_zone())?,
                         Some(Ordering::Less | Ordering::Equal)
                     ))
                 };
@@ -265,6 +271,45 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     (Some(true), Some(true)) => Value::Bool(true),
                     _ => Value::Null,
                 })
+            }
+            "PG_BETWEEN_SYMMETRIC" => {
+                if args.len() != 3 {
+                    return Err(invalid("BETWEEN SYMMETRIC requires 3 operands"));
+                }
+                let v = eval(&args[0])?;
+                let lo = eval(&args[1])?;
+                let hi = eval(&args[2])?;
+                if matches!(v, Value::Json(_))
+                    || matches!(lo, Value::Json(_))
+                    || matches!(hi, Value::Json(_))
+                {
+                    return Err(invalid("Json supports only = and <>"));
+                }
+                let cmp_lo = if v == Value::Null || lo == Value::Null {
+                    None
+                } else {
+                    safe_sql_cmp(&v, &lo, rc.time_zone())?
+                };
+                let cmp_hi = if v == Value::Null || hi == Value::Null {
+                    None
+                } else {
+                    safe_sql_cmp(&v, &hi, rc.time_zone())?
+                };
+                let ge_lo = cmp_lo.map(|o| matches!(o, Ordering::Greater | Ordering::Equal));
+                let le_lo = cmp_lo.map(|o| matches!(o, Ordering::Less | Ordering::Equal));
+                let ge_hi = cmp_hi.map(|o| matches!(o, Ordering::Greater | Ordering::Equal));
+                let le_hi = cmp_hi.map(|o| matches!(o, Ordering::Less | Ordering::Equal));
+                let and3 = |a: Option<bool>, b: Option<bool>| match (a, b) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+                let or3 = |a: Option<bool>, b: Option<bool>| match (a, b) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                };
+                Ok(or3(and3(ge_lo, le_hi), and3(ge_hi, le_lo)).map_or(Value::Null, Value::Bool))
             }
             "PG_IN_LIST" => {
                 if args.len() < 2 {
@@ -279,7 +324,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     let rv = eval(item)?;
                     if rv == Value::Null {
                         saw_null = true;
-                    } else if safe_sql_cmp(&lhs, &rv)? == Some(Ordering::Equal) {
+                    } else if safe_sql_cmp(&lhs, &rv, rc.time_zone())? == Some(Ordering::Equal) {
                         return Ok(Value::Bool(true));
                     }
                 }
@@ -315,7 +360,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         saw_null = true;
                         continue;
                     }
-                    let matched = match safe_sql_cmp(&lhs, &rv)? {
+                    let matched = match safe_sql_cmp(&lhs, &rv, rc.time_zone())? {
                         Some(ord) => matches!(
                             (cmp_op, ord),
                             (CmpOp::Eq, Ordering::Equal)
@@ -550,7 +595,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     match &best {
                         None => best = Some(v),
                         Some(cur) => {
-                            let ord = safe_sql_cmp(&v, cur)?.ok_or_else(|| {
+                            let ord = safe_sql_cmp(&v, cur, rc.time_zone())?.ok_or_else(|| {
                                 invalid(format!("{name} arguments are not comparable"))
                             })?;
                             if ord == want {

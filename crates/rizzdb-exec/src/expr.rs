@@ -309,7 +309,7 @@ pub fn eval_row_with_budget(
             negated,
         } => {
             let lv = eval_row_with_budget(expr, row, outer_rows, env, budget)?;
-            values.eval(&lv, *negated)
+            values.eval_in_tz(&lv, *negated, env.rc.time_zone())
         }
         TypedExpr::Case {
             operand,
@@ -451,10 +451,98 @@ pub fn eval_row_with_budget(
         )),
         TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
+        | TypedExpr::RowInSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
         | TypedExpr::ArraySubquery { .. } => Err(invalid(
             "unmaterialized subquery in typed expression evaluation",
         )),
+        TypedExpr::RowCompare { op, lhs, rhs } => {
+            eval_row_compare(*op, lhs, rhs, row, outer_rows, env, budget)
+        }
+        TypedExpr::RowInList { lhs, rows, negated } => {
+            eval_row_in_list(lhs, rows, *negated, row, outer_rows, env, budget)
+        }
+        TypedExpr::RowInSet {
+            exprs,
+            values,
+            negated,
+        } => {
+            let mut vals = Vec::with_capacity(exprs.len());
+            for ex in exprs {
+                vals.push(eval_row_with_budget(ex, row, outer_rows, env, budget)?);
+            }
+            values.eval_in_tz(&vals, *negated, env.rc.time_zone())
+        }
+    }
+}
+
+#[inline(never)]
+fn eval_row_compare(
+    op: CmpOp,
+    lhs: &[TypedExpr],
+    rhs: &[TypedExpr],
+    row: &[Value],
+    outer_rows: &[&[Value]],
+    env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
+) -> Result<Value> {
+    for (l, r) in lhs.iter().zip(rhs.iter()) {
+        let lv = eval_row_with_budget(l, row, outer_rows, env, budget)?;
+        let rv = eval_row_with_budget(r, row, outer_rows, env, budget)?;
+        if matches!(lv, Value::Json(_)) || matches!(rv, Value::Json(_)) {
+            return Err(invalid("Json supports only = and <>"));
+        }
+        match lv.sql_cmp_mixed_in_tz(&rv, env.rc.time_zone())? {
+            None => return Ok(Value::Null),
+            Some(Ordering::Equal) => continue,
+            Some(ord) => return Ok(Value::Bool(op.holds(ord))),
+        }
+    }
+    Ok(Value::Bool(op.holds(Ordering::Equal)))
+}
+
+#[inline(never)]
+fn eval_row_in_list(
+    lhs: &[TypedExpr],
+    rows: &[Vec<TypedExpr>],
+    negated: bool,
+    row: &[Value],
+    outer_rows: &[&[Value]],
+    env: &Env<'_>,
+    budget: rizzdb_core::DepthBudget,
+) -> Result<Value> {
+    let mut lhs_vals = Vec::with_capacity(lhs.len());
+    for ex in lhs {
+        lhs_vals.push(eval_row_with_budget(ex, row, outer_rows, env, budget)?);
+    }
+    let tz = env.rc.time_zone();
+    let mut list_saw_null = false;
+    for rhs_row in rows {
+        env.rc.check_cancel()?;
+        let mut row_saw_null = false;
+        let mut unequal = false;
+        for (lv, r_expr) in lhs_vals.iter().zip(rhs_row.iter()) {
+            let rv = eval_row_with_budget(r_expr, row, outer_rows, env, budget)?;
+            match lv.sql_cmp_mixed_in_tz(&rv, tz)? {
+                Some(Ordering::Equal) => {}
+                Some(_) => {
+                    unequal = true;
+                    break;
+                }
+                None => row_saw_null = true,
+            }
+        }
+        if !unequal {
+            if !row_saw_null {
+                return Ok(Value::Bool(!negated));
+            }
+            list_saw_null = true;
+        }
+    }
+    if list_saw_null {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Bool(negated))
     }
 }
 

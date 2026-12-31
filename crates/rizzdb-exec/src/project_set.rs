@@ -36,6 +36,10 @@ pub(crate) struct ProjectSet {
 /// Whether `s` contains any set-returning function in its select list or `ORDER BY`.
 pub(crate) fn has_srfs(s: &BoundSelect) -> bool {
     s.projections.iter().any(|p| contains_srf(&p.expr))
+        || s.distinct_on.iter().any(|t| match t {
+            BoundOrderTarget::Expr(e) => contains_srf(e),
+            BoundOrderTarget::OutputSlot(_) => false,
+        })
         || s.order_by.iter().any(|o| match &o.target {
             BoundOrderTarget::Expr(e) => contains_srf(e),
             BoundOrderTarget::OutputSlot(_) => false,

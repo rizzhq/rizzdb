@@ -19,7 +19,7 @@ mod str_ext;
 mod tests;
 
 use rizzdb_core::ctx::{Reservation, Resources};
-use rizzdb_core::{DataType, Error, Result, Value};
+use rizzdb_core::{DataType, Error, Result, TimeZone, Value};
 
 pub use self::array::format_pg_array_values;
 #[doc(hidden)]
@@ -44,15 +44,16 @@ pub(crate) fn value_data_type(v: &Value) -> Option<DataType> {
     rizzdb_core::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
-/// Type-checked SQL comparison: `NULL` is `Ok(None)`, incompatible types are an error, and
-/// decimals of different scales compare exactly (ADR-0026).
-pub(crate) fn safe_sql_cmp(a: &Value, b: &Value) -> Result<Option<Ordering>> {
-    a.sql_cmp_mixed(b)
+/// Type-checked SQL comparison in `tz`: `NULL` is `Ok(None)`, incompatible types are an error,
+/// decimals of different scales compare exactly, and `Date`/`Timestamp` promote to `Timestamptz`
+/// using `tz` (ADR-0026, ADR-0128).
+pub(crate) fn safe_sql_cmp(a: &Value, b: &Value, tz: &TimeZone) -> Result<Option<Ordering>> {
+    a.sql_cmp_mixed_in_tz(b, tz)
 }
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 174] = [
+pub const SCALAR_FUNCTIONS: [&str; 175] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
@@ -169,6 +170,7 @@ pub const SCALAR_FUNCTIONS: [&str; 174] = [
     "PG_AT_TIME_ZONE",
     "PG_BACKEND_PID",
     "PG_BETWEEN",
+    "PG_BETWEEN_SYMMETRIC",
     "PG_CMP_ALL_ARRAY",
     "PG_CMP_ALL_LIST",
     "PG_CMP_ANY_ARRAY",

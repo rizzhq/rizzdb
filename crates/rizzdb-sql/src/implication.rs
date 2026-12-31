@@ -310,7 +310,10 @@ fn collect_typed_facts(
                     }
                 }
                 TypedExpr::Func { name, args, .. }
-                    if matches!(name.as_str(), "PG_BETWEEN" | "PG_IN_LIST") && args.len() >= 2 =>
+                    if matches!(
+                        name.as_str(),
+                        "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC" | "PG_IN_LIST"
+                    ) && args.len() >= 2 =>
                 {
                     if let Some(s) = try_lower_query_expr(&args[0], slot_to_col) {
                         not_null_exprs.push(s);
@@ -600,7 +603,10 @@ fn implies_not_null(qa: &IndexExpr, subj: &IndexExpr) -> bool {
             negated: true,
         } => !values.is_empty() && index_expr_eq(expr, subj),
         IndexExpr::Func { name, args, .. }
-            if matches!(name.as_str(), "PG_BETWEEN" | "PG_IN_LIST") && args.len() >= 2 =>
+            if matches!(
+                name.as_str(),
+                "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC" | "PG_IN_LIST"
+            ) && args.len() >= 2 =>
         {
             index_expr_eq(&args[0], subj)
         }

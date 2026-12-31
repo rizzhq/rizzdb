@@ -58,8 +58,8 @@ pub use ir::{
 pub use limits::Limit;
 /// The arithmetic operator of [`TypedExpr::BinOp`].
 pub use parser::SqlArithOp;
-/// A column name as written, and the value set of an `IN` list, as the typed IR holds them.
-pub use parser::{ColRef, InValueSet, OverridingKind};
+/// A column name as written, and the value sets of `IN` lists, as the typed IR holds them.
+pub use parser::{ColRef, InValueSet, OverridingKind, RowInValueSet, eval_tuple_eq};
 pub use rizzdb_core::{
     quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
     quote_sql_ident_if_needed, quote_sql_table_ref,

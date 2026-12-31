@@ -309,6 +309,7 @@ pub(crate) fn flatten_derived(s: &mut BoundSelect) {
         && q.joins.is_empty()
         && q.ctes.is_empty()
         && !q.distinct
+        && q.distinct_on.is_empty()
         && !q.is_volatile()
         && q.group_by.is_empty()
         && q.having.is_none()
@@ -411,6 +412,7 @@ fn derived(mut arm: BoundSelect) -> BoundSelect {
         input_scope,
         ctes: Vec::new(),
         distinct: false,
+        distinct_on: Vec::new(),
         from: Some(BoundFrom::Subquery {
             query: Box::new(arm),
             qualifier: String::new(),
@@ -482,6 +484,7 @@ pub(crate) fn subquery_mut(e: &mut TypedExpr) -> Option<&mut BoundSelect> {
     match e {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
+        | TypedExpr::RowInSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::ArraySubquery { subquery, .. } => Some(subquery),
         _ => None,
@@ -492,6 +495,7 @@ pub(crate) fn subquery_of(e: &TypedExpr) -> Option<&BoundSelect> {
     match e {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
+        | TypedExpr::RowInSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::ArraySubquery { subquery, .. } => Some(subquery),
         _ => None,
@@ -529,6 +533,11 @@ pub(crate) fn for_each_expr(s: &BoundSelect, f: &mut dyn FnMut(&TypedExpr)) {
     }
     for p in &s.projections {
         f(&p.expr);
+    }
+    for t in &s.distinct_on {
+        if let BoundOrderTarget::Expr(e) = t {
+            f(e);
+        }
     }
     for o in &s.order_by {
         if let BoundOrderTarget::Expr(e) = &o.target {
@@ -570,6 +579,11 @@ pub(crate) fn for_each_expr_mut(s: &mut BoundSelect, f: &mut dyn FnMut(&mut Type
     }
     for p in &mut s.projections {
         f(&mut p.expr);
+    }
+    for t in &mut s.distinct_on {
+        if let BoundOrderTarget::Expr(e) = t {
+            f(e);
+        }
     }
     for o in &mut s.order_by {
         if let BoundOrderTarget::Expr(e) = &mut o.target {

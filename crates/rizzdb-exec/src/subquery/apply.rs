@@ -46,7 +46,7 @@ pub(crate) struct Correlated {
     pub(crate) outer: Vec<usize>,
     pub(crate) own_params: usize,
     pub(crate) guard: Option<TypedExpr>,
-    pub(crate) lhs: Option<TypedExpr>,
+    pub(crate) lhs: Option<super::row_in::CorrelatedInLhs>,
     pub(crate) volatile: bool,
 }
 
@@ -91,6 +91,7 @@ pub(crate) fn apply_shaped(s: &BoundSelect) -> bool {
         || s.limit_expr.is_some()
         || s.offset_expr.is_some()
         || s.distinct
+        || !s.distinct_on.is_empty()
         || !s.unions.is_empty()
     {
         return false;
@@ -133,6 +134,7 @@ pub(crate) fn apply_of(s: &BoundSelect) -> Option<Apply> {
         || s.limit_expr.is_some()
         || s.offset_expr.is_some()
         || s.distinct
+        || !s.distinct_on.is_empty()
         || !s.unions.is_empty()
     {
         return None;
@@ -257,19 +259,24 @@ pub(crate) fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
         TypedExpr::Exists { negated, .. } => Kind::Exists(*negated),
         TypedExpr::ArraySubquery { .. } => Kind::Array,
         TypedExpr::InSubquery { negated, .. } => Kind::In(*negated),
+        TypedExpr::RowInSubquery { negated, .. } => Kind::RowIn(*negated),
         _ => return None,
     };
     // `IN`'s left operand reads the input row: no subquery, no outer column.
     let lhs = match &e {
         TypedExpr::InSubquery { expr, .. } => {
-            let mut outer = false;
-            crate::select::walk(expr, |n| {
-                outer |= matches!(n, TypedExpr::Column(b) if b.depth > 0);
-            });
-            if outer || crate::decorrelate::has_subquery(expr) {
+            if !super::row_in::valid_correlated_in_expr(expr) {
                 return None;
             }
-            Some(expr.as_ref().clone())
+            Some(super::row_in::CorrelatedInLhs::Scalar(
+                expr.as_ref().clone(),
+            ))
+        }
+        TypedExpr::RowInSubquery { exprs, .. } => {
+            if !exprs.iter().all(super::row_in::valid_correlated_in_expr) {
+                return None;
+            }
+            Some(super::row_in::CorrelatedInLhs::Row(exprs.clone()))
         }
         _ => None,
     };
@@ -281,6 +288,7 @@ pub(crate) fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
     let sub_column = body_columns.first().map_or(DataType::Int64, |c| c.1);
+    let row_columns: Vec<DataType> = body_columns.iter().map(|c| c.1).collect();
     let mut sub_plan = plan(body, &body_columns)?;
     let mut sub_scans = 0;
     sub_plan.number_scans(&mut sub_scans);
@@ -289,6 +297,7 @@ pub(crate) fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
             kind,
             plan: Box::new(sub_plan),
             column: sub_column,
+            row_columns,
             empty_skip: super::EmptySkip::Never,
         },
         sub_scans,
@@ -425,7 +434,12 @@ impl ApplyStep {
         match self {
             Self::Sub(c) => {
                 c.sub.plan.calls(names)
-                    || c.lhs.as_ref().is_some_and(|e| expr_calls_any(e, names))
+                    || c.lhs.as_ref().is_some_and(|lhs| match lhs {
+                        super::row_in::CorrelatedInLhs::Scalar(e) => expr_calls_any(e, names),
+                        super::row_in::CorrelatedInLhs::Row(es) => {
+                            es.iter().any(|e| expr_calls_any(e, names))
+                        }
+                    })
                     || c.guard.as_ref().is_some_and(|g| expr_calls_any(g, names))
             }
             Self::Expr { expr, guard, .. } => {
@@ -713,13 +727,13 @@ impl Apply {
 impl Correlated {
     fn sub_type(&self) -> DataType {
         match self.sub.kind {
-            Kind::Exists(_) | Kind::In(_) => DataType::Bool,
+            Kind::Exists(_) | Kind::In(_) | Kind::RowIn(_) => DataType::Bool,
             Kind::Array => DataType::Array(
                 rizzdb_core::ArrayElemType::from_data_type(self.sub.column)
                     .unwrap_or(rizzdb_core::ArrayElemType::Text),
             ),
             Kind::Scalar(ExprType::Known(dt)) => dt,
-            _ => self.sub.column,
+            Kind::Scalar(_) => self.sub.column,
         }
     }
 
@@ -757,33 +771,53 @@ impl Correlated {
             scans: &scans,
             ..env.clone()
         };
-        let (v, set, sub_res) = self.sub.value(inner, storage)?;
-        let m = match (&self.lhs, &self.sub.kind) {
-            (Some(lhs), Kind::In(negated)) => Memo::In(TypedExpr::in_values_with_seed(
+        let (sub_val, sub_res) = self.sub.value(inner, storage)?;
+        let row_set_bytes = sub_res.bytes();
+        let m = match (&self.lhs, &self.sub.kind, &sub_val) {
+            (
+                Some(super::row_in::CorrelatedInLhs::Scalar(lhs)),
+                Kind::In(negated),
+                super::SubVal::Set(set),
+            ) => Memo::In(TypedExpr::in_values_with_seed(
                 lhs.clone(),
                 set.clone(),
                 self.sub.column,
                 *negated,
                 env.rc.hash_seed(),
             )),
-            _ => Memo::Value(v.clone()),
+            (
+                Some(super::row_in::CorrelatedInLhs::Row(lhs)),
+                Kind::RowIn(negated),
+                super::SubVal::RowSet(rows),
+            ) => Memo::In(TypedExpr::RowInSet {
+                exprs: lhs.clone(),
+                values: std::sync::Arc::clone(rows),
+                negated: *negated,
+            }),
+            (_, _, super::SubVal::Value(v)) => Memo::Value(v.clone()),
+            _ => unreachable!("Correlated::lhs matched SubVal variant"),
         };
         if !self.volatile {
-            let bytes: usize = key
-                .iter()
-                .chain(std::iter::once(&v))
-                .chain(set.iter())
-                .map(rizzdb_core::query_memory::value_bytes)
-                .sum();
-            drop(sub_res);
-            let need = match &m {
-                // `InValueSet` retains both the `Vec<Value>` clone and its `HashSet` backing table.
-                Memo::In(_) => bytes
-                    .saturating_mul(2)
-                    .saturating_add(64)
-                    .saturating_add(64usize.saturating_mul(set.len())),
-                Memo::Value(_) => bytes.saturating_add(64),
+            let key_bytes: usize = key.iter().map(rizzdb_core::query_memory::value_bytes).sum();
+            let need = match (&m, &sub_val) {
+                (Memo::In(_), super::SubVal::Set(set)) => {
+                    let set_bytes: usize =
+                        set.iter().map(rizzdb_core::query_memory::value_bytes).sum();
+                    key_bytes
+                        .saturating_add(set_bytes)
+                        .saturating_mul(2)
+                        .saturating_add(64)
+                        .saturating_add(64usize.saturating_mul(set.len()))
+                }
+                (Memo::In(_), super::SubVal::RowSet(_)) => {
+                    key_bytes.saturating_add(row_set_bytes).saturating_add(64)
+                }
+                (Memo::Value(v), _) => key_bytes
+                    .saturating_add(rizzdb_core::query_memory::value_bytes(v))
+                    .saturating_add(64),
+                _ => key_bytes.saturating_add(64),
             };
+            drop(sub_res);
             let memo_headroom = need
                 .saturating_mul(2)
                 .saturating_add(env.rc.scan_batch_headroom());
@@ -840,6 +874,7 @@ pub(crate) fn left_join_apply_shaped(s: &BoundSelect) -> bool {
         || s.limit_expr.is_some()
         || s.offset_expr.is_some()
         || s.distinct
+        || !s.distinct_on.is_empty()
         || !s.unions.is_empty()
     {
         return false;

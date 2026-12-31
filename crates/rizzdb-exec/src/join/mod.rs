@@ -352,6 +352,7 @@ impl Leaf {
         q.group_by.clear();
         q.having = None;
         q.distinct = false;
+        q.distinct_on.clear();
         q.wildcard = false;
         q.unions.clear();
         q.ctes.clear();

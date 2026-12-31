@@ -50,6 +50,10 @@ pub(crate) struct Window {
 /// Returns `true` if `s` contains any window function in its `SELECT` list or `ORDER BY`.
 pub(crate) fn has_windows(s: &BoundSelect) -> bool {
     s.projections.iter().any(|p| contains_window(&p.expr))
+        || s.distinct_on.iter().any(|t| match t {
+            BoundOrderTarget::Expr(e) => contains_window(e),
+            BoundOrderTarget::OutputSlot(_) => false,
+        })
         || s.order_by.iter().any(|o| match &o.target {
             BoundOrderTarget::Expr(e) => contains_window(e),
             BoundOrderTarget::OutputSlot(_) => false,

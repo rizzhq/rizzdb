@@ -290,7 +290,7 @@ pub(super) fn eval_pg_array_cmp(
                 saw_null = true;
                 continue;
             }
-            match safe_sql_cmp(&lhs, &elem_val)? {
+            match safe_sql_cmp(&lhs, &elem_val, rc.time_zone())? {
                 None => saw_null = true,
                 Some(ord) => {
                     let holds = op.holds(ord);
@@ -339,7 +339,7 @@ pub(super) fn eval_pg_array_cmp(
             Some(DataType::Text) | None => Value::text(&elem_str),
             Some(dt) => dt.parse_comparison_value(&elem_str)?,
         };
-        match safe_sql_cmp(&lhs, &elem_val)? {
+        match safe_sql_cmp(&lhs, &elem_val, rc.time_zone())? {
             None => saw_null = true,
             Some(ord) => {
                 let holds = op.holds(ord);

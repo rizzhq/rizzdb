@@ -1,7 +1,6 @@
 -- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/select_distinct.sql
 -- Covers SELECT DISTINCT on single/multi columns, expressions, NULLs, ORDER BY, and DISTINCT + LIMIT.
 
--- @skip[non-goal:distinct-on]: PostgreSQL proprietary SELECT DISTINCT ON (...)
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) hash/sort distinct plan-choice tests
 -- @skip[non-goal:composite-types]: DISTINCT over composite types
 

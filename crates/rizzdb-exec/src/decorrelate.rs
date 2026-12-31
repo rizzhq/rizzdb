@@ -68,6 +68,7 @@ fn nested(e: &mut TypedExpr, next: &mut usize) {
     match e {
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
+        | TypedExpr::RowInSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::ArraySubquery { subquery, .. } => rewrite(subquery, next),
         _ => {}
@@ -131,7 +132,7 @@ pub(crate) fn slot_types(s: &BoundSelect) -> Option<Vec<DataType>> {
 /// The join that replaces conjunct `c` of `outer`, when `c` is a correlated `[NOT] EXISTS` or
 /// `IN` the rewrite covers.
 fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> {
-    let (sub, kind, lhs) = match c {
+    let (sub, kind, lhs_slice): (&BoundSelect, JoinKind, &[TypedExpr]) = match c {
         TypedExpr::Exists { subquery, negated } => (
             subquery,
             if *negated {
@@ -139,23 +140,29 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
             } else {
                 JoinKind::Semi
             },
-            None,
+            &[],
         ),
         TypedExpr::Not(inner) => match &**inner {
             TypedExpr::Exists {
                 subquery,
                 negated: false,
-            } => (subquery, JoinKind::Anti, None),
+            } => (subquery, JoinKind::Anti, &[]),
             _ => return None,
         },
         TypedExpr::InSubquery {
             expr,
             subquery,
             negated: false,
-        } => (subquery, JoinKind::Semi, Some(&**expr)),
+        } => (subquery, JoinKind::Semi, std::slice::from_ref(&**expr)),
+        TypedExpr::RowInSubquery {
+            exprs,
+            subquery,
+            negated: false,
+        } => (subquery, JoinKind::Semi, exprs.as_slice()),
         _ => return None,
     };
     if sub.outer_refs.is_empty()
+        || !sub.distinct_on.is_empty()
         || !sub.group_by.is_empty()
         || sub.having.is_some()
         || !sub.unions.is_empty()
@@ -224,45 +231,48 @@ fn semi_join(outer: &BoundSelect, c: &TypedExpr, k: usize) -> Option<BoundJoin> 
             data_type,
         })
         .collect();
-    if let Some(lhs) = lhs {
-        let [out] = sub.projections.as_slice() else {
-            return None;
-        };
-        if lhs.is_volatile()
-            || out.expr.is_volatile()
-            || !crate::subquery::expr_is_pure_infallible(&out.expr)
-            || has_subquery(lhs)
-            || escapes(&out.expr, 0)
-            || escapes(lhs, 0)
-        {
+    if !lhs_slice.is_empty() {
+        if sub.projections.len() != lhs_slice.len() {
             return None;
         }
-        let at = projections.len();
-        projections.push(BoundProjection {
-            name: format!("c{at}"),
-            expr: out.expr.clone(),
-            data_type: out.data_type,
-        });
-        on.push(TypeCoercer::coerce_expr(TypedExpr::Cmp {
-            op: CmpOp::Eq,
-            lhs: Box::new(lhs.clone()),
-            rhs: Box::new(TypedExpr::Column(ColumnBinding {
-                scope: ScopeId(0),
-                slot: SlotId(width + at),
-                depth: 0,
+        for (lhs, out) in lhs_slice.iter().zip(&sub.projections) {
+            if lhs.is_volatile()
+                || out.expr.is_volatile()
+                || !crate::subquery::expr_is_pure_infallible(&out.expr)
+                || has_subquery(lhs)
+                || escapes(&out.expr, 0)
+                || escapes(lhs, 0)
+            {
+                return None;
+            }
+            let at = projections.len();
+            projections.push(BoundProjection {
+                name: format!("c{at}"),
+                expr: out.expr.clone(),
                 data_type: out.data_type,
-            })),
-        }));
+            });
+            on.push(TypeCoercer::coerce_expr(TypedExpr::Cmp {
+                op: CmpOp::Eq,
+                lhs: Box::new(lhs.clone()),
+                rhs: Box::new(TypedExpr::Column(ColumnBinding {
+                    scope: ScopeId(0),
+                    slot: SlotId(width + at),
+                    depth: 0,
+                    data_type: out.data_type,
+                })),
+            }));
+        }
     }
     let columns: Vec<(String, DataType)> = projections
         .iter()
         .map(|p| (p.name.clone(), p.data_type))
         .collect();
-    let mut query = (**sub).clone();
+    let mut query = sub.clone();
     query.filter = rizzdb_sql::combine_typed_conjuncts(inner);
     query.projections = projections;
     query.order_by.clear();
     query.distinct = false;
+    query.distinct_on.clear();
     query.wildcard = false;
     query.output_schema = columns.clone();
     query.outer_refs.clear();
@@ -291,6 +301,7 @@ fn lift_slots(e: &mut TypedExpr, width: usize, ok: &mut bool) {
         },
         TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
+        | TypedExpr::RowInSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
         | TypedExpr::ArraySubquery { .. } => *ok = false,
         _ => {}
@@ -316,6 +327,7 @@ pub(crate) fn has_subquery(e: &TypedExpr) -> bool {
             x,
             TypedExpr::Exists { .. }
                 | TypedExpr::InSubquery { .. }
+                | TypedExpr::RowInSubquery { .. }
                 | TypedExpr::ScalarSubquery { .. }
                 | TypedExpr::ArraySubquery { .. }
         );
@@ -329,6 +341,7 @@ pub(crate) fn escapes(e: &TypedExpr, n: u16) -> bool {
         TypedExpr::Column(b) => out |= b.depth > n,
         TypedExpr::Exists { subquery, .. }
         | TypedExpr::InSubquery { subquery, .. }
+        | TypedExpr::RowInSubquery { subquery, .. }
         | TypedExpr::ScalarSubquery { subquery, .. }
         | TypedExpr::ArraySubquery { subquery, .. } => out |= select_escapes(subquery, n + 1),
         _ => {}

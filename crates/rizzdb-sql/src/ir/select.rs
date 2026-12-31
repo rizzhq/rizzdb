@@ -255,6 +255,17 @@ impl TypedExpr {
             | Self::ScalarSubquery { subquery, .. }
             | Self::ArraySubquery { subquery, .. } => subquery.is_volatile(),
             Self::InSubquery { expr, subquery, .. } => expr.is_volatile() || subquery.is_volatile(),
+            Self::RowCompare { lhs, rhs, .. } => {
+                lhs.iter().any(Self::is_volatile) || rhs.iter().any(Self::is_volatile)
+            }
+            Self::RowInList { lhs, rows, .. } => {
+                lhs.iter().any(Self::is_volatile)
+                    || rows.iter().any(|r| r.iter().any(Self::is_volatile))
+            }
+            Self::RowInSet { exprs, .. } => exprs.iter().any(Self::is_volatile),
+            Self::RowInSubquery {
+                exprs, subquery, ..
+            } => exprs.iter().any(Self::is_volatile) || subquery.is_volatile(),
         }
     }
 }
@@ -340,6 +351,10 @@ impl BoundSelect {
             || self.group_by.iter().any(TypedExpr::is_volatile)
             || self.having.as_ref().is_some_and(TypedExpr::is_volatile)
             || self.projections.iter().any(|p| p.expr.is_volatile())
+            || self.distinct_on.iter().any(|t| match t {
+                BoundOrderTarget::OutputSlot(_) => false,
+                BoundOrderTarget::Expr(e) => e.is_volatile(),
+            })
             || self.order_by.iter().any(|o| match &o.target {
                 BoundOrderTarget::OutputSlot(_) => false,
                 BoundOrderTarget::Expr(e) => e.is_volatile(),
@@ -571,6 +586,25 @@ impl BoundSelect {
             };
             verify_expr_invariants(&p.expr, proj_width, outer_widths)?;
         }
+        for target in &self.distinct_on {
+            match target {
+                BoundOrderTarget::OutputSlot(slot) => {
+                    if slot.0 >= self.projections.len() {
+                        return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
+                            message: format!(
+                                "BoundSelect invariant violation: DISTINCT ON OutputSlot({}) out of bounds (projections={})",
+                                slot.0,
+                                self.projections.len()
+                            ),
+                        });
+                    }
+                }
+                BoundOrderTarget::Expr(e) => {
+                    verify_expr_invariants(e, scope_width, outer_widths)?;
+                }
+            }
+        }
         for o in &self.order_by {
             match &o.target {
                 BoundOrderTarget::OutputSlot(slot) => {
@@ -622,6 +656,12 @@ fn expr_reads_local_scope(expr: &TypedExpr) -> bool {
         TypedExpr::InSubquery { expr, subquery, .. } => {
             expr_reads_local_scope(expr) || subquery.outer_refs.iter().any(|b| b.depth == 1)
         }
+        TypedExpr::RowInSubquery {
+            exprs, subquery, ..
+        } => {
+            exprs.iter().any(expr_reads_local_scope)
+                || subquery.outer_refs.iter().any(|b| b.depth == 1)
+        }
         _ => {
             let mut found = false;
             expr.for_each_child(|c| found |= expr_reads_local_scope(c));
@@ -670,6 +710,10 @@ fn check_lateral_aggs_at(s: &BoundSelect, target_depth: u16) -> Result<()> {
         .chain(&s.group_by)
         .chain(&s.having)
         .chain(s.projections.iter().map(|p| &p.expr))
+        .chain(s.distinct_on.iter().filter_map(|t| match t {
+            BoundOrderTarget::Expr(e) => Some(e),
+            BoundOrderTarget::OutputSlot(_) => None,
+        }))
         .chain(s.order_by.iter().filter_map(|o| match &o.target {
             BoundOrderTarget::Expr(e) => Some(e),
             BoundOrderTarget::OutputSlot(_) => None,
@@ -733,6 +777,14 @@ fn check_lateral_aggs_in_expr(expr: &TypedExpr, target_depth: u16) -> Result<()>
             check_lateral_aggs_in_expr(expr, target_depth)?;
             check_lateral_aggs_at(subquery, target_depth + 1)
         }
+        TypedExpr::RowInSubquery {
+            exprs, subquery, ..
+        } => {
+            for e in exprs {
+                check_lateral_aggs_in_expr(e, target_depth)?;
+            }
+            check_lateral_aggs_at(subquery, target_depth + 1)
+        }
         _ => {
             let mut err: Option<Error> = None;
             expr.for_each_child(|c| {
@@ -767,6 +819,7 @@ fn scan_agg_depths(
         }
         TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
+        | TypedExpr::RowInSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
         | TypedExpr::ArraySubquery { .. } => {}
         _ => {
@@ -875,6 +928,16 @@ fn verify_expr_invariants(
             next_outer.push(local_width);
             subquery.verify_invariants_with_outer(&next_outer, false)
         }
+        TypedExpr::RowInSubquery {
+            exprs, subquery, ..
+        } => {
+            for e in exprs {
+                verify_expr_invariants(e, local_width, outer_widths)?;
+            }
+            let mut next_outer = outer_widths.to_vec();
+            next_outer.push(local_width);
+            subquery.verify_invariants_with_outer(&next_outer, false)
+        }
         _ => {
             let mut err: Option<Error> = None;
             expr.for_each_child(|c| {
@@ -912,6 +975,9 @@ pub struct BoundSelect {
     pub ctes: Vec<BoundCte>,
     /// `SELECT DISTINCT`.
     pub distinct: bool,
+    /// Bound `SELECT DISTINCT ON (expr, ...)` targets (aligned with the initial prefix of
+    /// `order_by`; mutually exclusive with `distinct`).
+    pub distinct_on: Vec<BoundOrderTarget>,
     /// Optional base `FROM` relation (`None` for `SELECT` without `FROM`).
     pub from: Option<BoundFrom>,
     /// Bound `JOIN` clauses.
@@ -955,6 +1021,7 @@ mod tests {
             input_scope: BindScope::new(scope_id),
             ctes: Vec::new(),
             distinct: false,
+            distinct_on: Vec::new(),
             from: None,
             joins: Vec::new(),
             filter: None,

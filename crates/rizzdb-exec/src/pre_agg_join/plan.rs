@@ -378,6 +378,7 @@ pub(super) fn try_plan_star(
         input_scope: fact_scope,
         ctes: Vec::new(),
         distinct: false,
+        distinct_on: Vec::new(),
         from: Some(fact_from.clone()),
         joins: Vec::new(),
         filter: combine_and(fact_filter_preds),
@@ -504,7 +505,12 @@ fn plan_top_n(
     stage1_widen: &[Option<DataType>],
 ) -> Option<TopNPlan> {
     let limit = s.limit?;
-    if s.distinct || s.limit_expr.is_some() || s.offset_expr.is_some() || ap.order_by.is_empty() {
+    if s.distinct
+        || !s.distinct_on.is_empty()
+        || s.limit_expr.is_some()
+        || s.offset_expr.is_some()
+        || ap.order_by.is_empty()
+    {
         return None;
     }
     let keep = super::top_n_keep_bound(s.offset, limit);
@@ -620,6 +626,7 @@ fn has_subquery_or_volatile_or_fts(e: &TypedExpr) -> bool {
         | TypedExpr::ArraySubquery { .. }
         | TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
+        | TypedExpr::RowInSubquery { .. }
         | TypedExpr::Window { .. } => bad = true,
         TypedExpr::Func { name, .. }
             if crate::fts::is_fts(name) || rizzdb_sql::is_volatile_func(name) =>

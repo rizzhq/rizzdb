@@ -387,6 +387,7 @@ impl<'a> Parser<'a> {
                 ctes: Vec::new(),
                 recursive: false,
                 distinct: false,
+                distinct_on: Vec::new(),
                 items: row
                     .into_iter()
                     .enumerate()
@@ -419,7 +420,28 @@ impl<'a> Parser<'a> {
             return Ok(first);
         }
         self.expect_kw("SELECT")?;
-        let distinct = self.eat_kw("DISTINCT");
+        let (distinct, distinct_on) = if self.eat_kw("DISTINCT") {
+            if self.eat_kw("ON") {
+                self.expect(&Token::LParen)?;
+                if self.peek() == Some(&Token::RParen) {
+                    return Err(self.err("DISTINCT ON requires at least one expression"));
+                }
+                let mut keys = Vec::new();
+                loop {
+                    Limit::Columns.check(keys.len() + 1, || "DISTINCT ON list".into())?;
+                    keys.push(self.parse_expr()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                (false, keys)
+            } else {
+                (true, Vec::new())
+            }
+        } else {
+            (false, Vec::new())
+        };
         let mut items = Vec::new();
         loop {
             Limit::Columns.check(items.len() + 1, || "SELECT list".into())?;
@@ -468,6 +490,7 @@ impl<'a> Parser<'a> {
             ctes: Vec::new(),
             recursive: false,
             distinct,
+            distinct_on,
             items,
             from,
             joins,

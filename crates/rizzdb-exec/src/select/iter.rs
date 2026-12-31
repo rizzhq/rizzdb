@@ -1010,6 +1010,33 @@ pub(super) struct Sorted<'a> {
     pub(super) pending_row: Option<Vec<Value>>,
 }
 
+pub(super) fn build_sorted_iter<'a>(
+    input: Rows<'a>,
+    plan: &'a SelectPlan,
+    keep: Option<usize>,
+    storage: &'a dyn Storage,
+) -> Result<(crate::spill::SortedRowIter<'a>, Vec<DataType>)> {
+    let rc = input.env.rc;
+    let mut sorter = crate::spill::RunSorter::new_bounded(plan.sort.clone(), keep, rc, storage);
+    let mut types = Vec::new();
+    let mut max_batch_bytes = 0usize;
+    for batch in input {
+        let batch = batch?;
+        max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), batch.len()));
+        if types.is_empty() {
+            types = batch.columns()[..plan.visible]
+                .iter()
+                .map(Column::data_type)
+                .collect();
+        }
+        sorter.push_batch(&batch)?;
+        drop(batch);
+        sorter.ensure_headroom(crate::spill::sort_upstream_headroom(max_batch_bytes, rc))?;
+    }
+    let rows = sorter.finish()?;
+    Ok((rows, types))
+}
+
 impl<'a> Sorted<'a> {
     pub(super) fn new(
         input: Rows<'a>,
@@ -1018,23 +1045,7 @@ impl<'a> Sorted<'a> {
         storage: &'a dyn Storage,
     ) -> Result<Self> {
         let rc = input.env.rc;
-        let mut sorter = crate::spill::RunSorter::new_bounded(plan.sort.clone(), keep, rc, storage);
-        let mut types = Vec::new();
-        let mut max_batch_bytes = 0usize;
-        for batch in input {
-            let batch = batch?;
-            max_batch_bytes = max_batch_bytes.max(columns_bytes(batch.columns(), batch.len()));
-            if types.is_empty() {
-                types = batch.columns()[..plan.visible]
-                    .iter()
-                    .map(Column::data_type)
-                    .collect();
-            }
-            sorter.push_batch(&batch)?;
-            drop(batch);
-            sorter.ensure_headroom(crate::spill::sort_upstream_headroom(max_batch_bytes, rc))?;
-        }
-        let rows = sorter.finish()?;
+        let (rows, types) = build_sorted_iter(input, plan, keep, storage)?;
         Ok(Self {
             rows,
             types,

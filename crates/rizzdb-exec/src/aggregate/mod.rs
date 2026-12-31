@@ -191,6 +191,7 @@ pub(crate) fn plan_from_parts_with_widened(
     inner.having = None;
     inner.order_by.clear();
     inner.distinct = false;
+    inner.distinct_on.clear();
     inner.wildcard = false;
     (
         inner.limit,

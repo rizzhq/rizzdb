@@ -276,3 +276,171 @@ fn dot_edge_decimals_values_subqueries_and_join_using_parse() {
     assert!(parse_sql("SELECT * FROM a CROSS JOIN b USING (k1)").is_err());
     assert!(parse_sql("SELECT * FROM a JOIN b USING ()").is_err());
 }
+
+#[test]
+fn in_value_set_eval_in_tz_honors_session_timezone_and_three_valued_nulls() {
+    use rizzdb_core::{DataType, Date, TimeZone, TimestampMicros, Value};
+
+    let utc = TimeZone::Utc;
+    let ny = TimeZone::parse("America/New_York").expect("NY tz");
+    let tokyo = TimeZone::parse("Asia/Tokyo").expect("Tokyo tz");
+
+    let d_jan1 = Value::Date(Date::parse("2024-01-01").expect("date"));
+    let d_mar11 = Value::Date(Date::parse("2024-03-11").expect("dst date"));
+    let d_jun15 = Value::Date(Date::parse("2024-06-15").expect("date"));
+    let ts_jan1 = Value::Timestamp(TimestampMicros::parse("2024-01-01 00:00:00").expect("ts"));
+    let ts_mar11 = Value::Timestamp(TimestampMicros::parse("2024-03-11 00:00:00").expect("ts"));
+
+    let tz_utc_jan1 =
+        Value::Timestamptz(TimestampMicros::parse_pg_tz("2024-01-01 00:00:00+00").expect("tz"));
+    let tz_ny_jan1 =
+        Value::Timestamptz(TimestampMicros::parse_pg_tz("2024-01-01 05:00:00+00").expect("tz"));
+    let tz_ny_mar11 =
+        Value::Timestamptz(TimestampMicros::parse_pg_tz("2024-03-11 04:00:00+00").expect("tz"));
+    let tz_jst_jan1 =
+        Value::Timestamptz(TimestampMicros::parse_pg_tz("2023-12-31 15:00:00+00").expect("tz"));
+
+    // 1. Timestamptz set containing NY EST + EDT midnights (plus Tokyo midnight).
+    let mut tz_set = super::InValueSet::new(Some(DataType::Timestamptz));
+    tz_set.insert(tz_ny_jan1.clone());
+    tz_set.insert(tz_ny_mar11.clone());
+
+    // Under NY (EST & DST EDT), Date and Timestamp match; under UTC and Tokyo they do not.
+    for lv in [&d_jan1, &d_mar11, &ts_jan1, &ts_mar11] {
+        assert_eq!(
+            tz_set.eval_in_tz(lv, false, &ny).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            tz_set.eval_in_tz(lv, true, &ny).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            tz_set.eval_in_tz(lv, false, &utc).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            tz_set.eval_in_tz(lv, true, &utc).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            tz_set.eval_in_tz(lv, false, &tokyo).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            tz_set.eval_in_tz(lv, true, &tokyo).unwrap(),
+            Value::Bool(true)
+        );
+    }
+    assert_eq!(
+        tz_set.eval_in_tz(&d_jun15, false, &ny).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        tz_set.eval_in_tz(&d_jun15, true, &ny).unwrap(),
+        Value::Bool(true)
+    );
+
+    // 2. Tokyo-midnight set: matches only in Asia/Tokyo, not UTC or NY.
+    let mut jst_set = super::InValueSet::new(Some(DataType::Timestamptz));
+    jst_set.insert(tz_jst_jan1.clone());
+    assert_eq!(
+        jst_set.eval_in_tz(&d_jan1, false, &tokyo).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        jst_set.eval_in_tz(&d_jan1, true, &tokyo).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        jst_set.eval_in_tz(&d_jan1, false, &utc).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        jst_set.eval_in_tz(&d_jan1, false, &ny).unwrap(),
+        Value::Bool(false)
+    );
+
+    // 3. Reverse direction: Timestamptz IN Date set (catches UTC-midnight false positives).
+    let mut date_set = super::InValueSet::new(Some(DataType::Date));
+    date_set.insert(d_jan1.clone());
+    assert_eq!(
+        date_set.eval_in_tz(&tz_utc_jan1, false, &utc).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        date_set.eval_in_tz(&tz_utc_jan1, false, &ny).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        date_set.eval_in_tz(&tz_utc_jan1, false, &tokyo).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        date_set.eval_in_tz(&tz_ny_jan1, false, &ny).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        date_set.eval_in_tz(&tz_jst_jan1, false, &tokyo).unwrap(),
+        Value::Bool(true)
+    );
+
+    // 4. 3VL NULL semantics with non-UTC TZ.
+    tz_set.insert(Value::Null);
+    assert_eq!(
+        tz_set.eval_in_tz(&d_jan1, false, &ny).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        tz_set.eval_in_tz(&d_jan1, true, &ny).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        tz_set.eval_in_tz(&d_jun15, false, &ny).unwrap(),
+        Value::Null
+    );
+    assert_eq!(tz_set.eval_in_tz(&d_jun15, true, &ny).unwrap(), Value::Null);
+    assert_eq!(
+        tz_set.eval_in_tz(&d_jan1, false, &utc).unwrap(),
+        Value::Null
+    );
+    assert_eq!(tz_set.eval_in_tz(&d_jan1, true, &utc).unwrap(), Value::Null);
+    assert_eq!(
+        tz_set.eval_in_tz(&Value::Null, false, &ny).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        tz_set.eval_in_tz(&Value::Null, true, &ny).unwrap(),
+        Value::Null
+    );
+
+    // 5. Empty set and NULL-only set.
+    let empty_set = super::InValueSet::new(Some(DataType::Timestamptz));
+    assert_eq!(
+        empty_set.eval_in_tz(&d_jan1, false, &ny).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        empty_set.eval_in_tz(&d_jan1, true, &ny).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        empty_set.eval_in_tz(&Value::Null, false, &ny).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        empty_set.eval_in_tz(&Value::Null, true, &ny).unwrap(),
+        Value::Bool(true)
+    );
+
+    let mut null_only = super::InValueSet::new(Some(DataType::Timestamptz));
+    null_only.insert(Value::Null);
+    assert_eq!(
+        null_only.eval_in_tz(&d_jan1, false, &ny).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        null_only.eval_in_tz(&d_jan1, true, &ny).unwrap(),
+        Value::Null
+    );
+}

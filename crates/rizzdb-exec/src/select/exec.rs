@@ -126,14 +126,19 @@ impl SelectPlan {
             Some(c) => self.count(c, &env, "LIMIT")?,
             None => None,
         };
+        let has_distinct_on = !self.distinct_on.is_empty();
         let keep = limit.map(|n| n.saturating_add(offset));
-        if let Some(k) = keep
+        let pushdown_keep = if has_distinct_on { None } else { keep };
+        if let Some(k) = pushdown_keep
             && let Some(rows) = self.try_run_late_top_n(env.clone(), storage, offset, k, limit)?
         {
             return Ok(rows);
         }
-        let rows = self.filtered(env, storage, keep, None)?;
-        let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if self.sort.is_empty() {
+        let rows = self.filtered(env, storage, pushdown_keep, None)?;
+        let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if has_distinct_on {
+            let sort_keep = (limit == Some(0)).then_some(0);
+            Box::new(UniqueOnIter::new(rows, self, sort_keep, storage)?)
+        } else if self.sort.is_empty() {
             Box::new(rows)
         } else {
             Box::new(Sorted::new(rows, self, keep, storage)?)
@@ -158,6 +163,11 @@ impl SelectPlan {
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         if storage.is_read_only() {
             return Err(Error::ReadOnlyTransaction);
+        }
+        if !self.distinct_on.is_empty() {
+            return Err(Error::Unsupported {
+                message: "FOR UPDATE/SHARE is not allowed with DISTINCT clause".into(),
+            });
         }
         let offset = self.count(&self.offset, &env, "OFFSET")?.unwrap_or(0);
         let limit = match &self.limit {
@@ -472,6 +482,7 @@ impl SelectPlan {
             })());
         }
         if self.distinct
+            || !self.distinct_on.is_empty()
             || !self.sort.is_empty()
             || !matches!(self.offset, Count::Const(0))
             || self.limit.is_some()
@@ -494,6 +505,7 @@ impl SelectPlan {
             _ => return None,
         };
         if self.distinct
+            || !self.distinct_on.is_empty()
             || !self.sort.is_empty()
             || !matches!(self.offset, Count::Const(0))
             || self.limit.is_some()
@@ -627,8 +639,13 @@ impl SelectPlan {
         storage: &'a dyn Storage,
         limit: usize,
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
-        let rows = self.filtered(env, storage, Some(limit), None)?;
-        let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if self.sort.is_empty() {
+        let has_distinct_on = !self.distinct_on.is_empty();
+        let pushdown_keep = if has_distinct_on { None } else { Some(limit) };
+        let rows = self.filtered(env, storage, pushdown_keep, None)?;
+        let rows: Box<dyn Iterator<Item = Result<ResultBatch>> + 'a> = if has_distinct_on {
+            let sort_keep = (limit == 0).then_some(0);
+            Box::new(UniqueOnIter::new(rows, self, sort_keep, storage)?)
+        } else if self.sort.is_empty() {
             Box::new(rows)
         } else {
             Box::new(Sorted::new(rows, self, Some(limit), storage)?)
@@ -705,6 +722,10 @@ impl SelectPlan {
         if offset > 0 {
             out.push(format!("Offset {offset}"));
         }
+        if !self.distinct_on.is_empty() {
+            let keys: Vec<String> = self.distinct_on.iter().map(|&i| output(i)).collect();
+            out.push(format!("UniqueOn [{}]", keys.join(", ")));
+        }
         if !self.sort.is_empty() {
             let keys: Vec<String> = self
                 .sort
@@ -723,7 +744,12 @@ impl SelectPlan {
         }
         let cols: Vec<String> = (0..self.visible).map(output).collect();
         out.push(format!("Project [{}]", cols.join(", ")));
-        self.explain_input(env, storage, limit.map(|n| n.saturating_add(offset)), out)
+        let explain_keep = if self.distinct_on.is_empty() {
+            limit.map(|n| n.saturating_add(offset))
+        } else {
+            None
+        };
+        self.explain_input(env, storage, explain_keep, out)
     }
 
     /// How many outputs the plan computes.
@@ -906,6 +932,7 @@ impl SelectPlan {
         };
         if t.fts.is_some()
             || self.distinct
+            || !self.distinct_on.is_empty()
             || !self.sort.is_empty()
             || self.limit.is_some()
             || !matches!(self.offset, Count::Const(0))
@@ -937,7 +964,7 @@ impl SelectPlan {
         let Source::Table(t) = &self.source else {
             return Ok(None);
         };
-        if t.fts.is_some() || t.outputs_read || self.distinct {
+        if t.fts.is_some() || t.outputs_read || self.distinct || !self.distinct_on.is_empty() {
             return Ok(None);
         }
         let target = t.target(0, false);
@@ -970,7 +997,7 @@ impl SelectPlan {
         let Source::Table(t) = &self.source else {
             return Ok(None);
         };
-        if t.outputs_read || self.distinct {
+        if t.outputs_read || self.distinct || !self.distinct_on.is_empty() {
             return Ok(None);
         }
         if let Some(f) = &t.fts {
@@ -1035,7 +1062,7 @@ impl SelectPlan {
         let Source::Table(t) = &self.source else {
             return Ok(None);
         };
-        if t.outputs_read || self.distinct {
+        if t.outputs_read || self.distinct || !self.distinct_on.is_empty() {
             return Ok(None);
         }
         if let Some(f) = &t.fts {
