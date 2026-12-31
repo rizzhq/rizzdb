@@ -123,7 +123,7 @@ position only. SQL declares bands with `BANDS (..)` on a bitmap index's column.
 
 ### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
 
-Moves persisted bitmap index file magic to `RZIDX  `.
+Moves persisted bitmap index file magic to `RZIDX\0\0\x02`.
 
 ### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
 

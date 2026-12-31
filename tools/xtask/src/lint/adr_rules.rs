@@ -351,6 +351,18 @@ pub(crate) fn parse_adr(
         return None;
     }
 
+    let mut cur_line = 1usize;
+    for &b in text.as_bytes() {
+        if b == b'\n' {
+            cur_line += 1;
+        } else if b < 0x20 || b == 0x7f {
+            errors.push(format!(
+                "{rel}:{cur_line}: ADR contains raw ASCII control byte 0x{b:02x} (escape magic bytes as `\\0` / `\\xNN` so Markdown renders cleanly)"
+            ));
+            break;
+        }
+    }
+
     let lines: Vec<&str> = text.lines().collect();
     let first = lines.first().copied().unwrap_or("");
     let expected_h1 = format!("# ADR-{num} — ");
@@ -1011,6 +1023,11 @@ mod tests {
                 "0012-audit.md",
                 "# ADR-0012 — Audit\n\n- **Status:** accepted\n- **Created:** 2026-10-01\n\n## Decision\n\nEvery milestone requires an audit (decision log row 9).\n",
                 "disallowed milestone/planning marker `milestone`",
+            ),
+            (
+                "0018-wal.md",
+                "# ADR-0018 — WAL magic\n\n- **Status:** accepted\n- **Created:** 2026-10-01\n\n## Decision\n\nMagic `RZWAL\0\0\x07`.\n",
+                "raw ASCII control byte 0x00",
             ),
         ] {
             let errs = check_docs(&[(name, body)]);

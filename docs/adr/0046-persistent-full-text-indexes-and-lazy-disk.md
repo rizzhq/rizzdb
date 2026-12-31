@@ -150,7 +150,7 @@ Extends `IndexKind::Fulltext` to tokenize and index all string leaf values insid
 
 ### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
 
-Moves persistent full-text index file magic to `RZFTS  `.
+Moves persistent full-text index file magic to `RZFTS\0\0\x04`.
 
 ### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
 

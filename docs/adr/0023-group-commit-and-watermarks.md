@@ -227,7 +227,7 @@ Changes from the initial decision:
 
 ### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
 
-Preserves `synced_through` group-commit recovery across the `RZWAL  ` segment format bump.
+Preserves `synced_through` group-commit recovery across the `RZWAL\0\0\x07` segment format bump.
 
 ### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
 

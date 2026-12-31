@@ -61,7 +61,7 @@ RizzDB adds end-to-end semi-structured JSON support across four cooperating laye
 
 ### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
 
-Assigns `RZJBM  ` magic headers to JSON path bitmap index files.
+Assigns `RZJBM\0\0\x01` magic headers to JSON path bitmap index files.
 
 ### 2026-12-14 — [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md)
 

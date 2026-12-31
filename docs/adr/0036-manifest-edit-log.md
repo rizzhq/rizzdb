@@ -173,7 +173,7 @@ What no longer holds:
 
 ### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
 
-Advances the edit-log manifest header to `RZMAN  	` and classifies formats `1..=8` as `UnsupportedFormat`.
+Advances the edit-log manifest header to `RZMAN\0\0\x09` and classifies formats `1..=8` as `UnsupportedFormat`.
 
 ### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
 
@@ -185,8 +185,7 @@ Adds `KIND_BLOBS = 7` and `EditOp::{AddBlobs, RemoveBlobs}` to `ManifestEdit`.
 
 ### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
 
-Advances `MANIFEST` snapshot/edit magic to `MANIFEST_V10_MAGIC` (`RZMAN  
-`) without `LsmEntry::keys`.
+Advances `MANIFEST` snapshot/edit magic to `MANIFEST_V10_MAGIC` (`RZMAN\0\0\x0a`) without `LsmEntry::keys`.
 
 ### 2026-12-29 — [ADR-0124](0124-typed-copy-error-enums-on-low-level-storage-and.md)
 

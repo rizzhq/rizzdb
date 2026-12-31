@@ -239,7 +239,7 @@ Bounds open `.run` file descriptors per engine via `RunFiles` (`max_open_runs`) 
 
 ### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
 
-Unifies `.run` headers/footers under `RZRUN  ` / `RZRF` with mandatory header CRC-32C verification.
+Unifies `.run` headers/footers under `RZRUN\0\0\x01` / `RZRF` with mandatory header CRC-32C verification.
 
 ### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
 

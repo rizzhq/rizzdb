@@ -266,7 +266,7 @@ WAL segment preallocation (`DurableConfig::preallocate = true`) now sizes segmen
 
 ### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
 
-Moves `WAL v2` and `ManifestV2` magics to `RZWAL  `, `RZMAN  	`, `RZTBL`, and `RZLOST` (generation D).
+Moves `WAL v2` and `ManifestV2` magics to `RZWAL\0\0\x07`, `RZMAN\0\0\x09`, `RZTBL`, and `RZLOST` (generation D).
 
 ### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
 
@@ -282,8 +282,7 @@ Adds `FileKind::Blob` (`<id:020>.blb`) to `ManifestV2` and defers `.blb` orphan 
 
 ### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
 
-Bumps `ManifestV2` to `MANIFEST_V10_MAGIC` (`RZMAN  
-`), WAL segment format to 9, and payload format to 8 after removing `LsmEntry::keys`.
+Bumps `ManifestV2` to `MANIFEST_V10_MAGIC` (`RZMAN\0\0\x0a`), WAL segment format to 9, and payload format to 8 after removing `LsmEntry::keys`.
 
 ### 2026-12-27 — [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md)
 

@@ -866,10 +866,23 @@ impl Lint<'_> {
             p.extension().is_some_and(|e| e == "md")
         })?;
         let mut anchor_cache = HashMap::new();
+        let mut control = Vec::new();
         let mut broken = Vec::new();
         let mut unlinked = Vec::new();
         for path in &link_paths {
             let src = Source::text(self.root, path)?;
+            for (idx, line) in src.lines.iter().enumerate() {
+                if let Some(b) = line
+                    .bytes()
+                    .find(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+                {
+                    control.push(format!(
+                        "{}:{}: raw ASCII control byte 0x{b:02x} in markdown",
+                        src.rel,
+                        idx + 1
+                    ));
+                }
+            }
             broken.extend(broken_links(self.root, path, &src, &mut anchor_cache));
             if src.rel != "docs/adr/template.md" && !src.rel.starts_with("tests/fixtures/") {
                 let self_adr = src
@@ -883,6 +896,12 @@ impl Lint<'_> {
                     .map(|name| format!("ADR-{}", &name[..4]));
                 unlinked.extend(unlinked_adr_refs(&src, self_adr.as_deref()));
             }
+        }
+        if !control.is_empty() {
+            return Err(format!(
+                "raw ASCII control byte(s) in markdown (breaks GitHub Markdown rendering):\n{}",
+                control.join("\n")
+            ));
         }
         if !broken.is_empty() {
             return Err(format!(
