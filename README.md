@@ -71,7 +71,7 @@ LIMIT 20;
   [Architecture](docs/internals/architecture.md) ·
   [Testing & Verification](docs/internals/testing.md) ·
   [ADRs](docs/adr/README.md) ·
-  [Roadmap](https://github.com/rizzhq/rizzdb/milestones)
+  [Roadmap](https://github.com/rizzhq/rizzdb/issues/views/MDQ6VmlldzQ3NDkw)
 
 ## Contributing & Security
 

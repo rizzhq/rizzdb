@@ -53,5 +53,5 @@ RizzDB is **pre-1.0 Alpha**:
   offline/background checksum verification.
 - **Still ahead of v1.0:** Frozen versioned on-disk format with in-place upgrades, multi-core
   parallel analytical query execution, primary-follower replication / HA, and continuous WAL
-  archiving (PITR). Follow the [public milestones](https://github.com/rizzhq/rizzdb/milestones) for
+  archiving (PITR). Follow the [public roadmap](https://github.com/rizzhq/rizzdb/issues/views/MDQ6VmlldzQ3NDkw) for
   current priorities.
