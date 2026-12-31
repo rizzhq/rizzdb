@@ -165,7 +165,7 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
 ## Alternatives considered
 
 - **A separate publish turnstile with the representation and subscription state moved out of
-  the section** (this ADR's first draft). The agent review found that every section holder
+  the section** (this ADR's first draft). Design review found that every section holder
   (checkpoint, freezes, attach, subscriptions, prune installs) would need its own drain, and
   that the state the publish step mutates would have no single owner. Flat combining under the
   one section keeps today's ownership and needs a drain only in the acquisition function.

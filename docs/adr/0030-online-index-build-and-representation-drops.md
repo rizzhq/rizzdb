@@ -12,7 +12,6 @@ amended-by: [ADR-0041]
 - **Status:** Accepted (2026-11-16)
 - **Audit (2026-11-26):** Superseded in part by ADR-0035; amended (P2 decision log row 17). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-  agent judgment under the P2 delegation)
 - **Date:** 2026-11-16
 - **Related:** ADR-0029 (ordered indexes as table trees), ADR-0012 (catalog DDL and the
   manifest), ADR-0016 (synchronous maintenance, non-blocking reads), ADR-0019 (lock-hold

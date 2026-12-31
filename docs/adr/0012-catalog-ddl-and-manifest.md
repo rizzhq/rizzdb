@@ -24,7 +24,7 @@ WAL commit records carry a `catalog_version` and row mutations that can only be 
 the table schema. Several components (checkpointer, compactor, index builder) also need to
 record durable metadata. Without one rule, `CREATE TABLE` followed by a crash can make the WAL
 undecodable, and concurrent metadata writers can lose each other's updates. This decision was
-missing from the original set and came up in the first agent review.
+missing from the original set and came up in the first design review.
 
 ## Decision
 

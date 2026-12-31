@@ -12,7 +12,6 @@ note: "amended"
 - **Status:** Accepted (2026-11-16)
 - **Audit (2026-11-26):** Amended (context only) by ADR-0033. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-  agent judgment under the P2 delegation)
 - **Amended:** 2026-11-26: databases of an earlier format are refused with
   `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
 - **Date:** 2026-11-16

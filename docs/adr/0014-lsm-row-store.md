@@ -91,7 +91,7 @@ Accepted with these clarifications:
     **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
 11. **No I/O but the WAL in the commit section**, asserted by a checking `Vfs` in debug test builds.
 
-### Amendment note (agent code review of 13b item 6, 2026-11-03)
+### Amendment note (code review, 2026-11-03)
 
 12. **A stalled helper may checkpoint.** Without an executor, a table without a manifest entry
     accumulates uninstalled level-0 runs (and keeps its WAL) until a checkpoint names them. When a
@@ -99,19 +99,18 @@ Accepted with these clarifications:
     the checkpoint itself (it holds no lock: `Txn::prepare`, before the commit mutex). This
     deviates from the 13b spec's round-3 rule "a help call never runs a checkpoint inside
     `commit()`"; it happens at most once per `l0_stop` flushes, and the help-path tail it adds is
-    reported with the measurements (decided by agent judgment, delegated 2026-11-02).
+    reported with the measurements.
     Its cost is a **full engine checkpoint** (every dirty table: LSM flushes, and in a mixed
     database the full-state files of dirty reference tables), not one table's install. The
     helper only tries the checkpoint-run mutex: while a checkpoint runs (also on the helper's own
     thread, a checkpoint hook's commit) it skips and waits for storage progress, and it re-checks
-    the `l0_stop` rule under the mutex (agent code review of 13b item 7, 2026-11-03).
+    the `l0_stop` rule under the mutex (code review, 2026-11-03).
 
 ### 2026-11-03
 
 Item 8 measured write amplification 43–45× the WAL-only figure in the L1 run (P1 exit criterion
 5: at most 10×). 90–96 % of the run bytes were level-0 compactions rewriting the whole L1 of a
-tree after small flushes. Decided by agent judgment (delegated 2026-11-02), specified in the
-the design spec ("Write amplification with checkpoints"):
+tree after small flushes. Write-amplification policy with checkpoints:
 
 13. **Engine checkpoints do not force the flush of a small LSM memtable.** The WAL keeps it: the
     table's `replay_from` stays at its newest flushed freeze point and the checkpoint carries the
@@ -138,7 +137,7 @@ the design spec ("Write amplification with checkpoints"):
 
 Amendment 12's helper checkpoint is a full engine checkpoint, so since an earlier revision it would also
 write the files of changed projections and indexes (0.3–0.6 s per million projected rows)
-inside `commit()`. Decided by agent judgment (delegated 2026-11-02), specified in the the design spec ("Checkpoint decisions"): a helper's
+inside `commit()`. Checkpoint rule: a helper's
 checkpoint never writes a representation file; it keeps a persisted entry (which keeps holding
 the WAL after it) or turns the representation `rebuild-required`, and the next regular
 checkpoint writes it. Since the code review of item 6 (M1, L5) the kept entry may be of

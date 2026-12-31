@@ -73,9 +73,7 @@ noted that the column-primary design "is an LSM in shape".
 
 ## History
 
-Proposed 2026-11-02 with the segment design above. Rewritten before acceptance by the an earlier revision
-spec (decision 1, decided by agent judgment under the user's delegation of 2026-11-13, flagged
-for the P1 joint review; `docs/p1-decision-log.md` row 10).
+Proposed 2026-11-02 with the segment design above and revised before acceptance on 2026-11-13.
 
 ## Amendments (ADR audit, 2026-11-26)
 

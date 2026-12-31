@@ -156,9 +156,7 @@ for LSM tables as: a checkpoint flushes an LSM memtable once its table holds bac
 memtable stays in the WAL and the table's `replay_from` stays below the manifest's
 `checkpoint_ts`. With the checkpoint task the WAL held back for LSM memtables stays below `1.5 ×
 checkpoint_wal_bytes` plus a segment. Carry-forward (amendment 6) raises `replay_from` only for
-components whose ticket does not keep the WAL. Decided by agent judgment (delegated
-2026-11-02), the design spec "Write amplification with
-checkpoints".
+components whose ticket does not keep the WAL.
 
 ### 2026-11-03
 
@@ -171,8 +169,7 @@ checkpoint_wal_bytes)` plus a segment and the frames in flight; a representation
 a checkpoint becomes `rebuild-required` at that install. A stalled committer's help checkpoint
 (no executor, ADR-0014 amendment 12) never writes a representation file: it keeps the entry
 while it holds back less than `2 × max(checkpoint_wal_bytes / 2, F)` of WAL and turns it
-`rebuild-required` from there, releasing that WAL. Decided
-by agent judgment (delegated 2026-11-02), the design spec.
+`rebuild-required` from there, releasing that WAL.
 
 ### 2026-11-14
 

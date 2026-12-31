@@ -25,7 +25,7 @@ Low-level binary, block, manifest, WAL, and wire decoders across `rizzdb-lsm` (~
 
 Meanwhile, newer decode boundaries (`BloomDecodeError` in `rizzdb-wire`, `Lz4DecodeError` in
 `rizzdb-lsm`) and public APIs (`rizzdb_core::Error`) already use typed enums, creating an
-inconsistent pattern for contributors and future agents.
+inconsistent pattern across the codebase.
 
 ## Decision
 
@@ -54,7 +54,7 @@ Adopt a three-tier error boundary across the workspace:
    `Result<_, String>`.
 4. **Enforced by `cargo xtask check-disallowed`:** production code in `rizzdb-lsm/src/`,
    `rizzdb-log/src/`, `rizzdb-wire/src/`, and `rizzdb-server/src/wire/` is checked for
-   `Result<..., String>` (with unit fixtures), preventing regressions by future agents.
+   `Result<..., String>` (with unit fixtures), preventing future regressions.
 
 ## Alternatives considered
 
@@ -67,7 +67,7 @@ Adopt a three-tier error boundary across the workspace:
 
 - Zero heap allocations on all low-level storage and wire decode error paths; Kani harnesses call
   production decoders directly without `*_typed` shims.
-- Future agents adding or modifying decoders in `rizzdb-lsm`, `rizzdb-log`, `rizzdb-wire`, or
+- Changes adding or modifying decoders in `rizzdb-lsm`, `rizzdb-log`, `rizzdb-wire`, or
   `rizzdb-server/src/wire` receive an immediate `cargo xtask check-disallowed` failure if they
   introduce `Result<_, String>`.
 - Error-message formatting lives in `Display` impls on the typed enums; adding a new decode error

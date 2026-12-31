@@ -11,7 +11,6 @@ amended-by: [ADR-0029, ADR-0033, ADR-0035]
 - **Status:** Accepted (2026-11-15)
 - **Audit (2026-11-26):** Amended by ADR-0029, ADR-0033, ADR-0035. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-  agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
 - **Related:** extends ADR-0010 (P0 data types; its rules stay for the five P0 types); ADR-0009
   (batches), 0021 (columnar results), 0025 (key encoding); README invariant 1
