@@ -76,7 +76,7 @@ Browse the [User Documentation index](docs/user/README.md) or jump directly to a
 - [Architecture](docs/internals/architecture.md) — storage layout, LSM/column runs, MVCC, and query execution ([Engine Internals index](docs/internals/README.md)).
 - [Testing & Verification](docs/internals/testing.md) — simulation, crash testing, Loom/Shuttle, Kani, and PostgreSQL differential suites.
 - [Architecture Decision Records](docs/adr/README.md) — engine design decisions and trade-offs.
-- [Public Roadmap](https://github.com/rizzhq/rizzdb/issues/views/MDQ6VmlldzQ3NDkw) — upcoming `v1.0` and `v1.1` milestones and live progress.
+- [Public Roadmap](https://github.com/rizzhq/rizzdb/issues/views/MDQ6VmlldzQ3NDkw) — upcoming milestones, priorities, and live development progress.
 
 ## Contributing & Security
 
