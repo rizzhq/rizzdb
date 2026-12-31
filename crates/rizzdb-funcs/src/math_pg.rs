@@ -583,6 +583,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     }
                     "transaction_read_only" => Some(if rc.is_read_only() { "on" } else { "off" }),
                     "default_transaction_read_only" => Some("off"),
+                    "default_table_access_method" => Some("heap"),
                     _ => None,
                 };
                 match val {
@@ -810,44 +811,6 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                 let matched = like_match_escape(rc, &t, &p, esc_ch)?;
                 drop(work_guard);
                 Ok(Value::Bool(matched))
-            }
-            "TO_REGTYPE" => {
-                if args.len() != 1 {
-                    return Err(invalid("TO_REGTYPE requires 1 argument"));
-                }
-                let Value::Text(s) = eval(&args[0])? else {
-                    return Ok(Value::Null);
-                };
-                let bare = s
-                    .trim()
-                    .trim_matches('"')
-                    .strip_prefix("pg_catalog.")
-                    .unwrap_or(s.trim().trim_matches('"'));
-                let oid = match bare.to_ascii_lowercase().as_str() {
-                    "bool" | "boolean" => Some(16),
-                    "bytea" => Some(17),
-                    "name" => Some(19),
-                    "int8" | "bigint" => Some(20),
-                    "int2" | "smallint" => Some(21),
-                    "int4" | "int" | "integer" => Some(23),
-                    "text" => Some(25),
-                    "oid" => Some(26),
-                    "json" => Some(114),
-                    "float4" | "real" => Some(700),
-                    "float8" | "double precision" => Some(701),
-                    "bpchar" | "char" | "character" => Some(1042),
-                    "varchar" | "character varying" => Some(1043),
-                    "date" => Some(1082),
-                    "timestamp" | "timestamp without time zone" => Some(1114),
-                    "timestamptz" | "timestamp with time zone" => Some(1184),
-                    "numeric" | "decimal" => Some(1700),
-                    "regclass" => Some(2205),
-                    "regtype" => Some(2206),
-                    "uuid" => Some(2950),
-                    "jsonb" => Some(3802),
-                    _ => None,
-                };
-                Ok(oid.map(Value::Int64).unwrap_or(Value::Null))
             }
             "PG_GET_TRIGGERDEF" => {
                 if !(1..=2).contains(&args.len()) {

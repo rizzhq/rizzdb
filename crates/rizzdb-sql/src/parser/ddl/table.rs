@@ -68,6 +68,7 @@ impl<'a> Parser<'a> {
         self.expect(&Token::LParen)?;
         let mut columns: Vec<ParsedColumnDef> = Vec::new();
         let mut primary_key = Vec::new();
+        let mut primary_key_name = None;
         let mut pk_clauses = 0usize;
         let mut default_exprs: Vec<(String, String)> = Vec::new();
         let mut checks: Vec<CheckConstraint> = Vec::new();
@@ -92,6 +93,7 @@ impl<'a> Parser<'a> {
                         self.err("CREATE TABLE cannot have more than one PRIMARY KEY constraint")
                     );
                 }
+                primary_key_name = constraint_name;
                 self.expect(&Token::LParen)?;
                 loop {
                     self.bump_nodes(1)?;
@@ -203,6 +205,7 @@ impl<'a> Parser<'a> {
                                 "CREATE TABLE cannot have more than one PRIMARY KEY constraint",
                             ));
                         }
+                        primary_key_name = col_constraint_name;
                         nullable = false;
                         primary_key.push(col_name.clone());
                     } else if self.eat_kw("UNIQUE") {
@@ -305,6 +308,7 @@ impl<'a> Parser<'a> {
             if_not_exists,
             columns,
             primary_key,
+            primary_key_name,
             storage,
             default_exprs,
             checks,

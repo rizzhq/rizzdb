@@ -24,6 +24,8 @@ on:
       - "scripts/compat-smoke.py"
       - "scripts/verify-pg-compat.py"
       - "scripts/verify-orm-compat.py"
+      - "scripts/pg_regress_runner.py"
+      - "scripts/pg_rulings.py"
   workflow_dispatch:
 
 concurrency:
@@ -188,5 +190,5 @@ jobs:
             sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
             sudo apt-get install -y -qq postgresql-19
           fi
-          python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "pytest>=8.0"
+          python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "alembic>=1.14" "pytest>=8.0"
       - run: scripts/compat-smoke.py --require

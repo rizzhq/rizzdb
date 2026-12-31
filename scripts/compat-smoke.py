@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PG_MAJOR = 19
-ORM_SUITES = "sqlalchemy-upstream,sqlalchemy-orm,psycopg"
+ORM_SUITES = "sqlalchemy-upstream,sqlalchemy-orm,alembic,psycopg"
 SERVER = ROOT / "target" / "debug" / "rizzdb-server"
 
 
@@ -44,7 +44,7 @@ def missing_prerequisites(pg_bin: Path | None, major: int) -> list[str]:
     missing = []
     if pg_bin is None:
         missing.append(f"PostgreSQL {major} binaries (initdb, postgres)")
-    for module in ("psycopg", "sqlalchemy", "pytest"):
+    for module in ("psycopg", "sqlalchemy", "alembic", "pytest"):
         if importlib.util.find_spec(module) is None:
             missing.append(f"python module {module}")
     if hasattr(os, "geteuid") and os.geteuid() == 0:

@@ -2,7 +2,7 @@
 -- Covers native 16-bit integer (SMALLINT / INT2) storage, width-preserving arithmetic,
 -- overflow checks, mixed promotions, pg_typeof, ordered indexes, and aggregates.
 
--- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info, bit/bitwise operators
+-- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info
 
 DROP TABLE IF EXISTS pg_int2_tbl;
 CREATE TABLE pg_int2_tbl (id SMALLINT PRIMARY KEY, f1 SMALLINT);

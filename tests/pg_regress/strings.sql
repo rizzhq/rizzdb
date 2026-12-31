@@ -2,7 +2,7 @@
 -- Covers string literals, LIKE/ILIKE, SUBSTRING, TRIM/LTRIM/RTRIM/BTRIM, POSITION/STRPOS,
 -- REPLACE, REPEAT, UPPER/LOWER, and UTF-8 / bytea basics.
 
--- @skip[non-goal:pg-internal-funcs]: encode/decode, md5/sha256, ascii/chr, split_part, translate, overlay, initcap, lpad/rpad, quote_ident
+-- @skip[non-goal:pg-internal-funcs]: sha256, overlay
 -- @skip[non-goal:pg-escape-string-syntax]: Unicode U&'...' escapes, SIMILAR TO, bit/varbit strings
 
 -- Basic string literals and quote escaping

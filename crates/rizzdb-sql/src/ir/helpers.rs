@@ -249,6 +249,9 @@ pub(super) fn infer_func_params(
                 params,
             );
         }
+        "PG_GET_VIEWDEF" => {
+            param_slice(args, &[DataType::Int64, DataType::Bool], params);
+        }
         "OBJ_DESCRIPTION" => {
             param_slice(args, &[DataType::Int64, DataType::Text], params);
         }
@@ -358,8 +361,8 @@ pub(super) fn infer_func_params(
         "JUSTIFY_DAYS" | "JUSTIFY_HOURS" | "JUSTIFY_INTERVAL" => {
             param_slice(args, &[DataType::Interval], params);
         }
-        "PG_REGCLASS" | "TO_REGCLASS" | "TO_REGNAMESPACE" | "TO_REGTYPE" | "NEXTVAL"
-        | "CURRVAL" | "FORMAT" => param_slice(args, &[DataType::Text], params),
+        "PG_REGCLASS" | "PG_REGTYPE" | "TO_REGCLASS" | "TO_REGNAMESPACE" | "TO_REGTYPE"
+        | "NEXTVAL" | "CURRVAL" | "FORMAT" => param_slice(args, &[DataType::Text], params),
         "SETVAL" => {
             param_slice(
                 args,
@@ -1089,13 +1092,17 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
                 "PG_ARRAY_INDEX" => args
                     .first()
                     .map_or(ColName::None, |a| figure_col_name_inner(a, bound_arg0)),
-                "PG_REGCLASS" => {
+                "PG_REGCLASS" | "PG_REGTYPE" => {
                     if let Some(a) = args.first()
                         && let ColName::Strong(s) = figure_col_name_inner(a, bound_arg0)
                     {
                         return ColName::Strong(s);
                     }
-                    ColName::Weak("regclass".to_owned())
+                    ColName::Weak(if name == "PG_REGCLASS" {
+                        "regclass".to_owned()
+                    } else {
+                        "regtype".to_owned()
+                    })
                 }
                 "STRING_AGG_DISTINCT" => ColName::Strong("string_agg".to_owned()),
                 "TRIM" => ColName::Strong("btrim".to_owned()),

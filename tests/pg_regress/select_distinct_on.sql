@@ -125,6 +125,18 @@ SELECT DISTINCT ON (x) grp AS x, grp AS x, id
   WHERE grp IS NOT NULL
   ORDER BY x, id;
 
+-- Tie-keyed ORDER BY + FETCH FIRST WITH TIES over DISTINCT ON results
+-- @tie-keys=1
+SELECT score, grp, id
+  FROM (
+    SELECT DISTINCT ON (grp, sub) grp, sub, score, id
+      FROM pg_don_tbl
+      WHERE grp IS NOT NULL
+      ORDER BY grp, sub, score DESC, id ASC
+  ) AS top_sub
+  ORDER BY score DESC
+  FETCH FIRST 2 ROWS WITH TIES;
+
 -- SQLSTATE error parity against PostgreSQL
 -- @sqlstate
 SELECT DISTINCT ON (grp) grp, id FROM pg_don_tbl ORDER BY id;

@@ -540,7 +540,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                     .map(rizzdb_core::query_memory::value_bytes)
                     .fold(0usize, usize::saturating_add),
             ),
-        Statement::Utility(Utility::DropIndex { name } | Utility::DropTable { name, .. })
+        Statement::Utility(Utility::DropIndex { name, .. } | Utility::DropTable { name, .. })
         | Statement::Savepoint { name }
         | Statement::ReleaseSavepoint { name }
         | Statement::RollbackToSavepoint { name } => estimate_str_bytes(name),

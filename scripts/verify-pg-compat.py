@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import decimal
+import itertools
 import json
 import math
 import random
@@ -50,6 +51,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import hermitage_elle
 import pg_isolation_runner
 import pg_regress_runner
+import pg_rulings
 import sqlancer_oracles
 
 
@@ -302,58 +304,118 @@ def norm_val(v: Any) -> Any:
     return ("STR", str(v))
 
 
+def _norm_val_sort_key(v: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Type-safe, numeric-aware sort key so INT/DEC/FLT values align identically across engines."""
+    tag = v[0]
+    if tag == "NULL":
+        return (0,)
+    if tag == "BOOL":
+        return (1, int(v[1]))
+    if tag == "INT":
+        return (2, decimal.Decimal(v[1]))
+    if tag in ("DEC", "FLT"):
+        return (2, v[1])
+    if tag in ("DEC_NAN", "FLT_NAN"):
+        return (3,)
+    if tag == "FLT_INF":
+        return (4, int(v[1]))
+    if tag == "LIST":
+        return (5, tuple(_norm_val_sort_key(x) for x in v[1]))
+    return (6, tag, repr(v[1:]))
+
+
+def _norm_row_sort_key(row: tuple[Any, ...]) -> tuple[tuple[Any, ...], ...]:
+    return tuple(_norm_val_sort_key(c) for c in row)
+
+
 def norm_rows(rows: list[tuple[Any, ...]], *, ordered: bool = True) -> list[tuple[Any, ...]]:
     out = [tuple(norm_val(c) for c in r) for r in rows]
     if not ordered:
-        out.sort(key=repr)
+        out.sort(key=_norm_row_sort_key)
     return out
 
 
-# Documented `keep` wire-OID equivalences (docs/user/reference/postgresql-compatibility.md):
-# - integer widths: int2(21)/int4(23)/int8(20)
-# - float widths: float4(700)/float8(701)
-# - string/catalog: text(25)/bpchar(1042, DIFF-06)/varchar(1043, DIFF-26)/name(19)/char(18)/unknown(705)
-# - json/jsonb: json(114)/jsonb(3802, DIFF-07)
-# - catalog oid: oid(26)/int8(20)/int4(23, DIFF-35)
-# - array counterparts for integer/float/string/json widths
-_WIRE_OID_EQUIV_GROUPS: tuple[frozenset[int], ...] = (
-    frozenset({20, 21, 23}),
-    frozenset({700, 701}),
-    frozenset({18, 19, 25, 705, 1042, 1043, 2205, 2206}),
-    frozenset({114, 3802}),
-    frozenset({26, 20, 23}),
-    frozenset({1005, 1007, 1016}),
-    frozenset({1021, 1022}),
-    frozenset({1003, 1009, 1014, 1015}),
-    frozenset({199, 3807}),
-)
+def resolve_tie_key_indices(
+    tie_keys: tuple[int | str, ...],
+    col_names: tuple[str, ...] | None,
+    width: int,
+) -> tuple[int, ...]:
+    """Resolve 1-based ordinals or column names in `-- @tie-keys=...` to 0-based indices."""
+    indices: list[int] = []
+    seen: set[int] = set()
+    for key in tie_keys:
+        if isinstance(key, int):
+            idx = key - 1
+            if idx < 0 or idx >= width:
+                raise ValueError(
+                    f"@tie-keys column ordinal {key} out of range for {width}-column result"
+                )
+        else:
+            if col_names is None:
+                raise ValueError(
+                    f"@tie-keys column name {key!r} requires result column names (use 1-based ordinal)"
+                )
+            matches = [i for i, c in enumerate(col_names) if c.lower() == key]
+            if not matches:
+                raise ValueError(
+                    f"@tie-keys column name {key!r} not found in result columns {list(col_names)}"
+                )
+            if len(matches) > 1:
+                raise ValueError(
+                    f"@tie-keys column name {key!r} is ambiguous across columns {list(col_names)}"
+                )
+            idx = matches[0]
+        if idx in seen:
+            raise ValueError(
+                f"@tie-keys contains duplicate column reference {key!r} (resolves to column {idx + 1})"
+            )
+        seen.add(idx)
+        indices.append(idx)
+    return tuple(indices)
 
 
-def _has_agg_numeric_diff(sql: str | None) -> bool:
-    if not sql:
-        return False
-    upper = sql.upper()
-    return "SUM(" in upper or "AVG(" in upper or "EXTRACT(" in upper
+def norm_rows_tie_keys(
+    rows: list[tuple[Any, ...]],
+    key_indices: tuple[int, ...],
+) -> list[tuple[Any, ...]]:
+    """Preserve contiguous equal-key group order while comparing each tie group as a multiset."""
+    normed = [tuple(norm_val(c) for c in r) for r in rows]
+    out: list[tuple[Any, ...]] = []
+    for _, grp in itertools.groupby(
+        normed, key=lambda r: tuple(_norm_val_sort_key(r[i]) for i in key_indices)
+    ):
+        bucket = list(grp)
+        bucket.sort(key=_norm_row_sort_key)
+        out.extend(bucket)
+    return out
+
+
+_DEFAULT_RULINGS: pg_rulings.RulingLedger = pg_rulings.load_rulings(pg_rulings.DEFAULT_RULINGS_PATH)
+_ACTIVE_RULINGS: pg_rulings.RulingLedger | None = None
+
+
+def _get_active_rulings(rulings: pg_rulings.RulingLedger | None = None) -> pg_rulings.RulingLedger:
+    if rulings is not None:
+        return rulings
+    if _ACTIVE_RULINGS is not None:
+        return _ACTIVE_RULINGS
+    return _DEFAULT_RULINGS
 
 
 def _wire_oids_match(
-    pg_oids: tuple[int, ...], rz_oids: tuple[int, ...], sql: str | None
+    pg_oids: tuple[int, ...],
+    rz_oids: tuple[int, ...],
+    sql: str | None,
+    *,
+    rulings: pg_rulings.RulingLedger | None = None,
 ) -> str | None:
     if len(pg_oids) != len(rz_oids):
         return f"column count mismatch: PG={len(pg_oids)} vs RizzDB={len(rz_oids)}"
-    allow_agg = _has_agg_numeric_diff(sql)
+    ledger = _get_active_rulings(rulings)
     for idx, (p_oid, r_oid) in enumerate(zip(pg_oids, rz_oids, strict=True)):
         if p_oid == r_oid:
             continue
-        if any(p_oid in grp and r_oid in grp for grp in _WIRE_OID_EQUIV_GROUPS):
-            continue
-        # DIFF-11 (SUM(bigint) -> int8), DIFF-12 (AVG(int) -> float8), and EXTRACT (-> float8)
-        # vs PG 14+ numeric(1700).
-        if allow_agg and p_oid == 1700 and r_oid in (20, 701):
-            continue
-        # User-defined types (enums, domains, composite types) allocate dynamic OIDs
-        # (>= 16384 in PostgreSQL, >= 200000 in RizzDB) that vary across instances.
-        if p_oid >= 16384 and r_oid >= 16384:
+        if ledger.match_wire_oid(p_oid, r_oid, sql) is not None:
             continue
         return f"wire OID mismatch at col {idx}: PG={p_oid} vs RizzDB={r_oid}"
     return None
@@ -363,49 +425,22 @@ def _rows_equivalent(
     p_norm: list[tuple[Any, ...]],
     r_norm: list[tuple[Any, ...]],
     *,
-    allow_agg_diff: bool,
+    sql: str | None = None,
+    rulings: pg_rulings.RulingLedger | None = None,
 ) -> bool:
     if p_norm == r_norm:
         return True
-    if not allow_agg_diff or len(p_norm) != len(r_norm):
+    if len(p_norm) != len(r_norm):
         return False
+    ledger = _get_active_rulings(rulings)
     for p_row, r_row in zip(p_norm, r_norm, strict=True):
         if len(p_row) != len(r_row):
             return False
         for pc, rc in zip(p_row, r_row, strict=True):
             if pc == rc:
                 continue
-            # DIFF-11 / DIFF-12 / EXTRACT: PG numeric(Decimal) vs RizzDB int8/float8.
-            if (
-                pc[0] == "DEC"
-                and rc[0] == "INT"
-                and pc[1] == _DEC_CTX.normalize(decimal.Decimal(rc[1]))
-            ):
+            if ledger.match_cell_diff(pc, rc, sql, _DEC_CTX) is not None:
                 continue
-            if (
-                pc[0] == "DEC"
-                and rc[0] == "FLT"
-                and _DEC_CTX.normalize(decimal.Decimal(f"{float(pc[1]):.9f}")) == rc[1]
-            ):
-                continue
-            # AVG(DECIMAL): PG variable-scale `select_div_scale()` adds 4 fractional digits when
-            # `0 < |x| < 1` (e.g. 20 digits) whereas RizzDB uses fixed column scale (16 digits).
-            if pc[0] == "DEC" and rc[0] == "DEC":
-                p_exp = pc[1].as_tuple().exponent
-                r_exp = rc[1].as_tuple().exponent
-                if (
-                    isinstance(p_exp, int)
-                    and isinstance(r_exp, int)
-                    and p_exp < r_exp <= -16
-                    and _DEC_CTX.normalize(
-                        pc[1].quantize(
-                            decimal.Decimal(1).scaleb(r_exp),
-                            rounding=decimal.ROUND_HALF_UP,
-                        )
-                    )
-                    == rc[1]
-                ):
-                    continue
             return False
     return True
 
@@ -417,13 +452,22 @@ def compare_query_outcome(
     ordered: bool = True,
     check_sqlstate: bool = False,
     sql: str | None = None,
+    tie_keys: tuple[int | str, ...] | None = None,
+    col_names: tuple[str, ...] | None = None,
+    rulings: pg_rulings.RulingLedger | None = None,
 ) -> str | None:
     """Compare ('OK', rows[, oids]) or ('ERR', (sqlstate, msg)) from PG19 and RizzDB.
 
     Returns `None` when outcomes agree, or a human-readable diagnostic string on mismatch.
+    Class XX internal errors (`XX000`, `XX001`, `XX002`, ...) are unconditionally rejected
+    and can never be masked by `check_sqlstate=False` or `rulings.toml`.
     """
     pg_st, pg_val = pg_outcome[0], pg_outcome[1]
     rz_st, rz_val = rz_outcome[0], rz_outcome[1]
+    if rz_st == "ERR" and pg_rulings.is_forbidden_internal_sqlstate(rz_val[0]):
+        return f"forbidden RizzDB internal error {rz_val[0]!r}: {rz_val[1]}"
+    if pg_st == "ERR" and pg_rulings.is_forbidden_internal_sqlstate(pg_val[0]):
+        return f"unexpected PostgreSQL internal error {pg_val[0]!r}: {pg_val[1]}"
     if pg_st != rz_st:
         return f"status mismatch: PG={pg_st}({pg_val}) vs RizzDB={rz_st}({rz_val})"
     if pg_st == "ERR":
@@ -436,13 +480,34 @@ def compare_query_outcome(
         and pg_outcome[2] is not None
         and rz_outcome[2] is not None
     ):
-        oid_diff = _wire_oids_match(pg_outcome[2], rz_outcome[2], sql)
+        oid_diff = _wire_oids_match(pg_outcome[2], rz_outcome[2], sql, rulings=rulings)
         if oid_diff is not None:
             return oid_diff
+    if tie_keys is not None and pg_val is None:
+        return "@tie-keys directive used on a non-row-returning statement"
     if pg_val is not None:
-        p_norm = norm_rows(pg_val, ordered=ordered)
-        r_norm = norm_rows(rz_val, ordered=ordered)
-        if not _rows_equivalent(p_norm, r_norm, allow_agg_diff=_has_agg_numeric_diff(sql)):
+        if tie_keys is not None:
+            width = (
+                len(pg_val[0])
+                if pg_val
+                else (len(rz_val[0]) if rz_val else (len(col_names) if col_names else 0))
+            )
+            if width > 0:
+                try:
+                    key_indices = resolve_tie_key_indices(tie_keys, col_names, width)
+                except ValueError as exc:
+                    return str(exc)
+                if rz_val and len(rz_val[0]) != width:
+                    return f"column count mismatch: PG={width} vs RizzDB={len(rz_val[0])}"
+                p_norm = norm_rows_tie_keys(pg_val, key_indices)
+                r_norm = norm_rows_tie_keys(rz_val, key_indices)
+            else:
+                p_norm = []
+                r_norm = []
+        else:
+            p_norm = norm_rows(pg_val, ordered=ordered)
+            r_norm = norm_rows(rz_val, ordered=ordered)
+        if not _rows_equivalent(p_norm, r_norm, sql=sql, rulings=rulings):
             return f"row mismatch: PG={pg_val[:5]} (norm={p_norm[:2]}) vs RizzDB={rz_val[:5]} (norm={r_norm[:2]})"
     return None
 
@@ -1164,10 +1229,7 @@ def run_tlp_4way(
                 r_plain = norm_rows(rz_c.execute(q_tpl.format(tbl="t_row_plain")).fetchall())
                 r_idx = norm_rows(rz_c.execute(q_tpl.format(tbl="t_row_idx")).fetchall())
                 c_idx = norm_rows(rz_c.execute(q_tpl.format(tbl="t_col_idx")).fetchall())
-                allow_agg = _has_agg_numeric_diff(q_tpl)
-                if r_plain == r_idx == c_idx and _rows_equivalent(
-                    pg_res, r_plain, allow_agg_diff=allow_agg
-                ):
+                if r_plain == r_idx == c_idx and _rows_equivalent(pg_res, r_plain, sql=q_tpl):
                     res.ok()
                 else:
                     res.fail(
@@ -1206,7 +1268,7 @@ def run_tlp_4way(
         res,
         seed=seed,
         num_queries=max(16, num_queries // 3),
-        rows_eq_fn=lambda p, r: _rows_equivalent(p, r, allow_agg_diff=True),
+        rows_eq_fn=lambda p, r: _rows_equivalent(p, r, sql="SELECT SUM(x), AVG(x)"),
     )
 
     res.duration_s = time.monotonic() - t0
@@ -2199,6 +2261,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument(
+        "--rulings",
+        type=Path,
+        default=pg_rulings.DEFAULT_RULINGS_PATH,
+        help=f"Path to conformance rulings TOML (default: {pg_rulings.DEFAULT_RULINGS_PATH})",
+    )
+    ap.add_argument(
+        "--audit-rulings",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Fail on any 0-hit stale ruling in rulings.toml "
+            "(default: auto-enabled whenever full pg-regress runs without --pg-regress-file)"
+        ),
+    )
+    ap.add_argument(
         "--json",
         type=Path,
         default=None,
@@ -2214,8 +2291,15 @@ def summarize(results: list[SuiteResult]) -> tuple[int, int]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _ACTIVE_RULINGS
     args = parse_args(argv)
     suites = tuple(args.suite) if args.suite else ALL_SUITES
+    try:
+        ledger = pg_rulings.load_rulings(args.rulings)
+    except pg_rulings.RulingConfigError as exc:
+        print(f"verify-pg-compat: invalid rulings config: {exc}", file=sys.stderr)
+        return 2
+
     if args.type_oracle:
         built = build_type_oracle_server()
         if built is None:
@@ -2255,123 +2339,154 @@ def main(argv: list[str] | None = None) -> int:
     pg_ver = ""
     pg_version_num = 0
     pg_major = 0
-    with LivePostgres(pg_bin) as pg, LiveRizzDB(args.server_bin) as rizz:
-        with psycopg.connect(pg.dsn(), autocommit=True) as pg_info:
-            pg_ver = str(pg_info.execute("SELECT version()").fetchone()[0])
-            pg_version_num = int(pg_info.execute("SHOW server_version_num").fetchone()[0])
-        try:
-            pg_major = check_expected_pg_major(pg_version_num, args.expect_pg_major)
-        except ValueError as exc:
-            print(f"verify-pg-compat: {exc}", file=sys.stderr)
-            return 2
-        print(
-            f"verify-pg-compat: PostgreSQL = {pg_ver} "
-            f"(major={pg_major}, server_version_num={pg_version_num})"
-        )
-        print(f"verify-pg-compat: rizzdb-server = {args.server_bin} (port {rizz.port})")
+    prev_rulings = _ACTIVE_RULINGS
+    _ACTIVE_RULINGS = ledger
+    try:
+        with LivePostgres(pg_bin) as pg, LiveRizzDB(args.server_bin) as rizz:
+            with psycopg.connect(pg.dsn(), autocommit=True) as pg_info:
+                pg_ver = str(pg_info.execute("SELECT version()").fetchone()[0])
+                pg_version_num = int(pg_info.execute("SHOW server_version_num").fetchone()[0])
+            try:
+                pg_major = check_expected_pg_major(pg_version_num, args.expect_pg_major)
+            except ValueError as exc:
+                print(f"verify-pg-compat: {exc}", file=sys.stderr)
+                return 2
+            print(
+                f"verify-pg-compat: PostgreSQL = {pg_ver} "
+                f"(major={pg_major}, server_version_num={pg_version_num})"
+            )
+            print(f"verify-pg-compat: rizzdb-server = {args.server_bin} (port {rizz.port})")
 
-        for name in suites:
-            if name == "pg-regress":
-                r = run_pg_regress(
-                    psycopg,
-                    tuple_row,
-                    pg.dsn(),
-                    rizz.dsn(),
-                    file_filter=args.pg_regress_file,
-                )
-            elif name == "tlp-4way":
-                r = run_tlp_4way(
-                    psycopg,
-                    tuple_row,
-                    pg.dsn(),
-                    rizz.dsn(),
-                    seed=args.seed,
-                    num_queries=args.tlp_queries,
-                )
-            elif name == "isolation":
-                r = run_isolation(
-                    psycopg,
-                    rizz.dsn(),
-                    tuple_row=tuple_row,
-                    pg_dsn=pg.dsn(),
-                    server_bin=args.server_bin,
-                    seed=args.seed,
-                )
-            elif name == "pgwire":
-                r = run_pgwire(psycopg, tuple_row, pg.dsn(), rizz.dsn())
-            elif name == "sqlsmith":
-                with LiveRizzDB(
-                    args.server_bin,
-                    extra_args=(
-                        "--memory-budget-mb",
-                        "2",
-                        "--query-memory-limit-mb",
-                        "1",
-                        "--write-set-spill-bytes",
-                        "4096",
-                    ),
-                ) as rizz_spill:
-                    passed, failed, failures, dur = sqlancer_oracles.run_sqlsmith_fuzzer(
+            for name in suites:
+                if name == "pg-regress":
+                    r = run_pg_regress(
                         psycopg,
                         tuple_row,
                         pg.dsn(),
                         rizz.dsn(),
-                        compare_query_outcome,
-                        lambda: rizz.is_alive() and rizz_spill.is_alive(),
-                        seed=args.seed,
-                        num_queries=args.sqlsmith_queries,
-                        rizz_spill_dsn=rizz_spill.dsn(),
+                        file_filter=args.pg_regress_file,
                     )
-                r = SuiteResult(
-                    name="sqlsmith",
-                    passed=passed,
-                    failed=failed,
-                    duration_s=dur,
-                    failures=failures,
-                )
-            elif name == "negative-diff":
-                r = run_negative_diff(
-                    psycopg,
-                    tuple_row,
-                    pg.dsn(),
-                    rizz.dsn(),
-                    seed=args.seed,
-                )
-            else:
-                raise ValueError(f"unknown suite: {name}")
-            results.append(r)
-            status = "PASS" if r.failed == 0 else "FAIL"
-            print(
-                f"  {r.name:12s}  {status}  passed={r.passed} failed={r.failed} ({r.duration_s:.1f}s)"
-            )
-            for fo in r.details.get("pg_regress_files", []):
-                layouts_s = ",".join(fo["layouts"])
+                elif name == "tlp-4way":
+                    r = run_tlp_4way(
+                        psycopg,
+                        tuple_row,
+                        pg.dsn(),
+                        rizz.dsn(),
+                        seed=args.seed,
+                        num_queries=args.tlp_queries,
+                    )
+                elif name == "isolation":
+                    r = run_isolation(
+                        psycopg,
+                        rizz.dsn(),
+                        tuple_row=tuple_row,
+                        pg_dsn=pg.dsn(),
+                        server_bin=args.server_bin,
+                        seed=args.seed,
+                    )
+                elif name == "pgwire":
+                    r = run_pgwire(psycopg, tuple_row, pg.dsn(), rizz.dsn())
+                elif name == "sqlsmith":
+                    with LiveRizzDB(
+                        args.server_bin,
+                        extra_args=(
+                            "--memory-budget-mb",
+                            "2",
+                            "--query-memory-limit-mb",
+                            "1",
+                            "--write-set-spill-bytes",
+                            "4096",
+                        ),
+                    ) as rizz_spill:
+                        passed, failed, failures, dur = sqlancer_oracles.run_sqlsmith_fuzzer(
+                            psycopg,
+                            tuple_row,
+                            pg.dsn(),
+                            rizz.dsn(),
+                            compare_query_outcome,
+                            lambda: rizz.is_alive() and rizz_spill.is_alive(),
+                            seed=args.seed,
+                            num_queries=args.sqlsmith_queries,
+                            rizz_spill_dsn=rizz_spill.dsn(),
+                        )
+                    r = SuiteResult(
+                        name="sqlsmith",
+                        passed=passed,
+                        failed=failed,
+                        duration_s=dur,
+                        failures=failures,
+                    )
+                elif name == "negative-diff":
+                    r = run_negative_diff(
+                        psycopg,
+                        tuple_row,
+                        pg.dsn(),
+                        rizz.dsn(),
+                        seed=args.seed,
+                    )
+                else:
+                    raise ValueError(f"unknown suite: {name}")
+                results.append(r)
+                status = "PASS" if r.failed == 0 else "FAIL"
                 print(
-                    f"    pg_regress/{fo['file']:20s}  "
-                    f"passed={fo['passed']:3d}  skipped={fo['skipped']:2d}  "
-                    f"failed={fo['failed']:2d}  layouts={layouts_s}"
+                    f"  {r.name:12s}  {status}  passed={r.passed} failed={r.failed} ({r.duration_s:.1f}s)"
                 )
-            for so in r.details.get("pg_isolation_specs", []):
-                layouts_s = ",".join(so["layouts"])
-                print(
-                    f"    pg_isolation/{so['file']:28s}  "
-                    f"passed={so['passed']:3d}  skipped={so['skipped']:2d}  "
-                    f"failed={so['failed']:2d}  layouts={layouts_s}"
-                )
-            for msg in r.failures[:10]:
-                print(f"    FAIL: {msg}")
-            if len(r.failures) > 10:
-                print(f"    ... and {len(r.failures) - 10} more failure(s)")
+                for fo in r.details.get("pg_regress_files", []):
+                    layouts_s = ",".join(fo["layouts"])
+                    print(
+                        f"    pg_regress/{fo['file']:20s}  "
+                        f"passed={fo['passed']:3d}  skipped={fo['skipped']:2d}  "
+                        f"failed={fo['failed']:2d}  layouts={layouts_s}"
+                    )
+                for so in r.details.get("pg_isolation_specs", []):
+                    layouts_s = ",".join(so["layouts"])
+                    print(
+                        f"    pg_isolation/{so['file']:28s}  "
+                        f"passed={so['passed']:3d}  skipped={so['skipped']:2d}  "
+                        f"failed={so['failed']:2d}  layouts={layouts_s}"
+                    )
+                for msg in r.failures[:10]:
+                    print(f"    FAIL: {msg}")
+                if len(r.failures) > 10:
+                    print(f"    ... and {len(r.failures) - 10} more failure(s)")
 
-        if not rizz.is_alive():
-            print(
-                "verify-pg-compat: rizzdb-server exited unexpectedly during tests!", file=sys.stderr
-            )
-            return 1
+            if not rizz.is_alive():
+                print(
+                    "verify-pg-compat: rizzdb-server exited unexpectedly during tests!",
+                    file=sys.stderr,
+                )
+                return 1
+    finally:
+        _ACTIVE_RULINGS = prev_rulings
 
     total_passed, total_failed = summarize(results)
     elapsed = time.monotonic() - t0
     print(f"verify-pg-compat: TOTAL passed={total_passed} failed={total_failed} in {elapsed:.1f}s")
+
+    should_audit = (
+        args.audit_rulings
+        if args.audit_rulings is not None
+        else ("pg-regress" in suites and not args.pg_regress_file)
+    )
+    stale = ledger.stale_rulings(suites) if should_audit else []
+    hits = ledger.hit_summary()
+    total_hits = sum(hits.values())
+    rulings_failed = False
+    if should_audit:
+        if stale:
+            rulings_failed = True
+            print(
+                f"verify-pg-compat: rulings audit FAIL ({len(stale)} stale 0-hit ruling(s) in {args.rulings}):",
+                file=sys.stderr,
+            )
+            for r in stale:
+                print(f"  STALE RULING: {r.id} (plane={r.plane}, kind={r.kind})", file=sys.stderr)
+        else:
+            eligible_count = sum(1 for r in ledger.rulings if set(r.suites).issubset(set(suites)))
+            print(
+                f"verify-pg-compat: rulings audit PASS "
+                f"({eligible_count}/{len(ledger.rulings)} active, 0 stale, hits={total_hits})"
+            )
 
     if args.json is not None:
         payload = {
@@ -2382,11 +2497,16 @@ def main(argv: list[str] | None = None) -> int:
             "elapsed_s": round(elapsed, 3),
             "total_passed": total_passed,
             "total_failed": total_failed,
+            "rulings_audit": {
+                "audited": should_audit,
+                "stale": [r.id for r in stale],
+                "hits": hits,
+            },
             "suites": [asdict(r) for r in results],
         }
         args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
-    return 0 if total_failed == 0 else 1
+    return 0 if (total_failed == 0 and not rulings_failed) else 1
 
 
 if __name__ == "__main__":

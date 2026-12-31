@@ -937,9 +937,9 @@ mod tests {
             })
         };
         let err = |s: &DurableState, r: Record| s.validate(&r).unwrap_err().to_string();
-        // The ordered rules: not exactly the primary key; a unique one not including it.
+        // The ordered rules: not exactly the primary key; superset unique indexes are allowed.
         assert!(err(&s, cat(3, 2, ordered(1, vec![0], false))).contains("exactly the primary key"));
-        assert!(err(&s, cat(3, 2, ordered(1, vec![1, 0], true))).contains("by construction"));
+        assert!(s.validate(&cat(3, 2, ordered(1, vec![1, 0], true))).is_ok());
         assert!(err(&s, cat(3, 2, ordered(1, vec![1, 1], false))).contains("repeated"));
         assert!(err(&s, cat(3, 2, ordered(1, vec![], false))).contains("1 to 16"));
         // A nullable column is allowed in an ordered index.

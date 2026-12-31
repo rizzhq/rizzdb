@@ -50,9 +50,14 @@ COMPAT_SMOKE_FILES: frozenset[str] = frozenset(
         "scripts/verify-orm-compat.py",
         "scripts/pg_regress_runner.py",
         "scripts/pg_isolation_runner.py",
+        "scripts/pg_rulings.py",
     }
 )
-COMPAT_SMOKE_PREFIXES: tuple[str, ...] = ("tests/pg_regress/", "tests/pg_isolation/")
+COMPAT_SMOKE_PREFIXES: tuple[str, ...] = (
+    "tests/pg_regress/",
+    "tests/pg_isolation/",
+    "tests/held_out/",
+)
 BENCH_SMOKE_FILES: frozenset[str] = frozenset({"scripts/bench-smoke.py"})
 CLOSEOUT_META_FILES: frozenset[str] = frozenset(
     {

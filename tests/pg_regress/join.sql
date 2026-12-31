@@ -3,7 +3,6 @@
 -- self-joins, multi-way outer join chains, ON vs WHERE filter placement, NULL key non-matching,
 -- and join + GROUP BY/ORDER BY.
 
--- @skip[non-goal:natural-using-join]: JOIN ... USING (...)
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) join-order and pushdown plan checks
 
 -- @include _test_setup.sql
@@ -231,6 +230,11 @@ SELECT a.id, b.id
 SELECT a.id, b.id
   FROM pg_j1 a INNER JOIN pg_j1 b ON LOWER(a.t) = LOWER(b.t) AND a.id <= b.id
   ORDER BY a.id, b.id;
+
+-- JOIN ... USING (...)
+SELECT i, a.id AS a_id, b.id AS b_id, a.t, b.k
+  FROM pg_j1 a INNER JOIN pg_j2 b USING (i)
+  ORDER BY i, a.id, b.id;
 
 DROP TABLE pg_j3;
 DROP TABLE pg_j2;

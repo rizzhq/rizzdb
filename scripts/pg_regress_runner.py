@@ -8,6 +8,7 @@ Supported comment directives inside `.sql` files:
   - `-- @skip[non-goal:<reason>]: <description>`
   - `-- @skip[planned:IS-XXXX]: <description>`
   - `-- @unordered`      (next SELECT compares rows as an unordered multiset)
+  - `-- @tie-keys=c1,c2` (next SELECT compares contiguous equal-key groups as multisets)
   - `-- @sqlstate`       (next statement enforces exact SQLSTATE match on error)
   - `-- @row_only`       (file-level: pure scalar tests without CREATE TABLE; run once)
   - `-- @tx` / `-- @end_tx` (execute statements inside block on one session connection)
@@ -23,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 SKIP_TAG_RE = re.compile(r"^--\s*@skip\[(non-goal:[a-z0-9-]+|planned:IS-[a-z0-9]{4})\]:\s+(\S.*)$")
+TIE_KEYS_RE = re.compile(r"^--\s*@tie-keys\s*=\s*(.+)$")
+TIE_KEY_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 CREATE_TABLE_RE = re.compile(r"^\s*CREATE\s+TABLE\b", re.IGNORECASE)
 HAS_WITH_STORAGE_RE = re.compile(r"\bWITH\s*\([^)]*\bstorage\s*=", re.IGNORECASE)
 
@@ -43,6 +46,7 @@ class RegressStep:
     check_sqlstate: bool = False
     in_tx: bool = False
     copy_lines: list[str] | None = None
+    tie_keys: tuple[int | str, ...] | None = None
 
 
 @dataclass
@@ -287,6 +291,35 @@ def _split_top_level_statements(lines: list[str]) -> list[tuple[int, str]]:
     return out
 
 
+def _parse_tie_keys(raw: str, filename: str, lineno: int) -> tuple[int | str, ...]:
+    """Parse a comma-separated `-- @tie-keys=c1,c2` specification into 1-based ints or lowercased names."""
+    parts = [p.strip() for p in raw.split(",")]
+    if not parts or any(not p for p in parts):
+        raise ValueError(f"{filename}:{lineno}: empty entry in @tie-keys={raw!r}")
+    keys: list[int | str] = []
+    seen: set[int | str] = set()
+    for part in parts:
+        if part.isdigit():
+            ordinal = int(part)
+            if ordinal <= 0:
+                raise ValueError(
+                    f"{filename}:{lineno}: @tie-keys column ordinals are 1-based, got {ordinal}"
+                )
+            key: int | str = ordinal
+        elif TIE_KEY_IDENT_RE.match(part):
+            key = part.lower()
+        else:
+            raise ValueError(
+                f"{filename}:{lineno}: invalid @tie-keys item {part!r} "
+                "(expected 1-based column ordinal or identifier)"
+            )
+        if key in seen:
+            raise ValueError(f"{filename}:{lineno}: duplicate @tie-keys entry {part!r}")
+        seen.add(key)
+        keys.append(key)
+    return tuple(keys)
+
+
 def parse_pg_regress_text(
     text: str,
     filename: str = "<memory>",
@@ -299,6 +332,7 @@ def parse_pg_regress_text(
     row_only = False
 
     pending_unordered = False
+    pending_tie_keys: tuple[int | str, ...] | None = None
     pending_sqlstate = False
     in_tx = False
     in_copy = False
@@ -306,7 +340,7 @@ def parse_pg_regress_text(
     sql_chunk_lines: list[tuple[int, str]] = []
 
     def flush_chunk() -> None:
-        nonlocal pending_unordered, pending_sqlstate, sql_chunk_lines
+        nonlocal pending_unordered, pending_tie_keys, pending_sqlstate, sql_chunk_lines
         if not sql_chunk_lines:
             return
         min_line = sql_chunk_lines[0][0]
@@ -315,6 +349,7 @@ def parse_pg_regress_text(
         for idx, (rel_line, stmt) in enumerate(parsed):
             abs_line = min_line + rel_line - 1
             use_unordered = pending_unordered if idx == 0 else False
+            use_tie_keys = pending_tie_keys if idx == 0 else None
             use_sqlstate = pending_sqlstate if idx == 0 else False
             steps.append(
                 RegressStep(
@@ -323,10 +358,12 @@ def parse_pg_regress_text(
                     unordered=use_unordered,
                     check_sqlstate=use_sqlstate,
                     in_tx=in_tx,
+                    tie_keys=use_tie_keys,
                 )
             )
             if idx == 0:
                 pending_unordered = False
+                pending_tie_keys = None
                 pending_sqlstate = False
         sql_chunk_lines = []
 
@@ -349,6 +386,10 @@ def parse_pg_regress_text(
 
         if stripped.startswith("-- @include "):
             flush_chunk()
+            if pending_tie_keys is not None:
+                raise ValueError(
+                    f"{filename}:{lineno}: dangling @tie-keys directive before @include"
+                )
             inc_name = stripped[len("-- @include ") :].strip()
             if base_dir is None:
                 raise ValueError(f"{filename}:{lineno}: @include {inc_name!r} requires base_dir")
@@ -378,11 +419,34 @@ def parse_pg_regress_text(
             )
             continue
 
+        if re.match(r"^--\s*@tie-keys\b", stripped):
+            flush_chunk()
+            m = TIE_KEYS_RE.match(stripped)
+            if not m:
+                raise ValueError(
+                    f"{filename}:{lineno}: malformed @tie-keys directive "
+                    f"(expected `-- @tie-keys=c1,c2`): {stripped}"
+                )
+            if pending_unordered:
+                raise ValueError(
+                    f"{filename}:{lineno}: cannot combine @unordered and @tie-keys on one statement"
+                )
+            if pending_tie_keys is not None:
+                raise ValueError(
+                    f"{filename}:{lineno}: duplicate @tie-keys directive on one statement"
+                )
+            pending_tie_keys = _parse_tie_keys(m.group(1), filename, lineno)
+            continue
+
         if stripped == "-- @row_only":
             row_only = True
             continue
         if stripped == "-- @unordered":
             flush_chunk()
+            if pending_tie_keys is not None:
+                raise ValueError(
+                    f"{filename}:{lineno}: cannot combine @unordered and @tie-keys on one statement"
+                )
             pending_unordered = True
             continue
         if stripped == "-- @sqlstate":
@@ -391,18 +455,28 @@ def parse_pg_regress_text(
             continue
         if stripped == "-- @tx":
             flush_chunk()
+            if pending_tie_keys is not None:
+                raise ValueError(f"{filename}:{lineno}: dangling @tie-keys directive before @tx")
             if in_tx:
                 raise ValueError(f"{filename}:{lineno}: nested @tx block")
             in_tx = True
             continue
         if stripped == "-- @end_tx":
             flush_chunk()
+            if pending_tie_keys is not None:
+                raise ValueError(
+                    f"{filename}:{lineno}: dangling @tie-keys directive before @end_tx"
+                )
             if not in_tx:
                 raise ValueError(f"{filename}:{lineno}: @end_tx without matching @tx")
             in_tx = False
             continue
         if stripped == "-- @copy_stdin":
             flush_chunk()
+            if pending_tie_keys is not None:
+                raise ValueError(
+                    f"{filename}:{lineno}: dangling @tie-keys directive before @copy_stdin"
+                )
             if not steps or not steps[-1].sql.lstrip().upper().startswith("COPY "):
                 raise ValueError(f"{filename}:{lineno}: @copy_stdin must follow a COPY statement")
             in_copy = True
@@ -416,6 +490,8 @@ def parse_pg_regress_text(
     if in_tx:
         raise ValueError(f"{filename}: unclosed @tx block")
     flush_chunk()
+    if pending_tie_keys is not None:
+        raise ValueError(f"{filename}: dangling @tie-keys directive with no following statement")
 
     has_create_table = any(CREATE_TABLE_RE.match(s.sql) for s in steps)
     return RegressFile(
@@ -463,13 +539,13 @@ def _exec_step_on_conn(
     sql: str,
     copy_lines: list[str] | None,
     domain_map: dict[int, int] | None = None,
-) -> tuple[Any, ...]:
+) -> tuple[tuple[Any, ...], tuple[str, ...] | None]:
     try:
         if copy_lines is not None:
             with conn.cursor().copy(sql) as cp:
                 for line in copy_lines:
                     cp.write(line + "\n")
-            return ("OK", None)
+            return (("OK", None), None)
         with conn.cursor() as cur:
             cur.execute(sql)
             if cur.description is not None:
@@ -479,10 +555,11 @@ def _exec_step_on_conn(
                     )
                 else:
                     oids = tuple(col.type_code for col in cur.description)
-                return ("OK", cur.fetchall(), oids)
-            return ("OK", None)
+                col_names = tuple(col.name for col in cur.description)
+                return (("OK", cur.fetchall(), oids), col_names)
+            return (("OK", None), None)
     except psycopg_mod.Error as exc:
-        return ("ERR", (exc.sqlstate or "", str(exc).splitlines()[0]))
+        return (("ERR", (exc.sqlstate or "", str(exc).splitlines()[0])), None)
 
 
 def run_pg_regress_suite(
@@ -535,17 +612,19 @@ def run_pg_regress_suite(
                     rz_sql = (
                         rewrite_create_table_column(step.sql) if layout == "column" else step.sql
                     )
-                    pg_out = _exec_step_on_conn(
+                    pg_out, pg_cols = _exec_step_on_conn(
                         pg_conn, psycopg_mod, pg_sql, step.copy_lines, pg_domain_map
                     )
-                    rz_out = _exec_step_on_conn(rz_conn, psycopg_mod, rz_sql, step.copy_lines)
-                    diff = compare_fn(
-                        pg_out,
-                        rz_out,
-                        ordered=not step.unordered,
-                        check_sqlstate=step.check_sqlstate,
-                        sql=step.sql,
-                    )
+                    rz_out, _ = _exec_step_on_conn(rz_conn, psycopg_mod, rz_sql, step.copy_lines)
+                    kwargs: dict[str, Any] = {
+                        "ordered": not step.unordered,
+                        "check_sqlstate": step.check_sqlstate,
+                        "sql": step.sql,
+                    }
+                    if step.tie_keys is not None:
+                        kwargs["tie_keys"] = step.tie_keys
+                        kwargs["col_names"] = pg_cols
+                    diff = compare_fn(pg_out, rz_out, **kwargs)
                     if diff is None:
                         suite_result.ok()
                         fo.passed += 1

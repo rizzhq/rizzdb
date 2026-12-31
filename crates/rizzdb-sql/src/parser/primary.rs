@@ -194,6 +194,13 @@ impl<'a> Parser<'a> {
                     self.tokens.get(self.pos + 2),
                     Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGCLASS")
                 ));
+        let is_regtype = self.is_kw("REGTYPE")
+            || (self.is_kw("PG_CATALOG")
+                && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
+                && matches!(
+                    self.tokens.get(self.pos + 2),
+                    Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGTYPE")
+                ));
         let is_bare_numeric = ((self.is_kw("NUMERIC") || self.is_kw("DECIMAL"))
             && self.peek_next() != Some(&Token::LParen))
             || (self.is_kw("PG_CATALOG")
@@ -219,9 +226,13 @@ impl<'a> Parser<'a> {
         }
         self.expect(&Token::RParen)?;
         self.check_height(h)?;
-        if is_regclass && array_dims == 0 {
+        if (is_regclass || is_regtype) && array_dims == 0 {
             return Ok(SqlExpr::Func {
-                name: "PG_REGCLASS".to_owned(),
+                name: if is_regclass {
+                    "PG_REGCLASS".to_owned()
+                } else {
+                    "PG_REGTYPE".to_owned()
+                },
                 args: vec![expr],
                 arg0_str_span: None,
             });

@@ -34,9 +34,10 @@ class CompatSmokeTests(unittest.TestCase):
             mock.patch.object(mod.os, "geteuid", return_value=0, create=True),
         ):
             missing = mod.missing_prerequisites(None, 19)
-        self.assertEqual(len(missing), 5)
+        self.assertEqual(len(missing), 6)
         self.assertIn("PostgreSQL 19", missing[0])
         self.assertIn("python module sqlalchemy", missing)
+        self.assertIn("python module alembic", missing)
         self.assertIn("non-root", missing[-1])
 
     def test_a_missing_prerequisite_skips_unless_required(self) -> None:
@@ -55,7 +56,9 @@ class CompatSmokeTests(unittest.TestCase):
         self.assertEqual(pg[pg.index("--expect-pg-major") + 1], "19")
         suites = [pg[i + 1] for i, arg in enumerate(pg) if arg == "--suite"]
         self.assertEqual(suites, ["pg-regress", "pgwire"])
-        self.assertEqual(orm[orm.index("--only") + 1], "sqlalchemy-upstream,sqlalchemy-orm,psycopg")
+        self.assertEqual(
+            orm[orm.index("--only") + 1], "sqlalchemy-upstream,sqlalchemy-orm,alembic,psycopg"
+        )
         self.assertIn("server", orm)
 
 

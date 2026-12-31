@@ -12,6 +12,7 @@ mod constraints;
 mod ddl;
 mod enums;
 mod expr_eval;
+mod index_ddl;
 mod prepare_eval;
 mod routed;
 mod write_template;

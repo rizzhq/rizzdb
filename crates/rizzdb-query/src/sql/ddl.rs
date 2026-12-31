@@ -6,7 +6,7 @@ use rizzdb_sql::utility::{
 };
 
 use super::alter::exec_alter_table_in_txn;
-use super::constraints::{build_table_constraints, check_drop_index_fks, resolve_create_table_fks};
+use super::constraints::{build_table_constraints, resolve_create_table_fks};
 use super::*;
 
 fn transaction_control() -> Error {
@@ -369,10 +369,15 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
         &ct.foreign_keys,
         &ct.type_bounds,
     )?;
-    let created = txn.create_table_with_unique_indexes(
+    let pk_name = ct
+        .primary_key_name
+        .as_deref()
+        .map(|n| super::index_ddl::schema_index_name(&canonical_name, n));
+    let created = txn.create_table_with_named_pk_and_unique_indexes(
         input,
         ct.storage,
         constraints,
+        pk_name,
         resolved_uniques,
         ct.if_not_exists,
     )?;
@@ -706,19 +711,12 @@ pub(super) fn exec_stmt_in_txn(
                     predicate: bound_pred,
                 }
             };
-            let _ = txn.create_index_def(name, table_id, kind, *if_not_exists)?;
+            let scoped = super::index_ddl::schema_index_name(&def.name, name);
+            let _ = txn.create_index_def(&scoped, table_id, kind, *if_not_exists)?;
             Ok(SqlResult::Ddl)
         }),
-        Utility::DropIndex { name } => with_stmt_savepoint(txn, |txn| {
-            let Some(idx_id) = txn.index(name) else {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: format!("unknown index {name:?}"),
-                });
-            };
-            check_drop_index_fks(txn, idx_id)?;
-            txn.drop_index(idx_id)?;
-            Ok(SqlResult::Ddl)
+        Utility::DropIndex { name, if_exists } => with_stmt_savepoint(txn, |txn| {
+            super::index_ddl::exec_drop_index_in_txn(txn, name, *if_exists)
         }),
         Utility::DropTable {
             name,
@@ -886,8 +884,9 @@ fn prepare_create_table_ddl(
             canonical_names.push(columns[cid.index()].name.as_str());
         }
         let idx_name = if let Some(explicit) = opt_name {
-            used_unique_names.insert(explicit.clone());
-            explicit.clone()
+            let scoped = super::index_ddl::schema_index_name(name, explicit);
+            used_unique_names.insert(scoped.clone());
+            scoped
         } else {
             let base_name = format!("{name}_{}_key", canonical_names.join("_"));
             if used_unique_names.insert(base_name.clone()) {
@@ -1129,16 +1128,17 @@ pub(super) fn exec_stmt_on_engine(
             };
             drop(entered);
             drop(ro);
+            let scoped = super::index_ddl::schema_index_name(&def.name, name);
             let res = if *fulltext {
-                engine.create_fulltext_index(name, table_id, plain_col_ids)
+                engine.create_fulltext_index(&scoped, table_id, plain_col_ids)
             } else if *bitmap {
                 if plain_col_ids.len() == 1 && bands[0].is_none() {
                     if def.columns[plain_col_ids[0].index()].data_type
                         == rizzdb_core::DataType::Json
                     {
-                        engine.create_json_bitmap_index(name, table_id, plain_col_ids[0])
+                        engine.create_json_bitmap_index(&scoped, table_id, plain_col_ids[0])
                     } else {
-                        engine.create_index(name, table_id, plain_col_ids[0])
+                        engine.create_index(&scoped, table_id, plain_col_ids[0])
                     }
                 } else {
                     let cols = plain_col_ids
@@ -1159,12 +1159,12 @@ pub(super) fn exec_stmt_on_engine(
                             Ok(rizzdb_core::BitmapColumn { column, bands })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    engine.create_bitmap_index(name, table_id, &cols)
+                    engine.create_bitmap_index(&scoped, table_id, &cols)
                 }
             } else {
                 let (bound_keys, bound_pred) = bound_ordered.expect("ordered index bound");
                 let created = engine.create_ordered_index_full(
-                    name,
+                    &scoped,
                     table_id,
                     bound_keys,
                     desc.clone(),

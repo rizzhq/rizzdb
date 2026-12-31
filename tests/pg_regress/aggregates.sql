@@ -2,7 +2,7 @@
 -- Covers COUNT(*)/COUNT(col)/COUNT(DISTINCT col), SUM/AVG/MIN/MAX (including DISTINCT & NUMERIC),
 -- empty-set aggregates, NULL handling, GROUP BY multi-column/expressions, and CASE inside aggregates.
 
--- @skip[non-goal:custom-aggregates]: CREATE AGGREGATE, ordered-set aggregates (PERCENTILE_CONT/WITHIN GROUP), bit_and/bit_or
+-- @skip[non-goal:custom-aggregates]: CREATE AGGREGATE, bit_and/bit_or aggregate functions
 
 -- @include _test_setup.sql
 

@@ -98,6 +98,37 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                     .map_or(Value::Null, |s| Value::text(&s)))
             }
         }
+        "PG_GET_VIEWDEF" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(invalid("PG_GET_VIEWDEF requires 1 or 2 arguments"));
+            }
+            let oid = parse_oid_arg(&eval(&args[0])?, "PG_GET_VIEWDEF")?;
+            let second_is_null = match args.get(1) {
+                None => false,
+                Some(a1) => match eval(a1)? {
+                    Value::Null => true,
+                    Value::Bool(_) => false,
+                    v if v.as_i64().is_some() => false,
+                    other => {
+                        return Err(rizzdb_core::Error::query_error(
+                            rizzdb_core::QueryErrorKind::UndefinedFunction,
+                            format!(
+                                "PG_GET_VIEWDEF second argument must be boolean or integer, found {other:?}"
+                            ),
+                        ));
+                    }
+                },
+            };
+            if second_is_null {
+                return Ok(Value::Null);
+            }
+            let Some(oid) = oid else {
+                return Ok(Value::Null);
+            };
+            Ok(snap
+                .and_then(|s| s.viewdef(oid))
+                .map_or(Value::Null, |s| Value::text(&s)))
+        }
         "PG_REGCLASS" => {
             if args.len() != 1 {
                 return Err(invalid("PG_REGCLASS requires 1 argument"));
@@ -130,6 +161,38 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                 other => Ok(Value::text(&other.format_text().unwrap_or_default())),
             }
         }
+        "PG_REGTYPE" => {
+            if args.len() != 1 {
+                return Err(invalid("PG_REGTYPE requires 1 argument"));
+            }
+            match eval(&args[0])? {
+                Value::Null => Ok(Value::Null),
+                v if v.as_i64().is_some() => {
+                    let oid = v.as_i64().expect("checked integer");
+                    let formatted = snap
+                        .and_then(|s| s.regtype(oid))
+                        .or_else(|| super::pg_catalog::builtin_regtype_name(oid).map(str::to_owned))
+                        .unwrap_or_else(|| oid.to_string());
+                    Ok(Value::text(&formatted))
+                }
+                Value::Text(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(oid) = trimmed.parse::<i64>() {
+                        return Ok(Value::Int64(oid));
+                    }
+                    let oid = snap
+                        .and_then(|sn| sn.regtype_oid(trimmed))
+                        .or_else(|| super::pg_catalog::builtin_regtype_oid(trimmed));
+                    oid.map(Value::Int64).ok_or_else(|| {
+                        rizzdb_core::Error::query_error(
+                            rizzdb_core::QueryErrorKind::UndefinedObject,
+                            format!("type \"{trimmed}\" does not exist"),
+                        )
+                    })
+                }
+                other => Ok(Value::text(&other.format_text().unwrap_or_default())),
+            }
+        }
         "TO_REGCLASS" => {
             if args.len() != 1 {
                 return Err(invalid("TO_REGCLASS requires 1 argument"));
@@ -156,6 +219,22 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                     _ => None,
                 }
             });
+            Ok(oid.map(Value::Int64).unwrap_or(Value::Null))
+        }
+        "TO_REGTYPE" => {
+            if args.len() != 1 {
+                return Err(invalid("TO_REGTYPE requires 1 argument"));
+            }
+            let Value::Text(s) = eval(&args[0])? else {
+                return Ok(Value::Null);
+            };
+            let trimmed = s.trim();
+            if let Ok(oid) = trimmed.parse::<u32>() {
+                return Ok(Value::Int64(i64::from(oid)));
+            }
+            let oid = snap
+                .and_then(|sn| sn.regtype_oid(trimmed))
+                .or_else(|| super::pg_catalog::builtin_regtype_oid(trimmed));
             Ok(oid.map(Value::Int64).unwrap_or(Value::Null))
         }
         "CURRENT_SCHEMA" => {

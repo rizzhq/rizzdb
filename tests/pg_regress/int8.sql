@@ -1,9 +1,7 @@
 -- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/int8.sql
 -- Covers 64-bit integer arithmetic, comparisons, overflow bounds, casts, and aggregates.
 
--- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info, to_char formatting, gcd, lcm
--- @skip[non-goal:bitwise-ops]: bit/bitwise operators (~, &, |, #, <<, >>)
--- @skip[non-goal:pg-int-radix-literals]: hex/octal/binary/underscore integer literal prefixes (0x, 0o, 0b, 1_000)
+-- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info, gcd, lcm
 
 DROP TABLE IF EXISTS pg_int8_tbl;
 CREATE TABLE pg_int8_tbl (id BIGINT PRIMARY KEY, q1 BIGINT, q2 BIGINT);
@@ -42,6 +40,11 @@ SELECT id, q1 * 2 AS doubled FROM pg_int8_tbl ORDER BY id;
 SELECT id, q1 / 10 AS div10, q1 % 10 AS mod10 FROM pg_int8_tbl ORDER BY id;
 SELECT id, q2 / q1 AS q2_div_q1, q2 % q1 AS q2_mod_q1 FROM pg_int8_tbl ORDER BY id;
 SELECT id, -q1 AS neg_q1, ABS(q2) AS abs_q2 FROM pg_int8_tbl ORDER BY id;
+
+-- Bitwise operators and non-decimal/underscore literals
+SELECT (123::BIGINT & 456::BIGINT), (123::BIGINT | 456::BIGINT), (123::BIGINT # 456::BIGINT), (~123::BIGINT);
+SELECT (1::BIGINT << 40), (1024::BIGINT >> 3);
+SELECT 0xFF, 0o77, 0b1010, 1_000_000;
 
 -- Overflow and division by zero checks
 -- @sqlstate

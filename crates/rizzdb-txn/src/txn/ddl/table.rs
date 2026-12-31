@@ -10,7 +10,28 @@ impl<'e> Txn<'e> {
         &mut self,
         input: TableDefInput,
         storage_override: Option<TableStorage>,
+        constraints: TableConstraints,
+        unique_indexes: Vec<(String, Vec<ColumnId>)>,
+        if_not_exists: bool,
+    ) -> Result<Option<TableId>> {
+        self.create_table_with_named_pk_and_unique_indexes(
+            input,
+            storage_override,
+            constraints,
+            None,
+            unique_indexes,
+            if_not_exists,
+        )
+    }
+
+    /// Like [`Self::create_table_with_unique_indexes`], but honors an optional explicit
+    /// `PRIMARY KEY` index/constraint name (already schema-scoped by the caller).
+    pub fn create_table_with_named_pk_and_unique_indexes(
+        &mut self,
+        input: TableDefInput,
+        storage_override: Option<TableStorage>,
         mut constraints: TableConstraints,
+        primary_key_name: Option<String>,
         unique_indexes: Vec<(String, Vec<ColumnId>)>,
         if_not_exists: bool,
     ) -> Result<Option<TableId>> {
@@ -140,18 +161,27 @@ impl<'e> Txn<'e> {
             let mut seen_names = BTreeSet::new();
             let name_taken = |cand: &str| store.catalog.index_by_name(ver, cand).is_some();
             if let Some(pk_id) = primary_key_index {
-                let mut pk_name = format!("{}_pkey", def.name);
-                if name_taken(&pk_name) || unique_indexes.iter().any(|(n, _)| n == &pk_name) {
-                    let mut suffix = 1u64;
-                    loop {
-                        let cand = format!("{}_pkey{suffix}", def.name);
-                        if !name_taken(&cand) && !unique_indexes.iter().any(|(n, _)| n == &cand) {
-                            pk_name = cand;
-                            break;
-                        }
-                        suffix += 1;
+                let pk_name = if let Some(explicit) = primary_key_name {
+                    if name_taken(&explicit) {
+                        return Err(Error::TableExists { name: explicit });
                     }
-                }
+                    explicit
+                } else {
+                    let mut cand_pk = format!("{}_pkey", def.name);
+                    if name_taken(&cand_pk) || unique_indexes.iter().any(|(n, _)| n == &cand_pk) {
+                        let mut suffix = 1u64;
+                        loop {
+                            let cand = format!("{}_pkey{suffix}", def.name);
+                            if !name_taken(&cand) && !unique_indexes.iter().any(|(n, _)| n == &cand)
+                            {
+                                cand_pk = cand;
+                                break;
+                            }
+                            suffix += 1;
+                        }
+                    }
+                    cand_pk
+                };
                 let pk_def = IndexDef {
                     id: pk_id,
                     name: pk_name.clone(),

@@ -13,7 +13,7 @@ use rizzdb_core::{
 pub(in crate::sql) use description::{
     constraint_name_matches_stored, find_unique_constraint_index, pk_constraint_name_for,
 };
-pub(in crate::sql) use funcs::CatalogFnSnapshot;
+pub(in crate::sql) use funcs::{CatalogFnSnapshot, builtin_regtype_name, builtin_regtype_oid};
 pub(in crate::sql) use reader::CatalogReader;
 
 /// Reserved `TableId` range for virtual catalog views (below `VirtualReader`'s `u32::MAX`

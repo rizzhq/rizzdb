@@ -48,6 +48,14 @@ SELECT four FROM onek ORDER BY four ASC FETCH FIRST 0 ROWS WITH TIES;
 SELECT four FROM onek WHERE unique1 < 5 UNION ALL SELECT four FROM onek WHERE unique1 >= 25 ORDER BY four ASC FETCH FIRST 2 ROWS WITH TIES;
 (SELECT four FROM onek WHERE unique1 < 5 UNION ALL SELECT four FROM onek WHERE unique1 >= 25 ORDER BY four ASC OFFSET 1) FETCH FIRST 2 ROWS WITH TIES;
 
+-- Payload-visible ties normalized per contiguous key group via @tie-keys
+-- @tie-keys=four
+SELECT four, unique1, stringu1 FROM onek ORDER BY four ASC FETCH FIRST 2 ROWS WITH TIES;
+-- @tie-keys=1
+SELECT four, unique1 FROM onek ORDER BY four DESC FETCH FIRST 3 ROWS WITH TIES;
+-- @tie-keys=four,two
+SELECT four, two, unique1 FROM onek ORDER BY four ASC, two ASC FETCH FIRST 5 ROWS WITH TIES;
+
 -- Negative counts / NULL WITH TIES / missing ORDER BY / conflicting clauses match PG 19 SQLSTATEs
 -- @sqlstate
 SELECT unique1 FROM onek ORDER BY unique1 FETCH FIRST -1 ROWS ONLY;

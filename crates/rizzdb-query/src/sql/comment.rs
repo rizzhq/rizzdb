@@ -133,7 +133,9 @@ fn resolve_column_target(
             }
         }
         None => {
-            if let Some((def, ix)) = find_live_index_with_table(txn, relation, sp) {
+            if let Some((def, ix)) =
+                super::index_ddl::resolve_live_index_with_table(txn, relation, sp)
+            {
                 let has_col = match &ix.kind {
                     rizzdb_core::IndexKind::Ordered { keys, .. } => keys.iter().any(|k| {
                         matches!(
@@ -181,42 +183,7 @@ fn resolve_index_target(txn: &Txn<'_>, raw: &str, sp: &[String]) -> Result<Comme
 }
 
 fn find_live_index(txn: &Txn<'_>, raw: &str, sp: &[String]) -> Option<rizzdb_core::IndexId> {
-    find_live_index_with_table(txn, raw, sp).map(|(_, ix)| ix.id)
-}
-
-fn find_live_index_with_table(
-    txn: &Txn<'_>,
-    raw: &str,
-    sp: &[String],
-) -> Option<(TableDef, rizzdb_core::IndexDef)> {
-    let tables = txn.live_tables();
-    let match_in_schema = |sch: &str, needle: &str| -> Option<(TableDef, rizzdb_core::IndexDef)> {
-        for def in &tables {
-            let (def_sch, _) = rizzdb_core::split_schema_name(&def.name);
-            if !def_sch.eq_ignore_ascii_case(sch) {
-                continue;
-            }
-            let indexes = txn.indexes_of(def.id);
-            if let Some(ix) = indexes
-                .iter()
-                .find(|ix| super::pg_catalog::bare_index_name(def_sch, &ix.name) == needle)
-                .or_else(|| indexes.iter().find(|ix| ix.name == needle))
-            {
-                return Some((def.clone(), ix.clone()));
-            }
-        }
-        None
-    };
-    if let Some((sch, bare)) = raw.split_once('.') {
-        return match_in_schema(sch, bare);
-    }
-    for entry in sp {
-        let sch = if entry == "$user" { "rizzdb" } else { entry };
-        if let Some(found) = match_in_schema(sch, raw) {
-            return Some(found);
-        }
-    }
-    None
+    super::index_ddl::resolve_live_index_with_table(txn, raw, sp).map(|(_, ix)| ix.id)
 }
 
 fn resolve_constraint_target(

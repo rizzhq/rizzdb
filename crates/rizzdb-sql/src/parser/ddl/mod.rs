@@ -100,8 +100,15 @@ impl<'a> Parser<'a> {
             return self.parse_drop_type();
         }
         if self.eat_kw("INDEX") {
-            let name = self.parse_ident()?;
-            return Ok(Statement::Utility(Utility::DropIndex { name }));
+            let if_exists = if self.eat_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_table_name()?;
+            let _ = self.eat_kw("RESTRICT");
+            return Ok(Statement::Utility(Utility::DropIndex { name, if_exists }));
         }
         if self.eat_kw("TABLE") {
             let if_exists = if self.eat_kw("IF") {

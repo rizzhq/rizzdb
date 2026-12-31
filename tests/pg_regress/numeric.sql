@@ -4,7 +4,7 @@
 -- @skip[non-goal:special-numeric]: NaN / Infinity numeric literals and >38-digit arbitrary-precision numeric
 -- @skip[non-goal:fixed-division-scale]: numeric division keeps at least 16 fractional digits on every path instead of PostgreSQL's per-value select_div_scale (1.00 / 3 has 16 digits, not 20); compared here after round(..., 16)
 -- @skip[non-goal:fixed-avg-scale]: AVG(numeric(p, s)) has one scale, max(s, 16) within the input's integer digits, instead of PostgreSQL's per-value select_div_scale; compared here after round(..., 8)
--- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, to_char, width_bucket, min_scale, trim_scale, numeric_send
+-- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, width_bucket, min_scale, trim_scale, numeric_send
 
 DROP TABLE IF EXISTS pg_num_data;
 CREATE TABLE pg_num_data (id BIGINT PRIMARY KEY, val NUMERIC(20, 6));
@@ -78,6 +78,7 @@ SELECT CAST('12345678901234567890123456789012.345678' AS NUMERIC(38, 6)) + CAST(
 -- Aggregates: SUM, AVG (exact numeric), MIN, MAX, COUNT
 SELECT COUNT(*), COUNT(val), SUM(val), round(AVG(val), 8), MIN(val), MAX(val) FROM pg_num_data;
 SELECT SUM(n), AVG(n), MIN(n), MAX(n) FROM pg_num_bounds;
+SELECT AVG(n) FROM (VALUES (1.00::NUMERIC(10, 2)), (1.00::NUMERIC(10, 2)), (0.50::NUMERIC(10, 2))) AS t(n);
 
 -- Comparisons and ORDER BY with NULLs
 SELECT id, val FROM pg_num_data ORDER BY val ASC NULLS LAST, id ASC;

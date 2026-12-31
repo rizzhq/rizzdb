@@ -959,6 +959,7 @@ impl SessionGucs {
             "max_identifier_length" => "63".to_owned(),
             "is_superuser" => "on".to_owned(),
             "in_hot_standby" => "off".to_owned(),
+            "default_table_access_method" => "heap".to_owned(),
             _ => {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::UndefinedObject,
@@ -997,6 +998,11 @@ impl SessionGucs {
                 "DateStyle",
                 self.cur.date_style.clone(),
                 "Sets the display format for date and time values.",
+            ),
+            (
+                "default_table_access_method",
+                "heap".to_owned(),
+                "Sets the default table access method for new tables.",
             ),
             (
                 "default_transaction_isolation",

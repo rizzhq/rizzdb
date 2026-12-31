@@ -188,6 +188,9 @@ pub(in crate::sql) struct CatalogFnSnapshot {
     constraint_defs: FxMap<i64, String>,
     index_defs: FxMap<i64, String>,
     index_cols: FxMap<i64, Vec<String>>,
+    view_defs: FxMap<i64, String>,
+    /// Live user-defined enum types: `(schema_lower, local_name, base_oid, array_oid)`.
+    enums: Vec<(String, String, i64, i64)>,
     /// OID -> `(schema_lower, bare_name)` for tables, views, sequences, and indexes (exact bare case).
     rel_schemas: FxMap<i64, (String, String)>,
     /// Live user schemas (excluding implicit `public`).
@@ -214,6 +217,8 @@ impl Default for CatalogFnSnapshot {
             constraint_defs: FxMap::new(),
             index_defs: FxMap::new(),
             index_cols: FxMap::new(),
+            view_defs: FxMap::new(),
+            enums: Vec::new(),
             rel_schemas: FxMap::new(),
             schemas: Vec::new(),
             search_path: vec!["public".to_owned()],
@@ -312,6 +317,19 @@ impl CatalogFnSnapshot {
             let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
             snap.rel_schemas
                 .insert(oid, (sch.to_ascii_lowercase(), bare.to_owned()));
+            snap.view_defs.insert(oid, vdef.sql.clone());
+        }
+        for edef in reader.live_enums() {
+            let base_oid = i64::from(rizzdb_core::DataType::Enum(edef.id).pg_oid());
+            let arr_oid = i64::from(
+                rizzdb_core::DataType::Array(rizzdb_core::ArrayElemType::Enum(edef.id)).pg_oid(),
+            );
+            snap.enums.push((
+                edef.schema_name().to_ascii_lowercase(),
+                edef.local_name().to_owned(),
+                base_oid,
+                arr_oid,
+            ));
         }
         for seq in &sequences {
             let oid = sequence_oid(&seq.name);
@@ -354,11 +372,82 @@ impl CatalogFnSnapshot {
         self.index_defs.get(&oid).cloned()
     }
 
+    pub(in crate::sql) fn viewdef(&self, oid: i64) -> Option<String> {
+        self.view_defs.get(&oid).cloned()
+    }
+
     pub(in crate::sql) fn indexdef_col(&self, oid: i64, col_no: usize) -> Option<String> {
         self.index_cols
             .get(&oid)?
             .get(col_no.checked_sub(1)?)
             .cloned()
+    }
+
+    /// Resolves a PostgreSQL type name (built-in, array `T[]`/`_T`, or live `ENUM`) to its OID.
+    pub(in crate::sql) fn regtype_oid(&self, name: &str) -> Option<i64> {
+        let trimmed = name.trim();
+        let (base_raw, want_array) = match trimmed.strip_suffix("[]") {
+            Some(prefix) => (prefix.trim(), true),
+            None => (trimmed, false),
+        };
+        let (schema_opt, bare) = Self::parse_pg_regname(base_raw);
+        let find_enum = |sch: &str, needle: &str| -> Option<i64> {
+            // Prefer exact local-name match before `_`-prefixed array lookup so an enum
+            // literally named `_status` is never shadowed by `status[]`.
+            if let Some((_, _, base_oid, arr_oid)) = self
+                .enums
+                .iter()
+                .find(|(esch, local, _, _)| esch == sch && local == needle)
+            {
+                return Some(if want_array { *arr_oid } else { *base_oid });
+            }
+            if !want_array
+                && let Some(inner) = needle.strip_prefix('_')
+                && let Some((_, _, _, arr_oid)) = self
+                    .enums
+                    .iter()
+                    .find(|(esch, local, _, _)| esch == sch && local == inner)
+            {
+                return Some(*arr_oid);
+            }
+            None
+        };
+        if let Some(sch) = schema_opt {
+            if sch.eq_ignore_ascii_case("pg_catalog") {
+                return builtin_regtype_oid_parts(&bare, want_array);
+            }
+            let sch_lower = sch.to_ascii_lowercase();
+            return find_enum(&sch_lower, &bare);
+        }
+        for sch in self.effective_search_path() {
+            if let Some(oid) = find_enum(&sch, &bare) {
+                return Some(oid);
+            }
+        }
+        builtin_regtype_oid_parts(&bare, want_array)
+    }
+
+    /// Formats a PostgreSQL type OID as its `regtypeout` name.
+    pub(in crate::sql) fn regtype(&self, oid: i64) -> Option<String> {
+        if let Some(name) = builtin_regtype_name(oid) {
+            return Some(name.to_owned());
+        }
+        for (esch, local, base_oid, arr_oid) in &self.enums {
+            if oid == *base_oid || oid == *arr_oid {
+                let quoted_local = rizzdb_sql::quote_sql_ident_if_needed(local);
+                let visible = self.regtype_oid(&quoted_local) == Some(*base_oid);
+                let mut out = if visible {
+                    quoted_local
+                } else {
+                    rizzdb_sql::quote_qualified_ident_if_needed(esch, local)
+                };
+                if oid == *arr_oid {
+                    out.push_str("[]");
+                }
+                return Some(out);
+            }
+        }
+        None
     }
 
     pub(in crate::sql) fn obj_description(
@@ -600,5 +689,200 @@ impl CatalogFnSnapshot {
         &self,
     ) -> &std::sync::Arc<std::sync::Mutex<crate::budget::SessionSeqState>> {
         &self.seq_state
+    }
+}
+
+/// Strips a trailing parenthesized type modifier (e.g., `(10)` or `(10, 2)`) from built-in
+/// type names that accept typmods in PostgreSQL (`varchar`, `numeric`, `char`, `timestamp`, etc.).
+fn strip_builtin_typmod(bare_lower: &str) -> &str {
+    let Some(open) = bare_lower.find('(') else {
+        return bare_lower;
+    };
+    if !bare_lower.ends_with(')') {
+        return bare_lower;
+    }
+    let inside = bare_lower[open + 1..bare_lower.len() - 1].trim();
+    if inside.is_empty()
+        || !inside.bytes().any(|b| b.is_ascii_digit())
+        || !inside
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b',' || b.is_ascii_whitespace())
+    {
+        return bare_lower;
+    }
+    let base = bare_lower[..open].trim_end();
+    if matches!(
+        base,
+        "varchar"
+            | "character varying"
+            | "char"
+            | "character"
+            | "bpchar"
+            | "numeric"
+            | "decimal"
+            | "time"
+            | "time without time zone"
+            | "timestamp"
+            | "timestamp without time zone"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "interval"
+    ) {
+        base
+    } else {
+        bare_lower
+    }
+}
+
+/// Resolves a built-in PostgreSQL type name (including `[]`, `_`, typmods, and `pg_catalog.`
+/// qualification) to its OID when no catalog snapshot is available.
+pub(in crate::sql) fn builtin_regtype_oid(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let (base_raw, want_array) = match trimmed.strip_suffix("[]") {
+        Some(prefix) => (prefix.trim(), true),
+        None => (trimmed, false),
+    };
+    let (schema_opt, bare) = CatalogFnSnapshot::parse_pg_regname(base_raw);
+    if let Some(sch) = schema_opt
+        && !sch.eq_ignore_ascii_case("pg_catalog")
+    {
+        return None;
+    }
+    builtin_regtype_oid_parts(&bare, want_array)
+}
+
+/// Resolves a parsed built-in PostgreSQL type `(bare, want_array)` to its OID.
+fn builtin_regtype_oid_parts(bare: &str, want_array: bool) -> Option<i64> {
+    let lower_owned = bare.trim().to_ascii_lowercase();
+    let lower = strip_builtin_typmod(&lower_owned);
+    if want_array {
+        return match lower {
+            "bool" | "boolean" => Some(1000),
+            "bytea" => Some(1001),
+            "name" => Some(1003),
+            "int2" | "smallint" => Some(1005),
+            "int4" | "int" | "integer" => Some(1007),
+            "text" => Some(1009),
+            "bpchar" | "char" | "character" => Some(1014),
+            "varchar" | "character varying" => Some(1015),
+            "int8" | "bigint" => Some(1016),
+            "float4" | "real" => Some(1021),
+            "float8" | "double precision" => Some(1022),
+            "oid" => Some(1028),
+            "json" => Some(199),
+            "timestamp" | "timestamp without time zone" => Some(1115),
+            "date" => Some(1182),
+            "time" | "time without time zone" => Some(1183),
+            "timestamptz" | "timestamp with time zone" => Some(1185),
+            "interval" => Some(1187),
+            "numeric" | "decimal" => Some(1231),
+            "regclass" => Some(2210),
+            "regtype" => Some(2211),
+            "uuid" => Some(2951),
+            "jsonb" => Some(3807),
+            _ => None,
+        };
+    }
+    match lower {
+        "bool" | "boolean" => Some(16),
+        "bytea" => Some(17),
+        "name" => Some(19),
+        "int8" | "bigint" => Some(20),
+        "int2" | "smallint" => Some(21),
+        "int4" | "int" | "integer" => Some(23),
+        "text" => Some(25),
+        "oid" => Some(26),
+        "json" => Some(114),
+        "float4" | "real" => Some(700),
+        "float8" | "double precision" => Some(701),
+        "bpchar" | "char" | "character" => Some(1042),
+        "varchar" | "character varying" => Some(1043),
+        "date" => Some(1082),
+        "time" | "time without time zone" => Some(1083),
+        "timestamp" | "timestamp without time zone" => Some(1114),
+        "timestamptz" | "timestamp with time zone" => Some(1184),
+        "interval" => Some(1186),
+        "numeric" | "decimal" => Some(1700),
+        "regclass" => Some(2205),
+        "regtype" => Some(2206),
+        "uuid" => Some(2950),
+        "jsonb" => Some(3802),
+        "_json" => Some(199),
+        "_bool" => Some(1000),
+        "_bytea" => Some(1001),
+        "_name" => Some(1003),
+        "_int2" => Some(1005),
+        "_int4" => Some(1007),
+        "_text" => Some(1009),
+        "_bpchar" => Some(1014),
+        "_varchar" => Some(1015),
+        "_int8" => Some(1016),
+        "_float4" => Some(1021),
+        "_float8" => Some(1022),
+        "_oid" => Some(1028),
+        "_timestamp" => Some(1115),
+        "_date" => Some(1182),
+        "_time" => Some(1183),
+        "_timestamptz" => Some(1185),
+        "_interval" => Some(1187),
+        "_numeric" => Some(1231),
+        "_regclass" => Some(2210),
+        "_regtype" => Some(2211),
+        "_uuid" => Some(2951),
+        "_jsonb" => Some(3807),
+        _ => None,
+    }
+}
+
+/// Formats a built-in PostgreSQL type OID as its canonical `regtype` display string.
+pub(in crate::sql) fn builtin_regtype_name(oid: i64) -> Option<&'static str> {
+    match oid {
+        16 => Some("boolean"),
+        17 => Some("bytea"),
+        19 => Some("name"),
+        20 => Some("bigint"),
+        21 => Some("smallint"),
+        23 => Some("integer"),
+        25 => Some("text"),
+        26 => Some("oid"),
+        114 => Some("json"),
+        199 => Some("json[]"),
+        700 => Some("real"),
+        701 => Some("double precision"),
+        1000 => Some("boolean[]"),
+        1001 => Some("bytea[]"),
+        1003 => Some("name[]"),
+        1005 => Some("smallint[]"),
+        1007 => Some("integer[]"),
+        1009 => Some("text[]"),
+        1014 => Some("character[]"),
+        1015 => Some("character varying[]"),
+        1016 => Some("bigint[]"),
+        1021 => Some("real[]"),
+        1022 => Some("double precision[]"),
+        1028 => Some("oid[]"),
+        1042 => Some("character"),
+        1043 => Some("character varying"),
+        1082 => Some("date"),
+        1083 => Some("time without time zone"),
+        1114 => Some("timestamp without time zone"),
+        1115 => Some("timestamp without time zone[]"),
+        1182 => Some("date[]"),
+        1183 => Some("time without time zone[]"),
+        1184 => Some("timestamp with time zone"),
+        1185 => Some("timestamp with time zone[]"),
+        1186 => Some("interval"),
+        1187 => Some("interval[]"),
+        1231 => Some("numeric[]"),
+        1700 => Some("numeric"),
+        2205 => Some("regclass"),
+        2206 => Some("regtype"),
+        2210 => Some("regclass[]"),
+        2211 => Some("regtype[]"),
+        2950 => Some("uuid"),
+        2951 => Some("uuid[]"),
+        3802 => Some("jsonb"),
+        3807 => Some("jsonb[]"),
+        _ => None,
     }
 }

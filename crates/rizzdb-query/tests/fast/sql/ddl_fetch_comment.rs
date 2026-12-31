@@ -505,7 +505,7 @@ fn comment_on_all_objects_lifecycle_and_recovery() {
 
     // Dropping objects hides/cleans their comments.
     execute_sql(&engine, "DROP VIEW app.item_v").unwrap();
-    execute_sql(&engine, "DROP INDEX idx_items_qty").unwrap();
+    execute_sql(&engine, "DROP INDEX app.idx_items_qty").unwrap();
     execute_sql(&engine, "ALTER TABLE app.items DROP CONSTRAINT chk_amount").unwrap();
     execute_sql(&engine, "DROP TABLE app.items").unwrap();
     execute_sql(&engine, "DROP TYPE app.color").unwrap();
@@ -2260,4 +2260,240 @@ fn catalog_description_and_oid_funcs_input_validation() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn reflection_and_pgx_compat_fixes() {
+    let (_vfs, engine) = open_sim(1099);
+
+    // 1. default_table_access_method GUC (current_setting + pg_settings).
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT current_setting('default_table_access_method')"
+        ),
+        vec![vec![Value::text("heap")]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT setting FROM pg_settings WHERE name = 'default_table_access_method'"
+        ),
+        vec![vec![Value::text("heap")]]
+    );
+
+    // 2. Named PRIMARY KEY + COMMENT ON CONSTRAINT + PK-superset UNIQUE constraint.
+    execute_sql(
+        &engine,
+        "CREATE TABLE email_addresses (
+            id INT,
+            user_id INT,
+            CONSTRAINT email_ad_pk PRIMARY KEY (id),
+            CONSTRAINT zz_superset_uq UNIQUE (user_id, id)
+        )",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "COMMENT ON CONSTRAINT email_ad_pk ON email_addresses IS 'ea pk comment'",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT conname, obj_description(oid, 'pg_constraint')
+             FROM pg_constraint
+             WHERE contype = 'p'"
+        ),
+        vec![vec![
+            Value::text("email_ad_pk"),
+            Value::text("ea pk comment")
+        ]]
+    );
+
+    // 3. pg_get_viewdef(oid[, pretty]).
+    execute_sql(
+        &engine,
+        "CREATE VIEW active_emails AS SELECT id, user_id FROM email_addresses",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT pg_get_viewdef(oid), pg_get_viewdef(oid, true)
+             FROM pg_class
+             WHERE relname = 'active_emails'"
+        ),
+        vec![vec![
+            Value::text("SELECT id, user_id FROM \"public\".\"email_addresses\""),
+            Value::text("SELECT id, user_id FROM \"public\".\"email_addresses\""),
+        ]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT pg_get_viewdef(NULL)"),
+        vec![vec![Value::Null]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT pg_get_viewdef('active_emails'::regclass, NULL::bool),
+                    pg_get_viewdef('active_emails'::regclass, NULL::int),
+                    pg_get_viewdef('active_emails'::regclass, 40)"
+        ),
+        vec![vec![
+            Value::Null,
+            Value::Null,
+            Value::text("SELECT id, user_id FROM \"public\".\"email_addresses\""),
+        ]]
+    );
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "SELECT pg_get_viewdef('active_emails'::regclass, 'notabool')"
+        )
+        .unwrap_err()
+        .sqlstate(),
+        "42883"
+    );
+
+    // 4. Schema-scoped index names + DROP INDEX [IF EXISTS] [schema.]name & search_path isolation.
+    execute_sql(&engine, "CREATE SCHEMA s1").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE s1.email_addresses (id INT PRIMARY KEY, user_id INT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX shared_idx ON email_addresses (user_id)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE INDEX shared_idx ON s1.email_addresses (user_id)",
+    )
+    .unwrap();
+    execute_sql(&engine, "DROP INDEX s1.shared_idx").unwrap();
+    execute_sql(&engine, "DROP INDEX IF EXISTS s1.shared_idx").unwrap();
+    assert_eq!(
+        execute_sql(&engine, "DROP INDEX s1.shared_idx")
+            .unwrap_err()
+            .sqlstate(),
+        "42704"
+    );
+    // With search_path excluding public, DROP INDEX must NOT silently drop public.shared_idx.
+    use rizzdb_query::{Statement, execute_sql_with};
+    let sp_s1 = Arc::new(Statement::new().with_search_path(vec!["s1".to_owned()]));
+    let sp_empty = Arc::new(Statement::new().with_search_path(Vec::new()));
+    assert_eq!(
+        execute_sql_with(&engine, "DROP INDEX shared_idx", &sp_s1)
+            .unwrap_err()
+            .sqlstate(),
+        "42704"
+    );
+    execute_sql_with(&engine, "DROP INDEX IF EXISTS shared_idx", &sp_s1).unwrap();
+    execute_sql_with(&engine, "DROP INDEX IF EXISTS shared_idx", &sp_empty).unwrap();
+    // Public schema's shared_idx must still exist and now drop cleanly.
+    execute_sql(&engine, "DROP INDEX shared_idx").unwrap();
+
+    // 5. ::regtype and to_regtype with built-ins, quoted/uppercase pg_catalog, typmods,
+    // numeric OIDs, live ENUMs, `_`-prefixed ENUMs, and shadowed display.
+    execute_sql(&engine, "CREATE TYPE job_status AS ENUM ('queued', 'done')").unwrap();
+    let base_oid = query_rows(&engine, "SELECT 'job_status'::regtype::bigint")[0][0].clone();
+    let arr_oid = query_rows(&engine, "SELECT '_job_status'::regtype::bigint")[0][0].clone();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT oid FROM pg_type WHERE typname = 'job_status'"
+        )[0][0],
+        base_oid
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT oid FROM pg_type WHERE typname = '_job_status'"
+        )[0][0],
+        arr_oid
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT to_regtype('job_status')")[0][0],
+        base_oid
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT 'job_status[]'::regtype::bigint")[0][0],
+        arr_oid
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT '\"pg_catalog\".\"int4\"'::regtype::bigint,
+                    'PG_CATALOG.int4'::regtype::bigint,
+                    to_regtype('23'),
+                    'varchar(10)'::regtype::bigint,
+                    'numeric(10, 2)[]'::regtype::bigint,
+                    to_regtype('varchar(10)')"
+        ),
+        vec![vec![
+            Value::Int64(23),
+            Value::Int64(23),
+            Value::Int64(23),
+            Value::Int64(1043),
+            Value::Int64(1231),
+            Value::Int64(1043),
+        ]]
+    );
+    // Exact `_`-prefixed enum name takes precedence over array-name `_` prefix lookup.
+    execute_sql(&engine, "CREATE TYPE _job_status AS ENUM ('raw')").unwrap();
+    let raw_enum_oid = query_rows(
+        &engine,
+        "SELECT oid FROM pg_type WHERE typname = '_job_status' AND typtype = 'e'",
+    )[0][0]
+        .clone();
+    assert_eq!(
+        query_rows(&engine, "SELECT '_job_status'::regtype::bigint")[0][0],
+        raw_enum_oid
+    );
+    // Shadowed enum display: later search_path schema must be schema-qualified.
+    execute_sql(
+        &engine,
+        "CREATE TYPE s1.job_status AS ENUM ('s1_a', 's1_b')",
+    )
+    .unwrap();
+    let sp_s1_pub =
+        Arc::new(Statement::new().with_search_path(vec!["s1".to_owned(), "public".to_owned()]));
+    let shadowed_rows = match execute_sql_with(
+        &engine,
+        "SELECT n.nspname, t.oid::regtype::text, t.typarray::regtype::text
+         FROM pg_type t
+         JOIN pg_namespace n ON n.oid = t.typnamespace
+         WHERE t.typname = 'job_status'
+         ORDER BY n.nspname",
+        &sp_s1_pub,
+    )
+    .unwrap()
+    {
+        SqlResult::Query(rs) => rs.rows().map(|r| r.to_vec()).collect::<Vec<_>>(),
+        other => panic!("expected query rows, got {other:?}"),
+    };
+    assert_eq!(
+        shadowed_rows,
+        vec![
+            vec![
+                Value::text("public"),
+                Value::text("public.job_status"),
+                Value::text("public.job_status[]"),
+            ],
+            vec![
+                Value::text("s1"),
+                Value::text("job_status"),
+                Value::text("job_status[]"),
+            ],
+        ]
+    );
+    assert_eq!(
+        execute_sql(&engine, "SELECT 'no_such_type'::regtype")
+            .unwrap_err()
+            .sqlstate(),
+        "42704"
+    );
 }

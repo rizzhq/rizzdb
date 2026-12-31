@@ -1146,6 +1146,15 @@ impl<'a> Parser<'a> {
                             Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGCLASS")
                         )
                         && self.tokens.get(self.pos + 3) != Some(&Token::LBracket));
+                let is_regtype = (self.is_kw("REGTYPE")
+                    && self.peek_next() != Some(&Token::LBracket))
+                    || (self.is_kw("PG_CATALOG")
+                        && self.tokens.get(self.pos + 1) == Some(&Token::Dot)
+                        && matches!(
+                            self.tokens.get(self.pos + 2),
+                            Some(Token::Ident(s)) if s.eq_ignore_ascii_case("REGTYPE")
+                        )
+                        && self.tokens.get(self.pos + 3) != Some(&Token::LBracket));
                 let is_bare_numeric = ((self.is_kw("NUMERIC") || self.is_kw("DECIMAL"))
                     && self.peek_next() != Some(&Token::LParen))
                     || (self.is_kw("PG_CATALOG")
@@ -1157,10 +1166,14 @@ impl<'a> Parser<'a> {
                                     || s.eq_ignore_ascii_case("DECIMAL")
                         )
                         && self.tokens.get(self.pos + 3) != Some(&Token::LParen));
-                if is_regclass {
+                if is_regclass || is_regtype {
                     let _ = self.parse_data_type()?;
                     lhs = SqlExpr::Func {
-                        name: "PG_REGCLASS".to_owned(),
+                        name: if is_regclass {
+                            "PG_REGCLASS".to_owned()
+                        } else {
+                            "PG_REGTYPE".to_owned()
+                        },
                         args: vec![lhs],
                         arg0_str_span: None,
                     };

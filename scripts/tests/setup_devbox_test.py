@@ -37,6 +37,7 @@ class SetupDevboxTests(unittest.TestCase):
             self.assertTrue(any("psql" in m for m in missing))
             self.assertTrue(any("psycopg" in m for m in missing))
             self.assertTrue(any("sqlalchemy" in m for m in missing))
+            self.assertTrue(any("alembic" in m for m in missing))
             self.assertTrue(any("pytest" in m for m in missing))
 
             plan = mod.build_install_plan(
@@ -61,6 +62,7 @@ class SetupDevboxTests(unittest.TestCase):
             pip_cmd = plan[-1][1]
             self.assertIn("psycopg[binary]>=3.2", pip_cmd)
             self.assertIn("sqlalchemy>=2.0", pip_cmd)
+            self.assertIn("alembic>=1.14", pip_cmd)
             self.assertIn("pytest>=8.0", pip_cmd)
             self.assertIn("ruff==0.16.9", pip_cmd)
 

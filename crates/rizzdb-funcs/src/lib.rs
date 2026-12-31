@@ -53,7 +53,7 @@ pub(crate) fn safe_sql_cmp(a: &Value, b: &Value, tz: &TimeZone) -> Result<Option
 
 /// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
 /// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 175] = [
+pub const SCALAR_FUNCTIONS: [&str; 174] = [
     "ABS",
     "ARRAY_APPEND",
     "ARRAY_CAT",
@@ -223,7 +223,6 @@ pub const SCALAR_FUNCTIONS: [&str; 175] = [
     "TO_DATE",
     "TO_JSON",
     "TO_JSONB",
-    "TO_REGTYPE",
     "TO_TIMESTAMP",
     "TRANSLATE",
     "TRIM",
@@ -292,12 +291,15 @@ pub fn is_pure_infallible_call(name: &str, arg_types: &[Option<DataType>]) -> bo
 /// The functions that read the system catalog: the old engine evaluates them itself, and the
 /// new engine leaves a statement calling one uncovered until system tables are its scan
 /// sources.
-pub const CATALOG_FUNCTIONS: [&str; 16] = [
+pub const CATALOG_FUNCTIONS: [&str; 19] = [
     "PG_GET_CONSTRAINTDEF",
     "PG_GET_INDEXDEF",
+    "PG_GET_VIEWDEF",
     "PG_REGCLASS",
+    "PG_REGTYPE",
     "TO_REGCLASS",
     "TO_REGNAMESPACE",
+    "TO_REGTYPE",
     "PG_PARTITION_ANCESTORS",
     "CURRENT_SCHEMA",
     "CURRENT_SCHEMAS",

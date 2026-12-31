@@ -64,6 +64,9 @@ oracles alongside ordinary unit tests.
   `RIZZDB_LSM_TINY=1` forces tiny runs so flush/compaction bugs trigger on small inputs.
 - **`SLT` (`rizzdb-query/tests/slt/`) & `pg_regress` (`verify-pg-compat.py`):** Curated SQL and
   PostgreSQL 19 conformance suites (types, casts, NULL/3VL, joins, aggregates, windows, CTEs, DDL).
+  Intentional wire/cell diffs are catalogued in `tests/pg_regress/rulings.toml` (machine-audited for
+  zero stale rules and refusing to mask `XX*` internal errors), and `-- @tie-keys` normalizes
+  tie-group ordering for `DISTINCT ON`, `ORDER BY ... LIMIT`, and `FETCH FIRST ... WITH TIES`.
 - **`sql_oracle_harness` (`tests/diff/sql_oracle.rs`):** Seed-driven differential sweeps across
   storage layouts, checkpoints, `ALTER TABLE`, indexes, compaction, and adversarial SQL.
 - **SQLancer & 4-way SQLsmith (`scripts/sqlancer_oracles.py`):** Generative oracles against live PG 19 —
@@ -75,7 +78,9 @@ oracles alongside ordinary unit tests.
   DDL/DML schedules against PostgreSQL semantics.
 - **Drivers & ORMs (`test-pg-drivers.py`, `verify-orm-compat.py`, `verify-blackbox.py`):** End-to-end
   `pgwire`, SCRAM-SHA-256, TLS, `COPY`, and real clients (`psql`, `psycopg`, `sqlx`, SQLAlchemy,
-  Drizzle) plus black-box fault handling.
+  Alembic, Go `pgx/v5`, Drizzle), including the frozen held-out compatibility corpus
+  (`tests/held_out/{alembic,pgx}` and `tests/pg_regress/held_out_saas_analytics.sql`) and black-box
+  fault handling.
 
 ### Memory, Spill, Failpoints & Resource Bounds
 - **`CountingAlloc`, `MemoryDriftTracker` & `QueryAllocScope` (`rizzdb-core`):** Exact live/peak

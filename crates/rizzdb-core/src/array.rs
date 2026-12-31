@@ -550,9 +550,14 @@ pub fn decode_pg_binary_array_val_with_enums(
         });
     }
     let ndim = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let _flags = i32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let flags = i32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let wire_elem_oid = i32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
 
+    if flags != 0 && flags != 1 {
+        return Err(Error::InvalidValue {
+            message: format!("invalid binary array flags {flags}"),
+        });
+    }
     if ndim < 0 || (ndim as usize) > MAX_ARRAY_DIMS {
         return Err(Error::InvalidValue {
             message: format!("invalid binary array ndim {ndim}"),
@@ -573,7 +578,32 @@ pub fn decode_pg_binary_array_val_with_enums(
         }
     })?;
     if ndim_usize == 0 {
+        if bytes.len() != 12 {
+            return Err(Error::InvalidValue {
+                message: format!(
+                    "trailing bytes after empty binary array ({} bytes, expected 12)",
+                    bytes.len()
+                ),
+            });
+        }
         return Ok(crate::array_val::ArrayVal::empty(elem_type));
+    }
+
+    // 1D zero-length array (`ndim=1, dim=0`, as emitted by Go `pgx/v5` for empty slices)
+    // decodes to empty without allocating `dims`, `lower_bounds`, or `elems`.
+    if ndim_usize == 1 {
+        let d0 = i32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if d0 == 0 {
+            if bytes.len() != 20 {
+                return Err(Error::InvalidValue {
+                    message: format!(
+                        "trailing bytes after empty 1D binary array ({} bytes, expected 20)",
+                        bytes.len()
+                    ),
+                });
+            }
+            return Ok(crate::array_val::ArrayVal::empty(elem_type));
+        }
     }
 
     let mut dims = Vec::with_capacity(ndim_usize);
@@ -592,6 +622,11 @@ pub fn decode_pg_binary_array_val_with_enums(
         if d <= 0 {
             return Err(Error::InvalidValue {
                 message: format!("invalid binary array dimension {d}"),
+            });
+        }
+        if lb.checked_add(d - 1).is_none() {
+            return Err(Error::InvalidValue {
+                message: format!("binary array lower bound {lb} overflows with dimension {d}"),
             });
         }
         let du = d as usize;
@@ -648,6 +683,15 @@ pub fn decode_pg_binary_array_val_with_enums(
             };
             elems.push(val);
         }
+    }
+
+    if pos != bytes.len() {
+        return Err(Error::InvalidValue {
+            message: format!(
+                "trailing bytes after binary array payload ({} unread bytes)",
+                bytes.len() - pos
+            ),
+        });
     }
 
     crate::array_val::ArrayVal::from_values(elem_type, &dims, &lower_bounds, &elems)
@@ -738,17 +782,25 @@ mod tests {
         let err = decode_pg_binary_array(&spin, Some(DataType::Int32)).unwrap_err();
         assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
 
-        // 20-byte single zero-length dimension: ndim=1, dim=0.
-        let mut zero_dim = Vec::new();
-        zero_dim.extend_from_slice(&1_i32.to_be_bytes());
-        zero_dim.extend_from_slice(&0_i32.to_be_bytes());
-        zero_dim.extend_from_slice(&23_i32.to_be_bytes());
-        zero_dim.extend_from_slice(&0_i32.to_be_bytes());
-        zero_dim.extend_from_slice(&1_i32.to_be_bytes());
-        let err = decode_pg_binary_array(&zero_dim, Some(DataType::Int32)).unwrap_err();
-        assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+        // 20-byte 1D empty array (ndim=1, dim=0, lb=1, as emitted by pgx/v5 for empty Go slices)
+        // decodes to empty without allocating; trailing payload bytes are still rejected.
+        for flag in [0_i32, 1_i32] {
+            let mut zero_dim = Vec::new();
+            zero_dim.extend_from_slice(&1_i32.to_be_bytes());
+            zero_dim.extend_from_slice(&flag.to_be_bytes());
+            zero_dim.extend_from_slice(&23_i32.to_be_bytes());
+            zero_dim.extend_from_slice(&0_i32.to_be_bytes());
+            zero_dim.extend_from_slice(&1_i32.to_be_bytes());
+            assert_eq!(
+                decode_pg_binary_array(&zero_dim, Some(DataType::Int32)).unwrap(),
+                "{}"
+            );
+            zero_dim.extend_from_slice(&0_i32.to_be_bytes());
+            let err = decode_pg_binary_array(&zero_dim, Some(DataType::Int32)).unwrap_err();
+            assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+        }
 
-        // Empty array (ndim=0) remains valid.
+        // Empty array (ndim=0) remains valid only at exact 12-byte length; trailing bytes fail.
         let mut empty = Vec::new();
         empty.extend_from_slice(&0_i32.to_be_bytes());
         empty.extend_from_slice(&0_i32.to_be_bytes());
@@ -757,6 +809,78 @@ mod tests {
             decode_pg_binary_array(&empty, Some(DataType::Int32)).unwrap(),
             "{}"
         );
+        empty.extend_from_slice(&0xdead_beef_u32.to_be_bytes());
+        let err = decode_pg_binary_array(&empty, Some(DataType::Int32)).unwrap_err();
+        assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+
+        // Non-empty 1D array with trailing garbage bytes must fail.
+        let mut trailing_nonempty = Vec::new();
+        trailing_nonempty.extend_from_slice(&1_i32.to_be_bytes());
+        trailing_nonempty.extend_from_slice(&0_i32.to_be_bytes());
+        trailing_nonempty.extend_from_slice(&23_i32.to_be_bytes());
+        trailing_nonempty.extend_from_slice(&1_i32.to_be_bytes());
+        trailing_nonempty.extend_from_slice(&1_i32.to_be_bytes());
+        trailing_nonempty.extend_from_slice(&4_i32.to_be_bytes());
+        trailing_nonempty.extend_from_slice(&42_i32.to_be_bytes());
+        assert_eq!(
+            decode_pg_binary_array(&trailing_nonempty, Some(DataType::Int32)).unwrap(),
+            "{42}"
+        );
+        trailing_nonempty.extend_from_slice(&0xdead_beef_u32.to_be_bytes());
+        let err = decode_pg_binary_array(&trailing_nonempty, Some(DataType::Int32)).unwrap_err();
+        assert!(matches!(err, Error::InvalidValue { .. }), "got {err:?}");
+
+        // Invalid flags (anything other than 0 or 1) must fail for ndim=0, 1D empty, and 1D non-empty.
+        for bad_flag in [2_i32, -1_i32] {
+            let mut f0 = Vec::new();
+            f0.extend_from_slice(&0_i32.to_be_bytes());
+            f0.extend_from_slice(&bad_flag.to_be_bytes());
+            f0.extend_from_slice(&23_i32.to_be_bytes());
+            assert!(matches!(
+                decode_pg_binary_array(&f0, Some(DataType::Int32)),
+                Err(Error::InvalidValue { .. })
+            ));
+
+            let mut f1_empty = Vec::new();
+            f1_empty.extend_from_slice(&1_i32.to_be_bytes());
+            f1_empty.extend_from_slice(&bad_flag.to_be_bytes());
+            f1_empty.extend_from_slice(&23_i32.to_be_bytes());
+            f1_empty.extend_from_slice(&0_i32.to_be_bytes());
+            f1_empty.extend_from_slice(&1_i32.to_be_bytes());
+            assert!(matches!(
+                decode_pg_binary_array(&f1_empty, Some(DataType::Int32)),
+                Err(Error::InvalidValue { .. })
+            ));
+
+            let mut f1_val = Vec::new();
+            f1_val.extend_from_slice(&1_i32.to_be_bytes());
+            f1_val.extend_from_slice(&bad_flag.to_be_bytes());
+            f1_val.extend_from_slice(&23_i32.to_be_bytes());
+            f1_val.extend_from_slice(&1_i32.to_be_bytes());
+            f1_val.extend_from_slice(&1_i32.to_be_bytes());
+            f1_val.extend_from_slice(&4_i32.to_be_bytes());
+            f1_val.extend_from_slice(&99_i32.to_be_bytes());
+            assert!(matches!(
+                decode_pg_binary_array(&f1_val, Some(DataType::Int32)),
+                Err(Error::InvalidValue { .. })
+            ));
+        }
+
+        // Lower-bound + (dim - 1) i32 overflow (lb=i32::MAX, dim=2) must fail.
+        let mut lb_overflow = Vec::new();
+        lb_overflow.extend_from_slice(&1_i32.to_be_bytes());
+        lb_overflow.extend_from_slice(&0_i32.to_be_bytes());
+        lb_overflow.extend_from_slice(&23_i32.to_be_bytes());
+        lb_overflow.extend_from_slice(&2_i32.to_be_bytes());
+        lb_overflow.extend_from_slice(&i32::MAX.to_be_bytes());
+        lb_overflow.extend_from_slice(&4_i32.to_be_bytes());
+        lb_overflow.extend_from_slice(&1_i32.to_be_bytes());
+        lb_overflow.extend_from_slice(&4_i32.to_be_bytes());
+        lb_overflow.extend_from_slice(&2_i32.to_be_bytes());
+        assert!(matches!(
+            decode_pg_binary_array(&lb_overflow, Some(DataType::Int32)),
+            Err(Error::InvalidValue { .. })
+        ));
     }
 
     #[test]

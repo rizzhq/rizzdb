@@ -1051,7 +1051,8 @@ fn exec_add_unique(
         col_names.push(def.columns[cid.index()].name.as_str());
     }
     let idx_name = if let Some(name) = explicit_name {
-        if constraint_name_exists(txn, def, name) || txn.index(name).is_some() {
+        let scoped = super::index_ddl::schema_index_name(&def.name, name);
+        if constraint_name_exists(txn, def, name) || txn.index(&scoped).is_some() {
             return Err(Error::InvalidSchema {
                 kind: SchemaErrorKind::DuplicateObject,
                 message: format!(
@@ -1060,17 +1061,21 @@ fn exec_add_unique(
                 ),
             });
         }
-        name.to_owned()
+        scoped
     } else {
         let (_, bare) = rizzdb_core::split_schema_name(&def.name);
         let base = format!("{bare}_{}_key", col_names.join("_"));
         let mut cand = base.clone();
         let mut suffix = 1usize;
-        while constraint_name_exists(txn, def, &cand) || txn.index(&cand).is_some() {
+        while constraint_name_exists(txn, def, &cand)
+            || txn
+                .index(&super::index_ddl::schema_index_name(&def.name, &cand))
+                .is_some()
+        {
             cand = format!("{base}_{suffix}");
             suffix += 1;
         }
-        cand
+        super::index_ddl::schema_index_name(&def.name, &cand)
     };
     let kind = IndexKind::ordered_plain(col_ids, vec![false; col_names.len()], true);
     let _ = txn.create_index_def(&idx_name, table_id, kind, false)?;
@@ -1099,8 +1104,9 @@ fn exec_add_primary_key(
             "PRIMARY KEY must specify at least one column",
         ));
     }
-    if let Some(name) = explicit_name
-        && (constraint_name_exists(txn, def, name) || txn.index(name).is_some())
+    let scoped_pk_name = explicit_name.map(|n| super::index_ddl::schema_index_name(&def.name, n));
+    if let (Some(name), Some(scoped)) = (explicit_name, scoped_pk_name.as_deref())
+        && (constraint_name_exists(txn, def, name) || txn.index(scoped).is_some())
     {
         return Err(Error::InvalidSchema {
             kind: SchemaErrorKind::DuplicateObject,
@@ -1152,7 +1158,7 @@ fn exec_add_primary_key(
         new_constraints,
         new_rows,
         &slot_map,
-        explicit_name.map(str::to_owned),
+        scoped_pk_name,
     )
 }
 
@@ -1541,8 +1547,9 @@ fn exec_rename_constraint(
     old_name: &str,
     new_name: &str,
 ) -> Result<()> {
+    let scoped_new = super::index_ddl::schema_index_name(&def.name, new_name);
     if old_name != new_name
-        && (constraint_name_exists(txn, def, new_name) || txn.index(new_name).is_some())
+        && (constraint_name_exists(txn, def, new_name) || txn.index(&scoped_new).is_some())
     {
         return Err(Error::InvalidSchema {
             kind: SchemaErrorKind::DuplicateObject,
@@ -1564,7 +1571,7 @@ fn exec_rename_constraint(
     }
     let indexes = txn.indexes_of(table_id);
     if let Some(ix) = find_unique_constraint_index(def, &indexes, old_name, true) {
-        return txn.rename_index(ix.id, new_name);
+        return txn.rename_index(ix.id, &scoped_new);
     }
     Err(Error::query_error(
         QueryErrorKind::UndefinedObject,

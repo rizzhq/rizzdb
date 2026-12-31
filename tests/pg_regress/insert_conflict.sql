@@ -3,7 +3,6 @@
 -- secondary UNIQUE targets, RETURNING, and SQLSTATE 21000 duplicate-row-in-same-command errors.
 
 -- @skip[non-goal:exclude-constraint]: ON CONFLICT ON CONSTRAINT exclusion_constraint
--- @skip[non-goal:partial-unique-index]: partial unique index inference predicates
 -- @skip[planned:IS-0020]: partitioned table ON CONFLICT routing
 -- @skip[non-goal:trigger]: BEFORE/AFTER triggers firing on upsert
 
@@ -71,5 +70,23 @@ INSERT INTO pg_ic_tbl VALUES (6, 'f', 60, 'first'), (6, 'f', 61, 'second')
   ON CONFLICT (id) DO NOTHING;
 
 SELECT id, code, val, note FROM pg_ic_tbl ORDER BY id;
+
+-- Partial unique index inference predicate
+DROP TABLE IF EXISTS pg_ic_partial;
+CREATE TABLE pg_ic_partial (
+    id BIGINT PRIMARY KEY,
+    tag TEXT NOT NULL,
+    active BOOLEAN NOT NULL,
+    hits BIGINT NOT NULL
+);
+CREATE UNIQUE INDEX pg_ic_partial_active_idx ON pg_ic_partial (tag) WHERE active;
+INSERT INTO pg_ic_partial VALUES (1, 'alpha', true, 1), (2, 'alpha', false, 1);
+INSERT INTO pg_ic_partial VALUES (3, 'alpha', true, 5)
+  ON CONFLICT (tag) WHERE active DO UPDATE
+  SET hits = pg_ic_partial.hits + EXCLUDED.hits;
+INSERT INTO pg_ic_partial VALUES (4, 'alpha', false, 9)
+  ON CONFLICT (tag) WHERE active DO NOTHING;
+SELECT id, tag, active, hits FROM pg_ic_partial ORDER BY id;
+DROP TABLE pg_ic_partial;
 
 DROP TABLE pg_ic_tbl;

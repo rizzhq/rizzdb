@@ -2,7 +2,7 @@
 -- Covers native 32-bit integer (INT / INTEGER / INT4) storage, width-preserving arithmetic,
 -- overflow checks, literal typing, pg_typeof, ordered indexes, and aggregates.
 
--- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info, bit/bitwise operators
+-- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info
 
 DROP TABLE IF EXISTS pg_int4_tbl;
 CREATE TABLE pg_int4_tbl (id INT PRIMARY KEY, f1 INTEGER);

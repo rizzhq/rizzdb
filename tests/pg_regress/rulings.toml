@@ -1,0 +1,147 @@
+# Machine-audited PostgreSQL 19 differential conformance rulings.
+#
+# Every entry documents an intentional, user-documented PostgreSQL behavioral or
+# wire-OID difference (see `docs/user/reference/postgresql-compatibility.md`).
+#
+# Audit invariants enforced by `scripts/pg_rulings.py` & `scripts/verify-pg-compat.py`:
+#   1. Zero-hit stale rulings fail CI on full `pg-regress` runs.
+#   2. Error / SQLSTATE planes and `XX*` internal error masks are strictly forbidden.
+
+version = 1
+
+[[ruling]]
+id = "wire-oid-int-width"
+plane = "wire:oid"
+kind = "oid-map"
+pg_oids = [21, 23]
+rizz_oids = [20]
+ref = "docs/user/reference/postgresql-compatibility.md#system-tables--introspection"
+owner = "query"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "Catalog views and scalar integer lengths emit int8 (20) where PostgreSQL emits int2 (21) or int4 (23)."
+
+[[ruling]]
+id = "wire-oid-float-width"
+plane = "wire:oid"
+kind = "oid-map"
+pg_oids = [700]
+rizz_oids = [701]
+ref = "docs/user/reference/postgresql-compatibility.md#system-tables--introspection"
+owner = "query"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "Catalog views such as pg_enum.enumsortorder emit float8 (701) where PostgreSQL emits float4 (700)."
+
+[[ruling]]
+id = "wire-oid-text-family"
+plane = "wire:oid"
+kind = "oid-map"
+pg_oids = [18, 19, 1042, 1043, 2206]
+rizz_oids = [25]
+ref = "docs/user/reference/postgresql-compatibility.md#strings-collation--json"
+owner = "query"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "CHAR(n), VARCHAR(n), catalog name/\"char\", and regtype display values emit text wire OID (25)."
+
+[[ruling]]
+id = "wire-oid-text-array-family"
+plane = "wire:oid"
+kind = "oid-map"
+pg_oids = [1003]
+rizz_oids = [1009]
+ref = "docs/user/reference/postgresql-compatibility.md#system-tables--introspection"
+owner = "query"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "Catalog functions such as current_schemas() emit text[] (1009) where PostgreSQL emits name[] (1003)."
+
+[[ruling]]
+id = "wire-oid-json-jsonb"
+plane = "wire:oid"
+kind = "oid-map"
+pg_oids = [3802]
+rizz_oids = [114]
+ref = "docs/user/reference/postgresql-compatibility.md#strings-collation--json"
+owner = "query"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "JSON and JSONB share a canonical representation and emit json wire OID (114)."
+
+[[ruling]]
+id = "wire-oid-dynamic-udt"
+plane = "wire:oid"
+kind = "oid-min"
+min_oid = 16384
+ref = "docs/user/reference/postgresql-compatibility.md#system-tables--introspection"
+owner = "query"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "User-defined ENUM and ENUM[] types allocate instance-local dynamic OIDs >= 16384."
+
+[[ruling]]
+id = "wire-oid-agg-sum-int8"
+plane = "wire:oid"
+kind = "oid-map"
+stmt = '\bSUM\s*\('
+pg_oids = [1700]
+rizz_oids = [20]
+ref = "docs/user/reference/postgresql-compatibility.md#types-casts--numeric-semantics"
+owner = "exec"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "SUM(bigint) returns int8 (20) with overflow check rather than promoting to numeric (1700)."
+
+[[ruling]]
+id = "wire-oid-agg-avg-extract-float8"
+plane = "wire:oid"
+kind = "oid-map"
+stmt = '\b(AVG|EXTRACT)\s*\('
+pg_oids = [1700]
+rizz_oids = [701]
+ref = "docs/user/reference/postgresql-compatibility.md#types-casts--numeric-semantics"
+owner = "exec"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "AVG(int) and EXTRACT() return double precision (701) rather than PostgreSQL 14+ numeric (1700)."
+
+[[ruling]]
+id = "rows-agg-sum-bigint-int8"
+plane = "rows:cell"
+kind = "dec-int-exact"
+stmt = '\bSUM\s*\('
+pg_tag = "DEC"
+rizz_tag = "INT"
+ref = "docs/user/reference/postgresql-compatibility.md#types-casts--numeric-semantics"
+owner = "exec"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "SUM(bigint) returns an exact int8 value matching PostgreSQL's Decimal result."
+
+[[ruling]]
+id = "rows-agg-avg-extract-float8"
+plane = "rows:cell"
+kind = "dec-flt-approx"
+stmt = '\b(AVG|EXTRACT)\s*\('
+pg_tag = "DEC"
+rizz_tag = "FLT"
+ref = "docs/user/reference/postgresql-compatibility.md#types-casts--numeric-semantics"
+owner = "exec"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "AVG(int) and EXTRACT() return double precision agreeing with PostgreSQL numeric to 9 decimal places."
+
+[[ruling]]
+id = "rows-agg-avg-decimal-scale"
+plane = "rows:cell"
+kind = "dec-scale-round"
+stmt = '\bAVG\s*\('
+pg_tag = "DEC"
+rizz_tag = "DEC"
+min_scale = 16
+ref = "docs/user/reference/postgresql-compatibility.md#types-casts--numeric-semantics"
+owner = "exec"
+created = "2026-12-31"
+suites = ["pg-regress"]
+rationale = "AVG(numeric) uses static 16-digit fractional scale whereas PostgreSQL select_div_scale() extends fractional digits for |x| < 1."

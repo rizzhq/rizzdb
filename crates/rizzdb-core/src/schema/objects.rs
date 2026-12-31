@@ -737,7 +737,7 @@ impl IndexDef {
     /// or of a bandable type with bands it admits when banded. An ordered index needs 1 to 16
     /// keys of an ordered-index type (plain columns must not repeat; expressions and predicates
     /// must reference live columns). Full-table plain-column indexes may not duplicate the primary
-    /// key or cover every primary-key column when unique.
+    /// key.
     pub fn validate(&self, table: &TableDef) -> Result<()> {
         let invalid = |message: &str| {
             Err(Error::InvalidSchema {
@@ -848,21 +848,12 @@ impl IndexDef {
                             return invalid("primary key index columns must be NOT NULL key types");
                         }
                     }
-                } else if let Some(plain_cols) = plain_full {
-                    if table.has_primary_key()
-                        && plain_cols == table.primary_key
-                        && desc.iter().all(|&d| !d)
-                    {
-                        return invalid("an ordered index on exactly the primary key");
-                    }
-                    if table.has_primary_key()
-                        && *unique
-                        && table.primary_key.iter().all(|k| plain_cols.contains(k))
-                    {
-                        return invalid(
-                            "a unique index including every primary-key column is unique by construction",
-                        );
-                    }
+                } else if let Some(plain_cols) = plain_full
+                    && table.has_primary_key()
+                    && plain_cols == table.primary_key
+                    && desc.iter().all(|&d| !d)
+                {
+                    return invalid("an ordered index on exactly the primary key");
                 }
             }
             IndexKind::Fulltext { columns } => {

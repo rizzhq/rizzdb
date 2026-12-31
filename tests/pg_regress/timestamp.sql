@@ -1,7 +1,7 @@
 -- Adapted from PostgreSQL pg_regress: refs/postgres/src/test/regress/sql/timestamp.sql
 -- Covers TIMESTAMP literals, microseconds, comparisons, EXTRACT, DATE_TRUNC, casts, and aggregates.
 
--- @skip[non-goal:pg-special-datetime]: PG special timestamps (infinity, -infinity, epoch, now(), BC dates, timezone/AT TIME ZONE)
+-- @skip[non-goal:pg-special-datetime]: PG special timestamp literals (infinity, -infinity, epoch, 'now', BC dates)
 
 DROP TABLE IF EXISTS pg_timestamp_tbl;
 CREATE TABLE pg_timestamp_tbl (id BIGINT PRIMARY KEY, d1 TIMESTAMP);

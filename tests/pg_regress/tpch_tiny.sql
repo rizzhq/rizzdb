@@ -2,8 +2,6 @@
 -- Verifies multi-way joins, correlated subqueries, GROUP BY, HAVING, ORDER BY, CASE, and
 -- DECIMAL(12,2) precision across both row and column storage against live PostgreSQL.
 
--- @skip[planned:IS-0023]: TPC-H date INTERVAL arithmetic (DATE '1998-12-01' - INTERVAL '90' DAY rewritten to exact literal date bounds)
-
 DROP TABLE IF EXISTS tpch_lineitem;
 DROP TABLE IF EXISTS tpch_orders;
 DROP TABLE IF EXISTS tpch_partsupp;
@@ -132,7 +130,7 @@ SELECT
     AVG(l_discount) AS avg_disc,
     COUNT(*) AS count_order
 FROM tpch_lineitem
-WHERE l_shipdate <= DATE '1998-09-02'
+WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY
 GROUP BY l_returnflag, l_linestatus
 ORDER BY l_returnflag, l_linestatus;
 

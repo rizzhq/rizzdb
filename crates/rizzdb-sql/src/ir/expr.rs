@@ -742,7 +742,7 @@ impl TypedExpr {
             | "ROW_TO_JSON"
             | "JSONB_ARRAY_ELEMENTS"
             | "JSON_ARRAY_ELEMENTS" => ExprType::Known(DataType::Json),
-            "PG_REGCLASS" => {
+            "PG_REGCLASS" | "PG_REGTYPE" => {
                 if args.first().and_then(Self::data_type) == Some(DataType::Text) {
                     ExprType::Known(DataType::Int64)
                 } else {
@@ -821,6 +821,7 @@ impl TypedExpr {
             | "PG_GET_EXPR"
             | "PG_GET_CONSTRAINTDEF"
             | "PG_GET_INDEXDEF"
+            | "PG_GET_VIEWDEF"
             | "PG_GET_TRIGGERDEF"
             | "OBJ_DESCRIPTION"
             | "COL_DESCRIPTION"

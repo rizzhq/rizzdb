@@ -691,6 +691,13 @@ impl<R: Reader> CatalogReader<'_, R> {
                         "Sets the schema search order for names that are not schema-qualified.",
                     ),
                 ],
+                vec![
+                    Value::text("default_table_access_method"),
+                    Value::text("heap"),
+                    Value::Null,
+                    Value::text("Client Connection Defaults / Statement Behavior"),
+                    Value::text("Sets the default table access method for new tables."),
+                ],
             ],
             CatalogView::InfoSchemata => {
                 let mut rows = vec![

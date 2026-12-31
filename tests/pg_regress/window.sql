@@ -258,6 +258,16 @@ FROM pg_win_lazy
 ORDER BY id;
 SELECT nextval('pg_win_seq');
 
+-- Tied RANK() output ordered only by rank (within-rank row order normalized via @tie-keys)
+-- @tie-keys=1
+SELECT
+    RANK() OVER (ORDER BY salary DESC NULLS LAST) AS sal_rank,
+    id,
+    dept,
+    salary
+FROM pg_win_emp
+ORDER BY sal_rank ASC;
+
 DROP SEQUENCE pg_win_seq;
 DROP TABLE pg_win_lazy;
 DROP TABLE pg_win_emp;

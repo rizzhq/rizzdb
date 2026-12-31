@@ -516,8 +516,8 @@ fn ordered_index_rules() {
         })
         .contains("desc length")
     );
-    // A unique list that includes every key column, in any order or position.
-    assert!(message(ordered(&[3, 1, 0], true)).contains("by construction"));
+    // A unique list that includes every key column in a different order/superset is allowed.
+    assert!(ordered(&[3, 1, 0], true).validate(&table).is_ok());
     assert!(ordered(&[3, 1, 0], false).validate(&table).is_ok());
     assert!(ordered(&[3, 1], true).validate(&table).is_ok());
     assert!(message(ordered(&[1; 17], false)).contains("1 to 16"));

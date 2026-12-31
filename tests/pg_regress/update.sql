@@ -3,11 +3,11 @@
 -- UNIQUE/CHECK enforcement on UPDATE, and statement-level atomicity.
 
 -- @skip[planned:IS-0020]: partitioned table row movement on UPDATE
--- @skip[non-goal:update-from]: UPDATE ... FROM join clause and multi-column SET (a, b) = (...)
 -- @skip[non-goal:trigger]: BEFORE/AFTER UPDATE triggers
 -- @skip[non-goal:immutable-primary-key]: UPDATE mutating PRIMARY KEY column (ADR-0005)
 
 DROP TABLE IF EXISTS pg_update_tbl;
+DROP TABLE IF EXISTS pg_update_src;
 CREATE TABLE pg_update_tbl (
     id BIGINT PRIMARY KEY,
     code TEXT UNIQUE,
@@ -15,11 +15,17 @@ CREATE TABLE pg_update_tbl (
     b BIGINT,
     c TEXT
 );
+CREATE TABLE pg_update_src (
+    id BIGINT PRIMARY KEY,
+    delta BIGINT,
+    label TEXT
+);
 
 INSERT INTO pg_update_tbl VALUES (1, 'k1', 5, 10, 'one');
 INSERT INTO pg_update_tbl VALUES (2, 'k2', 10, 15, 'two');
 INSERT INTO pg_update_tbl VALUES (3, 'k3', 15, 20, 'three');
 INSERT INTO pg_update_tbl VALUES (4, 'k4', NULL, 25, NULL);
+INSERT INTO pg_update_src VALUES (2, 7, 'from_two'), (4, 3, 'from_four');
 
 SELECT id, code, a, b, c FROM pg_update_tbl ORDER BY id;
 
@@ -61,4 +67,12 @@ SELECT id, code, a, b, c FROM pg_update_tbl ORDER BY id;
 UPDATE pg_update_tbl SET b = (SELECT b FROM pg_update_tbl) WHERE id = 1;
 SELECT id, code, a, b, c FROM pg_update_tbl ORDER BY id;
 
+-- UPDATE ... FROM and multi-column SET (a, b) = (...)
+UPDATE pg_update_tbl AS t
+  SET (a, c) = (t.a + s.delta, s.label)
+  FROM pg_update_src AS s
+  WHERE t.id = s.id;
+SELECT id, code, a, b, c FROM pg_update_tbl ORDER BY id;
+
+DROP TABLE pg_update_src;
 DROP TABLE pg_update_tbl;

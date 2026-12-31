@@ -2,7 +2,7 @@
 -- Covers IEEE 754 float8 arithmetic, comparisons, math functions, casts, and division by zero.
 
 -- @skip[non-goal:pg-internal-funcs]: pg_input_is_valid, pg_input_error_info, trig/hyperbolic/erf/gamma functions
--- @skip[non-goal:special-float]: Infinity / -Infinity / NaN float8 text literals and Ryu bit-pattern subnormal tests
+-- @skip[non-goal:special-float]: Ryu bit-pattern subnormal tests
 
 DROP TABLE IF EXISTS pg_float8_tbl;
 CREATE TABLE pg_float8_tbl (id BIGINT PRIMARY KEY, f1 DOUBLE PRECISION);

@@ -2,7 +2,6 @@
 -- Covers POSIX regex operators (~, ~*, !~, !~*), anchors, quantifiers, NULL propagation, and 2201B errors.
 
 -- @skip[non-goal:tcl-regex-extensions]: Tcl backreferences (\1), lookahead/lookbehind (?=/?<=), \m/\M word bounds
--- @skip[planned:IS-0023]: regexp_match / regexp_matches (return text[] arrays)
 -- @skip[non-goal:explain-plan]: EXPLAIN (costs off) pg_proc regex index-plan text checks
 
 -- Basic matching and anchors
@@ -32,6 +31,11 @@ SELECT 'a' ~ '((((((a+|)+|)+|)+|)+|)+|)' AS nested_alt;
 SELECT 'a' ~ '(^$)*' AS empty_star;
 SELECT 'a' ~ '($|^)*' AS anchor_star;
 SELECT 'foo/bar/baz' ~ '^([^/]+?)(?:/([^/]+?))(?:/([^/]+?))?$' AS nongreedy;
+
+-- regexp_match and regexp_matches
+SELECT regexp_match('foobarbequebaz', '(bar)(beque)');
+SELECT regexp_match('abc', 'xyz');
+SELECT m FROM regexp_matches('a1b2c3', '([a-z])([0-9])', 'g') AS m ORDER BY m;
 
 -- NULL propagation
 SELECT NULL ~ 'a', 'a' ~ NULL, NULL ~ NULL;

@@ -6,10 +6,15 @@ compatibility suites across mainstream PostgreSQL ORMs and clients:
   - `sqlalchemy-upstream`: compatible subset of unmodified upstream `sqlalchemy.testing.suite`
   - `sqlalchemy-orm`: SQLAlchemy 2.x Declarative ORM, reflection (`inspect()`), upserts,
     `RETURNING`, `FOREIGN KEY` cascades/restrictions, nested `SAVEPOINT`s, and `QueuePool`
+  - `alembic`: Alembic migration workflow (autogenerate, `ALTER TABLE`, constraints, enums,
+    partial/expression indexes, comments, upgrade + downgrade round-trip)
   - `drizzle`: Drizzle ORM (`drizzle-orm/node-postgres` + `pg.Pool`) CRUD, joins, upserts,
     `RETURNING`, nested transactions (`SAVEPOINT`s), FKs, decimals/dates/JSON, and introspection
   - `sqlx`: Rust `sqlx` (`PgPool`) prepared statements, `LIMIT/OFFSET` params, `ON CONFLICT`,
     `RETURNING`, nested `SAVEPOINT`s, FKs, streaming `fetch()`, and catalog introspection
+  - `pgx`: Go `pgx/v5` driver suite (extended binary & simple text codecs for `INTERVAL`, `TIME`,
+    `TIMESTAMPTZ` non-UTC, `JSONB`, `ENUM`, arrays, `LoadType`, prepared cache, `BEGIN READ ONLY`,
+    `CopyFrom` text/csv + clean `0A000` on binary)
   - `psql`: real `psql` CLI (`\\dt`, `\\dn`, `\\di`, `\\d`, `\\copy` text/csv, `SAVEPOINT`, `UNION`)
   - `psycopg`: `psycopg` v3 + `psycopg_pool` concurrency, `copy()`, `TypeInfo`, and catalog queries
 
@@ -36,8 +41,10 @@ ROOT = Path(__file__).resolve().parents[1]
 ALL_SUITES = (
     "sqlalchemy-upstream",
     "sqlalchemy-orm",
+    "alembic",
     "drizzle",
     "sqlx",
+    "pgx",
     "psql",
     "psycopg",
 )
@@ -207,6 +214,106 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "\n"
             "    @property\n"
             "    def fetch_no_order_by(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def temporary_tables(self):\n"
+            "        return exclusions.closed()\n"
+            "\n"
+            "    @property\n"
+            "    def temp_table_reflection(self):\n"
+            "        return exclusions.closed()\n"
+            "\n"
+            "    @property\n"
+            "    def temp_table_names(self):\n"
+            "        return exclusions.closed()\n"
+            "\n"
+            "    @property\n"
+            "    def has_temp_table(self):\n"
+            "        return exclusions.closed()\n"
+            "\n"
+            "    @property\n"
+            "    def temporary_views(self):\n"
+            "        return exclusions.closed()\n"
+            "\n"
+            "    @property\n"
+            "    def comment_reflection(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def comment_reflection_full_unicode(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def check_constraint_reflection(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def inline_check_constraint_reflection(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def cross_schema_fk_reflection(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def foreign_key_constraint_name_reflection(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def foreign_key_constraint_option_reflection_ondelete(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def foreign_key_constraint_option_reflection_onupdate(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def fk_constraint_option_reflection_ondelete_restrict(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def fk_constraint_option_reflection_onupdate_restrict(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def fk_constraint_option_reflection_ondelete_noaction(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def unique_constraints_reflect_as_index(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def unique_index_reflect_as_unique_constraints(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def indexes_with_expressions(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def reflect_indexes_with_expressions(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def views(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def view_reflection(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def view_column_reflection(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def reflect_table_options(self):\n"
+            "        return exclusions.open()\n"
+            "\n"
+            "    @property\n"
+            "    def supports_distinct_on(self):\n"
             "        return exclusions.open()\n",
             encoding="utf-8",
         )
@@ -229,16 +336,17 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
         )
         # Unmodified upstream `sqlalchemy.testing.suite` classes verified against RizzDB
         # (including keyless tables per ADR-0059, exact NUMERIC per ADR-0026, native UUID/TIMESTAMPTZ,
-        # persistent schemas/search_path, and persistent sequences/SERIAL/IDENTITY).
+        # persistent schemas/search_path, persistent sequences/SERIAL/IDENTITY, and full reflection).
         # Excluded upstream classes have documented causes:
-        # - HasTableTest, QuotedNameArgumentTest: temporary tables / quoted reflection
-        # - ComponentReflectionTest: expression indexes, comments, view reflection details
+        # - QuotedNameArgumentTest: embedded quote/dot escaping edges in reflection lookups
         # - TimeTZTest: unimplemented PostgreSQL type
         upstream_classes = [
             "ArrayTest",
             "BinaryTest",
+            "BitwiseTest",
             "BooleanTest",
             "CTETest",
+            "ComponentReflectionTest",
             "CompositeKeyReflectionTest",
             "CompoundSelectTest",
             "DateTest",
@@ -246,6 +354,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "DateTimeTZTest",
             "DateTimeTest",
             "DifficultParametersTest",
+            "DistinctOnTest",
             "EnumTest",
             "EscapingTest",
             "ExceptionTest",
@@ -254,6 +363,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             "FetchLimitOffsetTest",
             "HasIndexTest",
             "HasSequenceTest",
+            "HasTableTest",
             "IdentityAutoincrementTest",
             "IdentityColumnTest",
             "IdentityReflectionTest",
@@ -318,7 +428,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             cwd=str(test_root),
             text=True,
             capture_output=True,
-            timeout=180,
+            timeout=300,
             check=False,
         )
         out = proc.stdout + "\n" + proc.stderr
@@ -1386,6 +1496,259 @@ def default_server_bin(root: Path = ROOT) -> Path:
     return root / "target" / "release" / "rizzdb-server"
 
 
+def run_alembic(server_bin: Path) -> SuiteResult:
+    """Run the frozen Alembic held-out migration workflow (`tests/held_out/alembic/`)."""
+    res = SuiteResult(name="alembic")
+    t0 = time.monotonic()
+    try:
+        import alembic
+        import psycopg  # noqa: F401
+        import sqlalchemy as sa
+        from alembic import command
+        from alembic.autogenerate import compare_metadata
+        from alembic.config import Config
+        from alembic.migration import MigrationContext
+    except ImportError as exc:
+        res.skipped = 1
+        res.notes.append(f"skipped: missing dependency ({exc})")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    fixture_dir = ROOT / "tests" / "held_out" / "alembic"
+    if not fixture_dir.is_dir():
+        res.failed = 1
+        res.notes.append(f"missing held-out Alembic fixture directory: {fixture_dir}")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    with (
+        LiveServer(server_bin) as srv,
+        tempfile.TemporaryDirectory(prefix="alembic-heldout-") as td,
+    ):
+        work_dir = Path(td) / "alembic"
+        shutil.copytree(fixture_dir, work_dir)
+        db_url = f"postgresql+psycopg://rizzdb@127.0.0.1:{srv.port}/rizzdb"
+        old_url = os.environ.get("ALEMBIC_DB_URL")
+        os.environ["ALEMBIC_DB_URL"] = db_url
+        sys.path.insert(0, str(work_dir))
+        engine = sa.create_engine(db_url)
+        try:
+            cfg = Config(str(work_dir / "alembic.ini"))
+            cfg.set_main_option("script_location", str(work_dir))
+            cfg.set_main_option("sqlalchemy.url", db_url)
+
+            def check(name: str, fn) -> None:
+                try:
+                    fn()
+                    res.passed += 1
+                except (
+                    AssertionError,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    sa.exc.SQLAlchemyError,
+                    alembic.util.CommandError,
+                ) as exc:
+                    res.failed += 1
+                    res.notes.append(f"{name}: {type(exc).__name__}: {exc}")
+
+            # 1. Apply frozen revisions 0001_initial -> 0002_alter_and_indexes.
+            def test_upgrade_initial() -> None:
+                command.upgrade(cfg, "head")
+                insp = sa.inspect(engine)
+                tables = set(insp.get_table_names())
+                assert {"tenants", "members", "alembic_version"} <= tables, tables
+                assert insp.get_table_comment("tenants")["text"] == (
+                    "Multi-tenant organization registry"
+                )
+                idx_names = {i["name"] for i in insp.get_indexes("members")}
+                assert "uq_members_active_email" in idx_names, idx_names
+                t_idx_names = {i["name"] for i in insp.get_indexes("tenants")}
+                assert "ix_tenants_lower_slug" in t_idx_names, t_idx_names
+                fks = {fk["name"]: fk for fk in insp.get_foreign_keys("members")}
+                assert fks["fk_members_backup"]["options"].get("ondelete") == "SET DEFAULT", fks
+
+            check("upgrade_0001_0002_and_reflect", test_upgrade_initial)
+
+            # 2. Exercise live constraints (ENUM, partial unique index, FK ON DELETE SET DEFAULT).
+            def test_live_schema_behavior() -> None:
+                with engine.begin() as conn:
+                    conn.execute(
+                        sa.text(
+                            "INSERT INTO tenants (id, slug, status, settings, created_at) VALUES "
+                            "(0, 'system', 'active', CAST(:s0 AS jsonb), TIMESTAMPTZ '2026-01-01 00:00:00+00'), "
+                            "(1, 'acme', 'active', CAST(:s1 AS jsonb), TIMESTAMPTZ '2026-01-02 00:00:00+00'), "
+                            "(2, 'backup-co', 'draft', CAST(:s2 AS jsonb), TIMESTAMPTZ '2026-01-03 00:00:00+00')"
+                        ),
+                        {
+                            "s0": '{"system":true}',
+                            "s1": '{"tier":"pro"}',
+                            "s2": "{}",
+                        },
+                    )
+                    conn.execute(
+                        sa.text(
+                            "INSERT INTO members (id, tenant_id, email, role, deleted_at, backup_tenant_id) VALUES "
+                            "(10, 1, 'Alice@Acme.io', 'owner', NULL, 2), "
+                            "(11, 1, 'alice@acme.io', 'member', TIMESTAMPTZ '2026-02-01 00:00:00+00', 0)"
+                        )
+                    )
+                # Duplicate active email (case-insensitive) must violate partial unique index.
+                saw_dup = False
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(
+                            sa.text(
+                                "INSERT INTO members (id, tenant_id, email, role, backup_tenant_id) "
+                                "VALUES (12, 1, 'ALICE@ACME.IO', 'viewer', 0)"
+                            )
+                        )
+                except sa.exc.IntegrityError:
+                    saw_dup = True
+                assert saw_dup, (
+                    "partial unique index uq_members_active_email did not reject duplicate"
+                )
+                # Deleting tenant 2 must trigger ON DELETE SET DEFAULT -> backup_tenant_id = 0.
+                with engine.begin() as conn:
+                    conn.execute(sa.text("DELETE FROM tenants WHERE id = 2"))
+                    got = conn.execute(
+                        sa.text("SELECT backup_tenant_id FROM members WHERE id = 10")
+                    ).scalar_one()
+                    assert got == 0, f"expected backup_tenant_id=0, got {got}"
+
+            check("live_constraints_partial_index_and_set_default", test_live_schema_behavior)
+
+            # 3. Autogenerate diff against frozen models.py (adds members.bio + audit_logs table).
+            def test_autogenerate_and_apply() -> None:
+                before = {p.name for p in (work_dir / "versions").glob("*.py")}
+                command.revision(cfg, message="add_bio_and_audit_logs", autogenerate=True)
+                after = {p.name for p in (work_dir / "versions").glob("*.py")}
+                created = sorted(after - before)
+                assert len(created) == 1, f"expected 1 autogenerated revision, got {created}"
+                rev_text = (work_dir / "versions" / created[0]).read_text(encoding="utf-8")
+                assert "add_column('members'" in rev_text and "'bio'" in rev_text, rev_text
+                assert "create_table('audit_logs'" in rev_text, rev_text
+                command.upgrade(cfg, "head")
+                insp = sa.inspect(engine)
+                assert "audit_logs" in insp.get_table_names()
+                cols = {c["name"] for c in insp.get_columns("members")}
+                assert "bio" in cols, cols
+
+            check("autogenerate_revision_and_upgrade_head", test_autogenerate_and_apply)
+
+            # 4. Second autogenerate compare_metadata must report ZERO pending diffs.
+            def test_autogenerate_idempotent_zero_diffs() -> None:
+                import importlib
+
+                models_mod = importlib.import_module("models")
+                with engine.connect() as conn:
+                    mc = MigrationContext.configure(
+                        conn,
+                        opts={"compare_type": False, "compare_server_default": False},
+                    )
+                    diffs = compare_metadata(mc, models_mod.metadata)
+                    assert diffs == [], f"expected zero pending diffs, got: {diffs}"
+
+            check("autogenerate_second_pass_zero_diffs", test_autogenerate_idempotent_zero_diffs)
+
+            # 5. Downgrade -1 preserves existing data, then upgrade -> downgrade base -> upgrade head.
+            def test_downgrade_upgrade_roundtrip() -> None:
+                with engine.begin() as conn:
+                    conn.execute(
+                        sa.text(
+                            "INSERT INTO audit_logs (id, tenant_id, action, payload, created_at) "
+                            "VALUES (1, 1, 'login', CAST(:payload AS jsonb), TIMESTAMPTZ '2026-03-01 00:00:00+00')"
+                        ),
+                        {"payload": '{"ok":true}'},
+                    )
+                command.downgrade(cfg, "-1")
+                insp = sa.inspect(engine)
+                assert "audit_logs" not in insp.get_table_names()
+                with engine.connect() as conn:
+                    cnt = conn.execute(sa.text("SELECT COUNT(*) FROM members")).scalar_one()
+                    assert cnt == 2, f"expected 2 members preserved after downgrade -1, got {cnt}"
+                command.upgrade(cfg, "head")
+                assert "audit_logs" in sa.inspect(engine).get_table_names()
+                command.downgrade(cfg, "base")
+                remaining = set(sa.inspect(engine).get_table_names())
+                assert "tenants" not in remaining and "members" not in remaining, remaining
+                command.upgrade(cfg, "head")
+                assert {"tenants", "members", "audit_logs"} <= set(
+                    sa.inspect(engine).get_table_names()
+                )
+
+            check("downgrade_and_full_lifecycle_roundtrip", test_downgrade_upgrade_roundtrip)
+            res.notes.append(f"alembic {alembic.__version__}")
+        finally:
+            engine.dispose()
+            if str(work_dir) in sys.path:
+                sys.path.remove(str(work_dir))
+            sys.modules.pop("models", None)
+            if old_url is None:
+                os.environ.pop("ALEMBIC_DB_URL", None)
+            else:
+                os.environ["ALEMBIC_DB_URL"] = old_url
+
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+def run_pgx(server_bin: Path) -> SuiteResult:
+    """Run the frozen Go `pgx/v5` held-out driver suite (`tests/held_out/pgx/`)."""
+    res = SuiteResult(name="pgx")
+    t0 = time.monotonic()
+    if shutil.which("go") is None:
+        res.skipped = 1
+        res.notes.append("skipped: go toolchain not installed")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    pgx_dir = ROOT / "tests" / "held_out" / "pgx"
+    if not (pgx_dir / "go.mod").is_file():
+        res.failed = 1
+        res.notes.append(f"missing held-out pgx module: {pgx_dir}")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    with tempfile.TemporaryDirectory(prefix="pgx-heldout-bin-") as td:
+        bin_path = Path(td) / "pgx-compat"
+        build = subprocess.run(
+            ["go", "build", "-o", str(bin_path), "."],
+            cwd=str(pgx_dir),
+            text=True,
+            capture_output=True,
+            timeout=240,
+            check=False,
+        )
+        if build.returncode != 0:
+            res.failed = 1
+            res.notes.append(f"pgx build failed:\n{build.stderr[-800:]}")
+            res.duration_s = time.monotonic() - t0
+            return res
+
+        with LiveServer(server_bin) as srv:
+            dsn = f"postgres://rizzdb@127.0.0.1:{srv.port}/rizzdb?sslmode=disable"
+            run = subprocess.run(
+                [str(bin_path), dsn],
+                text=True,
+                capture_output=True,
+                timeout=90,
+                check=False,
+            )
+            if run.returncode != 0:
+                res.failed = 1
+                res.notes.append(f"pgx suite failed:\n{run.stderr[-800:]}")
+            else:
+                m = re.search(r"PGX_PASSED=(\d+)", run.stdout)
+                res.passed = int(m.group(1)) if m else 0
+                if res.passed == 0:
+                    res.failed = 1
+                    res.notes.append(f"unexpected pgx output: {run.stdout}")
+
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
 def build_debug_server() -> Path | None:
     """Build debug `rizzdb-server` so local runs never test a stale binary."""
     cmd = ["cargo", "build", "-p", "rizzdb-server", "--bin", "rizzdb-server"]
@@ -1465,10 +1828,14 @@ def main() -> int:
             results.append(run_sqlalchemy_upstream(args.server_bin))
         elif suite == "sqlalchemy-orm":
             results.append(run_sqlalchemy_orm(args.server_bin))
+        elif suite == "alembic":
+            results.append(run_alembic(args.server_bin))
         elif suite == "drizzle":
             results.append(run_drizzle(args.server_bin, args.node_modules))
         elif suite == "sqlx":
             results.append(run_sqlx(args.server_bin))
+        elif suite == "pgx":
+            results.append(run_pgx(args.server_bin))
         elif suite == "psql":
             results.append(run_psql(args.server_bin))
         elif suite == "psycopg":

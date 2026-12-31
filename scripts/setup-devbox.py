@@ -36,9 +36,16 @@ COMPAT_PYTHON_PACKAGES: tuple[str, ...] = (
     "psycopg[binary]>=3.2",
     "psycopg_pool>=3.2",
     "sqlalchemy>=2.0",
+    "alembic>=1.14",
     "pytest>=8.0",
 )
-COMPAT_PYTHON_MODULES: tuple[str, ...] = ("psycopg", "psycopg_pool", "sqlalchemy", "pytest")
+COMPAT_PYTHON_MODULES: tuple[str, ...] = (
+    "psycopg",
+    "psycopg_pool",
+    "sqlalchemy",
+    "alembic",
+    "pytest",
+)
 LINT_PYTHON_PACKAGES: tuple[str, ...] = ("ruff==0.16.9", "shellcheck-py")
 
 

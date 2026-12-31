@@ -178,13 +178,21 @@ fn extract_sqlstates(text: &str) -> BTreeSet<String> {
                 && cand.iter().filter(|b| b.is_ascii_digit()).count() >= 3
             {
                 codes.insert(std::str::from_utf8(cand).unwrap().to_owned());
+                i += 7;
+                continue;
             }
-            i += 7;
-        } else {
-            i += 1;
         }
+        i += 1;
     }
     codes
+}
+
+#[test]
+fn extract_sqlstates_handles_backtick_ending_table_rows() {
+    let sample = "| `25P02` | commands ignored until `ROLLBACK` |\n| `26000` | unknown stmt |\n";
+    let codes = extract_sqlstates(sample);
+    assert!(codes.contains("25P02"), "got {codes:?}");
+    assert!(codes.contains("26000"), "got {codes:?}");
 }
 
 #[test]
@@ -512,6 +520,36 @@ fn documented_postgresql_sqlstates_match_live_server() {
     check_code("25006", "INSERT inside BEGIN READ ONLY", ro_code);
     assert_eq!(c.query_sqlstate("ROLLBACK"), None);
 
+    // Everyday & MS-0052 deterministic SQLSTATEs: 22012, 23505, 23514, 2BP01, 42703, 42P17.
+    check_code("22012", "SELECT 1 / 0", c.query_sqlstate("SELECT 1 / 0"));
+    check_code(
+        "23505",
+        "duplicate PK INSERT",
+        c.query_sqlstate("INSERT INTO lock_t VALUES (1, 99)"),
+    );
+    c.exec_ok("CREATE TABLE parity_chk (id INT PRIMARY KEY, n INT CHECK (n > 0))");
+    check_code(
+        "23514",
+        "CHECK constraint violation",
+        c.query_sqlstate("INSERT INTO parity_chk VALUES (1, -1)"),
+    );
+    c.exec_ok("CREATE VIEW parity_dep_v AS SELECT id FROM parity_chk");
+    check_code(
+        "2BP01",
+        "DROP TABLE RESTRICT with dependent view",
+        c.query_sqlstate("DROP TABLE parity_chk RESTRICT"),
+    );
+    check_code(
+        "42703",
+        "undefined column",
+        c.query_sqlstate("SELECT no_such_col FROM lock_t"),
+    );
+    check_code(
+        "42P17",
+        "non-immutable index expression",
+        c.query_sqlstate("CREATE INDEX idx_bad_vol ON lock_t ((now()))"),
+    );
+
     drop(c);
     drop(c2);
     drop(handle);
@@ -520,5 +558,10 @@ fn documented_postgresql_sqlstates_match_live_server() {
     assert!(
         missing_codes.is_empty(),
         "docs/user/reference/postgresql-compatibility.md names SQLSTATE(s) with no live server assertion: {missing_codes:?}"
+    );
+    let undocumented_codes: Vec<String> = verified_codes.difference(&doc_codes).cloned().collect();
+    assert!(
+        undocumented_codes.is_empty(),
+        "sqlstate_doc_parity verifies SQLSTATE(s) missing from docs/user/reference/postgresql-compatibility.md: {undocumented_codes:?}"
     );
 }

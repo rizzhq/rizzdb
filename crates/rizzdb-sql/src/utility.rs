@@ -16,10 +16,12 @@ pub enum Utility {
     CreateTableAs(CreateTableAs),
     /// `CREATE [UNIQUE | BITMAP | FULLTEXT] INDEX`.
     CreateIndex(CreateIndex),
-    /// `DROP INDEX name`.
+    /// `DROP INDEX [IF EXISTS] [schema.]name`.
     DropIndex {
-        /// The index.
+        /// The index name (optionally schema-qualified).
         name: String,
+        /// Whether a missing index is not an error.
+        if_exists: bool,
     },
     /// `DROP TABLE [IF EXISTS] name [CASCADE | RESTRICT]`.
     DropTable {
@@ -280,6 +282,8 @@ pub struct CreateTable {
     pub columns: Vec<ParsedColumnDef>,
     /// The primary key's column names.
     pub primary_key: Vec<String>,
+    /// Optional explicit `CONSTRAINT <name> PRIMARY KEY` name.
+    pub primary_key_name: Option<String>,
     /// The storage layout, when given.
     pub storage: Option<TableStorage>,
     /// Each column's `DEFAULT` expression, as SQL text.
