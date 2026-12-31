@@ -115,3 +115,23 @@ rejecting on `total_budget`.
 ### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
 
 Integrates Rust 1.100 `Allocator` containers, `ConsumerGuard` fair-share brakes, exhaustive `*_bytes` estimators, and `xtask` bans on `MemoryManager::unlimited`.
+
+### 2026-12-31
+
+Unified `MemoryManager` and `MemoryArbitrator` ([ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)) onto a single lock-free atomic
+`SharedMemoryLedger` (`crates/rizzdb-core/src/memory/ledger.rs`), eliminating independent global
+budget ceilings across class reservations and physical 128 KiB slabs:
+
+- All live engine allocations are partitioned into four pairwise-disjoint byte domains under one
+  atomic `total_used <= total_budget` CAS gate (also honoring `fail_allocations`, `oom_failpoint`,
+  and `soft_process_limit` ([ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md))):
+  non-arbitrator non-cache classes (`c != Cache`), arbitrator non-cache slabs (`WorkSlab` +
+  `WriteBuffer` slabs, exposed via `MemorySnapshot::slab_non_cache_used`), non-arbitrator caches
+  (`BlockCache` `LruIndex` + `RowCache`), and arbitrator slab-cache buckets (`CacheSlab + CacheMeta +
+  CacheLarge`).
+- `MemoryClass::Cache` tracks the sum of non-arbitrator and arbitrator cache bytes, while
+  `MemoryManager::non_cache_used()` sums non-cache class allocations and non-cache physical slabs
+  additively without consuming fixed `MemoryShares::query` per-operator caps.
+- When a `WorkSlab` or `WriteBuffer` slab claim hits `total_budget` or `soft_process_limit` while
+  evictable cache capacity exists, `MemoryArbitrator` invokes the shared `reclaim_hook` outside its
+  accounting mutex before rejecting.

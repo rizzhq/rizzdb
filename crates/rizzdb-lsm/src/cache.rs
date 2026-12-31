@@ -382,12 +382,7 @@ impl BlockCache {
     ///
     /// Panics if `shards` is 0.
     pub fn with_shards(capacity: u64, shards: usize, memory_slot: rizzdb_core::MemorySlot) -> Self {
-        let arb_budget = if capacity == 0 { u64::MAX } else { capacity };
-        let arbitrator = rizzdb_core::MemoryArbitrator::new(
-            arb_budget,
-            rizzdb_core::DEFAULT_SLAB_BYTES,
-            rizzdb_core::default_work_reserve(arb_budget),
-        );
+        let arbitrator = Arc::clone(memory_slot.manager().arbitrator());
         Self::with_shards_and_arbitrator(capacity, shards, arbitrator, memory_slot)
     }
 
@@ -404,11 +399,19 @@ impl BlockCache {
     ) -> Self {
         assert!(shards > 0, "a cache has a shard");
         let shard_capacity = capacity / shards as u64;
-        let slab_shards = if shards.is_power_of_two() {
+        let base_slab_shards = if shards.is_power_of_two() {
             shards
         } else {
             SHARDS
         };
+        let max_by_cap = if capacity == u64::MAX {
+            base_slab_shards
+        } else {
+            let fit = usize::try_from(capacity / (arbitrator.slab_bytes() as u64))
+                .unwrap_or(base_slab_shards);
+            if fit <= 1 { 1 } else { 1usize << fit.ilog2() }
+        };
+        let slab_shards = base_slab_shards.min(max_by_cap).max(1);
         let slab_cache = Arc::new(SizeClassSlabCache::with_shards(arbitrator, slab_shards));
         slab_cache.set_effective_capacity(capacity);
         Self {
@@ -463,6 +466,7 @@ impl BlockCache {
         payload: &[u8],
     ) -> std::result::Result<(), SlabInsertSkip> {
         self.check_allowed();
+        self.sync_slab_capacity();
         self.slab_cache
             .insert(SlabCacheKey::for_file(file, offset, part), tag, payload)
     }
@@ -809,6 +813,68 @@ impl BlockCache {
                 .fetch_add(evicted.len() as u64, Ordering::Relaxed);
         }
         drop((evicted, replaced));
+        self.sync_slab_capacity();
+        self.evict_lru_for_pinned_slabs();
+        self.memory_slot.manager().reclaim_if_pressured();
+    }
+
+    #[inline]
+    fn effective_total_cap(&self) -> Option<u64> {
+        if self.configured_shard_capacity >= u64::MAX / (self.shards.len() as u64) {
+            None
+        } else {
+            Some(self.capacity())
+        }
+    }
+
+    /// Re-synchronizes `SizeClassSlabCache::effective_capacity` to `cap - lru_bytes`, re-checking
+    /// `self.capacity()` post-store so a preempted thread can never overwrite a concurrent
+    /// `set_effective_capacity` shrink with a stale larger ceiling.
+    fn sync_slab_capacity(&self) {
+        for _ in 0..2 {
+            let Some(cap) = self.effective_total_cap() else {
+                return;
+            };
+            let rem = cap.saturating_sub(self.memory_slot.get());
+            if self.slab_cache.effective_capacity() == rem {
+                return;
+            }
+            self.slab_cache.set_effective_capacity(rem);
+        }
+    }
+
+    /// When active `SlabPin`s prevent `SizeClassSlabCache` from shrinking to `cap - lru_bytes`,
+    /// evicts `LruIndex` shards down to `(cap - pinned_slab) / n_shards` so combined
+    /// `LruIndex + SizeClassSlabCache` usage stays bounded by `cap`.
+    fn evict_lru_for_pinned_slabs(&self) {
+        let Some(cap) = self.effective_total_cap() else {
+            return;
+        };
+        let slab_bytes = self.slab_cache.resident_bytes_approx();
+        if slab_bytes == 0 || self.memory_slot.get().saturating_add(slab_bytes) <= cap {
+            return;
+        }
+        let lru_shard_cap =
+            (cap.saturating_sub(slab_bytes) / self.shards.len() as u64).min(self.shard_capacity());
+        for shard in &self.shards {
+            let evicted = {
+                let mut s = lock(shard);
+                let before = (s.bytes(), s.memory_bytes());
+                let evicted =
+                    if (lru_shard_cap == 0 && !s.is_empty()) || s.memory_bytes() > lru_shard_cap {
+                        s.evict_to_memory(lru_shard_cap)
+                    } else {
+                        Vec::new()
+                    };
+                self.adjust_used_bytes(before, (s.bytes(), s.memory_bytes()));
+                evicted
+            };
+            if !evicted.is_empty() {
+                self.evictions
+                    .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+                drop(evicted);
+            }
+        }
     }
 
     /// Evicts the entries of `file` at `keys`, `(offset, part)` pairs (a run handle's blocks or
@@ -830,6 +896,7 @@ impl BlockCache {
                 .slab_cache
                 .remove(SlabCacheKey::for_file(file, offset, part));
         }
+        self.sync_slab_capacity();
     }
 
     /// Evicts every cached entry (data blocks, chunks, custom segments, run metadata, and raw
@@ -848,24 +915,36 @@ impl BlockCache {
             drop(removed);
         }
         let _ = self.slab_cache.evict_file(file);
+        self.sync_slab_capacity();
     }
 
     /// Dynamically adjusts the cache's effective byte capacity (clamped to
     /// [`Self::configured_capacity`]), immediately evicting least-recently-used blocks across all
-    /// shards and shrinking the embedded [`SizeClassSlabCache`] when the effective capacity shrinks
-    /// (`ADR-0014`, `ADR-0122`). Must be called outside the commit section.
+    /// shards and shrinking the embedded [`SizeClassSlabCache`] to the remaining capacity when the
+    /// effective capacity shrinks (`ADR-0014`, `ADR-0122`). Must be called outside the commit
+    /// section.
     pub fn set_effective_capacity(&self, capacity: u64) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
-        let target_shard =
-            (capacity / self.shards.len() as u64).min(self.configured_shard_capacity);
+        let capped = capacity.min(self.configured_capacity());
+        let target_shard = (capped / self.shards.len() as u64).min(self.configured_shard_capacity);
         let target_total = target_shard.saturating_mul(self.shards.len() as u64);
         let prev_cap = self.effective_shard_capacity.load(Ordering::Acquire);
-        if prev_cap == target_shard && self.memory_slot.get() <= target_total {
+        let cur_lru = self.memory_slot.get();
+        let cur_slab = self.slab_cache.resident_bytes_approx();
+        let expected_slab_cap =
+            if self.configured_shard_capacity >= u64::MAX / (self.shards.len() as u64) {
+                self.slab_cache.effective_capacity()
+            } else {
+                target_total.saturating_sub(cur_lru)
+            };
+        if prev_cap == target_shard
+            && cur_lru <= target_total
+            && cur_lru.saturating_add(cur_slab) <= target_total
+            && self.slab_cache.effective_capacity() == expected_slab_cap
+        {
             return;
         }
         self.check_allowed();
-        self.slab_cache
-            .set_effective_capacity(capacity.min(self.configured_capacity()));
         let prev = self
             .effective_shard_capacity
             .swap(target_shard, Ordering::AcqRel);
@@ -890,6 +969,8 @@ impl BlockCache {
                 }
             }
         }
+        self.sync_slab_capacity();
+        self.evict_lru_for_pinned_slabs();
     }
 
     /// Counters and current contents.

@@ -69,3 +69,21 @@ and `Query` consumers under tight hard caps.
   writes and spilling queries reclaim cache capacity cleanly on demand without OOM.
 - `MemoryArbitrator`, `WorkSlab`, and `SlabSlice` provide the shared physical slab foundation for
   `SizeClassSlabCache` ([ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md)) and `io_uring` `IoBatch` ([ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)).
+
+## Amendments
+
+### 2026-12-31
+
+Eliminated the separate arbitrator budget ceiling and `.max(...)` external non-cache floor
+reconciliation in favor of exact disjoint accounting over `SharedMemoryLedger`
+([ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)):
+
+- Replaced `external_non_cache_hook` and all `.max(...)` non-cache approximations in
+  `ArbitratorAccounting` and `MemoryArbitrator` with exact disjoint `ExternalUsage { non_cache_bytes,
+  cache_bytes }` addition (`combined_non_cache_bytes`, `combined_cache_bytes`,
+  `combined_total_used_bytes`), verified by unbounded Kani induction in
+  `crates/rizzdb-core/src/verify_kani.rs`.
+- `try_charge_cache_meta_with_ext` enforces `cache_target_with_ext` in addition to
+  `total_budget_bytes` so shard metadata growth cannot encroach on `work_reserve_bytes`, and
+  `MemoryArbitrator::available_cache_target_bytes` subtracts disjoint non-arbitrator cache usage
+  (`BlockCache` `LruIndex` + `RowCache`) when sizing slab-cache shards.

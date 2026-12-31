@@ -134,6 +134,21 @@ const fn mix_slab_key(key: SlabCacheKey) -> u64 {
     h ^ (h >> 31)
 }
 
+fn try_alloc_large_payload(payload: &[u8]) -> Result<Arc<Box<[u8]>>, SlabInsertSkip> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(payload.len())
+        .map_err(|_| SlabInsertSkip::MetadataFull)?;
+    buf.extend_from_slice(payload);
+    // Verify 64-byte allocator headroom before creating the 40-byte `ArcInner<Box<[u8]>>`
+    // control block so hard-cap OOM tests return `Err(MetadataFull)` instead of aborting.
+    let mut canary = Vec::<u8>::new();
+    canary
+        .try_reserve_exact(64)
+        .map_err(|_| SlabInsertSkip::MetadataFull)?;
+    drop(canary);
+    Ok(Arc::new(buf.into_boxed_slice()))
+}
+
 /// Chooses the largest power-of-two shard count in `1..=DEFAULT_SLAB_CACHE_SHARDS` such that each
 /// shard can hold at least all [`NUM_SIZE_CLASSES`] (5) size classes simultaneously under
 /// `arb.idle_cache_ceiling()`, preventing cross-class slab thrashing on small memory budgets.
@@ -153,7 +168,7 @@ fn default_shards_for_arbitrator(arb: &MemoryArbitrator) -> usize {
 
 pub(super) enum SlabPinBacking {
     Slab(SlabSlice),
-    Large(Arc<[u8]>),
+    Large(Arc<Box<[u8]>>),
 }
 
 struct SlabCacheInner {
@@ -172,7 +187,7 @@ impl SlabCacheInner {
         if eff == 0 {
             return 0;
         }
-        let arb_total = self.arb.cache_target_bytes();
+        let arb_total = self.arb.available_cache_target_bytes();
         if arb_total == 0 {
             return 0;
         }
@@ -187,13 +202,20 @@ impl SlabCacheInner {
         let eff_shard = (eff / num_shards as u64).max(1);
         eff_shard.min(arb_shard)
     }
+
+    #[inline]
+    fn resident_bytes_approx(&self) -> u64 {
+        self.counters.iter().fold(0u64, |acc, c| {
+            acc.saturating_add(c.resident_bytes.load(Ordering::Relaxed))
+        })
+    }
 }
 
 /// Owned zero-copy reader pin into a [`SizeClassSlabCache`] entry (`ADR-0122`).
 ///
 /// Dereferences directly to `&[u8]` outside any shard lock. Dropping a [`SlabPin`] releases the
-/// underlying `Arc<Slab>` / `Arc<[u8]>` **before** re-locking the shard to decrement `pin_count`
-/// and free any pending `evict_on_unpin` entry outside the lock.
+/// underlying `Arc<Slab>` / `Arc<Box<[u8]>>` **before** re-locking the shard to decrement
+/// `pin_count` and free any pending `evict_on_unpin` entry outside the lock.
 #[must_use]
 pub struct SlabPin {
     inner: Arc<SlabCacheInner>,
@@ -217,7 +239,7 @@ impl SlabPin {
     pub fn as_slice(&self) -> &[u8] {
         match self.backing.as_ref().expect("live SlabPin") {
             SlabPinBacking::Slab(s) => s.as_slice(),
-            SlabPinBacking::Large(b) => b,
+            SlabPinBacking::Large(b) => b.as_ref(),
         }
     }
 }
@@ -358,15 +380,15 @@ impl SizeClassSlabCache {
         if (payload.len() as u64) > fast_cap {
             return Err(SlabInsertSkip::TooLargeForShard);
         }
-        // Allocate `Large` overflow buffer OUTSIDE the shard lock when needed; kept in `&mut Option`
-        // so any error exit still drops it outside the shard lock.
+        // Fallibly allocate `Large` overflow buffer OUTSIDE the shard lock when needed; kept in
+        // `&mut Option` so any error exit still drops it outside the shard lock.
         let mut large_payload = if size_class_for(payload.len(), max_inline).is_none() {
             let slab_sz = self.inner.arb.slab_bytes() as u64;
             let large_cap = SlabShard::large_tier_cap(fast_cap, slab_sz);
             if (payload.len() as u64) > large_cap {
                 return Err(SlabInsertSkip::TooLargeForShard);
             }
-            Some(Arc::<[u8]>::from(payload))
+            Some(try_alloc_large_payload(payload)?)
         } else {
             None
         };
@@ -375,7 +397,7 @@ impl SizeClassSlabCache {
         let mut fresh_slab: Option<Slab> = None;
         let mut claim_failed = false;
         let mut final_res = Err(SlabInsertSkip::BudgetFull);
-        for _ in 0..3 {
+        for _ in 0..4 {
             let mut drops = DeferredDrops::default();
             let outcome = {
                 let mut g = lock(&self.inner.shards[idx]);
@@ -408,7 +430,9 @@ impl SizeClassSlabCache {
                     Ok(raw) => fresh_slab = Some(raw),
                     Err(_) => claim_failed = true,
                 },
-                ShardInsertOutcome::Skip(SlabInsertSkip::BudgetFull) if had_slabs => {
+                ShardInsertOutcome::Skip(
+                    SlabInsertSkip::BudgetFull | SlabInsertSkip::MetadataFull,
+                ) if had_slabs => {
                     // Retry now that `drops.finish` credited evicted slabs outside the shard lock.
                 }
                 ShardInsertOutcome::Skip(skip) => {
@@ -514,15 +538,34 @@ impl SizeClassSlabCache {
         self.evict_namespace(file.get())
     }
 
+    /// Lock-free approximate resident byte usage across all shards.
+    #[inline]
+    #[must_use]
+    pub fn resident_bytes_approx(&self) -> u64 {
+        self.inner.resident_bytes_approx()
+    }
+
+    /// Current explicit effective byte capacity ceiling (`u64::MAX` when unbounded).
+    #[inline]
+    #[must_use]
+    pub fn effective_capacity(&self) -> u64 {
+        self.inner.effective_capacity.load(Ordering::Acquire)
+    }
+
     /// Sets an explicit effective byte capacity ceiling (`u64::MAX` defers solely to
-    /// `MemoryArbitrator`) and immediately shrinks shards when the ceiling decreases.
+    /// `MemoryArbitrator`) and immediately shrinks shards when the ceiling decreases or when
+    /// resident bytes exceed the current watermark.
     pub fn set_effective_capacity(&self, capacity: u64) {
         let _pause = rizzdb_core::QueryAllocScope::pause();
         let prev = self
             .inner
             .effective_capacity
             .swap(capacity, Ordering::AcqRel);
-        if capacity < prev {
+        let approx = self.resident_bytes_approx();
+        if (capacity == 0 || approx > 0)
+            && (capacity < prev
+                || approx > capacity.min(self.inner.arb.available_cache_target_bytes()))
+        {
             self.shrink_to_watermark();
         }
     }
@@ -745,5 +788,115 @@ mod tests {
         assert_eq!(removed[0].0, "c");
         assert_eq!(lru.bytes(), 0);
         assert!(lru.is_empty());
+    }
+
+    #[test]
+    fn slab_shard_insert_survives_empty_metadata_reset_without_oob_panic() {
+        // Exact reproducer for the empty-metadata reset sequence:
+        // 1. Populate 32 inline entries in a 1-shard cache so `entries.capacity() >= 32` and
+        //    `charged_meta_bytes > 2 KiB`, plus one 160 KiB `Large` entry.
+        // 2. Remove all 32 inline entries and shrink to 200 KiB (`160 KiB < 200 KiB < 288 KiB`) so
+        //    the empty 128 KiB inline slab is returned (`live_slabs == 0`) while the `Large` entry
+        //    and the >=32-slot `entries`/`index` metadata remain resident.
+        // 3. Apply pressure dynamically so `available_cache_target_bytes == 130 KiB` WITHOUT
+        //    pre-shrinking the shard; an inline insert then enters `SlabShard::insert` with
+        //    `shard_cap = 130 KiB`, runs `shrink_to_target(2 KiB)` -> evicts the last `Large`
+        //    entry -> triggers `reset_empty_metadata` (wiping `entries` to `len == 0`), claims a
+        //    fresh slab, re-reserves metadata post-eviction, and commits cleanly without panic.
+        let budget = 512 * 1024;
+        let arb = MemoryArbitrator::with_release_delay(budget, DEFAULT_SLAB_BYTES, 0, 0);
+        let cache = SizeClassSlabCache::with_shards(Arc::clone(&arb), 1);
+
+        for i in 0..32u64 {
+            let k = SlabCacheKey::for_file(FileId(8), i, 0);
+            cache
+                .insert(k, SlabEntryTag::DataBlock, &[0xCCu8; 1024])
+                .expect("grow meta");
+        }
+        let large_key = SlabCacheKey::for_file(FileId(7), 100, 0);
+        let large_payload = vec![0xBBu8; 160 * 1024];
+        cache
+            .insert(large_key, SlabEntryTag::ColumnChunk, &large_payload)
+            .expect("insert Large entry");
+        for i in 0..32u64 {
+            assert!(cache.remove(SlabCacheKey::for_file(FileId(8), i, 0)));
+        }
+        // `200 KiB` forces the empty 128 KiB slab out (`128K + 160K > 200K`) while keeping the
+        // 160 KiB Large entry and grown metadata tables resident (`live_slabs == 0`).
+        cache.set_effective_capacity(200 * 1024);
+        assert_eq!(cache.stats().data_slab_bytes, 0);
+        assert_eq!(cache.stats().entries_count, 1);
+        assert!(
+            cache.stats().meta_bytes > 2048,
+            "expected meta_bytes > 2 KiB, got {}",
+            cache.stats().meta_bytes
+        );
+        // Relax explicit ceiling so `shard_cap()` inside `insert` is driven by the dynamic
+        // arbitrator pressure below rather than a pre-insert `shrink_to_watermark`.
+        cache.set_effective_capacity(u64::MAX);
+
+        let pressure = arb.reserve_pressure((512 - 130) * 1024);
+        let trigger_key = SlabCacheKey::for_file(FileId(9), 1, 0);
+        cache
+            .insert(trigger_key, SlabEntryTag::DataBlock, &[0xDDu8; 2048])
+            .expect("insert after in-flight reset_empty_metadata must succeed without panic");
+        let pin = cache.get_pinned(trigger_key).expect("hit inserted key");
+        assert_eq!(pin.len(), 2048);
+        assert_eq!(pin[0], 0xDD);
+        drop(pin);
+        drop(pressure);
+        drop(cache);
+        assert_eq!(arb.snapshot().total_used_bytes, 0);
+    }
+
+    #[test]
+    fn block_cache_coordinates_lru_and_slab_tiers_under_shared_budget() {
+        // Exercises `< 2 MiB` BlockCache (`max_cache ~= 1.8 MiB`), verifying automatic power-of-two
+        // slab shard clamping, pinned `SlabPin` + `LruIndex` budget bounding, and capacity recovery
+        // after `evict_all_of_file`.
+        let budget = 2 << 20;
+        let mgr = rizzdb_core::MemoryManager::new(budget);
+        let max_cache = mgr.dynamic_cache_ceiling();
+        let cache = crate::BlockCache::new(max_cache, mgr.slot(rizzdb_core::MemoryClass::Cache));
+
+        for i in 0..40u64 {
+            let _ = cache.insert_raw(
+                FileId(11),
+                i * 16384,
+                0,
+                SlabEntryTag::DataBlock,
+                &[0x33u8; 16384],
+            );
+        }
+        assert!(cache.slab_cache().stats().resident_bytes > 0);
+        assert!(mgr.used(rizzdb_core::MemoryClass::Cache) <= max_cache);
+
+        // Hold an active `SlabPin` while inserting `LruIndex` entries: combined `MemoryClass::Cache`
+        // (`LruIndex + SizeClassSlabCache`) must never exceed `max_cache` or `budget`.
+        let held_pin = cache.get_raw(FileId(11), 0, 0).expect("pinned slab entry");
+        for i in 0..40u64 {
+            cache.insert_custom(FileId(12), i, 1, Arc::new([0u8; 16384]), 16384);
+        }
+        assert!(mgr.used(rizzdb_core::MemoryClass::Cache) <= max_cache);
+        assert!(mgr.total_used() <= budget);
+        drop(held_pin);
+
+        cache.evict_all_of_file(FileId(12));
+        for i in 40..60u64 {
+            let _ = cache.insert_raw(
+                FileId(13),
+                i * 16384,
+                0,
+                SlabEntryTag::DataBlock,
+                &[0x44u8; 16384],
+            );
+        }
+        assert!(mgr.used(rizzdb_core::MemoryClass::Cache) <= max_cache);
+
+        cache.set_effective_capacity(0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.slab_cache().stats().resident_bytes, 0);
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), 0);
+        assert_eq!(mgr.total_used(), 0);
     }
 }

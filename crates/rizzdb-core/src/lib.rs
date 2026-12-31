@@ -192,7 +192,7 @@ pub use like::{LikePattern, LikeToken, TextFilter};
 pub use lock::{LockMode, LockOutcome, LockWait};
 pub use memory::{
     AccountingAlloc, AccountingBuf, AccountingVec, ArbitratorAccounting, ArbitratorSnapshot,
-    ConsumerGuard, DEFAULT_RELEASE_DELAY_NANOS, DEFAULT_SLAB_BYTES, HysteresisState,
+    ConsumerGuard, DEFAULT_RELEASE_DELAY_NANOS, DEFAULT_SLAB_BYTES, ExternalUsage, HysteresisState,
     MAX_SLAB_SLOTS, MemoryClass, MemoryGuard, MemoryManager, MemoryShares, MemorySlot,
     MemorySnapshot, NUM_SIZE_CLASSES, OutOfMemory, SIZE_CLASS_BYTES, SLAB_NONE_IDX, Slab,
     SlabOwner, SlabSlice, SlabSlotBitmap, TrackedArc, TrackedBuf, TrackedHashMap, TrackedHashSet,

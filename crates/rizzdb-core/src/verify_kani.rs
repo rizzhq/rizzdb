@@ -652,7 +652,7 @@ fn kani_any_bytes_or_overflow() -> u64 {
 /// release-delay hold, and zero overflow/underflow.
 #[kani::proof]
 fn kani_arbitrator_accounting_claims_and_returns() {
-    use crate::memory::{ArbitratorAccounting, SlabOwner};
+    use crate::memory::{ArbitratorAccounting, ExternalUsage, SlabOwner};
 
     // Base case: fresh arbitrator satisfies every invariant (including `u64::MAX` budget).
     let base_budget = kani_any_bytes_or_overflow();
@@ -666,9 +666,21 @@ fn kani_arbitrator_accounting_claims_and_returns() {
     assert!(base.total_used_bytes() == 0);
     assert!(base.work_reserve_bytes() <= (base_budget >> 1));
 
-    // Inductive step over any reachable state.
+    // Inductive step over any reachable state + symbolic disjoint external `MemoryManager` usage.
     let mut st = kani_any_arbitrator_state();
     assert!(st.invariants_hold());
+    let ext = ExternalUsage {
+        non_cache_bytes: u64::from(kani::any::<u16>()),
+        cache_bytes: u64::from(kani::any::<u16>()),
+    };
+    let Some(initial_combined) = st
+        .total_used_bytes()
+        .checked_add(ext.non_cache_bytes)
+        .and_then(|v| v.checked_add(ext.cache_bytes))
+    else {
+        return;
+    };
+    kani::assume(initial_combined <= st.total_budget_bytes());
 
     let slab_bytes = st.slab_bytes();
     let op: u8 = kani::any();
@@ -680,9 +692,10 @@ fn kani_arbitrator_accounting_claims_and_returns() {
 
     match op {
         0 => {
-            if st.try_claim_cache_slab(pressure).is_ok() {
-                assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+            if st.try_claim_cache_slab_with_ext(pressure, ext).is_ok() {
+                assert!(st.combined_cache_bytes(ext) <= st.cache_target_with_ext(pressure, ext));
                 assert!(st.total_used_bytes() == before_total + slab_bytes);
+                assert!(st.combined_total_used_bytes(ext) <= st.total_budget_bytes());
             } else {
                 assert!(st.total_used_bytes() == before_total);
             }
@@ -694,8 +707,17 @@ fn kani_arbitrator_accounting_claims_and_returns() {
             }
         }
         2 => {
-            if st.try_charge_cache_meta(arg).is_ok() {
+            if st
+                .try_charge_cache_meta_with_ext(arg, pressure, ext)
+                .is_ok()
+            {
+                if arg > 0 {
+                    assert!(
+                        st.combined_cache_bytes(ext) <= st.cache_target_with_ext(pressure, ext)
+                    );
+                }
                 assert!(st.total_used_bytes() == before_total + arg);
+                assert!(st.combined_total_used_bytes(ext) <= st.total_budget_bytes());
             } else {
                 assert!(st.total_used_bytes() == before_total);
             }
@@ -707,13 +729,19 @@ fn kani_arbitrator_accounting_claims_and_returns() {
             }
         }
         4 => {
-            if st.try_claim_cache_large(arg, pressure).is_ok() {
+            if st
+                .try_claim_cache_large_with_ext(arg, pressure, ext)
+                .is_ok()
+            {
                 // Zero-byte claims are explicit no-ops even while cache awaits eviction below a
                 // newly lowered pressure target; positive claims enforce the target strictly.
                 if arg > 0 {
-                    assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+                    assert!(
+                        st.combined_cache_bytes(ext) <= st.cache_target_with_ext(pressure, ext)
+                    );
                 }
                 assert!(st.total_used_bytes() == before_total + arg);
+                assert!(st.combined_total_used_bytes(ext) <= st.total_budget_bytes());
             } else {
                 assert!(st.total_used_bytes() == before_total);
             }
@@ -725,28 +753,36 @@ fn kani_arbitrator_accounting_claims_and_returns() {
             }
         }
         6 => {
-            if st.try_claim_work_slab(SlabOwner::QueryWork, now).is_ok() {
+            if st
+                .try_claim_work_slab_with_ext(SlabOwner::QueryWork, ext, now)
+                .is_ok()
+            {
                 assert!(st.total_used_bytes() == before_total + slab_bytes);
+                assert!(st.combined_total_used_bytes(ext) <= st.total_budget_bytes());
             } else {
                 assert!(st.total_used_bytes() == before_total);
             }
         }
         7 => {
             if st.work_slab_bytes() >= slab_bytes {
-                st.return_work_slab(SlabOwner::QueryWork, now);
+                st.return_work_slab_with_ext(SlabOwner::QueryWork, ext, now);
                 assert!(st.total_used_bytes() == before_total - slab_bytes);
             }
         }
         8 => {
-            if st.try_claim_work_slab(SlabOwner::WriteBuffer, now).is_ok() {
+            if st
+                .try_claim_work_slab_with_ext(SlabOwner::WriteBuffer, ext, now)
+                .is_ok()
+            {
                 assert!(st.total_used_bytes() == before_total + slab_bytes);
+                assert!(st.combined_total_used_bytes(ext) <= st.total_budget_bytes());
             } else {
                 assert!(st.total_used_bytes() == before_total);
             }
         }
         9 => {
             if st.write_buffer_bytes() >= slab_bytes {
-                st.return_work_slab(SlabOwner::WriteBuffer, now);
+                st.return_work_slab_with_ext(SlabOwner::WriteBuffer, ext, now);
                 assert!(st.total_used_bytes() == before_total - slab_bytes);
             }
         }
@@ -766,18 +802,31 @@ fn kani_arbitrator_accounting_claims_and_returns() {
     }
 
     assert!(st.invariants_hold());
+    assert!(st.combined_total_used_bytes(ext) <= st.total_budget_bytes());
 }
 
-/// Unbounded mathematical induction over production [`crate::memory::ArbitratorAccounting::transfer_slab`]
+/// Unbounded mathematical induction over production [`crate::memory::ArbitratorAccounting::transfer_slab_with_ext`]
 /// across all 9 `(from, to)` [`crate::memory::SlabOwner`] pairs (`ADR-0121`): proves exact
 /// gap-free byte conservation (`total_used_bytes` unchanged), cache target enforcement on
 /// transfer into `CacheSlab`, and untouched `non_cache_high_water` on rejected transfers.
 #[kani::proof]
 fn kani_arbitrator_accounting_transfers() {
-    use crate::memory::SlabOwner;
+    use crate::memory::{ExternalUsage, SlabOwner};
 
     let mut st = kani_any_arbitrator_state();
     assert!(st.invariants_hold());
+    let ext = ExternalUsage {
+        non_cache_bytes: u64::from(kani::any::<u16>()),
+        cache_bytes: u64::from(kani::any::<u16>()),
+    };
+    let Some(initial_combined) = st
+        .total_used_bytes()
+        .checked_add(ext.non_cache_bytes)
+        .and_then(|v| v.checked_add(ext.cache_bytes))
+    else {
+        return;
+    };
+    kani::assume(initial_combined <= st.total_budget_bytes());
 
     let owners = [
         SlabOwner::CacheSlab,
@@ -795,11 +844,12 @@ fn kani_arbitrator_accounting_transfers() {
     let before_total = st.total_used_bytes();
     let hw_before = st.non_cache_high_water();
 
-    let res = st.transfer_slab(from, to, pressure, now);
+    let res = st.transfer_slab_with_ext(from, to, pressure, ext, now);
     assert!(st.total_used_bytes() == before_total);
+    assert!(st.combined_total_used_bytes(ext) == initial_combined);
     if res.is_ok() {
         if from != to && to == SlabOwner::CacheSlab {
-            assert!(st.cache_used_bytes() <= st.cache_target_with_pressure(pressure));
+            assert!(st.combined_cache_bytes(ext) <= st.cache_target_with_ext(pressure, ext));
         }
     } else {
         assert!(st.non_cache_high_water() == hw_before);

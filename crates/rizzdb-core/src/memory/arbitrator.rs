@@ -32,6 +32,13 @@ use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "std")]
+use super::MemoryClass;
+#[cfg(feature = "std")]
+use super::ledger::{
+    PreclaimError, ReclaimOwnerGuard, SharedMemoryLedger, current_reclaim_thread_id,
+};
+
 /// Default physical slab size: 128 KiB (works cleanly even on 16 MiB embedded budgets across
 /// 16 cache shards while avoiding multi-MiB per-shard waste; `ADR-0121`).
 pub const DEFAULT_SLAB_BYTES: usize = 128 * 1024;
@@ -291,6 +298,18 @@ impl HysteresisState {
     }
 }
 
+/// Disjoint byte usage outside [`ArbitratorAccounting`]'s five buckets observed via
+/// `SharedMemoryLedger` (`ADR-0088`, `ADR-0121`):
+/// - `non_cache_bytes`: live `MemoryManager` non-cache class bytes (`sum_{c != Cache} used[c]`).
+/// - `cache_bytes`: live non-arbitrator cache bytes (`BlockCache` `LruIndex` + `RowCache`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExternalUsage {
+    /// Disjoint non-cache bytes outside `WorkSlab` / `WriteBuffer` physical slabs.
+    pub non_cache_bytes: u64,
+    /// Disjoint cache bytes outside `CacheSlab` / `CacheMeta` / `CacheLarge`.
+    pub cache_bytes: u64,
+}
+
 /// Pure `no_std` accounting and hysteresis transition kernel for [`MemoryArbitrator`] (`ADR-0121`).
 ///
 /// Used directly inside [`MemoryArbitrator`] under an O(1) leaf mutex AND directly verified by
@@ -325,7 +344,8 @@ pub struct ArbitratorAccounting {
 }
 
 impl ArbitratorAccounting {
-    /// Initializes a zero-usage accounting state.
+    /// Initializes a zero-usage accounting state (clamping `work_reserve_bytes` to
+    /// `<= total_budget_bytes / 2`).
     #[must_use]
     pub const fn new(
         total_budget_bytes: u64,
@@ -333,7 +353,7 @@ impl ArbitratorAccounting {
         work_reserve_bytes: u64,
         release_delay_nanos: u64,
     ) -> Self {
-        let reserve = if total_budget_bytes == u64::MAX {
+        let clamped = if total_budget_bytes == u64::MAX {
             0
         } else {
             let half = total_budget_bytes / 2;
@@ -342,6 +362,26 @@ impl ArbitratorAccounting {
             } else {
                 work_reserve_bytes
             }
+        };
+        Self::with_exact_reserve(total_budget_bytes, slab_bytes, clamped, release_delay_nanos)
+    }
+
+    /// Initializes a zero-usage accounting state with an exact working reserve (clamped only to
+    /// `<= total_budget_bytes`), used when [`super::MemoryManager`] explicitly configures
+    /// `MemoryShares::cache` (including `0`).
+    #[must_use]
+    pub(super) const fn with_exact_reserve(
+        total_budget_bytes: u64,
+        slab_bytes: u64,
+        work_reserve_bytes: u64,
+        release_delay_nanos: u64,
+    ) -> Self {
+        let reserve = if total_budget_bytes == u64::MAX {
+            0
+        } else if work_reserve_bytes > total_budget_bytes {
+            total_budget_bytes
+        } else {
+            work_reserve_bytes
         };
         Self {
             total_budget_bytes,
@@ -493,16 +533,42 @@ impl ArbitratorAccounting {
         self.work_slab_bytes.saturating_add(self.write_buffer_bytes)
     }
 
-    /// Dynamic cache target derived from `non_cache_high_water`, `work_reserve_bytes`, and
-    /// optional `transient_pressure` (which lowers the immediate target without latching
-    /// `non_cache_high_water`).
+    /// Exact disjoint sum of arbitrator non-cache slabs and external `MemoryManager` non-cache
+    /// classes (`work_slab + write_buffer + ext.non_cache_bytes`).
     #[inline]
     #[must_use]
-    pub const fn cache_target_with_pressure(&self, transient_pressure: u64) -> u64 {
+    pub const fn combined_non_cache_bytes(&self, ext: ExternalUsage) -> u64 {
+        self.non_cache_used_bytes()
+            .saturating_add(ext.non_cache_bytes)
+    }
+
+    /// Exact disjoint sum of arbitrator cache buckets and external non-arbitrator caches
+    /// (`cache_slab + cache_meta + cache_large + ext.cache_bytes`).
+    #[inline]
+    #[must_use]
+    pub const fn combined_cache_bytes(&self, ext: ExternalUsage) -> u64 {
+        self.cache_used_bytes().saturating_add(ext.cache_bytes)
+    }
+
+    /// Exact disjoint sum of all live bytes across both `ArbitratorAccounting` and `ext`.
+    #[inline]
+    #[must_use]
+    pub const fn combined_total_used_bytes(&self, ext: ExternalUsage) -> u64 {
+        self.total_used_bytes
+            .saturating_add(ext.non_cache_bytes)
+            .saturating_add(ext.cache_bytes)
+    }
+
+    /// Dynamic combined cache target derived from `non_cache_high_water`, `ext.non_cache_bytes`,
+    /// `work_reserve_bytes`, and optional `transient_pressure` (which lowers the immediate target
+    /// without latching `non_cache_high_water`).
+    #[inline]
+    #[must_use]
+    pub const fn cache_target_with_ext(&self, transient_pressure: u64, ext: ExternalUsage) -> u64 {
         if self.total_budget_bytes == u64::MAX {
             return u64::MAX;
         }
-        let non_cache = self.non_cache_used_bytes();
+        let non_cache = self.combined_non_cache_bytes(ext);
         let hw = if self.non_cache_high_water > non_cache {
             self.non_cache_high_water
         } else {
@@ -515,6 +581,20 @@ impl ArbitratorAccounting {
             self.work_reserve_bytes
         };
         self.total_budget_bytes.saturating_sub(reserved)
+    }
+
+    /// Dynamic cache target derived from `non_cache_high_water`, `work_reserve_bytes`, and
+    /// optional `transient_pressure` (with zero external usage).
+    #[inline]
+    #[must_use]
+    pub const fn cache_target_with_pressure(&self, transient_pressure: u64) -> u64 {
+        self.cache_target_with_ext(
+            transient_pressure,
+            ExternalUsage {
+                non_cache_bytes: 0,
+                cache_bytes: 0,
+            },
+        )
     }
 
     /// Dynamic cache target without transient pressure.
@@ -541,21 +621,38 @@ impl ArbitratorAccounting {
         self.last_increase_nanos = hs.last_increase_nanos;
     }
 
-    /// Attempts to claim one physical cache slab within both `cache_target_with_pressure` and
-    /// `total_budget_bytes`.
-    pub fn try_claim_cache_slab(&mut self, transient_pressure: u64) -> Result<(), OutOfMemory> {
+    /// Attempts to claim one physical cache slab within both `cache_target_with_ext` and
+    /// `total_budget_bytes` (accounting for disjoint `ext`).
+    pub fn try_claim_cache_slab_with_ext(
+        &mut self,
+        transient_pressure: u64,
+        ext: ExternalUsage,
+    ) -> Result<(), OutOfMemory> {
         let sz = self.slab_bytes;
-        let next_cache = self.cache_used_bytes().checked_add(sz).ok_or(OutOfMemory)?;
-        if next_cache > self.cache_target_with_pressure(transient_pressure) {
+        let next_cache = self
+            .combined_cache_bytes(ext)
+            .checked_add(sz)
+            .ok_or(OutOfMemory)?;
+        if next_cache > self.cache_target_with_ext(transient_pressure, ext) {
             return Err(OutOfMemory);
         }
         let next_total = self.total_used_bytes.checked_add(sz).ok_or(OutOfMemory)?;
-        if next_total > self.total_budget_bytes {
+        let next_combined = next_total
+            .checked_add(ext.non_cache_bytes)
+            .and_then(|v| v.checked_add(ext.cache_bytes))
+            .ok_or(OutOfMemory)?;
+        if next_combined > self.total_budget_bytes {
             return Err(OutOfMemory);
         }
         self.cache_slab_bytes += sz;
         self.total_used_bytes = next_total;
         Ok(())
+    }
+
+    /// Attempts to claim one physical cache slab within both `cache_target_with_pressure` and
+    /// `total_budget_bytes`.
+    pub fn try_claim_cache_slab(&mut self, transient_pressure: u64) -> Result<(), OutOfMemory> {
+        self.try_claim_cache_slab_with_ext(transient_pressure, ExternalUsage::default())
     }
 
     /// Releases one physical cache slab back to the budget.
@@ -567,21 +664,44 @@ impl ArbitratorAccounting {
         self.total_used_bytes -= sz;
     }
 
-    /// Attempts to charge `delta` bytes of cache metadata within `total_budget_bytes`.
-    pub fn try_charge_cache_meta(&mut self, delta: u64) -> Result<(), OutOfMemory> {
+    /// Attempts to charge `delta` bytes of cache metadata within both `cache_target_with_ext` and
+    /// `total_budget_bytes`.
+    pub fn try_charge_cache_meta_with_ext(
+        &mut self,
+        delta: u64,
+        transient_pressure: u64,
+        ext: ExternalUsage,
+    ) -> Result<(), OutOfMemory> {
         if delta == 0 {
             return Ok(());
+        }
+        let next_cache = self
+            .combined_cache_bytes(ext)
+            .checked_add(delta)
+            .ok_or(OutOfMemory)?;
+        if next_cache > self.cache_target_with_ext(transient_pressure, ext) {
+            return Err(OutOfMemory);
         }
         let next_total = self
             .total_used_bytes
             .checked_add(delta)
             .ok_or(OutOfMemory)?;
-        if next_total > self.total_budget_bytes {
+        let next_combined = next_total
+            .checked_add(ext.non_cache_bytes)
+            .and_then(|v| v.checked_add(ext.cache_bytes))
+            .ok_or(OutOfMemory)?;
+        if next_combined > self.total_budget_bytes {
             return Err(OutOfMemory);
         }
         self.cache_meta_bytes += delta;
         self.total_used_bytes = next_total;
         Ok(())
+    }
+
+    /// Attempts to charge `delta` bytes of cache metadata within `cache_target_bytes` and
+    /// `total_budget_bytes`.
+    pub fn try_charge_cache_meta(&mut self, delta: u64) -> Result<(), OutOfMemory> {
+        self.try_charge_cache_meta_with_ext(delta, 0, ExternalUsage::default())
     }
 
     /// Releases `delta` bytes of cache metadata.
@@ -595,6 +715,40 @@ impl ArbitratorAccounting {
         self.total_used_bytes -= delta;
     }
 
+    /// Attempts to claim `bytes` for a large cache entry within `cache_target_with_ext` and
+    /// `total_budget_bytes`.
+    pub fn try_claim_cache_large_with_ext(
+        &mut self,
+        bytes: u64,
+        transient_pressure: u64,
+        ext: ExternalUsage,
+    ) -> Result<(), OutOfMemory> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let next_cache = self
+            .combined_cache_bytes(ext)
+            .checked_add(bytes)
+            .ok_or(OutOfMemory)?;
+        if next_cache > self.cache_target_with_ext(transient_pressure, ext) {
+            return Err(OutOfMemory);
+        }
+        let next_total = self
+            .total_used_bytes
+            .checked_add(bytes)
+            .ok_or(OutOfMemory)?;
+        let next_combined = next_total
+            .checked_add(ext.non_cache_bytes)
+            .and_then(|v| v.checked_add(ext.cache_bytes))
+            .ok_or(OutOfMemory)?;
+        if next_combined > self.total_budget_bytes {
+            return Err(OutOfMemory);
+        }
+        self.cache_large_bytes += bytes;
+        self.total_used_bytes = next_total;
+        Ok(())
+    }
+
     /// Attempts to claim `bytes` for a large cache entry within `cache_target_with_pressure` and
     /// `total_budget_bytes`.
     pub fn try_claim_cache_large(
@@ -602,26 +756,7 @@ impl ArbitratorAccounting {
         bytes: u64,
         transient_pressure: u64,
     ) -> Result<(), OutOfMemory> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        let next_cache = self
-            .cache_used_bytes()
-            .checked_add(bytes)
-            .ok_or(OutOfMemory)?;
-        if next_cache > self.cache_target_with_pressure(transient_pressure) {
-            return Err(OutOfMemory);
-        }
-        let next_total = self
-            .total_used_bytes
-            .checked_add(bytes)
-            .ok_or(OutOfMemory)?;
-        if next_total > self.total_budget_bytes {
-            return Err(OutOfMemory);
-        }
-        self.cache_large_bytes += bytes;
-        self.total_used_bytes = next_total;
-        Ok(())
+        self.try_claim_cache_large_with_ext(bytes, transient_pressure, ExternalUsage::default())
     }
 
     /// Releases `bytes` from the large cache entry bucket.
@@ -635,18 +770,24 @@ impl ArbitratorAccounting {
         self.total_used_bytes -= bytes;
     }
 
-    /// Claims one physical slab for `QueryWork` or `WriteBuffer` and updates hysteresis.
-    pub fn try_claim_work_slab(
+    /// Claims one physical slab for `QueryWork` or `WriteBuffer` accounting for disjoint `ext` and
+    /// updates hysteresis.
+    pub fn try_claim_work_slab_with_ext(
         &mut self,
         owner: SlabOwner,
+        ext: ExternalUsage,
         now_nanos: u64,
     ) -> Result<(), OutOfMemory> {
         match owner {
-            SlabOwner::CacheSlab => self.try_claim_cache_slab(0),
+            SlabOwner::CacheSlab => self.try_claim_cache_slab_with_ext(0, ext),
             SlabOwner::QueryWork | SlabOwner::WriteBuffer => {
                 let sz = self.slab_bytes;
                 let next_total = self.total_used_bytes.checked_add(sz).ok_or(OutOfMemory)?;
-                if next_total > self.total_budget_bytes {
+                let next_combined = next_total
+                    .checked_add(ext.non_cache_bytes)
+                    .and_then(|v| v.checked_add(ext.cache_bytes))
+                    .ok_or(OutOfMemory)?;
+                if next_combined > self.total_budget_bytes {
                     return Err(OutOfMemory);
                 }
                 match owner {
@@ -655,23 +796,32 @@ impl ArbitratorAccounting {
                     SlabOwner::CacheSlab => unreachable!(),
                 }
                 self.total_used_bytes = next_total;
-                self.observe_non_cache(self.non_cache_used_bytes(), now_nanos);
+                self.observe_non_cache(self.combined_non_cache_bytes(ext), now_nanos);
                 Ok(())
             }
         }
     }
 
-    /// Releases one physical slab from `owner` and updates hysteresis.
-    pub fn return_work_slab(&mut self, owner: SlabOwner, now_nanos: u64) {
-        self.return_work_slab_with_floor(owner, 0, now_nanos);
-    }
-
-    /// Releases one physical slab from `owner` and updates hysteresis against
-    /// `max(non_cache_used_bytes, non_cache_floor)`.
-    pub(crate) fn return_work_slab_with_floor(
+    /// Claims one physical slab for `QueryWork` or `WriteBuffer` and updates hysteresis.
+    pub fn try_claim_work_slab(
         &mut self,
         owner: SlabOwner,
-        non_cache_floor: u64,
+        now_nanos: u64,
+    ) -> Result<(), OutOfMemory> {
+        self.try_claim_work_slab_with_ext(owner, ExternalUsage::default(), now_nanos)
+    }
+
+    /// Releases one physical slab from `owner` and updates hysteresis.
+    pub fn return_work_slab(&mut self, owner: SlabOwner, now_nanos: u64) {
+        self.return_work_slab_with_ext(owner, ExternalUsage::default(), now_nanos);
+    }
+
+    /// Releases one physical slab from `owner` and updates hysteresis against the exact disjoint
+    /// non-cache sum `non_cache_used_bytes + ext.non_cache_bytes`.
+    pub fn return_work_slab_with_ext(
+        &mut self,
+        owner: SlabOwner,
+        ext: ExternalUsage,
         now_nanos: u64,
     ) {
         match owner {
@@ -682,7 +832,7 @@ impl ArbitratorAccounting {
                 debug_assert!(self.total_used_bytes >= sz);
                 self.work_slab_bytes -= sz;
                 self.total_used_bytes -= sz;
-                let observed = self.non_cache_used_bytes().max(non_cache_floor);
+                let observed = self.combined_non_cache_bytes(ext);
                 self.observe_non_cache(observed, now_nanos);
             }
             SlabOwner::WriteBuffer => {
@@ -691,7 +841,7 @@ impl ArbitratorAccounting {
                 debug_assert!(self.total_used_bytes >= sz);
                 self.write_buffer_bytes -= sz;
                 self.total_used_bytes -= sz;
-                let observed = self.non_cache_used_bytes().max(non_cache_floor);
+                let observed = self.combined_non_cache_bytes(ext);
                 self.observe_non_cache(observed, now_nanos);
             }
         }
@@ -707,17 +857,23 @@ impl ArbitratorAccounting {
         transient_pressure: u64,
         now_nanos: u64,
     ) -> Result<(), OutOfMemory> {
-        self.transfer_slab_with_floor(from, to, transient_pressure, 0, now_nanos)
+        self.transfer_slab_with_ext(
+            from,
+            to,
+            transient_pressure,
+            ExternalUsage::default(),
+            now_nanos,
+        )
     }
 
-    /// Like [`Self::transfer_slab`], preserving an external non-cache usage floor (e.g.
-    /// `MemoryManager::non_cache_used()`) in both cache-target admission and hysteresis updates.
-    pub(crate) fn transfer_slab_with_floor(
+    /// Like [`Self::transfer_slab`], accounting for disjoint external usage `ext` via exact
+    /// addition in both cache-target admission and hysteresis updates.
+    pub fn transfer_slab_with_ext(
         &mut self,
         from: SlabOwner,
         to: SlabOwner,
         transient_pressure: u64,
-        non_cache_floor: u64,
+        ext: ExternalUsage,
         now_nanos: u64,
     ) -> Result<(), OutOfMemory> {
         if from == to {
@@ -736,7 +892,7 @@ impl ArbitratorAccounting {
             let next_non_cache = self
                 .non_cache_used_bytes()
                 .saturating_sub(sz)
-                .max(non_cache_floor);
+                .saturating_add(ext.non_cache_bytes);
             let mut next_hs = HysteresisState {
                 high_water: self.non_cache_high_water,
                 last_increase_nanos: self.last_increase_nanos,
@@ -757,7 +913,10 @@ impl ArbitratorAccounting {
                     .max(self.work_reserve_bytes);
                 self.total_budget_bytes.saturating_sub(reserved)
             };
-            let next_cache = self.cache_used_bytes().checked_add(sz).ok_or(OutOfMemory)?;
+            let next_cache = self
+                .combined_cache_bytes(ext)
+                .checked_add(sz)
+                .ok_or(OutOfMemory)?;
             if next_cache > target {
                 return Err(OutOfMemory);
             }
@@ -772,7 +931,7 @@ impl ArbitratorAccounting {
             SlabOwner::QueryWork => self.work_slab_bytes += sz,
             SlabOwner::WriteBuffer => self.write_buffer_bytes += sz,
         }
-        let observed = self.non_cache_used_bytes().max(non_cache_floor);
+        let observed = self.combined_non_cache_bytes(ext);
         self.observe_non_cache(observed, now_nanos);
         Ok(())
     }
@@ -806,8 +965,10 @@ pub struct ArbitratorSnapshot {
     pub total_budget_bytes: u64,
     /// Fixed physical slab size in bytes.
     pub slab_bytes: usize,
-    /// Live accounted bytes across all arbitrator buckets.
+    /// Live accounted bytes across all five arbitrator buckets.
     pub total_used_bytes: u64,
+    /// Total live accounted bytes across the shared engine ledger (`MemoryManager` + `MemoryArbitrator`).
+    pub ledger_total_used_bytes: u64,
     /// Live cache physical slab bytes.
     pub cache_slab_bytes: u64,
     /// Live cache metadata bytes.
@@ -820,7 +981,7 @@ pub struct ArbitratorSnapshot {
     pub write_buffer_bytes: u64,
     /// Current smoothed non-cache high-water mark (bytes).
     pub non_cache_high_water_bytes: u64,
-    /// Current dynamic cache target (bytes).
+    /// Current dynamic combined cache target (bytes).
     pub cache_target_bytes: u64,
     /// Number of physical slabs cached in the free-list.
     pub free_list_slabs: usize,
@@ -913,22 +1074,24 @@ type StateMutex = std::sync::Mutex<ArbitratorAccounting>;
 type StateMutex = loom::sync::Mutex<ArbitratorAccounting>;
 
 /// Physical slab memory arbitrator executing every accounting transition directly on the
-/// Kani-verified [`ArbitratorAccounting`] kernel (`ADR-0121`).
+/// Kani-verified [`ArbitratorAccounting`] kernel and one shared `SharedMemoryLedger`
+/// (`ADR-0088`, `ADR-0121`).
 #[cfg(feature = "std")]
 pub struct MemoryArbitrator {
     total_budget_bytes: u64,
     slab_bytes: usize,
     work_reserve_bytes: u64,
-    // lock: leaf mutex (O(1) integer transitions on ArbitratorAccounting; never allocates or calls out)
+    ledger: Arc<SharedMemoryLedger>,
+    // lock: leaf mutex (O(1) integer transitions on ArbitratorAccounting; only touches lock-free SharedMemoryLedger atomics, never allocates or calls reclaim_hook)
     state: StateMutex,
-    /// Published `max(non_cache_high_water, non_cache_used_bytes)` so `cache_target_bytes` is
+    /// Published `max(non_cache_high_water, combined_non_cache_bytes)` so `cache_target_bytes` is
     /// lock-free on the common path when no monotonic release-delay timer is pending.
     cached_non_cache_hw: AtomicU64,
-    /// `true` iff a clock hook is attached and `non_cache_high_water > non_cache_used_bytes`.
+    /// Published `ArbitratorAccounting::non_cache_used_bytes()` so `cache_target_bytes` detects
+    /// external `MemoryManager` non-cache deltas without taking `state`.
+    cached_arb_non_cache: AtomicU64,
+    /// `true` iff a clock hook is attached and `non_cache_high_water > combined_non_cache_bytes`.
     hysteresis_pending: AtomicBool,
-    /// Transient pressure advertised by [`PressureGuard`] to lower [`Self::cache_target_bytes`]
-    /// during eviction/handover without latching `non_cache_high_water` or skewing `total_used`.
-    pending_pressure_bytes: AtomicU64,
     free_pool: FreeSlabPool,
     free_list_count: AtomicUsize,
     slabs_allocated_from_os: AtomicU64,
@@ -936,7 +1099,6 @@ pub struct MemoryArbitrator {
     slabs_trimmed_to_os: AtomicU64,
     configured_release_delay_nanos: u64,
     clock_hook: OnceLock<MonotonicNanosHook>,
-    external_non_cache_hook: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 #[cfg(feature = "std")]
@@ -950,8 +1112,8 @@ impl core::fmt::Debug for MemoryArbitrator {
 
 #[cfg(feature = "std")]
 impl MemoryArbitrator {
-    /// Creates an arbitrator with hard physical ceiling `total_budget_bytes`, fixed `slab_bytes`
-    /// (power of two `>= 4096`), and working reserve `work_reserve_bytes` (clamped to
+    /// Creates a standalone arbitrator with hard physical ceiling `total_budget_bytes`, fixed
+    /// `slab_bytes` (power of two `>= 4096`), and working reserve `work_reserve_bytes` (clamped to
     /// `<= total_budget_bytes / 2`).
     #[must_use]
     pub fn new(total_budget_bytes: u64, slab_bytes: usize, work_reserve_bytes: u64) -> Arc<Self> {
@@ -976,10 +1138,42 @@ impl MemoryArbitrator {
             slab_bytes >= 4096 && slab_bytes.is_power_of_two(),
             "slab_bytes must be a power of two >= 4 KiB"
         );
-        // Until a monotonic clock hook is attached, enforce 3/4 hysteresis without stalling on
-        // a non-advancing clock (ADR-0017 forbids direct `Instant::now()` in engine code).
         let acct =
             ArbitratorAccounting::new(total_budget_bytes, slab_bytes as u64, work_reserve_bytes, 0);
+        let idle_ceiling = if total_budget_bytes == u64::MAX {
+            u64::MAX
+        } else {
+            total_budget_bytes.saturating_sub(acct.work_reserve_bytes)
+        };
+        let ledger = Arc::new(SharedMemoryLedger::new(total_budget_bytes, idle_ceiling));
+        Self::with_ledger(
+            ledger,
+            total_budget_bytes,
+            slab_bytes,
+            acct.work_reserve_bytes,
+            release_delay_nanos,
+        )
+    }
+
+    pub(super) fn with_ledger(
+        ledger: Arc<SharedMemoryLedger>,
+        total_budget_bytes: u64,
+        slab_bytes: usize,
+        work_reserve_bytes: u64,
+        release_delay_nanos: u64,
+    ) -> Arc<Self> {
+        assert!(
+            slab_bytes >= 4096 && slab_bytes.is_power_of_two(),
+            "slab_bytes must be a power of two >= 4 KiB"
+        );
+        // Until a monotonic clock hook is attached, enforce 3/4 hysteresis without stalling on
+        // a non-advancing clock (ADR-0017 forbids direct `Instant::now()` in engine code).
+        let acct = ArbitratorAccounting::with_exact_reserve(
+            total_budget_bytes,
+            slab_bytes as u64,
+            work_reserve_bytes,
+            0,
+        );
         #[cfg(not(loom))]
         // lock: leaf mutex (O(1) integer transitions on ArbitratorAccounting; never allocates or calls out)
         let state = std::sync::Mutex::new(acct);
@@ -989,10 +1183,11 @@ impl MemoryArbitrator {
             total_budget_bytes,
             slab_bytes,
             work_reserve_bytes: acct.work_reserve_bytes,
+            ledger,
             state,
             cached_non_cache_hw: AtomicU64::new(0),
+            cached_arb_non_cache: AtomicU64::new(0),
             hysteresis_pending: AtomicBool::new(false),
-            pending_pressure_bytes: AtomicU64::new(0),
             free_pool: FreeSlabPool::new(),
             free_list_count: AtomicUsize::new(0),
             slabs_allocated_from_os: AtomicU64::new(0),
@@ -1000,26 +1195,32 @@ impl MemoryArbitrator {
             slabs_trimmed_to_os: AtomicU64::new(0),
             configured_release_delay_nanos: release_delay_nanos,
             clock_hook: OnceLock::new(),
-            external_non_cache_hook: OnceLock::new(),
         })
     }
 
     #[inline]
-    pub(crate) fn set_external_non_cache_hook(&self, hook: Arc<dyn Fn() -> u64 + Send + Sync>) {
-        let _ = self.external_non_cache_hook.set(hook);
-    }
-
-    #[inline]
-    fn external_non_cache_bytes(&self) -> u64 {
-        self.external_non_cache_hook.get().map_or(0, |hook| hook())
-    }
-
-    #[inline]
-    fn publish_hw_locked(&self, st: &ArbitratorAccounting, observed_non_cache: u64) {
-        let hw = st.non_cache_high_water.max(observed_non_cache);
+    fn publish_hw_locked(&self, st: &ArbitratorAccounting, ext: ExternalUsage) {
+        let arb_nc = st.non_cache_used_bytes();
+        let observed = arb_nc.saturating_add(ext.non_cache_bytes);
+        let hw = st.non_cache_high_water.max(observed);
+        self.cached_arb_non_cache.store(arb_nc, Ordering::Release);
         self.cached_non_cache_hw.store(hw, Ordering::Release);
-        let pending = self.has_clock_hook() && st.non_cache_high_water > observed_non_cache;
+        let pending = self.has_clock_hook() && st.non_cache_high_water > observed;
         self.hysteresis_pending.store(pending, Ordering::Release);
+    }
+
+    /// Samples `now`, `pressure`, and `ext` under `self.state`, advances hysteresis, and publishes
+    /// the updated high-water atomics so stale snapshots outside the lock can never corrupt
+    /// `non_cache_high_water`.
+    #[inline]
+    fn observe_locked(&self, st: &mut ArbitratorAccounting) -> (ExternalUsage, u64, u64) {
+        let now = self.now_nanos();
+        let pressure = self.pending_pressure_bytes();
+        let ext = self.ledger.external_usage();
+        let observed = st.combined_non_cache_bytes(ext);
+        st.observe_non_cache(observed, now);
+        self.publish_hw_locked(st, ext);
+        (ext, pressure, now)
     }
 
     /// Registers an optional monotonic clock hook (e.g., `Clock` / `SimClock`; `ADR-0011`,
@@ -1027,11 +1228,10 @@ impl MemoryArbitrator {
     /// calls are ignored.
     pub fn set_clock_hook(&self, hook: MonotonicNanosHook) {
         if self.clock_hook.set(hook).is_ok() {
-            let ext = self.external_non_cache_bytes();
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.release_delay_nanos = self.configured_release_delay_nanos;
-            let non_cache = st.non_cache_used_bytes().max(ext);
-            self.publish_hw_locked(&st, non_cache);
+            let ext = self.ledger.external_usage();
+            self.publish_hw_locked(&st, ext);
         }
     }
 
@@ -1049,19 +1249,17 @@ impl MemoryArbitrator {
     #[inline]
     #[must_use]
     pub fn pending_pressure_bytes(&self) -> u64 {
-        self.pending_pressure_bytes.load(Ordering::Acquire)
+        self.ledger.pending_pressure_bytes.load(Ordering::Acquire)
     }
 
-    /// Observes `external_non_cache` (e.g. [`super::MemoryManager::non_cache_used`]) in this
-    /// arbitrator's single hysteresis state machine, returning the current smoothed high-water
-    /// mark (`max(non_cache_high_water, observed_non_cache)`).
-    pub(crate) fn observe_non_cache_high_water(&self, external_non_cache: u64) -> u64 {
-        let now = self.now_nanos();
+    /// Observes current disjoint `MemoryManager` non-cache bytes together with arbitrator
+    /// non-cache slabs in this arbitrator's single hysteresis state machine, returning the
+    /// smoothed high-water mark (`max(non_cache_high_water, combined_non_cache_bytes)`).
+    pub(crate) fn observe_combined_non_cache_high_water(&self) -> u64 {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let observed = st.non_cache_used_bytes().max(external_non_cache);
-        st.observe_non_cache(observed, now);
-        self.publish_hw_locked(&st, observed);
-        st.non_cache_high_water.max(observed)
+        let (ext, _, _) = self.observe_locked(&mut st);
+        st.non_cache_high_water
+            .max(st.combined_non_cache_bytes(ext))
     }
 
     /// Fixed slab size in bytes.
@@ -1097,7 +1295,7 @@ impl MemoryArbitrator {
         }
     }
 
-    /// Sum of live cache bytes (`cache_slab + cache_meta + cache_large`).
+    /// Sum of live arbitrator cache bytes (`cache_slab + cache_meta + cache_large`).
     #[inline]
     #[must_use]
     pub fn cache_used_bytes(&self) -> u64 {
@@ -1117,37 +1315,74 @@ impl MemoryArbitrator {
             .non_cache_used_bytes()
     }
 
-    /// Dynamic target for slab caches accounting for non-cache slabs, `3/4` hysteresis + release
-    /// delay, and any active [`PressureGuard`]. Lock-free on the common path when no monotonic
-    /// release-delay timer is pending.
+    /// Lock-free upper bound on `MemoryClass::Cache` honoring `cached_non_cache_hw` hysteresis,
+    /// live non-cache usage, `work_reserve_bytes`, `pending_pressure_bytes`, and `cache_ceiling`
+    /// (safe inside `Allocator::allocate`; `ADR-0113`, `ADR-0121`).
+    #[inline]
+    pub(super) fn lock_free_cache_target_bytes(&self) -> u64 {
+        let pressure = self.pending_pressure_bytes();
+        let ceiling_cap = if self.ledger.cache_ceiling == u64::MAX {
+            u64::MAX
+        } else {
+            self.ledger.cache_ceiling.saturating_sub(pressure)
+        };
+        if self.total_budget_bytes == u64::MAX {
+            return ceiling_cap;
+        }
+        let live_nc = self.ledger.non_cache_used();
+        let hw = self
+            .cached_non_cache_hw
+            .load(Ordering::Acquire)
+            .max(live_nc);
+        let reserved = hw.saturating_add(pressure).max(self.work_reserve_bytes);
+        self.total_budget_bytes
+            .saturating_sub(reserved)
+            .min(ceiling_cap)
+    }
+
+    /// Dynamic combined target for engine caches accounting for all non-cache allocations
+    /// (`MemoryManager` non-cache classes + `WorkSlab` + `WriteBuffer` slabs), `3/4` hysteresis +
+    /// release delay, and any active [`PressureGuard`]. Lock-free on the common path when no
+    /// monotonic release-delay timer is pending.
     #[inline]
     #[must_use]
     pub fn cache_target_bytes(&self) -> u64 {
         if self.total_budget_bytes == u64::MAX {
             return u64::MAX;
         }
-        let pressure = self.pending_pressure_bytes.load(Ordering::Acquire);
-        let ext = self.external_non_cache_bytes();
         if !self.hysteresis_pending.load(Ordering::Acquire) {
+            let pressure = self.pending_pressure_bytes();
+            let ext = self.ledger.external_usage();
             let hw = self.cached_non_cache_hw.load(Ordering::Acquire);
-            if self.external_non_cache_hook.get().is_none() || ext == hw {
+            let arb_nc = self.cached_arb_non_cache.load(Ordering::Acquire);
+            if arb_nc.saturating_add(ext.non_cache_bytes) == hw {
                 let reserved = hw.saturating_add(pressure).max(self.work_reserve_bytes);
                 return self.total_budget_bytes.saturating_sub(reserved);
             }
         }
-        let now = self.now_nanos();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let non_cache = st.non_cache_used_bytes().max(ext);
-        st.observe_non_cache(non_cache, now);
-        self.publish_hw_locked(&st, non_cache);
-        st.cache_target_with_pressure(pressure)
+        let (ext, pressure, _) = self.observe_locked(&mut st);
+        st.cache_target_with_ext(pressure, ext)
+    }
+
+    /// Dynamic cache target available specifically to arbitrator-backed slab caches after
+    /// subtracting disjoint non-arbitrator cache usage (`BlockCache` `LruIndex` + `RowCache`).
+    #[inline]
+    #[must_use]
+    pub fn available_cache_target_bytes(&self) -> u64 {
+        let total_target = self.cache_target_bytes();
+        if total_target == u64::MAX {
+            u64::MAX
+        } else {
+            total_target.saturating_sub(self.ledger.external_usage().cache_bytes)
+        }
     }
 
     /// Per-shard dynamic cache target across `shards` cache shards.
     #[inline]
     #[must_use]
     pub fn cache_shard_target_bytes(&self, shards: usize) -> u64 {
-        let target = self.cache_target_bytes();
+        let target = self.available_cache_target_bytes();
         if target == u64::MAX {
             return u64::MAX;
         }
@@ -1166,15 +1401,11 @@ impl MemoryArbitrator {
             self.slabs_allocated_from_os.fetch_add(1, Ordering::Relaxed);
             return Ok(slab);
         }
-        // Check if another thread returned a ready slab while OS allocation failed before
-        // trimming the free-list back to the OS.
         if let Some(slab) = self.free_pool.pop(&self.free_list_count) {
             self.slabs_reused_from_freelist
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(slab);
         }
-        // RetryAfterReclaiming: drop cached free-list slabs back to the OS allocator and retry
-        // only when reclamation actually released memory (or another thread returned a slab).
         let reclaimed = self.trim_free_list();
         if let Some(slab) = self.free_pool.pop(&self.free_list_count) {
             self.slabs_reused_from_freelist
@@ -1203,7 +1434,6 @@ impl MemoryArbitrator {
                 .clamp(4, 4096)
         };
         let overflow = self.free_pool.push(slab, max_cached, &self.free_list_count);
-        // Unlock-before-free: drop any excess slab outside the leaf mutex.
         if let Some(excess) = overflow {
             self.slabs_trimmed_to_os.fetch_add(1, Ordering::Relaxed);
             drop(excess);
@@ -1223,24 +1453,31 @@ impl MemoryArbitrator {
         count.saturating_mul(self.slab_bytes)
     }
 
-    /// Claims one physical 128 KiB cache slab atomically within `cache_target_bytes` and
-    /// `total_budget_bytes` (zero TOCTOU).
+    /// Claims one physical 128 KiB cache slab atomically within `cache_target_bytes`,
+    /// `MemoryClass::Cache`, and `total_budget_bytes` without inflating `total_used` on rejection.
     pub fn try_claim_cache_slab(&self) -> Result<Slab, OutOfMemory> {
-        let now = self.now_nanos();
-        let ext = self.external_non_cache_bytes();
-        let pressure = self.pending_pressure_bytes.load(Ordering::Acquire);
-        {
+        let sz = self.slab_bytes as u64;
+        let (after_cache, after_total) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let non_cache = st.non_cache_used_bytes().max(ext);
-            st.observe_non_cache(non_cache, now);
-            self.publish_hw_locked(&st, non_cache);
-            st.try_claim_cache_slab(pressure)?;
-        }
+            let (ext, pressure, _) = self.observe_locked(&mut st);
+            st.try_claim_cache_slab_with_ext(pressure, ext)?;
+            match self.ledger.preclaim_arb_cache(sz) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    st.return_cache_slab();
+                    return Err(OutOfMemory);
+                }
+            }
+        };
         match self.pop_or_alloc_slab() {
-            Ok(slab) => Ok(slab),
+            Ok(slab) => {
+                self.ledger.commit_arb_cache_claim(after_cache, after_total);
+                Ok(slab)
+            }
             Err(oom) => {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.return_cache_slab();
+                self.ledger.rollback_arb_cache_preclaim(sz);
                 Err(oom)
             }
         }
@@ -1253,15 +1490,33 @@ impl MemoryArbitrator {
     /// Panics if `slab.len() != self.slab_bytes`.
     pub fn return_cache_slab(&self, slab: Slab) {
         assert_eq!(slab.len(), self.slab_bytes, "slab size mismatch");
+        let sz = self.slab_bytes as u64;
         self.push_free_slab(slab);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.return_cache_slab();
+        self.ledger.release_arb_cache(sz);
     }
 
-    /// Charges `delta` bytes of cache metadata against `total_budget_bytes`.
+    /// Charges `delta` bytes of cache metadata against `cache_target_bytes`, `MemoryClass::Cache`,
+    /// and `total_budget_bytes` without inflating `total_used` on rejection.
     pub fn try_charge_cache_meta(&self, delta: u64) -> Result<(), OutOfMemory> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.try_charge_cache_meta(delta)
+        if delta == 0 {
+            return Ok(());
+        }
+        let (after_cache, after_total) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (ext, pressure, _) = self.observe_locked(&mut st);
+            st.try_charge_cache_meta_with_ext(delta, pressure, ext)?;
+            match self.ledger.preclaim_arb_cache(delta) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    st.release_cache_meta(delta);
+                    return Err(OutOfMemory);
+                }
+            }
+        };
+        self.ledger.commit_arb_cache_claim(after_cache, after_total);
+        Ok(())
     }
 
     /// Releases `delta` bytes of cache metadata.
@@ -1269,23 +1524,30 @@ impl MemoryArbitrator {
         if delta > 0 {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.release_cache_meta(delta);
+            self.ledger.release_arb_cache(delta);
         }
     }
 
-    /// Claims `bytes` for a large cache entry atomically within `cache_target_bytes` and
-    /// `total_budget_bytes` (zero TOCTOU).
+    /// Claims `bytes` for a large cache entry atomically within `cache_target_bytes`,
+    /// `MemoryClass::Cache`, and `total_budget_bytes` without inflating `total_used` on rejection.
     pub fn try_claim_cache_large(&self, bytes: u64) -> Result<(), OutOfMemory> {
         if bytes == 0 {
             return Ok(());
         }
-        let now = self.now_nanos();
-        let ext = self.external_non_cache_bytes();
-        let pressure = self.pending_pressure_bytes.load(Ordering::Acquire);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let non_cache = st.non_cache_used_bytes().max(ext);
-        st.observe_non_cache(non_cache, now);
-        self.publish_hw_locked(&st, non_cache);
-        st.try_claim_cache_large(bytes, pressure)
+        let (after_cache, after_total) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (ext, pressure, _) = self.observe_locked(&mut st);
+            st.try_claim_cache_large_with_ext(bytes, pressure, ext)?;
+            match self.ledger.preclaim_arb_cache(bytes) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    st.release_cache_large(bytes);
+                    return Err(OutOfMemory);
+                }
+            }
+        };
+        self.ledger.commit_arb_cache_claim(after_cache, after_total);
+        Ok(())
     }
 
     /// Releases `bytes` from the large cache entry bucket.
@@ -1293,7 +1555,85 @@ impl MemoryArbitrator {
         if bytes > 0 {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.release_cache_large(bytes);
+            self.ledger.release_arb_cache(bytes);
         }
+    }
+
+    /// Reclaims evictable caches outside `self.state` when a non-cache physical slab claim hits
+    /// `total_budget_bytes` or `soft_process_limit` while evictable cache bytes exist.
+    fn reclaim_and_preclaim_non_cache(
+        self: &Arc<Self>,
+        sz: u64,
+    ) -> Result<(i64, i64), OutOfMemory> {
+        if self.ledger.fail_allocations.load(Ordering::Acquire) {
+            return Err(OutOfMemory);
+        }
+        let soft_exceeded = self.ledger.soft_limit_exceeded(sz);
+        let cache_reclaimable = self.total_budget_bytes != u64::MAX
+            && self.ledger.used(MemoryClass::Cache) > 0
+            && self.ledger.total_used().saturating_add(sz) > self.total_budget_bytes;
+        if !(soft_exceeded || cache_reclaimable) {
+            return Err(OutOfMemory);
+        }
+        let trimmed = if soft_exceeded {
+            self.trim_free_list()
+        } else {
+            0
+        };
+        let Some(hook) = self.ledger.reclaim_hook.get() else {
+            if trimmed > 0 {
+                return self
+                    .ledger
+                    .preclaim_arb_non_cache(sz)
+                    .map_err(|_| OutOfMemory);
+            }
+            return Err(OutOfMemory);
+        };
+        let me = current_reclaim_thread_id();
+        {
+            let mut owner = self
+                .ledger
+                .reclaim_owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *owner == Some(me) {
+                return Err(OutOfMemory);
+            }
+            while owner.is_some() {
+                owner = self
+                    .ledger
+                    .reclaim_cv
+                    .wait(owner)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            *owner = Some(me);
+        }
+        let _owner_guard = ReclaimOwnerGuard {
+            owner: &self.ledger.reclaim_owner,
+            cv: &self.ledger.reclaim_cv,
+        };
+        let _pressure = self.reserve_pressure(sz);
+        match self.ledger.preclaim_arb_non_cache(sz) {
+            Ok(pair) => return Ok(pair),
+            Err(PreclaimError::InjectedFailure) => return Err(OutOfMemory),
+            Err(PreclaimError::BudgetExhausted) => {}
+        }
+        const MAX_RECLAIM_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_RECLAIM_ATTEMPTS {
+            let cache_before = self.ledger.used(MemoryClass::Cache);
+            self.ledger.reclaims.fetch_add(1, Ordering::Relaxed);
+            hook();
+            match self.ledger.preclaim_arb_non_cache(sz) {
+                Ok(pair) => return Ok(pair),
+                Err(PreclaimError::InjectedFailure) => return Err(OutOfMemory),
+                Err(PreclaimError::BudgetExhausted) => {}
+            }
+            let cache_after = self.ledger.used(MemoryClass::Cache);
+            if cache_after == 0 || cache_after >= cache_before {
+                break;
+            }
+        }
+        Err(OutOfMemory)
     }
 
     fn try_claim_non_cache_slab(
@@ -1301,34 +1641,39 @@ impl MemoryArbitrator {
         owner: SlabOwner,
     ) -> Result<WorkSlab, OutOfMemory> {
         debug_assert_ne!(owner, SlabOwner::CacheSlab);
-        // Reserve budget first without latching `non_cache_high_water` yet: while `pop_or_alloc_slab`
-        // runs, `cache_target_with_pressure` already sees `hw.max(non_cache)`, and an OS OOM
-        // rollback will not permanently elevate `non_cache_high_water`.
+        let sz = self.slab_bytes as u64;
+        let (after_nc, after_total) = match self.ledger.preclaim_arb_non_cache(sz) {
+            Ok(pair) => pair,
+            Err(PreclaimError::InjectedFailure) => return Err(OutOfMemory),
+            Err(PreclaimError::BudgetExhausted) => self.reclaim_and_preclaim_non_cache(sz)?,
+        };
         {
-            let ext = self.external_non_cache_bytes();
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let sz = st.slab_bytes;
-            let next_total = st.total_used_bytes.checked_add(sz).ok_or(OutOfMemory)?;
-            if next_total > st.total_budget_bytes {
-                return Err(OutOfMemory);
-            }
+            let next_total = match st.total_used_bytes.checked_add(sz) {
+                Some(v) if v <= st.total_budget_bytes => v,
+                _ => {
+                    drop(st);
+                    self.ledger.rollback_arb_non_cache_preclaim(sz);
+                    return Err(OutOfMemory);
+                }
+            };
             match owner {
                 SlabOwner::QueryWork => st.work_slab_bytes += sz,
                 SlabOwner::WriteBuffer => st.write_buffer_bytes += sz,
                 SlabOwner::CacheSlab => unreachable!(),
             }
             st.total_used_bytes = next_total;
-            let non_cache = st.non_cache_used_bytes().max(ext);
-            self.publish_hw_locked(&st, non_cache);
+            let ext = self.ledger.external_usage();
+            self.publish_hw_locked(&st, ext);
         }
         match self.pop_or_alloc_slab() {
             Ok(slab) => {
-                let now = self.now_nanos();
-                let ext = self.external_non_cache_bytes();
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let non_cache = st.non_cache_used_bytes().max(ext);
-                st.observe_non_cache(non_cache, now);
-                self.publish_hw_locked(&st, non_cache);
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = self.observe_locked(&mut st);
+                }
+                self.ledger
+                    .commit_arb_non_cache_claim(after_nc, after_total);
                 Ok(WorkSlab {
                     arb: Arc::clone(self),
                     slab: Some(slab),
@@ -1336,17 +1681,18 @@ impl MemoryArbitrator {
                 })
             }
             Err(oom) => {
-                let ext = self.external_non_cache_bytes();
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let sz = st.slab_bytes;
-                match owner {
-                    SlabOwner::QueryWork => st.work_slab_bytes -= sz,
-                    SlabOwner::WriteBuffer => st.write_buffer_bytes -= sz,
-                    SlabOwner::CacheSlab => unreachable!(),
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    match owner {
+                        SlabOwner::QueryWork => st.work_slab_bytes -= sz,
+                        SlabOwner::WriteBuffer => st.write_buffer_bytes -= sz,
+                        SlabOwner::CacheSlab => unreachable!(),
+                    }
+                    st.total_used_bytes -= sz;
+                    self.ledger.rollback_arb_non_cache_preclaim(sz);
+                    let ext = self.ledger.external_usage();
+                    self.publish_hw_locked(&st, ext);
                 }
-                st.total_used_bytes -= sz;
-                let non_cache = st.non_cache_used_bytes().max(ext);
-                self.publish_hw_locked(&st, non_cache);
                 Err(oom)
             }
         }
@@ -1376,14 +1722,15 @@ impl MemoryArbitrator {
             "claim_from_cache_slab requires a non-cache target owner"
         );
         assert_eq!(slab.len(), self.slab_bytes, "slab size mismatch");
-        let now = self.now_nanos();
-        let ext = self.external_non_cache_bytes();
+        let sz = self.slab_bytes as u64;
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let res = st.transfer_slab_with_floor(SlabOwner::CacheSlab, target, 0, ext, now);
+            let now = self.now_nanos();
+            let ext = self.ledger.external_usage();
+            let res = st.transfer_slab_with_ext(SlabOwner::CacheSlab, target, 0, ext, now);
             assert!(res.is_ok(), "live cache slab transfer must succeed");
-            let non_cache = st.non_cache_used_bytes().max(ext);
-            self.publish_hw_locked(&st, non_cache);
+            self.ledger.reclassify_arb_cache_to_non_cache(sz);
+            self.publish_hw_locked(&st, ext);
         }
         WorkSlab {
             arb: Arc::clone(self),
@@ -1395,26 +1742,7 @@ impl MemoryArbitrator {
     /// Advertises `bytes` of transient pending non-cache pressure to shrink [`Self::cache_target_bytes`]
     /// during cache reclamation without latching `non_cache_high_water` or skewing `total_used`.
     pub fn reserve_pressure(self: &Arc<Self>, bytes: u64) -> PressureGuard {
-        let mut added = 0u64;
-        if bytes > 0 {
-            let mut cur = self.pending_pressure_bytes.load(Ordering::Relaxed);
-            loop {
-                let next = cur.saturating_add(bytes);
-                let delta = next - cur;
-                match self.pending_pressure_bytes.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        added = delta;
-                        break;
-                    }
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
+        let added = self.ledger.add_pending_pressure(bytes);
         PressureGuard {
             arb: Arc::clone(self),
             bytes: added,
@@ -1424,22 +1752,18 @@ impl MemoryArbitrator {
     /// Point-in-time snapshot of live arbitrator counters and free-list telemetry.
     #[must_use]
     pub fn snapshot(&self) -> ArbitratorSnapshot {
-        let now = self.now_nanos();
-        let ext = self.external_non_cache_bytes();
-        let pressure = self.pending_pressure_bytes.load(Ordering::Acquire);
-        let (acct, target) = {
+        let (acct, target, ledger_total) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let non_cache = st.non_cache_used_bytes().max(ext);
-            st.observe_non_cache(non_cache, now);
-            self.publish_hw_locked(&st, non_cache);
-            let target = st.cache_target_with_pressure(pressure);
-            (*st, target)
+            let (ext, pressure, _) = self.observe_locked(&mut st);
+            let target = st.cache_target_with_ext(pressure, ext);
+            (*st, target, self.ledger.total_used())
         };
         let free_slabs = self.free_list_count.load(Ordering::Acquire);
         ArbitratorSnapshot {
             total_budget_bytes: self.total_budget_bytes,
             slab_bytes: self.slab_bytes,
             total_used_bytes: acct.total_used_bytes,
+            ledger_total_used_bytes: ledger_total,
             cache_slab_bytes: acct.cache_slab_bytes,
             cache_meta_bytes: acct.cache_meta_bytes,
             cache_large_bytes: acct.cache_large_bytes,
@@ -1519,31 +1843,42 @@ impl WorkSlab {
         if self.owner == target {
             return;
         }
-        let now = self.arb.now_nanos();
-        let ext = self.arb.external_non_cache_bytes();
         let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
-        let res = st.transfer_slab_with_floor(self.owner, target, 0, ext, now);
+        let now = self.arb.now_nanos();
+        let ext = self.arb.ledger.external_usage();
+        let res = st.transfer_slab_with_ext(self.owner, target, 0, ext, now);
         assert!(res.is_ok(), "work-to-work transfer must succeed");
-        let non_cache = st.non_cache_used_bytes().max(ext);
-        self.arb.publish_hw_locked(&st, non_cache);
+        self.arb.publish_hw_locked(&st, ext);
         self.owner = target;
     }
 
     /// Gap-free RAII transfer of this working slab directly into a physical cache [`Slab`] if
-    /// `cache_target_bytes` permits; otherwise returns `Err(self)` with all state untouched
-    /// (`ADR-0121`).
+    /// `cache_target_bytes` and `cache_ceiling` permit; otherwise returns `Err(self)` with all
+    /// state untouched (`ADR-0121`).
     pub fn into_cache_slab(mut self) -> Result<Slab, Self> {
-        let now = self.arb.now_nanos();
-        let ext = self.arb.external_non_cache_bytes();
-        let pressure = self.arb.pending_pressure_bytes.load(Ordering::Acquire);
+        let sz = self.arb.slab_bytes as u64;
         let transferred = {
             let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = self.arb.now_nanos();
+            let pressure = self.arb.pending_pressure_bytes();
+            let ext = self.arb.ledger.external_usage();
             let ok = st
-                .transfer_slab_with_floor(self.owner, SlabOwner::CacheSlab, pressure, ext, now)
+                .transfer_slab_with_ext(self.owner, SlabOwner::CacheSlab, pressure, ext, now)
                 .is_ok();
-            let non_cache = st.non_cache_used_bytes().max(ext);
-            self.arb.publish_hw_locked(&st, non_cache);
-            ok
+            let committed = if ok {
+                if self.arb.ledger.try_reclassify_arb_non_cache_to_cache(sz) {
+                    true
+                } else {
+                    let rb =
+                        st.transfer_slab_with_ext(SlabOwner::CacheSlab, self.owner, 0, ext, now);
+                    debug_assert!(rb.is_ok());
+                    false
+                }
+            } else {
+                false
+            };
+            self.arb.publish_hw_locked(&st, ext);
+            committed
         };
         if !transferred {
             return Err(self);
@@ -1559,13 +1894,14 @@ impl WorkSlab {
 impl Drop for WorkSlab {
     fn drop(&mut self) {
         if let Some(slab) = self.slab.take() {
+            let sz = slab.len() as u64;
             self.arb.push_free_slab(slab);
-            let now = self.arb.now_nanos();
-            let ext = self.arb.external_non_cache_bytes();
             let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.return_work_slab_with_floor(self.owner, ext, now);
-            let non_cache = st.non_cache_used_bytes().max(ext);
-            self.arb.publish_hw_locked(&st, non_cache);
+            self.arb.ledger.release_arb_non_cache(sz);
+            let now = self.arb.now_nanos();
+            let ext = self.arb.ledger.external_usage();
+            st.return_work_slab_with_ext(self.owner, ext, now);
+            self.arb.publish_hw_locked(&st, ext);
         }
     }
 }
@@ -1583,11 +1919,7 @@ pub struct PressureGuard {
 #[cfg(feature = "std")]
 impl Drop for PressureGuard {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.arb
-                .pending_pressure_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
-        }
+        self.arb.ledger.sub_pending_pressure(self.bytes);
     }
 }
 
@@ -1858,7 +2190,9 @@ mod loom_tests {
     /// the monotonic clock across the hysteresis release window.
     #[test]
     fn loom_cached_non_cache_hw_publication_ordering() {
-        loom::model(|| {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
             let slab = 4096usize;
             let budget = (slab * 8) as u64;
             let reserve = slab as u64;

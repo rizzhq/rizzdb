@@ -24,7 +24,7 @@ enum SlotLoc {
         len: u32,
     },
     Large {
-        data: Arc<[u8]>,
+        data: Arc<Box<[u8]>>,
     },
 }
 
@@ -134,86 +134,86 @@ impl ClassedSlab {
     }
 }
 
-enum DeferredDropItem {
-    Slab(Slab),
-    Large(Arc<[u8]>),
-    EmptyShard(Box<SlabShard>),
-}
-
-struct DeferredDropNode {
-    item: DeferredDropItem,
-    next: Option<Box<DeferredDropNode>>,
-}
+const INLINE_DEFERRED_SLABS: usize = 8;
+const INLINE_DEFERRED_LARGE: usize = 8;
 
 /// Deferred drops collected under a shard mutex and freed **after** releasing the lock
-/// (unlock-before-free; `ADR-0122`). Inlines the first dropped slab and large buffer to avoid
-/// heap allocations on the common single-eviction path and uses an intrusive overflow chain for
-/// multi-item shrinks without introducing untracked collection fields.
+/// (unlock-before-free; `ADR-0122`). Stores up to 8 evicted physical slabs, 8 large buffers, and
+/// an empty reset shard inline on the stack with zero heap allocations, falling back to fallible
+/// `try_reserve` overflow vectors (and leaf-lock return on OS OOM) for bulk shrinks.
 #[derive(Default)]
 pub(super) struct DeferredDrops {
-    first_slab: Option<Slab>,
-    first_large: Option<Arc<[u8]>>,
-    overflow: Option<Box<DeferredDropNode>>,
+    inline_slabs: [Option<Slab>; INLINE_DEFERRED_SLABS],
+    inline_slabs_len: usize,
+    extra_slabs: Vec<Slab>,
+    returned_slabs_inline_oom: bool,
+    inline_large: [Option<Arc<Box<[u8]>>>; INLINE_DEFERRED_LARGE],
+    inline_large_len: usize,
+    extra_large: Vec<Arc<Box<[u8]>>>,
+    empty_shards: [Option<SlabShard>; 2],
 }
 
 impl DeferredDrops {
     #[inline]
     pub(super) fn has_slabs(&self) -> bool {
-        self.first_slab.is_some()
+        self.inline_slabs_len > 0 || !self.extra_slabs.is_empty() || self.returned_slabs_inline_oom
     }
 
     #[inline]
-    fn push_slab(&mut self, slab: Slab) {
-        if self.first_slab.is_none() {
-            self.first_slab = Some(slab);
+    fn push_slab(&mut self, slab: Slab, arb: &MemoryArbitrator) {
+        if self.inline_slabs_len < INLINE_DEFERRED_SLABS {
+            self.inline_slabs[self.inline_slabs_len] = Some(slab);
+            self.inline_slabs_len += 1;
+        } else if self.extra_slabs.try_reserve(1).is_ok() {
+            self.extra_slabs.push(slab);
         } else {
-            self.push_overflow(DeferredDropItem::Slab(slab));
+            // `FreeSlabPool` and `MemoryArbitrator::state` are leaf mutexes strictly below
+            // `SlabShard`, so hard OS OOM during >8-slab bulk eviction degrades safely without
+            // aborting or leaking budget.
+            arb.return_cache_slab(slab);
+            self.returned_slabs_inline_oom = true;
         }
     }
 
     #[inline]
-    fn push_large(&mut self, data: Arc<[u8]>) {
-        if self.first_large.is_none() {
-            self.first_large = Some(data);
+    fn push_large(&mut self, data: Arc<Box<[u8]>>) {
+        if self.inline_large_len < INLINE_DEFERRED_LARGE {
+            self.inline_large[self.inline_large_len] = Some(data);
+            self.inline_large_len += 1;
+        } else if self.extra_large.try_reserve(1).is_ok() {
+            self.extra_large.push(data);
         } else {
-            self.push_overflow(DeferredDropItem::Large(data));
+            drop(data);
         }
     }
 
+    #[inline]
     fn push_empty_shard(&mut self, shard: SlabShard) {
-        self.push_overflow(DeferredDropItem::EmptyShard(Box::new(shard)));
-    }
-
-    #[cold]
-    fn push_overflow(&mut self, item: DeferredDropItem) {
-        let next = self.overflow.take();
-        self.overflow = Some(Box::new(DeferredDropNode { item, next }));
+        if self.empty_shards[0].is_none() {
+            self.empty_shards[0] = Some(shard);
+        } else {
+            let prev = self.empty_shards[1].replace(shard);
+            drop(prev);
+        }
     }
 
     pub(super) fn finish(mut self, arb: &MemoryArbitrator) {
-        if let Some(slab) = self.first_slab.take() {
+        for idx in 0..self.inline_slabs_len {
+            if let Some(slab) = self.inline_slabs[idx].take() {
+                arb.return_cache_slab(slab);
+            }
+        }
+        self.inline_slabs_len = 0;
+        for slab in self.extra_slabs.drain(..) {
             arb.return_cache_slab(slab);
         }
-        drop(self.first_large.take());
-        let mut cur = self.overflow.take();
-        while let Some(node) = cur {
-            let DeferredDropNode { item, next } = *node;
-            match item {
-                DeferredDropItem::Slab(slab) => arb.return_cache_slab(slab),
-                DeferredDropItem::Large(data) => drop(data),
-                DeferredDropItem::EmptyShard(shard) => drop(shard),
-            }
-            cur = next;
+        for idx in 0..self.inline_large_len {
+            drop(self.inline_large[idx].take());
         }
-    }
-}
-
-impl Drop for DeferredDrops {
-    fn drop(&mut self) {
-        let mut cur = self.overflow.take();
-        while let Some(mut node) = cur {
-            cur = node.next.take();
-        }
+        self.inline_large_len = 0;
+        drop(core::mem::take(&mut self.extra_large));
+        drop(self.empty_shards[0].take());
+        drop(self.empty_shards[1].take());
     }
 }
 
@@ -229,6 +229,13 @@ pub(super) enum ShardInsertOutcome {
 enum AllocClassedErr {
     NeedFreshSlab,
     Skip(SlabInsertSkip),
+}
+
+enum PreparedBacking {
+    ExistingSlab { slab_idx: u32, class: usize },
+    EmptySlab { slab_idx: u32, class: usize },
+    FreshSlab { slab_idx: u32, class: usize },
+    Large { data: Arc<Box<[u8]>> },
 }
 
 #[repr(align(64))]
@@ -325,6 +332,77 @@ impl SlabShard {
             self.charged_meta_bytes = now;
         }
         Ok(())
+    }
+
+    fn try_reserve_metadata_containers(&mut self) -> Result<(), SlabInsertSkip> {
+        if self.free_entries.is_empty() && self.entries.try_reserve(1).is_err() {
+            return Err(SlabInsertSkip::MetadataFull);
+        }
+        let need_free_entries = (self.entries.len() + 1)
+            .saturating_sub(self.free_entries.len())
+            .max(128);
+        let need_free_slabs = (self.slabs.len() + 1)
+            .saturating_sub(self.free_slab_ids.len())
+            .max(4);
+        if self.free_entries.try_reserve(need_free_entries).is_err()
+            || (self.free_slab_ids.is_empty() && self.slabs.try_reserve(1).is_err())
+            || self.free_slab_ids.try_reserve(need_free_slabs).is_err()
+            || self.index.try_reserve(1).is_err()
+        {
+            return Err(SlabInsertSkip::MetadataFull);
+        }
+        Ok(())
+    }
+
+    fn discard_uncharged_empty_metadata(&mut self, drops: &mut DeferredDrops) {
+        if self.lru_head != SLAB_NONE_IDX || self.live_slabs != 0 {
+            return;
+        }
+        debug_assert!(self.index.is_empty());
+        if self.compute_meta_bytes() == 0 && self.charged_meta_bytes == 0 {
+            return;
+        }
+        let meta = self.charged_meta_bytes;
+        if meta > 0 {
+            self.arb.release_cache_meta(meta);
+            self.charged_meta_bytes = 0;
+        }
+        let fresh = SlabShard::new(Arc::clone(&self.arb));
+        let old = std::mem::replace(self, fresh);
+        drops.push_empty_shard(old);
+    }
+
+    /// Fallibly reserves all metadata containers for inserting one entry (plus 128 free-entry
+    /// slots for future slab eviction) and pre-charges `cache_meta_bytes` before any infallible
+    /// commit step mutates `entries` or `index`.
+    fn try_reserve_and_charge_metadata(
+        &mut self,
+        allow_evict: bool,
+        counters: &ShardCounters,
+        drops: &mut DeferredDrops,
+    ) -> Result<(), SlabInsertSkip> {
+        if self.try_reserve_metadata_containers().is_err() {
+            let _ = self.sync_meta_charge();
+            self.discard_uncharged_empty_metadata(drops);
+            return Err(SlabInsertSkip::MetadataFull);
+        }
+        if self.sync_meta_charge().is_ok() {
+            return Ok(());
+        }
+        if allow_evict && self.resident_bytes() > 0 {
+            let delta = self
+                .compute_meta_bytes()
+                .saturating_sub(self.charged_meta_bytes)
+                .max(1);
+            let target = self.resident_bytes().saturating_sub(delta);
+            self.shrink_to_target(target, counters, drops);
+            if self.try_reserve_metadata_containers().is_ok() && self.sync_meta_charge().is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = self.sync_meta_charge();
+        self.discard_uncharged_empty_metadata(drops);
+        Err(SlabInsertSkip::MetadataFull)
     }
 
     /// When a shard has zero live entries and zero live slabs, releases oversized empty metadata
@@ -549,7 +627,7 @@ impl SlabShard {
         debug_assert!(cs.bitmap.is_empty_unpinned());
         if let Some(arc) = cs.slab.take() {
             let raw = Arc::try_unwrap(arc).expect("unpinned slab must have unique Arc");
-            drops.push_slab(raw);
+            drops.push_slab(raw, &self.arb);
         }
         self.free_slab_ids.push(idx);
     }
@@ -874,56 +952,39 @@ impl SlabShard {
     ///    unpinned entry of the SAME `class` (whose slab is unpinned) for O(1) slot reuse.
     /// 5. Phase shift: evict coldest unpinned slab from any class and reformat in place.
     /// 6. Last resort: shrink shard and consume/request a fresh slab strictly within `shard_cap`.
+    ///
+    /// Stage B (inline size-class backing): locates or prepares an unpinned slab formatted for
+    /// `class` (or ready to reformat) with at least one free slot **without** allocating an
+    /// `EntryId` yet, so any `shrink_to_target` -> `reset_empty_metadata` inside eviction resets
+    /// metadata cleanly before post-eviction metadata reservation and final `EntryId` commit.
     #[allow(clippy::too_many_arguments)]
-    fn try_alloc_classed(
+    fn prepare_classed_backing(
         &mut self,
-        entry_id: EntryId,
         class: usize,
-        payload: &[u8],
         fresh_slab: &mut Option<Slab>,
         claim_failed: bool,
         shard_cap: u64,
         counters: &ShardCounters,
         drops: &mut DeferredDrops,
-    ) -> Result<SlotLoc, AllocClassedErr> {
+    ) -> Result<PreparedBacking, AllocClassedErr> {
         let class_u8 = class as u8;
+        let before_evict = self.resident_bytes();
 
         // 1. O(1) partial unpinned slab of the exact same size class.
         let free_idx = self.class_free_head[class];
         if free_idx != SLAB_NONE_IDX {
-            let slot_idx = self.slabs[free_idx as usize]
-                .as_mut()
-                .expect("free slab")
-                .write_slot(entry_id, payload)
-                .expect("slab in class_free_head must have a free slot");
-            self.sync_slab_lists(free_idx);
-            return Ok(SlotLoc::Classed {
+            return Ok(PreparedBacking::ExistingSlab {
                 slab_idx: free_idx,
-                class: class_u8,
-                slot_idx,
-                len: payload.len() as u32,
+                class,
             });
         }
 
-        // 2. O(1) already-empty unpinned slab -> instant cross-class reformat.
+        // 2. O(1) already-empty unpinned slab -> instant cross-class reformat at commit.
         let empty_idx = self.empty_head;
         if empty_idx != SLAB_NONE_IDX {
-            self.unlink_empty(empty_idx);
-            let slot_idx = {
-                let s = self.slabs[empty_idx as usize].as_mut().expect("empty slab");
-                if usize::from(s.bitmap.class()) != class {
-                    s.reformat(class);
-                    counters.slab_reformats.fetch_add(1, Ordering::Relaxed);
-                }
-                s.write_slot(entry_id, payload)
-                    .expect("empty slab must have a free slot")
-            };
-            self.sync_slab_lists(empty_idx);
-            return Ok(SlotLoc::Classed {
+            return Ok(PreparedBacking::EmptySlab {
                 slab_idx: empty_idx,
-                class: class_u8,
-                slot_idx,
-                len: payload.len() as u32,
+                class,
             });
         }
 
@@ -931,17 +992,18 @@ impl SlabShard {
         //    under `shard_cap`.
         let slab_sz = self.slab_bytes_u64();
         if self.resident_bytes().saturating_add(slab_sz) <= shard_cap {
-            if let Some(raw) = fresh_slab.take() {
-                let mut cs = ClassedSlab::new(raw, class);
-                let slot_idx = cs
-                    .write_slot(entry_id, payload)
-                    .expect("fresh slab must have a free slot");
-                let idx = self.insert_new_slab(cs);
-                return Ok(SlotLoc::Classed {
+            if fresh_slab.is_some() {
+                let need_free = (self.slabs.len() + 1).saturating_sub(self.free_slab_ids.len());
+                if (self.free_slab_ids.is_empty() && self.slabs.try_reserve(1).is_err())
+                    || self.free_slab_ids.try_reserve(need_free).is_err()
+                {
+                    return Err(AllocClassedErr::Skip(SlabInsertSkip::MetadataFull));
+                }
+                let raw = fresh_slab.take().expect("checked is_some");
+                let idx = self.insert_new_slab(ClassedSlab::new(raw, class));
+                return Ok(PreparedBacking::FreshSlab {
                     slab_idx: idx,
-                    class: class_u8,
-                    slot_idx,
-                    len: payload.len() as u32,
+                    class,
                 });
             }
             if !claim_failed {
@@ -986,89 +1048,150 @@ impl SlabShard {
             if let Some(s_idx) = same_class_slab {
                 self.retire_entry(id, drops);
                 counters.evictions.fetch_add(1, Ordering::Relaxed);
-                let slot_idx = self.slabs[s_idx as usize]
-                    .as_mut()
+                let is_empty = self.slabs[s_idx as usize]
+                    .as_ref()
                     .expect("live slab")
-                    .write_slot(entry_id, payload)
-                    .expect("just freed slot in unpinned same-class slab");
-                self.sync_slab_lists(s_idx);
-                return Ok(SlotLoc::Classed {
-                    slab_idx: s_idx,
-                    class: class_u8,
-                    slot_idx,
-                    len: payload.len() as u32,
+                    .bitmap
+                    .is_empty_unpinned();
+                return Ok(if is_empty {
+                    PreparedBacking::EmptySlab {
+                        slab_idx: s_idx,
+                        class,
+                    }
+                } else {
+                    PreparedBacking::ExistingSlab {
+                        slab_idx: s_idx,
+                        class,
+                    }
                 });
             }
             if is_large {
                 self.retire_entry(id, drops);
                 counters.evictions.fetch_add(1, Ordering::Relaxed);
                 if self.resident_bytes().saturating_add(slab_sz) <= shard_cap {
-                    if let Some(raw) = fresh_slab.take() {
-                        let mut cs = ClassedSlab::new(raw, class);
-                        let slot_idx = cs
-                            .write_slot(entry_id, payload)
-                            .expect("fresh slab must have a free slot");
-                        let idx = self.insert_new_slab(cs);
-                        return Ok(SlotLoc::Classed {
+                    if fresh_slab.is_some() {
+                        let need_free =
+                            (self.slabs.len() + 1).saturating_sub(self.free_slab_ids.len());
+                        if (self.free_slab_ids.is_empty() && self.slabs.try_reserve(1).is_err())
+                            || self.free_slab_ids.try_reserve(need_free).is_err()
+                        {
+                            return Err(AllocClassedErr::Skip(SlabInsertSkip::MetadataFull));
+                        }
+                        let raw = fresh_slab.take().expect("checked is_some");
+                        let idx = self.insert_new_slab(ClassedSlab::new(raw, class));
+                        return Ok(PreparedBacking::FreshSlab {
                             slab_idx: idx,
-                            class: class_u8,
-                            slot_idx,
-                            len: payload.len() as u32,
+                            class,
                         });
                     }
-                    if !claim_failed {
+                    if !claim_failed || self.resident_bytes() < before_evict {
                         return Err(AllocClassedErr::NeedFreshSlab);
                     }
                 }
             }
         }
 
-        // 5. Phase shift: evict coldest unpinned slab from another class and reformat in place.
+        // 5. Phase shift: evict coldest unpinned slab from another class and reformat at commit.
         if let Some(s_idx) = self.evict_one_unpinned_slab(counters, drops) {
-            self.unlink_empty(s_idx);
-            let slot_idx = {
-                let s = self.slabs[s_idx as usize].as_mut().expect("live slab");
-                s.reformat(class);
-                counters.slab_reformats.fetch_add(1, Ordering::Relaxed);
-                s.write_slot(entry_id, payload)
-                    .expect("reformatted slab must have a free slot")
-            };
             self.sync_slab_lists(s_idx);
-            return Ok(SlotLoc::Classed {
+            return Ok(PreparedBacking::EmptySlab {
                 slab_idx: s_idx,
-                class: class_u8,
-                slot_idx,
-                len: payload.len() as u32,
+                class,
             });
         }
 
-        // 6. Last resort: shrink large objects / other slabs and install or request a fresh slab
-        //    strictly within `shard_cap`.
+        // 6. Last resort: shrink large objects / other slabs (which may invoke
+        //    `reset_empty_metadata`!) and install or request a fresh slab within `shard_cap`.
         if slab_sz > shard_cap {
             return Err(AllocClassedErr::Skip(SlabInsertSkip::TooLargeForShard));
         }
-        let before_shrink = self.resident_bytes();
         self.shrink_to_target(shard_cap - slab_sz, counters, drops);
         if self.resident_bytes().saturating_add(slab_sz) <= shard_cap {
-            if let Some(raw) = fresh_slab.take() {
-                let mut cs = ClassedSlab::new(raw, class);
-                let slot_idx = cs
-                    .write_slot(entry_id, payload)
-                    .expect("fresh slab must have a free slot");
-                let idx = self.insert_new_slab(cs);
-                return Ok(SlotLoc::Classed {
+            if fresh_slab.is_some() {
+                let need_free = (self.slabs.len() + 1).saturating_sub(self.free_slab_ids.len());
+                if (self.free_slab_ids.is_empty() && self.slabs.try_reserve(1).is_err())
+                    || self.free_slab_ids.try_reserve(need_free).is_err()
+                {
+                    return Err(AllocClassedErr::Skip(SlabInsertSkip::MetadataFull));
+                }
+                let raw = fresh_slab.take().expect("checked is_some");
+                let idx = self.insert_new_slab(ClassedSlab::new(raw, class));
+                return Ok(PreparedBacking::FreshSlab {
                     slab_idx: idx,
-                    class: class_u8,
-                    slot_idx,
-                    len: payload.len() as u32,
+                    class,
                 });
             }
-            if !claim_failed || self.resident_bytes() < before_shrink {
+            if !claim_failed || self.resident_bytes() < before_evict {
                 return Err(AllocClassedErr::NeedFreshSlab);
             }
         }
 
         Err(AllocClassedErr::Skip(SlabInsertSkip::BudgetFull))
+    }
+
+    /// Stage B (Large-tier backing): evicts/shrinks within `large_cap` and `shard_cap`, claims
+    /// `cache_large` budget from `MemoryArbitrator`, and acquires the pre-allocated `Arc<Box<[u8]>>`
+    /// before any `EntryId` is allocated.
+    fn prepare_large_backing(
+        &mut self,
+        needed: u64,
+        large_payload: &mut Option<Arc<Box<[u8]>>>,
+        shard_cap: u64,
+        counters: &ShardCounters,
+        drops: &mut DeferredDrops,
+    ) -> Result<PreparedBacking, SlabInsertSkip> {
+        let large_cap = Self::large_tier_cap(shard_cap, self.slab_bytes_u64());
+        if needed > large_cap {
+            return Err(SlabInsertSkip::TooLargeForShard);
+        }
+        if self.large_bytes.saturating_add(needed) > large_cap {
+            self.evict_coldest_large(large_cap - needed, counters, drops);
+        }
+        let target = shard_cap - needed;
+        if self.resident_bytes().saturating_add(needed) > shard_cap {
+            self.shrink_to_target(target, counters, drops);
+        }
+        if self.large_bytes.saturating_add(needed) > large_cap
+            || self.resident_bytes().saturating_add(needed) > shard_cap
+        {
+            return Err(SlabInsertSkip::BudgetFull);
+        }
+        if self.arb.try_claim_cache_large(needed).is_err() {
+            // Evict local slabs below current resident bytes so the caller can flush `drops`
+            // and retry once if physical slabs were freed into `drops`.
+            let local_target = self.resident_bytes().saturating_sub(needed);
+            self.shrink_to_target(local_target, counters, drops);
+            if self.arb.try_claim_cache_large(needed).is_err() {
+                return Err(SlabInsertSkip::BudgetFull);
+            }
+        }
+        let Some(data) = large_payload.take() else {
+            self.arb.release_cache_large(needed);
+            return Err(SlabInsertSkip::MetadataFull);
+        };
+        Ok(PreparedBacking::Large { data })
+    }
+
+    fn rollback_prepared_backing(
+        &mut self,
+        prepared: PreparedBacking,
+        large_payload: &mut Option<Arc<Box<[u8]>>>,
+        drops: &mut DeferredDrops,
+    ) {
+        match prepared {
+            PreparedBacking::FreshSlab { slab_idx, .. } => {
+                self.remove_empty_slab(slab_idx, drops);
+            }
+            PreparedBacking::ExistingSlab { slab_idx, .. }
+            | PreparedBacking::EmptySlab { slab_idx, .. } => {
+                self.sync_slab_lists(slab_idx);
+            }
+            PreparedBacking::Large { data } => {
+                let sz = data.len() as u64;
+                self.arb.release_cache_large(sz);
+                *large_payload = Some(data);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1077,7 +1200,7 @@ impl SlabShard {
         key: SlabCacheKey,
         tag: SlabEntryTag,
         payload: &[u8],
-        large_payload: &mut Option<Arc<[u8]>>,
+        large_payload: &mut Option<Arc<Box<[u8]>>>,
         fresh_slab: &mut Option<Slab>,
         claim_failed: bool,
         shard_cap: u64,
@@ -1091,83 +1214,105 @@ impl SlabShard {
         if needed > shard_cap {
             return ShardInsertOutcome::Skip(SlabInsertSkip::TooLargeForShard);
         }
-        // Pre-reserve metadata collections fallibly (including free-list headroom for evicting up
-        // to one full 1 KiB-class slab = 128 entries) so OS / CountingAlloc OOM during insert
-        // degrades cleanly to `Err(SlabInsertSkip::MetadataFull)` instead of aborting.
-        if self.entries.try_reserve(1).is_err()
-            || self.free_entries.try_reserve(128).is_err()
-            || self.slabs.try_reserve(1).is_err()
-            || self.free_slab_ids.try_reserve(4).is_err()
-            || self.index.try_reserve(1).is_err()
-        {
-            let _ = self.sync_meta_charge();
-            return ShardInsertOutcome::Skip(SlabInsertSkip::MetadataFull);
-        }
 
+        // Stage A: Fallibly reserve and charge baseline metadata (allowing eviction if full),
+        // retire any overwritten entry for `key`, and enforce `shard_cap`.
+        if let Err(skip) = self.try_reserve_and_charge_metadata(true, counters, drops) {
+            return ShardInsertOutcome::Skip(skip);
+        }
         if let Some(&old_id) = self.index.get(&key) {
             self.retire_entry(old_id, drops);
         }
-
         if self.resident_bytes() > shard_cap {
             self.shrink_to_target(shard_cap, counters, drops);
         }
 
-        let id = self.alloc_entry_id();
-        let loc = if let Some(class) = size_class_for(payload.len(), self.max_inline_bytes) {
-            match self.try_alloc_classed(
-                id,
+        // Stage B: Acquire physical backing (`PreparedBacking`) WITHOUT allocating any `EntryId`.
+        // All `shrink_to_target` / `reset_empty_metadata` calls execute inside this stage.
+        let prepared = if let Some(class) = size_class_for(payload.len(), self.max_inline_bytes) {
+            match self.prepare_classed_backing(
                 class,
-                payload,
                 fresh_slab,
                 claim_failed,
                 shard_cap,
                 counters,
                 drops,
             ) {
-                Ok(loc) => loc,
+                Ok(p) => p,
                 Err(AllocClassedErr::NeedFreshSlab) => {
-                    self.free_entries.push(id.0);
                     return ShardInsertOutcome::NeedFreshSlab;
                 }
-                Err(AllocClassedErr::Skip(e)) => {
-                    self.free_entries.push(id.0);
-                    return ShardInsertOutcome::Skip(e);
+                Err(AllocClassedErr::Skip(skip)) => {
+                    let _ = self.sync_meta_charge();
+                    self.discard_uncharged_empty_metadata(drops);
+                    return ShardInsertOutcome::Skip(skip);
                 }
             }
         } else {
-            let large_cap = Self::large_tier_cap(shard_cap, self.slab_bytes_u64());
-            if needed > large_cap {
-                self.free_entries.push(id.0);
-                return ShardInsertOutcome::Skip(SlabInsertSkip::TooLargeForShard);
-            }
-            if self.large_bytes.saturating_add(needed) > large_cap {
-                self.evict_coldest_large(large_cap - needed, counters, drops);
-            }
-            let target = shard_cap - needed;
-            if self.resident_bytes().saturating_add(needed) > shard_cap {
-                self.shrink_to_target(target, counters, drops);
-            }
-            if self.large_bytes.saturating_add(needed) > large_cap
-                || self.resident_bytes().saturating_add(needed) > shard_cap
-            {
-                self.free_entries.push(id.0);
-                return ShardInsertOutcome::Skip(SlabInsertSkip::BudgetFull);
-            }
-            if self.arb.try_claim_cache_large(needed).is_err() {
-                // Evict local slabs below current resident bytes so the caller can flush `drops`
-                // and retry once if physical slabs were freed into `drops`.
-                let local_target = self.resident_bytes().saturating_sub(needed);
-                self.shrink_to_target(local_target, counters, drops);
-                if self.arb.try_claim_cache_large(needed).is_err() {
-                    self.free_entries.push(id.0);
-                    return ShardInsertOutcome::Skip(SlabInsertSkip::BudgetFull);
+            match self.prepare_large_backing(needed, large_payload, shard_cap, counters, drops) {
+                Ok(p) => p,
+                Err(skip) => {
+                    let _ = self.sync_meta_charge();
+                    self.discard_uncharged_empty_metadata(drops);
+                    return ShardInsertOutcome::Skip(skip);
                 }
             }
-            self.large_bytes += needed;
-            SlotLoc::Large {
-                data: large_payload
-                    .take()
-                    .unwrap_or_else(|| Arc::<[u8]>::from(payload)),
+        };
+
+        // Stage C: Re-verify metadata container capacities and `sync_meta_charge()` AFTER all
+        // backing-preparation evictions / `reset_empty_metadata` resets (`allow_evict = false` so
+        // `prepared` cannot be evicted). On failure, roll back `prepared` without touching
+        // `entries` or `index`.
+        if let Err(skip) = self.try_reserve_and_charge_metadata(false, counters, drops) {
+            self.rollback_prepared_backing(prepared, large_payload, drops);
+            let _ = self.sync_meta_charge();
+            self.discard_uncharged_empty_metadata(drops);
+            return ShardInsertOutcome::Skip(skip);
+        }
+
+        // Stage D: Infallible commit. All backing slots, metadata capacities, and byte charges are
+        // already reserved; no eviction or fallible call occurs below.
+        let id = self.alloc_entry_id();
+        let loc = match prepared {
+            PreparedBacking::ExistingSlab { slab_idx, class }
+            | PreparedBacking::FreshSlab { slab_idx, class } => {
+                let slot_idx = self.slabs[slab_idx as usize]
+                    .as_mut()
+                    .expect("prepared slab must be live")
+                    .write_slot(id, payload)
+                    .expect("prepared slab must have a free slot");
+                self.sync_slab_lists(slab_idx);
+                SlotLoc::Classed {
+                    slab_idx,
+                    class: class as u8,
+                    slot_idx,
+                    len: payload.len() as u32,
+                }
+            }
+            PreparedBacking::EmptySlab { slab_idx, class } => {
+                self.unlink_empty(slab_idx);
+                let slot_idx = {
+                    let s = self.slabs[slab_idx as usize]
+                        .as_mut()
+                        .expect("prepared empty slab must be live");
+                    if usize::from(s.bitmap.class()) != class {
+                        s.reformat(class);
+                        counters.slab_reformats.fetch_add(1, Ordering::Relaxed);
+                    }
+                    s.write_slot(id, payload)
+                        .expect("empty slab must have a free slot")
+                };
+                self.sync_slab_lists(slab_idx);
+                SlotLoc::Classed {
+                    slab_idx,
+                    class: class as u8,
+                    slot_idx,
+                    len: payload.len() as u32,
+                }
+            }
+            PreparedBacking::Large { data } => {
+                self.large_bytes += needed;
+                SlotLoc::Large { data }
             }
         };
 
@@ -1184,12 +1329,7 @@ impl SlabShard {
         });
         self.index.insert(key, id);
         self.link_mru(id);
-
-        if self.sync_meta_charge().is_err() {
-            self.retire_entry(id, drops);
-            let _ = self.sync_meta_charge();
-            return ShardInsertOutcome::Skip(SlabInsertSkip::MetadataFull);
-        }
+        debug_assert_eq!(self.compute_meta_bytes(), self.charged_meta_bytes);
 
         counters.inserts.fetch_add(1, Ordering::Relaxed);
         ShardInsertOutcome::Ok
@@ -1224,7 +1364,7 @@ impl SlabShard {
                 let s = self.slabs[*slab_idx as usize].as_ref().expect("live slab");
                 Some(f(tag, s.slice(*slot_idx, *len)))
             }
-            SlotLoc::Large { data } => Some(f(tag, data)),
+            SlotLoc::Large { data } => Some(f(tag, data.as_ref())),
         }
     }
 
@@ -1367,7 +1507,7 @@ impl Drop for SlabShard {
             if let Some(arc) = cs.slab.take()
                 && let Ok(raw) = Arc::try_unwrap(arc)
             {
-                drops.push_slab(raw);
+                drops.push_slab(raw, &self.arb);
             }
         }
         if self.charged_meta_bytes > 0 {
