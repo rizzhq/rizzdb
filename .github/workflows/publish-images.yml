@@ -1,0 +1,262 @@
+name: Publish images
+run-name: "Publish images (${{ github.event.release.tag_name || github.event.workflow_run.head_sha || github.sha }})"
+
+# Builds and publishes official container images to GitHub Container Registry (GHCR):
+#   - ghcr.io/rizzhq/rizzdb-server
+#   - ghcr.io/rizzhq/rizzdb-demo-shop
+#
+# Runs automatically after a passing push `CI` run on `main`, on published GitHub Releases,
+# or manually via `gh workflow run publish-images.yml`.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-images-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  SERVER_IMAGE: ghcr.io/rizzhq/rizzdb-server
+  DEMO_IMAGE: ghcr.io/rizzhq/rizzdb-demo-shop
+
+jobs:
+  publish:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 2
+
+      - name: Skip if superseded by a newer CI push run
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          CI_RUN_NUMBER: ${{ github.event.workflow_run.run_number || 0 }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          {
+            echo "sha=$sha"
+            echo "release_tag=$RELEASE_TAG"
+          } >>"$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" != "workflow_run" ]]; then
+            exit 0
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=20" > ci_runs.json
+          python3 - "$CI_RUN_NUMBER" "$sha" <<'PY'
+          import json
+          import os
+          import sys
+
+          cur_num = int(sys.argv[1])
+          cur_sha = sys.argv[2]
+          with open("ci_runs.json", encoding="utf-8") as f:
+              runs = json.load(f).get("workflow_runs", [])
+          newer = [
+              r
+              for r in runs
+              if r.get("run_number", 0) > cur_num
+              and (r.get("status") != "completed" or r.get("conclusion") == "success")
+          ]
+          if newer:
+              top = max(newer, key=lambda r: r["run_number"])
+              print(
+                  f"::notice::CI run #{cur_num} ({cur_sha[:7]}) is superseded by "
+                  f"CI run #{top['run_number']} ({top['head_sha'][:7]}, "
+                  f"status={top['status']}, conclusion={top.get('conclusion')}); skipping image publish"
+              )
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("skip=true\n")
+          PY
+          rm -f ci_runs.json
+
+      - name: Install toolchain from rust-toolchain.toml
+        if: steps.target.outputs.skip != 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.target.outputs.skip != 'true'
+        with:
+          cache-workspace-crates: true
+          cache-directories: ~/.rizzdb-images
+
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        if: steps.target.outputs.skip != 'true'
+        with:
+          tool: mold
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.target.outputs.skip != 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: demo/web/package-lock.json
+
+      - name: Date sources unchanged since the cached build
+        if: steps.target.outputs.skip != 'true'
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+
+          def build_all(why: str) -> None:
+              print(f"{why}: building every workspace crate")
+              sys.exit(0)
+
+
+          def git(*args: str) -> subprocess.CompletedProcess[str]:
+              return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+
+
+          stamp = pathlib.Path.home() / ".rizzdb-images/built-from"
+          if not stamp.is_file():
+              build_all("no cached build stamp")
+          built = stamp.read_text(encoding="utf-8").strip()
+          if git("fetch", "--quiet", "--depth=1", "origin", built).returncode != 0:
+              build_all(f"cannot fetch the cached build's commit {built}")
+          diff = git("diff", "--name-only", built, "HEAD")
+          if diff.returncode != 0:
+              build_all(f"cannot diff against {built}")
+          changed = set(diff.stdout.split("\n"))
+          old = 946684800
+          tracked = git("ls-files", "-z").stdout.split("\0")
+          kept = [f for f in tracked if f and f not in changed and os.path.isfile(f)]
+          for f in kept:
+              os.utime(f, (old, old))
+          print(
+              f"cached build of {built[:7]}: {len(kept)} files unchanged, "
+              f"{len(changed - {''})} changed"
+          )
+          PY
+
+      - name: Build release binaries and demo frontend
+        if: steps.target.outputs.skip != 'true'
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: |
+          cargo build --release --locked \
+            -p rizzdb-server --bin rizzdb-server \
+            -p rizzdb-demo-shop --bin rizzdb-demo-shop
+          (cd demo/web && npm ci && npm run build)
+          rm -rf target/server-image target/demo-image
+          mkdir -p target/server-image target/demo-image
+          cp target/release/rizzdb-server target/server-image/rizzdb-server
+          cp target/release/rizzdb-demo-shop target/demo-image/rizzdb-demo-shop
+          cp -r demo/web/dist target/demo-image/assets
+          cat >target/demo-image/Dockerfile <<'EOF'
+          FROM mirror.gcr.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+          RUN groupadd --system --gid 10001 rizzdb \
+              && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin rizzdb
+          COPY rizzdb-demo-shop /usr/local/bin/rizzdb-demo-shop
+          COPY assets /usr/share/rizzdb/assets
+          ENV PORT=8080 \
+              RIZZDB_ASSETS_DIR=/usr/share/rizzdb/assets \
+              MALLOC_ARENA_MAX=2 \
+              MALLOC_MMAP_THRESHOLD_=131072 \
+              MALLOC_TRIM_THRESHOLD_=1048576
+          EXPOSE 8080
+          USER 10001:10001
+          ENTRYPOINT ["/usr/local/bin/rizzdb-demo-shop"]
+          EOF
+          mkdir -p ~/.rizzdb-images
+          git rev-parse HEAD >~/.rizzdb-images/built-from
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        if: steps.target.outputs.skip != 'true'
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+
+      - name: Log in to GHCR
+        if: steps.target.outputs.skip != 'true'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: echo "$GHCR_TOKEN" | docker login "$REGISTRY" -u "${{ github.actor }}" --password-stdin
+
+      - name: Compute image tags
+        id: tags
+        if: steps.target.outputs.skip != 'true'
+        env:
+          SHA: ${{ steps.target.outputs.sha }}
+          RELEASE_TAG: ${{ steps.target.outputs.release_tag }}
+        run: |
+          {
+            echo "server<<EOF"
+            echo "${SERVER_IMAGE}:${SHA}"
+            echo "${SERVER_IMAGE}:main"
+            if [[ -n "$RELEASE_TAG" ]]; then
+              echo "${SERVER_IMAGE}:${RELEASE_TAG}"
+              echo "${SERVER_IMAGE}:latest"
+            fi
+            echo "EOF"
+            echo "demo<<EOF"
+            echo "${DEMO_IMAGE}:${SHA}"
+            echo "${DEMO_IMAGE}:main"
+            if [[ -n "$RELEASE_TAG" ]]; then
+              echo "${DEMO_IMAGE}:${RELEASE_TAG}"
+              echo "${DEMO_IMAGE}:latest"
+            fi
+            echo "EOF"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Build and push rizzdb-server image
+        if: steps.target.outputs.skip != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: target/server-image
+          file: crates/rizzdb-server/Dockerfile
+          build-args: |
+            BINS=prebuilt
+          build-contexts: |
+            prebuilt-bins=target/server-image
+          push: true
+          tags: ${{ steps.tags.outputs.server }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.target.outputs.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build and push rizzdb-demo-shop image
+        if: steps.target.outputs.skip != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: target/demo-image
+          file: target/demo-image/Dockerfile
+          push: true
+          tags: ${{ steps.tags.outputs.demo }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.target.outputs.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Summary
+        if: steps.target.outputs.skip != 'true'
+        env:
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          {
+            echo "Published container images for \`${SHA}\`:"
+            echo "- \`${SERVER_IMAGE}:${SHA}\`"
+            echo "- \`${DEMO_IMAGE}:${SHA}\`"
+          } >>"$GITHUB_STEP_SUMMARY"
