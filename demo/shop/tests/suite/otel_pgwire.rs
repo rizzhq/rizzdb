@@ -348,3 +348,189 @@ fn otel_overview_populates_system_and_storage_metrics_from_server() {
         assert!(src == "cgroup" || src == "host", "unexpected source: {src}");
     }
 }
+
+#[test]
+fn otlp_far_future_timestamps_are_clamped_and_pruned_by_retention() {
+    let db = rizzdb::Database::in_memory().unwrap();
+    let _ = seed_database(&db, Scale::Tiny).unwrap();
+    ensure_extended_seed(&db).unwrap();
+    let srv = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pg_addr = srv.local_addr();
+    let db_url = format!(
+        "postgres://rizzdb@{}:{}/rizzdb?sslmode=disable",
+        pg_addr.ip(),
+        pg_addr.port()
+    );
+    let assets_dir = tempfile::tempdir().unwrap();
+    let app = Arc::new(PgShopApp::connect(PgConfig::parse_url(&db_url).unwrap(), None).unwrap());
+    let web = PgDemoHttpServer::bind_with_options(
+        "127.0.0.1:0",
+        Arc::clone(&app),
+        assets_dir.path().to_path_buf(),
+        Some(ADMIN_TOKEN.to_owned()),
+    )
+    .unwrap();
+    let base = format!("http://{}", web.local_addr());
+    let http = agent();
+
+    let far_future = i64::MAX.to_string();
+
+    // 1. Ingest year-2262 trace span, log record, and metric datapoint over public OTLP endpoints.
+    let (st, v) = read_json(
+        http.post(&format!("{base}/v1/traces"))
+            .header("Content-Type", "application/json")
+            .send(
+                json!({
+                    "resourceSpans": [{
+                        "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "ttl-probe" } }] },
+                        "scopeSpans": [{
+                            "spans": [{
+                                "traceId": "22620000000000000000000000000001",
+                                "spanId": "2262000000000001",
+                                "name": "future-span",
+                                "startTimeUnixNano": far_future,
+                                "endTimeUnixNano": far_future
+                            }]
+                        }]
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(st, 200, "trace ingest failed: {v}");
+    assert_eq!(v["accepted"], 1);
+
+    let (st, v) = read_json(
+        http.post(&format!("{base}/v1/logs"))
+            .header("Content-Type", "application/json")
+            .send(
+                json!({
+                    "resourceLogs": [{
+                        "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "ttl-probe" } }] },
+                        "scopeLogs": [{
+                            "logRecords": [{
+                                "timeUnixNano": far_future,
+                                "severityText": "INFO",
+                                "body": { "stringValue": "future-log-probe" }
+                            }]
+                        }]
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(st, 200, "log ingest failed: {v}");
+    assert_eq!(v["accepted"], 1);
+
+    let (st, v) = read_json(
+        http.post(&format!("{base}/v1/metrics"))
+            .header("Content-Type", "application/json")
+            .send(
+                json!({
+                    "resourceMetrics": [{
+                        "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "ttl-probe" } }] },
+                        "scopeMetrics": [{
+                            "metrics": [{
+                                "name": "future.probe.metric",
+                                "gauge": {
+                                    "dataPoints": [{
+                                        "timeUnixNano": far_future,
+                                        "asDouble": 1.0
+                                    }]
+                                }
+                            }]
+                        }]
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(st, 200, "metric ingest failed: {v}");
+    assert_eq!(v["accepted"], 1);
+
+    // 2. Verify stored timestamps are clamped near `now_unix_ns()` (within 6 minutes) and that
+    //    retention with cutoff = now + 10 minutes deletes all three clamped rows.
+    let pool =
+        rizzdb_demo_shop::pg_pool::PgPool::connect(PgConfig::parse_url(&db_url).unwrap()).unwrap();
+    let max_expected = now_unix_ns() + 6 * 60 * 1_000_000_000;
+    let span_ts = pool
+        .query(
+            "SELECT start_ns FROM otel_spans WHERE trace_id = '22620000000000000000000000000001'",
+        )
+        .unwrap()
+        .rows[0]
+        .get_i64("start_ns")
+        .unwrap();
+    assert!(
+        span_ts <= max_expected,
+        "span start_ns was not clamped: {span_ts} > {max_expected}"
+    );
+    let log_ts = pool
+        .query("SELECT timestamp_ns FROM otel_logs WHERE service = 'ttl-probe'")
+        .unwrap()
+        .rows[0]
+        .get_i64("timestamp_ns")
+        .unwrap();
+    assert!(
+        log_ts <= max_expected,
+        "log timestamp_ns was not clamped: {log_ts} > {max_expected}"
+    );
+    let metric_ts = pool
+        .query("SELECT timestamp_ns FROM otel_metrics WHERE name = 'future.probe.metric'")
+        .unwrap()
+        .rows[0]
+        .get_i64("timestamp_ns")
+        .unwrap();
+    assert!(
+        metric_ts <= max_expected,
+        "metric timestamp_ns was not clamped: {metric_ts} > {max_expected}"
+    );
+
+    // Simulate retention sweeping 10 minutes ahead of now: all clamped records must be pruned.
+    let cutoff = now_unix_ns() + 10 * 60 * 1_000_000_000;
+    pool.query(&format!("DELETE FROM otel_spans WHERE start_ns < {cutoff}"))
+        .unwrap();
+    pool.query(&format!(
+        "DELETE FROM otel_logs WHERE timestamp_ns < {cutoff}"
+    ))
+    .unwrap();
+    pool.query(&format!(
+        "DELETE FROM otel_metrics WHERE timestamp_ns < {cutoff}"
+    ))
+    .unwrap();
+
+    assert_eq!(
+        pool.query("SELECT COUNT(*) AS n FROM otel_spans WHERE trace_id = '22620000000000000000000000000001'")
+            .unwrap()
+            .rows[0]
+            .get_i64("n")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        pool.query("SELECT COUNT(*) AS n FROM otel_logs WHERE service = 'ttl-probe'")
+            .unwrap()
+            .rows[0]
+            .get_i64("n")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        pool.query("SELECT COUNT(*) AS n FROM otel_metrics WHERE name = 'future.probe.metric'")
+            .unwrap()
+            .rows[0]
+            .get_i64("n")
+            .unwrap(),
+        0
+    );
+}

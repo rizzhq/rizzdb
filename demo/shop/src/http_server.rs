@@ -662,7 +662,31 @@ pub fn fuzz_http_bytes(data: &[u8]) -> Vec<u8> {
     out
 }
 
+const DEFAULT_SECURITY_HEADERS: [(&str, &str); 3] = [
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+];
+
+fn contains_header_ctrl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
 fn write_response<W: Write>(w: &mut W, resp: &HttpResponse, close: bool) -> io::Result<()> {
+    if contains_header_ctrl(resp.reason) || contains_header_ctrl(resp.content_type) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "response status/content-type contains forbidden control character",
+        ));
+    }
+    for (k, v) in &resp.extra_headers {
+        if k.is_empty() || contains_header_ctrl(k) || contains_header_ctrl(v) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "response header contains forbidden control character",
+            ));
+        }
+    }
     let conn = if close { "close" } else { "keep-alive" };
     let mut header = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
@@ -671,6 +695,18 @@ fn write_response<W: Write>(w: &mut W, resp: &HttpResponse, close: bool) -> io::
         resp.content_type,
         resp.body.len(),
     );
+    for (sec_k, sec_v) in DEFAULT_SECURITY_HEADERS {
+        if !resp
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(sec_k))
+        {
+            header.push_str(sec_k);
+            header.push_str(": ");
+            header.push_str(sec_v);
+            header.push_str("\r\n");
+        }
+    }
     for (k, v) in &resp.extra_headers {
         header.push_str(k);
         header.push_str(": ");
@@ -877,5 +913,47 @@ mod tests {
         assert!(resp3.starts_with("HTTP/1.1 200 OK"), "got: {resp3}");
 
         srv.shutdown();
+    }
+
+    #[test]
+    fn security_headers_are_emitted_on_responses_and_respect_overrides() {
+        let mut out = Vec::new();
+        let resp = HttpResponse::json(200, "OK", r#"{"ok":true}"#);
+        write_response(&mut out, &resp, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("X-Content-Type-Options: nosniff\r\n"),
+            "missing nosniff: {text}"
+        );
+        assert!(
+            text.contains("X-Frame-Options: DENY\r\n"),
+            "missing X-Frame-Options: {text}"
+        );
+        assert!(
+            text.contains("Referrer-Policy: no-referrer\r\n"),
+            "missing Referrer-Policy: {text}"
+        );
+
+        let mut overridden = Vec::new();
+        let resp2 = HttpResponse::json(200, "OK", r#"{"ok":true}"#)
+            .with_header("x-frame-options", "SAMEORIGIN");
+        write_response(&mut overridden, &resp2, true).unwrap();
+        let text2 = String::from_utf8(overridden).unwrap();
+        assert!(
+            text2.contains("x-frame-options: SAMEORIGIN\r\n"),
+            "missing override: {text2}"
+        );
+        assert!(
+            !text2.contains("X-Frame-Options: DENY\r\n"),
+            "duplicate X-Frame-Options header emitted: {text2}"
+        );
+
+        // CR/LF/NUL control characters in extra_headers must be rejected (no response splitting).
+        let mut crlf_out = Vec::new();
+        let bad_resp = HttpResponse::json(200, "OK", r#"{"ok":true}"#)
+            .with_header("X-Test", "ok\r\nSet-Cookie: pwn=1");
+        let err = write_response(&mut crlf_out, &bad_resp, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(crlf_out.is_empty());
     }
 }

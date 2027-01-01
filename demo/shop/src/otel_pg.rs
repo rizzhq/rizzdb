@@ -25,6 +25,12 @@ pub const MAX_PUBLIC_OTLP_BYTES: usize = 128 * 1024;
 /// Default retention window for demo telemetry rows (24 hours).
 pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
 
+/// Maximum forward clock skew tolerated on untrusted OTLP timestamps (5 minutes).
+const MAX_OTLP_FUTURE_SKEW_NS: i64 = 5 * 60 * 1_000_000_000;
+
+/// Maximum span duration retained when computing `end_ns` from untrusted OTLP payloads (24 hours).
+const MAX_OTLP_SPAN_DURATION_NS: i64 = 24 * 3_600 * 1_000_000_000;
+
 /// One row destined for `otel_spans`.
 #[derive(Clone, Debug)]
 pub struct SpanRow {
@@ -573,6 +579,7 @@ impl PgOtelStore {
         let Some(resource_spans) = payload.get("resourceSpans").and_then(Value::as_array) else {
             return Ok(0);
         };
+        let ingest_now_ns = now_unix_ns();
         let mut rows = Vec::new();
         for rs in resource_spans {
             let service = extract_service_name(rs.get("resource"));
@@ -592,9 +599,15 @@ impl PgOtelStore {
                     let parent_span_id = json_str(sp.get("parentSpanId")).to_owned();
                     let name = json_str(sp.get("name")).to_owned();
                     let kind = json_i64(sp.get("kind")).unwrap_or(0) as i32;
-                    let start_ns =
-                        json_i64(sp.get("startTimeUnixNano")).unwrap_or_else(now_unix_ns);
-                    let end_ns = json_i64(sp.get("endTimeUnixNano")).unwrap_or(start_ns);
+                    let start_ns = clamp_otlp_timestamp_ns(
+                        json_i64(sp.get("startTimeUnixNano")),
+                        ingest_now_ns,
+                    );
+                    let end_ns = clamp_otlp_end_ns(
+                        json_i64(sp.get("endTimeUnixNano")),
+                        start_ns,
+                        ingest_now_ns,
+                    );
                     let duration_us = end_ns.saturating_sub(start_ns) / 1_000;
                     let status_code = sp
                         .get("status")
@@ -641,6 +654,7 @@ impl PgOtelStore {
         let Some(resource_logs) = payload.get("resourceLogs").and_then(Value::as_array) else {
             return Ok(0);
         };
+        let ingest_now_ns = now_unix_ns();
         let mut rows = Vec::new();
         for rl in resource_logs {
             let service = extract_service_name(rl.get("resource"));
@@ -652,9 +666,10 @@ impl PgOtelStore {
                     continue;
                 };
                 for rec in records {
-                    let timestamp_ns = json_i64(rec.get("timeUnixNano"))
-                        .or_else(|| json_i64(rec.get("observedTimeUnixNano")))
-                        .unwrap_or_else(now_unix_ns);
+                    let raw_ts = json_i64(rec.get("timeUnixNano"))
+                        .filter(|&ts| ts > 0)
+                        .or_else(|| json_i64(rec.get("observedTimeUnixNano")));
+                    let timestamp_ns = clamp_otlp_timestamp_ns(raw_ts, ingest_now_ns);
                     let severity_num = json_i64(rec.get("severityNumber")).unwrap_or(9) as i32;
                     let severity_text =
                         normalize_severity(json_str(rec.get("severityText")), severity_num)
@@ -690,6 +705,7 @@ impl PgOtelStore {
         else {
             return Ok(0);
         };
+        let ingest_now_ns = now_unix_ns();
         let mut rows = Vec::new();
         for rm in resource_metrics {
             let service = extract_service_name(rm.get("resource"));
@@ -713,8 +729,10 @@ impl PgOtelStore {
                             .and_then(Value::as_array)
                         {
                             for dp in dps {
-                                let timestamp_ns =
-                                    json_i64(dp.get("timeUnixNano")).unwrap_or_else(now_unix_ns);
+                                let timestamp_ns = clamp_otlp_timestamp_ns(
+                                    json_i64(dp.get("timeUnixNano")),
+                                    ingest_now_ns,
+                                );
                                 let value_f64 = json_f64(dp.get("asDouble"))
                                     .or_else(|| json_i64(dp.get("asInt")).map(|i| i as f64))
                                     .unwrap_or(0.0);
@@ -743,8 +761,10 @@ impl PgOtelStore {
                         .and_then(Value::as_array)
                     {
                         for dp in dps {
-                            let timestamp_ns =
-                                json_i64(dp.get("timeUnixNano")).unwrap_or_else(now_unix_ns);
+                            let timestamp_ns = clamp_otlp_timestamp_ns(
+                                json_i64(dp.get("timeUnixNano")),
+                                ingest_now_ns,
+                            );
                             let count = json_i64(dp.get("count")).unwrap_or(1).max(1);
                             let sum_val = json_f64(dp.get("sum")).unwrap_or(0.0);
                             let avg_val = sum_val / (count as f64);
@@ -1802,5 +1822,69 @@ fn normalize_severity(raw: &str, sev_num: i32) -> &'static str {
             21..=24 => "FATAL",
             _ => "INFO",
         },
+    }
+}
+
+/// Clamps an untrusted OTLP Unix-nanosecond timestamp to at most `now_ns + MAX_OTLP_FUTURE_SKEW_NS`
+/// (and substitutes `now_ns` when missing or non-positive) so far-future payloads cannot evade
+/// TTL retention cleanup.
+fn clamp_otlp_timestamp_ns(raw: Option<i64>, now_ns: i64) -> i64 {
+    let max_allowed = now_ns.saturating_add(MAX_OTLP_FUTURE_SKEW_NS);
+    match raw {
+        Some(ts) if ts > 0 => ts.min(max_allowed),
+        _ => now_ns,
+    }
+}
+
+/// Clamps an untrusted OTLP span `endTimeUnixNano` relative to the already-clamped `start_ns` and
+/// `now_ns`, keeping duration non-negative and bounded within `MAX_OTLP_SPAN_DURATION_NS`.
+fn clamp_otlp_end_ns(raw_end: Option<i64>, start_ns: i64, now_ns: i64) -> i64 {
+    let max_allowed = now_ns.saturating_add(MAX_OTLP_FUTURE_SKEW_NS);
+    let max_end = start_ns
+        .saturating_add(MAX_OTLP_SPAN_DURATION_NS)
+        .min(max_allowed);
+    match raw_end {
+        Some(ts) if ts > 0 => ts.clamp(start_ns, max_end),
+        _ => start_ns,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn otlp_timestamp_clamping_blocks_far_future_ttl_bypass() {
+        let now = 1_750_000_000_000_000_000i64;
+        let max_allowed = now + MAX_OTLP_FUTURE_SKEW_NS;
+
+        // Missing or non-positive timestamps fall back to server time.
+        assert_eq!(clamp_otlp_timestamp_ns(None, now), now);
+        assert_eq!(clamp_otlp_timestamp_ns(Some(0), now), now);
+        assert_eq!(clamp_otlp_timestamp_ns(Some(-123), now), now);
+
+        // Historical and within-skew timestamps are preserved.
+        let one_hour_ago = now - 3_600 * 1_000_000_000;
+        assert_eq!(
+            clamp_otlp_timestamp_ns(Some(one_hour_ago), now),
+            one_hour_ago
+        );
+        let small_skew = now + 60 * 1_000_000_000;
+        assert_eq!(clamp_otlp_timestamp_ns(Some(small_skew), now), small_skew);
+
+        // Year-2262 (i64::MAX) and far-future timestamps clamp to now + 5m.
+        assert_eq!(clamp_otlp_timestamp_ns(Some(i64::MAX), now), max_allowed);
+        assert_eq!(
+            clamp_otlp_timestamp_ns(Some(now + 365 * 86_400 * 1_000_000_000), now),
+            max_allowed
+        );
+
+        // Span end timestamp stays >= start_ns and <= min(now + 5m, start_ns + 24h).
+        assert_eq!(clamp_otlp_end_ns(None, one_hour_ago, now), one_hour_ago);
+        assert_eq!(
+            clamp_otlp_end_ns(Some(one_hour_ago - 10), one_hour_ago, now),
+            one_hour_ago
+        );
+        assert_eq!(clamp_otlp_end_ns(Some(i64::MAX), now, now), max_allowed);
     }
 }

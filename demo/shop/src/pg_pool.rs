@@ -982,6 +982,15 @@ fn read_frame(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
 }
 
 fn write_frame_no_flush(stream: &mut impl Write, tag: u8, body: &[u8]) -> io::Result<()> {
+    if body.len() > MAX_PGWIRE_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "pgwire frame payload ({} bytes) exceeds {MAX_PGWIRE_FRAME_BYTES} limit",
+                body.len()
+            ),
+        ));
+    }
     let len = i32::try_from(body.len() + 4)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
     stream.write_all(&[tag])?;
@@ -1312,5 +1321,38 @@ mod tests {
             let encoded = b64_encode(sample);
             assert_eq!(b64_decode(&encoded).as_deref(), Some(sample));
         }
+    }
+
+    #[test]
+    fn pgwire_frame_reader_and_writer_reject_oversized_and_short_frames() {
+        // Length < 4 is malformed.
+        let mut short_hdr = [b'D', 0, 0, 0, 3].as_slice();
+        let err = read_frame(&mut short_hdr).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Payload of MAX_PGWIRE_FRAME_BYTES + 1 must fail before allocating or reading body.
+        let too_big_len = i32::try_from(MAX_PGWIRE_FRAME_BYTES + 1 + 4).unwrap();
+        let mut big_hdr = [0u8; 5];
+        big_hdr[0] = b'D';
+        big_hdr[1..5].copy_from_slice(&too_big_len.to_be_bytes());
+        let mut slice = big_hdr.as_slice();
+        let err = read_frame(&mut slice).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds"));
+
+        // i32::MAX frame length must also fail cleanly without attempting a 2 GiB allocation.
+        let mut max_hdr = [0u8; 5];
+        max_hdr[0] = b'D';
+        max_hdr[1..5].copy_from_slice(&i32::MAX.to_be_bytes());
+        let mut slice = max_hdr.as_slice();
+        let err = read_frame(&mut slice).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Outbound writer enforces the same MAX_PGWIRE_FRAME_BYTES ceiling.
+        let oversized = vec![0u8; MAX_PGWIRE_FRAME_BYTES + 1];
+        let mut sink = Vec::new();
+        let err = write_frame_no_flush(&mut sink, b'Q', &oversized).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(sink.is_empty());
     }
 }

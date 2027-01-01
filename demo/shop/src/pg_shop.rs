@@ -94,6 +94,10 @@ const MAX_EXPLORER_SQL_BYTES: usize = 16 * 1024;
 const MAX_DEMO_PAGE: usize = 100_000;
 /// Upper bound on per-line-item and per-order quantities in cart/checkout handlers.
 const MAX_DEMO_ITEM_QTY: i64 = 10_000;
+/// Maximum UTF-8 character length accepted for a product review title.
+const MAX_REVIEW_TITLE_CHARS: usize = 200;
+/// Maximum UTF-8 character length accepted for a product review body.
+const MAX_REVIEW_BODY_CHARS: usize = 4_096;
 
 /// Stateless web application state backed exclusively by [`PgPool`] connections to `rizzdb-server`.
 pub struct PgShopApp {
@@ -1466,8 +1470,29 @@ impl PgShopApp {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
+        if product_id <= 0 {
+            return Err(format!("product {product_id} not found"));
+        }
         if title.is_empty() || review_body.is_empty() {
             return Err("title and body are required".to_owned());
+        }
+        if title.chars().count() > MAX_REVIEW_TITLE_CHARS {
+            return Err(format!(
+                "title must be at most {MAX_REVIEW_TITLE_CHARS} characters"
+            ));
+        }
+        if review_body.chars().count() > MAX_REVIEW_BODY_CHARS {
+            return Err(format!(
+                "body must be at most {MAX_REVIEW_BODY_CHARS} characters"
+            ));
+        }
+        let exists = self.timed_query(
+            "/api/products/:id/reviews",
+            &format!("SELECT id FROM products WHERE id = {product_id}"),
+            ctx,
+        )?;
+        if exists.rows.is_empty() {
+            return Err(format!("product {product_id} not found"));
         }
         self.ensure_watermarks()?;
         let rid = self.next_review_id.fetch_add(1, Ordering::Relaxed);
@@ -2311,24 +2336,77 @@ impl PgShopApp {
         id: i64,
         body: &serde_json::Value,
         ctx: &mut RequestTraceCtx,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, (u16, String)> {
         let to_status = body
             .get("to_status")
             .or_else(|| body.get("status"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .trim();
+            .trim()
+            .to_ascii_lowercase();
         if to_status.is_empty() {
-            return Err("missing to_status".to_owned());
+            return Err((400, "missing to_status".to_owned()));
         }
-        self.timed_query(
-            "/api/orders/:id/transition",
-            &format!(
-                "UPDATE orders SET status = '{}' WHERE id = {id}",
-                sql_escape(to_status)
-            ),
-            ctx,
-        )?;
+        if to_status == "cancelled" {
+            return Err((
+                400,
+                "use POST /api/orders/:id/cancel to cancel an order".to_owned(),
+            ));
+        }
+        if !matches!(
+            to_status.as_str(),
+            "pending" | "paid" | "processing" | "packed" | "shipped" | "delivered" | "returned"
+        ) {
+            return Err((400, format!("invalid order status '{to_status}'")));
+        }
+        let mut conn = self.pool.begin().map_err(classify_tx_err)?;
+        let status_res = match conn.query(&format!(
+            "SELECT status FROM orders WHERE id = {id} FOR UPDATE"
+        )) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = conn.query("ROLLBACK");
+                return Err(classify_tx_err(e));
+            }
+        };
+        let Some(order_row) = status_res.rows.first() else {
+            let _ = conn.query("ROLLBACK");
+            return Err((404, format!("order {id} not found")));
+        };
+        let current_status = order_row
+            .get_str("status")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !is_valid_order_transition(&current_status, &to_status) {
+            let _ = conn.query("ROLLBACK");
+            return Err((
+                409,
+                format!("order {id} cannot transition from '{current_status}' to '{to_status}'"),
+            ));
+        }
+        let upd = match conn.query(&format!(
+            "UPDATE orders SET status = '{}' WHERE id = {id} AND status = '{}'",
+            sql_escape(&to_status),
+            sql_escape(&current_status),
+        )) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = conn.query("ROLLBACK");
+                return Err(classify_tx_err(e));
+            }
+        };
+        if upd.tag.trim() != "UPDATE 1" {
+            let _ = conn.query("ROLLBACK");
+            return Err((
+                409,
+                format!("order {id} status changed concurrently during transition"),
+            ));
+        }
+        if let Err(e) = conn.query("COMMIT") {
+            let _ = conn.query("ROLLBACK");
+            return Err(classify_tx_err(e));
+        }
         Ok(json!({ "order_id": id, "status": to_status, "queries": ctx.query_json }))
     }
 
@@ -2336,39 +2414,115 @@ impl PgShopApp {
         &self,
         id: i64,
         ctx: &mut RequestTraceCtx,
-    ) -> Result<serde_json::Value, String> {
-        let mut conn = self.pool.get()?;
-        conn.query("BEGIN")?;
-        let items_res = match conn.query(&format!(
-            "SELECT product_id, qty FROM order_items WHERE order_id = {id}"
+    ) -> Result<serde_json::Value, (u16, String)> {
+        let mut conn = self.pool.begin().map_err(classify_tx_err)?;
+        let status_res = match conn.query(&format!(
+            "SELECT status FROM orders WHERE id = {id} FOR UPDATE"
         )) {
             Ok(r) => r,
             Err(e) => {
                 let _ = conn.query("ROLLBACK");
-                return Err(e);
+                return Err(classify_tx_err(e));
             }
         };
-        let mut restored = 0i64;
+        let Some(order_row) = status_res.rows.first() else {
+            let _ = conn.query("ROLLBACK");
+            return Err((404, format!("order {id} not found")));
+        };
+        let current_status = order_row
+            .get_str("status")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !is_cancellable_order_status(&current_status) {
+            let _ = conn.query("ROLLBACK");
+            return Err((
+                409,
+                format!("order {id} cannot be cancelled from status '{current_status}'"),
+            ));
+        }
+        let items_res = match conn.query(&format!(
+            "SELECT product_id, qty FROM order_items WHERE order_id = {id} ORDER BY product_id"
+        )) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = conn.query("ROLLBACK");
+                return Err(classify_tx_err(e));
+            }
+        };
+        let mut to_restore: std::collections::BTreeMap<i64, i64> =
+            std::collections::BTreeMap::new();
         for row in &items_res.rows {
             let pid = row.get_i64("product_id").unwrap_or(0);
             let qty = row.get_i64("qty").unwrap_or(0);
             if pid > 0 && qty > 0 {
-                if let Err(e) = conn.query(&format!(
-                    "UPDATE products SET stock = stock + {qty}, in_stock = TRUE WHERE id = {pid}"
-                )) {
-                    let _ = conn.query("ROLLBACK");
-                    return Err(e);
-                }
-                restored = restored.saturating_add(qty);
+                let entry = to_restore.entry(pid).or_insert(0);
+                *entry = match entry.checked_add(qty) {
+                    Some(sum) => sum,
+                    None => {
+                        let _ = conn.query("ROLLBACK");
+                        return Err((400, "restored quantity overflow".to_owned()));
+                    }
+                };
             }
         }
-        if let Err(e) = conn.query(&format!(
-            "UPDATE orders SET status = 'cancelled' WHERE id = {id}"
-        )) {
-            let _ = conn.query("ROLLBACK");
-            return Err(e);
+        if !to_restore.is_empty() {
+            let id_list = to_restore
+                .keys()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let prod_res = match conn.query(&format!(
+                "SELECT id, stock FROM products WHERE id IN ({id_list}) ORDER BY id FOR UPDATE"
+            )) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = conn.query("ROLLBACK");
+                    return Err(classify_tx_err(e));
+                }
+            };
+            for row in &prod_res.rows {
+                let pid = row.get_i64("id").unwrap_or(0);
+                let cur_stock = row.get_i64("stock").unwrap_or(0);
+                if let Some(&qty) = to_restore.get(&pid)
+                    && cur_stock.checked_add(qty).is_none()
+                {
+                    let _ = conn.query("ROLLBACK");
+                    return Err((409, format!("stock overflow restoring product {pid}")));
+                }
+            }
         }
-        conn.query("COMMIT")?;
+        let upd = match conn.query(&format!(
+            "UPDATE orders SET status = 'cancelled' WHERE id = {id} AND status = '{}'",
+            sql_escape(&current_status),
+        )) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = conn.query("ROLLBACK");
+                return Err(classify_tx_err(e));
+            }
+        };
+        if upd.tag.trim() != "UPDATE 1" {
+            let _ = conn.query("ROLLBACK");
+            return Err((
+                409,
+                format!("order {id} status changed concurrently during cancellation"),
+            ));
+        }
+        let mut restored = 0i64;
+        for (pid, qty) in to_restore {
+            if let Err(e) = conn.query(&format!(
+                "UPDATE products SET stock = stock + {qty}, in_stock = (stock + {qty} > 0) WHERE id = {pid}"
+            )) {
+                let _ = conn.query("ROLLBACK");
+                return Err(classify_tx_err(e));
+            }
+            restored = restored.saturating_add(qty);
+        }
+        if let Err(e) = conn.query("COMMIT") {
+            let _ = conn.query("ROLLBACK");
+            return Err(classify_tx_err(e));
+        }
         Ok(json!({
             "order_id": id,
             "status": "cancelled",
@@ -3076,12 +3230,9 @@ fn handle_pg_request(
         ),
         // Match `/api/products/:id/reviews` BEFORE `/api/products/:id`!
         ("GET", p) if p.starts_with("/api/products/") && p.ends_with("/reviews") => {
-            let id_str = p
-                .trim_start_matches("/api/products/")
-                .trim_end_matches("/reviews");
-            let resp = match id_str.parse::<i64>() {
-                Ok(id) => json_res(app.list_reviews(id, query_str, &mut ctx)),
-                Err(_) => HttpResponse::json(
+            let resp = match parse_positive_id_between(p, "/api/products/", "/reviews") {
+                Some(id) => json_res(app.list_reviews(id, query_str, &mut ctx)),
+                None => HttpResponse::json(
                     400,
                     "Bad Request",
                     json!({ "error": "invalid product id" }).to_string(),
@@ -3090,15 +3241,12 @@ fn handle_pg_request(
             ("/api/products/:id/reviews", resp)
         }
         ("POST", p) if p.starts_with("/api/products/") && p.ends_with("/reviews") => {
-            let id_str = p
-                .trim_start_matches("/api/products/")
-                .trim_end_matches("/reviews");
             let resp = match (
-                id_str.parse::<i64>(),
+                parse_positive_id_between(p, "/api/products/", "/reviews"),
                 serde_json::from_slice::<serde_json::Value>(&req.body),
             ) {
-                (Ok(id), Ok(v)) => json_res(app.create_review(id, &v, &mut ctx)),
-                (Err(_), _) => HttpResponse::json(
+                (Some(id), Ok(v)) => json_res(app.create_review(id, &v, &mut ctx)),
+                (None, _) => HttpResponse::json(
                     400,
                     "Bad Request",
                     json!({ "error": "invalid product id" }).to_string(),
@@ -3219,15 +3367,12 @@ fn handle_pg_request(
             let resp = if !admin_token_authorized(req, admin_token) {
                 forbidden_admin_resp()
             } else {
-                let id_str = p
-                    .trim_start_matches("/api/orders/")
-                    .trim_end_matches("/transition");
                 match (
-                    id_str.parse::<i64>(),
+                    parse_positive_id_between(p, "/api/orders/", "/transition"),
                     serde_json::from_slice::<serde_json::Value>(&req.body),
                 ) {
-                    (Ok(id), Ok(v)) => json_res(app.transition_order(id, &v, &mut ctx)),
-                    (Err(_), _) => HttpResponse::json(
+                    (Some(id), Ok(v)) => status_json_res(app.transition_order(id, &v, &mut ctx)),
+                    (None, _) => HttpResponse::json(
                         400,
                         "Bad Request",
                         json!({ "error": "invalid order id" }).to_string(),
@@ -3242,16 +3387,17 @@ fn handle_pg_request(
             ("/api/orders/:id/transition", resp)
         }
         ("POST", p) if p.starts_with("/api/orders/") && p.ends_with("/cancel") => {
-            let id_str = p
-                .trim_start_matches("/api/orders/")
-                .trim_end_matches("/cancel");
-            let resp = match id_str.parse::<i64>() {
-                Ok(id) => json_res(app.cancel_order(id, &mut ctx)),
-                Err(_) => HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    json!({ "error": "invalid order id" }).to_string(),
-                ),
+            let resp = if !admin_token_authorized(req, admin_token) {
+                forbidden_admin_resp()
+            } else {
+                match parse_positive_id_between(p, "/api/orders/", "/cancel") {
+                    Some(id) => status_json_res(app.cancel_order(id, &mut ctx)),
+                    None => HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        json!({ "error": "invalid order id" }).to_string(),
+                    ),
+                }
             };
             ("/api/orders/:id/cancel", resp)
         }
@@ -3361,15 +3507,12 @@ fn handle_pg_request(
             let resp = if !admin_token_authorized(req, admin_token) {
                 forbidden_admin_resp()
             } else {
-                let id_str = p
-                    .trim_start_matches("/api/shipments/")
-                    .trim_end_matches("/status");
                 match (
-                    id_str.parse::<i64>(),
+                    parse_positive_id_between(p, "/api/shipments/", "/status"),
                     serde_json::from_slice::<serde_json::Value>(&req.body),
                 ) {
-                    (Ok(id), Ok(v)) => json_res(app.admin_update_shipment(id, &v, &mut ctx)),
-                    (Err(_), _) => HttpResponse::json(
+                    (Some(id), Ok(v)) => json_res(app.admin_update_shipment(id, &v, &mut ctx)),
+                    (None, _) => HttpResponse::json(
                         400,
                         "Bad Request",
                         json!({ "error": "invalid shipment id" }).to_string(),
@@ -3391,15 +3534,12 @@ fn handle_pg_request(
             let resp = if !admin_token_authorized(req, admin_token) {
                 forbidden_admin_resp()
             } else {
-                let id_str = p
-                    .trim_start_matches("/api/reviews/")
-                    .trim_end_matches("/moderate");
                 match (
-                    id_str.parse::<i64>(),
+                    parse_positive_id_between(p, "/api/reviews/", "/moderate"),
                     serde_json::from_slice::<serde_json::Value>(&req.body),
                 ) {
-                    (Ok(id), Ok(v)) => json_res(app.moderate_review(id, &v, &mut ctx)),
-                    (Err(_), _) => HttpResponse::json(
+                    (Some(id), Ok(v)) => json_res(app.moderate_review(id, &v, &mut ctx)),
+                    (None, _) => HttpResponse::json(
                         400,
                         "Bad Request",
                         json!({ "error": "invalid review id" }).to_string(),
@@ -3664,6 +3804,53 @@ fn json_res(res: Result<serde_json::Value, String>) -> HttpResponse {
             HttpResponse::json(status, reason, json!({ "error": e }).to_string())
         }
     }
+}
+
+fn status_json_res(res: Result<serde_json::Value, (u16, String)>) -> HttpResponse {
+    match res {
+        Ok(out) => HttpResponse::json(200, "OK", out.to_string()),
+        Err((st, msg)) => {
+            let reason = match st {
+                404 => "Not Found",
+                409 => "Conflict",
+                500 => "Internal Server Error",
+                _ => "Bad Request",
+            };
+            HttpResponse::json(st, reason, json!({ "error": msg }).to_string())
+        }
+    }
+}
+
+fn classify_tx_err(err: String) -> (u16, String) {
+    if err.contains("40001") || err.contains("40P01") {
+        (409, err)
+    } else {
+        (500, err)
+    }
+}
+
+fn is_cancellable_order_status(status: &str) -> bool {
+    matches!(status, "pending" | "paid" | "processing" | "packed")
+}
+
+fn is_valid_order_transition(from: &str, to: &str) -> bool {
+    match from {
+        "pending" => matches!(to, "paid" | "processing" | "packed"),
+        "paid" => matches!(to, "processing" | "packed" | "shipped"),
+        "processing" => matches!(to, "packed" | "shipped"),
+        "packed" => to == "shipped",
+        "shipped" => matches!(to, "delivered" | "returned"),
+        "delivered" => to == "returned",
+        _ => false,
+    }
+}
+
+fn parse_positive_id_between(path: &str, prefix: &str, suffix: &str) -> Option<i64> {
+    let raw = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<i64>().ok().filter(|&id| id > 0)
 }
 
 fn sql_escape(s: &str) -> String {
