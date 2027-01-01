@@ -1,16 +1,31 @@
 # Architecture Decision Records
 
 One file per decision: `NNNN-<slug>.md`, referred to as `ADR-NNNN` across the codebase and
-documentation. Keep ADRs concise (~30–60 lines) and reserve them strictly for **foundational,
+documentation. Keep ADRs concise (~30–60 lines) and reserve them for **foundational,
 hard-to-reverse architectural decisions** where future engineers need to understand *why* a design
-was chosen over rejected alternatives:
+was chosen over rejected alternatives.
 
-- storage paradigm and durability model (logical WAL, LSM vs. B-tree, manifest edit log, blobs);
-- MVCC, commit ordering, isolation, locking, and transactional DDL invariants;
-- derived-index architecture and primary-key / secondary-index foundations;
-- memory-budgeting, slab/cache, I/O-batching, and determinism seams;
-- SQL compilation, execution pipeline, error taxonomy, and security trust boundaries;
-- workspace crate layering, `#![no_std]` tiers, dependency surface, and formal/static gates.
+## When to write an ADR
+
+Write a new ADR whenever a change meets any of these criteria:
+
+1. **Overrides an accepted ADR:** modifies or replaces part of an existing `accepted` ADR's
+   `## Decision` (must link `Amends:` or `Supersedes:` symmetrically).
+2. **Hard-to-reverse contract or representation shift:** introduces or reshapes a durable, wire,
+   API, or structural paradigm rather than extending an existing one incrementally *(for example,
+   a new persisted IR/data model in the catalog, WAL, or indexes — not adding another field or SQL
+   type to an existing format)*.
+3. **System boundary, protocol, or invariant shift:** introduces or changes a cross-cutting
+   boundary, concurrency/resource/execution protocol, or safety guarantee *(for example, locking or
+   MVCC protocols, memory/I/O architecture, a new workspace crate, security/trust boundaries, or an
+   audited `unsafe` escape hatch)*.
+4. **Non-obvious design trade-off with a serious rejected alternative:** makes an architectural
+   choice where a future engineer would reasonably ask *"why wasn't this done via X?"* *(for
+   example, storage, execution, or wire-protocol trade-offs weighed against competing designs whose
+   rationale would otherwise be lost)*.
+
+Routine feature additions, bug fixes within an existing design, incremental format fields, and
+internal refactors belong in [`docs/internals/`](../internals/README.md) rather than a new ADR.
 
 ## Where documentation lives
 
