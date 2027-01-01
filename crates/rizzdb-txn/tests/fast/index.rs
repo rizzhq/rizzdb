@@ -17,7 +17,7 @@ const CAT: ColumnId = ColumnId::new(1);
 
 fn table() -> TableDefInput {
     TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -164,7 +164,7 @@ fn multi_column_and_banded_bitmap_indexes_are_logged() {
     .unwrap();
     let tx = e.begin();
     for ((name, _), i) in created.iter().zip(&ids) {
-        assert_eq!(tx.index(name), Some(*i), "{name}");
+        assert_eq!(tx.index("public", name), Some(*i), "{name}");
     }
 }
 
@@ -185,14 +185,14 @@ fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
     e.create_index("i", T, CAT).unwrap();
     // A second table's DDL advances the catalog version.
     e.create_table(TableDefInput {
-        name: "u".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("u"),
         ..table()
     })
     .unwrap();
     let tx = e.begin();
     assert_eq!(tx.snapshot().catalog_version, CatalogVersion::new(3));
-    assert_eq!(tx.index("i"), Some(I));
-    assert_eq!(before.index("i"), None);
+    assert_eq!(tx.index("public", "i"), Some(I));
+    assert_eq!(before.index("public", "i"), None);
     drop((before, tx));
     // A write after the DDL carries the new catalog version; the durable layer validates it.
     insert(&e, &[(2, "b")]);
@@ -210,8 +210,8 @@ fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
     .unwrap();
     let tx = e.begin();
     assert_eq!(tx.snapshot().catalog_version, CatalogVersion::new(4));
-    assert_eq!(tx.index("i"), Some(I));
-    assert_eq!(tx.index("j"), Some(IndexId::new(3)));
+    assert_eq!(tx.index("public", "i"), Some(I));
+    assert_eq!(tx.index("public", "j"), Some(IndexId::new(3)));
     drop(tx);
     insert(&e, &[(4, "d")]);
     assert_eq!(e.create_index("k", T, CAT).unwrap().0, IndexId::new(4));
@@ -460,7 +460,7 @@ fn indexes_survive_recovery_as_definitions() {
 fn indexes_on_date_and_decimal_columns() {
     let price = DataType::decimal(9, 2).unwrap();
     let def = TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -584,7 +584,7 @@ fn txn_writes_bounded_early_before_commit_section() {
     let e = Engine::create(vfs, cfg).unwrap();
     let (tid, _) = e
         .create_table(TableDefInput {
-            name: "blobs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("blobs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -630,7 +630,7 @@ fn metadata_truncate_table_preserves_mvcc_and_all_indexes_across_reopen() {
     let e = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
     let (tid, _) = e
         .create_table(TableDefInput {
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -699,7 +699,11 @@ fn metadata_truncate_table_preserves_mvcc_and_all_indexes_across_reopen() {
 
     // New snapshots see 0 rows, empty FTS, and can insert new rows using the recreated indexes.
     let ro = e.begin_read_only();
-    assert_eq!(ro.table("items").unwrap(), new_tid);
+    assert_eq!(
+        ro.table(&rizzdb_core::ObjectName::in_public("items"))
+            .unwrap(),
+        new_tid
+    );
     assert!(ro.scan(new_tid).unwrap().is_empty());
     assert_eq!(
         ro.fts_search("idx_items_fts", "quantum", None, 10)
@@ -728,7 +732,10 @@ fn metadata_truncate_table_preserves_mvcc_and_all_indexes_across_reopen() {
             .total_hits,
         1
     );
-    let new_jbm = e.begin_read_only().index("idx_items_jbm").unwrap();
+    let new_jbm = e
+        .begin_read_only()
+        .index("public", "idx_items_jbm")
+        .unwrap();
     assert_eq!(
         e.begin_read_only()
             .json_bitmap_eval(
@@ -747,7 +754,9 @@ fn metadata_truncate_table_preserves_mvcc_and_all_indexes_across_reopen() {
     drop(e);
     let reopened = Engine::open(vfs, EngineConfig::default()).unwrap();
     let ro = reopened.begin_read_only();
-    let reopened_tid = ro.table("items").unwrap();
+    let reopened_tid = ro
+        .table(&rizzdb_core::ObjectName::in_public("items"))
+        .unwrap();
     assert_eq!(ro.scan(reopened_tid).unwrap().len(), 1);
     assert_eq!(
         ro.fts_search("idx_items_fts", "symphony", None, 10)
@@ -773,7 +782,7 @@ fn bitmap_index_handles_unbounded_distinct_values_with_bounded_delta_memory() {
     .unwrap();
     let (tid, _) = e
         .create_table(TableDefInput {
-            name: "tags".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("tags"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

@@ -197,7 +197,9 @@ fn load(db: &Database, schema: &str, after: &str, tables: &[String]) -> Res<Json
         let col_types: Vec<rizzdb_core::DataType> = {
             let eng = db.engine_arc();
             let tx = eng.begin_read_only();
-            let tid = tx.table(name).map_err(err)?;
+            let tid = tx
+                .table(&rizzdb_core::ObjectName::in_public(name))
+                .map_err(err)?;
             tx.table_def(tid)
                 .map_err(err)?
                 .live_columns()

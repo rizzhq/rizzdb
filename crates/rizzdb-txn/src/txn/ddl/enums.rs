@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use rizzdb_core::{
-    ColumnId, EnumDef, EnumPlacement, EnumTypeId, Error, Result, TableId, make_schema_key,
-    split_schema_name,
+    ColumnId, EnumDef, EnumPlacement, EnumTypeId, Error, ObjectName, Result, TableId,
 };
 use rizzdb_log::CatalogChange;
 
@@ -15,11 +14,12 @@ impl<'e> Txn<'e> {
     /// Stages `CREATE TYPE [schema.]name AS ENUM (labels...)` inside this transaction (`docs/internals/sql-and-types.md`).
     ///
     /// Allocates a monotonic, never-reused [`EnumTypeId`]. Rejects unknown target schemas and
-    /// duplicate live enum names (ASCII case-insensitive).
-    pub fn create_enum(&mut self, name: &str, labels: &[&str]) -> Result<EnumTypeId> {
+    /// duplicate live enum names.
+    pub fn create_enum(&mut self, name: &ObjectName, labels: &[&str]) -> Result<EnumTypeId> {
         self.writable()?;
         self.enter()?;
-        let (schema, local) = split_schema_name(name);
+        let schema = name.schema();
+        let local = name.name();
         if local.trim().is_empty() {
             return Err(Error::InvalidSchema {
                 kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
@@ -32,8 +32,7 @@ impl<'e> Txn<'e> {
                 message: format!("schema \"{schema}\" does not exist"),
             });
         }
-        let canonical = make_schema_key(schema, local);
-        if self.enum_by_name(&canonical).is_some() {
+        if self.enum_by_name(name).is_some() {
             return Err(Error::InvalidSchema {
                 kind: rizzdb_core::SchemaErrorKind::DuplicateObject,
                 message: format!("type \"{local}\" already exists"),
@@ -55,7 +54,7 @@ impl<'e> Txn<'e> {
             message: "enum wire OID space exhausted".to_owned(),
         })?;
         // Validate before mutating overlay or allocating an ID.
-        let def = EnumDef::new(next_id, canonical, labels)?;
+        let def = EnumDef::new(next_id, name.clone(), labels)?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
         let s = self
             .state
@@ -91,7 +90,7 @@ impl<'e> Txn<'e> {
     /// and the label already existed. Existing rows and indexes require no rewrite.
     pub fn alter_enum_add_value(
         &mut self,
-        name: &str,
+        name: &ObjectName,
         label: &str,
         placement: EnumPlacement,
         if_not_exists: bool,
@@ -100,7 +99,7 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let current = self.enum_by_name(name).ok_or_else(|| Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::UndefinedObject,
-            message: format!("type \"{name}\" does not exist"),
+            message: format!("type \"{}\" does not exist", name.display_sql()),
         })?;
         let (updated, added) = current.add_value(label, placement, if_not_exists)?;
         if !added {
@@ -114,7 +113,7 @@ impl<'e> Txn<'e> {
     /// (`docs/internals/sql-and-types.md`). Preserves the label's immutable `sort_order`.
     pub fn alter_enum_rename_value(
         &mut self,
-        name: &str,
+        name: &ObjectName,
         old_label: &str,
         new_label: &str,
     ) -> Result<()> {
@@ -122,7 +121,7 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let current = self.enum_by_name(name).ok_or_else(|| Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::UndefinedObject,
-            message: format!("type \"{name}\" does not exist"),
+            message: format!("type \"{}\" does not exist", name.display_sql()),
         })?;
         let updated = current.rename_value(old_label, new_label)?;
         if updated == *current {
@@ -133,24 +132,23 @@ impl<'e> Txn<'e> {
 
     /// Stages `ALTER TYPE name RENAME TO new_name` inside this transaction (`docs/internals/sql-and-types.md`).
     ///
-    /// Keeps the enum in its current schema (if `new_name` is unqualified, preserves the enum's
-    /// schema prefix).
-    pub fn alter_enum_rename(&mut self, name: &str, new_name: &str) -> Result<()> {
+    /// Keeps the enum in its current schema (`new_name` is the new local name inside that schema).
+    pub fn alter_enum_rename(&mut self, name: &ObjectName, new_name: &str) -> Result<()> {
         self.writable()?;
         self.enter()?;
         let current = self.enum_by_name(name).ok_or_else(|| Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::UndefinedObject,
-            message: format!("type \"{name}\" does not exist"),
+            message: format!("type \"{}\" does not exist", name.display_sql()),
         })?;
         let new_local = new_name.trim();
-        if new_local.is_empty() || new_local.contains('.') {
+        if new_local.is_empty() {
             return Err(Error::InvalidSchema {
                 kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                 message: format!("invalid new enum type name \"{new_name}\""),
             });
         }
-        let target_key = make_schema_key(current.schema_name(), new_local);
-        if target_key.eq_ignore_ascii_case(&current.name) {
+        let target_key = ObjectName::new(current.schema_name(), new_local);
+        if target_key == current.name {
             return Ok(());
         }
         if self.enum_by_name(&target_key).is_some() {
@@ -170,7 +168,7 @@ impl<'e> Txn<'e> {
     /// (`ViewDep::Enum { id }`) references the enum. Under `CASCADE`, drops dependent views and
     /// dependent non-PK table columns (and secondary indexes on them) atomically inside a
     /// savepoint before marking the enum dropped.
-    pub fn drop_enum(&mut self, name: &str, if_exists: bool, cascade: bool) -> Result<bool> {
+    pub fn drop_enum(&mut self, name: &ObjectName, if_exists: bool, cascade: bool) -> Result<bool> {
         self.writable()?;
         self.enter()?;
         let Some(current) = self.enum_by_name(name) else {
@@ -179,14 +177,14 @@ impl<'e> Txn<'e> {
             }
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::UndefinedObject,
-                message: format!("type \"{name}\" does not exist"),
+                message: format!("type \"{}\" does not exist", name.display_sql()),
             });
         };
         let id = current.id;
         let canonical = current.name.clone();
 
         let dep_views = self.dependent_views_for_enum(id);
-        let mut dep_cols: Vec<(TableId, String, ColumnId, String)> = Vec::new();
+        let mut dep_cols: Vec<(TableId, ObjectName, ColumnId, String)> = Vec::new();
         for t in self.live_tables() {
             for (idx, col) in t.columns.iter().enumerate() {
                 let cid = ColumnId::new(idx as u16);

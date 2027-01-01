@@ -894,7 +894,7 @@ impl SelectPlan {
         }
         match &t.fts {
             Some(f) => {
-                out.push(f.line(&t.def.name, self.sort.len().saturating_sub(1)));
+                out.push(f.line(&t.def.name.display_sql(), self.sort.len().saturating_sub(1)));
                 if f.wheres.is_empty() {
                     out.nest(|out| out.push(line));
                 } else if f.top_k.is_none()

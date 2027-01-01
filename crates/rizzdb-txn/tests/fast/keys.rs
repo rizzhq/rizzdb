@@ -27,7 +27,7 @@ fn lines() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "lines".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("lines"),
         columns: vec![
             c("qty", DataType::Int64),
             c("order", DataType::Int64),
@@ -286,7 +286,7 @@ fn composite_keys_through_wal_replay() {
         nullable: false,
     };
     let input = TableDefInput {
-        name: "kv".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("kv"),
         columns: vec![
             c("n", DataType::Int64),
             c("s", DataType::Text),
@@ -414,7 +414,7 @@ fn own_write_uniqueness_follows_every_write_kind() {
         let e = Engine::create(Arc::new(SimVfs::new(5)), config(storage)).unwrap();
         let (t, _) = e.create_table(lines()).unwrap();
         let mut other = lines();
-        other.name = "other".to_owned();
+        other.name = rizzdb_core::ObjectName::in_public("other");
         let (u, _) = e.create_table(other).unwrap();
         let mut tx = e.begin();
         for o in 0..3 {
@@ -581,7 +581,7 @@ fn own_write_uniqueness_matches_a_model() {
 
 fn keyless_events() -> TableDefInput {
     TableDefInput {
-        name: "events".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("events"),
         columns: vec![
             ColumnDef {
                 name: "ts".to_owned(),
@@ -753,7 +753,7 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
 
     let (parent_id, _) = e
         .create_table(TableDefInput {
-            name: "parents".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("parents"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -824,7 +824,7 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
         ..TableConstraints::default()
     };
     let child_input = |name: &str| TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -934,7 +934,7 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
     let (nodes_id, _) = e
         .create_table_with_options(
             TableDefInput {
-                name: "nodes".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("nodes"),
                 columns: vec![
                     ColumnDef {
                         name: "drop_me".to_owned(),
@@ -984,7 +984,7 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
 
         let (base_id, _) = engine
             .create_table(TableDefInput {
-                name: "base".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("base"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -1006,7 +1006,7 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
         while engine.build_step(taken_idx) != rizzdb_txn::Step::Done {}
 
         let make_input = |name: &str| TableDefInput {
-            name: name.to_owned(),
+            name: rizzdb_core::ObjectName::in_public(name),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1045,8 +1045,11 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
             })
         );
         let ro = engine.begin_read_only();
-        assert!(ro.table("t_first").is_err());
-        assert!(ro.index("t_first_b_u").is_none());
+        assert!(
+            ro.table(&rizzdb_core::ObjectName::in_public("t_first"))
+                .is_err()
+        );
+        assert!(ro.index("public", "t_first_b_u").is_none());
         drop(ro);
 
         // 2. Collision on the 2nd unique index leaves neither table nor the 1st unique index.
@@ -1066,8 +1069,11 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
             })
         );
         let ro = engine.begin_read_only();
-        assert!(ro.table("t_second").is_err());
-        assert!(ro.index("t_second_a_u").is_none());
+        assert!(
+            ro.table(&rizzdb_core::ObjectName::in_public("t_second"))
+                .is_err()
+        );
+        assert!(ro.index("public", "t_second_a_u").is_none());
         drop(ro);
 
         // 3. Concurrent observer during publication: the moment the table becomes visible, BOTH
@@ -1078,7 +1084,7 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
         let observer = std::thread::spawn(move || {
             while !obs_stop.load(std::sync::atomic::Ordering::Acquire) {
                 let mut tx = obs_engine.begin();
-                if let Ok(tid) = tx.table("t_live") {
+                if let Ok(tid) = tx.table(&rizzdb_core::ObjectName::in_public("t_live")) {
                     let ready = tx.ready_unique_indexes_of(tid);
                     assert_eq!(
                         ready.len(),
@@ -1162,10 +1168,17 @@ fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() 
         let reopened = Engine::open(Arc::clone(&shared), config(storage)).unwrap();
         {
             let ro = reopened.begin_read_only();
-            assert!(ro.table("t_failed_wal").is_err());
-            assert!(ro.index("t_failed_a_u").is_none());
-            assert!(ro.index("t_failed_b_u").is_none());
-            assert_eq!(ro.table("t_live").unwrap(), live_id);
+            assert!(
+                ro.table(&rizzdb_core::ObjectName::in_public("t_failed_wal"))
+                    .is_err()
+            );
+            assert!(ro.index("public", "t_failed_a_u").is_none());
+            assert!(ro.index("public", "t_failed_b_u").is_none());
+            assert_eq!(
+                ro.table(&rizzdb_core::ObjectName::in_public("t_live"))
+                    .unwrap(),
+                live_id
+            );
             assert_eq!(ro.ready_unique_indexes_of(live_id).len(), 3);
         }
         let mut tx = reopened.begin();
@@ -1208,7 +1221,7 @@ fn savepoint_undo_log_nested_indexes_key_refs_and_linear_scaling() {
     let (t, _) = e
         .create_table_with_unique_indexes(
             TableDefInput {
-                name: "sp_items".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("sp_items"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -1235,7 +1248,7 @@ fn savepoint_undo_log_nested_indexes_key_refs_and_linear_scaling() {
         )
         .unwrap()
         .unwrap();
-    let u_idx = e.begin_read_only().index("sp_items_u").unwrap();
+    let u_idx = e.begin_read_only().index("public", "sp_items_u").unwrap();
 
     // Seed two committed rows.
     let (id1, id2) = {

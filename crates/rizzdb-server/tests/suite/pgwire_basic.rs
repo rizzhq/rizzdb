@@ -5927,7 +5927,7 @@ fn embedded_and_pgwire_guc_transactions_and_catalog_quoting_parity() {
     assert_eq!(
         idx_def.rows,
         vec![vec![Some(
-            r#"CREATE INDEX "idx order" ON "my schema"."Order Child" USING btree ("tag name")"#
+            r#"CREATE INDEX "idx order" ON "My Schema"."Order Child" USING btree ("tag name")"#
                 .to_owned()
         )]]
     );
@@ -5941,7 +5941,7 @@ fn embedded_and_pgwire_guc_transactions_and_catalog_quoting_parity() {
     assert_eq!(
         fk_def.rows,
         vec![vec![Some(
-            r#"FOREIGN KEY ("parent ref") REFERENCES "my schema"."Order Parent"("select")"#
+            r#"FOREIGN KEY ("parent ref") REFERENCES "My Schema"."Order Parent"("select")"#
                 .to_owned()
         )]]
     );

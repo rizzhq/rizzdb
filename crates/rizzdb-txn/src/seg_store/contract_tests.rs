@@ -34,7 +34,7 @@ fn sample_table_def() -> TableDef {
     };
     TableDef {
         id: TableId::new(1),
-        name: "items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items"),
         columns: vec![
             col("id", DataType::Int64),
             col("cat", DataType::Text),

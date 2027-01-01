@@ -18,7 +18,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 let def = self.catalog.resolve_enum(name).ok_or_else(|| {
                     Error::query_error(
                         rizzdb_core::QueryErrorKind::UndefinedObject,
-                        format!("type \"{name}\" does not exist"),
+                        format!("type \"{}\" does not exist", name.display_sql()),
                     )
                 })?;
                 self.record_dep(ViewDep::Enum { id: def.id });
@@ -216,9 +216,9 @@ mod tests {
     }
 
     impl CatalogLookup for TestEnumCatalog {
-        fn table_id(&self, name: &str) -> Result<TableId> {
+        fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
             Err(Error::UnknownTableName {
-                name: name.to_owned(),
+                name: name.display_sql(),
             })
         }
 
@@ -226,11 +226,12 @@ mod tests {
             Err(Error::UnknownTable { table })
         }
 
-        fn resolve_enum(&self, name: &str) -> Option<Arc<EnumDef>> {
+        fn resolve_enum(&self, name: &rizzdb_core::ParsedObjectName) -> Option<Arc<EnumDef>> {
             self.enums
                 .iter()
                 .find(|e| {
-                    e.local_name().eq_ignore_ascii_case(name) || e.name.eq_ignore_ascii_case(name)
+                    name.schema.as_deref().is_none_or(|s| s == e.schema_name())
+                        && e.local_name().eq_ignore_ascii_case(&name.name)
                 })
                 .cloned()
         }
@@ -246,7 +247,7 @@ mod tests {
                 Arc::new(
                     EnumDef::new(
                         EnumTypeId::new(0),
-                        "mood".to_owned(),
+                        rizzdb_core::ObjectName::in_public("mood"),
                         &["sad", "ok", "happy"],
                     )
                     .expect("mood"),
@@ -254,7 +255,7 @@ mod tests {
                 Arc::new(
                     EnumDef::new(
                         EnumTypeId::new(1),
-                        "color".to_owned(),
+                        rizzdb_core::ObjectName::in_public("color"),
                         &["red", "green", "blue"],
                     )
                     .expect("color"),
@@ -265,23 +266,24 @@ mod tests {
 
     #[test]
     fn parse_enum_ddl_variants() {
+        use rizzdb_core::ParsedObjectName;
         match parse_stmt("CREATE TYPE app.mood AS ENUM ('sad', 'ok', 'happy')") {
             Statement::Utility(Utility::CreateTypeEnum { name, labels }) => {
-                assert_eq!(name, "app.mood");
+                assert_eq!(name, ParsedObjectName::qualified("app", "mood"));
                 assert_eq!(labels, vec!["sad", "ok", "happy"]);
             }
             other => panic!("unexpected {other:?}"),
         }
         match parse_stmt("CREATE TYPE empty_e AS ENUM ()") {
             Statement::Utility(Utility::CreateTypeEnum { name, labels }) => {
-                assert_eq!(name, "empty_e");
+                assert_eq!(name, ParsedObjectName::unqualified("empty_e"));
                 assert!(labels.is_empty());
             }
             other => panic!("unexpected {other:?}"),
         }
         match parse_stmt("ALTER TYPE mood ADD VALUE IF NOT EXISTS 'meh' BEFORE 'ok'") {
             Statement::Utility(Utility::AlterType { name, op }) => {
-                assert_eq!(name, "mood");
+                assert_eq!(name, ParsedObjectName::unqualified("mood"));
                 assert_eq!(
                     op,
                     AlterTypeOp::AddValue {
@@ -295,7 +297,7 @@ mod tests {
         }
         match parse_stmt("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'") {
             Statement::Utility(Utility::AlterType { name, op }) => {
-                assert_eq!(name, "mood");
+                assert_eq!(name, ParsedObjectName::unqualified("mood"));
                 assert_eq!(
                     op,
                     AlterTypeOp::RenameValue {
@@ -308,7 +310,7 @@ mod tests {
         }
         match parse_stmt("ALTER TYPE mood RENAME TO feeling") {
             Statement::Utility(Utility::AlterType { name, op }) => {
-                assert_eq!(name, "mood");
+                assert_eq!(name, ParsedObjectName::unqualified("mood"));
                 assert_eq!(
                     op,
                     AlterTypeOp::RenameTo {
@@ -324,7 +326,13 @@ mod tests {
                 if_exists,
                 cascade,
             }) => {
-                assert_eq!(names, vec!["mood", "color"]);
+                assert_eq!(
+                    names,
+                    vec![
+                        ParsedObjectName::unqualified("mood"),
+                        ParsedObjectName::unqualified("color"),
+                    ]
+                );
                 assert!(if_exists);
                 assert!(cascade);
             }

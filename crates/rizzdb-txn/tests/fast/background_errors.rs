@@ -56,7 +56,7 @@ fn items() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items"),
         columns: vec![col("k"), col("cat")],
         primary_key: vec![ColumnId::ZERO],
     }

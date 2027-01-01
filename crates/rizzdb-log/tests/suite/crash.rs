@@ -130,7 +130,7 @@ impl Workload {
         let pk_id = rizzdb_core::IndexId::new(1);
         let extra_def = TableDef {
             id: EXTRA,
-            name: "extra".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("extra"),
             columns: vec![ColumnDef {
                 name: "id".to_owned(),
                 data_type: DataType::Int64,

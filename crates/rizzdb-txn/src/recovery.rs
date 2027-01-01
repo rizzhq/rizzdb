@@ -1528,7 +1528,7 @@ mod tests {
         let sec_ix = IndexId::new(1);
         let mut def = TableDef {
             id: tid,
-            name: "rt_items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("rt_items"),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),

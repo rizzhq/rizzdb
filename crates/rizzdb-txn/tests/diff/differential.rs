@@ -931,7 +931,11 @@ fn indexes_rebuild_after_crash() {
             Engine::open(Arc::new(vfs.crash(rng.random())), small_batch_config()).unwrap();
         let k = recovered.visible_ts();
         let i = common::ITEMS_INDEX;
-        if recovered.begin().index("items_category").is_none() {
+        if recovered
+            .begin()
+            .index("public", "items_category")
+            .is_none()
+        {
             return; // the halt came before the index DDL was durable
         }
         assert!(recovered.wait_for_index(i, k, std::time::Duration::from_secs(1)));
@@ -1012,10 +1016,10 @@ fn representations_load_after_crash() {
         // By name: a history that never uses the category index does not create it, and the
         // `id` index then has the first id.
         let i = tx
-            .index("items_category")
+            .index("public", "items_category")
             .filter(|i| r.derived_loaded.contains(&RepKey::Index(*i)));
         if let Some(j) = tx
-            .index(common::ITEMS_ID_INDEX)
+            .index("public", common::ITEMS_ID_INDEX)
             .filter(|j| r.derived_loaded.contains(&RepKey::Index(*j)))
         {
             // Every key of the model's `items` and one above (bitmap indexes need a NOT NULL
@@ -1434,7 +1438,9 @@ fn extended_stratum_b_histories_and_crash_recovery() {
                 let live_items = engine.begin_read_only().scan(ITEMS).unwrap();
                 let live_extra = engine
                     .begin_read_only()
-                    .table(rizzdb_model::history::EXTRA)
+                    .table(&rizzdb_core::ObjectName::in_public(
+                        rizzdb_model::history::EXTRA,
+                    ))
                     .ok()
                     .map(|et| engine.begin_read_only().scan(et).unwrap());
                 let fts_live = ops
@@ -1456,7 +1462,9 @@ fn extended_stratum_b_histories_and_crash_recovery() {
                 if let Some(expected_extra) = live_extra {
                     let et = recovered
                         .begin_read_only()
-                        .table(rizzdb_model::history::EXTRA)
+                        .table(&rizzdb_core::ObjectName::in_public(
+                            rizzdb_model::history::EXTRA,
+                        ))
                         .unwrap();
                     assert_eq!(
                         recovered.begin_read_only().scan(et).unwrap(),

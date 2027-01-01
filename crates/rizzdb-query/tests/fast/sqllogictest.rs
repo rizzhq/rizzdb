@@ -626,7 +626,7 @@ fn randomized_sql_matches_reference_model() {
         .unwrap();
 
         let ro = engine.begin_read_only();
-        let tid = ro.table("t").unwrap();
+        let tid = ro.table(&rizzdb_core::ObjectName::in_public("t")).unwrap();
         let def = ro.table_def(tid).unwrap();
         let snap = ro.scan(tid).unwrap();
 
@@ -872,7 +872,7 @@ print(json.dumps(out))
         "idx_orders_status_price",
     ]
     .into_iter()
-    .filter_map(|n| ro.index(n))
+    .filter_map(|n| ro.index("public", n))
     .collect();
     drop(ro);
     for idx_id in idx_ids {

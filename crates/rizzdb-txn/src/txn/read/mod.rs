@@ -99,7 +99,7 @@ impl<'e> Txn<'e> {
     /// Resolves a table name in the snapshot's catalog.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
-    pub fn table(&self, name: &str) -> Result<TableId> {
+    pub fn table(&self, name: &rizzdb_core::ObjectName) -> Result<TableId> {
         self.guarded(None, || self.table_unguarded(name))
     }
 

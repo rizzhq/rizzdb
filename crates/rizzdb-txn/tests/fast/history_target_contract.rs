@@ -22,7 +22,7 @@ fn verify_history_target_contract<T: HistoryTarget>(label: &str, target: &mut T)
     };
     let (items, _) = target
         .create_table(TableDefInput {
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("category", DataType::Text, false),
@@ -200,7 +200,7 @@ fn verify_history_target_contract<T: HistoryTarget>(label: &str, target: &mut T)
     target.gc();
     let (extra_id, _) = target
         .create_table(TableDefInput {
-            name: "extra".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("extra"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("label", DataType::Text, false),

@@ -13,25 +13,25 @@ fn parses_checkpoint_and_compact_statements() {
     assert_eq!(
         parse_sql("COMPACT TABLE items").unwrap(),
         Statement::Utility(Utility::CompactTable {
-            table: "items".to_owned(),
+            table: rizzdb_core::ParsedObjectName::unqualified("items"),
         })
     );
     assert_eq!(
         parse_sql("compact items;").unwrap(),
         Statement::Utility(Utility::CompactTable {
-            table: "items".to_owned(),
+            table: rizzdb_core::ParsedObjectName::unqualified("items"),
         })
     );
     assert_eq!(
         parse_sql(r#"COMPACT TABLE "my items""#).unwrap(),
         Statement::Utility(Utility::CompactTable {
-            table: "my items".to_owned(),
+            table: rizzdb_core::ParsedObjectName::unqualified("my items"),
         })
     );
     assert_eq!(
         parse_sql(r#"COMPACT "table""#).unwrap(),
         Statement::Utility(Utility::CompactTable {
-            table: "table".to_owned(),
+            table: rizzdb_core::ParsedObjectName::unqualified("table"),
         })
     );
 

@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use rizzdb_core::ctx::{Reservation, Resources};
-use rizzdb_core::{ColumnId, DataType, Error, JsonbPathStatsBuilder, Result, TableId, Value};
+use rizzdb_core::{
+    ColumnId, DataType, Error, JsonbPathStatsBuilder, ParsedObjectName, Result, TableId, Value,
+};
 use rizzdb_exec::storage::{ScanFilters, Storage};
 use rizzdb_txn::{Engine, Txn};
 
@@ -14,7 +16,7 @@ use crate::{SqlResult, Statement};
 /// Executes `ANALYZE` outside an explicit transaction block under a read-only snapshot.
 pub(super) fn exec_analyze(
     engine: &Engine,
-    targets: &[(String, Vec<String>)],
+    targets: &[(ParsedObjectName, Vec<String>)],
     statement: &Arc<Statement>,
 ) -> Result<SqlResult> {
     let ro = engine.begin_read_only();
@@ -29,7 +31,7 @@ pub(super) fn exec_analyze(
 /// same transaction are reflected in the collected `JSONB` path statistics, matching PostgreSQL).
 pub(super) fn exec_analyze_in_txn(
     txn: &Txn<'_>,
-    targets: &[(String, Vec<String>)],
+    targets: &[(ParsedObjectName, Vec<String>)],
 ) -> Result<SqlResult> {
     let plan_targets: Vec<(TableId, Vec<String>)> = if targets.is_empty() {
         txn.live_tables()

@@ -89,7 +89,9 @@ pub(crate) struct StagedCatalog {
     pub(crate) drop_index_failure: Option<(IndexId, Error)>,
     /// Uncommitted `nextval`/`setval` advances on sequences staged within this transaction.
     pub(crate) staged_seq_overrides: std::sync::Arc<
-        std::sync::Mutex<std::collections::BTreeMap<String, rizzdb_core::SequenceDef>>,
+        std::sync::Mutex<
+            std::collections::BTreeMap<rizzdb_core::ObjectName, rizzdb_core::SequenceDef>,
+        >,
     >,
     /// External FK parent tables resolved at the exact step each `VALIDATE CONSTRAINT` op ran
     /// (immune to subsequent `RENAME CONSTRAINT` / `RENAME TABLE` / `RENAME COLUMN` in the same
@@ -144,7 +146,7 @@ pub(crate) struct DdlUndoMark {
     /// Ephemeral indexes attached to a newly created table's ephemeral authority (detached on undo).
     attached_ephemeral_index: Option<(TableId, IndexId)>,
     /// Transaction-local staged sequence overrides specifically removed by this DDL op (restored on undo).
-    removed_seq_overrides: Vec<(String, rizzdb_core::SequenceDef)>,
+    removed_seq_overrides: Vec<(rizzdb_core::ObjectName, rizzdb_core::SequenceDef)>,
 }
 
 impl<'e> Txn<'e> {
@@ -606,7 +608,7 @@ impl<'e> Txn<'e> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for op in &s.ops[mark.ops_len..] {
                 if let CatalogChange::CreateSequence(d) | CatalogChange::AlterSequence(d) = op {
-                    guard.remove(&d.name.to_ascii_lowercase());
+                    guard.remove(&d.name);
                 }
             }
         }

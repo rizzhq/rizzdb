@@ -35,7 +35,7 @@ impl Executor for Manual {
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),

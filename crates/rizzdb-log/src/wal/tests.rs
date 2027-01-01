@@ -2419,7 +2419,7 @@ mod review_b4_tests {
             ("tag 1".to_owned(), catalog(4, 1), None),
             ("tag 7".to_owned(), catalog(4, 7), None),
         ];
-        for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
+        for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, FORMAT_VERSION + 1, 255] {
             cases.push((
                 format!("payload {found}"),
                 payload_as(4, found),
@@ -2435,7 +2435,8 @@ mod review_b4_tests {
             let name = put_segment(&vfs, 1, &b);
             match (read_wal(&vfs, Timestamp::ZERO), unsupported) {
                 (Err(Error::UnsupportedFormat(u)), Some(f))
-                    if u.kind == rizzdb_core::FormatKind::RecordPayload && u.expected == 8 =>
+                    if u.kind == rizzdb_core::FormatKind::RecordPayload
+                        && u.expected == u32::from(FORMAT_VERSION) =>
                 {
                     assert_eq!((u.file, u.found), (name, u32::from(f)), "{what}");
                 }
@@ -2798,7 +2799,7 @@ mod review_b4_tests {
         let sim: Arc<dyn Vfs> = Arc::new(SimVfs::new(1));
         let def = TableDef {
             id: TableId::new(0),
-            name: "paired".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("paired"),
             columns: vec![ColumnDef {
                 name: "id".to_owned(),
                 data_type: DataType::Int64,

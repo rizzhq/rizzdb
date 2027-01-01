@@ -13,7 +13,7 @@ impl<'e> Txn<'e> {
                 message: "view name and SQL definition must be non-empty".to_owned(),
             });
         }
-        let (schema, _) = rizzdb_core::split_schema_name(&def.name);
+        let schema = def.name.schema();
         if !self.schema_exists(schema) {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
@@ -22,12 +22,12 @@ impl<'e> Txn<'e> {
         }
         if self.table_unguarded(&def.name).is_ok() || self.sequence_def(&def.name).is_some() {
             return Err(Error::TableExists {
-                name: def.name.clone(),
+                name: def.name.display_sql(),
             });
         }
         if !or_replace && self.view(&def.name).is_some() {
             return Err(Error::TableExists {
-                name: def.name.clone(),
+                name: def.name.display_sql(),
             });
         }
         let record_undo = !self.state.savepoints.is_empty();
@@ -47,7 +47,7 @@ impl<'e> Txn<'e> {
         s.overlay.catalog.add_view(crate::catalog::ViewEntry {
             commit_ts: read_ts,
             version: next_ver,
-            key: Arc::from(def.name.to_ascii_lowercase()),
+            key: def.name.clone(),
             def: Some(Arc::new(def.clone())),
         });
         s.ops.push(CatalogChange::CreateView(def));
@@ -65,21 +65,21 @@ impl<'e> Txn<'e> {
 
     /// Stages `DROP VIEW [IF EXISTS]` inside this transaction (`ADR-0060`).
     /// Returns `true` if a view was dropped, `false` if `if_exists` was set and no view existed.
-    pub fn drop_view(&mut self, name: &str, if_exists: bool) -> Result<bool> {
+    pub fn drop_view(&mut self, name: &rizzdb_core::ObjectName, if_exists: bool) -> Result<bool> {
         self.writable()?;
         self.enter()?;
         if self.view(name).is_none() {
             if self.table_unguarded(name).is_ok() {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: format!("\"{name}\" is not a view"),
+                    message: format!("\"{}\" is not a view", name.display_sql()),
                 });
             }
             if if_exists {
                 return Ok(false);
             }
             return Err(Error::UnknownTableName {
-                name: name.to_owned(),
+                name: name.display_sql(),
             });
         }
         let record_undo = !self.state.savepoints.is_empty();
@@ -97,12 +97,10 @@ impl<'e> Txn<'e> {
         s.overlay.catalog.add_view(crate::catalog::ViewEntry {
             commit_ts: read_ts,
             version: next_ver,
-            key: Arc::from(name.to_ascii_lowercase()),
+            key: name.clone(),
             def: None,
         });
-        s.ops.push(CatalogChange::DropView {
-            name: name.to_owned(),
-        });
+        s.ops.push(CatalogChange::DropView { name: name.clone() });
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
         }
@@ -114,20 +112,20 @@ impl<'e> Txn<'e> {
     pub fn create_schema(&mut self, name: &str, if_not_exists: bool) -> Result<bool> {
         self.writable()?;
         self.enter()?;
-        let lower = name.to_ascii_lowercase();
-        if lower.is_empty() {
+        if name.is_empty() {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: "schema name must be non-empty".to_owned(),
             });
         }
+        let lower = name.to_ascii_lowercase();
         if lower.starts_with("pg_") || lower == "information_schema" {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::Syntax,
                 message: format!("unacceptable schema name \"{name}\": reserved prefix"),
             });
         }
-        if self.schema_exists(&lower) {
+        if self.schema_exists(name) {
             if if_not_exists {
                 return Ok(false);
             }
@@ -151,10 +149,12 @@ impl<'e> Txn<'e> {
         s.overlay.catalog.add_schema(crate::catalog::SchemaEntry {
             commit_ts: read_ts,
             version: next_ver,
-            key: Arc::from(lower.as_str()),
+            key: Arc::from(name),
             live: true,
         });
-        s.ops.push(CatalogChange::CreateSchema { name: lower });
+        s.ops.push(CatalogChange::CreateSchema {
+            name: name.to_owned(),
+        });
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
         }
@@ -177,7 +177,7 @@ impl<'e> Txn<'e> {
                 message: format!("cannot drop system schema \"{name}\""),
             });
         }
-        if !self.schema_exists(&lower) {
+        if !self.schema_exists(name) {
             if if_exists {
                 return Ok(false);
             }
@@ -189,37 +189,25 @@ impl<'e> Txn<'e> {
         let tables_in_schema: Vec<TableId> = self
             .live_tables()
             .into_iter()
-            .filter(|t| {
-                rizzdb_core::split_schema_name(&t.name)
-                    .0
-                    .eq_ignore_ascii_case(&lower)
-            })
+            .filter(|t| t.name.schema() == name)
             .map(|t| t.id)
             .collect();
-        let views_in_schema: Vec<String> = self
+        let views_in_schema: Vec<rizzdb_core::ObjectName> = self
             .live_views()
             .into_iter()
-            .filter(|v| {
-                rizzdb_core::split_schema_name(&v.name)
-                    .0
-                    .eq_ignore_ascii_case(&lower)
-            })
+            .filter(|v| v.name.schema() == name)
             .map(|v| v.name.clone())
             .collect();
-        let seqs_in_schema: Vec<String> = self
+        let seqs_in_schema: Vec<rizzdb_core::ObjectName> = self
             .live_sequences()
             .into_iter()
-            .filter(|sq| {
-                rizzdb_core::split_schema_name(&sq.name)
-                    .0
-                    .eq_ignore_ascii_case(&lower)
-            })
+            .filter(|sq| sq.name.schema() == name)
             .map(|sq| sq.name.clone())
             .collect();
-        let enums_in_schema: Vec<(rizzdb_core::EnumTypeId, String)> = self
+        let enums_in_schema: Vec<(rizzdb_core::EnumTypeId, rizzdb_core::ObjectName)> = self
             .live_enums()
             .into_iter()
-            .filter(|en| en.schema_name().eq_ignore_ascii_case(&lower))
+            .filter(|en| en.schema_name() == name)
             .map(|en| (en.id, en.name.clone()))
             .collect();
         if !cascade
@@ -278,16 +266,16 @@ impl<'e> Txn<'e> {
             s.overlay.catalog.add_schema(crate::catalog::SchemaEntry {
                 commit_ts: read_ts,
                 version: next_ver,
-                key: Arc::from(lower.as_str()),
+                key: Arc::from(name),
                 live: false,
             });
             s.ops.push(CatalogChange::DropSchema {
-                name: lower.clone(),
+                name: name.to_owned(),
             });
             if let Some(m) = mark {
                 self.state.undo.push(UndoEntry::Ddl(m));
             }
-            self.clear_schema_comment(&lower)?;
+            self.clear_schema_comment(name)?;
             Ok(true)
         })();
         match res {
@@ -311,7 +299,7 @@ impl<'e> Txn<'e> {
         self.writable()?;
         self.enter()?;
         def.validate()?;
-        let (schema, _) = rizzdb_core::split_schema_name(&def.name);
+        let schema = def.name.schema();
         if !self.schema_exists(schema) {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
@@ -326,7 +314,7 @@ impl<'e> Txn<'e> {
                 return Ok(false);
             }
             return Err(Error::TableExists {
-                name: def.name.clone(),
+                name: def.name.display_sql(),
             });
         }
         let record_undo = !self.state.savepoints.is_empty();
@@ -346,7 +334,7 @@ impl<'e> Txn<'e> {
             .add_sequence(crate::catalog::SequenceEntry {
                 commit_ts: read_ts,
                 version: next_ver,
-                key: Arc::from(def.name.to_ascii_lowercase()),
+                key: def.name.clone(),
                 def: Some(Arc::new(def.clone())),
                 value_only: false,
             });
@@ -364,7 +352,7 @@ impl<'e> Txn<'e> {
         def.validate()?;
         if self.sequence_def(&def.name).is_none() {
             return Err(Error::UnknownTableName {
-                name: def.name.clone(),
+                name: def.name.display_sql(),
             });
         }
         let record_undo = !self.state.savepoints.is_empty();
@@ -379,19 +367,18 @@ impl<'e> Txn<'e> {
             .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
-        let key_lower = def.name.to_ascii_lowercase();
         if let Ok(mut guard) = s.staged_seq_overrides.lock()
-            && let Some(prev) = guard.remove(&key_lower)
+            && let Some(prev) = guard.remove(&def.name)
             && let Some(m) = mark.as_mut()
         {
-            m.removed_seq_overrides.push((key_lower.clone(), prev));
+            m.removed_seq_overrides.push((def.name.clone(), prev));
         }
         s.overlay
             .catalog
             .add_sequence(crate::catalog::SequenceEntry {
                 commit_ts: read_ts,
                 version: next_ver,
-                key: Arc::from(key_lower),
+                key: def.name.clone(),
                 def: Some(Arc::new(def.clone())),
                 value_only: false,
             });
@@ -403,7 +390,11 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages `DROP SEQUENCE [IF EXISTS]` (`RESTRICT`) inside this transaction.
-    pub fn drop_sequence(&mut self, name: &str, if_exists: bool) -> Result<bool> {
+    pub fn drop_sequence(
+        &mut self,
+        name: &rizzdb_core::ObjectName,
+        if_exists: bool,
+    ) -> Result<bool> {
         self.drop_sequence_with_options(name, if_exists, false)
     }
 
@@ -417,7 +408,7 @@ impl<'e> Txn<'e> {
     /// and drops transitive dependent views atomically.
     pub fn drop_sequence_with_options(
         &mut self,
-        name: &str,
+        name: &rizzdb_core::ObjectName,
         if_exists: bool,
         cascade: bool,
     ) -> Result<bool> {
@@ -427,21 +418,22 @@ impl<'e> Txn<'e> {
             if self.table_unguarded(name).is_ok() || self.view(name).is_some() {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::WrongObjectType,
-                    message: format!("\"{name}\" is not a sequence"),
+                    message: format!("\"{}\" is not a sequence", name.display_sql()),
                 });
             }
             if if_exists {
                 return Ok(false);
             }
             return Err(Error::UnknownTableName {
-                name: name.to_owned(),
+                name: name.display_sql(),
             });
         };
         let canonical = seq_def.name.clone();
         // Read-only check: identity ownership, SERIAL ownership, column DEFAULT refs, and views.
         let live_tables = self.live_tables();
-        let mut owned_live_col: Option<(String, String)> = None;
-        let mut default_refs: Vec<(TableId, ColumnId, String, String)> = Vec::new();
+        let mut owned_live_col: Option<(rizzdb_core::ObjectName, String)> = None;
+        let mut default_refs: Vec<(TableId, ColumnId, rizzdb_core::ObjectName, String)> =
+            Vec::new();
         for t in &live_tables {
             for (cid, col) in t.live_columns() {
                 if seq_def.is_owned_by(t.id, cid, &t.name, &col.name) {
@@ -515,7 +507,7 @@ impl<'e> Txn<'e> {
 
     /// Unconditionally stages dropping an existing sequence (used by `drop_sequence_with_options`
     /// after dependency handling and by `drop_column` when dropping an owning column).
-    pub(super) fn drop_sequence_raw(&mut self, name: &str) -> Result<()> {
+    pub(super) fn drop_sequence_raw(&mut self, name: &rizzdb_core::ObjectName) -> Result<()> {
         let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
@@ -528,25 +520,23 @@ impl<'e> Txn<'e> {
             .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
-        let key_lower = name.to_ascii_lowercase();
         if let Ok(mut guard) = s.staged_seq_overrides.lock()
-            && let Some(prev) = guard.remove(&key_lower)
+            && let Some(prev) = guard.remove(name)
             && let Some(m) = mark.as_mut()
         {
-            m.removed_seq_overrides.push((key_lower.clone(), prev));
+            m.removed_seq_overrides.push((name.clone(), prev));
         }
         s.overlay
             .catalog
             .add_sequence(crate::catalog::SequenceEntry {
                 commit_ts: read_ts,
                 version: next_ver,
-                key: Arc::from(key_lower),
+                key: name.clone(),
                 def: None,
                 value_only: false,
             });
-        s.ops.push(CatalogChange::DropSequence {
-            name: name.to_owned(),
-        });
+        s.ops
+            .push(CatalogChange::DropSequence { name: name.clone() });
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
         }
@@ -555,7 +545,7 @@ impl<'e> Txn<'e> {
 
     /// Resets every sequence owned by `table_name` back to `(start_value, is_called = false)`
     /// for `TRUNCATE ... RESTART IDENTITY`.
-    pub fn restart_owned_sequences(&mut self, table_name: &str) -> Result<()> {
+    pub fn restart_owned_sequences(&mut self, table_name: &rizzdb_core::ObjectName) -> Result<()> {
         if let Ok(tid) = self.table(table_name) {
             return self.restart_owned_sequences_for_table(tid);
         }
@@ -565,7 +555,7 @@ impl<'e> Txn<'e> {
             .filter(|seq| {
                 seq.owned_by
                     .as_ref()
-                    .is_some_and(|(tbl, _)| tbl.eq_ignore_ascii_case(table_name))
+                    .is_some_and(|(tbl, _)| tbl == table_name)
             })
             .map(|seq| {
                 let mut reset = (*seq).clone();
@@ -650,7 +640,7 @@ impl<'e> Txn<'e> {
         self.enter()?;
         struct TruncatePlan {
             old_table: TableId,
-            old_name: String,
+            old_name: rizzdb_core::ObjectName,
             old_indexes: Vec<IndexDef>,
             new_def: TableDef,
             new_indexes: Vec<IndexDef>,
@@ -701,10 +691,7 @@ impl<'e> Txn<'e> {
                         .iter()
                         .find(|fk| closure_set.contains(&fk.parent_table))
                     {
-                        let fk_name = fk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_fkey", other.name));
+                        let fk_name = other.effective_fk_name(fk);
                         return Err(Error::Unsupported {
                             message: format!(
                                 "cannot truncate a table referenced in a foreign key constraint (table \"{}\", constraint \"{fk_name}\")",
@@ -1037,7 +1024,10 @@ impl<'e> Txn<'e> {
                 )
             })
             .collect();
-        let remap_lookup: FxMap<TableId, (TableId, FxMap<ColumnId, ColumnId>, String)> = plans
+        let remap_lookup: FxMap<
+            TableId,
+            (TableId, FxMap<ColumnId, ColumnId>, rizzdb_core::ObjectName),
+        > = plans
             .iter()
             .map(|p| {
                 (

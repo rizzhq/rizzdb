@@ -61,7 +61,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create_view(&mut self, or_replace: bool) -> Result<Statement> {
-        let name = self.parse_table_name()?;
+        let name = self.parse_object_name()?;
         let columns = if self.consume_if(&Token::LParen) {
             let mut cols = Vec::new();
             loop {
@@ -106,7 +106,7 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            let name = self.parse_table_name()?;
+            let name = self.parse_object_name()?;
             let _ = self.eat_kw("RESTRICT");
             return Ok(Statement::Utility(Utility::DropIndex { name, if_exists }));
         }
@@ -117,7 +117,7 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            let name = self.parse_table_name()?;
+            let name = self.parse_object_name()?;
             let cascade = if self.eat_kw("CASCADE") {
                 true
             } else {
@@ -139,7 +139,7 @@ impl<'a> Parser<'a> {
             };
             let mut names = Vec::new();
             loop {
-                names.push(self.parse_table_name()?);
+                names.push(self.parse_object_name()?);
                 if !self.consume_if(&Token::Comma) {
                     break;
                 }
@@ -191,7 +191,7 @@ impl<'a> Parser<'a> {
             };
             let mut names = Vec::new();
             loop {
-                names.push(self.parse_table_name()?);
+                names.push(self.parse_object_name()?);
                 if !self.consume_if(&Token::Comma) {
                     break;
                 }
@@ -222,7 +222,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let name = self.parse_table_name()?;
+        let name = self.parse_object_name()?;
         let options = self.parse_sequence_options(false)?;
         Ok(Statement::Utility(Utility::CreateSequence(
             CreateSequence {
@@ -323,10 +323,13 @@ impl<'a> Parser<'a> {
                     let second = self.parse_ident()?;
                     if self.consume_if(&Token::Dot) {
                         let col = self.parse_ident()?;
-                        let tbl = rizzdb_core::make_schema_key(&first, &second);
+                        let tbl = rizzdb_core::ParsedObjectName::qualified(first, second);
                         opts.owned_by = Some(Some((tbl, col)));
                     } else {
-                        opts.owned_by = Some(Some((first, second)));
+                        opts.owned_by = Some(Some((
+                            rizzdb_core::ParsedObjectName::unqualified(first),
+                            second,
+                        )));
                     }
                 }
             } else {
@@ -380,7 +383,7 @@ impl<'a> Parser<'a> {
         let mut tables = Vec::new();
         loop {
             let _ = self.eat_kw("ONLY");
-            tables.push(self.parse_table_name()?);
+            tables.push(self.parse_object_name()?);
             if !self.consume_if(&Token::Comma) {
                 break;
             }
@@ -407,7 +410,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_compact(&mut self) -> Result<Statement> {
         let _ = self.eat_kw("TABLE");
-        let table = self.parse_table_name()?;
+        let table = self.parse_object_name()?;
         Ok(Statement::Utility(Utility::CompactTable { table }))
     }
 
@@ -438,7 +441,7 @@ impl<'a> Parser<'a> {
         }
         let mut targets = Vec::new();
         while !matches!(self.peek(), None | Some(Token::Semicolon)) {
-            let table = self.parse_table_name()?;
+            let table = self.parse_object_name()?;
             let mut cols = Vec::new();
             if self.consume_if(&Token::LParen) {
                 loop {

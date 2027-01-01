@@ -242,7 +242,7 @@ mod tests {
         let deep_expr = (0..depth).fold(crate::ast::lit(true), |acc, _| !acc);
         let schema = crate::TableDef {
             id: crate::TableId::ZERO,
-            name: "t".to_owned(),
+            name: crate::ObjectName::in_public("t"),
             columns: vec![crate::ColumnDef {
                 name: "id".to_owned(),
                 data_type: crate::DataType::Int64,

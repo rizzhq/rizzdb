@@ -1949,7 +1949,9 @@ fn enum_formatting_fails_closed_without_catalog_lookup_and_qualifies_sql_names()
     use alloc::sync::Arc;
 
     let id = EnumTypeId::new(11);
-    let def = Arc::new(EnumDef::new(id, "mood".to_owned(), &["sad", "happy"]).unwrap());
+    let def = Arc::new(
+        EnumDef::new(id, crate::ObjectName::in_public("mood"), &["sad", "happy"]).unwrap(),
+    );
     let happy = def.parse_value("happy").unwrap();
     let arr = Value::Array(
         ArrayVal::from_1d(ArrayElemType::Enum(id), core::slice::from_ref(&happy)).unwrap(),

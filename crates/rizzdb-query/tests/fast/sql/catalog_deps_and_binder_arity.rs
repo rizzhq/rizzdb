@@ -556,8 +556,8 @@ fn serial_sequence_defaults_quote_identifiers_and_increment() {
             r#"INSERT INTO "My Schema"."select" (v) VALUES (10), (20)"#,
             r#"SELECT "order", v FROM "My Schema"."select" ORDER BY "order""#,
             "select",
-            "my schema",
-            r#""my schema".select_order_seq"#,
+            "My Schema",
+            r#""My Schema".select_order_seq"#,
         ),
     ];
 
@@ -627,10 +627,10 @@ fn serial_sequence_defaults_quote_identifiers_and_increment() {
                FROM pg_attrdef d
                JOIN pg_class c ON c.oid = d.adrelid
                JOIN pg_namespace n ON n.oid = c.relnamespace
-               WHERE n.nspname = 'my schema' AND c.relname = 'tbl"s'"#
+               WHERE n.nspname = 'My Schema' AND c.relname = 'tbl"s'"#
         ),
         vec![vec![Value::text(
-            r#"nextval('"my schema"."tbl""s_from_seq"'::regclass)"#
+            r#"nextval('"My Schema"."tbl""s_from_seq"'::regclass)"#
         )]]
     );
 }

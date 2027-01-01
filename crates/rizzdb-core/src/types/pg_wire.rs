@@ -794,13 +794,7 @@ impl DataType {
         match self {
             Self::Enum(id) => enums(id).map_or_else(
                 || format!("enum_{}", id.get()),
-                |def| {
-                    if def.schema_name().eq_ignore_ascii_case("public") {
-                        def.local_name().to_owned()
-                    } else {
-                        def.name.clone()
-                    }
-                },
+                |def| def.name.display_sql(),
             ),
             Self::Array(ArrayElemType::Enum(id)) => {
                 format!("{}[]", Self::Enum(id).pg_type_display_with_enums(enums))

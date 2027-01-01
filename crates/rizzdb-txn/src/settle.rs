@@ -322,7 +322,7 @@ mod tests {
         };
         let (t, _) = e
             .create_table(TableDefInput {
-                name: "items".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("items"),
                 columns: vec![col("k"), col("v")],
                 primary_key: vec![ColumnId::ZERO],
             })

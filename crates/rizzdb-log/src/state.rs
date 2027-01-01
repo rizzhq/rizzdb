@@ -75,12 +75,12 @@ pub struct DurableState {
     pub next_txn_id: TxnId,
     /// Index definitions with their creation timestamps (bitmaps are never persisted).
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
-    /// Live SQL view definitions keyed by ASCII-lowercased view name.
-    pub views: BTreeMap<String, rizzdb_core::ViewDef>,
-    /// Live user-created SQL schema names (ASCII-lowercased).
+    /// Live SQL view definitions keyed by structured [`rizzdb_core::ObjectName`].
+    pub views: BTreeMap<rizzdb_core::ObjectName, rizzdb_core::ViewDef>,
+    /// Live user-created SQL schema names (exact case).
     pub schemas: std::collections::BTreeSet<String>,
-    /// Live SQL sequence definitions keyed by ASCII-lowercased canonical key.
-    pub sequences: BTreeMap<String, rizzdb_core::SequenceDef>,
+    /// Live SQL sequence definitions keyed by structured [`rizzdb_core::ObjectName`].
+    pub sequences: BTreeMap<rizzdb_core::ObjectName, rizzdb_core::SequenceDef>,
     /// User-defined `ENUM` definitions keyed by monotonic `EnumTypeId` (`docs/internals/sql-and-types.md`).
     pub enums: BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef>,
     /// Live object comments (`COMMENT ON`; `docs/internals/mvcc-and-transactions.md`).
@@ -126,10 +126,10 @@ impl CatalogView for DurableState {
     fn table(&self, id: TableId) -> Option<(&TableDef, Timestamp)> {
         self.tables.get(&id).map(|t| (&t.def, t.created_at))
     }
-    fn has_table_named(&self, name: &str) -> bool {
+    fn has_table_named(&self, name: &rizzdb_core::ObjectName) -> bool {
         self.tables
             .iter()
-            .any(|(id, t)| t.def.name == name && !self.lifecycle.table_dropped.contains_key(id))
+            .any(|(id, t)| t.def.name == *name && !self.lifecycle.table_dropped.contains_key(id))
     }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.indexes
@@ -290,24 +290,22 @@ impl DurableState {
                             t.def = crate::meta::altered(&t.def, change, ts, c.catalog_version);
                         }
                         CatalogChange::CreateView(def) => {
-                            self.views
-                                .insert(def.name.to_ascii_lowercase(), def.clone());
+                            self.views.insert(def.name.clone(), def.clone());
                         }
                         CatalogChange::DropView { name } => {
-                            self.views.remove(&name.to_ascii_lowercase());
+                            self.views.remove(name);
                         }
                         CatalogChange::CreateSchema { name } => {
-                            self.schemas.insert(name.to_ascii_lowercase());
+                            self.schemas.insert(name.clone());
                         }
                         CatalogChange::DropSchema { name } => {
-                            self.schemas.remove(&name.to_ascii_lowercase());
+                            self.schemas.remove(name);
                         }
                         CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
-                            self.sequences
-                                .insert(def.name.to_ascii_lowercase(), def.clone());
+                            self.sequences.insert(def.name.clone(), def.clone());
                         }
                         CatalogChange::DropSequence { name } => {
-                            self.sequences.remove(&name.to_ascii_lowercase());
+                            self.sequences.remove(name);
                         }
                         CatalogChange::RenameIndex { index, name } => {
                             if let Some((def, _)) = self.indexes.get_mut(index) {
@@ -639,7 +637,7 @@ mod tests {
         let pk_id = IndexId::new(id);
         let table = TableDef {
             id: TableId::new(id),
-            name: name.to_owned(),
+            name: rizzdb_core::ObjectName::in_public(name),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),

@@ -51,7 +51,7 @@ struct TxnTrace {
 
 fn si_table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -431,7 +431,10 @@ pub fn run_si_concurrency_history_check(
         .map(|(_, r)| extract_kv(&r))
         .collect();
     assert_eq!(recovered_final, live_final, "post-crash SI state mismatch");
-    let aux0 = reopened.begin_read_only().table("si_aux_0").unwrap();
+    let aux0 = reopened
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("si_aux_0"))
+        .unwrap();
     assert_eq!(reopened.begin_read_only().scan(aux0).unwrap().len(), 24);
 }
 

@@ -25,7 +25,7 @@ fn col(name: &str, data_type: DataType, nullable: bool) -> ColumnDef {
 
 fn docs_table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             col("id", DataType::Int64, false),
             col("title", DataType::Text, false),
@@ -547,7 +547,7 @@ fn fts_segments_schema_evolution_add_column_default_crash_replay() {
         let engine = Engine::create(Arc::clone(&shared_vfs), cfg(storage, 512 * 1024)).unwrap();
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "evolved".into(),
+                name: rizzdb_core::ObjectName::in_public("evolved"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("title", DataType::Text, false),
@@ -717,7 +717,7 @@ fn fts_segments_enospc_crash_and_recovery_tight_headroom_fast() {
     let engine = Engine::create(Arc::clone(&shared_vfs), base_cfg(Maintenance::Manual)).unwrap();
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "big_fast".into(),
+            name: rizzdb_core::ObjectName::in_public("big_fast"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("pad", DataType::Text, false),
@@ -879,7 +879,7 @@ fn parallel_wave_fts_bitmap_json_and_ordered_arena_backfill_parity_and_reopen() 
     };
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![
                 col("id", DataType::Int64),
                 col("sku", DataType::Text),
@@ -1022,7 +1022,7 @@ fn fts_close_flush_manifest_io_error_disarms_staged_segment_drop_bomb() {
     .unwrap();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1084,7 +1084,7 @@ fn fts_open_replays_wal_created_index_with_flushed_segment_under_tight_budget() 
     let engine = Engine::create(Arc::new(vfs.clone()), cfg()).unwrap();
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "docs_tight".into(),
+            name: rizzdb_core::ObjectName::in_public("docs_tight"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("body", DataType::Text, false),
@@ -1122,7 +1122,7 @@ fn fts_open_replays_wal_created_index_with_flushed_segment_under_tight_budget() 
     // actively populated during WAL replay when `on_create_index` opens the second parked `.seg`.
     let (t2, _) = engine
         .create_table(TableDefInput {
-            name: "docs_tight_2".into(),
+            name: rizzdb_core::ObjectName::in_public("docs_tight_2"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("body", DataType::Text, false),

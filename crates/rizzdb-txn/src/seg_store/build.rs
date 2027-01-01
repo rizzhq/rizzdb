@@ -49,7 +49,11 @@ impl EngineInner {
             let id = rizzdb_core::IndexId::new(next_id);
             let (def, spec) = make_def_and_spec(id, &table_def);
             def.validate(&table_def)?;
-            if cat.catalog.index_by_name(latest, &def.name).is_some() {
+            if cat
+                .catalog
+                .index_by_name(latest, table_def.name.schema(), &def.name)
+                .is_some()
+            {
                 return Err(Error::TableExists { name: def.name });
             }
             (def, spec, table_def, latest.next())

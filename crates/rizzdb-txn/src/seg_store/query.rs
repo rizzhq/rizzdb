@@ -24,10 +24,13 @@ impl Engine {
         index_name: &str,
     ) -> Result<Arc<F::Snapshot>> {
         let ro = self.begin_read_only();
-        let idx_id = ro.index(index_name).ok_or_else(|| Error::InvalidQuery {
-            kind: rizzdb_core::QueryErrorKind::Syntax,
-            message: format!("unknown {kind_label} index {index_name:?}"),
-        })?;
+        let parsed = rizzdb_core::ParsedObjectName::parse_sql_ident(index_name);
+        let idx_id = ro
+            .resolve_index(&parsed, &["public".to_owned()])
+            .ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: format!("unknown {kind_label} index {index_name:?}"),
+            })?;
         let live = store
             .get(idx_id)
             .ok_or(Error::UnknownIndex { index: idx_id })?;

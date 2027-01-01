@@ -24,7 +24,7 @@ fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
 
 fn docs_table() -> TableDefInput {
     TableDefInput {
-        name: "docs".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("docs"),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -517,7 +517,7 @@ fn json_segments_cover_cross_table_commits_and_overflow_any_mvcc() {
     let (t1, _) = e.create_table(docs_table()).unwrap();
     let (t2, _) = e
         .create_table(TableDefInput {
-            name: "other".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("other"),
             columns: vec![ColumnDef {
                 name: "id".to_owned(),
                 data_type: DataType::Int64,

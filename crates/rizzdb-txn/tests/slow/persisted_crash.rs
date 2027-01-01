@@ -35,7 +35,7 @@ fn table(name: &str) -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
     }
@@ -152,7 +152,10 @@ fn assert_no_content_fallback(e: &EngineInner, what: &str) {
 /// store (the others after their rebuild).
 fn check(e: &EngineInner, persisted: &BTreeSet<RepKey>, expected: &Expected, what: &str) {
     let tx = e.begin_read_only();
-    let (t, u) = (tx.table("t").unwrap(), tx.table("u").unwrap());
+    let (t, u) = (
+        tx.table(&rizzdb_core::ObjectName::in_public("t")).unwrap(),
+        tx.table(&rizzdb_core::ObjectName::in_public("u")).unwrap(),
+    );
     drop(tx);
     assert_eq!(rows_of(e, t), expected.t, "{what}: t");
     assert_eq!(rows_of(e, u), expected.u, "{what}: u");
@@ -241,7 +244,10 @@ fn crash_at_every_operation(
         let e = Engine::open(shared(&crashed), config(None)).unwrap();
         check(&e, &persisted, &expected, &what);
         // The second recovery, after one more commit to `t` (a tail to replay).
-        let t = e.begin_read_only().table("t").unwrap();
+        let t = e
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("t"))
+            .unwrap();
         put(&e, t, 100..101, 1);
         let expected = Expected {
             t: rows_of(&e, t),
@@ -419,7 +425,7 @@ fn fts_segments_enospc_crash_and_recovery_with_16m_headroom() {
     let engine = Engine::create(Arc::clone(&shared_vfs), cfg.clone()).unwrap();
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "big".into(),
+            name: rizzdb_core::ObjectName::in_public("big"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

@@ -30,7 +30,7 @@ fn table() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![
             col("k", DataType::Int64),
             col("v", DataType::Int64),

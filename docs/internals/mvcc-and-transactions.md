@@ -258,9 +258,12 @@ via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-
     `ValidateConstraint`, `RenameIndex`; physical type/nullability/PK changes execute as atomic
     fresh-`TableId` table rewrites preserving historical snapshots, `v12`); enums (`Create/Alter/DropEnum`,
     `ViewDep::Enum`, `v13`); partial/expression ordered indexes (tag `6`, `v14`).
-  - **v15:** `ForeignKeyAction::SetDefault` (tag `4`) and `CatalogChange::SetComment` (tag `36`, 8
-    `CommentTarget` variants for Table/Column/Index/View/ViewColumn/Schema/Enum/Constraint,
-    `MAX_COMMENT_BYTES = 64 KiB`, empty normalized to `None`; remapped on `TRUNCATE`/table rewrites).
+  - **v15 (`FORMAT_VERSION = 9`):** `ForeignKeyAction::SetDefault` (tag `4`),
+    `CatalogChange::SetComment` (tag `36`, 8 `CommentTarget` variants for
+    Table/Column/Index/View/ViewColumn/Schema/Enum/Constraint, `MAX_COMMENT_BYTES = 64 KiB`, empty
+    normalized to `None`; remapped on `TRUNCATE`/table rewrites), and structured
+    `ObjectName { schema, name }` encoding for tables, views, sequences, enums, view deps, and
+    comments with exact-case catalog keys and bare schema-scoped `IndexDef::name`.
 
 ## 9. Savepoints, Transactional `GucStack`, Sessions, and Engine Close
 

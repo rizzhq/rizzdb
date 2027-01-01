@@ -27,7 +27,10 @@ fn top_k_equals_the_head_of_the_sorted_rows() {
             (i, x, i * 7 % 5)
         })
         .collect();
-    let tid = engine.begin_read_only().table("t").unwrap();
+    let tid = engine
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("t"))
+        .unwrap();
     let mut tx = engine.begin();
     for &(id, x, y) in &rows {
         tx.insert(
@@ -634,7 +637,10 @@ fn key_range_count_reads_only_keys_and_skips_in_block_bloom_probes() {
             .collect();
         execute_sql(&e, &format!("INSERT INTO kv VALUES {}", vals.join(", "))).unwrap();
     }
-    let tid = e.begin_read_only().table("kv").unwrap();
+    let tid = e
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("kv"))
+        .unwrap();
     e.checkpoint_flushing().unwrap();
     e.lsm_compact_all(tid).unwrap();
 
@@ -745,7 +751,9 @@ fn pk_order_by_limit_pushdown_and_early_stop() {
         }
         e.checkpoint_flushing().unwrap();
         let ro = e.begin_read_only();
-        let tid = ro.table("items").unwrap();
+        let tid = ro
+            .table(&rizzdb_core::ObjectName::in_public("items"))
+            .unwrap();
         let ts = ro.snapshot().read_ts;
         let indexes = ro.indexes_of(tid);
         drop(ro);
@@ -1005,7 +1013,10 @@ fn filtered_pk_equality_prefix_and_deep_limit_order_pushdown() {
             ),
         )
         .unwrap();
-        let tid = engine.begin_read_only().table("widgets").unwrap();
+        let tid = engine
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("widgets"))
+            .unwrap();
         let mut tx = engine.begin();
         for i in 1..=3_000_i64 {
             // cat=1 is dense (50%), cat=99 is sparse (5 rows out of 3000).
@@ -1055,7 +1066,9 @@ fn filtered_pk_equality_prefix_and_deep_limit_order_pushdown() {
         // Wait for async bitmap index before asserting planner choices.
         {
             let ro = engine.begin_read_only();
-            let tid = ro.table("widgets").unwrap();
+            let tid = ro
+                .table(&rizzdb_core::ObjectName::in_public("widgets"))
+                .unwrap();
             let idxs = ro.indexes_of(tid);
             let ts = ro.snapshot().read_ts;
             drop(ro);
@@ -1317,7 +1330,10 @@ fn filter_limit_prunes_exact_prefilter_projects_columns_and_counts_rows_fetched(
     // Insert 2,000 rows with a wide `big_pad` column that our query will NOT select.
     let pad = "X".repeat(256);
     {
-        let tid = engine.begin_read_only().table("catalog").unwrap();
+        let tid = engine
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("catalog"))
+            .unwrap();
         let mut tx = engine.begin();
         for id in 1..=2_000_i64 {
             let cat = (id % 2) + 1; // 1,000 rows per category
@@ -1341,7 +1357,9 @@ fn filter_limit_prunes_exact_prefilter_projects_columns_and_counts_rows_fetched(
     }
     engine.checkpoint_flushing().unwrap();
     let ro = engine.begin_read_only();
-    let tid = ro.table("catalog").unwrap();
+    let tid = ro
+        .table(&rizzdb_core::ObjectName::in_public("catalog"))
+        .unwrap();
     let ts = ro.snapshot().read_ts;
     let indexes = ro.indexes_of(tid);
     drop(ro);
@@ -1519,7 +1537,10 @@ fn range_scans_stream_within_the_query_pool() {
     )
     .unwrap();
     execute_sql(&engine, "CREATE INDEX wide_cat ON wide (cat)").unwrap();
-    let tid = engine.begin_read_only().table("wide").unwrap();
+    let tid = engine
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("wide"))
+        .unwrap();
     let pad = "w".repeat(392);
     let mut tx = engine.begin();
     for id in 0..8_000i64 {

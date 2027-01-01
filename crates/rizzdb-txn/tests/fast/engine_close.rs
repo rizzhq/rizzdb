@@ -32,7 +32,7 @@ fn items() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items"),
         columns: vec![col("k"), col("cat")],
         primary_key: vec![ColumnId::ZERO],
     }
@@ -199,7 +199,7 @@ fn post_close_ddl_and_sidecar_ops_return_closed_and_keep_wal_clean() {
     let e = Arc::new(Engine::create(Arc::new(vfs.clone()), config(&events)).unwrap());
     let (base_t, _) = e
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -241,7 +241,7 @@ fn post_close_ddl_and_sidecar_ops_return_closed_and_keep_wal_clean() {
         b1.wait();
         for i in 0..8 {
             let res = e1.create_table(TableDefInput {
-                name: format!("race_tbl_{i}"),
+                name: rizzdb_core::ObjectName::in_public(format!("race_tbl_{i}")),
                 columns: vec![ColumnDef {
                     name: "id".to_owned(),
                     data_type: DataType::Int64,
@@ -313,7 +313,7 @@ fn fts_transient_disk_persist_error_keeps_committed_index_live_and_searchable() 
     let e = Engine::create(Arc::new(vfs.clone()), config(&events)).unwrap();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "articles".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("articles"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

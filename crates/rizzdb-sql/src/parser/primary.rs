@@ -158,7 +158,7 @@ impl<'a> Parser<'a> {
                 return Ok(SqlExpr::Cast {
                     expr: Box::new(SqlExpr::Literal(Value::parse_decimal_untyped(&dec)?)),
                     target: SqlCastTarget::UserDefined {
-                        name,
+                        name: Box::new(name),
                         array_dims: 0,
                     },
                 });
@@ -246,9 +246,10 @@ impl<'a> Parser<'a> {
                 };
                 SqlCastTarget::Builtin(base.with_array_dims(array_dims))
             }
-            SqlTypeName::UserDefined { name, .. } => {
-                SqlCastTarget::UserDefined { name, array_dims }
-            }
+            SqlTypeName::UserDefined { name, .. } => SqlCastTarget::UserDefined {
+                name: Box::new(name),
+                array_dims,
+            },
         };
         if array_dims > 0
             && let SqlExpr::Func { name, .. } = &expr

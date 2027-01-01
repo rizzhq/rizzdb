@@ -161,22 +161,19 @@ pub enum BoundAssign {
 fn target_select(
     ctes: &[crate::parser::CteDef],
     recursive: bool,
-    table: &str,
+    table: &rizzdb_core::ParsedObjectName,
     alias: Option<&str>,
     extra_from: Option<&(crate::parser::TableRef, Vec<crate::parser::JoinClause>)>,
     filter: Option<&crate::parser::SqlExpr>,
 ) -> crate::parser::SelectStmt {
     let target_ref = crate::parser::TableRef {
-        name: table.to_owned(),
+        name: table.clone(),
         alias: alias.map(str::to_owned),
         subquery: None,
         table_func: None,
         with_ordinality: false,
         column_aliases: Vec::new(),
         name_span: None,
-        // DML AST nodes carry only the flattened target string; keep dot-based stripping until
-        // catalog keys encode schema separation natively.
-        is_schema_qualified: table.contains('.'),
         lateral: false,
     };
     let (from, joins) = match extra_from {
@@ -219,14 +216,14 @@ fn target_select(
 fn bind_dml_target_select(
     catalog: &impl CatalogLookup,
     select: &crate::parser::SelectStmt,
-    table: &str,
+    table: &rizzdb_core::ParsedObjectName,
     alias: Option<&str>,
     has_extra_from: bool,
     params: &mut [Option<DataType>],
 ) -> Result<BoundSelect> {
     let mut binder = crate::ir::SqlBinder::new(catalog, BindMode::Strict);
     if has_extra_from {
-        let qual = alias.unwrap_or_else(|| table.rsplit_once('.').map_or(table, |(_, b)| b));
+        let qual = alias.unwrap_or(&table.name);
         binder = binder.with_dml_target_qualifier(qual.to_owned());
     }
     binder.bind_select(select, params)
@@ -234,13 +231,13 @@ fn bind_dml_target_select(
 
 fn resolve_writable_table_id(
     catalog: &impl CatalogLookup,
-    table: &str,
+    table: &rizzdb_core::ParsedObjectName,
 ) -> Result<rizzdb_core::TableId> {
     match catalog.resolve_relation(table)? {
         crate::ResolvedRelation::Table { id, .. } => Ok(id),
         crate::ResolvedRelation::View { .. } => Err(Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::Syntax,
-            message: format!("cannot modify view {table:?}"),
+            message: format!("cannot modify view {:?}", table.display_sql()),
         }),
     }
 }
@@ -349,7 +346,7 @@ pub(super) fn bind_delete(
     param_hints: &[Option<DataType>],
     ctes: &[crate::parser::CteDef],
     recursive: bool,
-    table: &str,
+    table: &rizzdb_core::ParsedObjectName,
     alias: Option<&str>,
     using: Option<&(crate::parser::TableRef, Vec<crate::parser::JoinClause>)>,
     filter: Option<&crate::parser::SqlExpr>,
@@ -446,7 +443,7 @@ pub(super) fn bind_update(
     param_hints: &[Option<DataType>],
     ctes: &[crate::parser::CteDef],
     recursive: bool,
-    table: &str,
+    table: &rizzdb_core::ParsedObjectName,
     alias: Option<&str>,
     assignments: &[crate::parser::SqlUpdateAssignment],
     from: Option<&(crate::parser::TableRef, Vec<crate::parser::JoinClause>)>,
@@ -592,7 +589,7 @@ fn update_clauses_single(
     let binder = RowBinder::new(scope_kind)?;
     let qual = alias
         .map(str::to_owned)
-        .unwrap_or_else(|| rizzdb_core::split_schema_name(&def.name).1.to_owned());
+        .unwrap_or_else(|| def.name.name().to_owned());
     let mut sub_scope = crate::ir::BindScope::from_table_def(crate::ir::ScopeId(0), qual, def);
     let set = RowClause {
         place: "in UPDATE SET expression",
@@ -937,7 +934,7 @@ pub(super) fn bind_insert(
     parsed: &Parsed,
     catalog: &impl CatalogLookup,
     param_hints: &[Option<DataType>],
-    table: &str,
+    table: &rizzdb_core::ParsedObjectName,
     columns: Option<&[String]>,
     overriding: Option<crate::parser::OverridingKind>,
     source: &crate::parser::InsertSource,

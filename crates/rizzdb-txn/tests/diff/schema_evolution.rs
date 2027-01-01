@@ -18,7 +18,7 @@ fn table() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![
             col("k", DataType::Int64, false),
             col("v", DataType::Text, false),
@@ -74,7 +74,12 @@ fn ddl_versions_the_definition_per_snapshot_and_survives_reopen() {
     assert_eq!(after_add.table_def(t).unwrap().columns.len(), 4);
     assert_eq!(after_add.table_def(t).unwrap().columns[1].name, "v");
     assert_eq!(names(&e, t), ["k", "v2", "n"]);
-    assert_eq!(e.begin_read_only().table("t").unwrap(), t);
+    assert_eq!(
+        e.begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("t"))
+            .unwrap(),
+        t
+    );
     // A write at the new schema: the dropped slot holds Null.
     let mut tx = e.begin();
     tx.insert(
@@ -90,7 +95,7 @@ fn ddl_versions_the_definition_per_snapshot_and_survives_reopen() {
     tx.commit().unwrap();
     // A second table gets the next id although `t` has four catalog entries.
     let mut other = table();
-    other.name = "u".to_owned();
+    other.name = rizzdb_core::ObjectName::in_public("u");
     let (u, _) = e.create_table(other).unwrap();
     assert_eq!(u, TableId::new(1));
     drop((before, after_add));

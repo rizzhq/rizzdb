@@ -1093,7 +1093,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if let Some(sub) = &tr.subquery {
             let bound = self.bind_select_boxed(sub, params)?;
             let mut cols = bound.output_schema.clone();
-            apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
+            apply_col_aliases(&tr.name.name, &mut cols, &tr.column_aliases)?;
             return Ok(BoundTableRef {
                 from: BoundFrom::Subquery {
                     query: bound,
@@ -1132,9 +1132,9 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     | "JSON_EACH_TEXT"
             );
             if !has_named_out {
-                cols[0].0.clone_from(&tr.name);
+                cols[0].0.clone_from(&tr.name.name);
             }
-            apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
+            apply_col_aliases(&tr.name.name, &mut cols, &tr.column_aliases)?;
             return Ok(BoundTableRef {
                 from: BoundFrom::TableFunc {
                     name: func_name.clone(),
@@ -1148,12 +1148,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 schema: None,
             });
         }
-        if let Some(cte_cols) = self.cte_schemas.get(&tr.name) {
+        if tr.name.schema.is_none()
+            && let Some(cte_cols) = self.cte_schemas.get(&tr.name.name)
+        {
             let mut cols = cte_cols.to_vec();
-            apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
+            apply_col_aliases(&tr.name.name, &mut cols, &tr.column_aliases)?;
             return Ok(BoundTableRef {
                 from: BoundFrom::CteRef {
-                    cte_name: tr.name.clone(),
+                    cte_name: tr.name.name.clone(),
                     qualifier: qualifier.clone(),
                     columns: cols.clone(),
                 },
@@ -1169,16 +1171,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     table_id: tid,
                     column_id: None,
                 });
-                if !tr.is_schema_qualified {
-                    let bare = strip_schema_prefix(&schema, &def.name, &tr.name);
-                    let qualified = crate::quote_qualified_ident(&schema, bare);
-                    self.record_star_expansion(tr.name_span, qualified);
+                if tr.name.schema.is_none() {
+                    self.record_star_expansion(tr.name_span, def.name.quoted_sql());
                 }
                 let mut cols: Vec<(String, DataType)> = def
                     .live_columns()
                     .map(|(_, c)| (c.name.clone(), c.data_type))
                     .collect();
-                apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
+                apply_col_aliases(&tr.name.name, &mut cols, &tr.column_aliases)?;
                 Ok(BoundTableRef {
                     from: BoundFrom::Table {
                         table_id: tid,
@@ -1193,11 +1193,11 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
             Ok(crate::ResolvedRelation::View { def: view, schema }) => {
                 self.check_bind_budget()?;
-                let key = view.name.to_ascii_lowercase();
+                let key = view.name.clone();
                 if self.view_stack.contains(&key) {
                     return Err(invalid(format!(
                         "infinite recursion detected in rules for relation {:?}",
-                        view.name
+                        view.name.display_sql()
                     )));
                 }
                 if self.view_stack.len() >= 16 {
@@ -1210,10 +1210,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 self.record_dep(ViewDep::View {
                     name: view.name.clone(),
                 });
-                if !tr.is_schema_qualified {
-                    let bare = strip_schema_prefix(&schema, &view.name, &tr.name);
-                    let qualified = crate::quote_qualified_ident(&schema, bare);
-                    self.record_star_expansion(tr.name_span, qualified);
+                if tr.name.schema.is_none() {
+                    self.record_star_expansion(tr.name_span, view.name.quoted_sql());
                 }
                 let view_stmt = crate::parser::parse_select_only(&view.sql)?;
                 // Views bind in an isolated lexical scope: outer CTEs and outer query
@@ -1236,7 +1234,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                         proj.name.clone_from(vname);
                     }
                 }
-                apply_col_aliases(&tr.name, &mut cols, &tr.column_aliases)?;
+                apply_col_aliases(&tr.name.name, &mut cols, &tr.column_aliases)?;
                 Ok(BoundTableRef {
                     from: BoundFrom::Subquery {
                         query: Box::new(bound),
@@ -1250,7 +1248,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
             Err(_e) if self.mode == BindMode::Permissive => Ok(BoundTableRef {
                 from: BoundFrom::Virtual {
-                    name: tr.name.clone(),
+                    name: tr.name.display_sql(),
                     qualifier: qualifier.clone(),
                     columns: Vec::new(),
                 },
@@ -1261,17 +1259,4 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             Err(e) => Err(e),
         }
     }
-}
-
-/// Strips `schema.` from `canonical` without splitting literal dots inside an unqualified relation
-/// name (e.g. `"a.b"` in schema `"public"` or `"public.foo"` written literally as `"public.foo"`).
-fn strip_schema_prefix<'a>(schema: &str, canonical: &'a str, written: &str) -> &'a str {
-    if canonical.eq_ignore_ascii_case(written) {
-        return canonical;
-    }
-    let expected = if schema.is_empty() { "public" } else { schema };
-    canonical
-        .split_once('.')
-        .filter(|(prefix, rest)| prefix.eq_ignore_ascii_case(expected) && !rest.is_empty())
-        .map_or(canonical, |(_, rest)| rest)
 }

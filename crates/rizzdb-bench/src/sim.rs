@@ -578,7 +578,7 @@ impl SimSweepReport {
 
 fn sim_table_def() -> TableDefInput {
     TableDefInput {
-        name: "sim_items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("sim_items"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -612,7 +612,7 @@ fn sim_table_def() -> TableDefInput {
 
 fn sim_child_table_def() -> TableDefInput {
     TableDefInput {
-        name: "sim_children".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("sim_children"),
         columns: vec![
             ColumnDef {
                 name: "cid".to_owned(),
@@ -636,7 +636,7 @@ fn sim_child_table_def() -> TableDefInput {
 
 fn sim_ddl_table_def() -> TableDefInput {
     TableDefInput {
-        name: "sim_ddl_scratch".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("sim_ddl_scratch"),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),

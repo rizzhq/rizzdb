@@ -8,7 +8,7 @@ use rizzdb_txn::{Engine, EngineConfig, RowStorage};
 
 fn kv_table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -405,7 +405,7 @@ fn chunked_insert_and_update_crash_at_every_operation() {
         let crashed = Arc::new(vfs.crash(k));
         let reopened = Engine::open(crashed.clone(), cfg.clone()).unwrap();
         let rtx = reopened.begin_read_only();
-        let tid = rtx.table("t").unwrap();
+        let tid = rtx.table(&rizzdb_core::ObjectName::in_public("t")).unwrap();
         let rows = rtx.scan(tid).unwrap();
         let count = rows.len();
         assert!(
@@ -550,7 +550,9 @@ fn chunked_commit_into_table_with_unflushed_older_commits_row_and_column() {
 
         let reopened = Engine::open(snap, cfg.clone()).unwrap();
         let rtx = reopened.begin_read_only();
-        let tid2 = rtx.table("docs").unwrap();
+        let tid2 = rtx
+            .table(&rizzdb_core::ObjectName::in_public("docs"))
+            .unwrap();
         let rows = rtx.scan(tid2).unwrap();
         assert_eq!(
             rows.len(),
@@ -611,7 +613,10 @@ fn orphan_chunk_reopen_advances_next_txn_id_and_subsequent_chunked_commit_reopen
 
     // Reopen quietly: recovery must advance next_txn_id past orphan_txn_id (100).
     let e2 = Engine::open(vfs.clone(), cfg.clone()).unwrap();
-    let tid2 = e2.begin_read_only().table("t").unwrap();
+    let tid2 = e2
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("t"))
+        .unwrap();
     let payload = "p".repeat(200);
     let mut big = e2.begin();
     for i in 10..210i64 {
@@ -630,7 +635,7 @@ fn orphan_chunk_reopen_advances_next_txn_id_and_subsequent_chunked_commit_reopen
     // Second reopen must succeed without WalCorrupted duplicate-chunk / chunk-count mismatch.
     let e3 = Engine::open(vfs.clone(), cfg).unwrap();
     let rtx = e3.begin_read_only();
-    let tid3 = rtx.table("t").unwrap();
+    let tid3 = rtx.table(&rizzdb_core::ObjectName::in_public("t")).unwrap();
     assert_eq!(rtx.scan(tid3).unwrap().len(), 201);
 }
 
@@ -724,7 +729,9 @@ fn savepoint_spill_nested_rollback_and_spilled_remove_write_undo() {
 
     let e2 = Engine::open(vfs, cfg).unwrap();
     let rtx = e2.begin_read_only();
-    let tid2 = rtx.table("sp").unwrap();
+    let tid2 = rtx
+        .table(&rizzdb_core::ObjectName::in_public("sp"))
+        .unwrap();
     assert_eq!(rtx.scan(tid2).unwrap().len(), 60 + 1 + 80);
     assert!(rtx.get_by_pk(tid2, &[Value::Int64(0)]).unwrap().is_some());
     assert!(rtx.get_by_pk(tid2, &[Value::Int64(1)]).unwrap().is_some());
@@ -756,7 +763,7 @@ fn chunked_fk_orphans_prevented_all_commit_orders() {
 
         let (parent, _) = e
             .create_table(TableDefInput {
-                name: "parent".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("parent"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -934,7 +941,7 @@ fn chunked_child_rejects_concurrent_parent_drop_table_and_drop_index() {
 
     let (parent, _) = e
         .create_table(TableDefInput {
-            name: "parent".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("parent"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1010,7 +1017,7 @@ fn chunked_commit_enforces_adr0030_online_unique_index_completion() {
 
         let (t, _) = e
             .create_table(TableDefInput {
-                name: "t_online_chunked".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t_online_chunked"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -1113,7 +1120,7 @@ fn chunked_commit_non_indexed_patch_emits_no_spurious_secondary_index_entries() 
 
         let (t, _) = e
             .create_table(TableDefInput {
-                name: "patched".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("patched"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -1189,7 +1196,7 @@ fn chunked_commit_non_indexed_patch_emits_no_spurious_secondary_index_entries() 
 
         let e2 = Engine::open(vfs, cfg).unwrap();
         let rtx2 = e2.begin_read_only();
-        let k_idx2 = rtx2.index("patched_k").unwrap();
+        let k_idx2 = rtx2.index("public", "patched_k").unwrap();
         assert_eq!(
             rtx2.index_range_count(k_idx2, &rizzdb_core::KeyRange::all())
                 .unwrap(),
@@ -1264,9 +1271,11 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
     assert_eq!(base_rows.len(), 80, "zero spilled rows may be dropped");
     assert_eq!(base_rows[0].1.values()[2], Value::Int64(7));
     assert!(tid_extra.is_staged());
-    let committed_extra = rtx.table("extra").unwrap();
+    let committed_extra = rtx
+        .table(&rizzdb_core::ObjectName::in_public("extra"))
+        .unwrap();
     assert_eq!(rtx.scan(committed_extra).unwrap().len(), 1);
-    let base_val_idx = rtx.index("base_val_idx").unwrap();
+    let base_val_idx = rtx.index("public", "base_val_idx").unwrap();
     assert_eq!(
         rtx.index_range_count(base_val_idx, &rizzdb_core::KeyRange::all())
             .unwrap(),
@@ -1306,9 +1315,14 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
 
     let e2 = Engine::open(vfs, cfg).unwrap();
     let rtx2 = e2.begin_read_only();
-    let tid2 = rtx2.table("base").unwrap();
+    let tid2 = rtx2
+        .table(&rizzdb_core::ObjectName::in_public("base"))
+        .unwrap();
     assert_eq!(rtx2.scan(tid2).unwrap().len(), 160);
-    assert!(rtx2.table("rejected_sp").is_err());
+    assert!(
+        rtx2.table(&rizzdb_core::ObjectName::in_public("rejected_sp"))
+            .is_err()
+    );
     drop(rtx2);
     e2.close().unwrap();
 
@@ -1343,9 +1357,15 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
 
     let ec2 = Engine::open(vfs_c, cfg_c).unwrap();
     let rtx_c = ec2.begin_read_only();
-    let tid_c2 = rtx_c.table("big_tbl").unwrap();
+    let tid_c2 = rtx_c
+        .table(&rizzdb_core::ObjectName::in_public("big_tbl"))
+        .unwrap();
     assert_eq!(rtx_c.scan(tid_c2).unwrap().len(), 400);
-    assert!(rtx_c.table("rejected_big").is_err());
+    assert!(
+        rtx_c
+            .table(&rizzdb_core::ObjectName::in_public("rejected_big"))
+            .is_err()
+    );
     drop(rtx_c);
 
     // Case D: `add_column` as the VERY FIRST DDL operation directly after spilling writes
@@ -1392,7 +1412,7 @@ fn chunked_commit_cancelled_only_table_with_derived_index_does_not_deadlock() {
     let (t_live, _) = e.create_table(kv_table("live_tbl")).unwrap();
     let (t_cancelled, _) = e
         .create_table(TableDefInput {
-            name: "cancelled_tbl".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("cancelled_tbl"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1504,7 +1524,7 @@ fn write_overlay_metamorphic_spill_equivalence_all_access_paths() {
 
         let (tid, _) = e
             .create_table(TableDefInput {
-                name: "docs".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("docs"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -1893,7 +1913,7 @@ fn spilled_write_and_own_key_read_faults_propagate_without_resurrection_or_panic
     let e = Engine::create(Arc::new(vfs.clone()), cfg).unwrap();
     let (tid, _) = e
         .create_table(TableDefInput {
-            name: "spill_fault_t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("spill_fault_t"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -2080,7 +2100,7 @@ fn ordered_index_chunk_columns_meters_own_write_blobs_and_preserves_index_order(
         let e = Engine::create(vfs, cfg).unwrap();
         let (tid, _) = e
             .create_table(TableDefInput {
-                name: "docs".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("docs"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),

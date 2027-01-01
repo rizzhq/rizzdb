@@ -1289,7 +1289,7 @@ impl FullStateFiles for SyntheticFiles {
 fn wrapper_state(at: u64, rows: u64) -> DurableState {
     let def = |id: u32| TableDef {
         id: tid(id),
-        name: format!("t{id}"),
+        name: rizzdb_core::ObjectName::in_public(format!("t{id}")),
         columns: vec![ColumnDef {
             name: "k".to_owned(),
             data_type: DataType::Int64,
@@ -1547,7 +1547,7 @@ fn valid_state(rows: u64) -> DurableState {
     let pk = IndexId::ZERO;
     let def = TableDef {
         id: tid(0),
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![ColumnDef {
             name: "k".to_owned(),
             data_type: DataType::Int64,
@@ -1664,7 +1664,7 @@ fn holds_data_uses_the_segment_salt() {
         catalog_version: CatalogVersion::new(1),
         change: CatalogChange::CreateTable(TableDef {
             id: TableId::ZERO,
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![],
             primary_key: vec![ColumnId::ZERO],
             primary_key_index: Some(IndexId::ZERO),

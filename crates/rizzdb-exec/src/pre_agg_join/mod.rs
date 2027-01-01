@@ -337,7 +337,7 @@ impl PreAggJoin {
         storage: &dyn Storage,
         out: &mut crate::explain::Lines,
     ) -> Result<()> {
-        let dim_names: Vec<&str> = self.dims.iter().map(|d| d.def.name.as_str()).collect();
+        let dim_names: Vec<String> = self.dims.iter().map(|d| d.def.name.display_sql()).collect();
         let pk_names: Vec<&str> = self
             .dims
             .iter()

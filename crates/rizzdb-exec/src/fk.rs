@@ -106,7 +106,7 @@ pub fn check_row(txn: &mut Txn<'_>, def: &TableDef, row: &Row) -> Result<()> {
         };
         if !parent_key_exists(txn, fk.parent_table, &fk.parent_columns, &vals)? {
             return Err(Error::foreign_key_violation(
-                def.name.clone(),
+                def.name.display_sql(),
                 display_name(def, fk),
             ));
         }
@@ -195,9 +195,9 @@ struct TxnEnumCatalog<'a, 'e> {
 }
 
 impl rizzdb_sql::CatalogLookup for TxnEnumCatalog<'_, '_> {
-    fn table_id(&self, name: &str) -> Result<TableId> {
+    fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
         Err(Error::UnknownTableName {
-            name: name.to_owned(),
+            name: name.display_sql(),
         })
     }
 
@@ -205,18 +205,20 @@ impl rizzdb_sql::CatalogLookup for TxnEnumCatalog<'_, '_> {
         self.txn.table_def(table)
     }
 
-    fn resolve_enum(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+    fn resolve_enum(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
         let sp = [self.child_schema.to_owned(), "public".to_owned()];
         if let Some(def) = self.txn.resolve_enum(name, &sp) {
             return Some(def);
         }
-        if !name.contains('.') {
-            let target = name.to_ascii_lowercase();
-            return self.txn.live_enums().into_iter().find(|e| {
-                rizzdb_core::split_schema_name(&e.name)
-                    .1
-                    .eq_ignore_ascii_case(&target)
-            });
+        if name.schema.is_none() {
+            return self
+                .txn
+                .live_enums()
+                .into_iter()
+                .find(|e| e.name.name() == name.name);
         }
         None
     }
@@ -249,7 +251,7 @@ fn eval_fk_default_value(
     }
     if let Some(raw_sql) = child.constraints.default_exprs.get(&cid) {
         let dt = child.columns[cid.index()].data_type;
-        let (child_schema, _) = rizzdb_core::split_schema_name(&child.name);
+        let child_schema = child.name.schema();
         let cat = TxnEnumCatalog { txn, child_schema };
         let bound = rizzdb_sql::row_bind::RowBinder::new(rizzdb_sql::row_bind::RowScope::Constant)?
             .bind_sql_with_catalog(&cat, raw_sql, DEFAULT_CLAUSE)?;
@@ -299,7 +301,7 @@ fn checked_child(
         cte_tables: None,
         init_plans: None,
     };
-    let (child_schema, _) = rizzdb_core::split_schema_name(&def.name);
+    let child_schema = def.name.schema();
     let cat = TxnEnumCatalog { txn, child_schema };
     for (name, check) in rizzdb_sql::row_bind::bind_checks_with_catalog(&cat, def)? {
         let input: Vec<Value> = check
@@ -311,8 +313,8 @@ fn checked_child(
             Value::Bool(true) | Value::Null => {}
             Value::Bool(false) => {
                 return Err(Error::check_violation(
-                    def.name.clone(),
-                    name.unwrap_or_else(|| format!("{}_check", def.name)),
+                    def.name.display_sql(),
+                    name.unwrap_or_else(|| format!("{}_check", def.name.name())),
                 ));
             }
             other => {
@@ -337,7 +339,7 @@ fn too_deep(depth: usize) -> Result<()> {
 }
 
 fn violation(fk: &ForeignKeyConstraint, child: &TableDef, action: ForeignKeyAction) -> Error {
-    let table = child.name.clone();
+    let table = child.name.display_sql();
     let constraint = display_name(child, fk);
     if action == ForeignKeyAction::Restrict {
         Error::restrict_violation(table, constraint)

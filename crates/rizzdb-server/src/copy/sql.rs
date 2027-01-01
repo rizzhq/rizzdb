@@ -101,9 +101,9 @@ fn parse_copy_source(p: &mut CopySqlParser<'_>) -> Result<CopySource> {
     let table = if p.peek() == Some(b'.') {
         p.pos += 1;
         let tbl = p.parse_ident()?;
-        format!("{first_ident}.{tbl}")
+        rizzdb_core::ParsedObjectName::qualified(first_ident, tbl)
     } else {
-        first_ident
+        rizzdb_core::ParsedObjectName::unqualified(first_ident)
     };
     p.skip_ws();
     let columns = if p.peek() == Some(b'(') {

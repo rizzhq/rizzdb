@@ -73,15 +73,14 @@ impl<'e> Txn<'e> {
     }
 
     /// Clears comments for a dropped view and all of its columns (emitting tombstones only when
-    /// comments currently exist, so non-commented DDLs stay byte-identical on WAL v1–v14).
-    pub(super) fn clear_view_comments(&mut self, view_key: &str) -> Result<()> {
-        let key = view_key.to_ascii_lowercase();
+    /// comments currently exist).
+    pub(super) fn clear_view_comments(&mut self, view_key: &rizzdb_core::ObjectName) -> Result<()> {
         let to_clear: Vec<CommentTarget> = self
             .live_comments()
             .into_keys()
             .filter(|t| match t {
-                CommentTarget::View(v) => v == &key,
-                CommentTarget::ViewColumn { view, .. } => view == &key,
+                CommentTarget::View(v) => v == view_key,
+                CommentTarget::ViewColumn { view, .. } => view == view_key,
                 _ => false,
             })
             .collect();
@@ -94,20 +93,16 @@ impl<'e> Txn<'e> {
     /// Clears stale `ViewColumn` comments whose columns no longer exist after `CREATE OR REPLACE VIEW`.
     pub(super) fn prune_replaced_view_column_comments(
         &mut self,
-        view_key: &str,
+        view_key: &rizzdb_core::ObjectName,
         columns: &[(String, rizzdb_core::DataType)],
     ) -> Result<()> {
-        let key = view_key.to_ascii_lowercase();
-        let live_cols: BTreeSet<String> = columns
-            .iter()
-            .map(|(name, _)| name.to_ascii_lowercase())
-            .collect();
+        let live_cols: BTreeSet<&str> = columns.iter().map(|(name, _)| name.as_str()).collect();
         let stale: Vec<CommentTarget> = self
             .live_comments()
             .into_keys()
             .filter(|t| match t {
                 CommentTarget::ViewColumn { view, column } => {
-                    view == &key && !live_cols.contains(column)
+                    view == view_key && !live_cols.contains(column.as_str())
                 }
                 _ => false,
             })
@@ -119,8 +114,8 @@ impl<'e> Txn<'e> {
     }
 
     /// Clears a schema comment on `DROP SCHEMA` if one exists.
-    pub(super) fn clear_schema_comment(&mut self, schema_lower: &str) -> Result<()> {
-        let target = CommentTarget::Schema(schema_lower.to_owned());
+    pub(super) fn clear_schema_comment(&mut self, schema: &str) -> Result<()> {
+        let target = CommentTarget::Schema(schema.to_owned());
         if self.live_comments().contains_key(&target) {
             self.stage_comment(target, None)?;
         }
@@ -334,34 +329,19 @@ impl<'e> Txn<'e> {
     }
 }
 
-fn constraint_name_matches_stored_txn(def: &TableDef, stored: &str, query: &str) -> bool {
-    if stored == query {
-        return true;
-    }
-    if !def.name.contains('.') {
-        return false;
-    }
-    let (sch, _) = rizzdb_core::split_schema_name(&def.name);
-    stored
-        .split_once('.')
-        .is_some_and(|(s, bare)| s.eq_ignore_ascii_case(sch) && bare == query)
-}
-
 fn table_has_constraint_txn(def: &TableDef, indexes: &[IndexDef], name: &str) -> bool {
     if def.has_primary_key() {
         let pk_name = def
             .primary_key_index
             .and_then(|pk_id| indexes.iter().find(|ix| ix.id == pk_id))
             .map(|ix| ix.name.clone())
-            .unwrap_or_else(|| format!("{}_pkey", def.name));
-        if constraint_name_matches_stored_txn(def, &pk_name, name) {
+            .unwrap_or_else(|| format!("{}_pkey", def.name.name()));
+        if pk_name == name {
             return true;
         }
     }
     if indexes.iter().any(|ix| {
-        ix.is_constraint_eligible_unique()
-            && !ix.is_primary_key_of(def)
-            && constraint_name_matches_stored_txn(def, &ix.name, name)
+        ix.is_constraint_eligible_unique() && !ix.is_primary_key_of(def) && ix.name == name
     }) {
         return true;
     }

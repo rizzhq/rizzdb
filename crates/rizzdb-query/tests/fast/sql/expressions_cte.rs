@@ -1834,7 +1834,10 @@ fn single_statement_safety_param_cap_in_subquery_type_errors_and_linear_distinct
         "CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)",
     )
     .unwrap();
-    let tid = engine.begin_read_only().table("big").unwrap();
+    let tid = engine
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("big"))
+        .unwrap();
     let mut tx = engine.begin();
     let rows: Vec<rizzdb_core::Row> = (0..2_000i64)
         .map(|i| rizzdb_core::Row::new(vec![Value::Int64(i), Value::Int64(i)]))
@@ -1900,7 +1903,10 @@ fn query_memory_pool_meters_cross_join_fts_pk_range_and_cooperative_cancellation
         "CREATE TABLE nums (id BIGINT PRIMARY KEY, txt TEXT NOT NULL)",
     )
     .unwrap();
-    let tid = engine.begin_read_only().table("nums").unwrap();
+    let tid = engine
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("nums"))
+        .unwrap();
     let mut tx = engine.begin();
     // Distinct payloads: identical strings share one dictionary entry in a result column.
     let rows: Vec<rizzdb_core::Row> = (0..1_000i64)
@@ -4826,7 +4832,8 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
                 _ => i64::MAX - 1,
             };
             tx.insert(
-                tx.table("ds_max").unwrap(),
+                tx.table(&rizzdb_core::ObjectName::in_public("ds_max"))
+                    .unwrap(),
                 rizzdb_core::Row::new(vec![Value::Int64(i), Value::Int64(x)]),
             )
             .unwrap();
@@ -4887,8 +4894,8 @@ fn sql_position_depth_dense_distinct_budget_stream_join_check_rename_and_ilike()
     execute_sql(&engine, "CREATE TABLE jb (id BIGINT PRIMARY KEY, k BIGINT)").unwrap();
     {
         let mut tx = engine.begin();
-        let ta = tx.table("ja").unwrap();
-        let tb = tx.table("jb").unwrap();
+        let ta = tx.table(&rizzdb_core::ObjectName::in_public("ja")).unwrap();
+        let tb = tx.table(&rizzdb_core::ObjectName::in_public("jb")).unwrap();
         for i in 0..200_i64 {
             tx.insert(
                 ta,
@@ -5243,7 +5250,10 @@ fn streaming_pk_range_dml_cancel_facet_budget_and_json_dollar_key() {
         )
         .unwrap();
         let pad = "p".repeat(1024);
-        let big_tid = engine.begin_read_only().table("big_pk").unwrap();
+        let big_tid = engine
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("big_pk"))
+            .unwrap();
         let mut wtx = engine.begin();
         for i in 0..2_500_i64 {
             wtx.insert(

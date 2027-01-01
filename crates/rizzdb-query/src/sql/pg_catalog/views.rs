@@ -113,7 +113,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
-                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                    let (sch, bare) = (def.name.schema(), def.name.name());
                     let ns_oid = namespace_oid(sch);
                     let natts = def.live_columns().count() as i64;
                     let nchecks = def.constraints.checks.len() as i64;
@@ -166,7 +166,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                         } as i64;
                         rows.push(pg_class_index_row(
                             sec_index_oid(ix.id),
-                            super::bare_index_name(sch, &ix.name),
+                            &ix.name,
                             ns_oid,
                             natts,
                             est,
@@ -174,7 +174,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                     }
                 }
                 for (i, vdef) in views.iter().enumerate() {
-                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
+                    let (sch, bare) = (vdef.name.schema(), vdef.name.name());
                     let oid = view_oid(i);
                     rows.push(vec![
                         Value::Int64(oid),
@@ -209,7 +209,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                     ]);
                 }
                 for seq in &sequences {
-                    let (sch, bare) = rizzdb_core::split_schema_name(&seq.name);
+                    let (sch, bare) = (seq.name.schema(), seq.name.name());
                     let oid = sequence_oid(&seq.name);
                     rows.push(vec![
                         Value::Int64(oid),
@@ -401,7 +401,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 for def in &tables {
                     stmt.check_cancel()?;
                     let relid = table_oid(def.id);
-                    let (sch, _) = rizzdb_core::split_schema_name(&def.name);
+                    let sch = def.name.schema();
                     let ns_oid = namespace_oid(sch);
                     if def.has_primary_key() {
                         let pk_attnums: Vec<i64> =
@@ -444,7 +444,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                             ix.columns().iter().map(|&c| attnum_of(def, c)).collect();
                         rows.push(vec![
                             Value::Int64(uniq_con_oid(ix.id)),
-                            Value::text(super::bare_index_name(sch, &ix.name)),
+                            Value::text(&ix.name),
                             Value::Int64(ns_oid),
                             Value::text("u"),
                             Value::Bool(false),
@@ -598,7 +598,7 @@ impl<R: Reader> CatalogReader<'_, R> {
             CatalogView::PgTables => tables
                 .iter()
                 .map(|def| {
-                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                    let (sch, bare) = (def.name.schema(), def.name.name());
                     vec![
                         Value::text(sch),
                         Value::text(bare),
@@ -616,12 +616,12 @@ impl<R: Reader> CatalogReader<'_, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
-                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                    let (sch, bare) = (def.name.schema(), def.name.name());
                     for ix in self.inner.indexes_of(def.id) {
                         rows.push(vec![
                             Value::text(sch),
                             Value::text(bare),
-                            Value::text(super::bare_index_name(sch, &ix.name)),
+                            Value::text(&ix.name),
                             Value::Null,
                             Value::text(&format_sec_indexdef(def, &ix, &enum_lookup)),
                         ]);
@@ -733,7 +733,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 let mut rows: Vec<Vec<Value>> = tables
                     .iter()
                     .map(|def| {
-                        let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                        let (sch, bare) = (def.name.schema(), def.name.name());
                         vec![
                             Value::text("rizzdb"),
                             Value::text(sch),
@@ -743,7 +743,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                     })
                     .collect();
                 for vdef in &views {
-                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
+                    let (sch, bare) = (vdef.name.schema(), vdef.name.name());
                     rows.push(vec![
                         Value::text("rizzdb"),
                         Value::text(sch),
@@ -757,7 +757,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
-                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                    let (sch, bare) = (def.name.schema(), def.name.name());
                     for (pos, (cid, col)) in def.live_columns().enumerate() {
                         let is_identity = sequences.iter().any(|seq| {
                             seq.identity.is_some()
@@ -832,7 +832,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                     }
                 }
                 for vdef in &views {
-                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
+                    let (sch, bare) = (vdef.name.schema(), vdef.name.name());
                     for (pos, (col_name, dt)) in vdef.columns.iter().enumerate() {
                         let (num_prec, num_scale) = dt.pg_numeric_precision_scale();
                         let (udt_schema, udt_name_owned): (String, String) = match *dt {
@@ -876,7 +876,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
-                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                    let (sch, bare) = (def.name.schema(), def.name.name());
                     if def.has_primary_key() {
                         let pk_name = self.pk_constraint_name(def);
                         rows.push(vec![
@@ -899,7 +899,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                         rows.push(vec![
                             Value::text("rizzdb"),
                             Value::text(sch),
-                            Value::text(super::bare_index_name(sch, &ix.name)),
+                            Value::text(&ix.name),
                             Value::text("rizzdb"),
                             Value::text(sch),
                             Value::text(bare),
@@ -948,7 +948,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
-                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                    let (sch, bare) = (def.name.schema(), def.name.name());
                     let pk_name = self.pk_constraint_name(def);
                     for (pos, &cid) in def.primary_key.iter().enumerate() {
                         rows.push(vec![
@@ -971,7 +971,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                             rows.push(vec![
                                 Value::text("rizzdb"),
                                 Value::text(sch),
-                                Value::text(super::bare_index_name(sch, &ix.name)),
+                                Value::text(&ix.name),
                                 Value::text("rizzdb"),
                                 Value::text(sch),
                                 Value::text(bare),
@@ -1005,14 +1005,12 @@ impl<R: Reader> CatalogReader<'_, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
-                    let (sch, _) = rizzdb_core::split_schema_name(&def.name);
+                    let sch = def.name.schema();
                     for fk in &def.constraints.foreign_keys {
                         let mut target_sorted = fk.parent_columns.clone();
                         target_sorted.sort_unstable();
                         let pdef = by_id.get(&fk.parent_table).copied();
-                        let parent_sch = pdef
-                            .map(|p| rizzdb_core::split_schema_name(&p.name).0)
-                            .unwrap_or("public");
+                        let parent_sch = pdef.map(|p| p.name.schema()).unwrap_or("public");
                         let matches_pk = pdef.is_some_and(|p| {
                             if !p.has_primary_key() {
                                 return false;
@@ -1038,7 +1036,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                                     ix_s.sort_unstable();
                                     ix_s == target_sorted
                                 })
-                                .map(|ix| super::bare_index_name(parent_sch, &ix.name).to_owned())
+                                .map(|ix| ix.name.clone())
                                 .or_else(|| pdef.map(|p| self.pk_constraint_name(p)))
                                 .unwrap_or_else(|| "unknown_pkey".to_owned())
                         };
@@ -1061,7 +1059,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
-                    let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
+                    let (sch, bare) = (def.name.schema(), def.name.name());
                     for (k, chk) in def.constraints.checks.iter().enumerate() {
                         let cname = chk
                             .name
@@ -1080,7 +1078,7 @@ impl<R: Reader> CatalogReader<'_, R> {
             CatalogView::PgViews => views
                 .iter()
                 .map(|vdef| {
-                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
+                    let (sch, bare) = (vdef.name.schema(), vdef.name.name());
                     vec![
                         Value::text(sch),
                         Value::text(bare),
@@ -1092,7 +1090,7 @@ impl<R: Reader> CatalogReader<'_, R> {
             CatalogView::InfoViews => views
                 .iter()
                 .map(|vdef| {
-                    let (sch, bare) = rizzdb_core::split_schema_name(&vdef.name);
+                    let (sch, bare) = (vdef.name.schema(), vdef.name.name());
                     vec![
                         Value::text("rizzdb"),
                         Value::text(sch),
@@ -1104,7 +1102,7 @@ impl<R: Reader> CatalogReader<'_, R> {
             CatalogView::PgSequences => sequences
                 .iter()
                 .map(|seq| {
-                    let (sch, bare) = rizzdb_core::split_schema_name(&seq.name);
+                    let (sch, bare) = (seq.name.schema(), seq.name.name());
                     vec![
                         Value::text(sch),
                         Value::text(bare),

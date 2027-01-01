@@ -81,7 +81,7 @@ fn disk_table(name: &str) -> rizzdb_core::TableDefInput {
         nullable: false,
     };
     rizzdb_core::TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             col("k", DataType::Int64),
             col("v", DataType::Int64),

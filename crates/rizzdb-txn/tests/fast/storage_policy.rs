@@ -26,7 +26,7 @@ const C: u64 = 64 << 10;
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -758,7 +758,7 @@ fn memory_budget_accounts_key_log_drop_table_conflicts_indexes_and_trims_block_c
     // metadata_bytes`) past `resident_share + cache_bytes` (128 KiB + 256 KiB = 384 KiB).
     let (docs, _) = e
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -910,7 +910,7 @@ fn index_delta_fixed_share_enforces_backpressure_and_flushes_without_shrinking_o
     let e = Engine::create(shared(&vfs), cfg).unwrap();
     let (docs, _) = e
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1194,7 +1194,7 @@ fn background_maintenance_compacts_dirty_fts_deltas_and_persist_rebases_concurre
         let e = Arc::new(Engine::create(shared(&vfs), config(storage, lsm)).unwrap());
         let (docs, _) = e
             .create_table(TableDefInput {
-                name: "docs".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("docs"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),

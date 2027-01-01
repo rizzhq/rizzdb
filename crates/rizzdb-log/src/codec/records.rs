@@ -195,7 +195,7 @@ fn get_patch(r: &mut Reader<'_>, commit_ts: Timestamp) -> DecodeResult<MutationO
 /// Panics for a key of more than 255 columns (a validated definition has at most 16).
 pub fn put_table_def(w: &mut Writer, def: &TableDef) {
     w.u32(def.id.get());
-    w.str(&def.name);
+    super::primitives::put_object_name(w, &def.name);
     w.len(def.columns.len());
     for c in &def.columns {
         w.str(&c.name);
@@ -218,7 +218,7 @@ pub fn put_table_def(w: &mut Writer, def: &TableDef) {
 /// Decodes a table definition (structure only; validation is the caller's).
 pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
     let id = TableId::new(r.u32()?);
-    let name = r.str()?;
+    let name = super::primitives::get_object_name(r)?;
     let n = r.count(6)?;
     let mut columns = Vec::with_capacity(n);
     for _ in 0..n {

@@ -271,14 +271,18 @@ exposes only `kind() -> StatementKind`, `returns_rows()`, `param_count()`, `expl
   `BoundedAlloc`-metered `TrackedBuf` ([ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md)),
   and `CopyDone` (`'c'`) over `PreparedSql::stream_query` for tables or `COPY (SELECT ...)` in text
   and CSV formats (`HEADER`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `FORCE_QUOTE`, `ENCODING`).
-- **Persistent schemas & sequences:** Canonical object keys use bare `"name"` in `public` and
-  `"schema.name"` in user schemas (`split_schema_name` / `make_schema_key`) resolved via session
-  `search_path`. `SequenceDef` persists `owned_by_id: Option<(TableId, ColumnId)>` and
+- **Persistent schemas & sequences:** Catalog object identity uses structured
+  `ObjectName { schema, name }` (`rizzdb-core`, default schema `"public"`, exact-case comparison,
+  never split on `.`) paired with `ParsedObjectName { schema: Option<String>, name }` in SQL AST
+  and `CatalogLookup` resolution across session `search_path`, so quoted dotted identifiers
+  (`public."a.b"` vs. `"a"."b"`, `"a.b"."c.d"`) and mixed-case names never collide; index names are
+  stored bare in `IndexDef::name` and scoped by parent table schema. `SequenceDef` persists
+  `owned_by_id: Option<(TableId, ColumnId)>` and
   `identity: Option<IdentityKind>` (`Always` enforcing `428C9` vs. `ByDefault`). Committed
   `nextval`/`setval` append non-transactional `AlterSequence { value_only: true }` records via
   `EngineInner::mutate_sequence_durable` so advances survive `ROLLBACK` and crashes without causing
-  DDL FCW conflicts; per-session `currval`/`lastval` live in `SessionSeqState` (cleared by `DISCARD
-  SEQUENCES`/`ALL`).
+  DDL FCW conflicts; per-session `currval`/`lastval` live in `SessionSeqState` (keyed by
+  `ObjectName`, cleared by `DISCARD SEQUENCES`/`ALL`).
 
 ## 8. `SqlSession` State Machine & 4-State `GucStack`
 

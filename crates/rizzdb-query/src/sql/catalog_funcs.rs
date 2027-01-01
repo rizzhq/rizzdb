@@ -363,7 +363,7 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                             name: oid.to_string(),
                         }
                     })?;
-                    let disp = sn.regclass(oid).unwrap_or_else(|| key.clone());
+                    let disp = sn.regclass(oid).unwrap_or_else(|| key.display_sql());
                     (disp, key)
                 }
                 other => {

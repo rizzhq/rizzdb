@@ -41,16 +41,32 @@ fn transactional_enum_ddl_savepoint_and_rollback() {
     {
         let mut tx = engine.begin();
         let eid = tx
-            .create_enum("priority", &["high", "medium", "low"])
+            .create_enum(
+                &rizzdb_core::ObjectName::in_public("priority"),
+                &["high", "medium", "low"],
+            )
             .unwrap();
-        assert_eq!(tx.enum_by_name("priority").unwrap().id, eid);
+        assert_eq!(
+            tx.enum_by_name(&rizzdb_core::ObjectName::in_public("priority"))
+                .unwrap()
+                .id,
+            eid
+        );
         drop(tx);
     }
-    assert!(engine.begin().enum_by_name("priority").is_none());
+    assert!(
+        engine
+            .begin()
+            .enum_by_name(&rizzdb_core::ObjectName::in_public("priority"))
+            .is_none()
+    );
 
     // Commit CREATE TYPE, then verify savepoint rollback of ADD VALUE / RENAME VALUE / RENAME.
     let (prio_id, _) = engine
-        .create_enum("priority", &["high", "medium", "low"])
+        .create_enum(
+            &rizzdb_core::ObjectName::in_public("priority"),
+            &["high", "medium", "low"],
+        )
         .unwrap();
     let prio_def = engine.begin().enum_def(prio_id).unwrap();
     {
@@ -58,56 +74,95 @@ fn transactional_enum_ddl_savepoint_and_rollback() {
         let sp1 = tx.savepoint();
         let added = tx
             .alter_enum_add_value(
-                "priority",
+                &rizzdb_core::ObjectName::in_public("priority"),
                 "urgent",
                 EnumPlacement::Before("high".into()),
                 false,
             )
             .unwrap();
         assert!(added);
-        assert_eq!(tx.enum_by_name("priority").unwrap().labels.len(), 4);
+        assert_eq!(
+            tx.enum_by_name(&rizzdb_core::ObjectName::in_public("priority"))
+                .unwrap()
+                .labels
+                .len(),
+            4
+        );
 
         let sp2 = tx.savepoint();
-        tx.alter_enum_rename_value("priority", "low", "trivial")
+        tx.alter_enum_rename_value(
+            &rizzdb_core::ObjectName::in_public("priority"),
+            "low",
+            "trivial",
+        )
+        .unwrap();
+        tx.alter_enum_rename(&rizzdb_core::ObjectName::in_public("priority"), "prio")
             .unwrap();
-        tx.alter_enum_rename("priority", "prio").unwrap();
-        assert!(tx.enum_by_name("priority").is_none());
+        assert!(
+            tx.enum_by_name(&rizzdb_core::ObjectName::in_public("priority"))
+                .is_none()
+        );
         assert_eq!(
-            tx.enum_by_name("prio").unwrap().sort_order_of("trivial"),
+            tx.enum_by_name(&rizzdb_core::ObjectName::in_public("prio"))
+                .unwrap()
+                .sort_order_of("trivial"),
             prio_def.sort_order_of("low")
         );
 
         // Roll back to sp2: restores name "priority" and label "low", keeps "urgent".
         tx.rollback_to(sp2);
-        let after_sp2 = tx.enum_by_name("priority").unwrap();
+        let after_sp2 = tx
+            .enum_by_name(&rizzdb_core::ObjectName::in_public("priority"))
+            .unwrap();
         assert_eq!(after_sp2.labels.len(), 4);
         assert_eq!(after_sp2.labels[0].name, "urgent");
         assert!(after_sp2.sort_order_of("low").is_some());
-        assert!(tx.enum_by_name("prio").is_none());
+        assert!(
+            tx.enum_by_name(&rizzdb_core::ObjectName::in_public("prio"))
+                .is_none()
+        );
 
         // Roll back to sp1: discards "urgent" too.
         tx.rollback_to(sp1);
-        let after_sp1 = tx.enum_by_name("priority").unwrap();
+        let after_sp1 = tx
+            .enum_by_name(&rizzdb_core::ObjectName::in_public("priority"))
+            .unwrap();
         assert_eq!(after_sp1.labels.len(), 3);
         assert_eq!(after_sp1.labels[0].name, "high");
 
         // IF NOT EXISTS on existing label is a clean no-op.
         assert!(
-            !tx.alter_enum_add_value("priority", "high", EnumPlacement::End, true)
-                .unwrap()
+            !tx.alter_enum_add_value(
+                &rizzdb_core::ObjectName::in_public("priority"),
+                "high",
+                EnumPlacement::End,
+                true
+            )
+            .unwrap()
         );
         // Apply a committed ADD VALUE + RENAME VALUE.
         assert!(
-            tx.alter_enum_add_value("priority", "backlog", EnumPlacement::End, false)
-                .unwrap()
+            tx.alter_enum_add_value(
+                &rizzdb_core::ObjectName::in_public("priority"),
+                "backlog",
+                EnumPlacement::End,
+                false
+            )
+            .unwrap()
         );
-        tx.alter_enum_rename_value("priority", "medium", "normal")
-            .unwrap();
+        tx.alter_enum_rename_value(
+            &rizzdb_core::ObjectName::in_public("priority"),
+            "medium",
+            "normal",
+        )
+        .unwrap();
         tx.commit().unwrap();
     }
 
     let snap = engine.begin();
-    let final_def = snap.enum_by_name("priority").unwrap();
+    let final_def = snap
+        .enum_by_name(&rizzdb_core::ObjectName::in_public("priority"))
+        .unwrap();
     assert_eq!(final_def.id, prio_id);
     assert_eq!(
         final_def
@@ -128,13 +183,20 @@ fn drop_enum_and_drop_schema_restrict_cascade() {
     {
         let mut tx = engine.begin();
         tx.create_schema("app", false).unwrap();
-        let e_status = tx.create_enum("app.status", &["open", "closed"]).unwrap();
-        let e_tag = tx.create_enum("app.tag", &["a", "b"]).unwrap();
+        let e_status = tx
+            .create_enum(
+                &rizzdb_core::ObjectName::new("app", "status"),
+                &["open", "closed"],
+            )
+            .unwrap();
+        let e_tag = tx
+            .create_enum(&rizzdb_core::ObjectName::new("app", "tag"), &["a", "b"])
+            .unwrap();
 
         let _tid = tx
             .create_table_with_unique_indexes(
                 TableDefInput {
-                    name: "app.items".to_owned(),
+                    name: rizzdb_core::ObjectName::new("app", "items"),
                     columns: vec![
                         col("id", DataType::Int64, false),
                         col("st", DataType::Enum(e_status), true),
@@ -151,7 +213,7 @@ fn drop_enum_and_drop_schema_restrict_cascade() {
             .unwrap();
         tx.create_view(
             ViewDef {
-                name: "app.v_status".to_owned(),
+                name: rizzdb_core::ObjectName::new("app", "v_status"),
                 sql: "SELECT 'open'::app.status".to_owned(),
                 columns: vec![("s".to_owned(), DataType::Enum(e_status))],
                 deps: vec![ViewDep::Enum { id: e_status }],
@@ -163,18 +225,26 @@ fn drop_enum_and_drop_schema_restrict_cascade() {
     }
 
     // DROP TYPE RESTRICT fails when referenced by a column or view.
-    let err_status = engine.drop_enum("app.status", false, false).unwrap_err();
+    let err_status = engine
+        .drop_enum(&rizzdb_core::ObjectName::new("app", "status"), false, false)
+        .unwrap_err();
     assert!(matches!(
         err_status,
         Error::DependentObjectsStillExist { .. }
     ));
-    let err_tag = engine.drop_enum("app.tag", false, false).unwrap_err();
+    let err_tag = engine
+        .drop_enum(&rizzdb_core::ObjectName::new("app", "tag"), false, false)
+        .unwrap_err();
     assert!(matches!(err_tag, Error::DependentObjectsStillExist { .. }));
 
     // DROP TYPE IF EXISTS on missing enum returns Ok(None).
     assert!(
         engine
-            .drop_enum("app.no_such_enum", true, false)
+            .drop_enum(
+                &rizzdb_core::ObjectName::new("app", "no_such_enum"),
+                true,
+                false
+            )
             .unwrap()
             .is_none()
     );
@@ -182,31 +252,50 @@ fn drop_enum_and_drop_schema_restrict_cascade() {
     // DROP TYPE CASCADE drops dependent views and non-PK columns cleanly.
     assert!(
         engine
-            .drop_enum("app.status", false, true)
+            .drop_enum(&rizzdb_core::ObjectName::new("app", "status"), false, true)
             .unwrap()
             .is_some()
     );
     {
         let tx = engine.begin();
-        assert!(tx.enum_by_name("app.status").is_none());
-        assert!(tx.view("app.v_status").is_none());
-        let tid = tx.table("app.items").unwrap();
+        assert!(
+            tx.enum_by_name(&rizzdb_core::ObjectName::new("app", "status"))
+                .is_none()
+        );
+        assert!(
+            tx.view(&rizzdb_core::ObjectName::new("app", "v_status"))
+                .is_none()
+        );
+        let tid = tx
+            .table(&rizzdb_core::ObjectName::new("app", "items"))
+            .unwrap();
         let tdef = tx.table_def(tid).unwrap();
         assert!(tdef.is_dropped(ColumnId::new(1)));
         assert!(!tdef.is_dropped(ColumnId::new(2)));
     }
 
     // DROP TYPE CASCADE fails cleanly without mutating state if referenced by a PK column.
-    let (pk_enum, _) = engine.create_enum("pk_enum", &["x", "y"]).unwrap();
+    let (pk_enum, _) = engine
+        .create_enum(&rizzdb_core::ObjectName::in_public("pk_enum"), &["x", "y"])
+        .unwrap();
     engine
         .create_table(TableDefInput {
-            name: "pk_tab".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("pk_tab"),
             columns: vec![col("k", DataType::Enum(pk_enum), false)],
             primary_key: vec![ColumnId::ZERO],
         })
         .unwrap();
-    assert!(engine.drop_enum("pk_enum", false, true).is_err());
-    assert!(engine.begin().enum_by_name("pk_enum").is_some());
+    assert!(
+        engine
+            .drop_enum(&rizzdb_core::ObjectName::in_public("pk_enum"), false, true)
+            .is_err()
+    );
+    assert!(
+        engine
+            .begin()
+            .enum_by_name(&rizzdb_core::ObjectName::in_public("pk_enum"))
+            .is_some()
+    );
 
     // DROP SCHEMA RESTRICT fails when schema still contains tables/enums; CASCADE drops all.
     let err_schema = {
@@ -225,8 +314,14 @@ fn drop_enum_and_drop_schema_restrict_cascade() {
     }
     let tx = engine.begin();
     assert!(!tx.schema_exists("app"));
-    assert!(tx.enum_by_name("app.tag").is_none());
-    assert!(tx.table("app.items").is_err());
+    assert!(
+        tx.enum_by_name(&rizzdb_core::ObjectName::new("app", "tag"))
+            .is_none()
+    );
+    assert!(
+        tx.table(&rizzdb_core::ObjectName::new("app", "items"))
+            .is_err()
+    );
 }
 
 #[test]
@@ -237,7 +332,10 @@ fn enum_lsm_and_column_storage_pk_ordered_index_and_evolution_without_rewrite() 
 
         // Definition order: high < medium < low (intentionally NOT lexicographic!).
         let (eid, _) = engine
-            .create_enum("priority", &["high", "medium", "low"])
+            .create_enum(
+                &rizzdb_core::ObjectName::in_public("priority"),
+                &["high", "medium", "low"],
+            )
             .unwrap();
         let prio = engine.begin().enum_def(eid).unwrap();
         let v_high = prio.parse_value("high").unwrap();
@@ -247,7 +345,7 @@ fn enum_lsm_and_column_storage_pk_ordered_index_and_evolution_without_rewrite() 
         // Table 1: Enum as PK component + Enum array column.
         let (t_pk, _) = engine
             .create_table(TableDefInput {
-                name: "by_prio".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("by_prio"),
                 columns: vec![
                     col("prio", DataType::Enum(eid), false),
                     col("id", DataType::Int64, false),
@@ -260,7 +358,7 @@ fn enum_lsm_and_column_storage_pk_ordered_index_and_evolution_without_rewrite() 
         // Table 2: Int64 PK + Enum secondary ordered index.
         let (t_idx, _) = engine
             .create_table(TableDefInput {
-                name: "tasks".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("tasks"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("prio", DataType::Enum(eid), true),
@@ -395,7 +493,7 @@ fn enum_lsm_and_column_storage_pk_ordered_index_and_evolution_without_rewrite() 
         // RENAME VALUE 'low' TO 'trivial' (same sort_order)
         engine
             .alter_enum_add_value(
-                "priority",
+                &rizzdb_core::ObjectName::in_public("priority"),
                 "urgent",
                 EnumPlacement::Before("high".into()),
                 false,
@@ -403,17 +501,24 @@ fn enum_lsm_and_column_storage_pk_ordered_index_and_evolution_without_rewrite() 
             .unwrap();
         engine
             .alter_enum_add_value(
-                "priority",
+                &rizzdb_core::ObjectName::in_public("priority"),
                 "critical",
                 EnumPlacement::After("high".into()),
                 false,
             )
             .unwrap();
         engine
-            .alter_enum_rename_value("priority", "low", "trivial")
+            .alter_enum_rename_value(
+                &rizzdb_core::ObjectName::in_public("priority"),
+                "low",
+                "trivial",
+            )
             .unwrap();
 
-        let evolved = engine.begin().enum_by_name("priority").unwrap();
+        let evolved = engine
+            .begin()
+            .enum_by_name(&rizzdb_core::ObjectName::in_public("priority"))
+            .unwrap();
         let v_urgent = evolved.parse_value("urgent").unwrap();
         let v_crit = evolved.parse_value("critical").unwrap();
         let v_trivial = evolved.parse_value("trivial").unwrap();
@@ -475,16 +580,30 @@ fn enum_simvfs_crash_recovery_checkpoint_id_non_reuse_and_verify() {
         let vfs = Arc::new(SimVfs::new(303));
         let (first_id, second_id, tid, v_keep) = {
             let engine = Engine::create(vfs.clone(), config(storage)).unwrap();
-            let (e1_id, _) = engine.create_enum("temp_enum", &["a", "b"]).unwrap();
+            let (e1_id, _) = engine
+                .create_enum(
+                    &rizzdb_core::ObjectName::in_public("temp_enum"),
+                    &["a", "b"],
+                )
+                .unwrap();
             let (e2_id, _) = engine
-                .create_enum("keep_enum", &["first", "second"])
+                .create_enum(
+                    &rizzdb_core::ObjectName::in_public("keep_enum"),
+                    &["first", "second"],
+                )
                 .unwrap();
             let e2 = engine.begin().enum_def(e2_id).unwrap();
-            engine.drop_enum("temp_enum", false, false).unwrap();
+            engine
+                .drop_enum(
+                    &rizzdb_core::ObjectName::in_public("temp_enum"),
+                    false,
+                    false,
+                )
+                .unwrap();
 
             let (tid, _) = engine
                 .create_table(TableDefInput {
-                    name: "ev".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("ev"),
                     columns: vec![
                         col("id", DataType::Int64, false),
                         col("k", DataType::Enum(e2_id), false),
@@ -520,7 +639,7 @@ fn enum_simvfs_crash_recovery_checkpoint_id_non_reuse_and_verify() {
             // Mutate enum in WAL after checkpoint without another checkpoint to test WAL replay too.
             engine
                 .alter_enum_add_value(
-                    "keep_enum",
+                    &rizzdb_core::ObjectName::in_public("keep_enum"),
                     "zero",
                     EnumPlacement::Before("first".into()),
                     false,
@@ -533,8 +652,13 @@ fn enum_simvfs_crash_recovery_checkpoint_id_non_reuse_and_verify() {
         let engine = Engine::open(vfs.clone(), config(storage)).unwrap();
         {
             let tx = engine.begin();
-            assert!(tx.enum_by_name("temp_enum").is_none());
-            let keep = tx.enum_by_name("keep_enum").unwrap();
+            assert!(
+                tx.enum_by_name(&rizzdb_core::ObjectName::in_public("temp_enum"))
+                    .is_none()
+            );
+            let keep = tx
+                .enum_by_name(&rizzdb_core::ObjectName::in_public("keep_enum"))
+                .unwrap();
             assert_eq!(keep.id, second_id);
             assert_eq!(
                 keep.labels
@@ -549,7 +673,9 @@ fn enum_simvfs_crash_recovery_checkpoint_id_non_reuse_and_verify() {
         }
 
         // Newly created enum MUST NOT reuse dropped `first_id` or existing `second_id`.
-        let (e3_id, _) = engine.create_enum("after_reopen", &["ok"]).unwrap();
+        let (e3_id, _) = engine
+            .create_enum(&rizzdb_core::ObjectName::in_public("after_reopen"), &["ok"])
+            .unwrap();
         assert!(e3_id.get() > second_id.get());
         assert_ne!(e3_id, first_id);
 

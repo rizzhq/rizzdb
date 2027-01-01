@@ -5,7 +5,9 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 
-use rizzdb_core::{CheckConstraint, ColumnTypeBound, ForeignKeyAction, TableStorage, Value};
+use rizzdb_core::{
+    CheckConstraint, ColumnTypeBound, ForeignKeyAction, ParsedObjectName, TableStorage, Value,
+};
 
 /// A statement that changes or maintains the catalog rather than reading or writing rows.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,14 +21,14 @@ pub enum Utility {
     /// `DROP INDEX [IF EXISTS] [schema.]name`.
     DropIndex {
         /// The index name (optionally schema-qualified).
-        name: String,
+        name: ParsedObjectName,
         /// Whether a missing index is not an error.
         if_exists: bool,
     },
     /// `DROP TABLE [IF EXISTS] name [CASCADE | RESTRICT]`.
     DropTable {
         /// The table.
-        name: String,
+        name: ParsedObjectName,
         /// Whether a missing table is not an error.
         if_exists: bool,
         /// Whether dependent views/constraints should be dropped (`CASCADE`).
@@ -35,7 +37,7 @@ pub enum Utility {
     /// `ALTER TABLE [IF EXISTS] table <op1> [, <op2>, ...]`.
     AlterTable {
         /// The table.
-        table: String,
+        table: ParsedObjectName,
         /// Whether a missing table is not an error.
         if_exists: bool,
         /// The ordered list of alterations to apply atomically.
@@ -44,7 +46,7 @@ pub enum Utility {
     /// `TRUNCATE [TABLE] [ONLY] table [, ...] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]`.
     Truncate {
         /// Tables to truncate, in statement order.
-        tables: Vec<String>,
+        tables: Vec<ParsedObjectName>,
         /// Whether owned sequences should be restarted (`RESTART IDENTITY`).
         restart_identity: bool,
         /// Whether referencing tables should also be truncated (`CASCADE`).
@@ -62,7 +64,7 @@ pub enum Utility {
     /// `DROP VIEW [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`.
     DropView {
         /// View names to drop, in statement order.
-        names: Vec<String>,
+        names: Vec<ParsedObjectName>,
         /// Whether missing views are silently ignored.
         if_exists: bool,
         /// Whether dependent views should also be dropped (`CASCADE`).
@@ -91,7 +93,7 @@ pub enum Utility {
     /// `DROP SEQUENCE [IF EXISTS] [schema.]name [, ...] [CASCADE | RESTRICT]`.
     DropSequence {
         /// Sequence names to drop, in statement order.
-        names: Vec<String>,
+        names: Vec<ParsedObjectName>,
         /// Whether missing sequences are silently ignored.
         if_exists: bool,
         /// Whether `CASCADE` was specified.
@@ -100,21 +102,21 @@ pub enum Utility {
     /// `CREATE TYPE [schema.]name AS ENUM ('a', 'b', ...)` (`docs/internals/sql-and-types.md`).
     CreateTypeEnum {
         /// Type name (optionally schema-qualified).
-        name: String,
+        name: ParsedObjectName,
         /// Ordered enum label strings (may be empty).
         labels: Vec<String>,
     },
     /// `ALTER TYPE [schema.]name <op>` (`docs/internals/sql-and-types.md`).
     AlterType {
         /// Type name (optionally schema-qualified).
-        name: String,
+        name: ParsedObjectName,
         /// Alteration operation.
         op: AlterTypeOp,
     },
     /// `DROP TYPE [IF EXISTS] [schema.]name [, ...] [CASCADE | RESTRICT]` (`docs/internals/sql-and-types.md`).
     DropType {
         /// Type names to drop, in statement order.
-        names: Vec<String>,
+        names: Vec<ParsedObjectName>,
         /// Whether missing types are silently ignored.
         if_exists: bool,
         /// Whether dependent views/columns should be dropped (`CASCADE`).
@@ -125,12 +127,12 @@ pub enum Utility {
     /// `COMPACT [TABLE] table`.
     CompactTable {
         /// The table.
-        table: String,
+        table: ParsedObjectName,
     },
     /// `ANALYZE [VERBOSE] [table [(col, ...)] [, ...]]` (`docs/internals/query-execution.md`).
     Analyze {
         /// Target `(table, optional_columns)` list; empty analyzes all tables.
-        targets: Vec<(String, Vec<String>)>,
+        targets: Vec<(ParsedObjectName, Vec<String>)>,
     },
 }
 
@@ -142,8 +144,8 @@ pub enum SqlTypeName {
     /// A user-defined type name (possibly schema-qualified, e.g. `status` or `app.status`),
     /// optionally with array brackets (`is_array`).
     UserDefined {
-        /// Type name as written.
-        name: String,
+        /// Type name as parsed.
+        name: ParsedObjectName,
         /// Whether `[]` / `ARRAY` suffix was present.
         is_array: bool,
     },
@@ -218,15 +220,15 @@ pub struct SequenceOptions {
     pub cache: Option<i64>,
     /// `Some(true)` for `CYCLE`; `Some(false)` for `NO CYCLE`.
     pub cycle: Option<bool>,
-    /// `Some(None)` for `OWNED BY NONE`; `Some(Some((table, col)))` for `OWNED BY table.col`.
-    pub owned_by: Option<Option<(String, String)>>,
+    /// `Some(None)` for `OWNED BY NONE`; `Some(Some((table, col)))` for `OWNED BY [schema.]table.col`.
+    pub owned_by: Option<Option<(ParsedObjectName, String)>>,
 }
 
 /// `CREATE SEQUENCE`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateSequence {
     /// Sequence name (optionally schema-qualified).
-    pub name: String,
+    pub name: ParsedObjectName,
     /// Whether `IF NOT EXISTS` was specified.
     pub if_not_exists: bool,
     /// Sequence options.
@@ -237,7 +239,7 @@ pub struct CreateSequence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlterSequence {
     /// Sequence name (optionally schema-qualified).
-    pub name: String,
+    pub name: ParsedObjectName,
     /// Whether `IF EXISTS` was specified.
     pub if_exists: bool,
     /// Sequence options to modify.
@@ -262,7 +264,7 @@ pub struct AutoSequenceCol {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateView {
     /// The view name.
-    pub name: String,
+    pub name: ParsedObjectName,
     /// Whether `OR REPLACE` was specified.
     pub or_replace: bool,
     /// Optional explicit output column names.
@@ -275,7 +277,7 @@ pub struct CreateView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateTable {
     /// The table.
-    pub name: String,
+    pub name: ParsedObjectName,
     /// Whether an existing table is not an error.
     pub if_not_exists: bool,
     /// The columns, in order.
@@ -329,7 +331,7 @@ pub struct CreateIndex {
     /// Whether an existing index is not an error.
     pub if_not_exists: bool,
     /// The indexed table.
-    pub table: String,
+    pub table: ParsedObjectName,
     /// The indexed key elements (plain columns or SQL expressions), in order.
     pub keys: Vec<ParsedIndexKey>,
     /// Per key: whether it is descending.
@@ -361,7 +363,7 @@ impl CreateIndex {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateTableAs {
     /// The target table name (optionally schema-qualified).
-    pub name: String,
+    pub name: ParsedObjectName,
     /// Whether `IF NOT EXISTS` was specified.
     pub if_not_exists: bool,
     /// Optional explicit output column names.
@@ -513,7 +515,7 @@ pub struct ParsedForeignKey {
     /// The referencing columns.
     pub columns: Vec<String>,
     /// The referenced table.
-    pub parent_table: String,
+    pub parent_table: ParsedObjectName,
     /// The referenced columns; `None` for the parent's primary key.
     pub parent_columns: Option<Vec<String>>,
     /// `ON DELETE`.
@@ -526,26 +528,26 @@ pub struct ParsedForeignKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommentObject {
     /// `COMMENT ON TABLE [schema.]name`.
-    Table(String),
+    Table(ParsedObjectName),
     /// `COMMENT ON COLUMN [schema.]relation.column`.
     Column {
         /// Table or view name (optionally schema-qualified).
-        relation: String,
+        relation: ParsedObjectName,
         /// Column name.
         column: String,
     },
     /// `COMMENT ON INDEX [schema.]name`.
-    Index(String),
+    Index(ParsedObjectName),
     /// `COMMENT ON VIEW [schema.]name`.
-    View(String),
+    View(ParsedObjectName),
     /// `COMMENT ON SCHEMA name`.
     Schema(String),
     /// `COMMENT ON TYPE [schema.]name`.
-    Type(String),
+    Type(ParsedObjectName),
     /// `COMMENT ON CONSTRAINT name ON [schema.]table`.
     Constraint {
         /// Table name (optionally schema-qualified).
-        table: String,
+        table: ParsedObjectName,
         /// Constraint name.
         name: String,
     },

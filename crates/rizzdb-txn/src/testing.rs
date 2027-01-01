@@ -1397,7 +1397,7 @@ mod tests {
         };
         let (t, _) = e
             .create_table(TableDefInput {
-                name: "t".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t"),
                 columns: vec![col("k"), col("v")],
                 primary_key: vec![ColumnId::ZERO],
             })
@@ -1645,7 +1645,7 @@ mod tests {
         let pk_ix = IndexId::ZERO;
         let def = TableDef {
             id: TableId::new(1),
-            name: "contract_t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("contract_t"),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),

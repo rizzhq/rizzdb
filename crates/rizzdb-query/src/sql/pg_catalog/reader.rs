@@ -21,7 +21,6 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
     }
 
     pub(super) fn pk_constraint_name(&self, def: &TableDef) -> String {
-        let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
         if let Some(pk_id) = def.primary_key_index
             && let Some(ix) = self
                 .inner
@@ -29,9 +28,9 @@ impl<'a, R: Reader> CatalogReader<'a, R> {
                 .into_iter()
                 .find(|ix| ix.id == pk_id)
         {
-            return super::bare_index_name(sch, &ix.name).to_owned();
+            return ix.name;
         }
-        format!("{bare}_pkey")
+        format!("{}_pkey", def.name.name())
     }
 }
 
@@ -39,12 +38,12 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
     fn as_txn(&self) -> Option<&rizzdb_txn::Txn<'_>> {
         self.inner.as_txn()
     }
-    fn table_id(&self, name: &str) -> Result<TableId> {
+    fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
         match self.resolve_relation(name)? {
             rizzdb_sql::ResolvedRelation::Table { id, .. } => Ok(id),
             rizzdb_sql::ResolvedRelation::View { .. } => {
                 Err(rizzdb_core::Error::UnknownTableName {
-                    name: name.to_owned(),
+                    name: name.display_sql(),
                 })
             }
         }
@@ -70,7 +69,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
 
     fn resolve_enum(
         &self,
-        name: &str,
+        name: &rizzdb_core::ParsedObjectName,
         search_path: &[String],
     ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
         self.inner.resolve_enum(name, search_path)
@@ -84,7 +83,10 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         self.inner.live_comments()
     }
 
-    fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
+    fn resolve_relation(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Result<rizzdb_sql::ResolvedRelation> {
         let map_obj =
             |obj: rizzdb_txn::ResolvedCatalogObject| -> Result<rizzdb_sql::ResolvedRelation> {
                 match obj {
@@ -97,12 +99,15 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
                     rizzdb_txn::ResolvedCatalogObject::Sequence { .. } => {
                         Err(rizzdb_core::Error::InvalidQuery {
                             kind: rizzdb_core::QueryErrorKind::Syntax,
-                            message: format!("cannot query sequence {name:?} as a table"),
+                            message: format!(
+                                "cannot query sequence {:?} as a table",
+                                name.display_sql()
+                            ),
                         })
                     }
                 }
             };
-        if name.contains('.') {
+        if name.schema.is_some() {
             if let Some(view) = CatalogView::from_name(name) {
                 return Ok(rizzdb_sql::ResolvedRelation::Table {
                     id: view.table_id(),
@@ -114,23 +119,22 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
                     return map_obj(obj);
                 }
                 return Err(rizzdb_core::Error::UnknownTableName {
-                    name: name.to_owned(),
+                    name: name.display_sql(),
                 });
             }
             if let Ok(id) = self.inner.table_id(name) {
                 let def = self.inner.table_def(id)?;
-                let (schema, _) = rizzdb_core::split_schema_name(&def.name);
                 return Ok(rizzdb_sql::ResolvedRelation::Table {
                     id,
-                    schema: schema.to_owned(),
+                    schema: def.name.schema().to_owned(),
                 });
             }
             if let Some(def) = self.inner.view_def(name) {
-                let schema = rizzdb_core::split_schema_name(&def.name).0.to_owned();
+                let schema = def.name.schema().to_owned();
                 return Ok(rizzdb_sql::ResolvedRelation::View { def, schema });
             }
             return Err(rizzdb_core::Error::UnknownTableName {
-                name: name.to_owned(),
+                name: name.display_sql(),
             });
         }
         let shared = self.inner.statement();
@@ -143,7 +147,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
             } else {
                 entry.as_str()
             };
-            if sch.eq_ignore_ascii_case("pg_catalog") {
+            if sch == "pg_catalog" {
                 if let Some(view) = CatalogView::from_name(name) {
                     return Ok(rizzdb_sql::ResolvedRelation::Table {
                         id: view.table_id(),
@@ -156,22 +160,22 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
                 continue;
             }
             if let Some(txn) = self.inner.as_txn() {
-                if let Some(obj) = txn.resolve_catalog_object_in_schema(sch, name) {
+                if let Some(obj) = txn.resolve_catalog_object_in_schema(sch, &name.name) {
                     return map_obj(obj);
                 }
                 continue;
             }
-            let key = rizzdb_core::make_schema_key(sch, name);
-            if let Ok(id) = self.inner.table_id(&key) {
+            let qual = rizzdb_core::ParsedObjectName::qualified(sch, &name.name);
+            if let Ok(id) = self.inner.table_id(&qual) {
                 return Ok(rizzdb_sql::ResolvedRelation::Table {
                     id,
-                    schema: sch.to_ascii_lowercase(),
+                    schema: sch.to_owned(),
                 });
             }
-            if let Some(def) = self.inner.view_def(&key) {
+            if let Some(def) = self.inner.view_def(&qual) {
                 return Ok(rizzdb_sql::ResolvedRelation::View {
                     def,
-                    schema: sch.to_ascii_lowercase(),
+                    schema: sch.to_owned(),
                 });
             }
         }
@@ -182,24 +186,24 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
             });
         }
         Err(rizzdb_core::Error::UnknownTableName {
-            name: name.to_owned(),
+            name: name.display_sql(),
         })
     }
 
-    fn resolve_sequence(&self, name: &str) -> Option<(String, String)> {
+    fn resolve_sequence(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<rizzdb_core::ObjectName> {
         let txn = self.inner.as_txn()?;
         let shared = self.inner.statement();
         let search_path = crate::Statement::of(&shared)
             .map(|s| s.search_path().to_vec())
             .unwrap_or_else(|| vec!["public".to_owned()]);
-        if name.contains('.') {
-            if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence {
-                name: seq_name,
-                schema,
-            }) = txn.resolve_catalog_object(name, &[])
+        if name.schema.is_some() {
+            if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence { name: seq_name, .. }) =
+                txn.resolve_catalog_object(name, &[])
             {
-                let (_, bare) = rizzdb_core::split_schema_name(&seq_name);
-                return Some((schema, bare.to_owned()));
+                return Some(seq_name);
             }
             return None;
         }
@@ -212,20 +216,20 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
             if !self.inner.schema_exists(sch) {
                 continue;
             }
-            if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence {
-                name: seq_name,
-                schema,
-            }) = txn.resolve_catalog_object_in_schema(sch, name)
+            if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence { name: seq_name, .. }) =
+                txn.resolve_catalog_object_in_schema(sch, &name.name)
             {
-                let (_, bare) = rizzdb_core::split_schema_name(&seq_name);
-                return Some((schema, bare.to_owned()));
+                return Some(seq_name);
             }
         }
         None
     }
 
-    fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
-        if name.contains('.') {
+    fn view_def(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+        if name.schema.is_some() {
             return self.inner.view_def(name);
         }
         let shared = self.inner.statement();
@@ -241,8 +245,8 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
             if !self.inner.schema_exists(sch) {
                 continue;
             }
-            let key = rizzdb_core::make_schema_key(sch, name);
-            if let Some(v) = self.inner.view_def(&key) {
+            let qual = rizzdb_core::ParsedObjectName::qualified(sch, &name.name);
+            if let Some(v) = self.inner.view_def(&qual) {
                 return Some(v);
             }
         }
@@ -261,7 +265,10 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         self.inner.live_schemas()
     }
 
-    fn sequence_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+    fn sequence_def(
+        &self,
+        name: &rizzdb_core::ObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
         self.inner.sequence_def(name)
     }
 

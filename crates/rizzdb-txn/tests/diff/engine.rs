@@ -17,7 +17,7 @@ use rizzdb_txn::{Engine, EngineConfig, TestHooks};
 
 fn kv(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -143,12 +143,16 @@ fn create_table_rules() {
     let (t2, ts) = e.create_table(kv("later")).unwrap();
     assert_eq!((t2, ts), (TableId::new(1), Timestamp::new(2)));
     assert_eq!(
-        old.table("later"),
+        old.table(&rizzdb_core::ObjectName::in_public("later")),
         Err(Error::UnknownTableName {
             name: "later".to_owned()
         })
     );
-    assert_eq!(e.begin().table("later"), Ok(t2));
+    assert_eq!(
+        e.begin()
+            .table(&rizzdb_core::ObjectName::in_public("later")),
+        Ok(t2)
+    );
 }
 
 #[test]
@@ -263,7 +267,11 @@ fn recovery_rebuilds_versions_catalog_and_counters() {
     let e = Engine::open(Arc::new(vfs.crash(5)), config()).unwrap();
     assert_eq!(e.visible_ts(), visible);
     assert_eq!(e.begin().scan(t).unwrap(), expected);
-    assert_eq!(e.begin().table("second"), Ok(t2));
+    assert_eq!(
+        e.begin()
+            .table(&rizzdb_core::ObjectName::in_public("second")),
+        Ok(t2)
+    );
     let mut tx = e.begin();
     let c = tx.insert(t, row(2, "c")).unwrap();
     assert!(c.sequence > b.sequence, "sequences continue after recovery");

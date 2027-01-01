@@ -64,8 +64,8 @@ pub use parser::{
     eval_tuple_eq, parse_execute_command, parse_prepare_command,
 };
 pub use rizzdb_core::{
-    quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
-    quote_sql_ident_if_needed, quote_sql_table_ref,
+    ObjectName, ParsedObjectName, quote_qualified_ident, quote_qualified_ident_if_needed,
+    quote_sql_ident, quote_sql_ident_if_needed,
 };
 pub use utility::{ParsedIndexKey, SqlTypeName};
 
@@ -93,12 +93,12 @@ pub enum ResolvedRelation {
 /// Implemented by `rizzdb-query`'s `Reader` types; keeps `rizzdb-sql` strictly below storage and
 /// transaction crates (ADR-0041).
 pub trait CatalogLookup {
-    /// Resolves a table name to its [`TableId`].
-    fn table_id(&self, name: &str) -> Result<TableId>;
+    /// Resolves a parsed table name to its [`TableId`].
+    fn table_id(&self, name: &ParsedObjectName) -> Result<TableId>;
     /// Returns the snapshot's [`TableDef`] for `table`.
     fn table_def(&self, table: TableId) -> Result<alloc::sync::Arc<TableDef>>;
     /// Returns the snapshot's [`rizzdb_core::ViewDef`] for `name`, if one exists.
-    fn view_def(&self, _name: &str) -> Option<alloc::sync::Arc<rizzdb_core::ViewDef>> {
+    fn view_def(&self, _name: &ParsedObjectName) -> Option<alloc::sync::Arc<rizzdb_core::ViewDef>> {
         None
     }
     /// Cooperative cancellation hook polled by [`SqlBinder`] during view expansion and binding.
@@ -108,36 +108,38 @@ pub trait CatalogLookup {
 
     /// Resolves `name` schema-by-schema across both base tables and user views in `search_path`
     /// order so a view in an earlier schema shadows a table in a later schema.
-    fn resolve_relation(&self, name: &str) -> Result<ResolvedRelation> {
+    fn resolve_relation(&self, name: &ParsedObjectName) -> Result<ResolvedRelation> {
         match self.table_id(name) {
             Ok(id) => {
                 let def = self.table_def(id)?;
-                let (schema, _) = rizzdb_core::split_schema_name(&def.name);
                 Ok(ResolvedRelation::Table {
                     id,
-                    schema: schema.to_owned(),
+                    schema: def.name.schema().to_owned(),
                 })
             }
             Err(rizzdb_core::Error::UnknownTableName { .. }) => match self.view_def(name) {
                 Some(def) => {
-                    let schema = rizzdb_core::split_schema_name(&def.name).0.to_owned();
+                    let schema = def.name.schema().to_owned();
                     Ok(ResolvedRelation::View { def, schema })
                 }
                 None => Err(rizzdb_core::Error::UnknownTableName {
-                    name: name.to_owned(),
+                    name: name.display_sql(),
                 }),
             },
             Err(e) => Err(e),
         }
     }
     /// Resolves `name` (unqualified via `search_path` or schema-qualified) to its canonical
-    /// `(schema, bare_name)` pair if it names a live sequence.
-    fn resolve_sequence(&self, _name: &str) -> Option<(String, String)> {
+    /// [`ObjectName`] if it names a live sequence.
+    fn resolve_sequence(&self, _name: &ParsedObjectName) -> Option<ObjectName> {
         None
     }
     /// Resolves `name` (unqualified via `search_path` or schema-qualified) to a live user-defined
     /// enum type definition (`docs/internals/sql-and-types.md`).
-    fn resolve_enum(&self, _name: &str) -> Option<alloc::sync::Arc<rizzdb_core::EnumDef>> {
+    fn resolve_enum(
+        &self,
+        _name: &ParsedObjectName,
+    ) -> Option<alloc::sync::Arc<rizzdb_core::EnumDef>> {
         None
     }
     /// Looks up a user-defined enum definition by its stable [`rizzdb_core::EnumTypeId`]
@@ -300,14 +302,18 @@ fn fuzz_sql_str(sql: &str) {
     }
 
     impl CatalogLookup for FuzzCatalog {
-        fn table_id(&self, name: &str) -> Result<TableId> {
-            if name.eq_ignore_ascii_case("items") {
+        fn table_id(&self, name: &ParsedObjectName) -> Result<TableId> {
+            if name.schema.as_deref().is_none_or(|s| s == "public")
+                && name.name.eq_ignore_ascii_case("items")
+            {
                 Ok(self.items.id)
-            } else if name.eq_ignore_ascii_case("orders") {
+            } else if name.schema.as_deref().is_none_or(|s| s == "public")
+                && name.name.eq_ignore_ascii_case("orders")
+            {
                 Ok(self.orders.id)
             } else {
                 Err(Error::UnknownTableName {
-                    name: name.to_owned(),
+                    name: name.display_sql(),
                 })
             }
         }
@@ -322,8 +328,14 @@ fn fuzz_sql_str(sql: &str) {
             }
         }
 
-        fn view_def(&self, name: &str) -> Option<alloc::sync::Arc<rizzdb_core::ViewDef>> {
-            self.views.get(&name.to_ascii_lowercase()).cloned()
+        fn view_def(
+            &self,
+            name: &ParsedObjectName,
+        ) -> Option<alloc::sync::Arc<rizzdb_core::ViewDef>> {
+            if name.schema.as_deref().is_some_and(|s| s != "public") {
+                return None;
+            }
+            self.views.get(&name.name.to_ascii_lowercase()).cloned()
         }
     }
 
@@ -337,7 +349,7 @@ fn fuzz_sql_str(sql: &str) {
             .insert(ColumnId::new(11), Value::Int64(0));
         let items = TableDef {
             id: TableId::new(1),
-            name: "items".to_owned(),
+            name: ObjectName::in_public("items"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -413,7 +425,7 @@ fn fuzz_sql_str(sql: &str) {
         };
         let orders = TableDef {
             id: TableId::new(2),
-            name: "orders".to_owned(),
+            name: ObjectName::in_public("orders"),
             columns: vec![
                 ColumnDef {
                     name: "org".to_owned(),
@@ -460,7 +472,7 @@ fn fuzz_sql_str(sql: &str) {
             views.insert(
                 name.clone(),
                 alloc::sync::Arc::new(rizzdb_core::ViewDef {
-                    name,
+                    name: ObjectName::in_public(name),
                     sql,
                     columns: vec![("id".to_owned(), DataType::Int64)],
                     deps: Vec::new(),
@@ -470,7 +482,7 @@ fn fuzz_sql_str(sql: &str) {
         views.insert(
             "v15".to_owned(),
             alloc::sync::Arc::new(rizzdb_core::ViewDef {
-                name: "v15".to_owned(),
+                name: ObjectName::in_public("v15"),
                 sql: "SELECT id FROM items".to_owned(),
                 columns: vec![("id".to_owned(), DataType::Int64)],
                 deps: Vec::new(),
@@ -512,12 +524,14 @@ mod tests {
             views: rizzdb_core::FxMap<String, alloc::sync::Arc<rizzdb_core::ViewDef>>,
         }
         impl CatalogLookup for DagCatalog {
-            fn table_id(&self, name: &str) -> Result<TableId> {
-                if name.eq_ignore_ascii_case("base") {
+            fn table_id(&self, name: &ParsedObjectName) -> Result<TableId> {
+                if name.schema.as_deref().is_none_or(|s| s == "public")
+                    && name.name.eq_ignore_ascii_case("base")
+                {
                     Ok(self.base.id)
                 } else {
                     Err(Error::UnknownTableName {
-                        name: name.to_owned(),
+                        name: name.display_sql(),
                     })
                 }
             }
@@ -528,14 +542,20 @@ mod tests {
                     Err(Error::UnknownTable { table })
                 }
             }
-            fn view_def(&self, name: &str) -> Option<alloc::sync::Arc<rizzdb_core::ViewDef>> {
-                self.views.get(&name.to_ascii_lowercase()).cloned()
+            fn view_def(
+                &self,
+                name: &ParsedObjectName,
+            ) -> Option<alloc::sync::Arc<rizzdb_core::ViewDef>> {
+                if name.schema.as_deref().is_some_and(|s| s != "public") {
+                    return None;
+                }
+                self.views.get(&name.name.to_ascii_lowercase()).cloned()
             }
         }
 
         let base = TableDef {
             id: TableId::new(1),
-            name: "base".to_owned(),
+            name: ObjectName::in_public("base"),
             columns: vec![ColumnDef {
                 name: "id".to_owned(),
                 data_type: DataType::Int64,
@@ -554,7 +574,7 @@ mod tests {
             views.insert(
                 name.clone(),
                 alloc::sync::Arc::new(rizzdb_core::ViewDef {
-                    name,
+                    name: ObjectName::in_public(name),
                     sql: format!("SELECT a.id FROM {next} a JOIN {next} b ON a.id = b.id"),
                     columns: vec![("id".to_owned(), DataType::Int64)],
                     deps: Vec::new(),
@@ -564,7 +584,7 @@ mod tests {
         views.insert(
             "v14".to_owned(),
             alloc::sync::Arc::new(rizzdb_core::ViewDef {
-                name: "v14".to_owned(),
+                name: ObjectName::in_public("v14"),
                 sql: "SELECT id FROM base".to_owned(),
                 columns: vec![("id".to_owned(), DataType::Int64)],
                 deps: Vec::new(),

@@ -57,7 +57,7 @@ pub(crate) enum CopyDirection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CopySource {
     Table {
-        table: String,
+        table: rizzdb_core::ParsedObjectName,
         columns: Option<Vec<String>>,
     },
     Query(String),
@@ -101,33 +101,32 @@ pub(super) struct ResolvedCopyTarget {
 
 pub(super) fn resolve_copy_table_id(
     txn: &rizzdb_txn::Txn<'_>,
-    table: &str,
+    table: &rizzdb_core::ParsedObjectName,
     search_path: &[String],
     for_copy_to: bool,
 ) -> Result<TableId> {
+    let display = table.display_sql();
     match txn.resolve_catalog_object(table, search_path) {
         Some(rizzdb_txn::ResolvedCatalogObject::Table { id, .. }) => Ok(id),
         Some(rizzdb_txn::ResolvedCatalogObject::View { .. }) => Err(Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::Syntax,
             message: if for_copy_to {
                 format!(
-                    "cannot copy from view {table:?}; use COPY (SELECT * FROM {table}) TO STDOUT"
+                    "cannot copy from view {display:?}; use COPY (SELECT * FROM {display}) TO STDOUT"
                 )
             } else {
-                format!("cannot copy to view {table:?}")
+                format!("cannot copy to view {display:?}")
             },
         }),
         Some(rizzdb_txn::ResolvedCatalogObject::Sequence { .. }) => Err(Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::Syntax,
             message: if for_copy_to {
-                format!("cannot copy from sequence {table:?}")
+                format!("cannot copy from sequence {display:?}")
             } else {
-                format!("cannot copy to sequence {table:?}")
+                format!("cannot copy to sequence {display:?}")
             },
         }),
-        None => Err(Error::UnknownTableName {
-            name: table.to_owned(),
-        }),
+        None => Err(Error::UnknownTableName { name: display }),
     }
 }
 

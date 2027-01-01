@@ -26,7 +26,7 @@ fn items() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: "items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items"),
         columns: vec![
             c("k", DataType::Int64, false),
             c("a", DataType::Int64, false),

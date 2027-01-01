@@ -43,7 +43,7 @@ fn live_bytes(region: &LiveRegion) -> usize {
 
 fn test_table() -> TableDefInput {
     TableDefInput {
-        name: "items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items"),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -461,7 +461,7 @@ fn run_derived_and_fts_base_build_workload(dir: &Path, storage: RowStorage, rows
     let engine = Engine::create(vfs, tight_config(storage)).unwrap();
     let (docs, _) = engine
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

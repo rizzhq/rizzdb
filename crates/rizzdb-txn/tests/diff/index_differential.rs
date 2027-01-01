@@ -196,7 +196,11 @@ fn indexes_rebuild_after_crash() {
         execute(&mut common::EngineTarget::new(&engine), &ops);
         drop(engine);
         let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config(3)).unwrap();
-        if recovered.begin().index("items_category").is_none() {
+        if recovered
+            .begin()
+            .index("public", "items_category")
+            .is_none()
+        {
             return; // the halt came before the index DDL was durable
         }
         assert_index_answers(&recovered, &model, recovered.visible_ts());
@@ -248,11 +252,15 @@ fn crashes_around_index_ddl_and_checkpoints() {
             Err(rizzdb_core::Error::CommitOutcomeUnknown) => unknown += 1,
             Err(e) => panic!("{e:?}"),
         }
-        let checkpointed =
-            engine.checkpoint().is_ok() && engine.begin().index("items_category").is_some();
+        let checkpointed = engine.checkpoint().is_ok()
+            && engine.begin().index("public", "items_category").is_some();
         drop(engine);
         let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config(65_536)).unwrap();
-        if recovered.begin().index("items_category").is_none() {
+        if recovered
+            .begin()
+            .index("public", "items_category")
+            .is_none()
+        {
             without += 1;
             continue;
         }

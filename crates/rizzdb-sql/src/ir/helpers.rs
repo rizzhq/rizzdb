@@ -11,9 +11,9 @@ use super::*;
 pub struct EmptyCatalog;
 
 impl CatalogLookup for EmptyCatalog {
-    fn table_id(&self, name: &str) -> Result<TableId> {
+    fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
         Err(Error::UnknownTableName {
-            name: name.to_owned(),
+            name: name.display_sql(),
         })
     }
 
@@ -1076,9 +1076,7 @@ pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -
             }
             let col_name = match target {
                 crate::parser::SqlCastTarget::Builtin(ct) => cast_target_col_name(ct).to_owned(),
-                crate::parser::SqlCastTarget::UserDefined { name, .. } => {
-                    rizzdb_core::split_schema_name(name).1.to_owned()
-                }
+                crate::parser::SqlCastTarget::UserDefined { name, .. } => name.name.clone(),
             };
             ColName::Weak(col_name)
         }
@@ -1274,7 +1272,7 @@ pub(super) fn table_ref_references_table(tr: &TableRef, target: &str) -> bool {
     if let Some((_, args)) = &tr.table_func {
         return args.iter().any(|a| expr_references_table(a, target));
     }
-    tr.name.eq_ignore_ascii_case(target)
+    tr.name.schema.is_none() && tr.name.name.eq_ignore_ascii_case(target)
 }
 
 // recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth / DepthBudget

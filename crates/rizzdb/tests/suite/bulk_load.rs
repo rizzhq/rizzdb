@@ -409,7 +409,11 @@ fn bulk_load_external_key_spill_merge_and_duplicate_detection() {
         ))
         .unwrap();
 
-        let tid = db.engine_arc().begin_read_only().table("spill_t").unwrap();
+        let tid = db
+            .engine_arc()
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("spill_t"))
+            .unwrap();
 
         // 160 out-of-order rows with 8 KiB primary keys (~1.28 MiB > 5x 256 KiB key_buf_cap)
         // forces multiple sorted key-run spills and multi-way merge compaction.
@@ -461,7 +465,7 @@ fn bulk_load_external_key_spill_merge_and_duplicate_detection() {
         let dup_tid = db
             .engine_arc()
             .begin_read_only()
-            .table("spill_dup")
+            .table(&rizzdb_core::ObjectName::in_public("spill_dup"))
             .unwrap();
         let dup_rows: Vec<Result<Row, Error>> = (0..160_i64)
             .map(|idx| {

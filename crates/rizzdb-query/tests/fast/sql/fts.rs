@@ -97,7 +97,9 @@ fn sql_fts_match_and_bm25_topk_forms_and_parity() {
 
     // Parity against direct Txn::fts_rank_scored.
     let ro = engine.begin_read_only();
-    let tid = ro.table("docs").unwrap();
+    let tid = ro
+        .table(&rizzdb_core::ObjectName::in_public("docs"))
+        .unwrap();
     let direct = ro.fts_rank_scored("idx_docs_fts", "oled", None, 5).unwrap();
     let direct_rids: Vec<_> = direct.iter().map(|(rid, _)| *rid).collect();
     let batch = rizzdb_query::Reader::fetch_rows_columns(
@@ -426,7 +428,9 @@ fn sql_fts_topk_projected_boolean_and_mvcc_own_writes() {
 
     // 3. Uncommitted own writes: insert a new doc, delete untouched doc #5 -> verify own-write
     //    visibility AND top-K refill inside `tx`!
-    let tbl = tx.table("docs").unwrap();
+    let tbl = tx
+        .table(&rizzdb_core::ObjectName::in_public("docs"))
+        .unwrap();
     let doc5_row_id = tx.row_id_by_pk(tbl, &[Value::Int64(5)]).unwrap().unwrap();
     tx.delete(tbl, doc5_row_id).unwrap();
     tx.insert(
@@ -866,7 +870,10 @@ fn fts_64bit_row_ids_end_to_end() {
 
     // Jump the table's sequence generator past u32::MAX.
     let high_base = u64::from(u32::MAX) + 100;
-    let table_id = engine.begin_read_only().table("docs").unwrap();
+    let table_id = engine
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("docs"))
+        .unwrap();
     engine
         .test_advance_table_sequence(table_id, high_base)
         .unwrap();

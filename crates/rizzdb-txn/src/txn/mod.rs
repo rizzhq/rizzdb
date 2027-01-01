@@ -115,21 +115,21 @@ pub enum ResolvedCatalogObject {
     Table {
         /// The resolved table identifier.
         id: TableId,
-        /// The lowercased schema name containing the table.
+        /// The schema name containing the table.
         schema: String,
     },
     /// A persisted SQL view.
     View {
         /// The resolved view definition.
         def: Arc<rizzdb_core::ViewDef>,
-        /// The lowercased schema name containing the view.
+        /// The schema name containing the view.
         schema: String,
     },
     /// A persisted SQL sequence.
     Sequence {
-        /// The canonical sequence catalog key.
-        name: String,
-        /// The lowercased schema name containing the sequence.
+        /// The canonical structured sequence name.
+        name: rizzdb_core::ObjectName,
+        /// The schema name containing the sequence.
         schema: String,
     },
 }
@@ -956,7 +956,14 @@ mod enum_overlay_tests {
     #[test]
     fn enum_overlay_resources_forwards_and_resolves_enums() {
         let id = EnumTypeId::new(7);
-        let def = Arc::new(EnumDef::new(id, "mood".to_owned(), &["sad", "happy"]).expect("enum"));
+        let def = Arc::new(
+            EnumDef::new(
+                id,
+                rizzdb_core::ObjectName::in_public("mood"),
+                &["sad", "happy"],
+            )
+            .expect("enum"),
+        );
         let mut map = FxMap::with_capacity(1);
         map.insert(id, Arc::clone(&def));
         let wrapped = EnumOverlayResources {

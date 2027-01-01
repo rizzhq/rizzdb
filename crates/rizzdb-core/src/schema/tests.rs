@@ -15,7 +15,7 @@ fn col(name: &str, data_type: DataType, nullable: bool) -> ColumnDef {
 fn items() -> TableDef {
     TableDef {
         id: TableId::ZERO,
-        name: "items".to_owned(),
+        name: ObjectName::in_public("items"),
         columns: vec![
             col("id", DataType::Int64, false),
             col("category", DataType::Text, false),
@@ -134,7 +134,7 @@ fn valid_table() {
 #[test]
 fn validate_rules() {
     let mut d = items();
-    d.name.clear();
+    d.name.name.clear();
     assert_eq!(schema_error(&d), "empty table name");
 
     let mut d = items();
@@ -458,7 +458,7 @@ fn evolve_conform_and_slot() {
 fn ordered_index_rules() {
     let table = TableDef {
         id: TableId::ZERO,
-        name: "t".to_owned(),
+        name: ObjectName::in_public("t"),
         columns: vec![
             col("k", DataType::Int64, false),
             col("f", DataType::Float64, true),
@@ -578,7 +578,7 @@ fn ordered_index_rules() {
 fn bitmap_index_rules() {
     let mut table = TableDef {
         id: TableId::ZERO,
-        name: "t".to_owned(),
+        name: ObjectName::in_public("t"),
         columns: vec![
             col("k", DataType::Int64, false),
             col("n", DataType::Int64, false),
@@ -685,7 +685,7 @@ fn bitmap_index_rules() {
 fn check_constraint_rewrites_on_rename_and_blocks_drop() {
     let mut table = TableDef {
         id: TableId::ZERO,
-        name: "orders".to_owned(),
+        name: ObjectName::in_public("orders"),
         columns: vec![
             col("id", DataType::Int64, false),
             col("amount", DataType::Int64, false),
@@ -838,7 +838,12 @@ fn enum_def_lifecycle_validation_bisection_and_table_schema() {
     use crate::{ArrayElemType, EnumTypeId};
 
     let id = EnumTypeId::new(7);
-    let mut def = EnumDef::new(id, "priority".into(), &["high", "medium", "low"]).unwrap();
+    let mut def = EnumDef::new(
+        id,
+        ObjectName::in_public("priority"),
+        &["high", "medium", "low"],
+    )
+    .unwrap();
     assert_eq!(def.schema_name(), "public");
     assert_eq!(def.local_name(), "priority");
     assert_eq!(def.labels.len(), 3);
@@ -861,19 +866,24 @@ fn enum_def_lifecycle_validation_bisection_and_table_schema() {
     assert!(def.parse_value("unknown").is_err());
 
     // Empty enum is valid in PostgreSQL.
-    let empty = EnumDef::new(EnumTypeId::new(8), "app.empty_enum".into(), &[]).unwrap();
+    let empty = EnumDef::new(
+        EnumTypeId::new(8),
+        ObjectName::new("app", "empty_enum"),
+        &[],
+    )
+    .unwrap();
     assert_eq!(empty.schema_name(), "app");
     assert_eq!(empty.local_name(), "empty_enum");
     assert_eq!(empty.first_value(), None);
     assert_eq!(empty.last_value(), None);
 
     // Validation failures: empty name, duplicate label, >63-byte UTF-8 label.
-    assert!(EnumDef::new(id, String::new(), &["a"]).is_err());
-    assert!(EnumDef::new(id, "dup".into(), &["a", "a"]).is_err());
+    assert!(EnumDef::new(id, ObjectName::in_public(""), &["a"]).is_err());
+    assert!(EnumDef::new(id, ObjectName::in_public("dup"), &["a", "a"]).is_err());
     let long_label = "x".repeat(MAX_ENUM_LABEL_BYTES + 1);
-    assert!(EnumDef::new(id, "long".into(), &[long_label.as_str()]).is_err());
+    assert!(EnumDef::new(id, ObjectName::in_public("long"), &[long_label.as_str()]).is_err());
     let exact_label = "y".repeat(MAX_ENUM_LABEL_BYTES);
-    assert!(EnumDef::new(id, "ok_len".into(), &[exact_label.as_str()]).is_ok());
+    assert!(EnumDef::new(id, ObjectName::in_public("ok_len"), &[exact_label.as_str()]).is_ok());
 
     // ADD VALUE: Before first (0 then negative sort_order), After middle (midpoint), End, IF NOT EXISTS.
     let (next, changed) = def
@@ -924,10 +934,17 @@ fn enum_def_lifecycle_validation_bisection_and_table_schema() {
     assert!(def.rename_value("missing", "z").is_err());
     assert!(def.rename_value("trivial", "high").is_err());
 
-    // RENAME TYPE takes the canonical object key.
-    let qualified = EnumDef::new(id, "billing.status".into(), &["open", "closed"]).unwrap();
-    let renamed = qualified.renamed("billing.state".into()).unwrap();
-    assert_eq!(renamed.name, "billing.state");
+    // RENAME TYPE takes the canonical ObjectName.
+    let qualified = EnumDef::new(
+        id,
+        ObjectName::new("billing", "status"),
+        &["open", "closed"],
+    )
+    .unwrap();
+    let renamed = qualified
+        .renamed(ObjectName::new("billing", "state"))
+        .unwrap();
+    assert_eq!(renamed.name, ObjectName::new("billing", "state"));
     assert_eq!(renamed.schema_name(), "billing");
     assert_eq!(renamed.local_name(), "state");
 
@@ -943,7 +960,12 @@ fn enum_def_lifecycle_validation_bisection_and_table_schema() {
     }
 
     // 40-bisection exhaustion between adjacent labels returns an error cleanly.
-    let mut tight = EnumDef::new(EnumTypeId::new(9), "tight".into(), &["a", "b"]).unwrap();
+    let mut tight = EnumDef::new(
+        EnumTypeId::new(9),
+        ObjectName::in_public("tight"),
+        &["a", "b"],
+    )
+    .unwrap();
     for i in 0..40 {
         let (next, changed) = tight
             .add_value(&format!("m{i}"), EnumPlacement::Before("b".into()), false)

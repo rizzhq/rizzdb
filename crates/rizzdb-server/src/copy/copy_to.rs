@@ -136,10 +136,9 @@ pub(crate) fn handle_copy_to_stdout(
                 .map(|c| rizzdb_query::quote_sql_ident(c))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let (schema, bare) = rizzdb_core::split_schema_name(&def.name);
             format!(
                 "SELECT {projection} FROM {}",
-                rizzdb_query::quote_qualified_ident(schema, bare)
+                rizzdb_query::quote_qualified_ident(def.name.schema(), def.name.name())
             )
         }
     };

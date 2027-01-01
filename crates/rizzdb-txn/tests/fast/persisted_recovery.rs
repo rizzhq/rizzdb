@@ -36,7 +36,7 @@ fn table(name: &str) -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
     }
@@ -318,7 +318,7 @@ fn date_decimal_and_timestamp_index_files_load_without_a_rebuild() {
         let e = Engine::create(shared(&vfs), config(RowStorage::Reference)).unwrap();
         let (t, _) = e
             .create_table(TableDefInput {
-                name: "d".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("d"),
                 columns: vec![
                     ColumnDef {
                         name: "k".to_owned(),
@@ -572,7 +572,7 @@ fn slow_representations_load_across_reopens_like_a_rebuilt_engine() {
                     assert_eq!(r.derived_loaded, persisted, "seed {seed} step {step}");
                     loaded_total += persisted.len();
                     // The ids follow the creation order, which the history draws.
-                    let named = |name: &str| e.begin_read_only().index(name);
+                    let named = |name: &str| e.begin_read_only().index("public", name);
                     let (p, i) = (named("p"), named("i"));
                     if let Some(p) = p.filter(|p| r.derived_loaded.contains(&RepKey::Index(*p))) {
                         check(
@@ -742,7 +742,7 @@ fn patch_fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) 
     let e = Engine::create(shared(vfs), cfg).unwrap();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "t3".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t3"),
             columns: vec![col("k"), col("v"), col("w")],
             primary_key: vec![ColumnId::ZERO],
         })
@@ -1201,10 +1201,14 @@ fn multi_writer_group_commit_ddl_and_bulk_load_crash_smoke() {
     for (&k, &v) in acked.lock().unwrap().iter() {
         assert_eq!(got.get(&k), Some(&v), "lost acked Sync key {k}");
     }
-    let aux0_id = ro.table("mw_aux_0").unwrap();
+    let aux0_id = ro
+        .table(&rizzdb_core::ObjectName::in_public("mw_aux_0"))
+        .unwrap();
     assert_eq!(ro.scan(aux0_id).unwrap().len(), 20);
     if acked_aux1 {
-        let aux1_id = ro.table("mw_aux_1").unwrap();
+        let aux1_id = ro
+            .table(&rizzdb_core::ObjectName::in_public("mw_aux_1"))
+            .unwrap();
         assert_eq!(ro.scan(aux1_id).unwrap().len(), 20);
     }
     drop(ro);

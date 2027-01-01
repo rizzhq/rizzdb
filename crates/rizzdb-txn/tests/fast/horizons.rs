@@ -13,7 +13,7 @@ use rizzdb_txn::{Engine, EngineConfig, Horizons, PinPolicy, RetentionBudget, Sim
 
 fn kv() -> TableDefInput {
     TableDefInput {
-        name: "kv".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("kv"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -184,7 +184,13 @@ fn read_write_limit_on_reads_writes_and_commit() {
         }
         assert!(!tx.has_writes(), "nothing buffered");
         assert!(is_too_old(&tx.scan(t), read_ts), "excluded for good");
-        assert!(is_too_old(&tx.table("kv"), read_ts), "catalog reads too");
+        assert!(
+            is_too_old(
+                &tx.table(&rizzdb_core::ObjectName::in_public("kv")),
+                read_ts
+            ),
+            "catalog reads too"
+        );
         assert!(
             is_too_old(&tx.commit(), read_ts),
             "an empty commit checks the age"

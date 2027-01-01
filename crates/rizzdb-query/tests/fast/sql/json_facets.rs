@@ -757,7 +757,9 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
             report.derived_rebuilt
         );
         let ro = engine.begin_read_only();
-        let tid = ro.table("items").unwrap();
+        let tid = ro
+            .table(&rizzdb_core::ObjectName::in_public("items"))
+            .unwrap();
         let jbm_id = ro
             .indexes_of(tid)
             .into_iter()
@@ -813,7 +815,9 @@ fn json_bitmap_index_persistence_corruption_recovery_mvcc_and_drop() {
             report.derived_rebuilt
         );
         let ro = engine.begin_read_only();
-        let tid = ro.table("items").unwrap();
+        let tid = ro
+            .table(&rizzdb_core::ObjectName::in_public("items"))
+            .unwrap();
         let jbm_id = ro
             .indexes_of(tid)
             .into_iter()
@@ -1318,7 +1322,10 @@ fn sql_ordered_and_pk_walk_top_n_over_bitmap_filters() {
         )
         .unwrap();
         let n = 3_000i64;
-        let tid = engine.begin_read_only().table("listings").unwrap();
+        let tid = engine
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("listings"))
+            .unwrap();
         let mut tx = engine.begin();
         for i in 1..=n {
             let cat = i % 5;

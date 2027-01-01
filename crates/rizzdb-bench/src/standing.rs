@@ -515,7 +515,7 @@ pub fn run_rizzdb_oltp(opts: &StandingOltpOpts) -> StandingOltpReport {
 
     let (tid, _) = engine
         .create_table(TableDefInput {
-            name: "accounts".into(),
+            name: rizzdb_core::ObjectName::in_public("accounts"),
             columns: vec![
                 ColumnDef {
                     name: "id".into(),

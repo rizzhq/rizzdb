@@ -311,7 +311,7 @@ fn product_def() -> TableDefInput {
     columns.push(column("name", DataType::Text));
     columns.push(column("attrs", DataType::Json));
     TableDefInput {
-        name: "products".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("products"),
         columns,
         primary_key: vec![ColumnId::ZERO],
     }
@@ -319,7 +319,7 @@ fn product_def() -> TableDefInput {
 
 fn simple_def(name: &str, columns: &[(&str, DataType)]) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: columns.iter().map(|(n, t)| column(n, *t)).collect(),
         primary_key: vec![ColumnId::ZERO],
     }
@@ -920,7 +920,11 @@ pub fn draw_facet(s: &Eshop, rng: &mut impl Rng, in_stock: &mut impl Rng) -> Fac
 pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
     use rizzdb_txn::{FacetRequest, FacetSelect, IndexColumn};
     let tx = engine.begin_read_only();
-    debug_assert_eq!(tx.table("products").ok(), Some(s.products));
+    debug_assert_eq!(
+        tx.table(&rizzdb_core::ObjectName::in_public("products"))
+            .ok(),
+        Some(s.products)
+    );
     let mut filters = vec![FacetSelect::new(
         s.facet,
         position::CATEGORY,

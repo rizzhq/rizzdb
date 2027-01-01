@@ -19,6 +19,13 @@ fn estimate_str_bytes(s: &str) -> usize {
     }
 }
 
+fn estimate_parsed_name_bytes(n: &rizzdb_core::ParsedObjectName) -> usize {
+    n.schema
+        .as_deref()
+        .map_or(0, estimate_str_bytes)
+        .saturating_add(estimate_str_bytes(&n.name))
+}
+
 // recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_expr_bytes(expr: &SqlExpr) -> usize {
     let base = core::mem::size_of::<SqlExpr>();
@@ -172,7 +179,7 @@ fn estimate_select_item_bytes(item: &SelectItem) -> usize {
 // recursion-bounded: parsed AST height is bounded by parser Limit::TreeDepth / DepthBudget
 fn estimate_table_ref_bytes(tr: &TableRef) -> usize {
     let mut b = core::mem::size_of::<TableRef>()
-        .saturating_add(estimate_str_bytes(&tr.name))
+        .saturating_add(estimate_parsed_name_bytes(&tr.name))
         .saturating_add(tr.alias.as_deref().map_or(0, estimate_str_bytes));
     if let Some(sub) = &tr.subquery {
         b = b.saturating_add(estimate_select_bytes(sub));
@@ -306,7 +313,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             on_conflict,
             returning,
         } => {
-            let mut bytes = estimate_str_bytes(table);
+            let mut bytes = estimate_parsed_name_bytes(table);
             if let Some(cols) = columns {
                 for c in cols {
                     bytes = bytes
@@ -388,7 +395,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             filter,
             returning,
         } => {
-            let mut bytes = estimate_str_bytes(table);
+            let mut bytes = estimate_parsed_name_bytes(table);
             if let Some(a) = alias {
                 bytes = bytes.saturating_add(estimate_str_bytes(a));
             }
@@ -447,7 +454,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             filter,
             returning,
         } => {
-            let mut bytes = estimate_str_bytes(table);
+            let mut bytes = estimate_parsed_name_bytes(table);
             if let Some(a) = alias {
                 bytes = bytes.saturating_add(estimate_str_bytes(a));
             }
@@ -484,7 +491,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             foreign_keys,
             type_bounds,
             ..
-        })) => estimate_str_bytes(name)
+        })) => estimate_parsed_name_bytes(name)
             .saturating_add(
                 columns
                     .len()
@@ -520,7 +527,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
             predicate,
             ..
         })) => estimate_str_bytes(name)
-            .saturating_add(estimate_str_bytes(table))
+            .saturating_add(estimate_parsed_name_bytes(table))
             .saturating_add(
                 keys.iter()
                     .map(|k| match k {
@@ -540,11 +547,13 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                     .map(rizzdb_core::query_memory::value_bytes)
                     .fold(0usize, usize::saturating_add),
             ),
-        Statement::Utility(Utility::DropIndex { name, .. } | Utility::DropTable { name, .. })
-        | Statement::Savepoint { name }
+        Statement::Utility(Utility::DropIndex { name, .. } | Utility::DropTable { name, .. }) => {
+            estimate_parsed_name_bytes(name)
+        }
+        Statement::Savepoint { name }
         | Statement::ReleaseSavepoint { name }
         | Statement::RollbackToSavepoint { name } => estimate_str_bytes(name),
-        Statement::Utility(Utility::CreateView(cv)) => estimate_str_bytes(&cv.name)
+        Statement::Utility(Utility::CreateView(cv)) => estimate_parsed_name_bytes(&cv.name)
             .saturating_add(estimate_str_bytes(&cv.query_sql))
             .saturating_add(
                 cv.columns
@@ -552,31 +561,36 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                     .map_or(0, |cols| cols.iter().map(|c| estimate_str_bytes(c)).sum()),
             ),
         Statement::Utility(Utility::DropView { names, .. })
-        | Statement::Utility(Utility::DropSchema { names, .. })
         | Statement::Utility(Utility::DropSequence { names, .. })
         | Statement::Utility(Utility::DropType { names, .. }) => names
             .iter()
+            .map(estimate_parsed_name_bytes)
+            .fold(0usize, usize::saturating_add),
+        Statement::Utility(Utility::DropSchema { names, .. }) => names
+            .iter()
             .map(|n| estimate_str_bytes(n))
             .fold(0usize, usize::saturating_add),
-        Statement::Utility(Utility::CreateTypeEnum { name, labels }) => estimate_str_bytes(name)
-            .saturating_add(
-                labels
-                    .iter()
-                    .map(|l| estimate_str_bytes(l))
-                    .fold(0usize, usize::saturating_add),
-            )
-            .saturating_add(64),
+        Statement::Utility(Utility::CreateTypeEnum { name, labels }) => {
+            estimate_parsed_name_bytes(name)
+                .saturating_add(
+                    labels
+                        .iter()
+                        .map(|l| estimate_str_bytes(l))
+                        .fold(0usize, usize::saturating_add),
+                )
+                .saturating_add(64)
+        }
         Statement::Utility(Utility::AlterType { name, .. }) => {
-            estimate_str_bytes(name).saturating_add(128)
+            estimate_parsed_name_bytes(name).saturating_add(128)
         }
         Statement::Utility(Utility::CreateSchema { name, .. }) => estimate_str_bytes(name),
         Statement::Utility(Utility::CreateSequence(cs)) => {
-            estimate_str_bytes(&cs.name).saturating_add(128)
+            estimate_parsed_name_bytes(&cs.name).saturating_add(128)
         }
         Statement::Utility(Utility::AlterSequence(al)) => {
-            estimate_str_bytes(&al.name).saturating_add(128)
+            estimate_parsed_name_bytes(&al.name).saturating_add(128)
         }
-        Statement::Utility(Utility::CreateTableAs(ctas)) => estimate_str_bytes(&ctas.name)
+        Statement::Utility(Utility::CreateTableAs(ctas)) => estimate_parsed_name_bytes(&ctas.name)
             .saturating_add(estimate_str_bytes(&ctas.query_sql))
             .saturating_add(
                 ctas.columns
@@ -584,28 +598,30 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                     .map(|c| estimate_str_bytes(c))
                     .fold(0usize, usize::saturating_add),
             ),
-        Statement::Utility(Utility::AlterTable { table, ops, .. }) => estimate_str_bytes(table)
-            .saturating_add(ops.len().saturating_mul(128))
-            .saturating_add(64),
+        Statement::Utility(Utility::AlterTable { table, ops, .. }) => {
+            estimate_parsed_name_bytes(table)
+                .saturating_add(ops.len().saturating_mul(128))
+                .saturating_add(64)
+        }
         Statement::Utility(Utility::Truncate { tables, .. }) => tables
             .iter()
-            .map(|t| estimate_str_bytes(t))
+            .map(estimate_parsed_name_bytes)
             .fold(128usize, usize::saturating_add),
         Statement::Utility(Utility::CompactTable { table }) => {
-            estimate_str_bytes(table).saturating_add(128)
+            estimate_parsed_name_bytes(table).saturating_add(128)
         }
         Statement::Utility(Utility::CommentOn { target, comment }) => {
             let target_bytes = match target {
-                crate::utility::CommentObject::Table(s)
-                | crate::utility::CommentObject::Index(s)
-                | crate::utility::CommentObject::View(s)
-                | crate::utility::CommentObject::Schema(s)
-                | crate::utility::CommentObject::Type(s) => estimate_str_bytes(s),
+                crate::utility::CommentObject::Table(n)
+                | crate::utility::CommentObject::Index(n)
+                | crate::utility::CommentObject::View(n)
+                | crate::utility::CommentObject::Type(n) => estimate_parsed_name_bytes(n),
+                crate::utility::CommentObject::Schema(s) => estimate_str_bytes(s),
                 crate::utility::CommentObject::Column { relation, column } => {
-                    estimate_str_bytes(relation).saturating_add(estimate_str_bytes(column))
+                    estimate_parsed_name_bytes(relation).saturating_add(estimate_str_bytes(column))
                 }
                 crate::utility::CommentObject::Constraint { table, name } => {
-                    estimate_str_bytes(table).saturating_add(estimate_str_bytes(name))
+                    estimate_parsed_name_bytes(table).saturating_add(estimate_str_bytes(name))
                 }
             };
             target_bytes
@@ -615,7 +631,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
         Statement::Utility(Utility::Analyze { targets }) => targets
             .iter()
             .map(|(t, cols)| {
-                estimate_str_bytes(t).saturating_add(
+                estimate_parsed_name_bytes(t).saturating_add(
                     cols.iter()
                         .map(|c| estimate_str_bytes(c))
                         .fold(0usize, usize::saturating_add),

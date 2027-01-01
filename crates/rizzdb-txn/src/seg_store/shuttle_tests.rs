@@ -20,7 +20,7 @@ use crate::{
 
 fn seg_table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -134,7 +134,7 @@ fn shuttle_seg_create_concurrent_writes_and_drop() {
 
             let e_drop = Arc::clone(&engine);
             let h_drop = thread::spawn(move || {
-                if let Some(id) = e_drop.begin_read_only().index("bm_cat") {
+                if let Some(id) = e_drop.begin_read_only().index("public", "bm_cat") {
                     let _ = e_drop.drop_index(id);
                 }
             });
@@ -152,7 +152,7 @@ fn shuttle_seg_create_concurrent_writes_and_drop() {
             }
             let ro = engine.begin_read_only();
             let total = ro.scan(t).unwrap().len();
-            if let Some(jbm_id) = ro.index("jbm_doc") {
+            if let Some(jbm_id) = ro.index("public", "jbm_doc") {
                 match ro.json_bitmap_eval(
                     jbm_id,
                     &[JsonBitmapPred::Values {
@@ -165,14 +165,14 @@ fn shuttle_seg_create_concurrent_writes_and_drop() {
                     Err(e) => panic!("unexpected jbm error: {e:?}"),
                 }
             }
-            if ro.index("fts_body").is_some() {
+            if ro.index("public", "fts_body").is_some() {
                 match ro.fts_search("fts_body", "sharedterm", None, 20) {
                     Ok(hits) => assert_eq!(hits.total_hits as usize, total),
                     Err(Error::NotCovered(_)) => {}
                     Err(e) => panic!("unexpected fts error: {e:?}"),
                 }
             }
-            if let Some(bm_id) = ro.index("bm_cat") {
+            if let Some(bm_id) = ro.index("public", "bm_cat") {
                 let req = FacetRequest {
                     table: t,
                     rows: None,
@@ -252,7 +252,7 @@ fn shuttle_seg_create_concurrent_close() {
         let ro = reopened.begin_read_only();
         let total = ro.scan(t).unwrap().len();
         assert!(total >= 8);
-        if let Some(bm_id) = ro.index("bm_cat") {
+        if let Some(bm_id) = ro.index("public", "bm_cat") {
             let req = FacetRequest {
                 table: t,
                 rows: None,

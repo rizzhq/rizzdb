@@ -733,7 +733,7 @@ mod tests {
                 tid,
                 TableDef {
                     id: tid,
-                    name: name.to_owned(),
+                    name: rizzdb_core::ObjectName::in_public(name),
                     columns,
                     primary_key: vec![ColumnId::ZERO],
                     primary_key_index: None,
@@ -772,13 +772,16 @@ mod tests {
     }
 
     impl CatalogLookup for MemCatalog {
-        fn table_id(&self, name: &str) -> rizzdb_core::Result<TableId> {
+        fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> rizzdb_core::Result<TableId> {
             self.tables
                 .iter()
-                .find(|(_, d)| d.name == name)
+                .find(|(_, d)| {
+                    name.schema.as_deref().is_none_or(|s| s == d.name.schema())
+                        && d.name.name() == name.name
+                })
                 .map(|(id, _)| *id)
                 .ok_or_else(|| rizzdb_core::Error::UnknownTableName {
-                    name: name.to_owned(),
+                    name: name.display_sql(),
                 })
         }
 

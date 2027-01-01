@@ -7,7 +7,7 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
+//! use rizzdb_core::{ColumnDef, ColumnId, DataType, ObjectName, Row, TableDefInput, Value};
 //! use rizzdb_log::SimVfs;
 //! use rizzdb_txn::{Engine, EngineConfig};
 //!
@@ -20,7 +20,7 @@
 //! };
 //! let engine = Engine::create(vfs.clone(), EngineConfig::default())?;
 //! let (items, _) = engine.create_table(TableDefInput {
-//!     name: "items".to_owned(),
+//!     name: ObjectName::in_public("items"),
 //!     columns: vec![
 //!         column("id", DataType::Int64),
 //!         column("category", DataType::Text),
@@ -83,7 +83,7 @@ pub use rizzdb_sql::scanner::{
 pub use rizzdb_sql::{
     ExecuteArg, ParsedExecute, ParsedPrepare, SqlTypeName, parse_execute_command,
     parse_prepare_command, quote_qualified_ident, quote_qualified_ident_if_needed, quote_sql_ident,
-    quote_sql_ident_if_needed, quote_sql_table_ref,
+    quote_sql_ident_if_needed,
 };
 pub use session::{
     BeginOutcome, CommitOutcome, GucAction, GucValues, MAX_GUC_VALUE_BYTES, MAX_LOCK_WAIT_RETRIES,

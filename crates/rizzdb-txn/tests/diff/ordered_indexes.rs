@@ -23,7 +23,7 @@ fn people() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: "people".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("people"),
         columns: vec![
             c("k", DataType::Int64, false),
             c("email", DataType::Text, true),
@@ -297,7 +297,7 @@ fn writers_from_before_an_index_are_refused() {
     let (t, _) = e.create_table(people()).unwrap();
     let (other, _) = e
         .create_table(TableDefInput {
-            name: "other".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("other"),
             ..people()
         })
         .unwrap();
@@ -331,7 +331,7 @@ fn the_empty_create_checks() {
     ));
     let (u, _) = e
         .create_table(TableDefInput {
-            name: "u".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("u"),
             ..people()
         })
         .unwrap();

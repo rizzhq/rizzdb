@@ -105,7 +105,7 @@ fn table() -> TableDefInput {
     let mut columns = vec![col("id")];
     columns.extend(COLUMNS.iter().map(|(n, _)| col(n)));
     TableDefInput {
-        name: "p".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("p"),
         columns,
         primary_key: vec![ColumnId::ZERO],
     }

@@ -214,7 +214,7 @@ pub fn run_oltp_embedded(dir: &Path, opts: &OltpEmbeddedOpts) -> OltpEmbeddedRep
 
     let (tid, _) = engine
         .create_table(TableDefInput {
-            name: "accounts".into(),
+            name: rizzdb_core::ObjectName::in_public("accounts"),
             columns: vec![
                 ColumnDef {
                     name: "id".into(),

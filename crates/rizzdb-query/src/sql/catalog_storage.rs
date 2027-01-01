@@ -442,7 +442,9 @@ mod tests {
         row_ids: &[RowId],
     ) {
         assert_eq!(
-            reader.table_id("items").unwrap(),
+            reader
+                .table_id(&rizzdb_core::ParsedObjectName::unqualified("items"))
+                .unwrap(),
             table,
             "{label}: table_id"
         );
@@ -462,7 +464,7 @@ mod tests {
         assert!(reader.schema_exists("public"), "{label}: schema_exists");
         assert!(
             matches!(
-                reader.resolve_relation("items").unwrap(),
+                reader.resolve_relation(&rizzdb_core::ParsedObjectName::unqualified("items")).unwrap(),
                 rizzdb_sql::ResolvedRelation::Table { id, .. } if id == table
             ),
             "{label}: resolve_relation"
@@ -547,7 +549,7 @@ mod tests {
             .unwrap();
             let (table, _) = engine
                 .create_table(TableDefInput {
-                    name: "items".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("items"),
                     columns: vec![
                         ColumnDef {
                             name: "id".to_owned(),
@@ -632,7 +634,13 @@ mod tests {
 
                 // Virtual pg_catalog view checks: lock_row must fail Unsupported without acquiring
                 // a phantom lock.
-                let pg_class = cat.views.table_id("pg_catalog.pg_class").unwrap();
+                let pg_class = cat
+                    .views
+                    .table_id(&rizzdb_core::ParsedObjectName::qualified(
+                        "pg_catalog",
+                        "pg_class",
+                    ))
+                    .unwrap();
                 assert!(CatalogView::is_view(pg_class));
                 assert!(cat.indexes_of(pg_class).is_empty());
                 assert!(!cat.scan_filters_rows(pg_class));
@@ -721,9 +729,14 @@ mod tests {
                     "CatalogReader must forward facet_candidate_ids"
                 );
 
-                let pg_class = cat_reader.table_id("pg_catalog.pg_class").unwrap();
+                let pg_class = cat_reader
+                    .table_id(&rizzdb_core::ParsedObjectName::qualified(
+                        "pg_catalog",
+                        "pg_class",
+                    ))
+                    .unwrap();
                 assert!(matches!(
-                    cat_reader.resolve_relation("pg_catalog.pg_class").unwrap(),
+                    cat_reader.resolve_relation(&rizzdb_core::ParsedObjectName::qualified("pg_catalog", "pg_class")).unwrap(),
                     rizzdb_sql::ResolvedRelation::Table { id, .. } if id == pg_class
                 ));
                 ro.abort();

@@ -77,8 +77,8 @@ pub use rizzdb_store::stats::{GcStats, PruneStep};
 pub(crate) struct ViewEntry {
     pub commit_ts: Timestamp,
     pub version: CatalogVersion,
-    /// ASCII-lowercased view name key.
-    pub key: Arc<str>,
+    /// Structured view name `(schema, name)`.
+    pub key: rizzdb_core::ObjectName,
     /// `Some(def)` on create/replace; `None` on drop.
     pub def: Option<Arc<rizzdb_core::ViewDef>>,
 }
@@ -88,7 +88,7 @@ pub(crate) struct ViewEntry {
 pub(crate) struct SchemaEntry {
     pub commit_ts: Timestamp,
     pub version: CatalogVersion,
-    /// ASCII-lowercased schema name.
+    /// Exact-case schema name.
     pub key: Arc<str>,
     /// `true` on `CREATE SCHEMA`; `false` on `DROP SCHEMA`.
     pub live: bool,
@@ -99,8 +99,8 @@ pub(crate) struct SchemaEntry {
 pub(crate) struct SequenceEntry {
     pub commit_ts: Timestamp,
     pub version: CatalogVersion,
-    /// ASCII-lowercased canonical sequence key (`"seq"` or `"schema.seq"`).
-    pub key: Arc<str>,
+    /// Structured sequence name `(schema, name)`.
+    pub key: rizzdb_core::ObjectName,
     /// `Some(def)` on create/alter/advance; `None` on drop.
     pub def: Option<Arc<rizzdb_core::SequenceDef>>,
     /// `true` when produced by a non-transactional `nextval`/`setval` advance (so unrelated
@@ -330,11 +330,11 @@ impl Catalog {
             .map(|e| &e.def)
     }
 
-    /// Returns the live enum with canonical key `name` (ASCII case-insensitive) at `version`.
+    /// Returns the live enum with structured name `name` at `version`.
     pub fn enum_by_name(
         &self,
         version: CatalogVersion,
-        name: &str,
+        name: &rizzdb_core::ObjectName,
     ) -> Option<&Arc<rizzdb_core::EnumDef>> {
         let n = self.enums.partition_point(|e| e.version <= version);
         let mut latest_by_id: BTreeMap<rizzdb_core::EnumTypeId, &Arc<rizzdb_core::EnumDef>> =
@@ -343,7 +343,7 @@ impl Catalog {
             latest_by_id.insert(e.def.id, &e.def);
         }
         latest_by_id.into_iter().find_map(|(id, def)| {
-            (!self.enum_dropped(version, id) && def.name.eq_ignore_ascii_case(name)).then_some(def)
+            (!self.enum_dropped(version, id) && def.name == *name).then_some(def)
         })
     }
 
@@ -367,31 +367,31 @@ impl Catalog {
         self.views.push(entry);
     }
 
-    /// Returns the live view named `name` (ASCII case-insensitive) at `version`, if any.
+    /// Returns the live view named `name` at `version`, if any.
     pub fn view_by_name(
         &self,
         version: CatalogVersion,
-        name: &str,
+        name: &rizzdb_core::ObjectName,
     ) -> Option<&Arc<rizzdb_core::ViewDef>> {
-        let key = name.to_ascii_lowercase();
         self.views
             .iter()
             .take_while(|e| e.version <= version)
-            .filter(|e| e.key.as_ref() == key.as_str())
+            .filter(|e| e.key == *name)
             .last()
             .and_then(|e| e.def.as_ref())
     }
 
-    /// Returns all live views at `version`, ordered by lowercased view name.
+    /// Returns all live views at `version`, ordered by structured view name.
     pub fn live_views(&self, version: CatalogVersion) -> Vec<Arc<rizzdb_core::ViewDef>> {
-        let mut live: BTreeMap<&str, &Arc<rizzdb_core::ViewDef>> = BTreeMap::new();
+        let mut live: BTreeMap<&rizzdb_core::ObjectName, &Arc<rizzdb_core::ViewDef>> =
+            BTreeMap::new();
         for e in self.views.iter().take_while(|e| e.version <= version) {
             match &e.def {
                 Some(def) => {
-                    live.insert(e.key.as_ref(), def);
+                    live.insert(&e.key, def);
                 }
                 None => {
-                    live.remove(e.key.as_ref());
+                    live.remove(&e.key);
                 }
             }
         }
@@ -403,22 +403,21 @@ impl Catalog {
         self.schemas.push(entry);
     }
 
-    /// Whether user schema `name` (ASCII case-insensitive) is live at `version`.
+    /// Whether user schema `name` (exact-case) is live at `version`.
     /// Note: `"public"` is always implicitly live.
     pub fn schema_exists(&self, version: CatalogVersion, name: &str) -> bool {
-        let key = name.to_ascii_lowercase();
-        if key == "public" {
+        if name == "public" {
             return true;
         }
         self.schemas
             .iter()
             .take_while(|e| e.version <= version)
-            .filter(|e| e.key.as_ref() == key.as_str())
+            .filter(|e| e.key.as_ref() == name)
             .last()
             .is_some_and(|e| e.live)
     }
 
-    /// Returns all live user-created schema names (ASCII-lowercased, excluding implicit `"public"`)
+    /// Returns all live user-created schema names (exact-case, excluding implicit `"public"`)
     /// at `version`, in lexicographical order.
     pub fn live_schemas(&self, version: CatalogVersion) -> Vec<String> {
         let mut live: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -437,31 +436,31 @@ impl Catalog {
         self.sequences.push(entry);
     }
 
-    /// Returns the live sequence named `name` (ASCII case-insensitive) at `version`, if any.
+    /// Returns the live sequence named `name` at `version`, if any.
     pub fn sequence_by_name(
         &self,
         version: CatalogVersion,
-        name: &str,
+        name: &rizzdb_core::ObjectName,
     ) -> Option<&Arc<rizzdb_core::SequenceDef>> {
-        let key = name.to_ascii_lowercase();
         self.sequences
             .iter()
             .take_while(|e| e.version <= version)
-            .filter(|e| e.key.as_ref() == key.as_str())
+            .filter(|e| e.key == *name)
             .last()
             .and_then(|e| e.def.as_ref())
     }
 
-    /// Returns all live sequences at `version`, ordered by lowercased canonical key.
+    /// Returns all live sequences at `version`, ordered by structured sequence name.
     pub fn live_sequences(&self, version: CatalogVersion) -> Vec<Arc<rizzdb_core::SequenceDef>> {
-        let mut live: BTreeMap<&str, &Arc<rizzdb_core::SequenceDef>> = BTreeMap::new();
+        let mut live: BTreeMap<&rizzdb_core::ObjectName, &Arc<rizzdb_core::SequenceDef>> =
+            BTreeMap::new();
         for e in self.sequences.iter().take_while(|e| e.version <= version) {
             match &e.def {
                 Some(def) => {
-                    live.insert(e.key.as_ref(), def);
+                    live.insert(&e.key, def);
                 }
                 None => {
-                    live.remove(e.key.as_ref());
+                    live.remove(&e.key);
                 }
             }
         }
@@ -669,7 +668,12 @@ impl Catalog {
             .ok_or(Error::UnknownIndex { index })
     }
 
-    pub fn index_by_name(&self, version: CatalogVersion, name: &str) -> Option<IndexId> {
+    pub fn index_by_name(
+        &self,
+        version: CatalogVersion,
+        schema: &str,
+        name: &str,
+    ) -> Option<IndexId> {
         let n = self.indexes.partition_point(|e| e.version <= version);
         self.indexes[..n]
             .iter()
@@ -680,6 +684,9 @@ impl Catalog {
                     && self
                         .index_def(version, e.def.id)
                         .is_ok_and(|cur| cur.name == name)
+                    && self
+                        .table_def(version, e.def.table)
+                        .is_ok_and(|t| t.name.schema() == schema)
             })
             .map(|e| e.def.id)
     }
@@ -787,21 +794,25 @@ impl Catalog {
 
     /// The live table named `name` at `version` (ignores tables dropped at or below `version` and
     /// stale pre-rename entries).
-    pub fn table_by_name(&self, version: CatalogVersion, name: &str) -> Result<TableId> {
+    pub fn table_by_name(
+        &self,
+        version: CatalogVersion,
+        name: &rizzdb_core::ObjectName,
+    ) -> Result<TableId> {
         let n = self.tables.partition_point(|e| e.version <= version);
         self.tables[..n]
             .iter()
             .rev()
             .find(|e| {
-                e.def.name == name
+                e.def.name == *name
                     && !self.table_dropped(version, e.def.id)
                     && self
                         .table_def(version, e.def.id)
-                        .is_ok_and(|cur| cur.name == name)
+                        .is_ok_and(|cur| cur.name == *name)
             })
             .map(|e| e.def.id)
             .ok_or_else(|| Error::UnknownTableName {
-                name: name.to_owned(),
+                name: name.display_sql(),
             })
     }
 
@@ -1053,7 +1064,7 @@ mod tests {
     fn def(columns: &[(&str, DataType)]) -> TableDef {
         TableDef {
             id: TableId::ZERO,
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: columns
                 .iter()
                 .map(|(name, data_type)| ColumnDef {
@@ -1173,7 +1184,7 @@ mod loom_tests {
     fn one_column(t: u32) -> TableDef {
         TableDef {
             id: TableId::new(t),
-            name: format!("t{t}"),
+            name: rizzdb_core::ObjectName::in_public(format!("t{t}")),
             columns: vec![ColumnDef {
                 name: "k".to_owned(),
                 data_type: DataType::Int64,
@@ -1402,7 +1413,10 @@ mod loom_tests {
             let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
             let snapshot = cell.load(&LockStats::default());
             let version = snapshot.catalog.catalog_version_at(read_ts);
-            let found = snapshot.catalog.table_by_name(version, "t1").ok();
+            let found = snapshot
+                .catalog
+                .table_by_name(version, &rizzdb_core::ObjectName::in_public("t1"))
+                .ok();
             assert_eq!(
                 found.is_some(),
                 read_ts == Timestamp::new(2),
@@ -1537,7 +1551,7 @@ mod schema_stability_tests {
     fn make_table(id: TableId, name: &str) -> Arc<TableDef> {
         Arc::new(TableDef {
             id,
-            name: name.to_owned(),
+            name: rizzdb_core::ObjectName::in_public(name),
             columns: vec![ColumnDef {
                 name: "id".to_owned(),
                 data_type: DataType::Int64,
@@ -1587,9 +1601,9 @@ mod schema_stability_tests {
         cat.views.push(ViewEntry {
             commit_ts: Timestamp::new(4),
             version: v4,
-            key: Arc::from("v"),
+            key: rizzdb_core::ObjectName::in_public("v"),
             def: Some(Arc::new(ViewDef {
-                name: "v".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("v"),
                 sql: "SELECT 1".to_owned(),
                 columns: Vec::new(),
                 deps: Vec::new(),
@@ -1599,9 +1613,9 @@ mod schema_stability_tests {
         cat.sequences.push(SequenceEntry {
             commit_ts: Timestamp::new(5),
             version: v5,
-            key: Arc::from("seq"),
+            key: rizzdb_core::ObjectName::in_public("seq"),
             def: Some(Arc::new(SequenceDef {
-                name: "seq".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("seq"),
                 data_type: DataType::Int64,
                 increment: 1,
                 min_value: 1,
@@ -1747,8 +1761,8 @@ mod schema_stability_tests {
         assert_eq!(names(v2), vec!["b", "idx1"]);
         assert_eq!(names(v3), vec!["c", "idx1"]);
         assert_eq!(names(v4), vec!["c"]);
-        assert_eq!(cat.index_by_name(v3, "a"), None);
-        assert_eq!(cat.index_by_name(v3, "b"), None);
-        assert_eq!(cat.index_by_name(v3, "c"), Some(idx0));
+        assert_eq!(cat.index_by_name(v3, "public", "a"), None);
+        assert_eq!(cat.index_by_name(v3, "public", "b"), None);
+        assert_eq!(cat.index_by_name(v3, "public", "c"), Some(idx0));
     }
 }

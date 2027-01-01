@@ -24,7 +24,7 @@ use crate::{
 
 fn kv_table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -612,7 +612,7 @@ fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
             Arc::new(Engine::create(shared(&vfs), lsm_config(LsmConfig::default())).unwrap());
         let (tid, _) = engine
             .create_table(TableDefInput {
-                name: "docs".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("docs"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -700,7 +700,7 @@ fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
         let expected_rows = ro.scan(tid).unwrap().len();
         let hits = ro.fts_search("idx_docs_fts", "rust", None, 100).unwrap();
         assert_eq!(hits.total_hits as usize, expected_rows);
-        let jbm_id = ro.index("idx_docs_jbm").unwrap();
+        let jbm_id = ro.index("public", "idx_docs_jbm").unwrap();
         let cands = ro
             .json_bitmap_eval(
                 jbm_id,
@@ -741,7 +741,7 @@ fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
         let ro2 = reopened.begin_read_only();
         let hits2 = ro2.fts_search("idx_docs_fts", "rust", None, 100).unwrap();
         assert_eq!(hits2.total_hits as usize, expected_rows);
-        let jbm_id2 = ro2.index("idx_docs_jbm").unwrap();
+        let jbm_id2 = ro2.index("public", "idx_docs_jbm").unwrap();
         let cands2 = ro2
             .json_bitmap_eval(
                 jbm_id2,
@@ -757,7 +757,7 @@ fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
 
 fn items_table() -> TableDefInput {
     TableDefInput {
-        name: "items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -1361,7 +1361,7 @@ fn shuttle_unique_index_auto_drop_reports_unique_violation() {
             // The auto-drop must already be visible in the catalog once `wait_index_ready`
             // returns `UniqueViolation`.
             assert!(
-                engine.begin_read_only().index("uq_v").is_none(),
+                engine.begin_read_only().index("public", "uq_v").is_none(),
                 "auto-dropped index still visible after wait_index_ready returned UniqueViolation"
             );
         },

@@ -114,7 +114,7 @@ const TAGS: TableId = TableId::new(1);
 fn create_tags(engine: &Engine) {
     let (tags, _) = engine
         .create_table(TableDefInput {
-            name: "tags".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("tags"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

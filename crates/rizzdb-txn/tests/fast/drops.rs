@@ -29,7 +29,7 @@ fn table() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![c("k"), c("a"), c("b")],
         primary_key: vec![ColumnId::ZERO],
     }
@@ -482,7 +482,7 @@ fn create_multi_unique_table(e: &Engine, n_unique: usize) -> TableId {
     }
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns,
             primary_key: vec![ColumnId::ZERO],
         })
@@ -514,7 +514,7 @@ fn check_all_unique_enforced(e: &Engine, t: TableId, n_unique: usize, seed_key: 
     let ro = e.begin_read_only();
     for i in 0..n_unique {
         assert!(
-            ro.index(&format!("u_idx_{i}")).is_some(),
+            ro.index("public", &format!("u_idx_{i}")).is_some(),
             "unique index u_idx_{i} missing after reopen"
         );
     }
@@ -623,7 +623,7 @@ fn drop_table_and_truncate_are_crash_atomic_with_many_unique_indexes() {
 
                 let reopened = Engine::open(Arc::new(crashed), cfg.clone()).unwrap();
                 let ro = reopened.begin_read_only();
-                match ro.table("t") {
+                match ro.table(&rizzdb_core::ObjectName::in_public("t")) {
                     Err(Error::UnknownTableName { .. }) => {
                         assert!(
                             !is_truncate && cut == full_wal.len(),
@@ -676,12 +676,15 @@ fn drop_table_and_truncate_across_wal_rollover_are_atomic() {
         let reopened = Engine::open(Arc::new(vfs), cfg).unwrap();
         let ro = reopened.begin_read_only();
         if is_truncate {
-            let tid = ro.table("t").unwrap();
+            let tid = ro.table(&rizzdb_core::ObjectName::in_public("t")).unwrap();
             assert_eq!(ro.scan(tid).unwrap().len(), 0);
             drop(ro);
             check_all_unique_enforced(&reopened, tid, N_UNIQUE, 200);
         } else {
-            assert!(matches!(ro.table("t"), Err(Error::UnknownTableName { .. })));
+            assert!(matches!(
+                ro.table(&rizzdb_core::ObjectName::in_public("t")),
+                Err(Error::UnknownTableName { .. })
+            ));
         }
     }
 }

@@ -10,7 +10,7 @@ use crate::utility::{AlterTypeOp, SqlTypeName};
 impl<'a> Parser<'a> {
     /// Parses `TYPE [schema.]name AS ENUM (['label', ...])` after `CREATE` has been consumed.
     pub(super) fn parse_create_type(&mut self) -> Result<Statement> {
-        let name = self.parse_table_name()?;
+        let name = self.parse_object_name()?;
         self.expect_kw("AS")?;
         if !self.eat_kw("ENUM") {
             return Err(Error::Unsupported {
@@ -34,7 +34,7 @@ impl<'a> Parser<'a> {
     /// Parses `TYPE [schema.]name {ADD VALUE ... | RENAME VALUE ... | RENAME TO ...}` after
     /// `ALTER` has been consumed.
     pub(super) fn parse_alter_type(&mut self) -> Result<Statement> {
-        let name = self.parse_table_name()?;
+        let name = self.parse_object_name()?;
         let op = if self.eat_kw("ADD") {
             self.expect_kw("VALUE")?;
             let if_not_exists = if self.eat_kw("IF") {
@@ -91,7 +91,7 @@ impl<'a> Parser<'a> {
         };
         let mut names = Vec::new();
         loop {
-            names.push(self.parse_table_name()?);
+            names.push(self.parse_object_name()?);
             if !self.consume_if(&Token::Comma) {
                 break;
             }
@@ -187,7 +187,7 @@ impl<'a> Parser<'a> {
             let local = self.parse_ident()?;
             return Ok((
                 SqlTypeName::UserDefined {
-                    name: format!("{schema}.{local}"),
+                    name: rizzdb_core::ParsedObjectName::qualified(schema, local),
                     is_array: false,
                 },
                 None,
@@ -200,7 +200,7 @@ impl<'a> Parser<'a> {
             let local = self.parse_ident()?;
             return Ok((
                 SqlTypeName::UserDefined {
-                    name: format!("{schema}.{local}"),
+                    name: rizzdb_core::ParsedObjectName::qualified(schema, local),
                     is_array: false,
                 },
                 None,
@@ -214,7 +214,7 @@ impl<'a> Parser<'a> {
         let name = self.parse_ident()?;
         Ok((
             SqlTypeName::UserDefined {
-                name,
+                name: rizzdb_core::ParsedObjectName::unqualified(name),
                 is_array: false,
             },
             None,

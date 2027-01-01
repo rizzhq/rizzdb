@@ -1512,7 +1512,7 @@ mod tests {
         };
         TableDef {
             id: TableId::ZERO,
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![col("k"), col("v")],
             primary_key: vec![ColumnId::ZERO],
             primary_key_index: Some(PK_INDEX),
@@ -1833,7 +1833,7 @@ mod tests {
     fn reads_above_applied_through_see_the_last_commit() {
         let def = TableDef {
             id: TableId::ZERO,
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![ColumnDef {
                 name: "k".to_owned(),
                 data_type: DataType::Int64,

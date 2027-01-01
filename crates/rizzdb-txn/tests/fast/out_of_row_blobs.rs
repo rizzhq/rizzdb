@@ -100,7 +100,7 @@ impl Vfs for BlobCountingVfs {
 
 fn wide_table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),

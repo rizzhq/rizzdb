@@ -13,7 +13,7 @@ use rizzdb_txn::{Engine, EngineConfig, SimClock};
 
 fn kv_table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -421,7 +421,7 @@ fn rollback_to_fresh_snapshot_clears_delete_preimages_and_changes_txn_id() {
     let e = Arc::new(Engine::create(vfs, EngineConfig::default()).unwrap());
     let (tid, _) = e
         .create_table(TableDefInput {
-            name: "sdp".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("sdp"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -697,7 +697,7 @@ fn savepoint_rollback_restores_staged_sequence_overrides_without_clobbering_othe
     let e = Engine::create(vfs, EngineConfig::default()).unwrap();
     let mut tx = e.begin();
     let seq = SequenceDef {
-        name: "my_seq".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("my_seq"),
         data_type: DataType::Int64,
         increment: 1,
         min_value: 1,
@@ -712,13 +712,23 @@ fn savepoint_rollback_restores_staged_sequence_overrides_without_clobbering_othe
         identity: None,
     };
     let seq_other = SequenceDef {
-        name: "other_seq".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("other_seq"),
         ..seq.clone()
     };
     tx.create_sequence(seq.clone(), false).unwrap();
     tx.create_sequence(seq_other, false).unwrap();
-    assert_eq!(tx.sequence_accessor().advance("my_seq").unwrap(), 1);
-    assert_eq!(tx.sequence_accessor().advance("my_seq").unwrap(), 2);
+    assert_eq!(
+        tx.sequence_accessor()
+            .advance(&rizzdb_core::ObjectName::in_public("my_seq"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        tx.sequence_accessor()
+            .advance(&rizzdb_core::ObjectName::in_public("my_seq"))
+            .unwrap(),
+        2
+    );
 
     // Inside a savepoint, ALTER SEQUENCE RESTART removes `my_seq`'s override, while `other_seq`
     // advances non-transactionally. Rolling back the savepoint must restore `my_seq` to 2 AND
@@ -728,16 +738,25 @@ fn savepoint_rollback_restores_staged_sequence_overrides_without_clobbering_othe
     restarted.last_value = 100;
     restarted.is_called = false;
     tx.alter_sequence(restarted).unwrap();
-    assert_eq!(tx.sequence_accessor().advance("other_seq").unwrap(), 1);
+    assert_eq!(
+        tx.sequence_accessor()
+            .advance(&rizzdb_core::ObjectName::in_public("other_seq"))
+            .unwrap(),
+        1
+    );
     tx.rollback_to(sp);
 
     assert_eq!(
-        tx.sequence_accessor().advance("my_seq").unwrap(),
+        tx.sequence_accessor()
+            .advance(&rizzdb_core::ObjectName::in_public("my_seq"))
+            .unwrap(),
         3,
         "rolling back ALTER SEQUENCE inside savepoint must restore staged_seq_overrides"
     );
     assert_eq!(
-        tx.sequence_accessor().advance("other_seq").unwrap(),
+        tx.sequence_accessor()
+            .advance(&rizzdb_core::ObjectName::in_public("other_seq"))
+            .unwrap(),
         2,
         "rolling back ALTER SEQUENCE on my_seq must not clobber unrelated other_seq nextval"
     );

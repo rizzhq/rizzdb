@@ -263,7 +263,7 @@ fn sql_matches_reference_model_and_enforces_safety_guards() {
 
     // Differential against rizzdb-model via programmatic Query.
     let ro = engine.begin_read_only();
-    let tid = ro.table("t").unwrap();
+    let tid = ro.table(&rizzdb_core::ObjectName::in_public("t")).unwrap();
     let def = ro.table_def(tid).unwrap();
     let snap = ro.scan(tid).unwrap();
 
@@ -731,8 +731,18 @@ fn per_table_storage_ddl_htap_and_reopen() {
         // Verify catalog recorded distinct per-table storage backends.
         {
             let r = engine.begin();
-            let prod_def = r.table_def(r.table("products").unwrap()).unwrap();
-            let ord_def = r.table_def(r.table("orders").unwrap()).unwrap();
+            let prod_def = r
+                .table_def(
+                    r.table(&rizzdb_core::ObjectName::in_public("products"))
+                        .unwrap(),
+                )
+                .unwrap();
+            let ord_def = r
+                .table_def(
+                    r.table(&rizzdb_core::ObjectName::in_public("orders"))
+                        .unwrap(),
+                )
+                .unwrap();
             assert_eq!(prod_def.storage, rizzdb_core::TableStorage::Column);
             assert_eq!(ord_def.storage, rizzdb_core::TableStorage::Lsm);
         }
@@ -782,11 +792,21 @@ fn per_table_storage_ddl_htap_and_reopen() {
         {
             let r = engine.begin();
             assert_eq!(
-                r.table_def(r.table("products").unwrap()).unwrap().storage,
+                r.table_def(
+                    r.table(&rizzdb_core::ObjectName::in_public("products"))
+                        .unwrap()
+                )
+                .unwrap()
+                .storage,
                 rizzdb_core::TableStorage::Column
             );
             assert_eq!(
-                r.table_def(r.table("orders").unwrap()).unwrap().storage,
+                r.table_def(
+                    r.table(&rizzdb_core::ObjectName::in_public("orders"))
+                        .unwrap()
+                )
+                .unwrap()
+                .storage,
                 rizzdb_core::TableStorage::Lsm
             );
         }
@@ -835,7 +855,9 @@ fn create_index_with_bands() {
     )
     .unwrap();
     let tx = engine.begin_read_only();
-    let t = tx.table("items").unwrap();
+    let t = tx
+        .table(&rizzdb_core::ObjectName::in_public("items"))
+        .unwrap();
     let positions = |name: &str| -> Vec<(u16, Option<Vec<Value>>)> {
         let index = tx
             .indexes_of(t)
@@ -3612,7 +3634,12 @@ fn create_table_unique_collision_is_atomic_with_and_without_if_not_exists() {
             execute_sql(&engine, "SELECT * FROM ghost1"),
             Err(Error::UnknownTableName { .. })
         ));
-        assert!(engine.begin_read_only().index("ghost1_b_u").is_none());
+        assert!(
+            engine
+                .begin_read_only()
+                .index("public", "ghost1_b_u")
+                .is_none()
+        );
 
         // Retrying with IF NOT EXISTS STILL fails with TableExists (does NOT silently succeed or
         // allow duplicates into a half-created table).
@@ -3649,7 +3676,12 @@ fn create_table_unique_collision_is_atomic_with_and_without_if_not_exists() {
             execute_sql(&engine, "SELECT * FROM ghost2"),
             Err(Error::UnknownTableName { .. })
         ));
-        assert!(engine.begin_read_only().index("ghost2_a_u").is_none());
+        assert!(
+            engine
+                .begin_read_only()
+                .index("public", "ghost2_a_u")
+                .is_none()
+        );
 
         // Duplicate explicit UNIQUE constraint names within the same CREATE TABLE also fail
         // atomically.
@@ -5364,9 +5396,15 @@ fn persisted_views_survive_wal_replay_and_checkpoint_reopen() {
         .unwrap();
         let sp = txn.savepoint();
         execute_sql_in_txn(&mut txn, "CREATE VIEW v_rolled_back AS SELECT 1 AS x").unwrap();
-        assert!(txn.view("v_rolled_back").is_some());
+        assert!(
+            txn.view(&rizzdb_core::ObjectName::in_public("v_rolled_back"))
+                .is_some()
+        );
         txn.rollback_to(sp);
-        assert!(txn.view("v_rolled_back").is_none());
+        assert!(
+            txn.view(&rizzdb_core::ObjectName::in_public("v_rolled_back"))
+                .is_none()
+        );
         let _ = txn.commit().unwrap();
     }
 

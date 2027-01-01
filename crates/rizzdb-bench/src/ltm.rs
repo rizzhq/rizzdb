@@ -199,7 +199,7 @@ fn table() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "big".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("big"),
         columns: vec![
             col("k", DataType::Int64),
             col("ver", DataType::Int64),

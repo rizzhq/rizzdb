@@ -336,7 +336,7 @@ impl<'e> Txn<'e> {
                 .unwrap_or_default();
             (def.name.clone(), cname)
         };
-        let owned_seqs: Vec<String> = self
+        let owned_seqs: Vec<rizzdb_core::ObjectName> = self
             .live_sequences()
             .into_iter()
             .filter(|seq| seq.is_owned_by(table, column, &table_name, &col_name))
@@ -347,7 +347,8 @@ impl<'e> Txn<'e> {
             seed_views.extend(self.dependent_views_for_sequence(sq));
         }
         let dep_views = self.transitive_dependent_views(seed_views);
-        let mut seq_default_refs: Vec<(TableId, ColumnId, String, String)> = Vec::new();
+        let mut seq_default_refs: Vec<(TableId, ColumnId, rizzdb_core::ObjectName, String)> =
+            Vec::new();
         if !owned_seqs.is_empty() {
             for t in self.live_tables() {
                 for (cid, col) in t.live_columns() {
@@ -563,10 +564,8 @@ impl<'e> Txn<'e> {
                             || (fk.parent_table == table && fk.parent_columns.contains(column))
                     }) {
                         return Err(Error::foreign_key_violation(
-                            current.name.clone(),
-                            fk.name
-                                .clone()
-                                .unwrap_or_else(|| format!("{}_fkey", current.name)),
+                            current.name.display_sql(),
+                            current.effective_fk_name(fk),
                         ));
                     }
                     for other in store.catalog.live_tables(ver) {
@@ -577,10 +576,8 @@ impl<'e> Txn<'e> {
                             fk.parent_table == table && fk.parent_columns.contains(column)
                         }) {
                             return Err(Error::foreign_key_violation(
-                                other.name.clone(),
-                                fk.name
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{}_fkey", other.name)),
+                                other.name.display_sql(),
+                                other.effective_fk_name(fk),
                             ));
                         }
                     }
@@ -633,6 +630,8 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages `ALTER TABLE ... RENAME TO new_name` inside this transaction (`docs/internals/mvcc-and-transactions.md`).
+    ///
+    /// `new_name` is the new local table name within the table's existing schema.
     pub fn rename_table(&mut self, table: TableId, new_name: &str) -> Result<()> {
         self.writable()?;
         self.enter()?;
@@ -643,7 +642,8 @@ impl<'e> Txn<'e> {
             });
         }
         let old_def = self.table_def_unguarded(table)?;
-        if old_def.name == new_name {
+        let target_obj = rizzdb_core::ObjectName::new(old_def.name.schema(), new_name);
+        if old_def.name == target_obj {
             return Ok(());
         }
         let old_name = old_def.name.clone();
@@ -658,13 +658,13 @@ impl<'e> Txn<'e> {
         let collision = {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
-            store.catalog.table_by_name(ver, new_name).is_ok()
-                || store.catalog.view_by_name(ver, new_name).is_some()
-                || store.catalog.sequence_by_name(ver, new_name).is_some()
+            store.catalog.table_by_name(ver, &target_obj).is_ok()
+                || store.catalog.view_by_name(ver, &target_obj).is_some()
+                || store.catalog.sequence_by_name(ver, &target_obj).is_some()
         };
         if collision {
             return Err(Error::TableExists {
-                name: new_name.to_owned(),
+                name: target_obj.display_sql(),
             });
         }
         let owned_seqs: Vec<rizzdb_core::SequenceDef> = self
@@ -674,7 +674,7 @@ impl<'e> Txn<'e> {
             .map(|seq| {
                 let mut updated = (*seq).clone();
                 if let Some((_, col_name)) = updated.owned_by.take() {
-                    updated.owned_by = Some((new_name.to_owned(), col_name));
+                    updated.owned_by = Some((target_obj.clone(), col_name));
                 }
                 updated
             })
@@ -716,8 +716,8 @@ impl<'e> Txn<'e> {
                 }
             }
             if old_def.has_primary_key() && old_def.primary_key_index.is_none() {
-                let old_pk = format!("{}_pkey", old_def.name);
-                let new_pk = format!("{}_pkey", new_def.name);
+                let old_pk = format!("{}_pkey", old_def.name.name());
+                let new_pk = format!("{}_pkey", new_def.name.name());
                 if old_pk != new_pk {
                     self.rename_constraint_comment(table, &old_pk, &new_pk)?;
                 }
@@ -873,7 +873,12 @@ impl<'e> Txn<'e> {
             if cur.name == new_name {
                 return Ok(());
             }
-            if store.catalog.index_by_name(ver, new_name).is_some() {
+            let table_def = store.catalog.table_def(ver, cur.table)?;
+            if store
+                .catalog
+                .index_by_name(ver, table_def.name.schema(), new_name)
+                .is_some()
+            {
                 return Err(Error::schema_error(
                     rizzdb_core::SchemaErrorKind::DuplicateObject,
                     format!("index or constraint {new_name:?} already exists"),
@@ -1112,7 +1117,7 @@ impl<'e> Txn<'e> {
                                 .find(|ix| ix.id == old_pk)
                                 .map(|ix| ix.name.clone())
                         })
-                        .unwrap_or_else(|| format!("{}_pkey", old_def.name))
+                        .unwrap_or_else(|| format!("{}_pkey", old_def.name.name()))
                 });
                 let pk_idx = IndexDef {
                     id: pk_idx_id,

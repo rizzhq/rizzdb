@@ -72,7 +72,7 @@ fn config(storage: RowStorage) -> EngineConfig {
 
 fn kv() -> TableDefInput {
     TableDefInput {
-        name: "kv".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("kv"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -179,13 +179,16 @@ fn child(root: &Path, seed: u64, storage: RowStorage) -> ! {
     };
     // The shadow validator checks every committed record.
     let mut validator = rizzdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
-    let t = match engine.begin().table("kv") {
+    let t = match engine
+        .begin()
+        .table(&rizzdb_core::ObjectName::in_public("kv"))
+    {
         Ok(t) => t,
         Err(_) => engine.create_table(kv()).unwrap().0,
     };
     // Two indexes (timestamps 2 and 3), attached before the first commit of every run, so
     // every kill lands with attached synchronous representations.
-    if engine.begin().index("kv_k").is_none() {
+    if engine.begin().index("public", "kv_k").is_none() {
         engine.create_index("kv_k", t, ColumnId::ZERO).unwrap();
         engine.create_index("kv_v", t, ColumnId::new(1)).unwrap();
     }
@@ -405,7 +408,10 @@ fn process_kill(test_name: &str, storage: RowStorage) {
             recovered <= limit,
             "visible_ts {recovered} beyond the last started commit {limit}"
         );
-        let t = engine.begin().table("kv").unwrap();
+        let t = engine
+            .begin()
+            .table(&rizzdb_core::ObjectName::in_public("kv"))
+            .unwrap();
         let expected = match storage {
             RowStorage::Reference => rizzdb_core::TableStorage::Reference,
             RowStorage::Lsm => rizzdb_core::TableStorage::Lsm,

@@ -40,12 +40,12 @@ pub struct DurableMeta {
     pub tables: BTreeMap<TableId, TableMeta>,
     /// Index definitions with their creation timestamps.
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
-    /// Live SQL view definitions keyed by ASCII-lowercased view name.
-    pub views: BTreeMap<String, rizzdb_core::ViewDef>,
-    /// Live user-created SQL schema names (ASCII-lowercased; `public` is always implicitly present).
+    /// Live SQL view definitions keyed by structured [`rizzdb_core::ObjectName`].
+    pub views: BTreeMap<rizzdb_core::ObjectName, rizzdb_core::ViewDef>,
+    /// Live user-created SQL schema names (exact case; `public` is always implicitly present).
     pub schemas: std::collections::BTreeSet<String>,
-    /// Live SQL sequence definitions keyed by ASCII-lowercased canonical key.
-    pub sequences: BTreeMap<String, rizzdb_core::SequenceDef>,
+    /// Live SQL sequence definitions keyed by structured [`rizzdb_core::ObjectName`].
+    pub sequences: BTreeMap<rizzdb_core::ObjectName, rizzdb_core::SequenceDef>,
     /// User-defined `ENUM` definitions keyed by monotonic `EnumTypeId` (`docs/internals/sql-and-types.md`).
     /// Dropped enums remain in the map with their drop timestamp in [`CatalogLifecycle::enum_dropped`]
     /// so IDs are never reused.
@@ -331,24 +331,22 @@ impl DurableMeta {
                 t.def = altered(&t.def, change, ts, catalog_version);
             }
             CatalogChange::CreateView(def) => {
-                self.views
-                    .insert(def.name.to_ascii_lowercase(), def.clone());
+                self.views.insert(def.name.clone(), def.clone());
             }
             CatalogChange::DropView { name } => {
-                self.views.remove(&name.to_ascii_lowercase());
+                self.views.remove(name);
             }
             CatalogChange::CreateSchema { name } => {
-                self.schemas.insert(name.to_ascii_lowercase());
+                self.schemas.insert(name.clone());
             }
             CatalogChange::DropSchema { name } => {
-                self.schemas.remove(&name.to_ascii_lowercase());
+                self.schemas.remove(name);
             }
             CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
-                self.sequences
-                    .insert(def.name.to_ascii_lowercase(), def.clone());
+                self.sequences.insert(def.name.clone(), def.clone());
             }
             CatalogChange::DropSequence { name } => {
-                self.sequences.remove(&name.to_ascii_lowercase());
+                self.sequences.remove(name);
             }
             CatalogChange::RenameIndex { index, name } => {
                 if let Some((def, _)) = self.indexes.get_mut(index) {
@@ -405,7 +403,7 @@ pub(crate) trait CatalogView {
     fn catalog_version(&self) -> CatalogVersion;
     fn table_count(&self) -> usize;
     fn table(&self, id: TableId) -> Option<(&TableDef, Timestamp)>;
-    fn has_table_named(&self, name: &str) -> bool;
+    fn has_table_named(&self, name: &rizzdb_core::ObjectName) -> bool;
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)>;
     fn enums(&self) -> &BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef>;
     fn lifecycle(&self) -> &CatalogLifecycle;
@@ -427,10 +425,10 @@ impl CatalogView for DurableMeta {
     fn table(&self, id: TableId) -> Option<(&TableDef, Timestamp)> {
         self.tables.get(&id).map(|t| (&t.def, t.created_at))
     }
-    fn has_table_named(&self, name: &str) -> bool {
+    fn has_table_named(&self, name: &rizzdb_core::ObjectName) -> bool {
         self.tables
             .iter()
-            .any(|(id, t)| t.def.name == name && !self.lifecycle.table_dropped.contains_key(id))
+            .any(|(id, t)| t.def.name == *name && !self.lifecycle.table_dropped.contains_key(id))
     }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.indexes
@@ -451,8 +449,9 @@ impl CatalogView for DurableMeta {
 /// it knows it). The key is its column values' `Debug` forms, one bare and several in
 /// parentheses; a put whose row lacks a key slot (an invalid row) names none.
 pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) -> String {
+    let table_name = def.name.display_sql();
     if def.primary_key.is_empty() && key.is_none() {
-        return format!("table {} {:?}, {:?}", def.id, def.name, m.row_id);
+        return format!("table {} {:?}, {:?}", def.id, table_name, m.row_id);
     }
     let key = key.map(|v| format!("{v:?}")).or(match &m.op {
         MutationOp::Put(row) => {
@@ -469,10 +468,13 @@ pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) 
         MutationOp::Delete | MutationOp::Patch { .. } => None,
     });
     match key {
-        Some(key) => format!("table {} {:?}, {:?}, key {key}", def.id, def.name, m.row_id),
+        Some(key) => format!(
+            "table {} {:?}, {:?}, key {key}",
+            def.id, table_name, m.row_id
+        ),
         None => format!(
             "table {} {:?}, {:?}, key unknown",
-            def.id, def.name, m.row_id
+            def.id, table_name, m.row_id
         ),
     }
 }
@@ -591,7 +593,11 @@ fn validate_single_catalog_change(
                 idx.validate(table).map_err(|e| E::Detail(e.to_string()))?;
                 if !seen_names.insert(idx.name.as_str())
                     || view.indexes().iter().any(|(id, (existing, _))| {
-                        existing.name == idx.name && !lifecycle.index_dropped.contains_key(id)
+                        existing.name == idx.name
+                            && !lifecycle.index_dropped.contains_key(id)
+                            && view
+                                .table(existing.table)
+                                .is_some_and(|(t, _)| t.name.schema() == table.name.schema())
                     })
                 {
                     return Err(E::Detail(format!("index {:?} exists", idx.name)));
@@ -853,8 +859,7 @@ pub(crate) fn validate_lifecycle(
                 return Err(E::Detail(format!("duplicate enum id {}", def.id)));
             }
             if view.enums().iter().any(|(id, existing)| {
-                !view.lifecycle().enum_dropped.contains_key(id)
-                    && existing.name.eq_ignore_ascii_case(&def.name)
+                !view.lifecycle().enum_dropped.contains_key(id) && existing.name == def.name
             }) {
                 return Err(E::Detail(format!("enum {:?} already exists", def.name)));
             }
@@ -870,7 +875,7 @@ pub(crate) fn validate_lifecycle(
             if view.enums().iter().any(|(id, existing)| {
                 *id != def.id
                     && !view.lifecycle().enum_dropped.contains_key(id)
-                    && existing.name.eq_ignore_ascii_case(&def.name)
+                    && existing.name == def.name
             }) {
                 return Err(E::Detail(format!("enum {:?} already exists", def.name)));
             }
@@ -966,8 +971,8 @@ pub(crate) fn altered(
         .expect("validated schema change")
 }
 
-/// Checks an index definition (ids dense, names unique among live indexes, table exists and
-/// was created before `created_at` if given).
+/// Checks an index definition (ids dense, names unique among live indexes in the parent table's
+/// schema, table exists and was created before `created_at` if given).
 pub(crate) fn validate_index(
     view: &impl CatalogView,
     def: &IndexDef,
@@ -981,14 +986,6 @@ pub(crate) fn validate_index(
             expected: next_id,
         });
     }
-    // A dropped index's name is free again.
-    if view
-        .indexes()
-        .iter()
-        .any(|(id, (i, _))| i.name == def.name && !view.lifecycle().index_dropped.contains_key(id))
-    {
-        return Err(E::Detail(format!("index {:?} exists", def.name)));
-    }
     let (table, table_created) = view.table(def.table).ok_or(E::UnknownTable {
         table: def.table,
         row_id: None,
@@ -998,6 +995,16 @@ pub(crate) fn validate_index(
             table: def.table,
             row_id: None,
         });
+    }
+    // A dropped index's name is free again; index names are scoped to their parent table's schema.
+    if view.indexes().iter().any(|(id, (i, _))| {
+        i.name == def.name
+            && !view.lifecycle().index_dropped.contains_key(id)
+            && view
+                .table(i.table)
+                .is_some_and(|(t, _)| t.name.schema() == table.name.schema())
+    }) {
+        return Err(E::Detail(format!("index {:?} exists", def.name)));
     }
     if created_at.is_some_and(|ts| ts <= table_created) {
         return Err(E::IndexRule {

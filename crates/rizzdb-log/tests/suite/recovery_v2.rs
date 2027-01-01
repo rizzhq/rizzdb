@@ -36,7 +36,7 @@ use rizzdb_log::{
 fn def(id: u32, pk_index: IndexId) -> TableDef {
     TableDef {
         id: TableId::new(id),
-        name: format!("t{id}"),
+        name: rizzdb_core::ObjectName::in_public(format!("t{id}")),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -1635,7 +1635,7 @@ fn a_covered_segment_of_another_format_is_not_read() {
 fn a_record_payload_of_another_format_is_refused_under_a_manifest() {
     let segments = list_segments(&current_fixture()).unwrap();
     let last = segments.last().unwrap().1.clone();
-    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
+    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255] {
         for (name, frame) in [(segment_name(Timestamp::new(5)), 0), (last.clone(), 1)] {
             let vfs = current_fixture();
             rewrite(&vfs, &name, |data| {
@@ -2188,7 +2188,7 @@ fn tight_disk_recovery_preserves_pinned_chunk_segments() {
     let mut w = rizzdb_log::wal::WalWriter::create(shared(&vfs), Timestamp::new(1), 500).unwrap();
     let def = rizzdb_core::TableDef {
         id: TableId::new(0),
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![
             rizzdb_core::ColumnDef {
                 name: "id".to_owned(),

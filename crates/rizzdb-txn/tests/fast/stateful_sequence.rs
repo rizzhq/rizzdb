@@ -81,7 +81,7 @@ fn txn_op_strategy() -> impl Strategy<Value = TxnOp> {
 
 fn table_def() -> TableDefInput {
     TableDefInput {
-        name: "items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),

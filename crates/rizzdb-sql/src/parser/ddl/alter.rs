@@ -18,7 +18,7 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            let name = self.parse_table_name()?;
+            let name = self.parse_object_name()?;
             let options = self.parse_sequence_options(true)?;
             return Ok(Statement::Utility(Utility::AlterSequence(AlterSequence {
                 name,
@@ -34,7 +34,7 @@ impl<'a> Parser<'a> {
             false
         };
         let _ = self.eat_kw("ONLY");
-        let table = self.parse_table_name()?;
+        let table = self.parse_object_name()?;
         // PostgreSQL `RENAME` forms are single-action statements (not comma-chained).
         if self.eat_kw("RENAME") {
             let op = if self.eat_kw("COLUMN") {
@@ -66,7 +66,7 @@ impl<'a> Parser<'a> {
         loop {
             self.bump_nodes(1)?;
             Limit::TableConstraints.check(ops.len() + 1, || "ALTER TABLE".into())?;
-            ops.push(self.parse_alter_table_action(&table)?);
+            ops.push(self.parse_alter_table_action(&table.name)?);
             if !self.consume_if(&Token::Comma) {
                 break;
             }

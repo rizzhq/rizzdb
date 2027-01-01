@@ -240,17 +240,17 @@ pub enum CatalogChange {
     CreateView(rizzdb_core::ViewDef),
     /// Drop a persisted SQL view by name (change tag 15, catalog record version 9).
     DropView {
-        /// The view name (matched ASCII case-insensitively).
-        name: String,
+        /// The structured view name.
+        name: rizzdb_core::ObjectName,
     },
     /// Create a persisted SQL schema (change tag 16, catalog record version 10).
     CreateSchema {
-        /// The schema name (stored ASCII-lowercased).
+        /// The schema name (exact case as parsed/quoted).
         name: String,
     },
     /// Drop a persisted SQL schema (change tag 17, catalog record version 10).
     DropSchema {
-        /// The schema name (matched ASCII case-insensitively).
+        /// The schema name (exact case as parsed/quoted).
         name: String,
     },
     /// Create a persisted SQL sequence (change tag 18, catalog record version 10).
@@ -258,10 +258,10 @@ pub enum CatalogChange {
     /// Replace/advance a persisted SQL sequence definition and state (change tag 19, catalog
     /// record version 10).
     AlterSequence(rizzdb_core::SequenceDef),
-    /// Drop a persisted SQL sequence by canonical key (change tag 20, catalog record version 10).
+    /// Drop a persisted SQL sequence by structured name (change tag 20, catalog record version 10).
     DropSequence {
-        /// The canonical sequence key (matched ASCII case-insensitively).
-        name: String,
+        /// The structured sequence name.
+        name: rizzdb_core::ObjectName,
     },
     /// Rename an index (change tag 32, catalog record version 12; `ALTER TABLE ... RENAME CONSTRAINT`).
     RenameIndex {
@@ -279,8 +279,8 @@ pub enum CatalogChange {
     DropEnum {
         /// The dropped enum type ID (never reused).
         id: rizzdb_core::EnumTypeId,
-        /// The canonical enum type key at drop time.
-        name: String,
+        /// The structured enum type name at drop time.
+        name: rizzdb_core::ObjectName,
     },
     /// Set or clear a persisted object comment (`COMMENT ON`; change tag 36, catalog record
     /// version 15; `docs/internals/mvcc-and-transactions.md`).

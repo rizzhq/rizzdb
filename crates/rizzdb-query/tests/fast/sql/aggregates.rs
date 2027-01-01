@@ -686,7 +686,7 @@ fn min_and_max_from_pk_and_ordered_index_ends() {
         let ro = e.begin_read_only();
         let wait_ids: Vec<_> = ["idx_a", "idx_b_desc", "idx_cat_b"]
             .into_iter()
-            .map(|n| ro.index(n).expect("index"))
+            .map(|n| ro.index("public", n).expect("index"))
             .collect();
         drop(ro);
         for idx_id in wait_ids {

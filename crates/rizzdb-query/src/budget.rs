@@ -212,23 +212,23 @@ pub type DisconnectCheck = Box<dyn Fn() -> bool + Send + Sync>;
 /// Per-session sequence state for PostgreSQL `currval(seq)` and `lastval()`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionSeqState {
-    /// Last value returned by `nextval` or set by `setval` for each canonical lowercased sequence key.
-    pub by_seq: std::collections::BTreeMap<String, i64>,
+    /// Last value returned by `nextval` or set by `setval` for each structured sequence name.
+    pub by_seq: std::collections::BTreeMap<rizzdb_core::ObjectName, i64>,
     /// Last value returned by `nextval` or set by `setval` for any sequence in this session.
     pub last: Option<i64>,
 }
 
 impl SessionSeqState {
     /// Records a value produced by `nextval` or `setval` for `seq_key`.
-    pub fn record(&mut self, seq_key: &str, value: i64) {
-        self.by_seq.insert(seq_key.to_ascii_lowercase(), value);
+    pub fn record(&mut self, seq_key: &rizzdb_core::ObjectName, value: i64) {
+        self.by_seq.insert(seq_key.clone(), value);
         self.last = Some(value);
     }
 
     /// Returns the last session value for `seq_key`, if `nextval`/`setval` was called on it.
     #[must_use]
-    pub fn currval(&self, seq_key: &str) -> Option<i64> {
-        self.by_seq.get(&seq_key.to_ascii_lowercase()).copied()
+    pub fn currval(&self, seq_key: &rizzdb_core::ObjectName) -> Option<i64> {
+        self.by_seq.get(seq_key).copied()
     }
 
     /// Returns the last session sequence value across all sequences, if any.

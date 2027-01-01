@@ -373,7 +373,10 @@ pub fn validate_chunked_rows<L: RowLookup + ?Sized>(
                         .map_or_else(String::new, |k| format!(", key {}", k.display(def)));
                     return Ok(Err(E::Detail(format!(
                         "table {} {:?}, {:?}{key_part}: patch of another version (base_ts {base_ts}, live version at {})",
-                        def.id, def.name, m.row_id, old.ts
+                        def.id,
+                        def.name.display_sql(),
+                        m.row_id,
+                        old.ts
                     ))));
                 }
                 // `RowLookup::live` returns the row; a lookup that does not is refused as a

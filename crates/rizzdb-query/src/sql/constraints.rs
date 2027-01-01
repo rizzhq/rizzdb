@@ -26,7 +26,7 @@ fn sorted_cols(cols: &[ColumnId]) -> Vec<ColumnId> {
 /// transaction's effective catalog (or the new table itself for self-referencing constraints).
 pub(super) fn resolve_create_table_fks(
     ro: &Txn<'_>,
-    table_name: &str,
+    table_name: &rizzdb_core::ObjectName,
     columns: &[ColumnDef],
     pk_ids: &[ColumnId],
     resolved_uniques: &[(String, Vec<ColumnId>)],
@@ -55,7 +55,7 @@ pub(super) fn resolve_create_table_fks(
                 })?;
             let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
                 kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-                message: format!("table {table_name:?} has too many columns"),
+                message: format!("table {:?} has too many columns", table_name.display_sql()),
             })?);
             if child_cols.contains(&cid) {
                 return Err(Error::InvalidQuery {
@@ -66,15 +66,10 @@ pub(super) fn resolve_create_table_fks(
             child_cols.push(cid);
         }
 
-        let (tbl_sch, _) = rizzdb_core::split_schema_name(table_name);
-        let parent_canonical_if_same_schema = if pfk.parent_table.contains('.') {
-            let (ps, pb) = rizzdb_core::split_schema_name(&pfk.parent_table);
-            rizzdb_core::make_schema_key(ps, pb)
-        } else {
-            rizzdb_core::make_schema_key(tbl_sch, &pfk.parent_table)
+        let is_self_ref = match &pfk.parent_table.schema {
+            Some(ps) => ps == table_name.schema() && pfk.parent_table.name == table_name.name(),
+            None => pfk.parent_table.name == table_name.name(),
         };
-        let is_self_ref = pfk.parent_table.eq_ignore_ascii_case(table_name)
-            || parent_canonical_if_same_schema.eq_ignore_ascii_case(table_name);
         let (parent_table, parent_cols, parent_types) = if is_self_ref {
             let pcols = match &pfk.parent_columns {
                 None => {
@@ -82,7 +77,8 @@ pub(super) fn resolve_create_table_fks(
                         return Err(Error::InvalidQuery {
                             kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: format!(
-                                "there is no primary key for referenced table {table_name:?}"
+                                "there is no primary key for referenced table {:?}",
+                                table_name.display_sql()
                             ),
                         });
                     }
@@ -108,7 +104,10 @@ pub(super) fn resolve_create_table_fks(
                         let cid = ColumnId::new(u16::try_from(pos).map_err(|_| {
                             Error::InvalidSchema {
                                 kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-                                message: format!("table {table_name:?} has too many columns"),
+                                message: format!(
+                                    "table {:?} has too many columns",
+                                    table_name.display_sql()
+                                ),
                             }
                         })?);
                         if ids.contains(&cid) {
@@ -134,7 +133,7 @@ pub(super) fn resolve_create_table_fks(
                     kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
                         "there is no unique constraint matching given keys for referenced table {:?}",
-                        table_name
+                        table_name.display_sql()
                     ),
                 });
             }
@@ -153,7 +152,7 @@ pub(super) fn resolve_create_table_fks(
                             kind: rizzdb_core::QueryErrorKind::Syntax,
                             message: format!(
                                 "there is no primary key for referenced table {:?}",
-                                parent_def.name
+                                parent_def.name.display_sql()
                             ),
                         });
                     }
@@ -201,7 +200,7 @@ pub(super) fn resolve_create_table_fks(
                     kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
                         "there is no unique constraint matching given keys for referenced table {:?}",
-                        parent_def.name
+                        parent_def.name.display_sql()
                     ),
                 });
             }
@@ -263,7 +262,7 @@ pub(super) fn check_drop_column_fks(
             || (fk.parent_table == table_id && fk.parent_columns.contains(&cid))
         {
             return Err(Error::foreign_key_violation(
-                def.name.clone(),
+                def.name.display_sql(),
                 fk_display_name(def, fk),
             ));
         }
@@ -275,7 +274,7 @@ pub(super) fn check_drop_column_fks(
         for fk in &other.constraints.foreign_keys {
             if fk.parent_table == table_id && fk.parent_columns.contains(&cid) {
                 return Err(Error::foreign_key_violation(
-                    other.name.clone(),
+                    other.name.display_sql(),
                     fk_display_name(&other, fk),
                 ));
             }
@@ -331,7 +330,7 @@ pub(super) fn check_drop_index_fks(txn: &Txn<'_>, idx_id: IndexId) -> Result<()>
             if fk.parent_table == parent_def.id && sorted_cols(&fk.parent_columns) == target_sorted
             {
                 return Err(Error::foreign_key_violation(
-                    t.name.clone(),
+                    t.name.display_sql(),
                     fk_display_name(t, fk),
                 ));
             }
@@ -510,9 +509,9 @@ impl CompiledTableConstraints {
                 Value::Bool(true) | Value::Null => {}
                 Value::Bool(false) => {
                     return Err(Error::check_violation(
-                        def.name.clone(),
+                        def.name.display_sql(),
                         name.clone()
-                            .unwrap_or_else(|| format!("{}_check", def.name)),
+                            .unwrap_or_else(|| format!("{}_check", def.name.name())),
                     ));
                 }
                 other => {
@@ -746,7 +745,7 @@ pub(super) fn validate_default_expr<C: rizzdb_sql::CatalogLookup>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_table_constraints<C: rizzdb_sql::CatalogLookup>(
     catalog: &C,
-    table_name: &str,
+    table_name: &rizzdb_core::ObjectName,
     columns: &[ColumnDef],
     default_exprs: &[(String, String)],
     checks: &[CheckConstraint],
@@ -764,7 +763,7 @@ pub(super) fn build_table_constraints<C: rizzdb_sql::CatalogLookup>(
             })?;
         let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
             kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-            message: format!("table {table_name:?} has too many columns"),
+            message: format!("table {:?} has too many columns", table_name.display_sql()),
         })?);
         bounds_map.insert(cid, *bound);
     }
@@ -778,7 +777,7 @@ pub(super) fn build_table_constraints<C: rizzdb_sql::CatalogLookup>(
             })?;
         let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
             kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-            message: format!("table {table_name:?} has too many columns"),
+            message: format!("table {:?} has too many columns", table_name.display_sql()),
         })?);
         validate_default_expr(
             catalog,

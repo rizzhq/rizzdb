@@ -25,7 +25,7 @@ fn config() -> EngineConfig {
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -114,7 +114,7 @@ fn run_and_seg_files_share_unified_fd_cap_across_all_index_families() {
     let e = Engine::create(shared.clone(), config()).unwrap();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -283,7 +283,7 @@ fn concurrent_spilled_txns_and_blobs_share_file_pool_fd_cap() {
     let e = Engine::create(shared, cfg).unwrap();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "blobs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("blobs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

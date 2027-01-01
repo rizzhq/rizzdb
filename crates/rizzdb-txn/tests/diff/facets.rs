@@ -63,7 +63,7 @@ fn table() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![
             col("id", DataType::Int64),
             col("a", DataType::Int64),
@@ -494,7 +494,7 @@ fn invalid_requests_are_refused() {
     let (e, t, indexes) = engine(7);
     let (other, _) = e
         .create_table(TableDefInput {
-            name: "u".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("u"),
             ..table()
         })
         .unwrap();

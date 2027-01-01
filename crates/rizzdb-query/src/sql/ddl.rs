@@ -68,24 +68,27 @@ fn effective_search_path(txn: &Txn<'_>) -> Vec<String> {
             entry.as_str()
         };
         if txn.schema_exists(resolved) {
-            let lower = resolved.to_ascii_lowercase();
-            if !out.contains(&lower) {
-                out.push(lower);
+            let owned = resolved.to_owned();
+            if !out.contains(&owned) {
+                out.push(owned);
             }
         }
     }
     out
 }
 
-pub(super) fn resolve_create_name(txn: &Txn<'_>, raw: &str) -> Result<String> {
-    if let Some((sch, bare)) = raw.split_once('.') {
+pub(super) fn resolve_create_name(
+    txn: &Txn<'_>,
+    raw: &rizzdb_core::ParsedObjectName,
+) -> Result<rizzdb_core::ObjectName> {
+    if let Some(sch) = raw.schema.as_deref() {
         if !txn.schema_exists(sch) {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
                 message: format!("schema \"{sch}\" does not exist"),
             });
         }
-        Ok(rizzdb_core::make_schema_key(sch, bare))
+        Ok(rizzdb_core::ObjectName::new(sch, &raw.name))
     } else {
         let path = effective_search_path(txn);
         let Some(first) = path.first() else {
@@ -94,11 +97,14 @@ pub(super) fn resolve_create_name(txn: &Txn<'_>, raw: &str) -> Result<String> {
                 message: "no schema has been selected to create in".to_owned(),
             });
         };
-        Ok(rizzdb_core::make_schema_key(first, raw))
+        Ok(rizzdb_core::ObjectName::new(first, &raw.name))
     }
 }
 
-pub(super) fn resolve_table(txn: &Txn<'_>, raw: &str) -> Result<rizzdb_core::TableId> {
+pub(super) fn resolve_table(
+    txn: &Txn<'_>,
+    raw: &rizzdb_core::ParsedObjectName,
+) -> Result<rizzdb_core::TableId> {
     let sp = active_search_path(txn);
     match txn.resolve_catalog_object(raw, &sp) {
         Some(rizzdb_txn::ResolvedCatalogObject::Table { id, .. }) => Ok(id),
@@ -107,15 +113,18 @@ pub(super) fn resolve_table(txn: &Txn<'_>, raw: &str) -> Result<rizzdb_core::Tab
             | rizzdb_txn::ResolvedCatalogObject::Sequence { .. },
         ) => Err(Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::WrongObjectType,
-            message: format!("\"{raw}\" is not a table"),
+            message: format!("\"{}\" is not a table", raw.display_sql()),
         }),
         None => Err(Error::UnknownTableName {
-            name: raw.to_owned(),
+            name: raw.display_sql(),
         }),
     }
 }
 
-fn resolve_view_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
+fn resolve_view_key(
+    txn: &Txn<'_>,
+    raw: &rizzdb_core::ParsedObjectName,
+) -> Option<rizzdb_core::ObjectName> {
     let sp = active_search_path(txn);
     match txn.resolve_catalog_object(raw, &sp) {
         Some(rizzdb_txn::ResolvedCatalogObject::View { def, .. }) => Some(def.name.clone()),
@@ -123,7 +132,10 @@ fn resolve_view_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
     }
 }
 
-fn resolve_sequence_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
+fn resolve_sequence_key(
+    txn: &Txn<'_>,
+    raw: &rizzdb_core::ParsedObjectName,
+) -> Option<rizzdb_core::ObjectName> {
     let sp = active_search_path(txn);
     match txn.resolve_catalog_object(raw, &sp) {
         Some(rizzdb_txn::ResolvedCatalogObject::Sequence { name, .. }) => Some(name),
@@ -132,13 +144,13 @@ fn resolve_sequence_key(txn: &Txn<'_>, raw: &str) -> Option<String> {
 }
 
 type ResolvedOwner = (
-    Option<(String, String)>,
+    Option<(rizzdb_core::ObjectName, String)>,
     Option<(rizzdb_core::TableId, ColumnId)>,
 );
 
 fn resolve_owned_by(
     txn: &Txn<'_>,
-    owned: &Option<Option<(String, String)>>,
+    owned: &Option<Option<(rizzdb_core::ParsedObjectName, String)>>,
 ) -> Result<ResolvedOwner> {
     match owned {
         None | Some(None) => Ok((None, None)),
@@ -157,10 +169,10 @@ fn resolve_owned_by(
 
 pub(super) fn build_sequence_def(
     txn: &Txn<'_>,
-    canonical_name: String,
+    canonical_name: rizzdb_core::ObjectName,
     default_type: DataType,
     opts: &SequenceOptions,
-    explicit_owner: Option<(String, String)>,
+    explicit_owner: Option<(rizzdb_core::ObjectName, String)>,
     identity: Option<rizzdb_core::IdentityKind>,
 ) -> Result<rizzdb_core::SequenceDef> {
     let data_type = opts.data_type.unwrap_or(default_type);
@@ -223,7 +235,7 @@ fn exec_create_table_as_in_txn(
             return Ok(SqlResult::Ddl);
         }
         return Err(Error::TableExists {
-            name: canonical_name,
+            name: canonical_name.display_sql(),
         });
     }
     let query_parsed = rizzdb_sql::parse(&ctas.query_sql)?;
@@ -311,30 +323,30 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
             return Ok(());
         }
         return Err(Error::TableExists {
-            name: canonical_name,
+            name: canonical_name.display_sql(),
         });
     }
     let mut default_exprs = ct.default_exprs.clone();
     let mut auto_seqs: Vec<(String, rizzdb_core::SequenceDef)> =
         Vec::with_capacity(ct.auto_sequences.len());
     if !ct.auto_sequences.is_empty() {
-        let (tbl_schema, tbl_bare) = rizzdb_core::split_schema_name(&canonical_name);
-        let mut used_keys: rizzdb_core::FxSet<String> = rizzdb_core::FxSet::new();
+        let (tbl_schema, tbl_bare) = (canonical_name.schema(), canonical_name.name());
+        let mut used_keys: rizzdb_core::FxSet<rizzdb_core::ObjectName> = rizzdb_core::FxSet::new();
         for auto in &ct.auto_sequences {
             let base_bare = format!("{tbl_bare}_{}_seq", auto.column);
             let mut cand_bare = base_bare.clone();
-            let mut cand_key = rizzdb_core::make_schema_key(tbl_schema, &cand_bare);
+            let mut cand_key = rizzdb_core::ObjectName::new(tbl_schema, &cand_bare);
             let mut suffix = 1usize;
-            while used_keys.contains(&cand_key.to_ascii_lowercase())
+            while used_keys.contains(&cand_key)
                 || txn.sequence_def(&cand_key).is_some()
                 || txn.table(&cand_key).is_ok()
                 || txn.view(&cand_key).is_some()
             {
                 cand_bare = format!("{base_bare}_{suffix}");
-                cand_key = rizzdb_core::make_schema_key(tbl_schema, &cand_bare);
+                cand_key = rizzdb_core::ObjectName::new(tbl_schema, &cand_bare);
                 suffix += 1;
             }
-            used_keys.insert(cand_key.to_ascii_lowercase());
+            used_keys.insert(cand_key.clone());
             let seq_def = build_sequence_def(
                 txn,
                 cand_key.clone(),
@@ -369,10 +381,7 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
         &ct.foreign_keys,
         &ct.type_bounds,
     )?;
-    let pk_name = ct
-        .primary_key_name
-        .as_deref()
-        .map(|n| super::index_ddl::schema_index_name(&canonical_name, n));
+    let pk_name = ct.primary_key_name.clone();
     let created = txn.create_table_with_named_pk_and_unique_indexes(
         input,
         ct.storage,
@@ -403,7 +412,7 @@ fn exec_create_sequence_in_txn(txn: &mut Txn<'_>, cs: &CreateSequence) -> Result
             return Ok(());
         }
         return Err(Error::TableExists {
-            name: canonical_name,
+            name: canonical_name.display_sql(),
         });
     }
     let def = build_sequence_def(
@@ -423,20 +432,20 @@ fn exec_alter_sequence_in_txn(txn: &mut Txn<'_>, alt: &AlterSequence) -> Result<
         if resolve_table(txn, &alt.name).is_ok() || resolve_view_key(txn, &alt.name).is_some() {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::WrongObjectType,
-                message: format!("\"{}\" is not a sequence", alt.name),
+                message: format!("\"{}\" is not a sequence", alt.name.display_sql()),
             });
         }
         if alt.if_exists {
             return Ok(());
         }
         return Err(Error::UnknownTableName {
-            name: alt.name.clone(),
+            name: alt.name.display_sql(),
         });
     };
     let current = txn
         .sequence_def(&seq_key)
         .ok_or_else(|| Error::UnknownTableName {
-            name: alt.name.clone(),
+            name: alt.name.display_sql(),
         })?;
     let mut next = (*current).clone();
     let opts = &alt.options;
@@ -506,7 +515,7 @@ fn exec_alter_sequence_in_txn(txn: &mut Txn<'_>, alt: &AlterSequence) -> Result<
 
 fn exec_drop_sequences_in_txn(
     txn: &mut Txn<'_>,
-    names: &[String],
+    names: &[rizzdb_core::ParsedObjectName],
     if_exists: bool,
     cascade: bool,
 ) -> Result<()> {
@@ -516,10 +525,12 @@ fn exec_drop_sequences_in_txn(
         } else if resolve_table(txn, name).is_ok() || resolve_view_key(txn, name).is_some() {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::WrongObjectType,
-                message: format!("\"{name}\" is not a sequence"),
+                message: format!("\"{}\" is not a sequence", name.display_sql()),
             });
         } else if !if_exists {
-            return Err(Error::UnknownTableName { name: name.clone() });
+            return Err(Error::UnknownTableName {
+                name: name.display_sql(),
+            });
         }
     }
     Ok(())
@@ -714,8 +725,7 @@ pub(super) fn exec_stmt_in_txn(
                     predicate: bound_pred,
                 }
             };
-            let scoped = super::index_ddl::schema_index_name(&def.name, name);
-            let _ = txn.create_index_def(&scoped, table_id, kind, *if_not_exists)?;
+            let _ = txn.create_index_def(name, table_id, kind, *if_not_exists)?;
             Ok(SqlResult::Ddl)
         }),
         Utility::DropIndex { name, if_exists } => with_stmt_savepoint(txn, |txn| {
@@ -822,7 +832,7 @@ type PreparedCreateTable = (
 #[allow(clippy::too_many_arguments)]
 fn prepare_create_table_ddl(
     ro: &Txn<'_>,
-    name: &str,
+    name: &rizzdb_core::ObjectName,
     columns: &[rizzdb_core::ColumnDef],
     primary_key: &[String],
     default_exprs: &[(String, String)],
@@ -831,14 +841,15 @@ fn prepare_create_table_ddl(
     foreign_keys: &[ParsedForeignKey],
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
 ) -> Result<PreparedCreateTable> {
-    rizzdb_sql::Limit::Columns.check(columns.len(), || format!("table {name:?}"))?;
+    rizzdb_sql::Limit::Columns
+        .check(columns.len(), || format!("table {:?}", name.display_sql()))?;
     let col_index: FxMap<&str, ColumnId> = columns
         .iter()
         .enumerate()
         .map(|(pos, c)| {
             let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
                 kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-                message: format!("table {name:?} has too many columns"),
+                message: format!("table {:?} has too many columns", name.display_sql()),
             })?);
             Ok((c.name.as_str(), cid))
         })
@@ -887,11 +898,10 @@ fn prepare_create_table_ddl(
             canonical_names.push(columns[cid.index()].name.as_str());
         }
         let idx_name = if let Some(explicit) = opt_name {
-            let scoped = super::index_ddl::schema_index_name(name, explicit);
-            used_unique_names.insert(scoped.clone());
-            scoped
+            used_unique_names.insert(explicit.clone());
+            explicit.clone()
         } else {
-            let base_name = format!("{name}_{}_key", canonical_names.join("_"));
+            let base_name = format!("{}_{}_key", name.name(), canonical_names.join("_"));
             if used_unique_names.insert(base_name.clone()) {
                 base_name
             } else {
@@ -922,7 +932,7 @@ fn prepare_create_table_ddl(
         stmt_res.get(),
     )?;
     let input = TableDefInput {
-        name: name.to_owned(),
+        name: name.clone(),
         columns: columns.to_vec(),
         primary_key: pk_ids,
     };
@@ -1131,17 +1141,16 @@ pub(super) fn exec_stmt_on_engine(
             };
             drop(entered);
             drop(ro);
-            let scoped = super::index_ddl::schema_index_name(&def.name, name);
             let res = if *fulltext {
-                engine.create_fulltext_index(&scoped, table_id, plain_col_ids)
+                engine.create_fulltext_index(name, table_id, plain_col_ids)
             } else if *bitmap {
                 if plain_col_ids.len() == 1 && bands[0].is_none() {
                     if def.columns[plain_col_ids[0].index()].data_type
                         == rizzdb_core::DataType::Json
                     {
-                        engine.create_json_bitmap_index(&scoped, table_id, plain_col_ids[0])
+                        engine.create_json_bitmap_index(name, table_id, plain_col_ids[0])
                     } else {
-                        engine.create_index(&scoped, table_id, plain_col_ids[0])
+                        engine.create_index(name, table_id, plain_col_ids[0])
                     }
                 } else {
                     let cols = plain_col_ids
@@ -1162,12 +1171,12 @@ pub(super) fn exec_stmt_on_engine(
                             Ok(rizzdb_core::BitmapColumn { column, bands })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    engine.create_bitmap_index(&scoped, table_id, &cols)
+                    engine.create_bitmap_index(name, table_id, &cols)
                 }
             } else {
                 let (bound_keys, bound_pred) = bound_ordered.expect("ordered index bound");
                 let created = engine.create_ordered_index_full(
-                    &scoped,
+                    name,
                     table_id,
                     bound_keys,
                     desc.clone(),
@@ -1310,10 +1319,7 @@ pub(super) fn exec_stmt_on_engine(
 /// acyclic (catching self-referential or mutually recursive `OR REPLACE` definitions).
 fn exec_create_view_in_txn(txn: &mut Txn<'_>, cv: &CreateView) -> Result<()> {
     let def = prepare_create_view_ddl(txn, cv)?;
-    let check_sql = format!(
-        "SELECT * FROM {}",
-        rizzdb_core::quote_sql_table_ref(&def.name)
-    );
+    let check_sql = format!("SELECT * FROM {}", def.name.quoted_sql());
     txn.create_view(def, cv.or_replace)?;
     if cv.or_replace {
         let parsed = rizzdb_sql::parse(&check_sql)?;
@@ -1331,25 +1337,18 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
     let canonical_name = resolve_create_name(txn, &cv.name)?;
     if txn.table(&canonical_name).is_ok() || txn.sequence_def(&canonical_name).is_some() {
         return Err(Error::TableExists {
-            name: canonical_name,
+            name: canonical_name.display_sql(),
         });
     }
     let existing = txn.view(&canonical_name);
     if !cv.or_replace && existing.is_some() {
         return Err(Error::TableExists {
-            name: canonical_name,
+            name: canonical_name.display_sql(),
         });
     }
     let cat = pg_catalog::CatalogReader::new(txn);
-    let (bound_select, expanded_sql, mut deps) =
+    let (bound_select, expanded_sql, deps) =
         rizzdb_sql::bind_view_definition(&cv.query_sql, &crate::reader::ReaderCatalog(&cat))?;
-    for dep in &mut deps {
-        if let rizzdb_core::ViewDep::Sequence { name } = dep
-            && let Some(canon) = resolve_sequence_key(txn, name)
-        {
-            *name = canon;
-        }
-    }
     let mut cols: Vec<(String, rizzdb_core::DataType)> = bound_select.output_schema;
     if let Some(explicit_cols) = &cv.columns {
         if explicit_cols.len() > cols.len() {
@@ -1368,7 +1367,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
     }
     let mut seen = rizzdb_core::FxSet::with_capacity(cols.len());
     for (cname, _) in &cols {
-        if !seen.insert(cname.to_ascii_lowercase()) {
+        if !seen.insert(cname.as_str()) {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::DuplicateAlias,
                 message: format!("column {cname:?} specified more than once"),
@@ -1384,7 +1383,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
         }
         for (i, (old_name, old_ty)) in old.columns.iter().enumerate() {
             let (new_name, new_ty) = &cols[i];
-            if !old_name.eq_ignore_ascii_case(new_name) {
+            if old_name != new_name {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::Syntax,
                     message: format!(
@@ -1415,40 +1414,41 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
 /// (`docs/internals/mvcc-and-transactions.md`).
 fn exec_drop_views_in_txn(
     txn: &mut Txn<'_>,
-    names: &[String],
+    names: &[rizzdb_core::ParsedObjectName],
     if_exists: bool,
     cascade: bool,
 ) -> Result<()> {
-    let mut targets: Vec<String> = Vec::new();
-    let mut target_keys: rizzdb_core::FxSet<String> = rizzdb_core::FxSet::new();
+    let mut targets: Vec<rizzdb_core::ObjectName> = Vec::new();
+    let mut target_keys: rizzdb_core::FxSet<rizzdb_core::ObjectName> = rizzdb_core::FxSet::new();
     for name in names {
         if let Some(resolved) = resolve_view_key(txn, name) {
-            let key = resolved.to_ascii_lowercase();
-            if target_keys.insert(key) {
+            if target_keys.insert(resolved.clone()) {
                 targets.push(resolved);
             }
         } else if resolve_table(txn, name).is_ok() || resolve_sequence_key(txn, name).is_some() {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::Syntax,
-                message: format!("\"{name}\" is not a view"),
+                message: format!("\"{}\" is not a view", name.display_sql()),
             });
         } else if !if_exists {
-            return Err(Error::UnknownTableName { name: name.clone() });
+            return Err(Error::UnknownTableName {
+                name: name.display_sql(),
+            });
         }
     }
     if targets.is_empty() {
         return Ok(());
     }
     let closure = txn.transitive_dependent_views(targets);
-    let dependents: Vec<&String> = closure
+    let dependents: Vec<&rizzdb_core::ObjectName> = closure
         .iter()
-        .filter(|v| !target_keys.contains(&v.to_ascii_lowercase()))
+        .filter(|v| !target_keys.contains(*v))
         .collect();
     if !cascade && let Some(dep) = dependents.first() {
         return Err(Error::DependentObjectsStillExist {
             message: format!(
                 "cannot drop view because view {:?} depends on it; use DROP VIEW ... CASCADE",
-                dep
+                dep.display_sql()
             ),
         });
     }

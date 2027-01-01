@@ -44,7 +44,8 @@ impl<'e> Txn<'e> {
                 .engine
                 .config
                 .column_primary_tables
-                .contains(&input.name)
+                .iter()
+                .any(|t| t == input.name.name() || t == &input.name.display_sql())
         {
             TableStorage::Column
         } else if self.engine.config.row_storage == RowStorage::Lsm {
@@ -105,7 +106,7 @@ impl<'e> Txn<'e> {
                     });
                 }
             }
-            let (target_schema, _) = rizzdb_core::split_schema_name(&def.name);
+            let target_schema = def.name.schema();
             if !store.catalog.schema_exists(ver, target_schema) {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::InvalidSchemaName,
@@ -119,15 +120,17 @@ impl<'e> Txn<'e> {
                 if if_not_exists {
                     return Ok(None);
                 }
-                return Err(Error::TableExists { name: def.name });
+                return Err(Error::TableExists {
+                    name: def.name.display_sql(),
+                });
             }
             #[cfg(feature = "testing")]
             if def.storage.is_lsm() && self.engine.config.row_storage == RowStorage::Reference {
-                return Err(lsm_unsupported(&def.name));
+                return Err(lsm_unsupported(&def.name.display_sql()));
             }
             #[cfg(not(feature = "testing"))]
             if !def.storage.is_lsm() {
-                return Err(crate::open::reference_unsupported(&def.name));
+                return Err(crate::open::reference_unsupported(&def.name.display_sql()));
             }
             if pk_offset + unique_indexes.len() > usize::from(u16::MAX) {
                 return Err(Error::InvalidSchema {
@@ -141,7 +144,12 @@ impl<'e> Txn<'e> {
             }
             let mut index_defs: Vec<IndexDef> = Vec::with_capacity(1 + unique_indexes.len());
             let mut seen_names = BTreeSet::new();
-            let name_taken = |cand: &str| store.catalog.index_by_name(ver, cand).is_some();
+            let name_taken = |cand: &str| {
+                store
+                    .catalog
+                    .index_by_name(ver, target_schema, cand)
+                    .is_some()
+            };
             if let Some(pk_id) = primary_key_index {
                 let pk_name = if let Some(explicit) = primary_key_name {
                     if name_taken(&explicit) {
@@ -149,11 +157,11 @@ impl<'e> Txn<'e> {
                     }
                     explicit
                 } else {
-                    let mut cand_pk = format!("{}_pkey", def.name);
+                    let mut cand_pk = format!("{}_pkey", def.name.name());
                     if name_taken(&cand_pk) || unique_indexes.iter().any(|(n, _)| n == &cand_pk) {
                         let mut suffix = 1u64;
                         loop {
-                            let cand = format!("{}_pkey{suffix}", def.name);
+                            let cand = format!("{}_pkey{suffix}", def.name.name());
                             if !name_taken(&cand) && !unique_indexes.iter().any(|(n, _)| n == &cand)
                             {
                                 cand_pk = cand;
@@ -359,7 +367,10 @@ impl<'e> Txn<'e> {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
             let table_def = store.catalog.table_def(ver, table)?.clone();
-            let name_taken = store.catalog.index_by_name(ver, name).is_some();
+            let name_taken = store
+                .catalog
+                .index_by_name(ver, table_def.name.schema(), name)
+                .is_some();
             if name_taken && if_not_exists {
                 return Ok(None);
             }
@@ -863,7 +874,7 @@ impl<'e> Txn<'e> {
         &self,
         table: TableId,
         column: Option<ColumnId>,
-    ) -> Vec<String> {
+    ) -> Vec<rizzdb_core::ObjectName> {
         self.live_views()
             .into_iter()
             .filter(|v| {
@@ -883,56 +894,42 @@ impl<'e> Txn<'e> {
     }
 
     /// Direct live views depending on `view_name` via [`rizzdb_core::ViewDep::View`].
-    pub fn dependent_views_for_view(&self, view_name: &str) -> Vec<String> {
+    pub fn dependent_views_for_view(
+        &self,
+        view_name: &rizzdb_core::ObjectName,
+    ) -> Vec<rizzdb_core::ObjectName> {
         self.live_views()
             .into_iter()
             .filter(|v| {
-                v.deps.iter().any(|d| {
-                    matches!(
-                        d,
-                        rizzdb_core::ViewDep::View { name }
-                            if name.eq_ignore_ascii_case(view_name)
-                    )
-                })
+                v.deps
+                    .iter()
+                    .any(|d| matches!(d, rizzdb_core::ViewDep::View { name } if name == view_name))
             })
             .map(|v| v.name.clone())
             .collect()
     }
 
     /// Direct live views depending on `seq_name` via [`rizzdb_core::ViewDep::Sequence`].
-    pub fn dependent_views_for_sequence(&self, seq_name: &str) -> Vec<String> {
-        let canonical = {
-            let (sch, bare) = rizzdb_core::parse_qualified_ident(seq_name);
-            match sch {
-                Some(s) => rizzdb_core::make_schema_key(&s, &bare),
-                None => bare,
-            }
-        };
-        let (seq_sch, seq_bare) = rizzdb_core::split_schema_name(&canonical);
+    pub fn dependent_views_for_sequence(
+        &self,
+        seq_name: &rizzdb_core::ObjectName,
+    ) -> Vec<rizzdb_core::ObjectName> {
         self.live_views()
             .into_iter()
             .filter(|v| {
-                v.deps.iter().any(|d| {
-                    if let rizzdb_core::ViewDep::Sequence { name } = d {
-                        let (dsch, dbare) = rizzdb_core::parse_qualified_ident(name);
-                        let dep_canon = match dsch {
-                            Some(s) => rizzdb_core::make_schema_key(&s, &dbare),
-                            None => dbare,
-                        };
-                        dep_canon.eq_ignore_ascii_case(&canonical)
-                            || (seq_sch.eq_ignore_ascii_case("public")
-                                && dep_canon.eq_ignore_ascii_case(seq_bare))
-                    } else {
-                        false
-                    }
-                })
+                v.deps.iter().any(
+                    |d| matches!(d, rizzdb_core::ViewDep::Sequence { name } if name == seq_name),
+                )
             })
             .map(|v| v.name.clone())
             .collect()
     }
 
     /// Direct live views depending on `enum_id` via [`rizzdb_core::ViewDep::Enum`].
-    pub fn dependent_views_for_enum(&self, enum_id: rizzdb_core::EnumTypeId) -> Vec<String> {
+    pub fn dependent_views_for_enum(
+        &self,
+        enum_id: rizzdb_core::EnumTypeId,
+    ) -> Vec<rizzdb_core::ObjectName> {
         self.live_views()
             .into_iter()
             .filter(|v| {
@@ -946,13 +943,15 @@ impl<'e> Txn<'e> {
 
     /// Computes the transitive closure of live views depending on `seeds` (including `seeds`
     /// themselves, ordered so dependents follow their targets).
-    pub fn transitive_dependent_views(&self, seeds: Vec<String>) -> Vec<String> {
+    pub fn transitive_dependent_views(
+        &self,
+        seeds: Vec<rizzdb_core::ObjectName>,
+    ) -> Vec<rizzdb_core::ObjectName> {
         let all_views = self.live_views();
-        let mut out: Vec<String> = Vec::new();
-        let mut seen: rizzdb_core::FxSet<String> = rizzdb_core::FxSet::new();
+        let mut out: Vec<rizzdb_core::ObjectName> = Vec::new();
+        let mut seen: rizzdb_core::FxSet<rizzdb_core::ObjectName> = rizzdb_core::FxSet::new();
         for s in seeds {
-            let key = s.to_ascii_lowercase();
-            if seen.insert(key) {
+            if seen.insert(s.clone()) {
                 out.push(s);
             }
         }
@@ -961,18 +960,14 @@ impl<'e> Txn<'e> {
             let cur = out[idx].clone();
             idx += 1;
             for v in &all_views {
-                let vkey = v.name.to_ascii_lowercase();
-                if seen.contains(&vkey) {
+                if seen.contains(&v.name) {
                     continue;
                 }
-                if v.deps.iter().any(|d| {
-                    matches!(
-                        d,
-                        rizzdb_core::ViewDep::View { name }
-                            if name.eq_ignore_ascii_case(&cur)
-                    )
-                }) {
-                    seen.insert(vkey);
+                if v.deps
+                    .iter()
+                    .any(|d| matches!(d, rizzdb_core::ViewDep::View { name } if *name == cur))
+                {
+                    seen.insert(v.name.clone());
                     out.push(v.name.clone());
                 }
             }
@@ -1028,17 +1023,14 @@ impl<'e> Txn<'e> {
                         .iter()
                         .find(|fk| fk.parent_table == table)
                     {
-                        let cname = fk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_fkey", other.name));
-                        fk_children.push((other.id, other.name.clone(), cname));
+                        let cname = other.effective_fk_name(fk);
+                        fk_children.push((other.id, other.name.display_sql(), cname));
                     }
                 }
                 let live_indexes = store.catalog.live_indexes_of(ver, table);
                 (table_name, fk_children, live_indexes)
             };
-            let owned_sequences: Vec<String> = self
+            let owned_sequences: Vec<rizzdb_core::ObjectName> = self
                 .live_sequences()
                 .into_iter()
                 .filter(|seq| seq.is_owned_by_table(table, &table_name))
@@ -1049,7 +1041,8 @@ impl<'e> Txn<'e> {
                 seed_views.extend(self.dependent_views_for_sequence(sq));
             }
             let dep_views = self.transitive_dependent_views(seed_views);
-            let mut seq_default_refs: Vec<(TableId, ColumnId, String, String)> = Vec::new();
+            let mut seq_default_refs: Vec<(TableId, ColumnId, rizzdb_core::ObjectName, String)> =
+                Vec::new();
             if !owned_sequences.is_empty() {
                 for other in self.live_tables() {
                     if other.id == table {
@@ -1173,21 +1166,20 @@ impl<'e> Txn<'e> {
             s.ops.push(CatalogChange::DropIndex { index: idx_id });
         }
         for seq_name in owned_sequences {
-            let key_lower = seq_name.to_ascii_lowercase();
             s.overlay
                 .catalog
                 .add_sequence(crate::catalog::SequenceEntry {
                     commit_ts: read_ts,
                     version: next_ver,
-                    key: Arc::from(key_lower.as_str()),
+                    key: seq_name.clone(),
                     def: None,
                     value_only: false,
                 });
             if let Ok(mut guard) = s.staged_seq_overrides.lock()
-                && let Some(prev) = guard.remove(&key_lower)
+                && let Some(prev) = guard.remove(&seq_name)
                 && let Some(m) = mark.as_mut()
             {
-                m.removed_seq_overrides.push((key_lower, prev));
+                m.removed_seq_overrides.push((seq_name.clone(), prev));
             }
             s.ops.push(CatalogChange::DropSequence { name: seq_name });
         }

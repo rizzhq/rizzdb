@@ -183,7 +183,8 @@ fn analyze_jsonb_ndistinct_drives_join_order() {
 
         let tid = {
             let ro = engine.begin_read_only();
-            ro.table("fact").unwrap()
+            ro.table(&rizzdb_core::ObjectName::in_public("fact"))
+                .unwrap()
         };
         let stats = engine
             .jsonb_path_stats(tid, ColumnId::new(1))
@@ -226,7 +227,8 @@ fn analyze_jsonb_untracked_bound_and_ddl_invalidation() {
         execute_sql(&engine, "ANALYZE wide (doc)").unwrap();
         let tid = {
             let ro = engine.begin_read_only();
-            ro.table("wide").unwrap()
+            ro.table(&rizzdb_core::ObjectName::in_public("wide"))
+                .unwrap()
         };
         let stats = engine
             .jsonb_path_stats(tid, ColumnId::new(1))
@@ -262,7 +264,8 @@ fn analyze_jsonb_untracked_bound_and_ddl_invalidation() {
         execute_sql(&engine, "TRUNCATE TABLE wide").unwrap();
         let new_tid = {
             let ro = engine.begin_read_only();
-            ro.table("wide").unwrap()
+            ro.table(&rizzdb_core::ObjectName::in_public("wide"))
+                .unwrap()
         };
         assert_ne!(tid, new_tid);
         assert!(

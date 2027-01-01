@@ -280,7 +280,12 @@ fn mixed_direction_ordered_index_pushdown_ranges_nulls_and_reopen() {
         }
         // Populate first 300 rows BEFORE creating indexes so online backfill is exercised on DESC keys.
         let ro = engine.begin_read_only();
-        let tids = [ro.table("items").unwrap(), ro.table("oracle").unwrap()];
+        let tids = [
+            ro.table(&rizzdb_core::ObjectName::in_public("items"))
+                .unwrap(),
+            ro.table(&rizzdb_core::ObjectName::in_public("oracle"))
+                .unwrap(),
+        ];
         drop(ro);
         let alpha = Value::text("alpha");
         let beta = Value::text("beta");
@@ -335,7 +340,7 @@ fn mixed_direction_ordered_index_pushdown_ranges_nulls_and_reopen() {
         )
         .unwrap();
         for idx_name in ["idx_cat_mixed", "idx_tag_mixed", "idx_uniq_desc"] {
-            let idx_id = engine.begin_read_only().index(idx_name).unwrap();
+            let idx_id = engine.begin_read_only().index("public", idx_name).unwrap();
             engine
                 .wait_index_ready(idx_id, std::time::Duration::from_secs(10))
                 .unwrap();
@@ -556,7 +561,10 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
         // Insert 5,000 rows across 10 dim values (500 rows per dim; 90% = 4,500 > 4,096
         // RANGE_ESTIMATE_MIN_ENTRIES even under RIZZDB_LSM_TINY=1), then build indexes and
         // checkpoint so run metadata exists.
-        let tid = e.begin_read_only().table("ev").unwrap();
+        let tid = e
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("ev"))
+            .unwrap();
         let eu = Value::text("eu");
         let us = Value::text("us");
         let mut tx = e.begin();
@@ -587,7 +595,7 @@ fn leading_in_list_on_ordered_index_sql_and_cost_rule() {
         let ro = e.begin_read_only();
         let wait_ids: Vec<_> = ["idx_dim_ts", "idx_dim_reg_ts"]
             .into_iter()
-            .map(|n| ro.index(n).expect("index"))
+            .map(|n| ro.index("public", n).expect("index"))
             .collect();
         drop(ro);
         for id in wait_ids {
@@ -691,7 +699,10 @@ fn slow_ordered_index_single_cursor_count_and_cost_crossover() {
             execute_sql(&e, &format!("INSERT INTO inv VALUES {}", vals.join(", "))).unwrap();
         }
         e.checkpoint_flushing().unwrap();
-        let tid = e.begin_read_only().table("inv").unwrap();
+        let tid = e
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("inv"))
+            .unwrap();
         e.lsm_compact_all(tid).unwrap();
 
         // 1. Narrow range (stock < 20 -> 500 rows): uses OrderedIndex and counts directly with
@@ -1462,7 +1473,7 @@ fn create_unique_index_is_synchronous_validates_duplicates_and_enforces_immediat
             // Index was cleanly dropped so retrying after removing the duplicate succeeds.
             let ro = engine.begin_read_only();
             assert!(
-                ro.index("dups_u").is_none(),
+                ro.index("public", "dups_u").is_none(),
                 "{storage}/bg={bg}: failed unique index must not remain in catalog"
             );
             drop(ro);
@@ -1714,7 +1725,9 @@ fn planner_stop_prefilter_walk_cap_json_cost_and_patch_derived_skip() {
     );
     {
         let ro = engine.begin_read_only();
-        let tid = ro.table("catalog").unwrap();
+        let tid = ro
+            .table(&rizzdb_core::ObjectName::in_public("catalog"))
+            .unwrap();
         let price_idx = ro
             .indexes_of(tid)
             .into_iter()
@@ -2155,7 +2168,9 @@ fn shredded_json_multi_get_and_bitmap_scan_parity() {
 
         // 1. Direct Txn::fetch_rows_columns_with_json parity against full-JSON fetch + eval.
         {
-            let tid = tx.table("devices").unwrap();
+            let tid = tx
+                .table(&rizzdb_core::ObjectName::in_public("devices"))
+                .unwrap();
             let ids: Vec<RowId> = (1..=1503).step_by(5).map(RowId::new).collect();
             let projs = vec![
                 JsonPathProj {
@@ -2387,7 +2402,9 @@ fn interval_and_interval_array_ordered_indexes_preserve_exact_repr_and_unique_se
         }
 
         // Direct `Txn::index_entries` (no heap fetch) exercises `Key::decode_index` losslessly.
-        let durations_id = rtx.table("durations").unwrap();
+        let durations_id = rtx
+            .table(&rizzdb_core::ObjectName::in_public("durations"))
+            .unwrap();
         let durations_def = rizzdb_query::Reader::table_def(&rtx, durations_id).unwrap();
         let durations_indexes = rizzdb_query::Reader::indexes_of(&rtx, durations_id);
         let idx_iv_b_def = durations_indexes

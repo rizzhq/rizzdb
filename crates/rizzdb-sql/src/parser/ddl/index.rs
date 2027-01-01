@@ -24,7 +24,7 @@ impl<'a> Parser<'a> {
         };
         let name = self.parse_ident()?;
         self.expect_kw("ON")?;
-        let table = self.parse_table_name()?;
+        let table = self.parse_object_name()?;
         let mut bitmap = false;
         if self.eat_kw("USING") {
             if self.eat_kw("BITMAP") {

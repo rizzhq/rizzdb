@@ -28,7 +28,7 @@ fn table() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![c("k", false), c("team", true), c("v", false)],
         primary_key: vec![ColumnId::ZERO],
     }
@@ -699,7 +699,7 @@ fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
         let (t, _) = e.create_table(table()).unwrap();
         let (other, _) = e
             .create_table(TableDefInput {
-                name: "other".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("other"),
                 ..table()
             })
             .unwrap();
@@ -835,7 +835,7 @@ fn permanent_ordered_index_build_failure_persists_across_wal_and_checkpoint_reop
             drop(e);
             let e = Engine::open(Arc::new(vfs.clone()), reopen_cfg).unwrap();
             let ro = e.begin_read_only();
-            let reopened_t = ro.table("t").unwrap();
+            let reopened_t = ro.table(&rizzdb_core::ObjectName::in_public("t")).unwrap();
             assert_eq!(ro.indexes_of(reopened_t).len(), 2);
         } else {
             // Exercise explicit `drop_index` cleanup: unblocks `drop_column` and name reuse.
@@ -1026,7 +1026,7 @@ fn shared_row_cache_bounds_memory_across_many_tables() {
     let mut tables = Vec::new();
     for idx in 0..10 {
         let def = TableDefInput {
-            name: format!("rc_t{idx}"),
+            name: rizzdb_core::ObjectName::in_public(format!("rc_t{idx}")),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),
@@ -1083,7 +1083,7 @@ fn oversized_primary_key_and_ordered_index_key_rejected() {
         // 1. Oversized TEXT primary key (including NUL-escaping expansion past 16 KiB).
         let (pk_t, _) = e
             .create_table(TableDefInput {
-                name: "text_pk".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("text_pk"),
                 columns: vec![ColumnDef {
                     name: "k".to_owned(),
                     data_type: DataType::Text,
@@ -1122,7 +1122,7 @@ fn oversized_primary_key_and_ordered_index_key_rejected() {
         // builds reject it cleanly without infinite retry or manifest corruption.
         let (idx_t, _) = e
             .create_table(TableDefInput {
-                name: "text_idx".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("text_idx"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),

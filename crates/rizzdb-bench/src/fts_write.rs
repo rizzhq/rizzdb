@@ -129,7 +129,7 @@ fn run_case(dir: &Path, writers: usize, seconds: u64, doc_bytes: usize) -> FtsWr
         Engine::create(Arc::new(StdVfs::new(dir).expect("vfs")), cfg).expect("create engine"),
     );
     let def = TableDefInput {
-        name: "docs".into(),
+        name: rizzdb_core::ObjectName::in_public("docs"),
         columns: vec![
             ColumnDef {
                 name: "id".into(),

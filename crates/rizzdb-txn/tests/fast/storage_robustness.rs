@@ -22,7 +22,7 @@ fn docs_schema(name: &str) -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             col("id", DataType::Int64, false),
             col("cat", DataType::Text, false),

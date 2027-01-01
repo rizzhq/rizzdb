@@ -31,6 +31,14 @@ use std::time::Duration;
 use rizzdb_log::{SimVfs, StdVfs, Vfs};
 use rizzdb_txn::{BackupOptions, Engine, EngineConfig, Maintenance, RowStorage};
 
+fn resolve_api_table_name(table: &str) -> rizzdb_core::ObjectName {
+    let parsed = rizzdb_core::ParsedObjectName::parse_sql_ident(table);
+    match parsed.schema {
+        Some(schema) => rizzdb_core::ObjectName::new(schema, parsed.name),
+        None => rizzdb_core::ObjectName::in_public(parsed.name),
+    }
+}
+
 /// The profile of a query — counters and exclusive phase times of what a closure did on the
 /// calling thread ([`profile::capture`]); `EXPLAIN ANALYZE` prints one.
 pub use rizzdb_core::profile;
@@ -438,7 +446,7 @@ impl Database {
     /// readable at the current visible timestamp. Returns `true` if all indexes are ready.
     pub fn wait_indexes_ready(&self, table: &str, timeout: Duration) -> Result<bool> {
         let ro = self.engine.begin_read_only();
-        let table_id = ro.table(table)?;
+        let table_id = ro.table(&resolve_api_table_name(table))?;
         let indexes = ro.indexes_of(table_id);
         drop(ro);
         // Wait for ordered indexes first because their `IndexReady` commits advance
@@ -491,7 +499,10 @@ impl Database {
     /// An unknown table, `Unsupported` for a table not stored in an LSM tree, the checkpoint's
     /// or a compaction's error.
     pub fn compact_table(&self, table: &str) -> Result<()> {
-        let table_id = self.engine.begin_read_only().table(table)?;
+        let table_id = self
+            .engine
+            .begin_read_only()
+            .table(&resolve_api_table_name(table))?;
         self.engine.checkpoint_flushing()?;
         self.engine.lsm_compact_all(table_id)
     }
@@ -538,7 +549,7 @@ impl Database {
     {
         let (table_id, cat_ver, def) = {
             let tx = self.engine.begin_read_only();
-            let id = tx.table(table)?;
+            let id = tx.table(&resolve_api_table_name(table))?;
             let def = tx.table_def(id)?;
             (id, tx.snapshot().catalog_version, def)
         };
@@ -712,7 +723,7 @@ impl Database {
         statement.check_now()?;
         let mut tx = self.engine.begin();
         tx.set_durability(durability);
-        let table_id = tx.table(table)?;
+        let table_id = tx.table(&resolve_api_table_name(table))?;
         let def = tx.table_def(table_id)?;
         let has_checks = !def.constraints.checks.is_empty();
         let has_fks = !def.constraints.foreign_keys.is_empty();

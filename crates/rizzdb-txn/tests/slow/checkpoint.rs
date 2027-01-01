@@ -71,7 +71,7 @@ use rand_chacha::ChaCha8Rng;
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -1008,7 +1008,10 @@ fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
         if halt % 16 == 0 {
             let (p, i) = {
                 let tx = engine.begin_read_only();
-                (tx.index("p").unwrap(), tx.index("i").unwrap())
+                (
+                    tx.index("public", "p").unwrap(),
+                    tx.index("public", "i").unwrap(),
+                )
             };
             let ts = engine.visible_ts();
             let wait = std::time::Duration::from_secs(10);

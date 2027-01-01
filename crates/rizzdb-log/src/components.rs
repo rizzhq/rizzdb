@@ -680,7 +680,7 @@ mod tests {
     fn table_def(id: u32) -> TableDef {
         TableDef {
             id: TableId::new(id),
-            name: format!("t{id}"),
+            name: rizzdb_core::ObjectName::in_public(format!("t{id}")),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1222,9 +1222,9 @@ mod tests {
                 "trailing",
             ),
             (
-                body(10, &[vec![9, 9]]),
+                body(10, &[vec![crate::codec::FORMAT_VERSION + 1, 9]]),
                 1,
-                "record 0: unknown format version 9",
+                "record 0: unknown format version 10",
             ),
         ];
         for (i, (b, count, rule)) in cases.into_iter().enumerate() {

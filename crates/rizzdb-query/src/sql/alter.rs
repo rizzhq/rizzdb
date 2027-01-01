@@ -24,9 +24,7 @@ use super::constraints::{
 };
 use super::ddl::{build_sequence_def, check_reads_column, resolve_table};
 use super::live_col_ci;
-use super::pg_catalog::{
-    CatalogFnSnapshot, constraint_name_matches_stored, find_unique_constraint_index,
-};
+use super::pg_catalog::{CatalogFnSnapshot, find_unique_constraint_index};
 use super::row_expr::{RowClause, RowEval, RowExpr, RowScope};
 
 const CHECK_CLAUSE: RowClause<'static> = RowClause {
@@ -56,7 +54,7 @@ fn sorted_cols(cols: &[ColumnId]) -> Vec<ColumnId> {
 /// replacement [`TableId`]).
 pub(super) fn exec_alter_table_in_txn(
     txn: &mut Txn<'_>,
-    table: &str,
+    table: &rizzdb_core::ParsedObjectName,
     if_exists: bool,
     ops: &[AlterTableOp],
 ) -> Result<()> {
@@ -75,16 +73,17 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
     let def = txn.table_def(table_id)?;
     match op {
         AlterTableOp::RenameTable { new_name } => {
-            let (schema, _) = rizzdb_core::split_schema_name(&def.name);
-            let canonical = rizzdb_core::make_schema_key(schema, new_name);
-            if !canonical.eq_ignore_ascii_case(&def.name)
+            let canonical = rizzdb_core::ObjectName::new(def.name.schema(), new_name);
+            if canonical != def.name
                 && (txn.table(&canonical).is_ok()
                     || txn.view(&canonical).is_some()
                     || txn.sequence_def(&canonical).is_some())
             {
-                return Err(Error::TableExists { name: canonical });
+                return Err(Error::TableExists {
+                    name: canonical.display_sql(),
+                });
             }
-            txn.rename_table(table_id, &canonical)?;
+            txn.rename_table(table_id, new_name)?;
             Ok(table_id)
         }
         AlterTableOp::RenameColumn { old_name, new_name } => {
@@ -408,20 +407,20 @@ fn exec_add_column(
     let resolved_col = super::enums::resolve_parsed_column(txn, &add.column)?;
 
     // Create owned sequence for SERIAL / IDENTITY columns before backfilling.
-    let mut created_seq_name: Option<String> = None;
+    let mut created_seq_name: Option<rizzdb_core::ObjectName> = None;
     let mut effective_default_sql = add.default_expr.clone();
     if let Some(auto) = &add.auto_sequence {
-        let (tbl_schema, tbl_bare) = rizzdb_core::split_schema_name(&def.name);
+        let (tbl_schema, tbl_bare) = (def.name.schema(), def.name.name());
         let base_bare = format!("{tbl_bare}_{}_seq", auto.column);
         let mut cand_bare = base_bare.clone();
-        let mut cand_key = rizzdb_core::make_schema_key(tbl_schema, &cand_bare);
+        let mut cand_key = rizzdb_core::ObjectName::new(tbl_schema, &cand_bare);
         let mut suffix = 1usize;
         while txn.sequence_def(&cand_key).is_some()
             || txn.table(&cand_key).is_ok()
             || txn.view(&cand_key).is_some()
         {
             cand_bare = format!("{base_bare}_{suffix}");
-            cand_key = rizzdb_core::make_schema_key(tbl_schema, &cand_bare);
+            cand_key = rizzdb_core::ObjectName::new(tbl_schema, &cand_bare);
             suffix += 1;
         }
         let seq_def = build_sequence_def(
@@ -962,7 +961,7 @@ fn validate_single_check_row<C: rizzdb_sql::CatalogLookup>(
     match expr.eval_row(res, def, row, None)? {
         Value::Bool(true) | Value::Null => Ok(()),
         Value::Bool(false) => Err(Error::check_violation(
-            def.name.clone(),
+            def.name.display_sql(),
             def.effective_check_name(idx),
         )),
         other => Err(Error::query_error(
@@ -985,7 +984,7 @@ fn exec_add_check(
             kind: SchemaErrorKind::DuplicateObject,
             message: format!(
                 "constraint {name:?} for relation {:?} already exists",
-                def.name
+                def.name.display_sql()
             ),
         });
     }
@@ -996,17 +995,23 @@ fn exec_add_check(
     if check.validated {
         let stmt = txn.statement();
         let res = stmt.get();
-        let cname = check
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("{}_check_{}", def.name, def.constraints.checks.len() + 1));
+        let cname = check.name.clone().unwrap_or_else(|| {
+            format!(
+                "{}_check_{}",
+                def.name.name(),
+                def.constraints.checks.len() + 1
+            )
+        });
         txn.scan_chunks(table_id, |chunk| {
             for (_, row) in chunk {
                 res.check_cancel()?;
                 match expr.eval_row(res, def, &row, None)? {
                     Value::Bool(true) | Value::Null => {}
                     Value::Bool(false) => {
-                        return Err(Error::check_violation(def.name.clone(), cname.clone()));
+                        return Err(Error::check_violation(
+                            def.name.display_sql(),
+                            cname.clone(),
+                        ));
                     }
                     other => {
                         return Err(Error::query_error(
@@ -1050,32 +1055,27 @@ fn exec_add_unique(
         col_ids.push(cid);
         col_names.push(def.columns[cid.index()].name.as_str());
     }
+    let schema = def.name.schema();
     let idx_name = if let Some(name) = explicit_name {
-        let scoped = super::index_ddl::schema_index_name(&def.name, name);
-        if constraint_name_exists(txn, def, name) || txn.index(&scoped).is_some() {
+        if constraint_name_exists(txn, def, name) || txn.index(schema, name).is_some() {
             return Err(Error::InvalidSchema {
                 kind: SchemaErrorKind::DuplicateObject,
                 message: format!(
                     "constraint {name:?} for relation {:?} already exists",
-                    def.name
+                    def.name.display_sql()
                 ),
             });
         }
-        scoped
+        name.to_owned()
     } else {
-        let (_, bare) = rizzdb_core::split_schema_name(&def.name);
-        let base = format!("{bare}_{}_key", col_names.join("_"));
+        let base = format!("{}_{}_key", def.name.name(), col_names.join("_"));
         let mut cand = base.clone();
         let mut suffix = 1usize;
-        while constraint_name_exists(txn, def, &cand)
-            || txn
-                .index(&super::index_ddl::schema_index_name(&def.name, &cand))
-                .is_some()
-        {
+        while constraint_name_exists(txn, def, &cand) || txn.index(schema, &cand).is_some() {
             cand = format!("{base}_{suffix}");
             suffix += 1;
         }
-        super::index_ddl::schema_index_name(&def.name, &cand)
+        cand
     };
     let kind = IndexKind::ordered_plain(col_ids, vec![false; col_names.len()], true);
     let _ = txn.create_index_def(&idx_name, table_id, kind, false)?;
@@ -1094,7 +1094,7 @@ fn exec_add_primary_key(
             kind: SchemaErrorKind::InvalidDefinition,
             message: format!(
                 "multiple primary keys for table {:?} are not allowed",
-                def.name
+                def.name.display_sql()
             ),
         });
     }
@@ -1104,15 +1104,14 @@ fn exec_add_primary_key(
             "PRIMARY KEY must specify at least one column",
         ));
     }
-    let scoped_pk_name = explicit_name.map(|n| super::index_ddl::schema_index_name(&def.name, n));
-    if let (Some(name), Some(scoped)) = (explicit_name, scoped_pk_name.as_deref())
-        && (constraint_name_exists(txn, def, name) || txn.index(scoped).is_some())
+    if let Some(name) = explicit_name
+        && (constraint_name_exists(txn, def, name) || txn.index(def.name.schema(), name).is_some())
     {
         return Err(Error::InvalidSchema {
             kind: SchemaErrorKind::DuplicateObject,
             message: format!(
                 "constraint {name:?} for relation {:?} already exists",
-                def.name
+                def.name.display_sql()
             ),
         });
     }
@@ -1158,7 +1157,7 @@ fn exec_add_primary_key(
         new_constraints,
         new_rows,
         &slot_map,
-        scoped_pk_name,
+        explicit_name.map(str::to_owned),
     )
 }
 
@@ -1197,7 +1196,7 @@ fn resolve_alter_fk(
                     QueryErrorKind::Syntax,
                     format!(
                         "there is no primary key for referenced table {:?}",
-                        pdef.name
+                        pdef.name.display_sql()
                     ),
                 ));
             }
@@ -1242,7 +1241,7 @@ fn resolve_alter_fk(
                     kind: SchemaErrorKind::InvalidDefinition,
                     message: format!(
                         "there is no unique constraint matching given keys for referenced table {:?}",
-                        pdef.name
+                        pdef.name.display_sql()
                     ),
                 });
             }
@@ -1311,7 +1310,7 @@ fn exec_add_foreign_key(
             kind: SchemaErrorKind::DuplicateObject,
             message: format!(
                 "constraint {name:?} for relation {:?} already exists",
-                def.name
+                def.name.display_sql()
             ),
         });
     }
@@ -1345,7 +1344,10 @@ fn exec_validate_constraint(
                     match expr.eval_row(res, def, &row, None)? {
                         Value::Bool(true) | Value::Null => {}
                         Value::Bool(false) => {
-                            return Err(Error::check_violation(def.name.clone(), name.to_owned()));
+                            return Err(Error::check_violation(
+                                def.name.display_sql(),
+                                name.to_owned(),
+                            ));
                         }
                         other => {
                             return Err(Error::query_error(
@@ -1380,7 +1382,7 @@ fn exec_validate_constraint(
         QueryErrorKind::UndefinedObject,
         format!(
             "constraint {name:?} of relation {:?} does not exist",
-            def.name
+            def.name.display_sql()
         ),
     ))
 }
@@ -1446,7 +1448,8 @@ fn drop_or_reject_incoming_fks_for_key(
                 return Err(Error::DependentObjectsStillExist {
                     message: format!(
                         "cannot drop constraint because foreign key {:?} on table {:?} depends on it; use CASCADE",
-                        matching[0], other.name
+                        matching[0],
+                        other.name.display_sql()
                     ),
                 });
             }
@@ -1486,9 +1489,7 @@ fn exec_drop_constraint(
             .indexes_of(table_id)
             .into_iter()
             .find(|ix| ix.id == pk_idx_id);
-        let pk_matches = pk_idx
-            .as_ref()
-            .is_some_and(|ix| constraint_name_matches_stored(def, &ix.name, name));
+        let pk_matches = pk_idx.as_ref().is_some_and(|ix| ix.name == name);
         if pk_matches {
             drop_or_reject_incoming_fks_for_key(
                 txn,
@@ -1535,7 +1536,7 @@ fn exec_drop_constraint(
         QueryErrorKind::UndefinedObject,
         format!(
             "constraint {name:?} of relation {:?} does not exist",
-            def.name
+            def.name.display_sql()
         ),
     ))
 }
@@ -1547,15 +1548,15 @@ fn exec_rename_constraint(
     old_name: &str,
     new_name: &str,
 ) -> Result<()> {
-    let scoped_new = super::index_ddl::schema_index_name(&def.name, new_name);
     if old_name != new_name
-        && (constraint_name_exists(txn, def, new_name) || txn.index(&scoped_new).is_some())
+        && (constraint_name_exists(txn, def, new_name)
+            || txn.index(def.name.schema(), new_name).is_some())
     {
         return Err(Error::InvalidSchema {
             kind: SchemaErrorKind::DuplicateObject,
             message: format!(
                 "constraint {new_name:?} for relation {:?} already exists",
-                def.name
+                def.name.display_sql()
             ),
         });
     }
@@ -1571,13 +1572,13 @@ fn exec_rename_constraint(
     }
     let indexes = txn.indexes_of(table_id);
     if let Some(ix) = find_unique_constraint_index(def, &indexes, old_name, true) {
-        return txn.rename_index(ix.id, &scoped_new);
+        return txn.rename_index(ix.id, new_name);
     }
     Err(Error::query_error(
         QueryErrorKind::UndefinedObject,
         format!(
             "constraint {old_name:?} of relation {:?} does not exist",
-            def.name
+            def.name.display_sql()
         ),
     ))
 }

@@ -491,7 +491,7 @@ fn small_table(name: &str) -> rizzdb_core::TableDefInput {
         nullable: false,
     };
     rizzdb_core::TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![col("k"), col("v")],
         primary_key: vec![rizzdb_core::ColumnId::ZERO],
     }
@@ -833,7 +833,7 @@ fn lines_table() -> rizzdb_core::TableDefInput {
         nullable,
     };
     rizzdb_core::TableDefInput {
-        name: "lines".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("lines"),
         columns: vec![
             col("order", rizzdb_core::DataType::Int64, false),
             col("line", rizzdb_core::DataType::Int64, false),
@@ -3218,7 +3218,7 @@ pub fn multi_writer_crash_loop(
                     .find(|(_, c)| c.name.starts_with("mw_"))
                     .map(|(idx, _)| ColumnId::new(idx as u16))
             });
-            ro.index("items_jbm").expect("items_jbm durable")
+            ro.index("public", "items_jbm").expect("items_jbm durable")
         };
 
         // 1. Verify every partitioned `Sync` commit survived (`acked` or `in_flight`) and schema
@@ -3261,7 +3261,7 @@ pub fn multi_writer_crash_loop(
             // 2. Verify every acknowledged `bulk_load` auxiliary table survived intact.
             for (bname, blen) in acked_bulk.lock().expect("bulk").iter() {
                 let btid = ro
-                    .table(bname)
+                    .table(&rizzdb_core::ObjectName::in_public(bname))
                     .unwrap_or_else(|e| panic!("acked bulk table {bname} missing: {e:?}"));
                 assert_eq!(ro.scan(btid).expect("scan bulk").len(), *blen);
             }

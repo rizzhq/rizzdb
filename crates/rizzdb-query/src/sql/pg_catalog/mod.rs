@@ -10,9 +10,7 @@ use rizzdb_core::{
     ColumnDef, DataType, ForeignKeyAction, IndexId, TableDef, TableId, TableStorage,
 };
 
-pub(in crate::sql) use description::{
-    constraint_name_matches_stored, find_unique_constraint_index, pk_constraint_name_for,
-};
+pub(in crate::sql) use description::{find_unique_constraint_index, pk_constraint_name_for};
 pub(in crate::sql) use funcs::{CatalogFnSnapshot, builtin_regtype_name, builtin_regtype_oid};
 pub(in crate::sql) use reader::CatalogReader;
 
@@ -75,18 +73,21 @@ fn attrdef_oid(id: TableId, attnum: i64) -> i64 {
     OID_TAG_ATTRDEF | (i64::from(id.get()) << 16) | (attnum & 0xFFFF)
 }
 
-fn fnv1a_32(s: &str) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in s.as_bytes() {
-        h ^= u32::from(b.to_ascii_lowercase());
+fn fnv1a_32_bytes(mut h: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        h ^= u32::from(b);
         h = h.wrapping_mul(0x0100_0193);
     }
     h
 }
 
-/// Deterministic OID for built-in and persisted user schemas.
+fn fnv1a_32(s: &str) -> u32 {
+    fnv1a_32_bytes(0x811c_9dc5, s.as_bytes())
+}
+
+/// Deterministic OID for built-in and persisted user schemas (exact-case).
 pub(in crate::sql) fn namespace_oid(name: &str) -> i64 {
-    match name.to_ascii_lowercase().as_str() {
+    match name {
         "pg_catalog" => OID_NS_PG_CATALOG,
         "public" => OID_NS_PUBLIC,
         "information_schema" => OID_NS_INFO_SCHEMA,
@@ -94,28 +95,13 @@ pub(in crate::sql) fn namespace_oid(name: &str) -> i64 {
     }
 }
 
-/// Deterministic relation OID for a persisted sequence (`relkind = 'S'`).
-pub(in crate::sql) fn sequence_oid(canonical_key: &str) -> i64 {
-    OID_TAG_SEQUENCE | i64::from(fnv1a_32(canonical_key))
-}
-
-/// Strips a leading `{table_schema}.` prefix that RizzDB embeds in default PK/UNIQUE index names
-/// for custom-schema tables (e.g., `"a2_sch.t_pkey"` -> `"t_pkey"`), leaving bare names and
-/// `public` schema names unchanged.
-pub(in crate::sql) fn bare_index_name<'a>(table_schema: &str, stored_name: &'a str) -> &'a str {
-    if table_schema.is_empty() || table_schema.eq_ignore_ascii_case("public") {
-        return stored_name;
-    }
-    let prefix_len = table_schema.len();
-    if stored_name.len() > prefix_len + 1
-        && stored_name.is_char_boundary(prefix_len)
-        && stored_name[..prefix_len].eq_ignore_ascii_case(table_schema)
-        && stored_name.as_bytes()[prefix_len] == b'.'
-    {
-        &stored_name[prefix_len + 1..]
-    } else {
-        stored_name
-    }
+/// Deterministic relation OID for a persisted sequence (`relkind = 'S'`), hashing `(schema, 0, name)`
+/// so `public."a.b"` and `a.b` never collide.
+pub(in crate::sql) fn sequence_oid(name: &rizzdb_core::ObjectName) -> i64 {
+    let h = fnv1a_32_bytes(0x811c_9dc5, name.schema().as_bytes());
+    let h = fnv1a_32_bytes(h, &[0]);
+    let h = fnv1a_32_bytes(h, name.name().as_bytes());
+    OID_TAG_SEQUENCE | i64::from(h)
 }
 
 fn fk_action_code(action: ForeignKeyAction) -> &'static str {
@@ -183,13 +169,8 @@ pub(in crate::sql) enum CatalogView {
 }
 
 impl CatalogView {
-    fn from_name(name: &str) -> Option<Self> {
-        let lower = name.to_ascii_lowercase();
-        let (schema, rel) = match lower.split_once('.') {
-            Some((s, r)) => (Some(s), r),
-            None => (None, lower.as_str()),
-        };
-        match (schema, rel) {
+    fn from_name(name: &rizzdb_core::ParsedObjectName) -> Option<Self> {
+        match (name.schema.as_deref(), name.name.as_str()) {
             (None | Some("pg_catalog"), "pg_namespace") => Some(Self::PgNamespace),
             (None | Some("pg_catalog"), "pg_class") => Some(Self::PgClass),
             (None | Some("pg_catalog"), "pg_attribute") => Some(Self::PgAttribute),
@@ -762,7 +743,7 @@ impl CatalogView {
             .collect();
         TableDef {
             id: self.table_id(),
-            name: self.canonical_name().to_owned(),
+            name: rizzdb_core::ObjectName::new(self.schema_name(), self.canonical_name()),
             columns,
             primary_key: Vec::new(),
             primary_key_index: None,

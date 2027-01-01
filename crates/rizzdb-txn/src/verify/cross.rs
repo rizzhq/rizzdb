@@ -134,7 +134,7 @@ impl EngineInner {
                                 report,
                                 e,
                                 VerifyFindingKind::BlobCorrupted,
-                                table_def.name.clone(),
+                                table_def.name.display_sql(),
                                 format_args!("failed to resolve row {rid:?}"),
                             )?;
                             skipped_rows += 1;
@@ -144,7 +144,7 @@ impl EngineInner {
                     if let Err(e) = table_def.check_row(&row) {
                         report.findings.push(VerifyFinding {
                             kind: VerifyFindingKind::FileCorrupted,
-                            target: table_def.name.clone(),
+                            target: table_def.name.display_sql(),
                             detail: format!("row {:?} failed schema validation: {e}", rid),
                         });
                     }
@@ -487,7 +487,13 @@ fn push_scan_error_finding(
         Error::StorageCorrupted(c) if c.file.ends_with(".blb") => VerifyFindingKind::BlobCorrupted,
         _ => VerifyFindingKind::FileCorrupted,
     };
-    record_cross_err(report, e, corruption_kind, table_def.name.clone(), context)
+    record_cross_err(
+        report,
+        e,
+        corruption_kind,
+        table_def.name.display_sql(),
+        context,
+    )
 }
 
 /// Reverse count check for ordered indexes (pigeonhole: forward match + exact predicate-matching
@@ -857,7 +863,7 @@ mod tests {
         let engine = Engine::create(vfs, cfg).expect("create engine");
         let (tbl, _) = engine
             .create_table(TableDefInput {
-                name: "blobs".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("blobs"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -972,7 +978,7 @@ mod tests {
         let engine = Engine::create(vfs, cfg).expect("create engine");
         let (tbl, _) = engine
             .create_table(TableDefInput {
-                name: "docs".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("docs"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -1134,7 +1140,7 @@ mod tests {
         let engine = Engine::create(vfs, cfg).expect("create engine");
         let (tbl, _) = engine
             .create_table(TableDefInput {
-                name: "items".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("items"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -1229,7 +1235,7 @@ mod tests {
         let engine = Engine::create(vfs, EngineConfig::default()).expect("engine");
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "t".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t"),
                 columns: vec![ColumnDef {
                     name: "id".to_owned(),
                     data_type: DataType::Int64,

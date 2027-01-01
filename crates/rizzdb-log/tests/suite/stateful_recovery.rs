@@ -53,7 +53,7 @@ fn create_table_record() -> Record {
     let pk = rizzdb_core::IndexId::ZERO;
     let table = TableDef {
         id: TableId::ZERO,
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),

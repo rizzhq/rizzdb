@@ -1388,9 +1388,18 @@ fn unnamed_check_shift_custom_schema_unique_col_desc_zero_and_ties_offset() {
         "COMMENT ON CONSTRAINT t_u_key ON a2_sch.t IS 'sch_uq_desc'",
     )
     .unwrap();
+    assert_eq!(
+        execute_sql(
+            &engine,
+            "COMMENT ON CONSTRAINT \"a2_sch.t_u_key\" ON a2_sch.t IS 'sch_uq_v2'",
+        )
+        .unwrap_err()
+        .sqlstate(),
+        "42704"
+    );
     execute_sql(
         &engine,
-        "COMMENT ON CONSTRAINT \"a2_sch.t_u_key\" ON a2_sch.t IS 'sch_uq_v2'",
+        "COMMENT ON CONSTRAINT t_u_key ON a2_sch.t IS 'sch_uq_v2'",
     )
     .unwrap();
     execute_sql(
@@ -1842,21 +1851,21 @@ fn custom_schema_index_regclass_catalog_and_mixed_case() {
         vec![
             vec![
                 Value::text("MyIx"),
-                Value::text(r#"mysch."MyIx""#),
-                Value::text(r#"CREATE INDEX "MyIx" ON mysch."MyTbl" USING btree (v)"#),
+                Value::text(r#""MySch"."MyIx""#),
+                Value::text(r#"CREATE INDEX "MyIx" ON "MySch"."MyTbl" USING btree (v)"#),
             ],
             vec![
                 Value::text("MyTbl_pkey"),
-                Value::text(r#"mysch."MyTbl_pkey""#),
+                Value::text(r#""MySch"."MyTbl_pkey""#),
                 Value::text(
-                    r#"CREATE UNIQUE INDEX "MyTbl_pkey" ON mysch."MyTbl" USING btree (id)"#
+                    r#"CREATE UNIQUE INDEX "MyTbl_pkey" ON "MySch"."MyTbl" USING btree (id)"#
                 ),
             ],
             vec![
                 Value::text("MyTbl_u_key"),
-                Value::text(r#"mysch."MyTbl_u_key""#),
+                Value::text(r#""MySch"."MyTbl_u_key""#),
                 Value::text(
-                    r#"CREATE UNIQUE INDEX "MyTbl_u_key" ON mysch."MyTbl" USING btree (u)"#
+                    r#"CREATE UNIQUE INDEX "MyTbl_u_key" ON "MySch"."MyTbl" USING btree (u)"#
                 ),
             ],
         ]
@@ -2074,9 +2083,18 @@ fn quoted_mixed_case_constraints_and_comments_exact_case() {
         r#"COMMENT ON CONSTRAINT "mc_s_U2_key" ON mc_sch.mc_s IS 'v1'"#,
     )
     .unwrap();
+    assert_eq!(
+        execute_sql(
+            &engine,
+            r#"COMMENT ON CONSTRAINT "mc_sch.mc_s_U2_key" ON mc_sch.mc_s IS 'v2'"#,
+        )
+        .unwrap_err()
+        .sqlstate(),
+        "42704"
+    );
     execute_sql(
         &engine,
-        r#"COMMENT ON CONSTRAINT "mc_sch.mc_s_U2_key" ON mc_sch.mc_s IS 'v2'"#,
+        r#"COMMENT ON CONSTRAINT "mc_s_U2_key" ON mc_sch.mc_s IS 'v2'"#,
     )
     .unwrap();
     assert_eq!(

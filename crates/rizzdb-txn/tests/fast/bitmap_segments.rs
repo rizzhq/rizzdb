@@ -30,7 +30,7 @@ fn col(name: &str, data_type: DataType, nullable: bool) -> ColumnDef {
 
 fn catalog_table() -> TableDefInput {
     TableDefInput {
-        name: "products".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("products"),
         columns: vec![
             col("id", DataType::Int64, false),
             col("cat", DataType::Int64, false),
@@ -348,7 +348,12 @@ fn drop_index_retires_segment_files_on_next_checkpoint() {
     let pre_ckpt_crash = vfs.crash(1);
     {
         let reopened = Engine::open(shared(&pre_ckpt_crash), cfg.clone()).unwrap();
-        assert!(reopened.begin_read_only().index("drop_me").is_none());
+        assert!(
+            reopened
+                .begin_read_only()
+                .index("public", "drop_me")
+                .is_none()
+        );
         check_engine_indexes_vs_scan(&reopened, 8);
     }
 
@@ -362,7 +367,12 @@ fn drop_index_retires_segment_files_on_next_checkpoint() {
     drop(e);
 
     let reopened = Engine::open(shared(&vfs), cfg).unwrap();
-    assert!(reopened.begin_read_only().index("drop_me").is_none());
+    assert!(
+        reopened
+            .begin_read_only()
+            .index("public", "drop_me")
+            .is_none()
+    );
     assert!(reopened.recovery_report().derived_rebuilt.is_empty());
     let _: IndexId = idx;
 }

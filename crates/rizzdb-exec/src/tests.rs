@@ -11,8 +11,12 @@ use super::*;
 struct Cat<'a>(&'a Txn<'a>);
 
 impl rizzdb_sql::CatalogLookup for Cat<'_> {
-    fn table_id(&self, name: &str) -> Result<TableId> {
-        self.0.table(name)
+    fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
+        let key = match &name.schema {
+            Some(s) => rizzdb_core::ObjectName::new(s, &name.name),
+            None => rizzdb_core::ObjectName::in_public(&name.name),
+        };
+        self.0.table(&key)
     }
     fn table_def(&self, table: TableId) -> Result<Arc<rizzdb_core::TableDef>> {
         self.0.table_def(table)
@@ -34,7 +38,7 @@ fn engine() -> Engine {
     };
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![
                 col("k", DataType::Int64, false),
                 col("v", DataType::Text, false),
@@ -400,7 +404,10 @@ impl Storage for Spy<'_> {
 /// ordered index on `n` (descending when `desc`).
 fn indexed(desc: bool) -> Engine {
     let e = engine();
-    let t = e.begin_read_only().table("t").unwrap();
+    let t = e
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("t"))
+        .unwrap();
     let mut txn = e.begin();
     for k in 10..5010 {
         txn.insert(
@@ -529,7 +536,10 @@ fn index_extremes_keep_the_first_rows_of_the_order() {
 #[test]
 fn bitmap_conditions_intersect() {
     let e = indexed(false);
-    let t = e.begin_read_only().table("t").unwrap();
+    let t = e
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("t"))
+        .unwrap();
     let (i, ts) = e.create_index("t_v", t, ColumnId::new(1)).unwrap();
     assert!(e.wait_for_index(i, ts, std::time::Duration::from_secs(10)));
     let (rows, reads) = spy(&e, "SELECT k FROM t WHERE v = 'v1' ORDER BY k", &[]);
@@ -566,7 +576,7 @@ fn in_sets_with_a_bound_cut_each_range_at_the_limit() {
     };
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![col("id"), col("cat"), col("price")],
             primary_key: vec![ColumnId::ZERO],
         })
@@ -635,7 +645,10 @@ fn point_gets_answer_a_filter_that_only_pins_the_key() {
 #[test]
 fn full_text_matches_read_their_rows_and_top_ranked_pages_their_page() {
     let e = engine();
-    let t = e.begin_read_only().table("t").unwrap();
+    let t = e
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("t"))
+        .unwrap();
     e.create_fulltext_index("t_fts", t, vec![ColumnId::new(1)])
         .unwrap();
     let (rows, reads) = spy(&e, "SELECT k FROM t WHERE fts_match('v1') ORDER BY k", &[]);
@@ -687,7 +700,7 @@ fn json_path_tests_read_the_rows_a_json_bitmap_gives() {
     let e = engine();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "j".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("j"),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),
@@ -748,7 +761,7 @@ fn json_paths_go_into_the_scan_and_json_bitmap_rows_into_ordered_reads() {
     let e = engine();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "j".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("j"),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),
@@ -1381,10 +1394,13 @@ fn child(e: &Engine, name: &str, on_delete: rizzdb_core::ForeignKeyAction) {
         data_type: DataType::Int64,
         nullable,
     };
-    let parent = e.begin_read_only().table("t").unwrap();
+    let parent = e
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("t"))
+        .unwrap();
     e.create_table_with_options(
         TableDefInput {
-            name: name.to_owned(),
+            name: rizzdb_core::ObjectName::in_public(name),
             columns: vec![col("id", false), col("p", true)],
             primary_key: vec![ColumnId::ZERO],
         },
@@ -1445,7 +1461,7 @@ fn foreign_keys_check_children_and_act_on_deleted_parents() {
 fn keyless_tables_match_their_rows_whole() {
     let e = engine();
     e.create_table(TableDefInput {
-        name: "bag".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("bag"),
         columns: vec![ColumnDef {
             name: "x".to_owned(),
             data_type: DataType::Int64,
@@ -1476,7 +1492,10 @@ fn explain(e: &Engine, sql: &str, params: &[Value]) -> (String, String) {
 #[test]
 fn explain_names_each_read_and_what_the_filter_leaves() {
     let e = indexed(false);
-    let t = e.begin_read_only().table("t").unwrap();
+    let t = e
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("t"))
+        .unwrap();
     let (i, ts) = e.create_index("t_v", t, ColumnId::new(1)).unwrap();
     assert!(e.wait_for_index(i, ts, std::time::Duration::from_secs(10)));
     for (sql, params, want) in [
@@ -1618,7 +1637,10 @@ fn a_derived_table_that_renames_and_filters_reads_the_table_by_key() {
 #[test]
 fn a_keyset_bound_reads_one_side_of_the_index() {
     let e = indexed(false);
-    let t = e.begin_read_only().table("t").unwrap();
+    let t = e
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("t"))
+        .unwrap();
     let (i, _) = e
         .create_ordered_index_with_desc(
             "t_v_k",
@@ -1662,7 +1684,7 @@ fn int16_int32_aggregates_and_fts_late_top_k_ties() {
     };
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "m".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("m"),
             columns: vec![
                 col("id", DataType::Int32, false),
                 col("grp", DataType::Int16, false),

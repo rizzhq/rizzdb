@@ -6,6 +6,7 @@ use crate::alloc_prelude::*;
 
 use crate::error::{Error, Result};
 use crate::ids::{ColumnId, EnumTypeId, IndexId, TableId};
+use crate::schema::ObjectName;
 
 /// Maximum byte length of a single persisted object comment (`docs/internals/mvcc-and-transactions.md`).
 pub const MAX_COMMENT_BYTES: usize = 64 * 1024;
@@ -27,16 +28,16 @@ pub enum CommentTarget {
     },
     /// Secondary index comment (`COMMENT ON INDEX`).
     Index(IndexId),
-    /// View comment (`COMMENT ON VIEW`), keyed by canonical lowercased schema key.
-    View(String),
+    /// View comment (`COMMENT ON VIEW`), keyed by canonical [`ObjectName`].
+    View(ObjectName),
     /// View column comment (`COMMENT ON COLUMN view.col`).
     ViewColumn {
-        /// Canonical lowercased view key.
-        view: String,
-        /// Lowercased view column name.
+        /// Canonical view [`ObjectName`].
+        view: ObjectName,
+        /// Exact view column name.
         column: String,
     },
-    /// Schema comment (`COMMENT ON SCHEMA`), keyed by lowercased schema name.
+    /// Schema comment (`COMMENT ON SCHEMA`), keyed by exact schema name.
     Schema(String),
     /// User-defined enum type comment (`COMMENT ON TYPE`).
     Enum(EnumTypeId),
@@ -55,11 +56,14 @@ impl CommentTarget {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Table(_) | Self::Column { .. } | Self::Index(_) | Self::Enum(_) => Ok(()),
-            Self::View(name) | Self::Schema(name) | Self::Constraint { name, .. } => {
-                check_name(name)
+            Self::View(name) => {
+                check_name(&name.schema)?;
+                check_name(&name.name)
             }
+            Self::Schema(name) | Self::Constraint { name, .. } => check_name(name),
             Self::ViewColumn { view, column } => {
-                check_name(view)?;
+                check_name(&view.schema)?;
+                check_name(&view.name)?;
                 check_name(column)
             }
         }

@@ -22,7 +22,7 @@ fn catalog_table() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: "docs".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("docs"),
         columns: vec![
             col("id", DataType::Int64, false),
             col("cat", DataType::Text, false),

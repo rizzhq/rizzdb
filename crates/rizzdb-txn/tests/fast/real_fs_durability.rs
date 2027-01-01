@@ -245,7 +245,7 @@ impl Vfs for FsyncGateStdVfs {
 
 fn kv_table() -> TableDefInput {
     TableDefInput {
-        name: "real_fs_kv".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("real_fs_kv"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),

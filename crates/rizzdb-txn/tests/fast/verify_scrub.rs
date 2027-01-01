@@ -44,7 +44,7 @@ fn docs_table() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: "docs".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("docs"),
         columns: vec![
             col("id", DataType::Int64, false),
             col("cat", DataType::Text, false),
@@ -477,7 +477,7 @@ fn verify_fts_json_columns_and_hyphenated_tokens_no_false_positive() {
     };
     let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
     let table_def = TableDefInput {
-        name: "vf".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("vf"),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -568,7 +568,7 @@ fn verify_json_bitmap_mixed_numeric_and_text_types_no_false_positive() {
     };
     let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
     let table_def = TableDefInput {
-        name: "vj".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("vj"),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -765,7 +765,10 @@ fn verify_offline_catches_damaged_wal_tails_and_corrupt_seg_without_mutating_dis
     let make_db = |seed: u64| -> (SimVfs, EngineConfig) {
         let (vfs, engine) = build_populated_db(RowStorage::Lsm, seed, ScrubConfig::default(), None);
         // Write one uncheckpointed commit after checkpoint so the final WAL segment holds frames.
-        let tid = engine.begin_read_only().table("docs").unwrap();
+        let tid = engine
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("docs"))
+            .unwrap();
         {
             let mut tx = engine.begin();
             tx.insert(
@@ -2033,7 +2036,7 @@ fn verify_online_concurrent_ordered_drop_index_and_maintenance_pin() {
         }
         let engine = Arc::new(Engine::create(vfs.clone(), cfg).unwrap());
         let tbl_def = TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

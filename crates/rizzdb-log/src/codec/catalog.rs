@@ -8,7 +8,7 @@ use rizzdb_core::{
 use crate::record::CatalogChange;
 
 use super::comment::{check_fk_action_version, get_set_comment, put_set_comment};
-use super::primitives::{Reader, Writer, get_value, put_value};
+use super::primitives::{Reader, Writer, get_object_name, get_value, put_object_name, put_value};
 use super::records::{
     get_data_type, get_index_def_versioned, get_table_def, put_data_type, put_index_def,
     put_table_def, require_cat_ver, storage_tag,
@@ -342,7 +342,7 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
         }
         CatalogChange::CreateView(def) => {
             w.u8(14);
-            w.str(&def.name);
+            put_object_name(w, &def.name);
             w.str(&def.sql);
             w.len(def.columns.len());
             for (col_name, dt) in &def.columns {
@@ -369,11 +369,11 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
                         }
                         rizzdb_core::ViewDep::View { name } => {
                             w.u8(1);
-                            w.str(name);
+                            put_object_name(w, name);
                         }
                         rizzdb_core::ViewDep::Sequence { name } => {
                             w.u8(2);
-                            w.str(name);
+                            put_object_name(w, name);
                         }
                         rizzdb_core::ViewDep::Enum { id } => {
                             w.u8(3);
@@ -385,7 +385,7 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
         }
         CatalogChange::DropView { name } => {
             w.u8(15);
-            w.str(name);
+            put_object_name(w, name);
         }
         CatalogChange::CreateSchema { name } => {
             w.u8(16);
@@ -405,7 +405,7 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
         }
         CatalogChange::DropSequence { name } => {
             w.u8(20);
-            w.str(name);
+            put_object_name(w, name);
         }
         CatalogChange::RenameIndex { index, name } => {
             w.u8(32);
@@ -423,7 +423,7 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
         CatalogChange::DropEnum { id, name } => {
             w.u8(35);
             w.u32(id.get());
-            w.str(name);
+            put_object_name(w, name);
         }
         CatalogChange::SetComment { target, comment } => {
             w.u8(36);
@@ -437,7 +437,7 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
 
 fn put_enum_def(w: &mut Writer, def: &rizzdb_core::EnumDef) {
     w.u32(def.id.get());
-    w.str(&def.name);
+    put_object_name(w, &def.name);
     w.len(def.labels.len());
     for lbl in &def.labels {
         w.str(&lbl.name);
@@ -448,7 +448,7 @@ fn put_enum_def(w: &mut Writer, def: &rizzdb_core::EnumDef) {
 fn get_enum_def(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::EnumDef> {
     let id = rizzdb_core::EnumTypeId::try_new(r.u32()?)
         .ok_or(CodecError::Corrupt("enum type id out of range"))?;
-    let name = r.str()?;
+    let name = get_object_name(r)?;
     let n_labels = r.count(12)?;
     let mut labels = Vec::with_capacity(n_labels);
     for _ in 0..n_labels {
@@ -466,7 +466,7 @@ fn get_enum_def(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::EnumDef> {
 }
 
 fn put_sequence_def(w: &mut Writer, def: &rizzdb_core::SequenceDef, include_owned_by_id: bool) {
-    w.str(&def.name);
+    put_object_name(w, &def.name);
     put_data_type(w, def.data_type);
     w.i64(def.increment);
     w.i64(def.min_value);
@@ -479,7 +479,7 @@ fn put_sequence_def(w: &mut Writer, def: &rizzdb_core::SequenceDef, include_owne
     match &def.owned_by {
         Some((tbl, col)) => {
             w.u8(1);
-            w.str(tbl);
+            put_object_name(w, tbl);
             w.str(col);
         }
         None => w.u8(0),
@@ -501,7 +501,7 @@ fn get_sequence_def(
     r: &mut Reader<'_>,
     include_owned_by_id: bool,
 ) -> DecodeResult<rizzdb_core::SequenceDef> {
-    let name = r.str()?;
+    let name = get_object_name(r)?;
     let data_type = get_data_type(r)?;
     let increment = r.i64()?;
     let min_value = r.i64()?;
@@ -531,7 +531,7 @@ fn get_sequence_def(
     };
     let owned_by = match r.u8()? {
         0 => None,
-        1 => Some((r.str()?, r.str()?)),
+        1 => Some((get_object_name(r)?, r.str()?)),
         other => {
             return Err(CodecError::InvalidTag {
                 what: "sequence owned_by flag",
@@ -756,7 +756,7 @@ pub(super) fn get_single_catalog_change(
         }
         14 => {
             require_cat_ver("CreateView", CATALOG_KIND_VERSION_9, kind_version)?;
-            let name = r.str()?;
+            let name = get_object_name(r)?;
             let sql = r.str()?;
             let n_cols = r.count(5)?;
             let mut columns = Vec::with_capacity(n_cols);
@@ -787,8 +787,12 @@ pub(super) fn get_single_catalog_change(
                                 column_id,
                             });
                         }
-                        1 => deps.push(rizzdb_core::ViewDep::View { name: r.str()? }),
-                        2 => deps.push(rizzdb_core::ViewDep::Sequence { name: r.str()? }),
+                        1 => deps.push(rizzdb_core::ViewDep::View {
+                            name: get_object_name(r)?,
+                        }),
+                        2 => deps.push(rizzdb_core::ViewDep::Sequence {
+                            name: get_object_name(r)?,
+                        }),
                         3 => {
                             require_cat_ver(
                                 "ViewDep::Enum",
@@ -821,7 +825,7 @@ pub(super) fn get_single_catalog_change(
         }
         15 => {
             require_cat_ver("DropView", CATALOG_KIND_VERSION_9, kind_version)?;
-            let name = r.str()?;
+            let name = get_object_name(r)?;
             Ok(CatalogChange::DropView { name })
         }
         16 => {
@@ -850,7 +854,7 @@ pub(super) fn get_single_catalog_change(
         }
         20 => {
             require_cat_ver("DropSequence", CATALOG_KIND_VERSION_10, kind_version)?;
-            let name = r.str()?;
+            let name = get_object_name(r)?;
             Ok(CatalogChange::DropSequence { name })
         }
         22 => {
@@ -1031,7 +1035,7 @@ pub(super) fn get_single_catalog_change(
             require_cat_ver("DropEnum", CATALOG_KIND_VERSION_13, kind_version)?;
             let id = rizzdb_core::EnumTypeId::try_new(r.u32()?)
                 .ok_or(CodecError::Corrupt("enum type id out of range"))?;
-            let name = r.str()?;
+            let name = get_object_name(r)?;
             Ok(CatalogChange::DropEnum { id, name })
         }
         36 => {

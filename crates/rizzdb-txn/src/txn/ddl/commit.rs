@@ -205,7 +205,7 @@ impl<'e> Txn<'e> {
                 for op in commit_ops.iter_mut().rev() {
                     match op {
                         CatalogChange::CreateSequence(d) | CatalogChange::AlterSequence(d)
-                            if d.name.eq_ignore_ascii_case(key) =>
+                            if d.name == *key =>
                         {
                             *d = updated_def.clone();
                             break;
@@ -572,7 +572,7 @@ impl<'e> Txn<'e> {
                     next_snap.catalog.add_view(crate::catalog::ViewEntry {
                         commit_ts: cat_ts,
                         version: cat_version,
-                        key: std::sync::Arc::from(def.name.to_ascii_lowercase()),
+                        key: def.name.clone(),
                         def: Some(std::sync::Arc::new(def.clone())),
                     });
                 }
@@ -580,7 +580,7 @@ impl<'e> Txn<'e> {
                     next_snap.catalog.add_view(crate::catalog::ViewEntry {
                         commit_ts: cat_ts,
                         version: cat_version,
-                        key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                        key: name.clone(),
                         def: None,
                     });
                 }
@@ -588,7 +588,7 @@ impl<'e> Txn<'e> {
                     next_snap.catalog.add_schema(crate::catalog::SchemaEntry {
                         commit_ts: cat_ts,
                         version: cat_version,
-                        key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                        key: std::sync::Arc::from(name.as_str()),
                         live: true,
                     });
                 }
@@ -596,7 +596,7 @@ impl<'e> Txn<'e> {
                     next_snap.catalog.add_schema(crate::catalog::SchemaEntry {
                         commit_ts: cat_ts,
                         version: cat_version,
-                        key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                        key: std::sync::Arc::from(name.as_str()),
                         live: false,
                     });
                 }
@@ -606,7 +606,7 @@ impl<'e> Txn<'e> {
                         .add_sequence(crate::catalog::SequenceEntry {
                             commit_ts: cat_ts,
                             version: cat_version,
-                            key: std::sync::Arc::from(def.name.to_ascii_lowercase()),
+                            key: def.name.clone(),
                             def: Some(std::sync::Arc::new(def.clone())),
                             value_only: false,
                         });
@@ -617,7 +617,7 @@ impl<'e> Txn<'e> {
                         .add_sequence(crate::catalog::SequenceEntry {
                             commit_ts: cat_ts,
                             version: cat_version,
-                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            key: name.clone(),
                             def: None,
                             value_only: false,
                         });
@@ -924,9 +924,11 @@ pub(super) fn max_written_seq(writes: &BTreeMap<(TableId, RowId), WriteOp>, tabl
 
 /// Returns `true` when a column `DEFAULT` SQL expression invokes `nextval(...)` naming
 /// `canonical_seq_name` (either directly or as an unqualified bare name in `public`).
-pub(super) fn default_expr_references_sequence(expr: &str, canonical_seq_name: &str) -> bool {
+pub(super) fn default_expr_references_sequence(
+    expr: &str,
+    canonical_seq_name: &rizzdb_core::ObjectName,
+) -> bool {
     let lower = expr.to_ascii_lowercase();
-    let (seq_sch, seq_bare) = rizzdb_core::split_schema_name(canonical_seq_name);
     let mut rest = lower.as_str();
     let mut offset = 0usize;
     while let Some(pos) = rest.find("nextval") {
@@ -949,15 +951,12 @@ pub(super) fn default_expr_references_sequence(expr: &str, canonical_seq_name: &
                         lit.push(c);
                     }
                 }
-                let (lit_sch, lit_bare) = rizzdb_core::parse_qualified_ident(&lit);
-                let lit_canon = match lit_sch {
-                    Some(s) => rizzdb_core::make_schema_key(&s, &lit_bare),
-                    None => lit_bare,
+                let parsed = rizzdb_core::ParsedObjectName::parse_sql_ident(&lit);
+                let resolved = match parsed.schema {
+                    Some(sch) => rizzdb_core::ObjectName::new(sch, parsed.name),
+                    None => rizzdb_core::ObjectName::in_public(parsed.name),
                 };
-                if lit_canon.eq_ignore_ascii_case(canonical_seq_name)
-                    || (seq_sch.eq_ignore_ascii_case("public")
-                        && lit_canon.eq_ignore_ascii_case(seq_bare))
-                {
+                if resolved == *canonical_seq_name {
                     return true;
                 }
             }

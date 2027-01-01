@@ -15,7 +15,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let name = self.parse_table_name()?;
+        let name = self.parse_object_name()?;
         let is_ctas_col_list = self.peek() == Some(&Token::LParen)
             && matches!(
                 self.pos.checked_add(1).and_then(|i| self.tokens.get(i)),
@@ -324,7 +324,7 @@ impl<'a> Parser<'a> {
         name: Option<String>,
         columns: Vec<String>,
     ) -> Result<ParsedForeignKey> {
-        let parent_table = self.parse_table_name()?;
+        let parent_table = self.parse_object_name()?;
         let parent_columns = if self.consume_if(&Token::LParen) {
             let mut pcols = Vec::new();
             loop {

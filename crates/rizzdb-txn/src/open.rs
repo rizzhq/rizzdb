@@ -238,7 +238,7 @@ impl EngineInner {
                         store.catalog.add_view(crate::catalog::ViewEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            key: std::sync::Arc::from(def.name.to_ascii_lowercase()),
+                            key: def.name.clone(),
                             def: Some(std::sync::Arc::new(def.clone())),
                         });
                     }
@@ -246,7 +246,7 @@ impl EngineInner {
                         store.catalog.add_view(crate::catalog::ViewEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            key: name.clone(),
                             def: None,
                         });
                     }
@@ -254,7 +254,7 @@ impl EngineInner {
                         store.catalog.add_schema(crate::catalog::SchemaEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            key: std::sync::Arc::from(name.as_str()),
                             live: true,
                         });
                     }
@@ -262,7 +262,7 @@ impl EngineInner {
                         store.catalog.add_schema(crate::catalog::SchemaEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            key: std::sync::Arc::from(name.as_str()),
                             live: false,
                         });
                     }
@@ -270,7 +270,7 @@ impl EngineInner {
                         store.catalog.add_sequence(crate::catalog::SequenceEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            key: std::sync::Arc::from(def.name.to_ascii_lowercase()),
+                            key: def.name.clone(),
                             def: Some(std::sync::Arc::new(def.clone())),
                             value_only: false,
                         });
@@ -279,7 +279,7 @@ impl EngineInner {
                         store.catalog.add_sequence(crate::catalog::SequenceEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
-                            key: std::sync::Arc::from(name.to_ascii_lowercase()),
+                            key: name.clone(),
                             def: None,
                             value_only: false,
                         });
@@ -582,7 +582,7 @@ impl EngineInner {
         next_sequence: u64,
         component: Option<TableComponent>,
     ) -> Result<std::sync::Arc<Table>> {
-        let (name, id) = (def.name.clone(), def.id);
+        let (name, id) = (def.name.display_sql(), def.id);
         let (def, locks) = (def.clone(), locks.clone());
         if def.storage.is_lsm() {
             #[cfg(feature = "testing")]
@@ -653,12 +653,13 @@ impl EngineInner {
         vfs: &dyn Vfs,
         names: &[String],
     ) -> Result<std::sync::Arc<Table>> {
+        let display_name = def.name.display_sql();
         let entry = match component {
             TableComponent::FullState(e) => *e,
             TableComponent::Lsm(e) => {
                 #[cfg(feature = "testing")]
                 if config.row_storage == RowStorage::Reference {
-                    return Err(lsm_unsupported(&def.name));
+                    return Err(lsm_unsupported(&display_name));
                 }
                 if !def.storage.is_lsm() {
                     return Err(component_mismatch(def, "an LSM"));
@@ -677,7 +678,7 @@ impl EngineInner {
                 let storage = a.clone();
                 return Ok(std::sync::Arc::new(with_read_faults(
                     config,
-                    &def.name,
+                    &display_name,
                     Table::new(def.id, a, Some(storage)),
                 )));
             }
@@ -686,7 +687,7 @@ impl EngineInner {
             // `Unsupported` first under a reference engine, as for an LSM entry.
             #[cfg(feature = "testing")]
             if config.row_storage == RowStorage::Reference {
-                return Err(lsm_unsupported(&def.name));
+                return Err(lsm_unsupported(&display_name));
             }
             return Err(component_mismatch(def, "a full-state"));
         }
@@ -709,13 +710,15 @@ impl EngineInner {
             load(&|id, ts, row| a.load_row(id, ts, row))?;
             let table = Table::new(def.id, std::sync::Arc::new(a), None);
             Ok(std::sync::Arc::new(with_read_faults(
-                config, &def.name, table,
+                config,
+                &display_name,
+                table,
             )))
         }
         #[cfg(not(feature = "testing"))]
         {
             let _ = (entry, vfs, names);
-            Err(reference_unsupported(&def.name))
+            Err(reference_unsupported(&display_name))
         }
     }
 }

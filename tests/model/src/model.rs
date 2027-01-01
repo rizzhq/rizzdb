@@ -253,7 +253,9 @@ impl Model {
             .iter()
             .any(|e| e.def.name == def.name && !self.is_table_dropped_at(latest, e.def.id))
         {
-            return Err(Error::TableExists { name: def.name });
+            return Err(Error::TableExists {
+                name: def.name.display_sql(),
+            });
         }
         if primary_key_index.is_some() {
             self.next_index_id += 1;
@@ -863,11 +865,12 @@ impl ModelTxn {
     /// Resolves a table name in the snapshot's catalog.
     pub fn table(&self, m: &Model, name: &str) -> Result<TableId> {
         let ver = self.snapshot.catalog_version;
+        let target = rizzdb_core::ObjectName::in_public(name);
         m.catalog
             .iter()
             .rev()
             .find(|e| {
-                e.version <= ver && e.def.name == name && !m.is_table_dropped_at(ver, e.def.id)
+                e.version <= ver && e.def.name == target && !m.is_table_dropped_at(ver, e.def.id)
             })
             .map(|e| e.def.id)
             .ok_or_else(|| Error::UnknownTableName {
@@ -1295,7 +1298,7 @@ mod tests {
 
     fn kv() -> TableDefInput {
         TableDefInput {
-            name: "kv".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("kv"),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),
@@ -1342,7 +1345,7 @@ mod tests {
             })
         );
         let mut bad = kv();
-        bad.name = "bad".to_owned();
+        bad.name = rizzdb_core::ObjectName::in_public("bad");
         bad.primary_key = vec![ColumnId::new(1)];
         assert!(matches!(
             m.create_table(bad),
@@ -1680,7 +1683,7 @@ mod tests {
         let (mut m, t) = setup();
         let old = m.begin();
         let mut def = kv();
-        def.name = "later".to_owned();
+        def.name = rizzdb_core::ObjectName::in_public("later");
         let (t2, _) = m.create_table(def).unwrap();
         let mut old = old;
         assert_eq!(

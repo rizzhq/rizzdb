@@ -336,9 +336,12 @@ mod tests {
         // `DepthBudget`, and a 10,000-deep `TypedExpr` must drop iteratively on a 64 KiB stack.
         struct EmptyCatalog;
         impl crate::CatalogLookup for EmptyCatalog {
-            fn table_id(&self, name: &str) -> rizzdb_core::Result<rizzdb_core::TableId> {
+            fn table_id(
+                &self,
+                name: &rizzdb_core::ParsedObjectName,
+            ) -> rizzdb_core::Result<rizzdb_core::TableId> {
                 Err(Error::UnknownTableName {
-                    name: name.to_owned(),
+                    name: name.display_sql(),
                 })
             }
 

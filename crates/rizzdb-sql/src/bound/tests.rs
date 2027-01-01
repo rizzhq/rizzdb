@@ -15,7 +15,7 @@ impl OneTable {
         };
         Self(Arc::new(TableDef {
             id: TableId::new(1),
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![
                 col("id", DataType::Int64),
                 col("price", DataType::decimal(10, 2).unwrap()),
@@ -31,12 +31,12 @@ impl OneTable {
 }
 
 impl CatalogLookup for OneTable {
-    fn table_id(&self, name: &str) -> Result<TableId> {
-        if name == "t" {
+    fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
+        if name.schema.as_deref().is_none_or(|s| s == "public") && name.name == "t" {
             Ok(TableId::new(1))
         } else {
             Err(Error::UnknownTableName {
-                name: name.to_owned(),
+                name: name.display_sql(),
             })
         }
     }
@@ -180,14 +180,17 @@ fn describe_matches_bind_differential_oracle_and_coercion_idempotence() {
         view: Arc<rizzdb_core::ViewDef>,
     }
     impl CatalogLookup for TableAndView {
-        fn table_id(&self, name: &str) -> Result<TableId> {
+        fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
             self.base.table_id(name)
         }
         fn table_def(&self, table: TableId) -> Result<Arc<TableDef>> {
             self.base.table_def(table)
         }
-        fn resolve_relation(&self, name: &str) -> Result<crate::ResolvedRelation> {
-            if name == "v" {
+        fn resolve_relation(
+            &self,
+            name: &rizzdb_core::ParsedObjectName,
+        ) -> Result<crate::ResolvedRelation> {
+            if name.schema.as_deref().is_none_or(|s| s == "public") && name.name == "v" {
                 return Ok(crate::ResolvedRelation::View {
                     def: self.view.clone(),
                     schema: "public".to_owned(),
@@ -199,7 +202,7 @@ fn describe_matches_bind_differential_oracle_and_coercion_idempotence() {
     let cat = TableAndView {
         base: OneTable::new(),
         view: Arc::new(rizzdb_core::ViewDef {
-            name: "v".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("v"),
             sql:
                 "SELECT id, CASE WHEN id > 0 THEN 1 ELSE 1.5 END AS c, COALESCE(1, 2.5) AS d FROM t"
                     .to_owned(),
@@ -470,15 +473,18 @@ fn verify_invariants_nested_correlated_ctes_derived_and_virtual_scopes() {
 fn view_sequence_capture_qualifies_ir_literals() {
     struct SeqCat(OneTable);
     impl CatalogLookup for SeqCat {
-        fn table_id(&self, name: &str) -> Result<TableId> {
+        fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
             self.0.table_id(name)
         }
         fn table_def(&self, table: TableId) -> Result<Arc<TableDef>> {
             self.0.table_def(table)
         }
-        fn resolve_sequence(&self, name: &str) -> Option<(String, String)> {
-            if name == "my_seq" {
-                Some(("app".to_owned(), "my_seq".to_owned()))
+        fn resolve_sequence(
+            &self,
+            name: &rizzdb_core::ParsedObjectName,
+        ) -> Option<rizzdb_core::ObjectName> {
+            if name.schema.is_none() && name.name == "my_seq" {
+                Some(rizzdb_core::ObjectName::new("app", "my_seq"))
             } else {
                 None
             }
@@ -504,8 +510,11 @@ fn view_sequence_capture_qualifies_ir_literals() {
         let (_, expanded, deps) = bind_view_definition(sql, &cat).unwrap();
         assert_eq!(expanded, expected, "sql={sql}");
         assert!(
-            deps.iter()
-                .any(|d| matches!(d, rizzdb_core::ViewDep::Sequence { name } if name == "my_seq")),
+            deps.iter().any(|d| matches!(
+                d,
+                rizzdb_core::ViewDep::Sequence { name }
+                    if *name == rizzdb_core::ObjectName::new("app", "my_seq")
+            )),
             "expected Sequence dep for {sql}, got {deps:?}"
         );
     }
@@ -541,12 +550,12 @@ fn view_dot_in_ident_qualification_and_qualified_update_regression() {
         schema_tbl: Arc<TableDef>,
     }
     impl CatalogLookup for DotCat {
-        fn table_id(&self, name: &str) -> Result<TableId> {
-            match name {
-                "a.b" => Ok(TableId::new(10)),
-                "s.t" => Ok(TableId::new(11)),
+        fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
+            match (name.schema.as_deref(), name.name.as_str()) {
+                (None | Some("public"), "a.b") => Ok(TableId::new(10)),
+                (Some("s"), "t") => Ok(TableId::new(11)),
                 _ => Err(Error::UnknownTableName {
-                    name: name.to_owned(),
+                    name: name.display_sql(),
                 }),
             }
         }
@@ -561,11 +570,18 @@ fn view_dot_in_ident_qualification_and_qualified_update_regression() {
                 })
             }
         }
-        fn view_def(&self, name: &str) -> Option<Arc<rizzdb_core::ViewDef>> {
-            (name == "v.w").then(|| self.dotted_view.clone())
+        fn view_def(
+            &self,
+            name: &rizzdb_core::ParsedObjectName,
+        ) -> Option<Arc<rizzdb_core::ViewDef>> {
+            (name.schema.as_deref().is_none_or(|s| s == "app") && name.name == "v.w")
+                .then(|| self.dotted_view.clone())
         }
-        fn resolve_relation(&self, name: &str) -> Result<crate::ResolvedRelation> {
-            if name == "v.w" {
+        fn resolve_relation(
+            &self,
+            name: &rizzdb_core::ParsedObjectName,
+        ) -> Result<crate::ResolvedRelation> {
+            if name.schema.as_deref().is_none_or(|s| s == "app") && name.name == "v.w" {
                 Ok(crate::ResolvedRelation::View {
                     def: self.dotted_view.clone(),
                     schema: "app".to_owned(),
@@ -583,10 +599,13 @@ fn view_dot_in_ident_qualification_and_qualified_update_regression() {
                 })
             }
         }
-        fn resolve_sequence(&self, name: &str) -> Option<(String, String)> {
-            match name {
-                "\"a.b\"" => Some(("public".to_owned(), "a.b".to_owned())),
-                "s.\"a.b\"" => Some(("s".to_owned(), "a.b".to_owned())),
+        fn resolve_sequence(
+            &self,
+            name: &rizzdb_core::ParsedObjectName,
+        ) -> Option<rizzdb_core::ObjectName> {
+            match (name.schema.as_deref(), name.name.as_str()) {
+                (None | Some("public"), "a.b") => Some(rizzdb_core::ObjectName::in_public("a.b")),
+                (Some("s"), "a.b") => Some(rizzdb_core::ObjectName::new("s", "a.b")),
                 _ => None,
             }
         }
@@ -600,7 +619,7 @@ fn view_dot_in_ident_qualification_and_qualified_update_regression() {
     let cat = DotCat {
         dotted_tbl: Arc::new(TableDef {
             id: TableId::new(10),
-            name: "a.b".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("a.b"),
             columns: vec![col("id", DataType::Int64)],
             primary_key: vec![ColumnId::ZERO],
             primary_key_index: None,
@@ -609,14 +628,14 @@ fn view_dot_in_ident_qualification_and_qualified_update_regression() {
             constraints: Default::default(),
         }),
         dotted_view: Arc::new(rizzdb_core::ViewDef {
-            name: "app.v.w".to_owned(),
+            name: rizzdb_core::ObjectName::new("app", "v.w"),
             sql: r#"SELECT id FROM "a.b""#.to_owned(),
             columns: vec![("id".to_owned(), DataType::Int64)],
             deps: Vec::new(),
         }),
         schema_tbl: Arc::new(TableDef {
             id: TableId::new(11),
-            name: "s.t".to_owned(),
+            name: rizzdb_core::ObjectName::new("s", "t"),
             columns: vec![col("x", DataType::Int64)],
             primary_key: vec![ColumnId::ZERO],
             primary_key_index: None,

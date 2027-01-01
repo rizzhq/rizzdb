@@ -897,7 +897,7 @@ mod tests {
     fn decode_checked_fails_closed_on_corrupt_key() {
         let def = TableDef {
             id: TableId::new(1),
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

@@ -51,7 +51,7 @@ fn def_with_pk(id: u32, pk_index: u32) -> TableDef {
     };
     TableDef {
         id: TableId::new(id),
-        name: format!("t{id}"),
+        name: rizzdb_core::ObjectName::in_public(format!("t{id}")),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
         primary_key_index: Some(IndexId::new(pk_index)),
@@ -486,7 +486,7 @@ fn lease_fixture() -> SimVfs {
     let vfs = SimVfs::new(11);
     let e = Engine::create(shared(&vfs), reference(config(InvalidRecordPolicy::Fail))).unwrap();
     let input = |name: &str| TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: def(0).columns,
         primary_key: vec![ColumnId::ZERO],
     };
@@ -774,7 +774,7 @@ fn replay_leaves_no_superseded_versions() {
     let vfs = SimVfs::new(21);
     let e = Engine::create(shared(&vfs), cfg()).unwrap();
     let input = TableDefInput {
-        name: "a".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("a"),
         columns: def(0).columns,
         primary_key: vec![ColumnId::ZERO],
     };
@@ -1182,7 +1182,7 @@ fn current_database(seed: u64) -> SimVfs {
     let vfs = SimVfs::new(seed);
     let e = Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap();
     e.create_table(TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: def(0).columns,
         primary_key: vec![ColumnId::ZERO],
     })
@@ -1815,7 +1815,7 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
 /// changes (the open may extend the lease first).
 #[test]
 fn a_record_payload_of_another_format_is_refused_through_the_engine() {
-    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
+    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255] {
         for last in [false, true] {
             let vfs = current_database(7);
             // The first segment, or the last one that holds a frame.
@@ -1902,7 +1902,7 @@ fn reopen_equals_the_model_across_checkpoints_and_crashes() {
         let mut vfs = SimVfs::new(seed);
         let e = Engine::create(shared(&vfs), cfg()).unwrap();
         let input = |name: &str| TableDefInput {
-            name: name.to_owned(),
+            name: rizzdb_core::ObjectName::in_public(name),
             columns: def(0).columns,
             primary_key: vec![ColumnId::ZERO],
         };
@@ -1970,7 +1970,7 @@ fn opening_database_with_all_wal_segments_deleted_returns_wal_corrupted() {
         let e = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
         let (tbl, _) = e
             .create_table(TableDefInput {
-                name: "t".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),

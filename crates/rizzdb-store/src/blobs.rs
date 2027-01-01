@@ -438,7 +438,7 @@ mod tests {
     fn resolve_helpers_materialize_only_requested_blob_slots() {
         let def = TableDef {
             id: TableId::new(1),
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -641,7 +641,7 @@ mod tests {
 
         let def = TableDef {
             id: TableId::new(1),
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

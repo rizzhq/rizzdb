@@ -78,7 +78,7 @@ fn engine(storage: RowStorage, seed: u64) -> (Engine, TableId) {
     .unwrap();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "p".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("p"),
             columns: NAMES
                 .iter()
                 .map(|n| ColumnDef {

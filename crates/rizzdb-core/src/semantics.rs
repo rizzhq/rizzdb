@@ -1466,8 +1466,22 @@ mod tests {
 
         let e1_id = EnumTypeId::new(1);
         let e2_id = EnumTypeId::new(2);
-        let e1_def = Arc::new(EnumDef::new(e1_id, "mood".to_owned(), &["happy", "sad"]).unwrap());
-        let e2_def = Arc::new(EnumDef::new(e2_id, "color".to_owned(), &["red", "blue"]).unwrap());
+        let e1_def = Arc::new(
+            EnumDef::new(
+                e1_id,
+                crate::ObjectName::in_public("mood"),
+                &["happy", "sad"],
+            )
+            .unwrap(),
+        );
+        let e2_def = Arc::new(
+            EnumDef::new(
+                e2_id,
+                crate::ObjectName::in_public("color"),
+                &["red", "blue"],
+            )
+            .unwrap(),
+        );
         let enum_lookup = |id: EnumTypeId| {
             if id == e1_id {
                 Some(Arc::clone(&e1_def))

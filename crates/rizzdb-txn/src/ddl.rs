@@ -59,7 +59,7 @@ impl EngineInner {
     /// sequence state durably to the WAL.
     pub(crate) fn mutate_sequence_durable(
         &self,
-        name: &str,
+        name: &rizzdb_core::ObjectName,
         mutate: impl FnOnce(&mut rizzdb_core::SequenceDef) -> Result<i64>,
     ) -> Result<i64> {
         let mut section = self.ddl_section()?;
@@ -69,7 +69,7 @@ impl EngineInner {
             .catalog
             .sequence_by_name(latest_ver, name)
             .ok_or_else(|| Error::UnknownTableName {
-                name: name.to_owned(),
+                name: name.display_sql(),
             })?;
         let mut updated = (**current).clone();
         let value = mutate(&mut updated)?;
@@ -81,7 +81,7 @@ impl EngineInner {
             change: CatalogChange::AlterSequence(updated.clone()),
         });
         self.ddl_append(&mut section, &record, "sequence advance")?;
-        let key: std::sync::Arc<str> = std::sync::Arc::from(updated.name.to_ascii_lowercase());
+        let key = updated.name.clone();
         let def = std::sync::Arc::new(updated);
         let prev = {
             let _poison = self.poison_on_unwind();
@@ -507,7 +507,11 @@ impl EngineInner {
                 },
             };
             def.validate(&table_def)?;
-            if store.catalog.index_by_name(latest, &def.name).is_some() {
+            if store
+                .catalog
+                .index_by_name(latest, table_def.name.schema(), &def.name)
+                .is_some()
+            {
                 return Err(Error::TableExists { name: def.name });
             }
             if empty && handle.sink.sequence_allocated() {
@@ -742,7 +746,7 @@ impl EngineInner {
     /// Creates a user-defined `ENUM` type (auto-commit DDL; `docs/internals/sql-and-types.md`).
     pub fn create_enum(
         &self,
-        name: &str,
+        name: &rizzdb_core::ObjectName,
         labels: &[&str],
     ) -> Result<(rizzdb_core::EnumTypeId, Timestamp)> {
         self.run_autocommit_ddl(|tx| tx.create_enum(name, labels).map(Some))
@@ -755,7 +759,7 @@ impl EngineInner {
     /// already existed.
     pub fn alter_enum_add_value(
         &self,
-        name: &str,
+        name: &rizzdb_core::ObjectName,
         label: &str,
         placement: rizzdb_core::EnumPlacement,
         if_not_exists: bool,
@@ -770,7 +774,7 @@ impl EngineInner {
     /// Renames a label of an existing `ENUM` type (auto-commit DDL; `docs/internals/sql-and-types.md`).
     pub fn alter_enum_rename_value(
         &self,
-        name: &str,
+        name: &rizzdb_core::ObjectName,
         old_label: &str,
         new_label: &str,
     ) -> Result<Option<Timestamp>> {
@@ -782,7 +786,11 @@ impl EngineInner {
     }
 
     /// Renames an existing `ENUM` type (auto-commit DDL; `docs/internals/sql-and-types.md`).
-    pub fn alter_enum_rename(&self, name: &str, new_name: &str) -> Result<Option<Timestamp>> {
+    pub fn alter_enum_rename(
+        &self,
+        name: &rizzdb_core::ObjectName,
+        new_name: &str,
+    ) -> Result<Option<Timestamp>> {
         self.run_autocommit_ddl(|tx| {
             tx.alter_enum_rename(name, new_name)?;
             Ok(tx.has_staged_ddl().then_some(()))
@@ -793,7 +801,7 @@ impl EngineInner {
     /// Drops a user-defined `ENUM` type (auto-commit DDL; `docs/internals/sql-and-types.md`).
     pub fn drop_enum(
         &self,
-        name: &str,
+        name: &rizzdb_core::ObjectName,
         if_exists: bool,
         cascade: bool,
     ) -> Result<Option<Timestamp>> {
@@ -969,12 +977,7 @@ pub(crate) fn unique_index_has_fk_dependent(
                 let mut pcols = fk.parent_columns.clone();
                 pcols.sort();
                 if pcols == target_sorted {
-                    return Some((
-                        t.name.clone(),
-                        fk.name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_fkey", t.name)),
-                    ));
+                    return Some((t.name.display_sql(), t.effective_fk_name(fk)));
                 }
             }
         }

@@ -314,7 +314,7 @@ fn async_commit_then_checkpoint_then_crash_opens() {
         let engine = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "t".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t"),
                 columns: vec![ColumnDef {
                     name: "k".to_owned(),
                     data_type: DataType::Int64,

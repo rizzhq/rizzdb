@@ -1011,7 +1011,7 @@ fn index_and_verify_heap_bounds_and_oom_taxonomy_oracle() {
     let engine = Engine::create(Arc::clone(&shared_vfs), build_cfg).unwrap();
     let (tbl, _) = engine
         .create_table(rizzdb_core::TableDefInput {
-            name: "v_docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("v_docs"),
             columns: vec![
                 rizzdb_core::ColumnDef {
                     name: "id".to_owned(),

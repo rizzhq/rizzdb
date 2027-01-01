@@ -9,7 +9,7 @@ fn missing_index_row_returns_storage_corrupted_and_reset_clears_mem_guard() {
     let e = Engine::create(vfs, EngineConfig::default()).unwrap();
     let (tid, _) = e
         .create_table(TableDefInput {
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -88,7 +88,7 @@ fn concurrent_txns_share_txn_spill_budget_and_enforce_staged_ddl_brake() {
     for idx in 0..4 {
         let (tid, _) = e
             .create_table(TableDefInput {
-                name: format!("t{idx}"),
+                name: rizzdb_core::ObjectName::in_public(format!("t{idx}")),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -163,7 +163,7 @@ fn concurrent_txns_share_txn_spill_budget_and_enforce_staged_ddl_brake() {
     ddl_tx
         .create_table_with_unique_indexes(
             TableDefInput {
-                name: "staged_t".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("staged_t"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -220,7 +220,7 @@ fn undo_bytes_and_delete_preimages_respect_txn_spill_budget() {
     let engine = Engine::create(vfs, cfg).unwrap();
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -356,7 +356,7 @@ fn fallback_unique_lookup_and_facets_honour_cancel_and_overlay() {
     .unwrap();
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "u".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("u"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -479,7 +479,7 @@ fn keyless_savepoint_spill_strips_cancelled_write_undo_and_keeps_undo_bytes_exac
     let engine = Engine::create(vfs, cfg).expect("create");
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "keyless_sp".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("keyless_sp"),
             columns: vec![ColumnDef {
                 name: "payload".to_owned(),
                 data_type: DataType::Text,
@@ -535,7 +535,7 @@ fn savepoint_key_ref_promotes_overflow_and_tracks_exact_bytes() {
     let engine = Engine::create(vfs, cfg).expect("create");
     let (parent, _) = engine
         .create_table(TableDefInput {
-            name: "kr_parent".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("kr_parent"),
             columns: vec![ColumnDef {
                 name: "k".to_owned(),
                 data_type: DataType::Text,
@@ -611,7 +611,7 @@ fn run_prepare_derived_deltas_chunks_and_meters_txn_spill(storage: crate::RowSto
 
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

@@ -54,7 +54,7 @@ fn a_backfill_stays_within_its_buffer_plus_8_mib() {
     };
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![c("k"), c("v")],
             primary_key: vec![ColumnId::ZERO],
         })

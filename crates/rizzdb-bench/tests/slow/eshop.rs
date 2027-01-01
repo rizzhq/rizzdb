@@ -594,7 +594,9 @@ fn eshop_analytics_completes_at_small_scale() {
     )
     .expect("open");
     let tx = engine.begin_read_only();
-    let t = tx.table("order_lines").unwrap();
+    let t = tx
+        .table(&rizzdb_core::ObjectName::in_public("order_lines"))
+        .unwrap();
     let units = |v: &Value| match v {
         Value::Decimal(d) => d.units(),
         other => panic!("{other:?}"),

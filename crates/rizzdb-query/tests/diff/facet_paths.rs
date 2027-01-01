@@ -28,7 +28,7 @@ fn table() -> TableDefInput {
         nullable: matches!(name, "g" | "h"),
     };
     TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![
             col("id", DataType::Int64),
             col("a", DataType::Int64),

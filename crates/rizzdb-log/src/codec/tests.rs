@@ -76,14 +76,15 @@ pub(crate) mod strategies {
         (
             any::<u32>(),
             "[a-z]{0,6}",
+            "[a-z.]{0,6}",
             prop::collection::vec(column, 0..4),
             prop::collection::vec(any::<u16>().prop_map(ColumnId::new), 1..=MAX_KEY_COLUMNS),
             proptest::option::of(any::<u32>().prop_map(IndexId::new)),
         )
             .prop_map(
-                |(id, name, columns, primary_key, primary_key_index)| TableDef {
+                |(id, schema, name, columns, primary_key, primary_key_index)| TableDef {
                     id: TableId::new(id),
-                    name,
+                    name: rizzdb_core::ObjectName::new(schema, name),
                     columns,
                     primary_key,
                     primary_key_index,
@@ -427,7 +428,7 @@ mod unit_tests {
             prop_assert_eq!(&bytes, &encode_record(&rec.clone()));
             prop_assert_eq!(decode_record(&bytes).unwrap(), rec.clone());
             // Any other payload format byte is rejected.
-            for other in [0u8, 1, 6, 7, 9, 255] {
+            for other in [0u8, 1, 6, 7, 8, FORMAT_VERSION + 1, 255] {
                 let mut bytes = bytes.clone();
                 bytes[0] = other;
                 prop_assert!(decode_record(&bytes).is_err());
@@ -495,7 +496,7 @@ mod unit_tests {
             catalog_version: CatalogVersion::new(1),
             change: CatalogChange::CreateTable(TableDef {
                 id: TableId::ZERO,
-                name: "t".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t"),
                 columns: vec![],
                 primary_key: vec![ColumnId::ZERO],
                 primary_key_index: Some(IndexId::ZERO),
@@ -658,7 +659,7 @@ mod unit_tests {
             catalog_version: CatalogVersion::new(1),
             change: CatalogChange::CreateTable(TableDef {
                 id: TableId::ZERO,
-                name: "t".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t"),
                 columns: vec![ColumnDef {
                     name: "k".to_owned(),
                     data_type: DataType::Json,
@@ -676,8 +677,8 @@ mod unit_tests {
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.push(0);
         expected.extend_from_slice(&[
-            0, 0, 0, 0, 1, 0, 0, 0, b't', 1, 0, 0, 0, 1, 0, 0, 0, b'k', 4, 1, 1, 0, 0, 1, 0, 0, 0,
-            0,
+            0, 0, 0, 0, 6, 0, 0, 0, b'p', b'u', b'b', b'l', b'i', b'c', 1, 0, 0, 0, b't', 1, 0, 0,
+            0, 1, 0, 0, 0, b'k', 4, 1, 1, 0, 0, 1, 0, 0, 0, 0,
         ]);
         assert_eq!(encode_record(&catalog), expected);
     }
@@ -694,7 +695,7 @@ mod unit_tests {
         };
         let def = TableDef {
             id: TableId::new(1),
-            name: "l".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("l"),
             columns: vec![
                 column("d", DataType::Date),
                 column("p", DataType::decimal(12, 2).unwrap()),
@@ -717,7 +718,8 @@ mod unit_tests {
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.push(0);
         let table = [
-            1, 0, 0, 0, 1, 0, 0, 0, b'l', 3, 0, 0, 0, // id, name, column count
+            1, 0, 0, 0, 6, 0, 0, 0, b'p', b'u', b'b', b'l', b'i', b'c', 1, 0, 0, 0, b'l', 3, 0, 0,
+            0, // id, schema, name, column count
             1, 0, 0, 0, b'd', 6, 0, // d Date NOT NULL
             1, 0, 0, 0, b'p', 5, 12, 2, 0, // p Decimal(12, 2) NOT NULL
             1, 0, 0, 0, b'n', 0, 0, // n Int64 NOT NULL
@@ -1166,7 +1168,7 @@ mod unit_tests {
         });
         let mut v2 = encode_record(&commit);
         assert_eq!(v2[..3], [FORMAT_VERSION, KIND_COMMIT, KIND_VERSION]);
-        for other in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
+        for other in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, FORMAT_VERSION + 1, 255] {
             let mut bytes = v2.clone();
             bytes[0] = other;
             assert_eq!(
@@ -1193,7 +1195,7 @@ mod unit_tests {
     fn create_table_records_the_storage_kind() {
         let def = |storage| TableDef {
             id: TableId::new(4),
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![ColumnDef {
                 name: "k".to_owned(),
                 data_type: DataType::Int64,
@@ -1275,7 +1277,7 @@ mod unit_tests {
             .push(CheckConstraint::new(None, "val >= 0".to_owned()));
         let def = TableDef {
             id: TableId::new(0),
-            name: "events".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("events"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1340,7 +1342,7 @@ mod unit_tests {
             });
         let def = TableDef {
             id: TableId::new(1),
-            name: "orders".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("orders"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1385,7 +1387,7 @@ mod unit_tests {
             .insert(ColumnId::new(1), "'x'".to_owned());
         let def = TableDef {
             id: TableId::new(3),
-            name: "events".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("events"),
             columns: vec![
                 ColumnDef {
                     name: "ts".to_owned(),
@@ -1444,7 +1446,7 @@ mod unit_tests {
             });
         let table = TableDef {
             id: TableId::new(2),
-            name: "users".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("users"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1537,7 +1539,7 @@ mod unit_tests {
     fn catalog_batch_v7_codec_and_rejects_malformed() {
         let new_table = TableDef {
             id: TableId::new(1),
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -1710,7 +1712,7 @@ mod unit_tests {
 
         let table = TableDef {
             id: TableId::new(5),
-            name: "bounded".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("bounded"),
             columns: vec![
                 ColumnDef {
                     name: "s".to_owned(),
@@ -1829,7 +1831,7 @@ mod unit_tests {
             commit_ts: Timestamp::new(20),
             catalog_version: CatalogVersion::new(7),
             change: CatalogChange::CreateView(rizzdb_core::ViewDef {
-                name: "v_sales".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("v_sales"),
                 sql: "SELECT id, amount FROM orders".to_owned(),
                 columns: vec![
                     ("id".to_owned(), DataType::Int64),
@@ -1856,7 +1858,7 @@ mod unit_tests {
             commit_ts: Timestamp::new(21),
             catalog_version: CatalogVersion::new(8),
             change: CatalogChange::DropView {
-                name: "v_sales".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("v_sales"),
             },
         });
         let drop_bytes = encode_record(&drop_rec);
@@ -1868,13 +1870,13 @@ mod unit_tests {
             catalog_version: CatalogVersion::new(9),
             change: CatalogChange::Batch(vec![
                 CatalogChange::CreateView(rizzdb_core::ViewDef {
-                    name: "v_b".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("v_b"),
                     sql: "SELECT 1 AS x".to_owned(),
                     columns: vec![("x".to_owned(), DataType::Int64)],
                     deps: Vec::new(),
                 }),
                 CatalogChange::DropView {
-                    name: "v_b".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("v_b"),
                 },
             ]),
         });
@@ -1886,7 +1888,7 @@ mod unit_tests {
     #[test]
     fn catalog_v10_schema_and_sequence_roundtrip_and_version_gate() {
         let seq = rizzdb_core::SequenceDef {
-            name: "app.orders_id_seq".to_owned(),
+            name: rizzdb_core::ObjectName::new("app", "orders_id_seq"),
             data_type: DataType::Int64,
             increment: 2,
             min_value: 1,
@@ -1896,7 +1898,10 @@ mod unit_tests {
             cycle: true,
             last_value: 14,
             is_called: true,
-            owned_by: Some(("app.orders".to_owned(), "id".to_owned())),
+            owned_by: Some((
+                rizzdb_core::ObjectName::new("app", "orders"),
+                "id".to_owned(),
+            )),
             owned_by_id: None,
             identity: Some(rizzdb_core::IdentityKind::Always),
         };
@@ -1910,7 +1915,7 @@ mod unit_tests {
             CatalogChange::CreateSequence(seq.clone()),
             CatalogChange::AlterSequence(seq.clone()),
             CatalogChange::DropSequence {
-                name: "app.orders_id_seq".to_owned(),
+                name: rizzdb_core::ObjectName::new("app", "orders_id_seq"),
             },
             CatalogChange::Batch(vec![
                 CatalogChange::CreateSchema {
@@ -1940,7 +1945,7 @@ mod unit_tests {
     #[test]
     fn catalog_v11_deps_and_cascade_roundtrip_and_version_gate() {
         let view = rizzdb_core::ViewDef {
-            name: "v_deps".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("v_deps"),
             sql: "SELECT \"t\".\"a\", nextval('s_id') FROM t".to_owned(),
             columns: vec![
                 ("a".to_owned(), DataType::Int64),
@@ -1956,15 +1961,15 @@ mod unit_tests {
                     column_id: None,
                 },
                 rizzdb_core::ViewDep::View {
-                    name: "v_base".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("v_base"),
                 },
                 rizzdb_core::ViewDep::Sequence {
-                    name: "s_id".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("s_id"),
                 },
             ],
         };
         let seq = rizzdb_core::SequenceDef {
-            name: "app.orders_id_seq".to_owned(),
+            name: rizzdb_core::ObjectName::new("app", "orders_id_seq"),
             data_type: DataType::Int64,
             increment: 1,
             min_value: 1,
@@ -1974,7 +1979,10 @@ mod unit_tests {
             cycle: false,
             last_value: 1,
             is_called: false,
-            owned_by: Some(("app.orders".to_owned(), "id".to_owned())),
+            owned_by: Some((
+                rizzdb_core::ObjectName::new("app", "orders"),
+                "id".to_owned(),
+            )),
             owned_by_id: Some((TableId::new(11), ColumnId::new(0))),
             identity: None,
         };
@@ -2170,7 +2178,7 @@ mod unit_tests {
             });
         let unval_table = TableDef {
             id: TableId::new(2),
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![ColumnDef {
                 name: "id".to_owned(),
                 data_type: DataType::Int64,
@@ -2279,7 +2287,12 @@ mod unit_tests {
         };
 
         let eid = EnumTypeId::new(1);
-        let edef = EnumDef::new(eid, "priority".into(), &["high", "medium", "low"]).unwrap();
+        let edef = EnumDef::new(
+            eid,
+            rizzdb_core::ObjectName::in_public("priority"),
+            &["high", "medium", "low"],
+        )
+        .unwrap();
         let (altered, _) = edef
             .add_value("urgent", EnumPlacement::Before("high".into()), false)
             .unwrap();
@@ -2287,7 +2300,7 @@ mod unit_tests {
 
         let enum_table = TableDef {
             id: TableId::new(10),
-            name: "tasks".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("tasks"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -2313,7 +2326,7 @@ mod unit_tests {
         };
 
         let view_with_enum_dep = ViewDef {
-            name: "v_tasks".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("v_tasks"),
             sql: "SELECT prio FROM tasks".to_owned(),
             columns: vec![("prio".to_owned(), DataType::Enum(eid))],
             deps: vec![ViewDep::Enum { id: eid }],
@@ -2327,7 +2340,7 @@ mod unit_tests {
             (
                 CatalogChange::DropEnum {
                     id: eid,
-                    name: "priority".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("priority"),
                 },
                 true,
             ),
@@ -2390,7 +2403,7 @@ mod unit_tests {
             catalog_version: CatalogVersion::new(3),
             change: CatalogChange::DropEnum {
                 id: eid,
-                name: "priority".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("priority"),
             },
         })
         .unwrap();
@@ -2491,9 +2504,9 @@ mod unit_tests {
                 column: ColumnId::new(2),
             },
             rizzdb_core::CommentTarget::Index(IndexId::new(9)),
-            rizzdb_core::CommentTarget::View("analytics.v1".to_owned()),
+            rizzdb_core::CommentTarget::View(rizzdb_core::ObjectName::new("analytics", "v1")),
             rizzdb_core::CommentTarget::ViewColumn {
-                view: "analytics.v1".to_owned(),
+                view: rizzdb_core::ObjectName::new("analytics", "v1"),
                 column: "total".to_owned(),
             },
             rizzdb_core::CommentTarget::Schema("analytics".to_owned()),
@@ -2565,7 +2578,7 @@ mod unit_tests {
         // CreateTable with SetDefault FK promotes header to v15 and rejects v14; plain FK stays < v15.
         let mut tbl = TableDef {
             id: TableId::new(2),
-            name: "child".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("child"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -2632,7 +2645,7 @@ mod unit_tests {
             catalog_version: CatalogVersion::new(50),
             change: CatalogChange::DropEnum {
                 id: EnumTypeId::new(1),
-                name: "mood".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("mood"),
             },
         });
         let mut drop_bad = encode_record(&drop_ok);
@@ -2672,7 +2685,12 @@ mod unit_tests {
             commit_ts: Timestamp::new(702),
             catalog_version: CatalogVersion::new(52),
             change: CatalogChange::CreateEnum(
-                rizzdb_core::EnumDef::new(EnumTypeId::new(77), "mood".to_owned(), &["a"]).unwrap(),
+                rizzdb_core::EnumDef::new(
+                    EnumTypeId::new(77),
+                    rizzdb_core::ObjectName::in_public("mood"),
+                    &["a"],
+                )
+                .unwrap(),
             ),
         });
         let mut create_bad = encode_record(&create_ok);
@@ -2692,7 +2710,7 @@ mod unit_tests {
             catalog_version: CatalogVersion::new(53),
             change: CatalogChange::CreateTable(TableDef {
                 id: TableId::new(9),
-                name: "t_enum".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t_enum"),
                 columns: vec![ColumnDef {
                     name: "c".to_owned(),
                     data_type: DataType::Enum(EnumTypeId::new(88)),
@@ -2715,6 +2733,132 @@ mod unit_tests {
             decode_record(&tbl_bad),
             Err(CodecError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn format_v9_structured_object_names_roundtrip_and_rejects_v8() {
+        assert_eq!(FORMAT_VERSION, 9);
+        let dotted_pub = rizzdb_core::ObjectName::in_public("a.b");
+        let schema_a_b = rizzdb_core::ObjectName::new("a", "b");
+        let both_dotted = rizzdb_core::ObjectName::new("a.b", "c.d");
+        assert_ne!(dotted_pub, schema_a_b);
+
+        let records = vec![
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(1),
+                catalog_version: CatalogVersion::new(1),
+                change: CatalogChange::CreateTable(TableDef {
+                    id: TableId::new(0),
+                    name: dotted_pub.clone(),
+                    columns: vec![ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    }],
+                    primary_key: vec![],
+                    primary_key_index: None,
+                    storage: Default::default(),
+                    evolution: Default::default(),
+                    constraints: Default::default(),
+                }),
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(2),
+                catalog_version: CatalogVersion::new(2),
+                change: CatalogChange::CreateView(rizzdb_core::ViewDef {
+                    name: both_dotted.clone(),
+                    sql: "SELECT 1 AS x".to_owned(),
+                    columns: vec![("x".to_owned(), DataType::Int64)],
+                    deps: vec![
+                        rizzdb_core::ViewDep::View {
+                            name: dotted_pub.clone(),
+                        },
+                        rizzdb_core::ViewDep::Sequence {
+                            name: schema_a_b.clone(),
+                        },
+                    ],
+                }),
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(3),
+                catalog_version: CatalogVersion::new(3),
+                change: CatalogChange::DropView {
+                    name: both_dotted.clone(),
+                },
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(4),
+                catalog_version: CatalogVersion::new(4),
+                change: CatalogChange::CreateSequence(rizzdb_core::SequenceDef {
+                    name: both_dotted.clone(),
+                    data_type: DataType::Int64,
+                    increment: 1,
+                    min_value: 1,
+                    max_value: i64::MAX,
+                    start_value: 1,
+                    cache: 1,
+                    cycle: false,
+                    last_value: 1,
+                    is_called: false,
+                    owned_by: Some((dotted_pub.clone(), "id".to_owned())),
+                    owned_by_id: Some((TableId::new(0), ColumnId::ZERO)),
+                    identity: None,
+                }),
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(5),
+                catalog_version: CatalogVersion::new(5),
+                change: CatalogChange::DropSequence {
+                    name: both_dotted.clone(),
+                },
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(6),
+                catalog_version: CatalogVersion::new(6),
+                change: CatalogChange::CreateEnum(
+                    rizzdb_core::EnumDef::new(
+                        rizzdb_core::EnumTypeId::new(1),
+                        both_dotted.clone(),
+                        &["x"],
+                    )
+                    .unwrap(),
+                ),
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(7),
+                catalog_version: CatalogVersion::new(7),
+                change: CatalogChange::DropEnum {
+                    id: rizzdb_core::EnumTypeId::new(1),
+                    name: both_dotted.clone(),
+                },
+            }),
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(8),
+                catalog_version: CatalogVersion::new(8),
+                change: CatalogChange::SetComment {
+                    target: rizzdb_core::CommentTarget::ViewColumn {
+                        view: both_dotted,
+                        column: "col.1".to_owned(),
+                    },
+                    comment: Some("dotted".to_owned()),
+                },
+            }),
+        ];
+
+        for rec in &records {
+            let bytes = encode_record(rec);
+            assert_eq!(bytes[0], FORMAT_VERSION);
+            assert_eq!(decode_record(&bytes).unwrap(), *rec);
+            let mut v8 = bytes.clone();
+            v8[0] = 8;
+            assert!(matches!(
+                decode_record(&v8),
+                Err(CodecError::UnsupportedVersion {
+                    what: "format version",
+                    version: 8,
+                })
+            ));
+        }
     }
 
     proptest! {

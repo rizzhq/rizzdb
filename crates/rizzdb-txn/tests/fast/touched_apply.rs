@@ -15,7 +15,7 @@ fn input(name: &str) -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
     }
@@ -260,7 +260,7 @@ fn a_cold_table_does_not_hold_the_wal_back() {
         let mut config = config(storage);
         config.durable.segment_size = 4 << 10;
         let text = |name: &str| TableDefInput {
-            name: name.to_owned(),
+            name: rizzdb_core::ObjectName::in_public(name),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),

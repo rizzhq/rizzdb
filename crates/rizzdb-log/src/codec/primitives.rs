@@ -209,6 +209,19 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Encodes a structured `(schema, name)` [`rizzdb_core::ObjectName`] (format 9+).
+pub fn put_object_name(w: &mut Writer, name: &rizzdb_core::ObjectName) {
+    w.str(&name.schema);
+    w.str(&name.name);
+}
+
+/// Decodes a structured `(schema, name)` [`rizzdb_core::ObjectName`] (format 9+).
+pub fn get_object_name(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::ObjectName> {
+    let schema = r.str()?;
+    let name = r.str()?;
+    Ok(rizzdb_core::ObjectName::new(schema, name))
+}
+
 /// Canonical 1-byte value/blob wire tags for row and WAL encoding (`0..=23`).
 ///
 /// Centralizing every inline and out-of-row tag in a single `#[repr(u8)]` enum eliminates raw

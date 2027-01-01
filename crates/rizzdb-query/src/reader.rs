@@ -24,7 +24,7 @@ pub trait Reader {
         self.as_txn().map(Txn::statement).unwrap_or_default()
     }
     /// Resolves a table name.
-    fn table_id(&self, name: &str) -> Result<TableId>;
+    fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId>;
     /// The table's definition.
     fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>>;
     /// The table's indexes.
@@ -33,58 +33,69 @@ pub trait Reader {
     fn live_tables(&self) -> Vec<TableDef> {
         Vec::new()
     }
-    /// Returns the persisted view named `name` (case-insensitive), if one exists.
-    fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+    /// Returns the persisted view named `name`, if one exists.
+    fn view_def(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
         let _ = name;
         None
     }
     /// Resolves `name` schema-by-schema across both base tables and user views in `search_path`
     /// order so a view in an earlier schema shadows a table in a later schema.
-    fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
+    fn resolve_relation(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Result<rizzdb_sql::ResolvedRelation> {
         match self.table_id(name) {
             Ok(id) => {
                 let def = self.table_def(id)?;
-                let (schema, _) = rizzdb_core::split_schema_name(&def.name);
                 Ok(rizzdb_sql::ResolvedRelation::Table {
                     id,
-                    schema: schema.to_owned(),
+                    schema: def.name.schema().to_owned(),
                 })
             }
             Err(rizzdb_core::Error::UnknownTableName { .. }) => match self.view_def(name) {
                 Some(def) => {
-                    let schema = rizzdb_core::split_schema_name(&def.name).0.to_owned();
+                    let schema = def.name.schema().to_owned();
                     Ok(rizzdb_sql::ResolvedRelation::View { def, schema })
                 }
                 None => Err(rizzdb_core::Error::UnknownTableName {
-                    name: name.to_owned(),
+                    name: name.display_sql(),
                 }),
             },
             Err(e) => Err(e),
         }
     }
     /// Resolves `name` (unqualified via `search_path` or schema-qualified) to its canonical
-    /// `(schema, bare_name)` pair if it names a live sequence.
-    fn resolve_sequence(&self, _name: &str) -> Option<(String, String)> {
+    /// [`rizzdb_core::ObjectName`] if it names a live sequence.
+    fn resolve_sequence(
+        &self,
+        _name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<rizzdb_core::ObjectName> {
         None
     }
-    /// All live (not dropped) user views in the snapshot, ordered by lowercased name.
+    /// All live (not dropped) user views in the snapshot, ordered by structured view name.
     fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
         Vec::new()
     }
-    /// Whether schema `name` (ASCII case-insensitive; `"public"` is always present) exists.
+    /// Whether schema `name` (exact-case; `"public"` is always present) exists.
     fn schema_exists(&self, name: &str) -> bool {
-        name.eq_ignore_ascii_case("public")
+        name == "public"
     }
     /// All live user-created schema names (excluding implicit `"public"`).
     fn live_schemas(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Returns the persisted sequence named `name` (ASCII case-insensitive), if one exists.
-    fn sequence_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+    /// Returns the persisted sequence named `name`, if one exists.
+    fn sequence_def(
+        &self,
+        name: &rizzdb_core::ObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
         let _ = name;
         None
     }
-    /// All live (not dropped) user sequences in the snapshot, ordered by canonical key.
+    /// All live (not dropped) user sequences in the snapshot, ordered by structured name.
     fn live_sequences(&self) -> Vec<std::sync::Arc<rizzdb_core::SequenceDef>> {
         Vec::new()
     }
@@ -102,7 +113,7 @@ pub trait Reader {
     /// Resolves a qualified or unqualified `ENUM` type name across `search_path` (`docs/internals/sql-and-types.md`).
     fn resolve_enum(
         &self,
-        name: &str,
+        name: &rizzdb_core::ParsedObjectName,
         search_path: &[String],
     ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
         self.as_txn()
@@ -925,8 +936,12 @@ impl Reader for Txn<'_> {
     fn as_txn(&self) -> Option<&Txn<'_>> {
         Some(self)
     }
-    fn table_id(&self, name: &str) -> Result<TableId> {
-        self.table(name)
+    fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
+        let key = match &name.schema {
+            Some(s) => rizzdb_core::ObjectName::new(s, &name.name),
+            None => rizzdb_core::ObjectName::in_public(&name.name),
+        };
+        self.table(&key)
     }
     fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>> {
         Txn::table_def(self, t)
@@ -937,8 +952,15 @@ impl Reader for Txn<'_> {
     fn live_tables(&self) -> Vec<TableDef> {
         Txn::live_tables(self)
     }
-    fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
-        Txn::view(self, name)
+    fn view_def(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+        let key = match &name.schema {
+            Some(s) => rizzdb_core::ObjectName::new(s, &name.name),
+            None => rizzdb_core::ObjectName::in_public(&name.name),
+        };
+        Txn::view(self, &key)
     }
     fn live_views(&self) -> Vec<std::sync::Arc<rizzdb_core::ViewDef>> {
         Txn::live_views(self)
@@ -949,7 +971,10 @@ impl Reader for Txn<'_> {
     fn live_schemas(&self) -> Vec<String> {
         Txn::live_schemas(self)
     }
-    fn sequence_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+    fn sequence_def(
+        &self,
+        name: &rizzdb_core::ObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
         Txn::sequence_def(self, name)
     }
     fn live_sequences(&self) -> Vec<std::sync::Arc<rizzdb_core::SequenceDef>> {
@@ -1440,7 +1465,7 @@ impl<I: Iterator<Item = Result<Batch>>> Iterator for ProfiledScan<I> {
 pub(crate) struct ReaderCatalog<'a, R: Reader + ?Sized>(pub(crate) &'a R);
 
 impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
-    fn table_id(&self, name: &str) -> Result<TableId> {
+    fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
         self.0.table_id(name)
     }
 
@@ -1448,7 +1473,10 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
         self.0.table_def(table)
     }
 
-    fn view_def(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
+    fn view_def(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::ViewDef>> {
         self.0.view_def(name)
     }
 
@@ -1456,15 +1484,24 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
         self.0.statement().check_cancel()
     }
 
-    fn resolve_relation(&self, name: &str) -> Result<rizzdb_sql::ResolvedRelation> {
+    fn resolve_relation(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Result<rizzdb_sql::ResolvedRelation> {
         self.0.resolve_relation(name)
     }
 
-    fn resolve_sequence(&self, name: &str) -> Option<(String, String)> {
+    fn resolve_sequence(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<rizzdb_core::ObjectName> {
         self.0.resolve_sequence(name)
     }
 
-    fn resolve_enum(&self, name: &str) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+    fn resolve_enum(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
         let shared = self.0.statement();
         let search_path = crate::Statement::of(&shared)
             .map(|s| s.search_path().to_vec())

@@ -31,7 +31,7 @@ fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
 
 fn multi_family_table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             col("id", DataType::Int64, false),
             col("cat", DataType::Text, false),

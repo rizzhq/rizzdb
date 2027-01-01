@@ -26,7 +26,7 @@ fn items() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items"),
         columns: vec![col("k"), col("cat"), col("v")],
         primary_key: vec![ColumnId::ZERO],
     }
@@ -184,7 +184,7 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     // (carried and dirty tables in one checkpoint).
     let (idle, _) = e
         .create_table(TableDefInput {
-            name: "idle".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("idle"),
             ..items()
         })
         .unwrap();

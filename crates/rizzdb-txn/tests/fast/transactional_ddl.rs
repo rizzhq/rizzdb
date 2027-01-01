@@ -40,7 +40,7 @@ fn transactional_ddl_mixed_wal_torn_frame_crash_atomicity_all_storages() {
         // Commit a baseline table first so WAL has a valid initial segment and manifest.
         let base_t = engine
             .create_table(TableDefInput {
-                name: "base".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("base"),
                 columns: vec![col("id", DataType::Int64, false)],
                 primary_key: vec![ColumnId::ZERO],
             })
@@ -67,7 +67,7 @@ fn transactional_ddl_mixed_wal_torn_frame_crash_atomicity_all_storages() {
         let new_t = tx
             .create_table_with_unique_indexes(
                 TableDefInput {
-                    name: "atomic_mixed".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("atomic_mixed"),
                     columns: vec![
                         col("id", DataType::Int64, false),
                         col("v", DataType::Text, false),
@@ -155,13 +155,15 @@ fn transactional_ddl_mixed_wal_torn_frame_crash_atomicity_all_storages() {
             if cut < after_len as usize {
                 assert!(
                     matches!(
-                        ro.table("atomic_mixed"),
+                        ro.table(&rizzdb_core::ObjectName::in_public("atomic_mixed")),
                         Err(Error::UnknownTableName { .. })
                     ),
                     "storage={storage:?} cut={cut}/{after_len}: torn paired frame must not expose table without row"
                 );
             } else {
-                let tid = ro.table("atomic_mixed").unwrap();
+                let tid = ro
+                    .table(&rizzdb_core::ObjectName::in_public("atomic_mixed"))
+                    .unwrap();
                 let rows = ro.scan(tid).unwrap();
                 assert_eq!(rows.len(), 1, "full paired frame must recover table + row");
                 assert_eq!(
@@ -188,7 +190,7 @@ fn transactional_ddl_mixed_dml_updates_bitmap_fts_and_json_indexes() {
 
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("cat", DataType::Text, false),
@@ -238,7 +240,7 @@ fn transactional_ddl_mixed_dml_updates_bitmap_fts_and_json_indexes() {
     .unwrap();
     tx.create_table_with_unique_indexes(
         TableDefInput {
-            name: "side".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("side"),
             columns: vec![col("id", DataType::Int64, false)],
             primary_key: vec![ColumnId::ZERO],
         },
@@ -251,7 +253,10 @@ fn transactional_ddl_mixed_dml_updates_bitmap_fts_and_json_indexes() {
     tx.commit().unwrap();
 
     let ro = engine.begin_read_only();
-    assert!(ro.table("side").is_ok());
+    assert!(
+        ro.table(&rizzdb_core::ObjectName::in_public("side"))
+            .is_ok()
+    );
 
     // Verify bitmap index saw the mixed-commit insert.
     let bm_hits = ro
@@ -284,7 +289,7 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
 
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("code", DataType::Int64, false),
@@ -301,14 +306,14 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
     let mut tx1 = engine.begin();
     let _ = engine
         .create_table(TableDefInput {
-            name: "concurrent_a".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("concurrent_a"),
             columns: vec![col("id", DataType::Int64, false)],
             primary_key: vec![ColumnId::ZERO],
         })
         .unwrap();
     let _ = engine
         .create_table(TableDefInput {
-            name: "concurrent_b".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("concurrent_b"),
             columns: vec![col("id", DataType::Int64, false)],
             primary_key: vec![ColumnId::ZERO],
         })
@@ -319,7 +324,7 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
     let staged_tid = tx1
         .create_table_with_unique_indexes(
             TableDefInput {
-                name: "tx1_local".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("tx1_local"),
                 columns: vec![col("id", DataType::Int64, false)],
                 primary_key: vec![ColumnId::ZERO],
             },
@@ -330,13 +335,17 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
         )
         .unwrap()
         .unwrap();
-    assert_eq!(tx1.table("tx1_local").unwrap(), staged_tid);
+    assert_eq!(
+        tx1.table(&rizzdb_core::ObjectName::in_public("tx1_local"))
+            .unwrap(),
+        staged_tid
+    );
     assert!(matches!(
-        tx1.table("concurrent_a"),
+        tx1.table(&rizzdb_core::ObjectName::in_public("concurrent_a")),
         Err(Error::UnknownTableName { .. })
     ));
     assert!(matches!(
-        tx1.table("concurrent_b"),
+        tx1.table(&rizzdb_core::ObjectName::in_public("concurrent_b")),
         Err(Error::UnknownTableName { .. })
     ));
     // Committing tx1 must fail with WriteConflict (FCW catalog version mismatch).
@@ -372,18 +381,22 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
     let sp2 = tx2.savepoint();
     tx2.drop_table(t).unwrap();
     assert!(matches!(
-        tx2.table("items"),
+        tx2.table(&rizzdb_core::ObjectName::in_public("items")),
         Err(Error::UnknownTableName { .. })
     ));
     // Rollback to sp2 restores `items`, `extra` column, `idx_code_u`, and buffered row 2!
     tx2.rollback_to(sp2);
-    assert_eq!(tx2.table("items").unwrap(), t);
-    assert_eq!(tx2.index("idx_code_u"), Some(uidx));
+    assert_eq!(
+        tx2.table(&rizzdb_core::ObjectName::in_public("items"))
+            .unwrap(),
+        t
+    );
+    assert_eq!(tx2.index("public", "idx_code_u"), Some(uidx));
     assert_eq!(tx2.scan(t).unwrap().len(), 2);
     // Rollback to sp1 removes `extra` and `idx_code_u`, restoring 2-column buffered row 2!
     tx2.rollback_to(sp1);
     assert_eq!(tx2.table_def(t).unwrap().columns.len(), 2);
-    assert_eq!(tx2.index("idx_code_u"), None);
+    assert_eq!(tx2.index("public", "idx_code_u"), None);
     let rows_after_sp1 = tx2.scan(t).unwrap();
     assert_eq!(rows_after_sp1.len(), 2);
     assert_eq!(
@@ -402,7 +415,10 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
         .unwrap();
     assert!(staged_uidx2.is_staged());
     tx2.commit().unwrap();
-    let uidx2 = engine.begin_read_only().index("idx_code_final").unwrap();
+    let uidx2 = engine
+        .begin_read_only()
+        .index("public", "idx_code_final")
+        .unwrap();
     assert!(!uidx2.is_staged());
 
     // Unique index is immediately ready after commit and enforces uniqueness on subsequent txns.
@@ -426,7 +442,7 @@ fn transactional_create_index_after_buffered_update_and_delete_preserves_tombsto
         let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).unwrap();
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "t".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("u", DataType::Int64, true),
@@ -488,7 +504,7 @@ fn transactional_create_index_after_buffered_update_and_delete_preserves_tombsto
             .unwrap();
         tx.rollback_to(sp);
         tx.commit().unwrap();
-        let uidx = engine.begin_read_only().index("idx_u").unwrap();
+        let uidx = engine.begin_read_only().index("public", "idx_u").unwrap();
 
         // Duplicate u=20 must fail with UniqueViolation (no missing index entry on Ref/LSM/Col).
         let mut dup = engine.begin();
@@ -549,7 +565,7 @@ fn txn_drop_index_enforces_foreign_key_dependency_guard() {
     let engine = Engine::create(vfs, config(RowStorage::Lsm)).unwrap();
     let (parent, _) = engine
         .create_table(TableDefInput {
-            name: "parent".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("parent"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("u", DataType::Int64, true),
@@ -568,7 +584,10 @@ fn txn_drop_index_enforces_foreign_key_dependency_guard() {
         .unwrap()
         .unwrap();
     setup_tx.commit().unwrap();
-    let uidx = engine.begin_read_only().index("parent_u_key").unwrap();
+    let uidx = engine
+        .begin_read_only()
+        .index("public", "parent_u_key")
+        .unwrap();
     let mut constraints = TableConstraints::default();
     constraints
         .foreign_keys
@@ -584,7 +603,7 @@ fn txn_drop_index_enforces_foreign_key_dependency_guard() {
     engine
         .create_table_with_options(
             TableDefInput {
-                name: "child".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("child"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("pu", DataType::Int64, true),
@@ -610,7 +629,7 @@ fn concurrent_checkpoint_and_multi_table_commits_never_drop_fts_or_json_bitmap_r
     let engine = Arc::new(Engine::create(Arc::clone(&vfs), config(RowStorage::Lsm)).unwrap());
     let (docs, _) = engine
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("body", DataType::Text, false),
@@ -621,7 +640,7 @@ fn concurrent_checkpoint_and_multi_table_commits_never_drop_fts_or_json_bitmap_r
         .unwrap();
     let (aux, _) = engine
         .create_table(TableDefInput {
-            name: "aux".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("aux"),
             columns: vec![col("id", DataType::Int64, false)],
             primary_key: vec![ColumnId::new(0)],
         })
@@ -730,7 +749,7 @@ fn skip_index_update_then_staged_create_index_preserves_existing_ordered_index_p
         let engine = Engine::create(vfs, config(storage)).unwrap();
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "t".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("a", DataType::Int64, false),
@@ -833,7 +852,7 @@ fn skip_index_update_then_staged_create_index_preserves_existing_ordered_index_p
         )
         .unwrap();
         let ro = engine.begin_read_only();
-        let ix_b = ro.index("ix_b").unwrap();
+        let ix_b = ro.index("public", "ix_b").unwrap();
         let got_a: Vec<(Vec<Value>, _)> = ro.index_entries(ix_a, &all, None).unwrap();
         assert_eq!(
             got_a,
@@ -862,7 +881,7 @@ fn online_unique_index_build_and_staged_virtual_index_id_preserve_snapshot_isola
         // committed rows into a transaction whose snapshot predates IndexReady.
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "t_online".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t_online"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("u", DataType::Int64, false),
@@ -948,7 +967,7 @@ fn online_unique_index_build_and_staged_virtual_index_id_preserve_snapshot_isola
         // same table; lookups/inserts inside the staging txn never probe the concurrent index.
         let (t2, _) = engine
             .create_table(TableDefInput {
-                name: "t_staged".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t_staged"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("a", DataType::Int64, false),
@@ -1022,7 +1041,7 @@ fn mixed_ddl_and_skip_index_update_with_add_or_drop_column_emits_no_spurious_ind
         let engine = Engine::create(vfs, config(storage)).unwrap();
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "t_mix".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t_mix"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("a", DataType::Int64, false),
@@ -1099,7 +1118,7 @@ fn staged_inline_unique_visible_to_ready_unique_indexes_and_dropped_bitmap_rejec
     let parent = tx
         .create_table_with_unique_indexes(
             TableDefInput {
-                name: "p_inline".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("p_inline"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("u", DataType::Int64, true),
@@ -1122,7 +1141,7 @@ fn staged_inline_unique_visible_to_ready_unique_indexes_and_dropped_bitmap_rejec
     // 2. Staged DROP INDEX on a bitmap index must prevent reads via index_lookup and facet_counts.
     let (bt, _) = engine
         .create_table(TableDefInput {
-            name: "bt".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("bt"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("cat", DataType::Text, false),
@@ -1177,7 +1196,7 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
         let engine = Engine::create(vfs.clone(), zero_worker_cfg(storage)).unwrap();
         let (parent, _) = engine
             .create_table(TableDefInput {
-                name: "parent".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("parent"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("u", DataType::Int64, false),
@@ -1216,7 +1235,7 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
         };
         tx.create_table_with_unique_indexes(
             TableDefInput {
-                name: "child".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("child"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("pu", DataType::Int64, false),
@@ -1230,7 +1249,10 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
         )
         .unwrap();
         tx.commit().unwrap();
-        let idx_u = engine.begin_read_only().index("parent_u_uniq").unwrap();
+        let idx_u = engine
+            .begin_read_only()
+            .index("public", "parent_u_uniq")
+            .unwrap();
 
         // 1. Before `idx_u` reaches IndexReady under `workers == 0`, concurrent duplicate writes
         // to `parent` MUST be fenced with SchemaChanged and `idx_u` cannot be dropped.
@@ -1296,7 +1318,7 @@ fn row_id_by_unique_index_preserves_snapshot_after_concurrent_drop_and_truncate(
         let engine = Engine::create(vfs, config(storage)).unwrap();
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "t_snap_u".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("t_snap_u"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("u", DataType::Int64, false),
@@ -1361,7 +1383,7 @@ fn row_id_by_unique_index_preserves_snapshot_after_concurrent_drop_and_truncate(
     let err = tx
         .create_table_with_unique_indexes(
             TableDefInput {
-                name: "too_many_uniques".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("too_many_uniques"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("u", DataType::Int64, true),
@@ -1394,7 +1416,7 @@ fn transactional_non_unique_text_index_fcw_and_streaming_budget_bounds() {
         let engine = Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap();
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "notes".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("notes"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("body", DataType::Text, false),
@@ -1439,7 +1461,7 @@ fn transactional_non_unique_text_index_fcw_and_streaming_budget_bounds() {
         );
         // Neither T1's row (id=2) nor `idx_notes_body` may exist in the database.
         let ro = engine.begin_read_only();
-        assert_eq!(ro.index("idx_notes_body"), None);
+        assert_eq!(ro.index("public", "idx_notes_body"), None);
         let ids: Vec<Value> = ro
             .scan(t)
             .unwrap()
@@ -1457,7 +1479,7 @@ fn transactional_non_unique_text_index_fcw_and_streaming_budget_bounds() {
         let engine_tight = Engine::create(Arc::new(vfs_tight), tight_cfg).unwrap();
         let (t_tight, _) = engine_tight
             .create_table(TableDefInput {
-                name: "tight_notes".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("tight_notes"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("tag", DataType::Text, false),
@@ -1538,7 +1560,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
         let engine = Engine::create(vfs.clone(), cfg.clone()).unwrap();
         let (docs, _) = engine
             .create_table(TableDefInput {
-                name: "docs".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("docs"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("body", DataType::Text, false),
@@ -1575,8 +1597,8 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
             );
         {
             let ro = engine.begin_read_only();
-            assert_eq!(ro.index("docs_fts"), Some(fts_id));
-            assert_eq!(ro.index("docs_jbm"), Some(jbm_id));
+            assert_eq!(ro.index("public", "docs_fts"), Some(fts_id));
+            assert_eq!(ro.index("public", "docs_jbm"), Some(jbm_id));
         }
 
         // Clear fault: both FTS and JBM signal NotCovered cleanly (no table-scan fallback,
@@ -1635,7 +1657,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
         let e1 = Engine::create(vfs_u.clone(), manual_cfg()).unwrap();
         let (u_tbl, _) = e1
             .create_table(TableDefInput {
-                name: "u_tbl".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("u_tbl"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("code", DataType::Int64, false),
@@ -1661,7 +1683,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
                 .unwrap()
                 .unwrap();
             tx.commit().unwrap();
-            e1.begin_read_only().index("u_tbl_code").unwrap()
+            e1.begin_read_only().index("public", "u_tbl_code").unwrap()
         };
         // Checkpoint before close to prove transactional unique provenance survives checkpoints too.
         e1.checkpoint().unwrap();
@@ -1683,7 +1705,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
             }
         }
         assert_eq!(
-            e2.begin_read_only().index("u_tbl_code"),
+            e2.begin_read_only().index("public", "u_tbl_code"),
             Some(u_idx),
             "[{storage:?}] committed unique index must finish Ready and survive reopen"
         );
@@ -1703,7 +1725,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
         let o1 = Engine::create(vfs_o.clone(), manual_cfg()).unwrap();
         let (o_tbl, _) = o1
             .create_table(TableDefInput {
-                name: "o_tbl".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("o_tbl"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("code", DataType::Int64, false),
@@ -1734,7 +1756,10 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
                 break;
             }
         }
-        assert_eq!(o2.begin_read_only().index("o_tbl_code"), Some(o_idx));
+        assert_eq!(
+            o2.begin_read_only().index("public", "o_tbl_code"),
+            Some(o_idx)
+        );
         o2.close().unwrap();
     }
 }
@@ -1765,7 +1790,7 @@ fn jbm_and_fts_memory_budget_bounds_and_streaming_persist() {
         //    streaming `.jbm` persistence across checkpoint + reopen.
         let (jt, _) = e
             .create_table(TableDefInput {
-                name: "jbm_bounded".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("jbm_bounded"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("meta", DataType::Json, true),
@@ -1861,7 +1886,7 @@ fn jbm_and_fts_memory_budget_bounds_and_streaming_persist() {
         //    to scan_fallback with exact fts_search results before and after reopen.
         let (ft, _) = e
             .create_table(TableDefInput {
-                name: "fts_bounded".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("fts_bounded"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("title", DataType::Text, false),
@@ -1959,7 +1984,7 @@ fn fts_manual_delta_cap_and_bounded_scan_fallback() {
         let e = Engine::create(Arc::clone(&vfs), cfg).unwrap();
         let (t, _) = e
             .create_table(TableDefInput {
-                name: "ft_live_cap".into(),
+                name: rizzdb_core::ObjectName::in_public("ft_live_cap"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("title", DataType::Text, false),
@@ -2069,7 +2094,7 @@ fn unified_autocommit_ddl_retries_and_txn_truncate_table_roundtrips() {
                     let name = format!("conc_{worker}_{j}");
                     let (tid, _) = eng
                         .create_table(TableDefInput {
-                            name,
+                            name: rizzdb_core::ObjectName::in_public(name),
                             columns: vec![
                                 col("id", DataType::Int64, false),
                                 col("v", DataType::Int64, false),
@@ -2089,7 +2114,11 @@ fn unified_autocommit_ddl_retries_and_txn_truncate_table_roundtrips() {
             let ro = engine.begin_read_only();
             for worker in 0..4usize {
                 for j in 0..6usize {
-                    let tid = ro.table(&format!("conc_{worker}_{j}")).unwrap();
+                    let tid = ro
+                        .table(&rizzdb_core::ObjectName::in_public(format!(
+                            "conc_{worker}_{j}"
+                        )))
+                        .unwrap();
                     assert_eq!(ro.table_def(tid).unwrap().columns.len(), 3);
                 }
             }
@@ -2100,7 +2129,7 @@ fn unified_autocommit_ddl_retries_and_txn_truncate_table_roundtrips() {
         let (items, _) = engine
             .create_table_with_unique_indexes(
                 TableDefInput {
-                    name: "items".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("items"),
                     columns: vec![
                         col("id", DataType::Int64, false),
                         col("sku", DataType::Text, false),
@@ -2195,7 +2224,9 @@ fn unified_autocommit_ddl_retries_and_txn_truncate_table_roundtrips() {
 
         let reopened = Engine::open(vfs, config(storage)).unwrap();
         let ro = reopened.begin_read_only();
-        let tid = ro.table("items").unwrap();
+        let tid = ro
+            .table(&rizzdb_core::ObjectName::in_public("items"))
+            .unwrap();
         assert!(new_items.is_staged());
         assert!(!tid.is_staged());
         assert_ne!(tid, items);
@@ -2223,7 +2254,7 @@ fn prepared_fts_and_json_deltas_work_across_dml_and_run_in_prepare() {
 
     let (t, _) = engine
         .create_table(TableDefInput {
-            name: "articles".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("articles"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("views", DataType::Int64, false),
@@ -2405,7 +2436,7 @@ fn staged_ddl_truncates_future_views_schemas_and_sequences() {
 
     // Base table so snapshots start at CatalogVersion(1).
     let base_schema = TableDefInput {
-        name: "base_t".into(),
+        name: rizzdb_core::ObjectName::in_public("base_t"),
         columns: vec![ColumnDef {
             name: "id".into(),
             data_type: DataType::Int64,
@@ -2424,7 +2455,7 @@ fn staged_ddl_truncates_future_views_schemas_and_sequences() {
         t2.create_schema("future_schema", false).unwrap();
         t2.create_view(
             rizzdb_core::ViewDef {
-                name: "future_view".into(),
+                name: rizzdb_core::ObjectName::in_public("future_view"),
                 sql: "SELECT id FROM base_t".into(),
                 columns: vec![("id".into(), DataType::Int64)],
                 deps: vec![],
@@ -2433,8 +2464,13 @@ fn staged_ddl_truncates_future_views_schemas_and_sequences() {
         )
         .unwrap();
         t2.create_sequence(
-            rizzdb_core::SequenceDef::new_default("future_seq".into(), DataType::Int64, None, None)
-                .unwrap(),
+            rizzdb_core::SequenceDef::new_default(
+                rizzdb_core::ObjectName::in_public("future_seq"),
+                DataType::Int64,
+                None,
+                None,
+            )
+            .unwrap(),
             false,
         )
         .unwrap();
@@ -2447,7 +2483,7 @@ fn staged_ddl_truncates_future_views_schemas_and_sequences() {
     t1.create_schema("own_schema", false).unwrap();
     t1.create_view(
         rizzdb_core::ViewDef {
-            name: "own_view".into(),
+            name: rizzdb_core::ObjectName::in_public("own_view"),
             sql: "SELECT id FROM base_t".into(),
             columns: vec![("id".into(), DataType::Int64)],
             deps: vec![],
@@ -2456,8 +2492,13 @@ fn staged_ddl_truncates_future_views_schemas_and_sequences() {
     )
     .unwrap();
     t1.create_sequence(
-        rizzdb_core::SequenceDef::new_default("own_seq".into(), DataType::Int64, None, None)
-            .unwrap(),
+        rizzdb_core::SequenceDef::new_default(
+            rizzdb_core::ObjectName::in_public("own_seq"),
+            DataType::Int64,
+            None,
+            None,
+        )
+        .unwrap(),
         false,
     )
     .unwrap();
@@ -2468,11 +2509,13 @@ fn staged_ddl_truncates_future_views_schemas_and_sequences() {
         "future schema leaked into T1 staged DDL"
     );
     assert!(
-        t1.view("future_view").is_none(),
+        t1.view(&rizzdb_core::ObjectName::in_public("future_view"))
+            .is_none(),
         "future view leaked into T1 staged DDL"
     );
     assert!(
-        t1.sequence_def("future_seq").is_none(),
+        t1.sequence_def(&rizzdb_core::ObjectName::in_public("future_seq"))
+            .is_none(),
         "future sequence leaked into T1 staged DDL"
     );
 
@@ -2482,11 +2525,13 @@ fn staged_ddl_truncates_future_views_schemas_and_sequences() {
         "T1's own staged schema vanished"
     );
     assert!(
-        t1.view("own_view").is_some(),
+        t1.view(&rizzdb_core::ObjectName::in_public("own_view"))
+            .is_some(),
         "T1's own staged view vanished"
     );
     assert!(
-        t1.sequence_def("own_seq").is_some(),
+        t1.sequence_def(&rizzdb_core::ObjectName::in_public("own_seq"))
+            .is_some(),
         "T1's own staged sequence vanished"
     );
 
@@ -2506,7 +2551,7 @@ fn staged_unique_index_enforces_txn_spill_budget_and_cancellation() {
         let engine = Engine::create(vfs, cfg).unwrap();
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "u_items".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("u_items"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("code", DataType::Text, false),
@@ -2634,7 +2679,7 @@ fn concurrent_add_check_and_validate_constraint_fence_dml_both_directions() {
         let engine = Engine::create(vfs, config(storage)).unwrap();
         let (t, _) = engine
             .create_table(TableDefInput {
-                name: "items".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("items"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("x", DataType::Int64, false),
@@ -2782,14 +2827,14 @@ fn concurrent_add_fk_validate_fk_and_parent_truncate_fence_dml_both_directions()
 
         let (parent, _) = engine
             .create_table(TableDefInput {
-                name: "parent".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("parent"),
                 columns: vec![col("id", DataType::Int64, false)],
                 primary_key: vec![ColumnId::ZERO],
             })
             .unwrap();
         let (child, _) = engine
             .create_table(TableDefInput {
-                name: "child".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("child"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("pid", DataType::Int64, true),
@@ -2926,7 +2971,7 @@ fn concurrent_add_fk_validate_fk_and_parent_truncate_fence_dml_both_directions()
             let mut c2 = engine.begin();
             c2.create_table_with_unique_indexes(
                 TableDefInput {
-                    name: "child2".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("child2"),
                     columns: vec![
                         col("id", DataType::Int64, false),
                         col("pid", DataType::Int64, true),
@@ -2955,14 +3000,14 @@ fn concurrent_add_fk_validate_fk_and_parent_truncate_fence_dml_both_directions()
         //    in BOTH commit orders.
         let (p_trunc, _) = engine
             .create_table(TableDefInput {
-                name: "p_trunc".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("p_trunc"),
                 columns: vec![col("id", DataType::Int64, false)],
                 primary_key: vec![ColumnId::ZERO],
             })
             .unwrap();
         let (c_trunc, _) = engine
             .create_table(TableDefInput {
-                name: "c_trunc".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("c_trunc"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("pid", DataType::Int64, false),
@@ -3000,7 +3045,10 @@ fn concurrent_add_fk_validate_fk_and_parent_truncate_fence_dml_both_directions()
         }
         // Order B: TRUNCATE begins before child INSERT commits `key_refs`; child commits first ->
         // TRUNCATE MUST abort with WriteConflict via `any_index_referenced_after`.
-        let p_trunc2 = engine.begin_read_only().table("p_trunc").unwrap();
+        let p_trunc2 = engine
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("p_trunc"))
+            .unwrap();
         {
             let mut s = engine.begin();
             s.insert(p_trunc2, Row::new(vec![Value::Int64(200)]))
@@ -3071,7 +3119,7 @@ fn staged_table_disjoint_id_never_aliases_concurrent_committed_table_or_row_lock
         // Create an initial committed table so `base_table_count == 1`.
         let (t0, _) = engine
             .create_table(TableDefInput {
-                name: "base_tbl".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("base_tbl"),
                 columns: vec![col("id", DataType::Int64, false)],
                 primary_key: vec![ColumnId::ZERO],
             })
@@ -3083,7 +3131,7 @@ fn staged_table_disjoint_id_never_aliases_concurrent_committed_table_or_row_lock
         let staged_t = tx_a
             .create_table_with_unique_indexes(
                 TableDefInput {
-                    name: "staged_a".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("staged_a"),
                     columns: vec![
                         col("id", DataType::Int64, false),
                         col("val", DataType::Text, false),
@@ -3112,7 +3160,7 @@ fn staged_table_disjoint_id_never_aliases_concurrent_committed_table_or_row_lock
         // (the exact slot `base_table_count` that used to collide with `staged_t`).
         let (t_b, _) = engine
             .create_table(TableDefInput {
-                name: "committed_b".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("committed_b"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("val", DataType::Text, false),
@@ -3195,7 +3243,7 @@ fn staged_table_disjoint_id_never_aliases_concurrent_committed_table_or_row_lock
             let st_ok = tx_ok
                 .create_table_with_unique_indexes(
                     TableDefInput {
-                        name: "staged_ok".to_owned(),
+                        name: rizzdb_core::ObjectName::in_public("staged_ok"),
                         columns: vec![
                             col("id", DataType::Int64, false),
                             col("val", DataType::Text, false),
@@ -3221,14 +3269,21 @@ fn staged_table_disjoint_id_never_aliases_concurrent_committed_table_or_row_lock
             );
             tx_ok.commit().unwrap();
         }
-        let ok_tid = engine.begin_read_only().table("staged_ok").unwrap();
+        let ok_tid = engine
+            .begin_read_only()
+            .table(&rizzdb_core::ObjectName::in_public("staged_ok"))
+            .unwrap();
         assert!(!ok_tid.is_staged());
         assert_eq!(ok_tid, TableId::new(2));
 
         engine.close().unwrap();
         let reopened = Engine::open(vfs, config(storage)).unwrap();
         let ro = reopened.begin_read_only();
-        assert_eq!(ro.table("staged_ok").unwrap(), ok_tid);
+        assert_eq!(
+            ro.table(&rizzdb_core::ObjectName::in_public("staged_ok"))
+                .unwrap(),
+            ok_tid
+        );
         assert_eq!(
             ro.get_by_pk(ok_tid, &[Value::Int64(7)]).unwrap().unwrap().1,
             Row::new(vec![Value::Int64(7), Value::text("ok")])
@@ -3251,7 +3306,7 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
     //    (and TRUNCATE must keep remapping it cleanly without leaving STAGED_ID_BIT in WAL/catalog).
     let (base_t, _) = engine
         .create_table(TableDefInput {
-            name: "base_existing".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("base_existing"),
             columns: vec![col("id", DataType::Int64, false)],
             primary_key: vec![ColumnId::ZERO],
         })
@@ -3261,7 +3316,7 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
         let st = tx
             .create_table_with_unique_indexes(
                 TableDefInput {
-                    name: "v_src".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("v_src"),
                     columns: vec![
                         col("id", DataType::Int64, false),
                         col("v", DataType::Int64, false),
@@ -3278,7 +3333,7 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
         assert!(st.is_staged());
         tx.create_view(
             ViewDef {
-                name: "vw_src".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("vw_src"),
                 sql: "SELECT id, v FROM v_src".to_owned(),
                 columns: vec![
                     ("id".to_owned(), DataType::Int64),
@@ -3300,11 +3355,16 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
         .unwrap();
         tx.commit().unwrap();
     }
-    let committed_v_src = engine.begin_read_only().table("v_src").unwrap();
+    let committed_v_src = engine
+        .begin_read_only()
+        .table(&rizzdb_core::ObjectName::in_public("v_src"))
+        .unwrap();
     assert!(!committed_v_src.is_staged());
     {
         let ro = engine.begin_read_only();
-        let vw = ro.view("vw_src").unwrap();
+        let vw = ro
+            .view(&rizzdb_core::ObjectName::in_public("vw_src"))
+            .unwrap();
         assert!(
             vw.deps.iter().all(|d| matches!(
                 d,
@@ -3320,7 +3380,9 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
     assert_ne!(trunc_v_src, committed_v_src);
     {
         let ro = engine.begin_read_only();
-        let vw = ro.view("vw_src").unwrap();
+        let vw = ro
+            .view(&rizzdb_core::ObjectName::in_public("vw_src"))
+            .unwrap();
         assert!(
             vw.deps.iter().all(|d| matches!(
                 d,
@@ -3340,7 +3402,7 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
         let st_p = tx
             .create_table_with_unique_indexes(
                 TableDefInput {
-                    name: "tmp_p".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("tmp_p"),
                     columns: vec![col("id", DataType::Int64, false)],
                     primary_key: vec![ColumnId::ZERO],
                 },
@@ -3364,14 +3426,14 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
     //    with a concurrent parent DELETE committed after read_ts.
     let (p_ren, _) = engine
         .create_table(TableDefInput {
-            name: "p_ren".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("p_ren"),
             columns: vec![col("id", DataType::Int64, false)],
             primary_key: vec![ColumnId::ZERO],
         })
         .unwrap();
     let (c_ren, _) = engine
         .create_table(TableDefInput {
-            name: "c_ren".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("c_ren"),
             columns: vec![
                 col("id", DataType::Int64, false),
                 col("pid", DataType::Int64, true),
@@ -3423,7 +3485,7 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
         let st_a = tx_a
             .create_table_with_unique_indexes(
                 TableDefInput {
-                    name: "staged_alias_a".to_owned(),
+                    name: rizzdb_core::ObjectName::in_public("staged_alias_a"),
                     columns: vec![col("id", DataType::Int64, false)],
                     primary_key: vec![ColumnId::ZERO],
                 },
@@ -3439,7 +3501,7 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
         // Concurrently commit table `b` with an extra column + bitmap index on column 1.
         let (t_b, _) = engine
             .create_table(TableDefInput {
-                name: "committed_alias_b".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("committed_alias_b"),
                 columns: vec![
                     col("id", DataType::Int64, false),
                     col("tag", DataType::Text, false),
@@ -3464,7 +3526,9 @@ fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation
     engine.close().unwrap();
     let reopened = Engine::open(vfs, cfg).unwrap();
     let ro = reopened.begin_read_only();
-    let vw = ro.view("vw_src").unwrap();
+    let vw = ro
+        .view(&rizzdb_core::ObjectName::in_public("vw_src"))
+        .unwrap();
     assert!(vw.deps.iter().all(|d| matches!(
         d,
         ViewDep::Table { table_id, .. } if *table_id == trunc_v_src && !table_id.is_staged()

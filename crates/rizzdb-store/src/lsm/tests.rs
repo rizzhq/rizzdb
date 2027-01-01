@@ -38,7 +38,7 @@ impl<T: TableReader + ApplySink + Gc + DurableComponent + TableProbe> Storage fo
 fn def() -> TableDef {
     TableDef {
         id: TableId::new(3),
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -2044,7 +2044,7 @@ fn filtered_row_scan_type_mismatch_and_dropped_column_parity() {
     for storage in [TableStorage::Lsm, TableStorage::Column] {
         let mut d = TableDef {
             id: TableId::new(3),
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),
@@ -2310,7 +2310,7 @@ fn lsm_multi_get_read_cache_no_fill_parity_row_column_and_json() {
     for storage in [TableStorage::Lsm, TableStorage::Column] {
         let d = TableDef {
             id: TableId::new(3),
-            name: "t_json".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t_json"),
             columns: vec![
                 ColumnDef {
                     name: "k".to_owned(),

@@ -56,7 +56,9 @@ are optional (`0..=16` columns) and consolidated onto the ordered unique index m
   `multi_prefix_probe` in `rizzdb-lsm` without a `MergeCursor`. Direct-run `bulk_load` builds `Tree::Index(pk_id)`
   runs directly when no secondary indexes exist. Encoded PKs cap at `MAX_ENCODED_KEY_BYTES - ROW_SUFFIX = 16,376`
   bytes (`16 KiB - 8`). `MANIFEST_V10_MAGIC` (`RZMAN\0\0\x0a`), WAL `SEGMENT_FORMAT = 9`, and payload
-  `FORMAT_VERSION = 8` persist `primary_key_index`; older directories fail with `Error::UnsupportedFormat`.
+  `FORMAT_VERSION = 9` persist `primary_key_index` and structured `(schema, name)` catalog names
+  (with bare `IndexDef::name` scoped by parent table schema); older directories fail with
+  `Error::UnsupportedFormat`.
 
 ## 3. Ordered Secondary Indexes
 

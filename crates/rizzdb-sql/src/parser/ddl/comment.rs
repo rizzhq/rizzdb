@@ -11,21 +11,21 @@ impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_comment(&mut self) -> Result<Statement> {
         self.expect_kw("ON")?;
         let target = if self.eat_kw("TABLE") {
-            CommentObject::Table(self.parse_table_name()?)
+            CommentObject::Table(self.parse_object_name()?)
         } else if self.eat_kw("COLUMN") {
             self.parse_comment_column_target()?
         } else if self.eat_kw("INDEX") {
-            CommentObject::Index(self.parse_table_name()?)
+            CommentObject::Index(self.parse_object_name()?)
         } else if self.eat_kw("VIEW") {
-            CommentObject::View(self.parse_table_name()?)
+            CommentObject::View(self.parse_object_name()?)
         } else if self.eat_kw("SCHEMA") {
             CommentObject::Schema(self.parse_ident()?)
         } else if self.eat_kw("TYPE") {
-            CommentObject::Type(self.parse_table_name()?)
+            CommentObject::Type(self.parse_object_name()?)
         } else if self.eat_kw("CONSTRAINT") {
             let name = self.parse_ident()?;
             self.expect_kw("ON")?;
-            let table = self.parse_table_name()?;
+            let table = self.parse_object_name()?;
             CommentObject::Constraint { table, name }
         } else {
             let kind = self.parse_ident()?;
@@ -60,12 +60,12 @@ impl<'a> Parser<'a> {
         if self.consume_if(&Token::Dot) {
             let column = self.parse_ident()?;
             Ok(CommentObject::Column {
-                relation: format!("{first}.{second}"),
+                relation: rizzdb_core::ParsedObjectName::qualified(first, second),
                 column,
             })
         } else {
             Ok(CommentObject::Column {
-                relation: first,
+                relation: rizzdb_core::ParsedObjectName::unqualified(first),
                 column: second,
             })
         }

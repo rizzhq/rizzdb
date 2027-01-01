@@ -48,7 +48,7 @@ impl CatalogView for At<'_> {
     fn table(&self, id: TableId) -> Option<(&TableDef, Timestamp)> {
         self.meta.table(id)
     }
-    fn has_table_named(&self, name: &str) -> bool {
+    fn has_table_named(&self, name: &rizzdb_core::ObjectName) -> bool {
         self.meta.has_table_named(name)
     }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
@@ -236,22 +236,22 @@ impl CatalogHistory {
                         }
                     }
                     CatalogChange::CreateView(def) => {
-                        views.insert(def.name.to_ascii_lowercase(), def.clone());
+                        views.insert(def.name.clone(), def.clone());
                     }
                     CatalogChange::DropView { name } => {
-                        views.remove(&name.to_ascii_lowercase());
+                        views.remove(name);
                     }
                     CatalogChange::CreateSchema { name } => {
-                        schemas.insert(name.to_ascii_lowercase());
+                        schemas.insert(name.clone());
                     }
                     CatalogChange::DropSchema { name } => {
-                        schemas.remove(&name.to_ascii_lowercase());
+                        schemas.remove(name);
                     }
                     CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
-                        sequences.insert(def.name.to_ascii_lowercase(), def.clone());
+                        sequences.insert(def.name.clone(), def.clone());
                     }
                     CatalogChange::DropSequence { name } => {
-                        sequences.remove(&name.to_ascii_lowercase());
+                        sequences.remove(name);
                     }
                     CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {
                         enums.insert(def.id, def.clone());
@@ -312,7 +312,7 @@ mod tests {
     fn table_def(id: u32) -> TableDef {
         TableDef {
             id: TableId::new(id),
-            name: format!("t{id}"),
+            name: rizzdb_core::ObjectName::in_public(format!("t{id}")),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -744,9 +744,12 @@ mod tests {
             view.table(dropped_table).is_some(),
             "{label}: dropped_table retained in history"
         );
-        assert!(view.has_table_named("live_t"), "{label}: live name in use");
         assert!(
-            !view.has_table_named("drop_t"),
+            view.has_table_named(&rizzdb_core::ObjectName::in_public("live_t")),
+            "{label}: live name in use"
+        );
+        assert!(
+            !view.has_table_named(&rizzdb_core::ObjectName::in_public("drop_t")),
             "{label}: dropped name must be reusable"
         );
         assert!(
@@ -806,7 +809,7 @@ mod tests {
         let idx_id = IndexId::new(0);
         let make_tdef = |id: TableId, name: &str| TableDef {
             id,
-            name: name.to_owned(),
+            name: rizzdb_core::ObjectName::in_public(name),
             columns: vec![rizzdb_core::ColumnDef {
                 name: "k".to_owned(),
                 data_type: rizzdb_core::DataType::Int64,

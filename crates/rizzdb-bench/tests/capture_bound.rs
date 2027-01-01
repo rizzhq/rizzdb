@@ -53,7 +53,7 @@ fn table(name: &str) -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
     }

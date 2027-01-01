@@ -1350,7 +1350,7 @@ mod tests {
         };
         TableDef {
             id: TableId::ZERO,
-            name: "items".to_owned(),
+            name: crate::ObjectName::in_public("items"),
             columns: vec![
                 c("id", DataType::Int64, false),
                 c("category", DataType::Text, false),
@@ -1427,7 +1427,7 @@ mod tests {
         };
         let d = TableDef {
             id: TableId::ZERO,
-            name: "items".to_owned(),
+            name: crate::ObjectName::in_public("items"),
             columns: vec![
                 c("id", DataType::Int64, false),
                 c("category", DataType::Text, false),

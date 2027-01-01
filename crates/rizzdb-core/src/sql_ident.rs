@@ -237,17 +237,6 @@ pub fn quote_qualified_ident_if_needed(schema: &str, name: &str) -> String {
     )
 }
 
-/// Formats a canonical table name (`"tbl"` or `"schema.tbl"`) as unconditionally double-quoted SQL
-/// (`ADR-0105`).
-#[must_use]
-pub fn quote_sql_table_ref(raw: &str) -> String {
-    if let Some((schema, table)) = raw.split_once('.') {
-        quote_qualified_ident(schema, table)
-    } else {
-        quote_sql_ident(raw)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,8 +281,6 @@ mod tests {
             quote_qualified_ident_if_needed("My Schema", "order"),
             "\"My Schema\".\"order\""
         );
-        assert_eq!(quote_sql_table_ref("public.users"), "\"public\".\"users\"");
-        assert_eq!(quote_sql_table_ref("plain"), "\"plain\"");
     }
 
     #[test]

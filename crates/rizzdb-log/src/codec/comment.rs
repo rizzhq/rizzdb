@@ -94,11 +94,11 @@ fn put_comment_target(w: &mut Writer, target: &CommentTarget) {
         }
         CommentTarget::View(name) => {
             w.u8(3);
-            w.str(name);
+            super::primitives::put_object_name(w, name);
         }
         CommentTarget::ViewColumn { view, column } => {
             w.u8(4);
-            w.str(view);
+            super::primitives::put_object_name(w, view);
             w.str(column);
         }
         CommentTarget::Schema(name) => {
@@ -125,9 +125,9 @@ fn get_comment_target(r: &mut Reader<'_>) -> DecodeResult<CommentTarget> {
             column: ColumnId::new(r.u16()?),
         }),
         2 => Ok(CommentTarget::Index(IndexId::new(r.u32()?))),
-        3 => Ok(CommentTarget::View(r.str()?)),
+        3 => Ok(CommentTarget::View(super::primitives::get_object_name(r)?)),
         4 => Ok(CommentTarget::ViewColumn {
-            view: r.str()?,
+            view: super::primitives::get_object_name(r)?,
             column: r.str()?,
         }),
         5 => Ok(CommentTarget::Schema(r.str()?)),

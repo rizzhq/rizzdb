@@ -1,6 +1,6 @@
 //! SQL DDL execution and column type resolution for user-defined `ENUM` types (`docs/internals/sql-and-types.md`).
 
-use rizzdb_core::{ArrayElemType, ColumnDef, DataType, Error, Result, Value};
+use rizzdb_core::{ArrayElemType, ColumnDef, DataType, Error, ParsedObjectName, Result, Value};
 use rizzdb_sql::utility::{AlterTypeOp, ParsedColumnDef, SqlTypeName};
 use rizzdb_txn::Txn;
 
@@ -16,7 +16,7 @@ pub(super) fn resolve_sql_type_name(txn: &Txn<'_>, ty: &SqlTypeName) -> Result<D
             let def = txn.resolve_enum(name, &sp).ok_or_else(|| {
                 Error::query_error(
                     rizzdb_core::QueryErrorKind::UndefinedObject,
-                    format!("type \"{name}\" does not exist"),
+                    format!("type \"{}\" does not exist", name.display_sql()),
                 )
             })?;
             if *is_array {
@@ -40,7 +40,7 @@ pub(super) fn resolve_parsed_column(txn: &Txn<'_>, col: &ParsedColumnDef) -> Res
 /// Executes `CREATE TYPE name AS ENUM (...)` inside `txn`.
 pub(super) fn exec_create_type_enum_in_txn(
     txn: &mut Txn<'_>,
-    name: &str,
+    name: &ParsedObjectName,
     labels: &[String],
 ) -> Result<()> {
     let canonical = resolve_create_name(txn, name)?;
@@ -52,14 +52,14 @@ pub(super) fn exec_create_type_enum_in_txn(
 /// Executes `ALTER TYPE name ...` inside `txn`.
 pub(super) fn exec_alter_type_in_txn(
     txn: &mut Txn<'_>,
-    name: &str,
+    name: &ParsedObjectName,
     op: &AlterTypeOp,
 ) -> Result<()> {
     let sp = active_search_path(txn);
     let def = txn.resolve_enum(name, &sp).ok_or_else(|| {
         Error::query_error(
             rizzdb_core::QueryErrorKind::UndefinedObject,
-            format!("type \"{name}\" does not exist"),
+            format!("type \"{}\" does not exist", name.display_sql()),
         )
     })?;
     match op {
@@ -87,7 +87,7 @@ pub(super) fn exec_alter_type_in_txn(
 /// Executes `DROP TYPE [IF EXISTS] name [, ...] [RESTRICT | CASCADE]` inside `txn`.
 pub(super) fn exec_drop_types_in_txn(
     txn: &mut Txn<'_>,
-    names: &[String],
+    names: &[ParsedObjectName],
     if_exists: bool,
     cascade: bool,
 ) -> Result<()> {
@@ -99,7 +99,7 @@ pub(super) fn exec_drop_types_in_txn(
             }
             return Err(Error::query_error(
                 rizzdb_core::QueryErrorKind::UndefinedObject,
-                format!("type \"{raw}\" does not exist"),
+                format!("type \"{}\" does not exist", raw.display_sql()),
             ));
         };
         if cascade {

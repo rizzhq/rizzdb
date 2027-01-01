@@ -898,7 +898,7 @@ pub fn extra_table() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: EXTRA.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(EXTRA),
         columns: vec![
             col("id", DataType::Int64, false),
             col("label", DataType::Text, false),
@@ -1035,7 +1035,7 @@ pub fn items_table() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: ITEMS.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(ITEMS),
         columns: vec![
             col("id", DataType::Int64, false),
             col("category", DataType::Text, false),
@@ -1063,7 +1063,7 @@ pub fn lines_table() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: LINES.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(LINES),
         columns: vec![
             col("order_id", DataType::Int64, false),
             col("line", DataType::Int64, false),
@@ -1090,7 +1090,7 @@ pub fn codes_table() -> TableDefInput {
         nullable,
     };
     TableDefInput {
-        name: CODES.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(CODES),
         columns: vec![
             col("code", DataType::Text, false),
             col("day", DataType::Date, false),

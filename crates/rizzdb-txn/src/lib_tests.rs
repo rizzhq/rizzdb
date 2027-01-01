@@ -13,7 +13,7 @@ use rizzdb_sync::locks::{rank, ranked};
 fn engine_with_table(config: EngineConfig) -> Engine {
     let e = Engine::create(std::sync::Arc::new(rizzdb_log::SimVfs::new(1)), config).unwrap();
     e.create_table(TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![ColumnDef {
             name: "k".to_owned(),
             data_type: DataType::Int64,
@@ -155,7 +155,7 @@ fn kv_def() -> TableDef {
     };
     TableDef {
         id: TableId::ZERO,
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
         primary_key_index: Some(rizzdb_core::IndexId::ZERO),

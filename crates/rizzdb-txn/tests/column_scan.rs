@@ -27,7 +27,7 @@ fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
 
 fn table(slots: usize) -> TableDefInput {
     TableDefInput {
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: (0..slots)
             .map(|c| ColumnDef {
                 name: format!("c{c}"),

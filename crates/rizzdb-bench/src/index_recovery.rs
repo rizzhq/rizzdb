@@ -196,7 +196,7 @@ pub fn run_load_and_crash(dir: &Path, opts: &IndexRecoveryOpts) -> ! {
 
     let (tid, _) = engine
         .create_table(TableDefInput {
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -363,8 +363,8 @@ pub fn run_open_only(dir: &Path, opts: &IndexRecoveryOpts) -> IndexRecoveryRepor
 
     // Verify all three derived index families reflect the replayed WAL tail accurately.
     let ro = engine.begin_read_only();
-    let facet_id = ro.index("idx_facets").expect("idx_facets");
-    let jbm_id = ro.index("idx_jbm").expect("idx_jbm");
+    let facet_id = ro.index("public", "idx_facets").expect("idx_facets");
+    let jbm_id = ro.index("public", "idx_jbm").expect("idx_jbm");
     let verified_bitmap_hits = ro
         .index_lookup(facet_id, &Value::text("crashtail"))
         .expect("bitmap lookup")

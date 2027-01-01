@@ -64,7 +64,7 @@ fn config(variant: Variant) -> EngineConfig {
 
 fn tables() -> Vec<TableDefInput> {
     let second = TableDefInput {
-        name: "items2".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items2"),
         ..items_table()
     };
     vec![items_table(), second]

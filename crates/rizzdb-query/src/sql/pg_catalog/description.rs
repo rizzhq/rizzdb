@@ -76,16 +76,14 @@ pub(super) fn system_catalog_name(oid: i64) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
-/// Resolves the stored `PRIMARY KEY` catalog key for `def` (aligned with
-/// `CommentTarget::Constraint` and `txn::rename_index`; distinct from bare display
-/// `CatalogReader::pk_constraint_name`).
+/// Resolves the bare `PRIMARY KEY` constraint/index name for `def`.
 pub(in crate::sql) fn pk_constraint_name_for(def: &TableDef, indexes: &[IndexDef]) -> String {
     if let Some(pk_id) = def.primary_key_index
         && let Some(ix) = indexes.iter().find(|ix| ix.id == pk_id)
     {
         return ix.name.clone();
     }
-    format!("{}_pkey", def.name)
+    format!("{}_pkey", def.name.name())
 }
 
 /// Resolves all live `(objoid, classoid, objsubid, description)` tuples visible through `reader`.
@@ -130,21 +128,20 @@ pub(super) fn pg_description_entries(
             CommentTarget::View(key) => views
                 .iter()
                 .enumerate()
-                .find(|(_, v)| v.name.eq_ignore_ascii_case(&key))
+                .find(|(_, v)| v.name == key)
                 .map(|(i, _)| (view_oid(i), OID_CLASS_PG_CLASS, 0)),
             CommentTarget::ViewColumn { view, column } => views
                 .iter()
                 .enumerate()
-                .find(|(_, v)| v.name.eq_ignore_ascii_case(&view))
+                .find(|(_, v)| v.name == view)
                 .and_then(|(i, v)| {
                     v.columns
                         .iter()
-                        .position(|(c, _)| c.eq_ignore_ascii_case(&column))
+                        .position(|(c, _)| *c == column)
                         .map(|pos| (view_oid(i), OID_CLASS_PG_CLASS, (pos as i64) + 1))
                 }),
             CommentTarget::Schema(name) => {
-                let live = name.eq_ignore_ascii_case("public")
-                    || schemas.iter().any(|s| s.eq_ignore_ascii_case(&name));
+                let live = name == "public" || schemas.contains(&name);
                 live.then(|| (namespace_oid(&name), OID_CLASS_PG_NAMESPACE, 0))
             }
             CommentTarget::Enum(eid) => enums.iter().any(|e| e.id == eid).then(|| {
@@ -185,56 +182,23 @@ pub(super) fn pg_description_rows(reader: &(impl Reader + ?Sized)) -> Vec<Vec<Va
         .collect()
 }
 
-/// Matches a stored constraint/index name on `def` against `query` using exact case-sensitive
-/// comparison (post-parser identifier folding), accepting either `stored == query` or the
-/// schema-stripped bare name when `def` is in a custom schema (`def.name` contains `.`) and
-/// `stored` begins with `{sch}.`.
-pub(in crate::sql) fn constraint_name_matches_stored(
-    def: &TableDef,
-    stored: &str,
-    query: &str,
-) -> bool {
-    if stored == query {
-        return true;
-    }
-    if !def.name.contains('.') {
-        return false;
-    }
-    let (sch, _) = rizzdb_core::split_schema_name(&def.name);
-    stored
-        .split_once('.')
-        .is_some_and(|(s, bare)| s.eq_ignore_ascii_case(sch) && bare == query)
-}
-
-/// Finds a constraint-eligible unique (and optionally PK) index on `def` matching `name`,
-/// preferring exact `ix.name` matches before custom-schema bare-name fallbacks.
+/// Finds a constraint-eligible unique (and optionally PK) index on `def` matching bare `name`.
 pub(in crate::sql) fn find_unique_constraint_index<'a>(
     def: &TableDef,
     indexes: &'a [IndexDef],
     name: &str,
     include_pk: bool,
 ) -> Option<&'a IndexDef> {
-    let eligible = |ix: &&IndexDef| {
-        ix.is_constraint_eligible_unique() && (include_pk || !ix.is_primary_key_of(def))
-    };
-    indexes
-        .iter()
-        .filter(eligible)
-        .find(|ix| ix.name == name)
-        .or_else(|| {
-            indexes
-                .iter()
-                .filter(eligible)
-                .find(|ix| constraint_name_matches_stored(def, &ix.name, name))
-        })
+    indexes.iter().find(|ix| {
+        ix.is_constraint_eligible_unique()
+            && (include_pk || !ix.is_primary_key_of(def))
+            && ix.name == name
+    })
 }
 
 fn constraint_oid_by_name(def: &TableDef, indexes: &[IndexDef], name: &str) -> Option<i64> {
-    if def.has_primary_key() {
-        let pk_name = pk_constraint_name_for(def, indexes);
-        if constraint_name_matches_stored(def, &pk_name, name) {
-            return Some(pk_con_oid(def.id));
-        }
+    if def.has_primary_key() && pk_constraint_name_for(def, indexes) == name {
+        return Some(pk_con_oid(def.id));
     }
     if let Some(ix) = find_unique_constraint_index(def, indexes, name, false) {
         return Some(uniq_con_oid(ix.id));

@@ -1518,7 +1518,7 @@ pub fn seed_corpus_lsm_run() -> Vec<(&'static str, Vec<u8>)> {
         .expect("create engine");
         let (tid, _) = engine
             .create_table(TableDefInput {
-                name: "items".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("items"),
                 columns: vec![
                     ColumnDef {
                         name: "id".to_owned(),
@@ -1872,7 +1872,7 @@ pub fn seed_corpus_idx() -> Vec<(&'static str, Vec<u8>)> {
 pub fn seed_corpus_wal() -> Vec<(&'static str, Vec<u8>)> {
     let tdef = TableDef {
         id: TableId::new(1),
-        name: "items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("items"),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),
@@ -2316,8 +2316,8 @@ pub fn seed_corpus_spill() -> Vec<(&'static str, Vec<u8>)> {
 pub fn fuzz_core_parsers(data: &[u8]) {
     use rizzdb_core::{
         ArrayElemType, ArrayVal, Date, Decimal, JsonTape, Key, MAX_JSON_FLATTEN_DEPTH, MemoryClass,
-        MemoryManager, MemoryShares, RowId, TimestampMicros, array, json_extract_raw,
-        json_extract_text, json_flatten_scalars, normalize_json, parse_qualified_ident, types,
+        MemoryManager, MemoryShares, ParsedObjectName, RowId, TimestampMicros, array,
+        json_extract_raw, json_extract_text, json_flatten_scalars, normalize_json, types,
         validate_json,
     };
 
@@ -2451,7 +2451,7 @@ pub fn fuzz_core_parsers(data: &[u8]) {
                     );
                 }
             }
-            let _ = parse_qualified_ident(text);
+            let _ = ParsedObjectName::parse_sql_ident(text);
         }
         // 6: Ordered-index key codec fuzzing over every ordered-index DataType (canonical
         // round-trip and lossless Interval/Interval[] trailer decoding).

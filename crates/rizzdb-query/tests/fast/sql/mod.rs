@@ -31,6 +31,7 @@ mod row_distinct_on;
 mod scope_limits;
 mod scope_table;
 mod spill;
+mod structured_names;
 mod subquery_and_setop_oracle;
 mod type_integrity_and_planner_oracle;
 
@@ -53,7 +54,7 @@ fn query_rows(engine: &Engine, sql: &str) -> Vec<Vec<Value>> {
 fn wait_ordered_indexes_ready(engine: &Engine, table: &str) {
     let ro = engine.begin_read_only();
     let tid = ro
-        .table(table)
+        .table(&rizzdb_core::ObjectName::in_public(table))
         .unwrap_or_else(|e| panic!("unknown table {table:?}: {e}"));
     let ids: Vec<_> = ro
         .indexes_of(tid)

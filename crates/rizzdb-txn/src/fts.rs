@@ -1143,10 +1143,13 @@ impl crate::Txn<'_> {
         &self,
         index_name: &str,
     ) -> Result<(IndexId, TableId, Vec<ColumnId>)> {
-        let idx_id = self.index(index_name).ok_or_else(|| Error::InvalidQuery {
-            kind: rizzdb_core::QueryErrorKind::Syntax,
-            message: format!("unknown fulltext index {index_name:?}"),
-        })?;
+        let parsed = rizzdb_core::ParsedObjectName::parse_sql_ident(index_name);
+        let idx_id = self
+            .resolve_index(&parsed, &["public".to_owned()])
+            .ok_or_else(|| Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: format!("unknown fulltext index {index_name:?}"),
+            })?;
         let (table, columns, _) = self.resolve_fts_index_by_id(idx_id)?;
         Ok((idx_id, table, columns))
     }

@@ -60,7 +60,10 @@ pub(crate) enum SqlCastTarget {
     /// A built-in [`rizzdb_core::CastTarget`].
     Builtin(rizzdb_core::CastTarget),
     /// A user-defined type name (possibly schema-qualified), with `array_dims` array brackets.
-    UserDefined { name: String, array_dims: usize },
+    UserDefined {
+        name: Box<rizzdb_core::ParsedObjectName>,
+        array_dims: usize,
+    },
 }
 
 // recursion-bounded: array cast nesting bounded by parser Limit::ExprDepth
@@ -144,7 +147,7 @@ pub(crate) enum Statement {
     /// `INSERT INTO table [(cols)] [OVERRIDING {SYSTEM|USER} VALUE] (VALUES ... | SELECT ...) [ON CONFLICT ...] [RETURNING ...]`
     Insert {
         /// Target table name.
-        table: String,
+        table: rizzdb_core::ParsedObjectName,
         /// Optional explicit column list.
         columns: Option<Vec<String>>,
         /// Optional `OVERRIDING SYSTEM VALUE` / `OVERRIDING USER VALUE` modifier.
@@ -163,7 +166,7 @@ pub(crate) enum Statement {
         /// Whether `WITH RECURSIVE` was specified.
         recursive: bool,
         /// Target table name.
-        table: String,
+        table: rizzdb_core::ParsedObjectName,
         /// Optional target table alias.
         alias: Option<String>,
         /// Single-column and multi-column `SET` assignments.
@@ -182,7 +185,7 @@ pub(crate) enum Statement {
         /// Whether `WITH RECURSIVE` was specified.
         recursive: bool,
         /// Target table name.
-        table: String,
+        table: rizzdb_core::ParsedObjectName,
         /// Optional target table alias.
         alias: Option<String>,
         /// Optional `USING` relation list (`(first_table, joins)`).
@@ -324,8 +327,8 @@ pub(crate) struct SelectStmt {
 /// function `func(args...) [AS alias]`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TableRef {
-    /// Table name (or synthetic name for an unaliased derived table / table function).
-    pub name: String,
+    /// Parsed table name (or unqualified synthetic name for an unaliased derived table / table function).
+    pub name: rizzdb_core::ParsedObjectName,
     /// Optional alias.
     pub alias: Option<String>,
     /// Derived-table subquery when `FROM (SELECT ...)` or `JOIN (SELECT ...)`.
@@ -339,27 +342,16 @@ pub(crate) struct TableRef {
     pub column_aliases: Vec<String>,
     /// Source byte span of the relation name token(s) for canonical view schema qualification.
     pub name_span: Option<(usize, usize)>,
-    /// Whether `name` was written with an explicit `schema.table` dot in SQL syntax (false for
-    /// unqualified names containing a literal dot such as `"a.b"`).
-    pub is_schema_qualified: bool,
     /// Whether `LATERAL` preceded this subquery or table function.
     pub lateral: bool,
 }
 
 impl TableRef {
-    /// The name that qualifies this item's columns: its alias, else the table name without a
+    /// The name that qualifies this item's columns: its alias, else the bare table name without a
     /// schema prefix.
     #[must_use]
     pub fn qualifier(&self) -> String {
-        self.alias.clone().unwrap_or_else(|| {
-            if self.is_schema_qualified {
-                self.name
-                    .rsplit_once('.')
-                    .map_or_else(|| self.name.clone(), |(_, bare)| bare.to_owned())
-            } else {
-                self.name.clone()
-            }
-        })
+        self.alias.clone().unwrap_or_else(|| self.name.name.clone())
     }
 }
 

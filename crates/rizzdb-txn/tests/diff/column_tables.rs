@@ -16,7 +16,7 @@ use rizzdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage};
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),
@@ -236,7 +236,7 @@ fn scan_table_columns_overlays_own_writes_on_every_storage() {
 fn new_types_through_every_storage() {
     use std::ops::Bound;
     let def = TableDefInput {
-        name: "lines".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("lines"),
         columns: vec![
             ColumnDef {
                 name: "day".to_owned(),
@@ -722,7 +722,7 @@ fn projected_point_read_on_column_table_reads_only_requested_chunks() {
         .collect();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "wide".into(),
+            name: rizzdb_core::ObjectName::in_public("wide"),
             columns: cols,
             primary_key: vec![ColumnId::ZERO],
         })

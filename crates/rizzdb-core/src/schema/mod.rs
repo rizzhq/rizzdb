@@ -7,6 +7,7 @@ use crate::alloc_prelude::*;
 mod check_sql;
 mod comment;
 pub mod index_expr;
+mod object_name;
 mod objects;
 #[cfg(test)]
 mod tests;
@@ -24,10 +25,11 @@ pub use comment::{CommentTarget, MAX_COMMENT_BYTES, validate_comment_text};
 pub use index_expr::{
     IndexArithOp, IndexExpr, IndexKey, MAX_INDEX_EXPR_DEPTH, MAX_INDEX_EXPR_NODES,
 };
+pub use object_name::{ObjectName, ParsedObjectName};
 pub use objects::{
     BitmapColumn, ENUM_SORT_STEP, EnumDef, EnumLabel, EnumPlacement, IdentityKind, IndexDef,
     IndexKind, MAX_BITMAP_COLUMNS, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS, MAX_INDEX_COLUMNS, Row,
-    SequenceDef, ViewDef, ViewDep, make_schema_key, parse_qualified_ident, split_schema_name,
+    SequenceDef, ViewDef, ViewDep,
 };
 
 use check_sql::{
@@ -383,8 +385,8 @@ impl TableConstraints {
 pub struct TableDef {
     /// Table identifier.
     pub id: TableId,
-    /// Table name.
-    pub name: String,
+    /// Canonical table identity `(schema, name)`.
+    pub name: ObjectName,
     /// Column slots in order; a [`ColumnId`] indexes this list. The list is append-only
     /// (ADR-0020): a later definition of the table never removes or reorders a slot.
     pub columns: Vec<ColumnDef>,
@@ -702,7 +704,7 @@ impl TableDef {
         if let Some(name) = self.constraints.checks[idx].name.as_ref() {
             return name.clone();
         }
-        format!("{}_check_{}", self.name, idx + 1)
+        format!("{}_check_{}", self.name.name(), idx + 1)
     }
 
     /// Effective PostgreSQL constraint name for `fk`.
@@ -711,8 +713,7 @@ impl TableDef {
         if let Some(name) = fk.name.as_ref() {
             return name.clone();
         }
-        let (_, base) = crate::split_schema_name(&self.name);
-        let mut s = String::from(base);
+        let mut s = String::from(self.name.name());
         for &cid in &fk.columns {
             if let Some(col) = self.columns.get(cid.index()) {
                 s.push('_');
@@ -872,7 +873,11 @@ impl TableDef {
                 next.columns[column.index()].name.clone_from(name);
                 for ck in &mut next.constraints.checks {
                     ck.expr = rewrite_check_column_ident(
-                        &ck.expr, &self.name, &live_cols, &old_name, name,
+                        &ck.expr,
+                        self.name.name(),
+                        &live_cols,
+                        &old_name,
+                        name,
                     )?;
                 }
                 check_total_constraint_expr_bytes(&next)?;
@@ -890,7 +895,7 @@ impl TableDef {
                     .map(|(_, c)| (c.name.as_str(), c.data_type))
                     .collect();
                 if self.constraints.checks.iter().any(|ck| {
-                    check_expr_references_column(&ck.expr, &self.name, &live_cols, col_name)
+                    check_expr_references_column(&ck.expr, self.name.name(), &live_cols, col_name)
                 }) {
                     return Err(Error::DependentObjectsStillExist {
                         message: format!(
@@ -919,7 +924,7 @@ impl TableDef {
                 if name.is_empty() {
                     return invalid("empty table name".into());
                 }
-                next.name.clone_from(name);
+                next.name.name.clone_from(name);
             }
             SchemaChange::SetColumnDefault { column, expr } => {
                 if !live(*column) {
@@ -1337,8 +1342,8 @@ impl TableDef {
 /// A table definition without its identifier, which `create_table` assigns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableDefInput {
-    /// Table name.
-    pub name: String,
+    /// Canonical table identity `(schema, name)`.
+    pub name: ObjectName,
     /// Columns in order.
     pub columns: Vec<ColumnDef>,
     /// Primary-key columns, in key order (0..=16; empty for a table without a primary key).

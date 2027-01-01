@@ -42,7 +42,7 @@ fn two_version_rows() -> std::sync::Arc<RefAuthority> {
     };
     let def = TableDef {
         id: T,
-        name: "t".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("t"),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
         primary_key_index: Some(rizzdb_core::IndexId::ZERO),

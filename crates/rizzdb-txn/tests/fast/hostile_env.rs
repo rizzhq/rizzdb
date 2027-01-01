@@ -18,7 +18,7 @@ use rizzdb_txn::{
 
 fn kv_table() -> TableDefInput {
     TableDefInput {
-        name: "hostile_kv".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("hostile_kv"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),

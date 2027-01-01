@@ -2108,7 +2108,7 @@ fn fixed_cost_kinds(
         let (cfg, executor) = config();
         let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
         let mut def = crate::data::items_table();
-        def.name = COPY.to_owned();
+        def.name = rizzdb_core::ObjectName::in_public(COPY);
         let (copy, _) = engine.create_table(def).expect("copy table");
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let zipf = Zipf::default();
@@ -2417,7 +2417,7 @@ fn facet_sel_table(name: &str) -> rizzdb_core::TableDefInput {
         nullable: false,
     };
     rizzdb_core::TableDefInput {
-        name: name.to_owned(),
+        name: rizzdb_core::ObjectName::in_public(name),
         columns: vec![
             col("id", DataType::Int64),
             col("sel", DataType::Int64),

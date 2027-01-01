@@ -742,7 +742,10 @@ fn bulk_load_and_embedded_session_enforce_enum_checks_and_read_only_gucs() -> ri
     let mood_def = db
         .engine_arc()
         .begin_read_only()
-        .resolve_enum("mood", &["public".to_owned()])
+        .resolve_enum(
+            &rizzdb_core::ParsedObjectName::unqualified("mood"),
+            &["public".to_owned()],
+        )
         .expect("mood enum");
     let happy = mood_def.parse_value("happy")?;
     let sad = mood_def.parse_value("sad")?;

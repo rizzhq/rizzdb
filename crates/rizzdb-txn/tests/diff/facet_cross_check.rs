@@ -62,7 +62,7 @@ fn table() -> TableDefInput {
         "stock_band",
     ];
     TableDefInput {
-        name: "products".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("products"),
         columns: names
             .iter()
             .enumerate()

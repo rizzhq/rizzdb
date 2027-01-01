@@ -369,7 +369,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             .map(std::sync::Arc::unwrap_or_clone)
     }
     fn resolve_table(&self, txn: &Txn<'e>, name: &str) -> Result<TableId, Error> {
-        txn.table(name)
+        txn.table(&rizzdb_core::ObjectName::in_public(name))
     }
     fn drop_table(&mut self, table: TableId) -> Result<Timestamp, Error> {
         let ts = self.engine.drop_table(table)?;

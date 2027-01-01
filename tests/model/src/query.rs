@@ -408,7 +408,7 @@ mod tests {
         };
         TableDef {
             id: TableId::ZERO,
-            name: "t".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("t"),
             columns: vec![
                 c("id", DataType::Int64, false),
                 c("cat", DataType::Text, true),

@@ -86,7 +86,7 @@ struct ConfigSummary {
 
 fn table_def() -> TableDefInput {
     TableDefInput {
-        name: "docs".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("docs"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),

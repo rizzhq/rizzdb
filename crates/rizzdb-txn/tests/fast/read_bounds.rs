@@ -40,7 +40,7 @@ fn engine(name: &str, storage: RowStorage, column: bool) -> (Engine, TableId, In
     };
     let (t, _) = e
         .create_table(TableDefInput {
-            name: name.to_owned(),
+            name: rizzdb_core::ObjectName::in_public(name),
             columns: vec![
                 c("id", DataType::Int64),
                 c("cat", DataType::Int64),
@@ -432,7 +432,7 @@ fn wide_row_streams_hand_over_byte_bounded_batches() {
         };
         let (t, _) = e
             .create_table(TableDefInput {
-                name: "wide".to_owned(),
+                name: rizzdb_core::ObjectName::in_public("wide"),
                 columns: vec![c("id", DataType::Int64), c("v", DataType::Text)],
                 primary_key: vec![ColumnId::new(0)],
             })
@@ -549,7 +549,7 @@ fn seg_orch_resident_meta_read_bounds_verify_cancel_and_fuzz_crcs() {
     let e = Engine::create(vfs_dyn, cfg).unwrap();
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),
@@ -739,7 +739,7 @@ fn txn_core_r4_savepoint_seq_overlay_blob_and_bounds() {
     };
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "items".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("items"),
             columns: vec![
                 col("id", DataType::Int64),
                 col("grp", DataType::Int64),
@@ -759,38 +759,69 @@ fn txn_core_r4_savepoint_seq_overlay_blob_and_bounds() {
         let mut tx = e.begin();
         let sp1 = tx.savepoint();
         tx.create_sequence(
-            SequenceDef::new_default("s_phantom".to_owned(), DataType::Int64, None, None).unwrap(),
+            SequenceDef::new_default(
+                rizzdb_core::ObjectName::in_public("s_phantom"),
+                DataType::Int64,
+                None,
+                None,
+            )
+            .unwrap(),
             false,
         )
         .unwrap();
-        assert_eq!(tx.advance_sequence("s_phantom").unwrap(), 1);
+        assert_eq!(
+            tx.advance_sequence(&rizzdb_core::ObjectName::in_public("s_phantom"))
+                .unwrap(),
+            1
+        );
         tx.rollback_to(sp1);
         assert!(
-            tx.sequence_def("s_phantom").is_none(),
+            tx.sequence_def(&rizzdb_core::ObjectName::in_public("s_phantom"))
+                .is_none(),
             "rolled-back sequence must not persist as a phantom override"
         );
         assert!(matches!(
-            tx.advance_sequence("s_phantom"),
+            tx.advance_sequence(&rizzdb_core::ObjectName::in_public("s_phantom")),
             Err(Error::UnknownTableName { .. })
         ));
 
         tx.create_sequence(
-            SequenceDef::new_default("s_alter".to_owned(), DataType::Int64, None, None).unwrap(),
+            SequenceDef::new_default(
+                rizzdb_core::ObjectName::in_public("s_alter"),
+                DataType::Int64,
+                None,
+                None,
+            )
+            .unwrap(),
             false,
         )
         .unwrap();
-        assert_eq!(tx.advance_sequence("s_alter").unwrap(), 1);
+        assert_eq!(
+            tx.advance_sequence(&rizzdb_core::ObjectName::in_public("s_alter"))
+                .unwrap(),
+            1
+        );
         let sp2 = tx.savepoint();
-        let mut altered =
-            SequenceDef::new_default("s_alter".to_owned(), DataType::Int64, None, None).unwrap();
+        let mut altered = SequenceDef::new_default(
+            rizzdb_core::ObjectName::in_public("s_alter"),
+            DataType::Int64,
+            None,
+            None,
+        )
+        .unwrap();
         altered.start_value = 100;
         altered.last_value = 100;
         altered.is_called = false;
         tx.alter_sequence(altered).unwrap();
-        assert_eq!(tx.advance_sequence("s_alter").unwrap(), 100);
+        assert_eq!(
+            tx.advance_sequence(&rizzdb_core::ObjectName::in_public("s_alter"))
+                .unwrap(),
+            100
+        );
         tx.rollback_to(sp2);
         assert_eq!(
-            tx.advance_sequence("s_alter").unwrap(),
+            tx.advance_sequence(&rizzdb_core::ObjectName::in_public("s_alter"))
+                .unwrap(),
             2,
             "pre-savepoint sequence override must be restored after rolling back ALTER + nextval"
         );
@@ -986,7 +1017,7 @@ fn seg_orch_and_index_fmt_bounds_and_cancel_regression() {
     };
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "docs".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs"),
             columns: vec![
                 c("id", DataType::Int64),
                 c("cat", DataType::Text),
@@ -1321,7 +1352,7 @@ fn fts_zero_cache_retained_postings_and_segmented_bitmap_eval_enforce_bounds() {
 
     let (t, _) = e
         .create_table(TableDefInput {
-            name: "docs_bm".to_owned(),
+            name: rizzdb_core::ObjectName::in_public("docs_bm"),
             columns: vec![
                 ColumnDef {
                     name: "id".to_owned(),

@@ -65,7 +65,7 @@ fn bank_table() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "bank".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("bank"),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
     }
@@ -370,7 +370,7 @@ fn shuttle_sim_bank_history_reproduces_and_holds_its_oracles() {
 
 fn swarm_table() -> TableDefInput {
     TableDefInput {
-        name: "swarm_docs".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("swarm_docs"),
         columns: vec![
             ColumnDef {
                 name: "k".to_owned(),

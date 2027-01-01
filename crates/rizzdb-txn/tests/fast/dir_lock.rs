@@ -53,7 +53,7 @@ fn kv() -> TableDefInput {
         nullable: false,
     };
     TableDefInput {
-        name: "kv".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("kv"),
         columns: vec![col("k"), col("v")],
         primary_key: vec![ColumnId::ZERO],
     }

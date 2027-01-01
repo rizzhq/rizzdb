@@ -12,7 +12,7 @@ use crate::ids::{ColumnId, EnumTypeId, IndexId, TableId};
 use crate::types::DataType;
 use crate::value::{EnumVal, Value};
 
-use super::{ColumnDef, MAX_KEY_COLUMNS, TableDef};
+use super::{ColumnDef, MAX_KEY_COLUMNS, ObjectName, TableDef};
 
 /// What kind of index an [`IndexDef`] defines.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,15 +113,15 @@ pub enum ViewDep {
         /// Referenced column ID, when the view reads a specific column.
         column_id: Option<ColumnId>,
     },
-    /// Dependency on another persisted view by canonical object key.
+    /// Dependency on another persisted view by canonical [`ObjectName`].
     View {
-        /// Canonical view key.
-        name: String,
+        /// Canonical view identity `(schema, name)`.
+        name: ObjectName,
     },
-    /// Dependency on a persisted sequence by canonical object key.
+    /// Dependency on a persisted sequence by canonical [`ObjectName`].
     Sequence {
-        /// Canonical sequence key.
-        name: String,
+        /// Canonical sequence identity `(schema, name)`.
+        name: ObjectName,
     },
     /// Dependency on a persisted user-defined `ENUM` type (`docs/internals/sql-and-types.md`).
     Enum {
@@ -133,8 +133,8 @@ pub enum ViewDep {
 /// Definition of a persisted SQL view (`CREATE [OR REPLACE] VIEW`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewDef {
-    /// View name (case-preserved; matched ASCII case-insensitively).
-    pub name: String,
+    /// Canonical view identity `(schema, name)`.
+    pub name: ObjectName,
     /// Defining `SELECT` query SQL text (with `SELECT *` / `t.*` expanded at view creation,
     /// `docs/internals/mvcc-and-transactions.md`).
     pub sql: String,
@@ -154,64 +154,6 @@ impl ViewDef {
         }
         Some(())
     }
-}
-
-/// Splits an internal object key (`"users"` or `"analytics.events"`) into `(schema, name)`.
-/// Unqualified keys live in the `"public"` schema.
-#[must_use]
-pub fn split_schema_name(raw: &str) -> (&str, &str) {
-    match raw.split_once('.') {
-        Some((schema, obj)) if !schema.is_empty() && !obj.is_empty() => (schema, obj),
-        _ => ("public", raw),
-    }
-}
-
-/// Builds an internal object key from `(schema, name)`: `"public"` uses bare `name`, while any
-/// user schema stores `"schema.name"`.
-#[must_use]
-pub fn make_schema_key(schema: &str, name: &str) -> String {
-    if schema.is_empty() || schema.eq_ignore_ascii_case("public") {
-        name.to_owned()
-    } else {
-        format!("{}.{name}", schema.to_ascii_lowercase())
-    }
-}
-
-/// Strips optional PostgreSQL double-quoting from a single identifier segment.
-fn unquote_ident_part(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        t[1..t.len() - 1].replace("\"\"", "\"")
-    } else {
-        t.to_owned()
-    }
-}
-
-/// Splits an optionally double-quoted `schema.name` or `name` reference into
-/// `(Option<schema>, name)`.
-#[must_use]
-pub fn parse_qualified_ident(raw: &str) -> (Option<String>, String) {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    let mut in_quotes = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                i += 2;
-                continue;
-            }
-            in_quotes = !in_quotes;
-        } else if bytes[i] == b'.' && !in_quotes {
-            let sch = unquote_ident_part(&trimmed[..i]);
-            let obj = unquote_ident_part(&trimmed[i + 1..]);
-            if !sch.is_empty() && !obj.is_empty() {
-                return (Some(sch), obj);
-            }
-        }
-        i += 1;
-    }
-    (None, unquote_ident_part(trimmed))
 }
 
 /// PostgreSQL identity column generation mode (`GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`).
@@ -257,8 +199,8 @@ impl IdentityKind {
 /// `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, and `GENERATED ... AS IDENTITY`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SequenceDef {
-    /// Canonical object key (`"seq"` in `public`, or `"schema.seq"` in a user schema).
-    pub name: String,
+    /// Canonical sequence identity `(schema, name)`.
+    pub name: ObjectName,
     /// Backing integer type (`Int16`, `Int32`, or `Int64`; default `Int64`).
     pub data_type: DataType,
     /// Step per `nextval` call (non-zero; positive ascending, negative descending).
@@ -277,8 +219,8 @@ pub struct SequenceDef {
     pub last_value: i64,
     /// `false` until the first `nextval` or `setval(seq, v, true)`; `true` afterwards.
     pub is_called: bool,
-    /// Optional owning `(table_key, column_name)` for display / legacy compatibility.
-    pub owned_by: Option<(String, String)>,
+    /// Optional owning `(table_name, column_name)` for display / legacy compatibility.
+    pub owned_by: Option<(ObjectName, String)>,
     /// Stable ID-based owner `(TableId, ColumnId)` (`docs/internals/mvcc-and-transactions.md`); survives `RENAME COLUMN` and is
     /// remapped on `TRUNCATE`.
     pub owned_by_id: Option<(TableId, ColumnId)>,
@@ -288,33 +230,31 @@ pub struct SequenceDef {
 
 impl SequenceDef {
     /// Returns whether this sequence is owned by `(table_id, col_id)`, preferring stable IDs and
-    /// falling back to `(table_name, col_name)` only for legacy v10 records lacking `owned_by_id`.
+    /// falling back to `(table_name, col_name)` when `owned_by_id` is absent.
     #[must_use]
     pub fn is_owned_by(
         &self,
         table_id: TableId,
         col_id: ColumnId,
-        table_name: &str,
+        table_name: &ObjectName,
         col_name: &str,
     ) -> bool {
         if let Some((tid, cid)) = self.owned_by_id {
             tid == table_id && cid == col_id
         } else {
-            self.owned_by.as_ref().is_some_and(|(t, c)| {
-                t.eq_ignore_ascii_case(table_name) && c.eq_ignore_ascii_case(col_name)
-            })
+            self.owned_by
+                .as_ref()
+                .is_some_and(|(t, c)| t == table_name && c == col_name)
         }
     }
 
-    /// Returns whether this sequence is owned by any column of `table_id` (or legacy `table_name`).
+    /// Returns whether this sequence is owned by any column of `table_id` (or `table_name`).
     #[must_use]
-    pub fn is_owned_by_table(&self, table_id: TableId, table_name: &str) -> bool {
+    pub fn is_owned_by_table(&self, table_id: TableId, table_name: &ObjectName) -> bool {
         if let Some((tid, _)) = self.owned_by_id {
             tid == table_id
         } else {
-            self.owned_by
-                .as_ref()
-                .is_some_and(|(t, _)| t.eq_ignore_ascii_case(table_name))
+            self.owned_by.as_ref().is_some_and(|(t, _)| t == table_name)
         }
     }
 
@@ -354,9 +294,9 @@ impl SequenceDef {
     /// Builds a default ascending sequence for `data_type` (`SERIAL`/`IDENTITY` or bare
     /// `CREATE SEQUENCE`).
     pub fn new_default(
-        name: String,
+        name: ObjectName,
         data_type: DataType,
-        owned_by: Option<(String, String)>,
+        owned_by: Option<(ObjectName, String)>,
         identity: Option<IdentityKind>,
     ) -> Result<Self> {
         let (min_value, max_value) = Self::default_bounds(data_type, 1)?;
@@ -1106,8 +1046,8 @@ pub enum EnumPlacement {
 pub struct EnumDef {
     /// Monotonic, never-reused type identifier.
     pub id: EnumTypeId,
-    /// Canonical object key (`"status"` in `public`, or `"schema.status"` in a user schema).
-    pub name: String,
+    /// Canonical enum identity `(schema, name)`.
+    pub name: ObjectName,
     /// Labels kept strictly sorted by ascending `sort_order`.
     pub labels: Vec<EnumLabel>,
 }
@@ -1131,8 +1071,8 @@ fn validate_enum_label_text(label: &str) -> Result<()> {
 
 impl EnumDef {
     /// Creates a new [`EnumDef`] assigning initial gap-spaced `sort_order` keys (`(i + 1) * ENUM_SORT_STEP`).
-    pub fn new(id: EnumTypeId, name: String, label_names: &[&str]) -> Result<Self> {
-        if name.trim().is_empty() {
+    pub fn new(id: EnumTypeId, name: ObjectName, label_names: &[&str]) -> Result<Self> {
+        if name.schema.trim().is_empty() || name.name.trim().is_empty() {
             return Err(Error::InvalidSchema {
                 kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: "enum type name must not be empty".to_owned(),
@@ -1173,7 +1113,7 @@ impl EnumDef {
 
     /// Validates catalog invariants on a decoded [`EnumDef`].
     pub fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() {
+        if self.name.schema.trim().is_empty() || self.name.name.trim().is_empty() {
             return Err(Error::InvalidSchema {
                 kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: "enum type name must not be empty".to_owned(),
@@ -1217,13 +1157,13 @@ impl EnumDef {
     /// Schema portion of [`Self::name`] (`"public"` when unqualified).
     #[must_use]
     pub fn schema_name(&self) -> &str {
-        split_schema_name(&self.name).0
+        self.name.schema()
     }
 
     /// Unqualified type name portion of [`Self::name`].
     #[must_use]
     pub fn local_name(&self) -> &str {
-        split_schema_name(&self.name).1
+        self.name.name()
     }
 
     /// Looks up the label text for `sort_order` in `O(log n)` time.
@@ -1249,7 +1189,7 @@ impl EnumDef {
     /// regardless of session `search_path`.
     #[must_use]
     pub fn qualified_sql_name(&self) -> String {
-        crate::sql_ident::quote_qualified_ident_if_needed(self.schema_name(), self.local_name())
+        self.name.qualified_sql()
     }
 
     /// Parses a label text literal into [`Value::Enum`], returning `22P02` (`InvalidValue`) if
@@ -1448,9 +1388,9 @@ impl EnumDef {
         Ok(updated)
     }
 
-    /// Returns an updated [`EnumDef`] with a new canonical object key (`ALTER TYPE ... RENAME TO`).
-    pub fn renamed(&self, new_name: String) -> Result<Self> {
-        if new_name.trim().is_empty() {
+    /// Returns an updated [`EnumDef`] with a new canonical [`ObjectName`] (`ALTER TYPE ... RENAME TO`).
+    pub fn renamed(&self, new_name: ObjectName) -> Result<Self> {
+        if new_name.schema.trim().is_empty() || new_name.name.trim().is_empty() {
             return Err(Error::InvalidSchema {
                 kind: crate::SchemaErrorKind::InvalidDefinition,
                 message: "enum type name must not be empty".to_owned(),

@@ -129,7 +129,7 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     scope_stack: Vec<BindScope>,
     cte_schemas: FxMap<String, alloc::sync::Arc<[(String, DataType)]>>,
     outer_ref_stack: Vec<Vec<ColumnBinding>>,
-    view_stack: Vec<String>,
+    view_stack: Vec<rizzdb_core::ObjectName>,
     view_expansions: usize,
     bound_nodes: usize,
     depth: rizzdb_core::DepthBudget,

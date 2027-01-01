@@ -1267,9 +1267,9 @@ fn check_row(
             Value::Bool(true) | Value::Null => {}
             Value::Bool(false) => {
                 return Err(Error::check_violation(
-                    def.name.clone(),
+                    def.name.display_sql(),
                     name.clone()
-                        .unwrap_or_else(|| format!("{}_check", def.name)),
+                        .unwrap_or_else(|| format!("{}_check", def.name.name())),
                 ));
             }
             other => {

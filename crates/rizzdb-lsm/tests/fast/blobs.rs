@@ -61,7 +61,7 @@ impl BlobReader for CountingBlobReader {
 fn table_def() -> TableDef {
     TableDef {
         id: TABLE,
-        name: "blob_items".to_owned(),
+        name: rizzdb_core::ObjectName::in_public("blob_items"),
         columns: vec![
             ColumnDef {
                 name: "id".to_owned(),

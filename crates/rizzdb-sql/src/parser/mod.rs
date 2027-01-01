@@ -275,23 +275,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parses `[schema.]table`, preserving explicit schema qualification (including `public.`)
+    /// Parses `[schema.]name`, preserving explicit schema qualification (including `public.`)
     /// and the exact case of double-quoted identifiers (docs/internals/sql-and-types.md, ADR-0058 amendment).
-    /// Returns `(name, is_schema_qualified)` so callers can distinguish `s.t` from `"a.b"`.
-    pub(super) fn parse_table_name_parts(&mut self) -> Result<(String, bool)> {
+    pub(super) fn parse_object_name(&mut self) -> Result<rizzdb_core::ParsedObjectName> {
         let first = self.parse_ident()?;
         if self.consume_if(&Token::Dot) {
             let second = self.parse_ident()?;
-            Ok((format!("{first}.{second}"), true))
+            Ok(rizzdb_core::ParsedObjectName::qualified(first, second))
         } else {
-            Ok((first, false))
+            Ok(rizzdb_core::ParsedObjectName::unqualified(first))
         }
-    }
-
-    /// Parses `[schema.]table`, preserving explicit schema qualification (including `public.`)
-    /// and the exact case of double-quoted identifiers (docs/internals/sql-and-types.md, ADR-0058 amendment).
-    pub(super) fn parse_table_name(&mut self) -> Result<String> {
-        self.parse_table_name_parts().map(|(name, _)| name)
     }
 
     pub(super) fn parse_col_ref(&mut self) -> Result<ColRef> {
@@ -450,7 +443,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_insert(&mut self) -> Result<Statement> {
         self.expect_kw("INTO")?;
-        let table = self.parse_table_name()?;
+        let table = self.parse_object_name()?;
         let columns = if self.consume_if(&Token::LParen) {
             let mut cols = Vec::new();
             loop {
@@ -681,7 +674,7 @@ impl<'a> Parser<'a> {
         recursive: bool,
     ) -> Result<Statement> {
         let _ = self.eat_kw("ONLY");
-        let table = self.parse_table_name()?;
+        let table = self.parse_object_name()?;
         let alias = self.parse_optional_table_alias()?;
         self.expect_kw("SET")?;
         let mut assignments = Vec::new();
@@ -802,7 +795,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Statement> {
         self.expect_kw("FROM")?;
         let _ = self.eat_kw("ONLY");
-        let table = self.parse_table_name()?;
+        let table = self.parse_object_name()?;
         let alias = self.parse_optional_table_alias()?;
         let using = if self.eat_kw("USING") {
             Some(self.parse_from_list()?)
@@ -949,14 +942,13 @@ pub(super) fn wrap_as_derived(stmt: SelectStmt) -> SelectStmt {
         distinct_on: Vec::new(),
         items: vec![SelectItem::Wildcard(None)],
         from: Some(TableRef {
-            name: "__set_branch".to_owned(),
+            name: rizzdb_core::ParsedObjectName::unqualified("__set_branch"),
             alias: Some("__set_branch".to_owned()),
             subquery: Some(Box::new(stmt)),
             table_func: None,
             with_ordinality: false,
             column_aliases: Vec::new(),
             name_span: None,
-            is_schema_qualified: false,
             lateral: false,
         }),
         joins: Vec::new(),

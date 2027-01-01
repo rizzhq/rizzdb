@@ -28,8 +28,8 @@ pub enum RowScope<'a> {
     /// The live columns of a table being created, in order (the `CHECK` constraints of
     /// `CREATE TABLE`).
     Columns {
-        /// The table's name.
-        table: &'a str,
+        /// The table's structured name.
+        table: &'a rizzdb_core::ObjectName,
         /// Its columns.
         columns: &'a [ColumnDef],
     },
@@ -128,10 +128,9 @@ impl<'a> RowBinder<'a> {
         let (bind_scope, ids) = match scope {
             RowScope::Constant => (BindScope::new(ScopeId(0)), Vec::new()),
             RowScope::Table(def) => {
-                let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
-                let mut s = BindScope::from_table_def(ScopeId(0), bare.to_owned(), def);
+                let mut s = BindScope::from_table_def(ScopeId(0), def.name.name().to_owned(), def);
                 let n = s.entries.len();
-                s.stamp_schema(0..n, sch);
+                s.stamp_schema(0..n, def.name.schema());
                 (s, def.live_columns().map(|(id, _)| id).collect())
             }
             RowScope::TableWithAlias(def, alias) => (
@@ -139,10 +138,9 @@ impl<'a> RowBinder<'a> {
                 def.live_columns().map(|(id, _)| id).collect(),
             ),
             RowScope::Conflict(def) => {
-                let (sch, bare) = rizzdb_core::split_schema_name(&def.name);
-                let mut s = BindScope::from_table_def(ScopeId(0), bare.to_owned(), def);
+                let mut s = BindScope::from_table_def(ScopeId(0), def.name.name().to_owned(), def);
                 let n = s.entries.len();
-                s.stamp_schema(0..n, sch);
+                s.stamp_schema(0..n, def.name.schema());
                 // As a `NATURAL` right side, every `EXCLUDED` column shares its name with a
                 // target column and is reachable only qualified.
                 s.push_join(
@@ -156,23 +154,25 @@ impl<'a> RowBinder<'a> {
                 (s, def.live_columns().map(|(id, _)| id).collect())
             }
             RowScope::Columns { table, columns } => {
-                let (sch, bare) = rizzdb_core::split_schema_name(table);
                 let mut s = BindScope::new(ScopeId(0));
                 let slots = s.push_item(
-                    Some(bare.to_owned()),
+                    Some(table.name().to_owned()),
                     columns
                         .iter()
                         .map(|c| (c.name.clone(), c.data_type))
                         .collect(),
                 )?;
-                s.stamp_schema(slots, sch);
+                s.stamp_schema(slots, table.schema());
                 let ids = (0..columns.len())
                     .map(|i| {
                         u16::try_from(i)
                             .map(ColumnId::new)
                             .map_err(|_| Error::InvalidSchema {
                                 kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-                                message: format!("table {table:?} has too many columns"),
+                                message: format!(
+                                    "table {:?} has too many columns",
+                                    table.display_sql()
+                                ),
                             })
                     })
                     .collect::<Result<_>>()?;
@@ -361,7 +361,7 @@ pub(crate) fn bind_returning_with_alias<C: crate::CatalogLookup>(
                         None => table_qual_matches(qual, &def.name),
                     };
                     if !ok {
-                        let expected = alias.unwrap_or(&def.name);
+                        let expected = alias.unwrap_or(def.name.name());
                         return Err(qualifier_mismatch(qual, expected, "", clause));
                     }
                 }
@@ -569,14 +569,16 @@ pub(crate) fn bind_joined_returning<C: crate::CatalogLookup>(
     })
 }
 
-fn table_qual_matches(qual: &str, canonical_table: &str) -> bool {
-    let (_, bare) = rizzdb_core::split_schema_name(canonical_table);
-    qual == canonical_table || qual == bare
+fn table_qual_matches(qual: &str, canonical_table: &rizzdb_core::ObjectName) -> bool {
+    qual == canonical_table.name()
 }
 
-fn schema_table_matches(schema: &str, tbl: &str, canonical_table: &str) -> bool {
-    let (def_sch, def_bare) = rizzdb_core::split_schema_name(canonical_table);
-    schema.eq_ignore_ascii_case(def_sch) && tbl == def_bare
+fn schema_table_matches(
+    schema: &str,
+    tbl: &str,
+    canonical_table: &rizzdb_core::ObjectName,
+) -> bool {
+    schema == canonical_table.schema() && tbl == canonical_table.name()
 }
 
 fn not_allowed(what: &str, clause: RowClause<'_>) -> Error {
@@ -632,7 +634,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
                         .live_columns()
                         .any(|(_, col)| col.name == *t && col.data_type == DataType::Json)
                 {
-                    return Err(qualifier_mismatch(t, &def.name, "", clause));
+                    return Err(qualifier_mismatch(t, def.name.name(), "", clause));
                 }
                 Ok(())
             }
@@ -654,7 +656,7 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
                         .iter()
                         .any(|col| col.name == *t && col.data_type == DataType::Json)
                 {
-                    return Err(qualifier_mismatch(t, table, "", clause));
+                    return Err(qualifier_mismatch(t, table.name(), "", clause));
                 }
                 Ok(())
             }
@@ -666,7 +668,12 @@ fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>
                         .live_columns()
                         .any(|(_, col)| col.name == *t && col.data_type == DataType::Json)
                 {
-                    return Err(qualifier_mismatch(t, &def.name, " or EXCLUDED", clause));
+                    return Err(qualifier_mismatch(
+                        t,
+                        def.name.name(),
+                        " or EXCLUDED",
+                        clause,
+                    ));
                 }
                 Ok(())
             }
@@ -971,8 +978,9 @@ mod tests {
             nullable: true,
         };
         let cols = vec![col("a", DataType::Int64), col("b", DataType::Text)];
+        let tbl = rizzdb_core::ObjectName::in_public("t");
         let scope = RowScope::Columns {
-            table: "t",
+            table: &tbl,
             columns: &cols,
         };
         let e = parse_sql_expr("t.b = 'x' AND a > 1").unwrap();
