@@ -39,12 +39,14 @@ pub enum Utility {
     CreateTableAs(CreateTableAs),
     /// `CREATE [UNIQUE | BITMAP | FULLTEXT] INDEX`.
     CreateIndex(CreateIndex),
-    /// `DROP INDEX [IF EXISTS] [schema.]name`.
+    /// `DROP INDEX [IF EXISTS] [schema.]name [CASCADE | RESTRICT]`.
     DropIndex {
         /// The index name (optionally schema-qualified).
         name: ParsedObjectName,
         /// Whether a missing index is not an error.
         if_exists: bool,
+        /// Whether dependent foreign key constraints should be dropped (`CASCADE`).
+        cascade: bool,
     },
     /// `DROP TABLE [IF EXISTS] name [CASCADE | RESTRICT]`.
     DropTable {

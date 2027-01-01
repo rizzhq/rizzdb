@@ -743,8 +743,12 @@ pub(super) fn exec_stmt_in_txn(
             let _ = txn.create_index_def(name, table_id, kind, *if_not_exists)?;
             Ok(SqlResult::Ddl)
         }),
-        Utility::DropIndex { name, if_exists } => with_stmt_savepoint(txn, |txn| {
-            super::index_ddl::exec_drop_index_in_txn(txn, name, *if_exists)
+        Utility::DropIndex {
+            name,
+            if_exists,
+            cascade,
+        } => with_stmt_savepoint(txn, |txn| {
+            super::index_ddl::exec_drop_index_in_txn(txn, name, *if_exists, *cascade)
         }),
         Utility::DropTable {
             name,

@@ -901,7 +901,26 @@ impl TypedExpr {
                 ),
                 None => ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Text)),
             },
-            "PG_ARRAY_INDEX" | "UNNEST" => match args
+            "PG_ARRAY_INDEX" => {
+                let mut base = args.first();
+                while let Some(TypedExpr::Func {
+                    name: inner,
+                    args: inner_args,
+                    ..
+                }) = base
+                    && inner == "PG_ARRAY_INDEX"
+                {
+                    base = inner_args.first();
+                }
+                match base
+                    .and_then(Self::describe_data_type)
+                    .and_then(DataType::array_elem)
+                {
+                    Some(elem) => ExprType::Known(elem),
+                    None => ExprType::Known(DataType::Text),
+                }
+            }
+            "UNNEST" => match args
                 .first()
                 .and_then(Self::describe_data_type)
                 .and_then(DataType::array_elem)

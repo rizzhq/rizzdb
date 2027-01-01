@@ -24,11 +24,12 @@ pub(super) fn resolve_live_index_with_table(
     None
 }
 
-/// Executes `DROP INDEX [IF EXISTS] [schema.]name` inside an active transaction.
+/// Executes `DROP INDEX [IF EXISTS] [schema.]name [CASCADE | RESTRICT]` inside an active transaction.
 pub(super) fn exec_drop_index_in_txn(
     txn: &mut Txn<'_>,
     name: &ParsedObjectName,
     if_exists: bool,
+    cascade: bool,
 ) -> Result<SqlResult> {
     let sp = active_search_path(txn);
     let idx_id = txn.resolve_index(name, &sp);
@@ -41,7 +42,7 @@ pub(super) fn exec_drop_index_in_txn(
             message: format!("index \"{}\" does not exist", name.display_sql()),
         });
     };
-    check_drop_index_fks(txn, idx_id)?;
+    check_drop_index_fks(txn, idx_id, cascade)?;
     txn.drop_index(idx_id)?;
     Ok(SqlResult::Ddl)
 }

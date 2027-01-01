@@ -285,7 +285,11 @@ pub(super) fn check_drop_column_fks(
 
 /// Rejects `DROP INDEX` when the dropped unique index is the sole unique backing for a live
 /// foreign key.
-pub(super) fn check_drop_index_fks(txn: &Txn<'_>, idx_id: IndexId) -> Result<()> {
+pub(super) fn check_drop_index_fks(
+    txn: &mut Txn<'_>,
+    idx_id: IndexId,
+    cascade: bool,
+) -> Result<()> {
     let tables = txn.live_tables();
     let mut found = None;
     for t in &tables {
@@ -325,16 +329,23 @@ pub(super) fn check_drop_index_fks(txn: &Txn<'_>, idx_id: IndexId) -> Result<()>
     if other_unique_exists {
         return Ok(());
     }
+    let mut dependent_fks: Vec<(TableId, String)> = Vec::new();
     for t in &tables {
         for fk in &t.constraints.foreign_keys {
             if fk.parent_table == parent_def.id && sorted_cols(&fk.parent_columns) == target_sorted
             {
-                return Err(Error::foreign_key_violation(
-                    t.name.display_sql(),
-                    fk_display_name(t, fk),
-                ));
+                if !cascade {
+                    return Err(Error::foreign_key_violation(
+                        t.name.display_sql(),
+                        fk_display_name(t, fk),
+                    ));
+                }
+                dependent_fks.push((t.id, t.effective_fk_name(fk)));
             }
         }
+    }
+    for (child_id, fk_name) in dependent_fks {
+        txn.drop_foreign_key_constraint(child_id, &fk_name)?;
     }
     Ok(())
 }

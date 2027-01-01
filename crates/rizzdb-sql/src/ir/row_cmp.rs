@@ -176,10 +176,33 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
             (SqlExpr::Row(elems), SqlExpr::Literal(Value::Null))
             | (SqlExpr::Literal(Value::Null), SqlExpr::Row(elems)) => {
-                let _ = self.bind_row_elements(elems, params)?;
-                Ok(TypedExpr::Literal(
-                    Value::Null,
-                    ExprType::Known(DataType::Bool),
+                let bound = self.bind_row_elements(elems, params)?;
+                reject_row_srf(&bound)?;
+                if bound.is_empty() {
+                    return Ok(TypedExpr::Literal(
+                        Value::Null,
+                        ExprType::Known(DataType::Bool),
+                    ));
+                }
+                let guards: Vec<TypedExpr> = bound
+                    .into_iter()
+                    .map(|e| {
+                        TypedExpr::Or(
+                            Box::new(TypedExpr::IsNull(Box::new(e))),
+                            Box::new(TypedExpr::Literal(
+                                Value::Bool(true),
+                                ExprType::Known(DataType::Bool),
+                            )),
+                        )
+                    })
+                    .collect();
+                let all_true = balanced_typed(guards, TypedExpr::And);
+                Ok(TypedExpr::And(
+                    Box::new(all_true),
+                    Box::new(TypedExpr::Literal(
+                        Value::Null,
+                        ExprType::Known(DataType::Bool),
+                    )),
                 ))
             }
             (SqlExpr::Row(_), SqlExpr::ScalarSubquery(_))

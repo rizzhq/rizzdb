@@ -1016,7 +1016,9 @@ impl InValueSet {
         };
         let found = if let Some(set_dt) = self.data_type {
             let mixed_compat = DataType::is_mixed_comparable(lv_dt, set_dt);
-            if lv_dt.kind() != set_dt.kind() && !mixed_compat {
+            if (lv_dt.kind() != set_dt.kind() && !mixed_compat)
+                || lv_dt.enum_type_id() != set_dt.enum_type_id()
+            {
                 return Err(Error::InvalidQuery {
                     kind: rizzdb_core::QueryErrorKind::UndefinedFunction,
                     message: format!("comparison of {lv_dt:?} with {set_dt:?}"),
@@ -1078,5 +1080,36 @@ impl InValueSet {
         } else {
             Ok(Value::Bool(negated))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::{EnumTypeId, EnumVal, TimeZone};
+
+    #[test]
+    fn in_value_set_rejects_cross_enum_comparison() {
+        let e1 = EnumTypeId::try_new(1).expect("enum 1");
+        let e2 = EnumTypeId::try_new(2).expect("enum 2");
+        let mut set = InValueSet::new(Some(DataType::Enum(e1)));
+        set.insert(Value::Enum(EnumVal {
+            type_id: e1,
+            sort_order: 1,
+        }));
+        let probe = Value::Enum(EnumVal {
+            type_id: e2,
+            sort_order: 1,
+        });
+        let err = set
+            .eval_in_tz(&probe, false, &TimeZone::Utc)
+            .expect_err("cross-enum IN lookup must fail");
+        assert!(matches!(
+            err,
+            Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::UndefinedFunction,
+                ..
+            }
+        ));
     }
 }

@@ -279,153 +279,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     pub(super) fn parse_call_expr(&mut self, name: String) -> Result<SqlExpr> {
         if let Some(base_func) = parse_agg_func_name(&name) {
-            self.pos += 2; // consume func name and '('
-            if matches!(base_func, AggFunc::PercentileCont | AggFunc::PercentileDisc) {
-                if self.eat_kw("DISTINCT") {
-                    return Err(self.err(format!(
-                        "DISTINCT is not supported with ordered-set aggregate {}",
-                        base_func.name()
-                    )));
-                }
-                let frac = self.parse_expr()?;
-                let mut h = self.last_height + 1;
-                self.expect(&Token::RParen)?;
-                self.expect_kw("WITHIN")?;
-                self.expect_kw("GROUP")?;
-                self.expect(&Token::LParen)?;
-                self.expect_kw("ORDER")?;
-                self.expect_kw("BY")?;
-                let order_expr = self.parse_expr()?;
-                h = h.max(self.last_height + 1);
-                let is_desc = if self.eat_kw("DESC") {
-                    true
-                } else {
-                    let _ = self.eat_kw("ASC");
-                    false
-                };
-                let nulls_first = if self.eat_kw("NULLS") {
-                    if self.eat_kw("FIRST") {
-                        true
-                    } else if self.eat_kw("LAST") {
-                        false
-                    } else {
-                        return Err(self.err("expected FIRST or LAST after NULLS"));
-                    }
-                } else {
-                    is_desc
-                };
-                if self.consume_if(&Token::Comma) {
-                    return Err(self.err(format!(
-                        "{} WITHIN GROUP accepts exactly one ORDER BY expression",
-                        base_func.name()
-                    )));
-                }
-                self.expect(&Token::RParen)?;
-                let filter = self.parse_optional_filter(&mut h)?;
-                if self.eat_kw("OVER") {
-                    return Err(Error::Unsupported {
-                        message: format!(
-                            "ordered-set aggregate {} cannot be used with OVER",
-                            base_func.name()
-                        ),
-                    });
-                }
-                self.check_height(h)?;
-                return Ok(SqlExpr::Agg {
-                    func: base_func,
-                    arg: Some(Box::new(order_expr.clone())),
-                    delim: Some(Box::new(frac)),
-                    filter,
-                    order_by: Some(Box::new(vec![(
-                        order_expr,
-                        Order::new(is_desc, nulls_first),
-                    )])),
-                });
-            }
-            let distinct = self.eat_kw("DISTINCT");
-            let func = if distinct {
-                base_func.distinct()
-            } else {
-                base_func
-            };
-            let (arg, delim, mut h) = if func == AggFunc::Count && self.consume_if(&Token::Star) {
-                (None, None, 1)
-            } else if matches!(base_func, AggFunc::StringAgg | AggFunc::JsonbObjectAgg) {
-                let val_expr = self.parse_expr()?;
-                let mut mh = self.last_height;
-                self.expect(&Token::Comma)?;
-                let delim_expr = self.parse_expr()?;
-                mh = mh.max(self.last_height);
-                (Some(Box::new(val_expr)), Some(Box::new(delim_expr)), mh + 1)
-            } else {
-                let e = self.parse_expr()?;
-                (Some(Box::new(e)), None, self.last_height + 1)
-            };
-            let order_by = if self.eat_kw("ORDER") {
-                self.expect_kw("BY")?;
-                let mut obs = Vec::new();
-                loop {
-                    let oe = self.parse_expr()?;
-                    h = h.max(self.last_height + 1);
-                    let is_desc = if self.eat_kw("DESC") {
-                        true
-                    } else {
-                        let _ = self.eat_kw("ASC");
-                        false
-                    };
-                    let nulls_first = if self.eat_kw("NULLS") {
-                        if self.eat_kw("FIRST") {
-                            true
-                        } else if self.eat_kw("LAST") {
-                            false
-                        } else {
-                            return Err(self.err("expected FIRST or LAST after NULLS"));
-                        }
-                    } else {
-                        is_desc
-                    };
-                    obs.push((oe, Order::new(is_desc, nulls_first)));
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
-                }
-                Some(Box::new(obs))
-            } else {
-                None
-            };
-            self.expect(&Token::RParen)?;
-            let filter = self.parse_optional_filter(&mut h)?;
-            if self.eat_kw("OVER") {
-                if order_by.is_some() {
-                    return Err(
-                        self.err("aggregate ORDER BY is not supported with OVER window clause")
-                    );
-                }
-                let over = self.parse_window_over(&mut h)?;
-                self.check_height(h)?;
-                let mut args = Vec::new();
-                if let Some(a) = arg {
-                    args.push(*a);
-                }
-                if let Some(d) = delim {
-                    args.push(*d);
-                }
-                return Ok(SqlExpr::Window(Box::new(SqlWindowCall {
-                    func_name: name.to_ascii_uppercase(),
-                    distinct,
-                    args,
-                    filter,
-                    over,
-                })));
-            }
-            self.check_height(h)?;
-            return Ok(SqlExpr::Agg {
-                func,
-                arg,
-                delim,
-                filter,
-                order_by,
-            });
+            return self.parse_agg_call_expr(name, base_func);
         }
         self.pos += 2; // consume func name and '('
         let upper = name.to_ascii_uppercase();
@@ -433,64 +287,7 @@ impl<'a> Parser<'a> {
         let mut max_h = 0usize;
         let mut arg0_str_span = None;
         if upper == "MAKE_INTERVAL" && self.peek() != Some(&Token::RParen) {
-            let mut slots: [Option<SqlExpr>; 7] = [None, None, None, None, None, None, None];
-            let mut pos_idx = 0usize;
-            let mut seen_named = false;
-            loop {
-                let is_named = matches!(self.peek(), Some(Token::Ident(_)))
-                    && self.tokens.get(self.pos + 1) == Some(&Token::Eq)
-                    && self.tokens.get(self.pos + 2) == Some(&Token::Gt);
-                if is_named {
-                    let param = self.parse_ident()?;
-                    self.pos += 2; // consume '=' and '>'
-                    seen_named = true;
-                    let slot = match param.to_ascii_lowercase().as_str() {
-                        "years" => 0,
-                        "months" => 1,
-                        "weeks" => 2,
-                        "days" => 3,
-                        "hours" => 4,
-                        "mins" => 5,
-                        "secs" => 6,
-                        other => {
-                            return Err(
-                                self.err(format!("MAKE_INTERVAL has no parameter named {other:?}"))
-                            );
-                        }
-                    };
-                    if slots[slot].is_some() {
-                        return Err(self.err(format!(
-                            "parameter {param:?} specified more than once in MAKE_INTERVAL"
-                        )));
-                    }
-                    slots[slot] = Some(self.parse_expr()?);
-                    max_h = max_h.max(self.last_height);
-                } else {
-                    if seen_named {
-                        return Err(self.err(
-                            "positional argument cannot follow named argument in MAKE_INTERVAL",
-                        ));
-                    }
-                    if pos_idx >= 7 {
-                        return Err(self.err("MAKE_INTERVAL accepts at most 7 arguments"));
-                    }
-                    slots[pos_idx] = Some(self.parse_expr()?);
-                    pos_idx += 1;
-                    max_h = max_h.max(self.last_height);
-                }
-                if !self.consume_if(&Token::Comma) {
-                    break;
-                }
-            }
-            for (idx, slot) in slots.into_iter().enumerate() {
-                args.push(slot.unwrap_or_else(|| {
-                    if idx == 6 {
-                        SqlExpr::Literal(Value::float(0.0))
-                    } else {
-                        SqlExpr::Literal(Value::Int32(0))
-                    }
-                }));
-            }
+            args = self.parse_make_interval_args(&mut max_h)?;
         } else if self.peek() != Some(&Token::RParen) {
             loop {
                 let arg_start = self.pos;
@@ -529,6 +326,208 @@ impl<'a> Parser<'a> {
             args,
             arg0_str_span,
         })
+    }
+
+    fn parse_order_dir(&mut self) -> Result<Order> {
+        let is_desc = if self.eat_kw("DESC") {
+            true
+        } else {
+            let _ = self.eat_kw("ASC");
+            false
+        };
+        let nulls_first = if self.eat_kw("NULLS") {
+            if self.eat_kw("FIRST") {
+                true
+            } else if self.eat_kw("LAST") {
+                false
+            } else {
+                return Err(self.err("expected FIRST or LAST after NULLS"));
+            }
+        } else {
+            is_desc
+        };
+        Ok(Order::new(is_desc, nulls_first))
+    }
+
+    fn parse_agg_call_expr(&mut self, name: String, base_func: AggFunc) -> Result<SqlExpr> {
+        self.pos += 2; // consume func name and '('
+        if matches!(base_func, AggFunc::PercentileCont | AggFunc::PercentileDisc) {
+            return self.parse_ordered_set_agg(base_func);
+        }
+        let distinct = self.eat_kw("DISTINCT");
+        let func = if distinct {
+            base_func.distinct()
+        } else {
+            base_func
+        };
+        let (arg, delim, mut h) = if func == AggFunc::Count && self.consume_if(&Token::Star) {
+            (None, None, 1)
+        } else if matches!(base_func, AggFunc::StringAgg | AggFunc::JsonbObjectAgg) {
+            let val_expr = self.parse_expr()?;
+            let mut mh = self.last_height;
+            self.expect(&Token::Comma)?;
+            let delim_expr = self.parse_expr()?;
+            mh = mh.max(self.last_height);
+            (Some(Box::new(val_expr)), Some(Box::new(delim_expr)), mh + 1)
+        } else {
+            let e = self.parse_expr()?;
+            (Some(Box::new(e)), None, self.last_height + 1)
+        };
+        let order_by = if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            let mut obs = Vec::new();
+            loop {
+                let oe = self.parse_expr()?;
+                h = h.max(self.last_height + 1);
+                let ord = self.parse_order_dir()?;
+                obs.push((oe, ord));
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            Some(Box::new(obs))
+        } else {
+            None
+        };
+        self.expect(&Token::RParen)?;
+        let filter = self.parse_optional_filter(&mut h)?;
+        if self.eat_kw("OVER") {
+            if order_by.is_some() {
+                return Err(self.err("aggregate ORDER BY is not supported with OVER window clause"));
+            }
+            let over = self.parse_window_over(&mut h)?;
+            self.check_height(h)?;
+            let mut args = Vec::new();
+            if let Some(a) = arg {
+                args.push(*a);
+            }
+            if let Some(d) = delim {
+                args.push(*d);
+            }
+            return Ok(SqlExpr::Window(Box::new(SqlWindowCall {
+                func_name: name.to_ascii_uppercase(),
+                distinct,
+                args,
+                filter,
+                over,
+            })));
+        }
+        self.check_height(h)?;
+        Ok(SqlExpr::Agg {
+            func,
+            arg,
+            delim,
+            filter,
+            order_by,
+        })
+    }
+
+    fn parse_ordered_set_agg(&mut self, base_func: AggFunc) -> Result<SqlExpr> {
+        if self.eat_kw("DISTINCT") {
+            return Err(self.err(format!(
+                "DISTINCT is not supported with ordered-set aggregate {}",
+                base_func.name()
+            )));
+        }
+        let frac = self.parse_expr()?;
+        let mut h = self.last_height + 1;
+        self.expect(&Token::RParen)?;
+        self.expect_kw("WITHIN")?;
+        self.expect_kw("GROUP")?;
+        self.expect(&Token::LParen)?;
+        self.expect_kw("ORDER")?;
+        self.expect_kw("BY")?;
+        let order_expr = self.parse_expr()?;
+        h = h.max(self.last_height + 1);
+        let ord = self.parse_order_dir()?;
+        if self.consume_if(&Token::Comma) {
+            return Err(self.err(format!(
+                "{} WITHIN GROUP accepts exactly one ORDER BY expression",
+                base_func.name()
+            )));
+        }
+        self.expect(&Token::RParen)?;
+        let filter = self.parse_optional_filter(&mut h)?;
+        if self.eat_kw("OVER") {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "ordered-set aggregate {} cannot be used with OVER",
+                    base_func.name()
+                ),
+            });
+        }
+        self.check_height(h)?;
+        Ok(SqlExpr::Agg {
+            func: base_func,
+            arg: Some(Box::new(order_expr.clone())),
+            delim: Some(Box::new(frac)),
+            filter,
+            order_by: Some(Box::new(vec![(order_expr, ord)])),
+        })
+    }
+
+    fn parse_make_interval_args(&mut self, max_h: &mut usize) -> Result<Vec<SqlExpr>> {
+        let mut slots: [Option<SqlExpr>; 7] = [None, None, None, None, None, None, None];
+        let mut pos_idx = 0usize;
+        let mut seen_named = false;
+        loop {
+            let is_named = matches!(self.peek(), Some(Token::Ident(_)))
+                && self.tokens.get(self.pos + 1) == Some(&Token::Eq)
+                && self.tokens.get(self.pos + 2) == Some(&Token::Gt);
+            if is_named {
+                let param = self.parse_ident()?;
+                self.pos += 2; // consume '=' and '>'
+                seen_named = true;
+                let slot = match param.to_ascii_lowercase().as_str() {
+                    "years" => 0,
+                    "months" => 1,
+                    "weeks" => 2,
+                    "days" => 3,
+                    "hours" => 4,
+                    "mins" => 5,
+                    "secs" => 6,
+                    other => {
+                        return Err(
+                            self.err(format!("MAKE_INTERVAL has no parameter named {other:?}"))
+                        );
+                    }
+                };
+                if slots[slot].is_some() {
+                    return Err(self.err(format!(
+                        "parameter {param:?} specified more than once in MAKE_INTERVAL"
+                    )));
+                }
+                slots[slot] = Some(self.parse_expr()?);
+                *max_h = (*max_h).max(self.last_height);
+            } else {
+                if seen_named {
+                    return Err(self
+                        .err("positional argument cannot follow named argument in MAKE_INTERVAL"));
+                }
+                if pos_idx >= 7 {
+                    return Err(self.err("MAKE_INTERVAL accepts at most 7 arguments"));
+                }
+                slots[pos_idx] = Some(self.parse_expr()?);
+                pos_idx += 1;
+                *max_h = (*max_h).max(self.last_height);
+            }
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(slots
+            .into_iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                slot.unwrap_or_else(|| {
+                    if idx == 6 {
+                        SqlExpr::Literal(Value::float(0.0))
+                    } else {
+                        SqlExpr::Literal(Value::Int32(0))
+                    }
+                })
+            })
+            .collect())
     }
 
     pub(super) fn parse_optional_filter(

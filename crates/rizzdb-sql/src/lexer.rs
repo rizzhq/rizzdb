@@ -156,42 +156,7 @@ pub(crate) fn tokenize_spanned_with_limit(
     let mut out = Vec::new();
 
     while let Some(&b) = bytes.get(i) {
-        if b.is_ascii_whitespace() {
-            i = i.saturating_add(1);
-            continue;
-        }
-        // `--` line comment
-        if b == b'-' && bytes.get(i.saturating_add(1)) == Some(&b'-') {
-            i = i.saturating_add(2);
-            while let Some(&c) = bytes.get(i) {
-                if c == b'\n' {
-                    break;
-                }
-                i = i.saturating_add(1);
-            }
-            continue;
-        }
-        // `/* ... */` block comment (supports standard nested SQL comments).
-        if b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
-            i = i.saturating_add(2);
-            let mut depth = 1usize;
-            while depth > 0 {
-                let Some(&c) = bytes.get(i) else {
-                    break;
-                };
-                if c == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
-                    depth = depth.saturating_add(1);
-                    i = i.saturating_add(2);
-                } else if c == b'*' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
-                    depth = depth.saturating_sub(1);
-                    i = i.saturating_add(2);
-                } else {
-                    i = i.saturating_add(1);
-                }
-            }
-            if depth > 0 {
-                return Err(lex_err("unterminated block comment"));
-            }
+        if skip_ws_and_comments(bytes, &mut i)? {
             continue;
         }
         Limit::Tokens.check_at(out.len().saturating_add(1), max_tokens, || {
@@ -199,311 +164,250 @@ pub(crate) fn tokenize_spanned_with_limit(
         })?;
         let tok_start = i;
         let tok = match b {
-            b'(' => {
-                i = i.saturating_add(1);
-                Token::LParen
-            }
-            b')' => {
-                i = i.saturating_add(1);
-                Token::RParen
-            }
-            b'[' => {
-                i = i.saturating_add(1);
-                Token::LBracket
-            }
-            b']' => {
-                i = i.saturating_add(1);
-                Token::RBracket
-            }
-            b',' => {
-                i = i.saturating_add(1);
-                Token::Comma
-            }
-            b'.' => {
-                if bytes
-                    .get(i.saturating_add(1))
-                    .is_some_and(u8::is_ascii_digit)
-                {
-                    lex_number(sql, bytes, &mut i)?
-                } else {
-                    i = i.saturating_add(1);
-                    Token::Dot
-                }
-            }
-            b';' => {
-                i = i.saturating_add(1);
-                Token::Semicolon
-            }
-            b'*' => {
-                i = i.saturating_add(1);
-                Token::Star
-            }
-            b'+' => {
-                i = i.saturating_add(1);
-                Token::Plus
-            }
-            b'-' => {
-                if bytes.get(i.saturating_add(1)) == Some(&b'>') {
-                    if bytes.get(i.saturating_add(2)) == Some(&b'>') {
-                        i = i.saturating_add(3);
-                        Token::ArrowText
-                    } else {
-                        i = i.saturating_add(2);
-                        Token::Arrow
-                    }
-                } else {
-                    i = i.saturating_add(1);
-                    Token::Minus
-                }
-            }
-            b':' if bytes.get(i.saturating_add(1)) == Some(&b':') => {
-                i = i.saturating_add(2);
-                Token::DoubleColon
-            }
-            b'/' => {
-                i = i.saturating_add(1);
-                Token::Slash
-            }
-            b'%' => {
-                i = i.saturating_add(1);
-                Token::Percent
-            }
-            b'&' => {
-                i = i.saturating_add(1);
-                Token::Amp
-            }
-            b'|' => {
-                if bytes.get(i.saturating_add(1)) == Some(&b'|') {
-                    i = i.saturating_add(2);
-                    Token::Concat
-                } else {
-                    i = i.saturating_add(1);
-                    Token::Pipe
-                }
-            }
-            b'=' => {
-                i = i.saturating_add(1);
-                Token::Eq
-            }
-            b'#' => {
-                if bytes.get(i.saturating_add(1)) == Some(&b'>') {
-                    if bytes.get(i.saturating_add(2)) == Some(&b'>') {
-                        i = i.saturating_add(3);
-                        Token::HashArrowText
-                    } else {
-                        i = i.saturating_add(2);
-                        Token::HashArrow
-                    }
-                } else if bytes.get(i.saturating_add(1)) == Some(&b'-') {
-                    i = i.saturating_add(2);
-                    Token::HashMinus
-                } else {
-                    i = i.saturating_add(1);
-                    Token::Hash
-                }
-            }
-            b'@' if bytes.get(i.saturating_add(1)) == Some(&b'>') => {
-                i = i.saturating_add(2);
-                Token::AtGt
-            }
-            b'?' => {
-                if bytes.get(i.saturating_add(1)) == Some(&b'|') {
-                    i = i.saturating_add(2);
-                    Token::QuestionPipe
-                } else if bytes.get(i.saturating_add(1)) == Some(&b'&') {
-                    i = i.saturating_add(2);
-                    Token::QuestionAmp
-                } else {
-                    i = i.saturating_add(1);
-                    Token::Question
-                }
-            }
-            b'<' => {
-                if bytes.get(i.saturating_add(1)) == Some(&b'=') {
-                    i = i.saturating_add(2);
-                    Token::Le
-                } else if bytes.get(i.saturating_add(1)) == Some(&b'>') {
-                    i = i.saturating_add(2);
-                    Token::Ne
-                } else if bytes.get(i.saturating_add(1)) == Some(&b'@') {
-                    i = i.saturating_add(2);
-                    Token::LtAt
-                } else if bytes.get(i.saturating_add(1)) == Some(&b'<') {
-                    i = i.saturating_add(2);
-                    Token::Shl
-                } else {
-                    i = i.saturating_add(1);
-                    Token::Lt
-                }
-            }
-            b'>' => {
-                if bytes.get(i.saturating_add(1)) == Some(&b'=') {
-                    i = i.saturating_add(2);
-                    Token::Ge
-                } else if bytes.get(i.saturating_add(1)) == Some(&b'>') {
-                    i = i.saturating_add(2);
-                    Token::Shr
-                } else {
-                    i = i.saturating_add(1);
-                    Token::Gt
-                }
-            }
-            b'~' => {
-                if bytes.get(i.saturating_add(1)) == Some(&b'*') {
-                    i = i.saturating_add(2);
-                    Token::TildeStar
-                } else {
-                    i = i.saturating_add(1);
-                    Token::Tilde
-                }
-            }
-            b'!' if bytes.get(i.saturating_add(1)) == Some(&b'=') => {
-                i = i.saturating_add(2);
-                Token::Ne
-            }
-            b'!' if bytes.get(i.saturating_add(1)) == Some(&b'~') => {
-                if bytes.get(i.saturating_add(2)) == Some(&b'*') {
-                    i = i.saturating_add(3);
-                    Token::NotTildeStar
-                } else {
-                    i = i.saturating_add(2);
-                    Token::NotTilde
-                }
-            }
-            b'\'' => {
-                i = i.saturating_add(1);
-                let mut s = String::new();
-                let mut closed = false;
-                while let Some(&c) = bytes.get(i) {
-                    if c == b'\'' {
-                        if bytes.get(i.saturating_add(1)) == Some(&b'\'') {
-                            s.push('\'');
-                            i = i.saturating_add(2);
-                        } else {
-                            i = i.saturating_add(1);
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = next_char_at(sql, i)?;
-                        s.push(ch);
-                        i = i.saturating_add(ch.len_utf8());
-                    }
-                }
-                if !closed {
-                    return Err(lex_err("unterminated string literal"));
-                }
-                Token::Str(s)
-            }
-            b'"' => {
-                i = i.saturating_add(1);
-                let mut s = String::new();
-                let mut closed = false;
-                while let Some(&c) = bytes.get(i) {
-                    if c == b'"' {
-                        if bytes.get(i.saturating_add(1)) == Some(&b'"') {
-                            Limit::IdentBytes
-                                .check(s.len().saturating_add(1), || "identifier".into())?;
-                            s.push('"');
-                            i = i.saturating_add(2);
-                        } else {
-                            i = i.saturating_add(1);
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = next_char_at(sql, i)?;
-                        Limit::IdentBytes.check(s.len().saturating_add(ch.len_utf8()), || {
-                            "identifier".into()
-                        })?;
-                        s.push(ch);
-                        i = i.saturating_add(ch.len_utf8());
-                    }
-                }
-                if !closed {
-                    return Err(lex_err("unterminated quoted identifier"));
-                }
-                Token::QuotedIdent(s)
-            }
+            b'\'' => lex_string_literal(sql, bytes, &mut i)?,
+            b'"' => lex_quoted_ident(sql, bytes, &mut i)?,
             b'0'..=b'9' => lex_number(sql, bytes, &mut i)?,
             b'e' | b'E' if bytes.get(i.saturating_add(1)) == Some(&b'\'') => {
                 lex_escape_string(sql, bytes, &mut i)?
             }
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                let start = i;
-                while let Some(&c) = bytes.get(i) {
-                    if c.is_ascii_alphanumeric() || c == b'_' {
-                        i = i.saturating_add(1);
-                    } else {
-                        break;
-                    }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => lex_ident(sql, bytes, &mut i)?,
+            b'$' => lex_dollar_or_param(sql, bytes, &mut i)?,
+            _ => match lex_punct_or_op(sql, bytes, &mut i)? {
+                Some(tok) => tok,
+                None => {
+                    let ch = next_char_at(sql, i)?;
+                    return Err(lex_err(format!("unexpected character {ch:?}")));
                 }
-                Limit::IdentBytes.check(i.saturating_sub(start), || "identifier".into())?;
-                Token::Ident(str_slice(sql, start, i)?.to_owned())
-            }
-            b'$' => {
-                if let Some(tag_end) = crate::scanner::match_dollar_tag(bytes, i) {
-                    let tag_name_len = tag_end.saturating_sub(i).saturating_sub(2);
-                    Limit::IdentBytes.check(tag_name_len, || "dollar-quote tag".into())?;
-                    let tag = bytes
-                        .get(i..tag_end)
-                        .ok_or_else(|| lex_err("unterminated dollar-quoted string"))?;
-                    let content_start = tag_end;
-                    i = tag_end;
-                    let mut closed_at = None;
-                    while let Some(end) = i.checked_add(tag.len()) {
-                        let Some(window) = bytes.get(i..end) else {
-                            break;
-                        };
-                        if window == tag {
-                            closed_at = Some(i);
-                            i = end;
-                            break;
-                        }
-                        i = i.saturating_add(1);
-                    }
-                    let Some(content_end) = closed_at else {
-                        return Err(lex_err("unterminated dollar-quoted string"));
-                    };
-                    let content = str_slice(sql, content_start, content_end)?;
-                    if content.as_bytes().contains(&0) {
-                        return Err(Error::InvalidEncoding {
-                            message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
-                        });
-                    }
-                    Token::Str(content.to_owned())
-                } else {
-                    i = i.saturating_add(1);
-                    let start = i;
-                    while let Some(&c) = bytes.get(i) {
-                        if c.is_ascii_digit() {
-                            i = i.saturating_add(1);
-                        } else {
-                            break;
-                        }
-                    }
-                    if i == start {
-                        return Err(lex_err("expected parameter index after '$'"));
-                    }
-                    let idx: usize = str_slice(sql, start, i)?
-                        .parse()
-                        .map_err(|_| lex_err("invalid parameter index"))?;
-                    if idx == 0 {
-                        return Err(lex_err("parameter indices are 1-based (got $0)"));
-                    }
-                    Limit::ParamIndex.check(idx, || format!("parameter index ${idx}"))?;
-                    Token::Param(idx)
-                }
-            }
-            _ => {
-                let ch = next_char_at(sql, i)?;
-                return Err(lex_err(format!("unexpected character {ch:?}")));
-            }
+            },
         };
         out.push((tok, tok_start, i));
     }
 
     Ok(out)
+}
+
+fn skip_ws_and_comments(bytes: &[u8], i: &mut usize) -> Result<bool> {
+    let Some(&b) = bytes.get(*i) else {
+        return Ok(false);
+    };
+    if b.is_ascii_whitespace() {
+        *i = i.saturating_add(1);
+        return Ok(true);
+    }
+    // `--` line comment
+    if b == b'-' && bytes.get(i.saturating_add(1)) == Some(&b'-') {
+        *i = i.saturating_add(2);
+        while let Some(&c) = bytes.get(*i) {
+            if c == b'\n' {
+                break;
+            }
+            *i = i.saturating_add(1);
+        }
+        return Ok(true);
+    }
+    // `/* ... */` block comment (supports standard nested SQL comments).
+    if b == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
+        *i = i.saturating_add(2);
+        let mut depth = 1usize;
+        while depth > 0 {
+            let Some(&c) = bytes.get(*i) else {
+                break;
+            };
+            if c == b'/' && bytes.get(i.saturating_add(1)) == Some(&b'*') {
+                depth = depth.saturating_add(1);
+                *i = i.saturating_add(2);
+            } else if c == b'*' && bytes.get(i.saturating_add(1)) == Some(&b'/') {
+                depth = depth.saturating_sub(1);
+                *i = i.saturating_add(2);
+            } else {
+                *i = i.saturating_add(1);
+            }
+        }
+        if depth > 0 {
+            return Err(lex_err("unterminated block comment"));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn lex_punct_or_op(sql: &str, bytes: &[u8], i: &mut usize) -> Result<Option<Token>> {
+    let Some(&b) = bytes.get(*i) else {
+        return Ok(None);
+    };
+    let b1 = bytes.get(i.saturating_add(1)).copied();
+    let b2 = bytes.get(i.saturating_add(2)).copied();
+    let (tok, len) = match (b, b1, b2) {
+        (b'(', _, _) => (Token::LParen, 1),
+        (b')', _, _) => (Token::RParen, 1),
+        (b'[', _, _) => (Token::LBracket, 1),
+        (b']', _, _) => (Token::RBracket, 1),
+        (b',', _, _) => (Token::Comma, 1),
+        (b'.', Some(c), _) if c.is_ascii_digit() => {
+            return lex_number(sql, bytes, i).map(Some);
+        }
+        (b'.', _, _) => (Token::Dot, 1),
+        (b';', _, _) => (Token::Semicolon, 1),
+        (b'*', _, _) => (Token::Star, 1),
+        (b'+', _, _) => (Token::Plus, 1),
+        (b'-', Some(b'>'), Some(b'>')) => (Token::ArrowText, 3),
+        (b'-', Some(b'>'), _) => (Token::Arrow, 2),
+        (b'-', _, _) => (Token::Minus, 1),
+        (b':', Some(b':'), _) => (Token::DoubleColon, 2),
+        (b'/', _, _) => (Token::Slash, 1),
+        (b'%', _, _) => (Token::Percent, 1),
+        (b'&', _, _) => (Token::Amp, 1),
+        (b'|', Some(b'|'), _) => (Token::Concat, 2),
+        (b'|', _, _) => (Token::Pipe, 1),
+        (b'=', _, _) => (Token::Eq, 1),
+        (b'#', Some(b'>'), Some(b'>')) => (Token::HashArrowText, 3),
+        (b'#', Some(b'>'), _) => (Token::HashArrow, 2),
+        (b'#', Some(b'-'), _) => (Token::HashMinus, 2),
+        (b'#', _, _) => (Token::Hash, 1),
+        (b'@', Some(b'>'), _) => (Token::AtGt, 2),
+        (b'?', Some(b'|'), _) => (Token::QuestionPipe, 2),
+        (b'?', Some(b'&'), _) => (Token::QuestionAmp, 2),
+        (b'?', _, _) => (Token::Question, 1),
+        (b'<', Some(b'='), _) => (Token::Le, 2),
+        (b'<', Some(b'>'), _) => (Token::Ne, 2),
+        (b'<', Some(b'@'), _) => (Token::LtAt, 2),
+        (b'<', Some(b'<'), _) => (Token::Shl, 2),
+        (b'<', _, _) => (Token::Lt, 1),
+        (b'>', Some(b'='), _) => (Token::Ge, 2),
+        (b'>', Some(b'>'), _) => (Token::Shr, 2),
+        (b'>', _, _) => (Token::Gt, 1),
+        (b'~', Some(b'*'), _) => (Token::TildeStar, 2),
+        (b'~', _, _) => (Token::Tilde, 1),
+        (b'!', Some(b'='), _) => (Token::Ne, 2),
+        (b'!', Some(b'~'), Some(b'*')) => (Token::NotTildeStar, 3),
+        (b'!', Some(b'~'), _) => (Token::NotTilde, 2),
+        _ => return Ok(None),
+    };
+    *i = i.saturating_add(len);
+    Ok(Some(tok))
+}
+
+fn lex_string_literal(sql: &str, bytes: &[u8], i: &mut usize) -> Result<Token> {
+    *i = i.saturating_add(1);
+    let mut s = String::new();
+    let mut closed = false;
+    while let Some(&c) = bytes.get(*i) {
+        if c == b'\'' {
+            if bytes.get(i.saturating_add(1)) == Some(&b'\'') {
+                s.push('\'');
+                *i = i.saturating_add(2);
+            } else {
+                *i = i.saturating_add(1);
+                closed = true;
+                break;
+            }
+        } else {
+            let ch = next_char_at(sql, *i)?;
+            s.push(ch);
+            *i = i.saturating_add(ch.len_utf8());
+        }
+    }
+    if !closed {
+        return Err(lex_err("unterminated string literal"));
+    }
+    Ok(Token::Str(s))
+}
+
+fn lex_quoted_ident(sql: &str, bytes: &[u8], i: &mut usize) -> Result<Token> {
+    *i = i.saturating_add(1);
+    let mut s = String::new();
+    let mut closed = false;
+    while let Some(&c) = bytes.get(*i) {
+        if c == b'"' {
+            if bytes.get(i.saturating_add(1)) == Some(&b'"') {
+                Limit::IdentBytes.check(s.len().saturating_add(1), || "identifier".into())?;
+                s.push('"');
+                *i = i.saturating_add(2);
+            } else {
+                *i = i.saturating_add(1);
+                closed = true;
+                break;
+            }
+        } else {
+            let ch = next_char_at(sql, *i)?;
+            Limit::IdentBytes.check(s.len().saturating_add(ch.len_utf8()), || {
+                "identifier".into()
+            })?;
+            s.push(ch);
+            *i = i.saturating_add(ch.len_utf8());
+        }
+    }
+    if !closed {
+        return Err(lex_err("unterminated quoted identifier"));
+    }
+    Ok(Token::QuotedIdent(s))
+}
+
+fn lex_ident(sql: &str, bytes: &[u8], i: &mut usize) -> Result<Token> {
+    let start = *i;
+    while let Some(&c) = bytes.get(*i) {
+        if c.is_ascii_alphanumeric() || c == b'_' {
+            *i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    Limit::IdentBytes.check(i.saturating_sub(start), || "identifier".into())?;
+    Ok(Token::Ident(str_slice(sql, start, *i)?.to_owned()))
+}
+
+fn lex_dollar_or_param(sql: &str, bytes: &[u8], i: &mut usize) -> Result<Token> {
+    if let Some(tag_end) = crate::scanner::match_dollar_tag(bytes, *i) {
+        let tag_name_len = tag_end.saturating_sub(*i).saturating_sub(2);
+        Limit::IdentBytes.check(tag_name_len, || "dollar-quote tag".into())?;
+        let tag = bytes
+            .get(*i..tag_end)
+            .ok_or_else(|| lex_err("unterminated dollar-quoted string"))?;
+        let content_start = tag_end;
+        *i = tag_end;
+        let mut closed_at = None;
+        while let Some(end) = i.checked_add(tag.len()) {
+            let Some(window) = bytes.get(*i..end) else {
+                break;
+            };
+            if window == tag {
+                closed_at = Some(*i);
+                *i = end;
+                break;
+            }
+            *i = i.saturating_add(1);
+        }
+        let Some(content_end) = closed_at else {
+            return Err(lex_err("unterminated dollar-quoted string"));
+        };
+        let content = str_slice(sql, content_start, content_end)?;
+        if content.as_bytes().contains(&0) {
+            return Err(Error::InvalidEncoding {
+                message: "invalid byte sequence for encoding \"UTF8\": 0x00".to_owned(),
+            });
+        }
+        return Ok(Token::Str(content.to_owned()));
+    }
+    *i = i.saturating_add(1);
+    let start = *i;
+    while let Some(&c) = bytes.get(*i) {
+        if c.is_ascii_digit() {
+            *i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if *i == start {
+        return Err(lex_err("expected parameter index after '$'"));
+    }
+    let idx: usize = str_slice(sql, start, *i)?
+        .parse()
+        .map_err(|_| lex_err("invalid parameter index"))?;
+    if idx == 0 {
+        return Err(lex_err("parameter indices are 1-based (got $0)"));
+    }
+    Limit::ParamIndex.check(idx, || format!("parameter index ${idx}"))?;
+    Ok(Token::Param(idx))
 }
 
 fn scan_digits_with_sep(

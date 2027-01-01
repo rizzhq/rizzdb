@@ -753,3 +753,85 @@ fn distinct_on_and_row_in_spill_under_tight_memory() {
         );
     }
 }
+
+#[test]
+fn drop_index_cascade_lag_defaults_row_null_and_distinct_order() {
+    let engine = open_mem_engine(309);
+
+    // 1. DROP INDEX ... [CASCADE | RESTRICT] with dependent foreign key.
+    execute_sql(&engine, "CREATE TABLE p (id INT PRIMARY KEY, code INT)").unwrap();
+    execute_sql(&engine, "CREATE UNIQUE INDEX p_code_uidx ON p (code)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE c (id INT PRIMARY KEY, p_code INT REFERENCES p(code))",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO p VALUES (1, 10)").unwrap();
+    execute_sql(&engine, "INSERT INTO c VALUES (1, 10)").unwrap();
+    assert!(execute_sql(&engine, "DROP INDEX p_code_uidx").is_err());
+    assert!(execute_sql(&engine, "DROP INDEX p_code_uidx RESTRICT").is_err());
+    execute_sql(&engine, "DROP INDEX p_code_uidx CASCADE").unwrap();
+    // Dependent FK was dropped with the index, so non-matching child insert now succeeds.
+    execute_sql(&engine, "INSERT INTO c VALUES (2, 999)").unwrap();
+    execute_sql(&engine, "DROP INDEX IF EXISTS no_such_idx CASCADE").unwrap();
+    execute_sql(&engine, "DROP INDEX IF EXISTS no_such_idx RESTRICT").unwrap();
+
+    // 2. 3-arg LAG/LEAD default type validation.
+    assert_eq!(
+        scalar_val(&engine, "SELECT LAG(1, 1, '42') OVER ()"),
+        Value::Int32(42)
+    );
+    assert!(execute_sql(&engine, "SELECT LAG(1, 1, true) OVER ()").is_err());
+    assert!(execute_sql(&engine, "SELECT LEAD('a'::text, 1, 42) OVER ()").is_err());
+    assert!(
+        execute_sql(
+            &engine,
+            "SELECT LAG(id, 1, UPPER('bad')) OVER (ORDER BY id) FROM p"
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        execute_sql(&engine, "SELECT LAG(1, 1, 'hello') OVER ()"),
+        Err(Error::InvalidValue { .. })
+    ));
+
+    // 3. ROW(e1, e2) op NULL evaluates elements instead of short-circuiting.
+    assert_eq!(scalar_val(&engine, "SELECT ROW() = NULL"), Value::Null);
+    assert_eq!(scalar_val(&engine, "SELECT ROW(1, 2) = NULL"), Value::Null);
+    assert!(matches!(
+        execute_sql(&engine, "SELECT ROW(1 / 0, 2) = NULL"),
+        Err(Error::DivisionByZero)
+    ));
+    assert!(matches!(
+        execute_sql(&engine, "SELECT ROW(1, 1 / 0) <> NULL"),
+        Err(Error::DivisionByZero)
+    ));
+    assert!(matches!(
+        execute_sql(&engine, "SELECT NULL = ROW(1 / 0, 2)"),
+        Err(Error::DivisionByZero)
+    ));
+    assert_query_err(&engine, "SELECT () = NULL", QueryErrorKind::Syntax);
+
+    // 4. Nested array subscripts preserve underlying element type.
+    assert_eq!(
+        scalar_val(
+            &engine,
+            "SELECT (ARRAY[ARRAY[10, 20], ARRAY[30, 40]])[1][2] > 15"
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        scalar_val(&engine, "SELECT ('{{10,20},{30,40}}'::int4[])[2][1] + 5"),
+        Value::Int32(35)
+    );
+
+    // 5. Plain SELECT DISTINCT matches subquery/expression ORDER BY modulo scope.
+    assert_eq!(
+        query_rows(&engine, "SELECT DISTINCT (SELECT 1) ORDER BY (SELECT 1)"),
+        vec![vec![Value::Int32(1)]]
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT DISTINCT (id + 1) FROM c ORDER BY (id + 1)"),
+        vec![vec![Value::Int32(2)], vec![Value::Int32(3)]]
+    );
+}

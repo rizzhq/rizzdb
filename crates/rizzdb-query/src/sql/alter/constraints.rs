@@ -590,7 +590,7 @@ pub(super) fn exec_drop_constraint(
         if cascade {
             drop_or_reject_incoming_fks_for_key(txn, table_id, &ix.columns(), true, Some(ix.id))?;
         } else {
-            check_drop_index_fks(txn, ix.id)?;
+            check_drop_index_fks(txn, ix.id, false)?;
         }
         txn.drop_index(ix.id)?;
         return Ok(table_id);

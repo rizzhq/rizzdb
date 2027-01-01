@@ -369,68 +369,8 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         arg0_str_span: Option<(u32, u32)>,
         params: &mut [Option<DataType>],
     ) -> Result<TypedExpr> {
-        // Desugar whole-row `row_to_json(t)` / `to_jsonb(t)` / `to_json(t)` when `t` names a
-        // relation qualifier in scope into `JSONB_BUILD_OBJECT('c1', t.c1, 'c2', t.c2, ...)`.
-        if matches!(name, "ROW_TO_JSON" | "TO_JSONB" | "TO_JSON")
-            && (args.len() == 1 || (name == "ROW_TO_JSON" && args.len() == 2))
-            && let SqlExpr::Column(col) = &args[0]
-            && col.table.is_none()
-        {
-            let prefer_table =
-                name == "ROW_TO_JSON" || self.resolve_col(col).ok().flatten().is_none();
-            if prefer_table {
-                type RowJsonEntries = Vec<(String, TypedExpr, Vec<ColumnBinding>)>;
-                let mut found_entries: Option<(u16, RowJsonEntries)> = None;
-                for (rev_idx, scope) in self.scope_stack.iter().rev().enumerate() {
-                    let depth = u16::try_from(rev_idx).unwrap_or(u16::MAX);
-                    let cols: Vec<_> = scope
-                        .qualified_star(&col.column)
-                        .map(|e| {
-                            let expr = e.to_expr(depth);
-                            let mut outer = Vec::new();
-                            if depth > 0 {
-                                let mut b = e.binding;
-                                b.depth = depth;
-                                outer.push(b);
-                                for cb in &e.coalesce_with {
-                                    let mut b2 = *cb;
-                                    b2.depth = depth;
-                                    outer.push(b2);
-                                }
-                            }
-                            (e.name.clone(), expr, outer)
-                        })
-                        .collect();
-                    if !cols.is_empty() {
-                        found_entries = Some((depth, cols));
-                        break;
-                    }
-                }
-                if let Some((_depth, cols)) = found_entries {
-                    let mut build_args = Vec::with_capacity(cols.len() * 2);
-                    for (cname, cexpr, outer) in cols {
-                        if !outer.is_empty()
-                            && let Some(outer_refs) = self.outer_ref_stack.last_mut()
-                        {
-                            for b in outer {
-                                if !outer_refs.contains(&b) {
-                                    outer_refs.push(b);
-                                }
-                            }
-                        }
-                        build_args.push(TypedExpr::Literal(
-                            Value::text(&cname),
-                            ExprType::Known(DataType::Text),
-                        ));
-                        build_args.push(cexpr);
-                    }
-                    return Ok(TypedExpr::Func {
-                        name: "JSONB_BUILD_OBJECT".to_owned(),
-                        args: build_args,
-                        ty: ExprType::Known(DataType::Json),
-                    });
-                }
-            }
+        if let Some(json_expr) = self.try_desugar_row_to_json(name, args) {
+            return Ok(json_expr);
         }
         let mut bound_args: Vec<TypedExpr> = args
             .iter()
@@ -441,29 +381,132 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if let Some(enum_expr) = self.try_bind_enum_builtin(name, &mut bound_args)? {
             return Ok(enum_expr);
         }
-        if matches!(name, "NEXTVAL" | "CURRVAL" | "SETVAL")
-            && self.capturing_view()
-            && let Some(seq_name) = extract_sequence_arg_name(bound_args.first())
+        self.capture_sequence_view_dep(name, &bound_args, arg0_str_span);
+        self.validate_func_operands(name, &bound_args)?;
+        if name == "PG_ARRAY" && !bound_args.is_empty() {
+            self.bind_pg_array_args(&mut bound_args, params)?;
+        }
+        if name == "CONCAT_OP" && bound_args.len() == 2 {
+            let rhs = bound_args.pop().expect("len == 2");
+            let lhs = bound_args.pop().expect("len == 2");
+            return finish_concat_op(lhs, rhs, params, self.catalog);
+        }
+        if matches!(name, "OP_CONTAINS" | "OP_CONTAINED") && bound_args.len() == 2 {
+            let rhs = bound_args.pop().expect("len == 2");
+            let lhs = bound_args.pop().expect("len == 2");
+            return finish_contains_op(name == "OP_CONTAINS", lhs, rhs, params, self.catalog);
+        }
+        self.validate_array_mutator_args(name, &mut bound_args)?;
+        let ty = TypedExpr::infer_func_type(name, &bound_args);
+        Ok(TypedExpr::Func {
+            name: name.to_owned(),
+            args: bound_args,
+            ty,
+        })
+    }
+
+    /// Desugar whole-row `row_to_json(t)` / `to_jsonb(t)` / `to_json(t)` when `t` names a
+    /// relation qualifier in scope into `JSONB_BUILD_OBJECT('c1', t.c1, 'c2', t.c2, ...)`.
+    fn try_desugar_row_to_json(&mut self, name: &str, args: &[SqlExpr]) -> Option<TypedExpr> {
+        if !matches!(name, "ROW_TO_JSON" | "TO_JSONB" | "TO_JSON")
+            || !(args.len() == 1 || (name == "ROW_TO_JSON" && args.len() == 2))
         {
-            let parsed_seq = rizzdb_core::ParsedObjectName::parse_sql_ident(&seq_name);
-            // Qualify unqualified sequence-name string literals at bind time so later
-            // `search_path` changes cannot redirect view evaluation to a different schema.
-            let resolved_seq = self.catalog.resolve_sequence(&parsed_seq);
-            if parsed_seq.schema.is_none()
-                && let Some(ref seq) = resolved_seq
-            {
-                let qualified_ident =
-                    crate::quote_qualified_ident_if_needed(seq.name.schema(), seq.name.name());
-                let qualified = format!("'{}'", qualified_ident.replace('\'', "''"));
-                let span = arg0_str_span.map(|(s, e)| (s as usize, e as usize));
-                self.record_star_expansion(span, qualified);
-            }
-            if let Some(seq) = resolved_seq {
-                self.record_dep(ViewDep::Sequence { id: seq.id });
+            return None;
+        }
+        let SqlExpr::Column(col) = &args[0] else {
+            return None;
+        };
+        if col.table.is_some() {
+            return None;
+        }
+        let prefer_table = name == "ROW_TO_JSON" || self.resolve_col(col).ok().flatten().is_none();
+        if !prefer_table {
+            return None;
+        }
+        let mut found_entries = None;
+        for (rev_idx, scope) in self.scope_stack.iter().rev().enumerate() {
+            let depth = u16::try_from(rev_idx).unwrap_or(u16::MAX);
+            let cols: Vec<_> = scope
+                .qualified_star(&col.column)
+                .map(|e| {
+                    let expr = e.to_expr(depth);
+                    let mut outer = Vec::new();
+                    if depth > 0 {
+                        let mut b = e.binding;
+                        b.depth = depth;
+                        outer.push(b);
+                        for cb in &e.coalesce_with {
+                            let mut b2 = *cb;
+                            b2.depth = depth;
+                            outer.push(b2);
+                        }
+                    }
+                    (e.name.clone(), expr, outer)
+                })
+                .collect();
+            if !cols.is_empty() {
+                found_entries = Some(cols);
+                break;
             }
         }
+        let cols = found_entries?;
+        let mut build_args = Vec::with_capacity(cols.len() * 2);
+        for (cname, cexpr, outer) in cols {
+            if !outer.is_empty()
+                && let Some(outer_refs) = self.outer_ref_stack.last_mut()
+            {
+                for b in outer {
+                    if !outer_refs.contains(&b) {
+                        outer_refs.push(b);
+                    }
+                }
+            }
+            build_args.push(TypedExpr::Literal(
+                Value::text(&cname),
+                ExprType::Known(DataType::Text),
+            ));
+            build_args.push(cexpr);
+        }
+        Some(TypedExpr::Func {
+            name: "JSONB_BUILD_OBJECT".to_owned(),
+            args: build_args,
+            ty: ExprType::Known(DataType::Json),
+        })
+    }
+
+    fn capture_sequence_view_dep(
+        &mut self,
+        name: &str,
+        bound_args: &[TypedExpr],
+        arg0_str_span: Option<(u32, u32)>,
+    ) {
+        if !matches!(name, "NEXTVAL" | "CURRVAL" | "SETVAL") || !self.capturing_view() {
+            return;
+        }
+        let Some(seq_name) = extract_sequence_arg_name(bound_args.first()) else {
+            return;
+        };
+        let parsed_seq = rizzdb_core::ParsedObjectName::parse_sql_ident(&seq_name);
+        // Qualify unqualified sequence-name string literals at bind time so later
+        // `search_path` changes cannot redirect view evaluation to a different schema.
+        let resolved_seq = self.catalog.resolve_sequence(&parsed_seq);
+        if parsed_seq.schema.is_none()
+            && let Some(ref seq) = resolved_seq
+        {
+            let qualified_ident =
+                crate::quote_qualified_ident_if_needed(seq.name.schema(), seq.name.name());
+            let qualified = format!("'{}'", qualified_ident.replace('\'', "''"));
+            let span = arg0_str_span.map(|(s, e)| (s as usize, e as usize));
+            self.record_star_expansion(span, qualified);
+        }
+        if let Some(seq) = resolved_seq {
+            self.record_dep(ViewDep::Sequence { id: seq.id });
+        }
+    }
+
+    fn validate_func_operands(&self, name: &str, bound_args: &[TypedExpr]) -> Result<()> {
         if matches!(name, "COALESCE" | "GREATEST" | "LEAST") {
-            check_branch_types(name, &bound_args)?;
+            check_branch_types(name, bound_args)?;
         }
         if matches!(name, "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM" | "NULLIF")
             && bound_args.len() == 2
@@ -491,45 +534,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             }
         }
         if matches!(name, "PG_CMP_ANY_ARRAY" | "PG_CMP_ALL_ARRAY") && bound_args.len() == 3 {
-            let ordered = matches!(
-                &bound_args[0],
-                TypedExpr::Literal(Value::Text(op), _) if !matches!(&**op, "=" | "<>" | "!=")
-            );
-            match bound_args[2].data_type() {
-                Some(DataType::Array(elem)) => {
-                    let elem_dt = elem.to_data_type();
-                    if let Some(lhs_dt) = bound_args[1].data_type()
-                        && !matches!(
-                            bound_args[1],
-                            TypedExpr::Literal(Value::Null, ExprType::Null | ExprType::Unknown)
-                        )
-                    {
-                        if rizzdb_core::BinaryTypeCoercer::comparison_type(lhs_dt, elem_dt)
-                            .is_none()
-                        {
-                            return Err(Error::query_error(
-                                rizzdb_core::QueryErrorKind::UndefinedFunction,
-                                format!(
-                                    "operator does not exist: {} {name} {}[]",
-                                    lhs_dt.pg_type_name(),
-                                    elem_dt.pg_type_name()
-                                ),
-                            ));
-                        }
-                        if ordered && (lhs_dt == DataType::Json || elem_dt == DataType::Json) {
-                            return Err(invalid("Json supports only = and <>"));
-                        }
-                    }
-                }
-                Some(DataType::Text) | None => {}
-                Some(other) if self.mode == BindMode::Strict => {
-                    return Err(invalid(format!(
-                        "op ANY/ALL (array) requires array on right side, found {}",
-                        other.pg_type_name()
-                    )));
-                }
-                Some(_) => {}
-            }
+            self.validate_any_all_array_operands(name, bound_args)?;
         }
         if matches!(
             name,
@@ -560,97 +565,136 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if matches!(name, "LOWER" | "UPPER") && bound_args.len() == 1 {
             check_text_operand(&bound_args[0], name)?;
         }
-        if name == "PG_ARRAY" && !bound_args.is_empty() {
-            params_as_common(bound_args.iter_mut().collect(), params);
-            check_branch_types("ARRAY", &bound_args)?;
-            let common = rizzdb_core::select_common_type_opt(
-                bound_args
-                    .iter()
-                    .filter(|e| !is_untyped_text_literal(e))
-                    .filter_map(TypedExpr::data_type)
-                    .map(Some),
-            );
-            if let Some(dt) = common
-                && dt != DataType::Text
-            {
-                for a in &mut bound_args {
-                    coerce_untyped_literal_to(a, dt, self.catalog)?;
-                }
-            }
-        }
-        if name == "CONCAT_OP" && bound_args.len() == 2 {
-            let rhs = bound_args.pop().expect("len == 2");
-            let lhs = bound_args.pop().expect("len == 2");
-            return finish_concat_op(lhs, rhs, params, self.catalog);
-        }
-        if matches!(name, "OP_CONTAINS" | "OP_CONTAINED") && bound_args.len() == 2 {
-            let rhs = bound_args.pop().expect("len == 2");
-            let lhs = bound_args.pop().expect("len == 2");
-            return finish_contains_op(name == "OP_CONTAINS", lhs, rhs, params, self.catalog);
-        }
-        if name == "ARRAY_APPEND" && bound_args.len() == 2 {
-            if let Some(e) = bound_args[0].data_type().and_then(DataType::array_elem) {
-                if is_untyped_text_literal(&bound_args[1]) {
-                    coerce_untyped_literal_to(&mut bound_args[1], e, self.catalog)?;
-                } else if !matches!(bound_args[1], TypedExpr::Literal(Value::Null, _))
-                    && let Some(s) = bound_args[1].data_type()
+        Ok(())
+    }
+
+    fn validate_any_all_array_operands(&self, name: &str, bound_args: &[TypedExpr]) -> Result<()> {
+        let ordered = matches!(
+            &bound_args[0],
+            TypedExpr::Literal(Value::Text(op), _) if !matches!(&**op, "=" | "<>" | "!=")
+        );
+        match bound_args[2].data_type() {
+            Some(DataType::Array(elem)) => {
+                let elem_dt = elem.to_data_type();
+                if let Some(lhs_dt) = bound_args[1].data_type()
+                    && !matches!(
+                        bound_args[1],
+                        TypedExpr::Literal(Value::Null, ExprType::Null | ExprType::Unknown)
+                    )
                 {
-                    if e.common_type(s).is_none() {
+                    if rizzdb_core::BinaryTypeCoercer::comparison_type(lhs_dt, elem_dt).is_none() {
                         return Err(Error::query_error(
-                            rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                            rizzdb_core::QueryErrorKind::UndefinedFunction,
                             format!(
-                                "ARRAY_APPEND types {} and {} cannot be matched",
-                                e.pg_type_name(),
-                                s.pg_type_name()
+                                "operator does not exist: {} {name} {}[]",
+                                lhs_dt.pg_type_name(),
+                                elem_dt.pg_type_name()
                             ),
                         ));
                     }
-                    narrow_int_literal_to_elem(&mut bound_args[1], e);
-                }
-            }
-        } else if name == "ARRAY_PREPEND" && bound_args.len() == 2 {
-            if let Some(e) = bound_args[1].data_type().and_then(DataType::array_elem) {
-                if is_untyped_text_literal(&bound_args[0]) {
-                    coerce_untyped_literal_to(&mut bound_args[0], e, self.catalog)?;
-                } else if !matches!(bound_args[0], TypedExpr::Literal(Value::Null, _))
-                    && let Some(s) = bound_args[0].data_type()
-                {
-                    if e.common_type(s).is_none() {
-                        return Err(Error::query_error(
-                            rizzdb_core::QueryErrorKind::DatatypeMismatch,
-                            format!(
-                                "ARRAY_PREPEND types {} and {} cannot be matched",
-                                s.pg_type_name(),
-                                e.pg_type_name()
-                            ),
-                        ));
+                    if ordered && (lhs_dt == DataType::Json || elem_dt == DataType::Json) {
+                        return Err(invalid("Json supports only = and <>"));
                     }
-                    narrow_int_literal_to_elem(&mut bound_args[0], e);
                 }
             }
-        } else if name == "ARRAY_CAT"
-            && bound_args.len() == 2
-            && let (Some(e1), Some(e2)) = (
-                bound_args[0].data_type().and_then(DataType::array_elem),
-                bound_args[1].data_type().and_then(DataType::array_elem),
-            )
-            && e1.common_type(e2).is_none()
+            Some(DataType::Text) | None => {}
+            Some(other) if self.mode == BindMode::Strict => {
+                return Err(invalid(format!(
+                    "op ANY/ALL (array) requires array on right side, found {}",
+                    other.pg_type_name()
+                )));
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    fn bind_pg_array_args(
+        &self,
+        bound_args: &mut [TypedExpr],
+        params: &mut [Option<DataType>],
+    ) -> Result<()> {
+        params_as_common(bound_args.iter_mut().collect(), params);
+        check_branch_types("ARRAY", &*bound_args)?;
+        let common = rizzdb_core::select_common_type_opt(
+            bound_args
+                .iter()
+                .filter(|e| !is_untyped_text_literal(e))
+                .filter_map(TypedExpr::data_type)
+                .map(Some),
+        );
+        if let Some(dt) = common
+            && dt != DataType::Text
         {
-            return Err(Error::query_error(
-                rizzdb_core::QueryErrorKind::DatatypeMismatch,
-                format!(
-                    "ARRAY_CAT types {} and {} cannot be matched",
-                    e1.pg_type_name(),
-                    e2.pg_type_name()
-                ),
-            ));
+            for a in bound_args {
+                coerce_untyped_literal_to(a, dt, self.catalog)?;
+            }
         }
-        let ty = TypedExpr::infer_func_type(name, &bound_args);
-        Ok(TypedExpr::Func {
-            name: name.to_owned(),
-            args: bound_args,
-            ty,
-        })
+        Ok(())
+    }
+
+    fn validate_array_mutator_args(&self, name: &str, bound_args: &mut [TypedExpr]) -> Result<()> {
+        if bound_args.len() != 2 {
+            return Ok(());
+        }
+        match name {
+            "ARRAY_APPEND" => self.validate_array_elem_mutator(name, bound_args, 0, 1, false),
+            "ARRAY_PREPEND" => self.validate_array_elem_mutator(name, bound_args, 1, 0, true),
+            "ARRAY_CAT" => {
+                if let (Some(e1), Some(e2)) = (
+                    bound_args[0].data_type().and_then(DataType::array_elem),
+                    bound_args[1].data_type().and_then(DataType::array_elem),
+                ) && e1.common_type(e2).is_none()
+                {
+                    return Err(Error::query_error(
+                        rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                        format!(
+                            "ARRAY_CAT types {} and {} cannot be matched",
+                            e1.pg_type_name(),
+                            e2.pg_type_name()
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_array_elem_mutator(
+        &self,
+        name: &str,
+        bound_args: &mut [TypedExpr],
+        arr_idx: usize,
+        elem_idx: usize,
+        elem_first_in_msg: bool,
+    ) -> Result<()> {
+        let Some(e) = bound_args[arr_idx]
+            .data_type()
+            .and_then(DataType::array_elem)
+        else {
+            return Ok(());
+        };
+        let scalar = &mut bound_args[elem_idx];
+        if is_untyped_text_literal(scalar) {
+            coerce_untyped_literal_to(scalar, e, self.catalog)?;
+        } else if !matches!(scalar, TypedExpr::Literal(Value::Null, _))
+            && let Some(s) = scalar.data_type()
+        {
+            if e.common_type(s).is_none() {
+                let (first, second) = if elem_first_in_msg { (s, e) } else { (e, s) };
+                return Err(Error::query_error(
+                    rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                    format!(
+                        "{name} types {} and {} cannot be matched",
+                        first.pg_type_name(),
+                        second.pg_type_name()
+                    ),
+                ));
+            }
+            narrow_int_literal_to_elem(scalar, e);
+        }
+        Ok(())
     }
 
     /// Binds a `WHERE` / `HAVING` / `JOIN ON` condition, which must be boolean (or `NULL`).
@@ -958,6 +1002,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 if bound_args.len() == 3 {
                     let (left, right) = bound_args.split_at_mut(2);
                     propagate_binary_param_types(&mut left[0], &mut right[0], params);
+                    check_branch_types(func_name, [&bound_args[0], &bound_args[2]])?;
                 }
             }
             let bound_filter = filter

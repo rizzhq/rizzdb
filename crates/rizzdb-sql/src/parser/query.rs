@@ -6,6 +6,17 @@ use crate::alloc_prelude::*;
 
 use super::*;
 
+#[derive(Default)]
+struct LimitOffsetClause {
+    limit: Option<usize>,
+    limit_expr: Option<Box<SqlExpr>>,
+    offset: Option<usize>,
+    offset_expr: Option<Box<SqlExpr>>,
+    fetch_with_ties: bool,
+    seen_limit: bool,
+    seen_offset: bool,
+}
+
 impl<'a> Parser<'a> {
     pub(super) fn parse_select(&mut self) -> Result<SelectStmt> {
         Ok(*self.parse_select_boxed()?)
@@ -90,6 +101,22 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_select_branch()?
         };
+        self.parse_set_op_chain(&mut first)?;
+        if !ctes.is_empty() {
+            if !first.ctes.is_empty() {
+                *first = wrap_as_derived(*first);
+            }
+            first.ctes = ctes;
+            first.recursive = recursive;
+        }
+        let order_by = self.parse_order_by_clause()?;
+        let lim = self.parse_limit_offset_clauses()?;
+        let locking = self.parse_locking_clauses()?;
+        self.merge_outer_select_modifiers(&mut first, order_by, lim, locking)?;
+        Ok(first)
+    }
+
+    fn parse_set_op_chain(&mut self, first: &mut Box<SelectStmt>) -> Result<()> {
         let mut chain: Vec<(SetOp, bool, SelectStmt)> = Vec::new();
         loop {
             let op = if self.eat_kw("UNION") {
@@ -114,186 +141,183 @@ impl<'a> Parser<'a> {
             };
             chain.push((op, all, rhs));
         }
-        if !chain.is_empty() {
-            // Fold INTERSECT tighter than UNION/EXCEPT iteratively (no extra recursion depth).
-            let mut out: Vec<(SetOp, bool, SelectStmt)> = Vec::with_capacity(chain.len());
-            for (op, all, rhs) in chain {
-                if op == SetOp::Intersect
-                    && let Some((_, _, last_rhs)) = out.last_mut()
-                {
-                    if has_branch_modifiers(last_rhs) {
-                        let prev = core::mem::replace(last_rhs, wrap_as_derived_placeholder());
-                        *last_rhs = wrap_as_derived(prev);
-                    }
-                    last_rhs.unions.push((SetOp::Intersect, all, rhs));
-                    continue;
-                }
-                if out.is_empty() && has_branch_modifiers(&first) {
-                    *first = wrap_as_derived(*first);
-                }
-                out.push((op, all, rhs));
-            }
-            first.unions.extend(out);
+        if chain.is_empty() {
+            return Ok(());
         }
-        if !ctes.is_empty() {
-            if !first.ctes.is_empty() {
-                *first = wrap_as_derived(*first);
+        // Fold INTERSECT tighter than UNION/EXCEPT iteratively (no extra recursion depth).
+        let mut out: Vec<(SetOp, bool, SelectStmt)> = Vec::with_capacity(chain.len());
+        for (op, all, rhs) in chain {
+            if op == SetOp::Intersect
+                && let Some((_, _, last_rhs)) = out.last_mut()
+            {
+                if has_branch_modifiers(last_rhs) {
+                    let prev = core::mem::replace(last_rhs, wrap_as_derived_placeholder());
+                    *last_rhs = wrap_as_derived(prev);
+                }
+                last_rhs.unions.push((SetOp::Intersect, all, rhs));
+                continue;
             }
-            first.ctes = ctes;
-            first.recursive = recursive;
+            if out.is_empty() && has_branch_modifiers(first) {
+                let prev = core::mem::replace(&mut **first, wrap_as_derived_placeholder());
+                **first = wrap_as_derived(prev);
+            }
+            out.push((op, all, rhs));
         }
+        first.unions.extend(out);
+        Ok(())
+    }
 
+    fn parse_order_by_clause(&mut self) -> Result<Vec<OrderItem>> {
         let mut order_by = Vec::new();
-        if self.eat_kw("ORDER") {
-            self.expect_kw("BY")?;
-            loop {
-                let expr = self.parse_expr()?;
-                let target = match &expr {
-                    SqlExpr::Column(col) => OrderTarget::Col(col.clone()),
-                    SqlExpr::Literal(v) if v.as_i64().is_some() => {
-                        let n = v.as_i64().expect("checked");
-                        if n < 1 {
-                            return Err(self.err_kind(
-                                rizzdb_core::QueryErrorKind::InvalidColumnReference,
-                                format!("ORDER BY position {n} is not in select list"),
-                            ));
-                        }
-                        let pos = usize::try_from(n).map_err(|_| {
-                            self.err_kind(
-                                rizzdb_core::QueryErrorKind::InvalidColumnReference,
-                                "ORDER BY position out of range",
-                            )
-                        })?;
-                        OrderTarget::Ordinal(pos)
-                    }
-                    SqlExpr::Agg {
-                        func,
-                        arg: None,
-                        delim: None,
-                        filter: None,
-                        order_by: None,
-                    } => OrderTarget::Agg {
-                        func: *func,
-                        col: None,
-                    },
-                    SqlExpr::Agg {
-                        func,
-                        arg: Some(inner),
-                        delim: None,
-                        filter: None,
-                        order_by: None,
-                    } if matches!(inner.as_ref(), SqlExpr::Column(_)) => {
-                        let SqlExpr::Column(col) = inner.as_ref() else {
-                            unreachable!();
-                        };
-                        OrderTarget::Agg {
-                            func: *func,
-                            col: Some(col.clone()),
-                        }
-                    }
-                    _ => OrderTarget::Expr(expr),
-                };
-                let is_desc = if self.eat_kw("DESC") {
+        if !self.eat_kw("ORDER") {
+            return Ok(order_by);
+        }
+        self.expect_kw("BY")?;
+        loop {
+            let expr = self.parse_expr()?;
+            let target = self.classify_order_target(expr)?;
+            let is_desc = if self.eat_kw("DESC") {
+                true
+            } else {
+                let _ = self.eat_kw("ASC");
+                false
+            };
+            let nulls_first = if self.eat_kw("NULLS") {
+                if self.eat_kw("FIRST") {
                     true
-                } else {
-                    let _ = self.eat_kw("ASC");
+                } else if self.eat_kw("LAST") {
                     false
-                };
-                let nulls_first = if self.eat_kw("NULLS") {
-                    if self.eat_kw("FIRST") {
-                        true
-                    } else if self.eat_kw("LAST") {
-                        false
-                    } else {
-                        return Err(self.err("expected FIRST or LAST after NULLS"));
-                    }
                 } else {
-                    // PostgreSQL default: ASC -> NULLS LAST, DESC -> NULLS FIRST.
-                    is_desc
-                };
-                let order = Order::new(is_desc, nulls_first);
-                order_by.push(OrderItem { target, order });
-                if !self.consume_if(&Token::Comma) {
-                    break;
+                    return Err(self.err("expected FIRST or LAST after NULLS"));
                 }
+            } else {
+                // PostgreSQL default: ASC -> NULLS LAST, DESC -> NULLS FIRST.
+                is_desc
+            };
+            order_by.push(OrderItem {
+                target,
+                order: Order::new(is_desc, nulls_first),
+            });
+            if !self.consume_if(&Token::Comma) {
+                break;
             }
         }
+        Ok(order_by)
+    }
 
-        let mut limit = None;
-        let mut limit_expr = None;
-        let mut offset = None;
-        let mut offset_expr = None;
-        let mut fetch_with_ties = false;
-        let mut seen_limit = false;
-        let mut seen_offset = false;
+    fn classify_order_target(&self, expr: SqlExpr) -> Result<OrderTarget> {
+        match &expr {
+            SqlExpr::Column(col) => Ok(OrderTarget::Col(col.clone())),
+            SqlExpr::Literal(v) if v.as_i64().is_some() => {
+                let n = v.as_i64().expect("checked");
+                if n < 1 {
+                    return Err(self.err_kind(
+                        rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                        format!("ORDER BY position {n} is not in select list"),
+                    ));
+                }
+                let pos = usize::try_from(n).map_err(|_| {
+                    self.err_kind(
+                        rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                        "ORDER BY position out of range",
+                    )
+                })?;
+                Ok(OrderTarget::Ordinal(pos))
+            }
+            SqlExpr::Agg {
+                func,
+                arg: None,
+                delim: None,
+                filter: None,
+                order_by: None,
+            } => Ok(OrderTarget::Agg {
+                func: *func,
+                col: None,
+            }),
+            SqlExpr::Agg {
+                func,
+                arg: Some(inner),
+                delim: None,
+                filter: None,
+                order_by: None,
+            } if matches!(inner.as_ref(), SqlExpr::Column(_)) => {
+                let SqlExpr::Column(col) = inner.as_ref() else {
+                    unreachable!();
+                };
+                Ok(OrderTarget::Agg {
+                    func: *func,
+                    col: Some(col.clone()),
+                })
+            }
+            _ => Ok(OrderTarget::Expr(expr)),
+        }
+    }
+
+    fn parse_limit_offset_clauses(&mut self) -> Result<LimitOffsetClause> {
+        let mut clause = LimitOffsetClause::default();
         loop {
             if self.eat_kw("LIMIT") {
-                if seen_limit {
+                if clause.seen_limit {
                     return Err(self.err("multiple LIMIT clauses are not allowed"));
                 }
-                seen_limit = true;
+                clause.seen_limit = true;
                 if self.eat_kw("ALL") {
-                    limit = None;
-                    limit_expr = None;
+                    clause.limit = None;
+                    clause.limit_expr = None;
                 } else {
-                    let e = self.parse_expr()?;
-                    match e {
-                        SqlExpr::Literal(ref v) if v.as_i64().is_some() => {
-                            let n = v.as_i64().expect("checked");
-                            limit = Some(usize::try_from(n).map_err(|_| {
-                                self.err_kind(
-                                    rizzdb_core::QueryErrorKind::InvalidRowCountInLimitClause,
-                                    "LIMIT must not be negative",
-                                )
-                            })?);
-                        }
-                        SqlExpr::Literal(Value::Null) => {
-                            limit = None;
-                        }
-                        other => {
-                            limit_expr = Some(Box::new(other));
-                        }
-                    }
+                    let (val, expr) = self.parse_non_negative_count(
+                        rizzdb_core::QueryErrorKind::InvalidRowCountInLimitClause,
+                        "LIMIT must not be negative",
+                    )?;
+                    clause.limit = val;
+                    clause.limit_expr = expr;
                 }
             } else if self.eat_kw("FETCH") {
-                if seen_limit {
+                if clause.seen_limit {
                     return Err(self.err("multiple LIMIT clauses are not allowed"));
                 }
-                seen_limit = true;
+                clause.seen_limit = true;
                 let (fl, fle, ties) = self.parse_fetch_clause()?;
-                limit = fl;
-                limit_expr = fle;
-                fetch_with_ties = ties;
+                clause.limit = fl;
+                clause.limit_expr = fle;
+                clause.fetch_with_ties = ties;
             } else if self.eat_kw("OFFSET") {
-                if seen_offset {
+                if clause.seen_offset {
                     return Err(self.err("multiple OFFSET clauses are not allowed"));
                 }
-                seen_offset = true;
+                clause.seen_offset = true;
                 self.skip_leading_plus_before_number();
-                let e = self.parse_expr()?;
-                match e {
-                    SqlExpr::Literal(ref v) if v.as_i64().is_some() => {
-                        let n = v.as_i64().expect("checked");
-                        offset = Some(usize::try_from(n).map_err(|_| {
-                            self.err_kind(
-                                rizzdb_core::QueryErrorKind::InvalidRowCountInResultOffsetClause,
-                                "OFFSET must not be negative",
-                            )
-                        })?);
-                    }
-                    SqlExpr::Literal(Value::Null) => {
-                        offset = None;
-                    }
-                    other => {
-                        offset_expr = Some(Box::new(other));
-                    }
-                }
+                let (val, expr) = self.parse_non_negative_count(
+                    rizzdb_core::QueryErrorKind::InvalidRowCountInResultOffsetClause,
+                    "OFFSET must not be negative",
+                )?;
+                clause.offset = val;
+                clause.offset_expr = expr;
                 let _ = self.eat_kw("ROW") || self.eat_kw("ROWS");
             } else {
                 break;
             }
         }
+        Ok(clause)
+    }
 
+    fn parse_non_negative_count(
+        &mut self,
+        neg_kind: rizzdb_core::QueryErrorKind,
+        neg_msg: &str,
+    ) -> Result<(Option<usize>, Option<Box<SqlExpr>>)> {
+        match self.parse_expr()? {
+            SqlExpr::Literal(ref v) if v.as_i64().is_some() => {
+                let n = v.as_i64().expect("checked");
+                let count = usize::try_from(n).map_err(|_| self.err_kind(neg_kind, neg_msg))?;
+                Ok((Some(count), None))
+            }
+            SqlExpr::Literal(Value::Null) => Ok((None, None)),
+            other => Ok((None, Some(Box::new(other)))),
+        }
+    }
+
+    fn parse_locking_clauses(&mut self) -> Result<Vec<LockClause>> {
         let mut locking = Vec::new();
         while self.eat_kw("FOR") {
             let mode = if self.eat_kw("UPDATE") {
@@ -335,13 +359,22 @@ impl<'a> Parser<'a> {
                 of_tables,
             });
         }
+        Ok(locking)
+    }
 
+    fn merge_outer_select_modifiers(
+        &self,
+        first: &mut Box<SelectStmt>,
+        order_by: Vec<OrderItem>,
+        lim: LimitOffsetClause,
+        locking: Vec<LockClause>,
+    ) -> Result<()> {
         let has_outer_mods = !order_by.is_empty()
-            || limit.is_some()
-            || offset.is_some()
-            || limit_expr.is_some()
-            || offset_expr.is_some()
-            || fetch_with_ties
+            || lim.limit.is_some()
+            || lim.offset.is_some()
+            || lim.limit_expr.is_some()
+            || lim.offset_expr.is_some()
+            || lim.fetch_with_ties
             || !locking.is_empty();
         // Preserve PG `insertSelectOptions` semantics: merge non-conflicting outer ORDER BY /
         // LIMIT / OFFSET / FETCH / locking clauses directly onto a parenthesized inner query so
@@ -352,31 +385,32 @@ impl<'a> Parser<'a> {
             first.limit.is_some() || first.limit_expr.is_some() || first.fetch_with_ties;
         let inner_has_offset = first.offset.is_some() || first.offset_expr.is_some();
         let conflicts_with_inner = (!first.order_by.is_empty() && !order_by.is_empty())
-            || (inner_has_limit && seen_limit)
-            || (inner_has_offset && seen_offset);
+            || (inner_has_limit && lim.seen_limit)
+            || (inner_has_offset && lim.seen_offset);
         if has_outer_mods && conflicts_with_inner {
             let outer_ctes = core::mem::take(&mut first.ctes);
             let outer_rec = core::mem::replace(&mut first.recursive, false);
-            *first = wrap_as_derived(*first);
+            let prev = core::mem::replace(&mut **first, wrap_as_derived_placeholder());
+            **first = wrap_as_derived(prev);
             first.ctes = outer_ctes;
             first.recursive = outer_rec;
         }
         if !order_by.is_empty() {
             first.order_by = order_by;
         }
-        if limit.is_some() {
-            first.limit = limit;
+        if lim.limit.is_some() {
+            first.limit = lim.limit;
         }
-        if offset.is_some() {
-            first.offset = offset;
+        if lim.offset.is_some() {
+            first.offset = lim.offset;
         }
-        if limit_expr.is_some() {
-            first.limit_expr = limit_expr;
+        if lim.limit_expr.is_some() {
+            first.limit_expr = lim.limit_expr;
         }
-        if offset_expr.is_some() {
-            first.offset_expr = offset_expr;
+        if lim.offset_expr.is_some() {
+            first.offset_expr = lim.offset_expr;
         }
-        if fetch_with_ties {
+        if lim.fetch_with_ties {
             first.fetch_with_ties = true;
         }
         if !locking.is_empty() {
@@ -393,7 +427,7 @@ impl<'a> Parser<'a> {
         {
             return Err(self.err("SKIP LOCKED and WITH TIES options cannot be used together"));
         }
-        Ok(first)
+        Ok(())
     }
 
     fn skip_leading_plus_before_number(&mut self) {

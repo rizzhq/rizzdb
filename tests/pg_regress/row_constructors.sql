@@ -106,6 +106,16 @@ INSERT INTO pg_rc_div VALUES (1, 1, 0);
 SELECT ROW(a, 1 / z) IS DISTINCT FROM NULL FROM pg_rc_div WHERE id = 1;
 -- @sqlstate
 SELECT ROW(a, 1 / z) IS NOT DISTINCT FROM NULL FROM pg_rc_div WHERE id = 1;
+-- Constant element errors in ROW(...) op NULL must not be silently folded away
+-- @sqlstate
+SELECT ROW(1 / 0, 2) = NULL;
+-- @sqlstate
+SELECT ROW(1, 1 / 0) <> NULL;
+-- @sqlstate
+SELECT NULL = ROW(1 / 0, 2);
+SELECT ROW() = NULL, ROW() <> NULL, ROW() < NULL, ROW(1, 2) = NULL, ROW(1, 2) <> NULL, NULL = ROW(1, 2);
+-- @sqlstate
+SELECT () = NULL;
 DROP TABLE pg_rc_div;
 
 DROP SEQUENCE IF EXISTS pg_rc_seq;

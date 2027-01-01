@@ -107,8 +107,17 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.parse_object_name()?;
-            let _ = self.eat_kw("RESTRICT");
-            return Ok(Statement::Utility(Utility::DropIndex { name, if_exists }));
+            let cascade = if self.eat_kw("CASCADE") {
+                true
+            } else {
+                let _ = self.eat_kw("RESTRICT");
+                false
+            };
+            return Ok(Statement::Utility(Utility::DropIndex {
+                name,
+                if_exists,
+                cascade,
+            }));
         }
         if self.eat_kw("TABLE") {
             let if_exists = if self.eat_kw("IF") {

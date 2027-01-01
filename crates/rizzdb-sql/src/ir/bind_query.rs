@@ -435,10 +435,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         bound_from: Option<BoundFrom>,
         bound_joins: Vec<BoundJoin>,
     ) -> Result<Box<BoundSelect>> {
-        let check_col_limit = |count: usize| -> Result<()> {
-            crate::Limit::Columns.check(count, || "query".into())?;
-            Ok(())
-        };
         let filter = select
             .filter
             .as_ref()
@@ -474,7 +470,6 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         if self.mode == BindMode::Strict && having.as_ref().is_some_and(contains_window) {
             return Err(invalid("window functions are not allowed in HAVING"));
         }
-
         if select.from.is_none()
             && self.mode == BindMode::Strict
             && crate::grouping::select_is_aggregate(select)
@@ -482,227 +477,14 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             return Err(invalid("aggregates and GROUP BY require a FROM clause"));
         }
 
-        // Register named WINDOW clauses for this SELECT (restored unconditionally below).
-        let saved_windows = if select.windows.is_empty() && self.window_defs.is_empty() {
-            None
-        } else {
-            let prev = core::mem::take(&mut self.window_defs);
-            for (wname, wspec) in &select.windows {
-                if self.window_defs.contains_key(wname) {
-                    self.window_defs = prev;
-                    return Err(invalid(format!("window {wname:?} is already defined")));
-                }
-                self.window_defs.insert(wname.clone(), wspec.clone());
-            }
-            Some(prev)
-        };
-        // Bind SELECT projections (expanding `*` and `table.*`).
-        let mut projections = Vec::new();
-        for item in &select.items {
-            match item {
-                SelectItem::Wildcard(span) => {
-                    if select.from.is_none() && self.mode == BindMode::Strict {
-                        if let Some(prev) = saved_windows {
-                            self.window_defs = prev;
-                        }
-                        return Err(invalid("SELECT * with no tables specified is not valid"));
-                    }
-                    let capture = self.capturing_view();
-                    let mut star_origins = Vec::new();
-                    let mut star_sql = Vec::new();
-                    let mut star_expandable = span.is_some();
-                    {
-                        let Some(scope) = self.scope_stack.last() else {
-                            continue;
-                        };
-                        for entry in scope.star() {
-                            if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
-                                if let Some(prev) = saved_windows {
-                                    self.window_defs = prev;
-                                }
-                                return Err(e);
-                            }
-                            if capture {
-                                star_origins.extend(entry.origins());
-                                if star_expandable {
-                                    if let Some(rendered) = format_expanded_entry(scope, entry) {
-                                        star_sql.push(rendered);
-                                    } else {
-                                        star_expandable = false;
-                                    }
-                                }
-                            }
-                            let expr = entry.to_expr(0);
-                            let data_type =
-                                expr.describe_data_type().unwrap_or(entry.binding.data_type);
-                            projections.push(BoundProjection {
-                                name: entry.name.clone(),
-                                expr,
-                                data_type,
-                            });
-                        }
-                    }
-                    if !star_origins.is_empty() {
-                        self.record_origins(star_origins);
-                    }
-                    if star_expandable && !star_sql.is_empty() {
-                        self.record_star_expansion(*span, star_sql.join(", "));
-                    }
-                }
-                SelectItem::QualifiedWildcard(qual, span) => {
-                    let mut matched = false;
-                    let capture = self.capturing_view();
-                    let mut star_origins = Vec::new();
-                    let mut star_sql = Vec::new();
-                    let mut star_expandable = span.is_some();
-                    {
-                        let Some(scope) = self.scope_stack.last() else {
-                            continue;
-                        };
-                        for entry in scope.qualified_star(qual) {
-                            matched = true;
-                            if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
-                                if let Some(prev) = saved_windows {
-                                    self.window_defs = prev;
-                                }
-                                return Err(e);
-                            }
-                            if capture {
-                                star_origins.extend(entry.origins());
-                                if star_expandable {
-                                    if entry_ref_is_unambiguous(scope, entry) {
-                                        star_sql.push(format_qualified_entry(entry));
-                                    } else {
-                                        star_expandable = false;
-                                    }
-                                }
-                            }
-                            projections.push(BoundProjection {
-                                name: entry.name.clone(),
-                                expr: TypedExpr::Column(entry.binding),
-                                data_type: entry.binding.data_type,
-                            });
-                        }
-                    }
-                    if !matched && self.mode == BindMode::Strict {
-                        if let Some(prev) = saved_windows {
-                            self.window_defs = prev;
-                        }
-                        return Err(Error::UnknownTableName { name: qual.clone() });
-                    }
-                    if !star_origins.is_empty() {
-                        self.record_origins(star_origins);
-                    }
-                    if star_expandable && !star_sql.is_empty() {
-                        self.record_star_expansion(*span, star_sql.join(", "));
-                    }
-                }
-                SelectItem::Column { col, alias } => {
-                    if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
-                        if let Some(prev) = saved_windows {
-                            self.window_defs = prev;
-                        }
-                        return Err(e);
-                    }
-                    let expr = match self.bind_expr_inner(&SqlExpr::Column(col.clone()), params) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            if let Some(prev) = saved_windows {
-                                self.window_defs = prev;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    let dt = expr.describe_data_type().unwrap_or(DataType::Int64);
-                    let name = alias.clone().unwrap_or_else(|| col.column.clone());
-                    projections.push(BoundProjection {
-                        name,
-                        expr,
-                        data_type: dt,
-                    });
-                }
-                SelectItem::Agg { func, col, alias } => {
-                    if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
-                        if let Some(prev) = saved_windows {
-                            self.window_defs = prev;
-                        }
-                        return Err(e);
-                    }
-                    let mut arg_expr = match col
-                        .as_ref()
-                        .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
-                        .transpose()
-                    {
-                        Ok(e) => e,
-                        Err(e) => {
-                            if let Some(prev) = saved_windows {
-                                self.window_defs = prev;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    if let Err(e) = self.validate_agg_operand(*func, arg_expr.as_mut(), params) {
-                        if let Some(prev) = saved_windows {
-                            self.window_defs = prev;
-                        }
-                        return Err(e);
-                    }
-                    let out_ty = agg_output_type(
-                        *func,
-                        arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
-                    );
-                    let name = alias.clone().unwrap_or_else(|| func.name().to_owned());
-                    projections.push(BoundProjection {
-                        name,
-                        expr: TypedExpr::Agg {
-                            func: *func,
-                            arg: arg_expr.map(Box::new),
-                            delim: None,
-                            filter: None,
-                            order_by: None,
-                            ty: out_ty,
-                        },
-                        data_type: out_ty,
-                    });
-                }
-                SelectItem::Expr { expr, alias } => {
-                    if let Err(e) = check_col_limit(projections.len().saturating_add(1)) {
-                        if let Some(prev) = saved_windows {
-                            self.window_defs = prev;
-                        }
-                        return Err(e);
-                    }
-                    let bound_expr = match self.bind_expr_inner(expr, params) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            if let Some(prev) = saved_windows {
-                                self.window_defs = prev;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    // PostgreSQL resolves all-unknown / all-NULL projection expressions
-                    // (e.g. `COALESCE(NULL, NULL)`, `GREATEST(NULL, NULL)`, `SELECT NULL`)
-                    // to `TEXT` (OID 25), not `INT8` (OID 20).
-                    let dt = bound_expr.describe_data_type().unwrap_or(DataType::Text);
-                    let name = alias
-                        .clone()
-                        .unwrap_or_else(|| figure_col_name(expr, Some(&bound_expr)));
-                    projections.push(BoundProjection {
-                        name,
-                        expr: bound_expr,
-                        data_type: dt,
-                    });
-                }
-            }
-        }
-
-        // Bind non-set-op ORDER BY and DISTINCT ON against projections + FROM scope; set-operation
-        // ORDER BY is bound after `unions` strictly against the unified `output_schema`.
-        let mut order_by = Vec::with_capacity(select.order_by.len());
-        let mut distinct_on = Vec::new();
-        if select.unions.is_empty() {
-            let bind_order_res: Result<()> = (|| {
+        // Register named WINDOW clauses for projections + non-set-op ORDER BY / DISTINCT ON,
+        // restoring previous window defs unconditionally on return.
+        let saved_windows = self.push_named_windows(&select.windows)?;
+        let proj_and_order_res = (|| -> Result<_> {
+            let projections = self.bind_select_projections(select, params)?;
+            let mut order_by = Vec::with_capacity(select.order_by.len());
+            let mut distinct_on = Vec::new();
+            if select.unions.is_empty() {
                 for OrderItem { target, order } in &select.order_by {
                     let bound_target = self.bind_order_item_target(target, &projections, params)?;
                     order_by.push(BoundOrderItem {
@@ -716,336 +498,44 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                     &mut order_by,
                     params,
                 )?;
-                Ok(())
-            })();
-            if let Some(prev) = saved_windows {
-                self.window_defs = prev;
             }
-            bind_order_res?;
-        } else if let Some(prev) = saved_windows {
+            Ok((projections, order_by, distinct_on))
+        })();
+        if let Some(prev) = saved_windows {
             self.window_defs = prev;
         }
+        let (mut projections, mut order_by, distinct_on) = proj_and_order_res?;
 
         if select.unions.is_empty() && self.mode == BindMode::Strict {
-            for item in &order_by {
-                let dt = match &item.target {
-                    BoundOrderTarget::OutputSlot(s) => projections.get(s.0).map(|p| p.data_type),
-                    BoundOrderTarget::Expr(e) => e.describe_data_type(),
-                };
-                if dt.is_some_and(|dt| !dt.is_orderable()) {
-                    return Err(invalid("ORDER BY on Json"));
-                }
-            }
-        }
-        // PostgreSQL rule (`42P10`): under `SELECT DISTINCT`, each sort key is an output.
-        if select.unions.is_empty() && select.distinct && self.mode == BindMode::Strict {
-            for item in &order_by {
-                if let BoundOrderTarget::Expr(e) = &item.target
-                    && !matches!(e, TypedExpr::Literal(..))
-                    && !projections.iter().any(|p| p.expr == *e)
-                {
-                    return Err(Error::query_error(
-                        rizzdb_core::QueryErrorKind::InvalidColumnReference,
-                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
-                    ));
-                }
-            }
+            self.validate_non_union_order_by(select.distinct, &projections, &mut order_by)?;
         }
 
-        let mut bind_count = |e: &Option<Box<SqlExpr>>| -> Result<Option<TypedExpr>> {
-            e.as_ref()
-                .map(|e| {
-                    let mut bound = self.bind_expr_inner(e, params)?;
-                    param_as(&mut bound, DataType::Int64, params);
-                    check_count_expr(&bound)?;
-                    Ok(bound)
-                })
-                .transpose()
-        };
-        let limit_expr = bind_count(&select.limit_expr)?;
-        let offset_expr = bind_count(&select.offset_expr)?;
+        let limit_expr = self.bind_count_expr(&select.limit_expr, params)?;
+        let offset_expr = self.bind_count_expr(&select.offset_expr, params)?;
 
-        // Bind UNION / INTERSECT / EXCEPT [ALL] branches outside the left arm's FROM scope
-        // (but with same CTEs).
-        let mut unions = Vec::with_capacity(select.unions.len());
-        if !select.unions.is_empty() {
-            let saved_scope = self.scope_stack.pop();
-            let saved_outer = self.outer_ref_stack.pop();
-            let mut branch_res: Result<()> = Ok(());
-            for (op, all, branch) in &select.unions {
-                match self.bind_select(branch, params) {
-                    Ok(bound_branch) => {
-                        if bound_branch.output_schema.len() != projections.len() {
-                            let op_name = match op {
-                                SetOp::Union => "UNION",
-                                SetOp::Intersect => "INTERSECT",
-                                SetOp::Except => "EXCEPT",
-                            };
-                            branch_res = Err(invalid(format!(
-                                "each {op_name} query must have the same number of columns (left has {}, right has {})",
-                                projections.len(),
-                                bound_branch.output_schema.len()
-                            )));
-                            break;
-                        }
-                        unions.push(BoundUnionBranch {
-                            op: *op,
-                            all: *all,
-                            select: bound_branch,
-                        });
-                    }
-                    Err(e) => {
-                        branch_res = Err(e);
-                        break;
-                    }
-                }
-            }
-            if let Some(s) = saved_scope {
-                self.scope_stack.push(s);
-            }
-            if let Some(mut o) = saved_outer {
-                for ub in &unions {
-                    for b in &ub.select.outer_refs {
-                        if !o.contains(b) {
-                            o.push(*b);
-                        }
-                    }
-                }
-                self.outer_ref_stack.push(o);
-            }
-            branch_res?;
-        }
-
-        // Compute unified output schema (folding UNION branch column types so untyped NULLs,
-        // `$n` parameters, and untyped string literals adopt their sibling branches' type).
+        let mut unions = self.bind_select_unions(select, projections.len(), params)?;
         let mut output_schema: Vec<(String, DataType)> = projections
             .iter()
             .map(|p| (p.name.clone(), p.data_type))
             .collect();
         if !unions.is_empty() {
-            for (col_idx, (_, col_dt)) in output_schema.iter_mut().enumerate() {
-                let first_dt = projections
-                    .get(col_idx)
-                    .filter(|p| !is_untyped_text_literal(&p.expr))
-                    .and_then(|p| p.expr.expr_type().as_data_type());
-                let branch_dts = core::iter::once(first_dt).chain(
-                    unions
-                        .iter()
-                        .map(|ub| bound_select_typed_col_type(&ub.select, col_idx)),
-                );
-                // Untyped `NULL`, `$n`, and string literals take their peers' type; typed arms
-                // must share one.
-                let mut common: Option<DataType> = None;
-                for dt in branch_dts.flatten() {
-                    common = Some(match common {
-                        None => dt,
-                        Some(prev) => prev.common_type(dt).ok_or_else(|| Error::InvalidQuery {
-                            kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
-                            message: format!("UNION types {prev:?} and {dt:?} cannot be matched"),
-                        })?,
-                    });
-                }
-                let common = common.or_else(|| {
-                    let any_text_lit = projections
-                        .get(col_idx)
-                        .is_some_and(|p| is_untyped_text_literal(&p.expr))
-                        || unions
-                            .iter()
-                            .any(|ub| bound_select_has_text_lit(&ub.select, col_idx));
-                    any_text_lit.then_some(DataType::Text)
-                });
-                if let Some(common) = common {
-                    *col_dt = common;
-                    if let Some(proj) = projections.get_mut(col_idx) {
-                        param_as(&mut proj.expr, common, params);
-                        coerce_untyped_literal_to(&mut proj.expr, common, self.catalog)?;
-                        proj.data_type = common;
-                    }
-                    for ub in &mut unions {
-                        propagate_union_col_type(
-                            &mut ub.select,
-                            col_idx,
-                            common,
-                            params,
-                            self.catalog,
-                        )?;
-                    }
-                }
-            }
-
-            // PostgreSQL rule (`transformSetOperationStmt`): trailing set-operation `ORDER BY`
-            // resolves strictly against the unified output schema (unqualified result column names
-            // or ordinals only — never the first arm's `FROM` scope, qualified names, or arbitrary
-            // expressions).
-            for OrderItem { target, order } in &select.order_by {
-                let bound_target = match target {
-                    OrderTarget::Ordinal(ord) => {
-                        if *ord == 0 || *ord > output_schema.len() {
-                            if self.mode == BindMode::Strict {
-                                return Err(Error::query_error(
-                                    rizzdb_core::QueryErrorKind::InvalidColumnReference,
-                                    format!(
-                                        "ORDER BY position {ord} is out of range (1..={})",
-                                        output_schema.len()
-                                    ),
-                                ));
-                            }
-                            BoundOrderTarget::OutputSlot(SlotId(0))
-                        } else {
-                            BoundOrderTarget::OutputSlot(SlotId(*ord - 1))
-                        }
-                    }
-                    OrderTarget::Col(col) => {
-                        if col.table.is_some() {
-                            if self.mode == BindMode::Permissive {
-                                BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(col.clone()))
-                            } else {
-                                return Err(invalid(
-                                    "invalid UNION/INTERSECT/EXCEPT ORDER BY clause: only result column names or positions can be used",
-                                ));
-                            }
-                        } else {
-                            let alias_hits = order_output_hits(
-                                col,
-                                output_schema.iter().map(|(name, _)| name.as_str()),
-                            );
-                            match alias_hits.as_slice() {
-                                [pos] => BoundOrderTarget::OutputSlot(SlotId(*pos)),
-                                [pos, ..] => {
-                                    if self.mode == BindMode::Strict {
-                                        return Err(Error::query_error(
-                                            rizzdb_core::QueryErrorKind::AmbiguousColumn,
-                                            format!("ambiguous ORDER BY column {:?}", col.column),
-                                        ));
-                                    }
-                                    BoundOrderTarget::OutputSlot(SlotId(*pos))
-                                }
-                                [] => {
-                                    if self.mode == BindMode::Permissive {
-                                        BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(
-                                            col.clone(),
-                                        ))
-                                    } else {
-                                        return Err(Error::UnknownColumnName {
-                                            name: col.column.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    OrderTarget::Agg { .. } | OrderTarget::Expr(_) => {
-                        if self.mode == BindMode::Strict {
-                            return Err(invalid(
-                                "invalid UNION/INTERSECT/EXCEPT ORDER BY clause: only result column names or positions can be used",
-                            ));
-                        }
-                        BoundOrderTarget::OutputSlot(SlotId(0))
-                    }
-                };
-                if self.mode == BindMode::Strict
-                    && let BoundOrderTarget::OutputSlot(slot) = &bound_target
-                    && output_schema
-                        .get(slot.0)
-                        .is_some_and(|(_, dt)| !dt.is_orderable())
-                {
-                    return Err(invalid("ORDER BY on Json"));
-                }
-                order_by.push(BoundOrderItem {
-                    target: bound_target,
-                    order: *order,
-                });
-            }
+            self.unify_union_output_schema(
+                &mut projections,
+                &mut unions,
+                &mut output_schema,
+                params,
+            )?;
+            order_by = self.bind_union_order_by(select, &output_schema)?;
         }
 
-        let mut locking: Vec<BoundRowLock> = Vec::new();
-        if !select.locking.is_empty() {
-            if select.distinct || !select.distinct_on.is_empty() {
-                return Err(Error::Unsupported {
-                    message: "FOR UPDATE/SHARE is not allowed with DISTINCT clause".into(),
-                });
-            }
-            if !group_by.is_empty() {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: "FOR UPDATE/SHARE is not allowed with GROUP BY clause".into(),
-                });
-            }
-            if having.is_some() {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: "FOR UPDATE/SHARE is not allowed with HAVING clause".into(),
-                });
-            }
-            if !unions.is_empty() {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: "FOR UPDATE/SHARE is not allowed with UNION".into(),
-                });
-            }
-            if crate::grouping::select_is_aggregate(select) {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::Syntax,
-                    message: "FOR UPDATE/SHARE is not allowed with aggregate functions".into(),
-                });
-            }
-
-            // Collect base tables in FROM/JOIN order: `(relation_index, table_id, qualifier)`.
-            let mut base_tables: Vec<(usize, TableId, String)> = Vec::new();
-            if let Some(BoundFrom::Table { def, qualifier, .. }) = &bound_from {
-                base_tables.push((0, def.id, qualifier.clone()));
-            }
-            for (i, j) in bound_joins.iter().enumerate() {
-                if let BoundFrom::Table { def, qualifier, .. } = &j.right {
-                    base_tables.push((i + 1, def.id, qualifier.clone()));
-                }
-            }
-
-            let mut push_lock = |entry: BoundRowLock| {
-                if let Some(existing) = locking
-                    .iter_mut()
-                    .find(|l| l.relation_index == entry.relation_index)
-                {
-                    existing.mode = existing.mode.max_mode(entry.mode);
-                    existing.wait = entry.wait;
-                } else {
-                    locking.push(entry);
-                }
-            };
-
-            for clause in &select.locking {
-                if clause.of_tables.is_empty() {
-                    for &(relation_index, table, _) in &base_tables {
-                        push_lock(BoundRowLock {
-                            table,
-                            relation_index,
-                            mode: clause.mode,
-                            wait: clause.wait,
-                        });
-                    }
-                } else {
-                    for target_name in &clause.of_tables {
-                        let found = base_tables
-                            .iter()
-                            .find(|(_, _, q)| q.eq_ignore_ascii_case(target_name));
-                        let Some(&(relation_index, table, _)) = found else {
-                            return Err(Error::InvalidQuery {
-                                kind: rizzdb_core::QueryErrorKind::Syntax,
-                                message: format!(
-                                    "FOR UPDATE/SHARE OF table \"{target_name}\" not found in FROM clause"
-                                ),
-                            });
-                        };
-                        push_lock(BoundRowLock {
-                            table,
-                            relation_index,
-                            mode: clause.mode,
-                            wait: clause.wait,
-                        });
-                    }
-                }
-            }
-        }
+        let locking = self.bind_select_locking(
+            select,
+            &group_by,
+            &having,
+            &unions,
+            &bound_from,
+            &bound_joins,
+        )?;
 
         let outer_refs = self.outer_ref_stack.last().cloned().unwrap_or_default();
         let scope = if let Some(top) = self.scope_stack.last_mut() {
@@ -1082,6 +572,559 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
                 )
             }),
         }))
+    }
+
+    fn push_named_windows(
+        &mut self,
+        windows: &[(String, SqlWindowSpec)],
+    ) -> Result<Option<FxMap<String, SqlWindowSpec>>> {
+        if windows.is_empty() && self.window_defs.is_empty() {
+            return Ok(None);
+        }
+        let prev = core::mem::take(&mut self.window_defs);
+        for (wname, wspec) in windows {
+            if self.window_defs.contains_key(wname) {
+                self.window_defs = prev;
+                return Err(invalid(format!("window {wname:?} is already defined")));
+            }
+            self.window_defs.insert(wname.clone(), wspec.clone());
+        }
+        Ok(Some(prev))
+    }
+
+    fn check_col_limit(count: usize) -> Result<()> {
+        crate::Limit::Columns.check(count, || "query".into())?;
+        Ok(())
+    }
+
+    fn bind_select_projections(
+        &mut self,
+        select: &SelectStmt,
+        params: &mut [Option<DataType>],
+    ) -> Result<Vec<BoundProjection>> {
+        let mut projections = Vec::new();
+        for item in &select.items {
+            match item {
+                SelectItem::Wildcard(span) => {
+                    self.bind_wildcard_projection(select.from.is_none(), *span, &mut projections)?;
+                }
+                SelectItem::QualifiedWildcard(qual, span) => {
+                    self.bind_qualified_wildcard_projection(qual, *span, &mut projections)?;
+                }
+                SelectItem::Column { col, alias } => {
+                    Self::check_col_limit(projections.len().saturating_add(1))?;
+                    let expr = self.bind_expr_inner(&SqlExpr::Column(col.clone()), params)?;
+                    let dt = expr.describe_data_type().unwrap_or(DataType::Int64);
+                    let name = alias.clone().unwrap_or_else(|| col.column.clone());
+                    projections.push(BoundProjection {
+                        name,
+                        expr,
+                        data_type: dt,
+                    });
+                }
+                SelectItem::Agg { func, col, alias } => {
+                    Self::check_col_limit(projections.len().saturating_add(1))?;
+                    let mut arg_expr = col
+                        .as_ref()
+                        .map(|c| self.bind_expr_inner(&SqlExpr::Column(c.clone()), params))
+                        .transpose()?;
+                    self.validate_agg_operand(*func, arg_expr.as_mut(), params)?;
+                    let out_ty = agg_output_type(
+                        *func,
+                        arg_expr.as_ref().and_then(TypedExpr::describe_data_type),
+                    );
+                    let name = alias.clone().unwrap_or_else(|| func.name().to_owned());
+                    projections.push(BoundProjection {
+                        name,
+                        expr: TypedExpr::Agg {
+                            func: *func,
+                            arg: arg_expr.map(Box::new),
+                            delim: None,
+                            filter: None,
+                            order_by: None,
+                            ty: out_ty,
+                        },
+                        data_type: out_ty,
+                    });
+                }
+                SelectItem::Expr { expr, alias } => {
+                    Self::check_col_limit(projections.len().saturating_add(1))?;
+                    let bound_expr = self.bind_expr_inner(expr, params)?;
+                    // PostgreSQL resolves all-unknown / all-NULL projection expressions
+                    // (e.g. `COALESCE(NULL, NULL)`, `GREATEST(NULL, NULL)`, `SELECT NULL`)
+                    // to `TEXT` (OID 25), not `INT8` (OID 20).
+                    let dt = bound_expr.describe_data_type().unwrap_or(DataType::Text);
+                    let name = alias
+                        .clone()
+                        .unwrap_or_else(|| figure_col_name(expr, Some(&bound_expr)));
+                    projections.push(BoundProjection {
+                        name,
+                        expr: bound_expr,
+                        data_type: dt,
+                    });
+                }
+            }
+        }
+        Ok(projections)
+    }
+
+    fn bind_wildcard_projection(
+        &mut self,
+        no_from: bool,
+        span: Option<(usize, usize)>,
+        projections: &mut Vec<BoundProjection>,
+    ) -> Result<()> {
+        if no_from && self.mode == BindMode::Strict {
+            return Err(invalid("SELECT * with no tables specified is not valid"));
+        }
+        let capture = self.capturing_view();
+        let mut star_origins = Vec::new();
+        let mut star_sql = Vec::new();
+        let mut star_expandable = span.is_some();
+        let Some(scope) = self.scope_stack.last() else {
+            return Ok(());
+        };
+        for entry in scope.star() {
+            Self::check_col_limit(projections.len().saturating_add(1))?;
+            if capture {
+                star_origins.extend(entry.origins());
+                if star_expandable {
+                    if let Some(rendered) = format_expanded_entry(scope, entry) {
+                        star_sql.push(rendered);
+                    } else {
+                        star_expandable = false;
+                    }
+                }
+            }
+            let expr = entry.to_expr(0);
+            let data_type = expr.describe_data_type().unwrap_or(entry.binding.data_type);
+            projections.push(BoundProjection {
+                name: entry.name.clone(),
+                expr,
+                data_type,
+            });
+        }
+        if !star_origins.is_empty() {
+            self.record_origins(star_origins);
+        }
+        if star_expandable && !star_sql.is_empty() {
+            self.record_star_expansion(span, star_sql.join(", "));
+        }
+        Ok(())
+    }
+
+    fn bind_qualified_wildcard_projection(
+        &mut self,
+        qual: &str,
+        span: Option<(usize, usize)>,
+        projections: &mut Vec<BoundProjection>,
+    ) -> Result<()> {
+        let mut matched = false;
+        let capture = self.capturing_view();
+        let mut star_origins = Vec::new();
+        let mut star_sql = Vec::new();
+        let mut star_expandable = span.is_some();
+        let Some(scope) = self.scope_stack.last() else {
+            return Ok(());
+        };
+        for entry in scope.qualified_star(qual) {
+            matched = true;
+            Self::check_col_limit(projections.len().saturating_add(1))?;
+            if capture {
+                star_origins.extend(entry.origins());
+                if star_expandable {
+                    if entry_ref_is_unambiguous(scope, entry) {
+                        star_sql.push(format_qualified_entry(entry));
+                    } else {
+                        star_expandable = false;
+                    }
+                }
+            }
+            projections.push(BoundProjection {
+                name: entry.name.clone(),
+                expr: TypedExpr::Column(entry.binding),
+                data_type: entry.binding.data_type,
+            });
+        }
+        if !matched && self.mode == BindMode::Strict {
+            return Err(Error::UnknownTableName {
+                name: qual.to_owned(),
+            });
+        }
+        if !star_origins.is_empty() {
+            self.record_origins(star_origins);
+        }
+        if star_expandable && !star_sql.is_empty() {
+            self.record_star_expansion(span, star_sql.join(", "));
+        }
+        Ok(())
+    }
+
+    fn validate_non_union_order_by(
+        &self,
+        distinct: bool,
+        projections: &[BoundProjection],
+        order_by: &mut [BoundOrderItem],
+    ) -> Result<()> {
+        for item in order_by.iter() {
+            let dt = match &item.target {
+                BoundOrderTarget::OutputSlot(s) => projections.get(s.0).map(|p| p.data_type),
+                BoundOrderTarget::Expr(e) => e.describe_data_type(),
+            };
+            if dt.is_some_and(|dt| !dt.is_orderable()) {
+                return Err(invalid("ORDER BY on Json"));
+            }
+        }
+        // PostgreSQL rule (`42P10`): under `SELECT DISTINCT`, each sort key is an output.
+        // Match via `expr_eq_modulo_scope` (handling fresh subquery `ScopeId`s) and rewrite to
+        // `OutputSlot` so repeated volatile expressions evaluate once.
+        if distinct {
+            for item in order_by.iter_mut() {
+                if let BoundOrderTarget::Expr(e) = &item.target
+                    && !matches!(e, TypedExpr::Literal(..))
+                {
+                    if let Some(idx) = projections
+                        .iter()
+                        .position(|p| distinct_on::expr_eq_modulo_scope(&p.expr, e))
+                    {
+                        item.target = BoundOrderTarget::OutputSlot(SlotId(idx));
+                    } else {
+                        return Err(Error::query_error(
+                            rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_count_expr(
+        &mut self,
+        expr: &Option<Box<SqlExpr>>,
+        params: &mut [Option<DataType>],
+    ) -> Result<Option<TypedExpr>> {
+        expr.as_ref()
+            .map(|e| {
+                let mut bound = self.bind_expr_inner(e, params)?;
+                param_as(&mut bound, DataType::Int64, params);
+                check_count_expr(&bound)?;
+                Ok(bound)
+            })
+            .transpose()
+    }
+
+    fn bind_select_unions(
+        &mut self,
+        select: &SelectStmt,
+        left_cols: usize,
+        params: &mut [Option<DataType>],
+    ) -> Result<Vec<BoundUnionBranch>> {
+        let mut unions = Vec::with_capacity(select.unions.len());
+        if select.unions.is_empty() {
+            return Ok(unions);
+        }
+        let saved_scope = self.scope_stack.pop();
+        let saved_outer = self.outer_ref_stack.pop();
+        let mut branch_res: Result<()> = Ok(());
+        for (op, all, branch) in &select.unions {
+            match self.bind_select(branch, params) {
+                Ok(bound_branch) => {
+                    if bound_branch.output_schema.len() != left_cols {
+                        let op_name = match op {
+                            SetOp::Union => "UNION",
+                            SetOp::Intersect => "INTERSECT",
+                            SetOp::Except => "EXCEPT",
+                        };
+                        branch_res = Err(invalid(format!(
+                            "each {op_name} query must have the same number of columns (left has {left_cols}, right has {})",
+                            bound_branch.output_schema.len()
+                        )));
+                        break;
+                    }
+                    unions.push(BoundUnionBranch {
+                        op: *op,
+                        all: *all,
+                        select: bound_branch,
+                    });
+                }
+                Err(e) => {
+                    branch_res = Err(e);
+                    break;
+                }
+            }
+        }
+        if let Some(s) = saved_scope {
+            self.scope_stack.push(s);
+        }
+        if let Some(mut o) = saved_outer {
+            for ub in &unions {
+                for b in &ub.select.outer_refs {
+                    if !o.contains(b) {
+                        o.push(*b);
+                    }
+                }
+            }
+            self.outer_ref_stack.push(o);
+        }
+        branch_res?;
+        Ok(unions)
+    }
+
+    fn unify_union_output_schema(
+        &self,
+        projections: &mut [BoundProjection],
+        unions: &mut [BoundUnionBranch],
+        output_schema: &mut [(String, DataType)],
+        params: &mut [Option<DataType>],
+    ) -> Result<()> {
+        for (col_idx, (_, col_dt)) in output_schema.iter_mut().enumerate() {
+            let first_dt = projections
+                .get(col_idx)
+                .filter(|p| !is_untyped_text_literal(&p.expr))
+                .and_then(|p| p.expr.expr_type().as_data_type());
+            let branch_dts = core::iter::once(first_dt).chain(
+                unions
+                    .iter()
+                    .map(|ub| bound_select_typed_col_type(&ub.select, col_idx)),
+            );
+            let mut common: Option<DataType> = None;
+            for dt in branch_dts.flatten() {
+                common = Some(match common {
+                    None => dt,
+                    Some(prev) => prev.common_type(dt).ok_or_else(|| Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                        message: format!("UNION types {prev:?} and {dt:?} cannot be matched"),
+                    })?,
+                });
+            }
+            let common = common.or_else(|| {
+                let any_text_lit = projections
+                    .get(col_idx)
+                    .is_some_and(|p| is_untyped_text_literal(&p.expr))
+                    || unions
+                        .iter()
+                        .any(|ub| bound_select_has_text_lit(&ub.select, col_idx));
+                any_text_lit.then_some(DataType::Text)
+            });
+            if let Some(common) = common {
+                *col_dt = common;
+                if let Some(proj) = projections.get_mut(col_idx) {
+                    param_as(&mut proj.expr, common, params);
+                    coerce_untyped_literal_to(&mut proj.expr, common, self.catalog)?;
+                    proj.data_type = common;
+                }
+                for ub in unions.iter_mut() {
+                    propagate_union_col_type(
+                        &mut ub.select,
+                        col_idx,
+                        common,
+                        params,
+                        self.catalog,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_union_order_by(
+        &self,
+        select: &SelectStmt,
+        output_schema: &[(String, DataType)],
+    ) -> Result<Vec<BoundOrderItem>> {
+        // PostgreSQL rule (`transformSetOperationStmt`): trailing set-operation `ORDER BY`
+        // resolves strictly against the unified output schema (unqualified result column names
+        // or ordinals only — never the first arm's `FROM` scope, qualified names, or arbitrary
+        // expressions).
+        let mut order_by = Vec::with_capacity(select.order_by.len());
+        for OrderItem { target, order } in &select.order_by {
+            let bound_target = self.bind_union_order_target(target, output_schema)?;
+            if self.mode == BindMode::Strict
+                && let BoundOrderTarget::OutputSlot(slot) = &bound_target
+                && output_schema
+                    .get(slot.0)
+                    .is_some_and(|(_, dt)| !dt.is_orderable())
+            {
+                return Err(invalid("ORDER BY on Json"));
+            }
+            order_by.push(BoundOrderItem {
+                target: bound_target,
+                order: *order,
+            });
+        }
+        Ok(order_by)
+    }
+
+    fn bind_union_order_target(
+        &self,
+        target: &OrderTarget,
+        output_schema: &[(String, DataType)],
+    ) -> Result<BoundOrderTarget> {
+        match target {
+            OrderTarget::Ordinal(ord) => {
+                if *ord == 0 || *ord > output_schema.len() {
+                    if self.mode == BindMode::Strict {
+                        return Err(Error::query_error(
+                            rizzdb_core::QueryErrorKind::InvalidColumnReference,
+                            format!(
+                                "ORDER BY position {ord} is out of range (1..={})",
+                                output_schema.len()
+                            ),
+                        ));
+                    }
+                    Ok(BoundOrderTarget::OutputSlot(SlotId(0)))
+                } else {
+                    Ok(BoundOrderTarget::OutputSlot(SlotId(*ord - 1)))
+                }
+            }
+            OrderTarget::Col(col) => {
+                if col.table.is_some() {
+                    if self.mode == BindMode::Permissive {
+                        return Ok(BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(
+                            col.clone(),
+                        )));
+                    }
+                    return Err(invalid(
+                        "invalid UNION/INTERSECT/EXCEPT ORDER BY clause: only result column names or positions can be used",
+                    ));
+                }
+                let alias_hits =
+                    order_output_hits(col, output_schema.iter().map(|(name, _)| name.as_str()));
+                match alias_hits.as_slice() {
+                    [pos] => Ok(BoundOrderTarget::OutputSlot(SlotId(*pos))),
+                    [pos, ..] => {
+                        if self.mode == BindMode::Strict {
+                            return Err(Error::query_error(
+                                rizzdb_core::QueryErrorKind::AmbiguousColumn,
+                                format!("ambiguous ORDER BY column {:?}", col.column),
+                            ));
+                        }
+                        Ok(BoundOrderTarget::OutputSlot(SlotId(*pos)))
+                    }
+                    [] => {
+                        if self.mode == BindMode::Permissive {
+                            Ok(BoundOrderTarget::Expr(TypedExpr::UnresolvedColumn(
+                                col.clone(),
+                            )))
+                        } else {
+                            Err(Error::UnknownColumnName {
+                                name: col.column.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+            OrderTarget::Agg { .. } | OrderTarget::Expr(_) => {
+                if self.mode == BindMode::Strict {
+                    return Err(invalid(
+                        "invalid UNION/INTERSECT/EXCEPT ORDER BY clause: only result column names or positions can be used",
+                    ));
+                }
+                Ok(BoundOrderTarget::OutputSlot(SlotId(0)))
+            }
+        }
+    }
+
+    fn bind_select_locking(
+        &self,
+        select: &SelectStmt,
+        group_by: &[TypedExpr],
+        having: &Option<TypedExpr>,
+        unions: &[BoundUnionBranch],
+        bound_from: &Option<BoundFrom>,
+        bound_joins: &[BoundJoin],
+    ) -> Result<Vec<BoundRowLock>> {
+        if select.locking.is_empty() {
+            return Ok(Vec::new());
+        }
+        if select.distinct || !select.distinct_on.is_empty() {
+            return Err(Error::Unsupported {
+                message: "FOR UPDATE/SHARE is not allowed with DISTINCT clause".into(),
+            });
+        }
+        if !group_by.is_empty() {
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: "FOR UPDATE/SHARE is not allowed with GROUP BY clause".into(),
+            });
+        }
+        if having.is_some() {
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: "FOR UPDATE/SHARE is not allowed with HAVING clause".into(),
+            });
+        }
+        if !unions.is_empty() {
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: "FOR UPDATE/SHARE is not allowed with UNION".into(),
+            });
+        }
+        if crate::grouping::select_is_aggregate(select) {
+            return Err(Error::InvalidQuery {
+                kind: rizzdb_core::QueryErrorKind::Syntax,
+                message: "FOR UPDATE/SHARE is not allowed with aggregate functions".into(),
+            });
+        }
+
+        let mut base_tables: Vec<(usize, TableId, String)> = Vec::new();
+        if let Some(BoundFrom::Table { def, qualifier, .. }) = bound_from {
+            base_tables.push((0, def.id, qualifier.clone()));
+        }
+        for (i, j) in bound_joins.iter().enumerate() {
+            if let BoundFrom::Table { def, qualifier, .. } = &j.right {
+                base_tables.push((i + 1, def.id, qualifier.clone()));
+            }
+        }
+
+        let mut locking: Vec<BoundRowLock> = Vec::new();
+        let mut push_lock = |entry: BoundRowLock| {
+            if let Some(existing) = locking
+                .iter_mut()
+                .find(|l| l.relation_index == entry.relation_index)
+            {
+                existing.mode = existing.mode.max_mode(entry.mode);
+                existing.wait = entry.wait;
+            } else {
+                locking.push(entry);
+            }
+        };
+
+        for clause in &select.locking {
+            if clause.of_tables.is_empty() {
+                for &(relation_index, table, _) in &base_tables {
+                    push_lock(BoundRowLock {
+                        table,
+                        relation_index,
+                        mode: clause.mode,
+                        wait: clause.wait,
+                    });
+                }
+            } else {
+                for target_name in &clause.of_tables {
+                    let found = base_tables
+                        .iter()
+                        .find(|(_, _, q)| q.eq_ignore_ascii_case(target_name));
+                    let Some(&(relation_index, table, _)) = found else {
+                        return Err(Error::InvalidQuery {
+                            kind: rizzdb_core::QueryErrorKind::Syntax,
+                            message: format!(
+                                "FOR UPDATE/SHARE OF table \"{target_name}\" not found in FROM clause"
+                            ),
+                        });
+                    };
+                    push_lock(BoundRowLock {
+                        table,
+                        relation_index,
+                        mode: clause.mode,
+                        wait: clause.wait,
+                    });
+                }
+            }
+        }
+        Ok(locking)
     }
 
     pub(super) fn bind_table_ref(

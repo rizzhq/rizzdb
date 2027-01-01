@@ -108,4 +108,7 @@ SELECT array_position(ARRAY[10, 20, 30], 10, 2147483647);
 SELECT array_position(ARRAY[10, 20, 30], 10, -2147483648);
 SELECT array_position('[-5:-4]={10,20}'::int4[], 20, 2147483647);
 
+-- Nested array subscripts preserve element type across chained indexing
+SELECT (ARRAY[ARRAY[10, 20], ARRAY[30, 40]])[1][2] > 15, ('{{10,20},{30,40}}'::int4[])[2][1] + 5;
+
 DROP TABLE pg_arr_tbl;

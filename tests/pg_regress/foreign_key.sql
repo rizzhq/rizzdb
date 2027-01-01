@@ -117,6 +117,24 @@ DELETE FROM pg_fk_self WHERE id = 2;
 DELETE FROM pg_fk_self WHERE id = 1;
 SELECT id, parent_id FROM pg_fk_self ORDER BY id;
 
+-- DROP INDEX [IF EXISTS] ... [CASCADE | RESTRICT] with dependent foreign keys
+CREATE TABLE pg_fk_idx_parent (id BIGINT PRIMARY KEY, code BIGINT NOT NULL);
+CREATE UNIQUE INDEX pg_fk_idx_parent_code ON pg_fk_idx_parent (code);
+CREATE TABLE pg_fk_idx_child (id BIGINT PRIMARY KEY, p_code BIGINT REFERENCES pg_fk_idx_parent(code));
+INSERT INTO pg_fk_idx_parent VALUES (1, 100);
+INSERT INTO pg_fk_idx_child VALUES (1, 100);
+-- @error
+DROP INDEX pg_fk_idx_parent_code;
+-- @error
+DROP INDEX pg_fk_idx_parent_code RESTRICT;
+DROP INDEX pg_fk_idx_parent_code CASCADE;
+INSERT INTO pg_fk_idx_child VALUES (2, 999);
+SELECT id, p_code FROM pg_fk_idx_child ORDER BY id;
+DROP INDEX IF EXISTS pg_fk_idx_nonexistent CASCADE;
+DROP INDEX IF EXISTS pg_fk_idx_nonexistent RESTRICT;
+DROP TABLE pg_fk_idx_child;
+DROP TABLE pg_fk_idx_parent;
+
 DROP TABLE pg_fk_self;
 DROP TABLE pg_fk_comp_child;
 DROP TABLE pg_fk_comp_parent;

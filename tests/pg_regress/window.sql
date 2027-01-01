@@ -268,6 +268,25 @@ SELECT
 FROM pg_win_emp
 ORDER BY sal_rank ASC;
 
+-- 3-arg LAG/LEAD default type compatibility (PG branch-type checks + untyped literal coercion)
+SELECT
+    LAG(1, 1, '42') OVER () AS lag_lit,
+    LAG(1::int, 1, 2.5::numeric) OVER () AS lag_num,
+    LAG('2025-01-01'::date, 1, '2025-01-02') OVER () AS lag_date,
+    LEAD(1, 1, 99) OVER () AS lead_int;
+
+-- @error
+SELECT LAG(1, 1, true) OVER ();
+
+-- @error
+SELECT LEAD('a'::text, 1, 42) OVER ();
+
+-- @error
+SELECT LAG(id, 1, UPPER('bad')) OVER (ORDER BY id) FROM pg_win_emp;
+
+-- @sqlstate
+SELECT LAG(1, 1, 'hello') OVER ();
+
 DROP SEQUENCE pg_win_seq;
 DROP TABLE pg_win_lazy;
 DROP TABLE pg_win_emp;
