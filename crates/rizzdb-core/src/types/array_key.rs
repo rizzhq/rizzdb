@@ -1,4 +1,4 @@
-//! Order-preserving prefix-free key codec for [`ArrayVal`] (`ADR-0104`).
+//! Order-preserving prefix-free key codec for [`ArrayVal`] (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -27,7 +27,7 @@ const DEC_ZERO_TAG: u8 = 0x80;
 const DEC_POS_TAG: u8 = 0xC0;
 const DEC_EXP_BIAS: i16 = 64;
 
-/// Appends the prefix-free, order-preserving key encoding of `arr` to `out` (`ADR-0104`).
+/// Appends the prefix-free, order-preserving key encoding of `arr` to `out` (`docs/internals/sql-and-types.md`).
 ///
 /// Format:
 /// - For each element in row-major order: `0x01` + self-delimiting element key (non-null) or
@@ -57,7 +57,7 @@ pub(crate) fn encode_array_key(out: &mut Vec<u8>, arr: &ArrayVal) {
 }
 
 /// Byte length of the lossless `(months, days)` trailer appended for an `INTERVAL[]` ordered-index
-/// component (`8` bytes per non-NULL element; `0` for non-interval arrays; `ADR-0127`).
+/// component (`8` bytes per non-NULL element; `0` for non-interval arrays; `docs/internals/sql-and-types.md`).
 pub(crate) fn array_interval_trailer_len(arr: &ArrayVal) -> usize {
     if arr.elem_tag() != ArrayElemType::TAG_INTERVAL {
         return 0;
@@ -67,7 +67,7 @@ pub(crate) fn array_interval_trailer_len(arr: &ArrayVal) -> usize {
 }
 
 /// Appends the unflipped lossless `(months: i32 BE, days: i32 BE)` trailer for every non-NULL
-/// element of an `INTERVAL[]` value (`ADR-0127`).
+/// element of an `INTERVAL[]` value (`docs/internals/sql-and-types.md`).
 pub(crate) fn push_array_interval_trailer(arr: &ArrayVal, mut push: impl FnMut(&[u8])) {
     debug_assert_eq!(arr.elem_tag(), ArrayElemType::TAG_INTERVAL);
     for v in arr.iter() {
@@ -87,7 +87,7 @@ pub(crate) struct IntervalArraySortParts {
 
 impl IntervalArraySortParts {
     /// Consumes `(months, days)` trailer entries for each non-NULL element from `trailer` and
-    /// reconstructs the exact [`ArrayVal`] (`ADR-0127`).
+    /// reconstructs the exact [`ArrayVal`] (`docs/internals/sql-and-types.md`).
     pub(crate) fn finish_with_trailer(self, trailer: &mut &[u8]) -> Option<ArrayVal> {
         let mut values = Vec::with_capacity(self.spans.len());
         for opt_span in self.spans {
@@ -378,7 +378,7 @@ fn encode_key_elem(out: &mut Vec<u8>, v: &Value) {
             );
         }
         Value::Null | Value::Json(_) | Value::Array(_) => {
-            panic!("{v:?} cannot be an ordered array key element (ADR-0104)")
+            panic!("{v:?} cannot be an ordered array key element (docs/internals/sql-and-types.md)")
         }
     }
 }

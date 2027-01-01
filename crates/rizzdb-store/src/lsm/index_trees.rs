@@ -23,7 +23,7 @@ impl LsmAuthority {
             .collect()
     }
 
-    /// Whether `tree` is an index tree in `Building` (ADR-0030 decision 3).
+    /// Whether `tree` is an index tree in `Building` (docs/internals/indexes-and-segments.md).
     pub(super) fn index_building(&self, tree: Tree) -> bool {
         match tree {
             Tree::Index(i) => self.index_states.lock().get(&i) == Some(&IndexTreeState::Building),
@@ -31,7 +31,7 @@ impl LsmAuthority {
         }
     }
 
-    /// Writes `entries` (ADR-0030 decision 3; sorted, distinct keys, each with its
+    /// Writes `entries` (docs/internals/indexes-and-segments.md; sorted, distinct keys, each with its
     /// owner) of index `index` as runs of entries at `t0`: one temporary run (`split = false`,
     /// an unsynced spill never registered in the manifest), or final synced runs closed at
     /// `run_target_bytes` (`split = true`, synced along with the directory). Every file created
@@ -184,7 +184,7 @@ impl LsmAuthority {
         })))
     }
 
-    /// Installs index `index`'s backfill `runs` (ADR-0030 decision 3, build step 4)
+    /// Installs index `index`'s backfill `runs` (docs/internals/indexes-and-segments.md build step 4)
     /// as its tree's last level and its state `Backfilled`, in one manifest edit. `Ok(false)`
     /// (nothing changed) while the table has no entry, its `replay_from` is below `t0` (the
     /// runs' timestamp; a flush or checkpoint raises it) or the tree is not in the entry yet.

@@ -233,7 +233,7 @@ fn loom_failed_sync_wakes_every_waiter() {
     });
 }
 
-/// `CommitPipeline::bulk_gate` (`ADR-0051`): shared committers (`read(&bulk_gate)`) and an
+/// `CommitPipeline::bulk_gate` (`docs/internals/storage-and-wal.md`): shared committers (`read(&bulk_gate)`) and an
 /// exclusive direct-run `bulk_load` (`write(&bulk_gate)`) never interleave across `load_ts`,
 /// draining any in-flight `Async` commits before direct install and publishing strictly dense
 /// timestamps `1..=3`.

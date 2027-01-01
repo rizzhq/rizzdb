@@ -2,8 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-28
-- **Amends:** [ADR-0014](0014-lsm-row-store.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)
-- **Related:** [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
+- **Amends:** [ADR-0014](0014-lsm-row-store.md)
+- **Related:** [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
 
 ## Context
 
@@ -67,23 +67,4 @@ allocations and compaction copies under heavy concurrent pin/eviction churn.
   and `< 50 us` 8-thread pin-stress P99.
 - Eliminates the `cache.rs <-> row_cache.rs` DRY clone pair and `RowCache` drop-inside-lock defect.
 
-## Amendments
-
-### 2026-12-31
-
-Hardened `SlabShard::insert`, `DeferredDrops`, and `BlockCache` dual-tier capacity coordination:
-
-- **Two-stage `SlabShard::insert`:** Backing preparation acquires physical backing (`PreparedBacking`
-  for inline slabs or fallibly allocated `Large` buffers) and completes all `shrink_to_target` /
-  `reset_empty_metadata` calls **before** allocating any `EntryId`; post-eviction verification
-  re-checks fallible container `try_reserve` capacities and `sync_meta_charge` (rolling back
-  `PreparedBacking` on failure without mutating `entries` or `index`); the final commit stage then
-  infallibly allocates `EntryId`, writes the slot, and links MRU.
-- **Stack-inline `DeferredDrops`:** Replaced heap-allocated overflow nodes in `DeferredDrops` with
-  fixed inline arrays (8 slabs, 8 large entries, plus an inline reset `SlabShard`) and fallible
-  `try_reserve` overflow fallback.
-- **Unified `BlockCache` capacity coordination:** `BlockCache::with_shards` shares its
-  `MemorySlot`'s `MemoryManager::arbitrator()` ([ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md),
-  [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)), and
-  `BlockCache::set_effective_capacity` shrinks `LruIndex` shards first before bounding
-  `SizeClassSlabCache` to the remaining capacity.
+*Current specification:* [Memory & I/O](../internals/memory-and-io.md).

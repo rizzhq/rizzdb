@@ -109,7 +109,7 @@ pub(crate) trait ChunkSource: Send + Sync {
 
 /// Decoded row bytes one read chunk holds before it ends early: a chunk is bounded by bytes as
 /// well as by its row count, so wide rows do not multiply the row bound into gigabytes before
-/// the caller charges the query's memory pool (ADR-0067).
+/// the caller charges the query's memory pool (docs/internals/query-execution.md).
 pub const CHUNK_BYTES: usize = 4 << 20;
 
 /// Byte cap for a single index/row read chunk given optional statement resource headroom:

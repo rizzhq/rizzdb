@@ -1,4 +1,4 @@
-//! Concurrency and crash-recovery regression tests for direct-run `Engine::bulk_load` (ADR-0051).
+//! Concurrency and crash-recovery regression tests for direct-run `Engine::bulk_load` (docs/internals/storage-and-wal.md).
 
 #![allow(clippy::unwrap_used)]
 // Concurrency race tests spawn real writer threads over `SimVfs`.
@@ -438,7 +438,7 @@ fn bulk_load_concurrent_writers_and_crash_differential() {
     }
 }
 
-/// Regression test (`ADR-0003`, `ADR-0051`): direct-run `Engine::bulk_load` advances `next_txn_id`
+/// Regression test (`ADR-0003`, `docs/internals/storage-and-wal.md`): direct-run `Engine::bulk_load` advances `next_txn_id`
 /// and publishes `Record::Commit` to active `Engine::subscribe_at_current` subscribers (and
 /// `ShadowValidator`) for both single-record (`<= 5,000` rows) and streamed-batch (`> 5,000` rows)
 /// loads on row and column-primary LSM tables.
@@ -634,7 +634,7 @@ fn snapshot_isolation_blackbox_concurrency_history_smoke() {
     }
 }
 
-/// Direct-run `Engine::bulk_load` (`ADR-0003`, `ADR-0051`):
+/// Direct-run `Engine::bulk_load` (`ADR-0003`, `docs/internals/storage-and-wal.md`):
 /// 1. If creating the next WAL segment (`wal-*.log`) fails *after* `MANIFEST-*` has already
 ///    durably installed `load_ts`, `bulk_load` completes in-memory LSM + subscriber + `visible_ts`
 ///    publication and poisons the engine so live reads match post-crash recovery.
@@ -700,7 +700,7 @@ fn bulk_load_poison_and_post_install_wal_rollover_failure_stay_consistent() {
 
 /// When `manifest.install_edit` fails on `sync_data` during direct `bulk_load` while the manifest
 /// frame actually survives on disk ("sync failed, data survived"), the engine must poison itself
-/// so no later ordinary commit can reuse `load_ts` and be silently lost on recovery (`ADR-0051`).
+/// so no later ordinary commit can reuse `load_ts` and be silently lost on recovery (`docs/internals/storage-and-wal.md`).
 #[test]
 fn bulk_load_manifest_sync_survived_poisons_and_prevents_lost_commit() {
     for storage in [RowStorage::Lsm, RowStorage::Column] {
@@ -801,7 +801,7 @@ fn bulk_load_manifest_sync_survived_poisons_and_prevents_lost_commit() {
 
 /// `bulk_load_with_mode` explicitly reports whether the atomic direct path or the non-atomic
 /// batched fallback ran, and `BulkLoadMode::DirectOnly` rejects ineligible tables or mid-stream
-/// races without committing partial batches (`ADR-0051`).
+/// races without committing partial batches (`docs/internals/storage-and-wal.md`).
 #[test]
 fn bulk_load_with_mode_reports_path_and_enforces_direct_only() {
     use rizzdb_txn::{BulkLoadMode, BulkLoadPath};

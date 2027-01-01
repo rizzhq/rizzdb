@@ -66,7 +66,7 @@ fn snapshot_frame_len(data: &[u8]) -> std::result::Result<usize, ManifestError> 
     Ok(data.len() - r.remaining())
 }
 
-/// Recovery's read of one format 10 file (ADR-0036 decision 4, ADR-0053, ADR-0090): the snapshot,
+/// Recovery's read of one format 10 file (ADR-0036 decision 4, docs/internals/storage-and-wal.md, ADR-0090): the snapshot,
 /// then the edit frames in order up to the first short or CRC-invalid one, the hole check over the
 /// rest, and the final rules.
 pub(super) fn decode_v10(name: &str, data: &[u8]) -> ManifestDecode {

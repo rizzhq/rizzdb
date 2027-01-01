@@ -362,7 +362,7 @@ impl<'e> Txn<'e> {
         let mut rows = self.overlay_table(committed, t, |row| {
             def.key_of(row).is_some_and(|k| range.contains(&k))
         })?;
-        // Key order is the order of the key columns' value tuples (ADR-0025's order
+        // Key order is the order of the key columns' value tuples (docs/internals/storage-and-wal.md's order
         // property): sort by them, without encoding a key per row.
         rows.sort_by(|a, b| {
             def.primary_key

@@ -285,7 +285,7 @@ fn the_re_persist_writes_what_replayed_raises_the_rest() {
     assert_eq!(r.derived_loaded, [KP, KI, ku, kc]);
     assert!(r.derived_rebuilt.is_empty(), "{:?}", r.derived_rebuilt);
     let (p2, i2, u2) = (seg_entry(&e, P), seg_entry(&e, I), seg_entry(&e, pu));
-    // `put(t, 0..2, 3)` leaves PK column `k` unchanged (ADR-0031): `P` raises without writing,
+    // `put(t, 0..2, 3)` leaves PK column `k` unchanged (docs/internals/indexes-and-segments.md): `P` raises without writing,
     // while `I` (column `v`) flushes a delta segment.
     assert_eq!(p2.replay_from, ts, "p raised");
     assert_eq!((p2.base, &p2.deltas), (p1.base, &p1.deltas), "p unchanged");
@@ -1094,7 +1094,7 @@ fn synced_bit_rot_enospc_and_vfs_faults_surface_cleanly() {
 
 /// Fast multi-writer crash-recovery smoke test (`< 1 s`): concurrent group-commit writers
 /// alongside `bulk_load`, `CREATE INDEX`, `ALTER TABLE`, and `checkpoint` recover every
-/// acknowledged `Sync` commit and index cleanly after a `SimVfs` halt (`ADR-0006`, `ADR-0011`).
+/// acknowledged `Sync` commit and index cleanly after a `SimVfs` halt (`docs/internals/mvcc-and-transactions.md`, `ADR-0011`).
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn multi_writer_group_commit_ddl_and_bulk_load_crash_smoke() {

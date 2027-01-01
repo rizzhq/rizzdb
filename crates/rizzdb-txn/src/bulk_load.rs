@@ -1,4 +1,4 @@
-//! Direct-run bulk load and batched-transaction fallback (`ADR-0051`).
+//! Direct-run bulk load and batched-transaction fallback (`docs/internals/storage-and-wal.md`).
 
 use rizzdb_core::{CatalogVersion, Error, Result, TableId, Timestamp};
 use rizzdb_log::components::write_system_file;
@@ -30,13 +30,13 @@ impl Drop for BulkFileGuard {
 /// Atomicity and execution policy for [`EngineInner::bulk_load_with_mode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BulkLoadMode {
-    /// Attempt the single-atomic-manifest direct-run path (`ADR-0051`) and fall back to
+    /// Attempt the single-atomic-manifest direct-run path (`docs/internals/storage-and-wal.md`) and fall back to
     /// WAL-logged 5,000-row transactions if the table is ineligible or a concurrent write races.
     /// The fallback commits in multiple transactions and is therefore not all-or-nothing atomic.
     #[default]
     BestEffort,
     /// Require all-or-nothing atomicity: attempt the single-atomic-manifest direct-run path
-    /// (`ADR-0051`), and if the table is ineligible or a concurrent write/backup hold races,
+    /// (`docs/internals/storage-and-wal.md`), and if the table is ineligible or a concurrent write/backup hold races,
     /// fall back to a **single** WAL-logged transaction ([`BulkLoadPath::SingleTxnAtomic`]).
     /// A failing or aborted load always commits zero rows.
     Atomic,
@@ -73,7 +73,7 @@ impl EngineInner {
     /// rows loaded.
     ///
     /// On an eligible empty, unindexed LSM or column-primary table with no active backup hold,
-    /// rows are installed atomically in one manifest edit (`ADR-0051`). Otherwise falls back to
+    /// rows are installed atomically in one manifest edit (`docs/internals/storage-and-wal.md`). Otherwise falls back to
     /// WAL-logged 5,000-row transactions (non-atomic across batches). Callers that require
     /// all-or-nothing atomicity or need to observe which path ran should use
     /// [`EngineInner::bulk_load_with_mode`].
@@ -144,7 +144,7 @@ impl EngineInner {
     /// Fallible variant of [`Self::bulk_load_with_mode`] accepting a stream of `Result<Row>`.
     ///
     /// Any error returned by `rows` aborts staging before manifest installation and retires any
-    /// temporary run files cleanly (`ADR-0051`).
+    /// temporary run files cleanly (`docs/internals/storage-and-wal.md`).
     pub fn bulk_load_try_with_mode(
         &self,
         table: TableId,
@@ -157,7 +157,7 @@ impl EngineInner {
     /// Variant of [`Self::bulk_load_try_with_mode`] that atomically verifies the live catalog
     /// version still equals `expected_catalog_version` (when `Some`) before committing or
     /// installing staged runs, returning [`Error::SchemaChanged`] if concurrent DDL raced with
-    /// caller-side row mapping (`ADR-0051`).
+    /// caller-side row mapping (`docs/internals/storage-and-wal.md`).
     pub fn bulk_load_try_with_mode_checked(
         &self,
         table: TableId,
@@ -256,7 +256,7 @@ impl EngineInner {
         // Pre-check table eligibility and capture target `t0` without holding `checkpoint_run`
         // or forcing a checkpoint before streaming input rows. This ensures slow wire `COPY`
         // streams never hold `checkpoint_run` across network I/O and empty streams perform zero
-        // checkpoints or manifest writes (ADR-0051).
+        // checkpoints or manifest writes (docs/internals/storage-and-wal.md).
         let (t0, load_ts, pre_ok, has_index, table_dropped, cur_def_matches, can_bulk) = {
             let Some(section) = self.commit_section() else {
                 return Err(Error::Poisoned);
@@ -475,7 +475,7 @@ impl EngineInner {
             } else {
                 false
             };
-            // ADR-0040 / ADR-0051: never bypass the WAL while an online backup holds an older
+            // docs/internals/storage-and-wal.md: never bypass the WAL while an online backup holds an older
             // manifest or any other table lags `t0` in the manifest (raising its `replay_from`
             // would skip WAL-only commits); fall back to WAL-logged replay instead.
             let can_bulk = lsm.can_bulk_load();
@@ -632,7 +632,7 @@ impl EngineInner {
                         let previous = manifest.current();
                         // Re-check every direct-install invariant under both `bulk_gate` and
                         // `manifest` (strictly ordered with `Checkpointer::hold`, commits, and
-                        // other tables' `replay_from`, ADR-0040 / ADR-0051). Claim sequences
+                        // other tables' `replay_from`, docs/internals/storage-and-wal.md). Claim sequences
                         // `0..built.count` atomically before installing so no concurrent
                         // `Txn::insert` can collide.
                         let manifest_ready = previous.checkpoint_ts == t0
@@ -767,7 +767,7 @@ impl EngineInner {
                 match res {
                     Ok(installed_entry) => installed_entry,
                     Err(Error::CommitOutcomeUnknown) => {
-                        // Ambiguous persistence: keep stranded files unretired (ADR-0051).
+                        // Ambiguous persistence: keep stranded files unretired (docs/internals/storage-and-wal.md).
                         guard.installed = true;
                         return Err(Error::CommitOutcomeUnknown);
                     }
@@ -794,7 +794,7 @@ impl EngineInner {
                 });
             }
             // Fall through with `version` intact to replay the already-validated rows through
-            // WAL-logged batched transactions (ADR-0051).
+            // WAL-logged batched transactions (docs/internals/storage-and-wal.md).
             version
         };
 

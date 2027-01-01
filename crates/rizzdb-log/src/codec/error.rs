@@ -1,10 +1,10 @@
-//! Zero-allocation `Copy` error enum for `rizzdb-log` binary codecs (`ADR-0124`).
+//! Zero-allocation `Copy` error enum for `rizzdb-log` binary codecs (`docs/internals/crates-and-errors.md`).
 
 use std::fmt;
 
 use rizzdb_core::{ColumnId, ColumnTypeMismatch, DataType, DecodeError, Timestamp};
 
-/// Zero-allocation typed decode error for `rizzdb-log` binary codecs (`ADR-0124`).
+/// Zero-allocation typed decode error for `rizzdb-log` binary codecs (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodecError {
     /// Input ended before the requested bytes could be read.

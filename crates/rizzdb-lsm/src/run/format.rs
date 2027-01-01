@@ -12,7 +12,7 @@ use rizzdb_log::manifest::RunRef;
 pub const RUN_HEADER_LEN: usize = HEADER_LEN + 16;
 /// Length of the run footer.
 pub const FOOTER_LEN: usize = 64;
-/// Magic of the run footer (ADR-0053).
+/// Magic of the run footer (docs/internals/storage-and-wal.md).
 pub const FOOTER_MAGIC: [u8; 4] = *b"RZRF";
 /// Format byte of a key-prefix + LZ4 compressed entries run (ADR-0014 amendment).
 pub const ENTRIES_COMPRESSED_FORMAT: u8 = 3;
@@ -20,7 +20,7 @@ pub const ENTRIES_COMPRESSED_FORMAT: u8 = 3;
 /// (ADR-0014 amendment).
 pub const ENTRIES_DELTA_FORMAT: u8 = 4;
 /// Non-zero CRC-32C stored in bytes `28..32` of every `.run` header (Formats 0, 2, 3, and 4;
-/// `ADR-0053`) so any single-bit flip in the 32-byte header is rejected at open.
+/// `docs/internals/storage-and-wal.md`) so any single-bit flip in the 32-byte header is rejected at open.
 pub fn run_header_crc(prefix: &[u8]) -> [u8; 4] {
     let crc = crate::sum::crc32c(prefix);
     (if crc == 0 { 1 } else { crc }).to_le_bytes()
@@ -129,7 +129,7 @@ pub enum Origin {
     Compaction,
     /// A replay spill (tag 3).
     Spill,
-    /// An index backfill's run, temporary or installed (tag 4; ADR-0030 decision 3).
+    /// An index backfill's run, temporary or installed (tag 4; docs/internals/indexes-and-segments.md).
     Backfill,
 }
 
@@ -370,7 +370,7 @@ pub(super) fn get_bytes<'a>(
     r.bytes(n)
 }
 
-/// Zero-copy, panic-free `.run` header and footer wire layouts (`ADR-0053`), backed by the
+/// Zero-copy, panic-free `.run` header and footer wire layouts (`docs/internals/storage-and-wal.md`), backed by the
 /// pure `#![no_std]` `rizzdb-wire` crate.
 pub mod wire {
     pub use rizzdb_wire::run::{RunFooterWire, RunHeaderWire, decode_run_header};

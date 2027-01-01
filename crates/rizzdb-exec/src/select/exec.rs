@@ -740,7 +740,7 @@ impl SelectPlan {
     }
 
     /// Pushes the `EXPLAIN` lines of the plan run with `env`'s parameters to `out`
-    /// (ADR-0086); `names` names its visible outputs, when the statement gives them.
+    /// (docs/internals/query-execution.md); `names` names its visible outputs, when the statement gives them.
     pub(crate) fn explain(
         &self,
         env: &Env<'_>,
@@ -970,7 +970,7 @@ impl SelectPlan {
 
     /// The ends that answer `MIN` or `MAX` (`true`) of each output of `wanted` (an output
     /// position each, which must be a column of the plan's one table), when the plan keeps every
-    /// row its filter keeps and the ends answer that filter (ADR-0086: `IndexExtremes`).
+    /// row its filter keeps and the ends answer that filter (docs/internals/query-execution.md: `IndexExtremes`).
     pub(crate) fn extremes(
         &self,
         wanted: &[(usize, bool)],

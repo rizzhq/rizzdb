@@ -1,5 +1,5 @@
 //! Flush, merge, GC-horizon unblocking, checkpoint staging, and clean-close orchestration for
-//! [`SegmentedIndexStore`] (`ADR-0107`, `ADR-0083`).
+//! [`SegmentedIndexStore`] (`docs/internals/indexes-and-segments.md`, `ADR-0083`).
 
 use std::sync::Arc;
 
@@ -410,7 +410,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     }
 
     /// Installs `EditOp::IndexSegments::Set` in the manifest for a newly created (or rebuilt)
-    /// derived index, including any staged delta segments spilled during `ActiveScan` (`ADR-0107`).
+    /// derived index, including any staged delta segments spilled during `ActiveScan` (`docs/internals/indexes-and-segments.md`).
     /// Returns `Ok(true)` if installed, `Ok(false)` if the index was already dropped.
     #[allow(clippy::too_many_arguments)]
     pub fn install_created_manifest(

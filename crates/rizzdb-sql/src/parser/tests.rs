@@ -40,7 +40,7 @@ fn parses_checkpoint_and_compact_statements() {
     assert!(parse_sql("COMPACT TABLE").is_err());
     assert!(parse_sql("COMPACT TABLE a b").is_err());
 
-    // `checkpoint` and `compact` remain unreserved as column/table/alias identifiers (ADR-0054).
+    // `checkpoint` and `compact` remain unreserved as column/table/alias identifiers (docs/internals/storage-and-wal.md).
     assert!(matches!(
         parse_sql("SELECT checkpoint, compact FROM checkpoint AS compact").unwrap(),
         Statement::Select(_)

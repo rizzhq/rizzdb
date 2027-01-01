@@ -540,7 +540,7 @@ fn eshop_analytics_completes_at_small_scale() {
         (n, n)
     );
     // These scans' columns are small against the block cache, so their chunks are read through
-    // it, fully checked at the read (ADR-0034, amendment of 2026-12-05, a scan's chunks): no
+    // it, fully checked at the read (docs/internals/storage-and-wal.md, amendment of 2026-12-05, a scan's chunks): no
     // fused check runs or is abandoned, and the slots decoded whole count as checked (Q1's, Q2's,
     // Q3's filter slot; Q3's two gathered output slots count nothing).
     let checked: Vec<u64> = report

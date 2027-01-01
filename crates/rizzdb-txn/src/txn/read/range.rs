@@ -7,7 +7,7 @@ use super::{decode_pk_tie_prefix, require_pk};
 use crate::table::TableReader;
 
 impl<'e> Txn<'e> {
-    /// The overlaid rows with key in `range`, in key order (ADR-0025: `range` is a
+    /// The overlaid rows with key in `range`, in key order (docs/internals/storage-and-wal.md: `range` is a
     /// range of encoded keys of this table, built with [`KeyRange::from_values`] or
     /// [`KeyRange::prefix`], which check its bounds).
     ///

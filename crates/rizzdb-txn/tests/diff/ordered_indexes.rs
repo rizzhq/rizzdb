@@ -1,4 +1,4 @@
-//! Ordered secondary indexes through the engine (ADR-0029, ADR-0030).
+//! Ordered secondary indexes through the engine (ADR-0029, docs/internals/indexes-and-segments.md).
 //!
 //! Covers uniqueness at the snapshot and against concurrent commits, NULL
 //! tuples, own rows, first-touch old entries, the `index_version` rule, and replay of the

@@ -1,4 +1,4 @@
-//! SQL DDL and transactional/autocommit statement dispatch (`ADR-0061`, `ADR-0062`).
+//! SQL DDL and transactional/autocommit statement dispatch (`docs/internals/mvcc-and-transactions.md`, `ADR-0062`).
 
 use rizzdb_sql::utility::{
     AlterSequence, CreateIndex, CreateSequence, CreateTable, CreateTableAs, CreateView,
@@ -1178,7 +1178,7 @@ pub(super) fn exec_stmt_on_engine(
                     Ok((idx_id, ts)) => {
                         // Wait synchronously for backfill, uniqueness validation, and `IndexReady`
                         // before returning success to SQL callers (PostgreSQL `CREATE [UNIQUE]
-                        // INDEX` semantics; ADR-0030 online engine API remains available below SQL).
+                        // INDEX` semantics; docs/internals/indexes-and-segments.md online engine API remains available below SQL).
                         loop {
                             if let Err(cancel_err) = statement.check_now() {
                                 let _ = engine.drop_index(idx_id);
@@ -1297,7 +1297,7 @@ pub(super) fn exec_stmt_on_engine(
                 Ok(()) => Ok(SqlResult::Ddl),
                 // The internal Reference test authority has no LSM runs; treating COMPACT as a
                 // post-checkpoint no-op lets sqllogictest suites run unchanged across Reference,
-                // Lsm, and Column (ADR-0054).
+                // Lsm, and Column (docs/internals/storage-and-wal.md).
                 Err(Error::NotAnLsmTable { .. }) => Ok(SqlResult::Ddl),
                 Err(e) => Err(e),
             }
@@ -1325,7 +1325,7 @@ fn exec_create_view_in_txn(txn: &mut Txn<'_>, cv: &CreateView) -> Result<()> {
 
 /// Validates `CREATE [OR REPLACE] VIEW` by binding its defining query against the active
 /// snapshot, expanding `*` / `qual.*` wildcards into explicit column lists, extracting ID-based
-/// [`rizzdb_core::ViewDep`] entries (`ADR-0099`), and checking PostgreSQL `OR REPLACE`
+/// [`rizzdb_core::ViewDep`] entries (`docs/internals/mvcc-and-transactions.md`), and checking PostgreSQL `OR REPLACE`
 /// column-compatibility rules.
 fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core::ViewDef> {
     let canonical_name = resolve_create_name(txn, &cv.name)?;
@@ -1412,7 +1412,7 @@ fn prepare_create_view_ddl(txn: &Txn<'_>, cv: &CreateView) -> Result<rizzdb_core
 
 /// Drops one or more views inside `txn`, enforcing view-on-view dependency checks (`RESTRICT` vs
 /// `CASCADE`) via persisted [`rizzdb_core::ViewDep`] edges without re-parsing unrelated views
-/// (`ADR-0099`).
+/// (`docs/internals/mvcc-and-transactions.md`).
 fn exec_drop_views_in_txn(
     txn: &mut Txn<'_>,
     names: &[String],

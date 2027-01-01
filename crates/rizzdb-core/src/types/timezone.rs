@@ -1,5 +1,5 @@
 //! Session and query [`TimeZone`] support backed by embedded IANA TZDB (`jiff-tzdb`) and a
-//! self-contained `#![no_std]` RFC 8536 TZif v2/v3 + POSIX TZ parser (`ADR-0128`).
+//! self-contained `#![no_std]` RFC 8536 TZif v2/v3 + POSIX TZ parser (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -15,7 +15,7 @@ use super::temporal::{MICROS_PER_DAY, civil_from_days, days_from_civil, is_leap}
 /// Maximum PostgreSQL fixed timezone displacement (`15:59:59`, `MAX_TZDISP_HOUR = 16`).
 pub const MAX_PG_TZ_OFFSET_SECS: i32 = 15 * 3600 + 59 * 60 + 59;
 
-/// A resolved PostgreSQL session or expression time zone (`ADR-0128`).
+/// A resolved PostgreSQL session or expression time zone (`docs/internals/sql-and-types.md`).
 ///
 /// Cloning is $O(1)$ (`Utc` and `Fixed` copy inline or clone an `Arc<str>`, and IANA zones share a
 /// pre-parsed `TzifZone` via `Arc`). Offset lookups are allocation-free $O(\log T)$ binary

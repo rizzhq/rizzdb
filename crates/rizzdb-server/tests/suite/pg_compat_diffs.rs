@@ -1,6 +1,6 @@
 //! Live `pgwire` pinning tests for every intentional (`keep`) PostgreSQL behavioural difference
-//! and dialect contract catalogued in `docs/user/reference/postgresql-compatibility.md` (`ADR-0005`, `ADR-0026`,
-//! `ADR-0057`, `ADR-0058`, `ADR-0062`, `ADR-0082`).
+//! and dialect contract catalogued in `docs/user/reference/postgresql-compatibility.md` (`ADR-0005`, `docs/internals/sql-and-types.md`,
+//! `docs/internals/sql-and-types.md`, `ADR-0058`, `ADR-0062`, `ADR-0082`).
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
@@ -217,12 +217,12 @@ fn pg_compat_catalogue_differences_are_pinned_over_pgwire() {
     assert_eq!(cell(&r, 5, 0), "f8");
     assert_eq!(cell(&r, 5, 1), "701");
 
-    // DIFF-03 (keep, ADR-0026): static NUMERIC division scale max(s1, s2, 16).
+    // DIFF-03 (keep, docs/internals/sql-and-types.md): static NUMERIC division scale max(s1, s2, 16).
     let r = c.exec_ok("SELECT 1.00 / 3, 100000.00 / 3");
     assert_eq!(cell(&r, 0, 0), "0.3333333333333333");
     assert_eq!(cell(&r, 0, 1), "33333.3333333333333333");
 
-    // DIFF-04 (keep, ADR-0026): bare ::numeric uses scale 16; max 38 digits; no numeric NaN.
+    // DIFF-04 (keep, docs/internals/sql-and-types.md): bare ::numeric uses scale 16; max 38 digits; no numeric NaN.
     let r = c.exec_ok("SELECT '1.5'::numeric, '1.50'::numeric");
     assert_eq!(cell(&r, 0, 0), "1.5000000000000000");
     assert_eq!(cell(&r, 0, 1), "1.5000000000000000");
@@ -262,7 +262,7 @@ fn pg_compat_catalogue_differences_are_pinned_over_pgwire() {
     assert_eq!(cell(&r, 0, 0), "3000");
     c.exec_err("SELECT SUM(b) FROM d_big", "22003");
 
-    // DIFF-12 (keep, ADR-0026 / ADR-0058): AVG(INT/BIGINT) returns float8 (OID 701).
+    // DIFF-12 (keep, docs/internals/sql-and-types.md / ADR-0058): AVG(INT/BIGINT) returns float8 (OID 701).
     let r = c.exec_ok("SELECT AVG(i), AVG(b) FROM d_num");
     assert_eq!(r.cols[0].1, 701);
     assert_eq!(r.cols[1].1, 701);
@@ -350,7 +350,7 @@ fn pg_compat_catalogue_differences_are_pinned_over_pgwire() {
     assert_eq!(conflict_code.as_deref(), Some("40001"));
     c2.exec_ok("ROLLBACK");
 
-    // DIFF-35 (keep, ADR-0057 / ADR-0058): virtual pg_catalog views use core wire OIDs (25 / 20 / 23 / 16).
+    // DIFF-35 (keep, docs/internals/sql-and-types.md / ADR-0058): virtual pg_catalog views use core wire OIDs (25 / 20 / 23 / 16).
     let r = c.exec_ok("SELECT relname, relkind FROM pg_class WHERE relname = 'd_num'");
     assert_eq!(r.cols[0].1, 25);
     assert_eq!(r.cols[1].1, 25);

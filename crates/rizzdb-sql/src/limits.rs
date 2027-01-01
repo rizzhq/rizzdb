@@ -1,4 +1,4 @@
-//! The SQL frontend's limits: one table of bounds and one check (ADR-0066).
+//! The SQL frontend's limits: one table of bounds and one check (docs/internals/sql-and-types.md).
 //!
 //! Every bound the lexer, parser, describer and binder enforce on a statement's shape is a
 //! [`Limit`]; [`Limit::max`] is the table, and [`Limit::check`] is the only place a limit is

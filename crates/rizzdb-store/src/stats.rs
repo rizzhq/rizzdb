@@ -108,7 +108,7 @@ pub struct StorageCounters {
     pub compaction_bytes_by_level: [StdAtomicU64; 7],
     /// Bytes installed compactions wrote, per kind.
     pub compaction_bytes_by_kind: [StdAtomicU64; 5],
-    /// Installed push-downs from level 0 of idle trees (ADR-0037 rule 4).
+    /// Installed push-downs from level 0 of idle trees (docs/internals/storage-and-wal.md).
     pub idle_push_downs: StdAtomicU64,
     /// Run bytes those push-downs wrote.
     pub idle_push_down_bytes: StdAtomicU64,
@@ -428,7 +428,7 @@ pub struct LsmStats {
     pub compaction_bytes_by_level: [u64; 7],
     /// Bytes installed compactions wrote, per kind (matching `compactions_by_kind`).
     pub compaction_bytes_by_kind: [u64; 5],
-    /// Installed push-downs from level 0 of idle trees (ADR-0037 rule 4; each also counts as
+    /// Installed push-downs from level 0 of idle trees (docs/internals/storage-and-wal.md; each also counts as
     /// a push-down in `compactions_by_kind`).
     pub idle_push_downs: u64,
     /// Run bytes those push-downs wrote (the cost limit keeps them at most a quarter of the
@@ -438,7 +438,7 @@ pub struct LsmStats {
     pub run_merges: u64,
     /// Trees whose compaction met corrupt data and stopped (`corrupt_trees`).
     pub corrupt_trees: u64,
-    /// Freezes by the WAL-retention rule (ADR-0037 decision 1).
+    /// Freezes by the WAL-retention rule (docs/internals/storage-and-wal.md).
     pub wal_retention_freezes: u64,
     /// Freezes by the budget rule.
     pub budget_freezes: u64,
@@ -501,7 +501,7 @@ pub struct LsmStats {
     /// The table-columns scans' and batch streams' counters, summed
     /// (`rizzdb_lsm::scan_stats::capture_scan_stats` for one query's).
     pub scan: rizzdb_lsm::scan_stats::ScanStats,
-    /// Run files open now, at most `LsmConfig::max_open_runs` (ADR-0043).
+    /// Run files open now, at most `LsmConfig::max_open_runs` (docs/internals/memory-and-io.md).
     pub open_run_files: usize,
     /// Configured bound on open LSM run file descriptors (`LsmConfig::max_open_runs`).
     pub max_open_runs: usize,

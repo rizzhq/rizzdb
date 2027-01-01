@@ -115,7 +115,7 @@ pub enum EditOp {
         /// The new state, or `None` to remove the entry.
         state: Option<DerivedState>,
     },
-    /// The id lease raised (ADR-0018 amendment 1).
+    /// The id lease raised (docs/internals/storage-and-wal.md).
     NextFileId {
         /// The new `next_file_id`.
         next: FileId,

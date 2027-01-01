@@ -1,4 +1,4 @@
-//! Durability for RizzDB (ADR-0002, ADR-0011, ADR-0012, ADR-0018): the `Vfs` I/O seam, a simulated file
+//! Durability for RizzDB (ADR-0002, ADR-0011, docs/internals/mvcc-and-transactions.md, docs/internals/storage-and-wal.md): the `Vfs` I/O seam, a simulated file
 //! system, the logical WAL, component files, manifests (format 2), the checkpointer and recovery
 //! v2. A manifest, WAL segment or record payload of another format is refused, never read
 //! (`Error::UnsupportedFormat`, one check per kind).
@@ -346,7 +346,7 @@ impl Durable {
         self.lock_wal().seal()
     }
 
-    /// [`Durable::seal_wal`], returning the WAL's `appended_through` (ADR-0040: a
+    /// [`Durable::seal_wal`], returning the WAL's `appended_through` (docs/internals/storage-and-wal.md: a
     /// backup's `T`). Every frame at or below it lies in a sealed segment; the current segment
     /// starts above it.
     ///
@@ -399,7 +399,7 @@ impl Durable {
         self.lock_wal().last_write()
     }
 
-    /// Encoded WAL frame bytes appended since open (ADR-0018: checkpoint frequency follows WAL
+    /// Encoded WAL frame bytes appended since open (docs/internals/storage-and-wal.md: checkpoint frequency follows WAL
     /// volume).
     pub fn appended_bytes(&self) -> u64 {
         self.lock_wal().appended_bytes()

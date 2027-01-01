@@ -319,7 +319,7 @@ fn bench_schemas() -> [Schema; 2] {
 /// Decision 3 and R3-L1: the estimate closes groups deterministically: `order_lines` at the
 /// shallow target's 4 096 entries and deep at the 65 536 entries (its rows fill 2 MiB later),
 /// `sel_col` near 1 830 and, deep, four times the 14 600–14 900 of the spec's table (the deep
-/// bound is 2 MiB: ADR-0034, amendment of 2026-12-05), the same sizes on every write.
+/// bound is 2 MiB: docs/internals/storage-and-wal.md, amendment of 2026-12-05), the same sizes on every write.
 #[test]
 fn slow_estimate_closes_groups_deterministically() {
     let [(lines, line), (sel, sel_row)] = bench_schemas();
@@ -513,7 +513,7 @@ fn format_1_column_run_is_corrupt_under_v6() {
 }
 
 /// Every `.run` format (0, 2, 3, and 4) carries a non-zero header CRC in bytes `28..32` covering
-/// bytes `0..28`, rejecting single-bit header corruption and zeroed legacy padding (`ADR-0053`).
+/// bytes `0..28`, rejecting single-bit header corruption and zeroed legacy padding (`docs/internals/storage-and-wal.md`).
 #[test]
 fn run_header_crc_covers_formats_0_2_3_and_4() {
     use rizzdb_core::IndexId;
@@ -1322,7 +1322,7 @@ fn chunk_reads_check_every_rule() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Clusters of groups (ADR-0034, amendment of 2026-12-04)
+// Clusters of groups (docs/internals/storage-and-wal.md, amendment of 2026-12-04)
 
 /// Sequences 0..40 once, 40..44 with three versions and a tombstone each, 44..80 once: clean
 /// groups (no kinds chunk) next to groups with one.

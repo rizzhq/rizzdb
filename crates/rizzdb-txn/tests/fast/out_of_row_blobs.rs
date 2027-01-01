@@ -605,7 +605,7 @@ fn recovery_preserves_wal_blobs_sweeps_orphan_blobs_and_detects_corrupt_blobs() 
     assert_eq!(live_blobs.len(), 1);
 
     // Plant an unreferenced orphan `.blb` file inside the manifest's leased ID range simulating a
-    // crash after `allocate()` and before WAL commit (`ADR-0018`, `ADR-0089`).
+    // crash after `allocate()` and before WAL commit (`docs/internals/storage-and-wal.md`, `ADR-0089`).
     let orphan_name = format!("{leased_orphan_id:020}.blb");
     {
         let mut wf = vfs.create(&orphan_name).unwrap();

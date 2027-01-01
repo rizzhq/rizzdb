@@ -1,4 +1,4 @@
-//! Column batches (ADR-0009), result batches (ADR-0021) and single-column filters.
+//! Column batches (ADR-0009), result batches (docs/internals/query-execution.md) and single-column filters.
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -15,7 +15,7 @@ use crate::types::{Physical, PhysicalType};
 use crate::value::{F32, F64, Json, Value};
 
 /// Zero-allocation type mismatch returned by [`Column::try_push`] when decoding untrusted
-/// on-disk row blocks (`ADR-0124`).
+/// on-disk row blocks (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColumnTypeMismatch {
     /// Expected logical column [`DataType`].
@@ -45,9 +45,9 @@ pub enum ColumnVec {
     Int32(Vec<i32>),
     /// `Int64` values.
     Int64(Vec<i64>),
-    /// `Int128` values (wide `Decimal` units; ADR-0026).
+    /// `Int128` values (wide `Decimal` units; docs/internals/sql-and-types.md).
     Int128(Vec<i128>),
-    /// 16-byte calendar + time `Interval` values (`ADR-0127`).
+    /// 16-byte calendar + time `Interval` values (`docs/internals/sql-and-types.md`).
     Interval(Vec<crate::types::Interval>),
     /// `Float32` values.
     Float32(Vec<F32>),
@@ -63,7 +63,7 @@ pub enum ColumnVec {
     Dict(Dict),
     /// `Bytes` values.
     Bytes(Vec<Arc<[u8]>>),
-    /// Compact binary PostgreSQL array values (`ADR-0104`).
+    /// Compact binary PostgreSQL array values (`docs/internals/sql-and-types.md`).
     Array(Vec<crate::array_val::ArrayVal>),
 }
 
@@ -288,7 +288,7 @@ impl Dict {
 /// valid slots (a [`ColumnVec::Dict`] column equals a [`ColumnVec::Text`] column with the same
 /// strings).
 ///
-/// `data` is physical (ADR-0026 decision 4): [`ColumnVec::Int64`] holds the integers of every
+/// `data` is physical (docs/internals/sql-and-types.md): [`ColumnVec::Int64`] holds the integers of every
 /// [`PhysicalType::I64`] type (`Int64`, decimal units, day numbers, microseconds); the logical
 /// type is [`Column::data_type`].
 ///
@@ -543,7 +543,7 @@ impl Column {
 
     /// Fallible variant of [`Self::push`] for decoding untrusted on-disk row blocks: validates
     /// that `value` is `NULL` or admitted by this column's logical [`DataType`] (catching both
-    /// cross-physical-type and same-width logical mismatches without panicking; `ADR-0124`).
+    /// cross-physical-type and same-width logical mismatches without panicking; `docs/internals/crates-and-errors.md`).
     #[inline]
     pub fn try_push(&mut self, value: &Value) -> core::result::Result<(), ColumnTypeMismatch> {
         if *value != Value::Null && !self.data_type.admits(value) {
@@ -1111,7 +1111,7 @@ impl Batch {
     }
 }
 
-/// Rows of a query result, stored by column (ADR-0021). Unlike [`Batch`], it has no `row_ids`:
+/// Rows of a query result, stored by column (docs/internals/query-execution.md). Unlike [`Batch`], it has no `row_ids`:
 /// projections and aggregates have no row identity.
 ///
 /// Invariant (checked by [`ResultBatch::new`]): at least one column; all columns have the same
@@ -1454,7 +1454,7 @@ pub(crate) mod testing {
     use proptest::prelude::*;
 
     /// Column kinds: the five P0 types, `Text` stored as `Dict` (kind 5), `Decimal(12, 2)`,
-    /// `Date`, `Timestamp` (kinds 6–8, ADR-0026), and narrow numerics `Int16`, `Int32`, `Float32`
+    /// `Date`, `Timestamp` (kinds 6–8, docs/internals/sql-and-types.md), and narrow numerics `Int16`, `Int32`, `Float32`
     /// (kinds 9–11).
     pub const KINDS: usize = 12;
 
@@ -2011,7 +2011,7 @@ mod tests {
     }
 
     /// Every type pushes, reads back and gathers through its physical value, NULL included
-    /// (ADR-0026 decision 4); `empty` and `with_capacity` keep the logical type; the stored
+    /// (docs/internals/sql-and-types.md); `empty` and `with_capacity` keep the logical type; the stored
     /// integers of the `I64` types are their physical values.
     #[test]
     fn every_type_round_trips_through_its_physical_value() {

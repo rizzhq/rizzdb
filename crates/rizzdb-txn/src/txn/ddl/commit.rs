@@ -182,7 +182,7 @@ impl<'e> Txn<'e> {
         }
 
         // FCW 3: Validate buffered DML writes, `staged_unique_building`, `index_complete`
-        // (ADR-0030 decision 4), and `key_refs` against `section.conflicts`.
+        // (docs/internals/indexes-and-segments.md), and `key_refs` against `section.conflicts`.
         if !section.staged_unique_building.is_empty() {
             for &(t, _) in self.state.overlay.unspilled_writes().keys() {
                 if section.staged_unique_building.contains_key(&t) {
@@ -521,7 +521,7 @@ impl<'e> Txn<'e> {
                             .index_dropped(old_def.id, cat_ts);
                     }
                     // Mark `st.dropped = true` inside `CommitSection` before any manifest `Remove`
-                    // so concurrent flushes/builds cannot resurrect this dropped index (`ADR-0107`).
+                    // so concurrent flushes/builds cannot resurrect this dropped index (`docs/internals/indexes-and-segments.md`).
                     for store in engine.derived_stores() {
                         store.mark_dropped(old_def.id);
                     }
@@ -675,7 +675,7 @@ impl<'e> Txn<'e> {
 
         // Record auto-drop build failures BEFORE `swap_for_ddl` so no concurrent
         // `wait_index_ready` can observe `index_dropped == true` before `drop_index_failure` is
-        // visible in `engine.builds` (`ADR-0030` decision 5).
+        // visible in `engine.builds` (`docs/internals/indexes-and-segments.md` decision 5).
         let retired_build_jobs = engine.builds.apply_ddl_drops(
             dropped_indexes.iter().map(|idx| idx.id),
             staged.drop_index_failure.as_ref(),

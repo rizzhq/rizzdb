@@ -5,7 +5,7 @@
 //!    bounds across bit widths `0..=64` (including the 8-byte fast window `w <= 56` and wide
 //!    `w = 57..=64` fallback).
 //! 2. `Zone::may_match` zero-false-negatives across `Int64`, `F64`, and truncated/rounded `Text`
-//!    zone maps (`ADR-0034`).
+//!    zone maps (`docs/internals/storage-and-wal.md`).
 //! 3. `ForHdr::parse` / `ForHdr::get` panic-freedom, overflow-freedom, and `put_for_u64` roundtrip.
 //! 4. Time-series codecs (`zigzag_encode`/`zigzag_decode` bijection across all `i64`/`u64`, plus
 //!    total panic-free `decode_delta2_block` and `decode_float_xor_block` on arbitrary bytes).

@@ -25,7 +25,7 @@ struct Entry {
     plan: Option<Arc<PreparedWrite>>,
 }
 
-/// Engine-scoped cache of parameterized write shapes (`ADR-0079`, `ADR-0103`).
+/// Engine-scoped cache of parameterized write shapes (`ADR-0079`, `docs/internals/query-execution.md`).
 pub(super) struct WriteShapeCache {
     // lock: leaf (held only to find or add a shape; planning runs outside it)
     shapes: Mutex<Vec<Entry>>,

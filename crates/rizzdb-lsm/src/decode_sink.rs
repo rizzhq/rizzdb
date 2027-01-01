@@ -9,7 +9,7 @@ use rizzdb_core::{Column, Json, Value};
 use crate::fsst::{FsstDecodeError, FsstTable};
 use crate::lz4::MAX_DECOMPRESSED_BYTES;
 
-/// Zero-allocation `Copy` error returned by bounded decode sinks (`ADR-0124`).
+/// Zero-allocation `Copy` error returned by bounded decode sinks (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeBudgetError {
     /// Cumulative decoded/expanded bytes would exceed the sink's ceiling.

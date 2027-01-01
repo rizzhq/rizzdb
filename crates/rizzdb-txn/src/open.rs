@@ -44,7 +44,7 @@ pub(crate) fn lsm_unsupported(name: &str) -> Error {
 }
 
 /// `Unsupported` for a reference-storage table opened or created in a build without the
-/// `testing` feature (ADR-0091).
+/// `testing` feature (docs/internals/storage-and-wal.md).
 #[cfg(not(feature = "testing"))]
 pub(crate) fn reference_unsupported(name: &str) -> Error {
     Error::Unsupported {
@@ -200,7 +200,7 @@ impl EngineInner {
                             def: std::sync::Arc::new(def.clone()),
                         });
                     }
-                    // Readiness and drops (ADR-0030). The representation of a dropped index is
+                    // Readiness and drops (docs/internals/indexes-and-segments.md). The representation of a dropped index is
                     // never built (`DurableMeta::bitmap_indexes`).
                     CatalogChange::IndexReady { index } => {
                         store.catalog.add_lifecycle(LifecycleEntry {
@@ -355,7 +355,7 @@ impl EngineInner {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        // Who runs the tasks (ADR-0042 decision 1).
+        // Who runs the tasks (docs/internals/storage-and-wal.md).
         let (executor, owned_executor): (Option<std::sync::Arc<dyn crate::Executor>>, bool) =
             match std::mem::replace(&mut config.maintenance, crate::Maintenance::Manual) {
                 crate::Maintenance::Background { workers } => (

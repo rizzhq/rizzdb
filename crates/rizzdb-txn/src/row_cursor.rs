@@ -1,5 +1,5 @@
 //! Row cursors: the rows of a primary-key or ordered-index range at a transaction's snapshot,
-//! with the write-set overlay, pulled as bounded batches in `RowId` order (ADR-0067).
+//! with the write-set overlay, pulled as bounded batches in `RowId` order (docs/internals/query-execution.md).
 //!
 //! Opening a cursor reads the range's entries (the key or index tree, with the transaction's
 //! own entries merged in) and keeps only each entry's `RowId` and own row image, sorted by
@@ -20,7 +20,7 @@ use crate::txn::Txn;
 const BATCH_BYTES: usize = 256 * 1024;
 
 /// The rows of a cursor's first batch, before any row's width is known: few, so that a range of
-/// wide rows (megabytes each) is not read whole before its width is (ADR-0067).
+/// wide rows (megabytes each) is not read whole before its width is (docs/internals/query-execution.md).
 const FIRST_BATCH_ROWS: usize = 4;
 
 /// The rows of a range as bounded batches in `RowId` order ([`Txn::scan_range_cursor`],

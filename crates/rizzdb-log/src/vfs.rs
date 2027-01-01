@@ -127,9 +127,9 @@ pub trait Vfs: Send + Sync {
         false
     }
     /// 64 random bits (WAL segment salts). `SimVfs`: from a seeded stream separate from its
-    /// fault decisions; `StdVfs`: from the OS (ADR-0011, amended by ADR-0018).
+    /// fault decisions; `StdVfs`: from the OS (ADR-0011, amended by docs/internals/storage-and-wal.md).
     fn random_u64(&self) -> u64;
-    /// Takes the directory's exclusive lock (ADR-0038 decision 1), held until the
+    /// Takes the directory's exclusive lock (docs/internals/storage-and-wal.md), held until the
     /// returned guard drops. Required, with no default, so no wrapper can lose it.
     /// [`StdVfs`] locks the file [`LOCK_FILE`], which it creates if missing and never deletes;
     /// `SimVfs` keeps a flag in its shared state, which a crash clears.
@@ -139,21 +139,21 @@ pub trait Vfs: Send + Sync {
     /// `DatabaseLocked` while a guard of this directory is alive, in this process or in another
     /// one; `Io` for any other failure.
     fn lock(&self) -> Result<Box<dyn VfsLock>>;
-    /// Whether `name` exists: a stat, not a listing (ADR-0038 decision 2). Required,
+    /// Whether `name` exists: a stat, not a listing (docs/internals/storage-and-wal.md). Required,
     /// like [`Vfs::lock`].
     ///
     /// # Errors
     ///
     /// I/O errors other than "not found".
     fn exists(&self, name: &str) -> Result<bool>;
-    /// Places the first `len` bytes of `name` in `dest` as the new file `to` (ADR-0038
+    /// Places the first `len` bytes of `name` in `dest` as the new file `to` (docs/internals/storage-and-wal.md
     /// decision 3; the online backup's primitive). The caller guarantees that those bytes
     /// are durable and never change (write-once files: runs, `.sys`, `.idx`, `.tbl`, sealed
     /// segments). On `Ok` the content is durable in `dest`; its directory entry is durable
     /// after `dest.sync_dir()`, which the caller runs (once for many exports). Required, like
     /// [`Vfs::lock`]; a wrapper forwards it or calls [`copy_export`].
     ///
-    /// Every implementation copies (ADR-0038 and ADR-0040 amendments) and returns the bytes
+    /// Every implementation copies (docs/internals/storage-and-wal.md amendments) and returns the bytes
     /// copied, `len`.
     ///
     /// # Errors
@@ -207,7 +207,7 @@ pub fn copy_export(src: &dyn Vfs, name: &str, len: u64, dest: &dyn Vfs, to: &str
     Ok(len)
 }
 
-/// The name of [`StdVfs`]'s lock file (ADR-0038). It is not an id-named, segment or manifest
+/// The name of [`StdVfs`]'s lock file (docs/internals/storage-and-wal.md). It is not an id-named, segment or manifest
 /// name: no reader parses it, the bootstrap's leftover removal and every cleanup skip it, and
 /// it is never deleted (deleting it would let a second process lock a new inode while the
 /// first still holds the old one).
@@ -382,7 +382,7 @@ pub struct StdVfs {
 }
 
 /// The `(dev, ino)` pairs of the lock files this process holds through [`StdVfs::lock`]
-/// (ADR-0038): checked before `flock`, so a second lock in the same process is refused even
+/// (docs/internals/storage-and-wal.md): checked before `flock`, so a second lock in the same process is refused even
 /// where `flock` is emulated by POSIX locks that do not exclude within one process (Linux NFS).
 /// Keying by inode avoids pathname canonicalization TOCTOU and matches pathname and descriptor
 /// handles on the same directory.
@@ -565,7 +565,7 @@ impl StdVfs {
     }
 
     /// Opens an existing directory strictly for read-only inspection without creating directories,
-    /// opening `LOCK`, or syncing any parent directory (`ADR-0101`).
+    /// opening `LOCK`, or syncing any parent directory (`docs/internals/storage-and-wal.md`).
     ///
     /// # Errors
     ///
@@ -1374,7 +1374,7 @@ enum OverlayEntry {
     Deleted,
 }
 
-/// Copy-on-write in-memory [`Vfs`] overlay over a read-only backing [`Vfs`] (`ADR-0101`).
+/// Copy-on-write in-memory [`Vfs`] overlay over a read-only backing [`Vfs`] (`docs/internals/storage-and-wal.md`).
 ///
 /// Unmodified files are read directly through the backing [`Vfs::open_read`] without copying.
 /// Every mutating operation (`create`, `create_preallocated`, `open`, `rename`, `remove`,
@@ -1929,7 +1929,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Per ADR-0038, a second lock of one directory is refused in the same
+    /// Per docs/internals/storage-and-wal.md, a second lock of one directory is refused in the same
     /// process (through another `StdVfs` of the same path, a relative spelling included),
     /// the guard's drop releases it, and `LOCK` stays.
     #[test]

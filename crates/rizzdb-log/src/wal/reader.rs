@@ -116,7 +116,7 @@ pub fn verify_wal_segments(
 }
 
 /// Like [`verify_wal_segments`], polling `check_cancel` before each WAL segment and frame so
-/// engine close or caller cancellation aborts promptly (`ADR-0101`).
+/// engine close or caller cancellation aborts promptly (`docs/internals/storage-and-wal.md`).
 ///
 /// # Errors
 ///
@@ -171,7 +171,7 @@ pub fn verify_wal_segment_file(vfs: &dyn Vfs, name: &str, allow_torn_tail: bool)
 }
 
 /// Like [`verify_wal_segment_file`], polling `check_cancel` before each WAL frame so engine
-/// close or caller cancellation aborts promptly (`ADR-0101`).
+/// close or caller cancellation aborts promptly (`docs/internals/storage-and-wal.md`).
 ///
 /// # Errors
 ///
@@ -275,7 +275,7 @@ pub struct WalSegment {
     pub entries: Vec<WalEntry>,
     /// The segment is the last one and ended in a torn frame or a torn header.
     pub torn_tail: bool,
-    /// Trailing bytes discarded due to a torn header or torn frame (`ADR-0101`).
+    /// Trailing bytes discarded due to a torn header or torn frame (`docs/internals/storage-and-wal.md`).
     pub discarded_tail_bytes: u64,
     /// Valid frames after the tear of an accepted torn group (ADR-0023 decision 5): never
     /// known durable, dropped with the torn frame. Zero for a plain torn tail.
@@ -337,7 +337,7 @@ pub struct WalReader<'a> {
     /// Highest `TxnId` observed in any valid WAL frame (including uncommitted chunks and aborts,
     /// `ADR-0081`), so recovery never reuses a transaction id whose orphan chunks remain on disk.
     max_seen_txn_id: Option<TxnId>,
-    /// Optional cooperative cancellation callback polled before each segment and frame (`ADR-0101`).
+    /// Optional cooperative cancellation callback polled before each segment and frame (`docs/internals/storage-and-wal.md`).
     check_cancel: Option<&'a dyn Fn() -> Result<()>>,
 }
 
@@ -387,7 +387,7 @@ impl<'a> WalReader<'a> {
     }
 
     /// Attaches a cooperative cancellation callback polled before every segment and frame
-    /// (`ADR-0101`).
+    /// (`docs/internals/storage-and-wal.md`).
     #[must_use]
     pub fn with_cancel(mut self, check_cancel: &'a dyn Fn() -> Result<()>) -> Self {
         self.check_cancel = Some(check_cancel);

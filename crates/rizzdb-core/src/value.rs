@@ -1,4 +1,4 @@
-//! Values and their comparison semantics (ADR-0010).
+//! Values and their comparison semantics (docs/internals/sql-and-types.md).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -14,7 +14,7 @@ use crate::ids::EnumTypeId;
 use crate::types::{Date, Decimal, TimestampMicros, TypeKind};
 
 /// A user-defined `ENUM` value carrying its [`EnumTypeId`] and immutable definition-order
-/// `sort_order` (`ADR-0130`).
+/// `sort_order` (`docs/internals/sql-and-types.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EnumVal {
     /// Owning enum type identifier.
@@ -191,7 +191,7 @@ impl Json {
         crate::json::json_from_flat_object(fields)
     }
 
-    /// Wraps already-canonical normalized JSON text produced by internal encoders (ADR-0049).
+    /// Wraps already-canonical normalized JSON text produced by internal encoders (docs/internals/indexes-and-segments.md).
     pub(crate) fn from_canonical_string(text: String) -> Self {
         Self(Arc::from(text))
     }
@@ -231,10 +231,10 @@ impl fmt::Debug for Json {
 /// deterministic iteration: `Null` sorts first, values of different types order by variant
 /// (`Null < Bool < Int16 < Int32 < Int64 < Float32 < Float64 < Text < Json < Decimal < Date <
 /// Timestamp < Bytes < Uuid`), and `Text`/`Json`/`Uuid` compare by bytes. Within one type the
-/// order is numeric (decimals of one scale by their units, ADR-0026 decision 1). Queries never
+/// order is numeric (decimals of one scale by their units, docs/internals/sql-and-types.md). Queries never
 /// observe the cross-type order, because there are no implicit casts. SQL comparison semantics are
 /// [`Value::sql_eq`] and [`Value::sql_cmp`]. Everything else type-specific is in [`crate::types`]
-/// (ADR-0026 decision 3).
+/// (docs/internals/sql-and-types.md).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
     /// SQL NULL.
@@ -255,25 +255,25 @@ pub enum Value {
     Text(Arc<str>),
     /// Normalized JSON.
     Json(Json),
-    /// An exact decimal (ADR-0026).
+    /// An exact decimal (docs/internals/sql-and-types.md).
     Decimal(Decimal),
-    /// A date (ADR-0026).
+    /// A date (docs/internals/sql-and-types.md).
     Date(Date),
-    /// A timestamp without time zone in microseconds (ADR-0026).
+    /// A timestamp without time zone in microseconds (docs/internals/sql-and-types.md).
     Timestamp(TimestampMicros),
-    /// A UTC timestamp with time zone in microseconds (`ADR-0104`).
+    /// A UTC timestamp with time zone in microseconds (`docs/internals/sql-and-types.md`).
     Timestamptz(TimestampMicros),
-    /// A 16-byte calendar + time interval (`ADR-0127`).
+    /// A 16-byte calendar + time interval (`docs/internals/sql-and-types.md`).
     Interval(crate::types::Interval),
-    /// A time of day without time zone (`ADR-0127`).
+    /// A time of day without time zone (`docs/internals/sql-and-types.md`).
     Time(crate::types::TimeMicros),
     /// Raw binary bytes (`BLOB` / `BYTEA`).
     Bytes(Arc<[u8]>),
     /// 128-bit RFC 4122 UUID (`UUID`).
     Uuid([u8; 16]),
-    /// User-defined `ENUM` value (`ADR-0130`).
+    /// User-defined `ENUM` value (`docs/internals/sql-and-types.md`).
     Enum(EnumVal),
-    /// Compact binary PostgreSQL array (`ADR-0104`).
+    /// Compact binary PostgreSQL array (`docs/internals/sql-and-types.md`).
     Array(crate::array_val::ArrayVal),
 }
 
@@ -305,29 +305,29 @@ impl Value {
         Self::Uuid(bytes)
     }
 
-    /// Creates a user-defined `ENUM` value (`ADR-0130`).
+    /// Creates a user-defined `ENUM` value (`docs/internals/sql-and-types.md`).
     pub const fn enum_val(type_id: EnumTypeId, sort_order: i64) -> Self {
         Self::Enum(EnumVal::new(type_id, sort_order))
     }
 
-    /// Creates a binary array value (`ADR-0104`).
+    /// Creates a binary array value (`docs/internals/sql-and-types.md`).
     pub const fn array(arr: crate::array_val::ArrayVal) -> Self {
         Self::Array(arr)
     }
 
-    /// Creates an [`crate::types::Interval`] value (`ADR-0127`).
+    /// Creates an [`crate::types::Interval`] value (`docs/internals/sql-and-types.md`).
     pub const fn interval(months: i32, days: i32, micros: i64) -> Self {
         Self::Interval(crate::types::Interval::new(months, days, micros))
     }
 
-    /// Creates a [`crate::types::TimeMicros`] value from microseconds since midnight (`ADR-0127`).
+    /// Creates a [`crate::types::TimeMicros`] value from microseconds since midnight (`docs/internals/sql-and-types.md`).
     pub fn time_micros(micros: i64) -> Result<Self> {
         crate::types::TimeMicros::from_micros(micros).map(Self::Time)
     }
 
     /// Estimated heap bytes owned by this value beyond `size_of::<Value>()` (`ADR-0113`).
     ///
-    /// Kept exhaustive inside `value.rs` (`ADR-0026`) so adding a new `Value` variant forces its
+    /// Kept exhaustive inside `value.rs` (`docs/internals/sql-and-types.md`) so adding a new `Value` variant forces its
     /// heap footprint to be classified at compile time.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
@@ -389,7 +389,7 @@ impl Value {
     }
 
     /// Returns the exact integer value as `i128` for integer values and scale-0 `Decimal` values
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     #[inline]
     pub fn as_exact_i128(&self) -> Option<i128> {
         match *self {
@@ -412,7 +412,7 @@ impl Value {
     }
 
     /// The kind of a non-NULL value (`None` for NULL). A value has no full
-    /// [`crate::DataType`]: a decimal's precision belongs to its column (ADR-0026 decision 3).
+    /// [`crate::DataType`]: a decimal's precision belongs to its column (docs/internals/sql-and-types.md).
     pub fn kind(&self) -> Option<TypeKind> {
         Some(match self {
             Self::Null => return None,
@@ -454,7 +454,7 @@ impl Value {
     /// Whether `self` and `other` have identical ordered-index representation: uses
     /// [`crate::types::Interval::exact_eq`] for `Interval` (distinguishing `'1 mon'` from
     /// `'30 days'` and `'720:00:00'`) and element-wise checks on `Array` (`dims`, `lbounds`, and
-    /// elements; `ADR-0127`).
+    /// elements; `docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn identical_index_repr(&self, other: &Self) -> bool {
         match (self, other) {
@@ -480,7 +480,7 @@ impl Value {
     /// # Panics
     ///
     /// Panics if both sides are non-NULL and of different types. The query builder rejects
-    /// such comparisons before execution (ADR-0010).
+    /// such comparisons before execution (docs/internals/sql-and-types.md).
     pub fn sql_eq(&self, other: &Self) -> Option<bool> {
         self.sql_cmp(other).map(Ordering::is_eq)
     }
@@ -523,7 +523,7 @@ impl Value {
     }
 
     /// Formats a non-NULL, non-Bytes value as its canonical SQL text representation in `tz`
-    /// (`CAST(v AS TEXT)`; `ADR-0128`). Returns `None` for `Null` and `Bytes`.
+    /// (`CAST(v AS TEXT)`; `docs/internals/sql-and-types.md`). Returns `None` for `Null` and `Bytes`.
     pub fn format_text_in_tz(&self, tz: &crate::TimeZone) -> Option<String> {
         Some(match self {
             Self::Null | Self::Bytes(_) => return None,
@@ -548,7 +548,7 @@ impl Value {
     }
 
     /// Formats a non-NULL, non-Bytes value as its canonical SQL text representation in `tz`,
-    /// resolving [`Value::Enum`] and enum-array labels via `enums` (`ADR-0130`).
+    /// resolving [`Value::Enum`] and enum-array labels via `enums` (`docs/internals/sql-and-types.md`).
     pub fn format_text_with_enums(
         &self,
         tz: &crate::TimeZone,
@@ -576,7 +576,7 @@ impl Value {
     /// requires catalog label lookup).
     ///
     /// Lives in `value.rs` so `Decimal`/`Date`/`Timestamp` stay at the single type-dispatch point
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     pub(crate) fn write_json_scalar_in_tz(
         &self,
         tz: &crate::TimeZone,

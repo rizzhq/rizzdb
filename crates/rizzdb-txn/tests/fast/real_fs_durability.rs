@@ -1,4 +1,4 @@
-//! Real-filesystem (`StdVfs`) durability & fsyncgate validation (`ADR-0011`, `ADR-0017`, `ADR-0092`):
+//! Real-filesystem (`StdVfs`) durability & fsyncgate validation (`ADR-0011`, `ADR-0017`, `docs/internals/storage-and-wal.md`):
 //!
 //! 1. **Post-"fsyncgate" `fsync`/`fdatasync` error handling:** wraps a real `StdVfs` on a temp
 //!    directory and injects a *one-shot* `EIO` on `sync_data` / `sync` (mimicking Linux >= 4.13

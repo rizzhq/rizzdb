@@ -2,8 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-29
-- **Amends:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
-- **Related:** [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
 
 ## Context
 
@@ -25,7 +24,7 @@ cancellation, retry, EOF-disambiguation, and FD-close invariants to prevent kern
    - Rust's borrow checker keeps every `VfsReadFile` and destination buffer pinned for the entire
      closure scope.
 2. **Isolated Linux `io_uring` backend (`crates/rizzdb-log/src/vfs/io_uring.rs`, pure-Rust `io-uring = "0.7"`):**
-   - Only file in `rizzdb-log` permitted `#![allow(unsafe_code)]` (amending [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md) and
+   - Only file in `rizzdb-log` permitted `#![allow(unsafe_code)]` (amending [Memory & I/O](../internals/memory-and-io.md) and
      `tools/xtask/src/lint/runner.rs`); `unsafe` is strictly confined to `sq.push` with `SAFETY:`
      invariants proved by the closure scope and RAII drain guard.
    - **Exact-flag capability probe + one-shot `pread` fallback:** probes

@@ -1,4 +1,4 @@
-//! The columnar scan of an LSM table over run format 2 (ADR-0034 decisions 6–7). Sources: each
+//! The columnar scan of an LSM table over run format 2 (docs/internals/storage-and-wal.md decisions 6–7). Sources: each
 //! memtable, each level-0 run, one per deeper level. Each `next_chunk` takes the smallest head
 //! `s` of source `S` and decides it by one of four paths, each counted:
 //!
@@ -209,7 +209,7 @@ pub trait ColumnChunks {
 
     /// Like [`ColumnChunks::next_chunk`], additionally stopping the chunk once emitted values
     /// reach about `byte_limit` bytes (clamped to the scan's internal ceiling) so budgeted scans
-    /// yield chunks that fit inside a tight statement memory pool (`ADR-0067`, `ADR-0089`).
+    /// yield chunks that fit inside a tight statement memory pool (`docs/internals/query-execution.md`, `ADR-0089`).
     ///
     /// # Errors
     ///
@@ -315,7 +315,7 @@ struct Out {
 }
 
 /// About the bytes of values a chunk holds before it ends, however few rows that is: wide rows
-/// cannot make one chunk the whole table (ADR-0067).
+/// cannot make one chunk the whole table (docs/internals/query-execution.md).
 const CHUNK_BYTES: usize = 4 << 20;
 
 impl Out {
@@ -441,7 +441,7 @@ impl LsmColumnScan {
     }
 
     /// Like [`LsmColumnScan::new_filtered`], additionally evaluating typed JSON path filters and
-    /// projecting typed JSON subcolumns directly from `Encoding::JsonShredded` chunks (ADR-0049).
+    /// projecting typed JSON subcolumns directly from `Encoding::JsonShredded` chunks (docs/internals/indexes-and-segments.md).
     ///
     /// # Errors
     ///

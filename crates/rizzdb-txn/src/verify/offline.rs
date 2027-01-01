@@ -1,5 +1,5 @@
 //! Offline read-only consistency verification (`Engine::verify_offline`) and shared
-//! VFS-level file/manifest/WAL verification helpers (`ADR-0101`).
+//! VFS-level file/manifest/WAL verification helpers (`docs/internals/storage-and-wal.md`).
 
 use rizzdb_core::{FxMap, FxSet};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use super::{
 use crate::{Engine, EngineConfig, Maintenance};
 
 impl Engine {
-    /// Strictly read-only offline consistency verification over `ro_vfs` (`ADR-0101`).
+    /// Strictly read-only offline consistency verification over `ro_vfs` (`docs/internals/storage-and-wal.md`).
     ///
     /// Performs zero writes, locks, renames, deletions, or directory syncs on `ro_vfs`:
     /// 1. Validates the raw on-disk `MANIFEST-*`, every manifest-referenced `.sys`, `.tbl`,
@@ -106,7 +106,7 @@ impl Engine {
         )?;
 
         // Offline WAL check enforces strict clean-tail on every on-disk segment so torn/damaged
-        // tails are always detected before overlay replay (`ADR-0101`).
+        // tails are always detected before overlay replay (`docs/internals/storage-and-wal.md`).
         verify_wal_on_vfs(
             ro_vfs.as_ref(),
             held.min_replay_from(),
@@ -360,7 +360,7 @@ fn verify_overlay_after_open(
 }
 
 /// Surfaces any error-triggered derived rebuild not already reported above using typed
-/// `DerivedRebuildKind` rather than parsing diagnostic strings (`ADR-0101`).
+/// `DerivedRebuildKind` rather than parsing diagnostic strings (`docs/internals/storage-and-wal.md`).
 fn record_derived_rebuild_findings(rec: &rizzdb_log::RecoveryReport, report: &mut VerifyReport) {
     for (rep_key, kind) in &rec.derived_rebuild_kinds {
         let target = format!("{rep_key:?}");
@@ -951,7 +951,7 @@ pub(super) fn verify_wal_on_vfs(
             let is_last = i + 1 == all_segs.len();
             if !check_all_segments && !is_last && all_segs[i + 1].0 <= pinned_wal_from.next() {
                 // Online verify skips already-covered segments not pinned by `FileHold` so it
-                // never races with concurrent WAL cleanup (`ADR-0101`).
+                // never races with concurrent WAL cleanup (`docs/internals/storage-and-wal.md`).
                 continue;
             }
             let allow_torn_tail = !require_clean_tail && is_last;

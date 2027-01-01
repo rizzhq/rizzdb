@@ -1,5 +1,5 @@
 //! General two-cursor streaming evaluator for spilled window frames (`ROWS`, `GROUPS`, `RANGE`)
-//! over external [`SpillFile`] partitions (`ADR-0108`).
+//! over external [`SpillFile`] partitions (`docs/internals/query-execution.md`).
 //!
 //! Computes exact monotonic half-open frame bounds `[lo, hi)` in $O(1)$ RAM via sequential
 //! [`SpillReader`] cursors, then drives:

@@ -1,5 +1,5 @@
 //! Shared lightweight SQL scanner for statement splitting, comment stripping, leading-keyword
-//! inspection, and parenthesized query extraction (`ADR-0100`).
+//! inspection, and parenthesized query extraction (`docs/internals/server-and-security.md`).
 //!
 //! Single source of truth used by `rizzdb-sql`, `rizzdb`, and `rizzdb-server` so `'...'`,
 //! `E'...'`/`e'...'` backslash escapes, `"..."` quoted identifiers, `$tag$...$tag$` dollar-quoted

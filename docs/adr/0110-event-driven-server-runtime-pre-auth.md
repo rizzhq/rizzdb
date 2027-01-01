@@ -2,8 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-23
-- **Amends:** [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0055](0055-server-scram-sha-256-auth-and-safe-default.md), [ADR-0100](0100-atomic-pgwire-framing-poison-on-partial-write.md)
-- **Related:** [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0111](0111-pre-derived-scram-sha-256-plus-verifiers-anti.md), [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md)
+- **Related:** [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
 
 ## Context
 
@@ -18,7 +17,7 @@ and leave `server-ops` below v1 production readiness (`Readiness 4.0`).
 ## Decision
 
 1. **Event-driven accept, signal, & idle wakeup (`rustix::event::poll` + self-pipe + `signal-hook`):**
-   - Preserve [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md) (zero `tokio`, zero proc-macros) and [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md) (`#![deny(unsafe_code)]`)
+   - Preserve [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md) (zero `tokio`, zero proc-macros) and [Memory & I/O](../internals/memory-and-io.md) (`#![deny(unsafe_code)]`)
      by using `rustix::event::poll` (already a workspace dependency) over Unix self-pipes
      (`UnixStream::pair()`) and `signal-hook` (`low_level::pipe::register`) for `SIGTERM`/`SIGINT`.
    - One `rizzdb-reactor` thread polls the shutdown wake pipe, pgwire listener, optional HTTP ops
@@ -60,3 +59,5 @@ and leave `server-ops` below v1 production readiness (`Readiness 4.0`).
   `["event", "net"]` on Unix.
 - Rolling restarts in Kubernetes drain cleanly with zero `orphan_file` findings on subsequent
   `rizzdb-server verify --data`, and idle connections consume zero CPU polling ticks.
+
+*Current specification:* [Server & Security](../internals/server-and-security.md).

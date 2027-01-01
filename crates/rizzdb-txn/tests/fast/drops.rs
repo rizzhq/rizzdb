@@ -1,4 +1,4 @@
-//! `drop_index` (ordered and bitmap) on every storage (ADR-0030 decision 7).
+//! `drop_index` (ordered and bitmap) on every storage (docs/internals/indexes-and-segments.md).
 //!
 //! After a drop every read of the representation answers `NotCovered`, also at a snapshot
 //! older than the drop that still lists it; a writer of the table from before a drop of an
@@ -552,7 +552,7 @@ fn check_all_unique_enforced(e: &Engine, t: TableId, n_unique: usize, seed_key: 
 }
 
 /// `DROP TABLE` and `TRUNCATE` on a multi-UNIQUE-index table commit as one atomic WAL batch
-/// frame (`ADR-0012` amendment): tearing the WAL at any byte offset recovers either the complete
+/// frame (`docs/internals/mvcc-and-transactions.md` amendment): tearing the WAL at any byte offset recovers either the complete
 /// pre-DDL state (all unique indexes intact) or the complete post-DDL state, never a table
 /// missing a subset of its unique indexes.
 #[test]

@@ -58,14 +58,14 @@ pub struct RunOptions {
     /// below `group_bytes`; `LsmConfig::max_group_bytes`).
     pub max_group_bytes: usize,
     /// Format 2: the groups written together, column by column, hold at most this many bytes
-    /// (one group may hold more); 0 writes each group alone (ADR-0034, amendment of
+    /// (one group may hold more); 0 writes each group alone (docs/internals/storage-and-wal.md, amendment of
     /// 2026-12-04; `LsmConfig::cluster_bytes`). The writer keeps a cluster in memory.
     pub cluster_bytes: usize,
 }
 
-/// ADR-0034, amendment of 2026-12-04: the default bound of a cluster of groups.
+/// docs/internals/storage-and-wal.md, amendment of 2026-12-04: the default bound of a cluster of groups.
 pub const DEFAULT_CLUSTER_BYTES: usize = 8 << 20;
-/// Default per-group byte cap inside a single sequence (`LsmConfig::max_group_bytes`; ADR-0034).
+/// Default per-group byte cap inside a single sequence (`LsmConfig::max_group_bytes`; docs/internals/storage-and-wal.md).
 pub const DEFAULT_MAX_GROUP_BYTES: usize = 16 << 20;
 
 /// Default group targets, shallow (flush, spill and level-0 outputs) then deep (rewrites into

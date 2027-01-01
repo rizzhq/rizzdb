@@ -162,7 +162,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages `DROP SCHEMA [IF EXISTS] <name> [CASCADE | RESTRICT]` inside this transaction
-    /// (`ADR-0099`).
+    /// (`docs/internals/mvcc-and-transactions.md`).
     pub fn drop_schema(&mut self, name: &str, if_exists: bool, cascade: bool) -> Result<bool> {
         self.writable()?;
         self.enter()?;
@@ -408,7 +408,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages `DROP SEQUENCE [IF EXISTS] ... [CASCADE | RESTRICT]` inside this transaction
-    /// (`ADR-0099`).
+    /// (`docs/internals/mvcc-and-transactions.md`).
     ///
     /// Internal sequences backing a live `GENERATED ... AS IDENTITY` column cannot be dropped
     /// directly even with `CASCADE`. For `SERIAL`/standalone sequences, `RESTRICT` fails with
@@ -581,7 +581,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Resets every sequence owned by `table` back to `(start_value, is_called = false)`
-    /// for `TRUNCATE ... RESTART IDENTITY` (`ADR-0099`).
+    /// for `TRUNCATE ... RESTART IDENTITY` (`docs/internals/mvcc-and-transactions.md`).
     pub fn restart_owned_sequences_for_table(&mut self, table: TableId) -> Result<()> {
         let table_name = self.table_def(table)?.name.clone();
         let owned: Vec<rizzdb_core::SequenceDef> = self
@@ -603,7 +603,7 @@ impl<'e> Txn<'e> {
 
     /// Stages metadata-level `TRUNCATE TABLE` (`RESTRICT`) inside this transaction (`ADR-0060`):
     /// atomically drops `table` and its live indexes, creates an empty replacement table with
-    /// compacted live columns, and remaps dependent view/sequence IDs (`ADR-0099`). Returns the
+    /// compacted live columns, and remaps dependent view/sequence IDs (`docs/internals/mvcc-and-transactions.md`). Returns the
     /// replacement [`TableId`].
     pub fn truncate_table(&mut self, table: TableId) -> Result<TableId> {
         let pairs = self.truncate_tables(&[table], false)?;
@@ -611,7 +611,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages metadata-level `TRUNCATE TABLE ... [CASCADE | RESTRICT]` inside this transaction
-    /// (`ADR-0060`, `ADR-0099`).
+    /// (`ADR-0060`, `docs/internals/mvcc-and-transactions.md`).
     ///
     /// With `cascade == false`, refuses with `ForeignKeyViolation` if any live table outside
     /// `targets` holds an FK referencing any table in `targets`. With `cascade == true`, computes
@@ -1160,7 +1160,7 @@ impl<'e> Txn<'e> {
         }
 
         // Remap persisted ViewDef.deps referencing any truncated (old_tid, old_cid) to
-        // (new_tid, new_cid) so view dependency tracking survives TRUNCATE (ADR-0099).
+        // (new_tid, new_cid) so view dependency tracking survives TRUNCATE (docs/internals/mvcc-and-transactions.md).
         let views_to_remap: Vec<rizzdb_core::ViewDef> = self
             .live_views()
             .into_iter()
@@ -1191,7 +1191,7 @@ impl<'e> Txn<'e> {
         }
 
         // Remap persisted SequenceDef.owned_by_id referencing any truncated (old_tid, old_cid)
-        // to (new_tid, new_cid) (ADR-0099).
+        // to (new_tid, new_cid) (docs/internals/mvcc-and-transactions.md).
         let seqs_to_remap: Vec<rizzdb_core::SequenceDef> = self
             .live_sequences()
             .into_iter()

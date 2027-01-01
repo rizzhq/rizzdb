@@ -76,7 +76,7 @@ pub(crate) struct Pending {
     pub fts_deltas: crate::fts::PreparedFtsCommit,
     /// Precomputed segmented JSON path bitmap index deltas prepared outside the commit lock.
     pub jbm_deltas: crate::json_bitmap::PreparedJsonCommit,
-    /// The tables the commit mutates, in `TableId` order (ADR-0024 decision 3;
+    /// The tables the commit mutates, in `TableId` order (docs/internals/storage-and-wal.md;
     /// none for DDL): the publish step applies exactly these, without a catalog lookup.
     pub tables: Vec<std::sync::Arc<crate::Table>>,
     /// The transaction's durability.

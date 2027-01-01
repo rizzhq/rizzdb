@@ -1937,7 +1937,7 @@ fn pgwire_decimal_avg_and_copy_rounding() {
     assert_eq!(msgs.iter().filter(|m| m.tag == b'D').count(), 0);
 
     // AVG(numeric) above 2^53 reports NUMERICOID (1700) and round-trips losslessly in text & binary
-    // (`NUMERIC(38, 2)` leaves its average 2 places, ADR-0026).
+    // (`NUMERIC(38, 2)` leaves its average 2 places, docs/internals/sql-and-types.md).
     c.send_parse("avg_wide", "SELECT AVG(amt) FROM ledger WHERE id = 1", &[]);
     c.send_describe(b'S', "avg_wide");
     c.send_sync();

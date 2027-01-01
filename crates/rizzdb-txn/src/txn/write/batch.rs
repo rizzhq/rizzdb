@@ -310,7 +310,7 @@ impl<'e> Txn<'e> {
 
     /// Updates each visible row in `ids` by replacing `changed` columns with the values written
     /// by `compute(current_row, out_values)`, reading committed rows in sorted `RowId` batches
-    /// (`multi_get`) and logging `Patch` records (ADR-0027) for committed rows.
+    /// (`multi_get`) and logging `Patch` records (docs/internals/storage-and-wal.md) for committed rows.
     ///
     /// Invisible `ids` are skipped; returns the number of rows updated.
     ///
@@ -342,7 +342,7 @@ impl<'e> Txn<'e> {
         let mut committed_ids = Vec::with_capacity(BATCH);
 
         // Chunks of at most `BATCH` ids and about `CHUNK_BYTES` of rows, sized by the rows
-        // read so far, so wide rows do not multiply the id bound into gigabytes (ADR-0067).
+        // read so far, so wide rows do not multiply the id bound into gigabytes (docs/internals/query-execution.md).
         let (mut pos, mut len) = (0, 16);
         while pos < ids.len() {
             let chunk = &ids[pos..(pos + len).min(ids.len())];
@@ -434,7 +434,7 @@ impl<'e> Txn<'e> {
         let mut affected = 0usize;
         let mut committed_ids = Vec::with_capacity(BATCH);
 
-        // Chunks sized as in `update_batch_with` (ADR-0067).
+        // Chunks sized as in `update_batch_with` (docs/internals/query-execution.md).
         let (mut pos, mut len) = (0, 16);
         while pos < ids.len() {
             let chunk = &ids[pos..(pos + len).min(ids.len())];
@@ -754,7 +754,7 @@ impl<'e> Txn<'e> {
 
 /// The ids of the next chunk of a batched write: about [`crate::chunked::CHUNK_BYTES`] of rows
 /// sized like `fetched` (non-empty), at most `max`, so wide rows do not multiply an id bound
-/// into gigabytes (ADR-0067).
+/// into gigabytes (docs/internals/query-execution.md).
 fn chunk_len_for(fetched: &[(RowId, Timestamp, Row)], max: usize) -> usize {
     let bytes: usize = fetched
         .iter()

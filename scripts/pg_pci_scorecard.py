@@ -85,7 +85,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Arrays, UUID, TIMESTAMPTZ, INTERVAL, ENUM, Domains",
                 "partial",
-                "Native ARRAY/UUID/TIMESTAMPTZ full (tests/pg_regress/arrays.sql, uuid_timestamptz.sql, ADR-0095, ADR-0096); INTERVAL/ENUM/Domains planned:sql-surface",
+                "Native ARRAY/UUID/TIMESTAMPTZ full (tests/pg_regress/arrays.sql, uuid_timestamptz.sql, docs/internals/sql-and-types.md); INTERVAL/ENUM/Domains planned:sql-surface",
             ),
         ),
     ),
@@ -132,7 +132,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "CREATE / DROP TABLE [IF [NOT] EXISTS] (with PK and PK-less tables)",
                 "full",
-                "ADR-0059, tests/pg_regress/constraints.sql",
+                "docs/internals/indexes-and-segments.md, tests/pg_regress/constraints.sql",
             ),
             PciItem(
                 "ALTER TABLE ADD / DROP / RENAME COLUMN preserving constraints",
@@ -142,12 +142,12 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "CREATE / DROP [UNIQUE] INDEX (ORDERED, BITMAP, FULLTEXT)",
                 "full",
-                "ADR-0035, ADR-0052",
+                "ADR-0035, docs/internals/indexes-and-segments.md",
             ),
             PciItem(
                 "CREATE VIEW / MATERIALIZED VIEW & CREATE SCHEMA",
                 "partial",
-                "CREATE/DROP VIEW, CREATE/DROP SCHEMA + search_path, CREATE/ALTER/DROP SEQUENCE full (tests/pg_regress/views.sql, schemas.sql, sequences.sql, ADR-0093, ADR-0096); MATERIALIZED VIEW remains backlog",
+                "CREATE/DROP VIEW, CREATE/DROP SCHEMA + search_path, CREATE/ALTER/DROP SEQUENCE full (tests/pg_regress/views.sql, schemas.sql, sequences.sql, docs/internals/sql-and-types.md); MATERIALIZED VIEW remains backlog",
             ),
             PciItem(
                 "Transactional DDL inside mixed DML BEGIN blocks",
@@ -222,7 +222,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "COPY TO STDOUT, COPY BINARY, UPDATE ... FROM, DELETE ... USING",
                 "partial",
-                "COPY TO STDOUT (text & CSV, table & query) full (ADR-0096); non-goal:update-from, non-goal:copy-binary",
+                "COPY TO STDOUT (text & CSV, table & query) full (docs/internals/sql-and-types.md); non-goal:update-from, non-goal:copy-binary",
             ),
         ),
     ),
@@ -284,7 +284,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "INTERSECT / EXCEPT, GROUPING SETS/ROLLUP/CUBE, Window functions (OVER)",
                 "partial",
-                "INTERSECT/EXCEPT and Window functions (OVER/PARTITION/ORDER/ROWS/RANGE/WINDOW) full (tests/pg_regress/union.sql, window.sql, ADR-0093, ADR-0094); non-goal:grouping-sets",
+                "INTERSECT/EXCEPT and Window functions (OVER/PARTITION/ORDER/ROWS/RANGE/WINDOW) full (tests/pg_regress/union.sql, window.sql, docs/internals/sql-and-types.md); non-goal:grouping-sets",
             ),
         ),
     ),
@@ -331,10 +331,12 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Binary & text result/parameter encoding across all types incl. 38-digit NUMERIC, ARRAY, UUID, TIMESTAMPTZ + Parse OID hints",
                 "full",
-                "IS-xeye, ADR-0095, ADR-0096, verify-pg-compat.py",
+                "IS-xeye, docs/internals/sql-and-types.md, verify-pg-compat.py",
             ),
             PciItem(
-                "SCRAM-SHA-256 auth (default) + TLS (rustls) + CancelRequest", "full", "ADR-0055"
+                "SCRAM-SHA-256 auth (default) + TLS (rustls) + CancelRequest",
+                "full",
+                "docs/internals/server-and-security.md",
             ),
             PciItem(
                 "Pooler commands (SET, SHOW, RESET ALL, DISCARD ALL/SEQUENCES, DEALLOCATE) + exact Class 22/23/25/40/42 SQLSTATEs",
@@ -355,12 +357,12 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Virtual pg_catalog (pg_class, pg_attribute, pg_constraint, pg_index, pg_namespace, pg_type, pg_attrdef, pg_views, pg_sequences, pg_sequence)",
                 "full",
-                "ADR-0057, ADR-0093, ADR-0096",
+                "docs/internals/sql-and-types.md",
             ),
             PciItem(
                 "information_schema (tables, views, columns, table_constraints, key_column_usage)",
                 "full",
-                "ADR-0057, ADR-0093, sqlancer_oracles.py",
+                "docs/internals/sql-and-types.md, sqlancer_oracles.py",
             ),
             PciItem(
                 "regclass casts, to_regtype/to_regclass, pg_get_serial_sequence, pg_table_is_visible, current_schemas, psql \\dt / \\d / \\di / \\dn reflection",
@@ -375,7 +377,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Full pg_proc / pg_rewrite / pg_statistic / pg_locks parity",
                 "partial",
-                "ADR-0057 (curated subset)",
+                "docs/internals/sql-and-types.md (curated subset)",
             ),
         ),
     ),
@@ -386,7 +388,7 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
             PciItem(
                 "Primary key B-tree/LSM & PK-less RowId MVCC storage (row and column layouts)",
                 "full",
-                "ADR-0035, ADR-0059",
+                "ADR-0035, docs/internals/indexes-and-segments.md",
             ),
             PciItem(
                 "Secondary UNIQUE & ORDERED indexes with range/Top-N pushdown",
@@ -394,7 +396,9 @@ PCI_RUBRIC: tuple[PciCategory, ...] = (
                 "verify-pg-compat.py",
             ),
             PciItem(
-                "BITMAP / JSON BITMAP & FULLTEXT (Block-Max WAND BM25) indexes", "full", "ADR-0052"
+                "BITMAP / JSON BITMAP & FULLTEXT (Block-Max WAND BM25) indexes",
+                "full",
+                "docs/internals/indexes-and-segments.md",
             ),
             PciItem(
                 "Expression indexes, partial indexes (WHERE), GIN/GiST/BRIN",

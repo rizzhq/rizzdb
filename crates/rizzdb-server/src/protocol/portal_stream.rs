@@ -1,6 +1,6 @@
-//! Demand-driven pull-based streaming portals for `Execute(max_rows > 0)` (`ADR-0112`).
+//! Demand-driven pull-based streaming portals for `Execute(max_rows > 0)` (`docs/internals/server-and-security.md`).
 //!
-//! Streaming single-SELECT portal strategy (`ADR-0112`): a read-only `SELECT` portal on a clean snapshot
+//! Streaming single-SELECT portal strategy (`docs/internals/server-and-security.md`): a read-only `SELECT` portal on a clean snapshot
 //! streams columnar batches lazily on demand without materializing the full result set, slicing
 //! exact `max_rows` per `Execute` without peeking ahead past `max_rows`.
 
@@ -19,7 +19,7 @@ use super::simple::{
 };
 
 /// Maximum concurrent streaming portals per connection before falling back to metered
-/// materialization (`ADR-0112`).
+/// materialization (`docs/internals/server-and-security.md`).
 pub(super) const MAX_STREAMING_PORTALS_PER_CONN: usize = 4;
 
 enum ProducerItem {
@@ -163,7 +163,7 @@ impl PortalChannel {
     }
 }
 
-/// Demand-driven streaming state for a suspended `PORTAL_ONE_SELECT` portal (`ADR-0112`).
+/// Demand-driven streaming state for a suspended `PORTAL_ONE_SELECT` portal (`docs/internals/server-and-security.md`).
 pub(super) struct StreamingPortal {
     channel: Arc<PortalChannel>,
     portal_slot: crate::CancelSlot,

@@ -270,7 +270,7 @@ fn random_json_literal(rng: &mut ChaCha8Rng, idx: usize) -> String {
     } else {
         "false"
     };
-    // Exercise non-canonical -0.0 alongside +0.0 and finite floats (ADR-0049).
+    // Exercise non-canonical -0.0 alongside +0.0 and finite floats (docs/internals/indexes-and-segments.md).
     let delta = match idx % 5 {
         0 => "-0.0",
         1 => "0.0",
@@ -278,7 +278,7 @@ fn random_json_literal(rng: &mut ChaCha8Rng, idx: usize) -> String {
         3 => "-2.25",
         _ => "4.75",
     };
-    // Exercise u64 > i64::MAX alongside small integers (ADR-0049).
+    // Exercise u64 > i64::MAX alongside small integers (docs/internals/indexes-and-segments.md).
     let uid = match idx % 4 {
         0 => "18446744073709551615",
         1 => "9223372036854775808",

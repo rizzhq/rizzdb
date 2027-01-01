@@ -1477,7 +1477,7 @@ fn sql_ordered_and_pk_walk_top_n_over_bitmap_filters() {
 /// Cross-representation parity test (row-primary, column-primary memtable, column-primary flushed
 /// and compacted, and JSON-bitmap indexed and reopened) covering `u64 > i64::MAX`, nested parent
 /// object paths (`$.gpu`), float-to-text formatting (`10.0` vs `10`), `-0.0`, JSON arrays, and
-/// deep (`> 8`) paths (`ADR-0049`).
+/// deep (`> 8`) paths (`docs/internals/indexes-and-segments.md`).
 #[test]
 fn json_shredded_and_bitmap_parity_u64_nested_float_text_and_overflow() {
     let deep_json = r#"{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":"deep"}}}}}}}}}"#;

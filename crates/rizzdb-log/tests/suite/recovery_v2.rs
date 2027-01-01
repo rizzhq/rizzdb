@@ -1002,7 +1002,7 @@ fn the_pre_replay_lease_is_written_once_before_replay() {
 /// Exit criterion 7 (recovery part): with a manifest numbered above the chosen one, recovery
 /// deletes no orphan (reported as kept) and the process keeps that manifest; a later recovery
 /// that writes a manifest deletes them. Files at or above `next_file_id` are reported and
-/// left by that process (one restart of inspection, ADR-0012).
+/// left by that process (one restart of inspection, docs/internals/mvcc-and-transactions.md).
 #[test]
 fn orphans_are_kept_while_a_newer_manifest_exists() {
     let records = history().records;
@@ -1176,7 +1176,7 @@ const OTHER_MANIFEST_FORMATS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 255]
 /// older valid manifest, is `UnsupportedFormat` at `open` (never a fallback to the older
 /// manifest, never a torn file); `create` says `DatabaseExists` for an older format and returns
 /// the error for a newer one; nothing changes. Pre-rename `NXMAN\0\0` manifests (formats 1–8)
-/// follow the same refusal rule (ADR-0053).
+/// follow the same refusal rule (docs/internals/storage-and-wal.md).
 #[test]
 fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
     // The fixture with its copy above opens: the refusals below are the format byte's.
@@ -2056,7 +2056,7 @@ fn quiet_reopen_defers_its_orphans_to_the_first_install() {
     assert_eq!(open(&vfs).unwrap().state(), &model(&records, 17));
 }
 
-/// With a manifest numbered above the chosen one (ADR-0018 amendment 2), the
+/// With a manifest numbered above the chosen one (docs/internals/storage-and-wal.md), the
 /// recovery freezes nothing, and the process's installs delete no orphan.
 #[test]
 fn deferred_scan_waits_when_a_newer_manifest_was_seen() {

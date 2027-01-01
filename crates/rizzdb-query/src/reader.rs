@@ -29,7 +29,7 @@ pub trait Reader {
     fn table_def(&self, t: TableId) -> Result<std::sync::Arc<TableDef>>;
     /// The table's indexes.
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef>;
-    /// All live (not dropped) user tables in the snapshot, in `TableId` order (ADR-0057).
+    /// All live (not dropped) user tables in the snapshot, in `TableId` order (docs/internals/sql-and-types.md).
     fn live_tables(&self) -> Vec<TableDef> {
         Vec::new()
     }
@@ -92,14 +92,14 @@ pub trait Reader {
     fn sequence_accessor(&self) -> Option<rizzdb_txn::SequenceAccessor> {
         self.as_txn().map(Txn::sequence_accessor)
     }
-    /// Returns the live `ENUM` definition for `id` in this snapshot (`ADR-0130`).
+    /// Returns the live `ENUM` definition for `id` in this snapshot (`docs/internals/sql-and-types.md`).
     fn enum_def(
         &self,
         id: rizzdb_core::EnumTypeId,
     ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
         self.as_txn().and_then(|t| t.enum_def(id))
     }
-    /// Resolves a qualified or unqualified `ENUM` type name across `search_path` (`ADR-0130`).
+    /// Resolves a qualified or unqualified `ENUM` type name across `search_path` (`docs/internals/sql-and-types.md`).
     fn resolve_enum(
         &self,
         name: &str,
@@ -108,17 +108,17 @@ pub trait Reader {
         self.as_txn()
             .and_then(|t| t.resolve_enum(name, search_path))
     }
-    /// All live persisted `ENUM` definitions in this snapshot (`ADR-0130`).
+    /// All live persisted `ENUM` definitions in this snapshot (`docs/internals/sql-and-types.md`).
     fn live_enums(&self) -> Vec<std::sync::Arc<rizzdb_core::EnumDef>> {
         self.as_txn().map(Txn::live_enums).unwrap_or_default()
     }
-    /// All live persisted object comments in this snapshot (`ADR-0132`).
+    /// All live persisted object comments in this snapshot (`docs/internals/mvcc-and-transactions.md`).
     fn live_comments(&self) -> std::collections::BTreeMap<rizzdb_core::CommentTarget, String> {
         self.as_txn().map(Txn::live_comments).unwrap_or_default()
     }
     /// All rows, in `RowId` order.
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
-    /// The row with this primary key (one value per key column, ADR-0025).
+    /// The row with this primary key (one value per key column, docs/internals/storage-and-wal.md).
     fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>>;
     /// Projected primary-key point read returning only `columns`.
     fn get_by_pk_projected(
@@ -637,7 +637,7 @@ pub trait Reader {
         Ok(None)
     }
     /// Evaluates dynamic JSON path predicates against a live `IndexKind::JsonBitmap` index
-    /// (`ADR-0049`). Default: `Unsupported`.
+    /// (`docs/internals/indexes-and-segments.md`). Default: `Unsupported`.
     ///
     /// # Errors
     ///
@@ -651,7 +651,7 @@ pub trait Reader {
         Err(unsupported("json_bitmap_eval"))
     }
     /// Computes disjunctive JSON path facet counts over a live `IndexKind::JsonBitmap` index
-    /// (`ADR-0049`). Default: `Unsupported`.
+    /// (`docs/internals/indexes-and-segments.md`). Default: `Unsupported`.
     ///
     /// # Errors
     ///
@@ -842,7 +842,7 @@ pub trait Reader {
         )))))
     }
     /// Like [`Reader::table_columns_filtered`], additionally pushing typed JSON path filters and
-    /// subcolumn projections directly into column-primary storage scans (ADR-0049).
+    /// subcolumn projections directly into column-primary storage scans (docs/internals/indexes-and-segments.md).
     ///
     /// # Errors
     ///

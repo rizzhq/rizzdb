@@ -44,29 +44,29 @@ pub(crate) struct Facts {
     /// operator as seen from the column.
     pub(super) cmps: Vec<(usize, CmpOp, TypedExpr)>,
     /// Conjuncts comparing a non-column expression with a constant or parameter:
-    /// `(expr, op, value)`, the operator as seen from `expr` (`ADR-0131`).
+    /// `(expr, op, value)`, the operator as seen from `expr` (`docs/internals/indexes-and-segments.md`).
     pub(super) expr_cmps: Vec<(TypedExpr, CmpOp, TypedExpr)>,
     /// Conjuncts `column IN (...)`, or an `OR` of equalities of one column: `(slot, members)`.
     pub(super) ins: Vec<(usize, Vec<Member>)>,
-    /// Conjuncts `expr IN (...)` for non-column expressions (`ADR-0131`).
+    /// Conjuncts `expr IN (...)` for non-column expressions (`docs/internals/indexes-and-segments.md`).
     pub(super) expr_ins: Vec<(TypedExpr, Vec<Member>)>,
     /// Conjuncts testing a scalar at a JSON path of a column.
     pub(super) json: Vec<JsonFact>,
-    /// Conjuncts eligible for native `JSONB` path-level selectivity estimation (`ADR-0129`).
+    /// Conjuncts eligible for native `JSONB` path-level selectivity estimation (`docs/internals/query-execution.md`).
     pub(super) jsonb_preds: Vec<TypedExpr>,
     /// The other `OR` conjuncts (keyset bounds among them).
     pub(super) ors: Vec<TypedExpr>,
     /// Conjuncts `column [NOT] LIKE 'pattern'`: `(slot, pattern, negated)`.
     pub(super) likes: Vec<(usize, String, bool)>,
     /// Every top-level filter conjunct, retained for partial-index predicate implication
-    /// (`ADR-0131`).
+    /// (`docs/internals/indexes-and-segments.md`).
     pub(super) raw_conjuncts: Vec<TypedExpr>,
     /// How many conjuncts the filter has.
     pub(crate) conjuncts: usize,
     /// The sort keys as table slots, when every key is a plain column.
     pub(super) order: Option<Vec<(usize, Order)>>,
     /// The sort keys as bound expressions (enables `ORDER BY expr LIMIT n` on expression indexes;
-    /// `ADR-0131`).
+    /// `docs/internals/indexes-and-segments.md`).
     pub(super) order_exprs: Vec<(TypedExpr, Order)>,
     /// Whether a limit may stop the read at the first rows of a matching order (no
     /// `DISTINCT`, and the plan has a limit).
@@ -130,7 +130,7 @@ pub(super) fn has_param(e: &TypedExpr) -> bool {
 }
 
 /// Unwraps lossless, strictly order-preserving `CAST(col AS T)` layers around a depth-0 column
-/// reference (`ADR-0026`, `ADR-0098`).
+/// reference (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
 pub(crate) fn unwrap_lossless_column(e: &TypedExpr) -> Option<usize> {
     match e {
         TypedExpr::Column(b) if b.depth == 0 => Some(b.slot.0),
@@ -154,7 +154,7 @@ pub(crate) fn unwrap_lossless_column(e: &TypedExpr) -> Option<usize> {
 }
 
 /// Returns `true` if `e` involves a `TIMESTAMPTZ` cast or session-timezone-dependent function
-/// that must not be folded at plan time under a dummy UTC context (`ADR-0128`).
+/// that must not be folded at plan time under a dummy UTC context (`docs/internals/sql-and-types.md`).
 fn is_tz_dependent_expr(e: &TypedExpr) -> bool {
     match e {
         TypedExpr::Cast { expr, target } => {
@@ -313,7 +313,7 @@ pub(super) fn or_of_equalities(e: &TypedExpr) -> Option<(usize, Vec<Member>)> {
 }
 
 /// A comparison of a table column (or lossless order-preserving cast thereof) with a constant or
-/// parameter expression (`ADR-0098`).
+/// parameter expression (`docs/internals/sql-and-types.md`).
 pub(crate) fn column_cmp(e: &TypedExpr) -> Option<(usize, CmpOp, &TypedExpr)> {
     let TypedExpr::Cmp { op, lhs, rhs } = e else {
         return None;
@@ -1061,14 +1061,14 @@ pub(super) fn key_order(
     (next > m).then(|| (reverse.unwrap_or(false), next - m))
 }
 
-/// Resolved ordered-index key slot (plain table column slot or compiled expression key; `ADR-0131`).
+/// Resolved ordered-index key slot (plain table column slot or compiled expression key; `docs/internals/indexes-and-segments.md`).
 enum KeyElem<'k> {
     Col(usize),
     Expr(&'k rizzdb_core::IndexExpr, DataType),
 }
 
 /// Matches `facts` against an ordered index's `keys` (plain columns and/or expressions;
-/// `ADR-0131`). Returns `(plain_slot_ids, KeyUse)` where `plain_slot_ids` holds all plain column
+/// `docs/internals/indexes-and-segments.md`). Returns `(plain_slot_ids, KeyUse)` where `plain_slot_ids` holds all plain column
 /// slots in the index (for bitmap prefilter coordination), or `None` if any key is unusable
 /// (`Float32`/`Float64` or unmapped plain column).
 pub(super) fn key_use_for_keys<'f>(

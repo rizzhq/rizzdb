@@ -2,8 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-28
-- **Amends:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0066](0066-frontend-query-limits-table-and-iterative.md), [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0107](0107-unified-segmentedindexstore-and-retryable.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
-- **Related:** [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0126](0126-compact-32-byte-error-layout-enum-generated.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0126](0126-compact-32-byte-error-layout-enum-generated.md)
 
 ## Context
 
@@ -11,7 +10,7 @@ RizzDB relies on trait seams (`Vfs`, `VfsFile`, `VfsReadFile`, `Clock`, `Executo
 `SegmentReader`, `SegmentCache`, `SegmentFamily`, `DerivedIndexStore`, `DocLenVisitor`,
 `TableReader`, `ApplySink`, `Gc`, `BlobReader`, `ReplayTarget`, `CatalogView`, `Storage`, `Reader`,
 `Resources`, `Charge`, `LockModeOps`, `HistoryTarget`) and static `cargo xtask check-disallowed`
-rules ([ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0066](0066-frontend-query-limits-table-and-iterative.md), [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)) to keep determinism,
+rules ([ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0019](0019-lock-hold-invariant.md), [SQL & Type System](../internals/sql-and-types.md), [Query Execution](../internals/query-execution.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)) to keep determinism,
 memory bounds, and storage invariants intact. Prior to this decision:
 
 1. New trait implementations and delegating wrappers could ship without joining their trait's
@@ -70,21 +69,4 @@ memory bounds, and storage invariants intact. Prior to this decision:
 - **Revisit:** Whenever a new core trait family or delegating wrapper is introduced (enroll it in
   `tools/xtask/src/lint/trait_rules.rs`).
 
-## Amendments
-
-### 2026-12-30
-
-Hardened attribute governance and OS-seam coverage in `tools/xtask/src/lint/trait_rules.rs`,
-`clippy.toml`, and root `Cargo.toml`:
-- `disallowed_allow_attrs` now catches `allow`, `expect`, and non-test `cfg_attr(..., allow|expect)`
-  forms (closing `#[expect(clippy::disallowed_methods)]` and `#[cfg_attr(all(), allow(...))]`
-  bypasses).
-- Added zero-allowlist `forbidden_prod_lint_attrs` blocking production suppressions of
-  `result_large_err`, `unwrap_used`, `todo`, `unimplemented`, `dbg_macro`, and
-  `undocumented_unsafe_blocks`.
-- Expanded `clippy.toml` `disallowed-methods` with `std::fs::{File::create_new, hard_link,
-  remove_dir, symlink_metadata, set_permissions, exists}`, `std::path::Path::{try_exists, is_file,
-  is_dir, metadata, symlink_metadata, canonicalize, read_dir}`, `std::thread::{sleep, park,
-  park_timeout}`, and `std::process::Command::new` (50/50 paths verified by the disallowed fixture),
-  and added workspace Clippy denials `exit`, `mem_forget`, `undocumented_unsafe_blocks`, and
-  `unimplemented` plus crate-wide `#![deny(clippy::expect_used)]` on `rizzdb-server`.
+*Current specification:* [Crates, Errors & Static Gates](../internals/crates-and-errors.md).

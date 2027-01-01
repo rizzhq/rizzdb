@@ -41,7 +41,7 @@ pub struct SegmentDeltaMeta {
 }
 
 /// Common lifecycle and memory-accounting interface for in-memory `.seg` deltas across
-/// derived-index families (`ADR-0107`, `ADR-0083`).
+/// derived-index families (`docs/internals/indexes-and-segments.md`, `ADR-0083`).
 pub trait SegmentDelta: Clone + Send + Sync + 'static {
     /// Per-row mutation applied to this delta.
     type RowChange: Clone + Send + Sync + 'static;
@@ -92,7 +92,7 @@ pub struct SegmentReaderInfo {
 }
 
 /// Common metadata and retirement interface for immutable `.seg` segment readers across
-/// derived-index families (`ADR-0107`, `ADR-0083`).
+/// derived-index families (`docs/internals/indexes-and-segments.md`, `ADR-0083`).
 pub trait SegmentReader: Send + Sync + 'static {
     /// Returns this reader's O(1) segment reference and timestamp metadata.
     fn reader_info(&self) -> SegmentReaderInfo;

@@ -167,7 +167,7 @@ impl<'e> Txn<'e> {
             if !held {
                 // Only probe the shared table's ordered index when it is not a virtual staged
                 // IndexId and its completion floor `since` is at or before our snapshot `read_ts`
-                // (never probing a backfill stamped at T0 from S > read_ts). ADR-0030 decision 4
+                // (never probing a backfill stamped at T0 from S > read_ts). docs/internals/indexes-and-segments.md
                 // still rejects commits with `SchemaChanged` if `index_complete` flips while
                 // `complete` was recorded false.
                 let complete = !self.is_staged_index(ix.id)
@@ -176,7 +176,7 @@ impl<'e> Txn<'e> {
                         .index_complete_since(ix.id)
                         .is_some_and(|since| self.snapshot.read_ts >= since);
                 let probed = if complete {
-                    // ADR-0030 decision 7: the probe of an index dropped since
+                    // docs/internals/indexes-and-segments.md: the probe of an index dropped since
                     // the snapshot is skipped (the drop's `index_version` refuses the commit).
                     match self.probe_committed_unique_index(&*authority.reader, ix, &prefix) {
                         Err(Error::UnknownIndex { .. }) => None,

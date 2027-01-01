@@ -1,4 +1,4 @@
-//! Loom models of the engine's close (ADR-0039 decision 3), driving the real [`CloseState`]
+//! Loom models of the engine's close (docs/internals/mvcc-and-transactions.md), driving the real [`CloseState`]
 //! (the `closed` flag and the storage gate) through the `rizzdb_sync::sync` shims. The WAL and
 //! the storage are modelled by one log of events under a loom mutex that stands for the commit
 //! section; `Engine::drop` by `close()`, the join of the tasks and the seal in that section.
@@ -144,7 +144,7 @@ fn loom_close_races_task_entry() {
     });
 }
 
-/// Online backup `FileHold` racing retired-file cleanup and engine close (`ADR-0039`, `ADR-0040`):
+/// Online backup `FileHold` racing retired-file cleanup and engine close (`docs/internals/mvcc-and-transactions.md`, `docs/internals/storage-and-wal.md`):
 /// a backup thread enters `CloseState`, takes a `Checkpointer::hold()`, verifies the held file on
 /// disk while a concurrent maintenance worker retires that file and runs `cleanup()`, and races
 /// `CloseState::close()`.

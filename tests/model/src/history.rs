@@ -82,21 +82,21 @@ pub struct HistoryConfig {
     pub id_index: bool,
     /// When `true`, generated JSON payloads (`items.payload` and `extra.doc`) contain nested
     /// objects, arrays, `u64 > i64::MAX`, booleans, nulls, and per-row type shifts exercising
-    /// `JsonShredded` column blocks across flushes and compactions (`ADR-0049`). With `false` no
+    /// `JsonShredded` column blocks across flushes and compactions (`docs/internals/indexes-and-segments.md`). With `false` no
     /// extra random number is drawn.
     pub json_shredded: bool,
     /// Probability that a generated `Scan` becomes an [`Op::FtsSearch`] over `items(category,
     /// payload)`, with [`Op::CreateFts`] / [`Op::DropFts`] at `fts_ratio / 20` per step
-    /// (`ADR-0046`). With 0 no extra random number is drawn.
+    /// (`docs/internals/indexes-and-segments.md`). With 0 no extra random number is drawn.
     pub fts_ratio: f64,
     /// Probability that a generated `Scan` becomes an [`Op::JsonBitmapQuery`] over
     /// `items(payload)`, with [`Op::CreateJsonBitmap`] / [`Op::DropJsonBitmap`] at
-    /// `json_bitmap_ratio / 20` per step (`ADR-0049`). With 0 no extra random number is drawn.
+    /// `json_bitmap_ratio / 20` per step (`docs/internals/indexes-and-segments.md`). With 0 no extra random number is drawn.
     pub json_bitmap_ratio: f64,
     /// Probability of dynamic table lifecycle and `BulkLoad` operations on the `"extra"` table
     /// ([`Op::CreateExtraTable`], [`Op::BulkLoadExtra`], [`Op::AlterExtraTable`],
     /// [`Op::TruncateExtraTable`], [`Op::DropExtraTable`], and transactional reads/writes;
-    /// `ADR-0020`, `ADR-0051`). With 0 no extra random number is drawn.
+    /// `ADR-0020`, `docs/internals/storage-and-wal.md`). With 0 no extra random number is drawn.
     pub extra_table_ratio: f64,
 }
 
@@ -599,7 +599,7 @@ pub enum Op {
     DropFacet,
     /// Creates the bitmap index on `items(id)` ([`HistoryConfig::id_index`]; DDL).
     CreateIdIndex,
-    /// Creates the full-text index [`ITEMS_FTS`] on `items(category, payload)` (`ADR-0046`; DDL).
+    /// Creates the full-text index [`ITEMS_FTS`] on `items(category, payload)` (`docs/internals/indexes-and-segments.md`; DDL).
     CreateFts,
     /// Drops the latest [`ITEMS_FTS`] full-text index (DDL).
     DropFts,
@@ -609,7 +609,7 @@ pub enum Op {
         query: String,
         limit: usize,
     },
-    /// Creates the dynamic JSON path bitmap index [`ITEMS_JBM`] on `items(payload)` (`ADR-0049`;
+    /// Creates the dynamic JSON path bitmap index [`ITEMS_JBM`] on `items(payload)` (`docs/internals/indexes-and-segments.md`;
     /// DDL).
     CreateJsonBitmap,
     /// Drops the latest [`ITEMS_JBM`] JSON bitmap index (DDL).
@@ -629,7 +629,7 @@ pub enum Op {
     TruncateExtraTable,
     /// Drops the auxiliary `"extra"` table (`Engine::drop_table`; DDL).
     DropExtraTable,
-    /// Bulk-loads rows into the auxiliary `"extra"` table (`Engine::bulk_load`; `ADR-0051`).
+    /// Bulk-loads rows into the auxiliary `"extra"` table (`Engine::bulk_load`; `docs/internals/storage-and-wal.md`).
     BulkLoadExtra { rows: Vec<(i64, ExtraRowSpec)> },
     /// Inserts a row into `"extra"` inside `txn`.
     ExtraInsert {
@@ -887,7 +887,7 @@ pub const ITEMS_FTS: &str = "items_fts";
 pub const ITEMS_JBM: &str = "items_jbm";
 
 /// Stem-invariant, pairwise edit-distance >= 3 vocabulary words embedded in JSON/text columns so
-/// clean-room FTS tokenization and prefix matching are 100% unambiguous (`ADR-0046`).
+/// clean-room FTS tokenization and prefix matching are 100% unambiguous (`docs/internals/indexes-and-segments.md`).
 pub const FTS_WORDS: [&str; 6] = ["quartz", "falcon", "velvet", "cobalt", "cinder", "meadow"];
 
 /// `extra(id Int64 PK, label Text NOT NULL, doc Json NULL)`.
@@ -969,7 +969,7 @@ fn collect_model_fts_tokens(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Clean-room oracle for `Op::FtsSearch` over `items(category, payload)` (`ADR-0046`).
+/// Clean-room oracle for `Op::FtsSearch` over `items(category, payload)` (`docs/internals/indexes-and-segments.md`).
 pub fn fts_matches_row(row: &Row, query: &str) -> bool {
     let mut q_tokens = Vec::new();
     for raw in query.split_whitespace() {
@@ -1000,7 +1000,7 @@ pub fn fts_matches_row(row: &Row, query: &str) -> bool {
     })
 }
 
-/// Clean-room oracle for `Op::JsonBitmapQuery` over `items(payload)` (`ADR-0049`).
+/// Clean-room oracle for `Op::JsonBitmapQuery` over `items(payload)` (`docs/internals/indexes-and-segments.md`).
 pub fn json_values_match_row(val: &Value, path: &str, values: &[Value]) -> bool {
     let Value::Json(j) = val else {
         return false;
@@ -1447,7 +1447,7 @@ fn gen_json(rng: &mut ChaCha8Rng) -> String {
     out
 }
 
-/// Rich nested JSON payload exercising `JsonShredded` column blocks (`ADR-0049`): nested objects,
+/// Rich nested JSON payload exercising `JsonShredded` column blocks (`docs/internals/indexes-and-segments.md`): nested objects,
 /// deep dot-paths, `u64 > i64::MAX`, arrays, sparse fields, root non-objects, and per-row type
 /// shifts across row groups and compactions.
 fn gen_shredded_json(rng: &mut ChaCha8Rng) -> String {
@@ -2618,11 +2618,11 @@ pub trait HistoryTarget {
     fn drop_table(&mut self, table: TableId) -> Result<Timestamp, Error>;
     /// Truncates `table` (auto-commit DDL), returning `(new_table_id, commit_ts)`.
     fn truncate_table(&mut self, table: TableId) -> Result<(TableId, Timestamp), Error>;
-    /// Bulk-loads `rows` into `table` (`ADR-0051`).
+    /// Bulk-loads `rows` into `table` (`docs/internals/storage-and-wal.md`).
     fn bulk_load(&mut self, table: TableId, rows: Vec<Row>) -> Result<usize, Error>;
     /// Latest catalog definition of `table` outside any transaction (`None` if dropped).
     fn latest_table_def(&self, table: TableId) -> Option<TableDef>;
-    /// Creates the [`ITEMS_FTS`] full-text index on `items(category, payload)` (`ADR-0046`).
+    /// Creates the [`ITEMS_FTS`] full-text index on `items(category, payload)` (`docs/internals/indexes-and-segments.md`).
     fn create_fts(&mut self, items: TableId) -> Result<(), Error>;
     /// Drops the latest [`ITEMS_FTS`] full-text index.
     fn drop_fts(&mut self) -> Result<(), Error>;
@@ -2634,7 +2634,7 @@ pub trait HistoryTarget {
         query: &str,
         limit: usize,
     ) -> Result<Vec<RowId>, Error>;
-    /// Creates the [`ITEMS_JBM`] JSON bitmap index on `items(payload)` (`ADR-0049`).
+    /// Creates the [`ITEMS_JBM`] JSON bitmap index on `items(payload)` (`docs/internals/indexes-and-segments.md`).
     fn create_json_bitmap(&mut self, items: TableId) -> Result<(), Error>;
     /// Drops the latest [`ITEMS_JBM`] JSON bitmap index.
     fn drop_json_bitmap(&mut self) -> Result<(), Error>;

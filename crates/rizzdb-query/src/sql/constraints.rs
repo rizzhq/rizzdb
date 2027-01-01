@@ -1,6 +1,6 @@
 //! Table constraint DDL validation, DDL dependency guards, and compiled `DEFAULT`/`CHECK`/FK
 //! row validation helpers shared by SQL DDL, `COPY FROM STDIN`, and embedded Rust callers
-//! (`ADR-0056`).
+//! (`docs/internals/mvcc-and-transactions.md`).
 //!
 //! Runtime SQL DML execution and row-level foreign-key enforcement live in `rizzdb-exec`
 //! (`rizzdb_exec::check_row_foreign_keys`, `rizzdb_exec::fk_display_name`).
@@ -352,7 +352,7 @@ const CHECK_CLAUSE: RowClause<'static> = RowClause {
 };
 
 /// Pre-parsed `DEFAULT` and `CHECK` expressions for a table, reused across every row of an
-/// `INSERT`, `UPDATE`, or `COPY FROM STDIN` (ADR-0056).
+/// `INSERT`, `UPDATE`, or `COPY FROM STDIN` (docs/internals/mvcc-and-transactions.md).
 pub struct CompiledTableConstraints {
     defaults: FxMap<ColumnId, (String, RowExpr)>,
     checks: Vec<(Option<String>, RowExpr)>,
@@ -382,14 +382,14 @@ impl CompiledTableConstraints {
 
     /// Parses the catalog-stored `DEFAULT` and `CHECK` SQL expressions of `def` against `txn`'s
     /// live catalog snapshot so user-defined `ENUM` casts and built-in enum functions bind cleanly
-    /// (`ADR-0130`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn compile_for_txn(txn: &rizzdb_txn::Txn<'_>, def: &TableDef) -> Result<Self> {
         let cat = crate::reader::ReaderCatalog(txn);
         Self::compile_with_catalog(&cat, def)
     }
 
     /// Parses the catalog-stored `DEFAULT` and `CHECK` SQL expressions of `def` using `catalog`
-    /// so user-defined `ENUM` casts and built-in enum functions bind cleanly (`ADR-0130`).
+    /// so user-defined `ENUM` casts and built-in enum functions bind cleanly (`docs/internals/sql-and-types.md`).
     pub fn compile_with_catalog<C: rizzdb_sql::CatalogLookup>(
         catalog: &C,
         def: &TableDef,

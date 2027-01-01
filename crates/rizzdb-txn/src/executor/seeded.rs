@@ -1,4 +1,4 @@
-//! The seeded executor (feature `testing`; ADR-0042 decision 7, which narrows ADR-0011's
+//! The seeded executor (feature `testing`; docs/internals/storage-and-wal.md which narrows ADR-0011's
 //! deterministic executor to background tasks): it holds the spawned tasks and runs their steps
 //! only in [`SeededExecutor::run_until_idle`], on the calling thread, picking each step's task
 //! among the ready ones with an RNG seeded by the test (from `RIZZDB_SEED` through the
@@ -133,7 +133,7 @@ impl SeededExecutor {
     /// Runs at most `max_steps` steps of tasks that are currently ready (newly spawned, woken,
     /// returning `Step::Progress`, or whose `wake_at` timer has passed on the executor's clock),
     /// picking each step in seeded pseudo-random order without forcing parked `Idle` tasks ready
-    /// (`ADR-0011`, `ADR-0042`). Allows deterministic histories and crash tests to interleave
+    /// (`ADR-0011`, `docs/internals/storage-and-wal.md`). Allows deterministic histories and crash tests to interleave
     /// bounded background work mid-compaction, mid-build, or mid-handover between foreground
     /// operations. Returns the number of steps actually run (`<= max_steps`).
     ///

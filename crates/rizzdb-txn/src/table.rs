@@ -1,6 +1,6 @@
 //! Transaction-engine table handle ([`Table`]), background LSM facade ([`LsmStorage`],
 //! [`LsmHooks`]), staged-DDL [`EphemeralTable`], and [`ReaderSource`] adapter over
-//! [`rizzdb_store::table`] (ADR-0024, ADR-0091).
+//! [`rizzdb_store::table`] (docs/internals/storage-and-wal.md).
 
 use rizzdb_core::FxSet;
 use std::collections::BTreeSet;
@@ -46,10 +46,10 @@ pub(crate) struct Table {
     pub durable: Arc<dyn DurableComponent>,
     /// Version GC.
     pub gc: Arc<dyn Gc>,
-    /// Test and measurement probes, private to this module (ADR-0024 decision 1 as amended):
+    /// Test and measurement probes, private to this module (docs/internals/storage-and-wal.md as amended):
     /// reached only through the named delegates of [`Table`].
     probe: Arc<dyn TableProbe>,
-    /// The background storage of an LSM table (ADR-0024 decision 1 as amended), private to
+    /// The background storage of an LSM table (docs/internals/storage-and-wal.md as amended), private to
     /// this module: reached only through [`Table::storage`], whose [`LsmStorage`] names the
     /// background storage calls the engine makes.
     storage: Option<LsmStorage>,

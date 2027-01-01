@@ -1,12 +1,12 @@
 //! Manifest files: format 8 (format generation C; ADR-0036), a snapshot frame in format 2's
-//! layout (ADR-0012, ADR-0018 as amended) with a per-file salt, followed by edit frames
+//! layout (docs/internals/mvcc-and-transactions.md, docs/internals/storage-and-wal.md as amended) with a per-file salt, followed by edit frames
 //! ([`ManifestEdit`]). A file with the manifest magic and a format byte 1 to 7 or above 8, older
-//! or newer, is refused on the magic alone with `Error::UnsupportedFormat` (ADR-0036 and ADR-0018
+//! or newer, is refused on the magic alone with `Error::UnsupportedFormat` (ADR-0036 and docs/internals/storage-and-wal.md
 //! as amended), never read; format byte 0 is refused so only with a valid CRC over the whole file,
 //! else it is torn. "Format 2" below names the layout of the snapshot's body, which format 8 keeps.
 //!
 //! A manifest is `MANIFEST-<n:020>`, and recovery uses the highest-numbered file whose snapshot
-//! frame is complete and CRC-valid (ADR-0012, ADR-0036 decision 4); a torn snapshot falls back
+//! frame is complete and CRC-valid (docs/internals/mvcc-and-transactions.md, ADR-0036 decision 4); a torn snapshot falls back
 //! to the previous file. Everything after a CRC-valid snapshot is reported, never skipped
 //! (cleanup may already have deleted what an older manifest references): a snapshot that
 //! breaks a structural rule of [`ManifestV2::decode_checked`], a CRC-valid edit frame that does
@@ -37,11 +37,11 @@ pub use error::{
 };
 use wire::*;
 
-/// Format 10 manifest magic (ADR-0036, ADR-0053, ADR-0090): the format this binary writes and
+/// Format 10 manifest magic (ADR-0036, docs/internals/storage-and-wal.md, ADR-0090): the format this binary writes and
 /// reads, a snapshot frame (format 2's layout plus a salt, with `LsmEntry::keys` removed) and
 /// edit frames.
 pub const MANIFEST_V10_MAGIC: [u8; 8] = *b"RZMAN\0\0\x0a";
-/// Pre-rename manifest magic prefix (formats 0–8; ADR-0053): refused as `UnsupportedFormat`
+/// Pre-rename manifest magic prefix (formats 0–8; docs/internals/storage-and-wal.md): refused as `UnsupportedFormat`
 /// so older `NX*` databases are never treated as torn or deleted by `bootstrap`.
 const LEGACY_NX_MANIFEST_PREFIX: [u8; 7] = *b"NXMAN\0\0";
 /// The payload version of every edit frame this binary writes and reads: it names the encoding
@@ -162,7 +162,7 @@ pub enum ManifestDecode {
     /// magic with a format byte 1 to 9 or above 10 (or legacy `NXMAN\0\0` with byte 1 to 8),
     /// older or newer, is [`Error::UnsupportedFormat`] on the magic alone, with no CRC check,
     /// and with format byte 0 only when the CRC over the whole file is valid (ADR-0036,
-    /// ADR-0018 as amended, ADR-0053, ADR-0090: an older magic is never a fallback and never a
+    /// docs/internals/storage-and-wal.md as amended, docs/internals/storage-and-wal.md, ADR-0090: an older magic is never a fallback and never a
     /// leftover); a CRC-valid format 10 snapshot with an entry of an unknown kind or
     /// `kind_version`, or an edit with an unknown payload version or op, is a newer binary's
     /// (`Error::Unsupported`). Recovery must not fall back past either (an older manifest may
@@ -185,7 +185,7 @@ pub(crate) enum ManifestHeaderClass {
     CurrentV10,
 }
 
-/// Pure, allocation-free header/format-version gate for manifest files (`ADR-0036`, `ADR-0053`).
+/// Pure, allocation-free header/format-version gate for manifest files (`ADR-0036`, `docs/internals/storage-and-wal.md`).
 #[inline]
 pub(crate) fn classify_manifest_header(data: &[u8]) -> ManifestHeaderClass {
     if data.len() > MAX_MANIFEST_LEN {
@@ -215,7 +215,7 @@ impl ManifestV2 {
     /// format check, on byte 7 of the magic).
     ///
     /// With the 7-byte magic prefix (`RZMAN\0\0`, or legacy `NXMAN\0\0` for formats 0–8;
-    /// ADR-0053), a format byte 1 to 9 or above 10 is `UnsupportedFormat` on the magic alone,
+    /// docs/internals/storage-and-wal.md), a format byte 1 to 9 or above 10 is `UnsupportedFormat` on the magic alone,
     /// CRC or not: an older format is never a fallback or a leftover. Format byte 0 checks the
     /// CRC over the whole file first: a mismatch is `Invalid` (torn), and only a CRC-valid
     /// file is `UnsupportedFormat { found: 0 }`. The magic's bytes 5 and 6 are zero, so a file
@@ -256,7 +256,7 @@ impl ManifestV2 {
 }
 
 /// The valid manifest with the highest number, if any. Torn ones (no complete, CRC-valid
-/// snapshot frame) are skipped (ADR-0012's rule, ADR-0036 decision 4).
+/// snapshot frame) are skipped (docs/internals/mvcc-and-transactions.md's rule, ADR-0036 decision 4).
 ///
 /// # Errors
 ///
@@ -362,7 +362,7 @@ impl ManifestV2 {
 
     /// The oldest replay point over the system, table and **persisted** derived components:
     /// WAL replay starts after it, and segments are retained back to it. Derived
-    /// `rebuild-required` entries never hold the WAL (ADR-0018 as amended).
+    /// `rebuild-required` entries never hold the WAL (docs/internals/storage-and-wal.md as amended).
     pub fn min_replay_from(&self) -> Timestamp {
         self.tables
             .values()

@@ -1446,7 +1446,7 @@ fn chunked_commit_cancelled_only_table_with_derived_index_does_not_deadlock() {
     assert_eq!(rtx.scan(t_cancelled).unwrap().len(), 0);
 }
 
-/// Metamorphic spill-equivalence oracle (`ADR-0102`): executes the exact same mix of
+/// Metamorphic spill-equivalence oracle (`docs/internals/mvcc-and-transactions.md`): executes the exact same mix of
 /// committed rows, spilled inserts/updates/patches/deletes, and `SAVEPOINT` + `ROLLBACK TO
 /// SAVEPOINT` over spilled committed rows under `write_set_spill_bytes = 256` vs `4 MiB` across
 /// both `RowStorage::Lsm` and `RowStorage::Column`, and asserts identical observable results on

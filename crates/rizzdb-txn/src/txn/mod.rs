@@ -45,10 +45,10 @@ pub(crate) enum WriteOp {
     /// the transaction read at `read_ts`; passed to `Applied::prev`).
     Update(Row, u32),
     /// Carries the encoded key of the deleted row if the table has a primary key, read when the
-    /// transaction saw it (ADR-0017, ADR-0025), and the encoded length of the committed version
+    /// transaction saw it (ADR-0017, docs/internals/storage-and-wal.md), and the encoded length of the committed version
     /// it supersedes.
     Delete(Option<Key>, u32),
-    /// A partial-column update of a committed row (ADR-0027). The after-image, the
+    /// A partial-column update of a committed row (docs/internals/storage-and-wal.md). The after-image, the
     /// changed slots (ascending, no key column), the superseded version's encoded length and
     /// its commit timestamp (the record's `base_ts`).
     Patch(Row, Vec<ColumnId>, u32, Timestamp),
@@ -132,7 +132,7 @@ pub enum ResolvedCatalogObject {
     },
 }
 
-/// How a transaction reaches the engine (ADR-0039 decision 1): borrowed
+/// How a transaction reaches the engine (docs/internals/mvcc-and-transactions.md): borrowed
 /// (`Engine::begin`, a `Txn<'e>` of the engine's borrow) or shared (`Session`, an
 /// [`OwnedTxn`] that keeps the engine's state alive). Covariant in `'e`; dereferences to the
 /// engine's state, one predictable branch per access.
@@ -203,7 +203,7 @@ struct SavepointMark {
 /// sub-struct guarantees that a fresh-snapshot retry can never leave stale per-field state behind.
 #[derive(Debug)]
 pub(crate) struct TxnMutableState {
-    /// Unified in-memory + disk-spilled write overlay (`ADR-0102`, `ADR-0081`).
+    /// Unified in-memory + disk-spilled write overlay (`docs/internals/mvcc-and-transactions.md`, `ADR-0081`).
     pub(crate) overlay: overlay::WriteOverlay,
     /// Conservative lower bound on the encoded WAL commit-record payload size of buffered writes
     /// currently resident in memory (initialized to the 31-byte commit record header).
@@ -318,13 +318,13 @@ pub struct Txn<'e> {
     explicit_read_only: bool,
     /// All mutable per-transaction state (replaced as a unit on fresh-snapshot retry).
     pub(crate) state: TxnMutableState,
-    /// The engine (borrowed or shared, ADR-0039). Declared last, so an owned
+    /// The engine (borrowed or shared, docs/internals/mvcc-and-transactions.md). Declared last, so an owned
     /// transaction that holds the last reference drops its pin, locks, and catalog snapshot before
     /// the engine's state (and its directory lock).
     pub(crate) engine: EngineRef<'e>,
 }
 
-/// A transaction that does not borrow the engine (ADR-0039): from a `Session`,
+/// A transaction that does not borrow the engine (docs/internals/mvcc-and-transactions.md): from a `Session`,
 /// `Send + 'static`, so it can be stored in a connection or moved to another thread.
 pub type OwnedTxn = Txn<'static>;
 
@@ -401,7 +401,7 @@ fn sorted_ids(ids: &[RowId]) -> Vec<RowId> {
 pub type ProjectedRow = (RowId, Vec<Value>);
 
 impl<'e> Txn<'e> {
-    /// Process-unique monotonic identity of the engine this transaction belongs to (`ADR-0103`).
+    /// Process-unique monotonic identity of the engine this transaction belongs to (`docs/internals/query-execution.md`).
     #[must_use]
     pub fn engine_id(&self) -> u64 {
         self.engine.engine_id()
@@ -419,12 +419,12 @@ impl<'e> Txn<'e> {
         self.engine.next_stmt_hash_seed()
     }
 
-    /// Lazily initializes and returns the engine-owned SQL cache container (`ADR-0103`).
+    /// Lazily initializes and returns the engine-owned SQL cache container (`docs/internals/query-execution.md`).
     pub fn sql_caches<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Option<&T> {
         self.engine.sql_caches(init)
     }
 
-    /// Returns cached native `JSONB` path-level statistics for `(table, col)` (`ADR-0129`).
+    /// Returns cached native `JSONB` path-level statistics for `(table, col)` (`docs/internals/query-execution.md`).
     #[must_use]
     pub fn jsonb_path_stats(
         &self,
@@ -434,7 +434,7 @@ impl<'e> Txn<'e> {
         self.engine.jsonb_path_stats(table, col)
     }
 
-    /// Installs refreshed native `JSONB` path-level statistics for `(table, col)` (`ADR-0129`).
+    /// Installs refreshed native `JSONB` path-level statistics for `(table, col)` (`docs/internals/query-execution.md`).
     pub fn set_jsonb_path_stats(
         &self,
         table: TableId,
@@ -706,7 +706,7 @@ impl<'e> Txn<'e> {
         f: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
         self.enter()?;
-        // ADR-0024 decision 3: the coverage upper bound is `visible_ts`, which only rises; a
+        // docs/internals/storage-and-wal.md: the coverage upper bound is `visible_ts`, which only rises; a
         // snapshot is never above it (it is a loaded `visible_ts` or a pin below one).
         debug_assert!(
             self.snapshot.read_ts <= self.engine.visible_ts(),
@@ -748,7 +748,7 @@ impl<'e> Txn<'e> {
 
 /// [`rizzdb_core::ctx::Resources`] wrapper that overlays a transaction's live `ENUM` catalog
 /// definitions onto its active statement resources without disturbing `as_any()` downcasting
-/// (`ADR-0130`).
+/// (`docs/internals/sql-and-types.md`).
 struct EnumOverlayResources {
     inner: rizzdb_core::ctx::SharedResources,
     enums: Arc<rizzdb_core::FxMap<rizzdb_core::EnumTypeId, Arc<rizzdb_core::EnumDef>>>,

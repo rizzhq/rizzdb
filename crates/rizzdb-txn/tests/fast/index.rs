@@ -451,7 +451,7 @@ fn indexes_survive_recovery_as_definitions() {
     assert_same(&e, e.visible_ts());
 }
 
-/// Bitmap indexes on a `Date` and a `Decimal` column (ADR-0026 decision 6).
+/// Bitmap indexes on a `Date` and a `Decimal` column (docs/internals/sql-and-types.md).
 /// Lookups and facets equal the scan path after inserts, updates moving rows between values
 /// and a delete, and again after a checkpoint (persisted index files carry the data type,
 /// a decimal's precision and scale included) and a reopen; a nullable new-type column is

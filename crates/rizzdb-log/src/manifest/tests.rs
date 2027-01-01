@@ -1669,7 +1669,7 @@ fn blobs_round_trip_and_edits() {
 fn legacy_prefix_and_garbage_magic_boundaries() {
     let name = manifest_name(1);
     // Random non-magic bytes whose byte 7 is below format 10 must be treated as torn/Invalid
-    // (allowing fallback to an older manifest), never as `UnsupportedFormat` (`ADR-0053`).
+    // (allowing fallback to an older manifest), never as `UnsupportedFormat` (`docs/internals/storage-and-wal.md`).
     let garbage = b"JUNK000\x05trailing-bytes";
     assert!(matches!(
         ManifestV2::decode_outcome(&name, garbage),

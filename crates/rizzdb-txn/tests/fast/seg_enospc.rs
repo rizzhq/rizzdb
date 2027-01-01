@@ -1,5 +1,5 @@
 //! 3-family (`Bitmap`, `JsonBitmap`, `Fulltext`) `ENOSPC` crash/reopen/rebuild and
-//! `PendingRetry` recovery oracle tests (`ADR-0107`).
+//! `PendingRetry` recovery oracle tests (`docs/internals/indexes-and-segments.md`).
 
 #![allow(clippy::unwrap_used)]
 
@@ -225,7 +225,7 @@ fn seg_enospc_delta_flush_and_reopen_all_three_families() {
 /// Verifies that when all 3 derived `.seg` families require a full base rebuild on reopen
 /// (missing/corrupt `.seg` files) and disk is at tight `ENOSPC` headroom, `Engine::open`
 /// succeeds by placing all 3 indexes in `BuildState::PendingRetry`, direct index reads return
-/// `NotCovered`, and background maintenance rebuilds all 3 cleanly once space is freed (`ADR-0107`).
+/// `NotCovered`, and background maintenance rebuilds all 3 cleanly once space is freed (`docs/internals/indexes-and-segments.md`).
 #[test]
 fn seg_enospc_base_rebuild_pending_retry_all_three_families() {
     let vfs = SimVfs::new(0xE05C_0002);
@@ -316,7 +316,7 @@ fn seg_enospc_base_rebuild_pending_retry_all_three_families() {
 
 /// Verifies that a live `CREATE INDEX` whose post-commit `.seg` build hits a transient `ENOSPC`
 /// parks in `PendingRetry` (releasing `SnapshotPin` and buffered deltas), returns `NotCovered`
-/// until space is freed, and succeeds once retried (`ADR-0107`).
+/// until space is freed, and succeeds once retried (`docs/internals/indexes-and-segments.md`).
 #[test]
 fn seg_create_index_enospc_parks_pending_retry_and_recovers() {
     let vfs = SimVfs::new(0xE05C_0003);
@@ -521,7 +521,7 @@ fn run_step5b_enospc_nemesis(headrooms: &[usize]) {
     }
 }
 
-/// Regression tests for stale-manifest `PendingRetry` GC safety (`ADR-0083`, `ADR-0107`):
+/// Regression tests for stale-manifest `PendingRetry` GC safety (`ADR-0083`, `docs/internals/indexes-and-segments.md`):
 /// when reopen parks a derived index in `PendingRetry` under `ENOSPC` while its older
 /// `manifest.index_segments` entry remains on disk, subsequent runtime GC, LSM compaction, and
 /// checkpoint before rebuild must NEVER drop row pre-images below the stale manifest `replay_from`,
@@ -983,7 +983,7 @@ fn run_non_chunked_mid_commit_spill_case(row_storage: RowStorage, with_prior_act
 }
 
 /// Regression tests for sealing an unflushed `[T1, T1]` tail after a mid-commit spill (`delta[T1, T1]`)
-/// before any subsequent WAL commit `T2 > T1` touches the same table (`ADR-0083`, `ADR-0107`):
+/// before any subsequent WAL commit `T2 > T1` touches the same table (`ADR-0083`, `docs/internals/indexes-and-segments.md`):
 /// tests both chunked (`write_set_spill_bytes = 4 KiB`) and non-chunked (`16 MiB`) `T1` commits
 /// followed by a small normal commit `T2 > T1` across both `RowStorage::Lsm` and `RowStorage::Column`.
 #[test]

@@ -484,7 +484,7 @@ fn bootstrap_removes_each_leftover_shape_of_an_interrupted_create() {
     }
 }
 
-/// The lock file is not data (ADR-0038), and neither the bootstrap's leftover
+/// The lock file is not data (docs/internals/storage-and-wal.md), and neither the bootstrap's leftover
 /// removal nor a cleanup deletes it.
 #[test]
 fn holds_data_ignores_lock() {

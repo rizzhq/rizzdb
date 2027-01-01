@@ -1,5 +1,5 @@
 //! Engine-level post-commit build, retry, and DDL publication glue for [`SegmentedIndexStore`]
-//! (`ADR-0107`, `ADR-0041`).
+//! (`docs/internals/indexes-and-segments.md`, `ADR-0041`).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -21,7 +21,7 @@ use super::{
 impl EngineInner {
     /// Commits `CREATE INDEX` for any segmented derived-index family `F`, pins `commit_ts` and
     /// registers an `ActiveScan` handle inside `CommitSection`, then runs the unified retryable
-    /// post-commit base build (`ADR-0107`).
+    /// post-commit base build (`docs/internals/indexes-and-segments.md`).
     pub(crate) fn create_seg_index_inner<F: SegmentFamily>(
         &self,
         store: &SegmentedIndexStore<F>,
@@ -94,7 +94,7 @@ impl EngineInner {
     }
 
     /// Unified post-commit base-segment build, manifest installation, publication, and retryable
-    /// error handling for any [`SegmentFamily`] (`ADR-0107`).
+    /// error handling for any [`SegmentFamily`] (`docs/internals/indexes-and-segments.md`).
     ///
     /// Gates with `close.enter()`, checks closing/dropped at chunk boundaries, spills concurrent
     /// `> S` deltas during the scan, installs `base + staged_deltas` atomically in the manifest,
@@ -170,7 +170,7 @@ impl EngineInner {
     }
 
     /// Runs a build for an empty newly created table (zero rows to scan), installing an empty
-    /// manifest entry and publishing the index immediately (`ADR-0107`).
+    /// manifest entry and publishing the index immediately (`docs/internals/indexes-and-segments.md`).
     pub(crate) fn finish_empty_seg_build<F: SegmentFamily>(
         &self,
         store: &SegmentedIndexStore<F>,
@@ -200,7 +200,7 @@ impl EngineInner {
     }
 
     /// Retries a `BuildState::PendingRetry` index from background maintenance using a fresh
-    /// snapshot pinned inside a short `maintenance_section()` (`ADR-0107`).
+    /// snapshot pinned inside a short `maintenance_section()` (`docs/internals/indexes-and-segments.md`).
     pub(crate) fn retry_pending_seg_build<F: SegmentFamily>(
         &self,
         store: &SegmentedIndexStore<F>,

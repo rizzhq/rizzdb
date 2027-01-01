@@ -281,8 +281,7 @@ impl<'a> Lint<'a> {
                 is_production_name(p) && p.starts_with(&codec_dir)
             })?,
         )?;
-        let message =
-            "Decimal, Date or Timestamp variants named outside the dispatch point (ADR-0026)";
+        let message = "Decimal, Date or Timestamp variants named outside the dispatch point (docs/internals/sql-and-types.md)";
         self.scan(&paths, message, &|s| dispatch_uses(s, &[]))?;
         self.scan(&codec_paths, message, &|s| dispatch_uses(s, &CODEC_FNS))?;
         println!(
@@ -292,7 +291,7 @@ impl<'a> Lint<'a> {
         Ok(())
     }
 
-    /// ADR-0028 / ADR-0113 / ADR-0123: the only `unsafe` code is confined to the audited
+    /// ADR-0113 / ADR-0123 / docs/internals/crates-and-errors.md: the only `unsafe` code is confined to the audited
     /// allocator module (`crates/rizzdb-core/src/memory/alloc.rs`) and Linux `io_uring` backend
     /// (`crates/rizzdb-log/src/vfs/io_uring.rs`); the workspace lint is `deny`, so this keeps
     /// any other file from allowing it.
@@ -308,7 +307,7 @@ impl<'a> Lint<'a> {
                 std::fs::read_to_string(&abs).map_err(|e| format!("cannot read {rel}: {e}"))?;
             if !text.contains("allow(unsafe_code)") {
                 return Err(format!(
-                    "{rel} no longer allows unsafe code; update this check and ADR-0028"
+                    "{rel} no longer allows unsafe code; update this check and docs/internals/crates-and-errors.md"
                 ));
             }
             allowed_paths.push(abs);
@@ -323,7 +322,7 @@ impl<'a> Lint<'a> {
         }
         if !report.is_empty() {
             return Err(format!(
-                "unsafe code outside audited modules (ADR-0028, ADR-0123):\n{}",
+                "unsafe code outside audited modules (ADR-0113, ADR-0123, docs/internals/crates-and-errors.md):\n{}",
                 report.join("\n")
             ));
         }
@@ -974,7 +973,7 @@ impl Lint<'_> {
         );
         Ok(())
     }
-    /// ADR-0066: outside `crates/rizzdb-sql/src/limits.rs`, no production code names a
+    /// docs/internals/sql-and-types.md: outside `crates/rizzdb-sql/src/limits.rs`, no production code names a
     /// `MAX_*` query limit constant.
     pub(super) fn query_limits(&self) -> Res<()> {
         let fixture = self.fixture("query-limits", &["limits/uses.rs"], &limit_uses)?;
@@ -1001,7 +1000,7 @@ impl Lint<'_> {
         )?;
         self.scan(
             &paths,
-            "a MAX_* query limit named outside crates/rizzdb-sql/src/limits.rs (check through rizzdb_sql::Limit; ADR-0066)",
+            "a MAX_* query limit named outside crates/rizzdb-sql/src/limits.rs (check through rizzdb_sql::Limit; docs/internals/sql-and-types.md)",
             &limit_uses,
         )?;
         println!(
@@ -1011,7 +1010,7 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0068: a join's scoping rules are `BindScope`'s alone.
+    /// ADR-0062 / docs/internals/sql-and-types.md: a join's scoping rules are `BindScope`'s alone.
     pub(super) fn scope_rules(&self) -> Res<()> {
         let fixture = self.fixture("scope-rules", &["scope/rules.rs"], &scope_rules)?;
         let ir = self.root.join("crates/rizzdb-sql/src/ir/scope.rs");
@@ -1037,7 +1036,7 @@ impl Lint<'_> {
         )?;
         self.scan(
             &paths,
-            "a join scoping rule outside BindScope (resolve through push_join / close_join / star / resolve_local, or mark '// scope: <why>'; ADR-0068)",
+            "a join scoping rule outside BindScope (resolve through push_join / close_join / star / resolve_local, or mark '// scope: <why>'; ADR-0062, docs/internals/sql-and-types.md)",
             &scope_rules,
         )?;
         println!(
@@ -1074,7 +1073,7 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0067 / ADR-0119: production code of the crates above `rizzdb-txn` reads ranges through
+    /// ADR-0080 / ADR-0119 / docs/internals/query-execution.md: production code of the crates above `rizzdb-txn` reads ranges through
     /// the streaming cursors; each remaining whole-range read carries a `// whole-read:` reason.
     pub(super) fn whole_range_reads(&self) -> Res<()> {
         let fixture = self.fixture("whole-reads", &["reads/whole.rs"], &whole_reads)?;
@@ -1091,7 +1090,7 @@ impl Lint<'_> {
         let paths = self.non_empty("whole-reads", files(&dirs, &is_production_name)?)?;
         self.scan(
             &paths,
-            "a whole-range read outside rizzdb-txn without a '// whole-read: <why it is bounded>' marker (stream through scan_range_stream / index_ranges_stream; ADR-0067)",
+            "a whole-range read outside rizzdb-txn without a '// whole-read: <why it is bounded>' marker (stream through scan_range_stream / index_ranges_stream; ADR-0080, docs/internals/query-execution.md)",
             &whole_reads,
         )?;
         println!(
@@ -1380,7 +1379,7 @@ impl Lint<'_> {
         Ok(())
     }
 
-    /// ADR-0066 amendment: recursive functions over untrusted AST, JSON, SQL, and expression
+    /// docs/internals/sql-and-types.md: recursive functions over untrusted AST, JSON, SQL, and expression
     /// trees must take an explicit `DepthBudget`, call a `DepthBudget`-backed `with_depth` /
     /// `enter` / `try_enter` guard, or carry a `// recursion-bounded: <reason>` marker.
     pub(super) fn recursion_budgets(&self) -> Res<()> {
@@ -1408,7 +1407,7 @@ impl Lint<'_> {
         let paths = self.non_empty("recursion-budgets", paths)?;
         self.scan(
             &paths,
-            "recursive function on untrusted AST/JSON/SQL/eval path lacks DepthBudget or `// recursion-bounded: <reason>` (ADR-0066)",
+            "recursive function on untrusted AST/JSON/SQL/eval path lacks DepthBudget or `// recursion-bounded: <reason>` (docs/internals/sql-and-types.md)",
             &unbounded_recursion,
         )?;
         println!(
@@ -1604,7 +1603,7 @@ impl Lint<'_> {
         )
     }
 
-    /// ADR-0124 (amended): production library code across all workspace crates must return
+    /// ADR-0126 / docs/internals/crates-and-errors.md: production library code across all workspace crates must return
     /// typed error enums/structs (`Copy` on low-level storage/wire decoders, `rizzdb_core::Error`
     /// or domain error enums elsewhere), never `Result<..., String>`.
     pub(super) fn result_string_errors(&self) -> Res<()> {
@@ -1616,7 +1615,7 @@ impl Lint<'_> {
         let paths = self.prod_lib_files("result-string-errors")?;
         self.scan_fallible(
             &paths,
-            "Result<..., String> in production library code; use a typed error enum or rizzdb_core::Error instead (ADR-0124)",
+            "Result<..., String> in production library code; use a typed error enum or rizzdb_core::Error instead (ADR-0126, docs/internals/crates-and-errors.md)",
             &result_string_errors,
         )?;
         println!(

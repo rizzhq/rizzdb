@@ -1,4 +1,4 @@
-//! Exact wide-integer [`AvgAcc`], decimal/i32 numeric operators, and u384 exact comparisons (`ADR-0026`).
+//! Exact wide-integer [`AvgAcc`], decimal/i32 numeric operators, and u384 exact comparisons (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -53,7 +53,7 @@ pub(super) fn round_int(n: i64, digits: i64) -> Result<i64> {
 
 /// The scale of `AVG` over `Decimal(p, s)`: `max(s, 16)` places as SQL `/` gives
 /// ([`DataType::arith_result`]), fewer when the input's integer digits (which bound the
-/// average's) need the room, so an average never overflows (`ADR-0026`).
+/// average's) need the room, so an average never overflows (`docs/internals/sql-and-types.md`).
 pub(super) fn avg_scale(precision: u8, scale: u8) -> u8 {
     let int_digits = precision.saturating_sub(scale);
     scale
@@ -118,7 +118,7 @@ fn scale_i192_by_pow10(lo: &mut u128, hi: &mut i64, delta: u8) -> Result<()> {
     Ok(())
 }
 
-/// Accumulator for SQL `AVG(...)` over arbitrary expressions (`ADR-0026`).
+/// Accumulator for SQL `AVG(...)` over arbitrary expressions (`docs/internals/sql-and-types.md`).
 ///
 /// Produces an exact `Decimal` result (via PostgreSQL's `select_div_scale`) for `Decimal` and
 /// mixed integer/`Decimal` inputs, and `Float64` for integer or float inputs.
@@ -152,7 +152,7 @@ pub enum AvgAcc {
         /// Non-null value count.
         count: u64,
     },
-    /// Calendar + time [`super::Interval`] sum and count (finishes as `Interval`; `ADR-0127`).
+    /// Calendar + time [`super::Interval`] sum and count (finishes as `Interval`; `docs/internals/sql-and-types.md`).
     Interval {
         /// Running months total.
         months: i64,

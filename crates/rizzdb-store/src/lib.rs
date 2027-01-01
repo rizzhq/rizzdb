@@ -1,4 +1,4 @@
-//! Table storage authorities for RizzDB (`ADR-0024`, `ADR-0091`):
+//! Table storage authorities for RizzDB (`docs/internals/storage-and-wal.md`, `docs/internals/storage-and-wal.md`):
 //!
 //! - The narrowed storage traits ([`TableReader`], [`ApplySink`], [`DurableComponent`], [`Gc`],
 //!   [`TableProbe`]) and shared mutation/checkpoint types ([`authority`]).

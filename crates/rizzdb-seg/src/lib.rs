@@ -1,4 +1,4 @@
-//! Unified generic segmented derived-index store (`ADR-0107`, `ADR-0083`, `ADR-0041`).
+//! Unified generic segmented derived-index store (`docs/internals/indexes-and-segments.md`, `ADR-0083`, `ADR-0041`).
 //!
 //! Replaces per-family `.seg` orchestration stores (`Bitmap`, `JsonBitmap`, `Fulltext`) with one
 //! family-agnostic [`SegmentedIndexStore<F>`] parameterized by [`SegmentFamily`] and an
@@ -255,7 +255,7 @@ pub struct MergeSegParams<'a, F: SegmentFamily + ?Sized> {
 }
 
 /// Family-specific codec, delta algebra, and base-segment build hooks for
-/// [`SegmentedIndexStore`] (`ADR-0107`).
+/// [`SegmentedIndexStore`] (`docs/internals/indexes-and-segments.md`).
 pub trait SegmentFamily: Send + Sync + 'static {
     /// Manifest family discriminator.
     const FAMILY: IndexSegmentFamily;
@@ -342,7 +342,7 @@ pub trait SegmentFamily: Send + Sync + 'static {
     }
 
     /// Builds a base `.seg` file at `at_ts` with bounded memory, tiered spill compaction, and
-    /// chunk-boundary close checks (`ADR-0107`).
+    /// chunk-boundary close checks (`docs/internals/indexes-and-segments.md`).
     #[allow(clippy::too_many_arguments)]
     fn build_base_segment(
         def: &IndexDef,
@@ -408,7 +408,7 @@ impl<F: SegmentFamily> PreparedSegCommit<F> {
     }
 }
 
-/// Post-commit base-build lifecycle state for a segmented derived index (`ADR-0107`).
+/// Post-commit base-build lifecycle state for a segmented derived index (`docs/internals/indexes-and-segments.md`).
 pub enum BuildState<F: SegmentFamily> {
     /// Initial base segment is installed; reads are served from `published`.
     Live,
@@ -477,7 +477,7 @@ pub struct SegmentIndexState<F: SegmentFamily> {
     /// When `Some(rf)`, a stale `manifest.index_segments` entry at `replay_from = rf` still exists
     /// on disk while this index is parked in `PendingRetry` or undergoing an `ActiveScan` retry.
     /// Caps LSM GC horizon at `rf` until `finish_building` replaces the manifest entry or the
-    /// index is dropped (`ADR-0083`, `ADR-0107`).
+    /// index is dropped (`ADR-0083`, `docs/internals/indexes-and-segments.md`).
     pub stale_manifest_replay_from: Option<Timestamp>,
     /// `true` after `DROP INDEX` / `DROP TABLE` (set inside `CommitSection` before any manifest
     /// `Remove` edit so concurrent flushes/builds can never resurrect a dropped index).
@@ -515,7 +515,7 @@ impl<F: SegmentFamily> SegmentIndexState<F> {
     }
 }
 
-/// Live handle for one segmented derived index (`ADR-0107`).
+/// Live handle for one segmented derived index (`docs/internals/indexes-and-segments.md`).
 pub struct LiveSegmentIndex<F: SegmentFamily> {
     /// Index catalog definition.
     pub def: IndexDef,
@@ -735,7 +735,7 @@ impl<F: SegmentFamily> Default for SegmentRegistry<F> {
 }
 
 /// Engine-wide registry and lifecycle coordinator for one segmented derived-index family
-/// (`ADR-0107`).
+/// (`docs/internals/indexes-and-segments.md`).
 pub struct SegmentedIndexStore<F: SegmentFamily> {
     registry: RankedRwLock<SegmentRegistry<F>, { rank::SEG_REGISTRY }>,
     cache: Arc<dyn SegmentCache>,
@@ -1040,7 +1040,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
 
     /// Like [`Self::register_pending_retry`], additionally recording `stale_manifest_replay_from`
     /// when an older `manifest.index_segments` entry remains on disk so LSM GC never compacts row
-    /// pre-images below it before the retry build replaces that entry (`ADR-0083`, `ADR-0107`).
+    /// pre-images below it before the retry build replaces that entry (`ADR-0083`, `docs/internals/indexes-and-segments.md`).
     pub fn register_pending_retry_with_manifest(
         &self,
         def: IndexDef,
@@ -1090,7 +1090,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     }
 
     /// Marks `index` as dropped in-place (safe to call inside `CommitSection` before any manifest
-    /// `Remove` edit so concurrent flushes/builds cannot resurrect a dropped index, `ADR-0107`).
+    /// `Remove` edit so concurrent flushes/builds cannot resurrect a dropped index, `docs/internals/indexes-and-segments.md`).
     pub fn mark_dropped(&self, index: IndexId) {
         let Some(live) = self.get(index) else {
             return;
@@ -1376,7 +1376,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     /// Applies a prepared commit inside `CommitSection` (in-memory only, O(touched rows)).
     /// Auto-freezes `active` into `frozen` when `approx_bytes >= max_delta_bytes` (including
     /// during `ActiveScan` so `spill_frozen_during_scan` bounds RAM). Skips buffering when in
-    /// `PendingRetry` (`ADR-0107`).
+    /// `PendingRetry` (`docs/internals/indexes-and-segments.md`).
     pub fn apply_prepared(
         &self,
         commit_ts: Timestamp,
@@ -1477,7 +1477,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 // A `PendingRetry` or retrying `ActiveScan` index that still has an older
                 // `manifest.index_segments` entry on disk must keep pre-images above that stale
                 // watermark so a crash before rebuild completes never replays compacted runs
-                // (`ADR-0083`, `ADR-0107`). Do not set `needs_flush` since a building index cannot
+                // (`ADR-0083`, `docs/internals/indexes-and-segments.md`). Do not set `needs_flush` since a building index cannot
                 // flush deltas; background retry clears `stale_manifest_replay_from` on install.
                 if let Some(rf) = st.stale_manifest_replay_from
                     && rf < capped
@@ -1554,7 +1554,7 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
     }
 }
 
-/// Object-safe facade over [`SegmentedIndexStore<F>`] (`ADR-0107`) so engine-level loops
+/// Object-safe facade over [`SegmentedIndexStore<F>`] (`docs/internals/indexes-and-segments.md`) so engine-level loops
 /// drive all derived `.seg` families uniformly.
 pub trait DerivedIndexStore: Send + Sync {
     /// Total resident in-memory delta bytes across all indexes in this store.

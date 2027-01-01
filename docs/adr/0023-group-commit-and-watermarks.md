@@ -2,9 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-14
-- **Amends:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0019](0019-lock-hold-invariant.md)
-- **Amended by:** [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0039](0039-owned-sessions-and-engine-close.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md)
-- **Related:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md)
+- **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0035](0035-resident-projections-retired.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
 
 ## Context
 
@@ -19,7 +17,7 @@ On honest disks this caps throughput at one commit per fsync, whatever the numbe
 - latency grows linearly with W.
 
 These figures are from the GCP smoke run of 2026-11-14 and the earlier baseline. The fsync
-share of the section is 95–98 %. [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) left group commit open pending real-disk
+share of the section is 95–98 %. [MVCC & Transactions](../internals/mvcc-and-transactions.md) left group commit open pending real-disk
 device; that is now settled. The e-shop goal needs short, durable commits at high concurrency.
 
 ## Decision
@@ -140,7 +138,7 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
    sequence or publish step poisons through the existing unwind guard and releases the
    section.
 
-7. **Fairness.** The section stays a `std::sync::Mutex`, which keeps [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)'s maintenance
+7. **Fairness.** The section stays a `std::sync::Mutex`, preserving the maintenance behavior in [MVCC & Transactions](../internals/mvcc-and-transactions.md)
    priority gate. Group commit shortens holds to validation, append and apply. Writer fairness
    under saturation is measured. A FIFO lock with a priority class is left for later if the
    measurement asks for it.
@@ -173,7 +171,7 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
 
 - **Throughput** scales with concurrent committers up to the section's serial work per commit:
   validation, append and apply, about 50–80 µs on LSM. That is roughly
-  12–20 k commits/s before the section saturates, against one commit per fsync today. Applying commits only to touched tables ([ADR-0024](0024-narrow-table-storage-traits.md)) and later work
+  12–20 k commits/s before the section saturates, against one commit per fsync today. Applying commits only to touched tables ([Storage & WAL](../internals/storage-and-wal.md)) and later work
   on the apply raise that.
 - **Commits in flight** are a new state. The debug cross-check, which reads storage, skips the
   comparison when the recent-change table's conflict is newer than the `visible_ts` loaded
@@ -192,70 +190,3 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
   - the model checks `Sync` acknowledgement implies survival;
   - the crash loop crashes between append, sync and publish;
   - loom covers the leader handoff and the publish turnstile.
-
-## Amendments
-
-### 2026-11-15
-
-1. **Decision 5's bit-rot claim is narrowed.** `synced_through` protects a frame only once a
-   later frame, appended after the sync that covered it, carries the higher value. The
-   **final group** of the last segment, synced with no later frame appended before the crash,
-   has no such witness: bit rot in it reads as a torn group, and its frames are dropped as
-   `lost_after_tear`, acknowledged `Sync` commits included. The same holds, briefly, for a frame
-   appended between a sync's return and the raise of the synced-through value (it carries the
-   older value). This window is inherent to a single sync per group: closing it would need a
-   second sync (a witness frame) per group. Mitigations: recovery always starts a fresh
-   segment, so a recovered segment is never the last one again; a clean close (`Engine` drop)
-   syncs and starts a new empty segment ("seal"), so after a clean shutdown the last group is
-   in a segment that admits no tear; the loss is reported in the open result
-   (`RecoveryReport::{torn_tail, lost_after_tear}`). No strict mode that refuses such a
-   recovery is offered.
-2. **Syncs of one WAL are serialized** (one mutex across `sync_data` and the failure flag):
-   handles share one open file description, so a concurrent `fdatasync` could succeed after
-   another consumed the error. A drainer or rollover holding the commit section may wait for
-   one in-progress sync there.
-
-### 2026-11-26
-
-Changes from the initial decision:
-
-- The WAL segment format and the payload format are 6, not 3; frames keep `synced_through` and formats 2–5 are refused.
-- Publish applies only the tables a commit touched, not every authority ([ADR-0024](0024-narrow-table-storage-traits.md) decision 3).
-- `Closed` is also checked in the section before a timestamp is assigned, and the WAL seal is part of the close ([ADR-0039](0039-owned-sessions-and-engine-close.md) decision 3).
-- The drain list's "projection installs" are gone ([ADR-0035](0035-resident-projections-retired.md)).
-- Checked and unchanged: `Txn::prepare` runs outside the commit section; the record's byte encoding and size check run inside it, as decision 2.2 says.
-
-### 2026-12-09 — [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md)
-
-Preserves `synced_through` group-commit recovery across the `RZWAL\0\0\x07` segment format bump.
-
-### 2026-12-13 — [ADR-0061](0061-unified-ddl-engine-commitfence-and-copy-insert.md)
-
-Centralizes WAL sync, watermark updates, and `CommitOutcomeUnknown`/`Poisoned` transitions in `CommitFence`.
-
-### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
-
-Appends `KIND_TXN_CHUNK` frames outside `CommitSection` while preserving group-commit `durable_ts`/`visible_ts` ordering on `KIND_TXN_COMMIT`.
-
-### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
-
-Replaces `SyncReps` publish apply with bounded signed-delta updates on derived segment indexes.
-
-### 2026-12-22 — [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md)
-
-Exposes `RecoveryReport::discarded_tail_bytes` and verifies raw WAL tails (`require_clean_tail = true`) during read-only offline `verify`.
-
-### 2026-12-31
-
-Refines Decision 5's torn-group rule under [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md) non-timestamped `TxnChunk` / `TxnAbort` frames so recovery never inspects unverified torn bytes at `pos`:
-
-- `torn_group_window` decides solely from CRC-verified frames after `pos`: every surviving frame
-  must carry `synced_through < torn` (`torn = last_ts + 1`) and every timestamped post-tear frame
-  must satisfy `ts >= min_ts` while advancing `min_ts = ts + 1` (rejecting both `ts < torn` and
-  duplicate or regressing post-tear timestamps as `WalCorrupted`).
-- Allowing the first surviving unsynced post-tear frame to carry `ts == torn` with
-  `synced_through < torn` recovers cleanly when a sparse-sector crash zeroes or corrupts the header
-  of an unsynced `TxnChunk` / `TxnAbort` preceding an unsynced `Single(torn)` or `TxnCommit(torn)`.
-- Covered-segment chunk scanning (`WalReader::scan_covered_segment_for_chunks`) propagates
-  `Vfs::open_read` I/O errors directly as `Error::Io` rather than skipping the segment.
-

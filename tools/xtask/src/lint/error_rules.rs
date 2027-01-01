@@ -1,4 +1,4 @@
-//! Low-level typed error boundary lint rule (`ADR-0124`).
+//! Low-level typed error boundary lint rule (`ADR-0126`, `docs/internals/crates-and-errors.md`).
 //!
 //! Forbids `Result<..., String>` (including `std::result::Result` and `core::result::Result`)
 //! in production code of low-level storage and wire crates (`rizzdb-lsm`, `rizzdb-log`,
@@ -199,7 +199,7 @@ impl<'ast> Visit<'ast> for ResultStringVisitor {
     }
 }
 
-/// `ADR-0124`: flags any production `Result<..., String>` (or `std::result::Result` /
+/// `ADR-0126` / `docs/internals/crates-and-errors.md`: flags any production `Result<..., String>` (or `std::result::Result` /
 /// `core::result::Result`) outside `#[cfg(test)]`, `#[cfg(kani)]`, and
 /// `#[cfg(feature = "testing")]`.
 pub(crate) fn result_string_errors(src: &Source) -> Res<BTreeSet<usize>> {

@@ -25,7 +25,7 @@ struct ActiveCompaction {
 pub(super) struct CompactionState {
     picker: Picker,
     job: Option<ActiveCompaction>,
-    /// ADR-0037 rule 4: the WAL append counter at this tree's last idle push-down
+    /// docs/internals/storage-and-wal.md: the WAL append counter at this tree's last idle push-down
     /// from level 0 (0, the open's start, before the first): the cost limit's mark. In memory.
     idle_push_at: u64,
     /// Consecutive failed attempts (not `StorageCorrupted`, which stops the tree).
@@ -81,7 +81,7 @@ impl LsmAuthority {
         let c = &self.config;
         // With a block cache, a group is at most a quarter of a cache shard (and never
         // below the shallow bound), so its chunks are cached whatever the memory budget
-        // (ADR-0034, amendment of 2026-12-05).
+        // (docs/internals/storage-and-wal.md, amendment of 2026-12-05).
         let fits = match c.block_cache_bytes() {
             0 => usize::MAX,
             bytes => usize::try_from(bytes / rizzdb_lsm::cache::SHARDS as u64 / 4)
@@ -521,7 +521,7 @@ impl LsmAuthority {
             let traffic = Self::tree_traffic(&root, tree);
             drop(root);
             let activity = self.tree_activity(tree, traffic, state.idle_push_at);
-            // ADR-0030 decision 3: a building index tree reserves its last level and
+            // docs/internals/indexes-and-segments.md: a building index tree reserves its last level and
             // keeps its tombstones.
             let building = self.index_building(tree);
             let Some(plan) = state
@@ -576,7 +576,7 @@ impl LsmAuthority {
         }
         let active = state.job.take().expect("done");
         let job = active.job;
-        // ADR-0037 rule 4: a push-down from level 0 that rewrites is an idle one (the picker
+        // docs/internals/storage-and-wal.md: a push-down from level 0 that rewrites is an idle one (the picker
         // allows no other); its install moves the cost limit's mark.
         let idle_push = job.plan().level == 0 && job.plan().kind == CompactionKind::PushDown;
         let written = job.bytes_written();

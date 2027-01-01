@@ -1,4 +1,4 @@
-//! Resource oracle (ADR-0085): generated statements (wide rows, long conjunctions, nested
+//! Resource oracle (docs/internals/testing.md): generated statements (wide rows, long conjunctions, nested
 //! derived tables, deep and wide expressions, large inputs) run against a database with a query
 //! memory pool and a statement timeout, each in a child process under a hard allocator cap at a
 //! fixed multiple of the pool. A crash (stack overflow, abort, panic), an allocation past the cap
@@ -479,7 +479,7 @@ fn gen_large_input(rng: &mut impl RngExt) -> Case {
 /// and prints one `@@` line per event on stdout.
 #[test]
 // The wall clock and a thread with a server connection's stack are what the oracle measures:
-// the deadline as a client sees it, on the stack a statement has in the server (ADR-0085).
+// the deadline as a client sees it, on the stack a statement has in the server (docs/internals/testing.md).
 #[allow(clippy::disallowed_methods)]
 fn child_entry() {
     let Ok(spec) = std::env::var(CHILD_VAR) else {

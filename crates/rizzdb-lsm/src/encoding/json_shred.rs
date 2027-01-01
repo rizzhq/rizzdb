@@ -1,4 +1,4 @@
-//! Shredded JSON subcolumn zone pruning, decoding, gathering, and selection (`ADR-0049`).
+//! Shredded JSON subcolumn zone pruning, decoding, gathering, and selection (`docs/internals/indexes-and-segments.md`).
 
 use std::ops::Range;
 
@@ -25,7 +25,7 @@ fn has_child_subcol(subcols: &[super::ShreddedSubcol], norm: &str) -> bool {
 
 impl ValueChunk {
     /// Whether an already-normalized JSON path predicate (`path`, `target`, `range`) may match at
-    /// least one put in this JSON chunk using shredded subcolumn zone maps (ADR-0049).
+    /// least one put in this JSON chunk using shredded subcolumn zone maps (docs/internals/indexes-and-segments.md).
     ///
     /// Returns `false` when `self` is [`super::Encoding::JsonShredded`] and either:
     /// - `path` is a shredded subcolumn whose [`super::Zone`] excludes `range` (or whose scalar type
@@ -71,7 +71,7 @@ impl ValueChunk {
 
     /// Appends the typed scalar extracted from already-normalized `path` for slots `r` into `out`
     /// (`out.data_type() == target`), reading only the matching shredded subcolumn when `self` is
-    /// [`super::Encoding::JsonShredded`] (ADR-0049).
+    /// [`super::Encoding::JsonShredded`] (docs/internals/indexes-and-segments.md).
     ///
     /// # Errors
     ///
@@ -182,7 +182,7 @@ impl ValueChunk {
 
     /// Appends the typed scalar extracted from already-normalized `path` for candidate slots `sel`
     /// into `out` (`out.data_type() == target`), reading only the matching shredded subcolumn when
-    /// `self` is [`super::Encoding::JsonShredded`] (ADR-0049).
+    /// `self` is [`super::Encoding::JsonShredded`] (docs/internals/indexes-and-segments.md).
     ///
     /// # Errors
     ///

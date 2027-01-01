@@ -31,7 +31,7 @@ pub enum BlobKind {
     Json = 2,
     /// Raw bytes (`Value::Bytes`).
     Bytes = 3,
-    /// Compact binary array (`Value::Array`; `ADR-0104`).
+    /// Compact binary array (`Value::Array`; `docs/internals/sql-and-types.md`).
     Array = 4,
 }
 

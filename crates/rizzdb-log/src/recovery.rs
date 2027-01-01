@@ -1,4 +1,4 @@
-//! Recovery v2 (ADR-0002, ADR-0012, ADR-0018).
+//! Recovery v2 (ADR-0002, docs/internals/mvcc-and-transactions.md, docs/internals/storage-and-wal.md).
 //!
 //! `rizzdb-log` plans and replays; the caller (the engine, or the test support's
 //! `MirroredDurable` through `FullStateTarget`) opens the components and re-persists:
@@ -53,7 +53,7 @@ pub struct RecoveryReport {
     /// The last segment ended in a torn frame or header.
     pub torn_tail: bool,
     /// Trailing bytes discarded from the last WAL segment due to a torn header or torn frame
-    /// (`ADR-0101`).
+    /// (`docs/internals/storage-and-wal.md`).
     pub discarded_tail_bytes: u64,
     /// Valid WAL frames after an accepted tear (a torn group of never-durable frames, ADR-0023
     /// decision 5), dropped with it. The re-persist installs a manifest at the tear, and the
@@ -93,7 +93,7 @@ pub struct RecoveryReport {
     pub derived_rebuilt: Vec<(RepKey, String)>,
     /// Typed cause for each entry in [`Self::derived_rebuilt`] so callers (such as offline
     /// verification) distinguish I/O failures, corruption, and normal rebuilds without parsing
-    /// diagnostic strings (`ADR-0101`).
+    /// diagnostic strings (`docs/internals/storage-and-wal.md`).
     pub derived_rebuild_kinds: Vec<(RepKey, DerivedRebuildKind)>,
     /// Bytes of segment and index files read by the loads.
     pub derived_bytes_read: u64,
@@ -107,7 +107,7 @@ pub struct RecoveryReport {
     pub settle_nanos: u64,
 }
 
-/// Typed cause of a derived-index rebuild during recovery (`ADR-0101`).
+/// Typed cause of a derived-index rebuild during recovery (`docs/internals/storage-and-wal.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DerivedRebuildKind {
     /// Persisted segment file was missing or corrupted on disk.
@@ -157,9 +157,9 @@ pub enum InvalidRecordPolicy {
 pub struct OwnedPrev {
     /// The superseded version's encoded length (`row_len`).
     pub len: u32,
-    /// Its encoded primary key (ADR-0025), or `None` for a table without a primary key.
+    /// Its encoded primary key (docs/internals/storage-and-wal.md), or `None` for a table without a primary key.
     pub key: Option<Key>,
-    /// The version's commit timestamp (a patch's `base_ts` must equal it, ADR-0027
+    /// The version's commit timestamp (a patch's `base_ts` must equal it, docs/internals/storage-and-wal.md
     /// decision 2). Replay's row lookups fill it; the commit path's prevs carry
     /// `Timestamp::ZERO` (nothing reads it there).
     pub ts: Timestamp,
@@ -263,7 +263,7 @@ pub trait RowLookup {
 /// `DurableState::validate`, the `FullStateTarget` and the engine's replay target, so their
 /// verdicts are identical.
 ///
-/// A patch (ADR-0027) needs a live row (else "patch of a missing row") whose version
+/// A patch (docs/internals/storage-and-wal.md) needs a live row (else "patch of a missing row") whose version
 /// is the one it names (else "patch of another version"); its after-image is resolved from that
 /// version ([`patch_image`]).
 ///
@@ -439,7 +439,7 @@ pub trait ReplayTarget {
     }
 
     /// A replayed `CreateTable` at `ts` for a table the manifest does not name: create an empty
-    /// component with `replay_from = ts` (ADR-0018).
+    /// component with `replay_from = ts` (docs/internals/storage-and-wal.md).
     ///
     /// # Errors
     ///
@@ -546,7 +546,7 @@ struct PendingReport {
     truncation: Truncation,
 }
 
-/// Steps 1–2 of ADR-0018's recovery: the chosen manifest, the system component and what the
+/// Steps 1–2 of docs/internals/storage-and-wal.md's recovery: the chosen manifest, the system component and what the
 /// rest of recovery needs.
 #[derive(Clone, Debug)]
 pub struct RecoveryPlan {
@@ -642,7 +642,7 @@ impl RecoveryPlan {
 ///
 /// # Errors
 ///
-/// `ManifestMissing` / `NotADatabase` (ADR-0012, with the extended `holds_data`);
+/// `ManifestMissing` / `NotADatabase` (docs/internals/mvcc-and-transactions.md, with the extended `holds_data`);
 /// `UnsupportedFormat` naming the file for a manifest of another format, and for the first WAL
 /// segment the replay will read whose header is of another format (older, newer or P0);
 /// `Unsupported` for a newer binary's manifest, naming the file; `CheckpointCorrupted` naming
@@ -870,7 +870,7 @@ enum RecordFailure {
 /// `prev`s, or, if no table needs it but a persisted derived component over one of its tables
 /// does ([`ReplayTarget::derived_replay_from`] `< ts`), applied unvalidated with
 /// `prev`s all `None`. `next_txn_id` is raised for every replayed commit, a table's
-/// `next_sequence` for every table-applied mutation (ADR-0018: above every replayed `RowId`).
+/// `next_sequence` for every table-applied mutation (docs/internals/storage-and-wal.md: above every replayed `RowId`).
 /// The start is the manifest's `min_replay_from`, persisted derived entries included. After
 /// the last record every component's `replay_from` (persisted derived entries included) must
 /// be at or below it (or equal to the start if nothing was replayed).
@@ -1607,7 +1607,7 @@ pub fn finish(
         report.orphans_kept = checkpointer.orphans().unwrap_or_default();
         // A quiet reopen freezes them; the first successful
         // install of this process deletes them, each re-checked (not after a newer manifest
-        // was seen: ADR-0018 amendment 2).
+        // was seen: docs/internals/storage-and-wal.md).
         if !wrote_manifest && !newer_manifest_exists && !report.orphans_kept.is_empty() {
             checkpointer.defer_orphans(report.orphans_kept.iter().cloned().collect());
         }

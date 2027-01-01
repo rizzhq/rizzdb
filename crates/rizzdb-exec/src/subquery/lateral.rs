@@ -148,7 +148,7 @@ pub(crate) fn split_lateral_join(
 
 /// Materializes `NATURAL`/`USING` join predicates on trailing joins using the true pre-split
 /// [`BindScope`] (including `FULL JOIN ... USING` `coalesce_with` merges and `RIGHT JOIN`
-/// shadowing, `ADR-0068`) before the prefix is wrapped into `\0latjoin`.
+/// shadowing, `docs/internals/sql-and-types.md`) before the prefix is wrapped into `\0latjoin`.
 fn lower_trailing_natural_using(
     s0: &BoundSelect,
     trailing: &mut [rizzdb_sql::BoundJoin],
@@ -178,7 +178,7 @@ fn lower_trailing_natural_using(
             }
             j.on = rizzdb_sql::combine_typed_conjuncts(preds);
         }
-        j.natural = false; // scope: materialized via BindScope::push_join above (ADR-0068).
+        j.natural = false; // scope: materialized via BindScope::push_join above (docs/internals/sql-and-types.md).
         j.using.clear();
         ns.close_join(j.kind, &joined);
     }
@@ -225,7 +225,7 @@ pub(crate) fn lateral_join_of(s: &BoundSelect) -> Option<LateralJoin> {
     let right_width = right_types.len();
 
     let mut plain_on = Vec::new();
-    // scope: delegates NATURAL/USING predicate synthesis to BindScope::push_join (ADR-0068).
+    // scope: delegates NATURAL/USING predicate synthesis to BindScope::push_join (docs/internals/sql-and-types.md).
     if last.natural || !last.using.is_empty() {
         append_natural_using_preds(
             &left_select,

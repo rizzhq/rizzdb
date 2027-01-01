@@ -135,10 +135,10 @@ pub struct SqlBinder<'a, C: CatalogLookup> {
     depth: rizzdb_core::DepthBudget,
     window_defs: FxMap<String, SqlWindowSpec>,
     in_window: bool,
-    /// When enabled for `CREATE VIEW` (`ADR-0099`), collects direct catalog dependencies of the
+    /// When enabled for `CREATE VIEW` (`docs/internals/mvcc-and-transactions.md`), collects direct catalog dependencies of the
     /// view definition (entries inside nested views are excluded via `view_stack.is_empty()`).
     dep_sink: Option<Vec<ViewDep>>,
-    /// When enabled for `CREATE VIEW` (`ADR-0099`), collects `(start, end, expanded_sql)` byte
+    /// When enabled for `CREATE VIEW` (`docs/internals/mvcc-and-transactions.md`), collects `(start, end, expanded_sql)` byte
     /// spans replacing `*` / `qual.*` with explicit qualified column references.
     star_expansions: Option<Vec<(usize, usize, String)>>,
     /// Qualifier of an `UPDATE`/`DELETE` target table while binding its `FROM`/`USING` clause,
@@ -217,7 +217,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
     }
 
     /// Enables capturing direct [`ViewDep`]s and wildcard expansions for `CREATE VIEW`
-    /// (`ADR-0099`).
+    /// (`docs/internals/mvcc-and-transactions.md`).
     pub(crate) fn enable_view_capture(&mut self) {
         self.dep_sink = Some(Vec::new());
         self.star_expansions = Some(Vec::new());
@@ -274,7 +274,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
         id
     }
 
-    /// `json_col.key` read as `JSON_TEXT(json_col, 'key')` (ADR-0049): when no item in scope is
+    /// `json_col.key` read as `JSON_TEXT(json_col, 'key')` (docs/internals/indexes-and-segments.md): when no item in scope is
     /// named `json_col` and it names one `Json` column in scope.
     pub(super) fn json_dot_path(&mut self, r: &ColRef) -> Result<Option<SqlExpr>> {
         let Some(prefix) = &r.table else {

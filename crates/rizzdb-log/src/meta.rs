@@ -46,17 +46,17 @@ pub struct DurableMeta {
     pub schemas: std::collections::BTreeSet<String>,
     /// Live SQL sequence definitions keyed by ASCII-lowercased canonical key.
     pub sequences: BTreeMap<String, rizzdb_core::SequenceDef>,
-    /// User-defined `ENUM` definitions keyed by monotonic `EnumTypeId` (`ADR-0130`).
+    /// User-defined `ENUM` definitions keyed by monotonic `EnumTypeId` (`docs/internals/sql-and-types.md`).
     /// Dropped enums remain in the map with their drop timestamp in [`CatalogLifecycle::enum_dropped`]
     /// so IDs are never reused.
     pub enums: BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef>,
-    /// Live object comments (`COMMENT ON`; `ADR-0132`).
+    /// Live object comments (`COMMENT ON`; `docs/internals/mvcc-and-transactions.md`).
     pub comments: BTreeMap<rizzdb_core::CommentTarget, String>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
 }
 
-/// What happened to indexes, tables, and enums after their creation (ADR-0030, ADR-0130).
+/// What happened to indexes, tables, and enums after their creation (docs/internals/indexes-and-segments.md, docs/internals/sql-and-types.md).
 /// Dropped objects stay in their maps, so ids stay dense and are never reused.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogLifecycle {
@@ -69,7 +69,7 @@ pub struct CatalogLifecycle {
     pub index_dropped: BTreeMap<IndexId, Timestamp>,
     /// Tables dropped, with the `DropTable` commit timestamp.
     pub table_dropped: BTreeMap<TableId, Timestamp>,
-    /// User-defined `ENUM` types dropped, with the `DropEnum` commit timestamp (`ADR-0130`).
+    /// User-defined `ENUM` types dropped, with the `DropEnum` commit timestamp (`docs/internals/sql-and-types.md`).
     pub enum_dropped: BTreeMap<rizzdb_core::EnumTypeId, Timestamp>,
 }
 
@@ -477,7 +477,7 @@ pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) 
     }
 }
 
-/// Checks a patch's slots against the definition at the record's catalog version (ADR-0027):
+/// Checks a patch's slots against the definition at the record's catalog version (docs/internals/storage-and-wal.md):
 /// in range, live, not key columns, each value admitted by its column's type and NULL only in
 /// a nullable column.
 fn check_patch(
@@ -604,7 +604,7 @@ fn validate_single_catalog_change(
             validate_alter(view, *table, change, ts, catalog_version).map(|_| ())
         }
         CatalogChange::Batch(_) => Err(E::Static("nested CatalogChange::Batch is not allowed")),
-        // Drops and readiness of live objects (ADR-0030, ADR-0090).
+        // Drops and readiness of live objects (docs/internals/indexes-and-segments.md, ADR-0090).
         change => validate_lifecycle(view, change, batch_dropping_tables),
     }
 }
@@ -725,7 +725,7 @@ pub(crate) fn validate_meta(
     }
 }
 
-/// Checks a `DropIndex`, `IndexReady`, or `IndexFailed` against the catalog (ADR-0030, ADR-0090):
+/// Checks a `DropIndex`, `IndexReady`, or `IndexFailed` against the catalog (docs/internals/indexes-and-segments.md, ADR-0090):
 /// the index exists and is not dropped; primary-key indexes may only be dropped inside a `Batch`
 /// that also drops their owning table; `IndexReady` and `IndexFailed` name an ordered index that
 /// is neither ready nor failed yet.

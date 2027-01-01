@@ -1,4 +1,4 @@
-//! End-to-end tests for partial and expression ordered indexes (`ADR-0131`):
+//! End-to-end tests for partial and expression ordered indexes (`docs/internals/indexes-and-segments.md`):
 //! syntax, `42P17`/`0A000`/`42804` validation, predicate-first maintenance, uniqueness transitions,
 //! planner 3VL implication & expression matching (`EXPLAIN` + full-scan parity), `ON CONFLICT`
 //! inference, `pg_catalog`/`information_schema`/FK exclusion, `ALTER TABLE` (`RENAME`/`DROP`/

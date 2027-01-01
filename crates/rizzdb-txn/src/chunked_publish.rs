@@ -919,7 +919,7 @@ impl EngineInner {
             "published in commit_ts order"
         );
         let _poison = self.poison_on_unwind();
-        // Touched-only (ADR-0024 decision 3): the tables `prepare` resolved, no catalog lookup.
+        // Touched-only (docs/internals/storage-and-wal.md): the tables `prepare` resolved, no catalog lookup.
         let mut needs_maint = false;
         let mut retired = Vec::new();
         let mut retired_jbm = Vec::new();

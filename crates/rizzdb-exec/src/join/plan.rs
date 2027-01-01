@@ -427,7 +427,7 @@ impl JoinPlan {
     }
 
     /// Pushes the `EXPLAIN` lines of the join, in the optimizer's chosen execution order
-    /// ([`Self::order`]), to `out` (ADR-0086, ADR-0129).
+    /// ([`Self::order`]), to `out` (docs/internals/query-execution.md).
     pub(crate) fn explain(
         &self,
         env: &Env<'_>,

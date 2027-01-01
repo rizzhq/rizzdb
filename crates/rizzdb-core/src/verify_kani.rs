@@ -146,7 +146,7 @@ fn kani_float_ord_eq_and_hash_axioms() {
 
 /// Proves cross-type numeric (`i64` vs `f64` across all `2^64` `i64` values against critical
 /// IEEE-754 boundaries `-2^63`, `±2^53`, `2^53+2`, `-0.0`, `+0.0`, `±0.5`, `42.0`, `2^63`, `NaN`,
-/// `±Inf`) and temporal (`Date` vs `TimestampMicros`) `Eq -> Hash` consistency (`ADR-0026`).
+/// `±Inf`) and temporal (`Date` vs `TimestampMicros`) `Eq -> Hash` consistency (`docs/internals/sql-and-types.md`).
 #[kani::proof]
 fn kani_value_cross_type_eq_and_hash_axioms() {
     const CASES: [(f64, Option<i64>); 10] = [
@@ -216,7 +216,7 @@ fn kani_decimal_ord_eq_and_hash_axioms() {
 }
 
 /// Pure 0..=2 element `Int32`/`Int64` array comparison and cross-type SQL set-hash model
-/// mirroring `ArrayVal::cmp`, `ArrayVal::sql_set_eq`, and `ArrayVal::sql_set_hash` (`ADR-0104`),
+/// mirroring `ArrayVal::cmp`, `ArrayVal::sql_set_eq`, and `ArrayVal::sql_set_hash` (`docs/internals/sql-and-types.md`),
 /// plus direct verification of production `sql_set_family` and `ArrayVal::empty`/`same_sql_family`.
 #[derive(Clone, Copy)]
 struct SmallIntArray {
@@ -977,7 +977,7 @@ fn kani_slab_slot_bitmap_and_pin_invariants() {
 
 /// Proves order-preserving float key bits (`float32_bits`/`unfloat32_bits` across all 2^32
 /// bit patterns and `float_bits`/`unfloat_bits` across all 2^64 bit patterns, including `-0.0`,
-/// `NaN`, `±Inf`, ASC & DESC inversion) and signed integer big-endian sign-flip keys (`ADR-0025`,
+/// `NaN`, `±Inf`, ASC & DESC inversion) and signed integer big-endian sign-flip keys (`docs/internals/storage-and-wal.md`,
 /// `ADR-0029`).
 #[kani::proof]
 fn kani_key_order_preserving_scalars_and_floats() {
@@ -1055,7 +1055,7 @@ fn cmp_bytes_small(a: &[u8], b: &[u8]) -> Ordering {
 
 /// Proves NUL-escaped `Text` key encoding (`encode_text_bytes_into`) is strictly order-preserving
 /// and prefix-free across arbitrary 0..=2 byte strings including embedded `0x00` and `0xFF`
-/// (`ADR-0025`).
+/// (`docs/internals/storage-and-wal.md`).
 #[kani::proof]
 #[kani::unwind(4)]
 fn kani_key_text_nul_escape_order_and_prefix_free() {
@@ -1089,7 +1089,7 @@ fn kani_key_text_nul_escape_order_and_prefix_free() {
 }
 
 /// Proves `succ_bytes_into` (the core of `Key::succ`) exact byte-successor semantics across
-/// arbitrary 0..=4 byte prefixes, arbitrary extensions, and all-`0xFF` boundaries (`ADR-0025`).
+/// arbitrary 0..=4 byte prefixes, arbitrary extensions, and all-`0xFF` boundaries (`docs/internals/storage-and-wal.md`).
 #[kani::proof]
 #[kani::unwind(6)]
 fn kani_key_succ_exact_prefix_upper_bound() {
@@ -1144,7 +1144,7 @@ fn kani_key_succ_exact_prefix_upper_bound() {
 }
 
 /// Proves `KeyRange::intersect`, `is_empty`, and `contains` algebraic soundness across all
-/// combinations of `Unbounded`/`Included`/`Excluded` bounds (`ADR-0025`).
+/// combinations of `Unbounded`/`Included`/`Excluded` bounds (`docs/internals/storage-and-wal.md`).
 #[kani::proof]
 fn kani_key_range_intersect_soundness() {
     use core::ops::Bound;
@@ -1255,7 +1255,7 @@ fn kani_key_range_to_index_range_soundness() {
 
 /// Proves `Date::to_timestamp_micros` bounds & monotonicity across `Date::MIN`/`Date::MAX` and
 /// symbolic day offsets, leap-year & month-length rules, and `civil_from_days <-> days_from_civil`
-/// bijection across min/max/epoch/leap/century boundaries (`ADR-0026`).
+/// bijection across min/max/epoch/leap/century boundaries (`docs/internals/sql-and-types.md`).
 #[kani::proof]
 #[kani::unwind(16)]
 fn kani_temporal_date_and_timestamp_bijection() {
@@ -1325,7 +1325,7 @@ fn kani_temporal_date_and_timestamp_bijection() {
 }
 
 /// Proves PostgreSQL OID mapping consistency (`pg_oid -> from_pg_oid`), total rejection of
-/// nested array element OIDs, and `is_lossless_order_preserving_cast` soundness (`ADR-0026`).
+/// nested array element OIDs, and `is_lossless_order_preserving_cast` soundness (`docs/internals/sql-and-types.md`).
 #[kani::proof]
 fn kani_pg_wire_oid_and_lossless_cast_invariants() {
     use crate::{ArrayElemType, DataType};
@@ -1376,7 +1376,7 @@ fn kani_pg_wire_oid_and_lossless_cast_invariants() {
 
 /// Proves exact bijection of `Interval::from_span_and_months_days` (forward lossless round-trip
 /// across all `i32 × i32 × i64` intervals and canonical reverse re-encoding) and totality of
-/// `Interval::from_span_micros_canonical` across `[MIN_SPAN, MAX_SPAN]` (`ADR-0127`).
+/// `Interval::from_span_micros_canonical` across `[MIN_SPAN, MAX_SPAN]` (`docs/internals/sql-and-types.md`).
 #[kani::proof]
 fn kani_interval_span_and_trailer_bijection() {
     use crate::Interval;

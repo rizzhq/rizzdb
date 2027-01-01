@@ -1,5 +1,5 @@
 //! Durability, savepoint rollback, and `VERIFY` integration tests for `BEGIN READ ONLY`,
-//! `CREATE TABLE AS`, and migration-grade `ALTER TABLE` (`ADR-0056`) across both row (`Lsm`)
+//! `CREATE TABLE AS`, and migration-grade `ALTER TABLE` (`docs/internals/mvcc-and-transactions.md`) across both row (`Lsm`)
 //! and columnar (`Column`) storage layouts.
 
 use std::sync::Arc;

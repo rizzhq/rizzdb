@@ -238,7 +238,7 @@ impl RunHandle {
     /// [`RunHandle::chunk_for_scan`], and whether the chunk was read from the file (`true`:
     /// structurally checked, its CRC verified; `false`: peeked from the cache, fully checked).
     ///
-    /// With `keep` (a scan of columns small against the cache; ADR-0034, amendment of
+    /// With `keep` (a scan of columns small against the cache; docs/internals/storage-and-wal.md, amendment of
     /// 2026-12-05, a scan's chunks) the chunk is read through the cache as a point read's:
     /// a hit counts as a use, a miss is read, fully checked and inserted.
     ///
@@ -627,7 +627,7 @@ impl RunHandle {
 
     /// Like [`Self::verify_all_blocks`], polling `check_cancel` before each metadata block,
     /// column chunk, or data block so engine close or caller cancellation aborts promptly
-    /// (`ADR-0101`).
+    /// (`docs/internals/storage-and-wal.md`).
     ///
     /// # Errors
     ///

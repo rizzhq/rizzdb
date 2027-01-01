@@ -1,4 +1,4 @@
-//! Engine recovery (ADR-0013, ADR-0018): `rizzdb-log`
+//! Engine recovery (docs/internals/mvcc-and-transactions.md, docs/internals/storage-and-wal.md): `rizzdb-log`
 //! plans and replays, the engine opens its authorities from the manifest's components, replays
 //! the WAL into them through [`EngineReplay`] (a [`ReplayTarget`] validating every record
 //! against the authorities at `commit_ts − 1`), ends the replay, re-persists through the engine
@@ -121,11 +121,11 @@ pub(crate) struct EngineReplay<'a> {
     /// Per table, the last replayed commit that mutated it (the engine's last-mutation
     /// timestamps start here; 0 for a table without one).
     last_mutation: BTreeMap<TableId, Timestamp>,
-    /// Segmented bitmap indexes opened from `manifest.index_segments` (`ADR-0107`).
+    /// Segmented bitmap indexes opened from `manifest.index_segments` (`docs/internals/indexes-and-segments.md`).
     bitmap_segs: RecoveredSegMap<crate::bitmap_segments::BitmapFamily>,
-    /// Segmented JSON bitmap indexes opened from `manifest.index_segments` (`ADR-0107`).
+    /// Segmented JSON bitmap indexes opened from `manifest.index_segments` (`docs/internals/indexes-and-segments.md`).
     json_bitmap_segs: RecoveredSegMap<crate::json_bitmap::JsonBitmapFamily>,
-    /// Segmented full-text indexes opened from `manifest.index_segments` (`ADR-0107`).
+    /// Segmented full-text indexes opened from `manifest.index_segments` (`docs/internals/indexes-and-segments.md`).
     fts_segs: RecoveredSegMap<crate::fts::FtsFamily>,
     /// Reasons any derived index was rebuilt during recovery.
     derived: DerivedReport,
@@ -746,7 +746,7 @@ impl ReplayTarget for EngineReplay<'_> {
             }
         }
         // One `apply` per touched table whose component replays the record, run by run in
-        // write-set order (ADR-0024 decision 3).
+        // write-set order (docs/internals/storage-and-wal.md).
         debug_assert!(
             record
                 .mutations
@@ -889,7 +889,7 @@ impl ReplayTarget for EngineReplay<'_> {
         }
         // Recovery step 3 (segmented Bitmap / JsonBitmap / FTS): apply WAL tail mutations above
         // each index's `replay_from` into its in-memory delta, spilling if it reaches
-        // `replay_spill_bytes` (`ADR-0107`).
+        // `replay_spill_bytes` (`docs/internals/indexes-and-segments.md`).
         let in_chunked = self.chunked_ts == Some(ts);
         let spill_blocked = in_chunked && self.derived_spill_blocked;
         let applies = |tid: TableId| self.tables.get(&tid).is_some_and(|t| ts > t.replay_from);
@@ -995,7 +995,7 @@ pub(crate) fn open(
         let mut c = lock_manifest(&manifest);
         let leased = extend_lease_before_replay(&plan, &mut c, spill_unit)?;
         if leased && !plan.newer_manifest_exists {
-            // `extend_lease_before_replay` durably installed a new manifest (`ADR-0018`), so dead
+            // `extend_lease_before_replay` durably installed a new manifest (`docs/internals/storage-and-wal.md`), so dead
             // pre-crash orphans and `.tmp` leftovers can be reclaimed before WAL replay writes
             // new runs or index segments (preserving headroom after an `ENOSPC` crash).
             // Skip `.blb` orphans until after WAL replay registers any WAL-committed blobs
@@ -1209,7 +1209,7 @@ pub(crate) fn open(
     // Finalize every live bitmap index: flush replayed deltas to `.seg` (no full rebuild) or
     // build a fresh base `.seg` for any index absent from `manifest.index_segments` (mid-CREATE
     // crash, P3 corrupt-segment fallback, legacy DB, or `load_representations = false`), with
-    // unified tight-disk `Error::Io` (`ENOSPC`) fallback across all 3 families (`ADR-0107`).
+    // unified tight-disk `Error::Io` (`ENOSPC`) fallback across all 3 families (`docs/internals/indexes-and-segments.md`).
     let mut acc = crate::seg_store::recovery::Step5bAcc {
         extra_ops: Vec::new(),
         staged_seg_files: Vec::new(),

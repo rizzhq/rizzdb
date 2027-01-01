@@ -411,7 +411,7 @@ struct Inner {
     extra: ExtraFaults,
     ops: u64,
     halt_after: Option<u64>,
-    /// A [`Vfs::lock`] guard of this file system is alive (ADR-0038). Not part of the
+    /// A [`Vfs::lock`] guard of this file system is alive (docs/internals/storage-and-wal.md). Not part of the
     /// crash model: [`SimVfs::crash`] returns an unlocked instance (the process died).
     locked: bool,
     /// Open handles per file object.
@@ -1351,7 +1351,7 @@ impl Vfs for SimVfs {
         Ok(inner.current.contains_key(name))
     }
 
-    /// A copy of the source's **durable** content (ADR-0038 decision 3; spec decision 10: no
+    /// A copy of the source's **durable** content (docs/internals/storage-and-wal.md; spec decision 10: no
     /// link model): one operation here, then `dest`'s `create`, appends and `sync`, so the
     /// copy's bytes are durable in `dest` and its directory entry stays pending until
     /// `dest.sync_dir()`. The durable pages are shared under the mutex (no whole-file copy,
@@ -1656,7 +1656,7 @@ mod tests {
         }
     }
 
-    /// Clones share one lock (ADR-0038), a guard's drop releases it, and a
+    /// Clones share one lock (docs/internals/storage-and-wal.md), a guard's drop releases it, and a
     /// crash returns an unlocked file system while the crashed one stays locked. The lock is
     /// not an operation of the crash model.
     #[test]

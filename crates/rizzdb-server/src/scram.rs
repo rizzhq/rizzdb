@@ -383,14 +383,14 @@ pub(crate) fn base64_decode_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Pre-derived `SCRAM-SHA-256` verifier computed once at server startup so login attempts perform
-/// zero PBKDF2 work and do not retain the plaintext password (`ADR-0111`).
+/// zero PBKDF2 work and do not retain the plaintext password (`docs/internals/server-and-security.md`).
 pub(crate) struct ScramVerifier {
     salt: [u8; 16],
     iterations: u32,
     stored_key: [u8; 32],
     server_key: [u8; 32],
     /// Per-process secret nonce used to derive deterministic anti-enumeration mock salts for
-    /// unknown usernames (`ADR-0111`).
+    /// unknown usernames (`docs/internals/server-and-security.md`).
     mock_nonce: [u8; 32],
 }
 
@@ -424,7 +424,7 @@ impl ScramVerifier {
     }
 
     /// Derives a deterministic 16-byte mock salt for an unknown username so repeated login probes
-    /// cannot distinguish valid vs. unknown accounts by salt stability (`ADR-0111`).
+    /// cannot distinguish valid vs. unknown accounts by salt stability (`docs/internals/server-and-security.md`).
     pub(crate) fn mock_salt(&self, username: &str) -> [u8; 16] {
         let mut input = Vec::with_capacity(username.len() + self.mock_nonce.len());
         input.extend_from_slice(username.as_bytes());
@@ -516,14 +516,14 @@ pub(crate) struct ScramChallenge {
     server_first: String,
     full_nonce: String,
     /// When `true` (unknown user), the full SCRAM exchange runs to completion with a deterministic
-    /// mock salt and fails identically at `client-final` (`ADR-0111`).
+    /// mock salt and fails identically at `client-final` (`docs/internals/server-and-security.md`).
     doomed: bool,
 }
 
 impl ScramChallenge {
     /// Parses a PostgreSQL `SASLInitialResponse` body (`<mechanism>\0<i32 len><client-first>`)
     /// using the pre-derived `verifier` (or deterministic mock salt when `!user_ok`) and optional
-    /// TLS leaf-certificate hash for `SCRAM-SHA-256-PLUS` (`ADR-0111`).
+    /// TLS leaf-certificate hash for `SCRAM-SHA-256-PLUS` (`docs/internals/server-and-security.md`).
     pub(crate) fn from_initial_response(
         body: &[u8],
         verifier: &ScramVerifier,

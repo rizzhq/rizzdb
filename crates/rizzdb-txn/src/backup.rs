@@ -1,4 +1,4 @@
-//! Online backup (ADR-0040): a held manifest, its immutable files and a sealed WAL tail
+//! Online backup (docs/internals/storage-and-wal.md): a held manifest, its immutable files and a sealed WAL tail
 //! exported into another directory, which `Engine::open` recovers to exactly the commits at
 //! or below the backup's timestamp `T`.
 //!
@@ -40,7 +40,7 @@ use crate::EngineInner;
 use crate::authority::lock_manifest;
 
 /// Options of [`EngineInner::backup`]. Currently empty: every file is copied
-/// (`Vfs::export`; ADR-0040 amendment).
+/// (`Vfs::export`; docs/internals/storage-and-wal.md amendment).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BackupOptions {}
 
@@ -82,7 +82,7 @@ pub type BackupHook = std::sync::Arc<dyn Fn(&EngineInner, &BackupPoint) + Send +
 
 impl EngineInner {
     /// Writes a backup of the database into `dest`, a separate directory that must hold no
-    /// database (ADR-0040), while commits, flushes, compactions, checkpoints and DDL continue.
+    /// database (docs/internals/storage-and-wal.md), while commits, flushes, compactions, checkpoints and DDL continue.
     /// `Engine::open(dest)` recovers exactly the commits at or below the report's `backup_ts`.
     ///
     /// The backup holds the current manifest's files and WAL (cleanup keeps them until it ends;

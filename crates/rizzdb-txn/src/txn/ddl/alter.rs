@@ -16,7 +16,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages `ALTER TABLE ADD COLUMN` with an optional persisted [`rizzdb_core::ColumnTypeBound`]
-    /// inside this transaction (`ADR-0056` amendment, `ADR-0060`).
+    /// inside this transaction (`docs/internals/mvcc-and-transactions.md` amendment, `ADR-0060`).
     pub fn add_column_with_bound(
         &mut self,
         table: TableId,
@@ -214,7 +214,7 @@ impl<'e> Txn<'e> {
         Ok(new_cid)
     }
 
-    /// Stages `ALTER TABLE ... RENAME COLUMN` inside this transaction (`ADR-0060`, `ADR-0099`).
+    /// Stages `ALTER TABLE ... RENAME COLUMN` inside this transaction (`ADR-0060`, `docs/internals/mvcc-and-transactions.md`).
     ///
     /// Rejects renaming a column referenced by a persisted view (`2BP01`) and updates any sequence
     /// owned by `(table, column)` so display ownership (`owned_by`) stays synchronized while
@@ -292,7 +292,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages `ALTER TABLE ... DROP COLUMN ... [CASCADE | RESTRICT]` inside this transaction
-    /// (`ADR-0060`, `ADR-0099`), conforming any buffered uncommitted writes on `table` so dropped
+    /// (`ADR-0060`, `docs/internals/mvcc-and-transactions.md`), conforming any buffered uncommitted writes on `table` so dropped
     /// slots hold `Value::Null` and are removed from `Patch` slot lists (with undo entries for
     /// savepoint rollback).
     ///
@@ -613,7 +613,7 @@ impl<'e> Txn<'e> {
         Ok(next_def)
     }
 
-    /// Stages `ALTER TABLE ... RENAME TO new_name` inside this transaction (`ADR-0056`).
+    /// Stages `ALTER TABLE ... RENAME TO new_name` inside this transaction (`docs/internals/mvcc-and-transactions.md`).
     pub fn rename_table(&mut self, table: TableId, new_name: &str) -> Result<()> {
         self.writable()?;
         self.enter()?;
@@ -720,7 +720,7 @@ impl<'e> Txn<'e> {
         }
     }
 
-    /// Stages `ALTER TABLE ... ALTER COLUMN col SET DEFAULT expr` (`ADR-0056`).
+    /// Stages `ALTER TABLE ... ALTER COLUMN col SET DEFAULT expr` (`docs/internals/mvcc-and-transactions.md`).
     pub fn set_column_default(
         &mut self,
         table: TableId,
@@ -731,13 +731,13 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Stages `ALTER TABLE ... ALTER COLUMN col DROP DEFAULT` (`ADR-0056`).
+    /// Stages `ALTER TABLE ... ALTER COLUMN col DROP DEFAULT` (`docs/internals/mvcc-and-transactions.md`).
     pub fn drop_column_default(&mut self, table: TableId, column: ColumnId) -> Result<()> {
         let _ = self.stage_alter_table(table, SchemaChange::DropColumnDefault { column })?;
         Ok(())
     }
 
-    /// Stages `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) [NOT VALID]` (`ADR-0056`).
+    /// Stages `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) [NOT VALID]` (`docs/internals/mvcc-and-transactions.md`).
     pub fn add_check_constraint(
         &mut self,
         table: TableId,
@@ -747,7 +747,7 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Stages `ALTER TABLE ... ADD [CONSTRAINT name] FOREIGN KEY (...) [NOT VALID]` (`ADR-0056`).
+    /// Stages `ALTER TABLE ... ADD [CONSTRAINT name] FOREIGN KEY (...) [NOT VALID]` (`docs/internals/mvcc-and-transactions.md`).
     pub fn add_foreign_key_constraint(
         &mut self,
         table: TableId,
@@ -757,7 +757,7 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Stages `ALTER TABLE ... DROP CONSTRAINT name` for a `CHECK` constraint (`ADR-0056`).
+    /// Stages `ALTER TABLE ... DROP CONSTRAINT name` for a `CHECK` constraint (`docs/internals/mvcc-and-transactions.md`).
     pub fn drop_check_constraint(&mut self, table: TableId, name: &str) -> Result<()> {
         self.writable()?;
         self.enter()?;
@@ -793,7 +793,7 @@ impl<'e> Txn<'e> {
         }
     }
 
-    /// Stages `ALTER TABLE ... DROP CONSTRAINT name` for a `FOREIGN KEY` constraint (`ADR-0056`).
+    /// Stages `ALTER TABLE ... DROP CONSTRAINT name` for a `FOREIGN KEY` constraint (`docs/internals/mvcc-and-transactions.md`).
     pub fn drop_foreign_key_constraint(&mut self, table: TableId, name: &str) -> Result<()> {
         let _ = self.stage_alter_table(
             table,
@@ -805,7 +805,7 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Stages `ALTER TABLE ... RENAME CONSTRAINT old TO new` for `CHECK`/`FOREIGN KEY` (`ADR-0056`).
+    /// Stages `ALTER TABLE ... RENAME CONSTRAINT old TO new` for `CHECK`/`FOREIGN KEY` (`docs/internals/mvcc-and-transactions.md`).
     pub fn rename_constraint(
         &mut self,
         table: TableId,
@@ -823,7 +823,7 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Stages `ALTER TABLE ... VALIDATE CONSTRAINT name` (`ADR-0056`).
+    /// Stages `ALTER TABLE ... VALIDATE CONSTRAINT name` (`docs/internals/mvcc-and-transactions.md`).
     pub fn validate_constraint(&mut self, table: TableId, name: &str) -> Result<()> {
         let _ = self.stage_alter_table(
             table,
@@ -834,7 +834,7 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Stages `CatalogChange::RenameIndex` inside this transaction (`ADR-0056`).
+    /// Stages `CatalogChange::RenameIndex` inside this transaction (`docs/internals/mvcc-and-transactions.md`).
     pub fn rename_index(&mut self, index: IndexId, new_name: &str) -> Result<()> {
         self.writable()?;
         self.enter()?;
@@ -896,7 +896,7 @@ impl<'e> Txn<'e> {
 
     /// Atomically rewrites `table` onto a fresh [`TableId`] with updated live columns, primary key,
     /// constraints, and converted row images (`ALTER COLUMN TYPE`, `SET`/`DROP NOT NULL`,
-    /// `ADD`/`DROP PRIMARY KEY`; `ADR-0056` amendment).
+    /// `ADD`/`DROP PRIMARY KEY`; `docs/internals/mvcc-and-transactions.md` amendment).
     ///
     /// Preserves the `columns_extend` (`ADR-0020`) and `Column` storage `G2` nullability
     /// invariants by dropping the old `TableId`, creating the replacement table with rebuilt
@@ -928,7 +928,7 @@ impl<'e> Txn<'e> {
 
     /// Rewrites `table` like [`Self::rewrite_table`], substituting any re-compiled
     /// `IndexKind`s in `recompiled_indexes` (used by `ALTER COLUMN TYPE` when an expression or
-    /// partial index references the altered column; `ADR-0131`).
+    /// partial index references the altered column; `docs/internals/indexes-and-segments.md`).
     #[allow(clippy::too_many_arguments)]
     pub fn rewrite_table_with_recompiled_indexes(
         &mut self,

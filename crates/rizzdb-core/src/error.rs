@@ -67,14 +67,14 @@ pub enum Error {
         /// Requested name.
         name: String,
     },
-    /// The query is ill-typed or ill-formed (ADR-0010, ADR-0125).
+    /// The query is ill-typed or ill-formed (docs/internals/sql-and-types.md, ADR-0125).
     InvalidQuery {
         /// Typed classification for SQLSTATE dispatch and programmatic handling.
         kind: QueryErrorKind,
         /// What is wrong.
         message: String,
     },
-    /// An `Int64` aggregate left the `i64` range (ADR-0010).
+    /// An `Int64` aggregate left the `i64` range (docs/internals/sql-and-types.md).
     NumericOverflow,
     /// A forced access path cannot answer the query (no applicable index).
     AccessPathUnavailable {
@@ -109,13 +109,13 @@ pub enum Error {
         message: String,
     },
     /// A value constructor or parser got an invalid value (a decimal above 18 digits, a date
-    /// that does not exist, text that is not a value of the type; ADR-0026).
+    /// that does not exist, text that is not a value of the type; docs/internals/sql-and-types.md).
     InvalidValue {
         /// What is wrong.
         message: String,
     },
     /// Invalid character encoding or embedded NUL byte in UTF-8 text/wire input (SQLSTATE `22021`,
-    /// `ADR-0100`).
+    /// `docs/internals/server-and-security.md`).
     InvalidEncoding {
         /// What is wrong.
         message: String,
@@ -127,7 +127,7 @@ pub enum Error {
         /// What is wrong.
         message: String,
     },
-    /// A DDL `DROP` or `ALTER` is blocked by dependent catalog objects (`2BP01`, ADR-0099).
+    /// A DDL `DROP` or `ALTER` is blocked by dependent catalog objects (`2BP01`, docs/internals/mvcc-and-transactions.md).
     DependentObjectsStillExist {
         /// Description of the blocking dependent object(s).
         message: String,
@@ -165,7 +165,7 @@ pub enum Error {
     ManifestMissing,
     /// The directory holds no database.
     NotADatabase,
-    /// A historical read below the GC horizon (ADR-0006).
+    /// A historical read below the GC horizon (docs/internals/mvcc-and-transactions.md).
     SnapshotTooOld {
         /// Requested read timestamp.
         requested: Timestamp,
@@ -184,19 +184,19 @@ pub enum Error {
     /// The directory already holds a database.
     DatabaseExists,
     /// `create` found a file that no interrupted `create` writes, or an entry that is no
-    /// regular file (ADR-0038 amendment): the directory is not a database and not empty. Nothing
+    /// regular file (docs/internals/storage-and-wal.md amendment): the directory is not a database and not empty. Nothing
     /// was removed.
     DirectoryNotEmpty {
         /// The first such name, in listing order (files first).
         name: String,
     },
-    /// Another engine holds the directory's lock (ADR-0038): in this process or in another one.
+    /// Another engine holds the directory's lock (docs/internals/storage-and-wal.md): in this process or in another one.
     /// Nothing in the directory was touched.
     DatabaseLocked {
         /// Which directory, and by what the lock is held if known.
         message: String,
     },
-    /// The engine was closed (ADR-0039 decision 3): its `Engine` handle dropped. A session's
+    /// The engine was closed (docs/internals/mvcc-and-transactions.md): its `Engine` handle dropped. A session's
     /// `begin*`, every commit and every storage step after the close return it; nothing was
     /// written.
     Closed,
@@ -220,7 +220,7 @@ pub enum Error {
         /// Configured budget in bytes.
         budget: usize,
     },
-    /// A file of a format this binary does not read, older or newer (ADR-0018 and ADR-0036 as
+    /// A file of a format this binary does not read, older or newer (docs/internals/storage-and-wal.md and ADR-0036 as
     /// amended: one check per kind, on the format byte; an older format is never a fallback and
     /// never a leftover). The file itself was not modified. (For [`FormatKind::RecordPayload`],
     /// recovery may already have extended the manifest's lease; `ADR-0126`.)
@@ -260,31 +260,31 @@ pub enum Error {
         detail: Option<Box<str>>,
     },
     /// The caller is not permitted to execute a gated administrative or maintenance statement
-    /// over this interface (ADR-0054).
+    /// over this interface (docs/internals/storage-and-wal.md).
     PermissionDenied {
         /// Why permission was denied.
         message: String,
     },
-    /// An online ordered-index build failed permanently (`CatalogChange::IndexFailed`; ADR-0030).
+    /// An online ordered-index build failed permanently (`CatalogChange::IndexFailed`; docs/internals/indexes-and-segments.md).
     IndexBuildFailed {
         /// The index whose build failed.
         index: IndexId,
         /// Why the build failed.
         reason: String,
     },
-    /// A row write violated a table or column `CHECK` constraint (`ADR-0056`, `ADR-0126`;
+    /// A row write violated a table or column `CHECK` constraint (`docs/internals/mvcc-and-transactions.md`, `ADR-0126`;
     /// SQLSTATE `23514`).
     CheckViolation(Box<ConstraintViolation>),
-    /// A `RELEASE` or `ROLLBACK TO` referenced a savepoint name that does not exist (`ADR-0056`;
+    /// A `RELEASE` or `ROLLBACK TO` referenced a savepoint name that does not exist (`docs/internals/mvcc-and-transactions.md`;
     /// SQLSTATE `3B001`).
     InvalidSavepoint {
         /// Savepoint name.
         name: String,
     },
-    /// A savepoint or transaction-control command requires an active transaction (`ADR-0056`;
+    /// A savepoint or transaction-control command requires an active transaction (`docs/internals/mvcc-and-transactions.md`;
     /// SQLSTATE `25P01`).
     NoActiveTransaction,
-    /// A row write or DDL operation violated a `FOREIGN KEY` constraint (`ADR-0056`, `ADR-0126`;
+    /// A row write or DDL operation violated a `FOREIGN KEY` constraint (`docs/internals/mvcc-and-transactions.md`, `ADR-0126`;
     /// SQLSTATE `23503`).
     ForeignKeyViolation(Box<ConstraintViolation>),
     /// A parent `DELETE` or `UPDATE` violated a `FOREIGN KEY ... RESTRICT` constraint
@@ -709,7 +709,7 @@ pub struct WriteStalledError {
     pub reason: String,
     /// The error of the background task that failed to clear the stall (the stalled table's
     /// storage task, else the checkpoint task, else the committer's last failed help step;
-    /// ADR-0042 decision 4); `None` when the stall is plain load.
+    /// docs/internals/storage-and-wal.md); `None` when the stall is plain load.
     pub cause: Option<Box<Error>>,
 }
 
@@ -903,7 +903,7 @@ pub enum SchemaErrorKind {
     #[default]
     InvalidDefinition,
     /// Invalid object definition such as a non-`IMMUTABLE` index expression or predicate
-    /// (SQLSTATE `42P17`; `ADR-0131`).
+    /// (SQLSTATE `42P17`; `docs/internals/indexes-and-segments.md`).
     InvalidObjectDefinition,
     /// Duplicate column name in a table definition or `ALTER TABLE` (SQLSTATE `42701`).
     DuplicateColumn,
@@ -1170,7 +1170,7 @@ pub enum ConflictTarget {
     /// A row this transaction updated or deleted has a newer committed version.
     Row(RowId),
     /// A row holding a key this transaction inserted has a newer committed version (the
-    /// encoded key; [`Key::display`] with the table's definition renders it, ADR-0025).
+    /// encoded key; [`Key::display`] with the table's definition renders it, docs/internals/storage-and-wal.md).
     Key(Key),
     /// A row holding a tuple of a unique index that this transaction takes has a newer
     /// committed version (the tuple's encoded prefix; ADR-0029 decision 4, `ADR-0126`).

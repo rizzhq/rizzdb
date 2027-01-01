@@ -1,5 +1,5 @@
 //! Planner selectivity and join-key distinctness estimators over native `JSONB` path-level
-//! statistics (`ADR-0129`).
+//! statistics (`docs/internals/query-execution.md`).
 //!
 //! Recognizes chains of `->`, `->>`, `#>`, `#>>`, `jsonb_extract_path[_text]`, `json_extract`,
 //! `json_text`/`json_int`/`json_float`/`json_bool` (optionally wrapped in a typed `CAST`), plus
@@ -292,7 +292,7 @@ fn lookup_stats(
 }
 
 /// Estimates the selectivity in `[0.0, 1.0]` of a single filter conjunct over `table` using
-/// `ANALYZE`-populated `JSONB` path statistics (`ADR-0129`). Returns `None` when the conjunct is
+/// `ANALYZE`-populated `JSONB` path statistics (`docs/internals/query-execution.md`). Returns `None` when the conjunct is
 /// not a recognized `JSONB` predicate, no stats exist, or a safety bail-out applies.
 // recursion-bounded: recursion depth is strictly bounded by parsed AST depth (`MAX_EXPR_DEPTH`).
 pub(crate) fn estimate_conjunct_selectivity(
@@ -467,7 +467,7 @@ fn estimate_func_selectivity(
 }
 
 /// Estimates `ndistinct` for a join-key expression referencing `table` when it is a tracked
-/// `JSONB` path extraction (`ADR-0129`). Returns `None` if not a tracked `JSONB` path.
+/// `JSONB` path extraction (`docs/internals/query-execution.md`). Returns `None` if not a tracked `JSONB` path.
 pub(crate) fn estimate_expr_ndistinct(
     expr: &TypedExpr,
     table: TableId,

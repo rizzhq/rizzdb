@@ -1,4 +1,4 @@
-//! Persisted catalog object comment targets and bounds (`ADR-0132`).
+//! Persisted catalog object comment targets and bounds (`docs/internals/mvcc-and-transactions.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -7,13 +7,13 @@ use crate::alloc_prelude::*;
 use crate::error::{Error, Result};
 use crate::ids::{ColumnId, EnumTypeId, IndexId, TableId};
 
-/// Maximum byte length of a single persisted object comment (`ADR-0132`).
+/// Maximum byte length of a single persisted object comment (`docs/internals/mvcc-and-transactions.md`).
 pub const MAX_COMMENT_BYTES: usize = 64 * 1024;
 
 /// Maximum byte length of a name component inside [`CommentTarget`].
 const MAX_TARGET_NAME_BYTES: usize = 1024;
 
-/// Stable identity of a catalog object that may carry a `COMMENT ON` description (`ADR-0132`).
+/// Stable identity of a catalog object that may carry a `COMMENT ON` description (`docs/internals/mvcc-and-transactions.md`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CommentTarget {
     /// Table comment (`COMMENT ON TABLE`).

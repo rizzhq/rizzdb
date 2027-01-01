@@ -1,4 +1,4 @@
--- Scoping rules of the FROM clause's namespace (ADR-0068), against PostgreSQL: NATURAL JOIN
+-- Scoping rules of the FROM clause's namespace (docs/internals/sql-and-types.md), against PostgreSQL: NATURAL JOIN
 -- common columns (unqualified, qualified, `*`, `t.*`), JOIN ON visibility, derived tables with
 -- column aliases, sibling and shadowing CTEs, inner-over-outer resolution in correlated scalar,
 -- EXISTS and IN subqueries, untyped NULL across UNION branches, and RETURNING wildcards.

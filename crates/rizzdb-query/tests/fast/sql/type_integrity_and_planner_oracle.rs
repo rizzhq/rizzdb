@@ -1,5 +1,5 @@
 //! Type-integrity, non-rounding `Decimal` parameter predicate, `Float32` index-guard, and
-//! Planner Access-Path Invariant Oracle tests (ADR-0098).
+//! Planner Access-Path Invariant Oracle tests (docs/internals/sql-and-types.md).
 
 use std::sync::Arc;
 
@@ -53,7 +53,7 @@ fn eval_scalar(engine: &Engine, expr_sql: &str) -> Value {
 }
 
 /// Verifies native `Value::Uuid([u8; 16])`, strict 3-tier SQL coercion across writes/DDL/queries,
-/// typed array `||` operators, `ARRAY[bytea]` formatting, and WAL/reopen durability (ADR-0098).
+/// typed array `||` operators, `ARRAY[bytea]` formatting, and WAL/reopen durability (docs/internals/sql-and-types.md).
 #[test]
 fn sql_uuid_and_array_type_integrity_and_reopen() {
     for storage in ["row", "column"] {
@@ -330,7 +330,7 @@ fn sql_uuid_and_array_type_integrity_and_reopen() {
 }
 
 /// Verifies `WHERE dec_col <op> $1` preserves parameter natural scale without rounding to the
-/// column's scale or overflowing (ADR-0098).
+/// column's scale or overflowing (docs/internals/sql-and-types.md).
 #[test]
 fn decimal_where_param_never_silently_rounds() {
     for storage in ["row", "column"] {
@@ -488,7 +488,7 @@ fn float32_indexed_preserves_signed_zero_and_nan() {
     }
 }
 
-/// Permanent Planner Access-Path Invariant Oracle (ADR-0098):
+/// Permanent Planner Access-Path Invariant Oracle (docs/internals/sql-and-types.md):
 /// over `(row, column) × column types × (literal, same/cross-width param, CAST($1), CAST(col))
 /// × (=, IN, <, <=, >, >=, LookupJoin)`, asserts BOTH:
 /// 1. Exact result equivalence against an unindexed full-scan oracle table (including NULLs,
@@ -1075,7 +1075,7 @@ fn planner_access_path_invariant_oracle() {
     }
 }
 
-/// Verifies `ADR-0104`: native binary `ArrayVal` ordered indexes (`ASC` and `DESC`), PG inner-NULL
+/// Verifies `docs/internals/sql-and-types.md`: native binary `ArrayVal` ordered indexes (`ASC` and `DESC`), PG inner-NULL
 /// ordering (`{1,2} < {1,NULL}`), mixed-scale `NUMERIC[]` equality/grouping, `JSON[]` rejection in
 /// `ORDER BY`/`USING ORDERED`, and distinct `Value::Timestamptz` formatting across WAL reopen.
 #[test]

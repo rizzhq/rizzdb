@@ -6,7 +6,7 @@
 //!   after recovery's re-persist (`LsmAuthority::start_storage`, asserted per step).
 //! - A **storage step** does the first that applies: one step of the oldest frozen memtable's
 //!   flush; a memtable run merge (computed outside, installed in a maintenance-priority commit
-//!   section); the WAL-retention rule (ADR-0037 decision 1: freeze an active memtable once
+//!   section); the WAL-retention rule (docs/internals/storage-and-wal.md: freeze an active memtable once
 //!   `checkpoint_wal_bytes` of WAL was appended since its first entry; no storage decision
 //!   reads the clock) and the budget rule (freeze the largest active memtable while all
 //!   memtables exceed half the write buffer); one step of a compaction. A table without a manifest entry and
@@ -272,7 +272,7 @@ impl EngineInner {
                 return Ok(true);
             }
         }
-        // (3) The WAL-retention rule (ADR-0037 decision 1: it bounds replay and WAL retention
+        // (3) The WAL-retention rule (docs/internals/storage-and-wal.md: it bounds replay and WAL retention
         // by volume, reading no clock), then the budget rule (commit-section freezes).
         let view = lsm.storage_view();
         let appended = self.commit.wal_appended.load(RELAXED);
@@ -427,7 +427,7 @@ impl EngineInner {
     }
 
     /// Whether the checkpoint task has work: a requested checkpoint or more WAL bytes
-    /// appended since the last capture than `checkpoint_wal_bytes` (ADR-0018).
+    /// appended since the last capture than `checkpoint_wal_bytes` (docs/internals/storage-and-wal.md).
     fn checkpoint_due(&self) -> bool {
         self.lsm_env
             .counters
@@ -958,7 +958,7 @@ impl EngineInner {
                 record();
                 return Err(Error::Poisoned);
             }
-            // Point 2 of 3 (ADR-0039 decision 3): a stalled committer neither flushes, nor
+            // Point 2 of 3 (docs/internals/mvcc-and-transactions.md): a stalled committer neither flushes, nor
             // compacts, nor checkpoints after the close, and no task will clear the stall any
             // more (the close wakes this wait).
             if self.close.is_closed() {
@@ -972,7 +972,7 @@ impl EngineInner {
                 if let Some(e) = &help_error {
                     reason = format!("{reason}; last help error: {e}");
                 }
-                // The failing task's error is the cause (ADR-0042 decision 4).
+                // The failing task's error is the cause (docs/internals/storage-and-wal.md).
                 let cause = match stall {
                     Stall::IndexDelta(_, idx) => self
                         .background_error(crate::TaskName::Index(idx))

@@ -702,7 +702,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_column_primary(&mut self) -> Result<SqlExpr> {
         let col_ref = self.parse_col_ref()?;
         if self.consume_if(&Token::Dot) {
-            // 3+ part dot path: `alias.json_col.key1[.key2...]` (ADR-0049).
+            // 3+ part dot path: `alias.json_col.key1[.key2...]` (docs/internals/indexes-and-segments.md).
             let mut segs = vec![self.parse_ident()?];
             while self.consume_if(&Token::Dot) {
                 segs.push(self.parse_ident()?);
@@ -915,7 +915,7 @@ impl<'a> Parser<'a> {
             self.last_height = 1;
             return Ok(SqlExpr::Literal(val));
         }
-        // Strip optional `pg_catalog.` prefix on built-in function calls (ADR-0057).
+        // Strip optional `pg_catalog.` prefix on built-in function calls (docs/internals/sql-and-types.md).
         if self.is_kw("PG_CATALOG")
             && self.peek_next() == Some(&Token::Dot)
             && matches!(self.tokens.get(self.pos + 2), Some(Token::Ident(_)))

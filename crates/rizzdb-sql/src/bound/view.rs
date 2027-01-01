@@ -1,4 +1,4 @@
-//! View definition binding and canonical wildcard/sequence-literal expansion (`ADR-0099`).
+//! View definition binding and canonical wildcard/sequence-literal expansion (`docs/internals/mvcc-and-transactions.md`).
 
 #[cfg(not(feature = "std"))]
 use crate::alloc_prelude::{String, ToOwned, Vec};
@@ -12,7 +12,7 @@ use crate::ir::{BindMode, BoundSelect};
 /// Binds a view's `SELECT` SQL against `catalog`, expanding `*` and `qual.*` wildcards into
 /// explicit qualified column references, qualifying unqualified sequence literals in
 /// `nextval`/`currval`/`setval` calls, and extracting direct ID-based [`rizzdb_core::ViewDep`]
-/// entries (`ADR-0099`).
+/// entries (`docs/internals/mvcc-and-transactions.md`).
 pub fn bind_view_definition(
     sql: &str,
     catalog: &impl CatalogLookup,

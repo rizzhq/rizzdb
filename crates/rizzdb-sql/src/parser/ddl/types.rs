@@ -54,7 +54,7 @@ impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_data_type_with_bound(
         &mut self,
     ) -> Result<(DataType, Option<ColumnTypeBound>)> {
-        // Accept optional `pg_catalog.` schema qualifier before built-in type names (ADR-0057).
+        // Accept optional `pg_catalog.` schema qualifier before built-in type names (docs/internals/sql-and-types.md).
         if self.is_kw("PG_CATALOG") && self.peek_next() == Some(&Token::Dot) {
             self.pos += 2;
         }

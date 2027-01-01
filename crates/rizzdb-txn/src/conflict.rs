@@ -29,7 +29,7 @@ pub(crate) enum KeySpace {
 enum Entry {
     Row(TableId, RowId),
     Key((TableId, KeySpace), Key),
-    /// Table-level conflict horizon installed by a direct-run `bulk_load` (ADR-0051).
+    /// Table-level conflict horizon installed by a direct-run `bulk_load` (docs/internals/storage-and-wal.md).
     BulkLoad(TableId),
 }
 
@@ -151,13 +151,13 @@ pub(crate) struct ConflictTable {
     rows: FxMap<(TableId, RowId), Timestamp>,
     /// Last `commit_ts` per encoded primary key (and per unique-index tuple), per table and
     /// key space (looked up by reference; a recorded key shares the commit's allocation,
-    /// ADR-0025).
+    /// docs/internals/storage-and-wal.md).
     keys: FxMap<(TableId, KeySpace), FxMap<Key, Timestamp>>,
     /// Live entries across all inner `keys` maps (`O(1)` heap accounting).
     key_entries: usize,
     /// Shared `Arc<[u8]>` heap payload bytes of non-inline keys across `keys`.
     key_payload_bytes: usize,
-    /// Last direct-run `bulk_load` timestamp per table (ADR-0051): any transaction with
+    /// Last direct-run `bulk_load` timestamp per table (docs/internals/storage-and-wal.md): any transaction with
     /// `read_ts < load_ts` writing to that table aborts with `WriteConflict`.
     bulk_loaded: FxMap<TableId, Timestamp>,
     /// Compact conflict summaries of chunked commits, in commit order (`ADR-0081`).
@@ -267,7 +267,7 @@ impl ConflictTable {
         }
     }
 
-    /// Records a direct-run `bulk_load` on `table` at `load_ts` (ADR-0051) so any concurrent
+    /// Records a direct-run `bulk_load` on `table` at `load_ts` (docs/internals/storage-and-wal.md) so any concurrent
     /// transaction with `read_ts < load_ts` that writes to `table` conflicts under FCW.
     pub fn record_bulk_load(&mut self, table: TableId, load_ts: Timestamp) {
         debug_assert!(

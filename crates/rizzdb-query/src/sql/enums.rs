@@ -1,4 +1,4 @@
-//! SQL DDL execution and column type resolution for user-defined `ENUM` types (`ADR-0130`).
+//! SQL DDL execution and column type resolution for user-defined `ENUM` types (`docs/internals/sql-and-types.md`).
 
 use rizzdb_core::{ArrayElemType, ColumnDef, DataType, Error, Result, Value};
 use rizzdb_sql::utility::{AlterTypeOp, ParsedColumnDef, SqlTypeName};
@@ -151,7 +151,7 @@ pub(super) fn exec_drop_types_in_txn(
 }
 
 /// Parses an untyped string literal for assignment to `dt` using `res`'s time zone and enum
-/// catalog lookup (`ADR-0130`).
+/// catalog lookup (`docs/internals/sql-and-types.md`).
 pub(super) fn parse_text_for_assignment(
     dt: DataType,
     text: &str,

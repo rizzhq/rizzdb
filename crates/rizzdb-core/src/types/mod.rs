@@ -1,10 +1,10 @@
-//! Data types and everything type-specific (ADR-0026: the one type-dispatch point).
+//! Data types and everything type-specific (docs/internals/sql-and-types.md: the one type-dispatch point).
 //!
 //! `DataType`, its physical mapping, the checks of values against a type, the type predicates,
 //! the aggregate result types and finishers, and parsing and display of `Decimal`, `Date`, and
 //! `Timestamp`. Every other module dispatches on [`PhysicalType`] (or [`Physical`]) or calls
 //! these functions; outside `types/` and `value.rs` (the `Value` definition) no non-test code
-//! names a `Decimal`, `Date` or `Timestamp` variant (ADR-0026 decision 3,
+//! names a `Decimal`, `Date` or `Timestamp` variant (docs/internals/sql-and-types.md
 //! `cargo xtask check-disallowed`).
 
 #[cfg(not(feature = "std"))]
@@ -43,11 +43,11 @@ pub use temporal::{
 pub use timezone::{MAX_PG_TZ_OFFSET_SECS, TimeZone};
 
 /// The largest precision of a narrow [`DataType::Decimal`] stored physically as `i64` (18 digits;
-/// `ADR-0026`).
+/// `docs/internals/sql-and-types.md`).
 pub const MAX_NARROW_DECIMAL_PRECISION: u8 = 18;
 
 /// The largest precision of a [`DataType::Decimal`] (an `i128` holds 38 decimal digits;
-/// `ADR-0026`).
+/// `docs/internals/sql-and-types.md`).
 pub const MAX_DECIMAL_PRECISION: u8 = 38;
 
 /// `10^p` for `p` in `0..=38`.
@@ -78,14 +78,14 @@ const fn max_units(precision: u8, scale: u8) -> Option<i128> {
     }
 }
 
-/// Base PostgreSQL wire protocol OID reserved for user-defined `ENUM` types (`ADR-0130`).
+/// Base PostgreSQL wire protocol OID reserved for user-defined `ENUM` types (`docs/internals/sql-and-types.md`).
 ///
 /// Scalar enum `id` maps to `ENUM_OID_BASE + id * 2`; its array type maps to
 /// `ENUM_OID_BASE + id * 2 + 1`.
 pub const ENUM_OID_BASE: i32 = 200_000;
 
-/// Column data types (ADR-0010; ADR-0026 adds `Decimal`, `Date`, `Timestamp`, `Int16`, `Int32`,
-/// and `Float32`; ADR-0130 adds `Enum`).
+/// Column data types (docs/internals/sql-and-types.md; docs/internals/sql-and-types.md adds `Decimal`, `Date`, `Timestamp`, `Int16`, `Int32`,
+/// and `Float32`; docs/internals/sql-and-types.md adds `Enum`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataType {
     /// 16-bit signed integer (`SMALLINT` / `INT2`).
@@ -123,11 +123,11 @@ pub enum DataType {
     Uuid,
     /// UTC-normalized microseconds since 1970-01-01T00:00:00Z (`TIMESTAMPTZ`, OID 1184).
     Timestamptz,
-    /// Calendar + time duration (`INTERVAL`, OID 1186; `ADR-0127`).
+    /// Calendar + time duration (`INTERVAL`, OID 1186; `docs/internals/sql-and-types.md`).
     Interval,
-    /// Time of day without time zone, `00:00:00`..=`24:00:00` (`TIME`, OID 1083; `ADR-0127`).
+    /// Time of day without time zone, `00:00:00`..=`24:00:00` (`TIME`, OID 1083; `docs/internals/sql-and-types.md`).
     Time,
-    /// User-defined `ENUM` type (`CREATE TYPE ... AS ENUM (...)`; `ADR-0130`).
+    /// User-defined `ENUM` type (`CREATE TYPE ... AS ENUM (...)`; `docs/internals/sql-and-types.md`).
     Enum(crate::ids::EnumTypeId),
     /// PostgreSQL-compatible array (1D or multi-dimensional; dimensions stored in value/wire
     /// representation, matching PostgreSQL's single array type OID per element type).
@@ -175,12 +175,12 @@ pub enum ArrayElemType {
     Interval,
     /// `time[]`
     Time,
-    /// User-defined `enum[]` (`ADR-0130`).
+    /// User-defined `enum[]` (`docs/internals/sql-and-types.md`).
     Enum(crate::ids::EnumTypeId),
 }
 
 impl ArrayElemType {
-    /// Binary `ArrayVal` element tag for `Bool` (`ADR-0104`).
+    /// Binary `ArrayVal` element tag for `Bool` (`docs/internals/sql-and-types.md`).
     pub const TAG_BOOL: u8 = 1;
     /// Binary `ArrayVal` element tag for `Int16`.
     pub const TAG_INT16: u8 = 2;
@@ -208,14 +208,14 @@ impl ArrayElemType {
     pub const TAG_BYTES: u8 = 13;
     /// Binary `ArrayVal` element tag for `Uuid`.
     pub const TAG_UUID: u8 = 14;
-    /// Binary `ArrayVal` element tag for `Interval` (`ADR-0127`).
+    /// Binary `ArrayVal` element tag for `Interval` (`docs/internals/sql-and-types.md`).
     pub const TAG_INTERVAL: u8 = 15;
-    /// Binary `ArrayVal` element tag for `Time` (`ADR-0127`).
+    /// Binary `ArrayVal` element tag for `Time` (`docs/internals/sql-and-types.md`).
     pub const TAG_TIME: u8 = 16;
-    /// Binary `ArrayVal` element tag for user-defined `Enum` (`ADR-0130`).
+    /// Binary `ArrayVal` element tag for user-defined `Enum` (`docs/internals/sql-and-types.md`).
     pub const TAG_ENUM: u8 = 17;
 
-    /// Returns the compact 1-byte element tag stored in [`crate::ArrayVal`] headers (`ADR-0104`).
+    /// Returns the compact 1-byte element tag stored in [`crate::ArrayVal`] headers (`docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub const fn tag(self) -> u8 {
@@ -240,10 +240,10 @@ impl ArrayElemType {
         }
     }
 
-    /// Decodes a 1-byte element tag from [`crate::ArrayVal`] headers (`ADR-0104`).
+    /// Decodes a 1-byte element tag from [`crate::ArrayVal`] headers (`docs/internals/sql-and-types.md`).
     ///
     /// For `TAG_ENUM`, returns `None`; callers must use [`Self::from_tag_with_enum`] with the
-    /// 4-byte `EnumTypeId` stored in the extended header (`ADR-0130`).
+    /// 4-byte `EnumTypeId` stored in the extended header (`docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub const fn from_tag(tag: u8) -> Option<Self> {
@@ -271,7 +271,7 @@ impl ArrayElemType {
         })
     }
 
-    /// Decodes an element tag, resolving `TAG_ENUM` using `enum_id` (`ADR-0130`).
+    /// Decodes an element tag, resolving `TAG_ENUM` using `enum_id` (`docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub const fn from_tag_with_enum(
@@ -406,7 +406,7 @@ const _: () = {
     assert!(seen == (1u32 << ArrayElemType::VARIANT_COUNT) - 1);
 };
 
-/// The physical type of a data type (ADR-0026 decision 2): what storage, kernels and the key
+/// The physical type of a data type (docs/internals/sql-and-types.md): what storage, kernels and the key
 /// encoding dispatch on. Physical order equals logical order for every data type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalType {
@@ -414,11 +414,11 @@ pub enum PhysicalType {
     I16,
     /// `i32`: `Int32`.
     I32,
-    /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp`/`Timestamptz`/`Time` (microseconds), `Enum` (`sort_order`; `ADR-0130`).
+    /// `i64`: `Int64`, narrow `Decimal` (`p ≤ 18` units), `Date` (days), `Timestamp`/`Timestamptz`/`Time` (microseconds), `Enum` (`sort_order`; `docs/internals/sql-and-types.md`).
     I64,
     /// `i128`: wide `Decimal` (`19 ≤ p ≤ 38` units), `Uuid`.
     I128,
-    /// 16-byte calendar + time [`Interval`] (`ADR-0127`).
+    /// 16-byte calendar + time [`Interval`] (`docs/internals/sql-and-types.md`).
     Interval,
     /// Canonical `f32`.
     F32,
@@ -432,7 +432,7 @@ pub enum PhysicalType {
     Json,
     /// Raw binary bytes.
     Bytes,
-    /// Compact binary PostgreSQL array (`ADR-0104`).
+    /// Compact binary PostgreSQL array (`docs/internals/sql-and-types.md`).
     Array,
 }
 
@@ -471,7 +471,7 @@ pub enum TypeKind {
     Bytes,
     /// [`DataType::Uuid`].
     Uuid,
-    /// [`DataType::Enum`] (`ADR-0130`).
+    /// [`DataType::Enum`] (`docs/internals/sql-and-types.md`).
     Enum,
     /// [`DataType::Array`].
     Array,
@@ -490,7 +490,7 @@ pub enum Physical<'a> {
     I64(i64),
     /// The integer of a [`PhysicalType::I128`] type.
     I128(i128),
-    /// A 16-byte calendar + time interval ([`PhysicalType::Interval`]; `ADR-0127`).
+    /// A 16-byte calendar + time interval ([`PhysicalType::Interval`]; `docs/internals/sql-and-types.md`).
     Interval(Interval),
     /// A 32-bit float.
     F32(F32),
@@ -504,11 +504,11 @@ pub enum Physical<'a> {
     Json(&'a Json),
     /// Raw binary bytes.
     Bytes(&'a [u8]),
-    /// Compact binary array (`ADR-0104`).
+    /// Compact binary array (`docs/internals/sql-and-types.md`).
     Array(&'a crate::array_val::ArrayVal),
 }
 
-/// An exact decimal value: `units × 10^-scale`, at most 38 digits (ADR-0026).
+/// An exact decimal value: `units × 10^-scale`, at most 38 digits (docs/internals/sql-and-types.md).
 ///
 /// Stored as `(scale, units_ne_bytes)` with 1-byte alignment (`size_of::<Decimal>() == 17`) so
 /// `Value` stays 24 bytes instead of doubling to 48 bytes from `i128`'s 16-byte alignment.
@@ -586,10 +586,10 @@ fn decode_utf8_no_nul<'a>(bytes: &'a [u8], context: &str) -> Result<&'a str> {
 }
 
 /// Fewest fractional digits of a decimal quotient (PostgreSQL's `NUMERIC_MIN_SIG_DIGITS`),
-/// fixed per expression so every quotient of one expression has one scale (ADR-0026).
+/// fixed per expression so every quotient of one expression has one scale (docs/internals/sql-and-types.md).
 pub const MIN_DIV_SCALE: u8 = 16;
 
-/// Binary arithmetic operator for [`Value::eval_numeric_arith`] (ADR-0026 type dispatch).
+/// Binary arithmetic operator for [`Value::eval_numeric_arith`] (docs/internals/sql-and-types.md type dispatch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumericOp {
     /// `+`
@@ -604,7 +604,7 @@ pub enum NumericOp {
     Rem,
 }
 
-/// PostgreSQL 3-tier SQL coercion context (`parse_coerce.c`; `ADR-0026`, `ADR-0098`).
+/// PostgreSQL 3-tier SQL coercion context (`parse_coerce.c`; `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoercionContext {
     /// Implicit coercion in expressions, operators, `CASE`/`COALESCE`/`UNION`.
@@ -616,7 +616,7 @@ pub enum CoercionContext {
 }
 
 /// Outcome of rewriting a column comparison `col <op> val` into the column's own [`DataType`]
-/// for index / primary-key / zone-map pushdown (`ADR-0026`, `ADR-0098`).
+/// for index / primary-key / zone-map pushdown (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetCmp {
     /// `val` converts losslessly to the column's exact type; `col <op> value` is exact.

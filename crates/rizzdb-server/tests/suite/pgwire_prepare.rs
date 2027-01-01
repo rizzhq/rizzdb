@@ -1,5 +1,5 @@
 //! End-to-end pgwire integration tests for SQL `PREPARE`, `EXECUTE`, `DEALLOCATE`,
-//! unified Extended Query interop, and `COMMENT` command tags (`ADR-0132`).
+//! unified Extended Query interop, and `COMMENT` command tags (`docs/internals/mvcc-and-transactions.md`).
 
 #![allow(clippy::unwrap_used, clippy::type_complexity)]
 

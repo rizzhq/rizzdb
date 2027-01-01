@@ -1,4 +1,4 @@
-//! The FROM clause's scoping rules (ADR-0068) as one table: each query runs, its statement
+//! The FROM clause's scoping rules (docs/internals/sql-and-types.md) as one table: each query runs, its statement
 //! description names and types the columns the execution returns, and a `LEFT SEMI` / `LEFT
 //! ANTI` join (no PostgreSQL syntax, so outside `tests/pg_regress/scoping.sql`) returns what its
 //! `EXISTS` / `NOT EXISTS` form returns.

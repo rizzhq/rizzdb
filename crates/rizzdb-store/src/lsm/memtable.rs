@@ -20,7 +20,7 @@ pub(super) struct MemWriter {
     pub(super) logs: Vec<(Tree, KeyLogWriter)>,
     pub(super) first_ts: Option<Timestamp>,
     /// The WAL append counter when the oldest entry was applied (the WAL-retention rule;
-    /// ADR-0037 decision 1).
+    /// docs/internals/storage-and-wal.md).
     pub(super) first_wal: Option<u64>,
 }
 

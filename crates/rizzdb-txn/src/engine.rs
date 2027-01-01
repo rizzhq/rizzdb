@@ -11,8 +11,8 @@ use crate::events::Event;
 use crate::{EngineInner, RepId, Session, checked_vfs, locks, lsm, open, recovery, storage};
 
 /// A handle to the transactional engine. Background tasks hold a weak reference to the shared
-/// state; closing the handle ([`Engine::close`], or dropping it) closes the engine (ADR-0039
-/// decision 3, ADR-0042 decision 6), while [`Session`]s and their transactions may keep the
+/// state; closing the handle ([`Engine::close`], or dropping it) closes the engine (docs/internals/mvcc-and-transactions.md
+/// decision 3, docs/internals/storage-and-wal.md), while [`Session`]s and their transactions may keep the
 /// shared state alive.
 pub struct Engine {
     pub(crate) inner: std::sync::Arc<EngineInner>,
@@ -102,7 +102,7 @@ impl Engine {
         })
     }
 
-    /// Closes the engine (ADR-0042 decision 6): (1) stops new work and waits for every step in
+    /// Closes the engine (docs/internals/storage-and-wal.md): (1) stops new work and waits for every step in
     /// flight (the storage gate's barrier); (2) runs each compaction job in memory to its
     /// install (one job per tree, not the backlog); (3) stops the tasks and shuts an owned pool
     /// down, holding no engine lock; (4) seals the WAL in the commit section: every assigned
@@ -159,14 +159,14 @@ impl Engine {
         self.closed.load(Ordering::Acquire) || self.inner.close.is_closed()
     }
 
-    /// A handle for owned transactions (ADR-0039 decision 2): it does not borrow the engine,
+    /// A handle for owned transactions (docs/internals/mvcc-and-transactions.md): it does not borrow the engine,
     /// and its transactions are `Send + 'static`.
     pub fn session(&self) -> Session {
         Session::new(self.inner.clone())
     }
 
     /// Creates a database in an empty directory. The directory's lock is taken first
-    /// (ADR-0038), before any other file operation. The directory's own entry is durable when
+    /// (docs/internals/storage-and-wal.md), before any other file operation. The directory's own entry is durable when
     /// `vfs` created it: `StdVfs::new` syncs the parent of each directory it creates.
     ///
     /// # Errors
@@ -219,7 +219,7 @@ impl Engine {
     /// # Errors
     ///
     /// - `DatabaseLocked` while another engine holds the directory (the lock is taken before
-    ///   any other file operation; ADR-0038);
+    ///   any other file operation; docs/internals/storage-and-wal.md);
     /// - `Unsupported` naming the bound for an invalid `config.lsm` group bound
     ///   ([`LsmConfig::validate`]), before recovery reads a file;
     /// - the errors of `rizzdb_log::recovery::{plan, replay, finish}`: among them

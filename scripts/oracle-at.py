@@ -56,7 +56,7 @@ class Oracle:
 
 
 ORACLES: dict[str, Oracle] = {
-    # ADR-0084: every SQL result is checked against its description (feature `testing`).
+    # docs/internals/testing.md: every SQL result is checked against its description (feature `testing`).
     "type": Oracle(
         intro="f51a8fb03e192980dd0bd563e1a7910f2a16c0d3",
         marker="crates/rizzdb-query/src/sql/agreement.rs",
@@ -72,7 +72,7 @@ ORACLES: dict[str, Oracle] = {
         finding=r"type/value agreement: (.*)$",
         continuation=r"^SQL: ",
     ),
-    # ADR-0085: generated statements under a hard allocator cap and a deadline.
+    # docs/internals/testing.md: generated statements under a hard allocator cap and a deadline.
     "resource": Oracle(
         intro="4e26293",
         marker="crates/rizzdb-bench/tests/resource/main.rs",

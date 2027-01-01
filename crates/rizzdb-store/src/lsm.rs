@@ -92,7 +92,7 @@ use row_cache::TableRowCache;
 
 type Handle = std::sync::Arc<RunHandle>;
 
-/// The LSM authority of one table (`ADR-0024`, `ADR-0091`). `#[doc(hidden)] pub` for
+/// The LSM authority of one table (`docs/internals/storage-and-wal.md`, `docs/internals/storage-and-wal.md`). `#[doc(hidden)] pub` for
 /// `rizzdb-txn`'s `LsmStorage` facade and `TableProbe::lsm`; workspace dependency lints keep
 /// `rizzdb-store` private to `rizzdb-txn`.
 #[doc(hidden)]
@@ -186,14 +186,14 @@ pub struct LsmAuthority {
         std::collections::BTreeMap<rizzdb_core::IndexId, IndexTreeState>,
         { rizzdb_sync::locks::rank::LSM_INDEX_STATES },
     >,
-    /// ADR-0030 decision 4: the indexes whose completion flag is set
+    /// docs/internals/indexes-and-segments.md: the indexes whose completion flag is set
     /// (in the commit section; a leaf mutex, O(log indexes) per unique probe and validation).
     complete: rizzdb_sync::locks::RankedEngineMutex<
         std::collections::BTreeMap<rizzdb_core::IndexId, rizzdb_core::Timestamp>,
         { rizzdb_sync::locks::rank::LEAF },
     >,
     any_corrupt: AtomicBool,
-    /// ADR-0037 rule 4: per tree, the WAL append counter at its last run-writing
+    /// docs/internals/storage-and-wal.md: per tree, the WAL append counter at its last run-writing
     /// flush install (absent: 0, the open's start); with the traffic flag, the idle mark. A
     /// write into a memtable needs no mark of its own: while its entry is in a memtable the
     /// traffic flag is set, and the flush that takes it out sets a later mark. In memory, so

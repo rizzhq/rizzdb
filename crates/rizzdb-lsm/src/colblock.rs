@@ -123,10 +123,10 @@ pub fn unpack_one(bytes: &[u8], width: u8, i: usize) -> u64 {
 /// A zone bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZoneValue {
-    /// The integer of an `I64` type (`Int64`, narrow decimal units, days, microseconds; ADR-0026:
+    /// The integer of an `I64` type (`Int64`, narrow decimal units, days, microseconds; docs/internals/sql-and-types.md:
     /// physical order is logical order).
     Int(i64),
-    /// The integer of an `I128` type (wide decimal units; ADR-0026).
+    /// The integer of an `I128` type (wide decimal units; docs/internals/sql-and-types.md).
     Int128(i128),
     /// Float64 (canonical, `F64` order).
     Float(F64),
@@ -926,7 +926,7 @@ impl Zone {
     }
 }
 
-/// Zero-allocation `Copy` error returned by `Zone::decode` (`ADR-0124`).
+/// Zero-allocation `Copy` error returned by `Zone::decode` (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZoneDecodeError {
     /// Zone block truncated before completing the record (C12).

@@ -37,7 +37,7 @@ use check_sql::{
     evolved_default_bytes, rewrite_check_column_ident,
 };
 
-/// The most columns a primary key can have (ADR-0025 decision 3).
+/// The most columns a primary key can have (docs/internals/storage-and-wal.md).
 pub const MAX_KEY_COLUMNS: usize = 16;
 
 /// Maximum byte length of a single persisted column default or `CHECK` expression.
@@ -57,7 +57,7 @@ pub struct ColumnDef {
     pub nullable: bool,
 }
 
-/// A persisted SQL `CHECK` constraint on a table (ADR-0056).
+/// A persisted SQL `CHECK` constraint on a table (docs/internals/mvcc-and-transactions.md).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckConstraint {
     /// Optional explicit constraint name (`CONSTRAINT name CHECK (...)`).
@@ -82,7 +82,7 @@ impl CheckConstraint {
 }
 
 /// Referential action taken on `ON DELETE` or `ON UPDATE` for a `FOREIGN KEY` constraint
-/// (ADR-0056, ADR-0132).
+/// (docs/internals/mvcc-and-transactions.md).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ForeignKeyAction {
     /// Reject parent delete/update while any child row references the parent key (`RESTRICT`;
@@ -98,7 +98,7 @@ pub enum ForeignKeyAction {
     /// parent key (SQLSTATE `23503`).
     NoAction,
     /// Set referencing child FK columns to their column defaults (or `NULL` if none) on parent
-    /// delete or parent key update (`ADR-0132`).
+    /// delete or parent key update (`docs/internals/mvcc-and-transactions.md`).
     SetDefault,
 }
 
@@ -127,7 +127,7 @@ impl ForeignKeyAction {
     }
 }
 
-/// A persisted `FOREIGN KEY` constraint stored on the referencing (child) table (ADR-0056).
+/// A persisted `FOREIGN KEY` constraint stored on the referencing (child) table (docs/internals/mvcc-and-transactions.md).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForeignKeyConstraint {
     /// Optional explicit constraint name (`CONSTRAINT <name> ...`).
@@ -159,7 +159,7 @@ pub const MAX_VARCHAR_LEN: u32 = 10_485_760;
 /// Maximum declared fixed width for blank-padded `CHAR(n)` / `CHARACTER(n)` / `BPCHAR(n)`.
 pub const MAX_CHAR_LEN: u32 = 65_536;
 
-/// Persisted PostgreSQL-compatible character-length modifier (ADR-0056 amendment).
+/// Persisted PostgreSQL-compatible character-length modifier (docs/internals/mvcc-and-transactions.md amendment).
 ///
 /// Underlying storage stays [`DataType::Text`], while every write path and explicit `CAST`
 /// enforces the declared bound.
@@ -347,7 +347,7 @@ impl ColumnTypeBound {
     }
 }
 
-/// Persisted SQL table defaults, type bounds, and constraints (ADR-0056).
+/// Persisted SQL table defaults, type bounds, and constraints (docs/internals/mvcc-and-transactions.md).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableConstraints {
     /// Per-column SQL `DEFAULT <expr>` text keyed by [`ColumnId`].
@@ -391,7 +391,7 @@ pub struct TableDef {
     /// (ADR-0020): a later definition of the table never removes or reorders a slot.
     pub columns: Vec<ColumnDef>,
     /// The primary key: 0..=16 ([`MAX_KEY_COLUMNS`]) distinct live NOT NULL columns of key
-    /// types ([`DataType::is_key_type`], ADR-0025), in key order. Empty for a table without a
+    /// types ([`DataType::is_key_type`], docs/internals/storage-and-wal.md), in key order. Empty for a table without a
     /// primary key. No key column can be dropped ([`TableDef::evolve`]).
     pub primary_key: Vec<ColumnId>,
     /// Catalog-owned ordered unique index backing [`Self::primary_key`] (`ADR-0090`).
@@ -402,7 +402,7 @@ pub struct TableDef {
     pub storage: TableStorage,
     /// The schema changes since creation (empty for a created table; ADR-0020).
     pub evolution: Evolution,
-    /// Persisted SQL column default expressions and `CHECK` constraints (ADR-0056).
+    /// Persisted SQL column default expressions and `CHECK` constraints (docs/internals/mvcc-and-transactions.md).
     pub constraints: TableConstraints,
 }
 
@@ -430,7 +430,7 @@ pub enum SchemaChange {
         /// What rows stored before the change read in the slot.
         default: Value,
     },
-    /// `ADD COLUMN` with a default and a persisted [`ColumnTypeBound`] (ADR-0056 amendment).
+    /// `ADD COLUMN` with a default and a persisted [`ColumnTypeBound`] (docs/internals/mvcc-and-transactions.md amendment).
     AddColumnBounded {
         /// The new slot's definition.
         column: ColumnDef,
@@ -452,56 +452,56 @@ pub enum SchemaChange {
         column: ColumnId,
     },
     /// Drops every foreign-key constraint on this table referencing `parent_table`
-    /// (`DROP TABLE parent CASCADE` / `DROP SCHEMA s CASCADE`; `ADR-0099`).
+    /// (`DROP TABLE parent CASCADE` / `DROP SCHEMA s CASCADE`; `docs/internals/mvcc-and-transactions.md`).
     DropForeignKeysReferencing {
         /// Referenced parent table whose incoming FKs are removed.
         parent_table: TableId,
     },
-    /// Clears the `DEFAULT` expression on `column` (`DROP SEQUENCE ... CASCADE` / `ALTER COLUMN DROP DEFAULT`; `ADR-0099`, `ADR-0056`).
+    /// Clears the `DEFAULT` expression on `column` (`DROP SEQUENCE ... CASCADE` / `ALTER COLUMN DROP DEFAULT`; `docs/internals/mvcc-and-transactions.md`, `docs/internals/mvcc-and-transactions.md`).
     DropColumnDefault {
         /// Column whose default is cleared.
         column: ColumnId,
     },
-    /// `ALTER TABLE ... RENAME TO new_name` (ADR-0056 amendment).
+    /// `ALTER TABLE ... RENAME TO new_name` (docs/internals/mvcc-and-transactions.md amendment).
     RenameTable {
         /// New qualified/canonical table name in the same schema.
         name: String,
     },
-    /// `ALTER TABLE ... ALTER COLUMN col SET DEFAULT expr` (ADR-0056 amendment).
+    /// `ALTER TABLE ... ALTER COLUMN col SET DEFAULT expr` (docs/internals/mvcc-and-transactions.md amendment).
     SetColumnDefault {
         /// Target column slot.
         column: ColumnId,
         /// Persisted SQL default expression text.
         expr: String,
     },
-    /// `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) [NOT VALID]` (ADR-0056 amendment).
+    /// `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) [NOT VALID]` (docs/internals/mvcc-and-transactions.md amendment).
     AddCheck {
         /// New `CHECK` constraint definition.
         check: CheckConstraint,
     },
-    /// `ALTER TABLE ... ADD [CONSTRAINT name] FOREIGN KEY (...) [NOT VALID]` (ADR-0056 amendment).
+    /// `ALTER TABLE ... ADD [CONSTRAINT name] FOREIGN KEY (...) [NOT VALID]` (docs/internals/mvcc-and-transactions.md amendment).
     AddForeignKey {
         /// New `FOREIGN KEY` constraint definition.
         fk: ForeignKeyConstraint,
     },
-    /// `ALTER TABLE ... DROP CONSTRAINT name` for a `CHECK` constraint (ADR-0056 amendment).
+    /// `ALTER TABLE ... DROP CONSTRAINT name` for a `CHECK` constraint (docs/internals/mvcc-and-transactions.md amendment).
     DropCheck {
         /// Effective constraint name to drop (case-insensitive match).
         name: String,
     },
-    /// `ALTER TABLE ... DROP CONSTRAINT name` for a `FOREIGN KEY` constraint (ADR-0056 amendment).
+    /// `ALTER TABLE ... DROP CONSTRAINT name` for a `FOREIGN KEY` constraint (docs/internals/mvcc-and-transactions.md amendment).
     DropForeignKey {
         /// Effective constraint name to drop (case-insensitive match).
         name: String,
     },
-    /// `ALTER TABLE ... RENAME CONSTRAINT old_name TO new_name` for `CHECK`/`FOREIGN KEY` (ADR-0056 amendment).
+    /// `ALTER TABLE ... RENAME CONSTRAINT old_name TO new_name` for `CHECK`/`FOREIGN KEY` (docs/internals/mvcc-and-transactions.md amendment).
     RenameConstraint {
         /// Current constraint name (case-insensitive match).
         old_name: String,
         /// New constraint name.
         new_name: String,
     },
-    /// `ALTER TABLE ... VALIDATE CONSTRAINT name` (marks a `NOT VALID` `CHECK`/`FK` validated; ADR-0056 amendment).
+    /// `ALTER TABLE ... VALIDATE CONSTRAINT name` (marks a `NOT VALID` `CHECK`/`FK` validated; docs/internals/mvcc-and-transactions.md amendment).
     ValidateConstraint {
         /// Constraint name to mark validated (case-insensitive match).
         name: String,
@@ -529,7 +529,7 @@ impl SchemaChange {
     }
 }
 
-/// The storage kind of a table's authority (ADR-0013, ADR-0014). Recorded in the table's
+/// The storage kind of a table's authority (docs/internals/mvcc-and-transactions.md, ADR-0014). Recorded in the table's
 /// `CreateTable` record (`kind_version` 2 for [`TableStorage::Lsm`]; a version 1 record means
 /// [`TableStorage::Reference`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

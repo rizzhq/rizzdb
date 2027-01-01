@@ -1,4 +1,4 @@
-//! Index recompilation helper for `ALTER TABLE ... ALTER COLUMN TYPE` (`ADR-0131`).
+//! Index recompilation helper for `ALTER TABLE ... ALTER COLUMN TYPE` (`docs/internals/indexes-and-segments.md`).
 
 use rizzdb_core::{ColumnId, FxMap, IndexId, IndexKey, IndexKind, Result, TableDef};
 use rizzdb_sql::CatalogLookup as _;
@@ -8,7 +8,7 @@ use crate::reader::ReaderCatalog;
 
 /// Re-compiles any expression or partial ordered secondary index on `table_id` referencing `cid`
 /// against `preview_def` so type mismatches fail atomically and inferred result types stay exact
-/// (`ADR-0131`).
+/// (`docs/internals/indexes-and-segments.md`).
 pub(super) fn recompile_indexes_for_type_change(
     txn: &Txn<'_>,
     table_id: rizzdb_core::TableId,
@@ -97,7 +97,7 @@ pub(super) fn recompile_indexes_for_type_change(
 }
 
 /// Drops all non-PK secondary indexes on `table_id` whose referenced columns include `cid`
-/// (used by `ALTER TABLE ... DROP COLUMN ... CASCADE`; `ADR-0131`).
+/// (used by `ALTER TABLE ... DROP COLUMN ... CASCADE`; `docs/internals/indexes-and-segments.md`).
 pub(super) fn drop_column_dependent_indexes(
     txn: &mut Txn<'_>,
     table_id: rizzdb_core::TableId,

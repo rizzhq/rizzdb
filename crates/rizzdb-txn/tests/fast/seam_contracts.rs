@@ -1,5 +1,5 @@
 //! Parameterized contract suites for deterministic seams: `Clock`, `Executor`, and `EventSink`
-//! (`ADR-0011`, `ADR-0017`, `ADR-0042`, `ADR-0119`).
+//! (`ADR-0011`, `ADR-0017`, `docs/internals/storage-and-wal.md`, `ADR-0119`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

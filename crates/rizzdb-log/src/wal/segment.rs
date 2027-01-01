@@ -33,7 +33,7 @@ pub(super) enum SegmentClass {
     Invalid,
 }
 
-/// Zero-copy, panic-free WAL segment and frame header decoders (`ADR-0018`, `ADR-0053`), backed
+/// Zero-copy, panic-free WAL segment and frame header decoders (`docs/internals/storage-and-wal.md`, `docs/internals/storage-and-wal.md`), backed
 /// by the pure `#![no_std]` `rizzdb-wire` crate.
 pub mod wire {
     use rizzdb_core::Timestamp;
@@ -274,7 +274,7 @@ impl SegmentList {
     ///    still receive chunks before a subsequent rollover),
     /// 2. every in-flight chunked transaction's earliest chunk segment, and
     /// 3. every segment holding chunks of a committed transaction with `commit_ts >= replayed_after`
-    ///    (`ADR-0040`, `ADR-0081`).
+    ///    (`docs/internals/storage-and-wal.md`, `ADR-0081`).
     pub fn earliest_required_segment(&self, replayed_after: Timestamp) -> Option<Timestamp> {
         let st = self.lock();
         let covering = st
@@ -297,7 +297,7 @@ impl SegmentList {
 
     /// The segments whose successor starts at or below `replayed_after`, whose chunked-commit
     /// dependencies are strictly below `replayed_after`, and that hold no in-flight chunked
-    /// transaction (`ADR-0018`, `ADR-0081`).
+    /// transaction (`docs/internals/storage-and-wal.md`, `ADR-0081`).
     pub fn covered(&self, replayed_after: Timestamp) -> Vec<String> {
         let st = self.lock();
         let min_in_flight = st.in_flight_chunks.values().copied().min();
@@ -453,7 +453,7 @@ pub fn write_empty_segment(vfs: &dyn Vfs, first_commit_ts: Timestamp) -> Result<
 
 /// Verifies (read-only) that the exported WAL segments in `vfs` form a complete, uncorrupted,
 /// non-torn replay stream covering `(min_replay_from, backup_ts]`, including every preceding
-/// `KIND_TXN_CHUNK` and `chunks_crc` of every chunked commit (`ADR-0040`, `ADR-0081`).
+/// `KIND_TXN_CHUNK` and `chunks_crc` of every chunked commit (`docs/internals/storage-and-wal.md`, `ADR-0081`).
 ///
 /// # Errors
 ///
@@ -691,7 +691,7 @@ fn plausible_frame_head(h: &[u8], remaining_from_pos: u64, last_ts: Timestamp) -
     }
 }
 
-/// Streaming check of whether `file` may hold acknowledged WAL data (`ADR-0018`), bounded to
+/// Streaming check of whether `file` may hold acknowledged WAL data (`docs/internals/storage-and-wal.md`), bounded to
 /// [`WAL_READ_WINDOW`] bytes of buffer regardless of preallocated segment size.
 pub(crate) fn file_holds_data(file: &dyn VfsReadFile) -> Result<bool> {
     file_holds_data_windowed(file, WAL_READ_WINDOW)

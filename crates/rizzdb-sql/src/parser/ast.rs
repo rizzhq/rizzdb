@@ -54,7 +54,7 @@ pub(super) fn cmp_op_tag(op: CmpOp) -> &'static str {
 }
 
 /// Target of a parsed `CAST(expr AS type)` or `expr::type` expression before user-defined type
-/// resolution (`ADR-0130`).
+/// resolution (`docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SqlCastTarget {
     /// A built-in [`rizzdb_core::CastTarget`].
@@ -203,24 +203,24 @@ pub(crate) enum Statement {
     Commit,
     /// `ROLLBACK [WORK | TRANSACTION]` / `ABORT [WORK | TRANSACTION]`.
     Rollback,
-    /// `SAVEPOINT <name>` (ADR-0056).
+    /// `SAVEPOINT <name>` (docs/internals/mvcc-and-transactions.md).
     Savepoint {
         /// Savepoint name.
         name: String,
     },
-    /// `RELEASE [SAVEPOINT] <name>` (ADR-0056).
+    /// `RELEASE [SAVEPOINT] <name>` (docs/internals/mvcc-and-transactions.md).
     ReleaseSavepoint {
         /// Savepoint name.
         name: String,
     },
-    /// `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] <name>` (ADR-0056).
+    /// `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] <name>` (docs/internals/mvcc-and-transactions.md).
     RollbackToSavepoint {
         /// Savepoint name.
         name: String,
     },
 }
 
-/// One target item in `ON CONFLICT (item, ...) [WHERE pred]` (`ADR-0131`).
+/// One target item in `ON CONFLICT (item, ...) [WHERE pred]` (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ConflictTargetItem {
     /// Plain column identifier (including normalized `(col)`).
@@ -296,7 +296,7 @@ pub(crate) struct SelectStmt {
     pub joins: Vec<JoinClause>,
     /// Optional `WHERE` expression.
     pub filter: Option<SqlExpr>,
-    /// `GROUP BY` expressions (plain columns or scalar expressions, ADR-0049).
+    /// `GROUP BY` expressions (plain columns or scalar expressions, docs/internals/indexes-and-segments.md).
     pub group_by: Vec<SqlExpr>,
     /// Optional `HAVING` expression.
     pub having: Option<SqlExpr>,
@@ -600,7 +600,7 @@ pub(crate) enum SqlExpr {
         /// view sequence qualification (`nextval('seq')` / `currval` / `setval`).
         arg0_str_span: Option<(u32, u32)>,
     },
-    /// Explicit type cast `CAST(expr AS TYPE)` or `expr::TYPE` (ADR-0049, ADR-0130).
+    /// Explicit type cast `CAST(expr AS TYPE)` or `expr::TYPE` (docs/internals/indexes-and-segments.md, docs/internals/sql-and-types.md).
     Cast {
         /// Inner expression.
         expr: Box<SqlExpr>,
@@ -868,7 +868,7 @@ impl SqlExpr {
 }
 
 /// Drops the tree with an explicit stack, so dropping an expression takes the same stack
-/// however tall it is (subqueries are dropped as their own trees; ADR-0066).
+/// however tall it is (subqueries are dropped as their own trees; docs/internals/sql-and-types.md).
 impl Drop for SqlExpr {
     fn drop(&mut self) {
         fn take_subtrees(e: &mut SqlExpr, stack: &mut Vec<SqlExpr>) {
@@ -892,7 +892,7 @@ pub struct InValueSet {
     values: Vec<Value>,
     hashed: rizzdb_core::FoldSet<rizzdb_core::SqlSetKey>,
     /// Lazy `f64` projection of `Decimal` elements for O(1) `Float64 IN (SELECT Decimal)` lookups
-    /// matching `Value::sql_cmp_mixed` / PostgreSQL `float8 = numeric` semantics (`ADR-0026`).
+    /// matching `Value::sql_cmp_mixed` / PostgreSQL `float8 = numeric` semantics (`docs/internals/sql-and-types.md`).
     #[cfg(feature = "std")]
     dec_as_f64: std::sync::OnceLock<rizzdb_core::FoldSet<rizzdb_core::F64>>,
     hash_seed: (u64, u64),

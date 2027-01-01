@@ -1,4 +1,4 @@
-//! Budget-scaled global and per-connection server session memory pool (`ADR-0113`, `ADR-0120`).
+//! Budget-scaled global and per-connection server session memory pool (`ADR-0113`, `docs/internals/memory-and-io.md`).
 //!
 //! Bounds aggregate idle-session state across all open connections (prepared statements, portal
 //! parameters/detached ASTs, suspended portal results, and in-flight wire frame buffers) so

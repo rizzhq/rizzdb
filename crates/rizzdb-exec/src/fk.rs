@@ -1,4 +1,4 @@
-//! Referential integrity of writes (ADR-0056): a written child row's foreign keys must find
+//! Referential integrity of writes (docs/internals/mvcc-and-transactions.md): a written child row's foreign keys must find
 //! their parent keys (`MATCH SIMPLE`: a `NULL` column passes), and a deleted or re-keyed parent
 //! row applies each referencing key's action (`RESTRICT`, `NO ACTION`, `CASCADE`,
 //! `SET NULL`), recursively.
@@ -236,7 +236,7 @@ const DEFAULT_CLAUSE: rizzdb_sql::row_bind::RowClause<'static> = rizzdb_sql::row
 };
 
 /// Evaluates the default value of `cid` on `child` for one row undergoing `ON DELETE/UPDATE SET
-/// DEFAULT` (`ADR-0132`).
+/// DEFAULT` (`docs/internals/mvcc-and-transactions.md`).
 fn eval_fk_default_value(
     txn: &Txn<'_>,
     child: &TableDef,

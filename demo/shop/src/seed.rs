@@ -373,7 +373,7 @@ pub fn ensure_tables(db: &Database) -> Result<()> {
 /// Creates all secondary indexes (bitmap + ordered) if not already present.
 pub fn ensure_indexes(db: &Database) -> Result<()> {
     // The price in $20 bands up to $5,000 (250 bounds, of at most 255): a price range filter is
-    // answered by the bands it covers, and only its edge bands' rows are read (ADR-0044).
+    // answered by the bands it covers, and only its edge bands' rows are read (docs/internals/indexes-and-segments.md).
     let price_bands: Vec<String> = (1..=250).map(|k| (k * 2_000).to_string()).collect();
     let facets = format!(
         "CREATE INDEX IF NOT EXISTS idx_products_facets ON products USING BITMAP (category_id, brand, color, warranty_months, in_stock, rating_tenths, price_cents BANDS ({}))",
@@ -383,7 +383,7 @@ pub fn ensure_indexes(db: &Database) -> Result<()> {
         // Shared scalar facets + price bands in one bitmap index scan at build time.
         facets.as_str(),
         // Dynamic JSON path bitmap index covers every category-specific text, bool, and numeric
-        // spec path in `products.specs` without fixed attribute slots (ADR-0049).
+        // spec path in `products.specs` without fixed attribute slots (docs/internals/indexes-and-segments.md).
         "CREATE INDEX IF NOT EXISTS idx_products_specs ON products USING BITMAP (specs)",
         // Trailing PK `id` makes ordered-index keys unique so `ORDER BY ..., id` LIMIT pushdown
         // never expands thousands of ties.

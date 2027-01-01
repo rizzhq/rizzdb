@@ -335,7 +335,7 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
             encoding="utf-8",
         )
         # Unmodified upstream `sqlalchemy.testing.suite` classes verified against RizzDB
-        # (including keyless tables per ADR-0059, exact NUMERIC per ADR-0026, native UUID/TIMESTAMPTZ,
+        # (including keyless tables per docs/internals/indexes-and-segments.md, exact NUMERIC per docs/internals/sql-and-types.md, native UUID/TIMESTAMPTZ,
         # persistent schemas/search_path, persistent sequences/SERIAL/IDENTITY, and full reflection).
         # Excluded upstream classes have documented causes:
         # - QuotedNameArgumentTest: embedded quote/dot escaping edges in reflection lookups
@@ -407,8 +407,8 @@ def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
         )
         # Machine-readable skip manifest for deselected upstream tests (`non-goal:*` / `planned:<feature>`).
         deselect_reasons: dict[str, str] = {
-            "numeric_38_digit_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, ADR-0026)",
-            "numeric_tiny_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, ADR-0026)",
+            "numeric_38_digit_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, docs/internals/sql-and-types.md)",
+            "numeric_tiny_divisor-untyped_function": "non-goal:fixed-scale-numeric (bare CAST AS NUMERIC uses default scale 16, docs/internals/sql-and-types.md)",
         }
         deselect_expr = " and ".join(f"not {expr}" for expr in deselect_reasons)
         dburi = f"postgresql+psycopg://rizzdb@127.0.0.1:{srv.port}/rizzdb"

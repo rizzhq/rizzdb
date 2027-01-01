@@ -1,5 +1,5 @@
 //! Single-authority `pg_description` synthesis and PostgreSQL system-catalog OID lookup
-//! (`ADR-0132`).
+//! (`docs/internals/mvcc-and-transactions.md`).
 
 use rizzdb_core::{CommentTarget, DataType, FxMap, IndexDef, TableDef, TableId, Value};
 

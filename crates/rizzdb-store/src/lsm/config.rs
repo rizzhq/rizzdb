@@ -74,12 +74,12 @@ pub struct LsmConfig {
     /// Maximum pacing delay per commit in the slowdown stage before `WriteStalled` (2 ms;
     /// `Duration::ZERO` disables pacing sleep; ADR-0014).
     pub slowdown_max_delay: std::time::Duration,
-    /// ADR-0037 decision 2: level 0 is merged into level 1 once `bytes(L0) ×
+    /// docs/internals/storage-and-wal.md: level 0 is merged into level 1 once `bytes(L0) ×
     /// l0_overlap_ratio` reaches the overlapping level-1 bytes; below that, tiered intra-L0
     /// merges, and a pair merge at `l0_stop − 2` runs. The default, 2, was set by exit 3's
     /// pre-registered selection (`rizzdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO`).
     pub l0_overlap_ratio: u64,
-    /// WAL bytes after which the checkpoint task checkpoints (64 MiB). Under ADR-0037 decision 1,
+    /// WAL bytes after which the checkpoint task checkpoints (64 MiB). Under docs/internals/storage-and-wal.md
     /// this is also the **WAL-retention rule**, which freezes an active memtable once
     /// this much WAL was appended since its first entry, and the volume of a tree's idle
     /// interval before an idle push-down from level 0.
@@ -100,7 +100,7 @@ pub struct LsmConfig {
     #[doc(hidden)]
     pub block_cache: bool,
     /// **Test only:** `false`: no columnar scan leaves its chunks in the block cache, so the
-    /// scan's own read and checks (ADR-0034 decision 5) run on a table of any size. Only with
+    /// scan's own read and checks (docs/internals/storage-and-wal.md) run on a table of any size. Only with
     /// the `testing` feature; read through [`LsmConfig::scan_chunks_cached`].
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -110,16 +110,16 @@ pub struct LsmConfig {
     /// below): `[4 096, 65 536]`; tiny `[16, 64]`.
     pub group_entries: [usize; 2],
     /// A row group closes when its estimate reaches this, shallow then deep:
-    /// `[64 KiB, 2 MiB]` (ADR-0034, amendment of 2026-12-05); tiny `[1 KiB, 4 KiB]`.
+    /// `[64 KiB, 2 MiB]` (docs/internals/storage-and-wal.md, amendment of 2026-12-05); tiny `[1 KiB, 4 KiB]`.
     pub group_bytes: [usize; 2],
     /// A row group closes **inside** a sequence when its entries reach this,
     /// a hard cap of at most 2^20 and at least the deep `group_entries` (2^20; tiny 128).
     pub max_group_entries: usize,
     /// A row group closes **inside** a sequence when its estimated bytes reach this,
     /// a hard cap of at most [`rizzdb_lsm::group::MAX_GROUP_BYTES`] (64 MiB) and at least the deep
-    /// `group_bytes` (16 MiB; tiny 16 KiB; ADR-0034).
+    /// `group_bytes` (16 MiB; tiny 16 KiB; docs/internals/storage-and-wal.md).
     pub max_group_bytes: usize,
-    /// ADR-0034, amendment of 2026-12-04: a column run writes the row groups it closes
+    /// docs/internals/storage-and-wal.md, amendment of 2026-12-04: a column run writes the row groups it closes
     /// together, column by column, in clusters of at most this many bytes, so a scan of a
     /// few columns reads a few ranges per cluster (8 MiB; tiny 16 KiB; 0: each group alone).
     /// A run being written keeps one cluster in memory.
@@ -135,7 +135,7 @@ pub struct LsmConfig {
     /// `0` disables the cache, as in [`LsmConfig::tiny`] or when `block_cache` is disabled;
     /// `ADR-0014`, `ADR-0121`).
     pub row_cache_bytes: u64,
-    /// ADR-0043: the most run files open at once across every LSM table of
+    /// docs/internals/memory-and-io.md: the most run files open at once across every LSM table of
     /// the engine (512; tiny 8); a run the bound closed is reopened by name when read again.
     pub max_open_runs: usize,
 }

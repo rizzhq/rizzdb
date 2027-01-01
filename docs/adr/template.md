@@ -8,27 +8,20 @@
 
 ## Context
 
-What problem forces a decision now? Which constraints, invariants, and requirements apply?
+What foundational problem forces an architectural decision now? Which constraints and invariants
+apply? (Keep concise; link to the relevant [`docs/internals/`](../internals/README.md) living spec
+for full subsystem mechanics.)
 
 ## Decision
 
-The decision, stated so that an implementer can follow it without further interpretation.
+The core architectural choice and its lasting invariants, stated clearly in ~10–25 lines without
+duplicating evolving field-by-field format tables that belong in `docs/internals/`.
 
 ## Alternatives considered
 
-- **Option A:** why not.
-- **Option B:** why not.
+- **Option A:** why rejected.
+- **Option B:** why rejected.
 
 ## Consequences
 
-What becomes easier, what becomes harder, what must be revisited and when.
-
-## Amendments
-
-Added only after acceptance (omit this section on new ADRs):
-
-- Cross-ADR change: `### YYYY-MM-DD — [ADR-YYYY](YYYY-slug.md)` stating concisely which part of
-  `## Decision` no longer holds and what replaced it (paired with `- **Amended by:**` in the
-  header above and `- **Amends:**` in `ADR-YYYY`).
-- In-place refinement without a new ADR: `### YYYY-MM-DD` stating what changed and why.
-- Cite symbols, not line numbers.
+What becomes easier, what becomes harder, and what would force revisiting this decision.

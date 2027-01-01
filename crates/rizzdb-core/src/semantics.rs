@@ -1,4 +1,4 @@
-//! Canonical SQL value semantics, binary type coercion, and scalar/array cast registry (`ADR-0026`).
+//! Canonical SQL value semantics, binary type coercion, and scalar/array cast registry (`docs/internals/sql-and-types.md`).
 //!
 //! Higher crates (`rizzdb-sql`, `rizzdb-query`, `rizzdb-index`, `rizzdb-server`) consume this
 //! module instead of maintaining local comparison wrappers, common-type tables, or ad-hoc casts.
@@ -21,7 +21,7 @@ pub const DEFAULT_MAX_CAST_STRING_BYTES: usize = 1024 * 1024;
 
 /// Canonical SQL set-equality and hashing wrapper around [`Value`] (`1 == 1.0 == 1.00`,
 /// `-0.0 == 0.0`, `DATE '2024-01-01' == TIMESTAMP '2024-01-01 00:00:00'`, `NULL == NULL`, and
-/// `NaN == NaN` in set semantics; `ADR-0026`).
+/// `NaN == NaN` in set semantics; `docs/internals/sql-and-types.md`).
 ///
 /// Used by `GROUP BY`, `DISTINCT`, `UNION`, `IN (SELECT ...)`, and hash-based deduplication so
 /// every SQL set operator shares one equivalence relation.
@@ -294,7 +294,7 @@ impl CastTarget {
         }
     }
 
-    /// Human-readable SQL representation of this cast target for `EXPLAIN` (`ADR-0026`).
+    /// Human-readable SQL representation of this cast target for `EXPLAIN` (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn display_sql(&self) -> String {
         match self {
@@ -314,9 +314,9 @@ impl CastTarget {
 pub struct CastContext<'a> {
     /// Maximum output string length for array casts.
     pub max_string_bytes: usize,
-    /// Session time zone for `TIMESTAMPTZ` casts (`ADR-0128`).
+    /// Session time zone for `TIMESTAMPTZ` casts (`docs/internals/sql-and-types.md`).
     pub time_zone: &'a crate::TimeZone,
-    /// Optional catalog lookup for user-defined `ENUM` types (`ADR-0130`).
+    /// Optional catalog lookup for user-defined `ENUM` types (`docs/internals/sql-and-types.md`).
     pub enum_lookup: Option<crate::ctx::EnumLookup<'a>>,
     check_cancel: Option<&'a mut dyn FnMut() -> Result<()>>,
     reserve_bytes: Option<&'a mut dyn FnMut(usize) -> Result<()>>,
@@ -351,14 +351,14 @@ impl<'a> CastContext<'a> {
         }
     }
 
-    /// Attaches the session [`crate::TimeZone`] for `TIMESTAMPTZ` casts (`ADR-0128`).
+    /// Attaches the session [`crate::TimeZone`] for `TIMESTAMPTZ` casts (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn with_time_zone(mut self, tz: &'a crate::TimeZone) -> Self {
         self.time_zone = tz;
         self
     }
 
-    /// Attaches a catalog enum lookup for `ENUM` / `ENUM[]` casts (`ADR-0130`).
+    /// Attaches a catalog enum lookup for `ENUM` / `ENUM[]` casts (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn with_enum_lookup(mut self, lookup: crate::ctx::EnumLookup<'a>) -> Self {
         self.enum_lookup = Some(lookup);
@@ -460,7 +460,7 @@ impl CastRegistry {
     }
 
     /// Casts a non-NULL scalar `value` to `target` [`DataType`] using `tz` for `TIMESTAMPTZ`
-    /// conversions (`ADR-0128`).
+    /// conversions (`docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///
@@ -471,7 +471,7 @@ impl CastRegistry {
     }
 
     /// Casts a non-NULL scalar `value` to `target` [`DataType`] using `tz` and an optional catalog
-    /// enum lookup (`ADR-0130`).
+    /// enum lookup (`docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///

@@ -597,7 +597,7 @@ fn branch_needs_cast(e: &TypedExpr, common_dt: DataType) -> bool {
 /// Returns `true` when a branch of type `branch_ty` must be wrapped in an explicit cast to reach
 /// `common_dt`.
 ///
-/// Mirrors PostgreSQL / `ADR-0026` decimal preservation: two decimals of different scales are not
+/// Mirrors PostgreSQL / `docs/internals/sql-and-types.md` decimal preservation: two decimals of different scales are not
 /// needlessly re-cast when `common_dt` is already `Decimal`, whereas non-decimal branches (`Int64`)
 /// alongside `Decimal` are cast to `Decimal` (or `UnboundedNumeric` when wide).
 fn needs_branch_cast(branch_ty: ExprType, common_dt: DataType) -> bool {
@@ -620,11 +620,11 @@ fn wrap_with_cast(expr: TypedExpr, common_dt: DataType) -> TypedExpr {
 }
 
 /// The scale of a bare `::numeric` over a value whose type states none (text, float, JSON, a
-/// parameter): the minimum scale of a decimal quotient (ADR-0026).
+/// parameter): the minimum scale of a decimal quotient (docs/internals/sql-and-types.md).
 const UNBOUNDED_NUMERIC_SCALE: u8 = 16;
 
 /// The cast a bare `::numeric` of an `input` expression stands for: every value of an expression
-/// has the scale of its static type (ADR-0026), so a decimal keeps its type, an integer becomes
+/// has the scale of its static type (docs/internals/sql-and-types.md), so a decimal keeps its type, an integer becomes
 /// `Decimal(38, 0)`, and anything else `Decimal(38, 16)`.
 fn unbounded_numeric_target(input: ExprType) -> CastTarget {
     let dt = match input {

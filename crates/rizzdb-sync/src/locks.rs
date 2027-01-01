@@ -158,7 +158,7 @@ fn reports_work() -> bool {
 /// order with a thread-local stack of held `(rank, Option<key>)` entries, pushed by typed ranked
 /// locks and timed helpers before locking and popped after the underlying lock guard drops.
 pub mod rank {
-    /// The storage gate's shared side (ADR-0039 decision 3): taken only at an outermost entry
+    /// The storage gate's shared side (docs/internals/mvcc-and-transactions.md): taken only at an outermost entry
     /// point, so with no engine lock held (`crate::close`).
     pub const GATE: u8 = 0;
     /// `EngineInner::checkpoint_run`.
@@ -167,7 +167,7 @@ pub mod rank {
     pub const GC: u8 = 2;
     /// A representation's maintenance mutex (and online index builds).
     pub const MAINTENANCE: u8 = 3;
-    /// The bulk-load gate (`CommitPipeline::bulk_gate`, ADR-0051): shared by commit sections,
+    /// The bulk-load gate (`CommitPipeline::bulk_gate`, docs/internals/storage-and-wal.md): shared by commit sections,
     /// exclusive while direct `bulk_load` installs its manifest edit and advances commit
     /// watermarks.
     pub const BULK_GATE: u8 = 4;

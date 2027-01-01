@@ -473,7 +473,7 @@ pub(super) fn coerce_untyped_literal_to(
         _ => target.parse_untyped_cmp_literal(s)?,
     };
     // Defer `TIMESTAMPTZ` / `TIMESTAMPTZ[]` conversion to execution so the active session
-    // `TimeZone` (including across prepared statement re-executions) is honored (`ADR-0128`).
+    // `TimeZone` (including across prepared statement re-executions) is honored (`docs/internals/sql-and-types.md`).
     if matches!(
         target,
         DataType::Timestamptz | DataType::Array(rizzdb_core::ArrayElemType::Timestamptz)
@@ -1021,7 +1021,7 @@ pub(super) fn unwrap_implicit_cast<'a>(
     Some(cur)
 }
 
-// recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth (ADR-0066)
+// recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth (docs/internals/sql-and-types.md)
 pub(super) fn figure_col_name_inner(expr: &SqlExpr, bound: Option<&TypedExpr>) -> ColName {
     let bound = unwrap_implicit_cast(expr, bound);
     match expr {

@@ -1,5 +1,5 @@
 //! Cgroup-aware resource detection, CLI auto-sizing, and stateless Prometheus process/storage
-//! telemetry for `rizzdb-server` (`ADR-0120`).
+//! telemetry for `rizzdb-server` (`docs/internals/memory-and-io.md`).
 //!
 //! All OS/procfs/cgroup/statvfs reads live strictly at the server boundary outside the
 //! deterministic engine core (`ADR-0011`), require zero external crates, and degrade gracefully
@@ -64,7 +64,7 @@ pub struct ResourceLimits {
     cgroup_v1_mem_dir: Option<PathBuf>,
 }
 
-/// Auto-sized `rizzdb-server` CLI defaults derived from [`ResourceLimits`] (`ADR-0120`).
+/// Auto-sized `rizzdb-server` CLI defaults derived from [`ResourceLimits`] (`docs/internals/memory-and-io.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoSizedDefaults {
     /// Default engine `memory_budget` (60% of effective RAM).
@@ -149,7 +149,7 @@ impl ResourceLimits {
         }
     }
 
-    /// Computes conservative container-aware defaults for `rizzdb-server` CLI startup (`ADR-0120`).
+    /// Computes conservative container-aware defaults for `rizzdb-server` CLI startup (`docs/internals/memory-and-io.md`).
     #[must_use]
     pub fn auto_sized_defaults(&self) -> AutoSizedDefaults {
         let (memory_budget_bytes, soft_memory_limit_bytes) = match self.effective_memory_bytes {
@@ -237,7 +237,7 @@ struct CachedSlowStats {
 }
 
 /// Stateless server-boundary collector for Prometheus `process_*`, `rizzdb_runtime_*`, and
-/// `rizzdb_storage_*` metrics (`ADR-0120`).
+/// `rizzdb_storage_*` metrics (`docs/internals/memory-and-io.md`).
 pub struct SystemTelemetry {
     start_time_seconds: u64,
     limits: ResourceLimits,
@@ -300,7 +300,7 @@ impl SystemTelemetry {
     }
 
     /// Reads non-reclaimable OS/cgroup working-set memory in bytes without running slow
-    /// directory scans (`ADR-0120`), preferring cgroup working set when `MemorySource::Cgroup` and
+    /// directory scans (`docs/internals/memory-and-io.md`), preferring cgroup working set when `MemorySource::Cgroup` and
     /// falling back to process-scoped `RssAnon`.
     #[must_use]
     pub fn working_set_bytes(&self) -> Option<u64> {
@@ -308,7 +308,7 @@ impl SystemTelemetry {
             .or_else(|| self.process_working_set_bytes())
     }
 
-    /// Computes effective OS working-set bytes normalized against `soft_limit_bytes` (`ADR-0120`).
+    /// Computes effective OS working-set bytes normalized against `soft_limit_bytes` (`docs/internals/memory-and-io.md`).
     ///
     /// In a dedicated container (where `soft_limit_bytes >= 80%` of the cgroup ceiling, including
     /// default auto-sizing), cgroup working set maps 1:1. When a server runs with a smaller
@@ -992,7 +992,7 @@ fn parse_cgroup_stat_key(stat_text: &str, key: &str) -> Option<u64> {
 /// scaling cgroup pressure against `max(soft_limit_bytes, 80% * cgroup_limit)` so dedicated
 /// containers map 1:1 while servers given a smaller explicit `--soft-memory-limit-*` inside a
 /// larger shared container/VM cgroup are not falsely wedged by sibling processes yet still shed
-/// load before a genuine container-wide OOM (`ADR-0120`).
+/// load before a genuine container-wide OOM (`docs/internals/memory-and-io.md`).
 fn normalize_working_set_bytes(
     proc_ws: Option<u64>,
     cgroup_ws: Option<u64>,
@@ -1022,7 +1022,7 @@ fn normalize_working_set_bytes(
     }
 }
 
-/// Computes non-reclaimable cgroup v2 working-set bytes (`ADR-0120`):
+/// Computes non-reclaimable cgroup v2 working-set bytes (`docs/internals/memory-and-io.md`):
 /// prefers `memory.current - inactive_file`, falling back to
 /// `anon + (kernel - slab_reclaimable)` if `memory.current` or `inactive_file` is absent
 /// (`kernel` already includes socket buffers on Linux 5.18+).
@@ -1040,7 +1040,7 @@ fn compute_cgroup_v2_working_set(current: Option<u64>, stat_text: &str) -> Optio
     Some(anon.saturating_add(kernel.saturating_sub(slab_reclaimable)))
 }
 
-/// Computes non-reclaimable cgroup v1 working-set bytes (`ADR-0120`):
+/// Computes non-reclaimable cgroup v1 working-set bytes (`docs/internals/memory-and-io.md`):
 /// prefers `memory.usage_in_bytes - total_inactive_file` (or `inactive_file`), falling back to
 /// `total_rss`/`rss` if `inactive_file` keys are absent. Never returns raw `memory.usage_in_bytes`.
 #[cfg(any(target_os = "linux", test))]

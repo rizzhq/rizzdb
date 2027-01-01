@@ -8,7 +8,7 @@
 //! - **Own tuples** map each unique-index tuple the write set holds to its row, so the
 //!   own-row uniqueness check is a hash lookup (review round 1, finding 10).
 //! - **Probes** record, per written row and unique index, whether the uniqueness probe ran
-//!   with the index complete (ADR-0030 decision 4).
+//!   with the index complete (docs/internals/indexes-and-segments.md).
 
 use rizzdb_core::{CatalogVersion, IndexId, Key, Row, RowId, TableDef, TableId, Value};
 

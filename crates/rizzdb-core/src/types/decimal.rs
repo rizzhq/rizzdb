@@ -1,4 +1,4 @@
-//! Exact base-10 [`Decimal`] arithmetic, scaling, parsing, and formatting (`ADR-0026`).
+//! Exact base-10 [`Decimal`] arithmetic, scaling, parsing, and formatting (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -198,7 +198,7 @@ fn pg_div_weight_and_first_digit(mut hi: u128, mut lo: u128, scale: u8) -> (i32,
 }
 
 /// PostgreSQL `select_div_scale` (`NUMERIC_MIN_SIG_DIGITS = 16`, base-10000 weight) clamped to
-/// RizzDB's 38-digit decimal scale budget (`ADR-0026`).
+/// RizzDB's 38-digit decimal scale budget (`docs/internals/sql-and-types.md`).
 fn pg_select_div_scale(w1: i32, fd1: u16, s1: u8, w2: i32, fd2: u16, s2: u8) -> u8 {
     let mut qweight = w1 - w2;
     if fd1 <= fd2 {
@@ -536,7 +536,7 @@ impl Decimal {
 
     /// Parses `[-+][digits][.digits][eE[+-]?digits]` for SQL assignment/cast into
     /// `NUMERIC(precision, scale)`, rounding excess fractional digits half away from zero
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///
@@ -610,7 +610,7 @@ impl Decimal {
     /// Parses an untyped SQL fixed-point decimal literal `[-+][digits][.digits][eE[+-]?digits]` at
     /// its exact natural scale (up to 38 digits), trimming leading integer zeros and trimming
     /// excess trailing fractional zeros only when required to fit the 38-digit bound without
-    /// precision loss (`ADR-0026`).
+    /// precision loss (`docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///
@@ -620,7 +620,7 @@ impl Decimal {
     }
 
     /// Parses an untyped SQL fixed-point decimal literal, optionally negating the sign without
-    /// allocating a temporary string (`ADR-0026`).
+    /// allocating a temporary string (`docs/internals/sql-and-types.md`).
     pub fn parse_untyped_signed(text: &str, negate: bool) -> Result<Decimal> {
         let bad = || invalid_value(format!("{text:?} is not a valid Decimal literal"));
         if let Some(plain) =
@@ -674,7 +674,7 @@ impl Decimal {
     }
 
     /// The sum of two decimals of one scale; `None` for different scales or more than 38 digits
-    /// (used only by `SUM`, ADR-0026 decision 5).
+    /// (used only by `SUM`, docs/internals/sql-and-types.md).
     pub fn checked_add(self, o: Decimal) -> Option<Decimal> {
         if self.scale != o.scale {
             return None;
@@ -711,7 +711,7 @@ impl Decimal {
     }
 
     /// Exact sum of two decimals of arbitrary scales (`0..=38`) at `max(s1, s2)` via exact
-    /// intermediate math (`ADR-0026`).
+    /// intermediate math (`docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///
@@ -746,7 +746,7 @@ impl Decimal {
 
     /// Quotient of two decimals using PostgreSQL's `select_div_scale` rule
     /// (`NUMERIC_MIN_SIG_DIGITS = 16`, base-10000 weight) clamped to `38 - int_digits` with
-    /// single-step half-away-from-zero rounding (`ADR-0026`).
+    /// single-step half-away-from-zero rounding (`docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///
@@ -769,7 +769,7 @@ impl Decimal {
 
     /// SQL `/` on decimals: the quotient at `max(s1, s2, MIN_DIV_SCALE)` fractional digits
     /// (half away from zero), fewer only when its integer digits need the room, so every quotient
-    /// of one expression has the scale [`DataType::arith_result`] states for it (ADR-0026).
+    /// of one expression has the scale [`DataType::arith_result`] states for it (docs/internals/sql-and-types.md).
     ///
     /// # Errors
     ///
@@ -789,7 +789,7 @@ impl Decimal {
     }
 
     /// The quotient of a signed 192-bit sum (`(hi * 2^128 + lo) * 10^-scale`) divided by
-    /// `count > 0`, at `out_scale` fractional digits (half away from zero; `ADR-0026`).
+    /// `count > 0`, at `out_scale` fractional digits (half away from zero; `docs/internals/sql-and-types.md`).
     pub(super) fn div_i192_by_u64(
         lo: u128,
         hi: i64,
@@ -1124,7 +1124,7 @@ impl Decimal {
 
     /// Rescales this decimal to `target_scale` without loss of precision (widening with trailing
     /// zeros when `target_scale > self.scale`, or trimming exact trailing zeros when
-    /// `target_scale < self.scale`; ADR-0026).
+    /// `target_scale < self.scale`; docs/internals/sql-and-types.md).
     ///
     /// # Errors
     ///
@@ -1164,7 +1164,7 @@ impl Decimal {
 
     /// Rescales this decimal to `target_scale`, widening with trailing zeros when
     /// `target_scale > self.scale` or rounding half away from zero when `target_scale < self.scale`
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///
@@ -1186,7 +1186,7 @@ impl Decimal {
     }
 
     /// Exact numerical comparison of two [`Decimal`] values of arbitrary scales (`0..=38`)
-    /// without intermediate overflow (`ADR-0026`).
+    /// without intermediate overflow (`docs/internals/sql-and-types.md`).
     pub fn cmp_mixed(self, other: Decimal) -> core::cmp::Ordering {
         let a_u = self.units();
         let b_u = other.units();

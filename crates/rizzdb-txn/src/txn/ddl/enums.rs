@@ -1,4 +1,4 @@
-//! Transactional DDL for user-defined `ENUM` types (`ADR-0060`, `ADR-0130`).
+//! Transactional DDL for user-defined `ENUM` types (`ADR-0060`, `docs/internals/sql-and-types.md`).
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::catalog::{EnumEntry, Lifecycle, LifecycleEntry};
 use crate::txn::{Txn, UndoEntry};
 
 impl<'e> Txn<'e> {
-    /// Stages `CREATE TYPE [schema.]name AS ENUM (labels...)` inside this transaction (`ADR-0130`).
+    /// Stages `CREATE TYPE [schema.]name AS ENUM (labels...)` inside this transaction (`docs/internals/sql-and-types.md`).
     ///
     /// Allocates a monotonic, never-reused [`EnumTypeId`]. Rejects unknown target schemas and
     /// duplicate live enum names (ASCII case-insensitive).
@@ -90,7 +90,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [{BEFORE | AFTER} 'neighbor']`
-    /// inside this transaction (`ADR-0130`).
+    /// inside this transaction (`docs/internals/sql-and-types.md`).
     ///
     /// Returns `Ok(true)` if the label was added, or `Ok(false)` when `if_not_exists` is `true`
     /// and the label already existed. Existing rows and indexes require no rewrite.
@@ -116,7 +116,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages `ALTER TYPE name RENAME VALUE 'old_label' TO 'new_label'` inside this transaction
-    /// (`ADR-0130`). Preserves the label's immutable `sort_order`.
+    /// (`docs/internals/sql-and-types.md`). Preserves the label's immutable `sort_order`.
     pub fn alter_enum_rename_value(
         &mut self,
         name: &str,
@@ -136,7 +136,7 @@ impl<'e> Txn<'e> {
         self.stage_alter_enum(updated)
     }
 
-    /// Stages `ALTER TYPE name RENAME TO new_name` inside this transaction (`ADR-0130`).
+    /// Stages `ALTER TYPE name RENAME TO new_name` inside this transaction (`docs/internals/sql-and-types.md`).
     ///
     /// Keeps the enum in its current schema (if `new_name` is unqualified, preserves the enum's
     /// schema prefix).
@@ -168,7 +168,7 @@ impl<'e> Txn<'e> {
         self.stage_alter_enum(updated)
     }
 
-    /// Stages `DROP TYPE [IF EXISTS] name [RESTRICT | CASCADE]` inside this transaction (`ADR-0130`).
+    /// Stages `DROP TYPE [IF EXISTS] name [RESTRICT | CASCADE]` inside this transaction (`docs/internals/sql-and-types.md`).
     ///
     /// Under `RESTRICT` (`cascade == false`), fails with [`Error::DependentObjectsStillExist`]
     /// (`SQLSTATE 2BP01`) if any live table column (`Enum(id)` or `Array(Enum(id))`) or live view

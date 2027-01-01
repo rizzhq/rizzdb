@@ -13,7 +13,7 @@ use rizzdb_core::{
 
 pub use rizzdb_core::IndexDelta;
 
-/// An ordered index of a written table, as the write path encodes it (`ADR-0029`, `ADR-0131`).
+/// An ordered index of a written table, as the write path encodes it (`ADR-0029`, `docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Debug)]
 pub struct OrderedIx {
     /// The index.
@@ -56,13 +56,13 @@ impl OrderedIx {
         }
     }
 
-    /// Whether this ordered index has a partial `WHERE` predicate (`ADR-0131`).
+    /// Whether this ordered index has a partial `WHERE` predicate (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn is_partial(&self) -> bool {
         self.predicate.is_some()
     }
 
-    /// Whether this ordered index has at least one expression key (`ADR-0131`).
+    /// Whether this ordered index has at least one expression key (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn has_expressions(&self) -> bool {
         self.keys.iter().any(IndexKey::is_expr)
@@ -94,13 +94,13 @@ impl OrderedIx {
     }
 
     /// Evaluates the index's partial predicate (first) and key tuple over a conformed row slice
-    /// indexed by `ColumnId::index()` (`ADR-0131`). Returns `Ok(None)` when excluded by a partial
+    /// indexed by `ColumnId::index()` (`docs/internals/indexes-and-segments.md`). Returns `Ok(None)` when excluded by a partial
     /// predicate.
     pub fn eval_slice(&self, row: &[Value]) -> Result<Option<Vec<Value>>> {
         rizzdb_funcs::index_eval::eval_index_tuple(&self.keys, self.predicate.as_ref(), row)
     }
 
-    /// Evaluates the index's partial predicate (first) and key tuple for `row` (`ADR-0131`).
+    /// Evaluates the index's partial predicate (first) and key tuple for `row` (`docs/internals/indexes-and-segments.md`).
     /// Returns `Ok(None)` when excluded by a partial predicate.
     pub fn eval_tuple(&self, def: &TableDef, row: &Row) -> Result<Option<Vec<Value>>> {
         if let Some(cols) = &self.plain_full_columns {
@@ -120,7 +120,7 @@ impl OrderedIx {
     }
 
     /// Evaluates `row` and returns `(prefix_key, has_null)` if included by any partial predicate,
-    /// or `Ok(None)` when excluded (`ADR-0131`).
+    /// or `Ok(None)` when excluded (`docs/internals/indexes-and-segments.md`).
     pub fn eval_prefix(&self, def: &TableDef, row: &Row) -> Result<Option<(Key, bool)>> {
         let Some(tuple) = self.eval_tuple(def, row)? else {
             return Ok(None);
@@ -131,7 +131,7 @@ impl OrderedIx {
     }
 
     /// Evaluates `row` and returns `(entry_key, prefix_key, has_null)` if included by any partial
-    /// predicate, or `Ok(None)` when excluded (`ADR-0131`).
+    /// predicate, or `Ok(None)` when excluded (`docs/internals/indexes-and-segments.md`).
     pub fn eval_entry_and_prefix(
         &self,
         def: &TableDef,
@@ -175,7 +175,7 @@ impl OrderedIx {
     }
 
     /// Evaluates `row` and encodes its entry for row id `id`, or `Ok(None)` when excluded by a
-    /// partial predicate (`ADR-0131`).
+    /// partial predicate (`docs/internals/indexes-and-segments.md`).
     pub fn eval_entry(&self, def: &TableDef, row: &Row, id: RowId) -> Result<Option<Key>> {
         let Some(tuple) = self.eval_tuple(def, row)? else {
             return Ok(None);
@@ -184,7 +184,7 @@ impl OrderedIx {
     }
 
     /// Whether entries of this ordered index carry a post-tuple, pre-`RowId` lossless trailer
-    /// (`INTERVAL` or `INTERVAL[]`; `ADR-0127`).
+    /// (`INTERVAL` or `INTERVAL[]`; `docs/internals/sql-and-types.md`).
     #[inline]
     pub fn has_lossless_trailer(&self) -> bool {
         Key::cols_have_lossless_trailer(&self.cols)
@@ -206,8 +206,8 @@ impl OrderedIx {
     }
 
     /// Evaluates predicate and expressions (skipping excluded rows) and rejects any included row
-    /// whose encoded entry would exceed [`rizzdb_core::MAX_ENCODED_KEY_BYTES`] (`ADR-0025`,
-    /// `ADR-0131`).
+    /// whose encoded entry would exceed [`rizzdb_core::MAX_ENCODED_KEY_BYTES`] (`docs/internals/storage-and-wal.md`,
+    /// `docs/internals/indexes-and-segments.md`).
     pub fn check_row_key_len(&self, def: &TableDef, row: &Row) -> Result<()> {
         if !self.has_variable_key_column() && !self.is_partial() && !self.has_expressions() {
             return Ok(());
@@ -222,7 +222,7 @@ impl OrderedIx {
     }
 }
 
-/// A superseded committed version's entry of one ordered index (`ADR-0131`).
+/// A superseded committed version's entry of one ordered index (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OldEntry {
     /// The index.
@@ -662,7 +662,7 @@ impl TxnIndexes {
     }
 
     /// Returns all `(table, index)` pairs for which at least one buffered write took a
-    /// secondary unique-index tuple without a complete probe (`ADR-0030` decision 4).
+    /// secondary unique-index tuple without a complete probe (`docs/internals/indexes-and-segments.md` decision 4).
     pub fn unprobed_unique_indexes(&self) -> std::collections::BTreeSet<(TableId, IndexId)> {
         let mut out = std::collections::BTreeSet::new();
         for (&(table, _row), probes) in &self.probes {

@@ -1,5 +1,5 @@
-//! Background execution (ADR-0011, ADR-0042). Engine code never spawns threads itself; it hands
-//! named tasks to an [`Executor`]. The engine's own executor is the [`WorkerPool`] (ADR-0042
+//! Background execution (ADR-0011, docs/internals/storage-and-wal.md). Engine code never spawns threads itself; it hands
+//! named tasks to an [`Executor`]. The engine's own executor is the [`WorkerPool`] (docs/internals/storage-and-wal.md
 //! decision 2): a fixed set of threads that run ready tasks, park idle ones until a
 //! [`TaskHandle::wake`], a [`TaskHandle::wake_at`] timer or the fallback tick. Deterministic
 //! tests use no executor and call `Engine::maintain` directly, or (feature `testing`) the
@@ -32,7 +32,7 @@ pub enum Step {
     Done,
 }
 
-/// The name of a background task (ADR-0042): which of the engine's tasks it is. Several
+/// The name of a background task (docs/internals/storage-and-wal.md): which of the engine's tasks it is. Several
 /// engines on one executor give their tasks the same names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
@@ -47,7 +47,7 @@ pub enum TaskName {
     WalSpare,
     /// The online build of an ordered index.
     Build(IndexId),
-    /// Version garbage collection (ADR-0042 decision 3).
+    /// Version garbage collection (docs/internals/storage-and-wal.md).
     Gc,
     /// Rate-limited background checksum scrubbing.
     Scrub,
@@ -117,7 +117,7 @@ impl TaskHandle {
     }
 
     /// Makes the task run again soon: a parked task becomes ready; a running one runs once
-    /// more after its step (ADR-0042 decision 2, I1). Nothing after `stop`.
+    /// more after its step (docs/internals/storage-and-wal.md I1). Nothing after `stop`.
     pub fn wake(&self) {
         self.wake.wake();
     }

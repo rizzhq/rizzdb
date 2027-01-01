@@ -1,4 +1,4 @@
-//! Column chunk writer and Analyze-then-Encode codec selector (`ADR-0034`).
+//! Column chunk writer and Analyze-then-Encode codec selector (`docs/internals/storage-and-wal.md`).
 
 #[cfg(test)]
 use rizzdb_core::Value;
@@ -154,7 +154,7 @@ fn candidates(
             out.push((Encoding::Plain, plain));
             if q > 0 {
                 let mut best_len = plain_len;
-                // For structured JSON (ADR-0049), try JsonShredded first: when shredding already
+                // For structured JSON (docs/internals/indexes-and-segments.md), try JsonShredded first: when shredding already
                 // compresses by >= 2x over Plain, skip raw FSST/Dict training over the unshredded
                 // JSON blobs (shredded subcolumns also enable subcolumn pushdown).
                 let mut shredded_won = false;
@@ -190,7 +190,7 @@ fn candidates(
 
                     if entries.len() < q {
                         // Exact FSST payload lower bound on `entries`: each symbol represents at
-                        // most 8 bytes (ADR-0034), so `fsst_entries` is strictly larger than
+                        // most 8 bytes (docs/internals/storage-and-wal.md), so `fsst_entries` is strictly larger than
                         // `sum(ceil(len / 8))`.
                         let dict_fsst_lb = 5
                             + packed_codes.len()
@@ -230,7 +230,7 @@ fn candidates(
     out
 }
 
-/// Tie-breaking rank of each encoding (`ADR-0034`): smaller wins when encoded lengths are equal.
+/// Tie-breaking rank of each encoding (`docs/internals/storage-and-wal.md`): smaller wins when encoded lengths are equal.
 #[inline]
 const fn encoding_rank(e: Encoding) -> u8 {
     match e {

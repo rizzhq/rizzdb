@@ -14,7 +14,7 @@
 //! its component alone (a full-state file, or an LSM entry's runs without memtable or WAL) at
 //! its replay point must equal the shadow validator's state there (`ShadowValidator::state_at`).
 //!
-//! Per ADR-0024 (a commit applies only to the tables it touches), besides `items`, the database
+//! Per docs/internals/storage-and-wal.md (a commit applies only to the tables it touches), besides `items`, the database
 //! has a hot side table that about a third of the driver's commits also write (a multi-table
 //! transaction, one row keyed by the commit's timestamp), with an index of its own, and a cold
 //! table written once at setup and never again. Every recovery checks both: the side table holds
@@ -69,7 +69,7 @@ pub struct CrashStats {
     pub flushes: u64,
     /// Compactions installed (LSM storage only).
     pub compactions: u64,
-    /// Of `compactions`, intra-L0 merges (ADR-0037 rules 2 and 3).
+    /// Of `compactions`, intra-L0 merges (docs/internals/storage-and-wal.md rules 2 and 3).
     pub intra_l0_merges: u64,
     /// Crash/recover iterations.
     pub iterations: usize,
@@ -2787,7 +2787,7 @@ fn mw_json_payload(word_idx: usize, tier_idx: usize, n: i64) -> rizzdb_core::Jso
     let t = TIERS[tier_idx % TIERS.len()];
     let raw = if n % 11 == 0 {
         // Periodic JSON schema shift (mixed type on `extra`, nested array/object) to exercise
-        // shredded JSON column blocks across flushes and compactions (`ADR-0049`).
+        // shredded JSON column blocks across flushes and compactions (`docs/internals/indexes-and-segments.md`).
         format!(r#"{{"word":"{w}","tier":"{t}","n":{n},"nested":{{"flag":true}},"extra":"shift"}}"#)
     } else {
         format!(r#"{{"word":"{w}","tier":"{t}","n":{n},"nested":{{"flag":false}},"extra":{n}}}"#)
@@ -2795,7 +2795,7 @@ fn mw_json_payload(word_idx: usize, tier_idx: usize, n: i64) -> rizzdb_core::Jso
     rizzdb_core::Json::parse(&raw).expect("valid multi-writer JSON payload")
 }
 
-/// Multi-writer crash/recover campaign (`ADR-0006`, `ADR-0011`, `ADR-0046`, `ADR-0049`, `ADR-0051`):
+/// Multi-writer crash/recover campaign (`docs/internals/mvcc-and-transactions.md`, `ADR-0011`, `docs/internals/indexes-and-segments.md`, `docs/internals/indexes-and-segments.md`, `docs/internals/storage-and-wal.md`):
 /// `writers` concurrent threads execute `Sync` and `Async` group-commit transactions (including
 /// column patches) alongside a concurrent DDL/maintenance worker executing `Engine::bulk_load`,
 /// `CREATE`/`DROP INDEX` (ordered, FTS, JSON bitmap), `ALTER TABLE`, and `checkpoint` until a

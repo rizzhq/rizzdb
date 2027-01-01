@@ -162,7 +162,7 @@ impl<'e> Txn<'e> {
     }
 
     /// The overlaid row with this primary key: one value per key column, in key order
-    /// (ADR-0025).
+    /// (docs/internals/storage-and-wal.md).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
@@ -280,7 +280,7 @@ impl<'e> Txn<'e> {
     ///
     /// Indexes without a lossless trailer use the O(1) Bloom-filtered `TableReader::index_probe`
     /// path (`entry == prefix || row_id`). Indexes with a post-tuple lossless trailer
-    /// (`INTERVAL`, `INTERVAL[]`; `ADR-0127`) use a bounded forward range seek over
+    /// (`INTERVAL`, `INTERVAL[]`; `docs/internals/sql-and-types.md`) use a bounded forward range seek over
     /// `[prefix, prefix.succ())`, stepping past any tombstones so colliding interval
     /// representations (`'1 mon'` vs `'30 days'`) are detected identically to PostgreSQL.
     pub(crate) fn probe_committed_unique_index(

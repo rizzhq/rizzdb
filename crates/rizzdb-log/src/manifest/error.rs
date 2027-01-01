@@ -1,4 +1,4 @@
-//! Zero-allocation `Copy` error enums for manifest codecs, validation, and edits (`ADR-0124`).
+//! Zero-allocation `Copy` error enums for manifest codecs, validation, and edits (`docs/internals/crates-and-errors.md`).
 
 use std::fmt;
 
@@ -8,7 +8,7 @@ use super::LsmTreeKind;
 use crate::codec::CodecError;
 use crate::files::FileId;
 
-/// Newer-binary feature rejected during manifest or edit decoding (`Copy`, `ADR-0124`).
+/// Newer-binary feature rejected during manifest or edit decoding (`Copy`, `docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedManifestReason {
     /// Unknown edit payload version byte.
@@ -65,7 +65,7 @@ impl fmt::Display for UnsupportedManifestReason {
 }
 
 /// Zero-allocation `Copy` error for manifest encoding, decoding, validation, and edit application
-/// (`ADR-0124`).
+/// (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManifestError {
     /// Underlying binary codec error.
@@ -984,7 +984,7 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// Classification of an [`EditDecodeError`] (`Copy`, zero-allocation, `ADR-0124`).
+/// Classification of an [`EditDecodeError`] (`Copy`, zero-allocation, `docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditDecodeErrorKind {
     /// A newer binary's: an unknown payload version, op tag or `Table` sub-tag, an unknown
@@ -995,7 +995,7 @@ pub enum EditDecodeErrorKind {
     Invalid(ManifestError),
 }
 
-/// Why a [`super::ManifestEdit`] payload does not decode (`Copy`, zero-allocation, `ADR-0124`).
+/// Why a [`super::ManifestEdit`] payload does not decode (`Copy`, zero-allocation, `docs/internals/crates-and-errors.md`).
 ///
 /// Hoisting `op_plus_one` out of [`EditDecodeErrorKind`] lets Rust reuse [`ManifestError`]'s enum
 /// tag niche and keeps `size_of::<EditDecodeError>() <= 64` (`ADR-0126`).
@@ -1073,7 +1073,7 @@ const _: () = {
     assert!(core::mem::size_of::<EditDecodeError>() <= 64);
 };
 
-/// Typed error returned by [`super::ManifestV2::decode_checked`] (`ADR-0124`).
+/// Typed error returned by [`super::ManifestV2::decode_checked`] (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManifestDecodeError {
     /// Torn snapshot (no complete CRC-valid snapshot frame).

@@ -183,7 +183,7 @@ impl EngineConfig {
     }
 }
 
-/// Who runs the engine's background maintenance (ADR-0042 decision 1).
+/// Who runs the engine's background maintenance (docs/internals/storage-and-wal.md).
 #[derive(Clone)]
 pub enum Maintenance {
     /// The engine owns a [`WorkerPool`](crate::WorkerPool) of `workers` threads (at least one)
@@ -232,20 +232,20 @@ pub struct EngineConfig {
     pub wal_preallocation: WalPreallocation,
     /// Queue capacity of each commit-stream subscription (ADR-0003).
     pub stream_capacity: usize,
-    /// Who runs the background maintenance tasks (ADR-0042 decision 1): by default an owned
+    /// Who runs the background maintenance tasks (docs/internals/storage-and-wal.md): by default an owned
     /// [`WorkerPool`](crate::WorkerPool) of two workers; `Manual` means callers run
     /// `maintain()`.
     pub maintenance: Maintenance,
     /// The fallback tick of an owned pool (`Maintenance::Background`): every parked task runs
-    /// at least this often (default 100 ms, clock seam; ADR-0042 decision 2). An executor
+    /// at least this often (default 100 ms, clock seam; docs/internals/storage-and-wal.md). An executor
     /// passed with `Maintenance::Executor` keeps its own.
     pub maintenance_tick: std::time::Duration,
-    /// The GC task's interval (ADR-0042 decision 3): with a background executor, a GC pass
+    /// The GC task's interval (docs/internals/storage-and-wal.md): with a background executor, a GC pass
     /// runs when at least this long has passed since the last pass ended and a commit, a pin
     /// release or a schema change happened since (default 1 s, clock seam).
     pub gc_interval: std::time::Duration,
     /// Where the engine reports background failures, recoveries and a failed close by drop
-    /// (ADR-0042 decision 5); default [`StderrSink`](crate::StderrSink), one line each.
+    /// (docs/internals/storage-and-wal.md); default [`StderrSink`](crate::StderrSink), one line each.
     pub events: std::sync::Arc<dyn crate::EventSink>,
     /// Names of tables created column-primary under `RowStorage::Lsm` (mixed databases);
     /// `Unsupported` under `RowStorage::Reference`. Persisted in the catalog: reopening needs no
@@ -261,7 +261,7 @@ pub struct EngineConfig {
     /// [`SimClock`](crate::SimClock).
     pub clock: std::sync::Arc<dyn Clock>,
     /// How long a forced query waits for a representation being rebuilt after a failure to
-    /// re-attach before it returns `NotCovered` (default 100 ms, clock seam; ADR-0016
+    /// re-attach before it returns `NotCovered` (default 100 ms, clock seam; docs/internals/mvcc-and-transactions.md
     /// amendment 8).
     pub reattach_wait: std::time::Duration,
     /// Backoff before the `k`-th consecutive rebuild attempt of a representation:
@@ -271,12 +271,12 @@ pub struct EngineConfig {
     /// is `Failed` until a rebuild request or a reopen (default 5).
     pub max_rebuilds: u32,
     /// The longest a committer waits for a maintenance install (a handover attach, an index
-    /// prune install) that is waiting for the commit mutex (default 2 ms, clock seam; ADR-0016
+    /// prune install) that is waiting for the commit mutex (default 2 ms, clock seam; docs/internals/mvcc-and-transactions.md
     /// amendment 10).
     pub maintenance_priority_wait: std::time::Duration,
     /// The longest a handover's catch-up keeps committers slowed (each waits up to
     /// `maintenance_priority_wait` per commit) once commits arrive faster than it applies
-    /// them; then the attach takes what is left (default 200 ms, clock seam; ADR-0016
+    /// them; then the attach takes what is left (default 200 ms, clock seam; docs/internals/mvcc-and-transactions.md
     /// amendment).
     pub catch_up_slowdown: std::time::Duration,
     /// The tiered merge policy of the delta runs of LSM memtables.
@@ -398,7 +398,7 @@ pub struct TestHooks {
     /// representation.
     pub inject_rep_panic: Option<(RepId, Timestamp)>,
     /// **Test only:** panics inside the authority apply of that commit, which poisons the
-    /// engine (ADR-0016: only an authority failure poisons).
+    /// engine (docs/internals/mvcc-and-transactions.md: only an authority failure poisons).
     pub inject_authority_panic: Option<Timestamp>,
     /// **Test only:** distinct values one index may intern over its lifetime (default and
     /// maximum `u32::MAX − 1`); exceeding it is a failed apply, which disconnects the index

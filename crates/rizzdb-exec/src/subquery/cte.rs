@@ -1,7 +1,7 @@
 //! Bounded CTE DAG lowering, `[NOT] MATERIALIZED` & volatility-aware inlining, derived-table
 //! flattening, and AST traversal helpers.
 //!
-//! Bounded CTE DAG execution and selective inlining (`ADR-0108`):
+//! Bounded CTE DAG execution and selective inlining (`docs/internals/query-execution.md`):
 //! - Recursive CTEs, `AS MATERIALIZED` CTEs, and volatile CTEs are never inlined — they are
 //!   evaluated once into a shared spillable [`super::CteSpool`].
 //! - Default CTEs are inlined by move only when `ref_count == 1 && !recursive && !volatile`.

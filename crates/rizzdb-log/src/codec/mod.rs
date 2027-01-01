@@ -24,8 +24,8 @@ pub use filter::*;
 pub use primitives::*;
 pub use records::*;
 
-/// Record payload format version written by this binary (format 3: ADR-0025; format 4:
-/// ADR-0029/ADR-0030; format 5: ADR-0033, bitmap `CreateIndex` with positions and bands;
+/// Record payload format version written by this binary (format 3: docs/internals/storage-and-wal.md; format 4:
+/// ADR-0029/docs/internals/indexes-and-segments.md; format 5: docs/internals/indexes-and-segments.md, bitmap `CreateIndex` with positions and bands;
 /// format 6: ADR-0035, catalog change tags 1 and 7 for removed column projections are invalid;
 /// format 7: ADR-0081, chunked multi-record transactions `KIND_TXN_CHUNK`/`KIND_TXN_COMMIT`/
 /// `KIND_TXN_ABORT`). It is the payload format of WAL segment format 8; the WAL reader refuses a
@@ -39,12 +39,12 @@ pub const KIND_VERSION: u8 = 1;
 /// (decided by agent judgment (delegated 2026-11-02)); the other catalog changes keep version 1
 /// and decode under either version.
 pub const CATALOG_KIND_VERSION_2: u8 = 2;
-/// Version 3 of the catalog record kind (ADR-0056): a `CreateTable` is followed by its storage
+/// Version 3 of the catalog record kind (docs/internals/mvcc-and-transactions.md): a `CreateTable` is followed by its storage
 /// kind and its persisted [`TableConstraints`] (`default_exprs` and `checks`). Written only when
 /// `constraints` is non-empty, keeping v1/v2 records byte-identical for tables without SQL defaults
 /// or CHECK constraints.
 pub const CATALOG_KIND_VERSION_3: u8 = 3;
-/// Version 4 of the catalog record kind (ADR-0056 amendment): extends v3 with persisted
+/// Version 4 of the catalog record kind (docs/internals/mvcc-and-transactions.md amendment): extends v3 with persisted
 /// `FOREIGN KEY` constraints (`TableConstraints::foreign_keys`). Written only when `foreign_keys`
 /// is non-empty, keeping v1/v2/v3 records byte-identical otherwise.
 pub const CATALOG_KIND_VERSION_4: u8 = 4;
@@ -52,17 +52,17 @@ pub const CATALOG_KIND_VERSION_4: u8 = 4;
 /// (`key_count == 0`). Written only when `primary_key` is empty, keeping v1–v4 records
 /// byte-identical for tables with a primary key.
 pub const CATALOG_KIND_VERSION_5: u8 = 5;
-/// Version 6 of the catalog record kind (ADR-0056 amendment): adds change tag 11
+/// Version 6 of the catalog record kind (docs/internals/mvcc-and-transactions.md amendment): adds change tag 11
 /// (`CreateTableWithIndexes`) to persist a table together with its initially-ready ordered unique
 /// indexes in one atomic WAL frame. Written only for `CreateTableWithIndexes`, keeping v1–v5
 /// records byte-identical.
 pub const CATALOG_KIND_VERSION_6: u8 = 6;
-/// Version 7 of the catalog record kind (ADR-0012 amendment): adds change tag 12
+/// Version 7 of the catalog record kind (docs/internals/mvcc-and-transactions.md amendment): adds change tag 12
 /// (`CatalogChange::Batch`) to persist an ordered, non-empty sequence of atomic catalog changes
 /// (such as `DROP TABLE` with indexes, `TRUNCATE`, or transactional DDL) in one WAL frame.
 /// Written only for `Batch`, keeping v1–v6 records byte-identical.
 pub const CATALOG_KIND_VERSION_7: u8 = 7;
-/// Version 8 of the catalog record kind (ADR-0056 amendment): extends `TableConstraints` with
+/// Version 8 of the catalog record kind (docs/internals/mvcc-and-transactions.md amendment): extends `TableConstraints` with
 /// persisted [`ColumnTypeBound`] entries (`type_bounds`) and adds change tag 13
 /// (`SchemaChange::AddColumnBounded`). Written only when a record carries column type bounds,
 /// keeping v1–v7 records byte-identical.
@@ -78,25 +78,25 @@ pub const CATALOG_KIND_VERSION_9: u8 = 9;
 pub const CATALOG_KIND_VERSION_10: u8 = 10;
 /// Version 11 of the catalog record kind: extends `CreateView` with explicit ID-based `deps` and
 /// `CreateSequence`/`AlterSequence` with stable `owned_by_id: Option<(TableId, ColumnId)>`
-/// (`ADR-0099`). Written only when a record carries v11 metadata, keeping v1–v10 records
+/// (`docs/internals/mvcc-and-transactions.md`). Written only when a record carries v11 metadata, keeping v1–v10 records
 /// byte-identical.
 pub const CATALOG_KIND_VERSION_11: u8 = 11;
-/// Version 12 of the catalog record kind (`ADR-0056` amendment): adds change tags 24–32
+/// Version 12 of the catalog record kind (`docs/internals/mvcc-and-transactions.md` amendment): adds change tags 24–32
 /// (`RenameTable`, `SetColumnDefault`, `AddCheck`, `AddForeignKey`, `DropCheck`,
 /// `DropForeignKey`, `RenameConstraint`, `ValidateConstraint`, `RenameIndex`) and persists
 /// `CheckConstraint::validated` / `ForeignKeyConstraint::validated` flags on `CreateTable` /
 /// `CreateTableWithIndexes`. Written only when a record carries v12 metadata, keeping v1–v11
 /// records byte-identical.
 pub const CATALOG_KIND_VERSION_12: u8 = 12;
-/// Version 13 of the catalog record kind (`ADR-0130`): adds change tags 33–35 (`CreateEnum`,
+/// Version 13 of the catalog record kind (`docs/internals/sql-and-types.md`): adds change tags 33–35 (`CreateEnum`,
 /// `AlterEnum`, `DropEnum`) and `ViewDep::Enum` (tag 3). Written only when a record carries enum
 /// DDL or enum view dependencies, keeping v1–v12 records byte-identical.
 pub const CATALOG_KIND_VERSION_13: u8 = 13;
-/// Version 14 of the catalog record kind (`ADR-0131`): adds ordered index kind tag 6 for partial
+/// Version 14 of the catalog record kind (`docs/internals/indexes-and-segments.md`): adds ordered index kind tag 6 for partial
 /// and/or expression ordered indexes. Written only when a record creates a partial or expression
 /// ordered index, keeping plain ordered indexes (tags 2/4) and v1–v13 records byte-identical.
 pub const CATALOG_KIND_VERSION_14: u8 = 14;
-/// Version 15 of the catalog record kind (`ADR-0132`): adds change tag 36 (`SetComment`) and
+/// Version 15 of the catalog record kind (`docs/internals/mvcc-and-transactions.md`): adds change tag 36 (`SetComment`) and
 /// `ForeignKeyAction::SetDefault` (tag 4). Written only when a record carries a comment change or
 /// `SET DEFAULT` FK action, keeping v1–v14 records byte-identical.
 pub const CATALOG_KIND_VERSION_15: u8 = 15;
@@ -149,5 +149,5 @@ pub fn accumulate_chunks_crc(running: u32, chunk_crc: u32) -> u32 {
     crate::crc32c_append(running, &chunk_crc.to_le_bytes())
 }
 
-/// A zero-allocation typed decoding result (`ADR-0124`).
+/// A zero-allocation typed decoding result (`docs/internals/crates-and-errors.md`).
 pub type DecodeResult<T> = Result<T, CodecError>;

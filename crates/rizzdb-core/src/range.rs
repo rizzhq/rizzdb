@@ -1,4 +1,4 @@
-//! Primary-key ranges (ranges of encoded keys, ADR-0025 decision 4) and ordered-index ranges
+//! Primary-key ranges (ranges of encoded keys, docs/internals/storage-and-wal.md) and ordered-index ranges
 //! (ADR-0029: [`KeyRange::index`]).
 
 #[cfg(not(feature = "std"))]
@@ -13,7 +13,7 @@ use crate::schema::TableDef;
 use crate::types::DataType;
 use crate::value::Value;
 
-/// A range of encoded keys (ADR-0025 decision 4), built from bounds on value prefixes of a
+/// A range of encoded keys (docs/internals/storage-and-wal.md), built from bounds on value prefixes of a
 /// table's key ([`KeyRange::from_values`], [`KeyRange::prefix`]). A non-empty range's bounds
 /// are valid `BTreeMap::range` bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]

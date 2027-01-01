@@ -114,7 +114,7 @@ fn mixed_scale_decimal_and_limit_zero_type_regressions() {
     );
 
     // 2. Column/wire DataType agreement across PreparedSql::describe, LIMIT 0, WHERE false, and
-    //    single-branch vs multi-branch non-empty execution (ADR-0026).
+    //    single-branch vs multi-branch non-empty execution (docs/internals/sql-and-types.md).
     let proj_sql = "SELECT \
         p2, \
         CASE WHEN id <= 2 THEN p2 ELSE t4 END AS chosen_dec, \

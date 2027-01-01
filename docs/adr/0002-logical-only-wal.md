@@ -2,8 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-10-31
-- **Amended by:** [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0022](0022-persisted-representations.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
-- **Related:** [ADR-0001](0001-in-memory-authoritative-row-store.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0004](0004-timestamps-and-identifiers.md), [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0012](0012-catalog-ddl-and-manifest.md)
+- **Related:** [ADR-0001](0001-in-memory-authoritative-row-store.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
 
 ## Context
 
@@ -19,7 +18,7 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
 - The WAL contains **one record per committed transaction or DDL statement**, each with a
   unique, dense `commit_ts` ([ADR-0003](0003-single-commit-sequencer.md)):
   - `CommitRecord { format_version, commit_ts, txn_id, catalog_version, mutations: Vec<RowMutation> }`
-  - `CatalogRecord { format_version, commit_ts, catalog_version, change }` ([ADR-0012](0012-catalog-ddl-and-manifest.md)).
+  - `CatalogRecord { format_version, commit_ts, catalog_version, change }` ([MVCC & Transactions](../internals/mvcc-and-transactions.md)).
 - `catalog_version` in a record is the catalog version **current at its `commit_ts`**, not the
   transaction's snapshot version.
 - `RowMutation` carries the **full after-image** of the row for insert and update (all
@@ -48,7 +47,7 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
 ### Recovery
 
 1. Load the newest valid manifest and its checkpoint, verifying the checkpoint's length and
-   CRC recorded in the manifest ([ADR-0012](0012-catalog-ddl-and-manifest.md)).
+   CRC recorded in the manifest ([MVCC & Transactions](../internals/mvcc-and-transactions.md)).
 2. Replay records with `commit_ts > checkpoint_ts` in segment order.
 3. **Contiguity:** the first replayed record must have `commit_ts == checkpoint_ts + 1`, and
    each next one `prev + 1`, including across segment boundaries. A gap is a hard error
@@ -74,13 +73,13 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
   - per table, every live row's latest version **with its original `commit_ts`** (deleted
     rows are omitted),
   - the full catalog at the checkpoint's `catalog_version`,
-  - the high-water marks `next_sequence` per partition and `next_txn_id` ([ADR-0004](0004-timestamps-and-identifiers.md)).
+  - the high-water marks `next_sequence` per partition and `next_txn_id` ([MVCC & Transactions](../internals/mvcc-and-transactions.md)).
 - The checkpoint file is written and fsynced, and the directory fsynced, **before** a
-  manifest that references it is published ([ADR-0012](0012-catalog-ddl-and-manifest.md)).
+  manifest that references it is published ([MVCC & Transactions](../internals/mvcc-and-transactions.md)).
 - The manifest references exactly one checkpoint. A WAL segment may be deleted only if all of
   its records are `<= checkpoint_ts` of that checkpoint, which is the case when the next
   segment's `first_commit_ts <= checkpoint_ts + 1`. Secondary representations do not hold back
-  WAL deletion, because initially they are rebuilt after recovery ([ADR-0012](0012-catalog-ddl-and-manifest.md)).
+  WAL deletion, because initially they are rebuilt after recovery ([MVCC & Transactions](../internals/mvcc-and-transactions.md)).
 
 ## Alternatives considered
 
@@ -101,58 +100,4 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
 - A paged store or distributed 2PC will require new record kinds. `format_version` in each
   record allows that without breaking existing logs.
 
-## Amendments
-
-### 2026-11-14
-
-The initial WAL format (format 1: no segment salt, no `kind_version`) and format 1 checkpoints are no
-longer read: the format 1 upgrade ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md)) was removed.
-A database holding them is refused with `Unsupported` naming the file and its format, and
-`create` refuses its directory; no file is removed. The record layout and recovery rules of this
-ADR hold for format 2 as [ADR-0018](0018-wal-v2-manifest-v2-and-io.md) amends them.
-
-### 2026-11-26
-
-Changes from the initial decision:
-
-- Update records: besides full after-images there is a partial-column record, `MutationOp::Patch { base_ts, slots }` ([ADR-0027](0027-partial-column-update-records.md)).
-- Framing: segments have a salted header and frames carry `synced_through`; the segment format is 6 (`SEGMENT_FORMAT`) and older formats are refused ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0023](0023-group-commit-and-watermarks.md) decision 5).
-- A valid frame after an invalid one is no longer always corruption: it is accepted as a torn group when `synced_through` allows it ([ADR-0023](0023-group-commit-and-watermarks.md) decision 5).
-- One full checkpoint with replay from `checkpoint_ts + 1` is replaced by per-component `replay_from` in the manifest ([ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0022](0022-persisted-representations.md), [ADR-0036](0036-manifest-edit-log.md)).
-- A commit is not always acknowledged only after fsync: `Durability::Async` exists ([ADR-0023](0023-group-commit-and-watermarks.md) decision 4).
-- Still holds: the WAL is logical only, one record per commit or DDL, a 16 MiB record limit, a torn tail is never truncated in place.
-
-### 2026-11-26
-
-The earlier amendment's "refused with `Unsupported` naming the file and its format"
-no longer holds: a WAL segment or record payload of another format, older or newer, is refused
-with `Error::UnsupportedFormat { file, kind, found, expected }`, and a manifest-less directory
-that holds data with `ManifestMissing` ([ADR-0036](0036-manifest-edit-log.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)).
-
-### 2026-12-09 — [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)
-
-Direct-run `Engine::bulk_load` on an empty, unindexed LSM table ([ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md)) is the sole
-WAL-bypassing write path: it installs deep runs directly in an atomic manifest checkpoint at
-`load_ts = t0 + 1` and advances the WAL watermark (`Durable::advance_for_bulk_load`) without
-emitting per-row WAL records. Every normal OLTP transaction, DDL change, and fallback
-`bulk_load_batched` write remains logical-WAL-only.
-
-### 2026-11-02 — [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
-
-Encodes WAL row mutations over stable append-only `ColumnId` slots validated against `catalog_version`.
-
-### 2026-12-12 — [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md)
-
-Adds atomic `KIND_CATALOG_AND_COMMIT` WAL frames committing staged DDL (`T`) and DML (`T + 1`) together.
-
-### 2026-12-15 — [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
-
-Extends the logical WAL with untimestamped `KIND_TXN_CHUNK` frames finalized by `KIND_TXN_COMMIT` or `KIND_TXN_ABORT` for arbitrarily large transactions.
-
-### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
-
-Governs derived-index WAL retention via manifest-registered `.seg` `min_replay_from` timestamps.
-
-### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
-
-Stores values above 4 KiB (up to 1 GiB) in pre-synced immutable `.blb` files and logs 24-byte `BlobRef` descriptors in WAL mutations.
+*Current specification:* [Storage & WAL](../internals/storage-and-wal.md).

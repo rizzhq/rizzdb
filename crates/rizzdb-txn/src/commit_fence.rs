@@ -1,8 +1,8 @@
 //! Shared commit and manifest-install durability barrier (`CommitFence`).
 //!
 //! Mediates every commit, DDL, and direct manifest-install path in `rizzdb-txn` so the
-//! close-state barrier (`ADR-0039`), poisoning checks, durable WAL sync / ambiguous-outcome
-//! handling (`ADR-0003`, `ADR-0051`, `ADR-0060`), and exclusive `bulk_gate` rank discipline
+//! close-state barrier (`docs/internals/mvcc-and-transactions.md`), poisoning checks, durable WAL sync / ambiguous-outcome
+//! handling (`ADR-0003`, `docs/internals/storage-and-wal.md`, `ADR-0060`), and exclusive `bulk_gate` rank discipline
 //! cannot diverge across `Txn::commit`, transactional/autocommit DDL, and `bulk_load`.
 
 use rizzdb_core::{CatalogVersion, Error, Result, TableId, Timestamp, TxnId};
@@ -23,7 +23,7 @@ impl CommitFence {
     ///
     /// Acquires shared `bulk_gate` + `CommitSection` without draining the pipeline, marks
     /// [`anatomy::SectionKind::Commit`], and enforces the post-lock `poisoned` and `CloseState`
-    /// barrier (`ADR-0039` point 3) before a commit timestamp can be assigned.
+    /// barrier (`docs/internals/mvcc-and-transactions.md` point 3) before a commit timestamp can be assigned.
     pub(crate) fn enter_txn(engine: &EngineInner) -> Result<CommitGuard<'_>> {
         let Some(mut section) = engine.txn_section() else {
             return Err(Error::Poisoned);
@@ -35,7 +35,7 @@ impl CommitFence {
 
     /// Enters the drained DDL commit section (`Txn::commit_with_ddl` and engine-level index
     /// lifecycle transitions), rejecting poisoned or closed engines inside the section so no DDL
-    /// record can append to a sealed WAL (`ADR-0039`, `ADR-0060`).
+    /// record can append to a sealed WAL (`docs/internals/mvcc-and-transactions.md`, `ADR-0060`).
     pub(crate) fn enter_ddl(engine: &EngineInner) -> Result<CommitGuard<'_>> {
         let Some(mut section) = engine.committer_section() else {
             return Err(Error::Poisoned);
@@ -106,7 +106,7 @@ impl CommitFence {
 
     /// Acquires `bulk_gate` exclusively (rank 4), drains all in-flight commits, and verifies
     /// liveness (`!poisoned`, `!durable.poisoned()`, `!closed`) so a direct manifest install and
-    /// subsequent watermark publication cannot interleave with concurrent commits (`ADR-0051`).
+    /// subsequent watermark publication cannot interleave with concurrent commits (`docs/internals/storage-and-wal.md`).
     pub(crate) fn enter_exclusive_manifest(
         engine: &EngineInner,
     ) -> Result<(ExclusiveCommitFence<'_>, ExclusiveFenceSnapshot)> {
@@ -168,7 +168,7 @@ impl<'a> ExclusiveCommitFence<'a> {
     /// `build_edit` runs with the manifest lock held and returns `Some(edit)` if all install
     /// invariants still hold, or `None` to abort cleanly without modifying the manifest.
     ///
-    /// On a failed `manifest.install_edit`, enforces the `ADR-0003` / `ADR-0051` durability
+    /// On a failed `manifest.install_edit`, enforces the `ADR-0003` / `docs/internals/storage-and-wal.md` durability
     /// contract: poisons the engine and returns `Err(Error::CommitOutcomeUnknown)` whenever
     /// `manifest.deletions_suspended()` indicates ambiguous persistence (callers keep stranded
     /// files unretired on `CommitOutcomeUnknown`).
@@ -200,7 +200,7 @@ impl<'a> ExclusiveCommitFence<'a> {
 
     /// Publishes an already-durable direct bulk-load manifest install into live in-memory state,
     /// advancing WAL metadata, conflict horizon, commit-stream notifications, and `visible_ts`
-    /// atomically under `CommitSection` (`ADR-0003`, `ADR-0051`).
+    /// atomically under `CommitSection` (`ADR-0003`, `docs/internals/storage-and-wal.md`).
     ///
     /// Because `MANIFEST-*` has already committed `load_ts` on disk, live state is always updated
     /// to `load_ts` even if acquiring the section or rolling the next empty WAL segment fails

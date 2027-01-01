@@ -418,7 +418,7 @@ pub(crate) fn plan_insert(i: &BoundInsert, writer: &dyn Writer) -> Result<Option
 }
 
 /// Returns `true` iff `a` and `b` represent the same set of index key elements (order-independent,
-/// using canonical expression equality; `ADR-0131`).
+/// using canonical expression equality; `docs/internals/indexes-and-segments.md`).
 fn key_sets_match(a: &[rizzdb_core::IndexKey], b: &[rizzdb_core::IndexKey]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -440,7 +440,7 @@ fn key_sets_match(a: &[rizzdb_core::IndexKey], b: &[rizzdb_core::IndexKey]) -> b
 /// The arbiters of `ON CONFLICT (target) [WHERE pred]`: collects the primary key (if its columns
 /// match `target.keys`) and ALL unique indexes whose key set equals `target.keys` and whose
 /// partial predicate (if any) is implied by `target.predicate`, or with no target the primary key
-/// plus every unique index (matching PostgreSQL `infer_arbiter_indexes`; `ADR-0131`).
+/// plus every unique index (matching PostgreSQL `infer_arbiter_indexes`; `docs/internals/indexes-and-segments.md`).
 fn arbiter(
     def: &TableDef,
     target: Option<&rizzdb_sql::BoundConflictTarget>,

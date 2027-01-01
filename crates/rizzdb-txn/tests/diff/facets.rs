@@ -1,4 +1,4 @@
-//! Filtered facet counts through the engine (ADR-0032), on the reference, LSM and
+//! Filtered facet counts through the engine (docs/internals/indexes-and-segments.md), on the reference, LSM and
 //! column-primary storages.
 //!
 //! The oracle is independent of the engine's bitmap path: it scans the snapshot through

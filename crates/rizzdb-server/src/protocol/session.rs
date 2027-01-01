@@ -83,7 +83,7 @@ pub(super) enum StatementKind {
         prepared: Arc<PreparedSql>,
         declared_param_oids: Vec<i32>,
         /// Cached `(catalog_version, search_path, param_types, desc)` to avoid re-binding on every
-        /// Bind/Describe while invalidating on DDL or `SET search_path` (`ADR-0100`).
+        /// Bind/Describe while invalidating on DDL or `SET search_path` (`docs/internals/server-and-security.md`).
         cached_desc: Option<(CatalogVersion, String, Vec<Option<DataType>>, StatementDesc)>,
         /// The result column types of the statement's first description: a later description
         /// that differs (DDL changed the result) fails instead of sending rows a client
@@ -123,7 +123,7 @@ pub(super) enum PortalResult {
         /// present so `QueryMemoryPool` is never double-charged).
         session_mem: Option<SessionReservation>,
     },
-    /// Demand-driven pull-based streaming portal (`ADR-0112`).
+    /// Demand-driven pull-based streaming portal (`docs/internals/server-and-security.md`).
     Streaming(Box<super::portal_stream::StreamingPortal>),
     Command {
         tag: String,
@@ -231,7 +231,7 @@ pub(super) struct SessionState {
     /// Per-frame socket read timeout used by COPY-IN streaming.
     pub(super) frame_timeout: Duration,
     /// Whether SQL `CHECKPOINT` / `COMPACT` / `VERIFY` / `BACKUP` are permitted over this wire
-    /// session (`ADR-0054`, `ADR-0105`).
+    /// session (`docs/internals/storage-and-wal.md`, `ADR-0105`).
     pub(super) allow_maintenance: bool,
     /// Cloned non-blocking TCP handle for peer-disconnect detection during long queries.
     pub(super) disconnect_tcp: Option<Arc<TcpStream>>,

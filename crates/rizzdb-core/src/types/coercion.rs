@@ -1,4 +1,4 @@
-//! [`Value`] coercion, numeric arithmetic, rounding, temporal operations, and casting (`ADR-0026`).
+//! [`Value`] coercion, numeric arithmetic, rounding, temporal operations, and casting (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -16,8 +16,8 @@ use super::{
 };
 
 impl Value {
-    /// Coerces `self` to `target` using `tz` for `TIMESTAMPTZ` conversions (`ADR-0026`,
-    /// `ADR-0128`).
+    /// Coerces `self` to `target` using `tz` for `TIMESTAMPTZ` conversions (`docs/internals/sql-and-types.md`,
+    /// `docs/internals/sql-and-types.md`).
     #[allow(clippy::cast_precision_loss)]
     pub fn coerce_to_type_in_tz(self, target: DataType, tz: &super::TimeZone) -> Result<Value> {
         if self == Value::Null || target.admits(&self) {
@@ -44,7 +44,7 @@ impl Value {
 
     /// Coerces `self` to `target` along the numeric promotion lattice (`Int16 -> Int32 -> Int64
     /// -> Decimal -> Float32/Float64`, plus `Decimal` scale widening and `Date -> Timestamp`
-    /// midnight promotion; ADR-0026). `Value::Null` and already-admitted values pass through
+    /// midnight promotion; docs/internals/sql-and-types.md). `Value::Null` and already-admitted values pass through
     /// unchanged.
     ///
     /// # Errors
@@ -123,7 +123,7 @@ impl Value {
 
     /// Coerces numeric values along integer widths, float widths, or to a target `Decimal` /
     /// `Float32` / `Float64` column type during SQL `INSERT`/`UPDATE`/`DEFAULT`, rounding excess
-    /// decimal fractional digits half away from zero (`ADR-0026`). Lossy float/decimal-to-integer
+    /// decimal fractional digits half away from zero (`docs/internals/sql-and-types.md`). Lossy float/decimal-to-integer
     /// conversions and non-numeric values are returned unchanged so normal schema validation
     /// reports `TypeMismatch`.
     ///
@@ -219,8 +219,8 @@ impl Value {
     }
 
     /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and
-    /// `ALTER TABLE ADD COLUMN` in `tz` with enum catalog lookup (`ADR-0026`, `ADR-0098`,
-    /// `ADR-0128`, `ADR-0130`).
+    /// `ALTER TABLE ADD COLUMN` in `tz` with enum catalog lookup (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`,
+    /// `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn coerce_for_assignment_with_enums(
         self,
         target: DataType,
@@ -293,7 +293,7 @@ impl Value {
     }
 
     /// Coerces an evaluated SQL `EXECUTE` parameter value to `target` without rounding
-    /// `Decimal` or `Decimal[]` values to a synthetic scale (`ADR-0026`, `ADR-0130`).
+    /// `Decimal` or `Decimal[]` values to a synthetic scale (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn coerce_for_param_with_enums(
         self,
         target: DataType,
@@ -344,7 +344,7 @@ impl Value {
     }
 
     /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and
-    /// `ALTER TABLE ADD COLUMN` in `tz` (`ADR-0026`, `ADR-0098`, `ADR-0128`).
+    /// `ALTER TABLE ADD COLUMN` in `tz` (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn coerce_for_assignment_in_tz(
         self,
         target: DataType,
@@ -354,7 +354,7 @@ impl Value {
     }
 
     /// Single assignment-coercion barrier for `INSERT`, `UPDATE`, `ON CONFLICT`, `DEFAULT`, and
-    /// `ALTER TABLE ADD COLUMN` (`ADR-0026`, `ADR-0098`).
+    /// `ALTER TABLE ADD COLUMN` (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn coerce_for_assignment(self, target: DataType) -> Result<Value> {
         self.coerce_for_assignment_in_tz(target, &super::TimeZone::UTC)
     }
@@ -452,7 +452,7 @@ impl Value {
         }
     }
 
-    /// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) in `tz` (`ADR-0026`, `ADR-0128`).
+    /// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) in `tz` (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     #[allow(clippy::cast_precision_loss)]
     pub fn eval_numeric_arith_in_tz(
         op: NumericOp,
@@ -465,7 +465,7 @@ impl Value {
 
     /// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) across `Int64`, `Float64`, and
     /// `Decimal` with SQL `NULL` propagation and implicit numeric promotion (`Int64 -> Decimal ->
-    /// Float64`; ADR-0026).
+    /// Float64`; docs/internals/sql-and-types.md).
     ///
     /// # Errors
     ///
@@ -480,7 +480,7 @@ impl Value {
     /// [`Self::eval_numeric_arith`] for an operation whose static type is `result`
     /// ([`DataType::arith_result`]): a decimal value has that type's scale (a quotient is
     /// divided to it, other results are rescaled exactly), as every value of one expression has
-    /// one scale (ADR-0026).
+    /// one scale (docs/internals/sql-and-types.md).
     ///
     /// # Errors
     ///
@@ -496,7 +496,7 @@ impl Value {
     }
 
     /// [`Self::eval_numeric_arith_to`] using `tz` for `TIMESTAMPTZ ± INTERVAL` calendar DST
-    /// shifts and mixed `Date`/`Timestamp` vs `Timestamptz` subtraction (`ADR-0128`).
+    /// shifts and mixed `Date`/`Timestamp` vs `Timestamptz` subtraction (`docs/internals/sql-and-types.md`).
     #[allow(clippy::cast_precision_loss)]
     pub fn eval_numeric_arith_to_in_tz(
         op: NumericOp,
@@ -517,7 +517,7 @@ impl Value {
             message: msg,
         };
         match (lhs, rhs) {
-            // Temporal & interval arithmetic (ADR-0127, ADR-0128).
+            // Temporal & interval arithmetic (docs/internals/sql-and-types.md).
             (Value::Date(d), Value::Interval(iv)) => match op {
                 NumericOp::Add => iv
                     .add_to_timestamp(d.to_timestamp_micros())
@@ -803,7 +803,7 @@ impl Value {
 
     /// Evaluates SQL `ROUND(self, digits)` on integer, float (IEEE-754 ties-to-even,
     /// matching PostgreSQL `round(double precision)`), and `Decimal` (half away from zero,
-    /// matching PostgreSQL `round(numeric)`) (`ADR-0026`).
+    /// matching PostgreSQL `round(numeric)`) (`docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///
@@ -871,7 +871,7 @@ impl Value {
         }
     }
 
-    /// Evaluates SQL `FLOOR(self)` on integer, float, and `Decimal` (`ADR-0026`).
+    /// Evaluates SQL `FLOOR(self)` on integer, float, and `Decimal` (`docs/internals/sql-and-types.md`).
     pub fn eval_floor(self) -> Result<Value> {
         match self {
             Value::Null => Ok(Value::Null),
@@ -892,7 +892,7 @@ impl Value {
     }
 
     /// Evaluates SQL `CEIL(self)` / `CEILING(self)` on integer, float, and `Decimal`
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn eval_ceil(self) -> Result<Value> {
         match self {
             Value::Null => Ok(Value::Null),
@@ -912,7 +912,7 @@ impl Value {
         }
     }
 
-    /// Evaluates SQL `DATE_TRUNC(field, self)` in `tz` (`ADR-0026`, `ADR-0127`, `ADR-0128`).
+    /// Evaluates SQL `DATE_TRUNC(field, self)` in `tz` (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn eval_date_trunc_in_tz(&self, field: &str, tz: &super::TimeZone) -> Result<Value> {
         match self {
             Value::Null => Ok(Value::Null),
@@ -933,13 +933,13 @@ impl Value {
     }
 
     /// Evaluates SQL `DATE_TRUNC(field, self)` on `Timestamp`, `Timestamptz`, `Date`, and
-    /// `Interval` values (`Value::Null` propagates; ADR-0026, ADR-0127).
+    /// `Interval` values (`Value::Null` propagates; docs/internals/sql-and-types.md).
     pub fn eval_date_trunc(&self, field: &str) -> Result<Value> {
         self.eval_date_trunc_in_tz(field, &super::TimeZone::UTC)
     }
 
-    /// Evaluates SQL `EXTRACT(field FROM self)` / `DATE_PART(field, self)` in `tz` (`ADR-0026`,
-    /// `ADR-0127`, `ADR-0128`).
+    /// Evaluates SQL `EXTRACT(field FROM self)` / `DATE_PART(field, self)` in `tz` (`docs/internals/sql-and-types.md`,
+    /// `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn eval_extract_in_tz(&self, field: &str, tz: &super::TimeZone) -> Result<Value> {
         match self {
             Value::Null => Ok(Value::Null),
@@ -962,12 +962,12 @@ impl Value {
 
     /// Evaluates SQL `EXTRACT(field FROM self)` / `DATE_PART(field, self)` on `Timestamp`,
     /// `Timestamptz`, `Date`, `Time`, and `Interval` values, returning `Float64` (`Value::Null`
-    /// propagates; ADR-0026, ADR-0127).
+    /// propagates; docs/internals/sql-and-types.md).
     pub fn eval_extract(&self, field: &str) -> Result<Value> {
         self.eval_extract_in_tz(field, &super::TimeZone::UTC)
     }
 
-    /// Evaluates SQL `<expr> AT TIME ZONE <tz_spec>` (`ADR-0128`):
+    /// Evaluates SQL `<expr> AT TIME ZONE <tz_spec>` (`docs/internals/sql-and-types.md`):
     /// - `TIMESTAMPTZ AT TIME ZONE z` → local wall-clock `TIMESTAMP` in `z`.
     /// - `TIMESTAMP AT TIME ZONE z` / `DATE AT TIME ZONE z` → UTC instant `TIMESTAMPTZ` treating
     ///   the input as local wall-clock time in `z`.
@@ -1027,7 +1027,7 @@ impl Value {
     }
 
     /// Builds a `Date` value for `micros` (UTC epoch microseconds) in `tz` (`CURRENT_DATE`;
-    /// `ADR-0128`).
+    /// `docs/internals/sql-and-types.md`).
     pub fn date_from_utc_micros_in_tz(micros: i64, tz: &super::TimeZone) -> Result<Value> {
         if tz.is_utc() {
             return Self::date_from_utc_micros(micros);
@@ -1048,7 +1048,7 @@ impl Value {
     }
 
     /// Casts `self` to an unconstrained PostgreSQL `NUMERIC` (bare `::numeric` / `CAST(x AS NUMERIC)`
-    /// without `(precision, scale)`), preserving the input's exact natural scale (`ADR-0026`).
+    /// without `(precision, scale)`), preserving the input's exact natural scale (`docs/internals/sql-and-types.md`).
     pub fn cast_unbounded_numeric(&self) -> Result<Value> {
         match self {
             Value::Null => Ok(Value::Null),
@@ -1090,7 +1090,7 @@ impl Value {
         }
     }
 
-    /// Handles `CAST` conversions involving `Decimal`, `Date`, or `Timestamp` (ADR-0026 type
+    /// Handles `CAST` conversions involving `Decimal`, `Date`, or `Timestamp` (docs/internals/sql-and-types.md type
     /// dispatch). Returns `None` when neither source nor target is one of those types.
     pub fn try_cast_special(&self, target: DataType) -> Option<Result<Value>> {
         match (self, target) {
@@ -1193,7 +1193,7 @@ impl Value {
         }
     }
 
-    /// Timezone-aware [`Self::try_cast_special`] (`ADR-0128`): interprets `Date`/`Timestamp` ->
+    /// Timezone-aware [`Self::try_cast_special`] (`docs/internals/sql-and-types.md`): interprets `Date`/`Timestamp` ->
     /// `Timestamptz` and `Timestamptz` -> `Timestamp`/`Date`/`Time`/`Text` in `tz`.
     pub fn try_cast_special_in_tz(
         &self,
@@ -1246,7 +1246,7 @@ impl Value {
         }
     }
 
-    /// Whether `self` is a calendar date/timestamp (`Date`, `Timestamp`, or `Timestamptz`; `ADR-0026`).
+    /// Whether `self` is a calendar date/timestamp (`Date`, `Timestamp`, or `Timestamptz`; `docs/internals/sql-and-types.md`).
     #[must_use]
     pub const fn is_calendar_temporal(&self) -> bool {
         matches!(
@@ -1255,7 +1255,7 @@ impl Value {
         )
     }
 
-    /// Constructs a `Timestamp` or `Timestamptz` [`Value`] matching `dt` (`ADR-0026`).
+    /// Constructs a `Timestamp` or `Timestamptz` [`Value`] matching `dt` (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub const fn from_timestamp_for(dt: DataType, ts: TimestampMicros) -> Self {
         match dt {
@@ -1264,7 +1264,7 @@ impl Value {
         }
     }
 
-    /// Advances a `Timestamp` or `Timestamptz` value by `iv` according to `dt` and `tz` (`ADR-0128`).
+    /// Advances a `Timestamp` or `Timestamptz` value by `iv` according to `dt` and `tz` (`docs/internals/sql-and-types.md`).
     pub fn step_temporal_for(
         dt: DataType,
         ts: TimestampMicros,
@@ -1277,12 +1277,12 @@ impl Value {
         }
     }
 
-    /// Evaluates SQL `MAKE_DATE(year, month, day)` (`ADR-0026`, `ADR-0127`).
+    /// Evaluates SQL `MAKE_DATE(year, month, day)` (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn eval_make_date(year: i32, month: i32, day: i32) -> Result<Value> {
         super::make_date(year, month, day).map(Value::Date)
     }
 
-    /// Evaluates SQL `DATE_BIN(stride, source, origin)` (`ADR-0026`, `ADR-0127`).
+    /// Evaluates SQL `DATE_BIN(stride, source, origin)` (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn eval_date_bin(
         stride_val: &Value,
         source_val: &Value,
@@ -1338,8 +1338,8 @@ impl Value {
         })
     }
 
-    /// Compares calendar temporal `cand` against `cur ± iv` for window `RANGE` bounds (`ADR-0026`,
-    /// `ADR-0127`, `ADR-0128`), honoring DST in `tz` for `Timestamptz`.
+    /// Compares calendar temporal `cand` against `cur ± iv` for window `RANGE` bounds (`docs/internals/sql-and-types.md`,
+    /// `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`), honoring DST in `tz` for `Timestamptz`.
     pub fn cmp_temporal_range_bound_in_tz(
         cand: &Value,
         cur: &Value,
@@ -1383,8 +1383,8 @@ impl Value {
         })
     }
 
-    /// Compares calendar temporal `cand` against `cur ± iv` for window `RANGE` bounds (`ADR-0026`,
-    /// `ADR-0127`), saturating if `cur ± iv` overflows the timestamp range.
+    /// Compares calendar temporal `cand` against `cur ± iv` for window `RANGE` bounds (`docs/internals/sql-and-types.md`,
+    /// `docs/internals/sql-and-types.md`), saturating if `cur ± iv` overflows the timestamp range.
     pub fn cmp_temporal_range_bound(
         cand: &Value,
         cur: &Value,
@@ -1395,8 +1395,8 @@ impl Value {
     }
 
     /// Parses and validates `(start, stop, step)` arguments for temporal
-    /// `generate_series(timestamp|timestamptz|date, stop, interval)` in `tz` (`ADR-0026`,
-    /// `ADR-0127`, `ADR-0128`).
+    /// `generate_series(timestamp|timestamptz|date, stop, interval)` in `tz` (`docs/internals/sql-and-types.md`,
+    /// `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn parse_temporal_series_args_in_tz(
         values: &[Value],
         col_type: DataType,
@@ -1458,7 +1458,7 @@ impl Value {
     }
 
     /// Parses and validates `(start, stop, step)` arguments for temporal
-    /// `generate_series(timestamp|timestamptz|date, stop, interval)` (`ADR-0026`, `ADR-0127`).
+    /// `generate_series(timestamp|timestamptz|date, stop, interval)` (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     /// Returns `Ok(None)` when any argument is `NULL`.
     pub fn parse_temporal_series_args(
         values: &[Value],
@@ -1482,10 +1482,10 @@ impl Value {
         }
     }
 
-    /// Accumulates a non-null numeric or interval value into a running `SUM` accumulator (`ADR-0026` type
+    /// Accumulates a non-null numeric or interval value into a running `SUM` accumulator (`docs/internals/sql-and-types.md` type
     /// dispatch): integers widen to `Int64` (with temporary `Decimal` overflow tracking finished
     /// by [`Self::finish_int_sum`]), `Float32` sums in `Float32`, `Float64` in `Float64`,
-    /// `Decimal` in `Decimal`, and `Interval` in `Interval` (`ADR-0127`).
+    /// `Decimal` in `Decimal`, and `Interval` in `Interval` (`docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///
@@ -1557,7 +1557,7 @@ impl Value {
     }
 
     /// Formats a numeric [`Value`] as a JSON number literal, keeping `Decimal` dispatch inside
-    /// `types.rs` (ADR-0026).
+    /// `types.rs` (docs/internals/sql-and-types.md).
     pub fn format_json_number(&self) -> Option<String> {
         match self {
             Value::Int16(n) => Some(n.to_string()),
@@ -1632,7 +1632,7 @@ impl Value {
         TimestampMicros::from_micros(us).map(Value::Timestamp)
     }
 
-    /// Creates a `TIMESTAMPTZ` value from UTC microseconds since epoch (`ADR-0104`).
+    /// Creates a `TIMESTAMPTZ` value from UTC microseconds since epoch (`docs/internals/sql-and-types.md`).
     pub fn timestamptz_micros(us: i64) -> Result<Value> {
         TimestampMicros::from_micros(us).map(Value::Timestamptz)
     }

@@ -453,7 +453,7 @@ fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
 // Storage rules
 // ---------------------------------------------------------------------------------------------
 
-/// WAL-retention freeze (ADR-0037 decision 1): a quiet table's active memtable is frozen
+/// WAL-retention freeze (docs/internals/storage-and-wal.md): a quiet table's active memtable is frozen
 /// and flushed once `checkpoint_wal_bytes`
 /// of WAL was appended since its first entry (the **WAL-retention rule**), with the clock never
 /// advanced, so the next checkpoint releases its WAL: replay stays bounded by volume.
@@ -490,7 +490,7 @@ fn wal_retention_freezes_quiet_memtable() {
     }
     assert!(e.maintain_storage());
     let status = e.lsm_status(t).unwrap();
-    // Flushed (and, over an empty level 1, moved there: ADR-0037 rule 1).
+    // Flushed (and, over an empty level 1, moved there: docs/internals/storage-and-wal.md).
     assert_eq!(
         (
             status.active_since,
@@ -645,7 +645,7 @@ fn an_entry_less_table_requests_a_checkpoint() {
     assert_eq!(keys_of(&e, t), (0..20).collect::<Vec<_>>());
 }
 
-/// The checkpoint task's WAL-volume rule (ADR-0018): after `checkpoint_wal_bytes` of WAL the
+/// The checkpoint task's WAL-volume rule (docs/internals/storage-and-wal.md): after `checkpoint_wal_bytes` of WAL the
 /// checkpoint step checkpoints; below it, it does nothing.
 #[test]
 fn the_checkpoint_task_follows_wal_volume() {

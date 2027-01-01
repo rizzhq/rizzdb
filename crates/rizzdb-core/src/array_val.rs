@@ -1,4 +1,4 @@
-//! Compact binary [`ArrayVal`] representation and order-preserving array key codec (`ADR-0104`).
+//! Compact binary [`ArrayVal`] representation and order-preserving array key codec (`docs/internals/sql-and-types.md`).
 //!
 //! Binary layout (modeled on PostgreSQL `ArrayType`):
 //! - Header (`4 + 8 * ndim` bytes):
@@ -43,7 +43,7 @@ const fn base_header_len(elem_tag: u8) -> usize {
 }
 
 /// Compact, self-describing binary PostgreSQL array value (`size_of::<ArrayVal>() == 16`,
-/// keeping `size_of::<Value>() == 24`; `ADR-0104`).
+/// keeping `size_of::<Value>() == 24`; `docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug)]
 pub struct ArrayVal(Arc<[u8]>);
 
@@ -165,7 +165,7 @@ impl ArrayVal {
     /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`] with enum catalog lookup,
     /// cooperative cancellation (every 256 elements), and memory reservation hooks covering the
     /// intermediate `Vec<Value>`, element heap payloads, and output [`ArrayVal`] buffer
-    /// (`ADR-0105`, `ADR-0113`, `ADR-0130`).
+    /// (`ADR-0105`, `ADR-0113`, `docs/internals/sql-and-types.md`).
     pub fn from_pg_array_with_hooks(
         elem: ArrayElemType,
         arr: &PgArray,
@@ -230,7 +230,7 @@ impl ArrayVal {
         Ok(out)
     }
 
-    /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`] with enum catalog lookup (`ADR-0130`).
+    /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`] with enum catalog lookup (`docs/internals/sql-and-types.md`).
     pub fn from_pg_array_with_enums(
         elem: ArrayElemType,
         arr: &PgArray,
@@ -243,7 +243,7 @@ impl ArrayVal {
     }
 
     /// Converts a parsed [`PgArray`] into a typed [`ArrayVal`], resolving `TIMESTAMPTZ` elements
-    /// in `tz` (`ADR-0128`).
+    /// in `tz` (`docs/internals/sql-and-types.md`).
     pub fn from_pg_array_in_tz(
         elem: ArrayElemType,
         arr: &PgArray,
@@ -259,7 +259,7 @@ impl ArrayVal {
 
     /// Parses a canonical PostgreSQL `{...}` array literal into an [`ArrayVal`] in `tz` with
     /// enum catalog lookup, cooperative cancellation, and memory reservation hooks (`ADR-0105`,
-    /// `ADR-0113`, `ADR-0130`).
+    /// `ADR-0113`, `docs/internals/sql-and-types.md`).
     pub fn parse_pg_text_with_hooks(
         elem: ArrayElemType,
         raw: &str,
@@ -273,7 +273,7 @@ impl ArrayVal {
     }
 
     /// Parses a canonical PostgreSQL `{...}` array literal into an [`ArrayVal`] in `tz` with
-    /// enum catalog lookup (`ADR-0130`).
+    /// enum catalog lookup (`docs/internals/sql-and-types.md`).
     pub fn parse_pg_text_with_enums(
         elem: ArrayElemType,
         raw: &str,
@@ -286,7 +286,7 @@ impl ArrayVal {
     }
 
     /// Parses a canonical PostgreSQL `{...}` array literal into an [`ArrayVal`] in `tz`
-    /// (`ADR-0128`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn parse_pg_text_in_tz(
         elem: ArrayElemType,
         raw: &str,
@@ -340,7 +340,7 @@ impl ArrayVal {
     }
 
     /// Returns the [`EnumTypeId`] carried in the extended header when `elem_tag == TAG_ENUM`
-    /// (`ADR-0130`), or `None` for non-enum arrays.
+    /// (`docs/internals/sql-and-types.md`), or `None` for non-enum arrays.
     #[inline]
     #[must_use]
     pub fn enum_type_id(&self) -> Option<EnumTypeId> {
@@ -569,7 +569,7 @@ impl ArrayVal {
     }
 
     /// Formats this array as canonical PostgreSQL array text in `tz`, resolving enum labels via
-    /// `enums` (`ADR-0130`).
+    /// `enums` (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn format_pg_text_with_enums(
         &self,
@@ -596,7 +596,7 @@ impl ArrayVal {
     }
 
     /// Formats this array as canonical PostgreSQL array text in `tz` (`{...}` or `[lb:ub]={...}`;
-    /// `ADR-0128`).
+    /// `docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn format_pg_text_in_tz(&self, tz: &crate::TimeZone) -> String {
         self.format_pg_text_with_enums(tz, &|_| None)
@@ -645,7 +645,7 @@ impl ArrayVal {
     }
 
     /// Encodes this array into PostgreSQL v3 binary wire format, resolving enum labels via `enums`
-    /// (`ADR-0130`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn encode_pg_binary_with_enums(
         &self,
         elem_dt: DataType,
@@ -764,7 +764,7 @@ impl ExactSizeIterator for ArrayIter<'_> {}
 
 impl ArrayVal {
     /// Whether `self` and `other` have SQL-compatible element families (same tag, both numeric,
-    /// or both temporal; for enums, the same `EnumTypeId`; `ADR-0026`, `ADR-0104`, `ADR-0130`).
+    /// or both temporal; for enums, the same `EnumTypeId`; `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub fn same_sql_family(&self, other: &Self) -> bool {
@@ -777,7 +777,7 @@ impl ArrayVal {
     }
 
     /// Cross-type SQL array comparison (`ARRAY[1::int]` vs `ARRAY[1::bigint]`, mixed numeric or
-    /// temporal element types; `ADR-0026`, `ADR-0104`).
+    /// temporal element types; `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     ///
     /// Matches PostgreSQL `array_cmp`: row-major element comparison with inner `NULL` sorting
     /// LAST (`NULL > non-NULL`), then `nitems`, `ndim`, `dims[i]`, `lbounds[i]`. Returns
@@ -830,7 +830,7 @@ impl ArrayVal {
         Ok(self.lbounds().cmp(&other.lbounds()))
     }
 
-    /// Cross-type total ordering for `ORDER BY` over arrays (`ADR-0026`, `ADR-0104`).
+    /// Cross-type total ordering for `ORDER BY` over arrays (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn order_cmp(&self, other: &Self) -> Ordering {
         if self.0 == other.0 {
@@ -875,7 +875,7 @@ impl ArrayVal {
     }
 
     /// Cross-type SQL set equality (`DISTINCT`, `GROUP BY`, `UNION`, hash join) consistent with
-    /// [`Self::sql_set_hash`] (`ADR-0026`, `ADR-0104`).
+    /// [`Self::sql_set_hash`] (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn sql_set_eq(&self, other: &Self) -> bool {
         if self.0 == other.0 {
@@ -896,7 +896,7 @@ impl ArrayVal {
             .all(|(a, b)| a.sql_set_eq_scalar(&b))
     }
 
-    /// Cross-type SQL set hash consistent with [`Self::sql_set_eq`] (`ADR-0026`, `ADR-0104`).
+    /// Cross-type SQL set hash consistent with [`Self::sql_set_eq`] (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn sql_set_hash<H: Hasher>(&self, state: &mut H) {
         0xE0_u8.hash(state);
         sql_set_family(self.elem_tag()).hash(state);

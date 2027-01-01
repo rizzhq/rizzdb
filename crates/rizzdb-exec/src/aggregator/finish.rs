@@ -719,7 +719,7 @@ impl<'q> Aggregator<'q> {
                             AggFunc::Count => {
                                 int_column(sums.iter().map(|s| s.non_null).collect(), vec![true; n])
                             }
-                            // ADR-0026 / ADR-0058: integer inputs (`Int16`, `Int32`, `Int64`)
+                            // docs/internals/sql-and-types.md / ADR-0058: integer inputs (`Int16`, `Int32`, `Int64`)
                             // sum exactly in `i128` and finish as `Int64` with checked overflow
                             // (or `Decimal(38, 0)` when widened for partial `AVG` pre-aggregation).
                             AggFunc::Sum if agg.input.is_integer() => {
@@ -774,7 +774,7 @@ impl<'q> Aggregator<'q> {
                                 some,
                             ),
                             AggFunc::Sum => float_column(sums.iter().map(|s| s.float), some),
-                            // ADR-0026: exact 192-bit sum divided once via `select_div_scale`
+                            // docs/internals/sql-and-types.md: exact 192-bit sum divided once via `select_div_scale`
                             // for `Decimal` and single rounding to `f64` for integer types.
                             AggFunc::Avg
                                 if matches!(

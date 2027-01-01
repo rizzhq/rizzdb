@@ -10,7 +10,7 @@ use crate::reader::{Batches, Reader};
 use super::CatalogView;
 
 /// Overlay [`Reader`] that exposes virtual `pg_catalog.*` and `information_schema.*` views over
-/// the wrapped reader's live MVCC snapshot (ADR-0057).
+/// the wrapped reader's live MVCC snapshot (docs/internals/sql-and-types.md).
 pub(in crate::sql) struct CatalogReader<'a, R: Reader> {
     pub(super) inner: &'a R,
 }

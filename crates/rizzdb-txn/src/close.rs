@@ -1,4 +1,4 @@
-//! The engine's close (ADR-0039 decision 3): the `closed` flag and the **storage gate**.
+//! The engine's close (docs/internals/mvcc-and-transactions.md): the `closed` flag and the **storage gate**.
 //!
 //! `Engine::drop` sets `closed`, then takes the gate's exclusive side and releases it at once
 //! ([`CloseState::close`], a barrier), then stops the tasks and seals the WAL. Every storage,

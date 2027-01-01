@@ -1,6 +1,6 @@
 //! Isolated Linux `io_uring` backend for closure-scoped multi-file batched reads (`ADR-0123`).
 //!
-//! This is the only module in `rizzdb-log` permitted `#![allow(unsafe_code)]` (`ADR-0028`
+//! This is the only module in `rizzdb-log` permitted `#![allow(unsafe_code)]` (`docs/internals/memory-and-io.md`
 //! amendment). Every `unsafe` block is strictly confined to `io_uring` SQE submission (`sq.push`)
 //! over caller-borrowed buffers pinned for the full closure scope, enforced by:
 //!

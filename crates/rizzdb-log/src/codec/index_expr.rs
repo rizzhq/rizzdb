@@ -1,5 +1,5 @@
 //! Binary WAL and checkpoint codec for [`IndexExpr`], [`IndexKey`], and [`CastTarget`]
-//! (`ADR-0131`, `CATALOG_KIND_VERSION_14`).
+//! (`docs/internals/indexes-and-segments.md`, `CATALOG_KIND_VERSION_14`).
 
 use rizzdb_core::ast::CmpOp;
 use rizzdb_core::{

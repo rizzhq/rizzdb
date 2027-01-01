@@ -1,4 +1,4 @@
-//! Wait-free 64-bit multi-segment Full-Text Search evaluation (`ADR-0083`, `ADR-0046`):
+//! Wait-free 64-bit multi-segment Full-Text Search evaluation (`ADR-0083`, `docs/internals/indexes-and-segments.md`):
 //! - Exact global BM25 statistics (`doc_count`, `total_doc_len`) summed over segments + deltas;
 //! - Multi-layer masked term/prefix/typo/phrase resolution with zero-copy single-base fast path;
 //! - Exact 64-bit Okapi BM25 Block-Max WAND scoring (`k1 = 1.2`, `b = 0.75`, 2× title weight,

@@ -1223,7 +1223,7 @@ pub struct EshopReport {
     /// Rows the facet reads fetched, mean and max per operation.
     pub facet_rows_fetched: (f64, u64),
     /// Mutations each facet index's writer skipped during the measured window because they kept
-    /// its value (`Engine::index_unchanged_skips`; ADR-0031).
+    /// its value (`Engine::index_unchanged_skips`; docs/internals/indexes-and-segments.md).
     pub facet_unchanged_skips: [u64; 7],
     /// Per position, prune installs over the measured window
     /// (`Engine::index_prunes_by_position`), so the dirty-insert lines can be read against the

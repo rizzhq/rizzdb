@@ -1,4 +1,4 @@
-//! WAL record types (ADR-0002, ADR-0012).
+//! WAL record types (ADR-0002, docs/internals/mvcc-and-transactions.md).
 
 use rizzdb_core::{
     CatalogVersion, ColumnId, IndexDef, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
@@ -167,7 +167,7 @@ pub enum MutationOp {
     Put(Row),
     /// Delete.
     Delete,
-    /// An update of some slots of a live row (ADR-0027). The after-image is the
+    /// An update of some slots of a live row (docs/internals/storage-and-wal.md). The after-image is the
     /// version committed at `base_ts` (the one the patch supersedes), conformed to the
     /// definition at the record's catalog version, with `slots` replaced; replay checks that
     /// the live version is that one.
@@ -198,7 +198,7 @@ pub enum CatalogChange {
     /// Create a table.
     CreateTable(TableDef),
     /// Create a table together with one or more initially-ready ordered indexes atomically
-    /// (change tag 11, catalog record version 6; ADR-0056 amendment).
+    /// (change tag 11, catalog record version 6; docs/internals/mvcc-and-transactions.md amendment).
     CreateTableWithIndexes {
         /// The table definition.
         table: TableDef,
@@ -207,7 +207,7 @@ pub enum CatalogChange {
     },
     /// Create an index: a bitmap index (ADR-0008) or an ordered index (ADR-0029).
     CreateIndex(IndexDef),
-    /// Drop an index of either kind (change tag 6; ADR-0030).
+    /// Drop an index of either kind (change tag 6; docs/internals/indexes-and-segments.md).
     DropIndex {
         /// The index.
         index: rizzdb_core::IndexId,
@@ -217,12 +217,12 @@ pub enum CatalogChange {
         /// The table.
         table: TableId,
     },
-    /// An ordered index becomes readable (change tag 8; ADR-0030 decision 6).
+    /// An ordered index becomes readable (change tag 8; docs/internals/indexes-and-segments.md).
     IndexReady {
         /// The index.
         index: rizzdb_core::IndexId,
     },
-    /// An ordered index build failed permanently (change tag 10; ADR-0030).
+    /// An ordered index build failed permanently (change tag 10; docs/internals/indexes-and-segments.md).
     IndexFailed {
         /// The index.
         index: rizzdb_core::IndexId,
@@ -270,12 +270,12 @@ pub enum CatalogChange {
         /// The new index/constraint name.
         name: String,
     },
-    /// Create a persisted user-defined `ENUM` type (change tag 33, catalog record version 13; `ADR-0130`).
+    /// Create a persisted user-defined `ENUM` type (change tag 33, catalog record version 13; `docs/internals/sql-and-types.md`).
     CreateEnum(rizzdb_core::EnumDef),
     /// Replace a persisted user-defined `ENUM` type definition (`ADD VALUE`, `RENAME VALUE`, `RENAME TO`;
-    /// change tag 34, catalog record version 13; `ADR-0130`).
+    /// change tag 34, catalog record version 13; `docs/internals/sql-and-types.md`).
     AlterEnum(rizzdb_core::EnumDef),
-    /// Drop a persisted user-defined `ENUM` type (change tag 35, catalog record version 13; `ADR-0130`).
+    /// Drop a persisted user-defined `ENUM` type (change tag 35, catalog record version 13; `docs/internals/sql-and-types.md`).
     DropEnum {
         /// The dropped enum type ID (never reused).
         id: rizzdb_core::EnumTypeId,
@@ -283,7 +283,7 @@ pub enum CatalogChange {
         name: String,
     },
     /// Set or clear a persisted object comment (`COMMENT ON`; change tag 36, catalog record
-    /// version 15; `ADR-0132`).
+    /// version 15; `docs/internals/mvcc-and-transactions.md`).
     SetComment {
         /// Target object identity.
         target: rizzdb_core::CommentTarget,
@@ -292,7 +292,7 @@ pub enum CatalogChange {
     },
     /// An ordered, non-empty sequence of atomic catalog changes committed together in one WAL
     /// frame at one `commit_ts` and one `catalog_version` (change tag 12, catalog record version
-    /// 7; ADR-0012 amendment). Nested `Batch` variants are forbidden.
+    /// 7; docs/internals/mvcc-and-transactions.md amendment). Nested `Batch` variants are forbidden.
     Batch(Vec<CatalogChange>),
 }
 

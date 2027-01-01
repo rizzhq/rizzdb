@@ -1,4 +1,4 @@
-//! AST, JSON, and expression recursion-budget lint rules (`ADR-0066` amendment).
+//! AST, JSON, and expression recursion-budget lint rules (`docs/internals/sql-and-types.md`).
 //!
 //! Any recursive function (direct or intra-file mutually recursive) in untrusted AST, JSON, SQL,
 //! or expression-evaluation modules must thread an explicit `DepthBudget` parameter, invoke a

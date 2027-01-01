@@ -1,4 +1,4 @@
-//! Correlated subqueries run from their one bound statement (ADR-0074): what a subquery reads
+//! Correlated subqueries run from their one bound statement (docs/internals/query-execution.md): what a subquery reads
 //! under a `WITH` item that reads the outer row is never reused for another outer row, and a
 //! subquery in a grouped statement reads grouped columns only. Two subqueries with the same
 //! outer values never share cached rows, wherever they sit in an expression.

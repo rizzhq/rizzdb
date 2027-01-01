@@ -353,7 +353,7 @@ impl Aggregate {
         &self.types
     }
 
-    /// Pushes the `EXPLAIN` lines of the aggregation to `out` (ADR-0086).
+    /// Pushes the `EXPLAIN` lines of the aggregation to `out` (docs/internals/query-execution.md).
     pub(crate) fn explain(
         &self,
         env: &Env<'_>,

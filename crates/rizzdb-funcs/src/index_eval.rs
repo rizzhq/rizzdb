@@ -1,5 +1,5 @@
 //! Deterministic, pure row-expression evaluator for partial and expression ordered indexes
-//! (`ADR-0131`).
+//! (`docs/internals/indexes-and-segments.md`).
 //!
 //! Used by `rizzdb-index`, `rizzdb-txn`, and `rizzdb-store` so live writes, MVCC overlays, online
 //! background backfills, WAL crash recovery, and offline `VERIFY` compute identical index keys
@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Fixed UTC, catalog-free, deterministic [`rizzdb_core::ctx::Resources`] context for `IMMUTABLE`
-/// index expression evaluation (`ADR-0131`).
+/// index expression evaluation (`docs/internals/indexes-and-segments.md`).
 const PURE_RC: Unmetered = Unmetered { micros: 0 };
 
 /// Evaluates an [`IndexExpr`] over a single table `row` (indexed by `ColumnId::index()`).
@@ -36,7 +36,7 @@ pub fn eval_index_expr(expr: &IndexExpr, row: &[Value]) -> Result<Value> {
 /// Evaluates a partial-index `WHERE` predicate over `row`.
 ///
 /// Returns `Ok(true)` iff the predicate evaluates to `Value::Bool(true)`, `Ok(false)` for
-/// `Value::Bool(false)` or `Value::Null`, and an error for any non-boolean value (`ADR-0131`).
+/// `Value::Bool(false)` or `Value::Null`, and an error for any non-boolean value (`docs/internals/indexes-and-segments.md`).
 ///
 /// # Errors
 ///
@@ -55,7 +55,7 @@ pub fn eval_index_predicate(predicate: &IndexExpr, row: &[Value]) -> Result<bool
     }
 }
 
-/// Evaluates a partial/expression ordered index's key tuple for `row` (`ADR-0131`).
+/// Evaluates a partial/expression ordered index's key tuple for `row` (`docs/internals/indexes-and-segments.md`).
 ///
 /// Evaluates `predicate` **before** any key expression: when `predicate` evaluates to `FALSE` or
 /// `NULL`, returns `Ok(None)` immediately without evaluating key expressions (preventing

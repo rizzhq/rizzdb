@@ -1,5 +1,5 @@
 //! End-to-end integration tests for manifest-registered segmented JSON path bitmap indexes
-//! (`ADR-0083`, `ADR-0049`): >256 distinct paths with bounded resident delta memory, delta/base
+//! (`ADR-0083`, `docs/internals/indexes-and-segments.md`): >256 distinct paths with bounded resident delta memory, delta/base
 //! merge policy, native 64-bit `RowId`s, WAL-tail-only crash recovery across all three row
 //! storages, MVCC historical dirty rechecks across flushes and merges, online backup/restore,
 //! `DROP INDEX` segment retirement, and `IndexVsScanOracle` parity.

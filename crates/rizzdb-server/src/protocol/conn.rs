@@ -803,7 +803,7 @@ fn send_extended_error(
 
 /// Returns `true` when `err` represents an outbound pgwire write failure (including `COPY TO
 /// STDOUT`) that may have left the wire stream mid-frame and must terminate the connection
-/// (`ADR-0100`).
+/// (`docs/internals/server-and-security.md`).
 pub(super) fn is_fatal_write_err(err: &Error) -> bool {
     matches!(
         err,

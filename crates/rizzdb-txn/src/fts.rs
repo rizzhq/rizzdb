@@ -1,5 +1,5 @@
 //! Full-Text Search `SegmentFamily` adapter, parallel/spilling base builder, and 64-bit MVCC
-//! BM25 query evaluator (`ADR-0107`, `ADR-0083`, `ADR-0046`).
+//! BM25 query evaluator (`docs/internals/indexes-and-segments.md`, `ADR-0083`, `docs/internals/indexes-and-segments.md`).
 
 use rizzdb_core::FxMap;
 use std::collections::BTreeMap;
@@ -59,7 +59,7 @@ pub struct FtsHits {
     pub ids: Vec<RowId>,
 }
 
-/// [`SegmentFamily`] implementation for `IndexKind::Fulltext` (`ADR-0107`).
+/// [`SegmentFamily`] implementation for `IndexKind::Fulltext` (`docs/internals/indexes-and-segments.md`).
 #[derive(Debug)]
 pub(crate) struct FtsFamily;
 
@@ -876,7 +876,7 @@ fn build_fts_wave_from_groups64(
 }
 
 impl EngineInner {
-    /// Commits `CREATE FULLTEXT INDEX` via the unified segmented-index creation path (`ADR-0107`).
+    /// Commits `CREATE FULLTEXT INDEX` via the unified segmented-index creation path (`docs/internals/indexes-and-segments.md`).
     pub(crate) fn create_fulltext_index_inner(
         &self,
         name: &str,

@@ -43,7 +43,7 @@ fn temp_index_spill_name(table_id: rizzdb_core::TableId, index_id: IndexId) -> S
     format!("txn-spill-{tag:016x}-{seq:08x}.tmp")
 }
 
-/// 8-byte `ADR-0053` magic header for temporary chunked-index spill files.
+/// 8-byte `docs/internals/storage-and-wal.md` magic header for temporary chunked-index spill files.
 const INDEX_SPILL_MAGIC: [u8; 8] = *b"RZSPLI\0\x01";
 const INDEX_SPILL_HDR_LEN: usize = 8;
 const INDEX_SPILL_FRAME_HDR: usize = 8;
@@ -59,7 +59,7 @@ fn spill_corrupt(file: &str, offset: u64, reason: impl std::fmt::Display) -> Err
     Error::storage_corrupted(file.to_owned(), offset, reason.to_string())
 }
 
-/// Poison-on-error writer for a temporary `RZSPLI\0\x01` index spill file (`ADR-0053`).
+/// Poison-on-error writer for a temporary `RZSPLI\0\x01` index spill file (`docs/internals/storage-and-wal.md`).
 struct IndexSpillWriter {
     file: Box<dyn rizzdb_log::VfsFile>,
     name: String,

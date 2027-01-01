@@ -98,9 +98,21 @@ oracles alongside ordinary unit tests.
   step-by-step countdown failpoints on `MemoryManager` reservations and cancel checks across
   `k = 1..N` verifying zero panics, zero leaked reservations, bounded cancel latency, and strict
   `VERIFY` error classification.
-- **`spill_oracle_harness`, `ltm-oracle` & `resource-cap`:** Verify spilled execution matches
-  in-memory results with zero leaked reservations (including larger-than-memory datasets in
-  `ltm-oracle`) and keep hostile SQL within RAM/time ceilings.
+- **Type & value agreement oracle (`rizzdb_core::result::check_type_agreement`, `type-oracle`):**
+  Under `rizzdb-query`'s `testing` feature (enabled in all unit, SLT, differential, and fuzz test
+  builds; compiled out of production), every row-returning SQL entry point describes the statement
+  on the same snapshot, verifies result column names/types and `DataType::admits` per non-NULL
+  value (`Column::push` also asserts `admits` under `type-oracle`), and cross-checks `rizzdb_sql::bind`
+  with `check_final_types` using typed `TypeAgreementError`/`AgreementError` diagnostics.
+- **`spill_oracle_harness`, `ltm-oracle` & `resource-cap` (`crates/rizzdb-bench/tests/resource/`):**
+  Verify spilled execution matches in-memory results with zero leaked reservations (including
+  larger-than-memory datasets in `ltm-oracle`). The `resource` oracle installs `CountingAlloc` as
+  the global allocator against a seeded fixture (8 MiB query pool, 1 s timeout, 16 MiB engine
+  budget, 2 MiB thread stack, 48 MiB hard allocator cap = 6× pool) and runs pinned reproducers
+  plus 400 generated wide-row/deep-expression/nested-derived-table cases per seed across 4 seeds
+  (row + column) in crash-isolated child processes; any crash, cap overrun, or > 2 s post-timeout
+  stall fails with a one-line `RIZZDB_SEED=... RIZZDB_RESOURCE_CASE=...` reproducer
+  (`RIZZDB_RESOURCE_UNCAPPED` / `RIZZDB_RESOURCE_SQL` support ad-hoc profiling).
 
 ### Fuzzing, Static Guardrails & Test Strength
 - **`cargo-fuzz` (`fuzz/`, `fuzz-smoke.py`, `fuzz-weekly.yml`):** Coverage-guided libFuzzer

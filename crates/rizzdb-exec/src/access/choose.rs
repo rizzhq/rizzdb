@@ -170,7 +170,7 @@ pub(crate) fn choose_with_base(
             };
             Some((Prefilter::Bitmap(scan, exact), extra_answered, kept))
         };
-    // Native JSONB path-level selectivity for residual JSONB filter conjuncts (`ADR-0129`).
+    // Native JSONB path-level selectivity for residual JSONB filter conjuncts (`docs/internals/query-execution.md`).
     let (jsonb_est_count, jsonb_est_sel): (usize, f64) = {
         let mut count = 0usize;
         let mut sel = 1.0_f64;
@@ -343,7 +343,7 @@ pub(crate) fn choose_with_base(
         if !storage.index_readable(idx.id) {
             continue;
         }
-        // Soundness gate (`ADR-0131`): a partial index may ONLY be considered when the query's
+        // Soundness gate (`docs/internals/indexes-and-segments.md`): a partial index may ONLY be considered when the query's
         // `WHERE` filter strongly implies the index's predicate under 3VL.
         if let Some(pred) = predicate
             && !rizzdb_sql::implication::typed_filter_implies(&facts.raw_conjuncts, pred, t.slots)

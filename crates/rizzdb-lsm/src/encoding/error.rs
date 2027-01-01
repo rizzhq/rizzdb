@@ -1,4 +1,4 @@
-//! Zero-allocation `Copy` error enum for column-chunk and row-group decoding (`ADR-0124`).
+//! Zero-allocation `Copy` error enum for column-chunk and row-group decoding (`docs/internals/crates-and-errors.md`).
 
 use std::fmt;
 
@@ -12,7 +12,7 @@ use crate::encoding::ts_codecs::TsDecodeError;
 use crate::fsst::FsstDecodeError;
 
 /// Zero-allocation `Copy` error for column-chunk encodings, row-group metadata, and row-group
-/// decoding/validation (`ADR-0124`).
+/// decoding/validation (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnDecodeError {
     /// FOR header, bitpacking, or chunk CRC error.

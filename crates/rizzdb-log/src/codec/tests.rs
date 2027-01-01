@@ -514,7 +514,7 @@ mod unit_tests {
         );
     }
 
-    /// Value tags 6 (`Decimal`: scale, units), 7 (ADR-0026 decision 7),
+    /// Value tags 6 (`Decimal`: scale, units), 7 (docs/internals/sql-and-types.md),
     /// (`Date`: days `i32`), 8 (`Timestamp`: micros `i64`), and the data-type encoding (tag,
     /// then precision and scale for `Decimal`); out-of-range values and invalid decimal types
     /// are decode errors.
@@ -682,7 +682,7 @@ mod unit_tests {
         assert_eq!(encode_record(&catalog), expected);
     }
 
-    /// A `CreateTable` with a composite key of new types (ADR-0025) encodes
+    /// A `CreateTable` with a composite key of new types (docs/internals/storage-and-wal.md) encodes
     /// `key_count: u8`, then the key column ids (`u16` each), in key order; a key count of 0
     /// or above 16 is a decode error.
     #[test]
@@ -743,7 +743,7 @@ mod unit_tests {
         }
     }
 
-    /// A patch (ADR-0027) is mutation tag 2, `base_ts: u64`,
+    /// A patch (docs/internals/storage-and-wal.md) is mutation tag 2, `base_ts: u64`,
     /// `count: u32`, then per slot `column: u16` and a value. The e-shop's stock decrement (one
     /// `Int64` slot) is a 36-byte mutation. Non-canonical patches are decode errors.
     #[test]

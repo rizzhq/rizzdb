@@ -46,7 +46,7 @@ struct BatchUpdatePlan<'a> {
 }
 
 /// Conservative lower bound on the WAL commit-record bytes contributed by a single buffered
-/// [`WriteOp`] (uses [`rizzdb_core::Value::physical`] per ADR-0026).
+/// [`WriteOp`] (uses [`rizzdb_core::Value::physical`] per docs/internals/sql-and-types.md).
 pub(super) fn estimate_write_op_bytes(op: &WriteOp) -> usize {
     use rizzdb_core::Physical;
     let value_bytes = |v: &Value| -> usize {

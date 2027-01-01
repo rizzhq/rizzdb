@@ -1,4 +1,4 @@
-//! [`Date`], [`TimestampMicros`], UUID, and PostgreSQL float text/binary helpers (`ADR-0026`).
+//! [`Date`], [`TimestampMicros`], UUID, and PostgreSQL float text/binary helpers (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -342,7 +342,7 @@ impl TimestampMicros {
     }
 
     /// Truncates this UTC `TIMESTAMPTZ` instant to `field` in `tz`, matching PostgreSQL
-    /// `timestamptz_trunc_internal` (`ADR-0128`): sub-day units preserve the instant's offset
+    /// `timestamptz_trunc_internal` (`docs/internals/sql-and-types.md`): sub-day units preserve the instant's offset
     /// across fall-back folds, while `day` and coarser units re-resolve the offset at local
     /// midnight.
     pub fn date_trunc_in_tz(self, field: &str, tz: &super::TimeZone) -> Result<TimestampMicros> {
@@ -387,7 +387,7 @@ impl TimestampMicros {
     }
 
     /// Extracts a SQL `EXTRACT` / `DATE_PART` field from this UTC `TIMESTAMPTZ` in `tz`
-    /// (`ADR-0128`): `epoch` is always UTC seconds, `timezone`/`timezone_hour`/`timezone_minute`
+    /// (`docs/internals/sql-and-types.md`): `epoch` is always UTC seconds, `timezone`/`timezone_hour`/`timezone_minute`
     /// report the active east-of-UTC displacement, and civil fields use the local wall clock.
     #[allow(clippy::cast_precision_loss)]
     pub fn extract_field_in_tz(self, field: &str, tz: &super::TimeZone) -> Result<f64> {
@@ -458,7 +458,7 @@ impl TimestampMicros {
     }
 
     /// Parses a PostgreSQL `TIMESTAMPTZ` string with optional explicit offset/abbreviation,
-    /// falling back to `tz` when the literal omits an explicit timezone suffix (`ADR-0128`).
+    /// falling back to `tz` when the literal omits an explicit timezone suffix (`docs/internals/sql-and-types.md`).
     pub fn parse_pg_tz_in(text: &str, tz: &super::TimeZone) -> Result<TimestampMicros> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -523,7 +523,7 @@ impl TimestampMicros {
 
     /// Formats this UTC timestamp in PostgreSQL `ISO, MDY` `TIMESTAMPTZ` text format in `tz`
     /// (`YYYY-MM-DD HH:MM:SS[.frac]±HH[:MM[:SS]]` with trailing fractional zeros trimmed;
-    /// `ADR-0128`).
+    /// `docs/internals/sql-and-types.md`).
     pub fn format_pg_tz_in(&self, tz: &super::TimeZone) -> String {
         if tz.is_utc() {
             return self.format_pg_tz();
@@ -726,7 +726,7 @@ pub fn canonicalize_uuid(text: &str) -> Result<String> {
 
 /// Order-preserving bijection from 16 big-endian UUID bytes to `i128` (`[0x00; 16]` → `i128::MIN`,
 /// `[0xff; 16]` → `i128::MAX`) so [`DataType::Uuid`] shares [`PhysicalType::I128`] columns, zone
-/// maps, and memcomparable key encodings (`ADR-0026`, `ADR-0098`).
+/// maps, and memcomparable key encodings (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
 #[inline]
 #[must_use]
 pub const fn uuid_to_i128(bytes: [u8; 16]) -> i128 {

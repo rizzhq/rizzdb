@@ -1,5 +1,5 @@
 //! Server-level memory-pressure watchdog, active-query memory registry, and typed cancellation
-//! reasons (`ADR-0120`).
+//! reasons (`docs/internals/memory-and-io.md`).
 //!
 //! Combines live allocator usage (`CountingAlloc` or `MemoryManager::total_used`) with
 //! non-reclaimable OS/cgroup working-set bytes (`memory.current - inactive_file` on cgroup v2,
@@ -24,7 +24,7 @@ use rizzdb_query::Statement;
 
 use crate::system::SystemTelemetry;
 
-/// Typed reason explaining why a connection's active statement was cancelled (`ADR-0120`).
+/// Typed reason explaining why a connection's active statement was cancelled (`docs/internals/memory-and-io.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CancelReason {
@@ -173,7 +173,7 @@ impl CancelSlot {
     }
 }
 
-/// Discrete memory-pressure degradation tier (`ADR-0120`).
+/// Discrete memory-pressure degradation tier (`docs/internals/memory-and-io.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum PressureLevel {
@@ -238,7 +238,7 @@ impl MemoryPressureSample {
 /// Injectable pressure sampler hook for deterministic testing of the watchdog state machine.
 pub type PressureSampleProvider = Arc<dyn Fn() -> MemoryPressureSample + Send + Sync>;
 
-/// Configuration for the `rizzdb-server` background memory-pressure watchdog (`ADR-0120`).
+/// Configuration for the `rizzdb-server` background memory-pressure watchdog (`docs/internals/memory-and-io.md`).
 #[derive(Clone)]
 pub struct MemoryPressureConfig {
     /// Soft memory ceiling (Critical enters at `100%`, High at `90%`, Soft at `80%`, with a 5%
@@ -372,7 +372,7 @@ impl ActiveQueryEntry {
 }
 
 /// Registry of currently executing queries keyed by monotonic query ID, enabling O(active queries)
-/// heaviest-query selection without touching the engine core (`ADR-0120`).
+/// heaviest-query selection without touching the engine core (`docs/internals/memory-and-io.md`).
 #[derive(Default)]
 pub(crate) struct ActiveQueryRegistry {
     next_id: AtomicU64,
@@ -474,7 +474,7 @@ struct WatchdogTiming {
     last_cancel: Option<Instant>,
 }
 
-/// Shared memory-pressure controller owned by `ServerRuntime` (`ADR-0120`).
+/// Shared memory-pressure controller owned by `ServerRuntime` (`docs/internals/memory-and-io.md`).
 pub(crate) struct MemoryPressureController {
     config: Option<MemoryPressureConfig>,
     pub(crate) active_queries: ActiveQueryRegistry,

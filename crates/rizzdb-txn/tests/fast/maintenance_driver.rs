@@ -1,4 +1,4 @@
-//! The maintenance driver on the engine (ADR-0042): the worker pool's step count on
+//! The maintenance driver on the engine (docs/internals/storage-and-wal.md): the worker pool's step count on
 //! an idle engine (no polling, only the fallback tick's wake-ups) and the pool's
 //! tables after tasks end. Time is a `SimClock` shared by the engine and the pool, so what runs
 //! is decided by the clock's moves; real time only bounds the waits for the workers.
@@ -107,7 +107,7 @@ fn an_idle_engine_steps_only_at_the_tick() {
     assert_eq!((stats.tasks, stats.timers), (0, 0), "{stats:?}");
 }
 
-/// Item 2 (ADR-0042 decision 1): `EngineConfig::default()` runs maintenance on an owned pool:
+/// Item 2 (docs/internals/storage-and-wal.md): `EngineConfig::default()` runs maintenance on an owned pool:
 /// an LSM table gets its storage and checkpoint tasks without any executor named; committers
 /// stalled by frozen memtables wait for the storage task instead of helping (no help call),
 /// and the writes go through. `Maintenance::Manual` spawns nothing (I5).
@@ -157,7 +157,7 @@ fn the_default_configuration_maintains_itself_and_committers_do_not_help() {
     assert_eq!(manual.task_count(), 0, "nothing runs in the background");
 }
 
-/// Item 4 (ADR-0042 decision 3, spec "GC task"): with a background executor GC runs by
+/// Item 4 (docs/internals/storage-and-wal.md spec "GC task"): with a background executor GC runs by
 /// itself: no pass before `gc_interval` has passed since the start, one pass after it that
 /// prunes the updated rows' old versions, no pass while nothing changed, and `gc()` called
 /// concurrently with the task keeps working (both count in `RetentionStats::gc_passes`).
@@ -452,7 +452,7 @@ fn settle_runs_until_no_task_has_work() {
     assert!(!e.settle(Duration::ZERO).unwrap());
 }
 
-/// Criterion 1 (ADR-0042 decision 1): an engine on real files (which prefer WAL
+/// Criterion 1 (docs/internals/storage-and-wal.md): an engine on real files (which prefer WAL
 /// preallocation) with `EngineConfig::default()`, only its LSM sizes, checkpoint volume and
 /// WAL segment scaled down so that a short run reaches every kind of work, sees only commits
 /// and reads. Its statistics show flushes, compactions, checkpoints, WAL spares made and

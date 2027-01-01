@@ -1,5 +1,5 @@
 //! MVCC snapshot reads, filtered facet counts, bitmap scans, and estimates over segmented
-//! bitmap indexes (`ADR-0083`, `ADR-0032`, `ADR-0033`, `ADR-0008`).
+//! bitmap indexes (`ADR-0083`, `docs/internals/indexes-and-segments.md`, `docs/internals/indexes-and-segments.md`, `ADR-0008`).
 //!
 //! A [`BitmapSnapshot`] captures an immutable point-in-time view of an index:
 //! `(base, deltas, frozen, active, lower, upper)`.
@@ -77,7 +77,7 @@ impl BitmapSnapshot {
     ///
     /// Commits on the indexed table apply synchronously in `CommitSection` before `visible_ts`
     /// advances, whereas commits on other tables advance `visible_ts` past `self.upper` without
-    /// invalidating this index's snapshot (`ADR-0107`).
+    /// invalidating this index's snapshot (`docs/internals/indexes-and-segments.md`).
     #[inline]
     pub fn covers(&self, read_ts: Timestamp) -> bool {
         self.lower <= read_ts
@@ -882,7 +882,7 @@ fn own_set(own: &[OwnRow<'_>]) -> Candidates {
     w
 }
 
-/// Filtered, disjunctive facet counts over segmented bitmap indexes (`ADR-0032`, `ADR-0083`).
+/// Filtered, disjunctive facet counts over segmented bitmap indexes (`docs/internals/indexes-and-segments.md`, `ADR-0083`).
 #[allow(clippy::too_many_arguments)]
 pub fn facet_counts_segmented<R: RowSource + ?Sized>(
     plan: &FacetPlan,

@@ -1,5 +1,5 @@
 //! Binding, type-checking, and single-authority `IMMUTABLE` validation for partial and expression
-//! ordered indexes and `ON CONFLICT` inference specifications (`ADR-0131`).
+//! ordered indexes and `ON CONFLICT` inference specifications (`docs/internals/indexes-and-segments.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -35,7 +35,7 @@ fn arith_to_index_op(op: SqlArithOp) -> IndexArithOp {
 }
 
 /// Rejects subqueries, aggregates, window functions, and parameters on raw `SqlExpr` with
-/// `SchemaErrorKind::InvalidObjectDefinition` (`42P17`) before `RowBinder` runs (`ADR-0131`).
+/// `SchemaErrorKind::InvalidObjectDefinition` (`42P17`) before `RowBinder` runs (`docs/internals/indexes-and-segments.md`).
 fn check_raw_index_expr_allowed(expr: &SqlExpr, place: &str) -> Result<()> {
     let mut stack = vec![expr];
     while let Some(node) = stack.pop() {
@@ -151,7 +151,7 @@ fn unwrap_array_elem_dt(dt: Option<DataType>) -> Option<DataType> {
 
 /// Single-authority immutability validation for scalar function/operator calls shared by both
 /// DDL binding (`lower_typed_inner`) and planner query lowering (`try_lower_query_expr`;
-/// `ADR-0131`).
+/// `docs/internals/indexes-and-segments.md`).
 fn is_immutable_func_call(name: &str, arg_types: &[Option<DataType>]) -> bool {
     if !is_immutable_index_func(name, arg_types) {
         return false;
@@ -208,7 +208,7 @@ fn is_immutable_func_call(name: &str, arg_types: &[Option<DataType>]) -> bool {
 }
 
 /// Lowers a bound, coerced [`BoundRowExpr`] to a `ColumnId`-bound [`IndexExpr`], enforcing the
-/// single-authority PostgreSQL 19 `IMMUTABLE` contract (`42P17`; `ADR-0131`).
+/// single-authority PostgreSQL 19 `IMMUTABLE` contract (`42P17`; `docs/internals/indexes-and-segments.md`).
 fn lower_bound_row_expr(
     bound: &BoundRowExpr,
     place: &str,
@@ -478,7 +478,7 @@ fn lower_typed_inner(
 }
 
 /// Binds one parsed `CREATE INDEX` key element (plain column or SQL expression) against `table`
-/// and `catalog`, returning a validated [`IndexKey`] (`ADR-0131`).
+/// and `catalog`, returning a validated [`IndexKey`] (`docs/internals/indexes-and-segments.md`).
 ///
 /// Parenthesized single column references `(col)` normalize to [`IndexKey::Column`].
 ///
@@ -506,7 +506,7 @@ pub fn bind_parsed_index_key<C: CatalogLookup>(
 }
 
 /// Binds an already-parsed [`SqlExpr`] as an ordered index key element (used by both
-/// `CREATE INDEX` and `ON CONFLICT (expr)`) (`ADR-0131`).
+/// `CREATE INDEX` and `ON CONFLICT (expr)`) (`docs/internals/indexes-and-segments.md`).
 pub(crate) fn bind_sql_index_key<C: CatalogLookup>(
     catalog: &C,
     table: &TableDef,
@@ -549,7 +549,7 @@ pub(crate) fn bind_sql_index_key<C: CatalogLookup>(
 }
 
 /// Parses, binds, and validates a partial-index `WHERE` predicate SQL string against `table`
-/// (`ADR-0131`).
+/// (`docs/internals/indexes-and-segments.md`).
 ///
 /// # Errors
 ///
@@ -565,7 +565,7 @@ pub fn bind_index_predicate_sql<C: CatalogLookup>(
 }
 
 /// Binds an already-parsed [`SqlExpr`] as a partial-index or `ON CONFLICT ... WHERE` predicate
-/// (`ADR-0131`).
+/// (`docs/internals/indexes-and-segments.md`).
 pub(crate) fn bind_sql_index_predicate<C: CatalogLookup>(
     catalog: &C,
     table: &TableDef,
@@ -596,7 +596,7 @@ pub(crate) fn bind_sql_index_predicate<C: CatalogLookup>(
 
 /// Best-effort read-only lowering of a query [`TypedExpr`] (whose depth-0 slots map through
 /// `slot_to_col` into table [`ColumnId`]s) into an [`IndexExpr`] for planner expression-index
-/// matching and partial-index implication (`ADR-0131`).
+/// matching and partial-index implication (`docs/internals/indexes-and-segments.md`).
 ///
 /// Returns `None` for any expression containing parameters, correlated outer references,
 /// subqueries, aggregates, window functions, or non-`IMMUTABLE` operators/functions.

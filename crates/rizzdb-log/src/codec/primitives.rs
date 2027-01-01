@@ -256,13 +256,13 @@ pub enum ValueTag {
     Timestamptz = 18,
     /// `Value::Array`
     Array = 19,
-    /// Out-of-row `Value::Array` [`BlobRef`] (`ADR-0089`, `ADR-0104`)
+    /// Out-of-row `Value::Array` [`BlobRef`] (`ADR-0089`, `docs/internals/sql-and-types.md`)
     BlobArray = 20,
-    /// `Value::Time` (`ADR-0127`)
+    /// `Value::Time` (`docs/internals/sql-and-types.md`)
     Time = 21,
-    /// `Value::Interval` (`ADR-0127`)
+    /// `Value::Interval` (`docs/internals/sql-and-types.md`)
     Interval = 22,
-    /// `Value::Enum` (`ADR-0130`)
+    /// `Value::Enum` (`docs/internals/sql-and-types.md`)
     Enum = 23,
 }
 
@@ -337,7 +337,7 @@ pub const TAG_BLOB_TEXT: u8 = ValueTag::BlobText.as_u8();
 pub const TAG_BLOB_JSON: u8 = ValueTag::BlobJson.as_u8();
 /// Value tag for an out-of-row [`Value::Bytes`] [`BlobRef`] (`ADR-0089`).
 pub const TAG_BLOB_BYTES: u8 = ValueTag::BlobBytes.as_u8();
-/// Value tag for an out-of-row [`Value::Array`] [`BlobRef`] (`ADR-0089`, `ADR-0104`).
+/// Value tag for an out-of-row [`Value::Array`] [`BlobRef`] (`ADR-0089`, `docs/internals/sql-and-types.md`).
 pub const TAG_BLOB_ARRAY: u8 = ValueTag::BlobArray.as_u8();
 
 const _: () = {

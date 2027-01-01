@@ -1,5 +1,5 @@
 //! Integration tests for multi-table `TRUNCATE`, `ON DELETE/UPDATE SET DEFAULT`,
-//! `COMMENT ON` / `pg_description`, and `FETCH FIRST/NEXT ... {ONLY | WITH TIES}` (`ADR-0132`).
+//! `COMMENT ON` / `pg_description`, and `FETCH FIRST/NEXT ... {ONLY | WITH TIES}` (`docs/internals/mvcc-and-transactions.md`).
 
 use std::sync::Arc;
 

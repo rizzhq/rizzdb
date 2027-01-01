@@ -18,14 +18,14 @@ use super::{ColumnDef, MAX_KEY_COLUMNS, TableDef};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexKind {
     /// A bitmap index (ADR-0008) over 1 to [`MAX_BITMAP_COLUMNS`] distinct live `NOT NULL`
-    /// columns, its *positions* (ADR-0033 decision 1): an unbanded position's column is of an
+    /// columns, its *positions* (docs/internals/indexes-and-segments.md): an unbanded position's column is of an
     /// index type ([`DataType::is_index_type`]), a banded one's of a bandable type
     /// ([`DataType::is_bandable`]).
     Bitmap {
         /// The positions, in index order.
         columns: Vec<BitmapColumn>,
     },
-    /// An ordered index (`ADR-0029`, `ADR-0131`): 1 to 16 key elements (plain live columns or
+    /// An ordered index (`ADR-0029`, `docs/internals/indexes-and-segments.md`): 1 to 16 key elements (plain live columns or
     /// compiled `IMMUTABLE` expressions of an ordered-index type), nullable allowed, in index
     /// order, with an optional `IMMUTABLE` partial-index predicate.
     Ordered {
@@ -41,12 +41,12 @@ pub enum IndexKind {
     },
     /// An inverted roaring-bitmap full-text index over 1 to 16 distinct live `Text` or `Json`
     /// columns (`columns[0]` receives 2× title boost in BM25; `columns[1..]` form the body;
-    /// `ADR-0049` tokenizes leaf string values of `Json` columns).
+    /// `docs/internals/indexes-and-segments.md` tokenizes leaf string values of `Json` columns).
     Fulltext {
         /// The indexed `Text` or `Json` columns (`columns[0]` is primary/title-boosted).
         columns: Vec<ColumnId>,
     },
-    /// Dynamic JSON path roaring-bitmap index over a single live `Json` column (`ADR-0049`),
+    /// Dynamic JSON path roaring-bitmap index over a single live `Json` column (`docs/internals/indexes-and-segments.md`),
     /// mapping `(dot_path, typed_scalar_value)` pairs to document bitmaps.
     JsonBitmap {
         /// The indexed `Json` column.
@@ -54,10 +54,10 @@ pub enum IndexKind {
     },
 }
 
-/// Most columns of an ordered index (as of a composite primary key, ADR-0025).
+/// Most columns of an ordered index (as of a composite primary key, docs/internals/storage-and-wal.md).
 pub const MAX_INDEX_COLUMNS: usize = MAX_KEY_COLUMNS;
 
-/// Most columns (positions) of a bitmap index (ADR-0033 decision 1).
+/// Most columns (positions) of a bitmap index (docs/internals/indexes-and-segments.md).
 pub const MAX_BITMAP_COLUMNS: usize = 16;
 
 /// One position of a bitmap index: a column, and the bands its value is mapped to (`None`: the
@@ -90,7 +90,7 @@ impl BitmapColumn {
 }
 
 /// An index of a table: a bitmap index (ADR-0008), an ordered index (ADR-0029), a full-text
-/// index, or a dynamic JSON path bitmap index (`ADR-0049`).
+/// index, or a dynamic JSON path bitmap index (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexDef {
     /// Index identifier (all index kinds share one id space; ids are never reused).
@@ -103,7 +103,7 @@ pub struct IndexDef {
     pub kind: IndexKind,
 }
 
-/// Explicit catalog dependency recorded for a persisted SQL view (`ADR-0099`, `ADR-0130`).
+/// Explicit catalog dependency recorded for a persisted SQL view (`docs/internals/mvcc-and-transactions.md`, `docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ViewDep {
     /// Dependency on a table (`column_id = None` for whole-table, `Some(cid)` for a column).
@@ -123,7 +123,7 @@ pub enum ViewDep {
         /// Canonical sequence key.
         name: String,
     },
-    /// Dependency on a persisted user-defined `ENUM` type (`ADR-0130`).
+    /// Dependency on a persisted user-defined `ENUM` type (`docs/internals/sql-and-types.md`).
     Enum {
         /// Referenced enum type ID.
         id: EnumTypeId,
@@ -136,11 +136,11 @@ pub struct ViewDef {
     /// View name (case-preserved; matched ASCII case-insensitively).
     pub name: String,
     /// Defining `SELECT` query SQL text (with `SELECT *` / `t.*` expanded at view creation,
-    /// `ADR-0099`).
+    /// `docs/internals/mvcc-and-transactions.md`).
     pub sql: String,
     /// Output column names and types validated at creation/replacement time.
     pub columns: Vec<(String, DataType)>,
-    /// Explicit ID-based catalog dependencies (`ADR-0099`).
+    /// Explicit ID-based catalog dependencies (`docs/internals/mvcc-and-transactions.md`).
     pub deps: Vec<ViewDep>,
 }
 
@@ -267,7 +267,7 @@ pub struct SequenceDef {
     pub is_called: bool,
     /// Optional owning `(table_key, column_name)` for display / legacy compatibility.
     pub owned_by: Option<(String, String)>,
-    /// Stable ID-based owner `(TableId, ColumnId)` (`ADR-0099`); survives `RENAME COLUMN` and is
+    /// Stable ID-based owner `(TableId, ColumnId)` (`docs/internals/mvcc-and-transactions.md`); survives `RENAME COLUMN` and is
     /// remapped on `TRUNCATE`.
     pub owned_by_id: Option<(TableId, ColumnId)>,
     /// Optional `GENERATED ... AS IDENTITY` kind when backing an identity column.
@@ -479,7 +479,7 @@ impl SequenceDef {
 }
 
 impl IndexKind {
-    /// Constructs a plain (full-table, column-only) ordered index kind (`ADR-0029`, `ADR-0131`).
+    /// Constructs a plain (full-table, column-only) ordered index kind (`ADR-0029`, `docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn ordered_plain(columns: Vec<ColumnId>, desc: Vec<bool>, unique: bool) -> Self {
         Self::Ordered {
@@ -504,7 +504,7 @@ impl IndexDef {
         }
     }
 
-    /// A dynamic JSON path bitmap index on `column` (`ADR-0049`).
+    /// A dynamic JSON path bitmap index on `column` (`docs/internals/indexes-and-segments.md`).
     pub fn json_bitmap(id: IndexId, name: &str, table: TableId, column: ColumnId) -> Self {
         Self {
             id,
@@ -529,7 +529,7 @@ impl IndexDef {
     }
 
     /// Unique sorted list of every [`ColumnId`] read by this index — including plain keys,
-    /// expression key subtrees, and any partial-index predicate (`ADR-0131`).
+    /// expression key subtrees, and any partial-index predicate (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn referenced_columns(&self) -> Vec<ColumnId> {
         match &self.kind {
@@ -562,7 +562,7 @@ impl IndexDef {
         table.primary_key_index == Some(self.id)
     }
 
-    /// An ordered index's key elements, borrowed (empty for other index kinds; `ADR-0131`).
+    /// An ordered index's key elements, borrowed (empty for other index kinds; `docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn ordered_keys(&self) -> &[super::IndexKey] {
         match &self.kind {
@@ -573,7 +573,7 @@ impl IndexDef {
         }
     }
 
-    /// An ordered index's partial predicate, if any (`ADR-0131`).
+    /// An ordered index's partial predicate, if any (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn predicate(&self) -> Option<&super::IndexExpr> {
         match &self.kind {
@@ -584,13 +584,13 @@ impl IndexDef {
         }
     }
 
-    /// Whether this is a partial ordered index (`WHERE` predicate present; `ADR-0131`).
+    /// Whether this is a partial ordered index (`WHERE` predicate present; `docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn is_partial(&self) -> bool {
         self.predicate().is_some()
     }
 
-    /// Whether this ordered index has at least one expression key (`ADR-0131`).
+    /// Whether this ordered index has at least one expression key (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn has_expressions(&self) -> bool {
         self.ordered_keys().iter().any(super::IndexKey::is_expr)
@@ -608,7 +608,7 @@ impl IndexDef {
     }
 
     /// Plain key columns of an ordered index if it is **both** non-partial and has no expression
-    /// keys (`ADR-0131`).
+    /// keys (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn plain_full_ordered_columns(&self) -> Option<Vec<ColumnId>> {
         if self.is_partial() {
@@ -618,7 +618,7 @@ impl IndexDef {
     }
 
     /// Whether this index is a non-partial, column-only `UNIQUE` ordered index eligible to back
-    /// `pg_constraint` `UNIQUE` entries and `FOREIGN KEY` references (`ADR-0131`).
+    /// `pg_constraint` `UNIQUE` entries and `FOREIGN KEY` references (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn is_constraint_eligible_unique(&self) -> bool {
         matches!(
@@ -714,7 +714,7 @@ impl IndexDef {
         matches!(self.kind, IndexKind::Fulltext { .. })
     }
 
-    /// Whether this is a dynamic JSON path bitmap index (`ADR-0049`).
+    /// Whether this is a dynamic JSON path bitmap index (`docs/internals/indexes-and-segments.md`).
     pub fn is_json_bitmap(&self) -> bool {
         matches!(self.kind, IndexKind::JsonBitmap { .. })
     }
@@ -1041,7 +1041,7 @@ impl Row {
     }
 }
 
-/// Initial gap between consecutive enum label sort keys (`1 << 40`; `ADR-0130`).
+/// Initial gap between consecutive enum label sort keys (`1 << 40`; `docs/internals/sql-and-types.md`).
 ///
 /// Gives 40 consecutive `ADD VALUE BEFORE`/`AFTER` bisections between any two adjacent labels
 /// without rewriting stored rows or indexes, while leaving ~2^23 positive and negative initial
@@ -1054,7 +1054,7 @@ pub const MAX_ENUM_LABEL_BYTES: usize = 63;
 /// Maximum number of labels allowed in a single enum type.
 pub const MAX_ENUM_LABELS: usize = 65_536;
 
-/// One label in a user-defined `ENUM` type (`ADR-0130`).
+/// One label in a user-defined `ENUM` type (`docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumLabel {
     /// Case-sensitive UTF-8 label text (`<= 63` bytes, no NUL bytes).
@@ -1063,7 +1063,7 @@ pub struct EnumLabel {
     pub sort_order: i64,
 }
 
-/// Insertion position for `ALTER TYPE ... ADD VALUE` (`ADR-0130`).
+/// Insertion position for `ALTER TYPE ... ADD VALUE` (`docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnumPlacement {
     /// Append after the current last label (default).
@@ -1074,7 +1074,7 @@ pub enum EnumPlacement {
     After(String),
 }
 
-/// Definition of a persisted user-defined `ENUM` type (`CREATE TYPE ... AS ENUM (...)`; `ADR-0130`).
+/// Definition of a persisted user-defined `ENUM` type (`CREATE TYPE ... AS ENUM (...)`; `docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumDef {
     /// Monotonic, never-reused type identifier.
@@ -1265,7 +1265,7 @@ impl EnumDef {
 
     /// Returns `(updated_def, added)` after `ALTER TYPE ... ADD VALUE [IF NOT EXISTS] label [BEFORE|AFTER]`.
     ///
-    /// Existing labels retain their exact `sort_order` keys (`ADR-0130`), so no stored rows or
+    /// Existing labels retain their exact `sort_order` keys (`docs/internals/sql-and-types.md`), so no stored rows or
     /// indexes need rewriting.
     pub fn add_value(
         &self,
@@ -1389,7 +1389,7 @@ impl EnumDef {
 
     /// Returns an updated [`EnumDef`] after `ALTER TYPE ... RENAME VALUE old_label TO new_label`.
     ///
-    /// Preserves the label's `sort_order` so stored rows and indexes remain valid (`ADR-0130`).
+    /// Preserves the label's `sort_order` so stored rows and indexes remain valid (`docs/internals/sql-and-types.md`).
     pub fn rename_value(&self, old_label: &str, new_label: &str) -> Result<Self> {
         validate_enum_label_text(new_label)?;
         let pos = self

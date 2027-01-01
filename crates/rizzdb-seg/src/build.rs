@@ -1,5 +1,5 @@
 //! Tiered base-build spill compaction and clean-run parallel build helpers for
-//! [`SegmentedIndexStore`] (`ADR-0107`).
+//! [`SegmentedIndexStore`] (`docs/internals/indexes-and-segments.md`).
 
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ use super::{
 };
 
 /// Maximum number of intermediate temporary `.seg` files retained during a base build before
-/// tiered compaction folds them into one intermediate `.seg` file (`ADR-0107`).
+/// tiered compaction folds them into one intermediate `.seg` file (`docs/internals/indexes-and-segments.md`).
 pub const SPILL_MERGE_FANIN: usize = 8;
 
 /// Parallel execution hook supplied by the engine executor for multi-threaded base-segment builds.
@@ -96,7 +96,7 @@ impl<'a> BuildContext<'a> {
     }
 
     /// Spills any frozen concurrent `> S` deltas accumulated on the building index into staged
-    /// temp `.seg` files so RAM stays bounded during long base scans (`ADR-0107`).
+    /// temp `.seg` files so RAM stays bounded during long base scans (`docs/internals/indexes-and-segments.md`).
     #[inline]
     pub fn maybe_spill_concurrent_deltas(&self) -> Result<()> {
         if let Some(f) = self.spill_live {
@@ -147,7 +147,7 @@ impl<'a> BuildContext<'a> {
 }
 
 /// Runs budgeted, adaptive parallel waves over `(RunHandle, group_idx)` pairs for clean-run base
-/// segment builds (`ADR-0107`, `ADR-0113`).
+/// segment builds (`docs/internals/indexes-and-segments.md`, `ADR-0113`).
 ///
 /// Each worker processes its slice up to `per_shard_budget` bytes while polling the closing/dropped
 /// predicate, returning `(shard, consumed_groups, approx_bytes)`. Unconsumed tail groups are
@@ -277,7 +277,7 @@ where
 }
 
 /// RAII manager for temporary `.seg` spill files during base-segment construction with tiered
-/// compaction (`SPILL_MERGE_FANIN = 8`) and automatic disk cleanup on drop (`ADR-0107`).
+/// compaction (`SPILL_MERGE_FANIN = 8`) and automatic disk cleanup on drop (`docs/internals/indexes-and-segments.md`).
 pub struct TempSegSpill<'a, F: SegmentFamily> {
     vfs: &'a dyn Vfs,
     manifest: &'a ManifestMutex,
@@ -561,7 +561,7 @@ pub fn write_single_base_segment(
 }
 
 /// Streams a projected full-table scan at `at_ts` with close checks, concurrent delta spilling,
-/// and fair `MaintenanceRecovery` budget tracking (`ADR-0107`, `ADR-0113`).
+/// and fair `MaintenanceRecovery` budget tracking (`docs/internals/indexes-and-segments.md`, `ADR-0113`).
 #[allow(clippy::too_many_arguments)]
 pub fn scan_table_columns_bounded(
     ctx: &BuildContext<'_>,
@@ -599,7 +599,7 @@ pub fn scan_table_columns_bounded(
 }
 
 /// Syncs the directory and opens a freshly written base `.seg` file against `ctx.cache`,
-/// removing the file on disk if either step fails (`ADR-0107`).
+/// removing the file on disk if either step fails (`docs/internals/indexes-and-segments.md`).
 pub fn finish_base_segment_reader<F: SegmentFamily>(
     ctx: &BuildContext<'_>,
     def: &IndexDef,
@@ -628,7 +628,7 @@ pub fn finish_base_segment_reader<F: SegmentFamily>(
 impl<F: SegmentFamily> SegmentedIndexStore<F> {
     /// Spills any frozen concurrent `> S` deltas accumulated on an `ActiveScan` index into staged
     /// temp `.seg` files (not yet registered in manifest) so RAM stays bounded during long base
-    /// scans (`ADR-0107`).
+    /// scans (`docs/internals/indexes-and-segments.md`).
     pub fn spill_frozen_during_scan(
         &self,
         live: &LiveSegmentIndex<F>,

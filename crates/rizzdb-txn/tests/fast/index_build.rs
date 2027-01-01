@@ -1,4 +1,4 @@
-//! Online builds of non-unique ordered indexes on every storage (ADR-0030).
+//! Online builds of non-unique ordered indexes on every storage (docs/internals/indexes-and-segments.md).
 //!
 //! `create_ordered_index` returns at `T0`; the backfill runs as maintenance (driven here by
 //! `build_step`, `wait_index_ready` or a thread executor); the ready index equals a fresh
@@ -188,7 +188,7 @@ fn a_build_with_writes_and_compactions_equals_a_fresh_build() {
     }
 }
 
-/// Tombstones survive the build (ADR-0030 decision 3): rows the scan has seen are deleted and
+/// Tombstones survive the build (docs/internals/indexes-and-segments.md): rows the scan has seen are deleted and
 /// their tuples changed after the scan's snapshot; the building tree is compacted with a
 /// horizon above those deletes before the install (no reader holds them), and the ready
 /// index has no stale entry.
@@ -231,7 +231,7 @@ fn tombstones_written_after_the_scan_snapshot_survive_compactions() {
     }
 }
 
-/// Recovery (ADR-0030 decision 6): a crash while `Building` (some of the tree flushed, the
+/// Recovery (docs/internals/indexes-and-segments.md): a crash while `Building` (some of the tree flushed, the
 /// scan half done) restarts the build at a new snapshot; one after the install and before
 /// `IndexReady` (`Backfilled`) commits `IndexReady`. Both equal a fresh build.
 #[test]
@@ -489,7 +489,7 @@ fn not_ready(e: &Engine, i: IndexId) -> bool {
     )
 }
 
-/// ADR-0030 decisions 4–5: a duplicate committed during the build (its probe ran against the
+/// docs/internals/indexes-and-segments.md decisions 4–5: a duplicate committed during the build (its probe ran against the
 /// incomplete tree, which lacks the scanned row's entry) is found by the validation, and the
 /// build fails. LSM storages (the reference oracle's index is complete when added, so its
 /// probe refuses the insert at once).
@@ -518,7 +518,7 @@ fn a_duplicate_committed_during_the_build_fails_it() {
     }
 }
 
-/// ADR-0030 decision 4: a writer whose uniqueness probe ran before the completion flag and
+/// docs/internals/indexes-and-segments.md: a writer whose uniqueness probe ran before the completion flag and
 /// that takes a tuple of the index commits with `SchemaChanged` once the flag is set; a
 /// writer that takes no tuple of it (a NULL tuple) commits.
 #[test]
@@ -556,7 +556,7 @@ fn writers_probed_before_the_flag_retry() {
     }
 }
 
-/// Recovery (ADR-0030 decision 6): a unique index whose tree was installed (`Backfilled`)
+/// Recovery (docs/internals/indexes-and-segments.md): a unique index whose tree was installed (`Backfilled`)
 /// but which had not passed its flag resumes at the flag after a crash, validates and becomes
 /// ready.
 #[test]
@@ -738,7 +738,7 @@ fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
 /// commits `CatalogChange::IndexFailed`, detaches the index tree immediately so table writes do
 /// not accumulate index deltas, survives both WAL replay and checkpoint reopen without restarting
 /// the build, surfaces `Error::IndexBuildFailed` from `wait_index_ready`, and cleans up cleanly
-/// on `drop_index` and `truncate_table` (ADR-0030).
+/// on `drop_index` and `truncate_table` (docs/internals/indexes-and-segments.md).
 #[test]
 fn permanent_ordered_index_build_failure_persists_across_wal_and_checkpoint_reopen() {
     use rizzdb_txn::testing::ReadFaults;
@@ -934,7 +934,7 @@ fn backfill_install_makes_async_scan_ts_durable_before_manifest() {
     }
 }
 
-/// ADR-0043: online ordered-index backfill spills compact in bounded-fan-in multi-pass merges
+/// docs/internals/memory-and-io.md: online ordered-index backfill spills compact in bounded-fan-in multi-pass merges
 /// through the shared `RunFiles` FD cache, keeping open run files bounded even when dozens of
 /// temporary spills are produced.
 #[test]
@@ -1072,7 +1072,7 @@ fn shared_row_cache_bounds_memory_across_many_tables() {
     );
 }
 
-/// ADR-0025: stored primary keys and ordered-index keys are capped at `MAX_ENCODED_KEY_BYTES`
+/// docs/internals/storage-and-wal.md: stored primary keys and ordered-index keys are capped at `MAX_ENCODED_KEY_BYTES`
 /// (16 KiB) across inserts, updates, transactional DDL, and online backfill so valid committed
 /// rows can never overflow `MAX_MANIFEST_LEN`, while lookup probes remain permissive.
 #[test]
@@ -1241,7 +1241,7 @@ fn wait_index_ready_guarantees_immediate_snapshot_visibility() {
         }
 
         // Concurrent writers keep advancing commit timestamps while background workers commit
-        // IndexReady, exercising the visibility fence between ready_ts and visible_ts (ADR-0030).
+        // IndexReady, exercising the visibility fence between ready_ts and visible_ts (docs/internals/indexes-and-segments.md).
         let stop = Arc::new(AtomicBool::new(false));
         let mut writers = Vec::new();
         for wid in 0..2_i64 {

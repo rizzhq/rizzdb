@@ -208,7 +208,7 @@ pub mod bloom {
     }
 }
 
-/// Zero-copy, panic-free `.run` file header and footer wire layouts (`ADR-0053`).
+/// Zero-copy, panic-free `.run` file header and footer wire layouts (`docs/internals/storage-and-wal.md`).
 pub mod run {
     use core::mem::size_of;
 
@@ -227,7 +227,7 @@ pub mod run {
     pub const MIN_RUN_BYTES: u64 = (RUN_HEADER_LEN as u64) + (RUN_FOOTER_LEN as u64);
 
     /// Exact 32-byte `.run` file header (including non-zero `header_crc` at bytes `28..32` across
-    /// all formats `0`/`2`/`3`/`4`; `ADR-0053`).
+    /// all formats `0`/`2`/`3`/`4`; `docs/internals/storage-and-wal.md`).
     #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
     #[repr(C, packed)]
     pub struct RunHeaderWire {
@@ -245,7 +245,7 @@ pub mod run {
         pub table_id: LeU32,
         /// Index ID (`0` for row tree).
         pub index_id: LeU32,
-        /// Non-zero CRC-32C over bytes `0..28` (enforced on Formats 0, 2, 3, and 4; `ADR-0053`).
+        /// Non-zero CRC-32C over bytes `0..28` (enforced on Formats 0, 2, 3, and 4; `docs/internals/storage-and-wal.md`).
         pub header_crc: LeU32,
     }
     const _: () = assert!(size_of::<RunHeaderWire>() == RUN_HEADER_LEN);
@@ -502,7 +502,7 @@ pub mod seg {
     }
 }
 
-/// Zero-copy, panic-free WAL segment and frame header wire layouts (`ADR-0018`, `ADR-0053`).
+/// Zero-copy, panic-free WAL segment and frame header wire layouts (`docs/internals/storage-and-wal.md`, `docs/internals/storage-and-wal.md`).
 pub mod wal {
     use core::mem::size_of;
 

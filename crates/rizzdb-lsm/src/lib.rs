@@ -4,7 +4,7 @@
 //! compaction. The crate knows no transactions, locks or pins: it reads immutable files and
 //! memtable roots and writes files; the authority in `rizzdb-txn` owns publication and horizons.
 //!
-//! [`memtable`] is the delta log (ADR-0016), the row tree's memtable of every LSM table.
+//! [`memtable`] is the delta log (docs/internals/mvcc-and-transactions.md), the row tree's memtable of every LSM table.
 //! [`colscan`] is the table-columns scan of an LSM table.
 
 pub mod bloom;

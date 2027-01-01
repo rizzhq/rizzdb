@@ -1,9 +1,27 @@
 # RizzDB Architecture
 
 RizzDB is a single-node transactional database written in safe Rust (`#![deny(unsafe_code)]`, with
-the sole audited exception of the custom `Allocator` / `CountingAlloc` module in
-`crates/rizzdb-core/src/memory/alloc.rs`). It unifies OLTP, columnar analytics, faceted bitmaps,
-and BM25 full-text search over one MVCC engine.
+narrow audited exceptions in `crates/rizzdb-core/src/memory/alloc.rs` and `io_uring` buffer seams).
+It unifies OLTP, columnar analytics, faceted bitmaps, and BM25 full-text search over one MVCC
+engine.
+
+This page is the high-level architecture map. Current, detailed subsystem specifications live in
+the dedicated living docs below, while [`docs/adr/`](../adr/README.md) records the foundational
+*why* behind lasting architectural decisions.
+
+## Subsystem Specifications
+
+| Area | Living Specification | Primary Crates |
+| --- | --- | --- |
+| Storage, WAL, Manifest & Recovery | [Storage & WAL](storage-and-wal.md) | `rizzdb-wire`, `rizzdb-log`, `rizzdb-lsm`, `rizzdb-store` |
+| MVCC, Commit Path, Locking & DDL | [MVCC & Transactions](mvcc-and-transactions.md) | `rizzdb-sync`, `rizzdb-txn` |
+| Primary Keys, Ordered & Derived Indexes | [Indexes & Derived Segments](indexes-and-segments.md) | `rizzdb-index`, `rizzdb-seg` |
+| Memory Budgets, Slabs, `FilePool` & `IoBatch` | [Memory & I/O](memory-and-io.md) | `rizzdb-core`, `rizzdb-log`, `rizzdb-lsm` |
+| SQL Dialect, Types, Binder & Session | [SQL & Type System](sql-and-types.md) | `rizzdb-core`, `rizzdb-sql`, `rizzdb-funcs`, `rizzdb-query` |
+| Relational Algebra, Optimizer & Vectorized Exec | [Query Execution](query-execution.md) | `rizzdb-exec`, `rizzdb-query` |
+| `pgwire`, Auth, Runtime & Trust Boundaries | [Server & Security](server-and-security.md) | `rizzdb`, `rizzdb-server` |
+| Crate DAG, `no_std`, Errors & Static Gates | [Crates, Errors & Static Gates](crates-and-errors.md) | Workspace-wide, `tools/xtask` |
+| Simulation, Oracles & Verification | [Testing & Verification](testing.md) | `tests/`, `crates/rizzdb-bench`, `fuzz/` |
 
 ## 1. Core Invariants
 
@@ -13,26 +31,27 @@ and BM25 full-text search over one MVCC engine.
 2. **Strict snapshot equivalence:** Primary-key lookups, row/column scans, ordered/bitmap/JSON/FTS
    indexes, and virtual `pg_catalog` views all read the same MVCC snapshot, including uncommitted
    read-your-writes.
-3. **By-construction bounded memory & evictable state:** Resident memory is enforced by one signed
-   `MemoryManager` via per-collection Rust 1.100 `Allocator` wrappers (`TrackedVec`, `TrackedBuf`,
-   `AccountingVec`/`AccountingBuf`), `ConsumerGuard` fair budgeting across concurrent spillers, and
-   `CountingAlloc`-calibrated guards for third-party crates (`TrackedRoaring`, `TrackedTlsConn`);
-   caches evict under pressure, blocking query operators and large transaction write sets spill to
-   disk, and `rizzdb-server` exposes live drift (`rizzdb_memory_untracked_bytes`) plus per-query
-   `QueryAllocScope` stats in `EXPLAIN ANALYZE`.
+3. **By-construction bounded memory & evictable state:** Resident memory is governed by a single
+   additive `SharedMemoryLedger` spanning `MemoryManager` (via per-collection Rust 1.100
+   `Allocator` wrappers `TrackedVec`/`TrackedBuf`/`AccountingVec`, `ConsumerGuard`, and
+   `CountingAlloc`-calibrated guards) and the dynamic physical-slab `MemoryArbitrator`
+   (`WorkSlab`/`SizeClassSlabCache`). Caches evict under pressure, blocking query operators and
+   large transaction write sets spill to disk, and `rizzdb-server` exposes live drift
+   (`rizzdb_memory_untracked_bytes`) plus per-query `QueryAllocScope` stats in `EXPLAIN ANALYZE`.
 4. **Deterministic seams:** Storage I/O (`Vfs`), time (`Clock`), and background scheduling
    (`Executor`) are injectable traits, so crash simulation, fault injection, and deterministic
    concurrency schedules run directly over production engine code.
 
 *Design rationale:* [ADR-0011](../adr/0011-deterministic-io-and-simulation.md),
-[ADR-0028](../adr/0028-counting-allocator-for-rizzdb-memory.md),
 [ADR-0035](../adr/0035-resident-projections-retired.md),
 [ADR-0088](../adr/0088-unified-memorymanager-for-engine-query-txn-spill.md),
-[ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md).
+[ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md),
+[ADR-0121](../adr/0121-dynamic-physical-slab-memoryarbitrator-and-cache.md).
 
 ## 2. Crate Layering
 
-Production crates form an acyclic DAG enforced by `cargo xtask check-disallowed`:
+Production crates form an acyclic DAG enforced by `cargo xtask check-disallowed` (full boundary
+rules and `#![no_std]` tiers in [Crates, Errors & Static Gates](crates-and-errors.md)):
 
 ```mermaid
 flowchart TB
@@ -67,107 +86,75 @@ flowchart TB
     log --> core
 ```
 
-| Crate | Responsibility |
-| --- | --- |
-| `rizzdb-wire` | Tier-1 pure `#![no_std]` (zero `alloc`, zero OS I/O, panic-free) zero-copy wire decoders (`.run`, `.seg`, WAL headers/frames, `BloomView`) and pure MVCC version-retention kernels. Minimal surface for `cargo-kani` formal verification. |
-| `rizzdb-core` | Tier-2 `#![no_std]` + `alloc` (`--no-default-features`, with `std` hooks gated behind `feature = "std"`): IDs (`TableId`, `ColumnId`, `RowId`, `Timestamp`, `TxnId`), logical/physical types, schemas, key encoding, columnar `Batch`, pure-Rust streaming + flat-tape JSON, `Resources`, `MemoryManager`, dynamic physical slab `MemoryArbitrator` (`WorkSlab`/`SlabSlice`), lock-free `MemoryDriftTracker`, and custom `Allocator` wrappers (`TrackedVec`/`TrackedBuf`/`CountingAlloc`/`QueryAllocScope`). Zero production dependencies. |
-| `rizzdb-log` | `Vfs`/`StdVfs`/`SimVfs`, closure-scoped `IoBatch` (Linux `io_uring` over `WorkSlab`s with `pread` fallback and `SimVfs` parity), CRC-32C framing, logical WAL, versioned manifest edit log, `Checkpointer`, file-id leases, crash recovery primitives. |
-| `rizzdb-sync` | `loom`/`shuttle` sync switch, lock ranks, `Clock` seam, published-root cell, commit stream. |
-| `rizzdb-lsm` | Immutable row/key/ordered-index/columnar `.run` formats, typed encodings (RLE, LZ4, FSST, delta), Bloom filters, `SizeClassSlabCache` (`BlockCache`), batched `IoBatch` multi-run reads, bounded `FilePool`, flush & leveled compaction. |
-| `rizzdb-store` | `LsmAuthority`, narrow `TableReader`/write/GC/durability traits, `RowCache` on `SizeClassSlabCache`, out-of-row `BlobCatalog` (`.blb` up to 1 GiB), and test-only `RefAuthority` oracle. |
-| `rizzdb-index` | Ordered-index keys and manifest-registered `.seg` segment formats, batched `IoBatch` segment reads, bounded signed deltas, merges, and evaluators for roaring-bitmap facets, JSON path bitmaps, and 64-bit BM25 FTS. |
-| `rizzdb-seg` | Derived-segment orchestration (`SegmentedIndexStore<F>`, `SegmentFamily`, `DerivedIndexStore`, `BlockCacheAdapter`), parallel/spilling base segment builds, background flush/merge/GC lifecycle, checkpoint staging, and crash-recovery replay (`RecoveredSegMap`). |
-| `rizzdb-txn` | `Engine`, `Txn`, `ReadTxn`, `SnapshotRegistry`, `ConflictTable`, `RowLockTable`, group commit, unified `WriteOverlay`, staged transactional DDL, maintenance `Executor`, online backup, and bulk load. |
-| `rizzdb-sql` | Tier-2 `#![no_std]` + `alloc` pure SQL frontend (bounded parser, `SqlBinder`, `TypeCoercer`, `BindScope`, `SlotId` IR). AST stays private to this crate; types are final after binding. |
-| `rizzdb-funcs` | Pure scalar SQL function library (`SCALAR_FUNCTIONS`, `PURE_INFALLIBLE_SCALARS`, string/math/temporal/JSON/array built-ins) and linear-time Thompson NFA POSIX regex engine. Depends only on `rizzdb-core`. |
-| `rizzdb-exec` | Unified relational algebra, staged optimizer, cost-based access-path selection, vectorized push/pull operators, spilling sort/agg/Grace hash join, windows, set ops, `WITH RECURSIVE`, DML, and `EXPLAIN`. |
-| `rizzdb-query` | Public SQL entry (`execute_sql*`, `PreparedSql`), `SqlSession` & 4-state `GucStack`, DDL/sequence execution, `COPY`, and virtual `pg_catalog`/`information_schema`. |
-| `rizzdb` / `rizzdb-server` | Minimal-dependency embedded Rust facade and standalone PostgreSQL v3.0 server (event-driven reactor, `SCRAM-SHA-256-PLUS`, TLS, streaming portals, `SIGTERM` drain, `/healthz`/`/readyz`/`/metrics`, offline `verify`). |
-
 The interactive showcase application lives under `demo/{shop,web}` and connects to `rizzdb-server`
 strictly over `pgwire`.
 
 *Design rationale:* [ADR-0041](../adr/0041-foundation-crate-and-index-crate.md),
 [ADR-0050](../adr/0050-minimal-runtime-dependency-surface-and-optional.md),
-[ADR-0091](../adr/0091-move-lsm-authority-into-rizzdb-store-and-make.md),
-[ADR-0121](../adr/0121-dynamic-physical-slab-memoryarbitrator-and-cache.md),
+[ADR-0117](../adr/0117-two-tier-no-std-crate-boundary-for-wire-kernels.md),
 [ADR-0122](../adr/0122-sizeclassslabcache-and-unified-blockcache.md),
 [ADR-0123](../adr/0123-closure-scoped-io-uring-iobatch-over-workslabs.md).
 
 ## 3. Data Model, MVCC & Commit Path
 
-- **Type separation:** Logical SQL types map onto a compact set of order-preserving physical types
-  (`I16`, `I32`, `I64`, `I128`, `F32`, `F64`, `Bool`, `Text`, `Json`, `Bytes`, binary `Array(T)`).
-  Columns carry stable `ColumnId`s so `ADD`/`DROP`/`RENAME COLUMN` never rewrites existing runs.
+- **Type separation & schema evolution:** Logical SQL types map onto compact order-preserving
+  physical types with stable `ColumnId`s so `ADD`/`DROP`/`RENAME COLUMN` never rewrites existing
+  runs ([SQL & Type System](sql-and-types.md)).
 - **Row identity:** Every row has a monotonic `RowId`. Primary keys (optional; single or composite)
-  are catalog-owned ordered unique indexes (`Tree::Index`).
-- **Snapshot Isolation + FCW:** A single commit sequencer assigns monotonic commit timestamps.
-  `SnapshotRegistry` tracks active pins and exposes two GC horizons: a *visibility horizon* (for
-  version pruning) and a *conflict horizon* (for `ConflictTable` retention). Read-write transactions
-  carry a configurable pin-age cap (default 15 min) to prevent unbounded garbage buildup.
-- **Row locks & deadlock detection:** `SELECT ... FOR UPDATE/SHARE` acquires row locks in
-  `RowLockTable` with `NOWAIT`/`SKIP LOCKED`, `lock_timeout`, and lazy `WaitGraph` cycle detection.
-- **Read-your-writes & chunked commits:** `WriteOverlay` unifies in-memory and spilled transaction
-  writes. Large transactions spill WAL chunks directly to L0 and commit with a single commit frame;
-  derived index deltas are prepared outside the global commit lock so lock hold time stays minimal.
-- **Transactional DDL:** DDL mutates a staged catalog overlay inside the transaction (including
-  constraints, FK actions, and persisted object comments) and commits atomically with interleaved
-  DML in one WAL frame.
+  use the same ordered unique index machinery as secondary indexes ([Indexes & Derived Segments](indexes-and-segments.md)).
+- **Snapshot Isolation + FCW:** A single commit sequencer assigns monotonic commit timestamps,
+  paired with group commit, three watermarks, `SnapshotRegistry` two horizons (`visibility` vs.
+  `conflict`), `RowLockTable` (`FOR UPDATE/SHARE`, `WaitGraph`), unified spilled `WriteOverlay`,
+  and atomic transactional DDL ([MVCC & Transactions](mvcc-and-transactions.md)).
 
-*Design rationale:* [ADR-0006](../adr/0006-snapshot-registry-and-gc-horizon.md),
+*Design rationale:* [ADR-0003](../adr/0003-single-commit-sequencer.md),
+[ADR-0005](../adr/0005-snapshot-isolation-first-committer-wins.md),
 [ADR-0017](../adr/0017-conflict-table-and-two-horizons.md),
+[ADR-0020](../adr/0020-stable-column-ids-and-schema-evolution.md),
+[ADR-0023](../adr/0023-group-commit-and-watermarks.md),
 [ADR-0060](../adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md),
 [ADR-0081](../adr/0081-large-transactions-are-wal-chunks-with-a-commit.md),
-[ADR-0082](../adr/0082-row-locks-in-a-lock-table-of-the-transaction.md),
-[ADR-0102](../adr/0102-unified-transaction-write-overlay-for-spilled.md),
-[ADR-0132](../adr/0132-catalog-wal-v15-persisted-object-comments-and-fk.md).
+[ADR-0082](../adr/0082-row-locks-in-a-lock-table-of-the-transaction.md).
 
 ## 4. Storage, Derived Indexes & Crash Recovery
 
 - **Authoritative LSM storage (`rizzdb-lsm`, `rizzdb-store`):** Tables write to a delta memtable
-  and flush immutable `.run` files (row-oriented or compressed columnar with zone maps and
-  shredded JSON subcolumns). Non-key values above `inline_value_threshold` (default 4 KiB, up to
-  1 GiB) are stored in chunked CRC-32C `.blb` blob files.
-- **Derived indexes (`rizzdb-index`, `rizzdb-seg`):**
-  - *Ordered indexes:* LSM key runs supporting column and immutable expression keys, optional
-    partial predicates, prefix/range scans, and `ORDER BY ... LIMIT` pushdown.
-  - *Bitmap / facet, JSON path bitmap, and BM25 FTS:* Manifest-registered immutable `.seg` segments
-    with bounded in-memory signed deltas, Block-Max WAND posting evaluation, and exact MVCC rechecks
-    so crash recovery never requires full index rebuilds.
-- **On-disk files & recovery:** A database directory contains `LOCK`, `MANIFEST-*` (versioned edit
-  log), `wal-*.log` (logical WAL), `*.run`, `*.seg`, and `*.blb` — all framed with magic headers
-  and CRC-32C checksums. On startup, recovery loads the latest valid manifest, replays committed
-  WAL frames past the checkpoint LSN, drops uncommitted chunked writes, and quarantines/removes
-  unreferenced orphans.
-- **Maintenance, backup & verification:** Change-driven background workers flush, compact, and GC
-  obsolete files safely around pinned snapshots. Online `BACKUP TO` holds a `FileHold` and writes
-  `MANIFEST-*` last. Online `VERIFY DATABASE`, offline copy-on-write `rizzdb-server verify`, and
-  rate-limited background scrubbing validate checksums and cross-structure invariants.
+  and flush immutable `.run` files (row or compressed columnar with zone maps and shredded JSON
+  subcolumns). Large non-key values live in chunked CRC-32C `.blb` blobs
+  ([Storage & WAL](storage-and-wal.md)).
+- **Derived indexes (`rizzdb-index`, `rizzdb-seg`):** Ordered secondary indexes (column, partial,
+  expression) share LSM `.run` machinery; bitmap/facet, JSON path bitmap, and BM25 FTS indexes use
+  manifest-registered `.seg` segments with bounded signed deltas and exact MVCC rechecks
+  ([Indexes & Derived Segments](indexes-and-segments.md)).
+- **On-disk files, recovery & verification:** `LOCK`, `MANIFEST-*` (edit log), `wal-*.log`
+  (logical WAL), `*.run`, `*.seg`, and `*.blb` all carry `RZ*` magic headers and CRC-32C framing,
+  supporting fast crash recovery, online `BACKUP TO`, online `VERIFY DATABASE`, offline CoW
+  `rizzdb-server verify`, and background scrubbing ([Storage & WAL](storage-and-wal.md)).
 
-*Design rationale:* [ADR-0036](../adr/0036-manifest-edit-log.md),
-[ADR-0053](../adr/0053-unified-rz-on-disk-magic-headers-and-format.md),
+*Design rationale:* [ADR-0002](../adr/0002-logical-only-wal.md),
+[ADR-0014](../adr/0014-lsm-row-store.md),
+[ADR-0015](../adr/0015-column-primary-tables.md),
+[ADR-0036](../adr/0036-manifest-edit-log.md),
 [ADR-0083](../adr/0083-derived-indexes-are-manifest-registered-segments.md),
 [ADR-0089](../adr/0089-out-of-row-blob-storage-for-large-values.md),
-[ADR-0101](../adr/0101-read-only-offline-verify-via-copy-on-write-vfs.md),
-[ADR-0107](../adr/0107-unified-segmentedindexstore-and-retryable.md),
-[ADR-0131](../adr/0131-partial-and-expression-ordered-indexes-ir-purity.md).
+[ADR-0090](../adr/0090-consolidate-primary-key-onto-ordered-unique.md).
 
-## 5. Query Pipeline & Execution
-
-Every statement flows through one path:
+## 5. Query Pipeline, Execution & Server Runtime
 
 1. **Parse & bind (`rizzdb-sql`):** Bounded iterative parser and unified `SqlBinder`/`TypeCoercer`
-   produce a typed `SlotId` IR with explicit `Param` nodes.
-2. **Plan & optimize (`rizzdb-exec`):** Builds one logical relational algebra and runs fixed
-   optimizer stages (simplification, decorrelation, predicate/limit pushdown, projection pruning,
-   cost-based access-path selection across PK/ordered/bitmap/JSON-bitmap/FTS scans). Engine-scoped
-   plan and write-template caches avoid replanning hot statements.
-3. **Vectorized execution (`rizzdb-exec`):** Operators exchange columnar `Batch`es under an
-   explicit `QueryCtx` (memory reservation, deadline, cancellation flag — no thread-locals).
-   Blocking operators spill to CRC-framed temp files when memory reservations fill; portals stream
-   incrementally to `pgwire`.
+   produce a typed `SlotId` IR with explicit `Param` nodes ([SQL & Type System](sql-and-types.md)).
+2. **Plan, optimize & execute (`rizzdb-exec`):** One logical relational algebra, staged optimizer,
+   cost-based access-path selection, plan caches, push pipelines over columnar `Batch`es, explicit
+   `QueryCtx` budgets/cancellation, and CRC-framed spilling operators
+   ([Query Execution](query-execution.md)).
+3. **Server & security (`rizzdb-server`):** Event-driven `pgwire` v3.0 server with atomic framing,
+   resumable portals, `SCRAM-SHA-256-PLUS`, TLS, read-only user perimeter, pre-auth `CancelRequest`
+   isolation, and two-phase `SIGTERM` drain ([Server & Security](server-and-security.md)).
 
-*Design rationale:* [ADR-0062](../adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md),
+*Design rationale:* [ADR-0058](../adr/0058-layered-sql-dialect-postgresql-compatibility.md),
+[ADR-0062](../adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md),
+[ADR-0078](../adr/0078-physical-execution-is-push-pipelines-of-sources.md),
 [ADR-0079](../adr/0079-one-logical-plan-algebra-staged-optimizer-and.md),
 [ADR-0080](../adr/0080-explicit-query-context-one-memory-reservation.md),
-[ADR-0103](../adr/0103-engine-scoped-sql-plan-and-write-template-caches.md).
+[ADR-0105](../adr/0105-security-invariants-trust-boundaries-pre-auth.md),
+[ADR-0110](../adr/0110-event-driven-server-runtime-pre-auth.md).

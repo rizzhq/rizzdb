@@ -65,7 +65,7 @@ pub(crate) fn decode_err<E: std::fmt::Display>(file: &str, e: E) -> Error {
     corrupted(file, e.to_string())
 }
 
-/// Builds the canonical 4-byte `.seg` footer flags: `[family_tag, is_base, 0, 0]` (`ADR-0053`).
+/// Builds the canonical 4-byte `.seg` footer flags: `[family_tag, is_base, 0, 0]` (`docs/internals/storage-and-wal.md`).
 #[inline]
 pub(crate) const fn seg_footer_flags(
     family: rizzdb_log::manifest::IndexSegmentFamily,
@@ -77,7 +77,7 @@ pub(crate) const fn seg_footer_flags(
 /// Buffered sequential writer for an immutable `.seg` container file.
 ///
 /// Mirrors `RunWriter`/`FileWriter`/`BlobWriter`/`WalWriter`: any failed VFS append or sync
-/// poisons the writer so no partially-written segment can ever be finalized (`ADR-0053`).
+/// poisons the writer so no partially-written segment can ever be finalized (`docs/internals/storage-and-wal.md`).
 pub(crate) struct SegWriter {
     file: Box<dyn VfsFile>,
     file_id: FileId,
@@ -409,7 +409,7 @@ fn validate_segment_envelope(
 
 /// Validates a `.seg` file's full container envelope (length, header magic, 48-byte `RZSF`
 /// footer, footer CRC, manifest `footer_crc`, family/base `footer.flags`, and metadata bounds +
-/// CRC) without decoding family-specific payloads or touching `FilePool` (`ADR-0083`, `ADR-0101`).
+/// CRC) without decoding family-specific payloads or touching `FilePool` (`ADR-0083`, `docs/internals/storage-and-wal.md`).
 ///
 /// # Errors
 ///
@@ -886,7 +886,7 @@ pub(crate) fn put_seg_meta_header(
 
 /// Decodes and validates the common metadata header `(version, family, is_base, flags==0, index,
 /// table)` against `allowed_versions`, `expected_family`, `expected_is_base`, and expected
-/// `(IndexId, TableId)` (`ADR-0053`).
+/// `(IndexId, TableId)` (`docs/internals/storage-and-wal.md`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_seg_meta_header(
     r: &mut Reader<'_>,

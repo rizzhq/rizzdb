@@ -50,7 +50,7 @@ pub struct LsmEnv {
     max_row_cache_bytes: u64,
     /// Configured write-buffer share (`LsmConfig::write_buffer_bytes`).
     write_buffer_bytes: u64,
-    /// Open run files, at most `LsmConfig::max_open_runs` (ADR-0043).
+    /// Open run files, at most `LsmConfig::max_open_runs` (docs/internals/memory-and-io.md).
     pub files: std::sync::Arc<RunFiles>,
     /// Shared catalog of committed `.blb` files so durable flush installs atomically register
     /// blobs referenced by flushed L0 runs (`ADR-0089`).

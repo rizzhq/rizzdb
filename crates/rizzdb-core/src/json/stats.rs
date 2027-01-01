@@ -1,4 +1,4 @@
-//! Native `JSONB` path-level planner statistics and conservative selectivity estimators (`ADR-0129`).
+//! Native `JSONB` path-level planner statistics and conservative selectivity estimators (`docs/internals/query-execution.md`).
 //!
 //! Collects bounded per-path presence, type counters (`json_null`, `array`, `string`), `ndistinct`,
 //! top-K MCVs, and equi-depth numeric/text histograms for a `JSONB` column, while bounding
@@ -21,7 +21,7 @@ use super::tape::{JsonTape, TapeNode, TapeValue};
 /// an active query `Resources` account (oversized literals bail out conservatively to `None`).
 pub const MAX_SELECTIVITY_LITERAL_BYTES: usize = 64 * 1024;
 
-/// Maximum distinct object paths tracked per `JSONB` column (`ADR-0129`).
+/// Maximum distinct object paths tracked per `JSONB` column (`docs/internals/query-execution.md`).
 pub const MAX_STATS_TRACKED_PATHS: usize = 512;
 
 /// Maximum nesting depth descended when collecting `JSONB` path statistics.
@@ -77,7 +77,7 @@ pub struct JsonbPathRecord {
     pub hist_text: Vec<String>,
 }
 
-/// Compact path-level planner statistics for one `JSONB` column (`ADR-0129`).
+/// Compact path-level planner statistics for one `JSONB` column (`docs/internals/query-execution.md`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct JsonbPathStats {
     /// Total visible rows observed by `ANALYZE` (including SQL `NULL` rows).
@@ -523,7 +523,7 @@ impl PathAcc {
     }
 }
 
-/// Bounded streaming collector for [`JsonbPathStats`] (`ADR-0129`).
+/// Bounded streaming collector for [`JsonbPathStats`] (`docs/internals/query-execution.md`).
 pub struct JsonbPathStatsBuilder {
     max_tracked_paths: usize,
     total_rows: u64,

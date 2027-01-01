@@ -1,4 +1,4 @@
-//! `l0_cost_per_flushed_byte` (ADR-0037 decision 4): a simulation of level 0 over run sizes
+//! `l0_cost_per_flushed_byte` (docs/internals/storage-and-wal.md): a simulation of level 0 over run sizes
 //! only, driven by the picker's own level-0 rules ([`level0_rule`], [`level0_score`]) on
 //! synthetic sizes: no I/O, no tombstones, random keys (every L0 → L1 merge takes the whole
 //! level-1 overlap `O`), `l0_trigger` 4, `l0_stop` 12, one step run to completion before the
@@ -336,7 +336,7 @@ fn hill_climb_adversarial_stream() {
     eprintln!("hill-climbed stream {best:?} KiB: cost {best_cost:.3}");
 }
 
-/// ADR-0037 rule 2 (spec exit 3, `tiered_group_selection`): the group starts at the newest
+/// docs/internals/storage-and-wal.md (spec exit 3, `tiered_group_selection`): the group starts at the newest
 /// start whose `l0_trigger` runs have their largest at most 4 × their smallest, extends as far
 /// as the rule allows (maximal), and is contiguous.
 #[test]
@@ -378,7 +378,7 @@ fn tiered_group_selection() {
     assert_eq!(level0_rule(&[], 0, &c), None);
 }
 
-/// ADR-0037 rule 3 (spec exit 3, `l0_cap_merges_cheapest_pair`): at `l0_stop − 2` runs (10;
+/// docs/internals/storage-and-wal.md (spec exit 3, `l0_cap_merges_cheapest_pair`): at `l0_stop − 2` runs (10;
 /// under tiny settings too) with no group, the adjacent pair with the smallest sum is merged,
 /// the newest such pair on a tie; below the cap nothing is.
 #[test]

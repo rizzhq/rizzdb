@@ -393,7 +393,7 @@ impl SpilledWriteSet {
     }
 
     /// Returns a streaming merged iterator scoped to table `table` in strict ascending `RowId`
-    /// order, seeking directly to `table`'s blocks in each spill run (`ADR-0102`).
+    /// order, seeking directly to `table`'s blocks in each spill run (`docs/internals/mvcc-and-transactions.md`).
     pub(crate) fn table_merged_iter<'a>(
         &'a self,
         table: TableId,

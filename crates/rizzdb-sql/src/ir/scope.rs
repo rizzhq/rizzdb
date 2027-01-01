@@ -1,5 +1,5 @@
 //! Scope and column-binding types (`BindScope`, `ColumnBinding`, `ExprType`) — single
-//! authority for `FROM`/`JOIN` scoping rules (`ADR-0068`).
+//! authority for `FROM`/`JOIN` scoping rules (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -167,9 +167,9 @@ pub struct ScopeEntry {
     /// `NATURAL FULL JOIN` or `FULL JOIN ... USING` common column.
     pub coalesce_with: Vec<ColumnBinding>,
     /// Base catalog `(TableId, ColumnId)` when this slot originates directly from a base table
-    /// (`ADR-0099`).
+    /// (`docs/internals/mvcc-and-transactions.md`).
     pub origin: Option<(TableId, ColumnId)>,
-    /// Base catalog origins of merged `NATURAL`/`USING` `FULL JOIN` partner columns (`ADR-0099`).
+    /// Base catalog origins of merged `NATURAL`/`USING` `FULL JOIN` partner columns (`docs/internals/mvcc-and-transactions.md`).
     pub coalesce_origins: Vec<(TableId, ColumnId)>,
 }
 

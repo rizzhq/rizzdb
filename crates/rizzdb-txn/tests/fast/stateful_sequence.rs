@@ -484,7 +484,7 @@ fn chunked_commit_replays_into_derived_indexes_and_survives_seal_backup() {
     }
 }
 
-/// Regression test (`ADR-0018`, `ADR-0081`): when a chunked transaction writes `KIND_TXN_CHUNK`
+/// Regression test (`docs/internals/storage-and-wal.md`, `ADR-0081`): when a chunked transaction writes `KIND_TXN_CHUNK`
 /// into an earlier WAL segment and its `KIND_TXN_COMMIT` rolls over into the next segment,
 /// checkpoint WAL cleanup must retain the chunk-bearing segment until the chunked commit's own
 /// `commit_ts` is covered by the manifest.

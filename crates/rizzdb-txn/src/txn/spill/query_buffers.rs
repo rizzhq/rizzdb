@@ -493,7 +493,7 @@ fn query_spill_filename(id: u64, seq: u32) -> String {
 }
 
 /// Private VFS-backed temporary file of CRC-32C-checked row chunks for query operator spill
-/// (`ADR-0080`, `ADR-0011`, `ADR-0053`).
+/// (`ADR-0080`, `ADR-0011`, `docs/internals/storage-and-wal.md`).
 ///
 /// The backing file is created lazily on the first flushed chunk (so unused partitions create no
 /// VFS files) and deleted unconditionally when the [`SpillFile`] is dropped (including on early
@@ -703,7 +703,7 @@ impl SpillFile {
             });
         }
         // Validate availability and magic header through the shared `FilePool` without pinning an
-        // owned FD across chunk reads (`ADR-0106`, `ADR-0053`).
+        // owned FD across chunk reads (`ADR-0106`, `docs/internals/storage-and-wal.md`).
         let rf = self.pool.get_named(&self.file_name)?;
         check_spill_magic(rf.as_ref(), &self.file_name, &QUERY_SPILL_MAGIC)?;
         Ok(SpillReader {

@@ -3112,7 +3112,7 @@ fn decimal_pg_division_scale_rounding_and_avg_exact() {
             "SELECT AVG(v), AVG(v + 0), AVG(DISTINCT v) FROM big_avg WHERE grp = 1",
         );
         // `AVG(NUMERIC(38, 2))` has the scale `/` gives it: `max(2, 16)` places within the 36
-        // integer digits of the input, so 2 (ADR-0026).
+        // integer digits of the input, so 2 (docs/internals/sql-and-types.md).
         assert_eq!(fmt(&plain_avg[0][0]), "9007199254740993.01");
         assert_eq!(fmt(&plain_avg[0][1]), "9007199254740993.01");
         assert_eq!(fmt(&plain_avg[0][2]), "9007199254740993.01");
@@ -3684,7 +3684,7 @@ fn pg_semantic_parity_arrays_json_precision_special_floats_and_query_edge_cases(
                 &engine,
                 r#"SELECT ('{"n": 1.50}'::jsonb ->> 'n')::numeric + 1"#
             ),
-            // A bare `::numeric` of text has 16 places (ADR-0026).
+            // A bare `::numeric` of text has 16 places (docs/internals/sql-and-types.md).
             vec![vec![Value::decimal(25_000_000_000_000_000, 16).unwrap()]],
             "storage={storage}"
         );
@@ -7099,7 +7099,7 @@ fn sql_array_cast_bounds_limit_subqueries_branch_coercion_and_fts_aliases() {
 }
 
 /// Flattening nested derived tables keeps each composed expression within the tree height limit
-/// and does not repeat an inner item into every outer reference level after level (ADR-0074):
+/// and does not repeat an inner item into every outer reference level after level (docs/internals/query-execution.md):
 /// a tall chain and a doubling chain both run, by materializing where flattening would not fit.
 #[test]
 fn flattening_nested_derived_tables_stays_within_the_tree_limits() {
@@ -7166,7 +7166,7 @@ fn string_literal_branches_take_the_type_of_their_siblings() {
     }
 }
 
-/// Each value of an expression has the type its description states (ADR-0026, ADR-0062); every
+/// Each value of an expression has the type its description states (docs/internals/sql-and-types.md, ADR-0062); every
 /// statement here also runs under the type and value agreement oracle.
 #[test]
 fn typed_expressions_return_values_of_their_described_type() {

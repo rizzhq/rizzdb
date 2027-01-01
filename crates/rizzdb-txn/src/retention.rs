@@ -26,7 +26,7 @@ pub struct RetentionStats {
     pub over_budget_passes: u64,
     /// Read-write transactions excluded for their age.
     pub expirations: u64,
-    /// GC passes run, including the GC task's and `gc()` calls (ADR-0042 decision 3).
+    /// GC passes run, including the GC task's and `gc()` calls (docs/internals/storage-and-wal.md).
     pub gc_passes: u64,
     /// Versions those passes removed from the authorities.
     pub gc_versions_removed: u64,
@@ -41,7 +41,7 @@ pub(crate) struct RetentionCounters {
     gc_versions_removed: std::sync::atomic::AtomicU64,
 }
 
-/// The GC task's due rule (ADR-0042 decision 3).
+/// The GC task's due rule (docs/internals/storage-and-wal.md).
 #[derive(Debug, Default)]
 pub(crate) struct GcTaskState {
     /// When the last pass ended (the engine's start before the first).
@@ -69,7 +69,7 @@ impl EngineInner {
         )
     }
 
-    /// Spawns the GC task with a background executor (ADR-0042 decision 3); the
+    /// Spawns the GC task with a background executor (docs/internals/storage-and-wal.md); the
     /// engine's start is its first interval's start.
     pub(crate) fn spawn_gc_task(&self) {
         let Some(executor) = &self.tasks.executor else {

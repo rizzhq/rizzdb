@@ -1,4 +1,4 @@
-//! Transactional `COMMENT ON` staging, lookup, cleanup, and table-rewrite remapping (`ADR-0132`).
+//! Transactional `COMMENT ON` staging, lookup, cleanup, and table-rewrite remapping (`docs/internals/mvcc-and-transactions.md`).
 
 use rizzdb_core::CommentTarget;
 
@@ -29,7 +29,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages a `COMMENT ON` update or deletion (`Some("")` is normalized to `None`, matching
-    /// PostgreSQL `CreateComments`; `ADR-0132`).
+    /// PostgreSQL `CreateComments`; `docs/internals/mvcc-and-transactions.md`).
     pub fn set_comment(&mut self, target: CommentTarget, comment: Option<String>) -> Result<()> {
         self.writable()?;
         self.enter()?;

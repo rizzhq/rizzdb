@@ -57,7 +57,7 @@ fn check_frame_header(r: &mut Reader<'_>) -> DecodeResult<(u8, u8)> {
     Ok((kind, kind_version))
 }
 
-/// Encodes a row id: its sequence, 8 bytes (ADR-0025 decision 5).
+/// Encodes a row id: its sequence, 8 bytes (docs/internals/storage-and-wal.md).
 pub fn put_row_id(w: &mut Writer, id: RowId) {
     w.u64(id.sequence);
 }
@@ -74,7 +74,7 @@ pub const DECIMAL_TYPE_TAG: u8 = 5;
 /// 1 `Float64`, 2 `Bool`, 3 `Text`, 4 `Json`, 5 `Decimal` followed by `precision: u8` and
 /// `scale: u8`, 6 `Date`, 7 `Timestamp`, 8 `Bytes`, 9 `Int16`, 10 `Int32`, 11 `Float32`,
 /// 12 `Array`, 13 `Uuid`, 14 `Timestamptz`, 15 `Interval`, 16 `Time`, 17 `Enum` + `u32`;
-/// ADR-0026 decision 7, ADR-0130).
+/// docs/internals/sql-and-types.md docs/internals/sql-and-types.md).
 pub fn put_data_type(w: &mut Writer, t: DataType) {
     match t {
         DataType::Int64 => w.u8(0),
@@ -157,7 +157,7 @@ pub(super) fn storage_tag(storage: TableStorage) -> u8 {
     }
 }
 
-/// Decodes a patch's body (after its tag 2, ADR-0027): `base_ts: u64`, `count: u32 ≥ 1`, then
+/// Decodes a patch's body (after its tag 2, docs/internals/storage-and-wal.md): `base_ts: u64`, `count: u32 ≥ 1`, then
 /// per slot `column: u16` and a value. Total: a zero count, a `base_ts` of 0 or not below the
 /// record's `commit_ts`, and unsorted or repeated slots are decode errors.
 fn get_patch(r: &mut Reader<'_>, commit_ts: Timestamp) -> DecodeResult<MutationOp> {
@@ -184,7 +184,7 @@ fn get_patch(r: &mut Reader<'_>, commit_ts: Timestamp) -> DecodeResult<MutationO
 }
 
 /// Encodes a table definition (without its storage kind, which only a version 2 catalog
-/// record carries). Per ADR-0025, the primary key is `key_count: u8` (1–16), then the
+/// record carries). Per docs/internals/storage-and-wal.md, the primary key is `key_count: u8` (1–16), then the
 /// key column ids (`u16` each).
 ///
 /// # Panics
@@ -313,7 +313,7 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
                     }
                 }
             } else {
-                // Tag 6 (`CATALOG_KIND_VERSION_14`, `ADR-0131`): partial and/or expression ordered
+                // Tag 6 (`CATALOG_KIND_VERSION_14`, `docs/internals/indexes-and-segments.md`): partial and/or expression ordered
                 // index.
                 w.u8(6);
                 w.u8(u8::from(*unique));
@@ -350,7 +350,7 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
     get_index_def_versioned(r, true)
 }
 
-/// Decodes an index definition with explicit gating for v14 tag 6 (`ADR-0131`).
+/// Decodes an index definition with explicit gating for v14 tag 6 (`docs/internals/indexes-and-segments.md`).
 pub(super) fn get_index_def_versioned(
     r: &mut Reader<'_>,
     allow_v14: bool,

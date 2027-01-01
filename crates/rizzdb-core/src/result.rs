@@ -1,4 +1,4 @@
-//! Columnar query results (ADR-0021): [`ResultSet`] and its row views.
+//! Columnar query results (docs/internals/query-execution.md): [`ResultSet`] and its row views.
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -11,7 +11,7 @@ use crate::schema::DataType;
 use crate::value::Value;
 
 /// A query result: named, typed output columns and the rows in the defined output order,
-/// stored as column batches (ADR-0021). Equality is logical (see the `PartialEq` impl): it is
+/// stored as column batches (docs/internals/query-execution.md). Equality is logical (see the `PartialEq` impl): it is
 /// what Invariant 1 (snapshot equivalence) compares across access paths.
 ///
 /// Invariants (checked by the constructors): every batch has `columns.len()` columns, column
@@ -117,7 +117,7 @@ impl ResultSet {
 }
 
 /// Disagreement between a statement's declared output schema and an observed [`ResultSet`] or
-/// [`ResultBatch`] (`ADR-0124`).
+/// [`ResultBatch`] (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeAgreementError {
     /// Declared and returned column counts differ.
@@ -568,7 +568,7 @@ mod result_tests {
                 let mut changed = rows.clone();
                 changed[r][c] = match changed[r][c] {
                     // `Int64` and `Text` (`s{k % 10}`): `k ^ 1` always changes the value;
-                    // floats could map to −0.0 and 0.0, which are equal (ADR-0010).
+                    // floats could map to −0.0 and 0.0, which are equal (docs/internals/sql-and-types.md).
                     Some(k) if c < 2 => Some(k ^ 1),
                     Some(_) => None,
                     None => Some(1),

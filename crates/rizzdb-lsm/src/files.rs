@@ -1,4 +1,4 @@
-//! Bounded pool of open run files (ADR-0043). A [`RunHandle`] attached with
+//! Bounded pool of open run files (docs/internals/memory-and-io.md). A [`RunHandle`] attached with
 //! [`RunHandle::with_files`] keeps no file of its own: it reads through a [`RunFiles`], which
 //! keeps at most `capacity` run files open and closes the least recently used one when a run it
 //! closed is read again (reopened by name: a run file is immutable, and it is deleted only once
@@ -30,7 +30,7 @@ use rizzdb_log::{FilePool, Vfs, VfsReadFile};
 /// 1024, which the WAL, the manifest and the server's sockets share.
 pub const DEFAULT_MAX_OPEN_RUNS: usize = 512;
 
-/// The open run files of an environment, backed by the engine-wide [`FilePool`] (`ADR-0043`,
+/// The open run files of an environment, backed by the engine-wide [`FilePool`] (`docs/internals/memory-and-io.md`,
 /// `ADR-0106`).
 pub struct RunFiles {
     pool: Arc<FilePool>,

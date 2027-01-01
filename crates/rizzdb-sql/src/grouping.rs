@@ -1,5 +1,5 @@
 //! Grouping rules of an aggregate `SELECT`: output aliases in `GROUP BY` and `HAVING`, which
-//! columns a grouped query may read, and the [`AggregatePlan`] the executor runs (`ADR-0069`).
+//! columns a grouped query may read, and the [`AggregatePlan`] the executor runs (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]

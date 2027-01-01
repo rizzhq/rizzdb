@@ -1,4 +1,4 @@
-//! [`DataType`] predicates, physical mappings, aggregate types, and literal parsing (`ADR-0026`).
+//! [`DataType`] predicates, physical mappings, aggregate types, and literal parsing (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -68,9 +68,9 @@ impl DataType {
         self.is_numeric() || self.is_temporal() || matches!(self, DataType::Interval)
     }
 
-    /// The physical type (ADR-0026 decision 2): narrow decimals (`p ≤ 18`) use `I64`, wide
+    /// The physical type (docs/internals/sql-and-types.md): narrow decimals (`p ≤ 18`) use `I64`, wide
     /// decimals (`19 ≤ p ≤ 38`) and `Uuid` use `I128`, narrow integers use `I16`/`I32`, `Float32`
-    /// uses `F32`, `Interval` uses `Interval` (`ADR-0127`), `Enum` uses `I64` (`ADR-0130`).
+    /// uses `F32`, `Interval` uses `Interval` (`docs/internals/sql-and-types.md`), `Enum` uses `I64` (`docs/internals/sql-and-types.md`).
     #[inline]
     pub const fn physical(self) -> PhysicalType {
         match self {
@@ -165,7 +165,7 @@ impl DataType {
     }
 
     /// PostgreSQL internal short type name (`int2`, `int4`, `int8`, `float4`, `float8`, `bool`,
-    /// `numeric`, ...), used for `FigureColname` default names of `CAST` expressions (`ADR-0026`,
+    /// `numeric`, ...), used for `FigureColname` default names of `CAST` expressions (`docs/internals/sql-and-types.md`,
     /// `ADR-0058`).
     pub const fn pg_short_name(self) -> &'static str {
         match self {
@@ -271,7 +271,7 @@ impl DataType {
         }
     }
 
-    /// Whether the type can be a primary-key column (ADR-0025, ADR-0127, ADR-0130): `Int16`,
+    /// Whether the type can be a primary-key column (docs/internals/storage-and-wal.md, docs/internals/sql-and-types.md): `Int16`,
     /// `Int32`, `Int64`, `Bool`, `Text`, `Decimal`, `Date`, `Timestamp`, `Time`, `Uuid`,
     /// `Timestamptz`, `Enum`.
     pub fn is_key_type(self) -> bool {
@@ -291,7 +291,7 @@ impl DataType {
         self.is_key_type()
     }
 
-    /// Whether a bitmap-index position on a column of the type can be banded (ADR-0033 decision
+    /// Whether a bitmap-index position on a column of the type can be banded (docs/internals/indexes-and-segments.md decision
     /// 3): `Int16`, `Int32`, `Int64`, `Decimal`, `Date`, `Timestamp`, `Timestamptz`, `Time`.
     pub fn is_bandable(self) -> bool {
         matches!(
@@ -307,8 +307,8 @@ impl DataType {
         )
     }
 
-    /// Whether the type can be a column of an ordered index (`ADR-0029`, `ADR-0104`, `ADR-0127`,
-    /// `ADR-0130`): the key types, `Float32`/`Float64`, `Interval`, and `Array(T)` where `T != Json`.
+    /// Whether the type can be a column of an ordered index (`ADR-0029`, `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`,
+    /// `docs/internals/sql-and-types.md`): the key types, `Float32`/`Float64`, `Interval`, and `Array(T)` where `T != Json`.
     pub fn is_ordered_index_type(self) -> bool {
         self.is_key_type()
             || matches!(
@@ -318,13 +318,13 @@ impl DataType {
             || matches!(self, DataType::Array(elem) if !matches!(elem, ArrayElemType::Json))
     }
 
-    /// Whether `DATE_TRUNC(unit, x)` is `IMMUTABLE` on an argument of this type (`ADR-0131`).
+    /// Whether `DATE_TRUNC(unit, x)` is `IMMUTABLE` on an argument of this type (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_immutable_date_trunc_arg(self) -> bool {
         matches!(self, DataType::Timestamp | DataType::Interval)
     }
 
-    /// Whether `EXTRACT` / `DATE_PART` is `IMMUTABLE` on an argument of this type (`ADR-0131`).
+    /// Whether `EXTRACT` / `DATE_PART` is `IMMUTABLE` on an argument of this type (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_immutable_extract_arg(self) -> bool {
         matches!(
@@ -333,14 +333,14 @@ impl DataType {
         )
     }
 
-    /// Whether `x AT TIME ZONE tz` is `IMMUTABLE` on an argument of this type (`ADR-0131`).
+    /// Whether `x AT TIME ZONE tz` is `IMMUTABLE` on an argument of this type (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_immutable_at_time_zone_arg(self) -> bool {
         matches!(self, DataType::Timestamp | DataType::Timestamptz)
     }
 
     /// Whether `DATE_BIN(stride, source, origin)` is `IMMUTABLE` for `(source, origin)` types
-    /// (`ADR-0131`, matching PostgreSQL 19 `pg_proc.dat`: only `(Timestamptz, Timestamptz)`,
+    /// (`docs/internals/indexes-and-segments.md`, matching PostgreSQL 19 `pg_proc.dat`: only `(Timestamptz, Timestamptz)`,
     /// `(Timestamp, Timestamp | Date)`, and `(Date, Timestamp)` are immutable; mixed `Timestamptz`
     /// with `Timestamp | Date` and `(Date, Date)` depend on session `TimeZone`).
     #[must_use]
@@ -354,7 +354,7 @@ impl DataType {
     }
 
     /// Whether a direct string-literal cast (`DATE '...'`, `TIMESTAMPTZ '...'`, etc.) to this
-    /// temporal type may be constant-folded at DDL bind time (`ADR-0026`, `ADR-0131`).
+    /// temporal type may be constant-folded at DDL bind time (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_temporal_literal_cast_target(self) -> bool {
         matches!(
@@ -368,7 +368,7 @@ impl DataType {
     }
 
     /// Whether a direct string-literal cast to this temporal type is independent of session
-    /// `TimeZone` (`ADR-0026`, `ADR-0131`).
+    /// `TimeZone` (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_tz_invariant_temporal_literal_cast_target(self) -> bool {
         matches!(
@@ -379,7 +379,7 @@ impl DataType {
 
     /// Whether a direct unbounded string-literal cast (`'...'::type`) to this scalar type is
     /// independent of session `TimeZone` and may be constant-folded into a typed [`Value`]
-    /// literal (`ADR-0026`, `ADR-0131`).
+    /// literal (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_tz_invariant_text_literal_cast_target(self) -> bool {
         self.is_tz_invariant_temporal_literal_cast_target()
@@ -393,7 +393,7 @@ impl DataType {
             )
     }
 
-    /// Whether casting this type to `UnboundedNumeric` is `IMMUTABLE` (`ADR-0131`).
+    /// Whether casting this type to `UnboundedNumeric` is `IMMUTABLE` (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_immutable_numeric_cast_source(self) -> bool {
         matches!(
@@ -409,7 +409,7 @@ impl DataType {
     }
 
     /// Whether implicit text formatting of this type depends on session `TimeZone`, `DateStyle`,
-    /// or mutable `EnumDef` labels (`ADR-0131`).
+    /// or mutable `EnumDef` labels (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_non_immutable_text_format(self) -> bool {
         matches!(
@@ -423,7 +423,7 @@ impl DataType {
         )
     }
 
-    /// Whether casting `self` to `target` is `IMMUTABLE` under PostgreSQL 19 (`ADR-0131`).
+    /// Whether casting `self` to `target` is `IMMUTABLE` under PostgreSQL 19 (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn is_immutable_cast_to(self, target: DataType) -> bool {
         if self == target {
@@ -456,7 +456,7 @@ impl DataType {
         }
     }
 
-    /// Whether comparing `self` with `other` depends on session `TimeZone` (`ADR-0131`).
+    /// Whether comparing `self` with `other` depends on session `TimeZone` (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_tz_dependent_cmp_with(self, other: DataType) -> bool {
         match (self, other) {
@@ -469,7 +469,7 @@ impl DataType {
         }
     }
 
-    /// Whether two scalar types are safe to compare in 3VL implication (`ADR-0026`, `ADR-0131`):
+    /// Whether two scalar types are safe to compare in 3VL implication (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`):
     /// rejects cross-family numeric pairs across `{Int*}`, `{Decimal}`, and `{Float*}`, and
     /// rejects timezone-dependent `(Timestamptz, Date | Timestamp)` pairs.
     #[must_use]
@@ -494,7 +494,7 @@ impl DataType {
         )
     }
 
-    /// Whether arithmetic between `self` and `other` depends on session `TimeZone` (`ADR-0131`).
+    /// Whether arithmetic between `self` and `other` depends on session `TimeZone` (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub const fn is_tz_dependent_arith_with(self, other: DataType) -> bool {
         matches!(
@@ -510,7 +510,7 @@ impl DataType {
     }
 
     /// Whether values of the type have an order queries may use (`<`, `ORDER BY`, `MIN`):
-    /// every type except `Json`, `Bytes`, and `Array(Json)` (`ADR-0104`).
+    /// every type except `Json`, `Bytes`, and `Array(Json)` (`docs/internals/sql-and-types.md`).
     pub fn is_orderable(self) -> bool {
         !matches!(
             self,
@@ -551,13 +551,13 @@ impl DataType {
         )
     }
 
-    /// Whether this type is fixed-point [`DataType::Decimal`] (`ADR-0026`).
+    /// Whether this type is fixed-point [`DataType::Decimal`] (`docs/internals/sql-and-types.md`).
     pub const fn is_decimal(self) -> bool {
         matches!(self, DataType::Decimal { .. })
     }
 
     /// Returns the referenced [`crate::EnumTypeId`] if this type is `Enum(id)` or `Array(Enum(id))`
-    /// (`ADR-0130`).
+    /// (`docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub const fn enum_type_id(self) -> Option<crate::ids::EnumTypeId> {
@@ -568,7 +568,7 @@ impl DataType {
     }
 
     /// Whether two distinct types participate in SQL mixed-type comparisons (`sql_cmp_mixed`:
-    /// numeric pairs and `Date` vs `Timestamp`; `ADR-0026`).
+    /// numeric pairs and `Date` vs `Timestamp`; `docs/internals/sql-and-types.md`).
     pub const fn is_mixed_comparable(a: DataType, b: DataType) -> bool {
         (a.is_numeric() && b.is_numeric())
             || matches!(
@@ -580,7 +580,7 @@ impl DataType {
             )
     }
 
-    /// Whether both types are `Decimal` and `self`'s scale is at least `other`'s (`ADR-0026`).
+    /// Whether both types are `Decimal` and `self`'s scale is at least `other`'s (`docs/internals/sql-and-types.md`).
     pub const fn decimal_scale_ge(self, other: DataType) -> bool {
         matches!(
             (self, other),
@@ -592,7 +592,7 @@ impl DataType {
     }
 
     /// Whether casting a value of `self` to `target` without a type-modifier bound is provably
-    /// infallible at runtime (`ADR-0026`).
+    /// infallible at runtime (`docs/internals/sql-and-types.md`).
     pub const fn is_lossless_cast_to(self, target: DataType) -> bool {
         if matches!(
             (self, target),
@@ -646,7 +646,7 @@ impl DataType {
     }
 
     /// Common output type for two expression branches (e.g. `CASE` / `COALESCE` / `UNION`,
-    /// ADR-0026): exact equality for non-numeric types, integer widening `Int16 -> Int32 -> Int64`,
+    /// docs/internals/sql-and-types.md): exact equality for non-numeric types, integer widening `Int16 -> Int32 -> Int64`,
     /// decimal promotion `Int* -> Decimal`, and float promotion (`Float32 + Float32 -> Float32`,
     /// `Int16 + Float32 -> Float32`, wider mixes -> `Float64`). Returns `None` for incompatible
     /// types.
@@ -725,7 +725,7 @@ impl DataType {
         }
     }
 
-    /// Returns the scale if `self` is a `Decimal` type, or `None` otherwise (`ADR-0026`).
+    /// Returns the scale if `self` is a `Decimal` type, or `None` otherwise (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub const fn decimal_scale(self) -> Option<u8> {
         match self {
@@ -734,25 +734,25 @@ impl DataType {
         }
     }
 
-    /// Whether `self` is `Timestamp` or `Timestamptz` (`ADR-0026`).
+    /// Whether `self` is `Timestamp` or `Timestamptz` (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub const fn is_timestamp_like(self) -> bool {
         matches!(self, DataType::Timestamp | DataType::Timestamptz)
     }
 
-    /// Canonical `TIMESTAMP` (without time zone) [`DataType`] (`ADR-0026`).
+    /// Canonical `TIMESTAMP` (without time zone) [`DataType`] (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub const fn timestamp_type() -> Self {
         DataType::Timestamp
     }
 
-    /// Canonical `DATE` [`DataType`] (`ADR-0026`).
+    /// Canonical `DATE` [`DataType`] (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub const fn date_type() -> Self {
         DataType::Date
     }
 
-    /// Result column [`DataType`] of `generate_series(start, stop [, step])` (`ADR-0026`).
+    /// Result column [`DataType`] of `generate_series(start, stop [, step])` (`docs/internals/sql-and-types.md`).
     ///
     /// Integer-only arguments return `Int64` if any argument is `Int64`, else `Int32`. When any
     /// argument is `Decimal` (with integer or decimal siblings), returns `Decimal(38, max_scale)`
@@ -821,7 +821,7 @@ impl DataType {
         first.unwrap_or(DataType::Int64)
     }
 
-    /// Output [`DataType`] of `self op other` (`ADR-0026`, `ADR-0058`, `ADR-0127`). Integer
+    /// Output [`DataType`] of `self op other` (`docs/internals/sql-and-types.md`, `ADR-0058`, `docs/internals/sql-and-types.md`). Integer
     /// arithmetic preserves the wider operand width (`int2 op int2 -> int2`, `int4 op int4 -> int4`,
     /// `int8 op int8 -> int8`); `float4 op float4 -> float4`, while mixed `int*`/`numeric` with
     /// `float4` widens to `float8` (matching PostgreSQL). Also handles PostgreSQL temporal and
@@ -829,7 +829,7 @@ impl DataType {
     /// ([`Value::eval_numeric_arith`]).
     pub fn arith_result(self, other: DataType, op: NumericOp) -> Option<DataType> {
         match (self, other, op) {
-            // Date / Timestamp / Timestamptz / Time / Interval arithmetic (ADR-0127).
+            // Date / Timestamp / Timestamptz / Time / Interval arithmetic (docs/internals/sql-and-types.md).
             (DataType::Date, DataType::Interval, NumericOp::Add | NumericOp::Sub)
             | (DataType::Interval, DataType::Date, NumericOp::Add)
             | (DataType::Date, DataType::Time, NumericOp::Add)
@@ -914,7 +914,7 @@ impl DataType {
         }
     }
 
-    /// Output [`DataType`] of `ROUND(x[, digits])` / `FLOOR(x)` / `CEIL(x)` (`ADR-0026`).
+    /// Output [`DataType`] of `ROUND(x[, digits])` / `FLOOR(x)` / `CEIL(x)` (`docs/internals/sql-and-types.md`).
     pub fn round_result(self, digits: Option<i64>) -> Option<DataType> {
         match self {
             DataType::Int16 | DataType::Int32 | DataType::Int64 => Some(self),
@@ -971,7 +971,7 @@ impl DataType {
         })
     }
 
-    /// The result type of `SUM` over the type (`ADR-0026`, `ADR-0058`, `ADR-0127`):
+    /// The result type of `SUM` over the type (`docs/internals/sql-and-types.md`, `ADR-0058`, `docs/internals/sql-and-types.md`):
     /// `Int16`/`Int32`/`Int64` → `Int64`, `Float32` → `Float32`, `Float64` → `Float64`,
     /// narrow `Decimal(p ≤ 18, s)` → `Decimal(18, s)`, wide `Decimal(p > 18, s)` → `Decimal(38, s)`,
     /// `Interval` → `Interval`; `None` where `SUM` is rejected.
@@ -989,7 +989,7 @@ impl DataType {
 
     /// The result type of `AVG` over the type: `Decimal(38, avg_scale(p, s))` for
     /// `Decimal(p, s)`, `Float64` for all integer and floating-point types, `Interval` for
-    /// `Interval`; `None` where `AVG` is rejected (`ADR-0026`, `ADR-0058`, `ADR-0127`).
+    /// `Interval`; `None` where `AVG` is rejected (`docs/internals/sql-and-types.md`, `ADR-0058`, `docs/internals/sql-and-types.md`).
     pub fn avg_type(self) -> Option<DataType> {
         match self {
             DataType::Int16
@@ -1039,7 +1039,7 @@ impl DataType {
         }
     }
 
-    /// Stage-1 widened `SUM` output type for `PreAggJoin` pushdown (`ADR-0026`, `ADR-0079`):
+    /// Stage-1 widened `SUM` output type for `PreAggJoin` pushdown (`docs/internals/sql-and-types.md`, `ADR-0079`):
     /// integers widen to `Decimal(38, 0)` and narrow `Decimal(p ≤ 18, s)` widens to
     /// `Decimal(38, s)` so unmatched `fact` groups and cancelling Stage-2 groups cannot trigger
     /// premature narrow overflow. Wide `Decimal(p > 18, s)` and non-integer/non-decimal types
@@ -1061,7 +1061,7 @@ impl DataType {
     }
 
     /// Whether this type is a wide `Decimal(p > 18, s)` that cannot widen further in Stage-1
-    /// pre-aggregation without risking premature 38-digit overflow (`ADR-0026`).
+    /// pre-aggregation without risking premature 38-digit overflow (`docs/internals/sql-and-types.md`).
     pub fn is_wide_decimal(self) -> bool {
         matches!(
             self,
@@ -1069,7 +1069,7 @@ impl DataType {
         )
     }
 
-    /// Finalizes a accumulated `SUM` [`Value`] against this target output type (`ADR-0026`):
+    /// Finalizes a accumulated `SUM` [`Value`] against this target output type (`docs/internals/sql-and-types.md`):
     /// narrows widened integer sums to `Int64`, enforces `Decimal(18, s)` vs `Decimal(38, s)`
     /// precision bounds with [`Error::NumericOverflow`], and widens integer accumulators to
     /// `Decimal(38, 0)` when `self` is a scale-0 decimal.
@@ -1103,7 +1103,7 @@ impl DataType {
 
     /// Extracts the exact scaled `i128` units from a Stage-1 widened `SUM` value for this target
     /// output type (`Int64` or `Decimal(18, s)`), returning `None` if the value is incompatible
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn widened_sum_units(self, val: &Value) -> Option<i128> {
         match (self, val) {
             (DataType::Int16 | DataType::Int32 | DataType::Int64, v) => v.as_exact_i128(),
@@ -1146,7 +1146,7 @@ impl DataType {
 
     /// The `AVG` result (`Float64`) from an exact 192-bit signed two's-complement sum
     /// (`hi * 2^128 + lo`) and the count: delegates to [`Self::avg_finish`] whenever the sum
-    /// fits in `i128`, and converts the exact 192-bit total once otherwise (`ADR-0026`).
+    /// fits in `i128`, and converts the exact 192-bit total once otherwise (`docs/internals/sql-and-types.md`).
     #[allow(clippy::cast_precision_loss)]
     pub fn avg_finish_i192(self, lo: u128, hi: i64, count: u64) -> f64 {
         let signed = lo.cast_signed();
@@ -1169,7 +1169,7 @@ impl DataType {
     }
 
     /// Builds an `AVG` result [`crate::batch::Column`] from non-null `(sum, count)` pairs
-    /// (`ADR-0026`): returns a harmonized `Decimal(38, col_scale)` column for `Decimal` inputs
+    /// (`docs/internals/sql-and-types.md`): returns a harmonized `Decimal(38, col_scale)` column for `Decimal` inputs
     /// and a `Float64` column for `Int64` inputs.
     pub fn avg_finish_column_i128(
         self,
@@ -1208,7 +1208,7 @@ impl DataType {
     }
 
     /// Builds an `AVG` result [`crate::batch::Column`] from `(lo, hi, count, is_valid)` 192-bit
-    /// sums (`ADR-0026`): returns a harmonized `Decimal(38, col_scale)` column for `Decimal`
+    /// sums (`docs/internals/sql-and-types.md`): returns a harmonized `Decimal(38, col_scale)` column for `Decimal`
     /// inputs and a `Float64` column for `Int64` inputs.
     pub fn avg_finish_column_i192(
         self,
@@ -1268,7 +1268,7 @@ impl DataType {
     }
 
     /// Parses `text` as a value of this type using `tz` for `TIMESTAMPTZ` and `TIMESTAMPTZ[]`
-    /// literals without an explicit offset (`ADR-0128`).
+    /// literals without an explicit offset (`docs/internals/sql-and-types.md`).
     pub fn parse_value_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
         let bad = || invalid_value(format!("{text:?} is not a {self:?}"));
         Ok(match self {
@@ -1502,7 +1502,7 @@ impl DataType {
     }
 
     /// Parses `text` as a SQL assignment/cast value of this type: for `Decimal(p, s)`, rounds
-    /// excess fractional digits half away from zero per SQL / PostgreSQL (`ADR-0026`) and
+    /// excess fractional digits half away from zero per SQL / PostgreSQL (`docs/internals/sql-and-types.md`) and
     /// rejects integer overflow with [`Error::NumericOverflow`]; for `Bool`, accepts PostgreSQL
     /// boolean text literals via [`Self::parse_pg_bool`]; for `Bytes`, parses PostgreSQL `bytea`
     /// hex/escape syntax via [`Self::parse_pg_bytea`]; for integer and float types, accepts
@@ -1513,7 +1513,7 @@ impl DataType {
     }
 
     /// Parses `text` as a SQL assignment/cast value of this type using `tz` for `TIMESTAMPTZ`
-    /// and `TIMESTAMPTZ[]` literals (`ADR-0128`).
+    /// and `TIMESTAMPTZ[]` literals (`docs/internals/sql-and-types.md`).
     pub fn parse_assignment_value_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
         match self {
             DataType::Int16 => Self::parse_pg_int(text).and_then(|n| {
@@ -1558,7 +1558,7 @@ impl DataType {
         }
     }
 
-    /// Parses one PostgreSQL array element string according to `self` in `tz` (`ADR-0128`).
+    /// Parses one PostgreSQL array element string according to `self` in `tz` (`docs/internals/sql-and-types.md`).
     pub fn parse_array_element_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
         match self {
             DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
@@ -1568,7 +1568,7 @@ impl DataType {
 
     /// Parses one PostgreSQL array element string according to `self`, preserving full natural
     /// precision and scale for `NUMERIC[]` elements instead of rounding to `Decimal(38, 6)`
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn parse_array_element(self, text: &str) -> Result<Value> {
         self.parse_array_element_in_tz(text, &super::TimeZone::UTC)
     }
@@ -1576,7 +1576,7 @@ impl DataType {
     /// Parses a SQL text literal for comparison against a value of this type (e.g. `= ANY(array)`),
     /// preserving full untyped decimal scale for numeric comparisons and falling back to
     /// `Decimal` / `Float64` when an integer or `Decimal` LHS meets a wider numeric element
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn parse_comparison_value(self, text: &str) -> Result<Value> {
         let trimmed = text.trim();
         match self {
@@ -1601,7 +1601,7 @@ impl DataType {
 
     /// Parses a SQL fixed-point decimal literal (e.g. `12345678901234.5678`) directly into this
     /// type when it is a `DECIMAL` type, rounding excess fractional digits half away from zero
-    /// (`ADR-0026`), and returning `Ok(None)` for non-decimal types.
+    /// (`docs/internals/sql-and-types.md`), and returning `Ok(None)` for non-decimal types.
     pub fn parse_decimal_literal(self, text: &str) -> Result<Option<Value>> {
         match self {
             DataType::Decimal { precision, scale } => {

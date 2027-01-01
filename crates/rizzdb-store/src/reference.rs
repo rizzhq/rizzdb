@@ -1,4 +1,4 @@
-//! The reference authority (ADR-0013): the in-memory version map (version chains, key map,
+//! The reference authority (docs/internals/mvcc-and-transactions.md): the in-memory version map (version chains, key map,
 //! `next_sequence`) behind one `RwLock` per table, serving as the reference oracle for table
 //! storage.
 
@@ -166,7 +166,7 @@ impl Versions {
             .map_or(self.popped_cum, |i| self.changes[i].cum)
     }
 
-    /// P0's per-row rule at `horizon` (ADR-0006): keeps the version visible at the horizon
+    /// P0's per-row rule at `horizon` (docs/internals/mvcc-and-transactions.md): keeps the version visible at the horizon
     /// unless it is a tombstone, and everything newer; a chain that becomes empty is removed
     /// with its key-set entry. Idempotent. Removes at most `max` versions (the oldest first,
     /// so reads at or above `horizon` are unaffected by a partial step) and returns how many
@@ -455,7 +455,7 @@ impl std::fmt::Debug for OptBlobReader {
     }
 }
 
-/// The reference version map as a table storage (test-only; ADR-0024, ADR-0091).
+/// The reference version map as a table storage (test-only; docs/internals/storage-and-wal.md).
 #[derive(Debug)]
 pub struct RefAuthority {
     def: TableDef,
@@ -1200,7 +1200,7 @@ impl ApplySink for RefAuthority {
         for applied in mutations {
             let m = applied.mutation;
             debug_assert_eq!(m.table, self.def.id, "mutation of another table");
-            // Replay raises the counter above every replayed `RowId` (ADR-0018); at runtime
+            // Replay raises the counter above every replayed `RowId` (docs/internals/storage-and-wal.md); at runtime
             // the sequence was allocated here, so this changes nothing.
             self.next_sequence
                 .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
@@ -1818,7 +1818,7 @@ mod tests {
         }
     }
 
-    /// ADR-0024 decision 3: a read above `applied_through` (a snapshot no commit to this table
+    /// docs/internals/storage-and-wal.md: a read above `applied_through` (a snapshot no commit to this table
     /// reached since) sees the table's last commit; a read below the lower bound is safe (the
     /// read guard discards it). No per-table upper assert remains.
     #[test]

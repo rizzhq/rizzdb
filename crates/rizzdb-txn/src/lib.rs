@@ -1,4 +1,4 @@
-//! Transactions for RizzDB (ADR-0003, ADR-0005, ADR-0006, ADR-0013, ADR-0024): the per-table authorities behind
+//! Transactions for RizzDB (ADR-0003, ADR-0005, docs/internals/mvcc-and-transactions.md, docs/internals/storage-and-wal.md): the per-table authorities behind
 //! the [`TableReader`], [`ApplySink`], [`DurableComponent`] and [`Gc`] traits, the serialized
 //! commit section on top of the durable layer, snapshot pins and version GC.
 //!
@@ -16,10 +16,10 @@
 //! 1. **Engine lifecycle & storage gate (`crate::close::CloseState`):** `Open -> Poisoned | Closed`
 //!    (`poisoned` + `closed` flags + re-entrant per-thread `RwLock` barrier at rank 0). Guards
 //!    every storage/help/checkpoint/maintenance entry point and prevents WAL appends after poison
-//!    or close (`ADR-0039`).
+//!    or close (`docs/internals/mvcc-and-transactions.md`).
 //! 2. **Commit fence & bulk gate (`crate::commit_fence::CommitFence`, `CommitPipeline::bulk_gate`):**
 //!    Shared `bulk_gate` (rank 4) for normal/DDL commits (`CommitSection`, rank 5); exclusive
-//!    `bulk_gate` + drained section for direct manifest installs (`bulk_load`, `ADR-0051`).
+//!    `bulk_gate` + drained section for direct manifest installs (`bulk_load`, `docs/internals/storage-and-wal.md`).
 //! 3. **Group-commit pipeline (`crate::pipeline::LeaderState` + `CommitPipeline`):**
 //!    `assigned_ts` → durability leader `fsync` (`durable_ts`) → flat-combining publish
 //!    (`visible_ts`, `ADR-0023`).
@@ -27,7 +27,7 @@
 //!    `Created -> Ready | Failed | Dropped` published atomically on `CommitSection` (`ADR-0060`).
 //! 5. **Ordered-index online builds (`IndexBuilds`, `crate::build::Phase`):**
 //!    Single leaf-locked map `IndexId -> Active(BuildJob) | Failed(Error)` tracking
-//!    `Start -> Backfill -> MergeSpills -> CatchUp -> Install -> Ready` (`ADR-0030`).
+//!    `Start -> Backfill -> MergeSpills -> CatchUp -> Install -> Ready` (`docs/internals/indexes-and-segments.md`).
 //! 6. **Derived index segment stores (`BitmapSegmentStore`, `JsonBitmapStore`, `FtsStore`):**
 //!    Manifest-registered base + delta `.seg` files and bounded signed deltas (`ADR-0083`).
 //! 8. **LSM table memtable & flush (`crate::lsm::memtable`, `crate::lsm::flush`):**
@@ -226,7 +226,7 @@ pub struct EngineInner {
     pub(crate) bitmap_segments: bitmap_segments::BitmapSegmentStore,
     /// Engine-managed persistent full-text search indexes (`FtsStore`).
     pub(crate) fts: fts::FtsStore,
-    /// Engine-managed persistent dynamic JSON path bitmap indexes (`ADR-0049`).
+    /// Engine-managed persistent dynamic JSON path bitmap indexes (`docs/internals/indexes-and-segments.md`).
     pub(crate) json_bitmaps: json_bitmap::JsonBitmapStore,
     /// Engine-wide catalog of committed `.blb` out-of-row blob files (`ADR-0089`).
     pub(crate) blobs: std::sync::Arc<blobs::BlobCatalog>,
@@ -234,15 +234,15 @@ pub struct EngineInner {
     pub(crate) blob_reader: std::sync::Arc<dyn rizzdb_core::BlobReader>,
     /// Sharded in-memory row-lock table (`ADR-0082`).
     pub(crate) row_locks: std::sync::Arc<lock_table::RowLockTable>,
-    /// Process-unique monotonic engine instance identity (`ADR-0103`).
+    /// Process-unique monotonic engine instance identity (`docs/internals/query-execution.md`).
     engine_id: u64,
     /// Per-engine 128-bit hash seed drawn once from `Vfs::random_u64()` (`ADR-0011`, `ADR-0105`).
     hash_seed: (u64, u64),
     /// Monotonic per-engine counter mixed with `hash_seed` to derive per-statement table seeds.
     stmt_nonce: std::sync::atomic::AtomicU64,
-    /// Per-engine SQL plan and write-template caches owned by this engine instance (`ADR-0103`).
+    /// Per-engine SQL plan and write-template caches owned by this engine instance (`docs/internals/query-execution.md`).
     sql_caches: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
-    /// Per-column native `JSONB` path-level planner statistics populated by `ANALYZE` (`ADR-0129`).
+    /// Per-column native `JSONB` path-level planner statistics populated by `ANALYZE` (`docs/internals/query-execution.md`).
     pub(crate) jsonb_stats: rizzdb_sync::locks::RankedEngineMutex<
         rizzdb_core::FxMap<
             (TableId, rizzdb_core::ColumnId),
@@ -250,9 +250,9 @@ pub struct EngineInner {
         >,
         { locks::rank::LEAF },
     >,
-    /// The close's `closed` flag and storage gate (ADR-0039 decision 3; `crate::close`).
+    /// The close's `closed` flag and storage gate (docs/internals/mvcc-and-transactions.md; `crate::close`).
     pub(crate) close: close::CloseState,
-    /// The directory's lock (ADR-0038 and ADR-0039 decision 4), taken before any other file
+    /// The directory's lock (docs/internals/storage-and-wal.md and docs/internals/mvcc-and-transactions.md), taken before any other file
     /// operation of `create`/`open` and set by `Engine::start` (`None` only before it).
     /// Declared last, so it is released after every other field, when the last `Engine`,
     /// session or transaction drops: another process cannot open the directory while a stale
@@ -268,7 +268,7 @@ struct CommitPipeline {
     anatomy: anatomy::AnatomyStats,
     /// The slowest commits per window (recorded with lock statistics on).
     pub(crate) commit_times: anatomy::CommitTimes,
-    /// Maintenance installs waiting for the commit mutex (maintenance priority, ADR-0016
+    /// Maintenance installs waiting for the commit mutex (maintenance priority, docs/internals/mvcc-and-transactions.md
     /// amendment 10); committers wait on `priority_gate` while it is nonzero.
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
     /// Notified when a waiting maintenance install got the commit mutex.
@@ -283,7 +283,7 @@ struct CommitPipeline {
         rizzdb_sync::sync::EngineCondvar,
     ),
     /// Shared by commit sections; held exclusively only while a direct-run bulk load installs its
-    /// manifest edit and advances the commit watermarks atomically (rank `BULK_GATE`, ADR-0051).
+    /// manifest edit and advances the commit watermarks atomically (rank `BULK_GATE`, docs/internals/storage-and-wal.md).
     pub(crate) bulk_gate: rizzdb_sync::locks::RankedRwLock<(), { locks::rank::BULK_GATE }>,
     /// The commit section; a plain std mutex normally, shuttle mutex under `--cfg shuttle`.
     pub(crate) section: rizzdb_sync::sync::EngineMutex<CommitSection>,
@@ -355,7 +355,7 @@ struct Checkpoints {
     /// duration; taken by nothing else. Checkpoints read rows from a maintenance pin outside
     /// the commit section.
     checkpoint_run: rizzdb_sync::locks::RankedEngineMutex<(), { locks::rank::CHECKPOINT_RUN }>,
-    /// The manifest mutex (rank 8; ADR-0012's single writer of manifests): held for id
+    /// The manifest mutex (rank 8; docs/internals/mvcc-and-transactions.md's single writer of manifests): held for id
     /// allocation, an install and cleanup, never while a commit, store or authority lock is
     /// held; the commit section never takes it.
     manifest: crate::authority::ManifestMutex,
@@ -394,11 +394,11 @@ struct Tasks {
     /// Rollovers that used a WAL spare when a commit last looked (a change wakes the spare
     /// task).
     spares_seen: AtomicU64,
-    /// The GC task's due rule (ADR-0042 decision 3; a leaf lock, never held across a pass).
+    /// The GC task's due rule (docs/internals/storage-and-wal.md; a leaf lock, never held across a pass).
     gc_task: rizzdb_sync::locks::RankedMutex<retention::GcTaskState, { locks::rank::LEAF }>,
     /// Incremental background checksum scrubbing state and counters.
     scrub: verify::ScrubState,
-    /// The tasks' unresolved failures (ADR-0042 decision 4).
+    /// The tasks' unresolved failures (docs/internals/storage-and-wal.md).
     errors: events::BackgroundErrors,
     /// What the tasks' last steps found (`Engine::settle`).
     settle: settle::SettleState,
@@ -573,7 +573,7 @@ enum StorageTask {
     WalSpare,
     /// The online build of an ordered index (`crate::build`).
     Build(rizzdb_core::IndexId),
-    /// Version garbage collection (ADR-0042 decision 3).
+    /// Version garbage collection (docs/internals/storage-and-wal.md).
     Gc,
     /// Rate-limited background checksum scrubbing.
     Scrub,
@@ -634,7 +634,7 @@ pub(crate) enum BulkDrain<'a> {
 }
 
 impl EngineInner {
-    /// Process-unique monotonic engine instance identity (`ADR-0103`).
+    /// Process-unique monotonic engine instance identity (`docs/internals/query-execution.md`).
     #[must_use]
     pub fn engine_id(&self) -> u64 {
         self.engine_id
@@ -664,14 +664,14 @@ impl EngineInner {
         std::sync::Arc::new(move || vfs.random_u64())
     }
 
-    /// Lazily initializes and returns the engine-owned SQL cache container (`ADR-0103`).
+    /// Lazily initializes and returns the engine-owned SQL cache container (`docs/internals/query-execution.md`).
     pub fn sql_caches<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Option<&T> {
         self.sql_caches
             .get_or_init(|| Box::new(init()))
             .downcast_ref::<T>()
     }
 
-    /// Installs refreshed native `JSONB` path-level statistics for `(table, col)` (`ADR-0129`).
+    /// Installs refreshed native `JSONB` path-level statistics for `(table, col)` (`docs/internals/query-execution.md`).
     pub fn set_jsonb_path_stats(
         &self,
         table: TableId,
@@ -681,7 +681,7 @@ impl EngineInner {
         self.jsonb_stats.lock().insert((table, col), stats);
     }
 
-    /// Removes all cached `JSONB` path-level statistics for `table` (`ADR-0129`).
+    /// Removes all cached `JSONB` path-level statistics for `table` (`docs/internals/query-execution.md`).
     pub fn clear_table_jsonb_path_stats(&self, table: TableId) {
         self.jsonb_stats.lock().retain(|&(t, _), _| t != table);
     }
@@ -880,7 +880,7 @@ impl EngineInner {
     }
 
     /// All three segmented derived-index stores as object-safe [`seg_store::DerivedIndexStore`]
-    /// trait objects (`ADR-0107`).
+    /// trait objects (`docs/internals/indexes-and-segments.md`).
     pub(crate) fn derived_stores(&self) -> [&dyn seg_store::DerivedIndexStore; 3] {
         [&self.bitmap_segments, &self.json_bitmaps, &self.fts]
     }
@@ -1298,7 +1298,7 @@ impl EngineInner {
     }
 
     /// While a maintenance install waits for the commit mutex, waits for it up to
-    /// `maintenance_priority_wait` (clock seam), then returns regardless (ADR-0016 amendment
+    /// `maintenance_priority_wait` (clock seam), then returns regardless (docs/internals/mvcc-and-transactions.md amendment
     /// 10; ADR-0023 decision 7 keeps it).
     fn priority_gate_wait(&self) {
         if self

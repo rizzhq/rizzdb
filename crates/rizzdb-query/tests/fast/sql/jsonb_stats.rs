@@ -1,5 +1,5 @@
 //! Integration and `EXPLAIN` plan-selection tests for `ANALYZE` and native `JSONB` path-level
-//! planner statistics (`ADR-0129`) across `row` and `column` storage.
+//! planner statistics (`docs/internals/query-execution.md`) across `row` and `column` storage.
 
 use std::sync::Arc;
 

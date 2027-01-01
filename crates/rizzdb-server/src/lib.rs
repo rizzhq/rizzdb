@@ -245,7 +245,7 @@ pub struct ServerConfig {
     /// directory descriptor, rejecting traversal, escaping paths, and symlinks atomically.
     pub backup_root: Option<PathBuf>,
     /// Whether SQL `CHECKPOINT`, `COMPACT [TABLE] <name>`, `VERIFY DATABASE`, and `BACKUP TO`
-    /// are allowed over `pgwire` (`ADR-0054`, `ADR-0105`).
+    /// are allowed over `pgwire` (`docs/internals/storage-and-wal.md`, `ADR-0105`).
     ///
     /// Defaults to `false` so unprivileged wire clients cannot trigger repeated flushes,
     /// full-table compaction rewrites, integrity scans, or online backups. When `false`,
@@ -263,16 +263,16 @@ pub struct ServerConfig {
     /// Optional soft admission-control ceiling on live process-wide allocated bytes (`ADR-0113`).
     /// When set alongside `process_allocated_bytes`, bounded reservations trigger cache reclaim
     /// and then reject cleanly with SQLSTATE `53200` before crossing this ceiling; also auto-wires
-    /// the background memory-pressure watchdog when `memory_pressure` is `None` (`ADR-0120`).
+    /// the background memory-pressure watchdog when `memory_pressure` is `None` (`docs/internals/memory-and-io.md`).
     pub soft_memory_limit_bytes: Option<u64>,
-    /// Optional explicit memory-pressure watchdog configuration (`ADR-0120`). When `None` and
+    /// Optional explicit memory-pressure watchdog configuration (`docs/internals/memory-and-io.md`). When `None` and
     /// `soft_memory_limit_bytes` is `Some(limit)`, defaults to
     /// [`MemoryPressureConfig::from_soft_limit`].
     pub memory_pressure: Option<MemoryPressureConfig>,
     /// Optional database directory path for disk headroom (`statvfs`) and DB file footprint
-    /// metrics on `/metrics` and `/metrics.json` (`ADR-0120`).
+    /// metrics on `/metrics` and `/metrics.json` (`docs/internals/memory-and-io.md`).
     pub data_dir: Option<PathBuf>,
-    /// Optional pre-probed container/host resource limits (`ADR-0120`). When `None`,
+    /// Optional pre-probed container/host resource limits (`docs/internals/memory-and-io.md`). When `None`,
     /// [`Server::start`] probes the OS once at startup.
     pub resource_limits: Option<ResourceLimits>,
 }
@@ -460,7 +460,7 @@ pub(crate) struct CleartextPrincipal {
 ///
 /// Plaintext passwords from [`AuthConfig`] are dropped immediately once derived into a
 /// [`scram::ScramVerifier`] or SHA-256 digest so they are never retained in long-lived server
-/// memory and per-request comparisons never leak expected credential length (`ADR-0111`).
+/// memory and per-request comparisons never leak expected credential length (`docs/internals/server-and-security.md`).
 pub(crate) enum RuntimeAuth {
     ScramSha256 { principals: Vec<ScramPrincipal> },
     Cleartext { principals: Vec<CleartextPrincipal> },

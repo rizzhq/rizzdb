@@ -50,7 +50,7 @@ pub enum Utility {
         /// Whether referencing tables should also be truncated (`CASCADE`).
         cascade: bool,
     },
-    /// `COMMENT ON <object> IS { 'text' | NULL }` (`ADR-0132`).
+    /// `COMMENT ON <object> IS { 'text' | NULL }` (`docs/internals/mvcc-and-transactions.md`).
     CommentOn {
         /// Target object clause.
         target: CommentObject,
@@ -97,21 +97,21 @@ pub enum Utility {
         /// Whether `CASCADE` was specified.
         cascade: bool,
     },
-    /// `CREATE TYPE [schema.]name AS ENUM ('a', 'b', ...)` (`ADR-0130`).
+    /// `CREATE TYPE [schema.]name AS ENUM ('a', 'b', ...)` (`docs/internals/sql-and-types.md`).
     CreateTypeEnum {
         /// Type name (optionally schema-qualified).
         name: String,
         /// Ordered enum label strings (may be empty).
         labels: Vec<String>,
     },
-    /// `ALTER TYPE [schema.]name <op>` (`ADR-0130`).
+    /// `ALTER TYPE [schema.]name <op>` (`docs/internals/sql-and-types.md`).
     AlterType {
         /// Type name (optionally schema-qualified).
         name: String,
         /// Alteration operation.
         op: AlterTypeOp,
     },
-    /// `DROP TYPE [IF EXISTS] [schema.]name [, ...] [CASCADE | RESTRICT]` (`ADR-0130`).
+    /// `DROP TYPE [IF EXISTS] [schema.]name [, ...] [CASCADE | RESTRICT]` (`docs/internals/sql-and-types.md`).
     DropType {
         /// Type names to drop, in statement order.
         names: Vec<String>,
@@ -127,14 +127,14 @@ pub enum Utility {
         /// The table.
         table: String,
     },
-    /// `ANALYZE [VERBOSE] [table [(col, ...)] [, ...]]` (`ADR-0129`).
+    /// `ANALYZE [VERBOSE] [table [(col, ...)] [, ...]]` (`docs/internals/query-execution.md`).
     Analyze {
         /// Target `(table, optional_columns)` list; empty analyzes all tables.
         targets: Vec<(String, Vec<String>)>,
     },
 }
 
-/// A parsed SQL type reference before catalog resolution (`ADR-0130`).
+/// A parsed SQL type reference before catalog resolution (`docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SqlTypeName {
     /// A built-in [`rizzdb_core::DataType`].
@@ -161,7 +161,7 @@ impl SqlTypeName {
 }
 
 /// A parsed column definition in `CREATE TABLE` or `ALTER TABLE ADD COLUMN` before user-defined
-/// type resolution (`ADR-0130`).
+/// type resolution (`docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedColumnDef {
     /// Column name.
@@ -172,7 +172,7 @@ pub struct ParsedColumnDef {
     pub nullable: bool,
 }
 
-/// Operations supported by `ALTER TYPE` (`ADR-0130`).
+/// Operations supported by `ALTER TYPE` (`docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AlterTypeOp {
     /// `ADD VALUE [IF NOT EXISTS] 'label' [{BEFORE | AFTER} 'anchor']`.
@@ -301,7 +301,7 @@ pub struct CreateTable {
     pub auto_sequences: Vec<AutoSequenceCol>,
 }
 
-/// One key element of a parsed `CREATE INDEX` statement (`ADR-0131`).
+/// One key element of a parsed `CREATE INDEX` statement (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParsedIndexKey {
     /// Plain column identifier (including normalized `(col)`).
@@ -336,7 +336,7 @@ pub struct CreateIndex {
     pub desc: Vec<bool>,
     /// Per column: the band bounds of a banded bitmap column.
     pub bands: Vec<Option<Vec<Value>>>,
-    /// Optional partial-index `WHERE` predicate SQL text (`ADR-0131`).
+    /// Optional partial-index `WHERE` predicate SQL text (`docs/internals/indexes-and-segments.md`).
     pub predicate: Option<String>,
     /// `UNIQUE`.
     pub unique: bool,
@@ -522,7 +522,7 @@ pub struct ParsedForeignKey {
     pub on_update: ForeignKeyAction,
 }
 
-/// Target clause of a `COMMENT ON ... IS { 'text' | NULL }` statement (`ADR-0132`).
+/// Target clause of a `COMMENT ON ... IS { 'text' | NULL }` statement (`docs/internals/mvcc-and-transactions.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommentObject {
     /// `COMMENT ON TABLE [schema.]name`.

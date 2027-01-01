@@ -78,7 +78,7 @@ pub fn rewrite_manifest_format(data: &mut [u8], format: u8) {
 }
 
 /// Rewrites a format 10 manifest header into a pre-rename `NXMAN\0\0` header with format byte
-/// `format` (ADR-0053 legacy refusal tests).
+/// `format` (docs/internals/storage-and-wal.md legacy refusal tests).
 ///
 /// # Panics
 ///
@@ -119,7 +119,7 @@ pub fn patch_segment_format(data: &mut [u8], format: u8) {
 }
 
 /// Rewrites a WAL segment's header to the pre-rename `NXWAL\0\0` magic with format byte
-/// `format` and recomputes the 28-byte header CRC (ADR-0053 legacy refusal tests).
+/// `format` and recomputes the 28-byte header CRC (docs/internals/storage-and-wal.md legacy refusal tests).
 ///
 /// # Panics
 ///

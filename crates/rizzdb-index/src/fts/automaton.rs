@@ -1,5 +1,5 @@
 //! Damerau-Levenshtein distance-1 automaton and per-block 1024-bit Bloom filter for sub-millisecond
-//! fuzzy/typo matching across both disk segments and in-memory deltas (`ADR-0046`).
+//! fuzzy/typo matching across both disk segments and in-memory deltas (`docs/internals/indexes-and-segments.md`).
 
 use super::hash_term32;
 

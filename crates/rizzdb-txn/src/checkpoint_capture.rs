@@ -44,14 +44,14 @@ impl EngineInner {
     /// `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL with the checkpoint task, plus a
     /// segment, the frames appended during a checkpoint and those in flight when the WAL
     /// position is read; the WAL-retention rule freezes a memtable whose first entry is
-    /// `checkpoint_wal_bytes` of WAL old, ADR-0037; [`Self::checkpoint_flushing`] flushes every
+    /// `checkpoint_wal_bytes` of WAL old, docs/internals/storage-and-wal.md; [`Self::checkpoint_flushing`] flushes every
     /// memtable). Every bitmap index of the catalog at `C` gets its derived entry: an attached
     /// one is written at `C` from its root, raised to `C` (its table unchanged since the entry)
     /// or kept (changed, holding back less than `max(checkpoint_wal_bytes / 2, F)` of WAL);
     /// one not attached at the capture becomes `rebuild-required` and releases the WAL it held.
     /// A no-op when the current manifest is at `C`, no table is dirty and no derived entry
     /// would change. An error leaves the engine usable and the previous manifest in force
-    /// (ADR-0012); the files the attempt created are retired. A checkpoint entry point
+    /// (docs/internals/mvcc-and-transactions.md); the files the attempt created are retired. A checkpoint entry point
     /// (`crate::close`): `Closed` after the close, and one in flight at the close finishes
     /// before the WAL is sealed.
     pub fn checkpoint(&self) -> Result<()> {
@@ -109,10 +109,10 @@ impl EngineInner {
     /// plain one, so under concurrent commits it bounds the replay as a plain checkpoint does,
     /// from the freeze on. A plain checkpoint keeps small memtables in the WAL (a reopen then
     /// replays at most about `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL for them, which the
-    /// WAL-retention rule bounds by volume; ADR-0037). Afterwards every LSM tree without
+    /// WAL-retention rule bounds by volume; docs/internals/storage-and-wal.md). Afterwards every LSM tree without
     /// traffic counts as idle until its next flush, write or idle push-down from level 0, so a
     /// quiet tree's tombstone-heavy level 0 is pushed down by the next storage steps without
-    /// the volume interval and the cost limit, once per call (ADR-0037 rule 4).
+    /// the volume interval and the cost limit, once per call (docs/internals/storage-and-wal.md).
     ///
     /// # Errors
     ///
@@ -153,7 +153,7 @@ impl EngineInner {
         }
         check_cancel()?;
         self.checkpoint_run_with(true)?;
-        // ADR-0037 rule 4: an explicit flushing checkpoint marks the quiet trees idle, so the
+        // docs/internals/storage-and-wal.md: an explicit flushing checkpoint marks the quiet trees idle, so the
         // next storage step may push their tombstone-heavy level 0 down (its own flushes just
         // reset the volume mark). The index build's checkpoint (`build.rs`) counts too: it is
         // rare (an install waiting for a table entry or `replay_from`), and costs at most one

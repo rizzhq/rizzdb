@@ -1,4 +1,4 @@
-//! Pure-Rust blocked time-series column chunk codecs (`ADR-0034`, `ADR-0050`):
+//! Pure-Rust blocked time-series column chunk codecs (`docs/internals/storage-and-wal.md`, `ADR-0050`):
 //!
 //! - [`Encoding::Delta2`](super::Encoding::Delta2): 128-value blocked second-difference
 //!   (delta-of-delta) bit-packing for monotonic or regularly spaced `I64` / `Timestamp` columns.
@@ -118,7 +118,7 @@ pub(super) fn encode_delta2(vals: &[i64]) -> Vec<u8> {
 }
 
 /// Zero-allocation `Copy` decode error for [`Encoding::Delta2`](super::Encoding::Delta2) and
-/// [`Encoding::FloatXor`](super::Encoding::FloatXor) blocks (`ADR-0124`).
+/// [`Encoding::FloatXor`](super::Encoding::FloatXor) blocks (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TsDecodeError {
     /// Underlying FOR block-offset decode error.

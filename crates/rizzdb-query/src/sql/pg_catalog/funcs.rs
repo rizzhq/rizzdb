@@ -183,7 +183,7 @@ pub(super) fn format_fk_constraintdef(
 
 /// Snapshot-scoped lookup tables for `pg_get_constraintdef`, `pg_get_indexdef`, `::regclass`,
 /// `pg_table_is_visible`, `current_schema(s)`, `pg_get_serial_sequence`, and sequence functions
-/// (ADR-0057).
+/// (docs/internals/sql-and-types.md).
 pub(in crate::sql) struct CatalogFnSnapshot {
     constraint_defs: FxMap<i64, String>,
     index_defs: FxMap<i64, String>,
@@ -207,7 +207,7 @@ pub(in crate::sql) struct CatalogFnSnapshot {
     seq_accessor: Option<rizzdb_txn::SequenceAccessor>,
     /// Shared per-session `currval`/`lastval` state.
     seq_state: std::sync::Arc<std::sync::Mutex<crate::budget::SessionSeqState>>,
-    /// Persisted object comments keyed by `(objoid, classoid, objsubid)` (`ADR-0132`).
+    /// Persisted object comments keyed by `(objoid, classoid, objsubid)` (`docs/internals/mvcc-and-transactions.md`).
     descriptions: FxMap<(i64, i64, i64), String>,
 }
 

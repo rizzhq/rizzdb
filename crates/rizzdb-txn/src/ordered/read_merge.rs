@@ -213,7 +213,7 @@ impl crate::Txn<'_> {
         let cat = &self.catalog_view().catalog;
         let def = cat.index_def(version, i)?;
         let table = def.table;
-        // ADR-0030 decision 7: ready at the snapshot and not dropped in the latest catalog
+        // docs/internals/indexes-and-segments.md: ready at the snapshot and not dropped in the latest catalog
         // (an older snapshot still lists a dropped index).
         let dropped = self.is_ordered_index_dropped(i);
         let not_covered = || rizzdb_core::Error::not_covered(table, self.snapshot.read_ts, None);

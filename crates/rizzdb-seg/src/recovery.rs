@@ -1,5 +1,5 @@
 //! Unified WAL recovery and Step 5b finalization for all segmented derived-index families
-//! (`ADR-0107`).
+//! (`docs/internals/indexes-and-segments.md`).
 //!
 //! Collapses manifest-open, DDL replay, chunked-commit pre-spill, row-mutation replay, and Step 5b
 //! flush/base-rebuild paths into one generic [`RecoveredSegMap<F>`], applying tight-disk
@@ -54,7 +54,7 @@ pub struct RecoveredSeg<F: SegmentFamily> {
     /// Total segment bytes read during open.
     pub bytes_read: u64,
     /// Set when a same-timestamp spilled tail cannot be sealed before a later commit arrives
-    /// (`ENOSPC` / lease exhaustion), deferring this index to `PendingRetry` in Step 5b (`ADR-0107`).
+    /// (`ENOSPC` / lease exhaustion), deferring this index to `PendingRetry` in Step 5b (`docs/internals/indexes-and-segments.md`).
     pub force_pending_retry: bool,
 }
 
@@ -78,7 +78,7 @@ pub struct RecoveredSegLive<F: SegmentFamily> {
     pub upper: Timestamp,
     /// When `true`, base rebuild on reopen hit `Error::Io` (`ENOSPC`); register in
     /// `BuildState::PendingRetry` so `Engine::open` succeeds and background maintenance rebuilds
-    /// once disk space is available (`ADR-0107`).
+    /// once disk space is available (`docs/internals/indexes-and-segments.md`).
     pub pending_retry: bool,
     /// When `Some(rf)`, a stale `manifest.index_segments` entry at `replay_from = rf` remains on
     /// disk while this index is in `PendingRetry`; caps LSM GC until rebuilt (`ADR-0083`).
@@ -318,7 +318,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
     }
 
     /// Pre-spills active deltas with `min_ts < ts` before a chunked commit so no single `.seg`
-    /// mixes commits before `ts` with partial chunks at `ts` (`ADR-0107`). Returns `true` if any
+    /// mixes commits before `ts` with partial chunks at `ts` (`docs/internals/indexes-and-segments.md`). Returns `true` if any
     /// spill could not proceed due to lease exhaustion or transient `Error::Io`.
     pub fn pre_spill_before_chunked(
         &mut self,
@@ -565,7 +565,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         Ok(())
     }
 
-    /// Unified Step 5b finalization for all live indexes of family `F` (`ADR-0107`):
+    /// Unified Step 5b finalization for all live indexes of family `F` (`docs/internals/indexes-and-segments.md`):
     /// - Loaded indexes: stages spilled segments + flushes remaining `active` delta (with
     ///   tight-disk `Error::Io` fallback keeping `active` in RAM and `replay_from` unchanged).
     /// - Missing indexes: rebuilds base `.seg` at `visible_ts` (with tight-disk `Error::Io`
@@ -933,14 +933,14 @@ fn finalize_loaded_seg<F: SegmentFamily>(
             });
         }
         Err(Error::Io(_) | Error::MemoryBudgetExceeded { .. }) if same_ts_spilled.is_empty() => {
-            // Tight-disk / tight-memory fallback (`ADR-0107`): safe prefix spills have
+            // Tight-disk / tight-memory fallback (`docs/internals/indexes-and-segments.md`): safe prefix spills have
             // `max_ts < active_min_ts`, so staging them keeps `seg.replay_from` strictly below
             // `seg.active`'s earliest commit while retaining `seg.active` in RAM for a later flush.
             stage_spilled_items::<F>(idx_id, def.table, safe_spilled, &mut seg, acc);
         }
         Err(Error::Io(_) | Error::MemoryBudgetExceeded { .. }) => {
             // A chunked commit at `active_min_ts` spilled earlier chunks to disk but its tail hit
-            // `ENOSPC` or tight-memory budget (`ADR-0107`). Never advance `replay_from` past a
+            // `ENOSPC` or tight-memory budget (`docs/internals/indexes-and-segments.md`). Never advance `replay_from` past a
             // partial chunked commit, and record the stale manifest `replay_from` so LSM GC
             // preserves pre-images until rebuilt.
             discard_spilled_items::<F>(vfs, same_ts_spilled);
@@ -1095,7 +1095,7 @@ where
             }))
         }
         Err(Error::Io(_)) => {
-            // Tight-disk fallback (`ADR-0107`): register in `PendingRetry` so reopen succeeds
+            // Tight-disk fallback (`docs/internals/indexes-and-segments.md`): register in `PendingRetry` so reopen succeeds
             // cleanly, reads return `NotCovered`, and background maintenance retries. If an older
             // `manifest.index_segments` entry still exists on disk, preserve its `replay_from` so
             // LSM GC cannot compact away pre-images below it before the retry replaces the entry.
@@ -1208,7 +1208,7 @@ fn check_next_segment_monotonic<F: SegmentFamily>(
 /// sharing `T1 = seg.spilled.last().max_ts` (`< ts`). Never allows `ts > T1` to merge into such
 /// a tail (which would emit `[T1, ts]` after `delta[T1, T1]`, violating
 /// `IndexSegmentsEntry::check()`). If sealing fails under `ENOSPC` or lease exhaustion, discards
-/// partial spills, clears `seg.active`, and sets `seg.force_pending_retry = true` (`ADR-0107`).
+/// partial spills, clears `seg.active`, and sets `seg.force_pending_retry = true` (`docs/internals/indexes-and-segments.md`).
 fn seal_same_ts_tail_before<F: SegmentFamily>(
     seg: &mut RecoveredSeg<F>,
     ts: Timestamp,

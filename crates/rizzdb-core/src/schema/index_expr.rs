@@ -1,5 +1,5 @@
 //! Typed, `ColumnId`-bound expression and predicate IR for partial and expression ordered indexes
-//! (`ADR-0131`).
+//! (`docs/internals/indexes-and-segments.md`).
 //!
 //! Kept `#![no_std]` + `alloc` in `rizzdb-core` so catalog metadata, WAL codecs, the pure
 //! evaluator (`rizzdb-funcs::index_eval`), the SQL binder, and the planner share one canonical
@@ -28,7 +28,7 @@ pub const MAX_INDEX_EXPR_DEPTH: usize = 64;
 /// Maximum node count of a single persisted [`IndexExpr`].
 pub const MAX_INDEX_EXPR_NODES: usize = 256;
 
-/// Binary arithmetic operator inside an [`IndexExpr`] (`ADR-0131`).
+/// Binary arithmetic operator inside an [`IndexExpr`] (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndexArithOp {
     /// `+`
@@ -95,7 +95,7 @@ impl IndexArithOp {
 }
 
 /// Deterministic, `ColumnId`-bound row expression stored in an ordered index's expression keys
-/// or partial predicate (`ADR-0131`).
+/// or partial predicate (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexExpr {
     /// Reference to a table column by durable [`ColumnId`].
@@ -232,7 +232,7 @@ impl Drop for IndexExpr {
     }
 }
 
-/// One key element of an ordered index (`ADR-0131`): either a plain column reference (including
+/// One key element of an ordered index (`docs/internals/indexes-and-segments.md`): either a plain column reference (including
 /// normalized `(col)`) or a compiled immutable expression with its resolved ordered-index
 /// [`DataType`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,7 +278,7 @@ impl IndexKey {
     }
 
     /// Whether the encoded index component for this key carries a NULL marker.
-    /// Expression keys are always encoded nullable (`ADR-0131`).
+    /// Expression keys are always encoded nullable (`docs/internals/indexes-and-segments.md`).
     ///
     /// # Panics
     ///
@@ -321,7 +321,7 @@ impl IndexKey {
     }
 
     /// Formats this key item for `pg_get_indexdef` (without or with `DESC`), resolving user-defined
-    /// `ENUM` literals via `enums` (`ADR-0130`, `ADR-0131`).
+    /// `ENUM` literals via `enums` (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn format_sql_key_item_with_enums(
         &self,
@@ -357,7 +357,7 @@ impl IndexKey {
     }
 
     /// Formats this key item for single-column `pg_get_indexdef(oid, colno, pretty)` (no `DESC`),
-    /// resolving user-defined `ENUM` literals via `enums` (`ADR-0130`, `ADR-0131`).
+    /// resolving user-defined `ENUM` literals via `enums` (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn format_sql_col_with_enums(
         &self,
@@ -676,7 +676,7 @@ impl IndexExpr {
     }
 
     /// Whether `write_sql` already wraps this entire expression in a balanced outer `(...)` pair
-    /// (`ADR-0131`).
+    /// (`docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn has_outer_parens(&self) -> bool {
         match self {
@@ -754,7 +754,7 @@ impl IndexExpr {
     }
 
     /// Deparses this expression to valid, re-bindable SQL referencing live column names of
-    /// `table`, resolving user-defined `ENUM` literals via `enums` (`ADR-0130`, `ADR-0131`).
+    /// `table`, resolving user-defined `ENUM` literals via `enums` (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     #[must_use]
     pub fn format_sql_with_enums(
         &self,
@@ -1245,7 +1245,7 @@ fn write_cast_target_sql_with_enums(
 }
 
 /// Sorted list of unconditionally `IMMUTABLE` scalar functions permitted in index expressions
-/// and partial predicates (`ADR-0131`, matching PostgreSQL 19 `pg_proc.dat`).
+/// and partial predicates (`docs/internals/indexes-and-segments.md`, matching PostgreSQL 19 `pg_proc.dat`).
 ///
 /// Conditionally immutable temporal functions (`DATE_BIN`, `DATE_TRUNC`, `DATE_PART`, `EXTRACT`,
 /// `PG_AT_TIME_ZONE`, `TO_TIMESTAMP`) are checked with their argument types by
@@ -1378,7 +1378,7 @@ pub const IMMUTABLE_INDEX_FUNCS: [&str; 124] = [
 ];
 
 /// Single-authority PostgreSQL 19 `IMMUTABLE` check for scalar functions inside index expressions
-/// and partial predicates (`ADR-0131`).
+/// and partial predicates (`docs/internals/indexes-and-segments.md`).
 #[must_use]
 pub fn is_immutable_index_func(name: &str, arg_types: &[Option<DataType>]) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -1409,7 +1409,7 @@ pub fn is_immutable_index_func(name: &str, arg_types: &[Option<DataType>]) -> bo
 }
 
 /// Single-authority PostgreSQL 19 `IMMUTABLE` check for `CAST` inside index expressions and
-/// partial predicates (`ADR-0131`).
+/// partial predicates (`docs/internals/indexes-and-segments.md`).
 ///
 /// Rejects casts that depend on session `TimeZone` (converting to/from `TIMESTAMPTZ`), `DateStyle`
 /// (temporal <-> `TEXT`), or mutable `EnumDef` labels (`ENUM` <-> `TEXT`).
@@ -1426,7 +1426,7 @@ pub fn is_immutable_index_cast(from: Option<DataType>, target: &CastTarget) -> b
 }
 
 /// Single-authority PostgreSQL 19 `IMMUTABLE` check for binary comparisons inside index
-/// expressions and partial predicates (`ADR-0131`).
+/// expressions and partial predicates (`docs/internals/indexes-and-segments.md`).
 #[must_use]
 pub const fn is_immutable_index_cmp(lhs: Option<DataType>, rhs: Option<DataType>) -> bool {
     match (lhs, rhs) {
@@ -1436,7 +1436,7 @@ pub const fn is_immutable_index_cmp(lhs: Option<DataType>, rhs: Option<DataType>
 }
 
 /// Single-authority PostgreSQL 19 `IMMUTABLE` check for binary arithmetic inside index
-/// expressions and partial predicates (`ADR-0131`).
+/// expressions and partial predicates (`docs/internals/indexes-and-segments.md`).
 #[must_use]
 pub const fn is_immutable_index_arith(lhs: Option<DataType>, rhs: Option<DataType>) -> bool {
     match (lhs, rhs) {

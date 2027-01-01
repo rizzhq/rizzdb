@@ -17,7 +17,7 @@ use rizzdb_sql::{Parsed, StatementKind};
 use super::{StreamItem, describe, pg_catalog};
 use crate::reader::{Reader, ReaderCatalog};
 
-/// Typed disagreement produced by the type/value agreement oracle (`ADR-0124`).
+/// Typed disagreement produced by the type/value agreement oracle (`docs/internals/crates-and-errors.md`).
 #[derive(Debug)]
 pub(super) enum AgreementError {
     Describe(Error),

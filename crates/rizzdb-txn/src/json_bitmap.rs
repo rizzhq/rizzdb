@@ -1,5 +1,5 @@
 //! Dynamic JSON path bitmap `SegmentFamily` adapter and MVCC query evaluator
-//! (`ADR-0107`, `ADR-0083`, `ADR-0049`).
+//! (`docs/internals/indexes-and-segments.md`, `ADR-0083`, `docs/internals/indexes-and-segments.md`).
 
 use rizzdb_core::FxMap;
 use std::collections::BTreeMap;
@@ -51,7 +51,7 @@ pub enum JsonBitmapPred<'a> {
     },
 }
 
-/// Result of [`crate::Txn::json_bitmap_facet_counts`] (`ADR-0049`).
+/// Result of [`crate::Txn::json_bitmap_facet_counts`] (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JsonFacetResult {
     /// Rows matching all base, range, and selection conditions.
@@ -62,7 +62,7 @@ pub struct JsonFacetResult {
     pub rows_fetched: usize,
 }
 
-/// [`SegmentFamily`] implementation for `IndexKind::JsonBitmap` (`ADR-0107`).
+/// [`SegmentFamily`] implementation for `IndexKind::JsonBitmap` (`docs/internals/indexes-and-segments.md`).
 #[derive(Debug)]
 pub(crate) struct JsonBitmapFamily;
 
@@ -527,7 +527,7 @@ fn build_json_from_scan(
 
 impl EngineInner {
     /// Commits `CREATE INDEX ... USING BITMAP (json_col)` via the unified segmented-index
-    /// creation path (`ADR-0107`).
+    /// creation path (`docs/internals/indexes-and-segments.md`).
     pub(crate) fn create_json_bitmap_index_inner(
         &self,
         name: &str,
@@ -545,7 +545,7 @@ impl EngineInner {
 
 impl Engine {
     /// Creates an engine-managed persistent [`rizzdb_core::IndexKind::JsonBitmap`] index over a
-    /// `Json` column (`ADR-0083`, `ADR-0049`).
+    /// `Json` column (`ADR-0083`, `docs/internals/indexes-and-segments.md`).
     ///
     /// # Errors
     ///
@@ -707,7 +707,7 @@ impl crate::Txn<'_> {
     }
 
     /// Evaluates a conjunction of JSON path predicates over `index` at `self`'s MVCC snapshot
-    /// (`ADR-0083`, `ADR-0049`).
+    /// (`ADR-0083`, `docs/internals/indexes-and-segments.md`).
     ///
     /// # Errors
     ///
@@ -934,7 +934,7 @@ impl crate::Txn<'_> {
     }
 
     /// Computes exact disjunctive JSON path facet counts and total matched rows over `index`
-    /// restricted to optional scalar `base` rows (`ADR-0083`, `ADR-0049`).
+    /// restricted to optional scalar `base` rows (`ADR-0083`, `docs/internals/indexes-and-segments.md`).
     ///
     /// # Errors
     ///

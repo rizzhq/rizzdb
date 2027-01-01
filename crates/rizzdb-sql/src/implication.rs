@@ -1,5 +1,5 @@
 //! Shared sound 3VL predicate implication and canonical expression equivalence for partial and
-//! expression ordered indexes (`ADR-0131`).
+//! expression ordered indexes (`docs/internals/indexes-and-segments.md`).
 //!
 //! Consumed by both:
 //! - the query planner (`rizzdb-exec::access::choose`, `join`) to decide when a query `WHERE`
@@ -212,7 +212,7 @@ pub fn index_key_eq(a: &IndexKey, b: &IndexKey) -> bool {
 
 /// Returns `true` iff query expression `typed` (with depth-0 slots mapped via `slot_to_col`)
 /// has output type `expected_type` and canonically matches expression-index key `idx_expr`
-/// (`ADR-0131`).
+/// (`docs/internals/indexes-and-segments.md`).
 #[must_use]
 pub fn typed_expr_matches_index_expr(
     typed: &TypedExpr,
@@ -230,7 +230,7 @@ pub fn typed_expr_matches_index_expr(
 }
 
 /// Returns `true` iff [`IndexExpr`] `query_pred` strongly implies `idx_pred` under 3VL
-/// (`ON CONFLICT (...) WHERE query_pred` matching partial index `WHERE idx_pred`; `ADR-0131`).
+/// (`ON CONFLICT (...) WHERE query_pred` matching partial index `WHERE idx_pred`; `docs/internals/indexes-and-segments.md`).
 #[must_use]
 pub fn predicate_implies(query_pred: &IndexExpr, idx_pred: &IndexExpr) -> bool {
     let mut conjuncts = Vec::new();
@@ -240,7 +240,7 @@ pub fn predicate_implies(query_pred: &IndexExpr, idx_pred: &IndexExpr) -> bool {
 
 /// Returns `true` iff the conjunction of query `WHERE` predicates `query_filters` (whose depth-0
 /// slots map via `slot_to_col` into table [`ColumnId`]s) strongly implies partial-index predicate
-/// `idx_pred` under 3VL (`ADR-0131`).
+/// `idx_pred` under 3VL (`docs/internals/indexes-and-segments.md`).
 ///
 /// Also extracts `IS NOT NULL` facts from strict parameterized comparisons (such as `col = $1`
 /// implying `col IS NOT NULL`) even when the RHS is a query parameter.

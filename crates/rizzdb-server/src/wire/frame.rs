@@ -25,7 +25,7 @@ pub(crate) enum StartupPacket {
     Closed,
 }
 
-/// Panic-free PostgreSQL v3.0 wire-decoding boundary (`ADR-0100`).
+/// Panic-free PostgreSQL v3.0 wire-decoding boundary (`docs/internals/server-and-security.md`).
 #[deny(
     clippy::indexing_slicing,
     clippy::expect_used,
@@ -146,7 +146,7 @@ pub(crate) mod decode {
     }
 
     /// Reads a NUL-terminated UTF-8 string starting at `offset`, advancing `offset` past the NUL.
-    /// Rejects invalid UTF-8 with [`Error::InvalidEncoding`] (SQLSTATE `22021`, `ADR-0100`).
+    /// Rejects invalid UTF-8 with [`Error::InvalidEncoding`] (SQLSTATE `22021`, `docs/internals/server-and-security.md`).
     pub(crate) fn read_cstr(buf: &[u8], offset: &mut usize) -> Result<String> {
         let start = *offset;
         let tail = buf.get(start..).ok_or_else(|| Error::InvalidQuery {
@@ -216,7 +216,7 @@ pub(crate) mod decode {
 
     /// Decodes a bound parameter from PostgreSQL text (`format == 0`) or binary (`format == 1`)
     /// wire representation into a RizzDB [`Value`], resolving text `TIMESTAMPTZ` values in `tz`
-    /// (`ADR-0128`) and user-defined `ENUM` labels via `enums` (`ADR-0130`).
+    /// (`docs/internals/sql-and-types.md`) and user-defined `ENUM` labels via `enums` (`docs/internals/sql-and-types.md`).
     pub(crate) fn decode_param(
         raw: Option<&[u8]>,
         format: i16,
@@ -314,7 +314,7 @@ pub(crate) mod decode {
 }
 
 /// Snapshot of live user-defined `ENUM` catalog definitions captured from a transaction so
-/// pgwire codecs and `COPY` stay consistent across streaming and suspended portals (`ADR-0130`).
+/// pgwire codecs and `COPY` stay consistent across streaming and suspended portals (`docs/internals/sql-and-types.md`).
 ///
 /// Zero-allocating (`None`) when the snapshot contains no user-defined enums.
 #[derive(Clone, Default)]
@@ -524,13 +524,13 @@ fn read_incremental_tracked_polling(
 }
 
 /// Threshold above which incoming wire frame bodies charge `SessionMemoryPool` and its backing
-/// `QueryMemoryPool` (`ADR-0111`). Frames exceeding `session_pool.max_message_len()` are always
+/// `QueryMemoryPool` (`docs/internals/server-and-security.md`). Frames exceeding `session_pool.max_message_len()` are always
 /// rejected upfront regardless of this threshold.
 const METERED_FRAME_MIN_BYTES: usize = 64 * 1024;
 
 /// A decoded wire message whose `body` is a [`rizzdb_core::TrackedBuf`] automatically charging its
 /// live heap capacity to the server's [`crate::SessionMemoryPool`] and backing `QueryMemoryPool`
-/// (`ADR-0111`, `ADR-0113`).
+/// (`docs/internals/server-and-security.md`, `ADR-0113`).
 pub(crate) struct WireFrame {
     pub(crate) tag: u8,
     pub(crate) body: rizzdb_core::TrackedBuf,
@@ -543,7 +543,7 @@ pub(crate) struct WireFrame {
 }
 
 /// Drains `total_len` bytes from `stream` into a fixed stack buffer without heap allocation so
-/// wire framing remains synchronized after rejecting an oversized/OOM message (`ADR-0111`).
+/// wire framing remains synchronized after rejecting an oversized/OOM message (`docs/internals/server-and-security.md`).
 fn drain_exact_polling(
     stream: &mut ClientStream,
     mut remaining: usize,
@@ -589,7 +589,7 @@ pub(crate) fn try_read_message_poll(
 }
 
 /// Reads and discards a single regular frontend message `(tag, body)` into a fixed stack buffer
-/// without heap allocation, returning its message tag byte (`ADR-0111`).
+/// without heap allocation, returning its message tag byte (`docs/internals/server-and-security.md`).
 pub(crate) fn try_drain_message_poll(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
@@ -638,7 +638,7 @@ pub(crate) fn try_drain_message_poll(
 
 /// Like [`try_read_message_poll`], but enforces the budget-scaled wire frame cap and reserves
 /// frame bytes from `session_pool` (and its backing `QueryMemoryPool`) so concurrent large frames
-/// cannot bypass the server memory budget (`ADR-0111`).
+/// cannot bypass the server memory budget (`docs/internals/server-and-security.md`).
 pub(crate) fn try_read_message_metered(
     stream: &mut ClientStream,
     shutdown: &AtomicBool,
@@ -784,7 +784,7 @@ pub(crate) fn effective_result_format(dt: DataType, req: i16) -> i16 {
 }
 
 /// Formats a wire message tag byte safely for diagnostics without ever emitting raw control
-/// characters or NUL bytes (`ADR-0100`).
+/// characters or NUL bytes (`docs/internals/server-and-security.md`).
 pub(crate) fn format_wire_tag(tag: u8) -> String {
     if tag.is_ascii_graphic() {
         format!("'{}' (0x{tag:02x})", tag as char)
@@ -794,7 +794,7 @@ pub(crate) fn format_wire_tag(tag: u8) -> String {
 }
 
 /// Appends `s` as a NUL-terminated wire cstring, replacing any embedded NUL bytes with spaces so
-/// a backend frame can never split a field mid-message (`ADR-0100`).
+/// a backend frame can never split a field mid-message (`docs/internals/server-and-security.md`).
 fn push_cstr_sanitized(buf: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     if bytes.contains(&0) {
@@ -806,7 +806,7 @@ fn push_cstr_sanitized(buf: &mut Vec<u8>, s: &str) {
 }
 
 /// Writes one complete PostgreSQL v3 message (`tag`, 4-byte length, `payload`) in a single
-/// `write_all` call so a transport error cannot split the 5-byte header from the body (`ADR-0100`).
+/// `write_all` call so a transport error cannot split the 5-byte header from the body (`docs/internals/server-and-security.md`).
 pub(crate) fn write_msg(stream: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
     let len = payload
         .len()
@@ -827,7 +827,7 @@ pub(crate) fn write_msg(stream: &mut impl Write, tag: u8, payload: &[u8]) -> io:
         stream.write_all(&stack[..total])
     } else {
         // Write the 5-byte header and payload directly without allocating an unmetered copy.
-        // `ClientStream` poisons itself on any failed write (`ADR-0100`), so a partial frame
+        // `ClientStream` poisons itself on any failed write (`docs/internals/server-and-security.md`), so a partial frame
         // cannot be followed by further messages on the connection.
         let mut hdr = [0u8; 5];
         hdr[0] = tag;

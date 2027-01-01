@@ -310,7 +310,7 @@ fn chunked_commit_rollover_syncs_preceding_chunk_segment_before_crash() {
     }
 }
 
-/// Regression test (`ADR-0081`, `ADR-0038`): sealing a WAL segment whose tail holds untracked
+/// Regression test (`ADR-0081`, `docs/internals/storage-and-wal.md`): sealing a WAL segment whose tail holds untracked
 /// `KIND_TXN_CHUNK` + `KIND_TXN_ABORT` frames (with `durable == appended_through`) must still
 /// `sync_data()` the segment so `Vfs::export` during online backup never reads unsynced bytes.
 #[test]

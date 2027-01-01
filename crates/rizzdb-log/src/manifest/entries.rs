@@ -99,13 +99,13 @@ pub struct LsmEntry {
 pub struct IndexTreeEntry {
     /// The index.
     pub index: IndexId,
-    /// Its build state (ADR-0030).
+    /// Its build state (docs/internals/indexes-and-segments.md).
     pub state: IndexTreeState,
     /// Its levels.
     pub tree: LsmTree,
 }
 
-/// The build state of an index tree in the manifest (ADR-0030).
+/// The build state of an index tree in the manifest (docs/internals/indexes-and-segments.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndexTreeState {
     /// The backfill is not installed (tag 1).

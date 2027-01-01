@@ -330,7 +330,7 @@ impl PreAggJoin {
         probe.try_grow(needed).unwrap_or(false)
     }
 
-    /// Pushes `EXPLAIN` lines for this pre-aggregation join (`ADR-0086`).
+    /// Pushes `EXPLAIN` lines for this pre-aggregation join (`docs/internals/query-execution.md`).
     pub(crate) fn explain(
         &self,
         env: &Env<'_>,

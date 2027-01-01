@@ -26,7 +26,7 @@ pub enum SectionKind {
     /// Anything else (captures of representation builds, statistics reads, tests).
     #[default]
     Other,
-    /// A backup's WAL seal (`EngineInner::backup`, step 3; ADR-0040), so a run can read the
+    /// A backup's WAL seal (`EngineInner::backup`, step 3; docs/internals/storage-and-wal.md), so a run can read the
     /// seal's hold of the section apart from the installs.
     Seal,
 }

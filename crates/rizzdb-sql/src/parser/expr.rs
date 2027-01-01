@@ -906,7 +906,7 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    /// Parses left-associative `<expr> AT TIME ZONE <tz>` (`ADR-0128`), positioned directly
+    /// Parses left-associative `<expr> AT TIME ZONE <tz>` (`docs/internals/sql-and-types.md`), positioned directly
     /// between multiplicative operators and unary/postfix operators to match PostgreSQL `gram.y`.
     pub(super) fn parse_at_time_zone(&mut self) -> Result<SqlExpr> {
         let mut lhs = self.parse_unary()?;

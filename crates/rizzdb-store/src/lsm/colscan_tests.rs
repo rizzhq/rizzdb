@@ -1410,7 +1410,7 @@ fn scan_rejects_a_chunk_that_fails_its_crc() {
     );
 }
 
-/// A scan of columns small against the block cache reads them through it (ADR-0034,
+/// A scan of columns small against the block cache reads them through it (docs/internals/storage-and-wal.md,
 /// amendment of 2026-12-05, a scan's chunks): the first scan reads each chunk, checks it in
 /// full and leaves it; the next reads nothing from the file and returns the same rows. A
 /// scan of more than a quarter of the cache reads as before, by the columns it asks for.

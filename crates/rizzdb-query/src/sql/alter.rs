@@ -1,4 +1,4 @@
-//! Migration-grade transactional `ALTER TABLE` execution (`ADR-0056`).
+//! Migration-grade transactional `ALTER TABLE` execution (`docs/internals/mvcc-and-transactions.md`).
 //!
 //! Dispatches in-place metadata alterations (`RENAME TO`, `SET/DROP DEFAULT`, `ADD/DROP/RENAME/
 //! VALIDATE CONSTRAINT`) directly onto `Txn` catalog operations, and routes schema-shape /

@@ -16,7 +16,7 @@
 //! `rizzdb-memory build-transient [--rows N]`: transient-heap self-test. The handover build of
 //! the `items` index on `category` in an otherwise idle engine with no executor, at `N / 4` and
 //! `N` rows (default 200 000); the counting allocator keeps the live heap's peak during the build
-//! (ADR-0028). Asserts that the build's transient heap (peak minus the heap once attached) stays
+//! (docs/internals/memory-and-io.md). Asserts that the build's transient heap (peak minus the heap once attached) stays
 //! within two measured scan chunks plus, for a column-primary `items` (`RIZZDB_STORAGE=column`),
 //! the row groups its scan cursors hold outside the cache (measured per cursor, one per level-0
 //! run and one per non-empty deeper level), and that its transient does not grow with `N` beyond
@@ -48,7 +48,7 @@ use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Va
 use rizzdb_log::SimVfs;
 use rizzdb_txn::{Engine, WorkerPool};
 
-/// ADR-0028: `System` unchanged, counting live bytes (allocated minus deallocated, reallocation
+/// docs/internals/memory-and-io.md: `System` unchanged, counting live bytes (allocated minus deallocated, reallocation
 /// growth and shrinkage included, as `stats_alloc` counted before) and a resettable peak.
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc::new();
@@ -98,7 +98,7 @@ fn workload(rows: i64, seconds: u64) {
     });
 }
 
-/// Peak live heap while `f` runs (the allocator's peak, reset before it: ADR-0028), and `f`'s
+/// Peak live heap while `f` runs (the allocator's peak, reset before it: docs/internals/memory-and-io.md), and `f`'s
 /// result.
 fn peak_during<T>(f: impl FnOnce() -> T) -> (i128, T) {
     GLOBAL.reset_peak();
@@ -490,7 +490,7 @@ fn main() {
         let large = build_transient(rows);
         let mut ok = [small, large].iter().all(|t| t.transient <= t.bound);
         let (a, b) = (small.transient, large.transient);
-        // The peak is exact (ADR-0028), but it varies with where the chunks end, by up to one
+        // The peak is exact (docs/internals/memory-and-io.md), but it varies with where the chunks end, by up to one
         // chunk (an index build: 25 KiB at 25 000 rows, 33 KiB at 100 000), so the check
         // allows one chunk.
         let slack = large.bound - small.bound + large.chunk;

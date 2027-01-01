@@ -404,7 +404,7 @@ impl LsmAuthority {
     /// clean format-2 row groups (empty memtables, single non-overlapping level, every group clean
     /// with `max_ts <= ts`, `last_seq <= u32::MAX`, and containing every slot in `slots`), returns
     /// those runs in ascending row-sequence order so bulk index builders can read shredded
-    /// subcolumns and dictionaries directly without reconstructing rows or JSON strings (`ADR-0049`).
+    /// subcolumns and dictionaries directly without reconstructing rows or JSON strings (`docs/internals/indexes-and-segments.md`).
     pub fn clean_column_runs_at(
         &self,
         ts: Timestamp,

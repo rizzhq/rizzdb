@@ -1149,7 +1149,7 @@ pub fn value_to_json_string_max_depth(
 }
 
 /// Converts any SQL [`Value`] to a canonical JSON string using `enums` to resolve `Value::Enum`
-/// labels (`ADR-0130`).
+/// labels (`docs/internals/sql-and-types.md`).
 pub fn value_to_json_string_with_enums(
     val: &Value,
     tz: &TimeZone,
@@ -1159,7 +1159,7 @@ pub fn value_to_json_string_with_enums(
 }
 
 /// Converts any SQL [`Value`] to a canonical JSON string using `enums` to resolve `Value::Enum`
-/// labels (`ADR-0130`), rejecting outputs nested deeper than `max_depth`.
+/// labels (`docs/internals/sql-and-types.md`), rejecting outputs nested deeper than `max_depth`.
 pub fn value_to_json_string_with_enums_max_depth(
     val: &Value,
     tz: &TimeZone,
@@ -1235,7 +1235,7 @@ pub fn value_to_json(val: &Value, tz: &TimeZone) -> Result<Json> {
 }
 
 /// Converts any SQL [`Value`] to a canonical [`Json`] value using `enums` to resolve `Value::Enum`
-/// labels (`ADR-0130`).
+/// labels (`docs/internals/sql-and-types.md`).
 pub fn value_to_json_with_enums(
     val: &Value,
     tz: &TimeZone,
@@ -1269,7 +1269,7 @@ pub fn value_to_json_with_resources(
 }
 
 /// Converts any SQL [`Value`] to a canonical [`Json`] value using `enums` with tracked
-/// allocations and cooperative cancellation polling (`ADR-0130`).
+/// allocations and cooperative cancellation polling (`docs/internals/sql-and-types.md`).
 pub fn value_to_json_with_enums_with_resources(
     val: &Value,
     tz: &TimeZone,
@@ -1294,7 +1294,7 @@ pub fn value_to_json_with_enums_with_resources(
 }
 
 /// Converts any SQL [`Value`] to a canonical [`Json`] value using `enums`, enforcing
-/// `max_out_bytes` before allocating escaped JSON output buffers (`ADR-0130`).
+/// `max_out_bytes` before allocating escaped JSON output buffers (`docs/internals/sql-and-types.md`).
 pub fn value_to_json_with_enums_capped_with_resources(
     val: &Value,
     tz: &TimeZone,
@@ -1348,7 +1348,7 @@ pub fn write_value_as_json_max_depth(
 }
 
 /// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`, resolving
-/// `Value::Enum` labels via `enums` (`ADR-0130`).
+/// `Value::Enum` labels via `enums` (`docs/internals/sql-and-types.md`).
 pub fn write_value_as_json_with_enums(
     val: &Value,
     tz: &TimeZone,
@@ -1359,7 +1359,7 @@ pub fn write_value_as_json_with_enums(
 }
 
 /// Appends the PostgreSQL `to_jsonb` canonical JSON encoding of `val` into `out`, resolving
-/// `Value::Enum` labels via `enums` (`ADR-0130`) and rejecting outputs nested deeper than
+/// `Value::Enum` labels via `enums` (`docs/internals/sql-and-types.md`) and rejecting outputs nested deeper than
 /// `max_depth`.
 pub fn write_value_as_json_with_enums_max_depth(
     val: &Value,

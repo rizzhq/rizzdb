@@ -1,4 +1,4 @@
-//! `EXPLAIN` text of a plan (ADR-0086): one line per operator, a child two spaces deeper than
+//! `EXPLAIN` text of a plan (docs/internals/query-execution.md): one line per operator, a child two spaces deeper than
 //! its parent. A table's read is the one the plan would run with the statement's parameter
 //! values; a read the old engine also had keeps its line (`RowPointLookup`, `RowRangeScan`,
 //! `OrderedIndex`, `BitmapScan`, `JsonBitmapScan`), a whole-table read, which reads the columns the plan names, is `TableColumnsScan`.

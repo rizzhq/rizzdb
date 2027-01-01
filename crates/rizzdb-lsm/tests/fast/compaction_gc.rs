@@ -4,7 +4,7 @@
 //! `[profile.ci]`: tombstones hiding older runs at deeper levels or older L0 runs must be
 //! preserved (no resurrection), tombstones at their base level below horizon must be dropped,
 //! live puts must never be dropped as tombstones, and `keep_tombstones` must retain tombstones
-//! while an index is building (`ADR-0030`).
+//! while an index is building (`docs/internals/indexes-and-segments.md`).
 
 #![allow(clippy::unwrap_used)]
 
@@ -290,7 +290,7 @@ fn base_level_tombstone_is_dropped_and_keep_tombstones_retains_it() {
         vec![(k(3), 12, None), (k(4), 5, Some(4))]
     );
 
-    // With `building = true` (ADR-0030): shadowed versions are collected, but tombstones are
+    // With `building = true` (docs/internals/indexes-and-segments.md): shadowed versions are collected, but tombstones are
     // retained because `keep_tombstones` forces `at_base` to return false.
     let l1_shadowed = write_key_run(
         &vfs,

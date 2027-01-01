@@ -1,5 +1,5 @@
 //! Virtual `pg_catalog` and `information_schema` system views synthesized on demand from the
-//! active MVCC snapshot (`Reader::live_tables` + `Reader::indexes_of`; ADR-0057).
+//! active MVCC snapshot (`Reader::live_tables` + `Reader::indexes_of`; docs/internals/sql-and-types.md).
 
 mod description;
 mod funcs;
@@ -17,10 +17,10 @@ pub(in crate::sql) use funcs::{CatalogFnSnapshot, builtin_regtype_name, builtin_
 pub(in crate::sql) use reader::CatalogReader;
 
 /// Reserved `TableId` range for virtual catalog views (below `VirtualReader`'s `u32::MAX`
-/// downward CTE/subquery allocation so IDs never collide; ADR-0057).
+/// downward CTE/subquery allocation so IDs never collide; docs/internals/sql-and-types.md).
 const CATALOG_TABLE_ID_BASE: u32 = 0xFFFF_0000;
 
-/// Synthetic PostgreSQL OID constants (ADR-0057).
+/// Synthetic PostgreSQL OID constants (docs/internals/sql-and-types.md).
 pub(in crate::sql) const OID_NS_PG_CATALOG: i64 = 11;
 pub(in crate::sql) const OID_NS_PUBLIC: i64 = 2200;
 pub(in crate::sql) const OID_NS_INFO_SCHEMA: i64 = 13100;

@@ -1,5 +1,5 @@
 //! Shared MVCC query, snapshot-acquisition, own-write overlay, and batched dirty-recheck helpers
-//! for [`SegmentedIndexStore`] families (`ADR-0107`, `ADR-0083`).
+//! for [`SegmentedIndexStore`] families (`docs/internals/indexes-and-segments.md`, `ADR-0083`).
 
 use rizzdb_core::FxMap;
 use std::sync::Arc;

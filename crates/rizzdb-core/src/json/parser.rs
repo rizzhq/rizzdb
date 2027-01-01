@@ -1,5 +1,5 @@
 //! Pure-Rust RFC 8259 streaming JSON lexer, validator, canonical formatter, and `O(depth)`
-//! path/array/indexable extractors (`ADR-0049`, `ADR-0113`).
+//! path/array/indexable extractors (`docs/internals/indexes-and-segments.md`, `ADR-0113`).
 //!
 //! Operates directly on `&str` with a fixed `O(depth)` explicit stack (no recursive descent on
 //! untrusted depth and zero DOM allocation). Matches `serde_json` (with `arbitrary_precision`

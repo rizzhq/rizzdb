@@ -1,4 +1,4 @@
-//! Vortex-inspired stateful `pgwire` protocol & multi-session oracle tests (`ADR-0097`, `ADR-0100`).
+//! Vortex-inspired stateful `pgwire` protocol & multi-session oracle tests (`docs/internals/sql-and-types.md`, `docs/internals/server-and-security.md`).
 //!
 //! Exercises a live `rizzdb-server` over raw TCP sockets:
 //! 1. Strict PG v3.0 wire framing grammar verification under TCP backpressure + out-of-band

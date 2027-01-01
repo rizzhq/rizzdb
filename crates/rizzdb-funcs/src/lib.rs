@@ -46,7 +46,7 @@ pub(crate) fn value_data_type(v: &Value) -> Option<DataType> {
 
 /// Type-checked SQL comparison in `tz`: `NULL` is `Ok(None)`, incompatible types are an error,
 /// decimals of different scales compare exactly, and `Date`/`Timestamp` promote to `Timestamptz`
-/// using `tz` (ADR-0026, ADR-0128).
+/// using `tz` (docs/internals/sql-and-types.md).
 pub(crate) fn safe_sql_cmp(a: &Value, b: &Value, tz: &TimeZone) -> Result<Option<Ordering>> {
     a.sql_cmp_mixed_in_tz(b, tz)
 }

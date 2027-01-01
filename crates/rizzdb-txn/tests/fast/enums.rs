@@ -1,6 +1,6 @@
 //! Integration tests for user-defined `ENUM` catalog, transactional DDL, `Lsm`+`Column` storage,
 //! PK & ordered secondary indexes, `SimVfs` crash recovery + checkpoint + ID non-reuse, and
-//! online/offline `VERIFY` (`ADR-0130`).
+//! online/offline `VERIFY` (`docs/internals/sql-and-types.md`).
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 

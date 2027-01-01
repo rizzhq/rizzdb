@@ -1812,7 +1812,7 @@ def run_pgwire(psycopg_mod: Any, tuple_row: Any, pg_dsn: str, rizz_dsn: str) -> 
                     "rounded": str(rounded),
                     "exact_pred": exact_pred,
                     # By value: AVG(numeric) has one scale per type, not PostgreSQL's
-                    # per-value scale (ADR-0026).
+                    # per-value scale (docs/internals/sql-and-types.md).
                     "avg": (type(avg_val).__name__, avg_val),
                 }
 
@@ -1896,7 +1896,7 @@ def run_negative_diff(
     *,
     seed: int = 20261211,
 ) -> SuiteResult:
-    """Negative / Error-Parity PG19 Differential Generator (`ADR-0098`, `ADR-0099`).
+    """Negative / Error-Parity PG19 Differential Generator (`docs/internals/sql-and-types.md`, `docs/internals/mvcc-and-transactions.md`).
 
     Exercises four classes of error and type-parity invariants against live PostgreSQL 19:
     1. Non-literal expressions and `$1` parameters into `UUID`, `INT[]`, `TEXT[]`, `DECIMAL(5, 2)`.
@@ -2138,7 +2138,7 @@ def run_negative_diff(
             (f"neg/ddl-{rnd_i}/v2-gone", f"SELECT * FROM {v2_name}", True),
             (f"neg/ddl-{rnd_i}/drop-seq-after", f"DROP SEQUENCE {seq_name}", False),
         ]
-        # ADR-0099: RizzDB rejects renaming a column referenced by a persisted SQL view with 2BP01.
+        # docs/internals/mvcc-and-transactions.md: RizzDB rejects renaming a column referenced by a persisted SQL view with 2BP01.
         for label, sql, strict_ss in ddl_steps:
             if label.endswith("/rename-unreferenced-col"):
                 rz_ren = exec_one_typed(

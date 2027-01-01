@@ -1,4 +1,4 @@
-//! [`DataType`] PostgreSQL OID/typmod metadata, wire codecs, and coercion/pushdown rules (`ADR-0026`).
+//! [`DataType`] PostgreSQL OID/typmod metadata, wire codecs, and coercion/pushdown rules (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -170,7 +170,7 @@ impl DataType {
         Ok(expected.unwrap_or(wire_dt))
     }
 
-    /// PostgreSQL `pg_type.typname` (`udt_name` in `information_schema.columns`, ADR-0057).
+    /// PostgreSQL `pg_type.typname` (`udt_name` in `information_schema.columns`, docs/internals/sql-and-types.md).
     pub fn pg_type_name(self) -> &'static str {
         match self {
             Self::Bool => "bool",
@@ -194,7 +194,7 @@ impl DataType {
         }
     }
 
-    /// PostgreSQL `information_schema.columns.data_type` display spelling (ADR-0057).
+    /// PostgreSQL `information_schema.columns.data_type` display spelling (docs/internals/sql-and-types.md).
     pub fn pg_info_schema_type(self) -> &'static str {
         match self {
             Self::Bool => "boolean",
@@ -219,7 +219,7 @@ impl DataType {
     }
 
     /// PostgreSQL `pg_attribute.atttypmod` (`-1` when unparameterized; `(precision << 16 | scale) + 4`
-    /// for `Decimal`, matching PostgreSQL's `VARHDRSZ = 4` convention, ADR-0057).
+    /// for `Decimal`, matching PostgreSQL's `VARHDRSZ = 4` convention, docs/internals/sql-and-types.md).
     pub fn pg_typmod(self) -> i32 {
         match self {
             Self::Decimal { precision, scale } => {
@@ -229,7 +229,7 @@ impl DataType {
         }
     }
 
-    /// `(numeric_precision, numeric_scale)` for `information_schema.columns` (ADR-0057).
+    /// `(numeric_precision, numeric_scale)` for `information_schema.columns` (docs/internals/sql-and-types.md).
     pub fn pg_numeric_precision_scale(self) -> (Option<i64>, Option<i64>) {
         match self {
             Self::Int16 => (Some(16), Some(0)),
@@ -306,7 +306,7 @@ impl DataType {
         }
     }
 
-    /// Implements PostgreSQL `pg_catalog.format_type(typid, typmod)` for built-in OIDs (ADR-0057).
+    /// Implements PostgreSQL `pg_catalog.format_type(typid, typmod)` for built-in OIDs (docs/internals/sql-and-types.md).
     pub fn format_pg_type_oid(oid: i64, typmod: i64) -> String {
         match oid {
             16 => "boolean".to_owned(),
@@ -379,7 +379,7 @@ impl DataType {
     }
 
     /// Decodes a PostgreSQL v3 text parameter cell from an explicit wire type `oid` in `tz`
-    /// (`ADR-0128`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn decode_pg_text_oid_in_tz(
         oid: i32,
         text: &str,
@@ -402,7 +402,7 @@ impl DataType {
     }
 
     /// Parses a PostgreSQL text-format bound parameter against an inferred column type in `tz`
-    /// with enum catalog lookup (`ADR-0128`, `ADR-0130`).
+    /// with enum catalog lookup (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     pub fn parse_pg_text_param_with_enums(
         self,
         text: &str,
@@ -424,7 +424,7 @@ impl DataType {
     }
 
     /// Decodes a PostgreSQL text-format parameter when the client declared `oid` explicitly,
-    /// supporting user-defined enums via `enums` (`ADR-0130`).
+    /// supporting user-defined enums via `enums` (`docs/internals/sql-and-types.md`).
     pub fn decode_pg_text_oid_with_enums(
         oid: i32,
         text: &str,
@@ -440,7 +440,7 @@ impl DataType {
     }
 
     /// Parses a PostgreSQL text-format bound parameter against an inferred column type in `tz`
-    /// (`ADR-0128`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn parse_pg_text_param_in_tz(self, text: &str, tz: &super::TimeZone) -> Result<Value> {
         match self {
             DataType::Decimal { .. } => Decimal::parse_untyped(text.trim()).map(Value::Decimal),
@@ -452,7 +452,7 @@ impl DataType {
     /// For `Decimal` columns, preserves the parameter's exact natural scale via
     /// [`Decimal::parse_untyped`] so `SELECT $1` does not pad to a synthetic scale, `WHERE`
     /// predicates remain lossless, and `INSERT`/`UPDATE` coerce to target `(precision, scale)`
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn parse_pg_text_param(self, text: &str) -> Result<Value> {
         self.parse_pg_text_param_in_tz(text, &super::TimeZone::UTC)
     }
@@ -475,7 +475,7 @@ impl DataType {
     }
 
     /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`] in `tz` with enum
-    /// catalog lookup (`ADR-0130`), returning `false` for `Value::Null`.
+    /// catalog lookup (`docs/internals/sql-and-types.md`), returning `false` for `Value::Null`.
     pub fn write_pg_text_value_with_enums(
         self,
         val: &Value,
@@ -494,7 +494,7 @@ impl DataType {
     }
 
     /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`] in `tz`, returning
-    /// `false` for `Value::Null` (`ADR-0128`).
+    /// `false` for `Value::Null` (`docs/internals/sql-and-types.md`).
     pub fn write_pg_text_value_in_tz(
         self,
         val: &Value,
@@ -511,7 +511,7 @@ impl DataType {
     }
 
     /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`] with enum catalog
-    /// lookup (`ADR-0130`), returning `Ok(false)` for `Value::Null`.
+    /// lookup (`docs/internals/sql-and-types.md`), returning `Ok(false)` for `Value::Null`.
     pub fn write_pg_binary_value_with_enums(
         self,
         val: &Value,
@@ -549,7 +549,7 @@ impl DataType {
     }
 
     /// Decodes a PostgreSQL v3 binary parameter cell when the client declared `oid` explicitly,
-    /// resolving user-defined enum labels via `enums` (`ADR-0130`).
+    /// resolving user-defined enum labels via `enums` (`docs/internals/sql-and-types.md`).
     pub fn decode_pg_binary_oid_with_enums(
         oid: i32,
         bytes: &[u8],
@@ -750,7 +750,7 @@ impl DataType {
     }
 
     /// Decodes a PostgreSQL v3 binary parameter cell according to this [`DataType`], resolving
-    /// user-defined enum labels via `enums` (`ADR-0130`).
+    /// user-defined enum labels via `enums` (`docs/internals/sql-and-types.md`).
     pub fn decode_pg_binary_with_enums(
         self,
         bytes: &[u8],
@@ -776,7 +776,7 @@ impl DataType {
     }
 
     /// Canonical PostgreSQL type display name (`pg_typeof` / `format_type`), resolving user-defined
-    /// enum names via `enums` (`ADR-0130`).
+    /// enum names via `enums` (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn pg_type_display_with_enums(self, enums: crate::ctx::EnumLookup<'_>) -> String {
         match self {
@@ -797,7 +797,7 @@ impl DataType {
         }
     }
 
-    /// PostgreSQL 3-tier type-coercion check (`parse_coerce.c`; `ADR-0026`, `ADR-0098`).
+    /// PostgreSQL 3-tier type-coercion check (`parse_coerce.c`; `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     ///
     /// Note that untyped string literals (`unknown`) are parsed at bind time before this check;
     /// `from` here is always a concrete expression [`DataType`].
@@ -895,7 +895,7 @@ impl DataType {
         )
     }
 
-    /// Checks whether an explicit `CAST(from AS target)` is legal at bind time (`ADR-0098`).
+    /// Checks whether an explicit `CAST(from AS target)` is legal at bind time (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn can_cast_to(from: DataType, target: &crate::semantics::CastTarget) -> bool {
         use crate::semantics::CastTarget;
@@ -943,7 +943,7 @@ impl DataType {
     }
 
     /// Whether `v` can be bound directly as a parameter of inferred type `self` without casting
-    /// (`ADR-0026`, `ADR-0098`): accepts `NULL`, any value admitted by `self`, and any
+    /// (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`): accepts `NULL`, any value admitted by `self`, and any
     /// `Value::Decimal` for a `Decimal` parameter (preserving natural scale).
     #[inline]
     #[must_use]
@@ -953,8 +953,8 @@ impl DataType {
             || (matches!(self, DataType::Decimal { .. }) && matches!(v, Value::Decimal(_)))
     }
 
-    /// Binds a runtime parameter value against inferred parameter type `self` (`ADR-0026`,
-    /// `ADR-0098`).
+    /// Binds a runtime parameter value against inferred parameter type `self` (`docs/internals/sql-and-types.md`,
+    /// `docs/internals/sql-and-types.md`).
     ///
     /// For `Decimal` parameters, preserves the caller's exact natural scale (and exact integer
     /// values as scale-0 `Decimal`) so `WHERE` predicates never silently round `10.555` to
@@ -973,7 +973,7 @@ impl DataType {
         crate::semantics::CastRegistry::cast_scalar(v, self)
     }
 
-    /// Human-readable SQL type name used in `EXPLAIN` output (`ADR-0026`).
+    /// Human-readable SQL type name used in `EXPLAIN` output (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn display_sql(self) -> String {
         match self {
@@ -1000,7 +1000,7 @@ impl DataType {
 
     /// Formats this data type as executable, re-bindable PostgreSQL SQL (`pg_get_indexdef`,
     /// `ALTER COLUMN TYPE`), emitting `JSONB` for [`DataType::Json`] and resolving user-defined
-    /// `ENUM` types via `enums` (`ADR-0130`, `ADR-0131`).
+    /// `ENUM` types via `enums` (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     pub fn write_sql_type_with_enums(self, enums: crate::ctx::EnumLookup<'_>, out: &mut String) {
         use core::fmt::Write as _;
         match self {
@@ -1045,7 +1045,7 @@ impl DataType {
     }
 
     /// Returns `true` when `CAST(x AS to)` is injective and strictly order-preserving for every
-    /// value of `from` (`ADR-0026`, `ADR-0098`), allowing planners to unwrap `CAST(col AS to)`
+    /// value of `from` (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`), allowing planners to unwrap `CAST(col AS to)`
     /// when pushing index / primary-key / zone-map predicates and lookup joins.
     #[must_use]
     pub const fn is_lossless_order_preserving_cast(from: DataType, to: DataType) -> bool {
@@ -1077,7 +1077,7 @@ impl DataType {
             ) => s2 >= s1 && p2.saturating_sub(s2) >= p1.saturating_sub(s1),
             (DataType::Float32, DataType::Float64) => true,
             // Only `DATE -> TIMESTAMP` is timezone-independent and strictly order-preserving;
-            // conversions crossing `TIMESTAMPTZ` depend on session `TimeZone` (`ADR-0128`).
+            // conversions crossing `TIMESTAMPTZ` depend on session `TimeZone` (`docs/internals/sql-and-types.md`).
             (DataType::Date, DataType::Timestamp) => true,
             _ => false,
         }
@@ -1118,7 +1118,7 @@ impl DataType {
     /// Rewrites `col <op> val` (where `col` has type `self`) into an exact or tightened
     /// target-typed comparison for PK/index/zone-map pushdown, folding out-of-range or
     /// fractional comparisons to [`TargetCmp::AlwaysFalse`] / [`TargetCmp::AlwaysTrue`]
-    /// (`ADR-0026`, `ADR-0098`).
+    /// (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn coerce_cmp_for_target(self, val: &Value, op: crate::ast::CmpOp) -> TargetCmp {
         use crate::ast::CmpOp;

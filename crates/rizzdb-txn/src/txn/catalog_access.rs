@@ -112,7 +112,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Returns the live `ENUM` type definition for `id` in the transaction's effective catalog
-    /// (`ADR-0130`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn enum_def(&self, id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
         self.catalog_view()
             .catalog
@@ -121,7 +121,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Resolves a live `ENUM` type by canonical key (`"status"` or `"schema.status"`, ASCII
-    /// case-insensitive) in the transaction's effective catalog (`ADR-0130`).
+    /// case-insensitive) in the transaction's effective catalog (`docs/internals/sql-and-types.md`).
     pub fn enum_by_name(&self, name: &str) -> Option<Arc<rizzdb_core::EnumDef>> {
         self.catalog_view()
             .catalog
@@ -130,7 +130,7 @@ impl<'e> Txn<'e> {
     }
 
     /// All live (not dropped) persisted `ENUM` types in the transaction's effective catalog,
-    /// ordered by [`rizzdb_core::EnumTypeId`] (`ADR-0130`).
+    /// ordered by [`rizzdb_core::EnumTypeId`] (`docs/internals/sql-and-types.md`).
     pub fn live_enums(&self) -> Vec<Arc<rizzdb_core::EnumDef>> {
         self.catalog_view()
             .catalog
@@ -138,7 +138,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Resolves a qualified or unqualified `ENUM` type name schema-first across `search_path`
-    /// (`ADR-0130`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn resolve_enum(
         &self,
         raw: &str,

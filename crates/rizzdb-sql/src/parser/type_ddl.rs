@@ -1,4 +1,4 @@
-//! `CREATE TYPE`, `ALTER TYPE`, `DROP TYPE`, and user-defined SQL type-name parsing (`ADR-0130`).
+//! `CREATE TYPE`, `ALTER TYPE`, `DROP TYPE`, and user-defined SQL type-name parsing (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]

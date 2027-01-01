@@ -55,7 +55,7 @@ pub(super) struct PinnedMeta {
     pub(super) dir: Option<Arc<GroupDir>>,
 }
 
-/// Decoded format-2 row-group directory and optional multi-group cluster layout (ADR-0034),
+/// Decoded format-2 row-group directory and optional multi-group cluster layout (docs/internals/storage-and-wal.md),
 /// cached in [`BlockCache`] when attached (ADR-0014).
 #[derive(Debug)]
 pub struct GroupDir {
@@ -90,7 +90,7 @@ impl GroupDir {
         self.groups.get(i).map(|g| &*g.zones)
     }
 
-    /// If group `g` belongs to a multi-group cluster (ADR-0034, column-by-column layout),
+    /// If group `g` belongs to a multi-group cluster (docs/internals/storage-and-wal.md, column-by-column layout),
     /// returns that cluster's group index range `first..end`.
     #[must_use]
     pub fn cluster_bounds(&self, g: usize) -> Option<std::ops::Range<usize>> {
@@ -858,7 +858,7 @@ impl RunHandle {
         err.into_error(|reason| self.corrupt_at(offset, reason))
     }
 
-    /// If group `g` belongs to a multi-group cluster (ADR-0034, column-by-column layout),
+    /// If group `g` belongs to a multi-group cluster (docs/internals/storage-and-wal.md, column-by-column layout),
     /// returns that cluster's group index range `first..end`.
     ///
     /// # Errors
@@ -881,7 +881,7 @@ impl RunHandle {
         self
     }
 
-    /// Reads the run's file through `files` (ADR-0043), the environment's bounded cache of open
+    /// Reads the run's file through `files` (docs/internals/memory-and-io.md), the environment's bounded cache of open
     /// run files, which takes the file this open checked (and may close it, and reopen it by
     /// name on a later read).
     #[must_use]
@@ -1396,7 +1396,7 @@ impl Drop for RunHandle {
     }
 }
 
-/// The clusters of a column run that hold several groups (ADR-0034, amendment of 2026-12-04):
+/// The clusters of a column run that hold several groups (docs/internals/storage-and-wal.md, amendment of 2026-12-04):
 /// such a cluster's chunks are written column by column. Pinned with the directory: one
 /// offset per chunk index per cluster.
 #[derive(Debug)]

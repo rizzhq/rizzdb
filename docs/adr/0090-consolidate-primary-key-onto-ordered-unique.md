@@ -2,9 +2,8 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-18
-- **Amends:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0014](0014-lsm-row-store.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0025](0025-encoded-keys-and-composite-primary-keys.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0051](0051-direct-run-bulk-load-and-executor-based-parallel.md), [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), [ADR-0057](0057-virtual-pg-catalog-and-information-schema-views.md), [ADR-0059](0059-tables-without-a-primary-key-via-optional-tree.md), [ADR-0067](0067-pull-based-row-cursors-for-key-and-ordered-index.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
-- **Amended by:** [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
-- **Related:** [ADR-0086](0086-explain-text-of-the-new-engine-s-plans.md)
+- **Amends:** [ADR-0014](0014-lsm-row-store.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)
+- **Related:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0079](0079-one-logical-plan-algebra-staged-optimizer-and.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
 
 ## Context
 
@@ -26,10 +25,6 @@ Primary keys previously lived in a dedicated LSM tree (`Tree::Keys` / `LsmTreeKi
 
 - `Tree::Keys`, duplicate `TableReader`/`Storage`/`Reader` PK methods, and synthetic `pg_catalog` `_pkey` rows disappear, simplifying `LsmAuthority`, `RefAuthority`, `ConflictTable`, `rizzdb-exec`, `pg_catalog`, and the storage crate extraction.
 - Keyless tables pay zero memtable/run overhead for keys; keyed tables share one code path for ordered unique indexes and primary keys, including index-only `COUNT(*)` over PK ranges.
-- On-disk format bumps (`ManifestV10`, WAL segment v9, payload v8) cleanly reject older directories via `UnsupportedFormat` (per [ADR-0053](0053-unified-rz-on-disk-magic-headers-and-format.md), pre-1.0 compatibility policy).
+- On-disk format bumps (`ManifestV10`, WAL segment v9, payload v8) cleanly reject older directories via `UnsupportedFormat` (per [Storage & WAL](../internals/storage-and-wal.md), pre-1.0 compatibility policy).
 
-## Amendments
-
-### 2026-12-18 — [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
-
-Narrows `TableReader` from 20 post-PK-consolidation methods down to 11 orthogonal methods in `rizzdb-store`.
+*Current specification:* [Indexes & Derived Segments](../internals/indexes-and-segments.md).

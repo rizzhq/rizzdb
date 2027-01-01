@@ -1,4 +1,4 @@
-//! Tests for ID-based catalog dependency graph (`ADR-0099`), view wildcard expansion,
+//! Tests for ID-based catalog dependency graph (`docs/internals/mvcc-and-transactions.md`), view wildcard expansion,
 //! `CASCADE`/`RESTRICT` across DDL statements, bind-time arity & `CASE WHEN` boolean enforcement,
 //! PostgreSQL alias grammar, postfix `ISNULL`/`NOTNULL`, `Decimal` multiplication scale capping,
 //! and `ALTER TABLE ADD COLUMN` serial/identity rejection.

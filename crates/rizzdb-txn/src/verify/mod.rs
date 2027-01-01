@@ -132,7 +132,7 @@ pub struct VerifyReport {
     /// Total on-disk bytes verified across files and WAL segments.
     pub bytes_checked: u64,
     /// Simulated in-memory recovery diagnostics from [`crate::Engine::verify_offline`] (`None` for
-    /// online [`EngineInner::verify`], `ADR-0101`).
+    /// online [`EngineInner::verify`], `docs/internals/storage-and-wal.md`).
     pub recovery: Option<RecoveryReport>,
     /// All integrity findings discovered (`empty` means clean).
     pub findings: Vec<VerifyFinding>,
@@ -263,7 +263,7 @@ impl ScrubState {
 
 /// Outcome of file-level `.blb` verification, distinguishing transient I/O errors from missing
 /// or corrupted blob files so cross-structure verification never fabricates `BlobMissing` after
-/// an `IoError` (`ADR-0101`).
+/// an `IoError` (`docs/internals/storage-and-wal.md`).
 #[derive(Clone, Copy, Debug)]
 pub(super) enum VerifiedBlob {
     Ok(FileRef),
@@ -271,7 +271,7 @@ pub(super) enum VerifiedBlob {
 }
 
 /// Single-authority cooperative cancellation and engine-close check threaded through every
-/// verification phase (`ADR-0101`, `ADR-0110`).
+/// verification phase (`docs/internals/storage-and-wal.md`, `ADR-0110`).
 #[derive(Clone, Copy)]
 pub(super) struct VerifyCtx<'a> {
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
@@ -564,7 +564,7 @@ impl rizzdb_core::ctx::Resources for VerifyResources {
 }
 
 /// Enters a `MaintenanceRecovery`-budgeted statement context on `txn` for online or offline
-/// cross-structure verification (`ADR-0101`).
+/// cross-structure verification (`docs/internals/storage-and-wal.md`).
 pub(super) fn enter_verify_statement(
     txn: &crate::Txn<'_>,
     memory: &std::sync::Arc<rizzdb_core::MemoryManager>,
@@ -750,7 +750,7 @@ impl EngineInner {
         let held = hold.manifest();
         // Pin the read-only snapshot BEFORE dropping `hold` and `_blob_gc_hold` so file-level
         // verification and cross-structure verification inspect one consistent snapshot
-        // (`ADR-0101`). Use a non-revocable `MaintenancePurpose::Verify` pin (`ADR-0017`) so
+        // (`docs/internals/storage-and-wal.md`). Use a non-revocable `MaintenancePurpose::Verify` pin (`ADR-0017`) so
         // concurrent GC retention cannot revoke the snapshot mid-verification.
         let ro = options
             .check_cross_structures
@@ -879,7 +879,7 @@ impl EngineInner {
                     tdef.as_ref(),
                     &self.lsm_env.memory,
                     // Isolate verification handles from the live query FilePool so temporary
-                    // `.seg` readers never evict hot query descriptors (`ADR-0101`).
+                    // `.seg` readers never evict hot query descriptors (`docs/internals/storage-and-wal.md`).
                     None,
                     &check_ctx,
                     &mut report,
@@ -908,7 +908,7 @@ impl EngineInner {
 
         ctx.check()?;
         // 3. Verify WAL segments pinned by `FileHold`, tolerating concurrent live appends on the
-        //    active tail segment during online verification (`ADR-0101`). Replay checks start at
+        //    active tail segment during online verification (`docs/internals/storage-and-wal.md`). Replay checks start at
         //    `hold.min_replay_from()` (commits at or below it are already durable in the manifest
         //    and their earlier chunk segments may have been cleaned up), while per-segment CRC
         //    checks still cover every segment pinned back to `hold.wal_min_replay_from()`.
@@ -1039,7 +1039,7 @@ impl EngineInner {
                         tdef.as_ref(),
                         &self.lsm_env.memory,
                         // Isolate background scrub handles from the live query FilePool so
-                        // temporary `.seg` readers never evict hot query descriptors (`ADR-0101`).
+                        // temporary `.seg` readers never evict hot query descriptors (`docs/internals/storage-and-wal.md`).
                         None,
                         &check_close,
                         &mut tmp,
@@ -1278,7 +1278,7 @@ impl EngineInner {
         let wal_min = hold.wal_min_replay_from();
         if let Ok(segs) = list_segments(self.vfs.as_ref()) {
             // Scrub only sealed (non-final) WAL segments that remain pinned by `FileHold`
-            // (never racing with WAL cleanup of already-covered segments, `ADR-0101`).
+            // (never racing with WAL cleanup of already-covered segments, `docs/internals/storage-and-wal.md`).
             for (i, (_, name)) in segs.iter().enumerate() {
                 if i + 1 == segs.len() {
                     break;
@@ -1311,7 +1311,7 @@ impl EngineInner {
         };
         // Snapshot the session's active allocation window and latest manifest/transient sets
         // AFTER `vfs.list()` so concurrent background flushes/compactions allocated before or
-        // during the directory listing are never falsely flagged as orphans (`ADR-0018`, `ADR-0092`).
+        // during the directory listing are never falsely flagged as orphans (`docs/internals/storage-and-wal.md`, `docs/internals/storage-and-wal.md`).
         let (session_first_id, allocated_next_id, latest_transient, latest_known) = {
             let cp = lock_manifest(&self.checkpoint.manifest);
             let latest_known: FxSet<FileId> = cp.current().files().map(|(_, f)| f.id).collect();

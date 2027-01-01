@@ -66,7 +66,7 @@ pub fn deep_fingerprint(tree: &LsmTree) -> u64 {
 }
 
 /// Zero-allocation `Copy` error for LSM level-shape and [`LevelEdit::apply`] validation
-/// (`ADR-0124`).
+/// (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LevelShapeError {
     /// Tree has more than [`LEVELS`] levels.

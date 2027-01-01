@@ -386,7 +386,7 @@ fn range_cursors_stream_bounded_batches_in_row_id_order() {
 
 /// Table streams of wide rows hand over batches of about 4 MiB of values, not of
 /// `stream_batch_rows` rows: whole rows and projected columns, over rows in runs and in the
-/// memtable, for row and column tables (ADR-0067).
+/// memtable, for row and column tables (docs/internals/query-execution.md).
 #[test]
 fn wide_row_streams_hand_over_byte_bounded_batches() {
     const WIDE: usize = 1 << 20;

@@ -1,4 +1,4 @@
-//! Filtered facet counts over a table's bitmap indexes, as one engine call (ADR-0032).
+//! Filtered facet counts over a table's bitmap indexes, as one engine call (docs/internals/indexes-and-segments.md).
 //!
 //! A request has **filters** (applied to every count, the counted column's own included) and
 //! **selections** (AND across columns, OR of values within one, each left out of its own
@@ -9,7 +9,7 @@
 //! read once and evaluated, and the write set's rows `W` count only through their own images.
 //!
 //! Each condition or counted column addresses one **position** of a bitmap index
-//! ([`IndexColumn`]; ADR-0033): `X` is `W` and the union of every involved position's D, each
+//! ([`IndexColumn`]; docs/internals/indexes-and-segments.md): `X` is `W` and the union of every involved position's D, each
 //! involved index's root is captured once whatever its number of positions, and a rechecked or
 //! own row is evaluated by band at a banded position (its code, `BitmapColumn::code_of`).
 
@@ -40,7 +40,7 @@ pub enum Prefilter<'a> {
 }
 
 impl Txn<'_> {
-    /// Returns the facet counts of `r` in one call (ADR-0032): per counted index its values'
+    /// Returns the facet counts of `r` in one call (docs/internals/indexes-and-segments.md): per counted index its values'
     /// rows under every filter and every selection on another column, `matched` under all,
     /// exact at the snapshot with this transaction's writes overlaid (Invariant 1: equal to
     /// counting a scan of the snapshot), and `rows_fetched`.
@@ -141,7 +141,7 @@ impl Txn<'_> {
         wait: bool,
     ) -> Result<FacetCounts> {
         let (table, plan) = self.facet_plan(r)?;
-        // One root per involved index, each covering `read_ts` (ADR-0032 decision 3: no common
+        // One root per involved index, each covering `read_ts` (docs/internals/indexes-and-segments.md: no common
         // commit needed); `F` and each selection's set.
         let stmt = self.statement();
         let sets = self.facet_sets(&plan, r, wait, stmt.get())?;
@@ -207,7 +207,7 @@ impl Txn<'_> {
         SegmentFacetSets::new(plan, r, roots, self.snapshot.read_ts, res)
     }
 
-    /// The write set's active rows of `t` (both in-memory and spilled, `ADR-0102`), ascending,
+    /// The write set's active rows of `t` (both in-memory and spilled, `docs/internals/mvcc-and-transactions.md`), ascending,
     /// with their images (`None`: deleted).
     fn own_rows_cow(
         &self,
@@ -291,7 +291,7 @@ impl Txn<'_> {
         Ok(out)
     }
 
-    /// Returns the rows whose values meet every condition of `s` (ADR-0032 decision 4), as a
+    /// Returns the rows whose values meet every condition of `s` (docs/internals/indexes-and-segments.md), as a
     /// batch of `columns` (table columns, in this order), `RowId` order, at the snapshot with
     /// this transaction's writes overlaid (Invariant 1: the rows a filtered scan returns).
     /// Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked with one

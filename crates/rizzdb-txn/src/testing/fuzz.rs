@@ -1,6 +1,6 @@
 //! Deterministic decoder fuzzing entrypoints and baseline seed-corpus builders for on-disk
-//! storage, sidecar index, WAL, and manifest formats (ADR-0014, ADR-0018, ADR-0034, ADR-0036,
-//! ADR-0046, ADR-0049, ADR-0053).
+//! storage, sidecar index, WAL, and manifest formats (ADR-0014, docs/internals/storage-and-wal.md, ADR-0036,
+//! docs/internals/indexes-and-segments.md, docs/internals/storage-and-wal.md).
 //!
 //! Shared between fast deterministic corpus replay in crate `tests/fast` binaries, time-bounded
 //! `nightly.yml` fuzz smoke (`scripts/fuzz-smoke.py`), and `fuzz/fuzz_targets/*.rs` (`cargo-fuzz`).

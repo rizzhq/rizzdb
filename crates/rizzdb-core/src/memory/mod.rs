@@ -886,7 +886,7 @@ impl MemoryManager {
 
     /// Directly sheds up to `shed_bytes` from evictable caches via the registered reclaim hook,
     /// regardless of whether pressure originated from `CountingAlloc` or OS working-set RSS/cgroup
-    /// probes (`ADR-0120`).
+    /// probes (`docs/internals/memory-and-io.md`).
     pub fn reclaim_cache_bytes(&self, shed_bytes: u64) {
         #[cfg(not(feature = "std"))]
         let _ = shed_bytes;

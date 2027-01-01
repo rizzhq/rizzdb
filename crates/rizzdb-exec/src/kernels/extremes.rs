@@ -7,7 +7,7 @@ use super::*;
 /// Avoids per-row `Value` allocation for `I64` (`Int64`, `Decimal`, `Date`, `Timestamp`),
 /// `Float64`, and `Bool` columns, and compares strings in place for `Text` and `Dict` columns.
 /// Unset `I64` / `F64` slots are initialized to the identity extreme (`i64::MAX` / `i64::MIN`,
-/// `F64::new(f64::NAN)` / `F64::new(f64::NEG_INFINITY)` per ADR-0010 total order) so once
+/// `F64::new(f64::NAN)` / `F64::new(f64::NEG_INFINITY)` per docs/internals/sql-and-types.md total order) so once
 /// `unset == 0` whole-batch non-NULL folds run branchlessly without touching `valid`.
 #[derive(Clone, Debug)]
 pub enum Extremes {
@@ -18,7 +18,7 @@ pub enum Extremes {
         unset: usize,
         is_min: bool,
     },
-    /// `Float64` (canonical `F64` total order, ADR-0010).
+    /// `Float64` (canonical `F64` total order, docs/internals/sql-and-types.md).
     F64 {
         values: Vec<F64>,
         valid: Vec<bool>,
@@ -80,7 +80,7 @@ impl Extremes {
                 unset,
                 is_min,
             } => {
-                // ADR-0010 total order: `-inf` is the smallest `F64` and canonical `NaN` is the
+                // docs/internals/sql-and-types.md total order: `-inf` is the smallest `F64` and canonical `NaN` is the
                 // largest, so each is an exact identity for `max` / `min`.
                 values.push(if *is_min {
                     F64::new(f64::NAN)

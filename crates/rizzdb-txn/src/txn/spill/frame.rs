@@ -10,10 +10,10 @@ use super::super::WriteOp;
 /// `row_count: u32` (CRC covers `payload_len || row_count || payload`).
 pub(super) const QUERY_SPILL_CHUNK_HDR: usize = 12;
 
-/// 8-byte `ADR-0053` magic header for transaction spill files (`SpillRun`, `KeySpillRun`,
+/// 8-byte `docs/internals/storage-and-wal.md` magic header for transaction spill files (`SpillRun`, `KeySpillRun`,
 /// `IdSpillBuffer`, `RowSpillBuffer`).
 pub(super) const TXN_SPILL_MAGIC: [u8; 8] = *b"RZSPLT\0\x01";
-/// 8-byte `ADR-0053` magic header for query operator spill files (`SpillFile`).
+/// 8-byte `docs/internals/storage-and-wal.md` magic header for query operator spill files (`SpillFile`).
 pub(super) const QUERY_SPILL_MAGIC: [u8; 8] = *b"RZSPLQ\0\x01";
 /// Byte length of every spill file's `RZ*` header magic.
 pub(super) const SPILL_MAGIC_LEN: usize = 8;
@@ -187,7 +187,7 @@ pub(super) fn decode_key_entry(
     Ok((table, key, count, row_id))
 }
 
-/// Poison-on-error sequential writer for temporary `RZ*` spill files (`ADR-0053`).
+/// Poison-on-error sequential writer for temporary `RZ*` spill files (`docs/internals/storage-and-wal.md`).
 pub(super) struct SpillFrameWriter {
     file: Box<dyn rizzdb_log::VfsFile>,
     name: String,

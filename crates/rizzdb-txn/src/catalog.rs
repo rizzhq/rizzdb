@@ -46,7 +46,7 @@ pub(crate) struct IndexEntry {
     pub def: IndexDef,
 }
 
-/// A lifecycle change to an existing index or table (ADR-0030).
+/// A lifecycle change to an existing index or table (docs/internals/indexes-and-segments.md).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lifecycle {
     /// An ordered index became readable.
@@ -58,7 +58,7 @@ pub(crate) enum Lifecycle {
     DropIndex(IndexId),
     /// A table was dropped.
     DropTable(TableId),
-    /// A user-defined `ENUM` type was dropped (`ADR-0130`).
+    /// A user-defined `ENUM` type was dropped (`docs/internals/sql-and-types.md`).
     DropEnum(rizzdb_core::EnumTypeId),
 }
 
@@ -108,7 +108,7 @@ pub(crate) struct SequenceEntry {
     pub value_only: bool,
 }
 
-/// One user-defined `ENUM` create or alter step in the catalog history (`ADR-0130`).
+/// One user-defined `ENUM` create or alter step in the catalog history (`docs/internals/sql-and-types.md`).
 #[derive(Clone, Debug)]
 pub(crate) struct EnumEntry {
     pub commit_ts: Timestamp,
@@ -117,7 +117,7 @@ pub(crate) struct EnumEntry {
     pub def: Arc<rizzdb_core::EnumDef>,
 }
 
-/// One `COMMENT ON` step in the catalog history (`ADR-0132`).
+/// One `COMMENT ON` step in the catalog history (`docs/internals/mvcc-and-transactions.md`).
 #[derive(Clone, Debug)]
 pub(crate) struct CommentEntry {
     pub commit_ts: Timestamp,
@@ -140,9 +140,9 @@ pub(crate) struct Catalog {
     pub schemas: Vec<SchemaEntry>,
     /// Sequence DDL and durable advances, ascending catalog version.
     pub sequences: Vec<SequenceEntry>,
-    /// User-defined `ENUM` DDL, ascending catalog version (`ADR-0130`).
+    /// User-defined `ENUM` DDL, ascending catalog version (`docs/internals/sql-and-types.md`).
     pub enums: Vec<EnumEntry>,
-    /// Object comments (`COMMENT ON`), ascending catalog version (`ADR-0132`).
+    /// Object comments (`COMMENT ON`), ascending catalog version (`docs/internals/mvcc-and-transactions.md`).
     pub comments: Vec<CommentEntry>,
     /// Readiness, failures and drops, ascending catalog version.
     pub lifecycle: Vec<LifecycleEntry>,
@@ -251,7 +251,7 @@ impl Catalog {
             .all(|e| e.value_only)
     }
 
-    /// Records a user-defined `ENUM` create or alter step (`ADR-0130`).
+    /// Records a user-defined `ENUM` create or alter step (`docs/internals/sql-and-types.md`).
     pub fn add_enum(&mut self, entry: EnumEntry) {
         self.enums.push(entry);
     }
@@ -497,7 +497,7 @@ impl Catalog {
     }
 
     /// The commit timestamp and reason at which ordered index `index` permanently failed, if it
-    /// did at or below `version` (ADR-0030).
+    /// did at or below `version` (docs/internals/indexes-and-segments.md).
     pub fn index_failed(
         &self,
         version: CatalogVersion,
@@ -804,7 +804,7 @@ impl CatalogSnapshot {
     }
 }
 
-/// Commit step 5, touched-only (ADR-0024 decision 3): the
+/// Commit step 5, touched-only (docs/internals/storage-and-wal.md): the
 /// record's mutations, in write-set order (sorted by `(TableId, RowId)`), are applied run by
 /// run to `tables` (the tables the commit touches, in `TableId` order): exactly one
 /// `ApplySink::apply` per table, none for any other table. Each touched table's
@@ -889,7 +889,7 @@ pub(crate) fn publish(
 }
 
 /// The first step of a DDL publish, in a drained commit section: the section's copy and the
-/// cell take `next`. DDL applies no table (ADR-0024
+/// cell take `next`. DDL applies no table (docs/internals/storage-and-wal.md
 /// decision 3). The caller then runs `schema_changed`,
 /// the commit stream and the history, and publishes `visible_ts` last. A reader that loads
 /// the cell before the swap gets the old snapshot, which does not have the DDL; one that loads
@@ -1289,7 +1289,7 @@ mod loom_tests {
                     .sink
                     .applied_through(),
                 Timestamp::new(1),
-                "DDL applies no table (ADR-0024 decision 3; the row's commit is 1)"
+                "DDL applies no table (docs/internals/storage-and-wal.md; the row's commit is 1)"
             );
         });
     }

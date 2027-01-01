@@ -1,4 +1,4 @@
-//! The delta log of RizzDB (ADR-0016): a chunked append-only log of row versions with its
+//! The delta log of RizzDB (docs/internals/mvcc-and-transactions.md): a chunked append-only log of row versions with its
 //! single writer, immutable roots, sorted runs and arenas, serving as the memtable of every LSM
 //! table (ADR-0014 amendment 2; the resident column projections are retired, ADR-0035).
 

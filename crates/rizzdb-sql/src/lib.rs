@@ -136,19 +136,19 @@ pub trait CatalogLookup {
         None
     }
     /// Resolves `name` (unqualified via `search_path` or schema-qualified) to a live user-defined
-    /// enum type definition (`ADR-0130`).
+    /// enum type definition (`docs/internals/sql-and-types.md`).
     fn resolve_enum(&self, _name: &str) -> Option<alloc::sync::Arc<rizzdb_core::EnumDef>> {
         None
     }
     /// Looks up a user-defined enum definition by its stable [`rizzdb_core::EnumTypeId`]
-    /// (`ADR-0130`).
+    /// (`docs/internals/sql-and-types.md`).
     fn enum_def(
         &self,
         _id: rizzdb_core::EnumTypeId,
     ) -> Option<alloc::sync::Arc<rizzdb_core::EnumDef>> {
         None
     }
-    /// The active session's PostgreSQL `TimeZone` (`ADR-0128`), defaulting to UTC.
+    /// The active session's PostgreSQL `TimeZone` (`docs/internals/sql-and-types.md`), defaulting to UTC.
     fn time_zone(&self) -> rizzdb_core::TimeZone {
         rizzdb_core::TimeZone::UTC
     }
@@ -170,7 +170,7 @@ pub fn combine_conjuncts(mut exprs: Vec<BoundExpr>) -> Option<BoundExpr> {
 }
 
 /// [`combine_conjuncts`] for bound expressions: a balanced `AND` of `exprs`, so a long list
-/// of conjuncts stays within [`Limit::TreeDepth`] for every recursive walk (ADR-0066).
+/// of conjuncts stays within [`Limit::TreeDepth`] for every recursive walk (docs/internals/sql-and-types.md).
 // recursion-bounded: halves input length per call (depth <= ceil(log2(N)) <= 64)
 pub fn combine_typed_conjuncts(mut exprs: Vec<TypedExpr>) -> Option<TypedExpr> {
     match exprs.len() {

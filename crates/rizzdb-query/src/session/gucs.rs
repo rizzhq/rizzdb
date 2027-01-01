@@ -20,7 +20,7 @@ pub struct GucValues {
     pub interval_style: String,
     /// `TimeZone` display setting (`SHOW TimeZone`).
     pub time_zone: String,
-    /// Parsed active session [`rizzdb_core::TimeZone`] (`ADR-0128`).
+    /// Parsed active session [`rizzdb_core::TimeZone`] (`docs/internals/sql-and-types.md`).
     pub tz: rizzdb_core::TimeZone,
     /// Schema `search_path` setting.
     pub search_path: String,
@@ -61,7 +61,7 @@ impl Default for GucValues {
     }
 }
 
-/// Transactional GUC assignment action (`ADR-0109`).
+/// Transactional GUC assignment action (`docs/internals/mvcc-and-transactions.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GucAction {
     /// Session-scoped `SET` / `RESET` (survives transaction commit, reverts on rollback).
@@ -226,7 +226,7 @@ impl<V> GucStackEntry<V> {
     }
 }
 
-/// Per-GUC 4-state transactional savepoint stack (`ADR-0109`).
+/// Per-GUC 4-state transactional savepoint stack (`docs/internals/mvcc-and-transactions.md`).
 #[derive(Clone, Debug)]
 pub(crate) struct GucStack<V> {
     entries: Vec<GucStackEntry<V>>,
@@ -499,7 +499,7 @@ impl SessionGucs {
         &self.cur.search_path
     }
 
-    /// Effective parsed session [`rizzdb_core::TimeZone`] (`ADR-0128`).
+    /// Effective parsed session [`rizzdb_core::TimeZone`] (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn time_zone(&self) -> &rizzdb_core::TimeZone {
         &self.cur.tz

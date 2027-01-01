@@ -9,7 +9,7 @@ use rizzdb_core::{
     Value,
 };
 
-/// An ordered index as the model knows it (ADR-0029, ADR-0030). The model creates it complete
+/// An ordered index as the model knows it (ADR-0029, docs/internals/indexes-and-segments.md). The model creates it complete
 /// (a history's create and its wait are one step): `CreateIndex` and then `IndexReady`, or
 /// `DropIndex` for a unique build over duplicates.
 #[derive(Clone, Debug)]
@@ -271,7 +271,7 @@ impl Model {
     }
 
     /// Drops a live table (auto-commit DDL). Consumes one commit timestamp and one catalog
-    /// version for the table and all of its live indexes atomically (`ADR-0012` amendment),
+    /// version for the table and all of its live indexes atomically (`docs/internals/mvcc-and-transactions.md` amendment),
     /// matching `Engine::drop_table`.
     ///
     /// # Errors
@@ -292,7 +292,7 @@ impl Model {
     }
 
     /// Truncates a live table at the metadata level (`DropTable` + `CreateTable` with compacted
-    /// live columns in one atomic WAL batch, `ADR-0012` amendment, consuming one commit timestamp
+    /// live columns in one atomic WAL batch, `docs/internals/mvcc-and-transactions.md` amendment, consuming one commit timestamp
     /// and one catalog version, matching `Engine::truncate_table` on an unindexed table).
     ///
     /// # Errors
@@ -343,7 +343,7 @@ impl Model {
         Ok((id, commit_ts))
     }
 
-    /// Bulk-loads `rows` into `table` (`ADR-0051`): `0` rows returns `Ok(0)` without advancing
+    /// Bulk-loads `rows` into `table` (`docs/internals/storage-and-wal.md`): `0` rows returns `Ok(0)` without advancing
     /// `visible_ts`; non-empty loads validate every row and duplicate key against existing rows,
     /// then commit batches of up to `5_000` rows in input order (`OpResult` is timestamp-agnostic,
     /// matching both direct-run single-timestamp installs and batched MVCC fallbacks).
@@ -433,7 +433,7 @@ impl Model {
         Ok(())
     }
 
-    /// Creates the `items` full-text index (`ADR-0046`; one DDL commit).
+    /// Creates the `items` full-text index (`docs/internals/indexes-and-segments.md`; one DDL commit).
     pub fn create_fts_index(&mut self) -> IndexId {
         let id = IndexId::new(self.next_index_id);
         self.record_other_ddl();
@@ -464,7 +464,7 @@ impl Model {
         Ok(())
     }
 
-    /// Creates the `items` JSON bitmap index (`ADR-0049`; one DDL commit).
+    /// Creates the `items` JSON bitmap index (`docs/internals/indexes-and-segments.md`; one DDL commit).
     pub fn create_json_bitmap_index(&mut self) -> IndexId {
         let id = IndexId::new(self.next_index_id);
         self.record_other_ddl();
@@ -1124,7 +1124,7 @@ impl ModelTxn {
             if current.as_ref().and_then(|c| ix.prefix(def, c)).as_ref() == Some(&p) {
                 continue;
             }
-            // The probe of an index dropped since the snapshot is skipped (ADR-0030
+            // The probe of an index dropped since the snapshot is skipped (docs/internals/indexes-and-segments.md
             // decision 7: the drop's `index_version` refuses the commit).
             let committed_owner = ix.dropped.is_none()
                 && committed.iter().any(|(owner, r)| {
@@ -1160,7 +1160,7 @@ impl ModelTxn {
     /// # Errors
     ///
     /// `UnknownIndex` for an index outside the snapshot's catalog; `NotCovered` unless it is
-    /// ready at the snapshot and not dropped since (ADR-0030 decision 7).
+    /// ready at the snapshot and not dropped since (docs/internals/indexes-and-segments.md).
     pub fn index_read(
         &self,
         m: &Model,
@@ -1213,7 +1213,7 @@ impl ModelTxn {
         Ok(())
     }
 
-    /// Checks whether a full-text index named `index_name` is visible at `self.snapshot` (`ADR-0046`):
+    /// Checks whether a full-text index named `index_name` is visible at `self.snapshot` (`docs/internals/indexes-and-segments.md`):
     /// `InvalidQuery` if no FTS index was live at `self.snapshot.catalog_version` (while an FTS
     /// index dropped *after* `self.snapshot.catalog_version` remains readable via snapshot scan).
     pub fn fts_check(&self, m: &Model, table: TableId, index_name: &str) -> Result<()> {
@@ -1234,7 +1234,7 @@ impl ModelTxn {
         Ok(())
     }
 
-    /// Checks whether the latest JSON bitmap index answers at `self.snapshot` (`ADR-0049`):
+    /// Checks whether the latest JSON bitmap index answers at `self.snapshot` (`docs/internals/indexes-and-segments.md`):
     /// `UnknownIndex` if created after `self.snapshot.catalog_version`, `NotCovered` once dropped.
     pub fn json_bitmap_check(&self, m: &Model, table: TableId) -> Result<()> {
         let Some((id, created, dropped)) = m.json_bitmaps.last() else {

@@ -1,4 +1,4 @@
-//! Column chunk encodings of run format 2 (ADR-0034 decisions 4–5): one slot's values in one
+//! Column chunk encodings of run format 2 (docs/internals/storage-and-wal.md decisions 4–5): one slot's values in one
 //! row group, written by [`encode_slot`] and read in place by [`ValueChunk`], and the FOR-packed
 //! key arrays ([`PackedU64`]).
 //!
@@ -20,7 +20,7 @@
 //! one used; codes are `width_of(k − 1)` bits. With `q = 0` a slot uses its type's base encoding
 //! (FOR, FLOAT, BOOL, PLAIN) with empty data.
 //!
-//! **Checks** (ADR-0034 decision 5). A chunk is built [`Checked::Structural`]
+//! **Checks** (docs/internals/storage-and-wal.md). A chunk is built [`Checked::Structural`]
 //! (G1, G6, G7 and G8 widths and lengths, G9 ends, G11, G14: every access is in bounds) or
 //! [`Checked::Full`] (every rule G6–G12). Every value handed out is checked (G8 code, G9
 //! offsets, G12, and G16: `base + delta` with checked addition). A [`FusedCheck`] folds a
@@ -48,7 +48,7 @@ const RANK_SLOTS: usize = 512;
 /// Minimum raw byte payload before training an FSST symbol table on a chunk.
 const FSST_MIN_BYTES: usize = 512;
 
-/// The encoding byte of a value chunk (ADR-0034 decision 4; rule G6).
+/// The encoding byte of a value chunk (docs/internals/storage-and-wal.md; rule G6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Encoding {
@@ -68,19 +68,19 @@ pub enum Encoding {
     Fsst = 7,
     /// Sorted dictionary whose entries are FSST-compressed, plus packed codes.
     DictFsst = 8,
-    /// Dynamically shredded JSON subcolumns (ADR-0049) plus optional lossless residual.
+    /// Dynamically shredded JSON subcolumns (docs/internals/indexes-and-segments.md) plus optional lossless residual.
     JsonShredded = 9,
     /// Blocked 128-value second-difference (delta-of-delta) encoding for `I64` / `Timestamp` columns.
     Delta2 = 10,
     /// Blocked 128-value Gorilla/Chimp XOR bitstream encoding for `F64` columns.
     FloatXor = 11,
-    /// Fixed-width 16-byte little-endian signed 128-bit integers (wide `Decimal` units; ADR-0026).
+    /// Fixed-width 16-byte little-endian signed 128-bit integers (wide `Decimal` units; docs/internals/sql-and-types.md).
     Int128 = 12,
     /// Mixed inline payloads and 24-byte out-of-row [`BlobRef`]s (`ADR-0089`).
     BlobMixed = 13,
     /// Canonical `f32` bits (`q × u32`).
     Float32 = 14,
-    /// Fixed-width 16-byte calendar + time `Interval` (`micros LE | days LE | months LE`; `ADR-0127`).
+    /// Fixed-width 16-byte calendar + time `Interval` (`micros LE | days LE | months LE`; `docs/internals/sql-and-types.md`).
     Interval = 15,
 }
 
@@ -162,7 +162,7 @@ impl Encoding {
     }
 }
 
-/// How much of a chunk has been checked (ADR-0034 decision 5; finding H4).
+/// How much of a chunk has been checked (docs/internals/storage-and-wal.md; finding H4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checked {
     /// G1 and the header rules: CRC, encoding byte, widths ≤ 64, every length and offset
@@ -221,7 +221,7 @@ impl std::fmt::Debug for SharedBlobReader {
 // ---------------------------------------------------------------------------------------------
 // Value chunks
 
-/// One typed shredded subcolumn inside an [`Encoding::JsonShredded`] chunk (ADR-0049).
+/// One typed shredded subcolumn inside an [`Encoding::JsonShredded`] chunk (docs/internals/indexes-and-segments.md).
 #[derive(Clone, Debug)]
 struct ShreddedSubcol {
     path: Arc<str>,
@@ -239,7 +239,7 @@ fn shredded_leaf_key_min_bytes(path: &str) -> usize {
 }
 
 /// Borrowed view of one typed shredded subcolumn inside an [`Encoding::JsonShredded`] chunk
-/// (`ADR-0049`).
+/// (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Copy, Debug)]
 pub struct ShreddedSubcolRef<'a> {
     /// Canonical dot-separated JSON path.
@@ -256,7 +256,7 @@ enum Data {
     For(ForHdr),
     /// Byte offset of `q` little-endian `i128`s.
     Int128(usize),
-    /// Byte offset of `q` 16-byte little-endian `Interval`s (`ADR-0127`).
+    /// Byte offset of `q` 16-byte little-endian `Interval`s (`docs/internals/sql-and-types.md`).
     Interval(usize),
     /// Byte offset of `q` canonical `u32`s (`f32`).
     Float32(usize),
@@ -896,7 +896,7 @@ impl ValueChunk {
     }
 
     /// [`ValueChunk::full`] with G13 against the directory's `zone`, in one pass without
-    /// materializing decoded columns or values (ADR-0034 decision 5): every encoding is
+    /// materializing decoded columns or values (docs/internals/storage-and-wal.md): every encoding is
     /// checked in place from its packed bytes, and `PLAIN` Text zones are computed directly
     /// from the slice extremes.
     ///
@@ -1832,7 +1832,7 @@ impl ValueChunk {
 
     /// If this chunk uses [`Encoding::JsonShredded`], returns its typed subcolumns (aligned to
     /// the `self.values()` non-NULL parent JSON positions) and optional residual JSON chunk
-    /// without reconstructing JSON strings (`ADR-0049`).
+    /// without reconstructing JSON strings (`docs/internals/indexes-and-segments.md`).
     pub fn shredded_parts(&self) -> Option<(Vec<ShreddedSubcolRef<'_>>, Option<&ValueChunk>)> {
         let Data::JsonShredded { subcols, residual } = &self.data else {
             return None;

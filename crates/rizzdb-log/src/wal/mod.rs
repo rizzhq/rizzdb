@@ -1,4 +1,4 @@
-//! WAL segments: writer and reader (ADR-0002, ADR-0018).
+//! WAL segments: writer and reader (ADR-0002, docs/internals/storage-and-wal.md).
 
 mod reader;
 mod segment;
@@ -28,16 +28,16 @@ pub use writer::{
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
 /// Maximum encoded size of one chunked-transaction mutation chunk (ADR-0081).
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
-/// Segment magic; the format byte follows it (ADR-0053).
+/// Segment magic; the format byte follows it (docs/internals/storage-and-wal.md).
 pub const SEGMENT_MAGIC: [u8; 7] = *b"RZWAL\0\0";
-/// Pre-rename segment magic prefix (formats 1–6; ADR-0053): refused as `UnsupportedFormat`
+/// Pre-rename segment magic prefix (formats 1–6; docs/internals/storage-and-wal.md): refused as `UnsupportedFormat`
 /// so older `NX*` WAL segments are never treated as empty or deleted by `bootstrap`.
 const LEGACY_NX_SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
-/// Segment format this binary writes and reads (ADR-0018; frames carry `synced_through`,
-/// ADR-0023 decision 5; ADR-0033; ADR-0053; ADR-0081 chunked transactions). A segment of any other
+/// Segment format this binary writes and reads (docs/internals/storage-and-wal.md; frames carry `synced_through`,
+/// ADR-0023 decision 5; docs/internals/indexes-and-segments.md; docs/internals/storage-and-wal.md; ADR-0081 chunked transactions). A segment of any other
 /// format is refused with `Error::UnsupportedFormat`, never read (via one classifier,
 /// `segment_format_error`).
-/// Segment format version written by this binary (`ADR-0053`, `ADR-0090`).
+/// Segment format version written by this binary (`docs/internals/storage-and-wal.md`, `ADR-0090`).
 pub const SEGMENT_FORMAT: u8 = 9;
 /// Header length: magic, format byte, `first_commit_ts`, `salt` and `header_crc`.
 pub const HEADER_LEN: usize = 28;

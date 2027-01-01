@@ -587,7 +587,7 @@ fn not_allowed(what: &str, clause: RowClause<'_>) -> Error {
 }
 
 /// The clause restrictions: what the binder alone would accept but the clause does not.
-// recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth (ADR-0066)
+// recursion-bounded: parsed SqlExpr height is bounded by parser Limit::TreeDepth (docs/internals/sql-and-types.md)
 fn check_restrictions(expr: &SqlExpr, scope: RowScope<'_>, clause: RowClause<'_>) -> Result<()> {
     match expr {
         SqlExpr::Func { name, args, .. }

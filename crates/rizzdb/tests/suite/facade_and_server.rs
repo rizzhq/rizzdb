@@ -1428,14 +1428,14 @@ mod slow {
         assert_eq!(after.1, Some(32_000), "{storage:?}");
 
         // Derive the post-compaction chunk bound directly from the active LSM configuration
-        // (`ADR-0034`): full deep groups compress shallow groups by at least `group_ratio`, and
+        // (`docs/internals/storage-and-wal.md`): full deep groups compress shallow groups by at least `group_ratio`, and
         // each output run closed at `run_target_bytes` (across up to `LEVELS - 1` deep levels)
         // contributes at most one trailing partial row group.
         let lsm = rizzdb_txn::LsmConfig::default();
         let [shallow_entries, deep_entries] = lsm.group_entries;
         let [shallow_bytes, raw_deep_bytes] = lsm.group_bytes;
         // `LsmAuthority::group_bounds` caps deep groups at a quarter of a block-cache shard
-        // (ADR-0034, ADR-0088).
+        // (docs/internals/storage-and-wal.md, ADR-0088).
         let fits = match lsm.block_cache_bytes() {
             0 => usize::MAX,
             bytes => usize::try_from(bytes / 16 / 4)
@@ -1887,7 +1887,7 @@ fn fts_facade_conforms_after_alter_table_cleans_orphans_rejects_future_ts_and_pr
             .expect("persisted FTS .seg file")
     };
     let _ = find_fts_seg();
-    // Pick an unused FileId strictly below the manifest's `next_file_id` floor (ADR-0018).
+    // Pick an unused FileId strictly below the manifest's `next_file_id` floor (docs/internals/storage-and-wal.md).
     let used_ids: std::collections::BTreeSet<u64> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())

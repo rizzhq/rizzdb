@@ -83,7 +83,7 @@ pub(crate) fn parse_sql_counting_params(
 }
 
 /// Parses a standalone SQL expression (used for persisted column `DEFAULT` and table `CHECK`
-/// expressions; ADR-0056).
+/// expressions; docs/internals/mvcc-and-transactions.md).
 pub(crate) fn parse_sql_expr(expr_sql: &str) -> Result<SqlExpr> {
     let spanned = tokenize_spanned(expr_sql)?;
     let (tokens, spans): (Vec<_>, Vec<_>) =
@@ -276,7 +276,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `[schema.]table`, preserving explicit schema qualification (including `public.`)
-    /// and the exact case of double-quoted identifiers (ADR-0057, ADR-0058 amendment).
+    /// and the exact case of double-quoted identifiers (docs/internals/sql-and-types.md, ADR-0058 amendment).
     /// Returns `(name, is_schema_qualified)` so callers can distinguish `s.t` from `"a.b"`.
     pub(super) fn parse_table_name_parts(&mut self) -> Result<(String, bool)> {
         let first = self.parse_ident()?;
@@ -289,7 +289,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `[schema.]table`, preserving explicit schema qualification (including `public.`)
-    /// and the exact case of double-quoted identifiers (ADR-0057, ADR-0058 amendment).
+    /// and the exact case of double-quoted identifiers (docs/internals/sql-and-types.md, ADR-0058 amendment).
     pub(super) fn parse_table_name(&mut self) -> Result<String> {
         self.parse_table_name_parts().map(|(name, _)| name)
     }
@@ -632,7 +632,7 @@ impl<'a> Parser<'a> {
         }
         // Flat scalar literals and parameters in `INSERT ... VALUES` carry no expression tree and
         // are already bounded by `Limit::Tokens`, `Limit::Columns`, and `QueryMemoryPool`
-        // (ADR-0066), so parse them directly without charging `Limit::AstNodes`. Compound
+        // (docs/internals/sql-and-types.md), so parse them directly without charging `Limit::AstNodes`. Compound
         // expressions fall through to `parse_expr()` and remain fully bounded by `Limit::AstNodes`
         // and `Limit::ExprDepth`.
         let save = self.pos;

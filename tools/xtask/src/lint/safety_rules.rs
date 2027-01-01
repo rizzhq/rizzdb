@@ -9,7 +9,7 @@ use syn::visit::{self, Visit};
 use super::memory_rules::{is_test_or_testing_attr, parse_syn_file};
 use super::{Res, Source, marked, walk};
 
-/// ADR-0028: the identifier/keyword `unsafe` or `unsafe_code` in Rust tokens (ignoring string/char
+/// `ADR-0113` / `docs/internals/crates-and-errors.md`: the identifier/keyword `unsafe` or `unsafe_code` in Rust tokens (ignoring string/char
 /// literals and comments).
 pub(crate) fn unsafe_words(src: &Source) -> BTreeSet<usize> {
     src.toks

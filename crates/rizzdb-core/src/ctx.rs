@@ -8,7 +8,7 @@ use crate::alloc_prelude::*;
 
 use crate::{Error, Result};
 
-/// Catalog lookup closure for resolving [`crate::EnumTypeId`] to its [`crate::EnumDef`] (`ADR-0130`).
+/// Catalog lookup closure for resolving [`crate::EnumTypeId`] to its [`crate::EnumDef`] (`docs/internals/sql-and-types.md`).
 pub type EnumLookup<'a> = &'a dyn Fn(crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>>;
 
 /// Deterministic SplitMix64 fallback stream used by [`Resources::random_u64`] when no engine VFS
@@ -147,7 +147,7 @@ pub trait Resources {
     /// (`now()`, `CURRENT_TIMESTAMP`).
     fn statement_micros(&self) -> i64;
 
-    /// The session's active PostgreSQL `TimeZone` (`ADR-0128`), defaulting to UTC for
+    /// The session's active PostgreSQL `TimeZone` (`docs/internals/sql-and-types.md`), defaulting to UTC for
     /// non-session resources.
     fn time_zone(&self) -> &crate::TimeZone {
         &crate::TimeZone::UTC
@@ -159,7 +159,7 @@ pub trait Resources {
         false
     }
 
-    /// Looks up a user-defined enum definition by its stable [`crate::EnumTypeId`] (`ADR-0130`).
+    /// Looks up a user-defined enum definition by its stable [`crate::EnumTypeId`] (`docs/internals/sql-and-types.md`).
     /// Defaults to `None` for non-session / standalone resources.
     fn enum_def(&self, _id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
         None

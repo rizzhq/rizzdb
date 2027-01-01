@@ -2,31 +2,28 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-19
-- **Supersedes:** [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0022](0022-persisted-representations.md)
-- **Amends:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0006](0006-snapshot-registry-and-gc-horizon.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0012](0012-catalog-ddl-and-manifest.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0027](0027-partial-column-update-records.md), [ADR-0030](0030-online-index-build-and-representation-drops.md), [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md), [ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)
-- **Amended by:** [ADR-0036](0036-manifest-edit-log.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
-- **Related:** [ADR-0015](0015-column-primary-tables.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)
+- **Related:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0008](0008-bitmap-index-candidate-superset.md), [ADR-0015](0015-column-primary-tables.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0023](0023-group-commit-and-watermarks.md), [ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md), [ADR-0036](0036-manifest-edit-log.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
 
 ## Context
 
-A projection ([ADR-0007](0007-column-segments-with-delta-merge.md), persisted by [ADR-0022](0022-persisted-representations.md)) is a resident column copy of some columns of a
+A projection ([Storage & WAL](../internals/storage-and-wal.md), persisted by [Indexes & Derived Segments](../internals/indexes-and-segments.md)) is a resident column copy of some columns of a
 row-primary table. It consists of an in-memory segment at `T0` and the synchronous delta log of
-newer versions ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)). Compactions and rewrites swap generations, and every checkpoint
+newer versions ([MVCC & Transactions](../internals/mvcc-and-transactions.md)). Compactions and rewrites swap generations, and every checkpoint
 writes the whole segment again (`<id>.seg`). Architecture review found two parallel column
 stacks with two encodings, two zone-map implementations and two scan paths, costing 145 bytes
 of resident memory per row and whole-segment rewrites at checkpoints (58 × write
 amplification at 100 commits/s).
 
-Retiring resident projections depends on verifying that format-v2 column-primary tables ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md))
-and bitmap selection ([ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md)) cover both analytical scans and selective lookups:
+Retiring resident projections depends on verifying that format-v2 column-primary tables ([Storage & WAL](../internals/storage-and-wal.md))
+and bitmap selection ([Indexes & Derived Segments](../internals/indexes-and-segments.md)) cover both analytical scans and selective lookups:
 
-- **Column-run format v2 ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)).** Its workloads were the e-shop, the analytics comparison, `commit-disk`,
+- **Column-run format v2 ([Storage & WAL](../internals/storage-and-wal.md)).** Its workloads were the e-shop, the analytics comparison, `commit-disk`,
   `latency` and `lsm-reads`. None of them reads a projection: the analytics comparison reads a
   column-primary table, and the e-shop creates no projection.
 - **The one measured use** is the earlier `facet-sel` table "row with a projection" (reported,
   not gated). There a bitmap scan fetches rows from the projection, not from the row store.
 - **the earlier part** is the earlier measurement (its spec, exit 5). It runs the column-primary
-  table on the same sweep with column run format 2 ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)), next to the projection table.
+  table on the same sweep with column run format 2 ([Storage & WAL](../internals/storage-and-wal.md)), next to the projection table.
 
 The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row-store.md) amendment 2). It must stay.
 
@@ -44,19 +41,19 @@ The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row
    loaded segments, the planner's `Scan::Column` and `AccessPath::Column`, the bitmap scan's
    "fetch from a covering projection" source, and the projection statistics and accessors.
 2. **The replacement is the table's storage plus secondary indexes.** A table that needs
-   columnar scans is created column-primary ([ADR-0015](0015-column-primary-tables.md), with [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)'s format). A table that needs
-   ordered or selective access gets ordered ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)) or bitmap ([ADR-0031](0031-bitmap-dirty-only-on-change.md)–[ADR-0033](0033-multi-column-bitmap-indexes-and-bands.md)) indexes. Choosing
+   columnar scans is created column-primary ([ADR-0015](0015-column-primary-tables.md), using the column run format in [Storage & WAL](../internals/storage-and-wal.md)). A table that needs
+   ordered or selective access gets ordered ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md)) or bitmap ([Indexes & Derived Segments](../internals/indexes-and-segments.md)) indexes. Choosing
    a table's storage at creation stays the only way to get a column layout. Converting a table's
-   storage is not provided ([ADR-0014](0014-lsm-row-store.md) amendment 10 deferred it; it stays deferred).
+   storage is not provided (deferred from [ADR-0014](0014-lsm-row-store.md)).
 3. **What stays in `rizzdb-column`:** the chunked delta log and its writer, roots, runs, arenas and
    `RowSet` (the memtable of every LSM table), the `SetOnce` cell, and the reference delta store as the
    delta log's test oracle. The segment shrinks to the schema the log needs (column types). Segment
    blocks, their encodings and zone maps, `SegmentBuilder`, the merge-on-read with segment rows,
-   generation builds and segment files are deleted. After this, run format 2 ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)) is the
+   generation builds and segment files are deleted. After this, run format 2 ([Storage & WAL](../internals/storage-and-wal.md)) is the
    one at-rest column encoding, written by both the memtable flush and compaction.
 4. **What stays in the maintenance framework:** the synchronous apply step, its failure semantics
-   and the lifecycle handover ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md)) remain for bitmap indexes, which are their only
-   synchronous representation from now on. Generation swaps ([ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) amendment 3) are deleted
+   and the lifecycle handover ([MVCC & Transactions](../internals/mvcc-and-transactions.md)) remain for bitmap indexes, which are their only
+   synchronous representation from now on. Generation swaps ([MVCC & Transactions](../internals/mvcc-and-transactions.md)) are deleted
    with their only user.
 5. **Format.** The catalog changes `CreateProjection` (tag 1) and `DropProjection` (tag 7) and the
    manifest's projection key are no longer valid. The spec's format generation (Part B) bumps the
@@ -66,13 +63,13 @@ The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row
    migration). A `.seg` file name is no longer recognized as an id-named file, so no process
    deletes or reads one.
 6. **The planner.** With no projections, the bitmap scan's fetch source is the table's store.
-   The selectivity fractions keep their keys, row store 0.7 and column-primary store, minus the projection case of [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) decision 5.
+   The selectivity fractions keep their keys, row store 0.7 and column-primary store, minus the projection case of [Indexes & Derived Segments](../internals/indexes-and-segments.md).
 
 ## Alternatives considered
 
 - **Keep projections and persist them incrementally**. That
   would mean a second column store with its own compaction, its own checkpoint rules and its own
-  format next to [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)'s runs, preserving duplicate column stacks.
+  format next to the column runs in [Storage & WAL](../internals/storage-and-wal.md), preserving duplicate column stacks.
 - **Re-implement projections as a second LSM row tree in format 2** (a covering column copy kept
   by the table's LSM). That remains possible later as a covering index ([ADR-0029](0029-ordered-secondary-indexes-as-table-trees.md) excluded covering
   columns); current workloads are served directly by
@@ -91,54 +88,10 @@ The LSM memtable is the delta log over an empty segment ([ADR-0014](0014-lsm-row
   and fast scans of a table chooses column-primary (writes cost a row-tree put per change in
   either storage), or uses a covering secondary index.
 - Checkpoints no longer rewrite full projection segment files, removing whole-segment checkpoint write
-  amplification; change-driven memtable flushing ([ADR-0037](0037-change-driven-storage-policy.md)) addresses the remaining
+  amplification; change-driven memtable flushing ([Storage & WAL](../internals/storage-and-wal.md)) addresses the remaining
   low-rate flush amplification.
-- On acceptance: [ADR-0007](0007-column-segments-with-delta-merge.md) becomes `Superseded by ADR-0035`. [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) gets an amendment note
-  (generation swaps deleted; synchronous representations are bitmap indexes). [ADR-0022](0022-persisted-representations.md) gets one
-  (the projection component is deleted; the index component stays). [ADR-0030](0030-online-index-build-and-representation-drops.md) gets one
-  (`drop_projection` is deleted with the kind). [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) gets one (decision 5: no projection
+- On acceptance: [Storage & WAL](../internals/storage-and-wal.md) becomes `Superseded by ADR-0035`. [MVCC & Transactions](../internals/mvcc-and-transactions.md) gets an amendment note
+  (generation swaps deleted; synchronous representations are bitmap indexes). [Indexes & Derived Segments](../internals/indexes-and-segments.md) gets one
+  (the projection component is deleted; the index component stays). [Indexes & Derived Segments](../internals/indexes-and-segments.md) gets one
+  (`drop_projection` is deleted with the kind). [Indexes & Derived Segments](../internals/indexes-and-segments.md) gets one (decision 5: no projection
   fetch source).
-
-## Amendments
-
-### 2026-11-26
-
-Changes from the initial decision:
-
-- Decision 0's precondition was met after tuning column-scan bitmap fetch batching (`facet-sel` at 0.1 %, 1 %, and 3 % selectivity within the 3 × p50 bound).
-- Decision 6's "the earlier value" is 0.35.
-- This ADR amends [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0022](0022-persisted-representations.md), [ADR-0030](0030-online-index-build-and-representation-drops.md) and [ADR-0032](0032-filtered-facet-counts-and-bitmap-selection.md) and supersedes [ADR-0007](0007-column-segments-with-delta-merge.md); those now say so in their headers.
-
-### 2026-11-26
-
-Decision 5's "refused at open with `Unsupported`" no longer holds: a manifest or record payload
-of an older format is refused with `Error::UnsupportedFormat { file, kind, found, expected }`,
-and nothing is deleted ([ADR-0036](0036-manifest-edit-log.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md)).
-
-### 2026-11-26
-
-Decision 3's "What stays in `rizzdb-column`" now reads "what stays in `rizzdb_lsm::memtable`": the
-crate `rizzdb-column` is folded into `rizzdb-lsm` as the module `memtable`
-(`crates/rizzdb-lsm/src/memtable/`), unchanged. The delta log, its writer, roots, runs, arenas, `RowSet` and `SetOnce` are there; the reference delta
-store, the delta log's test oracle (`memtable::oracle`, the gated `mod delta`), is compiled only
-with `rizzdb-lsm`'s `testing` feature, which `rizzdb-txn`'s `testing` enables.
-
-### 2026-11-28
-
-Decision 4's framework, which kept its writers as trait objects that never named a
-representation type, now names the bitmap index writer in one place: a provided,
-`#[doc(hidden)]` method `SyncWriter::index_writer` (`None` for every other writer) replaces the
-downcast `as_any_mut`, for the prune install step and the engine's gated test support ([ADR-0041](0041-foundation-crate-and-index-crate.md) decision 3). Bitmap indexes stay
-the framework's only synchronous representation; the framework and the index writer move
-together to `rizzdb-index` ([ADR-0041](0041-foundation-crate-and-index-crate.md)), so the trait naming the writer creates no dependency
-between crates.
-
-### 2026-11-29 — [ADR-0041](0041-foundation-crate-and-index-crate.md)
-
-In the commit that moves it: decision 4's framework and the bitmap
-index writer it names (`SyncWriter::index_writer`) are both in `rizzdb-index`
-(`rizzdb_index::sync_rep`, `rizzdb_index::writer`), as the amendment of 2026-11-28 expected.
-
-### 2026-12-15 — [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md)
-
-Retires `SyncReps` bitmap maintenance and reintroduces `<id:020>.seg` files as `FileKind::IndexSegment` for derived indexes.

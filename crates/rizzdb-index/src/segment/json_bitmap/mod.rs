@@ -1,4 +1,4 @@
-//! Segmented dynamic JSON path bitmap index (`ADR-0083`, `ADR-0049`).
+//! Segmented dynamic JSON path bitmap index (`ADR-0083`, `docs/internals/indexes-and-segments.md`).
 //!
 //! Replaces the resident `JsonBitmapIndex` + `jbm-*.jbm` sidecar with manifest-registered
 //! immutable `.seg` files (`IndexSegmentFamily::JsonBitmap`) and bounded in-memory signed deltas
@@ -637,7 +637,7 @@ impl JsonBitmapDelta {
     }
 
     /// Applies one prepared row change at `ts`, returning `true` if the row actually changed
-    /// (unchanged JSON values are a complete no-op with zero dirty entry, `ADR-0031`).
+    /// (unchanged JSON values are a complete no-op with zero dirty entry, `docs/internals/indexes-and-segments.md`).
     pub fn apply_row_change(&mut self, ts: Timestamp, change: &JsonRowChange) -> bool {
         if !self.apply_row_change_no_dirty(change) {
             return false;
@@ -939,7 +939,7 @@ impl JsonBitmapDelta {
         }
         // Record every ancestor object path (`"a"`, `"a.b"` for `"a.b.c"`) in that ancestor's
         // per-path overflow bitmap so parent-object queries recheck storage with zero false
-        // negatives (`ADR-0049`).
+        // negatives (`docs/internals/indexes-and-segments.md`).
         for (dot_pos, _) in path.match_indices('.') {
             let parent = &path[..dot_pos];
             if parent.is_empty() || parent.len() > MAX_JSON_BITMAP_PATH_LEN {

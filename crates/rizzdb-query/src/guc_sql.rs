@@ -1,13 +1,13 @@
 //! Unified SQL GUC / control command parsing (`SET`, `RESET`, `SHOW`, `DISCARD`, transaction mode
 //! validation, startup `options` parsing, and `allow_maintenance` gating) shared between embedded
-//! `rizzdb::Connection` and `rizzdb-server` (`ADR-0109`, `ADR-0112`).
+//! `rizzdb::Connection` and `rizzdb-server` (`docs/internals/mvcc-and-transactions.md`, `docs/internals/server-and-security.md`).
 
 use rizzdb_core::{Error, Result};
 
 use crate::SessionGucs;
 
 /// Target of a PostgreSQL `DISCARD` command, shared between embedded `Connection` and
-/// `rizzdb-server` (`ADR-0112`).
+/// `rizzdb-server` (`docs/internals/server-and-security.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiscardKind {
     /// `DISCARD ALL`
@@ -21,7 +21,7 @@ pub enum DiscardKind {
 }
 
 /// Parsed SQL session GUC / `DISCARD` control command shared by `rizzdb::Connection` and
-/// `rizzdb-server` (`ADR-0112`).
+/// `rizzdb-server` (`docs/internals/server-and-security.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GucSqlCommand {
     /// `SET [SESSION | LOCAL] <param> (= | TO) <value | DEFAULT>` (plus `SET TRANSACTION`,
@@ -46,7 +46,7 @@ pub enum GucSqlCommand {
 
 /// Uniform `allow_maintenance` gate returning [`Error::PermissionDenied`] (SQLSTATE `42501`) for
 /// `CHECKPOINT`, `COMPACT`, `VERIFY`, and `BACKUP` when maintenance statements are disabled
-/// (`ADR-0054`, `ADR-0105`).
+/// (`docs/internals/storage-and-wal.md`, `ADR-0105`).
 pub fn check_maintenance_allowed(allow_maintenance: bool) -> Result<()> {
     if !allow_maintenance {
         return Err(Error::PermissionDenied {
@@ -290,7 +290,7 @@ fn parse_set_guc_command(words: &[&str], raw: &str) -> Result<GucSqlCommand> {
 }
 
 /// Parses the value part of `SET [LOCAL|SESSION] TIME ZONE <val>` or `SET timezone = <val>`
-/// (`ADR-0128`):
+/// (`docs/internals/sql-and-types.md`):
 /// - `LOCAL` / `DEFAULT` → `Ok(None)`
 /// - `INTERVAL '<spec>' [HOUR TO MINUTE | ...]` → ISO east-of-UTC offset normalized to PG POSIX
 ///   `<-05>+05` / `<+05:30>-05:30`

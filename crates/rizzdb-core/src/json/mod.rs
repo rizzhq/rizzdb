@@ -1,5 +1,5 @@
 //! Pure-Rust zero-DOM streaming JSON extractors, `TrackedVec`-backed flat token tape, and
-//! subcolumn shredding/reconstruction (`ADR-0049`, `ADR-0113`).
+//! subcolumn shredding/reconstruction (`docs/internals/indexes-and-segments.md`, `ADR-0113`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -131,7 +131,7 @@ pub fn json_extract_raw(json: &Json, path: &str) -> Result<Value> {
 }
 
 /// Extracts exact single object key `key` from `json` as a raw `Value::Json` without splitting on
-/// `.` or stripping a `"$."` prefix (ADR-0049 `->` operator semantics).
+/// `.` or stripping a `"$."` prefix (docs/internals/indexes-and-segments.md `->` operator semantics).
 pub fn json_field_raw(json: &Json, key: &str) -> Result<Value> {
     Ok(match stream_object_field(json.as_str(), key, 0)? {
         Some(v) => Value::Json(slice_to_raw_json(v)),
@@ -150,7 +150,7 @@ pub fn json_extract_text(json: &Json, path: &str) -> Result<Value> {
 }
 
 /// Extracts exact single object key `key` from `json` as `Value::Text` without splitting on `.`
-/// or stripping a `"$."` prefix (ADR-0049 `->>` operator semantics).
+/// or stripping a `"$."` prefix (docs/internals/indexes-and-segments.md `->>` operator semantics).
 pub fn json_field_text(json: &Json, key: &str) -> Result<Value> {
     slice_to_text_value(stream_object_field(json.as_str(), key, 0)?)
 }
@@ -259,7 +259,7 @@ pub fn json_extract_scalar(json: &Json, path: &str) -> Result<Option<Value>> {
 }
 
 /// Borrowed typed JSON leaf scalar emitted by [`json_for_each_scalar`] without allocating owned
-/// `String` or `Arc<str>` values per field (`ADR-0049`).
+/// `String` or `Arc<str>` values per field (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JsonScalarRef<'a> {
     /// JSON boolean (`true` or `false`).
@@ -296,7 +296,7 @@ impl JsonScalarRef<'_> {
     }
 }
 
-/// One indexing event emitted by [`json_for_each_indexable`] (`ADR-0049`).
+/// One indexing event emitted by [`json_for_each_indexable`] (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JsonIndexEvent<'a> {
     /// A lossless indexable scalar at dot-path `path`.
@@ -311,7 +311,7 @@ pub enum JsonIndexEvent<'a> {
 
 /// Visits every lossless indexable scalar leaf of a JSON object as `(dot_path, JsonScalarRef)` up
 /// to `max_depth` nesting levels in `O(depth)` scratch memory without allocating a DOM tree
-/// (`ADR-0049`, `ADR-0113`).
+/// (`docs/internals/indexes-and-segments.md`, `ADR-0113`).
 ///
 /// Object keys containing `.` or NUL are skipped so dot-paths remain unambiguous. Non-object
 /// roots, arrays, explicit JSON `null` leaves, non-canonical `-0.0`, and non-lossless numbers
@@ -329,7 +329,7 @@ where
 
 /// Visits every indexable scalar leaf of `json` AND reports every unindexed value via
 /// [`JsonIndexEvent`] in `O(depth)` streaming scratch memory so bitmap indexes uphold the
-/// candidate-superset invariant (`ADR-0049`, `ADR-0113`).
+/// candidate-superset invariant (`docs/internals/indexes-and-segments.md`, `ADR-0113`).
 pub fn json_for_each_indexable<F>(json: &Json, max_depth: usize, mut f: F) -> Result<()>
 where
     F: FnMut(JsonIndexEvent<'_>),
@@ -350,10 +350,10 @@ pub fn json_flatten_scalars(json: &Json, max_depth: usize) -> Result<Vec<(String
     Ok(out)
 }
 
-/// Maximum number of shredded typed subcolumns stored in a single `JsonShredded` chunk (ADR-0049).
+/// Maximum number of shredded typed subcolumns stored in a single `JsonShredded` chunk (docs/internals/indexes-and-segments.md).
 pub const MAX_SHREDDED_PATHS: usize = 128;
 
-/// Maximum UTF-8 byte length of a single shredded JSON dot-path (ADR-0049).
+/// Maximum UTF-8 byte length of a single shredded JSON dot-path (docs/internals/indexes-and-segments.md).
 pub const MAX_SHREDDED_PATH_LEN: usize = 256;
 
 /// Extracts `path` (stripping at most one leading `"$."` prefix) from `json` typed as `target`
@@ -447,7 +447,7 @@ pub fn coerce_shredded_scalar(val: &Value, target: crate::DataType) -> Value {
     }
 }
 
-/// A typed JSON path predicate pushed down into column-primary storage scans (ADR-0049).
+/// A typed JSON path predicate pushed down into column-primary storage scans (docs/internals/indexes-and-segments.md).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonPathFilter {
     /// Table column slot holding the `DataType::Json` column.
@@ -472,7 +472,7 @@ impl JsonPathFilter {
     }
 }
 
-/// A typed JSON subcolumn projection pushed down into column-primary storage scans (ADR-0049).
+/// A typed JSON subcolumn projection pushed down into column-primary storage scans (docs/internals/indexes-and-segments.md).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonPathProj {
     /// Table column slot holding the `DataType::Json` column.
@@ -506,7 +506,7 @@ pub struct ShreddedSubcolumn {
 }
 
 /// Result of shredding `q` non-NULL canonical JSON documents into typed subcolumns plus an
-/// optional minimal lossless residual `DataType::Json` column (ADR-0049).
+/// optional minimal lossless residual `DataType::Json` column (docs/internals/indexes-and-segments.md).
 #[derive(Clone, Debug)]
 pub struct ShreddedJson {
     /// Typed subcolumns sorted strictly ascending by `path` bytes.
@@ -897,7 +897,7 @@ fn try_shred_flat_json_batch(docs: &[&Json], max_paths: usize) -> Option<Shredde
 }
 
 /// Analyzes `docs` and shreds up to `max_paths` uniform scalar JSON paths into typed columns plus
-/// a minimal lossless residual column (ADR-0049, ADR-0113).
+/// a minimal lossless residual column (docs/internals/indexes-and-segments.md, ADR-0113).
 ///
 /// Returns `Ok(None)` if `docs` is empty or no uniform scalar path can be shredded.
 pub fn shred_json_batch(docs: &[&Json], max_paths: usize) -> Result<Option<ShreddedJson>> {
@@ -1232,7 +1232,7 @@ impl<'t, 'a> MergeNode<'t, 'a> {
 }
 
 /// Reconstructs one canonical [`Json`] document from its shredded subcolumn values and optional
-/// residual [`Json`] value (ADR-0049, ADR-0113).
+/// residual [`Json`] value (docs/internals/indexes-and-segments.md, ADR-0113).
 pub fn reconstruct_json_row(
     subcol_vals: &[(&str, Value)],
     residual: Option<&Json>,

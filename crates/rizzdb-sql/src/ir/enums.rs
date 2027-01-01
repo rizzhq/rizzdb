@@ -1,5 +1,5 @@
 //! Binder helpers for user-defined `ENUM` casts and built-in enum introspection functions
-//! (`enum_first`, `enum_last`, `enum_range`; `ADR-0130`).
+//! (`enum_first`, `enum_last`, `enum_range`; `docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]

@@ -81,7 +81,7 @@ impl CommitSection {
 }
 
 /// Sets the engine's poisoned flag if dropped while unwinding: wraps the authority apply and
-/// the publication (ADR-0016: only an authority failure poisons; the std commit mutex is
+/// the publication (docs/internals/mvcc-and-transactions.md: only an authority failure poisons; the std commit mutex is
 /// poisoned by the same unwind).
 pub(crate) struct PoisonOnUnwind<'a>(pub &'a AtomicBool);
 

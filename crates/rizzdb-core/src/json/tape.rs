@@ -1,5 +1,5 @@
 //! `TrackedVec`-backed flat token tape for structured JSON traversal, canonical normalization,
-//! containment (`@>`), key lookup (`?`), and batch shredding (`ADR-0049`, `ADR-0113`).
+//! containment (`@>`), key lookup (`?`), and batch shredding (`docs/internals/indexes-and-segments.md`, `ADR-0113`).
 //!
 //! Each JSON token occupies one compact [`TapeNode`] (12 bytes) inside a single contiguous
 //! [`TrackedVec<TapeNode>`] referencing byte slices of the input `&str` — avoiding per-node

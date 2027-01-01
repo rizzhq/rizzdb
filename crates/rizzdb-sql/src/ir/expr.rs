@@ -325,7 +325,7 @@ pub fn contains_window(e: &TypedExpr) -> bool {
 }
 
 /// Drops `TypedExpr` trees iteratively using an explicit heap stack so dropping a deeply nested
-/// expression never overflows the thread stack (`ADR-0066`).
+/// expression never overflows the thread stack (`docs/internals/sql-and-types.md`).
 impl Drop for TypedExpr {
     fn drop(&mut self) {
         fn is_leaf(e: &TypedExpr) -> bool {

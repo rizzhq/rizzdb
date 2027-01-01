@@ -1,4 +1,4 @@
-//! `CREATE INDEX` parsing (`ADR-0029`, `ADR-0131`).
+//! `CREATE INDEX` parsing (`ADR-0029`, `docs/internals/indexes-and-segments.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -165,7 +165,7 @@ impl<'a> Parser<'a> {
 
     /// Parses one `CREATE INDEX` key element: plain column, parenthesized `(expr)` (normalizing
     /// single unqualified `(col)` to [`ParsedIndexKey::Column`]), or bare function call
-    /// `func(...)` (`ADR-0131`).
+    /// `func(...)` (`docs/internals/indexes-and-segments.md`).
     fn parse_create_index_key(&mut self) -> Result<ParsedIndexKey> {
         if self.peek() == Some(&Token::LParen) {
             let start = self.pos;

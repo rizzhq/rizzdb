@@ -96,7 +96,7 @@ pub struct BoundInsert {
     pub params: Vec<DataType>,
 }
 
-/// Bound arbiter specification for `INSERT ... ON CONFLICT (keys...) [WHERE pred]` (`ADR-0131`).
+/// Bound arbiter specification for `INSERT ... ON CONFLICT (keys...) [WHERE pred]` (`docs/internals/indexes-and-segments.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundConflictTarget {
     /// Arbiter key elements (plain columns or compiled `IMMUTABLE` expressions).

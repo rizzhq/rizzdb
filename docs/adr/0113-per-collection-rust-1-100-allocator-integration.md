@@ -2,9 +2,9 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-24
-- **Amends:** [ADR-0010](0010-scalar-data-types.md), [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md), [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md), [ADR-0049](0049-json-dynamic-subcolumns-sql-path-expressions-and.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0085](0085-resource-oracle-generated-statements-under-a.md), [ADR-0086](0086-explain-text-of-the-new-engine-s-plans.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md), [ADR-0104](0104-native-binary-arrayval-order-preserving-array.md), [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md)
-- **Amended by:** [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md), [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md), [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md), [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
-- **Related:** [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)
+- **Amends:** [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)
+- **Amended by:** [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
+- **Related:** [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0106](0106-unified-bounded-filepool-shared-across-run-and.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md), [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md), [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
 
 ## Context
 
@@ -15,7 +15,7 @@ However, four structural gaps remain: (1) no production caller invokes
 `read_blob_metered` call unconditional `reserve_tracked`; (2) `Database::with_engine` leaves
 `query_pool = None` by default and `with_query(limit)` can push share sums above `total_budget`;
 (3) voluntary byte estimators silently miss new types (`ColumnVec::Array` hits `_ => 0` in
-`columns_bytes`) and undercount `Vec` over-capacity / post-`clear()` retention; and (4) [ADR-0085](0085-resource-oracle-generated-statements-under-a.md)
+`columns_bytes`) and undercount `Vec` over-capacity / post-`clear()` retention; and (4) [Testing & Verification](../internals/testing.md)
 needs a `6x` heap margin because untracked allocations are invisible until a hard cap aborts.
 Rust 1.100 stabilized the core `std::alloc::Allocator` trait for `Vec<T, A>` and `Box<T, A>`,
 enabling per-engine, per-class allocator accounting on stable Rust.
@@ -53,7 +53,7 @@ enabling per-engine, per-class allocator accounting on stable Rust.
    `QueryMemoryPool::from_manager`, keep `MemoryShares` sums `<= total_budget` when overriding
    shares, remove `Option<MemoryManager>` / `Option<MemorySlot>` from production constructors,
    and make `*_bytes` estimators exhaustive over all variants (fixing `ColumnVec::Array` and
-   `Int128`, keeping `Value` dispatch inside `value.rs` per [ADR-0026](0026-decimal-date-timestamp-and-one-type-dispatch.md)).
+   `Int128`, keeping `Value` dispatch inside `value.rs` per [SQL & Type System](../internals/sql-and-types.md)).
 4. **Third-party allocating crates (wrap by default, replace only for architectural wins):**
    - Never fork third-party crates solely for memory accounting. Keep `roaring` and `rustls` as
      upstream dependencies wrapped in `CountingAlloc`-calibrated RAII guards: container-aware
@@ -88,7 +88,7 @@ enabling per-engine, per-class allocator accounting on stable Rust.
 ## Alternatives considered
 
 - **Enforcing limits via `#[global_allocator]`:**
-  Rejected ([ADR-0064](0064-by-construction-decode-bounds-execctx-memory.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)); `GlobalAlloc` failure aborts Rust processes
+  Rejected ([Query Execution](../internals/query-execution.md), [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md)); `GlobalAlloc` failure aborts Rust processes
   instead of returning `Result` or spilling, breaks embeddable library isolation, and suffers
   cross-thread ownership drift without per-allocation headers.
 - **Forking `roaring` or `rustls` to inject `Allocator`:** Rejected; maintenance and TLS
@@ -100,7 +100,7 @@ enabling per-engine, per-class allocator accounting on stable Rust.
 
 ## Consequences
 
-- Adds a second tightly audited `unsafe` module in the workspace (amending [ADR-0028](0028-counting-allocator-for-rizzdb-memory.md) once
+- Adds a second tightly audited `unsafe` module in the workspace (amending [Memory & I/O](../internals/memory-and-io.md) once
   implemented, enforced by `tools/xtask`), while keeping the engine pure Rust on the system allocator.
 - `std` `String`, `HashMap`, `BTreeMap`, and `Arc<T, A>` do not yet carry `A: Allocator` in Rust
   1.100 (`allocator_ext`); they remain covered by exhaustive estimators, flat `TrackedVec`-backed
@@ -109,108 +109,6 @@ enabling per-engine, per-class allocator accounting on stable Rust.
 
 ## Amendments
 
-### 2026-12-25
+### 2026-12-29 — [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
 
-Tightened static enforcement across `cargo xtask check-disallowed` and `cargo xtask health` to
-eliminate the lint blind spots that allowed memory-accounting and FD-pooling bypasses to pass CI:
-
-1. **Ban `MemoryManager::new(...)` in production** (matching `QueryMemoryPool::new`, allowlisted
-   only for the standalone offline verifier `crates/rizzdb-txn/src/verify/offline.rs`); production
-   engine/server initialization uses `MemoryManager::with_shares`, preventing throwaway local
-   managers inside live engine subsystems.
-2. **Flag unbounded non-constant `Vec`/`VecDeque`/`HashMap::with_capacity(...)`** in data-path
-   crates (`rizzdb-{exec,lsm,txn,store,index,server}`) unless bounded by a compile-time constant,
-   an explicit `.min(...)`/`.clamp(...)`, an immutable linear `.len()` expression of an
-   already-resident collection, a `Tracked*`/`Accounting*` container, or an audited
-   `// mem-bounded: <reason>` marker.
-3. **Ratchet `direct_vfs_handles` and `mem_bounded` (`// mem-bounded:` count in production lines)**
-   per subsystem in `tools/xtask/health-ratchet.json` via `cargo xtask health --check` so raw
-   `vfs.open_read()` leaks outside `FilePool` and escape-hatch comment counts cannot grow silently.
-
-### 2026-12-27
-
-Closed the remaining collection-accounting and hash-determinism gaps without waiting for unstable
-`allocator_ext` or adding external hash-table dependencies:
-
-1. **Fallible tracked collections (`crates/rizzdb-core/src/memory/collections.rs`):** Added
-   `TrackedString` (UTF-8 wrapper over `TrackedVec<u8>`, confining the single
-   `str::from_utf8_unchecked` to `TrackedUtf8::as_str` in `memory/alloc.rs`), deterministic
-   open-addressing `TrackedHashMap<K, V>` and `TrackedHashSet<K>` (fixed-seed `FxHasher::folded()`,
-   1-byte H2 control tags, `TrackedVec`-backed `ctrl`/`slots` with exact byte accounting, OOM-safe
-   growth rollback, and drop-safe `TrackedHashMapDrain`), and `TrackedArc<T>` (pre-reserving exact
-   `ArcInner` layout plus optional extra bytes via `MemoryGuard` or `SharedResources`).
-2. **Deterministic `FxMap`/`FxSet` & `clippy.toml` ban:** Replaced `FxMap`'s `std::collections::HashMap`
-   alias in `crates/rizzdb-core/src/hash.rs` with zero-`unsafe`, `no_std`/`alloc`-ready
-   `FxMap`/`FxSet`, banned `std::collections::hash_map::RandomState`, `std::collections::HashMap`,
-   and `std::collections::HashSet` in `clippy.toml` (allowing `RandomState` solely in
-   `StdVfs::random_u64`), wired `Statement::random_u64` to `Vfs::random_u64` (with SplitMix64
-   fallback for standalone `Resources`), and included `FxMap`/`FxSet` in `xtask`
-   `RAW_COLLECTION_TYPES` / `WITH_CAPACITY_TYPES` so deterministic maps remain subject to
-   `ADR-0113` memory-accounting enforcement.
-
-### 2026-12-28
-
-Enforced a strictly lock-free, non-reentrant `std::alloc::Allocator` boundary on `BoundedAlloc`
-and moved soft-limit reclamation cleanly outside allocator calls:
-
-1. **Lock-free `Resources` allocator boundary (`crates/rizzdb-core/src/ctx.rs`, `memory/alloc.rs`):**
-   Added `Resources::try_claim_lock_free`, `Resources::release_lock_free`, and
-   `Resources::try_reclaim_for`. `BoundedAlloc::{try_claim, release}` invoke only the lock-free
-   atomic methods inside `std::alloc::Allocator`, never acquiring a mutex or triggering cache
-   eviction; `BoundedAlloc::try_reclaim_for` delegates to `Resources::try_reclaim_for` outside the
-   allocator retry boundary for both `BoundedBacking::Manager` and `BoundedBacking::Query`.
-2. **Lock-free `Statement::Account` & `VerifyResources`:** Replaced `Mutex<Account>` in
-   `crates/rizzdb-query/src/budget.rs` and `Mutex<MemoryGuard>` in
-   `crates/rizzdb-txn/src/verify/mod.rs` with atomic counters (`AtomicUsize` + `OnceLock` error
-   latch), split `QueryMemoryPool::try_add_used_no_reclaim` (using `checked_add` instead of
-   `saturating_add`) from `try_reclaim_for`, and wired tracked `JsonTape` parsing
-   (`normalize_json_tracked`, `shred_json_batch_tracked`, `reconstruct_json_row_tracked`).
-
-### 2026-12-29
-
-Codified an explicit three-tier memory boundary across the workspace, retired struct-level
-`// mem-bounded:` boilerplate enforcement, and replaced it with targeted dynamic-allocation
-guardrails and adversarial runtime enforcement:
-
-1. **Three-tier memory boundary:**
-   - **Tier 1 (`O(N)` data-proportional state):** Query execution buffers, caches, LSM write
-     buffers, derived-index preimages/deltas, and large transaction/spill buffers are accounted
-     explicitly via `Tracked*` / `Accounting*` / `WorkSlab` / `MemoryManager` / `QueryMemoryPool`
-     with fallible growth or spill.
-   - **Tier 2 (input- and concurrency-proportional state):** Network frames, SQL parser/AST
-     structures, prepared statements, portals, and per-session retained state are bounded by
-     explicit budget-scaled global and per-connection hard caps and `Limit` checks rather than
-     per-collection allocator wrappers.
-   - **Tier 3 (`O(schema)` / `O(levels)` metadata):** Small catalog, plan-shape, schema-width, and
-     fixed-level structs remain plain Rust collections without comment-based escape hatches.
-2. **Retire `untracked_struct_collections` and `mem_bounded` ratchet:** Struct-level
-   `// mem-bounded:` comments silently waived future fields added to an annotated struct, added
-   ~350 lines of boilerplate across small metadata types, and missed function-local unclamped
-   allocations. Removed `untracked_struct_collections` from `tools/xtask/src/lint/`, removed the
-   `mem_bounded` column and ratchet from `tools/xtask/src/health/` and
-   `tools/xtask/health-ratchet.json`, and removed all `// mem-bounded:` comments from `crates/`.
-   `memory_method_bans` and `byte_estimator_wildcards` remain active.
-3. **Expanded dynamic-allocation guardrails (`unbounded_dynamic_allocations`):** Expanded
-   `tools/xtask/src/lint/memory_rules.rs` across all data-path crates plus untrusted-input crates
-   (`rizzdb-sql`, `rizzdb-wire`) to flag unclamped `with_capacity` (including `String`, `FxSet`,
-   `HashSet`), repeat-form `vec![expr; n]` (not list literals `vec![a, b]`),
-   `.resize`/`.resize_with`, and collection `.reserve`/`.reserve_exact` calls unless bounded by a
-   compile-time constant, `.min`/`.clamp`, a linearly bounded already-resident `.len()`, a
-   `Tracked*`/`Accounting*` container, or a narrow `// alloc-bounded: <reason>` marker for verified
-   pre-bounded sites.
-
-### 2026-12-28 — [ADR-0119](0119-automated-trait-conformance-registry-wrapper.md)
-
-Makes `syn`-based `memory_rules.rs` checks fail-closed on parse errors, catches ident wildcards in byte estimators, and enrolls `Resources` in `REGULATED_TRAITS`.
-
-### 2026-12-28 — [ADR-0120](0120-server-cgroup-aware-resource-auto-sizing-and.md)
-
-Combines `CountingAlloc` live bytes with non-reclaimable cgroup/OS working-set bytes in a 3-tier hysteresis server memory-pressure watchdog.
-
-### 2026-12-28 — [ADR-0121](0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)
-
-Adds 128 KiB physical `Slab` / `WorkSlab` / `SlabSlice` accounting and gap-free cross-class slab transfers alongside `Tracked*` collections.
-
-### 2026-12-29 — [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
-
-Packs batched storage reads directly into `MemoryArbitrator` `WorkSlab`s and updates `xtask`'s audited `unsafe_code` allowlist.
+Adds dynamic 128 KiB physical `WorkSlab` arbitration with cache hysteresis alongside per-collection allocator wrappers.

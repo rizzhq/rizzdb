@@ -52,7 +52,7 @@ pub enum ComponentEdit {
         /// The authority's live bytes at `ts`.
         live_bytes: u64,
     },
-    /// An existing LSM entry only (ADR-0030 decision 3): index `index`'s backfill
+    /// An existing LSM entry only (docs/internals/indexes-and-segments.md): index `index`'s backfill
     /// runs become its tree's last level, and its state `Backfilled`. The tree must exist in
     /// the entry with an empty last level, the runs must be sorted and disjoint, and their
     /// timestamps at or below `replay_from` (the component rules).

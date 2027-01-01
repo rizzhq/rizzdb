@@ -29,7 +29,7 @@ pub trait Charge {
         &rizzdb_core::types::TimeZone::UTC
     }
 
-    /// Catalog lookup for user-defined `ENUM` types (`ADR-0130`).
+    /// Catalog lookup for user-defined `ENUM` types (`docs/internals/sql-and-types.md`).
     fn enum_def(
         &self,
         _id: rizzdb_core::EnumTypeId,

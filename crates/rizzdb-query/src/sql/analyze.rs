@@ -1,5 +1,5 @@
 //! `ANALYZE [VERBOSE] [table [(col, ...)] [, ...]]` execution collecting native `JSONB`
-//! path-level planner statistics (`ADR-0129`).
+//! path-level planner statistics (`docs/internals/query-execution.md`).
 
 use std::sync::Arc;
 

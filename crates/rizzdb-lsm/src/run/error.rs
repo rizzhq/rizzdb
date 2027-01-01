@@ -1,5 +1,5 @@
 //! Zero-allocation `Copy` error enum for run file metadata, index, and entries-block decoding
-//! (`ADR-0124`).
+//! (`docs/internals/crates-and-errors.md`).
 
 use std::fmt;
 
@@ -11,7 +11,7 @@ use crate::encoding::ColumnDecodeError;
 use crate::lz4::Lz4DecodeError;
 
 /// Zero-allocation `Copy` error returned by run footer, properties, index, and entries-block
-/// decoders (`ADR-0124`).
+/// decoders (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockDecodeError {
     /// Underlying binary codec error from `rizzdb-log`.

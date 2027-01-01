@@ -2,8 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-08
-- **Amends:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0041](0041-foundation-crate-and-index-crate.md)
-- **Amended by:** [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0110](0110-event-driven-server-runtime-pre-auth.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md), [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md), [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0110](0110-event-driven-server-runtime-pre-auth.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md), [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
 
 ## Context
 
@@ -70,49 +69,4 @@ Several runtime dependencies crossed crate boundaries unnecessarily:
 - Non-TLS consumers and `rizzdb-bench` (measurement build) no longer link `rustls`/`ring` or
   `proptest`/`rizzdb-model`.
 
-## Amendments
-
-### 2026-12-09
-
-Put the optional events subsystem behind a default-on `events` Cargo feature on `rizzdb` so
-SQL-only embedded consumers using `default-features = false` skip it alongside `rustls`/`ring`.
-
-### 2026-12-11
-
-Removed the optional `events` Cargo feature and non-core HTTP/telemetry crates from the engine
-workspace entirely. Both `rizzdb` and `rizzdb-server` now compile with zero HTTP transport
-dependencies in their default configuration.
-
-### 2026-12-30
-
-Added `jiff-tzdb` (`1.0`, `#![no_std]`, zero proc-macros, zero transitive dependencies) to
-`rizzdb-core` as a pure static IANA TZif data table so `SET TIME ZONE` and `AT TIME ZONE` work
-deterministically across `#![no_std]`, `SimVfs`, and `FROM scratch` static containers without
-reading host `/usr/share/zoneinfo` or adding a heavyweight datetime library ([ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)).
-
-### 2026-12-30
-
-Added `getrandom = "0.4"` directly to `rizzdb-log` (already locked at `0.4.3` in `Cargo.lock` —
-zero new locked crates and zero proc-macros) to replace the non-CSPRNG `RandomState::new().hash_one`
-counter in `StdVfs::random_u64` and back `SimVfs::new_ephemeral()` (`Database::in_memory_with`)
-with OS CSPRNG entropy (`os_random_u64`). `SimVfs::new(seed)` remains strictly deterministic.
-
-### 2026-12-23 — [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md)
-
-Adds direct `getrandom = "0.4"` to `rizzdb-log` (zero new locked crates) for CSPRNG-seeded VFS randomness.
-
-### 2026-12-23 — [ADR-0110](0110-event-driven-server-runtime-pre-auth.md)
-
-Adds zero-proc-macro `signal-hook` (`0.3`) and Unix `rustix` `["event", "net"]` features to `rizzdb-server` while remaining `tokio`-free.
-
-### 2026-12-24 — [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
-
-Removes `serde_json` from production `rizzdb-core` and removes `stats_alloc` from workspace dependencies.
-
-### 2026-12-27 — [ADR-0116](0116-zerocopy-binary-layouts-and-panic-free-trust.md)
-
-Adds `zerocopy` (`0.8`, `default-features = false, features = ["derive"]`) for compile-time-verified zero-copy binary layouts.
-
-### 2026-12-29 — [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
-
-Adds pure-Rust Linux-only `io-uring = "0.7"` (zero proc-macros) to `rizzdb-log`.
+*Current specification:* [Crates, Errors & Static Gates](../internals/crates-and-errors.md).

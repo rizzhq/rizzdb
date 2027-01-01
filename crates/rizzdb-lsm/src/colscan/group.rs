@@ -439,7 +439,7 @@ impl LsmColumnScan {
     /// most the part of the cache a scan may fill ([`RunHandle::scan_cache_room`]). The next
     /// scan of those columns then finds them, read and checked; a scan of more than that
     /// would turn the cache over for chunks the next scan cannot rely on, and reads as
-    /// before (ADR-0034, amendment of 2026-12-05, a scan's chunks).
+    /// before (docs/internals/storage-and-wal.md, amendment of 2026-12-05, a scan's chunks).
     pub(super) fn keep_chunks(&self) -> Result<bool> {
         let mut room = None;
         let mut bytes = 0u64;
@@ -486,7 +486,7 @@ impl LsmColumnScan {
     }
 
     /// The most sequences a slice of source `i`'s loaded group may take so that the output
-    /// values it adds to a chunk holding `used` bytes stay near [`super::CHUNK_BYTES`] (ADR-0067):
+    /// values it adds to a chunk holding `used` bytes stay near [`super::CHUNK_BYTES`] (docs/internals/query-execution.md):
     /// `None` when the group's output chunks fit whole, as nearly every group's do. The output
     /// is estimated from the chunks' stored bytes times [`DECODED_PER_STORED`] (FSST text expands
     /// at most that much), spread evenly over the group's entries.

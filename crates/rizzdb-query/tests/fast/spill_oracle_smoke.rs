@@ -141,7 +141,7 @@ fn sql_query_bounded_allocation_failure_leaves_zero_leaks_and_recovers() {
 }
 
 /// Metamorphic SQL spill-equivalence oracle comparing `write_set_spill_bytes = 256` against `4 MiB`
-/// across both `RowStorage::Lsm` and `RowStorage::Column` (`ADR-0102`):
+/// across both `RowStorage::Lsm` and `RowStorage::Column` (`docs/internals/mvcc-and-transactions.md`):
 /// - uncommitted inserts, updates, deletes, and `SAVEPOINT` + `ROLLBACK TO SAVEPOINT` over spilled
 ///   committed rows must produce bit-identical SQL query results across full scans, PK ranges,
 ///   ordered indexes, bitmap indexes, JSON bitmap indexes, FTS indexes, and facets;

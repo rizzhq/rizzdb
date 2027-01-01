@@ -1,4 +1,4 @@
-//! Row groups of run format 2 (ADR-0034 decisions 1–3): the row tree of a column-primary table
+//! Row groups of run format 2 (docs/internals/storage-and-wal.md decisions 1–3): the row tree of a column-primary table
 //! is a sequence of groups, each a run of chunks with one CRC per chunk, described by one
 //! directory entry in the run's meta region.
 //!
@@ -39,7 +39,7 @@ use crate::encoding::{
 
 /// The format bound of a group's entries (G2); `RunOptions::max_group_entries` is at most it.
 pub const MAX_GROUP_ENTRIES: usize = 1 << 20;
-/// The format bound of a group's encoded byte length across all its chunks (G2; ADR-0034);
+/// The format bound of a group's encoded byte length across all its chunks (G2; docs/internals/storage-and-wal.md);
 /// `RunOptions::max_group_bytes` is at most it.
 pub const MAX_GROUP_BYTES: usize = 64 << 20;
 
@@ -58,7 +58,7 @@ const fn r2(rule: &'static str, what: &'static str, a: u64, b: u64) -> ColumnDec
     ColumnDecodeError::group_rule2(rule, what, a, b)
 }
 
-/// One group's directory entry (ADR-0034 decision 2), pinned in the `RunHandle`.
+/// One group's directory entry (docs/internals/storage-and-wal.md), pinned in the `RunHandle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMeta {
     /// The first sequence.
@@ -77,7 +77,7 @@ pub struct GroupMeta {
     pub continues: bool,
     /// The group's last sequence continues into the next group (flag bit 2).
     pub continued: bool,
-    /// The group belongs to the cluster of the group before it (flag bit 3; ADR-0034,
+    /// The group belongs to the cluster of the group before it (flag bit 3; docs/internals/storage-and-wal.md,
     /// amendment of 2026-12-04): its chunks are written with theirs, column by column.
     pub clustered: bool,
     /// The smallest timestamp.
@@ -136,7 +136,7 @@ impl GroupMeta {
 
     /// Chunk `c`'s byte range within the group (an empty range at `encoded_len()` when `c` names
     /// a slot added after this group was written, matching absent `Kinds` chunks so cluster reads
-    /// and `will_need` skip narrow groups cleanly; ADR-0020, ADR-0034).
+    /// and `will_need` skip narrow groups cleanly; ADR-0020, docs/internals/storage-and-wal.md).
     pub fn chunk_range(&self, c: ChunkId) -> Range<usize> {
         let i = c.index();
         let Some(&len) = self.chunk_lens.get(i) else {

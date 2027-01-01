@@ -430,7 +430,7 @@ impl Leaf {
         self.carried.iter().map(|&s| self.types[s]).collect()
     }
 
-    /// The estimated rows of the table and of its plan (`ADR-0129`: uses native `JSONB`
+    /// The estimated rows of the table and of its plan (`docs/internals/query-execution.md`: uses native `JSONB`
     /// path-level selectivity when available, falling back to `CONJUNCT_SELECTIVITY` per
     /// unestimated conjunct).
     pub(super) fn rows(&self, storage: &dyn Storage) -> (Option<u64>, f64) {

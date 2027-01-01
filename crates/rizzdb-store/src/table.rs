@@ -1,9 +1,9 @@
-//! The narrowed table-storage traits (ADR-0024, ADR-0091): the transaction engine reaches a
+//! The narrowed table-storage traits (docs/internals/storage-and-wal.md): the transaction engine reaches a
 //! table's authoritative rows through [`TableReader`] (11 snapshot-read methods), [`ApplySink`]
 //! (the commit apply), [`DurableComponent`] (the manifest component), [`Gc`] (version GC) and the
 //! test-only [`TableProbe`].
 //!
-//! Rules (README invariants 1, 4, 5; ADR-0013 as amended by ADR-0024): a table's storage holds
+//! Rules (README invariants 1, 4, 5; docs/internals/mvcc-and-transactions.md as amended by docs/internals/storage-and-wal.md): a table's storage holds
 //! committed data only (transactions overlay their own writes), identifies rows by `RowId`, and
 //! answers reads only for snapshots inside its coverage. All methods take `&self`;
 //! implementations synchronize internally, and a table lock is never held together with an index
@@ -23,7 +23,7 @@ use crate::authority::{
 use crate::lsm::LsmAuthority;
 use crate::stats::PruneStep;
 
-/// Which columns a read returns (ADR-0024 decision 1, ADR-0091).
+/// Which columns a read returns (docs/internals/storage-and-wal.md docs/internals/storage-and-wal.md).
 #[derive(Clone, Copy, Debug)]
 pub enum Projection<'a> {
     /// Whole stored rows (the caller conforms them to its definition).
@@ -90,9 +90,9 @@ pub struct ScanRequest<'a> {
     pub filter: &'a [ValueRange],
     /// `LIKE` / `NOT LIKE` text filters pushed into storage.
     pub text_filters: &'a [TextFilter],
-    /// Typed JSON path filters pushed into columnar storage (ADR-0049).
+    /// Typed JSON path filters pushed into columnar storage (docs/internals/indexes-and-segments.md).
     pub json_filters: &'a [JsonPathFilter],
-    /// Typed JSON path projections pushed into columnar storage (ADR-0049).
+    /// Typed JSON path projections pushed into columnar storage (docs/internals/indexes-and-segments.md).
     pub json_projs: &'a [JsonPathProj],
     /// Optional statement resources for pre-I/O `.blb` budgeting and cancellation (`ADR-0089`).
     pub resources: Option<rizzdb_core::ctx::SharedResources>,
@@ -218,7 +218,7 @@ pub trait ChunkedRead {
     fn next_chunk(&mut self, max: usize) -> Result<ReadChunk>;
 }
 
-/// Narrowed snapshot-read interface of one table (ADR-0024, ADR-0091).
+/// Narrowed snapshot-read interface of one table (docs/internals/storage-and-wal.md).
 ///
 /// Every method reads at a `ts` in the table's coverage; the commit section never calls these
 /// methods (`assert_outside_commit_section`).
@@ -636,7 +636,7 @@ pub trait ApplySink: Send + Sync {
         false
     }
 
-    /// Ordered index `def` over this table exists from `ts` on (ADR-0030 decision 2).
+    /// Ordered index `def` over this table exists from `ts` on (docs/internals/indexes-and-segments.md).
     ///
     /// # Errors
     ///
@@ -648,12 +648,12 @@ pub trait ApplySink: Send + Sync {
         })
     }
 
-    /// Ordered index `index` no longer exists from `ts` on (ADR-0030 decision 7).
+    /// Ordered index `index` no longer exists from `ts` on (docs/internals/indexes-and-segments.md).
     fn index_dropped(&self, index: IndexId, ts: Timestamp) {
         let _ = (index, ts);
     }
 
-    /// Ordered index `index`'s tree holds every row's entry (ADR-0030 decision 3).
+    /// Ordered index `index`'s tree holds every row's entry (docs/internals/indexes-and-segments.md).
     fn index_backfilled(&self, index: IndexId) {
         let _ = index;
     }
@@ -665,13 +665,13 @@ pub trait ApplySink: Send + Sync {
         Ok(())
     }
 
-    /// Whether ordered index `index`'s tree is `Backfilled` (ADR-0030 decision 3).
+    /// Whether ordered index `index`'s tree is `Backfilled` (docs/internals/indexes-and-segments.md).
     fn index_is_backfilled(&self, index: IndexId) -> bool {
         let _ = index;
         true
     }
 
-    /// Sets ordered index `index`'s completion flag with snapshot floor `since` (ADR-0030
+    /// Sets ordered index `index`'s completion flag with snapshot floor `since` (docs/internals/indexes-and-segments.md
     /// decision 4).
     fn set_index_complete_at(&self, index: IndexId, since: Timestamp) {
         let _ = (index, since);
@@ -694,7 +694,7 @@ pub trait ApplySink: Send + Sync {
     }
 }
 
-/// The table's manifest component (ADR-0018).
+/// The table's manifest component (docs/internals/storage-and-wal.md).
 pub trait DurableComponent: Send + Sync {
     /// The manifest entry this table is durable as; `None` before its first checkpoint.
     fn component(&self) -> Option<TableComponent>;
@@ -736,7 +736,7 @@ pub trait DurableComponent: Send + Sync {
     }
 }
 
-/// Version GC of one table (ADR-0006, ADR-0017).
+/// Version GC of one table (docs/internals/mvcc-and-transactions.md, ADR-0017).
 pub trait Gc: Send + Sync {
     /// One incremental GC step at `horizon`.
     fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep;
@@ -765,7 +765,7 @@ pub trait Gc: Send + Sync {
     fn collect_live_blob_ids(&self, _out: &mut rizzdb_core::FxSet<FileId>) {}
 }
 
-/// Test and measurement probes (ADR-0024 decision 1).
+/// Test and measurement probes (docs/internals/storage-and-wal.md).
 #[doc(hidden)]
 pub trait TableProbe: Send + Sync {
     /// Number of versions held (tests and measurements; O(1)).

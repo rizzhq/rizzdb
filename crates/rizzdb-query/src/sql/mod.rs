@@ -315,7 +315,7 @@ impl PreparedSql {
     }
 
     /// Whether this statement is an engine maintenance command (`CHECKPOINT` or `COMPACT`,
-    /// ADR-0054).
+    /// docs/internals/storage-and-wal.md).
     pub fn is_maintenance(&self) -> bool {
         matches!(
             self.stmt.utility(),

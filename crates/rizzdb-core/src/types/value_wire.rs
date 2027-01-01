@@ -1,4 +1,4 @@
-//! [`Value`] PostgreSQL text/binary encoding, physical mapping, and SQL ordering/hashing (`ADR-0026`).
+//! [`Value`] PostgreSQL text/binary encoding, physical mapping, and SQL ordering/hashing (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -37,7 +37,7 @@ fn bytes_to_pg_hex(bytes: &[u8]) -> String {
 }
 
 impl Value {
-    /// Static variant name of `self` for zero-allocation type-mismatch errors (`ADR-0124`).
+    /// Static variant name of `self` for zero-allocation type-mismatch errors (`docs/internals/crates-and-errors.md`).
     #[inline]
     #[must_use]
     pub const fn kind_name(&self) -> &'static str {
@@ -88,7 +88,7 @@ impl Value {
         }
     }
 
-    /// Returns the inner [`Date`] when `self` is a `DATE` value (`ADR-0026`).
+    /// Returns the inner [`Date`] when `self` is a `DATE` value (`docs/internals/sql-and-types.md`).
     #[inline]
     pub const fn as_date(&self) -> Option<super::Date> {
         match self {
@@ -98,7 +98,7 @@ impl Value {
     }
 
     /// Returns `(micros, with_time_zone)` when `self` is a `TIMESTAMP` or `TIMESTAMPTZ` value
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     #[inline]
     pub const fn as_timestamp_micros(&self) -> Option<(super::TimestampMicros, bool)> {
         match self {
@@ -108,7 +108,7 @@ impl Value {
         }
     }
 
-    /// Returns the inner [`super::TimeMicros`] when `self` is a `TIME` value (`ADR-0026`).
+    /// Returns the inner [`super::TimeMicros`] when `self` is a `TIME` value (`docs/internals/sql-and-types.md`).
     #[inline]
     pub const fn as_time_micros(&self) -> Option<super::TimeMicros> {
         match self {
@@ -117,7 +117,7 @@ impl Value {
         }
     }
 
-    /// Returns the inner [`super::Interval`] when `self` is an `INTERVAL` value (`ADR-0026`).
+    /// Returns the inner [`super::Interval`] when `self` is an `INTERVAL` value (`docs/internals/sql-and-types.md`).
     #[inline]
     pub const fn as_interval(&self) -> Option<super::Interval> {
         match self {
@@ -126,14 +126,14 @@ impl Value {
         }
     }
 
-    /// Constructs a `DATE` [`Value`] (`ADR-0026`).
+    /// Constructs a `DATE` [`Value`] (`docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub const fn from_date(d: super::Date) -> Self {
         Self::Date(d)
     }
 
-    /// Constructs a `TIMESTAMP` or `TIMESTAMPTZ` [`Value`] (`ADR-0026`).
+    /// Constructs a `TIMESTAMP` or `TIMESTAMPTZ` [`Value`] (`docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub const fn from_timestamp(t: super::TimestampMicros, with_tz: bool) -> Self {
@@ -144,14 +144,14 @@ impl Value {
         }
     }
 
-    /// Constructs an `INTERVAL` [`Value`] (`ADR-0026`).
+    /// Constructs an `INTERVAL` [`Value`] (`docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub const fn from_interval(iv: super::Interval) -> Self {
         Self::Interval(iv)
     }
 
-    /// Formats a timestamp value in PostgreSQL `timestamptz` text form in `tz` (`ADR-0128`).
+    /// Formats a timestamp value in PostgreSQL `timestamptz` text form in `tz` (`docs/internals/sql-and-types.md`).
     #[inline]
     pub fn format_pg_tz_str_in(&self, tz: &super::TimeZone) -> Option<String> {
         match self {
@@ -180,7 +180,7 @@ impl Value {
         }
     }
 
-    /// Formats `self` in PostgreSQL v3 text wire format in `tz` (`None` for SQL `NULL`; `ADR-0128`).
+    /// Formats `self` in PostgreSQL v3 text wire format in `tz` (`None` for SQL `NULL`; `docs/internals/sql-and-types.md`).
     pub fn pg_text_in_tz(&self, tz: &super::TimeZone) -> Option<String> {
         match self {
             Value::Null => None,
@@ -207,7 +207,7 @@ impl Value {
     }
 
     /// Formats `self` in PostgreSQL v3 text wire format in `tz`, resolving [`Value::Enum`] and
-    /// enum-array labels via `enums` (`ADR-0130`).
+    /// enum-array labels via `enums` (`docs/internals/sql-and-types.md`).
     pub fn pg_text_with_enums(
         &self,
         tz: &super::TimeZone,
@@ -329,7 +329,7 @@ impl Value {
     }
 
     /// Appends `self` in PostgreSQL v3 text wire format in `tz` to `out`, returning `false` for
-    /// SQL `NULL` (`ADR-0128`).
+    /// SQL `NULL` (`docs/internals/sql-and-types.md`).
     pub fn write_pg_text_in_tz(&self, tz: &super::TimeZone, out: &mut Vec<u8>) -> bool {
         struct VecFmt<'a>(&'a mut Vec<u8>);
         impl core::fmt::Write for VecFmt<'_> {
@@ -453,7 +453,7 @@ impl Value {
     }
 
     /// Appends `self` in PostgreSQL v3 text wire format in `tz` with enum catalog lookup
-    /// (`ADR-0130`), returning `false` for SQL `NULL`.
+    /// (`docs/internals/sql-and-types.md`), returning `false` for SQL `NULL`.
     pub fn write_pg_text_with_enums(
         &self,
         tz: &super::TimeZone,
@@ -482,7 +482,7 @@ impl Value {
         }
     }
 
-    /// Appends `self` in PostgreSQL v3 binary wire format with enum catalog lookup (`ADR-0130`),
+    /// Appends `self` in PostgreSQL v3 binary wire format with enum catalog lookup (`docs/internals/sql-and-types.md`),
     /// returning `false` for SQL `NULL`.
     pub fn write_pg_binary_with_enums(
         &self,
@@ -517,7 +517,7 @@ impl Value {
         }
     }
 
-    /// The borrowed physical value (ADR-0026 decision 2): decimals whose units fit in `i64` yield
+    /// The borrowed physical value (docs/internals/sql-and-types.md): decimals whose units fit in `i64` yield
     /// `Physical::I64`; wider decimals and `Uuid` yield `Physical::I128`. Use [`Value::physical_for`]
     /// when matching a column's declared [`DataType`].
     #[inline]
@@ -550,7 +550,7 @@ impl Value {
         }
     }
 
-    /// The borrowed physical value matching column type `t` (`ADR-0026`): widens `Physical::I64`
+    /// The borrowed physical value matching column type `t` (`docs/internals/sql-and-types.md`): widens `Physical::I64`
     /// to `Physical::I128` when `t.physical() == PhysicalType::I128` so small-magnitude values in
     /// wide `Decimal(p > 18, s)` columns produce `Physical::I128`.
     #[inline]
@@ -703,14 +703,14 @@ impl Value {
     }
 
     /// Formats this value as a PostgreSQL-compatible SQL literal (with doubled single quotes)
-    /// into `out` (`ADR-0026`, `ADR-0131`).
+    /// into `out` (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     pub fn write_sql_literal(&self, out: &mut String) {
         self.write_sql_literal_with_enums(out, &|_| None);
     }
 
     /// Formats this value as a PostgreSQL-compatible SQL literal (with doubled single quotes)
-    /// into `out`, resolving user-defined `ENUM` labels and type names via `enums` (`ADR-0026`,
-    /// `ADR-0130`, `ADR-0131`).
+    /// into `out`, resolving user-defined `ENUM` labels and type names via `enums` (`docs/internals/sql-and-types.md`,
+    /// `docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     pub fn write_sql_literal_with_enums(
         &self,
         out: &mut String,
@@ -855,13 +855,13 @@ impl Value {
         Decimal::new(units, scale).map(Value::Decimal)
     }
 
-    /// Wraps an already-validated [`Decimal`] in a [`Value`] (`ADR-0026`).
+    /// Wraps an already-validated [`Decimal`] in a [`Value`] (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub const fn from_decimal(d: Decimal) -> Value {
         Value::Decimal(d)
     }
 
-    /// Converts a `Decimal` or integer [`Value`] to an exact [`Decimal`] (`ADR-0026`).
+    /// Converts a `Decimal` or integer [`Value`] to an exact [`Decimal`] (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn to_decimal(&self) -> Option<Decimal> {
         match *self {
@@ -873,18 +873,18 @@ impl Value {
         }
     }
 
-    /// Parses an untyped SQL fixed-point decimal literal into `Value::Decimal` (`ADR-0026`).
+    /// Parses an untyped SQL fixed-point decimal literal into `Value::Decimal` (`docs/internals/sql-and-types.md`).
     pub fn parse_decimal_untyped(text: &str) -> Result<Value> {
         Decimal::parse_untyped(text).map(Value::Decimal)
     }
 
-    /// Parses an untyped SQL fixed-point decimal literal with optional negation (`ADR-0026`).
+    /// Parses an untyped SQL fixed-point decimal literal with optional negation (`docs/internals/sql-and-types.md`).
     pub fn parse_decimal_untyped_signed(text: &str, negate: bool) -> Result<Value> {
         Decimal::parse_untyped_signed(text, negate).map(Value::Decimal)
     }
 
-    /// Exact same-type literal equality for structural index-expression matching (`ADR-0026`,
-    /// `ADR-0131`). Cross-type literals (`Int64(2)` vs `Decimal(2.0)`, `Int32(2)` vs `Int64(2)`)
+    /// Exact same-type literal equality for structural index-expression matching (`docs/internals/sql-and-types.md`,
+    /// `docs/internals/indexes-and-segments.md`). Cross-type literals (`Int64(2)` vs `Decimal(2.0)`, `Int32(2)` vs `Int64(2)`)
     /// and `Decimal` literals with distinct display scales (`1.0` vs `1.00`) never compare equal,
     /// preventing false matches on scale-sensitive expressions such as `s || 1.0` vs `s || 1.00`.
     #[must_use]
@@ -892,7 +892,7 @@ impl Value {
         self == other
     }
 
-    /// Whether `self` is a `Decimal`, `Float32`, or `Float64` literal (`ADR-0026`).
+    /// Whether `self` is a `Decimal`, `Float32`, or `Float64` literal (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub const fn is_decimal_or_float(&self) -> bool {
         matches!(
@@ -902,7 +902,7 @@ impl Value {
     }
 
     /// Exact literal comparison for 3VL implication (`e op1 c1 => e op2 c2`) where subject
-    /// expression types are already proven equal (`ADR-0026`, `ADR-0131`).
+    /// expression types are already proven equal (`docs/internals/sql-and-types.md`, `docs/internals/indexes-and-segments.md`).
     ///
     /// Returns `None` for `NULL`, any `NaN`, incompatible types, any cross-family numeric pair
     /// across `{Int*}`, `{Decimal}`, and `{Float*}`, `(Decimal, Decimal)` pairs whose exact order
@@ -989,7 +989,7 @@ impl Value {
         self.sql_cmp_mixed(other).ok().flatten()
     }
 
-    /// Type-checked SQL comparison in `tz` (`ADR-0026`, `ADR-0128`): promotes `Date` and
+    /// Type-checked SQL comparison in `tz` (`docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`): promotes `Date` and
     /// `Timestamp` values to `Timestamptz` using `tz` when compared with a `Timestamptz`.
     pub fn sql_cmp_mixed_in_tz(
         &self,
@@ -1025,7 +1025,7 @@ impl Value {
 
     /// Type-checked SQL comparison (`NULL` propagates as `Ok(None)`, mixed numeric values compare
     /// accurately across `Int16`, `Int32`, `Int64`, `Float32`, `Float64`, and `Decimal`, and
-    /// incompatible types return [`Error::InvalidQuery`]; ADR-0026).
+    /// incompatible types return [`Error::InvalidQuery`]; docs/internals/sql-and-types.md).
     ///
     /// # Errors
     ///
@@ -1095,7 +1095,7 @@ impl Value {
 
     /// Total ordering for `ORDER BY` over non-NULL values, comparing mixed-scale `Decimal`s and
     /// cross-numeric values numerically while falling back to `Ord::cmp` for all other variants
-    /// (`ADR-0026`).
+    /// (`docs/internals/sql-and-types.md`).
     pub fn sql_order_cmp(&self, other: &Self) -> core::cmp::Ordering {
         if let (Some(a), Some(b)) = (self.as_i64(), other.as_i64()) {
             return a.cmp(&b);
@@ -1145,7 +1145,7 @@ impl Value {
     /// Scale- and numeric-representation-invariant SQL set equality for `DISTINCT`, `GROUP BY`,
     /// `COUNT/SUM/AVG(DISTINCT)`, and `UNION` deduplication (`1 == 1.0 == 1.00`, `-0.0 == 0.0`,
     /// `DATE '2024-01-01' == TIMESTAMP '2024-01-01 00:00:00'`, `NULL == NULL` in set semantics;
-    /// `ADR-0026`).
+    /// `docs/internals/sql-and-types.md`).
     ///
     /// Uses exact mathematical comparison across integer, decimal, and float types (and injective
     /// midnight promotion from `Date` to `Timestamp`) so equality is reflexive, symmetric,
@@ -1209,7 +1209,7 @@ impl Value {
     }
 
     /// Scale- and numeric-representation-invariant hash consistent with [`Self::sql_set_eq`] for
-    /// `DISTINCT` / `GROUP BY` / `UNION` hash tables (`ADR-0026`).
+    /// `DISTINCT` / `GROUP BY` / `UNION` hash tables (`docs/internals/sql-and-types.md`).
     #[allow(clippy::cast_precision_loss)]
     pub fn sql_set_hash<H: core::hash::Hasher>(&self, state: &mut H) {
         if let Value::Array(a) = self {
@@ -1295,7 +1295,7 @@ impl Value {
     }
 
     /// Converts a [`Value::Decimal`] to its canonical IEEE-754 `f64` representation for
-    /// mixed `Decimal` vs `Float64` comparisons (`ADR-0026`); returns `None` for non-decimal
+    /// mixed `Decimal` vs `Float64` comparisons (`docs/internals/sql-and-types.md`); returns `None` for non-decimal
     /// values.
     pub fn decimal_to_f64(&self) -> Option<F64> {
         match self {

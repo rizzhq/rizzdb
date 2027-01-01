@@ -330,7 +330,7 @@ impl EngineInner {
     }
 
     /// **Measurement only:** mutations the writer of index `i` skipped because they keep the
-    /// row's indexed value (ADR-0031), since it was registered (`None`: no such index).
+    /// row's indexed value (docs/internals/indexes-and-segments.md), since it was registered (`None`: no such index).
     #[doc(hidden)]
     pub fn index_unchanged_skips(&self, i: IndexId) -> Option<u64> {
         let live = self.bitmap_segments.get(i)?;
@@ -426,7 +426,7 @@ impl EngineInner {
         self.snapshots.registry.ages(self.clock().now())
     }
 
-    /// The coverage of a table: `[lower, visible_ts]` (ADR-0024 decision 3: a table no commit
+    /// The coverage of a table: `[lower, visible_ts]` (docs/internals/storage-and-wal.md: a table no commit
     /// in `(applied_through, visible_ts]` touched has no version there).
     pub fn coverage(&self, table: TableId) -> Option<rizzdb_core::SnapshotInterval> {
         // `visible_ts` first: the lower bound only rises, and never above it.
@@ -519,14 +519,14 @@ impl CheckpointSource for EngineSource<'_> {
     }
 }
 
-/// A handle for transactions that does not borrow the engine (ADR-0039 decision 2):
+/// A handle for transactions that does not borrow the engine (docs/internals/mvcc-and-transactions.md):
 /// `Clone + Send + Sync + 'static`, from [`crate::Engine::session`]. Its transactions are
 /// [`OwnedTxn`]s. DDL and maintenance stay on `Engine`.
 ///
 /// A session keeps the engine's shared state alive, not the engine open: once the `Engine`
 /// handle drops (the close), `begin*` and every commit return `Error::Closed`, while the reads
 /// of a live transaction keep working until it drops. The directory lock is released when the
-/// last session and transaction drop (ADR-0039 decision 4). Its transactions' pins follow
+/// last session and transaction drop (docs/internals/mvcc-and-transactions.md). Its transactions' pins follow
 /// ADR-0017's age limits unchanged (invariant 6: a pin keeps its snapshot readable).
 #[derive(Clone)]
 pub struct Session {
@@ -634,7 +634,7 @@ impl Session {
     }
 }
 
-// ADR-0039: a session and its transactions leave the engine's borrow.
+// docs/internals/mvcc-and-transactions.md: a session and its transactions leave the engine's borrow.
 const _: () = {
     const fn owned<T: Send + Sync + Clone + 'static>() {}
     const fn sendable<T: Send + 'static>() {}

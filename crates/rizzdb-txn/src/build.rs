@@ -1,4 +1,4 @@
-//! Online builds of ordered indexes (ADR-0030 decisions 1–3 and 6): the backfill of
+//! Online builds of ordered indexes (docs/internals/indexes-and-segments.md decisions 1–3 and 6): the backfill of
 //! an index created by [`EngineInner::create_ordered_index`], in bounded steps outside every
 //! engine lock.
 //!
@@ -42,7 +42,7 @@ const ENTRY_OVERHEAD: usize = 16;
 /// Maximum number of temporary backfill spill runs merged in a single pass.
 ///
 /// Bounded further by `LsmConfig::max_open_runs` (clamped to `[2, MAX_BACKFILL_SPILL_FANIN]`) so
-/// large online backfills stay strictly within open-file and merge-buffer limits (`ADR-0043`).
+/// large online backfills stay strictly within open-file and merge-buffer limits (`docs/internals/memory-and-io.md`).
 const MAX_BACKFILL_SPILL_FANIN: usize = 16;
 
 /// RAII charge of an active online-backfill sort buffer against `StorageCounters`
@@ -180,10 +180,10 @@ enum Phase {
         /// leave phantom entries after a crash (`ADR-0023`).
         scan_ts: Timestamp,
     },
-    /// Item 7b: set the completion flag in the commit section (ADR-0030 decision 4).
+    /// Item 7b: set the completion flag in the commit section (docs/internals/indexes-and-segments.md).
     Flag,
     /// Item 7b: one pass over the complete tree at a pin `V ≥ F` for two visible entries
-    /// with one non-NULL prefix (ADR-0030 decision 5).
+    /// with one non-NULL prefix (docs/internals/indexes-and-segments.md).
     Validate {
         f: Timestamp,
         pin: Option<SnapshotPin>,
@@ -222,7 +222,7 @@ pub struct IndexBuildState {
     /// Failed attempts in a row.
     pub failures: u32,
     /// Bytes of the index tree above its reserved last level (an LSM table's; the level above
-    /// it grows past its target while the tree builds, ADR-0030 decision 3).
+    /// it grows past its target while the tree builds, docs/internals/indexes-and-segments.md).
     pub upper_bytes: Option<u64>,
 }
 
@@ -434,7 +434,7 @@ impl EngineInner {
             Ok(Advance::Stepped) => BuildStepAction::Done(Step::Progress, None),
             Ok(Advance::Waiting) => BuildStepAction::Done(Step::Idle, None),
             Ok(Advance::Failed(e)) => {
-                // ADR-0030 decision 5: drop the index (`DropIndex`) and publish `e` into
+                // docs/internals/indexes-and-segments.md: drop the index (`DropIndex`) and publish `e` into
                 // `build_failures` atomically inside `publish_ddl`, outside the job's mutex,
                 // the maintenance rank, and `CloseState::gate`.
                 drop(job);
@@ -447,7 +447,7 @@ impl EngineInner {
             }
             Err(Error::Poisoned | Error::Closed) => BuildStepAction::Done(Step::Done, None),
             Err(e) if !retryable(&e) => {
-                // ADR-0030: a permanent error ends the build and commits `IndexFailed` (publishing
+                // docs/internals/indexes-and-segments.md: a permanent error ends the build and commits `IndexFailed` (publishing
                 // `e` into `build_failures` atomically after the index tree is detached and the
                 // WAL record is durable, before waking `wait_index_ready`). Concurrent
                 // `drop_index` / `drop_table` races return `UnknownIndex` / `UnknownTable` and
@@ -464,7 +464,7 @@ impl EngineInner {
                 BuildStepAction::MarkFailed(e)
             }
             Err(e) => {
-                // Restart the whole build after the backoff (ADR-0030 consequences).
+                // Restart the whole build after the backoff (docs/internals/indexes-and-segments.md consequences).
                 let files = std::mem::take(&mut job.files);
                 if let Some(lsm) = self.storage_of(job.table) {
                     lsm.retire_files(&files);
@@ -854,7 +854,7 @@ impl EngineInner {
                 }
             }
             Phase::Flag => {
-                // ADR-0030 decision 4: an O(1) hold of the commit section sets the flag and
+                // docs/internals/indexes-and-segments.md: an O(1) hold of the commit section sets the flag and
                 // notes `F`, the last assigned commit timestamp. Every commit validated after
                 // it sees the flag; every one up to `F` is in a snapshot at `F`.
                 let section = self.ddl_section()?;
@@ -1014,7 +1014,7 @@ impl EngineInner {
         }
     }
 
-    /// Recovery (ADR-0030 decision 6): at open, every ready ordered index is marked
+    /// Recovery (docs/internals/indexes-and-segments.md): at open, every ready ordered index is marked
     /// complete in its storage, and every one neither ready nor dropped gets its build (a
     /// `Backfilled` one goes straight to `IndexReady`).
     pub(crate) fn start_index_builds(&self) {
@@ -1050,7 +1050,7 @@ impl EngineInner {
         }
     }
 
-    /// Waits until ordered index `i` is ready and returns its `T1` (ADR-0030 decision 1).
+    /// Waits until ordered index `i` is ready and returns its `T1` (docs/internals/indexes-and-segments.md).
     /// Without an executor it runs the build itself.
     ///
     /// # Errors
@@ -1181,7 +1181,7 @@ fn retryable(e: &Error) -> bool {
     )
 }
 
-/// Loom model of the completion flag (ADR-0030 decision 4; spec "Concurrency": a probe that
+/// Loom model of the completion flag (docs/internals/indexes-and-segments.md; spec "Concurrency": a probe that
 /// loads the flag before or after the section's store). A writer loads the flag, probes, then
 /// validates and takes a commit timestamp in the section; the builder sets the flag and notes
 /// `F` (the last assigned timestamp) in one hold of the section. Every commit above `F` ran its
@@ -1258,7 +1258,7 @@ mod loom_flag {
     }
 
     /// Multi-step online index build (`Flag` -> `Validate` -> `IndexReady` / `IndexFailed`) racing
-    /// a concurrent writer and a concurrent `drop_index` (`ADR-0030`):
+    /// a concurrent writer and a concurrent `drop_index` (`docs/internals/indexes-and-segments.md`):
     /// - If `IndexReady` wins, `flag` stays set and every commit above `F` probed with `flag` set.
     /// - If `IndexFailed` or `DropIndex` wins, `flag` is cleared in the commit section and never
     ///   stranded `true`, nor can a dropped index transition to `Ready` or `Failed`.

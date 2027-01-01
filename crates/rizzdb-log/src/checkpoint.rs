@@ -1,4 +1,4 @@
-//! The checkpointer and bootstrap (ADR-0002, ADR-0012, ADR-0018),
+//! The checkpointer and bootstrap (ADR-0002, docs/internals/mvcc-and-transactions.md, docs/internals/storage-and-wal.md),
 //! the checkpoint source trait, and [`holds_data`], which tells a directory without a valid
 //! manifest that holds a database's data. The full-state writer path is test support
 //! (`crate::testing`).
@@ -198,7 +198,7 @@ struct OpenLog {
     edits: u64,
 }
 
-/// One registered backup hold (`ADR-0040`): the held manifest's generation and files, plus the
+/// One registered backup hold (`docs/internals/storage-and-wal.md`): the held manifest's generation and files, plus the
 /// effective WAL retention floor (accounting for active chunked-commit spans and `WalHold`s).
 #[derive(Clone, Debug)]
 struct HeldFile {
@@ -291,7 +291,7 @@ impl Drop for WalHold {
 }
 
 /// While alive, no file the held manifest references is deleted and no WAL segment its
-/// `wal_min_replay_from` needs is deleted (`ADR-0040`, `ADR-0081`). Taken by
+/// `wal_min_replay_from` needs is deleted (`docs/internals/storage-and-wal.md`, `ADR-0081`). Taken by
 /// [`Checkpointer::hold`] under the manifest mutex; dropping it releases the hold.
 #[derive(Debug)]
 pub struct FileHold {
@@ -314,7 +314,7 @@ impl FileHold {
     }
 
     /// The effective WAL retention floor pinned by this hold (`<= min_replay_from`), accounting
-    /// for active chunked-commit spans and active WAL holds (`ADR-0040`, `ADR-0081`).
+    /// for active chunked-commit spans and active WAL holds (`docs/internals/storage-and-wal.md`, `ADR-0081`).
     pub fn wal_min_replay_from(&self) -> Timestamp {
         self.wal_min_replay_from
     }
@@ -326,14 +326,14 @@ impl Drop for FileHold {
     }
 }
 
-/// The checkpointer (format 8): ADR-0012's single writer of manifests and the only component
+/// The checkpointer (format 8): docs/internals/mvcc-and-transactions.md's single writer of manifests and the only component
 /// that deletes durable files (ADR-0036). In the
 /// engine it sits behind the manifest mutex (`rank::MANIFEST`, rank 8); nothing may hold a store or
 /// authority lock while calling [`Checkpointer::allocate`] or [`Checkpointer::install_edit`].
 ///
 /// Invariants (README invariants 3 and 6):
 /// - every id it hands out is below the `next_file_id` of a durable manifest (the id lease,
-///   ADR-0018 amendment 1);
+///   docs/internals/storage-and-wal.md);
 /// - a change becomes current only after it is durable: an edit frame appended and synced
 ///   (`sync_data`) to the current file, or a new file holding the snapshot (a roll) synced with
 ///   the directory; every new file it references was allocated here and has the recorded
@@ -374,7 +374,7 @@ pub struct Checkpointer {
     /// at runtime (orphans for the next recovery).
     stranded: BTreeSet<FileId>,
     /// Names recovery kept as orphans because it wrote no manifest and saw no newer one
-    /// (the runtime orphan scan, ADR-0018 amendment note), frozen there and deleted (each
+    /// (the runtime orphan scan, docs/internals/storage-and-wal.md), frozen there and deleted (each
     /// re-checked) at this process's first successful install. Never recomputed: a run this
     /// process retires is never in it.
     deferred: BTreeSet<String>,
@@ -398,7 +398,7 @@ pub struct Checkpointer {
     /// The WAL writer's segments ([`Checkpointer::set_segments`]); cleanup deletes no
     /// segment without it.
     segments: Option<SegmentList>,
-    /// The live [`FileHold`]s (ADR-0040).
+    /// The live [`FileHold`]s (docs/internals/storage-and-wal.md).
     holds: Holds,
     #[cfg(feature = "testing")]
     probe: Option<PhaseProbe>,
@@ -466,7 +466,7 @@ impl Checkpointer {
     /// The checkpointer of a recovered database whose chosen (durable) manifest is `current`,
     /// with the directory listing `names` (recovery's; the last listing this checkpointer
     /// sees). Allocations start at `max(next_file_id, highest id on disk + 1)`, so the first
-    /// one extends the lease above every file on disk (ADR-0018 amendment 1). The manifests of
+    /// one extends the lease above every file on disk (docs/internals/storage-and-wal.md). The manifests of
     /// the listing are the known ones, and the first roll is numbered above all of them.
     /// Nothing is deleted before the first install of this checkpointer, which rolls: the
     /// chosen manifest may be readable but not durable (P0 rule), and its tail may be torn.
@@ -641,7 +641,7 @@ impl Checkpointer {
         ids
     }
 
-    /// Lowest `FileId` that could have been allocated during this engine lifetime (`ADR-0018`):
+    /// Lowest `FileId` that could have been allocated during this engine lifetime (`docs/internals/storage-and-wal.md`):
     /// IDs in `[session_first_id, allocated_next_id)` may belong to concurrent in-flight writes,
     /// flushes, or compactions not yet installed in the manifest.
     pub fn session_first_id(&self) -> FileId {
@@ -676,7 +676,7 @@ impl Checkpointer {
         self.stats.derived_mismatches += 1;
     }
 
-    /// Holds the current manifest's files and the WAL it needs (`ADR-0040`, `ADR-0081`), O(files),
+    /// Holds the current manifest's files and the WAL it needs (`docs/internals/storage-and-wal.md`, `ADR-0081`), O(files),
     /// until the returned guard drops. Samples active chunked-commit segment spans and active
     /// [`WalHold`]s so online backups pin and export every WAL segment required to replay
     /// chunked commits above `min_replay_from`.
@@ -728,7 +728,7 @@ impl Checkpointer {
         }
     }
 
-    /// Whether any [`FileHold`] (online backup, ADR-0040) is currently active on this
+    /// Whether any [`FileHold`] (online backup, docs/internals/storage-and-wal.md) is currently active on this
     /// checkpointer. Callers holding the manifest mutex are strictly ordered with [`Self::hold`].
     /// WAL-only [`WalHold`]s for chunked commits are tracked separately so they never spuriously
     /// block direct `bulk_load`.
@@ -738,7 +738,7 @@ impl Checkpointer {
 
     /// Whether any in-flight chunked transaction holds a WAL pin (`release_at.is_none()`).
     /// Direct `bulk_load` must not inject a WAL timestamp gap while an in-flight chunked
-    /// transaction is streaming `KIND_TXN_CHUNK` records across WAL segments (`ADR-0051`, `ADR-0081`),
+    /// transaction is streaming `KIND_TXN_CHUNK` records across WAL segments (`docs/internals/storage-and-wal.md`, `ADR-0081`),
     /// whereas post-commit `WalHold`s (`release_at.is_some()`) are safe once checkpointed.
     pub fn has_in_flight_wal_holds(&self) -> bool {
         self.holds
@@ -1278,7 +1278,7 @@ impl Checkpointer {
     ///    (re-checked here, under the manifest mutex; a referenced one stays queued), named by
     ///    their queued kind, then `sync_dir`;
     /// 3. WAL segments of [`Checkpointer::set_segments`]'s list whose successor starts at or
-    ///    below `min_replay_from + 1` over the current manifest and every hold (ADR-0018;
+    ///    below `min_replay_from + 1` over the current manifest and every hold (docs/internals/storage-and-wal.md;
     ///    persisted derived entries hold the WAL, `rebuild-required` ones never do), then
     ///    `sync_dir`.
     ///
@@ -1476,7 +1476,7 @@ impl Checkpointer {
     /// except ids this checkpointer handed out (their owners retire them) and stranded files,
     /// and returns their names. Files with ids at or above `next_file_id` are left. The caller
     /// runs it only after this recovery installed a manifest and only if no manifest numbered
-    /// above the chosen one exists (ADR-0018 amendment 2); nothing happens while deletions are
+    /// above the chosen one exists (docs/internals/storage-and-wal.md); nothing happens while deletions are
     /// suspended. Recovery's only: it lists the directory.
     ///
     /// # Errors
@@ -1625,7 +1625,7 @@ pub fn is_query_spill_name(name: &str) -> bool {
         && seq_hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Bootstrap in format 2 (ADR-0018): refuses a directory that holds a database
+/// Bootstrap in format 2 (docs/internals/storage-and-wal.md): refuses a directory that holds a database
 /// (a valid manifest, a manifest of another format, a corrupted one, or [`holds_data`]) or a
 /// file no interrupted `create` writes, removes leftovers of an interrupted
 /// bootstrap (never [`crate::LOCK_FILE`]), and durably writes `<1>.sys` (empty
@@ -1678,7 +1678,7 @@ pub(crate) fn bootstrap_with<T>(
     if let Some(name) = vfs.list_other()?.into_iter().next() {
         return Err(Error::DirectoryNotEmpty { name });
     }
-    // The lock file is never deleted (ADR-0038).
+    // The lock file is never deleted (docs/internals/storage-and-wal.md).
     let leftovers: Vec<&String> = names.iter().filter(|n| *n != crate::LOCK_FILE).collect();
     for name in &leftovers {
         vfs.remove(name)?;
@@ -1747,7 +1747,7 @@ mod loom_tests {
     use crate::sync::check_model;
     use rizzdb_core::TxnId;
 
-    /// ADR-0036 & ADR-0040: an active `FileHold` prevents `Checkpointer::cleanup` from deleting a
+    /// ADR-0036 & docs/internals/storage-and-wal.md: an active `FileHold` prevents `Checkpointer::cleanup` from deleting a
     /// superseded file while `FileHold` is alive, concurrent `RetireQueue::retire` calls racing
     /// `retired.take()` + `retired.retire_all(keep)` are never lost, and a final cleanup after
     /// `FileHold` drops deletes every retired file cleanly.

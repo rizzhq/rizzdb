@@ -1,4 +1,4 @@
-//! Binary codec for catalog WAL v15 comments and `SET DEFAULT` gating (`ADR-0132`).
+//! Binary codec for catalog WAL v15 comments and `SET DEFAULT` gating (`docs/internals/mvcc-and-transactions.md`).
 
 use rizzdb_core::{
     ColumnId, CommentTarget, EnumTypeId, ForeignKeyAction, IndexId, SchemaChange, TableDef, TableId,

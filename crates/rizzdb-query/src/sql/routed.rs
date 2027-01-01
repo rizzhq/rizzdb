@@ -14,7 +14,7 @@ use rizzdb_sql::{Parsed, StatementKind};
 /// Plans each engine instance keeps in its plan cache.
 const PLAN_CACHE_ENTRIES: usize = 4096;
 
-/// Per-engine SQL plan and write-shape caches (`ADR-0103`).
+/// Per-engine SQL plan and write-shape caches (`docs/internals/query-execution.md`).
 struct EngineSqlCaches {
     plans: PlanCache,
     write_shapes: super::write_template::WriteShapeCache,
@@ -155,7 +155,7 @@ pub(super) fn txn_of(reader: &impl Reader) -> Result<&rizzdb_txn::Txn<'_>> {
 
 /// The catalog version plans of `txn` are kept under; `None` while it holds uncommitted DDL
 /// or when a non-default `search_path` / multi-schema environment is active, when a plan is
-/// made for the one run (`ADR-0103`).
+/// made for the one run (`docs/internals/query-execution.md`).
 fn version_of(txn: &rizzdb_txn::Txn<'_>) -> Option<CatalogVersion> {
     let ver = rizzdb_exec::storage::Storage::plan_catalog_version(txn)?;
     if !txn.live_schemas().is_empty() {
@@ -304,7 +304,7 @@ fn with_ctx<R>(
     f(&ctx, &storage)
 }
 
-/// The `EXPLAIN` text of the `SELECT` `stmt` with `params` (ADR-0086).
+/// The `EXPLAIN` text of the `SELECT` `stmt` with `params` (docs/internals/query-execution.md).
 pub(super) fn explain(
     reader: &impl Reader,
     stmt: &Parsed,

@@ -37,7 +37,7 @@ fn key_only_point(
         };
         let v = &key[pos];
         // Only values that equal their key encoding exactly (no float signed zeros or
-        // decimal scales); the temporal types stay with the row read (ADR-0026).
+        // decimal scales); the temporal types stay with the row read (docs/internals/sql-and-types.md).
         let exact = matches!(v, Value::Bool(_) | Value::Int64(_) | Value::Text(_));
         if !exact || !def.columns[c.index()].data_type.admits(v) {
             return Ok(None);
@@ -68,7 +68,7 @@ pub trait Storage {
     /// About how many rows table `t` holds.
     fn table_rows_estimate(&self, t: TableId) -> Option<u64>;
 
-    /// Native `JSONB` path-level planner statistics for `(t, col)` populated by `ANALYZE` (`ADR-0129`).
+    /// Native `JSONB` path-level planner statistics for `(t, col)` populated by `ANALYZE` (`docs/internals/query-execution.md`).
     fn jsonb_path_stats(
         &self,
         _t: TableId,
@@ -882,7 +882,7 @@ pub(crate) fn rows_by_ids_with_json<'a>(
 }
 
 /// An ordered-index range read in index order, with the transaction's own writes merged: one
-/// bounded chunk per pull, the next resuming after the last encoded entry key read (ADR-0067).
+/// bounded chunk per pull, the next resuming after the last encoded entry key read (docs/internals/query-execution.md).
 struct OrderedOrder<'a> {
     txn: &'a Txn<'a>,
     index: IndexId,
@@ -925,7 +925,7 @@ impl Iterator for OrderedOrder<'_> {
 }
 
 /// About the bytes of one ordered-index chunk: a range of wide rows streams in batches of this
-/// size, not of [`ORDERED_MAX_ROWS`] rows each (ADR-0067).
+/// size, not of [`ORDERED_MAX_ROWS`] rows each (docs/internals/query-execution.md).
 const ORDERED_BATCH_BYTES: usize = 256 * 1024;
 
 /// The most rows of one ordered-index chunk.
@@ -989,7 +989,7 @@ pub trait Writer: Storage {
     /// The write's error.
     fn delete_rows(&mut self, t: TableId, ids: &[RowId]) -> Result<usize>;
 
-    /// The unique ordered indexes of `t` ready for use (`ADR-0131`).
+    /// The unique ordered indexes of `t` ready for use (`docs/internals/indexes-and-segments.md`).
     fn unique_indexes(&self, t: TableId) -> Vec<rizzdb_core::IndexDef>;
 
     /// The id of the row of `t` whose key in the unique index `ix` equals `row`'s.

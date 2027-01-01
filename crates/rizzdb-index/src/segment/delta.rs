@@ -4,7 +4,7 @@
 //! snapshot is O(1) (`BitmapDelta::clone()` bumps root `Arc`s) while in-place updates inside
 //! a single delta maintain exact abelian cancellation:
 //! - For every `(pos, value)`, `add[value] ∩ del[value] == ∅`.
-//! - Unchanged positions (`old_code == new_code`) emit nothing and no dirty bit (`ADR-0031`).
+//! - Unchanged positions (`old_code == new_code`) emit nothing and no dirty bit (`docs/internals/indexes-and-segments.md`).
 //! - `live_ins` and `live_del` track net row insertions and deletions (`live_ins ∩ live_del == ∅`)
 //!   so unfiltered row sets and `rows_bound` are O(1) without scanning base value blocks.
 
@@ -133,7 +133,7 @@ impl BitmapDelta {
                 let old_v = ch.old_codes.as_ref().map(|v| &v[p]);
                 let new_v = ch.new_codes.as_ref().map(|v| &v[p]);
                 if old_v == new_v {
-                    // ADR-0031: unchanged column emits nothing and no dirty bit.
+                    // docs/internals/indexes-and-segments.md: unchanged column emits nothing and no dirty bit.
                     continue;
                 }
                 row_changed = true;

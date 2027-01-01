@@ -1,6 +1,6 @@
 //! Shuttle deterministic concurrency tests for the unified `SegmentedIndexStore` post-commit
 //! build, concurrent DML spill, concurrent `DROP INDEX`, and concurrent `Engine::close()`
-//! lifecycle (`ADR-0107`).
+//! lifecycle (`docs/internals/indexes-and-segments.md`).
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 

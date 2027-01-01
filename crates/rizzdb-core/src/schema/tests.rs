@@ -214,7 +214,7 @@ fn check_row_rules() {
     );
 }
 
-/// Composite keys of 1–16 distinct live NOT NULL key-type columns, in key order (ADR-0025
+/// Composite keys of 1–16 distinct live NOT NULL key-type columns, in key order (docs/internals/storage-and-wal.md
 /// decision 3); no key column can be dropped; `key_of`, `key_types`, and the `Key`/`KeyRange`
 /// wrappers (errors name the key column).
 #[test]
@@ -453,7 +453,7 @@ fn evolve_conform_and_slot() {
     );
 }
 
-/// Ordered-index validation (`ADR-0029`, `ADR-0131`).
+/// Ordered-index validation (`ADR-0029`, `docs/internals/indexes-and-segments.md`).
 #[test]
 fn ordered_index_rules() {
     let table = TableDef {

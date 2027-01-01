@@ -174,7 +174,7 @@ fn shuttle_mvcc_fcw_two_horizons_and_crash() {
 }
 
 /// 2. Direct `bulk_load` racing a concurrent MVCC writer on the same table and a concurrent
-///    writer + checkpoint on a second table, checked with a `SimVfs` crash oracle (ADR-0051).
+///    writer + checkpoint on a second table, checked with a `SimVfs` crash oracle (docs/internals/storage-and-wal.md).
 #[test]
 fn shuttle_bulk_load_races_mvcc_writer_and_checkpoint_crash() {
     let direct_hits = Arc::new(AtomicUsize::new(0));
@@ -190,7 +190,7 @@ fn shuttle_bulk_load_races_mvcc_writer_and_checkpoint_crash() {
             let (t1, _) = engine.create_table(kv_table("t1")).unwrap();
             let (t2, _) = engine.create_table(kv_table("t2")).unwrap();
             // Advance manifest checkpoint_ts to current assigned_ts so `t1` is eligible for
-            // `BulkLoadPath::DirectAtomic` (ADR-0051).
+            // `BulkLoadPath::DirectAtomic` (docs/internals/storage-and-wal.md).
             engine.checkpoint().unwrap();
 
             let e1 = Arc::clone(&engine);
@@ -258,7 +258,7 @@ fn shuttle_bulk_load_races_mvcc_writer_and_checkpoint_crash() {
     );
 }
 
-/// 3. Online `backup` racing direct `bulk_load` and concurrent MVCC writes (ADR-0040, ADR-0051).
+/// 3. Online `backup` racing direct `bulk_load` and concurrent MVCC writes (docs/internals/storage-and-wal.md).
 #[test]
 fn shuttle_online_backup_races_direct_bulk_load_and_writer() {
     let direct_hits = Arc::new(AtomicUsize::new(0));
@@ -330,7 +330,7 @@ fn shuttle_online_backup_races_direct_bulk_load_and_writer() {
 }
 
 /// 4. `DROP INDEX` racing storage maintenance (flush + compaction) and concurrent MVCC writers
-///    over tiny LSM thresholds (ADR-0029, ADR-0037).
+///    over tiny LSM thresholds (ADR-0029, docs/internals/storage-and-wal.md).
 #[test]
 fn shuttle_drop_index_races_compaction_and_writers() {
     check_pct("drop_index_races_compaction_and_writers", 3, 100, || {
@@ -398,8 +398,8 @@ fn shuttle_drop_index_races_compaction_and_writers() {
     });
 }
 
-/// 5. `Engine::close_shared` racing concurrent `Sync` commits and online `backup` (ADR-0039,
-///    ADR-0040): every acknowledged commit survives WAL seal and clean reopen, and every
+/// 5. `Engine::close_shared` racing concurrent `Sync` commits and online `backup` (docs/internals/mvcc-and-transactions.md,
+///    docs/internals/storage-and-wal.md): every acknowledged commit survives WAL seal and clean reopen, and every
 ///    completed backup restores to its exact `backup_ts`.
 #[test]
 fn shuttle_close_races_commits_and_backup() {
@@ -603,7 +603,7 @@ fn shuttle_concurrent_fk_parent_delete_and_child_insert() {
 
 /// Concurrent online `CREATE FULLTEXT INDEX` / `CREATE INDEX ... USING BITMAP`, row mutations,
 /// and `checkpoint()` persistence must never lose a committed document or leave stale sidecar
-/// results after reopen (`ADR-0107`).
+/// results after reopen (`docs/internals/indexes-and-segments.md`).
 #[test]
 fn shuttle_sidecar_fts_and_jbm_concurrent_commits_persist_and_drop() {
     check_pct("sidecar_fts_jbm_concurrent_commits_persist", 3, 16, || {
@@ -943,7 +943,7 @@ fn shuttle_chunked_txn_races_row_locks_and_crash() {
 }
 
 /// Concurrent readers, writers, and compactions under `max_open_runs = 2` (forcing run-file and
-/// metadata cache eviction/reopen; `ADR-0043`) must always return exact committed rows.
+/// metadata cache eviction/reopen; `docs/internals/memory-and-io.md`) must always return exact committed rows.
 #[test]
 fn shuttle_run_metadata_cache_eviction_races_readers_and_compaction() {
     check_pct("run_metadata_cache_eviction_races", 3, 20, || {

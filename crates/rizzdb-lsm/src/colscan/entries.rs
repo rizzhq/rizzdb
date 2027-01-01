@@ -102,7 +102,7 @@ pub(super) const MAX_ROW_SCAN_DICT: usize = 2_048;
 
 /// The most string bytes a row scan's text dictionary holds before it is materialized: the
 /// dictionary lives across chunks, so wide strings would otherwise keep every distinct value of
-/// the scan in memory (ADR-0067).
+/// the scan in memory (docs/internals/query-execution.md).
 pub(super) const MAX_ROW_SCAN_DICT_BYTES: usize = 1 << 20;
 
 /// Per-output-column dictionary state for row-primary (`Entries`) scans.

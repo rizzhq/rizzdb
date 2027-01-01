@@ -1,7 +1,7 @@
 //! End-to-end `pgwire` tests for the server memory-pressure watchdog: High-tier admission
 //! control with `ROLLBACK`/`DEALLOCATE` bypass, Critical-tier heaviest-query `53200` cancellation
 //! while a lighter concurrent query survives, and Prometheus `/metrics` + `/metrics.json` exports
-//! across both `StorageKind::Row` and `StorageKind::Column` (`ADR-0120`).
+//! across both `StorageKind::Row` and `StorageKind::Column` (`docs/internals/memory-and-io.md`).
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 

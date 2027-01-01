@@ -810,7 +810,7 @@ fn per_table_storage_ddl_htap_and_reopen() {
     }
 }
 
-/// ADR-0044: `BANDS (...)` on a bitmap index's column creates a banded position with those
+/// docs/internals/indexes-and-segments.md: `BANDS (...)` on a bitmap index's column creates a banded position with those
 /// bounds (one column alone, or among others); bounds that are not ascending values of the
 /// column's type, and `BANDS` on an ordered index, are refused.
 #[test]

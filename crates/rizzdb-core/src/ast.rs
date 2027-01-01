@@ -1,5 +1,5 @@
 //! Logical queries: the query AST, its builder, and its binding against a table with the
-//! ADR-0010 typing rules. Planning and execution live in `rizzdb-query`; the reference evaluator
+//! docs/internals/sql-and-types.md typing rules. Planning and execution live in `rizzdb-query`; the reference evaluator
 //! lives in `rizzdb-model`, so the two evaluations stay independent without a circular dependency.
 
 #[cfg(not(feature = "std"))]
@@ -310,7 +310,7 @@ impl AggFunc {
         format!("{}({distinct}{})", self.name(), column.unwrap_or("*"))
     }
 
-    /// The result type over an input of type `input` (ADR-0026 decision 5), `None` when the
+    /// The result type over an input of type `input` (docs/internals/sql-and-types.md), `None` when the
     /// function does not take the type.
     pub fn output_type(self, input: DataType) -> Option<DataType> {
         match self.plain().0 {
@@ -557,7 +557,7 @@ impl Query {
         !self.aggs.is_empty() || !self.group_by.is_empty()
     }
 
-    /// Binds names and checks types against the table (ADR-0010: no implicit casts).
+    /// Binds names and checks types against the table (docs/internals/sql-and-types.md: no implicit casts).
     pub fn bind(&self, table: &TableDef) -> Result<BoundQuery> {
         // Names bind to live slots only (a dropped name is free for reuse).
         let column = |name: &str| -> Result<(ColumnId, DataType)> {
@@ -679,7 +679,7 @@ fn bind_expr(
         Expr::Literal(v) => BoundExpr::Literal(v.clone()),
         Expr::Cmp(op, a, b) => {
             let (a, b) = (bind_expr(a, column, budget)?, bind_expr(b, column, budget)?);
-            // ADR-0026 decision 5: same kind, and a decimal's scale (not its precision).
+            // docs/internals/sql-and-types.md: same kind, and a decimal's scale (not its precision).
             match (a.data_type(), b.data_type()) {
                 (Some(x), Some(y)) if !DataType::comparable(x, y) => {
                     return Err(Error::query_error(

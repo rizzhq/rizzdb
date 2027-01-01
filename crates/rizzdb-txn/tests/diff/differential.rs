@@ -1352,7 +1352,7 @@ const ORDERED_COVERAGE_MASTER: u64 = 0x24b;
 /// Multi-seed differential + crash-recovery sweep covering `BulkLoad`, `FtsIndex`,
 /// `JsonBitmapIndex`, `JsonShredded`, dynamic `CREATE`/`DROP`/`TRUNCATE`/`ALTER TABLE`, and
 /// ordered + bitmap indexes across `Reference`, `Lsm`, and `Column` storage (`ADR-0020`,
-/// `ADR-0046`, `ADR-0049`, `ADR-0051`).
+/// `docs/internals/indexes-and-segments.md`, `docs/internals/indexes-and-segments.md`, `docs/internals/storage-and-wal.md`).
 #[test]
 fn extended_stratum_b_histories_and_crash_recovery() {
     use rizzdb_model::history::Op;
@@ -1376,7 +1376,7 @@ fn extended_stratum_b_histories_and_crash_recovery() {
     };
     // Even seeds omit bitmap indexes (`manifest.derived` stays empty) so `Op::BulkLoadExtra` on a
     // fresh or truncated `EXTRA` table exercises direct-run WAL-bypass `Engine::bulk_load` on
-    // `Lsm` and `Column` rather than falling back to `bulk_load_batched` (`ADR-0051`).
+    // `Lsm` and `Column` rather than falling back to `bulk_load_batched` (`docs/internals/storage-and-wal.md`).
     let direct_bulk_hcfg = HistoryConfig {
         index_ratio: 0.0,
         facet_ratio: 0.0,

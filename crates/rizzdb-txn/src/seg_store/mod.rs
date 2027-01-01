@@ -1,4 +1,4 @@
-//! Thin `EngineInner` / `Txn` adapter over [`rizzdb_seg`] (`ADR-0107`, `ADR-0041`).
+//! Thin `EngineInner` / `Txn` adapter over [`rizzdb_seg`] (`docs/internals/indexes-and-segments.md`, `ADR-0041`).
 
 pub(crate) mod build;
 #[cfg(test)]

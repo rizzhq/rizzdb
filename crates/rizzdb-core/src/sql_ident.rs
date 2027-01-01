@@ -1,5 +1,5 @@
 //! Canonical `#![no_std]` SQL identifier quoting and reserved-keyword authority (`ADR-0105`,
-//! `ADR-0099`).
+//! `docs/internals/mvcc-and-transactions.md`).
 //!
 //! Higher crates (`rizzdb-funcs`, `rizzdb-sql`, `rizzdb-query`, `rizzdb-server`) consume this
 //! module instead of maintaining local identifier quoting helpers or reserved-keyword tables.
@@ -8,7 +8,7 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 
-/// Core keywords disallowed as both bare table aliases and bare column aliases (`ADR-0099`).
+/// Core keywords disallowed as both bare table aliases and bare column aliases (`docs/internals/mvcc-and-transactions.md`).
 const RESERVED_ALIAS_COMMON: &[&str] = &[
     "ALL",
     "ANALYSE",
@@ -131,7 +131,7 @@ const QUOTE_ONLY_RESERVED: &[&str] = &[
 ];
 
 /// Keywords that cannot be used as bare (unquoted, `AS`-less) table aliases (PG / `sqlparser-rs`,
-/// `ADR-0099`): prevents clause starters like `FOR` (`SELECT * FROM t FOR UPDATE`), `USING`
+/// `docs/internals/mvcc-and-transactions.md`): prevents clause starters like `FOR` (`SELECT * FROM t FOR UPDATE`), `USING`
 /// (`JOIN (...) USING (id)`), `FETCH`, `INTO`, `LATERAL`, `TABLESAMPLE`, `ISNULL`/`NOTNULL`, and
 /// core reserved keywords from being swallowed as table aliases.
 #[must_use]
@@ -143,7 +143,7 @@ pub fn is_reserved_table_alias(s: &str) -> bool {
 }
 
 /// Keywords that cannot be used as bare (unquoted, `AS`-less) column aliases (PG `AS_LABEL`,
-/// `ADR-0099`): permits common unquoted labels like `SELECT 1 key`, `SELECT 1 value`, `SELECT 1
+/// `docs/internals/mvcc-and-transactions.md`): permits common unquoted labels like `SELECT 1 key`, `SELECT 1 value`, `SELECT 1
 /// count`, while rejecting clause starters and operators (`FROM`, `WHERE`, `FOR`, `FETCH`,
 /// `ISNULL`, `NOTNULL`, `UNION`, `RETURNING`, `USING`, etc.).
 #[must_use]

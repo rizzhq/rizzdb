@@ -1356,7 +1356,7 @@ fn integer_sums_are_int8_or_overflow() {
 }
 
 /// Decimal `*` and `/` values carry the scale their type states, so aggregates, group keys and
-/// derived-table columns read them as PostgreSQL computes them (ADR-0026): `*` at `s1 + s2`,
+/// derived-table columns read them as PostgreSQL computes them (docs/internals/sql-and-types.md): `*` at `s1 + s2`,
 /// `/` at 16 fractional digits.
 #[test]
 fn decimal_products_and_quotients_aggregate_at_their_stated_scale() {

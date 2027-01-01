@@ -1,4 +1,4 @@
-//! Deterministic hostile-environment fault tests (`ADR-0011`, `ADR-0017`, `ADR-0038`):
+//! Deterministic hostile-environment fault tests (`ADR-0011`, `ADR-0017`, `docs/internals/storage-and-wal.md`):
 //! bounded-path allocation failure, file-descriptor exhaustion (`EMFILE`) during open/compaction/
 //! backup, clock-driven I/O latency & stalls, and forward/backward `SimClock` jumps.
 

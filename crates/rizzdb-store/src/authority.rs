@@ -1,9 +1,9 @@
-//! The types every table storage shares (ADR-0013, ADR-0024): the applied mutation, the checkpoint
+//! The types every table storage shares (docs/internals/mvcc-and-transactions.md, docs/internals/storage-and-wal.md): the applied mutation, the checkpoint
 //! ticket and files, the retained values of an index prune (defined with the index code,
 //! re-exported here), and the full-state durability
 //! helpers of the reference and columnar tables. The traits themselves are in `table.rs`
 //! ([`crate::TableReader`], [`crate::ApplySink`], [`crate::DurableComponent`], [`crate::Gc`]).
-//! They replace `Authority`, the single trait of ADR-0013.
+//! They replace `Authority`, the single trait of docs/internals/mvcc-and-transactions.md.
 
 #[cfg(feature = "testing")]
 use rizzdb_core::TableDef;
@@ -63,7 +63,7 @@ pub struct RetainedBatch {
 pub struct Applied<'a> {
     /// The mutation.
     pub mutation: &'a RowMutation,
-    /// The full after-image: a put's row, or a patch's resolved image (ADR-0027 decision 2:
+    /// The full after-image: a put's row, or a patch's resolved image (docs/internals/storage-and-wal.md:
     /// built in `prepare`, or in replay from the version the patch supersedes); `None` for a
     /// delete. Storages and representations read rows from here, never from a `Put`.
     pub row: Option<&'a Row>,
@@ -119,7 +119,7 @@ impl<'a> Applied<'a> {
 pub struct Prev<'a> {
     /// Its encoded length (`row_len`).
     pub len: u32,
-    /// Its encoded primary key (ADR-0025), or `None` for a table without a primary key.
+    /// Its encoded primary key (docs/internals/storage-and-wal.md), or `None` for a table without a primary key.
     pub key: Option<&'a Key>,
 }
 

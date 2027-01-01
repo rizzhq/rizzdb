@@ -1,4 +1,4 @@
-//! Bitmap & facet [`SegmentFamily`] adapter over [`SegmentedIndexStore`] (`ADR-0107`, `ADR-0083`).
+//! Bitmap & facet [`SegmentFamily`] adapter over [`SegmentedIndexStore`] (`docs/internals/indexes-and-segments.md`, `ADR-0083`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -40,7 +40,7 @@ pub(crate) struct BitmapMetrics {
     pub(crate) unchanged_skips: Vec<AtomicU64>,
 }
 
-/// [`SegmentFamily`] implementation for `IndexKind::Bitmap` (`ADR-0107`).
+/// [`SegmentFamily`] implementation for `IndexKind::Bitmap` (`docs/internals/indexes-and-segments.md`).
 #[derive(Debug)]
 pub(crate) struct BitmapFamily;
 

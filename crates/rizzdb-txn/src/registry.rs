@@ -1,4 +1,4 @@
-//! Snapshot pins and the two horizons (ADR-0006 as amended by ADR-0017).
+//! Snapshot pins and the two horizons (docs/internals/mvcc-and-transactions.md as amended by ADR-0017).
 //!
 //! Every pin has a kind (read-write, read-only, maintenance) and a creation time from the
 //! engine's clock. The **conflict horizon** is the oldest read-write pin (or `visible_ts`), the
@@ -195,7 +195,7 @@ pub struct SnapshotRegistry {
     expirations: std::sync::atomic::AtomicU64,
     /// Read-only pins revoked over budget.
     revocations: std::sync::atomic::AtomicU64,
-    /// Pins released (dropped), for the GC task's due rule (ADR-0042 decision 3).
+    /// Pins released (dropped), for the GC task's due rule (docs/internals/storage-and-wal.md).
     releases: std::sync::atomic::AtomicU64,
     /// Lock statistics of the owning engine (disabled for a standalone registry).
     locks: std::sync::Arc<LockStats>,

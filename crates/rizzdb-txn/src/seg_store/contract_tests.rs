@@ -1,6 +1,6 @@
 //! Shared parameterized conformance suite for [`SegmentFamily`], [`DerivedIndexStore`], and
 //! [`BlockCacheAdapter`] (`SegmentCache`) across `BitmapFamily`, `JsonBitmapFamily`, and
-//! `FtsFamily` (`ADR-0107`, `ADR-0119`).
+//! `FtsFamily` (`docs/internals/indexes-and-segments.md`, `ADR-0119`).
 
 #![allow(clippy::unwrap_used)]
 
@@ -364,7 +364,7 @@ fn verify_segment_family_and_store_contract<F: SegmentFamily>(
     // 4. `PendingRetry` state reports `MaintainOutcome::NeedsRetry`, surfaces in
     //    `maintain_live_all`'s pending ID list, and caps `cap_gc_horizon` at
     //    `stale_manifest_replay_from` across `PendingRetry`, `ActiveScan` retry, and repeated
-    //    `park_pending_retry` until `finish_building` clears it (`ADR-0083`, `ADR-0107`).
+    //    `park_pending_retry` until `finish_building` clears it (`ADR-0083`, `docs/internals/indexes-and-segments.md`).
     let retry_id = IndexId::new(matching_def.id.get() + 100);
     let mut retry_def = matching_def.clone();
     retry_def.id = retry_id;

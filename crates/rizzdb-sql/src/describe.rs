@@ -65,7 +65,7 @@ fn format_param_types(params: Vec<DataType>, param_count: usize) -> Vec<Option<D
 /// slots with `param_hints` (e.g. client-declared OIDs from a PostgreSQL Extended Query `Parse`
 /// message).
 ///
-/// Delegates queries and DML directly to [`crate::bound::bind`] (`ADR-0068`, `ADR-0079`) so
+/// Delegates queries and DML directly to [`crate::bound::bind`] (`docs/internals/sql-and-types.md`, `ADR-0079`) so
 /// `describe` and `bind` share a single strict analysis pipeline and cannot diverge on accepted
 /// queries, parameter types, or output column types.
 ///

@@ -1022,7 +1022,7 @@ impl PgOtelStore {
         }
 
         // Build `system` payload from scraped server `process_*`, `rizzdb_runtime_*`, and
-        // `rizzdb_storage_*` metrics (`ADR-0120`), computing CPU delta % and sparklines here so
+        // `rizzdb_storage_*` metrics (`docs/internals/memory-and-io.md`), computing CPU delta % and sparklines here so
         // `rizzdb-server` stays stateless.
         let system_json = if reachable && m.contains_key("process_start_time_seconds") {
             let now_ms = (now_ns / 1_000_000).max(0) as u64;

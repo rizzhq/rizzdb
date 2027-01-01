@@ -1,6 +1,6 @@
 //! Offline CBMC formal verification harnesses (`cargo kani -p rizzdb-server --no-default-features`).
 //!
-//! Verifies the untrusted network boundary (`ADR-0100`, `ADR-0110`, `ADR-0111`):
+//! Verifies the untrusted network boundary (`docs/internals/server-and-security.md`, `ADR-0110`, `docs/internals/server-and-security.md`):
 //! 1. PostgreSQL v3.0 wire primitive readers (`read_i16`, `read_i32`) and startup control-packet
 //!    parser (`SSLRequest`, `GSSENCRequest`, `CancelRequest`, v3 startup) are total and
 //!    panic-free on arbitrary bytes and `usize` offsets.
@@ -23,7 +23,7 @@ use crate::wire::{StartupPacket, classify_startup_control, read_i16_opt, read_i3
 
 /// Proves PostgreSQL v3.0 wire primitive readers (`read_i16_opt`, `read_i32_opt`) never panic or
 /// overflow on arbitrary byte slices and arbitrary `usize` offsets including `usize::MAX`
-/// (`ADR-0100`).
+/// (`docs/internals/server-and-security.md`).
 #[kani::proof]
 #[kani::unwind(4)]
 fn kani_pg_wire_readers_panic_free() {
@@ -49,7 +49,7 @@ fn kani_pg_wire_readers_panic_free() {
 
 /// Proves `classify_startup_control` cleanly classifies arbitrary 0..=16 byte pre-auth packets
 /// (`SSLRequest`, `GSSENCRequest`, `CancelRequest`, truncated `<4B`, unsupported protocol codes,
-/// and `PG_PROTOCOL_V3` handoff) without panicking (`ADR-0100`, `ADR-0110`).
+/// and `PG_PROTOCOL_V3` handoff) without panicking (`docs/internals/server-and-security.md`, `ADR-0110`).
 #[kani::proof]
 #[kani::unwind(4)]
 fn kani_pg_wire_startup_control_panic_free() {
@@ -69,7 +69,7 @@ fn kani_pg_wire_startup_control_panic_free() {
 }
 
 /// Proves `constant_time_eq` matches exact byte-slice equality across equal and unequal lengths
-/// (`ADR-0111`).
+/// (`docs/internals/server-and-security.md`).
 #[kani::proof]
 #[kani::unwind(10)]
 fn kani_scram_constant_time_eq_exact() {
@@ -84,7 +84,7 @@ fn kani_scram_constant_time_eq_exact() {
 }
 
 /// Proves `base64_decode_bytes` is total/panic-free across every 4-byte block (all valid Base64,
-/// padding, and non-ASCII/invalid byte combinations; `ADR-0111`).
+/// padding, and non-ASCII/invalid byte combinations; `docs/internals/server-and-security.md`).
 #[kani::proof]
 #[kani::unwind(6)]
 fn kani_scram_base64_decode_panic_free() {
@@ -95,7 +95,7 @@ fn kani_scram_base64_decode_panic_free() {
 }
 
 /// Proves X.509 DER `signatureAlgorithm` TLV parser never panics or reads out of bounds on
-/// arbitrary network certificate bytes (`ADR-0111`).
+/// arbitrary network certificate bytes (`docs/internals/server-and-security.md`).
 #[kani::proof]
 #[kani::unwind(8)]
 fn kani_scram_x509_der_oid_parser_panic_free() {

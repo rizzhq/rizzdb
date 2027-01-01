@@ -476,7 +476,7 @@ impl crate::Txn<'_> {
 
     /// Rows with their tuple of ordered index `i` in `range`, in index order (tuple, then
     /// `RowId`), at most `limit`, at the snapshot with the write set overlaid (ADR-0029).
-    /// `NotCovered` unless the index is ready at the snapshot and not dropped since (ADR-0030
+    /// `NotCovered` unless the index is ready at the snapshot and not dropped since (docs/internals/indexes-and-segments.md
     /// decision 7).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.

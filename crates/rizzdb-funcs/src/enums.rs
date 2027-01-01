@@ -1,5 +1,5 @@
 //! Built-in PostgreSQL `ENUM` introspection functions: `enum_first`, `enum_last`, `enum_range`
-//! (`ADR-0130`).
+//! (`docs/internals/sql-and-types.md`).
 
 use rizzdb_core::ctx::Resources;
 use rizzdb_core::{ArrayElemType, ArrayVal, EnumTypeId, EnumVal, Error, Result, Value};

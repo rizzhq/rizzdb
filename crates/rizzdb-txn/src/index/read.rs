@@ -364,7 +364,7 @@ impl Txn<'_> {
     }
 
     /// The transaction's own inserted and updated rows of `def`'s table (in-memory and spilled,
-    /// `ADR-0102`) whose code at its position is `value` (or the band of a banded position), in
+    /// `docs/internals/mvcc-and-transactions.md`) whose code at its position is `value` (or the band of a banded position), in
     /// `RowId` order.
     fn own_matches(
         &self,

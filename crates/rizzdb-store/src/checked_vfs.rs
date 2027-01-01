@@ -178,7 +178,7 @@ impl Vfs for CheckedVfs {
         self.inner.prefers_preallocation()
     }
 
-    /// Forwarded (ADR-0038: required, so this wrapper cannot lose the lock).
+    /// Forwarded (docs/internals/storage-and-wal.md: required, so this wrapper cannot lose the lock).
     fn lock(&self) -> Result<Box<dyn rizzdb_log::VfsLock>> {
         self.check.op("lock", Some(rizzdb_log::LOCK_FILE));
         self.inner.lock()
@@ -359,7 +359,7 @@ mod tests {
         )
     }
 
-    /// The wrapper forwards the lock, `exists`, and `export` (ADR-0038): a lock through it
+    /// The wrapper forwards the lock, `exists`, and `export` (docs/internals/storage-and-wal.md): a lock through it
     /// excludes one through another wrapper of the same directory and one on the raw file
     /// system, on `SimVfs` and on `StdVfs`.
     #[test]

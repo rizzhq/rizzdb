@@ -1,4 +1,4 @@
-//! Typed validation error enum for WAL replay, catalog history, and component checks (`ADR-0124`).
+//! Typed validation error enum for WAL replay, catalog history, and component checks (`docs/internals/crates-and-errors.md`).
 
 use std::fmt;
 
@@ -7,7 +7,7 @@ use rizzdb_core::{CatalogVersion, ColumnId, IndexId, RowId, TableId, Timestamp};
 use crate::codec::CodecError;
 
 /// Semantic validation failure on a WAL record, catalog transition, or system/table component
-/// (`ADR-0124`).
+/// (`docs/internals/crates-and-errors.md`).
 ///
 /// Carries typed classification for structural checks and formatted diagnostic context for
 /// catalog/row-level violations (such as table names, primary keys, and schema rule errors)

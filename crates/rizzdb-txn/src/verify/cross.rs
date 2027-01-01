@@ -65,7 +65,7 @@ impl EngineInner {
 
             let ordered_ixs = collect_ordered_indexes(ro, table_def, &indexes);
             // Filter each derived index family by snapshot readiness/coverage so concurrent online
-            // index builds do not produce false positives (`ADR-0101`).
+            // index builds do not produce false positives (`docs/internals/storage-and-wal.md`).
             let bitmap_ixs: Vec<&IndexDef> = indexes
                 .iter()
                 .filter(|ix| {
@@ -233,7 +233,7 @@ fn collect_ordered_indexes<'a>(
 }
 
 /// Checks out-of-row `.blb` registration & bounds BEFORE resolving the row via pooled
-/// `VfsBlobReader` (`ADR-0101`, `ADR-0106`).
+/// `VfsBlobReader` (`docs/internals/storage-and-wal.md`, `ADR-0106`).
 fn verify_row_blob_bounds(
     table_def: &TableDef,
     rid: RowId,
@@ -281,7 +281,7 @@ fn verify_row_blob_bounds(
 }
 
 /// Forward presence & uniqueness check for ordered indexes (`O(1)` RAM per row), counting how
-/// many live rows satisfy each index's predicate for the pigeonhole count check (`ADR-0131`).
+/// many live rows satisfy each index's predicate for the pigeonhole count check (`docs/internals/indexes-and-segments.md`).
 fn verify_row_ordered_indexes(
     ro: &Txn,
     table_def: &TableDef,
@@ -414,7 +414,7 @@ fn sample_row_derived_indexes(
     }
 
     // Bounded samples for FTS indexes: extract both `Text` and `Json` columns with
-    // `extract_title_body_into` and tokenize with `emit_parts = true` (`ADR-0101`).
+    // `extract_title_body_into` and tokenize with `emit_parts = true` (`docs/internals/storage-and-wal.md`).
     for (fi, (_, cols)) in fts_ixs.iter().enumerate() {
         crate::fts::extract_title_body_into(
             row,
@@ -685,7 +685,7 @@ fn verify_json_bitmap_indexes(
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
     // Compute exact expected counts for sampled JSON bitmap probes in one bounded projected
-    // column pass (`ADR-0101`).
+    // column pass (`docs/internals/storage-and-wal.md`).
     let mut json_expected: Vec<Vec<u64>> = json_probes
         .iter()
         .map(|probes| vec![0u64; probes.len()])

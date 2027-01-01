@@ -1,6 +1,6 @@
-//! Encoded keys (ADR-0025): the memcomparable encoding of one value per key column.
+//! Encoded keys (docs/internals/storage-and-wal.md): the memcomparable encoding of one value per key column.
 //!
-//! A component is encoded by its physical type (ADR-0026 decision 2), with no type tag (the
+//! A component is encoded by its physical type (docs/internals/sql-and-types.md), with no type tag (the
 //! table's definition fixes each column's type) and no NULL marker (key columns are NOT NULL):
 //!
 //! - `I64` (`Int64`, decimal units, days, microseconds): 8 bytes big-endian of
@@ -13,7 +13,7 @@
 //! equals the lexicographic order of their value tuples under `Value`'s order, and the encoding
 //! of a tuple prefix is a byte prefix of the encoding of every tuple extending it.
 //!
-//! Ordered-index entries (ADR-0029 decision 2, ADR-0025's reserved forms) add two component
+//! Ordered-index entries (ADR-0029 decision 2, docs/internals/storage-and-wal.md's reserved forms) add two component
 //! forms, [`Key::encode_index`]: a nullable column's component is `0x00` (NULL, nothing
 //! follows) or `0x01` and the NOT NULL form, and a `Float64` is its IEEE bits big-endian with the
 //! sign bit flipped for a non-negative value and every bit flipped for a negative one (the
@@ -61,7 +61,7 @@ const PRESENT: u8 = 0x01;
 /// Bytes of the `RowId.sequence` suffix of an index entry.
 pub const ROW_SUFFIX: usize = 8;
 
-/// Maximum encoded byte length of a stored primary key or ordered-index entry (`ADR-0025`).
+/// Maximum encoded byte length of a stored primary key or ordered-index entry (`docs/internals/storage-and-wal.md`).
 ///
 /// Keeps `RunRef::{min_key, max_key}` bounded so valid committed keys can never overflow
 /// `MAX_MANIFEST_LEN` (64 MiB) during flushing, checkpointing, or recovery. Lookup probes are
@@ -117,7 +117,7 @@ impl IndexColumn {
     }
 
     /// Whether entries of an index containing this column carry a post-tuple, pre-`RowId`
-    /// lossless `(months, days)` trailer (`INTERVAL` and `INTERVAL[]`; `ADR-0127`).
+    /// lossless `(months, days)` trailer (`INTERVAL` and `INTERVAL[]`; `docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub const fn has_lossless_trailer(self) -> bool {
@@ -128,7 +128,7 @@ impl IndexColumn {
     }
 }
 
-/// An encoded key: the memcomparable encoding of one value per key column (ADR-0025).
+/// An encoded key: the memcomparable encoding of one value per key column (docs/internals/storage-and-wal.md).
 /// Byte order equals tuple order under `Value`'s order for keys of one table.
 ///
 /// A key of at most [`Key::INLINE`] bytes is held inline, without an allocation; a longer one
@@ -160,7 +160,7 @@ impl core::hash::Hash for Key {
 }
 
 impl Ord for Key {
-    /// Byte order (ADR-0025). Keys of eight bytes or more compare their first eight as one
+    /// Byte order (docs/internals/storage-and-wal.md). Keys of eight bytes or more compare their first eight as one
     /// big-endian integer first (an `Int64` key in one comparison, since ordered maps of keys
     /// compare many times per lookup), then the rest.
     #[inline]
@@ -345,7 +345,7 @@ impl Key {
     }
 
     /// Whether entries over `cols` append a post-tuple, pre-`RowId` lossless trailer
-    /// (`INTERVAL` or `INTERVAL[]`; `ADR-0127`).
+    /// (`INTERVAL` or `INTERVAL[]`; `docs/internals/sql-and-types.md`).
     #[inline]
     #[must_use]
     pub fn cols_have_lossless_trailer(cols: &[IndexColumn]) -> bool {
@@ -364,7 +364,7 @@ impl Key {
     /// The ordered-index entry of `tuple` (one value per entry of `cols`) for row `row`:
     /// the sort-key tuple's encoding, an optional lossless `(months, days)` trailer when
     /// [`Self::cols_have_lossless_trailer`] is true, then `row.sequence` big-endian
-    /// (ADR-0029 decision 2, `ADR-0127`).
+    /// (ADR-0029 decision 2, `docs/internals/sql-and-types.md`).
     ///
     /// # Errors
     ///
@@ -563,7 +563,7 @@ impl Key {
     }
 
     /// The sort-key tuple prefix of an ordered-index entry of `cols` (excluding any post-tuple
-    /// lossless trailer and the trailing 8-byte `RowId` suffix; `ADR-0127`).
+    /// lossless trailer and the trailing 8-byte `RowId` suffix; `docs/internals/sql-and-types.md`).
     ///
     /// O(1) when `!Self::cols_have_lossless_trailer(cols)`. Returns `None` if the bytes do not
     /// begin with a valid sort-key tuple for `cols` followed by at least `ROW_SUFFIX` bytes.
@@ -720,7 +720,7 @@ impl KeyBuf {
     }
 }
 
-/// Exact encoded byte length of one non-NULL key component (`ADR-0025`).
+/// Exact encoded byte length of one non-NULL key component (`docs/internals/storage-and-wal.md`).
 #[inline]
 fn encoded_component_len(t: DataType, v: &Value) -> usize {
     match v.physical_for(t) {
@@ -745,7 +745,7 @@ fn encoded_component_len(t: DataType, v: &Value) -> usize {
 
 /// Exact byte length of the post-tuple lossless trailer contributed by one non-NULL ordered-index
 /// component (`8` bytes for `Interval`, `8 * non_null_elems` for `Interval[]`, `0` otherwise;
-/// `ADR-0127`).
+/// `docs/internals/sql-and-types.md`).
 #[inline]
 fn lossless_trailer_len(t: DataType, v: &Value) -> usize {
     match v.physical_for(t) {
@@ -756,7 +756,7 @@ fn lossless_trailer_len(t: DataType, v: &Value) -> usize {
 }
 
 /// Appends the unflipped post-tuple lossless `(months: i32 BE, days: i32 BE)` trailer for every
-/// non-NULL `Interval` or `Interval[]` element in `tuple` (`ADR-0127`).
+/// non-NULL `Interval` or `Interval[]` element in `tuple` (`docs/internals/sql-and-types.md`).
 fn push_index_lossless_trailer(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) {
     for (c, v) in cols.iter().zip(tuple) {
         if !c.has_lossless_trailer() || matches!(v, Value::Null) {
@@ -792,7 +792,7 @@ pub(crate) fn succ_bytes_into(b: &[u8], out: &mut [u8]) -> Option<usize> {
 }
 
 /// Appends the prefix-free, order-preserving NUL-escaped encoding of raw `bytes` (each `0x00`
-/// becomes `0x00 0xFF`, terminated by `0x00 0x00`; `ADR-0025`) into `out` (`out.len() >= 2*bytes.len() + 2`),
+/// becomes `0x00 0xFF`, terminated by `0x00 0x00`; `docs/internals/storage-and-wal.md`) into `out` (`out.len() >= 2*bytes.len() + 2`),
 /// returning the written byte count.
 #[cfg(kani)]
 pub(crate) fn encode_text_bytes_into(bytes: &[u8], out: &mut [u8]) -> usize {
@@ -870,7 +870,7 @@ fn push_component(out: &mut KeyBuf, t: DataType, v: &Value) {
         | Physical::Json(_)
         | Physical::Bytes(_)
         | Physical::Array(_) => {
-            panic!("{v:?} cannot be a key component (ADR-0025)")
+            panic!("{v:?} cannot be a key component (docs/internals/storage-and-wal.md)")
         }
     }
 }
@@ -964,7 +964,7 @@ enum DecodedSortSlot {
 /// Decodes the sort-key portion of one ordered-index column `c` from the front of `bytes`.
 ///
 /// For `INTERVAL` and `INTERVAL[]`, preserves the raw comparison `span`s so [`Key::decode_index`]
-/// can apply the post-tuple `(months, days)` lossless trailer (`ADR-0127`).
+/// can apply the post-tuple `(months, days)` lossless trailer (`docs/internals/sql-and-types.md`).
 fn decode_index_sort_slot(bytes: &[u8], c: IndexColumn) -> Option<(DecodedSortSlot, &[u8])> {
     let flip = if c.desc { 0xFF } else { 0x00 };
     let bytes = if c.nullable {
@@ -995,7 +995,7 @@ fn decode_index_sort_slot(bytes: &[u8], c: IndexColumn) -> Option<(DecodedSortSl
 /// Decodes one component of ordered-index column `c` from the front of `bytes`.
 ///
 /// For `INTERVAL` and `INTERVAL[]` prefixes without a lossless trailer, reconstructs canonical
-/// intervals preserving `span_micros` (`ADR-0127`).
+/// intervals preserving `span_micros` (`docs/internals/sql-and-types.md`).
 fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])> {
     let flip = if c.desc { 0xFF } else { 0x00 };
     let bytes = if c.nullable {

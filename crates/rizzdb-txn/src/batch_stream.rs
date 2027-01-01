@@ -10,7 +10,7 @@
 //! more rows than the current batch still takes: the surplus is kept (full batches wait in a
 //! queue), so no batch holds more than `EngineConfig::stream_batch_rows` rows, and a batch is
 //! handed over once it holds about [`crate::chunked::CHUNK_BYTES`] of values, so wide rows
-//! cannot make one batch the whole table (ADR-0067). The first
+//! cannot make one batch the whole table (docs/internals/query-execution.md). The first
 //! batches built from several chunks are smaller ([`FIRST_BATCH_ROWS`], then four times as
 //! many each).
 //!
@@ -132,7 +132,7 @@ impl<'t> BatchStream<'t> {
     }
 
     /// Like [`BatchStream::open_filtered`], additionally pushing typed JSON path filters and
-    /// subcolumn projections into the storage cursor and own-writes overlay (ADR-0049).
+    /// subcolumn projections into the storage cursor and own-writes overlay (docs/internals/indexes-and-segments.md).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with_json(
         txn: &'t Txn<'t>,
@@ -207,7 +207,7 @@ impl<'t> BatchStream<'t> {
     }
 
     /// A stream of `columns` of `t` over `cursor`, with `txn`'s own writes of `t` (both
-    /// in-memory and spilled, `ADR-0102`) overlaid.
+    /// in-memory and spilled, `docs/internals/mvcc-and-transactions.md`) overlaid.
     #[allow(clippy::too_many_arguments)]
     fn over(
         txn: &'t Txn<'t>,
@@ -315,7 +315,7 @@ impl<'t> BatchStream<'t> {
     /// when unmetered or when `batch` already fits in the statement's remaining query memory
     /// budget, otherwise half the remaining budget so oversized columnar chunks split cleanly
     /// before batch charging trips `MemoryBudgetExceeded` ahead of downstream spilling operators
-    /// (`ADR-0067`, `ADR-0080`).
+    /// (`docs/internals/query-execution.md`, `ADR-0080`).
     fn move_through_byte_limit(&self, batch: &Batch) -> usize {
         let stmt = self.txn.statement();
         if let Some(rem) = stmt

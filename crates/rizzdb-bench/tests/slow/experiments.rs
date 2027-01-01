@@ -329,7 +329,7 @@ fn rizzdb_memory_bin() -> String {
 }
 
 /// The `rizzdb-memory build-transient` self-test (handover builds, the live heap's peak kept by
-/// the counting allocator during each (ADR-0028), at `N / 4` and `N` rows) finds each build's
+/// the counting allocator during each (docs/internals/memory-and-io.md), at `N / 4` and `N` rows) finds each build's
 /// transient heap within two measured scan chunks plus the builder's computed terms, and the
 /// low-cardinality transients flat in `N` (streaming builds; the binary asserts it). `N` is
 /// 200 000 in release builds and 100 000 in debug builds, where the full run takes about a minute.

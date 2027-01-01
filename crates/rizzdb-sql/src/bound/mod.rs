@@ -201,7 +201,7 @@ impl Parsed {
     #[must_use]
     pub fn literals_as_params(&self) -> Option<(Self, Vec<Value>)> {
         use crate::parser::{SqlExpr, SqlUpdateExpr};
-        // recursion-bounded: parsed WHERE expression height is bounded by Limit::TreeDepth (ADR-0066)
+        // recursion-bounded: parsed WHERE expression height is bounded by Limit::TreeDepth (docs/internals/sql-and-types.md)
         fn comparisons(e: &mut SqlExpr, take: &mut impl FnMut(&mut SqlExpr)) {
             match e {
                 SqlExpr::And(a, b) | SqlExpr::Or(a, b) => {

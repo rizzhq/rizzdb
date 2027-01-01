@@ -47,7 +47,7 @@ pub(crate) const CODEC_FNS: [&str; 6] = [
     "get_data_type",
 ];
 
-/// Phase 22 (exit 4, ADR-0026 decision 3): one type-dispatch point. Outside test code and the
+/// Single type-dispatch point (`docs/internals/sql-and-types.md`): one type-dispatch point. Outside test code and the
 /// functions named in `exempt_fns`, no code names a `Decimal`, `Date` or `Timestamp` variant of
 /// `Value`, `DataType` or `TypeKind`: as `Enum::Variant` or `Self::Variant`, through a glob or
 /// braced import of the enum's variants, or behind a renaming import or a type alias of the
@@ -124,7 +124,7 @@ const LIMIT_CONSTS: [&str; 10] = [
     "MAX_WINDOWS",
 ];
 
-/// ADR-0066 (query limits): a frontend limit is named outside test code only through
+/// Frontend query limits (`docs/internals/sql-and-types.md`): a frontend limit is named outside test code only through
 /// `Limit`, so `Limit::check` is the one place it is compared and its error worded.
 pub(crate) fn limit_uses(src: &Source) -> BTreeSet<usize> {
     let t = &src.toks;
@@ -145,7 +145,7 @@ pub(crate) fn limit_uses(src: &Source) -> BTreeSet<usize> {
 }
 
 /// The `Txn` / `Reader` reads that return a whole key range, index range or id list in one
-/// `Vec` or `Batch` (ADR-0067).
+/// `Vec` or `Batch` (`docs/internals/query-execution.md`).
 /// The execution and storage crates the thread-locals check covers (ADR-0080).
 pub(super) const THREAD_LOCAL_CRATES: [&str; 11] = [
     "rizzdb-core",
@@ -181,7 +181,7 @@ fn statement_start(t: &[Tok], i: usize) -> usize {
         .map_or(t[i].line, |k| t[k + 1].line)
 }
 
-/// ADR-0067 (row cursors): outside `rizzdb-txn`, a range is read through the streaming
+/// Streaming row cursors (`ADR-0080`, `docs/internals/query-execution.md`): outside `rizzdb-txn`, a range is read through the streaming
 /// cursors (`scan_range_stream`, `index_ranges_stream`); a call of a whole-range read
 /// ([`WHOLE_READS`]) outside test code needs a `// whole-read: <why it is bounded>` marker, on
 /// its line, the line above it, or anywhere from the line above its statement (rustfmt keeps
@@ -303,7 +303,7 @@ pub(crate) fn thread_locals(src: &Source) -> BTreeSet<usize> {
         .collect()
 }
 
-/// ADR-0068 (one namespace): the FROM clause's scoping rules live in `BindScope`
+/// Single FROM-clause namespace (`ADR-0062`, `docs/internals/sql-and-types.md`): the FROM clause's scoping rules live in `BindScope`
 /// (`crates/rizzdb-sql/src/ir.rs`). Elsewhere, outside test code and without a
 /// `// scope: <why>` marker, a read of a join's `.natural` flag is reported unless it is passed
 /// to `push_join(..)` or copied into a struct literal (`natural: j.natural`), and so is any use

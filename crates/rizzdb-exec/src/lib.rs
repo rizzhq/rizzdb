@@ -374,7 +374,7 @@ impl Prepared {
         })
     }
 
-    /// The `EXPLAIN` text of the statement run with `params` (ADR-0086), and its first table
+    /// The `EXPLAIN` text of the statement run with `params` (docs/internals/query-execution.md), and its first table
     /// read's line (what the statement's stats name). Subqueries the plan
     /// runs once are run for it.
     ///

@@ -1,5 +1,5 @@
 //! The key log: the key tree's memtable, applying the delta log's single-writer discipline
-//! (ADR-0016) to byte keys.
+//! (docs/internals/mvcc-and-transactions.md) to byte keys.
 //!
 //! Entries `(key, ts, owner)` (owner a `RowId.sequence`, or [`TOMBSTONE`]) live in an
 //! append-only set-once [`Arena`] in log order (= commit order). The single writer sets an

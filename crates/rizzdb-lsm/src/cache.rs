@@ -557,7 +557,7 @@ impl BlockCache {
     fn shard(&self, key: &Key) -> MutexGuard<'_, Shard> {
         // Allocation-free hash of the key. The part is in it: a group's chunks spread over
         // the shards, so groups that are large against a shard still fill the cache evenly
-        // (ADR-0034, amendment of 2026-12-05).
+        // (docs/internals/storage-and-wal.md, amendment of 2026-12-05).
         let mut h = key.0.get().wrapping_mul(0x9e37_79b9_7f4a_7c15);
         h ^= key.1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
         h ^= u64::from(key.2).wrapping_mul(0xd6e8_feb8_6659_fd93);

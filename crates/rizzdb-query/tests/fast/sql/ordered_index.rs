@@ -2271,7 +2271,7 @@ fn shredded_json_multi_get_and_bitmap_scan_parity() {
     }
 }
 
-/// End-to-end ordered and unique index tests for `INTERVAL` and `INTERVAL[]` (`ADR-0127`):
+/// End-to-end ordered and unique index tests for `INTERVAL` and `INTERVAL[]` (`docs/internals/sql-and-types.md`):
 /// verifies lossless Index-Only Scan / `MIN`/`MAX` (distinguishing `'1 mon'`, `'30 days'`, and
 /// `'720:00:00'`), composite `(iv, b)` ordering, `UNIQUE` rejection of `'30 days'` against
 /// `'1 mon'` (both live `INSERT` and `CREATE UNIQUE INDEX` backfill validation), self-update

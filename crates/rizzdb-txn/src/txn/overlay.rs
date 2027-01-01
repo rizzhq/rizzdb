@@ -1,5 +1,5 @@
 //! Encapsulated per-transaction write overlay unifying in-memory writes and disk-backed spilled
-//! runs (`ADR-0102`, `ADR-0081`).
+//! runs (`docs/internals/mvcc-and-transactions.md`, `ADR-0081`).
 //!
 //! Both `writes` and `spilled` are private to this module so no read, scan, index, facet, or FK
 //! path can inspect only in-memory writes while silently bypassing spilled runs.
@@ -20,7 +20,7 @@ pub(super) type ChunkedOverlayParts = (
 );
 
 /// Streaming, peekable, ascending-`RowId` iterator over all active (non-`Cancelled`) writes of
-/// one table across both in-memory `writes` and disk-backed `spilled` runs (`ADR-0102`).
+/// one table across both in-memory `writes` and disk-backed `spilled` runs (`docs/internals/mvcc-and-transactions.md`).
 pub(crate) struct TableWriteIter<'a> {
     inner: TableWriteIterInner<'a>,
 }
@@ -108,7 +108,7 @@ impl<'a> TableWriteIter<'a> {
     }
 }
 
-/// Unified per-transaction write overlay (`ADR-0102`).
+/// Unified per-transaction write overlay (`docs/internals/mvcc-and-transactions.md`).
 #[derive(Debug, Default)]
 pub(crate) struct WriteOverlay {
     writes: BTreeMap<(TableId, RowId), WriteOp>,
@@ -198,7 +198,7 @@ impl WriteOverlay {
     }
 
     /// Streaming peekable iterator over all active (non-`Cancelled`) writes for `table`, in
-    /// strict ascending `RowId` order (`ADR-0102`).
+    /// strict ascending `RowId` order (`docs/internals/mvcc-and-transactions.md`).
     pub(crate) fn table_iter(&self, table: TableId) -> Result<TableWriteIter<'_>> {
         if let Some(spilled) = &self.spilled
             && spilled.has_table(table)

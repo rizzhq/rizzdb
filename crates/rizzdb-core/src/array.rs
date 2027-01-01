@@ -634,7 +634,7 @@ pub fn encode_pg_binary_array(raw: &str, elem_dt: DataType, out: &mut Vec<u8>) -
 }
 
 /// Parses a PostgreSQL `int2vector` (OID 22) text literal: whitespace-separated `i16`s, 1D,
-/// 0-based (`lbound = 0`), no `NULL`s (`ADR-0104`).
+/// 0-based (`lbound = 0`), no `NULL`s (`docs/internals/sql-and-types.md`).
 pub fn parse_pg_int2vector(raw: &str) -> Result<crate::array_val::ArrayVal> {
     let s = raw.trim();
     if s.is_empty() {
@@ -658,7 +658,7 @@ pub fn parse_pg_int2vector(raw: &str) -> Result<crate::array_val::ArrayVal> {
 }
 
 /// Parses a PostgreSQL `oidvector` (OID 30) text literal: whitespace-separated OIDs (`u32` stored
-/// as `Int64`), 1D, 0-based (`lbound = 0`), no `NULL`s (`ADR-0104`).
+/// as `Int64`), 1D, 0-based (`lbound = 0`), no `NULL`s (`docs/internals/sql-and-types.md`).
 pub fn parse_pg_oidvector(raw: &str) -> Result<crate::array_val::ArrayVal> {
     let s = raw.trim();
     if s.is_empty() {
@@ -682,7 +682,7 @@ pub fn parse_pg_oidvector(raw: &str) -> Result<crate::array_val::ArrayVal> {
 }
 
 /// Decodes a PostgreSQL v3 binary array cell into a typed binary [`crate::array_val::ArrayVal`],
-/// resolving enum labels via `enums` (`ADR-0130`).
+/// resolving enum labels via `enums` (`docs/internals/sql-and-types.md`).
 pub fn decode_pg_binary_array_val_with_enums(
     bytes: &[u8],
     expected_elem: Option<DataType>,

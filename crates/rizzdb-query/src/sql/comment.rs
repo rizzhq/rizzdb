@@ -1,4 +1,4 @@
-//! SQL `COMMENT ON ... IS { 'text' | NULL }` execution (`ADR-0132`).
+//! SQL `COMMENT ON ... IS { 'text' | NULL }` execution (`docs/internals/mvcc-and-transactions.md`).
 
 use rizzdb_core::{CommentTarget, Error, QueryErrorKind, Result, TableDef, TableId};
 use rizzdb_sql::utility::CommentObject;

@@ -38,7 +38,7 @@ impl EngineInner {
     }
 
     /// Enters the drained DDL commit section via [`CommitFence::enter_ddl`], rejecting poisoned or
-    /// closed engines inside the section so no DDL record can append to a sealed WAL (`ADR-0039`).
+    /// closed engines inside the section so no DDL record can append to a sealed WAL (`docs/internals/mvcc-and-transactions.md`).
     pub(crate) fn ddl_section(&self) -> Result<crate::CommitGuard<'_>> {
         CommitFence::enter_ddl(self)
     }
@@ -170,7 +170,7 @@ impl EngineInner {
 
     /// Creates a table with an optional explicit [`rizzdb_core::TableStorage`] override and
     /// persisted SQL [`rizzdb_core::TableConstraints`] (`DEFAULT` expressions and `CHECK`
-    /// constraints; ADR-0056).
+    /// constraints; docs/internals/mvcc-and-transactions.md).
     pub fn create_table_with_options(
         &self,
         input: TableDefInput,
@@ -189,7 +189,7 @@ impl EngineInner {
 
     /// Creates a table together with zero or more initially-ready unique ordered indexes in a
     /// single drained `CommitSection`, single WAL record (`CatalogChange::CreateTable` when
-    /// `unique_indexes` is empty, `CatalogChange::CreateTableWithIndexes` otherwise, ADR-0056
+    /// `unique_indexes` is empty, `CatalogChange::CreateTableWithIndexes` otherwise, docs/internals/mvcc-and-transactions.md
     /// amendment), single fsync, and single `catalog.swap`.
     ///
     /// # Errors
@@ -234,7 +234,7 @@ impl EngineInner {
     }
 
     /// Adds a column to `table` with an optional persisted [`rizzdb_core::ColumnTypeBound`]
-    /// (`SMALLINT`, `INT`, `VARCHAR(n)`, `CHAR(n)`; `ADR-0056` amendment).
+    /// (`SMALLINT`, `INT`, `VARCHAR(n)`, `CHAR(n)`; `docs/internals/mvcc-and-transactions.md` amendment).
     pub fn add_column_with_bound(
         &self,
         table: TableId,
@@ -271,7 +271,7 @@ impl EngineInner {
             .map(|opt| opt.expect("drop_column always commits or errors").1)
     }
 
-    /// Creates a bitmap index on one column (auto-commit DDL, ADR-0008/ADR-0012): one unbanded
+    /// Creates a bitmap index on one column (auto-commit DDL, ADR-0008/docs/internals/mvcc-and-transactions.md): one unbanded
     /// position.
     pub fn create_index(
         &self,
@@ -282,7 +282,7 @@ impl EngineInner {
         self.create_bitmap_index(name, table, &[BitmapColumn::plain(column)])
     }
 
-    /// Creates a bitmap index over `columns` (its positions, ADR-0033), banded or not.
+    /// Creates a bitmap index over `columns` (its positions, docs/internals/indexes-and-segments.md), banded or not.
     ///
     /// # Errors
     ///
@@ -307,7 +307,7 @@ impl EngineInner {
         .map(|opt| opt.expect("create_bitmap_index always commits or errors"))
     }
 
-    /// Creates ordered index `name` on `columns` of `table` (ADR-0030 decisions 1–2) and
+    /// Creates ordered index `name` on `columns` of `table` (docs/internals/indexes-and-segments.md decisions 1–2) and
     /// returns its id and `T0` without waiting for the build. In one drained section it
     /// attaches the index to the table's storage (`ApplySink::index_added`, which refuses a
     /// storage without ordered indexes before anything is written) and commits `CreateIndex`
@@ -375,7 +375,7 @@ impl EngineInner {
     }
 
     /// Creates an ordered secondary index supporting expression keys and/or a partial `WHERE`
-    /// predicate (`ADR-0131`).
+    /// predicate (`docs/internals/indexes-and-segments.md`).
     ///
     /// # Errors
     ///
@@ -571,7 +571,7 @@ impl EngineInner {
         Ok((def, table_def, commit_ts))
     }
 
-    /// Commits `IndexReady` for ordered index `i` in a drained section (ADR-0030 decision 6;
+    /// Commits `IndexReady` for ordered index `i` in a drained section (docs/internals/indexes-and-segments.md;
     /// the builder's last step). From its catalog version on, snapshots read the index.
     /// Returns its `T1`.
     ///
@@ -629,7 +629,7 @@ impl EngineInner {
     }
 
     /// Commits `IndexFailed` for ordered index `i` in a drained section when its online build hits
-    /// a permanent non-retryable error (ADR-0030): detaches the index tree from the table
+    /// a permanent non-retryable error (docs/internals/indexes-and-segments.md): detaches the index tree from the table
     /// authority so future writes do not feed an unbuildable tree, publishes `err` for in-session
     /// `wait_index_ready` callers atomically with the catalog publication, and keeps the index
     /// definition in the catalog until `drop_index` (or table drop/truncate) removes it.
@@ -700,7 +700,7 @@ impl EngineInner {
     }
 
     /// Drops index `i`, bitmap, ordered, fulltext, or JSON-bitmap, via the unified DDL engine
-    /// (`ADR-0030` decision 7, `ADR-0060`).
+    /// (`docs/internals/indexes-and-segments.md` decision 7, `ADR-0060`).
     ///
     /// # Errors
     ///
@@ -712,7 +712,7 @@ impl EngineInner {
 
     /// [`Self::drop_index`], either clearing any prior `build_failures` entry on explicit drop
     /// (`auto_failure == None`) or atomically recording `Some(err)` when an online unique-index
-    /// build auto-drops on `UniqueViolation` (ADR-0030 decision 5).
+    /// build auto-drops on `UniqueViolation` (docs/internals/indexes-and-segments.md).
     pub(crate) fn drop_index_with_failure(
         &self,
         i: IndexId,
@@ -737,7 +737,7 @@ impl EngineInner {
             .map(|opt| opt.expect("drop_table always commits or errors").1)
     }
 
-    /// Creates a user-defined `ENUM` type (auto-commit DDL; `ADR-0130`).
+    /// Creates a user-defined `ENUM` type (auto-commit DDL; `docs/internals/sql-and-types.md`).
     pub fn create_enum(
         &self,
         name: &str,
@@ -747,7 +747,7 @@ impl EngineInner {
             .map(|opt| opt.expect("create_enum always commits or errors"))
     }
 
-    /// Adds a label to an existing `ENUM` type (auto-commit DDL; `ADR-0130`).
+    /// Adds a label to an existing `ENUM` type (auto-commit DDL; `docs/internals/sql-and-types.md`).
     ///
     /// Returns `Ok(Some(ts))` if added, or `Ok(None)` when `if_not_exists` is `true` and the label
     /// already existed.
@@ -765,7 +765,7 @@ impl EngineInner {
         .map(|opt| opt.map(|(_, ts)| ts))
     }
 
-    /// Renames a label of an existing `ENUM` type (auto-commit DDL; `ADR-0130`).
+    /// Renames a label of an existing `ENUM` type (auto-commit DDL; `docs/internals/sql-and-types.md`).
     pub fn alter_enum_rename_value(
         &self,
         name: &str,
@@ -779,7 +779,7 @@ impl EngineInner {
         .map(|opt| opt.map(|(_, ts)| ts))
     }
 
-    /// Renames an existing `ENUM` type (auto-commit DDL; `ADR-0130`).
+    /// Renames an existing `ENUM` type (auto-commit DDL; `docs/internals/sql-and-types.md`).
     pub fn alter_enum_rename(&self, name: &str, new_name: &str) -> Result<Option<Timestamp>> {
         self.run_autocommit_ddl(|tx| {
             tx.alter_enum_rename(name, new_name)?;
@@ -788,7 +788,7 @@ impl EngineInner {
         .map(|opt| opt.map(|(_, ts)| ts))
     }
 
-    /// Drops a user-defined `ENUM` type (auto-commit DDL; `ADR-0130`).
+    /// Drops a user-defined `ENUM` type (auto-commit DDL; `docs/internals/sql-and-types.md`).
     pub fn drop_enum(
         &self,
         name: &str,

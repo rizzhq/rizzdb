@@ -28,7 +28,7 @@ pub const BLOB_RECORD_HEADER_LEN: usize = 24;
 /// Per-chunk framing header length (`chunk_len u32` + `chunk_crc u32`).
 pub const BLOB_CHUNK_HEADER_LEN: usize = 8;
 
-/// File footer magic (`RZBF`, `ADR-0053`, `ADR-0089`).
+/// File footer magic (`RZBF`, `docs/internals/storage-and-wal.md`, `ADR-0089`).
 pub const BLOB_FOOTER_MAGIC: [u8; 4] = *b"RZBF";
 /// File footer byte length.
 pub const BLOB_FOOTER_LEN: usize = 32;
@@ -61,7 +61,7 @@ impl BlobFooter {
         out
     }
 
-    /// Decodes and checks a 32-byte footer (`ADR-0124`).
+    /// Decodes and checks a 32-byte footer (`docs/internals/crates-and-errors.md`).
     pub fn decode(bytes: &[u8]) -> std::result::Result<Self, crate::codec::CodecError> {
         use crate::codec::CodecError;
         if bytes.len() != BLOB_FOOTER_LEN {
@@ -360,7 +360,7 @@ pub fn verify_blob_file_full(vfs: &dyn Vfs, expected: FileRef) -> Result<(BlobFo
 }
 
 /// Like [`verify_blob_file_full`], polling `check_cancel` before each blob record and chunk so
-/// engine close or caller cancellation aborts promptly (`ADR-0101`).
+/// engine close or caller cancellation aborts promptly (`docs/internals/storage-and-wal.md`).
 ///
 /// # Errors
 ///

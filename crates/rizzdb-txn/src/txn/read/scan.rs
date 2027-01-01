@@ -71,7 +71,7 @@ impl<'e> Txn<'e> {
 
     /// Streams raw conformed rows of table `t` in bounded chunks **before** resolving out-of-row
     /// `.blb` references, allowing `verify` to inspect raw [`Row::blobs`] references before
-    /// resolution (`ADR-0101`).
+    /// resolution (`docs/internals/storage-and-wal.md`).
     pub(crate) fn scan_chunks_raw<F>(&self, t: TableId, on_chunk: F) -> Result<()>
     where
         F: FnMut(Vec<(RowId, Row)>) -> Result<bool>,
@@ -370,7 +370,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Like [`Txn::table_columns_filtered`], additionally pushing typed JSON path filters and
-    /// subcolumn projections directly into storage scans (ADR-0049).
+    /// subcolumn projections directly into storage scans (docs/internals/indexes-and-segments.md).
     ///
     /// # Errors
     ///

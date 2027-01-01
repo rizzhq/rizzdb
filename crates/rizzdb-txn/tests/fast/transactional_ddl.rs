@@ -1686,7 +1686,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
         );
         e2.close().unwrap();
 
-        // Part C: Standalone online `create_ordered_index(..., unique = true)` (ADR-0030) must
+        // Part C: Standalone online `create_ordered_index(..., unique = true)` (docs/internals/indexes-and-segments.md) must
         // stay non-blocking for concurrent DML across crash/reopen (never fenced as transactional).
         let vfs_o = Arc::new(SimVfs::new(65));
         let o1 = Engine::create(vfs_o.clone(), manual_cfg()).unwrap();

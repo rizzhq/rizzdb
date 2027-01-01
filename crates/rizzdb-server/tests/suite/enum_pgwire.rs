@@ -1,4 +1,4 @@
-//! End-to-end pgwire integration tests for user-defined `ENUM` types (`ADR-0130`):
+//! End-to-end pgwire integration tests for user-defined `ENUM` types (`docs/internals/sql-and-types.md`):
 //! - Extended Query Protocol binary (`fmt = 1`) and text (`fmt = 0`) bind/result codecs for
 //!   `Enum` and `Array(Enum)` (including `NULL`, quoted/comma/unicode labels, and `22P02`).
 //! - `COPY TO STDOUT` and `COPY FROM STDIN` (text & CSV) with enum columns, arrays, and defaults.

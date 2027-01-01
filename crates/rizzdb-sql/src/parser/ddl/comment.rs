@@ -1,4 +1,4 @@
-//! `COMMENT ON ... IS { 'text' | NULL }` parser (`ADR-0132`).
+//! `COMMENT ON ... IS { 'text' | NULL }` parser (`docs/internals/mvcc-and-transactions.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]

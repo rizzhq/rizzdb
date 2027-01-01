@@ -243,7 +243,7 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Replaces the slots in `changes` of a visible row (ADR-0027) and keeps the
+    /// Replaces the slots in `changes` of a visible row (docs/internals/storage-and-wal.md) and keeps the
     /// others. The after-image is the row as this transaction sees it (its own write, else the
     /// committed version at `read_ts`, conformed to the snapshot's definition) with `changes`
     /// applied. It logs a `Patch` of the changed slots unless the row's write is already an

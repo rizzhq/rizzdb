@@ -5,7 +5,7 @@
 //! `checkbox`, `chips`, `swatch`, `toggle`, `rating`). Shared facets live in scalar `BITMAP` /
 //! `ORDERED` columns on `products`, while all category-specific attributes live in `products.specs`
 //! (`JSON NOT NULL`) with real semantic per-category keys backed by dynamic `JsonShredded`
-//! subcolumns and a `USING BITMAP (specs)` dynamic JSON path roaring-bitmap index (`ADR-0049`).
+//! subcolumns and a `USING BITMAP (specs)` dynamic JSON path roaring-bitmap index (`docs/internals/indexes-and-segments.md`).
 
 use serde_json::json;
 

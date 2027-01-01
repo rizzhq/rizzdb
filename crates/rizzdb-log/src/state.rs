@@ -1,4 +1,4 @@
-//! The durable state: catalog, latest committed rows and high-water marks (ADR-0004, ADR-0013, ADR-0091).
+//! The durable state: catalog, latest committed rows and high-water marks (docs/internals/mvcc-and-transactions.md, docs/internals/storage-and-wal.md).
 
 use std::collections::BTreeMap;
 
@@ -27,7 +27,7 @@ pub struct TableState {
     pub next_sequence: u64,
     /// Live rows: latest version and its commit timestamp.
     pub rows: BTreeMap<RowId, (Timestamp, Row)>,
-    /// Primary key index (encoded keys, ADR-0025), derived from `rows` and never persisted.
+    /// Primary key index (encoded keys, docs/internals/storage-and-wal.md), derived from `rows` and never persisted.
     pk: BTreeMap<Key, RowId>,
 }
 
@@ -81,9 +81,9 @@ pub struct DurableState {
     pub schemas: std::collections::BTreeSet<String>,
     /// Live SQL sequence definitions keyed by ASCII-lowercased canonical key.
     pub sequences: BTreeMap<String, rizzdb_core::SequenceDef>,
-    /// User-defined `ENUM` definitions keyed by monotonic `EnumTypeId` (`ADR-0130`).
+    /// User-defined `ENUM` definitions keyed by monotonic `EnumTypeId` (`docs/internals/sql-and-types.md`).
     pub enums: BTreeMap<rizzdb_core::EnumTypeId, rizzdb_core::EnumDef>,
-    /// Live object comments (`COMMENT ON`; `ADR-0132`).
+    /// Live object comments (`COMMENT ON`; `docs/internals/mvcc-and-transactions.md`).
     pub comments: BTreeMap<rizzdb_core::CommentTarget, String>,
     /// Readiness and drops of the objects above.
     pub lifecycle: CatalogLifecycle,
@@ -367,7 +367,7 @@ impl DurableState {
                         table.pk.remove(&old_key);
                     }
                 }
-                // Per ADR-0027, the base is the live version (validated: its commit
+                // Per docs/internals/storage-and-wal.md, the base is the live version (validated: its commit
                 // timestamp is `base_ts`), the key unchanged (patches name no key column).
                 MutationOp::Patch { slots, .. } => {
                     let (_, base) = table.rows.get(&m.row_id).expect("validated row");
@@ -912,7 +912,7 @@ mod tests {
         );
     }
 
-    /// Ordered indexes, `IndexReady` and `DropIndex` (ADR-0030) are validated, applied, counted as DDL statements and checkpointed; a dropped column's
+    /// Ordered indexes, `IndexReady` and `DropIndex` (docs/internals/indexes-and-segments.md) are validated, applied, counted as DDL statements and checkpointed; a dropped column's
     /// representation no longer blocks `DROP COLUMN`.
     #[test]
     fn lifecycle_changes_are_validated_and_checkpointed() {
@@ -1150,7 +1150,7 @@ mod tests {
         );
     }
 
-    /// A patch of the live version (ADR-0027) resolves to its after-image
+    /// A patch of the live version (docs/internals/storage-and-wal.md) resolves to its after-image
     /// (`ResolvedRows`) and applies; a patch of a missing row, of another version or breaking a
     /// slot rule is a violation naming the mutation; a patch of a row stored before an `ADD`
     /// carries the added slot's default.

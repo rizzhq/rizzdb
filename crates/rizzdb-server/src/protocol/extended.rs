@@ -554,7 +554,7 @@ pub(super) fn handle_bind(
     }
     // Drop any previous portal with the same name and free the incoming wire-frame `TrackedBuf`
     // and its `SessionPoolSlot` before reserving for the replacement so Bind never double-charges
-    // either pool (`ADR-0111`).
+    // either pool (`docs/internals/server-and-security.md`).
     state.portals.remove(&portal_name);
     drop(body_buf);
     drop(frame_slot);

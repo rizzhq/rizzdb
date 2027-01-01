@@ -463,7 +463,7 @@ fn crash_loop_with_backup_stream() {
 /// `CREATE`/`DROP INDEX` (ordered, FTS, JSON bitmap), `ALTER TABLE`, and `checkpoint` into
 /// mid-flight `SimVfs` halts, verifying post-crash recovery of every acknowledged `Sync` commit,
 /// bulk-loaded table, clean-row + fresh bitmap index, ordered index, FTS index, and JSON bitmap
-/// index (`ADR-0006`, `ADR-0011`, `ADR-0046`, `ADR-0049`, `ADR-0051`).
+/// index (`docs/internals/mvcc-and-transactions.md`, `ADR-0011`, `docs/internals/indexes-and-segments.md`, `docs/internals/indexes-and-segments.md`, `docs/internals/storage-and-wal.md`).
 #[test]
 fn multi_writer_crash_loop_recovers_every_time() {
     for storage in [

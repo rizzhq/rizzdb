@@ -1,4 +1,4 @@
-//! File ids, id-named data files and their common envelope (ADR-0018 as amended).
+//! File ids, id-named data files and their common envelope (docs/internals/storage-and-wal.md as amended).
 //!
 //! Every data file of a format 2 database is named `<id:020>.<ext>` by a [`FileId`] that is
 //! never reused, starts with a 16-byte header (the kind's magic and the id) and is referenced
@@ -14,7 +14,7 @@ use crate::vfs::{Vfs, VfsFile, VfsReadFile};
 
 /// A data file's identity; the file is named `<id:020>.<ext>`. Ids are never reused, and every
 /// id-named file that exists has an id below the `next_file_id` of a durable manifest (the id
-/// lease, ADR-0018 amendment 1). Id 0 names no file.
+/// lease, docs/internals/storage-and-wal.md). Id 0 names no file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(pub u64);
 
@@ -74,7 +74,7 @@ impl FileKind {
         matches!(self, FileKind::System | FileKind::Table | FileKind::Index)
     }
 
-    /// The header magic (bytes 0..8 of the file; the last byte is the format version; ADR-0053).
+    /// The header magic (bytes 0..8 of the file; the last byte is the format version; docs/internals/storage-and-wal.md).
     pub const fn magic(self) -> [u8; 8] {
         match self {
             FileKind::System => *b"RZSYS\0\0\x01",
@@ -125,7 +125,7 @@ pub const FILE_ID_LEASE: u64 = 1_024;
 pub const HEADER_LEN: usize = 16;
 /// Length of the small-file footer.
 pub const SMALL_FOOTER_LEN: usize = 32;
-/// Magic of the small-file footer (ADR-0053).
+/// Magic of the small-file footer (docs/internals/storage-and-wal.md).
 pub const SMALL_FOOTER_MAGIC: [u8; 4] = *b"RZFT";
 
 /// The common 16-byte header of an id-named file.
@@ -136,7 +136,7 @@ pub fn encode_header(kind: FileKind, id: FileId) -> [u8; HEADER_LEN] {
     out
 }
 
-/// Checks a header against the expected kind and id; the error names the failed check (`ADR-0124`).
+/// Checks a header against the expected kind and id; the error names the failed check (`docs/internals/crates-and-errors.md`).
 pub fn check_header(
     bytes: &[u8],
     kind: FileKind,

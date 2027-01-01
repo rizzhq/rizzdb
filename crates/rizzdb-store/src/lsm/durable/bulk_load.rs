@@ -577,7 +577,7 @@ impl LsmAuthority {
     }
 
     /// Atomically reserves row sequences `0..count` for a direct-run bulk load if no concurrent
-    /// transaction has allocated a sequence on this empty table yet (ADR-0051).
+    /// transaction has allocated a sequence on this empty table yet (docs/internals/storage-and-wal.md).
     pub fn try_claim_bulk_sequence(&self, count: u64) -> bool {
         self.next_sequence
             .compare_exchange(0, count, Ordering::AcqRel, Ordering::Acquire)
@@ -586,7 +586,7 @@ impl LsmAuthority {
 
     /// Streams every row out of a staged direct-run bulk load `version` in batches of at most
     /// `batch_size`, used to fall back transparently to WAL-logged batched transactions if a
-    /// concurrent commit or backup hold raced during `bulk_load_write` (ADR-0051).
+    /// concurrent commit or backup hold raced during `bulk_load_write` (docs/internals/storage-and-wal.md).
     pub fn read_bulk_rows(
         version: &Version,
         load_ts: Timestamp,

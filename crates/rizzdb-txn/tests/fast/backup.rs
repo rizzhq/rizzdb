@@ -1,4 +1,4 @@
-//! Online backup (ADR-0040), local tests: a restore equals the source's
+//! Online backup (docs/internals/storage-and-wal.md), local tests: a restore equals the source's
 //! snapshot at `T` under concurrent writers with flushes, compactions and checkpoints forced
 //! between exports (row and column-primary tables, a bitmap and an ordered index, the catalog);
 //! the hold defers deletions; `T` without frames; a prepared spare; an interrupted backup is
@@ -778,7 +778,7 @@ fn backup_after_ddl() {
 
 /// A `bulk_load` onto an empty unindexed column-primary table that starts while an online
 /// backup holds an older manifest (`BackupPoint::Held`) must fall back to WAL-logged commits so
-/// the backup never straddles a WAL-less checkpoint (ADR-0040, ADR-0051).
+/// the backup never straddles a WAL-less checkpoint (docs/internals/storage-and-wal.md).
 #[test]
 fn backup_with_bulk_load_between_hold_and_seal() {
     let mut cfg = config();
@@ -816,7 +816,7 @@ fn backup_with_bulk_load_between_hold_and_seal() {
 }
 
 /// Concurrent `Engine::backup` and `Engine::bulk_load` threads always yield a consistent,
-/// recoverable backup matching the source snapshot at `report.backup_ts` (ADR-0040, ADR-0051).
+/// recoverable backup matching the source snapshot at `report.backup_ts` (docs/internals/storage-and-wal.md).
 #[test]
 fn backup_concurrent_with_bulk_load_recovers_exact_snapshot() {
     let mut cfg = config();
@@ -912,7 +912,7 @@ fn backup_verifies_sealed_wal_crcs_and_writes_empty_tail_segment() {
     }
 }
 
-/// Deterministic `DUR-backup-chunked-copy` regression test (`ADR-0040`, `ADR-0081`):
+/// Deterministic `DUR-backup-chunked-copy` regression test (`docs/internals/storage-and-wal.md`, `ADR-0081`):
 /// A chunked commit spanning multiple WAL segments interleaves with small commits, segment
 /// rollovers, and checkpoints while `Engine::backup` runs (both when the chunked commit is
 /// in-flight across `BackupPoint::Held` -> `BackupPoint::Sealed` and when already committed

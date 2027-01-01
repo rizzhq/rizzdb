@@ -531,7 +531,7 @@ impl DenseCandidates {
     }
 }
 
-/// A transient set of row sequences (ADR-0032, "Filtered counts"), chunked like [`PBitmap`]
+/// A transient set of row sequences (docs/internals/indexes-and-segments.md, "Filtered counts"), chunked like [`PBitmap`]
 /// (chunk key `seq >> 16` → one `RoaringBitmap` of `seq & 0xFFFF`), owned by one read and never
 /// published, so it needs no sharing: the unions and intersections of a facet request's
 /// conditions, the set `X` of rows to recheck, and their differences. Invariant: no chunk is

@@ -1,4 +1,4 @@
-//! The `backup` measurement (ADR-0040): a loaded LSM
+//! The `backup` measurement (docs/internals/storage-and-wal.md): a loaded LSM
 //! database on `StdVfs` under paced commits, a series of online backups into separate
 //! directories, then a window of the same length without backups, and a restore check.
 //!

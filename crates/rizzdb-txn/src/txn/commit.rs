@@ -365,7 +365,7 @@ impl<'e> Txn<'e> {
     /// Like [`Txn::commit`], also returning the watermarks the commit was validated against
     /// (`None` if no validation happened). Test instrumentation for the stress test.
     pub fn commit_traced(mut self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
-        // ADR-0039 decision 3 (point 1 of 3): after the close every commit returns
+        // docs/internals/mvcc-and-transactions.md (point 1 of 3): after the close every commit returns
         // `Closed` with nothing written, and no stall help runs.
         if let Err(e) = self.engine.close.check() {
             return (Err(e), None);
@@ -625,7 +625,7 @@ impl<'e> Txn<'e> {
                 row_id: *id,
                 op: match op {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) => MutationOp::Put(row.clone()),
-                    // ADR-0027: the changed slots' values of the after-image.
+                    // docs/internals/storage-and-wal.md: the changed slots' values of the after-image.
                     WriteOp::Patch(row, changed, _, base_ts) => MutationOp::Patch {
                         base_ts: *base_ts,
                         slots: changed
@@ -1357,7 +1357,7 @@ impl<'e> Txn<'e> {
             }
             latest
         };
-        // ADR-0030 decision 4: on every commit, after the `index_version` rule, a secondary
+        // docs/internals/indexes-and-segments.md: on every commit, after the `index_version` rule, a secondary
         // unique-index tuple taken by a probe that ran before its index completed is refused once
         // it has. (Primary-key indexes are always complete from creation.)
         for t in taken {
@@ -1641,7 +1641,7 @@ impl<'e> Txn<'e> {
         // backups cannot drop the active segment holding chunk 0 (`ADR-0081`). Acquire
         // `bulk_gate` shared while registering the in-flight `WalHold` so a concurrent direct
         // `bulk_load` holding `bulk_gate` exclusively either observes this hold (and falls back
-        // to WAL-logged load) or finishes rolling the WAL before chunk 0 is written (`ADR-0051`).
+        // to WAL-logged load) or finishes rolling the WAL before chunk 0 is written (`docs/internals/storage-and-wal.md`).
         let wal_hold = {
             let _bulk_read = engine.commit.bulk_gate.read();
             let wal_pin_ts = engine
@@ -1989,7 +1989,7 @@ impl<'e> Txn<'e> {
             latest
         };
 
-        // ADR-0030 decision 4: reject if any secondary unique index that was not complete when
+        // docs/internals/indexes-and-segments.md: reject if any secondary unique index that was not complete when
         // probed has completed by commit time.
         for &(t, idx) in &unprobed_unique {
             if defs.get(&t).and_then(|d| d.primary_key_index) == Some(idx) {
@@ -2241,7 +2241,7 @@ pub(super) fn pressure_scaled_prune_budget(engine: &crate::EngineInner, recorded
 }
 
 /// Validates encoded primary-key and secondary ordered-index key lengths for one write operation
-/// before appending a chunked WAL frame (`ADR-0025`, `ADR-0081`).
+/// before appending a chunked WAL frame (`docs/internals/storage-and-wal.md`, `ADR-0081`).
 fn check_write_encoded_key_lens(
     t: TableId,
     id: RowId,
@@ -2332,7 +2332,7 @@ fn check_write_encoded_key_lens(
 
 /// Builds primary-key and secondary ordered-index deltas for one row mutation, enforcing the
 /// per-index `Patch` skip guard, blob slot resolution, and encoded key-length checks
-/// (`ADR-0029`, `ADR-0090`, `ADR-0131`). Shared across normal, chunked, and DDL commits.
+/// (`ADR-0029`, `ADR-0090`, `docs/internals/indexes-and-segments.md`). Shared across normal, chunked, and DDL commits.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn row_ordered_index_deltas(
     t: TableId,

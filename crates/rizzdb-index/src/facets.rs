@@ -1,4 +1,4 @@
-//! Filtered facet counts and bitmap scans over a table's bitmap indexes (ADR-0032, ADR-0033):
+//! Filtered facet counts and bitmap scans over a table's bitmap indexes (docs/internals/indexes-and-segments.md):
 //! the request types, the validated plan, the sets over the captured roots and the algebra of
 //! the counts, the bitmap scan, the candidates and their estimates (built without the
 //! transaction). The engine's transaction keeps the read guard, the catalog lookups, the root
@@ -14,7 +14,7 @@ use rizzdb_core::{
 
 use crate::pbitmap::Candidates;
 
-/// One position of a bitmap index (ADR-0033: position `p` is the index's `p`-th column,
+/// One position of a bitmap index (docs/internals/indexes-and-segments.md: position `p` is the index's `p`-th column,
 /// `IndexDef::bitmap_positions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IndexColumn {
@@ -105,7 +105,7 @@ impl FacetSelect {
     }
 }
 
-/// A filtered, disjunctive facet request on one table (ADR-0032 decision 1).
+/// A filtered, disjunctive facet request on one table (docs/internals/indexes-and-segments.md).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacetRequest {
     /// The table.
@@ -135,7 +135,7 @@ pub struct FacetCounts {
     /// Per counted position, in request order: `(value, rows)` in value order, no zeros; at a
     /// banded position `(Value::Int64(band), rows)` in band order.
     pub columns: Vec<Vec<(Value, usize)>>,
-    /// Per counted JSON path, in query order (`ADR-0049`): `(value, rows)` in value order, no
+    /// Per counted JSON path, in query order (`docs/internals/indexes-and-segments.md`): `(value, rows)` in value order, no
     /// zeros.
     pub json_columns: Vec<Vec<(Value, usize)>>,
     /// Per counted position, in request order, its bands (`None`: unbanded), so a band number
@@ -146,7 +146,7 @@ pub struct FacetCounts {
     pub rows_fetched: usize,
 }
 
-/// A conjunction of bitmap conditions on one table (ADR-0032 decision 4): rows whose value
+/// A conjunction of bitmap conditions on one table (docs/internals/indexes-and-segments.md): rows whose value
 /// meets every condition (each an OR of values, or band numbers, at one index position).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitmapScan {

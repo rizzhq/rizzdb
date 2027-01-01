@@ -2,7 +2,7 @@
 
 - **Status:** superseded
 - **Created:** 2026-10-31
-- **Superseded by:** [ADR-0013](0013-authority-interface-and-table-storage.md)
+- **Superseded by:** [ADR-0014](0014-lsm-row-store.md)
 - **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md)
 
 ## Context

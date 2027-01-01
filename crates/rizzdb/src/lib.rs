@@ -798,7 +798,7 @@ impl Database {
     }
 
     /// Returns statistics (`doc_count`, `path_count`, `value_count`, `memory_bytes`) for a live
-    /// dynamic JSON path bitmap index (`ADR-0049`).
+    /// dynamic JSON path bitmap index (`docs/internals/indexes-and-segments.md`).
     pub fn json_bitmap_stats(&self, index_name: &str) -> Result<JsonBitmapStats> {
         self.engine.json_bitmap_stats(index_name)
     }
@@ -816,7 +816,7 @@ impl Database {
     }
 
     /// Runs a strictly read-only offline consistency check against the directory at `path`
-    /// without creating, locking, deleting, or syncing any file on disk (`ADR-0101`).
+    /// without creating, locking, deleting, or syncing any file on disk (`docs/internals/storage-and-wal.md`).
     pub fn verify_offline(
         path: impl AsRef<Path>,
         config: DatabaseConfig,
@@ -826,7 +826,7 @@ impl Database {
         Engine::verify_offline(vfs, config.to_engine_config(), options)
     }
 
-    /// Runs a strictly read-only offline consistency check against `vfs` (`ADR-0101`).
+    /// Runs a strictly read-only offline consistency check against `vfs` (`docs/internals/storage-and-wal.md`).
     pub fn verify_offline_vfs(
         vfs: Arc<dyn Vfs>,
         config: DatabaseConfig,
@@ -913,7 +913,7 @@ impl Database {
     /// Surviving [`PreparedStatement`] and idle [`Connection`] handles do not block shutdown or
     /// hold `LOCK`; subsequent calls on them fail cleanly with [`Error::Closed`]. If a
     /// [`Connection`] still holds an uncommitted transaction, the engine still shuts down
-    /// immediately and `LOCK` releases as soon as that transaction drops (ADR-0039).
+    /// immediately and `LOCK` releases as soon as that transaction drops (docs/internals/mvcc-and-transactions.md).
     pub fn close(self) -> Result<()> {
         let res = self.engine.close_shared();
         drop(self.engine);
@@ -1023,7 +1023,7 @@ impl Connection {
         self.sql.engine()
     }
 
-    /// Returns a cloneable cooperative cancellation flag for this connection (`ADR-0112`).
+    /// Returns a cloneable cooperative cancellation flag for this connection (`docs/internals/server-and-security.md`).
     /// Setting it to `true` from another thread aborts any in-flight statement on this connection
     /// with [`Error::QueryCancelled`].
     pub fn cancel_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
@@ -1035,7 +1035,7 @@ impl Connection {
         self.sql.gucs().search_path()
     }
 
-    /// Sets a session or transaction-local (`local = true`) GUC parameter (`ADR-0112`).
+    /// Sets a session or transaction-local (`local = true`) GUC parameter (`docs/internals/server-and-security.md`).
     pub fn set_guc(&mut self, param: &str, value: Option<&str>, local: bool) -> Result<()> {
         let action = if local {
             rizzdb_query::GucAction::Local

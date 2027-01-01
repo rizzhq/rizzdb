@@ -67,7 +67,7 @@ pub(crate) struct StagedCatalog {
     pub(crate) next_table_id: u32,
     /// Next virtual `IndexId` to allocate.
     pub(crate) next_index_id: u32,
-    /// Next virtual `EnumTypeId` to allocate (`ADR-0130`).
+    /// Next virtual `EnumTypeId` to allocate (`docs/internals/sql-and-types.md`).
     pub(crate) next_enum_id: u32,
     /// Ordered sequence of staged atomic `CatalogChange` ops to commit in one WAL record.
     pub(crate) ops: Vec<CatalogChange>,
@@ -85,7 +85,7 @@ pub(crate) struct StagedCatalog {
     /// (`ADR-0088`, `ADR-0113`); releases automatically on savepoint undo, commit, or rollback.
     pub(crate) staged_unique_guard: rizzdb_core::MemoryGuard,
     /// Optional build-failure error recorded atomically when an online unique-index build
-    /// auto-drops on `UniqueViolation` (`ADR-0030` decision 5).
+    /// auto-drops on `UniqueViolation` (`docs/internals/indexes-and-segments.md` decision 5).
     pub(crate) drop_index_failure: Option<(IndexId, Error)>,
     /// Uncommitted `nextval`/`setval` advances on sequences staged within this transaction.
     pub(crate) staged_seq_overrides: std::sync::Arc<

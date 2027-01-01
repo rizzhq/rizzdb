@@ -9,7 +9,7 @@ use super::{BIAS, Encoding, FOR_BLOCK};
 // ---------------------------------------------------------------------------------------------
 // FOR arrays
 
-/// Zero-allocation `Copy` decode error for `ForHdr` and [`PackedU64`] (`ADR-0124`).
+/// Zero-allocation `Copy` decode error for `ForHdr` and [`PackedU64`] (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForDecodeError {
     /// FOR header truncated (fewer than 9 bytes).

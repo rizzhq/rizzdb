@@ -1,5 +1,5 @@
 //! Manifest-registered segmented Full-Text Search index (`IndexSegmentFamily::Fulltext`,
-//! `ADR-0083`, `ADR-0046`) with native 64-bit `RowId` identity throughout.
+//! `ADR-0083`, `docs/internals/indexes-and-segments.md`) with native 64-bit `RowId` identity throughout.
 //!
 //! Replaces the `u32`-limited resident/sidecar `FtsIndex` + `fts-*.fts` lifecycle with:
 //! - Bounded in-memory deltas (`FtsDelta`) with exact signed `doc_count_delta` and

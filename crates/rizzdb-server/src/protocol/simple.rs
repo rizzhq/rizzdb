@@ -726,7 +726,7 @@ pub(super) fn resolve_result_formats(cols: &[(String, DataType)], requested: &[i
 
 const MAX_STATEMENTS_PER_SIMPLE_QUERY: usize = 4_096;
 
-/// Splits a SQL string on top-level `;` via the shared `rizzdb-sql` scanner (`ADR-0100`).
+/// Splits a SQL string on top-level `;` via the shared `rizzdb-sql` scanner (`docs/internals/server-and-security.md`).
 pub(super) fn split_statements(sql: &str) -> Result<Vec<&str>> {
     split_sql_statements(sql, MAX_STATEMENTS_PER_SIMPLE_QUERY)
 }

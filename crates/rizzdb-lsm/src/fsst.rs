@@ -1,5 +1,5 @@
 //! Random-access Fast Static Symbol Table (FSST) string compression for column-primary chunks
-//! (ADR-0034).
+//! (docs/internals/storage-and-wal.md).
 //!
 //! Implements Boncz, Leis & Neumann's FSST string compression: a chunk trains a compact table
 //! of up to 255 byte symbols of length
@@ -328,7 +328,7 @@ impl FsstTable {
     }
 }
 
-/// Zero-allocation `Copy` error returned by [`FsstTable`] parsing and decompression (`ADR-0124`).
+/// Zero-allocation `Copy` error returned by [`FsstTable`] parsing and decompression (`docs/internals/crates-and-errors.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsstDecodeError {
     /// Table header truncated before `n_syms`.

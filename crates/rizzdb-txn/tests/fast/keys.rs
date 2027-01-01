@@ -1,4 +1,4 @@
-//! Composite primary keys through the engine (ADR-0025 decision 3) on the
+//! Composite primary keys through the engine (docs/internals/storage-and-wal.md) on the
 //! reference, LSM and column-primary storages: insert, `get_by_pk`, delete, `DuplicateKey`, the
 //! key conflict of two concurrent inserts of one key (`ConflictTarget::Key`), full and prefix
 //! key ranges (with the transaction's own writes), `PrimaryKeyChanged`, and the same reads
@@ -973,7 +973,7 @@ fn fk_ref_validation_and_atomic_ddl_guards() {
 /// indexes atomically: index-name collisions leave neither table nor stray indexes, WAL write/sync
 /// failure injection + reopen leaves either the complete table + all ready unique indexes or
 /// neither, and concurrent readers/writers never observe the table before all unique indexes are
-/// ready and enforced (`ADR-0056` amendment).
+/// ready and enforced (`docs/internals/mvcc-and-transactions.md` amendment).
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn create_table_with_unique_indexes_is_atomic_on_collision_failure_and_reopen() {

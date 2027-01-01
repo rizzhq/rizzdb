@@ -1,18 +1,29 @@
 # Architecture Decision Records
 
 One file per decision: `NNNN-<slug>.md`, referred to as `ADR-NNNN` across the codebase and
-documentation. Keep new ADRs concise (~30–60 lines) and scoped strictly to lasting **engine**
-decisions: storage and wire formats, transaction/MVCC semantics, SQL/planner/executor contracts,
-server runtime and security boundaries, and workspace crate boundaries. Demos, web UI, benchmarks,
-and internal tooling do not belong here, and routine extensions within an established rule (adding
-another built-in function, SQL type, or ordinary crate dependency edge) update code and
-[`docs/internals/architecture.md`](../internals/architecture.md) without ADR churn.
+documentation. Keep ADRs concise (~30–60 lines) and reserve them strictly for **foundational,
+hard-to-reverse architectural decisions** where future engineers need to understand *why* a design
+was chosen over rejected alternatives:
 
-Numbers are permanent and never reused or renumbered when an older ADR is retired. Write ADRs as
-timeless architectural records: state technical constraints, formats, and invariants directly, and
-never frame titles, filenames, or prose around project milestones (`P0`, `M1`, "first milestone"),
-planning phases, roadmaps, epics, tasks, or decision logs. Every cross-reference to another ADR in
-Markdown documentation uses a clickable relative link (`[ADR-NNNN](NNNN-<slug>.md)`).
+- storage paradigm and durability model (logical WAL, LSM vs. B-tree, manifest edit log, blobs);
+- MVCC, commit ordering, isolation, locking, and transactional DDL invariants;
+- derived-index architecture and primary-key / secondary-index foundations;
+- memory-budgeting, slab/cache, I/O-batching, and determinism seams;
+- SQL compilation, execution pipeline, error taxonomy, and security trust boundaries;
+- workspace crate layering, `#![no_std]` tiers, dependency surface, and formal/static gates.
+
+**Do NOT create an ADR for current subsystem specifications or incremental evolution.** Ongoing
+format versions (e.g., WAL v15 catalog tags), new SQL types/clauses/built-ins, routine planner or
+index additions, parameter tuning, demos, web UI, benchmarks, and internal tooling belong in the
+living subsystem specifications under [`docs/internals/`](../internals/README.md) — never as ADR
+churn or long `## Amendments` chains.
+
+Numbers are permanent and never reused or renumbered when an older ADR is retired (gaps in the
+numbering sequence are expected). Write ADRs as timeless architectural records: state technical
+constraints, invariants, and tradeoffs directly, and never frame titles, filenames, or prose around
+project milestones (`P0`, `M1`, "first milestone"), planning phases, roadmaps, epics, tasks, or
+decision logs. Every cross-reference to another ADR in Markdown documentation uses a clickable
+relative link (`[ADR-NNNN](NNNN-<slug>.md)`).
 
 ## Metadata header
 
@@ -34,24 +45,22 @@ free-form prose.
 ## Lifecycle & immutability
 
 The body sections of an accepted ADR (`## Context`, `## Decision`, `## Alternatives considered`,
-`## Consequences`) record the decision at the time it was made and are **never rewritten**
-([`docs/internals/architecture.md`](../internals/architecture.md) holds the living whole-system
-overview):
+`## Consequences`) record the decision at the time it was made and are **never rewritten**. Living
+details and current specifications live in [`docs/internals/`](../internals/README.md):
 
-- **Full replacement (`Supersedes` / `Superseded by`):** reversing or replacing an older decision
-  as a whole gets a new ADR listing `- **Supersedes:** [ADR-XXXX](...)`. In the same commit,
-  `ADR-XXXX` is updated to `- **Status:** superseded` with `- **Superseded by:** [ADR-YYYY](...)`.
-  Production code, tests, scripts, and living docs outside `docs/adr/` never cite `superseded`
-  ADRs — update comments to cite the active successor ADR instead.
-- **Partial change by a new ADR (`Amends` / `Amended by`):** when a new architectural decision
-  replaces or cuts part of an older ADR while the rest of the older ADR still stands, the new ADR
-  lists `- **Amends:** [ADR-XXXX](...)`, and `ADR-XXXX` keeps `- **Status:** accepted`, adds
-  `[ADR-YYYY](...)` to `- **Amended by:**`, and appends a brief `### YYYY-MM-DD — [ADR-YYYY](...)`
-  entry under `## Amendments` stating which part of `## Decision` no longer holds and what
-  replaced it.
-- **In-place refinement (`## Amendments`):** minor parameter, bound, or edge-case refinements to an
-  existing decision that do not warrant a new ADR are appended as `### YYYY-MM-DD` entries under
-  `## Amendments` at the end of the file.
+- **Routine evolution (preferred):** update the relevant living specification under
+  [`docs/internals/`](../internals/README.md) without adding a new ADR or amending an existing ADR.
+- **Full replacement (`Supersedes` / `Superseded by`):** reversing or replacing an older
+  foundational decision as a whole gets a new ADR listing `- **Supersedes:** [ADR-XXXX](...)`. In
+  the same commit, `ADR-XXXX` is updated to `- **Status:** superseded` with
+  `- **Superseded by:** [ADR-YYYY](...)`. Production code, tests, scripts, and living docs outside
+  `docs/adr/` never cite `superseded` ADRs — update comments to cite the active successor ADR or
+  the relevant living specification instead.
+- **Partial change by a new ADR (`Amends` / `Amended by`):** only when a new foundational ADR
+  directly overrides part of an older ADR while the rest still stands. Add `- **Amends:**` on the
+  new ADR, `- **Amended by:**` on the older ADR, and a brief `### YYYY-MM-DD — [ADR-YYYY](...)`
+  entry under `## Amendments` on the older ADR pointing to the replacement. Avoid accumulating
+  in-place `## Amendments` changelogs; put evolving details in `docs/internals/`.
 
 ## Static enforcement
 
@@ -61,8 +70,5 @@ overview):
 - bidirectional graph symmetry (`Supersedes` ↔ `Superseded by`, `Amends` ↔ `Amended by`);
 - consistency between `## Amendments` citations and `Amended by` / `Superseded by` headers;
 - zero dangling or `superseded` `ADR-NNNN` citations across code, tests, demo, scripts, and living
-  documentation outside `docs/adr/`.
-
-*(Historical note: where an older ADR body mentions `scripts/check-disallowed.sh`,
-`scripts/check_foundation_names.py`, or `scripts/check_index_gates.py`, those rules now run inside
-`cargo xtask check-disallowed` over Rust tokens.)*
+  documentation outside `docs/adr/`;
+- zero milestone/phase/planning markers or raw ASCII control bytes.

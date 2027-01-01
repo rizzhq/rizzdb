@@ -1,5 +1,5 @@
 //! Audited per-collection `std::alloc::Allocator` and generic `GlobalAlloc` wrappers
-//! (`ADR-0028`, `ADR-0113`).
+//! (`docs/internals/memory-and-io.md`, `ADR-0113`).
 //!
 //! This module is the **sole** `#![allow(unsafe_code)]` file in the repository (enforced by
 //! `cargo xtask check-disallowed`). Every `unsafe` block and `unsafe impl` carries an explicit
@@ -33,12 +33,12 @@ mod std_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
 
     // ---------------------------------------------------------------------------
-    // Generic CountingAlloc<A> (ADR-0028, ADR-0113)
+    // Generic CountingAlloc<A> (docs/internals/memory-and-io.md, ADR-0113)
     // ---------------------------------------------------------------------------
 
     /// A `GlobalAlloc` wrapper that delegates unchanged to `A` (default [`System`]), counting exact
     /// live allocated bytes, cumulative allocation count, a resettable peak watermark, and an
-    /// optional one-shot hard cap (`ADR-0028`, `ADR-0113`).
+    /// optional one-shot hard cap (`docs/internals/memory-and-io.md`, `ADR-0113`).
     ///
     /// Generic over `A: GlobalAlloc` so binaries can swap the backing allocator without changing
     /// accounting or telemetry. Uses `std::sync::atomic::AtomicUsize` directly (never `loom` atomics)

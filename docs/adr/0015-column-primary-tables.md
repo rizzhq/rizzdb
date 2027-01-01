@@ -2,18 +2,16 @@
 
 - **Status:** accepted
 - **Created:** 2026-11-02
-- **Amends:** [ADR-0013](0013-authority-interface-and-table-storage.md), [ADR-0014](0014-lsm-row-store.md)
-- **Amended by:** [ADR-0024](0024-narrow-table-storage-traits.md), [ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md), [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
-- **Related:** [ADR-0007](0007-column-segments-with-delta-merge.md), [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0018](0018-wal-v2-manifest-v2-and-io.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md)
+- **Related:** [ADR-0014](0014-lsm-row-store.md), [ADR-0017](0017-conflict-table-and-two-horizons.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
 
 ## Context
 
 Analytical workloads need column-primary tables: tables whose authoritative rows
 are stored column-wise, with inserts, updates and deletes, larger than memory, and crash-safe.
-[ADR-0007](0007-column-segments-with-delta-merge.md) defines segments and a delta for a *derived* projection that may lag, be dropped and
+[Storage & WAL](../internals/storage-and-wal.md) defines segments and a delta for a *derived* projection that may lag, be dropped and
 rebuilt, and falls back to the row store below its coverage; an authority can do none of that.
 With the LSM row store ([ADR-0014](0014-lsm-row-store.md)) and persisted
-representations ([ADR-0022](0022-persisted-representations.md)) already in place and crash-tested, a column-primary table
+representations ([Indexes & Derived Segments](../internals/indexes-and-segments.md)) already in place and crash-tested, a column-primary table
 naturally shares the same LSM lifecycle.
 
 ## Decision
@@ -21,7 +19,7 @@ naturally shares the same LSM lifecycle.
 - A column-primary table (`TableStorage::Column`) is an **LSM table** ([ADR-0014](0014-lsm-row-store.md)) whose
   **row-tree runs store their data blocks column-wise** (PAX: the entries of a block grouped by
   column, ≤ 1 024 entries or ≤ 16 KiB per block, FOR packing, per-block dictionaries, validity
-  bitmaps, per-block zone maps). The key tree, the memtable (the [ADR-0016](0016-synchronous-maintenance-and-non-blocking-reads.md) delta), freezes,
+  bitmaps, per-block zone maps). The key tree, the memtable (the [MVCC & Transactions](../internals/mvcc-and-transactions.md) delta), freezes,
   flushes, leveled compaction, checkpoints, the manifest entry and recovery are the LSM's.
 - MVCC: versions and tombstones carry their `commit_ts` and are resolved by newest-wins merge
   by `(RowId, ts)`; a later version or tombstone is the "timestamped delete" of the earlier one.
@@ -29,7 +27,7 @@ naturally shares the same LSM lifecycle.
   (13b retire queue); the authority's lower bound never rises above the version horizon.
 - Compaction is forced by memtable size and WAL volume (13b freezes and rule A), so memory and
   WAL retention stay bounded.
-- Columnar reads go through `Authority::column_scan` ([ADR-0013](0013-authority-interface-and-table-storage.md) extension): only the requested
+- Columnar reads go through `Authority::column_scan` ([MVCC & Transactions](../internals/mvcc-and-transactions.md) extension): only the requested
   columns are decoded; a block whose zone map excludes the filter skips its value decoding but
   still takes part in the merge (its versions hide older ones).
 - Full support for inserts, updates and deletes from the outset.
@@ -65,26 +63,3 @@ naturally shares the same LSM lifecycle.
 ## History
 
 Proposed 2026-11-02 with the segment design above and revised before acceptance on 2026-11-13.
-
-## Amendments
-
-### 2026-11-26
-
-Changes from the initial decision:
-
-- The PAX blocks of at most 1 024 entries or 16 KiB are replaced by run format 2: row groups with per-chunk CRCs, typed encodings and a group directory; format 1 PAX blocks are refused ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md) decisions 1–4).
-- A columnar scan no longer merges every source: it merges only overlapping ranges, and zone maps skip I/O for isolated groups ([ADR-0034](0034-column-run-format-v2-and-no-merge-scan.md)).
-- Reads go through `TableReader::scan` with a projection ([ADR-0024](0024-narrow-table-storage-traits.md)).
-- Still holds: a column-primary table is an LSM table with the LSM's key tree, memtable, compaction and recovery.
-
-### 2026-12-18 — [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md)
-
-Stores large column-primary `Text`/`Json`/`Bytes`/`Array` values out-of-row in `.blb` files via `Encoding::BlobMixed = 13`.
-
-### 2026-12-18 — [ADR-0090](0090-consolidate-primary-key-onto-ordered-unique.md)
-
-Replaces `Tree::Keys` on keyed column-primary tables with `Tree::Index(primary_key_index)` (`None` on keyless tables).
-
-### 2026-12-18 — [ADR-0091](0091-move-lsm-authority-into-rizzdb-store-and-make.md)
-
-Moves column-primary `LsmAuthority` storage execution into `crates/rizzdb-store` behind the 11-method `TableReader` trait.

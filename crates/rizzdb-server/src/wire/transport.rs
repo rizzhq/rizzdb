@@ -144,7 +144,7 @@ impl ClientStream {
     }
 
     /// Returns `true` once any outbound write or flush has failed, meaning the wire stream may be
-    /// mid-frame and must be closed without emitting further messages (`ADR-0100`).
+    /// mid-frame and must be closed without emitting further messages (`docs/internals/server-and-security.md`).
     pub(crate) fn is_broken(&self) -> bool {
         self.broken
     }
@@ -469,7 +469,7 @@ impl ClientStream {
         {
             // Never return `ErrorKind::Interrupted` here: `std::io::Write::write_all` silently
             // retries `Interrupted`, which would desynchronize framing after a partial flush
-            // (`ADR-0100`).
+            // (`docs/internals/server-and-security.md`).
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 format!("statement cancelled during {kind_label}"),
@@ -523,7 +523,7 @@ impl ClientStream {
         if res.is_err() {
             // Once a write fails (potentially mid-frame), poison the stream so no subsequent
             // `ErrorResponse` or `ReadyForQuery` can be stitched onto a half-flushed frame
-            // (`ADR-0100`).
+            // (`docs/internals/server-and-security.md`).
             self.broken = true;
         }
         res

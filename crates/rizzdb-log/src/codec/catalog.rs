@@ -1,4 +1,4 @@
-//! WAL catalog-change, constraint, and sequence codecs (`ADR-0002`, `ADR-0056`).
+//! WAL catalog-change, constraint, and sequence codecs (`ADR-0002`, `docs/internals/mvcc-and-transactions.md`).
 
 use rizzdb_core::{
     CheckConstraint, ColumnDef, ColumnId, ColumnTypeBound, IndexId, SchemaChange, TableConstraints,
@@ -657,7 +657,7 @@ pub(super) fn get_single_catalog_change(
                 column: ColumnId::new(r.u16()?),
             },
         }),
-        // Drops, readiness, and permanent build failure (ADR-0030; structure only;
+        // Drops, readiness, and permanent build failure (docs/internals/indexes-and-segments.md; structure only;
         // `validate_meta` checks them).
         6 => Ok(CatalogChange::DropIndex {
             index: IndexId::new(r.u32()?),

@@ -1,5 +1,5 @@
 //! Shared full-text tokenization, edit-distance automaton, pre-tokenized document deltas, and
-//! varint primitives used by segmented full-text indexes (`segment::fulltext`, `ADR-0046`,
+//! varint primitives used by segmented full-text indexes (`segment::fulltext`, `docs/internals/indexes-and-segments.md`,
 //! `ADR-0083`).
 
 use std::sync::Arc as StdArc;

@@ -814,7 +814,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Stages `DROP INDEX` with an optional online unique-build failure reason recorded atomically
-    /// when the build auto-drops (`ADR-0030` decision 5).
+    /// when the build auto-drops (`docs/internals/indexes-and-segments.md` decision 5).
     pub(crate) fn drop_index_with_failure(
         &mut self,
         index: IndexId,
@@ -881,7 +881,7 @@ impl<'e> Txn<'e> {
     /// Any uncommitted writes buffered for `table` in this transaction are discarded with undo
     /// entries so `ROLLBACK TO SAVEPOINT` restores them completely.
     /// Direct live views depending on `table` (or specifically on `(table, column)` when `column`
-    /// is `Some`), via persisted [`rizzdb_core::ViewDep`] edges (`ADR-0099`).
+    /// is `Some`), via persisted [`rizzdb_core::ViewDep`] edges (`docs/internals/mvcc-and-transactions.md`).
     pub fn dependent_views_for_table(
         &self,
         table: TableId,
@@ -1008,7 +1008,7 @@ impl<'e> Txn<'e> {
         self.drop_table_with_options(table, false)
     }
 
-    /// Stages `DROP TABLE [CASCADE | RESTRICT]` inside this transaction (`ADR-0060`, `ADR-0099`).
+    /// Stages `DROP TABLE [CASCADE | RESTRICT]` inside this transaction (`ADR-0060`, `docs/internals/mvcc-and-transactions.md`).
     ///
     /// With `cascade == false`, refuses if any live view or external foreign-key constraint
     /// depends on `table`. With `cascade == true`, atomically drops all transitive dependent views

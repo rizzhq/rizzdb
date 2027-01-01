@@ -1,4 +1,4 @@
-//! Index-versus-scan oracle (`ADR-0083`, `ADR-0008`, `ADR-0046`, `ADR-0049`).
+//! Index-versus-scan oracle (`ADR-0083`, `ADR-0008`, `docs/internals/indexes-and-segments.md`, `docs/internals/indexes-and-segments.md`).
 //!
 //! Compares every live ordered, bitmap/facet, JSON path bitmap, and full-text index against a
 //! full table scan at the exact same MVCC snapshot (including dirty rows and uncommitted writes).

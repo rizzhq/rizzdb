@@ -76,7 +76,7 @@ pub(super) fn authenticate(
         RuntimeAuth::ScramSha256 { principals } => {
             // Scan all configured principals without short-circuiting so username lookup performs
             // the same constant-time SHA-256 digest comparisons regardless of which principal
-            // matches or whether the username is unknown (`ADR-0105`, `ADR-0111`).
+            // matches or whether the username is unknown (`ADR-0105`, `docs/internals/server-and-security.md`).
             let mut matched_idx: Option<usize> = None;
             for (idx, p) in principals.iter().enumerate() {
                 let u_ok = p

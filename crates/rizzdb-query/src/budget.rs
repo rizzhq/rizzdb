@@ -299,7 +299,7 @@ pub struct Statement {
     capture: Mutex<Option<PlanCapture>>,
     /// Session `search_path` schema resolution order (default: `["public"]`).
     search_path: Vec<String>,
-    /// Session PostgreSQL `TimeZone` (`ADR-0128`, default: `UTC`).
+    /// Session PostgreSQL `TimeZone` (`docs/internals/sql-and-types.md`, default: `UTC`).
     time_zone: rizzdb_core::TimeZone,
     /// Effective read-only transaction mode (`transaction_read_only` / `default_transaction_read_only`).
     read_only: bool,
@@ -431,7 +431,7 @@ impl Statement {
         self
     }
 
-    /// Sets the session PostgreSQL `TimeZone` for this statement (`ADR-0128`).
+    /// Sets the session PostgreSQL `TimeZone` for this statement (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn with_time_zone(mut self, time_zone: rizzdb_core::TimeZone) -> Self {
         self.time_zone = time_zone;
@@ -458,7 +458,7 @@ impl Statement {
         &self.search_path
     }
 
-    /// The statement's active PostgreSQL [`rizzdb_core::TimeZone`] (`ADR-0128`).
+    /// The statement's active PostgreSQL [`rizzdb_core::TimeZone`] (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn time_zone(&self) -> &rizzdb_core::TimeZone {
         &self.time_zone

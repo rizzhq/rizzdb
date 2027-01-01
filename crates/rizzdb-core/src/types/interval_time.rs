@@ -1,4 +1,4 @@
-//! Native PostgreSQL-compatible [`Interval`] and [`TimeMicros`] types (`ADR-0127`).
+//! Native PostgreSQL-compatible [`Interval`] and [`TimeMicros`] types (`docs/internals/sql-and-types.md`).
 
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
@@ -22,7 +22,7 @@ const DAYS_PER_MONTH: i32 = 30;
 const DAYS_PER_MONTH_F64: f64 = 30.0;
 
 /// Time of day without time zone: microseconds since midnight in `0..=86_400_000_000`
-/// (`00:00:00` through `24:00:00` inclusive; `ADR-0127`).
+/// (`00:00:00` through `24:00:00` inclusive; `docs/internals/sql-and-types.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimeMicros(pub(crate) i64);
 
@@ -309,7 +309,7 @@ impl fmt::Display for TimeMicros {
     }
 }
 
-/// PostgreSQL-compatible 16-byte calendar + time interval (`ADR-0127`).
+/// PostgreSQL-compatible 16-byte calendar + time interval (`docs/internals/sql-and-types.md`).
 ///
 /// Equality, ordering, and hashing compare [`Self::span_micros`] (`1 month = 30 days = 720 hours`),
 /// matching PostgreSQL's `interval_cmp_value`, while preserving the exact `(months, days, micros)`
@@ -409,7 +409,7 @@ impl Interval {
     }
 
     /// Reconstructs an [`Interval`] losslessly and canonically from its linear comparison `span`
-    /// and its `(months, days)` lossless trailer (`ADR-0127`).
+    /// and its `(months, days)` lossless trailer (`docs/internals/sql-and-types.md`).
     ///
     /// Returns `None` if the implied `micros = span - (months * 30 + days) * 86_400_000_000`
     /// overflows `i64`. Every valid `Interval` round-trips with [`Self::exact_eq`], and every

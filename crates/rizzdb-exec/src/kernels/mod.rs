@@ -122,7 +122,7 @@ pub(super) fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>
             .collect()
     }
     // An integer or decimal/temporal column compares its physical integers: the binder checked
-    // that the literal's type is comparable with the column's (ADR-0026: a decimal at the
+    // that the literal's type is comparable with the column's (docs/internals/sql-and-types.md: a decimal at the
     // column's scale), so physical order is the logical order.
     if DataType::of_literal(lit).is_some_and(|lt| DataType::comparable(col.data_type(), lt)) {
         match (col.data(), lit.physical_for(col.data_type())) {
