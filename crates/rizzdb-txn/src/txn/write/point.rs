@@ -6,7 +6,10 @@ use rizzdb_core::{ColumnId, Error, IndexId, Key, Result, Row, RowId, TableId, Va
 use rizzdb_index::ordered::{IndexWrite, OrderedIx};
 
 use super::super::{Txn, UndoEntry, WriteOp, unsupported};
-use super::{DeleteCheck, UpdateColumnsCheck, estimate_write_op_bytes};
+use super::{
+    DeleteCheck, UpdateColumnsCheck, estimate_write_op_bytes, secondary_key_columns,
+    update_row_lock_mode,
+};
 
 impl<'e> Txn<'e> {
     /// Inserts a row, allocating a new `RowId` once every check passed.
@@ -207,14 +210,9 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.update_check(t, id, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let (prev_len, indexed, key) = checked?;
+        let (prev_len, indexed, key, lock_mode) = checked?;
         if prev_len.is_some() && !self.engine.config.test_skip_dml_row_locks() {
-            self.lock_row(
-                t,
-                id,
-                rizzdb_core::LockMode::Exclusive,
-                rizzdb_core::LockWait::Wait,
-            )?;
+            self.lock_row(t, id, lock_mode, rizzdb_core::LockWait::Wait)?;
         }
         let blob_mark = self.staged_blob_mark();
         let (row, _) = self.externalize_row_for(t, row)?;
@@ -267,14 +265,9 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.update_columns_check(t, id, changes);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let ((after, prev_len, base_ts), indexed, partial_touched, key) = checked?;
+        let ((after, prev_len, base_ts), indexed, partial_touched, key, lock_mode) = checked?;
         if prev_len.is_some() && !self.engine.config.test_skip_dml_row_locks() {
-            self.lock_row(
-                t,
-                id,
-                rizzdb_core::LockMode::Exclusive,
-                rizzdb_core::LockWait::Wait,
-            )?;
+            self.lock_row(t, id, lock_mode, rizzdb_core::LockWait::Wait)?;
         }
         let blob_mark = self.staged_blob_mark();
         let (after, ext_slots) = self.externalize_row_for(t, after)?;
@@ -417,6 +410,15 @@ impl<'e> Txn<'e> {
         let will_externalize =
             crate::blobs::StagedBlobs::row_will_externalize(def_for_ext, &after, threshold);
         let ixs = self.ordered_of(t)?;
+        let lock_mode = if prev_len.is_some() {
+            let touched_key_cols: Vec<ColumnId> = secondary_key_columns(def_for_ext, &ixs)
+                .into_iter()
+                .filter(|c| changes.iter().any(|(ch, _)| ch == c))
+                .collect();
+            update_row_lock_mode(&touched_key_cols, &current, &after)
+        } else {
+            rizzdb_core::LockMode::NoKeyUpdate
+        };
         let (indexed, partial_touched) = if prev_len.is_some() && !will_externalize {
             let touched_ixs: Vec<OrderedIx> = ixs
                 .into_iter()
@@ -458,18 +460,24 @@ impl<'e> Txn<'e> {
         } else {
             self.def_of(t)?.key_of(&after)
         };
-        Ok(((after, prev_len, base_ts), indexed, partial_touched, key))
+        Ok((
+            (after, prev_len, base_ts),
+            indexed,
+            partial_touched,
+            key,
+            lock_mode,
+        ))
     }
 
     /// The checks of [`Txn::update`]; returns the superseded committed version's length
-    /// (`None` if the row is the transaction's own insert) and the row's key (`None` for a
-    /// keyless table).
+    /// (`None` if the row is the transaction's own insert), the row's key (`None` for a
+    /// keyless table), and the required row lock mode (`NoKeyUpdate` or `Update`).
     fn update_check(
         &self,
         t: TableId,
         id: RowId,
         row: &Row,
-    ) -> Result<(Option<u32>, IndexWrite, Option<Key>)> {
+    ) -> Result<(Option<u32>, IndexWrite, Option<Key>, rizzdb_core::LockMode)> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let (checked, authority) = self.resolve(t, |def| Ok(def.check_row(row)))?;
         unsupported(&*authority.sink, t, "update")?;
@@ -483,15 +491,23 @@ impl<'e> Txn<'e> {
         if def.key_of(row) != key {
             return Err(Error::PrimaryKeyChanged { table: t, row: id });
         }
-        let indexed = self.index_check(
+        let ixs = self.ordered_of(t)?;
+        let lock_mode = if prev_len.is_some() {
+            let key_cols = secondary_key_columns(def, &ixs);
+            update_row_lock_mode(&key_cols, &current, row)
+        } else {
+            rizzdb_core::LockMode::NoKeyUpdate
+        };
+        let indexed = self.index_check_with(
             t,
             Some(id),
             Some(&current),
             prev_len.is_some(),
             Some(row),
             &authority,
+            &ixs,
         )?;
-        Ok((prev_len, indexed, key))
+        Ok((prev_len, indexed, key, lock_mode))
     }
 
     /// Deletes a visible row.
@@ -513,7 +529,7 @@ impl<'e> Txn<'e> {
                     self.lock_row(
                         t,
                         id,
-                        rizzdb_core::LockMode::Exclusive,
+                        rizzdb_core::LockMode::Update,
                         rizzdb_core::LockWait::Wait,
                     )?;
                 }

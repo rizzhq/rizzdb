@@ -16,8 +16,14 @@ mod point;
 /// Return tuple of `Txn::delete_check`: `(pk_key, prev_encoded_len, ordered_index_write, optional_preimage)`.
 type DeleteCheck = (Option<Key>, Option<u32>, IndexWrite, Option<Row>);
 
-/// Return tuple of `Txn::update_columns_check`: `(overlaid, index_write, partial_touched_ids, pk_key)`.
-type UpdateColumnsCheck = (Overlaid, IndexWrite, Option<Vec<IndexId>>, Option<Key>);
+/// Return tuple of `Txn::update_columns_check`: `(overlaid, index_write, partial_touched_ids, pk_key, row_lock_mode)`.
+type UpdateColumnsCheck = (
+    Overlaid,
+    IndexWrite,
+    Option<Vec<IndexId>>,
+    Option<Key>,
+    rizzdb_core::LockMode,
+);
 
 /// Precomputed in-memory update for `Txn::apply_remove_own_key`.
 enum PreparedOwnKeyRemove {
@@ -43,6 +49,56 @@ struct BatchUpdatePlan<'a> {
     touched_ids: Vec<IndexId>,
     touched_has_unique: bool,
     has_unique: bool,
+    /// Non-PK columns in `changed` that belong to any constraint-eligible `UNIQUE` ordered index.
+    touched_key_cols: Vec<ColumnId>,
+}
+
+/// Sorted, deduplicated list of non-PK columns participating in any constraint-eligible `UNIQUE`
+/// ordered index on `def` (non-partial, column-only — matching `IndexDef::is_constraint_eligible_unique`).
+///
+/// Primary-key columns are excluded because all update paths reject primary-key modifications with
+/// `Error::PrimaryKeyChanged` before acquiring row locks.
+pub(super) fn secondary_key_columns(
+    def: &rizzdb_core::TableDef,
+    ixs: &[OrderedIx],
+) -> Vec<ColumnId> {
+    let mut cols: Vec<ColumnId> = Vec::new();
+    for ix in ixs {
+        if ix.unique
+            && let Some(plain) = ix.plain_full_columns()
+        {
+            for &c in plain {
+                if !def.is_key_column(c) {
+                    cols.push(c);
+                }
+            }
+        }
+    }
+    cols.sort_unstable();
+    cols.dedup();
+    cols
+}
+
+/// Determines the PostgreSQL row-lock strength (`LockMode::Update` vs `LockMode::NoKeyUpdate`)
+/// required to update `before` into `after` given the table's relevant secondary key columns.
+///
+/// Fast-paths to `LockMode::NoKeyUpdate` when `key_cols` is empty; otherwise returns
+/// `LockMode::Update` iff any key column's value or out-of-row blob reference changed.
+pub(super) fn update_row_lock_mode(
+    key_cols: &[ColumnId],
+    before: &Row,
+    after: &Row,
+) -> rizzdb_core::LockMode {
+    if key_cols.is_empty() {
+        return rizzdb_core::LockMode::NoKeyUpdate;
+    }
+    for &c in key_cols {
+        let slot = c.index();
+        if before.blob_at(slot) != after.blob_at(slot) || before.get(c) != after.get(c) {
+            return rizzdb_core::LockMode::Update;
+        }
+    }
+    rizzdb_core::LockMode::NoKeyUpdate
 }
 
 /// Conservative lower bound on the WAL commit-record bytes contributed by a single buffered

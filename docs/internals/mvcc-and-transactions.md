@@ -120,7 +120,9 @@ one leaf lock (`LockClass::Registry`), loading `visible_ts` and reading monotoni
 land below an already-used GC horizon ([ADR-0017](../adr/0017-conflict-table-and-two-horizons.md)).
 
 - **Pin kinds (fixed at begin):** `PinKind::ReadWrite` (`begin()`), `PinKind::ReadOnly`
-  (`begin_read_only()`, `read_at(ts)` -> rejects writes with `ReadOnlyTransaction`), and
+  (`begin_read_only()`, `read_at(ts)` -> rejects writes with `ReadOnlyTransaction`; public
+  `SnapshotRegistry::pin_at` is strictly read-only so historical pins never enter `pins.read_write`,
+  preserving monotone `(ts, created)` order for `horizons()` prefix expiry), and
   `PinKind::Maintenance(Build | Checkpoint | Verify)` (internal, never revoked).
 - **Two horizons (`Horizons`):**
   - `conflict`: oldest live `ReadWrite` pin (or `visible_ts`); governs `ConflictTable` pruning.
@@ -168,28 +170,39 @@ land below an already-used GC horizon ([ADR-0017](../adr/0017-conflict-table-and
 `RowLockTable` ([`crates/rizzdb-txn/src/lock_table.rs`](../../crates/rizzdb-txn/src/lock_table.rs), [ADR-0082](../adr/0082-row-locks-in-a-lock-table-of-the-transaction.md))
 serializes contended writers while keeping FCW as the correctness authority:
 
-- **Surface & scope:** `SELECT ... FOR UPDATE | FOR NO KEY UPDATE` (`Exclusive`), `FOR SHARE | FOR
-  KEY SHARE` (`Shared`), `OF table`, `NOWAIT` / `SKIP LOCKED`, `lock_timeout` (`55P03`), read-only
-  rejection (`25006`). `UPDATE`/`DELETE` take `Exclusive` per target row; `INSERT` and FK parent
-  checks take no row locks. Locks are in-memory only, held until commit/rollback (retained across
-  `ROLLBACK TO SAVEPOINT`), and waiters never block while holding any ranked engine lock.
-- **Multi-granularity intent locking & escalation:** Row locks acquire table intent (`IS`/`IX`) on
-  `table_shards` (16 shards) before locking `(TableId, RowId)` on `row_shards` (64 shards). Above
-  `max_row_locks_per_transaction` (`64_000`), a transaction's row locks on a table escalate to
-  table-level `Shared`/`Exclusive` on `table_shards` (never downgrading held exclusivity).
-  `LockEntry<M>` separates `holders` from FIFO `waiters` so canceling/timing out an upgrade reverts
-  to `prev_mode` without dropping the weaker lock.
-- **Post-wait freshness & retry:** After grant, `Txn::lock_row` checks `assigned_ts` (under
-  `sequence_section()`). If a newer committed version exists: first-statement transactions reset
-  `TxnMutableState` as one unit with a fresh `TxnId` (`Txn::rollback_to_fresh_snapshot`, driven by
-  `SqlSession` when `can_retry_fresh_snapshot()`) for bounded retries, else `40001`. `SKIP LOCKED`
-  skips locked rows or rows with newer versions.
+- **Surface & 4-mode matrix:** `LockMode` defines PostgreSQL's four totally ordered row strengths:
+  `KeyShare` (`FOR KEY SHARE`) < `Share` (`FOR SHARE`) < `NoKeyUpdate` (`FOR NO KEY UPDATE`) <
+  `Update` (`FOR UPDATE`), with `OF table`, `NOWAIT` / `SKIP LOCKED`, `lock_timeout` (`55P03`), and
+  read-only rejection (`25006`). `KeyShare` is compatible with `KeyShare`, `Share`, and
+  `NoKeyUpdate` (blocking only `Update`); `Share` is compatible with `KeyShare` and `Share`;
+  `NoKeyUpdate` is compatible only with `KeyShare`; `Update` conflicts with all modes. `UPDATE`
+  takes `LockMode::Update` only when a non-PK column in a constraint-eligible `UNIQUE` ordered index
+  changes value or externalized blob reference, and `LockMode::NoKeyUpdate` otherwise; `DELETE`
+  takes `LockMode::Update`; `INSERT` and FK parent checks take no row locks. Locks are in-memory
+  only, held until commit/rollback (retained across `ROLLBACK TO SAVEPOINT`), and waiters never
+  block while holding any ranked engine lock.
+- **8-mode multi-granularity table lattice & escalation:** `TableLockMode` forms the product lattice
+  `{Intent, Escalated} × {KeyShare, Share, NoKeyUpdate, Update}` on `table_shards` (16 shards)
+  acquired before `(TableId, RowId)` on `row_shards` (64 shards). All intent pairs are compatible;
+  escalated modes follow `LockMode::compatible` against both intent and escalated locks. Above
+  `max_row_locks_per_transaction` (`64_000`), a transaction escalates to `escalated_from_row` of its
+  strongest held/requested mode (e.g., escalating `KeyShare` produces `TableLockMode::KeyShare`,
+  remaining compatible with concurrent non-key `UPDATE`s). `LockEntry<M>` separates `holders` from
+  FIFO `waiters` so canceling/timing out an upgrade reverts to `prev_mode` without dropping the
+  weaker lock.
+- **Post-wait freshness, rollback & retry:** After grant, `Txn::lock_row` checks `assigned_ts`
+  (under `sequence_section()`). On `Skipped`, `WriteConflict`, `SnapshotTooOld`, or `Poisoned`, any
+  newly acquired or upgraded row/table lock reverts to `prev_mode` via `restore_row_mode` /
+  `restore_table_mode` without dropping pre-existing weaker locks. For first-statement transactions,
+  `Txn::rollback_to_fresh_snapshot` resets `TxnMutableState` as one unit with a fresh `TxnId`
+  (driven by `SqlSession` when `can_retry_fresh_snapshot()`) for bounded retries, else `40001`.
 - **Lazy single-shard `WaitGraph`:** Each `WaiterNode` carries `in_wait_graph: AtomicBool` so
   uncontended/short waits never touch `wait_graph`. Only after `DEFAULT_DEADLOCK_TIMEOUT` (`5 ms`,
   `0` under `loom`) on `Clock` does a waiter lock its single shard (`shard < WAIT_GRAPH`, never
   nested with `WaiterNode::state`), register blockers, and run cycle DFS — on a cycle, unregistering,
   removing itself, running `grant_ready` atomically under that shard lock, and returning `40P01`.
-  `grant_ready` unregisters granted waiters and refreshes edges for remaining registered waiters.
+  Both `grant_ready` and immediate in-place holder upgrades call `refresh_registered_waiters` under
+  the shard lock whenever waiters are queued so new blocker edges are immediately visible to DFS.
 
 ## 7. Large Chunked Transactions and Unified `WriteOverlay`
 
@@ -265,7 +278,9 @@ via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-
   - **v15 (`FORMAT_VERSION = 9`):** `ForeignKeyAction::SetDefault` (tag `4`),
     `CatalogChange::SetComment` (tag `36`, 8 `CommentTarget` variants for
     Table/Column/Index/View/ViewColumn/Schema/Enum/Constraint, `MAX_COMMENT_BYTES = 64 KiB`, empty
-    normalized to `None`; remapped on `TRUNCATE`/table rewrites), and structured
+    normalized to `None`; remapped on `TRUNCATE`/table rewrites and cleared on `DROP TABLE`
+    including all cascaded child FK comments, `DROP COLUMN`, `DROP TYPE`, and savepoint-wrapped
+    `DROP`/`RENAME CONSTRAINT`), and structured
     `ObjectName { schema, name }` encoding for tables, views, sequences, enums, view deps, and
     comments with exact-case catalog keys and bare schema-scoped `IndexDef::name`.
   - **v16 (`FORMAT_VERSION = 10`):** First-class `SequenceId(u32)` (`SequenceDef::id`,

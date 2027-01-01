@@ -1,7 +1,7 @@
-//! In-memory sharded multi-granularity lock table with `IS`/`IX`/`S`/`X` table intent &
-//! escalation locks, FIFO waiters, lazy-registered [`WaitGraph`] deadlock detection triggered
-//! after `deadlock_timeout` on the [`Clock`] seam, `lock_timeout`, and upgrade-safe
-//! cancel/timeout handling (`ADR-0082`).
+//! In-memory sharded multi-granularity lock table with an 8-mode `{Intent, Escalated} ×
+//! {KeyShare, Share, NoKeyUpdate, Update}` table lock lattice, FIFO waiters, lazy-registered
+//! [`WaitGraph`] deadlock detection triggered after `deadlock_timeout` on the [`Clock`] seam,
+//! `lock_timeout`, and upgrade-safe cancel/timeout handling (`ADR-0082`).
 //!
 //! Lock order inside `RowLockTable`:
 //! `single_shard` (`table_shard` OR `row_shard`) < `wait_graph` (never nested with
@@ -58,43 +58,95 @@ pub(crate) enum AcquireResult {
     Skipped,
 }
 
-/// Multi-granularity table-level lock mode (`ADR-0082`).
+/// Multi-granularity table-level lock mode (`ADR-0082`): exact 8-mode product lattice
+/// `{Intent, Escalated} × {KeyShare, Share, NoKeyUpdate, Update}`.
+///
+/// Intent modes are mutually compatible with one another so distinct transactions can hold
+/// arbitrary row locks on different rows concurrently. Escalated modes cover every row of the
+/// table and follow the exact [`LockMode::compatible`] matrix against both intent and escalated
+/// locks of other transactions (for example, escalated [`TableLockMode::KeyShare`] remains
+/// compatible with concurrent [`TableLockMode::IntentNoKeyUpdate`] and
+/// [`TableLockMode::NoKeyUpdate`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TableLockMode {
-    /// Intent Shared: transaction holds (or is acquiring) `Shared` row locks on this table.
-    IntentShared,
-    /// Intent Exclusive: transaction holds (or is acquiring) `Exclusive` row locks on this table.
-    IntentExclusive,
-    /// Escalated table-level `Shared` lock covering every row of the table.
-    Shared,
-    /// Escalated table-level `Exclusive` lock covering every row of the table.
-    Exclusive,
+    /// Intent `KeyShare`: transaction holds (or is acquiring) `KeyShare` row locks on this table.
+    IntentKeyShare,
+    /// Intent `Share`: transaction holds (or is acquiring) `Share` row locks on this table.
+    IntentShare,
+    /// Intent `NoKeyUpdate`: transaction holds (or is acquiring) `NoKeyUpdate` row locks on this table.
+    IntentNoKeyUpdate,
+    /// Intent `Update`: transaction holds (or is acquiring) `Update` row locks on this table.
+    IntentUpdate,
+    /// Escalated table-level `KeyShare` lock covering every row of the table.
+    KeyShare,
+    /// Escalated table-level `Share` lock covering every row of the table.
+    Share,
+    /// Escalated table-level `NoKeyUpdate` lock covering every row of the table.
+    NoKeyUpdate,
+    /// Escalated table-level `Update` lock covering every row of the table.
+    Update,
 }
 
 impl TableLockMode {
+    /// All eight table lock modes.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) const ALL: [Self; 8] = [
+        Self::IntentKeyShare,
+        Self::IntentShare,
+        Self::IntentNoKeyUpdate,
+        Self::IntentUpdate,
+        Self::KeyShare,
+        Self::Share,
+        Self::NoKeyUpdate,
+        Self::Update,
+    ];
+
     /// Table intent mode required before acquiring a row lock of `mode`.
     #[inline]
     pub(crate) const fn from_row_intent(mode: LockMode) -> Self {
         match mode {
-            LockMode::Shared => Self::IntentShared,
-            LockMode::Exclusive => Self::IntentExclusive,
+            LockMode::KeyShare => Self::IntentKeyShare,
+            LockMode::Share => Self::IntentShare,
+            LockMode::NoKeyUpdate => Self::IntentNoKeyUpdate,
+            LockMode::Update => Self::IntentUpdate,
         }
     }
 
-    /// Whether this table lock is an escalated table-wide lock (`Shared` or `Exclusive`),
-    /// rather than an intent lock.
+    /// Escalated table lock mode corresponding to row lock strength `mode`.
+    #[inline]
+    pub(crate) const fn escalated_from_row(mode: LockMode) -> Self {
+        match mode {
+            LockMode::KeyShare => Self::KeyShare,
+            LockMode::Share => Self::Share,
+            LockMode::NoKeyUpdate => Self::NoKeyUpdate,
+            LockMode::Update => Self::Update,
+        }
+    }
+
+    /// Underlying row lock strength component of this table lock mode.
+    #[inline]
+    pub(crate) const fn row_mode(self) -> LockMode {
+        match self {
+            Self::IntentKeyShare | Self::KeyShare => LockMode::KeyShare,
+            Self::IntentShare | Self::Share => LockMode::Share,
+            Self::IntentNoKeyUpdate | Self::NoKeyUpdate => LockMode::NoKeyUpdate,
+            Self::IntentUpdate | Self::Update => LockMode::Update,
+        }
+    }
+
+    /// Whether this table lock is an escalated table-wide lock rather than an intent lock.
     #[inline]
     pub(crate) const fn is_escalated(self) -> bool {
-        matches!(self, Self::Shared | Self::Exclusive)
+        matches!(
+            self,
+            Self::KeyShare | Self::Share | Self::NoKeyUpdate | Self::Update
+        )
     }
 
     /// Whether this escalated table lock covers a row lock of `mode`.
     #[inline]
     pub(crate) const fn covers_row(self, mode: LockMode) -> bool {
-        matches!(
-            (self, mode),
-            (Self::Exclusive, _) | (Self::Shared, LockMode::Shared)
-        )
+        self.is_escalated() && self.row_mode().index() >= mode.index()
     }
 }
 
@@ -128,42 +180,24 @@ impl LockModeOps for LockMode {
 impl LockModeOps for TableLockMode {
     #[inline]
     fn compatible(self, other: Self) -> bool {
-        matches!(
-            (self, other),
-            (
-                Self::IntentShared,
-                Self::IntentShared | Self::IntentExclusive | Self::Shared
-            ) | (
-                Self::IntentExclusive,
-                Self::IntentShared | Self::IntentExclusive
-            ) | (Self::Shared, Self::IntentShared | Self::Shared)
-        )
+        (!self.is_escalated() && !other.is_escalated())
+            || self.row_mode().compatible(other.row_mode())
     }
 
     #[inline]
     fn covers(self, req: Self) -> bool {
-        matches!(
-            (self, req),
-            (Self::Exclusive, _)
-                | (Self::Shared, Self::IntentShared | Self::Shared)
-                | (
-                    Self::IntentExclusive,
-                    Self::IntentShared | Self::IntentExclusive
-                )
-                | (Self::IntentShared, Self::IntentShared)
-        )
+        (self.is_escalated() || !req.is_escalated())
+            && self.row_mode().index() >= req.row_mode().index()
     }
 
     #[inline]
     fn join(self, other: Self) -> Self {
-        if self.covers(other) {
-            self
-        } else if other.covers(self) {
-            other
+        let escalated = self.is_escalated() || other.is_escalated();
+        let row_mode = self.row_mode().max_mode(other.row_mode());
+        if escalated {
+            Self::escalated_from_row(row_mode)
         } else {
-            // `IntentExclusive` + `Shared` upgrades to `Exclusive` so neither row exclusivity nor
-            // table-wide coverage is ever lost.
-            Self::Exclusive
+            Self::from_row_intent(row_mode)
         }
     }
 }
@@ -292,10 +326,12 @@ impl<M: LockModeOps> LockEntry<M> {
                     .entry(w.txn)
                     .and_modify(|m| *m = m.join(w.mode))
                     .or_insert(w.mode);
-                w.node.mark_granted();
+                // Remove old WaitGraph edge BEFORE waking the waiter so it cannot resume,
+                // block on another shard, register a new edge, and have us delete that live edge.
                 if w.node.in_wait_graph.swap(false, Ordering::AcqRel) {
                     wait_graph.lock().edges.remove(&w.txn);
                 }
+                w.node.mark_granted();
             } else {
                 i += 1;
             }
@@ -321,18 +357,28 @@ impl<M: LockModeOps> LockEntry<M> {
                     .entry(w.txn)
                     .and_modify(|m| *m = m.join(w.mode))
                     .or_insert(w.mode);
-                w.node.mark_granted();
                 if w.node.in_wait_graph.swap(false, Ordering::AcqRel) {
                     wait_graph.lock().edges.remove(&w.txn);
                 }
+                w.node.mark_granted();
             } else {
                 i += 1;
             }
         }
 
-        // Refresh `wait_graph` edges for any remaining registered waiters whose blockers changed
-        // (e.g. a co-holder released or an earlier waiter canceled), eliminating stale edges that
-        // could cause false `DeadlockDetected`. Lock order: `single_shard < wait_graph`.
+        self.refresh_registered_waiters(wait_graph);
+    }
+
+    /// Refreshes `wait_graph` edges for any remaining registered waiters whose blocker set changed
+    /// (e.g. a co-holder released, an earlier waiter canceled, or a co-holder upgraded in place).
+    /// Must be called under the single shard lock (`single_shard < wait_graph`).
+    fn refresh_registered_waiters(
+        &self,
+        wait_graph: &RankedMutex<WaitGraph, { rank::WAIT_GRAPH }>,
+    ) {
+        if self.waiters.is_empty() {
+            return;
+        }
         let mut refreshed: Vec<(TxnId, Vec<TxnId>)> = Vec::new();
         for w in &self.waiters {
             if w.node.in_wait_graph.load(Ordering::Acquire)
@@ -598,6 +644,7 @@ impl RowLockTable {
                 || entry.blocked_by_waiters(txn, target_mode);
             if !conflict {
                 entry.holders.insert(txn, target_mode);
+                entry.refresh_registered_waiters(&self.wait_graph);
                 return Ok(AcquireResult::Immediate);
             }
 
@@ -616,12 +663,19 @@ impl RowLockTable {
                 }
                 LockWait::Wait => {
                     let node = WaiterNode::new();
+                    let is_upgrade = existing.is_some();
                     entry.enqueue(Waiter {
                         txn,
                         mode: target_mode,
-                        upgrade: existing.is_some(),
+                        upgrade: is_upgrade,
                         node: Arc::clone(&node),
                     });
+                    if is_upgrade {
+                        // Upgrade waiters are inserted ahead of non-upgrade waiters, so any
+                        // already-registered incompatible non-upgrade waiter behind us gains
+                        // a new blocker edge.
+                        entry.refresh_registered_waiters(&self.wait_graph);
+                    }
                     (node, existing)
                 }
             }
@@ -646,7 +700,7 @@ impl RowLockTable {
     }
 
     /// Acquires a row lock on `(table, row)` in `mode` for `txn`, first ensuring `txn` holds the
-    /// covering table intent lock (`IS` for `Shared`, `IX` for `Exclusive`).
+    /// covering table intent lock (`TableLockMode::from_row_intent(mode)`).
     ///
     /// `prev_table_mode` is the table lock mode `txn` already holds on `table` (if any). If a
     /// table intent is newly acquired or upgraded for this call and the row lock subsequently
@@ -670,7 +724,7 @@ impl RowLockTable {
         let mut waited = false;
 
         // 1. Acquire covering table intent lock before touching the row shard so table escalation
-        //    (`S`/`X`) conflicts directly on `table_shards` with zero TOCTOU race.
+        //    conflicts directly on `table_shards` with zero TOCTOU race.
         if need_table_intent {
             match self.acquire_table_mode_until(txn, table, intent, wait, deadline, stmt, clock)? {
                 AcquireResult::Immediate => {}
@@ -736,6 +790,7 @@ impl RowLockTable {
                 || entry.blocked_by_waiters(txn, target_mode);
             if !conflict {
                 entry.holders.insert(txn, target_mode);
+                entry.refresh_registered_waiters(&self.wait_graph);
                 return Ok(AcquireResult::Immediate);
             }
 
@@ -754,12 +809,16 @@ impl RowLockTable {
                 }
                 LockWait::Wait => {
                     let node = WaiterNode::new();
+                    let is_upgrade = existing.is_some();
                     entry.enqueue(Waiter {
                         txn,
                         mode: target_mode,
-                        upgrade: existing.is_some(),
+                        upgrade: is_upgrade,
                         node: Arc::clone(&node),
                     });
+                    if is_upgrade {
+                        entry.refresh_registered_waiters(&self.wait_graph);
+                    }
                     (node, existing)
                 }
             }
@@ -809,13 +868,27 @@ impl RowLockTable {
         }
     }
 
-    /// Releases a single row lock held by `txn` (used when `SKIP LOCKED` detects a newer version
-    /// after acquiring a lock or on reservation failure).
-    pub(crate) fn release_row(&self, txn: TxnId, table: CommittedTableId, row: RowId) {
+    /// Restores `txn`'s row lock on `(table, row)` to `prev_mode` (`Some(m)` downgrades a failed
+    /// or skipped upgrade back to `m`; `None` removes `txn` from `holders`), waking any waiters
+    /// now unblocked.
+    pub(crate) fn restore_row_mode(
+        &self,
+        txn: TxnId,
+        table: CommittedTableId,
+        row: RowId,
+        prev_mode: Option<LockMode>,
+    ) {
         let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
         let mut map = shard.lock();
         if let Some(entry) = map.get_mut(&(table, row)) {
-            entry.holders.remove(&txn);
+            match prev_mode {
+                Some(m) => {
+                    entry.holders.insert(txn, m);
+                }
+                None => {
+                    entry.holders.remove(&txn);
+                }
+            }
             entry.grant_ready(&self.wait_graph);
             if entry.is_empty() {
                 map.remove(&(table, row));
@@ -1133,10 +1206,10 @@ pub(crate) struct TxnLocks {
     rows: FxMap<(CommittedTableId, RowId), LockMode>,
     /// Per-table list of row IDs locked by this transaction (for O(k) escalation cleanup).
     per_table: FxMap<CommittedTableId, Vec<RowId>>,
-    /// Per-table count of `Exclusive` row locks held by this transaction (so escalating to table
-    /// lock or removing a skipped row knows in O(1) whether `IntentExclusive` is still needed).
-    exclusive_rows: FxMap<CommittedTableId, usize>,
-    /// Table-level locks held by this transaction (`IS`, `IX`, `S`, or `X`).
+    /// Per-table histogram of held row locks indexed by `LockMode::index()` so escalation and
+    /// rollback recompute the tightest required table intent in O(1).
+    row_mode_counts: FxMap<CommittedTableId, [usize; 4]>,
+    /// Table-level locks held by this transaction (intent or escalated).
     tables: FxMap<CommittedTableId, TableLockMode>,
     /// Memory reservations charged for row locks against statements' `SharedResources`,
     /// released on escalation or transaction end.
@@ -1156,7 +1229,7 @@ impl TxnLocks {
             lock_table,
             rows: FxMap::new(),
             per_table: FxMap::new(),
-            exclusive_rows: FxMap::new(),
+            row_mode_counts: FxMap::new(),
             tables: FxMap::new(),
             reserved: Vec::new(),
         }
@@ -1178,8 +1251,14 @@ impl TxnLocks {
         self.per_table.get(&table).map_or(0, Vec::len)
     }
 
-    pub(crate) fn has_exclusive_row(&self, table: CommittedTableId) -> bool {
-        self.exclusive_rows.get(&table).copied().unwrap_or(0) > 0
+    /// Strongest individual row lock currently held by this transaction on `table`, if any.
+    pub(crate) fn max_row_mode(&self, table: CommittedTableId) -> Option<LockMode> {
+        let counts = self.row_mode_counts.get(&table)?;
+        LockMode::ALL
+            .iter()
+            .rev()
+            .find(|&&m| counts[m.index()] > 0)
+            .copied()
     }
 
     pub(crate) fn record_row(
@@ -1194,8 +1273,10 @@ impl TxnLocks {
             let old = *prev;
             let new = old.max_mode(mode);
             *prev = new;
-            if old == LockMode::Shared && new == LockMode::Exclusive {
-                *self.exclusive_rows.entry(table).or_insert(0) += 1;
+            if new != old {
+                let counts = self.row_mode_counts.entry(table).or_insert([0; 4]);
+                counts[old.index()] = counts[old.index()].saturating_sub(1);
+                counts[new.index()] += 1;
             }
             self.tables
                 .entry(table)
@@ -1206,9 +1287,7 @@ impl TxnLocks {
         stmt.reserve(ROW_LOCK_ENTRY_BYTES)?;
         self.rows.insert((table, row), mode);
         self.per_table.entry(table).or_default().push(row);
-        if mode == LockMode::Exclusive {
-            *self.exclusive_rows.entry(table).or_insert(0) += 1;
-        }
+        self.row_mode_counts.entry(table).or_insert([0; 4])[mode.index()] += 1;
         self.tables
             .entry(table)
             .and_modify(|m| *m = m.join(intent))
@@ -1223,43 +1302,51 @@ impl TxnLocks {
         Ok(())
     }
 
-    /// Removes a newly acquired row lock from local tracking and returns `Some(new_table_mode)`
-    /// if the table's intent lock in `RowLockTable` should be updated/released accordingly.
-    pub(crate) fn remove_row(
+    /// Reverts `(table, row)` in local tracking to `prev_mode` (`Some(m)` downgrades a rolled-back
+    /// upgrade back to `m`; `None` removes a newly acquired row lock) and returns
+    /// `Some(new_table_mode)` if the table's non-escalated intent lock in `RowLockTable` should
+    /// be updated/released accordingly.
+    pub(crate) fn restore_row(
         &mut self,
         table: CommittedTableId,
         row: RowId,
+        prev_mode: Option<LockMode>,
     ) -> Option<Option<TableLockMode>> {
-        let old = self.rows.remove(&(table, row))?;
-        if old == LockMode::Exclusive
-            && let Some(cnt) = self.exclusive_rows.get_mut(&table)
-        {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                self.exclusive_rows.remove(&table);
+        let cur = *self.rows.get(&(table, row))?;
+        if prev_mode == Some(cur) {
+            return None;
+        }
+        if let Some(counts) = self.row_mode_counts.get_mut(&table) {
+            counts[cur.index()] = counts[cur.index()].saturating_sub(1);
+            if let Some(prev) = prev_mode {
+                counts[prev.index()] += 1;
+            } else if *counts == [0; 4] {
+                self.row_mode_counts.remove(&table);
             }
         }
-        if let Some(list) = self.per_table.get_mut(&table) {
-            if let Some(pos) = list.iter().rposition(|&r| r == row) {
-                list.swap_remove(pos);
+        match prev_mode {
+            Some(prev) => {
+                self.rows.insert((table, row), prev);
             }
-            if list.is_empty() {
-                self.per_table.remove(&table);
+            None => {
+                self.rows.remove(&(table, row));
+                if let Some(list) = self.per_table.get_mut(&table) {
+                    if let Some(pos) = list.iter().rposition(|&r| r == row) {
+                        list.swap_remove(pos);
+                    }
+                    if list.is_empty() {
+                        self.per_table.remove(&table);
+                    }
+                }
+                self.release_reserved_bytes(ROW_LOCK_ENTRY_BYTES);
             }
         }
-        self.release_reserved_bytes(ROW_LOCK_ENTRY_BYTES);
-        // Only adjust non-escalated intent locks (`IS`/`IX`); escalated `S`/`X` stay intact.
+        // Only adjust non-escalated intent locks; escalated table locks stay intact.
         let cur_table = self.tables.get(&table).copied();
         if let Some(tm) = cur_table
             && !tm.is_escalated()
         {
-            let desired = if self.table_row_count(table) == 0 {
-                None
-            } else if self.has_exclusive_row(table) {
-                Some(TableLockMode::IntentExclusive)
-            } else {
-                Some(TableLockMode::IntentShared)
-            };
+            let desired = self.max_row_mode(table).map(TableLockMode::from_row_intent);
             if desired != Some(tm) {
                 match desired {
                     Some(m) => {
@@ -1275,8 +1362,26 @@ impl TxnLocks {
         None
     }
 
-    /// Records an escalated table lock (`Shared` or `Exclusive`) and returns the individual row
-    /// IDs on `table` to release from the global lock table.
+    /// Updates local table lock tracking after reverting a failed/skipped escalated table acquire
+    /// or upgrade back to `prev_table_mode`.
+    pub(crate) fn restore_table_mode(
+        &mut self,
+        table: CommittedTableId,
+        prev_table_mode: Option<TableLockMode>,
+    ) {
+        debug_assert_eq!(self.table_row_count(table), 0);
+        match prev_table_mode {
+            Some(m) => {
+                self.tables.insert(table, m);
+            }
+            None => {
+                self.tables.remove(&table);
+            }
+        }
+    }
+
+    /// Records an escalated table lock and returns the individual row IDs on `table` to release
+    /// from the global lock table.
     pub(crate) fn record_table_escalation(
         &mut self,
         table: CommittedTableId,
@@ -1287,7 +1392,7 @@ impl TxnLocks {
             .entry(table)
             .and_modify(|m| *m = m.join(mode))
             .or_insert(mode);
-        self.exclusive_rows.remove(&table);
+        self.row_mode_counts.remove(&table);
         let rows = self.per_table.remove(&table).unwrap_or_default();
         let freed_bytes = rows.len().saturating_mul(ROW_LOCK_ENTRY_BYTES);
         for &r in &rows {
@@ -1325,7 +1430,7 @@ impl TxnLocks {
             self.lock_table.release_all(self.txn, &rows, &tables);
             self.rows.clear();
             self.per_table.clear();
-            self.exclusive_rows.clear();
+            self.row_mode_counts.clear();
             self.tables.clear();
         }
         for (stmt, bytes) in self.reserved.drain(..) {
@@ -1429,35 +1534,43 @@ mod lock_mode_ops_contract {
 
     #[test]
     fn row_lock_mode_satisfies_contract() {
-        let all = [LockMode::Shared, LockMode::Exclusive];
-        for m in all {
+        let all = LockMode::ALL;
+        for (idx, &m) in all.iter().enumerate() {
+            assert_eq!(m.index(), idx);
             match m {
-                LockMode::Shared | LockMode::Exclusive => {}
+                LockMode::KeyShare | LockMode::Share | LockMode::NoKeyUpdate | LockMode::Update => {
+                }
             }
         }
         verify_lock_mode_ops(&all);
+        // Spot-check the exact 4-mode PostgreSQL compatibility matrix.
+        assert!(LockMode::KeyShare.compatible(LockMode::NoKeyUpdate));
+        assert!(LockMode::NoKeyUpdate.compatible(LockMode::KeyShare));
+        assert!(!LockMode::KeyShare.compatible(LockMode::Update));
+        assert!(!LockMode::Share.compatible(LockMode::NoKeyUpdate));
+        assert!(LockMode::Share.compatible(LockMode::Share));
+        assert!(!LockMode::NoKeyUpdate.compatible(LockMode::NoKeyUpdate));
     }
 
     #[test]
     fn table_lock_mode_satisfies_contract() {
-        let all = [
-            TableLockMode::IntentShared,
-            TableLockMode::IntentExclusive,
-            TableLockMode::Shared,
-            TableLockMode::Exclusive,
-        ];
+        let all = TableLockMode::ALL;
         for m in all {
             match m {
-                TableLockMode::IntentShared
-                | TableLockMode::IntentExclusive
-                | TableLockMode::Shared
-                | TableLockMode::Exclusive => {}
+                TableLockMode::IntentKeyShare
+                | TableLockMode::IntentShare
+                | TableLockMode::IntentNoKeyUpdate
+                | TableLockMode::IntentUpdate
+                | TableLockMode::KeyShare
+                | TableLockMode::Share
+                | TableLockMode::NoKeyUpdate
+                | TableLockMode::Update => {}
             }
         }
         verify_lock_mode_ops(&all);
 
-        // Multi-granularity coherence between table escalation locks and row locks (`ADR-0082`).
-        let row_modes = [LockMode::Shared, LockMode::Exclusive];
+        // Multi-granularity coherence between 8 table lock modes and 4 row lock modes (`ADR-0082`).
+        let row_modes = LockMode::ALL;
         for &tm in &all {
             for &rm in &row_modes {
                 if tm.covers_row(rm) {
@@ -1474,10 +1587,7 @@ mod lock_mode_ops_contract {
                         }
                     }
                     for &other_rm in &row_modes {
-                        let intent = match other_rm {
-                            LockMode::Shared => TableLockMode::IntentShared,
-                            LockMode::Exclusive => TableLockMode::IntentExclusive,
-                        };
+                        let intent = TableLockMode::from_row_intent(other_rm);
                         if tm.compatible(intent) {
                             assert!(
                                 rm.compatible(other_rm),
@@ -1488,24 +1598,39 @@ mod lock_mode_ops_contract {
                 }
             }
             if tm.is_escalated() {
-                let equiv_row = match tm {
-                    TableLockMode::Shared => LockMode::Shared,
-                    TableLockMode::Exclusive => LockMode::Exclusive,
-                    _ => unreachable!(),
-                };
+                let equiv_row = tm.row_mode();
+                assert_eq!(TableLockMode::escalated_from_row(equiv_row), tm);
                 for &other_rm in &row_modes {
-                    let intent = match other_rm {
-                        LockMode::Shared => TableLockMode::IntentShared,
-                        LockMode::Exclusive => TableLockMode::IntentExclusive,
-                    };
+                    let intent = TableLockMode::from_row_intent(other_rm);
+                    let other_esc = TableLockMode::escalated_from_row(other_rm);
                     assert_eq!(
                         tm.compatible(intent),
                         equiv_row.compatible(other_rm),
                         "escalated {tm:?} vs intent {intent:?} must match {equiv_row:?} vs {other_rm:?}"
                     );
+                    assert_eq!(
+                        tm.compatible(other_esc),
+                        equiv_row.compatible(other_rm),
+                        "escalated {tm:?} vs escalated {other_esc:?} must match {equiv_row:?} vs {other_rm:?}"
+                    );
+                }
+            } else {
+                // Every pair of non-escalated intent locks is mutually compatible.
+                for &other_tm in &all {
+                    if !other_tm.is_escalated() {
+                        assert!(
+                            tm.compatible(other_tm),
+                            "intent locks {tm:?} and {other_tm:?} must be compatible"
+                        );
+                    }
                 }
             }
         }
+        // Escalated KeyShare stays compatible with IntentNoKeyUpdate and escalated NoKeyUpdate.
+        assert!(TableLockMode::KeyShare.compatible(TableLockMode::IntentNoKeyUpdate));
+        assert!(TableLockMode::KeyShare.compatible(TableLockMode::NoKeyUpdate));
+        assert!(!TableLockMode::KeyShare.compatible(TableLockMode::IntentUpdate));
+        assert!(!TableLockMode::Share.compatible(TableLockMode::IntentNoKeyUpdate));
     }
 
     #[test]

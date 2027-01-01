@@ -6,7 +6,9 @@ use rizzdb_core::{ColumnId, Error, IndexId, Result, Row, RowId, TableId, Timesta
 use rizzdb_index::ordered::{IndexWrite, OrderedIx};
 
 use super::super::{Conformer, Txn, WriteOp, encoded_len, sorted_ids, unsupported};
-use super::{BatchUpdatePlan, estimate_write_op_bytes};
+use super::{
+    BatchUpdatePlan, estimate_write_op_bytes, secondary_key_columns, update_row_lock_mode,
+};
 
 impl<'e> Txn<'e> {
     /// Resolves schema, validates `changed` columns, and precomputes per-index touch metadata
@@ -50,6 +52,10 @@ impl<'e> Txn<'e> {
             .collect();
         let touched_ids: Vec<IndexId> = touched_ixs.iter().map(|ix| ix.id).collect();
         let touched_has_unique = touched_ixs.iter().any(|ix| ix.unique);
+        let touched_key_cols: Vec<ColumnId> = secondary_key_columns(&def, &ixs)
+            .into_iter()
+            .filter(|c| changed_sorted.binary_search(c).is_ok())
+            .collect();
         Ok(BatchUpdatePlan {
             t,
             def,
@@ -61,6 +67,7 @@ impl<'e> Txn<'e> {
             touched_ids,
             touched_has_unique,
             has_unique,
+            touched_key_cols,
         })
     }
 
@@ -167,6 +174,11 @@ impl<'e> Txn<'e> {
         };
         let blob_mark = self.staged_blob_mark();
         let (after, ext_slots) = self.externalize_row(&plan.def, after)?;
+        let lock_mode = if prev_len.is_some() {
+            update_row_lock_mode(&plan.touched_key_cols, current, &after)
+        } else {
+            rizzdb_core::LockMode::NoKeyUpdate
+        };
         let key = if had_write {
             None
         } else {
@@ -198,12 +210,7 @@ impl<'e> Txn<'e> {
         };
         if prev_len.is_some()
             && !self.engine.config.test_skip_dml_row_locks()
-            && let Err(e) = self.lock_row(
-                plan.t,
-                id,
-                rizzdb_core::LockMode::Exclusive,
-                rizzdb_core::LockWait::Wait,
-            )
+            && let Err(e) = self.lock_row(plan.t, id, lock_mode, rizzdb_core::LockWait::Wait)
         {
             self.rollback_staged_blobs(blob_mark);
             return Err(e);
@@ -263,7 +270,7 @@ impl<'e> Txn<'e> {
                     self.lock_row(
                         t,
                         id,
-                        rizzdb_core::LockMode::Exclusive,
+                        rizzdb_core::LockMode::Update,
                         rizzdb_core::LockWait::Wait,
                     )?;
                 }

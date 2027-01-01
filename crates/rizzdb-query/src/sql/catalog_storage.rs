@@ -420,14 +420,14 @@ mod tests {
         if read_only {
             assert!(
                 matches!(
-                    storage.lock_row(table, row_ids[0], LockMode::Exclusive, LockWait::NoWait),
+                    storage.lock_row(table, row_ids[0], LockMode::Update, LockWait::NoWait),
                     Err(Error::ReadOnlyTransaction)
                 ),
                 "{label}: read_only lock_row must fail ReadOnlyTransaction"
             );
         } else {
             let outcome = storage
-                .lock_row(table, row_ids[0], LockMode::Exclusive, LockWait::NoWait)
+                .lock_row(table, row_ids[0], LockMode::Update, LockWait::NoWait)
                 .unwrap();
             assert_eq!(outcome, LockOutcome::Acquired, "{label}: lock_row user row");
         }
@@ -647,12 +647,7 @@ mod tests {
                 assert!(!cat.reads_extremes(pg_class));
                 assert_eq!(cat.table_row_count(pg_class).unwrap(), None);
                 assert!(matches!(
-                    cat.lock_row(
-                        pg_class,
-                        RowId::new(0),
-                        LockMode::Exclusive,
-                        LockWait::NoWait
-                    ),
+                    cat.lock_row(pg_class, RowId::new(0), LockMode::Update, LockWait::NoWait),
                     Err(Error::Unsupported { .. })
                 ));
                 let pg_scan: Vec<Batch> = cat

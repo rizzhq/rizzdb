@@ -822,3 +822,128 @@ fn implicit_txn_holds_row_locks_in_multi_simple_and_extended_pipeline_and_stream
     assert_eq!(res.error_code.as_deref(), Some("40001"));
     assert_eq!(ready, b'E');
 }
+
+#[test]
+fn pgwire_four_mode_row_lock_matrix_and_key_vs_non_key_update() {
+    let handle = start_server();
+    let addr = handle.local_addr();
+    let mut c1 = PgClient::connect(addr);
+    let mut c2 = PgClient::connect(addr);
+
+    assert!(
+        c1.query("CREATE TABLE users_m4 (id INT PRIMARY KEY, email TEXT UNIQUE, bio TEXT)")
+            .error_code
+            .is_none()
+    );
+    assert!(
+        c1.query("INSERT INTO users_m4 VALUES (1, 'a@example.com', 'init')")
+            .error_code
+            .is_none()
+    );
+
+    // 1. c1 holds FOR KEY SHARE on row 1:
+    //    - concurrent non-key UPDATE (bio) succeeds immediately without blocking
+    //    - concurrent no-op UPDATE on unique key column (same value) succeeds immediately
+    //    - concurrent key-modifying UPDATE (new email) blocks -> 55P03
+    //    - concurrent DELETE blocks -> 55P03
+    assert!(c1.query("BEGIN").error_code.is_none());
+    assert_eq!(
+        c1.query("SELECT id FROM users_m4 WHERE id = 1 FOR KEY SHARE")
+            .rows,
+        vec![vec![Some("1".to_owned())]]
+    );
+
+    assert!(c2.query("SET lock_timeout = '50ms'").error_code.is_none());
+    assert!(
+        c2.query("UPDATE users_m4 SET bio = 'updated_bio' WHERE id = 1")
+            .error_code
+            .is_none(),
+        "FOR KEY SHARE must not block concurrent non-key UPDATE"
+    );
+    assert!(
+        c2.query("UPDATE users_m4 SET email = 'a@example.com' WHERE id = 1")
+            .error_code
+            .is_none(),
+        "FOR KEY SHARE must not block UPDATE that does not change unique key column value"
+    );
+    assert_eq!(
+        c2.query("UPDATE users_m4 SET email = 'b@example.com' WHERE id = 1")
+            .error_code
+            .as_deref(),
+        Some("55P03"),
+        "FOR KEY SHARE must block UPDATE that modifies a UNIQUE key column"
+    );
+    assert_eq!(
+        c2.query("DELETE FROM users_m4 WHERE id = 1")
+            .error_code
+            .as_deref(),
+        Some("55P03"),
+        "FOR KEY SHARE must block DELETE"
+    );
+    assert!(c1.query("COMMIT").error_code.is_none());
+
+    // 2. c1 holds FOR SHARE on row 1:
+    //    - FOR KEY SHARE NOWAIT and FOR SHARE NOWAIT succeed
+    //    - FOR NO KEY UPDATE NOWAIT and non-key UPDATE fail with 55P03
+    assert!(c1.query("BEGIN").error_code.is_none());
+    assert!(
+        c1.query("SELECT id FROM users_m4 WHERE id = 1 FOR SHARE")
+            .error_code
+            .is_none()
+    );
+    assert!(c2.query("BEGIN").error_code.is_none());
+    assert!(
+        c2.query("SELECT id FROM users_m4 WHERE id = 1 FOR KEY SHARE NOWAIT")
+            .error_code
+            .is_none()
+    );
+    assert!(
+        c2.query("SELECT id FROM users_m4 WHERE id = 1 FOR SHARE NOWAIT")
+            .error_code
+            .is_none()
+    );
+    assert_eq!(
+        c2.query("SELECT id FROM users_m4 WHERE id = 1 FOR NO KEY UPDATE NOWAIT")
+            .error_code
+            .as_deref(),
+        Some("55P03")
+    );
+    assert!(c2.query("ROLLBACK").error_code.is_none());
+    assert_eq!(
+        c2.query("UPDATE users_m4 SET bio = 'blocked' WHERE id = 1")
+            .error_code
+            .as_deref(),
+        Some("55P03")
+    );
+    assert!(c1.query("COMMIT").error_code.is_none());
+
+    // 3. c1 holds FOR NO KEY UPDATE on row 1:
+    //    - FOR KEY SHARE NOWAIT succeeds
+    //    - FOR SHARE NOWAIT and FOR NO KEY UPDATE NOWAIT fail with 55P03
+    assert!(c1.query("BEGIN").error_code.is_none());
+    assert!(
+        c1.query("SELECT id FROM users_m4 WHERE id = 1 FOR NO KEY UPDATE")
+            .error_code
+            .is_none()
+    );
+    assert!(c2.query("BEGIN").error_code.is_none());
+    assert!(
+        c2.query("SELECT id FROM users_m4 WHERE id = 1 FOR KEY SHARE NOWAIT")
+            .error_code
+            .is_none()
+    );
+    assert_eq!(
+        c2.query("SELECT id FROM users_m4 WHERE id = 1 FOR SHARE NOWAIT")
+            .error_code
+            .as_deref(),
+        Some("55P03")
+    );
+    assert!(c2.query("ROLLBACK").error_code.is_none());
+    assert_eq!(
+        c2.query("SELECT id FROM users_m4 WHERE id = 1 FOR NO KEY UPDATE NOWAIT")
+            .error_code
+            .as_deref(),
+        Some("55P03")
+    );
+    assert!(c1.query("COMMIT").error_code.is_none());
+}

@@ -486,7 +486,7 @@ fn whole_engine_swarm_seed(seed: u64) -> crate::SimReport {
                                 let _ = tx.lock_row(
                                     t,
                                     rid,
-                                    rizzdb_core::LockMode::Exclusive,
+                                    rizzdb_core::LockMode::Update,
                                     rizzdb_core::LockWait::NoWait,
                                 );
                             }

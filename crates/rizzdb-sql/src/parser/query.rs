@@ -297,16 +297,16 @@ impl<'a> Parser<'a> {
         let mut locking = Vec::new();
         while self.eat_kw("FOR") {
             let mode = if self.eat_kw("UPDATE") {
-                rizzdb_core::LockMode::Exclusive
+                rizzdb_core::LockMode::Update
             } else if self.eat_kw("SHARE") {
-                rizzdb_core::LockMode::Shared
+                rizzdb_core::LockMode::Share
             } else if self.eat_kw("NO") {
                 self.expect_kw("KEY")?;
                 self.expect_kw("UPDATE")?;
-                rizzdb_core::LockMode::Exclusive
+                rizzdb_core::LockMode::NoKeyUpdate
             } else if self.eat_kw("KEY") {
                 self.expect_kw("SHARE")?;
-                rizzdb_core::LockMode::Shared
+                rizzdb_core::LockMode::KeyShare
             } else {
                 return Err(
                     self.err("expected UPDATE, NO KEY UPDATE, SHARE, or KEY SHARE after FOR")

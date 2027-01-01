@@ -398,6 +398,7 @@ impl<'e> Txn<'e> {
         for (sq_id, sq_name) in owned_seqs {
             self.drop_sequence_raw(sq_id, &sq_name)?;
         }
+        self.clear_column_comment(table, column)?;
         let table_def = self.table_def_unguarded(table)?;
         let ordered_ixs = self.ordered_of(table)?;
         let mut patch_to_update: Vec<(RowId, Vec<IndexId>, rizzdb_index::ordered::IndexWrite)> =
@@ -814,14 +815,29 @@ impl<'e> Txn<'e> {
 
     /// Stages `ALTER TABLE ... DROP CONSTRAINT name` for a `FOREIGN KEY` constraint (`docs/internals/mvcc-and-transactions.md`).
     pub fn drop_foreign_key_constraint(&mut self, table: TableId, name: &str) -> Result<()> {
-        let _ = self.stage_alter_table(
-            table,
-            SchemaChange::DropForeignKey {
-                name: name.to_owned(),
-            },
-        )?;
-        self.clear_constraint_comment(table, name)?;
-        Ok(())
+        self.writable()?;
+        self.enter()?;
+        let sp = self.savepoint();
+        let res = (|| -> Result<()> {
+            let _ = self.stage_alter_table(
+                table,
+                SchemaChange::DropForeignKey {
+                    name: name.to_owned(),
+                },
+            )?;
+            self.clear_constraint_comment(table, name)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.release_savepoint(sp);
+                Ok(())
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
     }
 
     /// Stages `ALTER TABLE ... RENAME CONSTRAINT old TO new` for `CHECK`/`FOREIGN KEY` (`docs/internals/mvcc-and-transactions.md`).
@@ -831,15 +847,30 @@ impl<'e> Txn<'e> {
         old_name: &str,
         new_name: &str,
     ) -> Result<()> {
-        let _ = self.stage_alter_table(
-            table,
-            SchemaChange::RenameConstraint {
-                old_name: old_name.to_owned(),
-                new_name: new_name.to_owned(),
-            },
-        )?;
-        self.rename_constraint_comment(table, old_name, new_name)?;
-        Ok(())
+        self.writable()?;
+        self.enter()?;
+        let sp = self.savepoint();
+        let res = (|| -> Result<()> {
+            let _ = self.stage_alter_table(
+                table,
+                SchemaChange::RenameConstraint {
+                    old_name: old_name.to_owned(),
+                    new_name: new_name.to_owned(),
+                },
+            )?;
+            self.rename_constraint_comment(table, old_name, new_name)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.release_savepoint(sp);
+                Ok(())
+            }
+            Err(e) => {
+                self.rollback_to(sp);
+                Err(e)
+            }
+        }
     }
 
     /// Stages `ALTER TABLE ... VALIDATE CONSTRAINT name` (`docs/internals/mvcc-and-transactions.md`).

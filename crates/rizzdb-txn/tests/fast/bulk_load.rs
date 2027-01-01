@@ -827,6 +827,11 @@ fn bulk_load_with_mode_reports_path_and_enforces_direct_only() {
         .unwrap();
     assert_eq!(report.rows, 30);
     assert_eq!(report.path, BulkLoadPath::DirectAtomic);
+    assert_eq!(
+        e.table_last_mutation(empty_t),
+        e.visible_ts(),
+        "DirectAtomic publish_bulk_load must advance table.last_mutation(load_ts)"
+    );
 
     // 2. Now that `empty_t` is non-empty, `DirectOnly` rejects with `Unsupported` and zero new
     // rows, while `BestEffort` succeeds and reports `BatchedNonAtomic`.

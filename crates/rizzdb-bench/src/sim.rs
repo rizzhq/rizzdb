@@ -1443,7 +1443,7 @@ impl SimHarness {
                         match open.eng_tx.lock_row(
                             self.table,
                             erid,
-                            LockMode::Exclusive,
+                            LockMode::Update,
                             LockWait::NoWait,
                         ) {
                             Ok(_) => {}
@@ -1515,12 +1515,10 @@ impl SimHarness {
                 let has_concurrency =
                     open.mod_tx.snapshot().read_ts < self.model.visible_ts() || has_other_slot;
                 if let (Some((erid, _)), Some((mrid, _))) = (eng_found, mod_found) {
-                    match open.eng_tx.lock_row(
-                        self.table,
-                        erid,
-                        LockMode::Exclusive,
-                        LockWait::NoWait,
-                    ) {
+                    match open
+                        .eng_tx
+                        .lock_row(self.table, erid, LockMode::Update, LockWait::NoWait)
+                    {
                         Ok(_) => {}
                         Err(Error::LockNotAvailable { .. } | Error::WriteConflict { .. })
                             if has_concurrency =>
@@ -1639,9 +1637,9 @@ impl SimHarness {
                 };
                 if let Some((rid, _)) = eng_found {
                     let mode = if exclusive {
-                        LockMode::Exclusive
+                        LockMode::Update
                     } else {
-                        LockMode::Shared
+                        LockMode::Share
                     };
                     match open
                         .eng_tx
@@ -2040,12 +2038,7 @@ impl SimHarness {
                         .map_err(|e| format!("fk probe commit failed: {e}"))?;
 
                     let del_res = tx_del
-                        .lock_row(
-                            self.table,
-                            parent_rid,
-                            LockMode::Exclusive,
-                            LockWait::NoWait,
-                        )
+                        .lock_row(self.table, parent_rid, LockMode::Update, LockWait::NoWait)
                         .and_then(|_| tx_del.delete(self.table, parent_rid))
                         .and_then(|()| tx_del.commit().map(|_| ()));
                     match del_res {
@@ -2103,7 +2096,7 @@ impl SimHarness {
                 match (eng_found, mod_found) {
                     (Some((erid, _)), Some((mrid, _))) => {
                         if d_tx
-                            .lock_row(self.table, erid, LockMode::Exclusive, LockWait::NoWait)
+                            .lock_row(self.table, erid, LockMode::Update, LockWait::NoWait)
                             .is_ok()
                         {
                             d_tx.update(self.table, erid, d_row.clone())
@@ -2227,7 +2220,7 @@ impl SimHarness {
                     match (eng_found, mod_found) {
                         (Some((erid, _)), Some((mrid, _))) => {
                             if eng_tx
-                                .lock_row(self.table, erid, LockMode::Exclusive, LockWait::NoWait)
+                                .lock_row(self.table, erid, LockMode::Update, LockWait::NoWait)
                                 .is_ok()
                             {
                                 eng_tx
@@ -2520,7 +2513,7 @@ impl SimHarness {
                 .map_err(|e| format!("model chunked lookup failed: {e}"))?;
             match (eng_found, mod_found) {
                 (Some((erid, _)), Some((mrid, _))) => {
-                    match eng_tx.lock_row(self.table, erid, LockMode::Exclusive, LockWait::NoWait) {
+                    match eng_tx.lock_row(self.table, erid, LockMode::Update, LockWait::NoWait) {
                         Ok(_) => {}
                         Err(Error::LockNotAvailable { .. } | Error::WriteConflict { .. }) => {
                             self.stats.conflicts += 1;

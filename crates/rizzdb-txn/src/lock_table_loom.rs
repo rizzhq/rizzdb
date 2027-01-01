@@ -88,7 +88,7 @@ fn loom_intent_table_escalation_mutual_exclusion() {
                     TX1,
                     T,
                     R1,
-                    LockMode::Exclusive,
+                    LockMode::Update,
                     None,
                     LockWait::Wait,
                     None,
@@ -119,7 +119,7 @@ fn loom_intent_table_escalation_mutual_exclusion() {
                 .acquire_table_mode(
                     TX2,
                     T,
-                    TableLockMode::Exclusive,
+                    TableLockMode::Update,
                     LockWait::Wait,
                     None,
                     &stmt,
@@ -162,7 +162,7 @@ fn loom_table_shared_vs_row_exclusive_mutual_exclusion() {
             lt1.acquire_table_mode(
                 TX1,
                 T,
-                TableLockMode::Shared,
+                TableLockMode::Share,
                 LockWait::Wait,
                 None,
                 &stmt,
@@ -188,7 +188,7 @@ fn loom_table_shared_vs_row_exclusive_mutual_exclusion() {
                 TX2,
                 T,
                 R1,
-                LockMode::Exclusive,
+                LockMode::Update,
                 None,
                 LockWait::Wait,
                 None,
@@ -223,7 +223,7 @@ fn loom_upgrade_cancel_preserves_shared_lock() {
             TX1,
             T,
             R1,
-            LockMode::Shared,
+            LockMode::Share,
             None,
             LockWait::NoWait,
             None,
@@ -235,7 +235,7 @@ fn loom_upgrade_cancel_preserves_shared_lock() {
             TX2,
             T,
             R1,
-            LockMode::Shared,
+            LockMode::Share,
             None,
             LockWait::NoWait,
             None,
@@ -253,8 +253,8 @@ fn loom_upgrade_cancel_preserves_shared_lock() {
                 TX1,
                 T,
                 R1,
-                LockMode::Exclusive,
-                Some(TableLockMode::IntentShared),
+                LockMode::Update,
+                Some(TableLockMode::IntentShare),
                 LockWait::Wait,
                 Some(Duration::from_nanos(10)),
                 &stmt,
@@ -274,12 +274,12 @@ fn loom_upgrade_cancel_preserves_shared_lock() {
         h2.join().unwrap();
 
         // Regardless of whether the upgrade won the race or timed out, TX1 must STILL hold at
-        // least Shared on (T, R1), so TX3 Exclusive NoWait MUST fail.
+        // least Share on (T, R1), so TX3 Update NoWait MUST fail.
         let tx3_x = lt.acquire_row(
             TX3,
             T,
             R1,
-            LockMode::Exclusive,
+            LockMode::Update,
             None,
             LockWait::NoWait,
             None,
@@ -289,17 +289,17 @@ fn loom_upgrade_cancel_preserves_shared_lock() {
         assert_eq!(
             tx3_x,
             Err(Error::LockNotAvailable { table: T.raw() }),
-            "TX1 lost its pre-existing Shared lock after upgrade outcome {upg:?}"
+            "TX1 lost its pre-existing Share lock after upgrade outcome {upg:?}"
         );
 
         match upg {
             Ok(AcquireResult::Immediate | AcquireResult::AfterWait) => {
-                // Upgrade succeeded: TX3 Shared NoWait must also fail.
+                // Upgrade succeeded: TX3 Share NoWait must also fail.
                 let tx3_s = lt.acquire_row(
                     TX3,
                     T,
                     R1,
-                    LockMode::Shared,
+                    LockMode::Share,
                     None,
                     LockWait::NoWait,
                     None,
@@ -310,13 +310,13 @@ fn loom_upgrade_cancel_preserves_shared_lock() {
             }
             Err(Error::LockNotAvailable { table }) => {
                 assert_eq!(table, T.raw());
-                // Upgrade timed out: TX1 kept Shared, so TX3 Shared NoWait MUST succeed.
+                // Upgrade timed out: TX1 kept Share, so TX3 Share NoWait MUST succeed.
                 let tx3_s = lt
                     .acquire_row(
                         TX3,
                         T,
                         R1,
-                        LockMode::Shared,
+                        LockMode::Share,
                         None,
                         LockWait::NoWait,
                         None,
@@ -326,13 +326,13 @@ fn loom_upgrade_cancel_preserves_shared_lock() {
                     .unwrap();
                 assert_eq!(tx3_s, AcquireResult::Immediate);
                 lt.release_all(TX3, &[(T, R1)], &[T]);
-                // Also verify `T` was restored from `IX` back to `IS` (not leaked as `IX`), so
-                // `TX3` can acquire table `Shared` (`S` is compatible with `IS`, incompatible with `IX`).
+                // Also verify `T` was restored from `IntentUpdate` back to `IntentShare` (not
+                // leaked as `IntentUpdate`), so `TX3` can acquire table `Share`.
                 let tx3_table_s = lt
                     .acquire_table_mode(
                         TX3,
                         T,
-                        TableLockMode::Shared,
+                        TableLockMode::Share,
                         LockWait::NoWait,
                         None,
                         &stmt0,
@@ -361,7 +361,7 @@ fn loom_close_wakes_blocked_waiter_cleanly() {
             TX1,
             T,
             R1,
-            LockMode::Exclusive,
+            LockMode::Update,
             None,
             LockWait::NoWait,
             None,
@@ -378,7 +378,7 @@ fn loom_close_wakes_blocked_waiter_cleanly() {
                 TX2,
                 T,
                 R1,
-                LockMode::Exclusive,
+                LockMode::Update,
                 None,
                 LockWait::Wait,
                 None,
@@ -420,12 +420,12 @@ fn loom_concurrent_deadlock_detection_breaks_cycle() {
         let clock = Arc::new(LoomClock::new());
         let stmt0 = SharedResources::default();
 
-        // TX1 holds R1, TX2 holds R2 (both Exclusive with IX on T).
+        // TX1 holds R1, TX2 holds R2 (both Update with IntentUpdate on T).
         lt.acquire_row(
             TX1,
             T,
             R1,
-            LockMode::Exclusive,
+            LockMode::Update,
             None,
             LockWait::NoWait,
             None,
@@ -437,7 +437,7 @@ fn loom_concurrent_deadlock_detection_breaks_cycle() {
             TX2,
             T,
             R2,
-            LockMode::Exclusive,
+            LockMode::Update,
             None,
             LockWait::NoWait,
             None,
@@ -454,8 +454,8 @@ fn loom_concurrent_deadlock_detection_breaks_cycle() {
                 TX1,
                 T,
                 R2,
-                LockMode::Exclusive,
-                Some(TableLockMode::IntentExclusive),
+                LockMode::Update,
+                Some(TableLockMode::IntentUpdate),
                 LockWait::Wait,
                 None,
                 &stmt,
@@ -481,8 +481,8 @@ fn loom_concurrent_deadlock_detection_breaks_cycle() {
                 TX2,
                 T,
                 R1,
-                LockMode::Exclusive,
-                Some(TableLockMode::IntentExclusive),
+                LockMode::Update,
+                Some(TableLockMode::IntentUpdate),
                 LockWait::Wait,
                 None,
                 &stmt,
@@ -514,6 +514,326 @@ fn loom_concurrent_deadlock_detection_breaks_cycle() {
         );
         assert!(lt.is_empty(), "lock table must drain completely");
     });
+}
+
+#[test]
+fn loom_key_share_and_no_key_update_coexist_then_upgrade_deadlock() {
+    check_model(
+        "key_share_and_no_key_update_coexist_then_upgrade_deadlock",
+        4,
+        || {
+            let lt = Arc::new(RowLockTable::with_shards(1, 1));
+            let clock = Arc::new(LoomClock::new());
+            let stmt0 = SharedResources::default();
+
+            // KeyShare and NoKeyUpdate must coexist on the same row without blocking.
+            assert_eq!(
+                lt.acquire_row(
+                    TX1,
+                    T,
+                    R1,
+                    LockMode::KeyShare,
+                    None,
+                    LockWait::NoWait,
+                    None,
+                    &stmt0,
+                    &*clock,
+                )
+                .unwrap(),
+                AcquireResult::Immediate
+            );
+            assert_eq!(
+                lt.acquire_row(
+                    TX2,
+                    T,
+                    R1,
+                    LockMode::NoKeyUpdate,
+                    None,
+                    LockWait::NoWait,
+                    None,
+                    &stmt0,
+                    &*clock,
+                )
+                .unwrap(),
+                AcquireResult::Immediate
+            );
+
+            // Both upgrade to Update on the same row -> symmetric upgrade deadlock.
+            let lt1 = Arc::clone(&lt);
+            let c1 = Arc::clone(&clock);
+            let h1 = loom::thread::spawn(move || {
+                let stmt = SharedResources::default();
+                let res = lt1.acquire_row(
+                    TX1,
+                    T,
+                    R1,
+                    LockMode::Update,
+                    Some(TableLockMode::IntentKeyShare),
+                    LockWait::Wait,
+                    None,
+                    &stmt,
+                    &*c1,
+                );
+                lt1.release_all(TX1, &[(T, R1)], &[T]);
+                res
+            });
+
+            let lt2 = Arc::clone(&lt);
+            let c2 = Arc::clone(&clock);
+            let h2 = loom::thread::spawn(move || {
+                let stmt = SharedResources::default();
+                let res = lt2.acquire_row(
+                    TX2,
+                    T,
+                    R1,
+                    LockMode::Update,
+                    Some(TableLockMode::IntentNoKeyUpdate),
+                    LockWait::Wait,
+                    None,
+                    &stmt,
+                    &*c2,
+                );
+                lt2.release_all(TX2, &[(T, R1)], &[T]);
+                res
+            });
+
+            let r1 = h1.join().unwrap();
+            let r2 = h2.join().unwrap();
+            let deadlocks = [&r1, &r2]
+                .iter()
+                .filter(|r| matches!(r, Err(Error::DeadlockDetected)))
+                .count();
+            let successes = [&r1, &r2].iter().filter(|r| r.is_ok()).count();
+            assert_eq!(
+                (deadlocks, successes),
+                (1, 1),
+                "exactly one upgrade must get DeadlockDetected and the other must succeed: {r1:?} / {r2:?}"
+            );
+            assert!(lt.is_empty(), "lock table must drain completely");
+        },
+    );
+}
+
+#[test]
+fn loom_immediate_upgrade_refreshes_wait_graph() {
+    check_model("immediate_upgrade_refreshes_wait_graph", 4, || {
+        let lt = Arc::new(RowLockTable::with_shards(1, 2));
+        let clock = Arc::new(LoomClock::new());
+        let stmt0 = SharedResources::default();
+
+        // TX1 holds KeyShare on R1 and Update on R2; TX2 holds KeyShare on R1; TX3 holds Share on R1.
+        lt.acquire_row(
+            TX1,
+            T,
+            R1,
+            LockMode::KeyShare,
+            None,
+            LockWait::NoWait,
+            None,
+            &stmt0,
+            &*clock,
+        )
+        .unwrap();
+        lt.acquire_row(
+            TX1,
+            T,
+            R2,
+            LockMode::Update,
+            Some(TableLockMode::IntentKeyShare),
+            LockWait::NoWait,
+            None,
+            &stmt0,
+            &*clock,
+        )
+        .unwrap();
+        lt.acquire_row(
+            TX2,
+            T,
+            R1,
+            LockMode::KeyShare,
+            None,
+            LockWait::NoWait,
+            None,
+            &stmt0,
+            &*clock,
+        )
+        .unwrap();
+        lt.acquire_row(
+            TX3,
+            T,
+            R1,
+            LockMode::Share,
+            None,
+            LockWait::NoWait,
+            None,
+            &stmt0,
+            &*clock,
+        )
+        .unwrap();
+
+        // Thread 1: TX1 queues upgrade KeyShare -> NoKeyUpdate on R1 (initially blocked only by TX3).
+        let lt1 = Arc::clone(&lt);
+        let c1 = Arc::clone(&clock);
+        let h1 = loom::thread::spawn(move || {
+            let stmt = SharedResources::default();
+            let res = lt1.acquire_row(
+                TX1,
+                T,
+                R1,
+                LockMode::NoKeyUpdate,
+                Some(TableLockMode::IntentUpdate),
+                LockWait::Wait,
+                None,
+                &stmt,
+                &*c1,
+            );
+            lt1.release_all(TX1, &[(T, R1), (T, R2)], &[T]);
+            res
+        });
+
+        // Thread 2: TX2 upgrades R1 KeyShare -> Share immediately in place (becoming a new
+        // blocker of TX1's queued NoKeyUpdate), then requests R2 Update (blocked by TX1).
+        // Without WaitGraph refresh on immediate upgrade, TX2 -> TX1 -> TX2 would hang forever.
+        let lt2 = Arc::clone(&lt);
+        let c2 = Arc::clone(&clock);
+        let h2 = loom::thread::spawn(move || {
+            let stmt = SharedResources::default();
+            assert_eq!(
+                lt2.acquire_row(
+                    TX2,
+                    T,
+                    R1,
+                    LockMode::Share,
+                    Some(TableLockMode::IntentKeyShare),
+                    LockWait::NoWait,
+                    None,
+                    &stmt,
+                    &*c2,
+                )
+                .unwrap(),
+                AcquireResult::Immediate
+            );
+            let res = lt2.acquire_row(
+                TX2,
+                T,
+                R2,
+                LockMode::Update,
+                Some(TableLockMode::IntentShare),
+                LockWait::Wait,
+                None,
+                &stmt,
+                &*c2,
+            );
+            if res.is_ok() {
+                lt2.release_all(TX2, &[(T, R1), (T, R2)], &[T]);
+            } else {
+                lt2.release_all(TX2, &[(T, R1)], &[T]);
+            }
+            lt2.release_all(TX3, &[(T, R1)], &[T]);
+            res
+        });
+
+        let r1 = h1.join().unwrap();
+        let r2 = h2.join().unwrap();
+        let deadlocks = [&r1, &r2]
+            .iter()
+            .filter(|r| matches!(r, Err(Error::DeadlockDetected)))
+            .count();
+        let successes = [&r1, &r2].iter().filter(|r| r.is_ok()).count();
+        assert_eq!(
+            (deadlocks, successes),
+            (1, 1),
+            "cycle via immediate in-place upgrade must be broken cleanly: {r1:?} / {r2:?}"
+        );
+        assert!(lt.is_empty(), "lock table must drain completely");
+    });
+}
+
+#[test]
+fn loom_table_key_share_allows_row_no_key_update_and_blocks_row_update() {
+    check_model(
+        "table_key_share_allows_row_no_key_update_and_blocks_row_update",
+        4,
+        || {
+            let lt = Arc::new(RowLockTable::with_shards(1, 1));
+            let clock = Arc::new(LoomClock::new());
+            let ks_table_active = Arc::new(AtomicBool::new(false));
+            let row_update_active = Arc::new(AtomicBool::new(false));
+
+            let lt1 = Arc::clone(&lt);
+            let c1 = Arc::clone(&clock);
+            let ks1 = Arc::clone(&ks_table_active);
+            let ru1 = Arc::clone(&row_update_active);
+            let h1 = loom::thread::spawn(move || {
+                let stmt = SharedResources::default();
+                lt1.acquire_table_mode(
+                    TX1,
+                    T,
+                    TableLockMode::KeyShare,
+                    LockWait::Wait,
+                    None,
+                    &stmt,
+                    &*c1,
+                )
+                .unwrap();
+                ks1.store(true, Ordering::SeqCst);
+                assert!(
+                    !ru1.load(Ordering::SeqCst),
+                    "table KeyShare overlapped with row Update"
+                );
+                ks1.store(false, Ordering::SeqCst);
+                lt1.release_all(TX1, &[], &[T]);
+            });
+
+            let lt2 = Arc::clone(&lt);
+            let c2 = Arc::clone(&clock);
+            let ks2 = Arc::clone(&ks_table_active);
+            let ru2 = Arc::clone(&row_update_active);
+            let h2 = loom::thread::spawn(move || {
+                let stmt = SharedResources::default();
+                // Row NoKeyUpdate MUST succeed immediately even while TX1 holds table KeyShare.
+                assert_eq!(
+                    lt2.acquire_row(
+                        TX2,
+                        T,
+                        R1,
+                        LockMode::NoKeyUpdate,
+                        None,
+                        LockWait::NoWait,
+                        None,
+                        &stmt,
+                        &*c2,
+                    )
+                    .unwrap(),
+                    AcquireResult::Immediate
+                );
+                // Upgrading to row Update MUST wait for TX1's table KeyShare to release.
+                lt2.acquire_row(
+                    TX2,
+                    T,
+                    R1,
+                    LockMode::Update,
+                    Some(TableLockMode::IntentNoKeyUpdate),
+                    LockWait::Wait,
+                    None,
+                    &stmt,
+                    &*c2,
+                )
+                .unwrap();
+                ru2.store(true, Ordering::SeqCst);
+                assert!(
+                    !ks2.load(Ordering::SeqCst),
+                    "row Update overlapped with table KeyShare"
+                );
+                ru2.store(false, Ordering::SeqCst);
+                lt2.release_all(TX2, &[(T, R1)], &[T]);
+            });
+
+            h1.join().unwrap();
+            h2.join().unwrap();
+            assert!(lt.is_empty(), "lock table must drain completely");
+        },
+    );
 }
 
 #[test]

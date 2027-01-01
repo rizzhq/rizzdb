@@ -892,7 +892,7 @@ fn shuttle_chunked_txn_races_row_locks_and_crash() {
                     match tx.lock_row(
                         tid,
                         rid,
-                        rizzdb_core::LockMode::Exclusive,
+                        rizzdb_core::LockMode::Update,
                         rizzdb_core::LockWait::NoWait,
                     ) {
                         Ok(_) => {}
@@ -1111,14 +1111,14 @@ fn shuttle_row_lock_table_escalation_upgrades_timeouts_and_savepoints() {
                 let mut tx = e0.begin();
                 tx.set_lock_timeout(Some(Duration::from_millis(50)));
                 for &(_, rid) in &r0[..3] {
-                    if let Err(e) = tx.lock_row(tid, rid, LockMode::Shared, LockWait::Wait) {
+                    if let Err(e) = tx.lock_row(tid, rid, LockMode::Share, LockWait::Wait) {
                         assert!(is_expected_err(&e), "t0 unexpected shared lock err: {e:?}");
                         tx.abort();
                         return;
                     }
                 }
                 // Re-escalate Shared table lock to Exclusive on row 0.
-                if let Err(e) = tx.lock_row(tid, r0[0].1, LockMode::Exclusive, LockWait::Wait) {
+                if let Err(e) = tx.lock_row(tid, r0[0].1, LockMode::Update, LockWait::Wait) {
                     assert!(is_expected_err(&e), "t0 unexpected escalate err: {e:?}");
                     tx.abort();
                     return;
@@ -1151,14 +1151,13 @@ fn shuttle_row_lock_table_escalation_upgrades_timeouts_and_savepoints() {
             let t1 = thread::spawn(move || {
                 let mut tx = e1.begin();
                 tx.set_lock_timeout(Some(Duration::from_millis(30)));
-                if let Err(e) = tx.lock_row(tid, r1[1].1, LockMode::Shared, LockWait::SkipLocked) {
+                if let Err(e) = tx.lock_row(tid, r1[1].1, LockMode::Share, LockWait::SkipLocked) {
                     assert!(is_expected_err(&e), "t1 unexpected err: {e:?}");
                 }
-                if let Err(e) = tx.lock_row(tid, r1[1].1, LockMode::Exclusive, LockWait::Wait) {
+                if let Err(e) = tx.lock_row(tid, r1[1].1, LockMode::Update, LockWait::Wait) {
                     assert!(is_expected_err(&e), "t1 unexpected upgrade err: {e:?}");
                 }
-                if let Err(e) = tx.lock_row(tid, r1[2].1, LockMode::Exclusive, LockWait::SkipLocked)
-                {
+                if let Err(e) = tx.lock_row(tid, r1[2].1, LockMode::Update, LockWait::SkipLocked) {
                     assert!(is_expected_err(&e), "t1 unexpected skip err: {e:?}");
                 }
                 if let Err(e) = tx.commit() {
@@ -1175,10 +1174,10 @@ fn shuttle_row_lock_table_escalation_upgrades_timeouts_and_savepoints() {
                 let mut tx = e2.begin();
                 tx.set_lock_timeout(Some(Duration::from_millis(40)));
                 let _g = tx.enter_statement(SharedResources::new(cf2));
-                if let Err(e) = tx.lock_row(tid, r2[1].1, LockMode::Exclusive, LockWait::NoWait) {
+                if let Err(e) = tx.lock_row(tid, r2[1].1, LockMode::Update, LockWait::NoWait) {
                     assert!(is_expected_err(&e), "t2 unexpected nowait err: {e:?}");
                 }
-                match tx.lock_row(tid, r2[0].1, LockMode::Exclusive, LockWait::Wait) {
+                match tx.lock_row(tid, r2[0].1, LockMode::Update, LockWait::Wait) {
                     Ok(_) => {
                         if let Err(e) = tx.update(
                             tid,
@@ -1213,7 +1212,7 @@ fn shuttle_row_lock_table_escalation_upgrades_timeouts_and_savepoints() {
             let r3 = Arc::clone(&rids);
             let t3 = thread::spawn(move || {
                 let tx = e3.begin();
-                let _ = tx.lock_row(tid, r3[2].1, LockMode::Shared, LockWait::NoWait);
+                let _ = tx.lock_row(tid, r3[2].1, LockMode::Share, LockWait::NoWait);
                 c3.advance(Duration::from_millis(60));
                 cf3.0.store(true, Ordering::Release);
                 tx.abort();
@@ -1564,12 +1563,12 @@ fn shuttle_staged_table_and_row_locks_never_alias_concurrent_create_table() {
                 assert!(st.is_staged());
                 let rid = tx.insert(st, kv_row(1, 100)).unwrap();
                 assert_eq!(
-                    tx.lock_row(st, rid, LockMode::Exclusive, LockWait::SkipLocked)
+                    tx.lock_row(st, rid, LockMode::Update, LockWait::SkipLocked)
                         .unwrap(),
                     LockOutcome::Acquired
                 );
                 assert_eq!(
-                    tx.lock_row(st, rid, LockMode::Exclusive, LockWait::NoWait)
+                    tx.lock_row(st, rid, LockMode::Update, LockWait::NoWait)
                         .unwrap(),
                     LockOutcome::Acquired
                 );
@@ -1584,7 +1583,7 @@ fn shuttle_staged_table_and_row_locks_never_alias_concurrent_create_table() {
                     let mut tx = e2.begin();
                     let rid = tx.insert(tid, kv_row(1, 200)).unwrap();
                     assert_eq!(
-                        tx.lock_row(tid, rid, LockMode::Exclusive, LockWait::NoWait)
+                        tx.lock_row(tid, rid, LockMode::Update, LockWait::NoWait)
                             .unwrap(),
                         LockOutcome::Acquired
                     );
@@ -1610,7 +1609,7 @@ fn shuttle_staged_table_and_row_locks_never_alias_concurrent_create_table() {
                 assert!(st.is_staged());
                 let rid = tx.insert(st, kv_row(1, 300)).unwrap();
                 assert_eq!(
-                    tx.lock_row(st, rid, LockMode::Exclusive, LockWait::SkipLocked)
+                    tx.lock_row(st, rid, LockMode::Update, LockWait::SkipLocked)
                         .unwrap(),
                     LockOutcome::Acquired
                 );
@@ -1628,5 +1627,121 @@ fn shuttle_staged_table_and_row_locks_never_alias_concurrent_create_table() {
                 "RowLockTable must have zero leaked locks after concurrent staged DDL"
             );
         },
+    );
+}
+
+#[test]
+fn shuttle_four_mode_row_locks_and_skip_locked_upgrade_rollback() {
+    use std::time::Duration;
+
+    use rizzdb_core::{LockMode, LockWait};
+    use shuttle::thread;
+
+    shuttle::check_random(
+        || {
+            let clock = crate::SimClock::new();
+            let vfs = SimVfs::new(0x4D0D_E001);
+            let cfg = EngineConfig {
+                clock: clock.clone(),
+                max_row_locks_per_transaction: 2,
+                ..EngineConfig::default()
+            };
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg).unwrap());
+            let (tid, _) = engine.create_table(kv_table("m4")).unwrap();
+
+            let mut rids = Vec::new();
+            {
+                let mut tx = engine.begin();
+                for k in 0..4i64 {
+                    let rid = tx.insert(tid, kv_row(k, k * 10)).unwrap();
+                    rids.push(rid);
+                }
+                tx.commit().unwrap();
+            }
+            let rids = Arc::new(rids);
+            let is_expected_err = |e: &Error| {
+                matches!(
+                    e,
+                    Error::LockNotAvailable { .. }
+                        | Error::DeadlockDetected
+                        | Error::WriteConflict { .. }
+                )
+            };
+
+            // T0: holds KeyShare across 3 rows (escalates to TableLockMode::KeyShare), then tries
+            //     a SKIP LOCKED upgrade to Update on row 0 and commits/aborts.
+            let e0 = Arc::clone(&engine);
+            let r0 = Arc::clone(&rids);
+            let h0 = thread::spawn(move || {
+                let mut tx = e0.begin();
+                tx.set_lock_timeout(Some(Duration::from_millis(30)));
+                for &rid in &r0[..3] {
+                    if let Err(e) = tx.lock_row(tid, rid, LockMode::KeyShare, LockWait::Wait) {
+                        assert!(is_expected_err(&e), "t0 key_share err: {e:?}");
+                        tx.abort();
+                        return;
+                    }
+                }
+                if let Err(e) = tx.lock_row(tid, r0[0], LockMode::Update, LockWait::SkipLocked) {
+                    assert!(is_expected_err(&e), "t0 skip upgrade err: {e:?}");
+                }
+                let _ = tx.commit();
+            });
+
+            // T1: concurrently updates non-key column on row 0 (NoKeyUpdate, compatible with
+            //     KeyShare) and tries a key-level Update on row 1.
+            let e1 = Arc::clone(&engine);
+            let r1 = Arc::clone(&rids);
+            let h1 = thread::spawn(move || {
+                let mut tx = e1.begin();
+                tx.set_lock_timeout(Some(Duration::from_millis(30)));
+                if let Err(e) =
+                    tx.update_columns(tid, r1[0], &[(ColumnId::new(1), Value::Int64(999))])
+                {
+                    assert!(is_expected_err(&e), "t1 update_columns err: {e:?}");
+                    tx.abort();
+                    return;
+                }
+                if let Err(e) = tx.lock_row(tid, r1[1], LockMode::Update, LockWait::NoWait) {
+                    assert!(is_expected_err(&e), "t1 update lock err: {e:?}");
+                }
+                if let Err(e) = tx.commit() {
+                    assert!(is_expected_err(&e), "t1 commit err: {e:?}");
+                }
+            });
+
+            // T2: takes KeyShare -> Share immediate upgrade on row 0, then requests NoKeyUpdate
+            //     on row 2 and advances the clock so any timed waits terminate cleanly.
+            let e2 = Arc::clone(&engine);
+            let r2 = Arc::clone(&rids);
+            let c2 = clock.clone();
+            let h2 = thread::spawn(move || {
+                let mut tx = e2.begin();
+                tx.set_lock_timeout(Some(Duration::from_millis(30)));
+                if let Err(e) = tx.lock_row(tid, r2[0], LockMode::KeyShare, LockWait::NoWait) {
+                    assert!(is_expected_err(&e), "t2 ks err: {e:?}");
+                }
+                if let Err(e) = tx.lock_row(tid, r2[0], LockMode::Share, LockWait::NoWait) {
+                    assert!(is_expected_err(&e), "t2 share upgrade err: {e:?}");
+                }
+                if let Err(e) = tx.lock_row(tid, r2[2], LockMode::NoKeyUpdate, LockWait::SkipLocked)
+                {
+                    assert!(is_expected_err(&e), "t2 nku err: {e:?}");
+                }
+                c2.advance(Duration::from_millis(50));
+                tx.abort();
+            });
+
+            h0.join().unwrap();
+            h1.join().unwrap();
+            h2.join().unwrap();
+
+            assert!(!engine.poisoned());
+            assert!(
+                engine.inner_row_locks_is_empty(),
+                "RowLockTable must drain completely after 4-mode Shuttle schedule"
+            );
+        },
+        40,
     );
 }

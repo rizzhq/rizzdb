@@ -53,7 +53,7 @@ fn shared_exclusive_nowait_skip_locked_and_read_only() {
     // Read-only transaction rejects row locking with ReadOnlyTransaction (25006).
     let ro = e.begin_read_only();
     assert_eq!(
-        ro.lock_row(tid, ids[0], LockMode::Shared, LockWait::Wait),
+        ro.lock_row(tid, ids[0], LockMode::Share, LockWait::Wait),
         Err(Error::ReadOnlyTransaction)
     );
     drop(ro);
@@ -62,25 +62,25 @@ fn shared_exclusive_nowait_skip_locked_and_read_only() {
     let s1 = e.begin();
     let s2 = e.begin();
     assert_eq!(
-        s1.lock_row(tid, ids[0], LockMode::Shared, LockWait::Wait),
+        s1.lock_row(tid, ids[0], LockMode::Share, LockWait::Wait),
         Ok(LockOutcome::Acquired)
     );
     assert_eq!(
-        s2.lock_row(tid, ids[0], LockMode::Shared, LockWait::NoWait),
+        s2.lock_row(tid, ids[0], LockMode::Share, LockWait::NoWait),
         Ok(LockOutcome::Acquired)
     );
 
     let x = e.begin();
     assert_eq!(
-        x.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::NoWait),
+        x.lock_row(tid, ids[0], LockMode::Update, LockWait::NoWait),
         Err(Error::LockNotAvailable { table: tid })
     );
     assert_eq!(
-        x.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::SkipLocked),
+        x.lock_row(tid, ids[0], LockMode::Update, LockWait::SkipLocked),
         Ok(LockOutcome::Skipped)
     );
     assert_eq!(
-        x.lock_row(tid, ids[1], LockMode::Exclusive, LockWait::SkipLocked),
+        x.lock_row(tid, ids[1], LockMode::Update, LockWait::SkipLocked),
         Ok(LockOutcome::Acquired)
     );
 
@@ -88,7 +88,7 @@ fn shared_exclusive_nowait_skip_locked_and_read_only() {
     drop(s1);
     drop(s2);
     assert_eq!(
-        x.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::NoWait),
+        x.lock_row(tid, ids[0], LockMode::Update, LockWait::NoWait),
         Ok(LockOutcome::Acquired)
     );
     drop(x);
@@ -105,15 +105,15 @@ fn shared_exclusive_nowait_skip_locked_and_read_only() {
         .unwrap();
     writer.commit().unwrap();
     assert_eq!(
-        stale.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::SkipLocked),
+        stale.lock_row(tid, ids[0], LockMode::Update, LockWait::SkipLocked),
         Ok(LockOutcome::Skipped)
     );
     assert_eq!(
-        stale.lock_row(tid, ids[1], LockMode::Exclusive, LockWait::SkipLocked),
+        stale.lock_row(tid, ids[1], LockMode::Update, LockWait::SkipLocked),
         Ok(LockOutcome::Acquired)
     );
     assert!(matches!(
-        stale.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::Wait),
+        stale.lock_row(tid, ids[0], LockMode::Update, LockWait::Wait),
         Err(Error::WriteConflict { .. })
     ));
 }
@@ -132,7 +132,7 @@ fn lock_timeout_uses_sim_clock_deterministically() {
 
     let holder = e.begin();
     assert_eq!(
-        holder.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::Wait),
+        holder.lock_row(tid, ids[0], LockMode::Update, LockWait::Wait),
         Ok(LockOutcome::Acquired)
     );
 
@@ -144,7 +144,7 @@ fn lock_timeout_uses_sim_clock_deterministically() {
         let mut tx = e2.session().begin().unwrap();
         tx.set_lock_timeout(Some(Duration::from_millis(50)));
         started2.wait();
-        tx.lock_row(tid, id0, LockMode::Exclusive, LockWait::Wait)
+        tx.lock_row(tid, id0, LockMode::Update, LockWait::Wait)
     });
 
     started.wait();
@@ -175,17 +175,17 @@ fn two_way_and_three_way_deadlock_detected_immediately() {
 
         let h1 = std::thread::spawn(move || {
             let tx = e1.session().begin().unwrap();
-            tx.lock_row(tid, r0, LockMode::Exclusive, LockWait::Wait)
+            tx.lock_row(tid, r0, LockMode::Update, LockWait::Wait)
                 .unwrap();
             b1.wait();
-            tx.lock_row(tid, r1, LockMode::Exclusive, LockWait::Wait)
+            tx.lock_row(tid, r1, LockMode::Update, LockWait::Wait)
         });
         let h2 = std::thread::spawn(move || {
             let tx = e2.session().begin().unwrap();
-            tx.lock_row(tid, r1, LockMode::Exclusive, LockWait::Wait)
+            tx.lock_row(tid, r1, LockMode::Update, LockWait::Wait)
                 .unwrap();
             b2.wait();
-            tx.lock_row(tid, r0, LockMode::Exclusive, LockWait::Wait)
+            tx.lock_row(tid, r0, LockMode::Update, LockWait::Wait)
         });
 
         let res1 = h1.join().unwrap();
@@ -211,10 +211,10 @@ fn two_way_and_three_way_deadlock_detected_immediately() {
             let want = ids[(i + 1) % 3];
             handles.push(std::thread::spawn(move || {
                 let tx = ei.session().begin().unwrap();
-                tx.lock_row(tid, hold, LockMode::Exclusive, LockWait::Wait)
+                tx.lock_row(tid, hold, LockMode::Update, LockWait::Wait)
                     .unwrap();
                 bi.wait();
-                tx.lock_row(tid, want, LockMode::Exclusive, LockWait::Wait)
+                tx.lock_row(tid, want, LockMode::Update, LockWait::Wait)
             }));
         }
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -238,25 +238,25 @@ fn shared_to_exclusive_upgrade_and_savepoint_retention() {
 
     // Sole Shared holder upgrades to Exclusive immediately.
     let mut tx = e.begin();
-    tx.lock_row(tid, ids[0], LockMode::Shared, LockWait::Wait)
+    tx.lock_row(tid, ids[0], LockMode::Share, LockWait::Wait)
         .unwrap();
-    tx.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::NoWait)
+    tx.lock_row(tid, ids[0], LockMode::Update, LockWait::NoWait)
         .unwrap();
 
     // Rolling back to a savepoint retains locks acquired after the savepoint (ADR-0082).
     let sp = tx.savepoint();
-    tx.lock_row(tid, ids[1], LockMode::Exclusive, LockWait::Wait)
+    tx.lock_row(tid, ids[1], LockMode::Update, LockWait::Wait)
         .unwrap();
     tx.rollback_to(sp);
 
     let other = e.begin();
     assert_eq!(
-        other.lock_row(tid, ids[1], LockMode::Exclusive, LockWait::NoWait),
+        other.lock_row(tid, ids[1], LockMode::Update, LockWait::NoWait),
         Err(Error::LockNotAvailable { table: tid })
     );
     drop(tx);
     assert_eq!(
-        other.lock_row(tid, ids[1], LockMode::Exclusive, LockWait::NoWait),
+        other.lock_row(tid, ids[1], LockMode::Update, LockWait::NoWait),
         Ok(LockOutcome::Acquired)
     );
 }
@@ -275,21 +275,21 @@ fn escalation_above_max_row_locks_per_transaction() {
     let big = e.begin();
     // Lock 4 rows (> max_row_locks_per_transaction = 3) -> escalates to table-level Exclusive.
     for &id in &ids[0..4] {
-        big.lock_row(tid, id, LockMode::Exclusive, LockWait::Wait)
+        big.lock_row(tid, id, LockMode::Update, LockWait::Wait)
             .unwrap();
     }
 
     // Even an untouched row (ids[5]) is now blocked by the escalated table lock!
     let other = e.begin();
     assert_eq!(
-        other.lock_row(tid, ids[5], LockMode::Exclusive, LockWait::NoWait),
+        other.lock_row(tid, ids[5], LockMode::Update, LockWait::NoWait),
         Err(Error::LockNotAvailable { table: tid })
     );
 
     // Dropping `big` releases the escalated table lock.
     drop(big);
     assert_eq!(
-        other.lock_row(tid, ids[5], LockMode::Exclusive, LockWait::NoWait),
+        other.lock_row(tid, ids[5], LockMode::Update, LockWait::NoWait),
         Ok(LockOutcome::Acquired)
     );
 }
@@ -343,13 +343,13 @@ fn wait_on_node_does_not_deadlock_on_synchronous_before_wait_advance() {
 
     let holder = e.begin();
     assert_eq!(
-        holder.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::Wait),
+        holder.lock_row(tid, ids[0], LockMode::Update, LockWait::Wait),
         Ok(LockOutcome::Acquired)
     );
 
     let mut waiter = e.session().begin().unwrap();
     waiter.set_lock_timeout(Some(Duration::from_millis(50)));
-    let res = waiter.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::Wait);
+    let res = waiter.lock_row(tid, ids[0], LockMode::Update, LockWait::Wait);
     assert_eq!(res, Err(Error::LockNotAvailable { table: tid }));
     assert!(
         clock.advances.load(Ordering::Acquire) >= 3,
@@ -378,7 +378,7 @@ fn eight_sessions_hot_row_update_zero_spurious_deadlocks() {
             for _ in 0..ops_per_session {
                 let mut tx = e.session().begin().unwrap();
                 loop {
-                    match tx.lock_row(tid, r0, LockMode::Exclusive, LockWait::Wait) {
+                    match tx.lock_row(tid, r0, LockMode::Update, LockWait::Wait) {
                         Ok(LockOutcome::Acquired) => {
                             let cur = tx.get(tid, r0).unwrap().unwrap();
                             let Value::Int64(n) = cur.values()[1] else {
@@ -541,29 +541,29 @@ fn shared_escalated_table_re_escalates_and_mixed_rows_keep_exclusivity() {
     {
         let tx = e.begin();
         for &id in &ids[0..3] {
-            tx.lock_row(tid, id, LockMode::Shared, LockWait::Wait)
+            tx.lock_row(tid, id, LockMode::Share, LockWait::Wait)
                 .unwrap();
         }
         // Another txn can still take Shared on untouched row ids[4], but NOT Exclusive.
         let other = e.begin();
         assert_eq!(
-            other.lock_row(tid, ids[4], LockMode::Shared, LockWait::NoWait),
+            other.lock_row(tid, ids[4], LockMode::Share, LockWait::NoWait),
             Ok(LockOutcome::Acquired)
         );
         drop(other);
 
         // Now tx requests Exclusive on ids[0]: must re-escalate table Shared -> table Exclusive.
-        tx.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::Wait)
+        tx.lock_row(tid, ids[0], LockMode::Update, LockWait::Wait)
             .unwrap();
         let blocked = e.begin();
         assert_eq!(
-            blocked.lock_row(tid, ids[4], LockMode::Shared, LockWait::NoWait),
+            blocked.lock_row(tid, ids[4], LockMode::Share, LockWait::NoWait),
             Err(Error::LockNotAvailable { table: tid }),
             "re-escalated table Exclusive must block Shared on untouched rows"
         );
         drop(tx);
         assert_eq!(
-            blocked.lock_row(tid, ids[4], LockMode::Shared, LockWait::NoWait),
+            blocked.lock_row(tid, ids[4], LockMode::Share, LockWait::NoWait),
             Ok(LockOutcome::Acquired)
         );
     }
@@ -572,21 +572,21 @@ fn shared_escalated_table_re_escalates_and_mixed_rows_keep_exclusivity() {
     // must escalate to table Exclusive (NOT Shared) so row 0 never loses exclusivity!
     {
         let tx = e.begin();
-        tx.lock_row(tid, ids[0], LockMode::Exclusive, LockWait::Wait)
+        tx.lock_row(tid, ids[0], LockMode::Update, LockWait::Wait)
             .unwrap();
-        tx.lock_row(tid, ids[1], LockMode::Shared, LockWait::Wait)
+        tx.lock_row(tid, ids[1], LockMode::Share, LockWait::Wait)
             .unwrap();
-        tx.lock_row(tid, ids[2], LockMode::Shared, LockWait::Wait)
+        tx.lock_row(tid, ids[2], LockMode::Share, LockWait::Wait)
             .unwrap();
 
         let other = e.begin();
         assert_eq!(
-            other.lock_row(tid, ids[0], LockMode::Shared, LockWait::NoWait),
+            other.lock_row(tid, ids[0], LockMode::Share, LockWait::NoWait),
             Err(Error::LockNotAvailable { table: tid }),
             "escalating mixed Exclusive+Shared rows must not downgrade row 0 to Shared"
         );
         assert_eq!(
-            other.lock_row(tid, ids[4], LockMode::Shared, LockWait::NoWait),
+            other.lock_row(tid, ids[4], LockMode::Share, LockWait::NoWait),
             Err(Error::LockNotAvailable { table: tid })
         );
         drop(tx);
@@ -608,9 +608,9 @@ fn upgrade_timeout_preserves_preexisting_shared_lock() {
 
     let mut t1 = e.session().begin().unwrap();
     let t2 = e.begin();
-    t1.lock_row(tid, r0, LockMode::Shared, LockWait::NoWait)
+    t1.lock_row(tid, r0, LockMode::Share, LockWait::NoWait)
         .unwrap();
-    t2.lock_row(tid, r0, LockMode::Shared, LockWait::NoWait)
+    t2.lock_row(tid, r0, LockMode::Share, LockWait::NoWait)
         .unwrap();
 
     let started = Arc::new(Barrier::new(2));
@@ -618,7 +618,7 @@ fn upgrade_timeout_preserves_preexisting_shared_lock() {
     t1.set_lock_timeout(Some(Duration::from_millis(50)));
     let h = std::thread::spawn(move || {
         started2.wait();
-        let res = t1.lock_row(tid, r0, LockMode::Exclusive, LockWait::Wait);
+        let res = t1.lock_row(tid, r0, LockMode::Update, LockWait::Wait);
         (t1, res)
     });
 
@@ -634,12 +634,12 @@ fn upgrade_timeout_preserves_preexisting_shared_lock() {
     drop(t2);
     let t3 = e.begin();
     assert_eq!(
-        t3.lock_row(tid, r0, LockMode::Exclusive, LockWait::NoWait),
+        t3.lock_row(tid, r0, LockMode::Update, LockWait::NoWait),
         Err(Error::LockNotAvailable { table: tid }),
         "t1 lost its pre-existing Shared lock after upgrade timeout"
     );
     assert_eq!(
-        t3.lock_row(tid, r0, LockMode::Shared, LockWait::NoWait),
+        t3.lock_row(tid, r0, LockMode::Share, LockWait::NoWait),
         Ok(LockOutcome::Acquired)
     );
     drop(t3);
@@ -672,7 +672,7 @@ fn escalated_table_lock_still_checks_row_changed_after() {
     // T1 locks ids[0..3] (escalating to table Exclusive).
     for &id in &ids[0..3] {
         assert_eq!(
-            t1.lock_row(tid, id, LockMode::Exclusive, LockWait::Wait),
+            t1.lock_row(tid, id, LockMode::Update, LockWait::Wait),
             Ok(LockOutcome::Acquired)
         );
     }
@@ -680,11 +680,11 @@ fn escalated_table_lock_still_checks_row_changed_after() {
     // Even though T1 holds an escalated table Exclusive lock covering ids[4], locking ids[4]
     // MUST still run `row_changed_after`: SkipLocked skips it, Wait returns WriteConflict.
     assert_eq!(
-        t1.lock_row(tid, ids[4], LockMode::Exclusive, LockWait::SkipLocked),
+        t1.lock_row(tid, ids[4], LockMode::Update, LockWait::SkipLocked),
         Ok(LockOutcome::Skipped)
     );
     assert!(matches!(
-        t1.lock_row(tid, ids[4], LockMode::Exclusive, LockWait::Wait),
+        t1.lock_row(tid, ids[4], LockMode::Update, LockWait::Wait),
         Err(Error::WriteConflict { .. })
     ));
 }
@@ -762,4 +762,124 @@ fn savepoint_rollback_restores_staged_sequence_overrides_without_clobbering_othe
         "rolling back ALTER SEQUENCE on my_seq must not clobber unrelated other_seq nextval"
     );
     tx.commit().unwrap();
+}
+
+#[test]
+fn four_mode_row_lock_matrix_escalation_and_skip_locked_upgrade_rollback() {
+    let vfs = Arc::new(SimVfs::new(9120));
+    let cfg = EngineConfig {
+        max_row_locks_per_transaction: 2,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(vfs, cfg).unwrap();
+    let (tid, _) = e.create_table(kv_table("t")).unwrap();
+    let ids = seed_rows(&e, tid, 5);
+
+    // 1. KeyShare + NoKeyUpdate coexist on the same row; KeyShare + Update and Share + NoKeyUpdate conflict.
+    {
+        let ks = e.begin();
+        assert_eq!(
+            ks.lock_row(tid, ids[0], LockMode::KeyShare, LockWait::NoWait),
+            Ok(LockOutcome::Acquired)
+        );
+        let nku = e.begin();
+        assert_eq!(
+            nku.lock_row(tid, ids[0], LockMode::NoKeyUpdate, LockWait::NoWait),
+            Ok(LockOutcome::Acquired)
+        );
+        let upd = e.begin();
+        assert_eq!(
+            upd.lock_row(tid, ids[0], LockMode::Update, LockWait::NoWait),
+            Err(Error::LockNotAvailable { table: tid })
+        );
+        // Share conflicts with NoKeyUpdate.
+        assert_eq!(
+            upd.lock_row(tid, ids[0], LockMode::Share, LockWait::NoWait),
+            Err(Error::LockNotAvailable { table: tid })
+        );
+        // Second NoKeyUpdate conflicts with first NoKeyUpdate.
+        assert_eq!(
+            upd.lock_row(tid, ids[0], LockMode::NoKeyUpdate, LockWait::NoWait),
+            Err(Error::LockNotAvailable { table: tid })
+        );
+        drop((upd, nku, ks));
+    }
+
+    // 2. Escalating KeyShare row locks escalates to TableLockMode::KeyShare, which remains
+    //    compatible with concurrent NoKeyUpdate (and non-key DML updates) while blocking Update.
+    {
+        let ks = e.begin();
+        for &id in &ids[0..3] {
+            assert_eq!(
+                ks.lock_row(tid, id, LockMode::KeyShare, LockWait::Wait),
+                Ok(LockOutcome::Acquired)
+            );
+        }
+        let mut nku = e.begin();
+        assert_eq!(
+            nku.lock_row(tid, ids[4], LockMode::NoKeyUpdate, LockWait::NoWait),
+            Ok(LockOutcome::Acquired)
+        );
+        nku.update_columns(tid, ids[4], &[(ColumnId::new(1), Value::Int64(42))])
+            .unwrap();
+        nku.commit().unwrap();
+
+        let upd = e.begin();
+        assert_eq!(
+            upd.lock_row(tid, ids[4], LockMode::Update, LockWait::NoWait),
+            Err(Error::LockNotAvailable { table: tid }),
+            "escalated TableLockMode::KeyShare must block row Update"
+        );
+        drop((upd, ks));
+    }
+
+    // 3. Failed/skipped post-acquire upgrade (KeyShare -> Update) reverts cleanly to KeyShare
+    //    without leaking Update and without dropping the pre-existing KeyShare lock.
+    {
+        let tx1 = e.begin();
+        assert_eq!(
+            tx1.lock_row(tid, ids[0], LockMode::KeyShare, LockWait::NoWait),
+            Ok(LockOutcome::Acquired)
+        );
+
+        // TX2 performs a non-key update on ids[0] (acquiring NoKeyUpdate, compatible with TX1's
+        // KeyShare) and commits after TX1's snapshot.
+        let mut tx2 = e.begin();
+        tx2.update_columns(tid, ids[0], &[(ColumnId::new(1), Value::Int64(777))])
+            .unwrap();
+        tx2.commit().unwrap();
+
+        // TX1 tries to upgrade ids[0] to Update with SKIP LOCKED: acquires Update, sees
+        // row_changed_after(ids[0]) == true, returns Skipped, and MUST revert to KeyShare.
+        assert_eq!(
+            tx1.lock_row(tid, ids[0], LockMode::Update, LockWait::SkipLocked),
+            Ok(LockOutcome::Skipped)
+        );
+        // Re-locking ids[0] as KeyShare MUST still run row_changed_after (returning Skipped /
+        // WriteConflict) because KeyShare allowed TX2's non-key commit, while preserving TX1's
+        // existing KeyShare lock.
+        assert_eq!(
+            tx1.lock_row(tid, ids[0], LockMode::KeyShare, LockWait::SkipLocked),
+            Ok(LockOutcome::Skipped)
+        );
+        assert!(matches!(
+            tx1.lock_row(tid, ids[0], LockMode::KeyShare, LockWait::Wait),
+            Err(Error::WriteConflict { .. })
+        ));
+
+        // TX3 can take NoKeyUpdate (proving Update was NOT leaked), while TX3 Update still fails
+        // (proving TX1's pre-existing KeyShare was NOT dropped).
+        let tx3 = e.begin();
+        assert_eq!(
+            tx3.lock_row(tid, ids[0], LockMode::NoKeyUpdate, LockWait::NoWait),
+            Ok(LockOutcome::Acquired),
+            "SKIP LOCKED upgrade rollback must downgrade Update back to KeyShare"
+        );
+        assert_eq!(
+            tx3.lock_row(tid, ids[0], LockMode::Update, LockWait::NoWait),
+            Err(Error::LockNotAvailable { table: tid }),
+            "SKIP LOCKED upgrade rollback must preserve TX1's pre-existing KeyShare lock"
+        );
+        drop((tx3, tx1));
+    }
 }

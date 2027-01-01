@@ -1012,19 +1012,20 @@ impl<'e> Txn<'e> {
                 let ver = self.effective_catalog_version();
                 let def = store.catalog.table_def(ver, table)?;
                 let table_name = def.name.clone();
-                let mut fk_children: Vec<(TableId, String, String)> = Vec::new();
+                let mut fk_children: Vec<(TableId, String, Vec<String>)> = Vec::new();
                 for other in store.catalog.live_tables(ver) {
                     if other.id == table {
                         continue;
                     }
-                    if let Some(fk) = other
+                    let fk_names: Vec<String> = other
                         .constraints
                         .foreign_keys
                         .iter()
-                        .find(|fk| fk.parent_table == table)
-                    {
-                        let cname = other.effective_fk_name(fk);
-                        fk_children.push((other.id, other.name.display_sql(), cname));
+                        .filter(|fk| fk.parent_table == table)
+                        .map(|fk| other.effective_fk_name(fk))
+                        .collect();
+                    if !fk_names.is_empty() {
+                        fk_children.push((other.id, other.name.display_sql(), fk_names));
                     }
                 }
                 let live_indexes = store.catalog.live_indexes_of(ver, table);
@@ -1081,10 +1082,10 @@ impl<'e> Txn<'e> {
                     ),
                 });
             }
-            if let Some((_, child_name, constraint)) = fk_children.first() {
+            if let Some((_, child_name, fk_names)) = fk_children.first() {
                 return Err(Error::foreign_key_violation(
                     child_name.clone(),
-                    constraint.clone(),
+                    fk_names[0].clone(),
                 ));
             }
             if let Some((_, _, other_tbl, other_col)) = seq_default_refs.first() {
@@ -1102,13 +1103,16 @@ impl<'e> Txn<'e> {
             for vname in dep_views.into_iter().rev() {
                 let _ = self.drop_view(&vname, true)?;
             }
-            for (child_id, _, _) in fk_children {
+            for (child_id, _, fk_names) in fk_children {
                 let _ = self.stage_alter_table(
                     child_id,
                     SchemaChange::DropForeignKeysReferencing {
                         parent_table: table,
                     },
                 )?;
+                for fk_name in fk_names {
+                    self.clear_constraint_comment(child_id, &fk_name)?;
+                }
             }
             for (other_tid, other_cid, _, _) in seq_default_refs {
                 let _ = self.stage_alter_table(
@@ -1144,6 +1148,7 @@ impl<'e> Txn<'e> {
                 .indexes
                 .forget_with_undo(table, rid, !self.state.savepoints.is_empty());
         }
+        self.clear_table_comments(table, &live_indexes)?;
 
         let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;

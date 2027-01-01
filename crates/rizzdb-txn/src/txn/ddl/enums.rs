@@ -338,6 +338,7 @@ impl<'e> Txn<'e> {
             for (tid, _, cid, _) in dep_cols {
                 self.drop_column_with_options(tid, cid, true)?;
             }
+            self.clear_enum_comment(id)?;
             let record_undo = !self.state.savepoints.is_empty();
             let read_ts = self.snapshot.read_ts;
             self.check_staged_ddl_op_limit()?;

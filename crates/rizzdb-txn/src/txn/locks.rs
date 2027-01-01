@@ -53,28 +53,30 @@ impl<'e> Txn<'e> {
 
         // Check if already held at >= mode (table-escalated or row-level), and read current
         // per-table lock state without holding `self.state.row_locks` across any lock-table wait.
-        let (cur_table, table_covers_row, cur_table_rows, had_row, has_exclusive_row) = {
+        let (cur_table, already_covered, cur_table_rows, prev_row_mode, max_row_mode) = {
             let guard = self.state.row_locks.lock();
             if let Some(locks) = guard.as_ref() {
-                // Only an explicit row lock on `(table, id)` already ran `row_changed_after` for
-                // `id`. An escalated table lock (`S`/`X`) covers the lock acquisition but MUST
-                // still run `row_changed_after(table, id, read_ts)` below.
-                if locks
-                    .row_mode(committed_table, id)
-                    .is_some_and(|m| m >= mode)
-                {
+                // Only an explicit row lock of `Share` or stronger prevents concurrent committed
+                // writes to `(table, id)` and already ran `row_changed_after`. Both an escalated
+                // table lock AND an existing `KeyShare` lock (which allows concurrent non-key
+                // `NoKeyUpdate` commits) cover the lock acquisition itself but MUST still run
+                // `row_changed_after(table, id, read_ts)` below.
+                let prev_row = locks.row_mode(committed_table, id);
+                if prev_row.is_some_and(|m| m >= mode && m >= rizzdb_core::LockMode::Share) {
                     return Ok(rizzdb_core::LockOutcome::Acquired);
                 }
                 let tm = locks.table_mode(committed_table);
+                let covered =
+                    tm.is_some_and(|m| m.covers_row(mode)) || prev_row.is_some_and(|m| m >= mode);
                 (
                     tm,
-                    tm.is_some_and(|m| m.covers_row(mode)),
+                    covered,
                     locks.table_row_count(committed_table),
-                    locks.row_mode(committed_table, id).is_some(),
-                    locks.has_exclusive_row(committed_table),
+                    prev_row,
+                    locks.max_row_mode(committed_table),
                 )
             } else {
-                (None, false, 0, false, false)
+                (None, false, 0, None, None)
             }
         };
 
@@ -82,23 +84,39 @@ impl<'e> Txn<'e> {
         let clock = &*self.engine.config.clock;
         let max_locks = self.engine.config.max_row_locks_per_transaction;
 
-        // Escalate to a table-level lock (`S`/`X`) if already escalated (`Shared` -> `Exclusive`)
-        // or once `max_row_locks_per_transaction` is reached on this table (`ADR-0082`).
+        enum RollbackAction {
+            None,
+            Row {
+                prev_row_mode: Option<rizzdb_core::LockMode>,
+            },
+            Table {
+                prev_table_mode: Option<crate::lock_table::TableLockMode>,
+            },
+        }
+
+        // Escalate to a table-level lock if already escalated (upgrading the escalated mode) or
+        // once `max_row_locks_per_transaction` is reached on this table (`ADR-0082`).
         let already_escalated =
             cur_table.is_some_and(crate::lock_table::TableLockMode::is_escalated);
-        let should_escalate = already_escalated || (!had_row && cur_table_rows >= max_locks);
-        let (newly_acquired_row, acquire_res) = if table_covers_row {
-            (false, crate::lock_table::AcquireResult::Immediate)
+        let should_escalate =
+            already_escalated || (prev_row_mode.is_none() && cur_table_rows >= max_locks);
+        let (rollback_action, acquire_res) = if already_covered {
+            (
+                RollbackAction::None,
+                crate::lock_table::AcquireResult::Immediate,
+            )
         } else if should_escalate {
-            // Never downgrade already-held `Exclusive` row locks to a table-level `Shared` lock.
-            let target_table_mode = if mode == rizzdb_core::LockMode::Exclusive
-                || has_exclusive_row
-                || cur_table == Some(crate::lock_table::TableLockMode::IntentExclusive)
-            {
-                crate::lock_table::TableLockMode::Exclusive
-            } else {
-                crate::lock_table::TableLockMode::Shared
-            };
+            // Never downgrade already-held row/table locks during escalation; preserve the weakest
+            // escalated mode that covers both existing locks and `mode` (e.g. escalating `KeyShare`
+            // row locks produces `TableLockMode::KeyShare`, staying compatible with non-key updates).
+            let existing_max = cur_table
+                .map(crate::lock_table::TableLockMode::row_mode)
+                .into_iter()
+                .chain(max_row_mode)
+                .max();
+            let target_row_mode = existing_max.map_or(mode, |m| m.max_mode(mode));
+            let target_table_mode =
+                crate::lock_table::TableLockMode::escalated_from_row(target_row_mode);
             let res = self.engine.row_locks.acquire_table_mode(
                 self.txn_id,
                 committed_table,
@@ -108,7 +126,7 @@ impl<'e> Txn<'e> {
                 &stmt,
                 clock,
             )?;
-            if matches!(
+            let rollback = if matches!(
                 res,
                 crate::lock_table::AcquireResult::Immediate
                     | crate::lock_table::AcquireResult::AfterWait
@@ -128,8 +146,20 @@ impl<'e> Txn<'e> {
                         .row_locks
                         .release_rows(self.txn_id, committed_table, &prev_rows);
                 }
-            }
-            (false, res)
+                let prev_table_mode = if already_escalated {
+                    cur_table
+                } else {
+                    existing_max.map(crate::lock_table::TableLockMode::escalated_from_row)
+                };
+                if prev_table_mode != Some(target_table_mode) {
+                    RollbackAction::Table { prev_table_mode }
+                } else {
+                    RollbackAction::None
+                }
+            } else {
+                RollbackAction::None
+            };
+            (rollback, res)
         } else {
             let intent = crate::lock_table::TableLockMode::from_row_intent(mode);
             let need_table_intent = !cur_table.is_some_and(|m| {
@@ -161,11 +191,12 @@ impl<'e> Txn<'e> {
                 });
                 if let Err(e) = locks.record_row(committed_table, id, mode, &stmt) {
                     drop(guard);
-                    if !had_row {
-                        self.engine
-                            .row_locks
-                            .release_row(self.txn_id, committed_table, id);
-                    }
+                    self.engine.row_locks.restore_row_mode(
+                        self.txn_id,
+                        committed_table,
+                        id,
+                        prev_row_mode,
+                    );
                     if need_table_intent {
                         self.engine.row_locks.restore_table_mode(
                             self.txn_id,
@@ -176,23 +207,27 @@ impl<'e> Txn<'e> {
                     return Err(e);
                 }
             }
-            (!had_row, res)
+            (RollbackAction::Row { prev_row_mode }, res)
         };
 
         if acquire_res == crate::lock_table::AcquireResult::Skipped {
             return Ok(rizzdb_core::LockOutcome::Skipped);
         }
 
-        let release_newly_acquired_row = || {
-            if newly_acquired_row {
-                self.engine
-                    .row_locks
-                    .release_row(self.txn_id, committed_table, id);
+        let rollback_acquired_lock = || match rollback_action {
+            RollbackAction::None => {}
+            RollbackAction::Row { prev_row_mode } => {
+                self.engine.row_locks.restore_row_mode(
+                    self.txn_id,
+                    committed_table,
+                    id,
+                    prev_row_mode,
+                );
                 let table_update = {
                     let mut guard = self.state.row_locks.lock();
                     guard
                         .as_mut()
-                        .and_then(|locks| locks.remove_row(committed_table, id))
+                        .and_then(|locks| locks.restore_row(committed_table, id, prev_row_mode))
                 };
                 if let Some(new_table_mode) = table_update {
                     self.engine.row_locks.restore_table_mode(
@@ -200,6 +235,17 @@ impl<'e> Txn<'e> {
                         committed_table,
                         new_table_mode,
                     );
+                }
+            }
+            RollbackAction::Table { prev_table_mode } => {
+                self.engine.row_locks.restore_table_mode(
+                    self.txn_id,
+                    committed_table,
+                    prev_table_mode,
+                );
+                let mut guard = self.state.row_locks.lock();
+                if let Some(locks) = guard.as_mut() {
+                    locks.restore_table_mode(committed_table, prev_table_mode);
                 }
             }
         };
@@ -212,7 +258,7 @@ impl<'e> Txn<'e> {
         let latest = Timestamp::new(self.engine.commit.assigned_ts.load(Ordering::Acquire));
         if latest > self.snapshot.read_ts {
             let Some(section) = self.engine.sequence_section() else {
-                release_newly_acquired_row();
+                rollback_acquired_lock();
                 return Err(Error::Poisoned);
             };
             let changed =
@@ -221,11 +267,11 @@ impl<'e> Txn<'e> {
                     .row_changed_after(committed_table, id, self.snapshot.read_ts);
             drop(section);
             if let Err(e) = self.pin.check_live() {
-                release_newly_acquired_row();
+                rollback_acquired_lock();
                 return Err(e);
             }
             if changed {
-                release_newly_acquired_row();
+                rollback_acquired_lock();
                 if wait == rizzdb_core::LockWait::SkipLocked {
                     return Ok(rizzdb_core::LockOutcome::Skipped);
                 }
@@ -235,7 +281,7 @@ impl<'e> Txn<'e> {
                 });
             }
         } else if let Err(e) = self.pin.check_live() {
-            release_newly_acquired_row();
+            rollback_acquired_lock();
             return Err(e);
         }
 

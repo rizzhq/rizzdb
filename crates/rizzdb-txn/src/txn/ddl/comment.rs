@@ -143,6 +143,52 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
+    /// Clears a column comment on `DROP COLUMN` if one exists.
+    pub(super) fn clear_column_comment(&mut self, table: TableId, column: ColumnId) -> Result<()> {
+        let target = CommentTarget::Column { table, column };
+        if self.live_comments().contains_key(&target) {
+            self.stage_comment(target, None)?;
+        }
+        Ok(())
+    }
+
+    /// Clears a user-defined enum type comment on `DROP TYPE` if one exists.
+    pub(super) fn clear_enum_comment(&mut self, enum_id: rizzdb_core::EnumTypeId) -> Result<()> {
+        let target = CommentTarget::Enum(enum_id);
+        if self.live_comments().contains_key(&target) {
+            self.stage_comment(target, None)?;
+        }
+        Ok(())
+    }
+
+    /// Clears all live comments owned by `table` (table, columns, constraints, and owned indexes)
+    /// on `DROP TABLE` in a single pass.
+    pub(super) fn clear_table_comments(
+        &mut self,
+        table: TableId,
+        table_indexes: &[IndexId],
+    ) -> Result<()> {
+        let index_set: BTreeSet<IndexId> = table_indexes.iter().copied().collect();
+        let to_clear: Vec<CommentTarget> = self
+            .live_comments()
+            .into_keys()
+            .filter(|t| match t {
+                CommentTarget::Table(tid)
+                | CommentTarget::Column { table: tid, .. }
+                | CommentTarget::Constraint { table: tid, .. } => *tid == table,
+                CommentTarget::Index(idx) => index_set.contains(idx),
+                CommentTarget::View(_)
+                | CommentTarget::ViewColumn { .. }
+                | CommentTarget::Schema(_)
+                | CommentTarget::Enum(_) => false,
+            })
+            .collect();
+        for target in to_clear {
+            self.stage_comment(target, None)?;
+        }
+        Ok(())
+    }
+
     /// Moves a constraint comment on `RENAME CONSTRAINT` if one exists.
     pub(super) fn rename_constraint_comment(
         &mut self,

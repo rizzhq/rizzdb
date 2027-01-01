@@ -126,6 +126,14 @@ impl Pins {
     }
 
     fn add(&mut self, ts: u64, kind: PinKind, created: MonoTime) -> (u64, Arc<PinState>) {
+        if kind == PinKind::ReadWrite
+            && let Some((&(last_ts, _), _)) = self.read_write.iter().next_back()
+        {
+            debug_assert!(
+                ts >= last_ts,
+                "read-write pins must be inserted in monotone ts order: new={ts} < last={last_ts}",
+            );
+        }
         let id = self.next_id;
         self.next_id += 1;
         let state = Arc::new(PinState::default());
@@ -307,15 +315,42 @@ impl SnapshotRegistry {
         }
     }
 
-    /// Pins a historical timestamp as `kind`. It must be at or above the version horizon
-    /// (else `SnapshotTooOld`) and at or below `visible_ts` (else `SnapshotInFuture`).
+    /// Pins a historical timestamp as [`PinKind::ReadOnly`]. It must be at or above the version
+    /// horizon (else `SnapshotTooOld`) and at or below `visible_ts` (else `SnapshotInFuture`).
+    ///
+    /// Historical pins are restricted to read-only so `pins.read_write` preserves monotone
+    /// `(ts, created)` ordering required by [`Self::horizons`]'s prefix expiration scan.
     pub fn pin_at(
+        this: &Arc<Self>,
+        ts: Timestamp,
+        visible: &AtomicU64,
+        clock: &dyn Clock,
+    ) -> Result<SnapshotPin> {
+        Self::pin_non_rw_at(this, ts, visible, PinKind::ReadOnly, clock)
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn pin_maintenance_at(
+        this: &Arc<Self>,
+        ts: Timestamp,
+        visible: &AtomicU64,
+        purpose: MaintenancePurpose,
+        clock: &dyn Clock,
+    ) -> Result<SnapshotPin> {
+        Self::pin_non_rw_at(this, ts, visible, PinKind::Maintenance(purpose), clock)
+    }
+
+    fn pin_non_rw_at(
         this: &Arc<Self>,
         ts: Timestamp,
         visible: &AtomicU64,
         kind: PinKind,
         clock: &dyn Clock,
     ) -> Result<SnapshotPin> {
+        debug_assert!(
+            kind != PinKind::ReadWrite,
+            "historical timestamps must never be pinned as ReadWrite"
+        );
         let mut pins = this.pins();
         let current = visible.load(Ordering::Acquire);
         if ts.get() > current {
@@ -574,17 +609,17 @@ mod tests {
         let a = SnapshotRegistry::pin_current(&r, &visible, RW, &*clock);
         assert_eq!(a.ts(), Timestamp::new(5));
         visible.store(9, Ordering::Release);
-        let b = SnapshotRegistry::pin_at(&r, Timestamp::new(7), &visible, RO, &*clock).unwrap();
+        let b = SnapshotRegistry::pin_at(&r, Timestamp::new(7), &visible, &*clock).unwrap();
         assert_eq!(r.horizon(&visible), Timestamp::new(5));
         assert_eq!(
-            SnapshotRegistry::pin_at(&r, Timestamp::new(4), &visible, RO, &*clock).unwrap_err(),
+            SnapshotRegistry::pin_at(&r, Timestamp::new(4), &visible, &*clock).unwrap_err(),
             Error::SnapshotTooOld {
                 requested: Timestamp::new(4),
                 horizon: Timestamp::new(5)
             }
         );
         assert!(matches!(
-            SnapshotRegistry::pin_at(&r, Timestamp::new(10), &visible, RO, &*clock),
+            SnapshotRegistry::pin_at(&r, Timestamp::new(10), &visible, &*clock),
             Err(Error::SnapshotInFuture { .. })
         ));
         let a2 = SnapshotRegistry::pin_current(&r, &visible, RW, &*clock);
@@ -690,7 +725,35 @@ mod tests {
         assert_eq!(r.exclude(&old_rw, &visible), Timestamp::new(2));
         drop((old_rw, young_rw));
         assert_eq!(r.pin_count(), 0);
-        assert!(SnapshotRegistry::pin_at(&r, Timestamp::new(5), &visible, RO, &*clock).is_err());
+        assert!(SnapshotRegistry::pin_at(&r, Timestamp::new(5), &visible, &*clock).is_err());
+    }
+
+    /// Historical `pin_at` is strictly read-only, so taking a young historical pin at an older
+    /// timestamp can never stall `horizons()`'s monotone prefix expiry of older read-write pins.
+    #[test]
+    fn historical_pin_at_does_not_block_rw_pin_expiry() {
+        let clock = SimClock::new();
+        let visible = AtomicU64::new(5);
+        let r = SnapshotRegistry::new();
+        let old_ro_anchor = SnapshotRegistry::pin_current(&r, &visible, RO, &*clock);
+        visible.store(10, Ordering::Release);
+        let old_rw = SnapshotRegistry::pin_current(&r, &visible, RW, &*clock);
+        visible.store(20, Ordering::Release);
+        // Advance past LIMIT: `old_rw` is now expired, then take a young historical `pin_at(5)`.
+        clock.advance(LIMIT + Duration::from_secs(1));
+        let young_hist =
+            SnapshotRegistry::pin_at(&r, Timestamp::new(5), &visible, &*clock).unwrap();
+        assert_eq!(young_hist.kind(), PinKind::ReadOnly);
+        let h = r.horizons(&visible, clock.now(), LIMIT);
+        assert!(
+            old_rw.excluded(),
+            "expired RW pin must be excluded despite younger historical pin at earlier ts"
+        );
+        assert!(!young_hist.excluded());
+        assert_eq!(h.conflict, Timestamp::new(20));
+        assert_eq!(h.version, Timestamp::new(5));
+        drop((old_rw, young_hist, old_ro_anchor));
+        assert_eq!(r.pin_count(), 0);
     }
 
     /// `exclude` removes a pin its owner found expired; the horizon moves past it.
@@ -769,11 +832,11 @@ mod tests {
             }
         );
         // A maintenance or read-write holder protects; so does a young read-only one.
-        let build = SnapshotRegistry::pin_at(
+        let build = SnapshotRegistry::pin_maintenance_at(
             &r,
             Timestamp::new(5),
             &visible,
-            PinKind::Maintenance(MaintenancePurpose::Build),
+            MaintenancePurpose::Build,
             &*clock,
         )
         .unwrap();

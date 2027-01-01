@@ -217,9 +217,14 @@ impl<'a> ExclusiveCommitFence<'a> {
         install_in_memory: impl FnOnce(u64),
     ) {
         let _poison = self.engine.poison_on_unwind();
+        let committed_table = crate::catalog::CommittedTableId::assert_committed(table);
+        let table_handle = self.engine.table(committed_table);
         let wal_now = self.engine.commit.wal_appended.load(Ordering::Relaxed);
         let Some(mut section) = self.engine.commit_section_under_bulk_gate() else {
             install_in_memory(wal_now);
+            if let Some(t) = &table_handle {
+                t.note_mutation(load_ts);
+            }
             self.engine
                 .commit
                 .assigned_ts
@@ -239,15 +244,15 @@ impl<'a> ExclusiveCommitFence<'a> {
             section
                 .durable
                 .advance_for_bulk_load(table, load_ts, row_count, sys_next_txn_id);
-        section.conflicts.record_bulk_load(
-            crate::catalog::CommittedTableId::assert_committed(table),
-            load_ts,
-        );
+        section.conflicts.record_bulk_load(committed_table, load_ts);
         self.engine
             .lsm_env
             .counters
             .set_conflict_bytes(section.conflicts.heap_bytes());
         install_in_memory(wal_now);
+        if let Some(t) = &table_handle {
+            t.note_mutation(load_ts);
+        }
         self.engine.note_durable_append(&section, load_ts);
         if let Some(rec) = published_record {
             let imgs = match &rec {

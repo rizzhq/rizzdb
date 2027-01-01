@@ -2515,3 +2515,100 @@ fn reflection_and_pgx_compat_fixes() {
         "42704"
     );
 }
+
+#[test]
+fn drop_cascade_and_drop_object_comment_hygiene_survives_checkpoint_and_reopen() {
+    let vfs = Arc::new(SimVfs::new(4109));
+    {
+        let engine = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        execute_sql(&engine, "CREATE TYPE hyg_status AS ENUM ('a', 'b')").unwrap();
+        execute_sql(&engine, "COMMENT ON TYPE hyg_status IS 'enum_doc'").unwrap();
+        execute_sql(
+            &engine,
+            "CREATE TABLE hyg_parent (id INT PRIMARY KEY, v INT, CONSTRAINT hyg_chk CHECK (v >= 0))",
+        )
+        .unwrap();
+        execute_sql(&engine, "CREATE INDEX hyg_p_idx ON hyg_parent (v)").unwrap();
+        execute_sql(&engine, "COMMENT ON TABLE hyg_parent IS 'parent_tbl_doc'").unwrap();
+        execute_sql(
+            &engine,
+            "COMMENT ON COLUMN hyg_parent.v IS 'parent_col_doc'",
+        )
+        .unwrap();
+        execute_sql(&engine, "COMMENT ON INDEX hyg_p_idx IS 'parent_idx_doc'").unwrap();
+        execute_sql(
+            &engine,
+            "COMMENT ON CONSTRAINT hyg_chk ON hyg_parent IS 'parent_chk_doc'",
+        )
+        .unwrap();
+
+        // Child table with TWO foreign keys referencing hyg_parent (one named, one unnamed),
+        // plus an extra column with a comment.
+        execute_sql(
+            &engine,
+            "CREATE TABLE hyg_child (
+                id INT PRIMARY KEY,
+                p1 INT CONSTRAINT fk_named_1 REFERENCES hyg_parent(id),
+                p2 INT REFERENCES hyg_parent(id),
+                extra TEXT
+            )",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "COMMENT ON CONSTRAINT fk_named_1 ON hyg_child IS 'stale_fk1'",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "COMMENT ON CONSTRAINT hyg_child_p2_fkey ON hyg_child IS 'stale_fk2'",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "COMMENT ON COLUMN hyg_child.extra IS 'stale_extra_col'",
+        )
+        .unwrap();
+
+        // Drop parent CASCADE (must clear BOTH child FK comments AND all parent comments),
+        // drop child column (must clear column comment), and drop enum (must clear enum comment).
+        execute_sql(&engine, "DROP TABLE hyg_parent CASCADE").unwrap();
+        execute_sql(&engine, "ALTER TABLE hyg_child DROP COLUMN extra").unwrap();
+        execute_sql(&engine, "DROP TYPE hyg_status").unwrap();
+
+        assert_eq!(
+            query_rows(&engine, "SELECT count(*) FROM pg_description"),
+            vec![vec![Value::Int64(0)]],
+            "all dropped object and cascaded child FK comments must be cleared immediately"
+        );
+        engine.checkpoint().unwrap();
+        engine.close().unwrap();
+    }
+
+    // Reopen after checkpoint and re-create same-named objects/constraints: zero comment resurrection.
+    let engine = Engine::open(vfs, EngineConfig::default()).unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT count(*) FROM pg_description"),
+        vec![vec![Value::Int64(0)]],
+        "zero stale comments may survive checkpoint + reopen"
+    );
+    execute_sql(&engine, "CREATE TABLE hyg_parent (id INT PRIMARY KEY)").unwrap();
+    execute_sql(
+        &engine,
+        "ALTER TABLE hyg_child ADD CONSTRAINT fk_named_1 FOREIGN KEY (p1) REFERENCES hyg_parent(id)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "ALTER TABLE hyg_child ADD FOREIGN KEY (p2) REFERENCES hyg_parent(id)",
+    )
+    .unwrap();
+    execute_sql(&engine, "ALTER TABLE hyg_child ADD COLUMN extra TEXT").unwrap();
+    execute_sql(&engine, "CREATE TYPE hyg_status AS ENUM ('x')").unwrap();
+    assert_eq!(
+        query_rows(&engine, "SELECT count(*) FROM pg_description"),
+        vec![vec![Value::Int64(0)]],
+        "re-created same-named FKs, columns, tables, and enums must not resurrect old comments"
+    );
+    engine.close().unwrap();
+}

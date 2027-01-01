@@ -3201,7 +3201,7 @@ fn staged_table_disjoint_id_never_aliases_concurrent_committed_table_or_row_lock
         // Session C holds an Exclusive row lock on committed `t_b` row 0.
         let tx_c = engine.begin();
         assert_eq!(
-            tx_c.lock_row(t_b, r_b, LockMode::Exclusive, LockWait::NoWait)
+            tx_c.lock_row(t_b, r_b, LockMode::Update, LockWait::NoWait)
                 .unwrap(),
             LockOutcome::Acquired
         );
@@ -3209,22 +3209,17 @@ fn staged_table_disjoint_id_never_aliases_concurrent_committed_table_or_row_lock
         // Session A locks, reads, updates, and savepoints its staged table row 0 — MUST NOT
         // panic in `Txn::guarded`, MUST NOT skip or block on Session C's lock on `t_b`.
         assert_eq!(
-            tx_a.lock_row(
-                staged_t,
-                r_staged,
-                LockMode::Exclusive,
-                LockWait::SkipLocked
-            )
-            .unwrap(),
-            LockOutcome::Acquired
-        );
-        assert_eq!(
-            tx_a.lock_row(staged_t, r_staged, LockMode::Exclusive, LockWait::NoWait)
+            tx_a.lock_row(staged_t, r_staged, LockMode::Update, LockWait::SkipLocked)
                 .unwrap(),
             LockOutcome::Acquired
         );
         assert_eq!(
-            tx_a.lock_row(staged_t, r_staged, LockMode::Shared, LockWait::Wait)
+            tx_a.lock_row(staged_t, r_staged, LockMode::Update, LockWait::NoWait)
+                .unwrap(),
+            LockOutcome::Acquired
+        );
+        assert_eq!(
+            tx_a.lock_row(staged_t, r_staged, LockMode::Share, LockWait::Wait)
                 .unwrap(),
             LockOutcome::Acquired
         );
@@ -3278,7 +3273,7 @@ fn staged_table_disjoint_id_never_aliases_concurrent_committed_table_or_row_lock
                 .unwrap();
             assert_eq!(
                 tx_ok
-                    .lock_row(st_ok, r_ok, LockMode::Exclusive, LockWait::NoWait)
+                    .lock_row(st_ok, r_ok, LockMode::Update, LockWait::NoWait)
                     .unwrap(),
                 LockOutcome::Acquired
             );

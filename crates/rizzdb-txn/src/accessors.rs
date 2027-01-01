@@ -381,7 +381,6 @@ impl EngineInner {
             &self.snapshots.registry,
             ts,
             &self.commit.visible_ts,
-            PinKind::ReadOnly,
             &*self.config.clock,
         )?;
         Ok(Txn::new(EngineRef::Borrowed(self), pin, TxnId::ZERO).with_explicit_read_only())
@@ -591,7 +590,6 @@ impl Session {
             &self.inner.snapshots.registry,
             ts,
             &self.inner.commit.visible_ts,
-            PinKind::ReadOnly,
             &*self.inner.config.clock,
         )?;
         Ok(
