@@ -96,18 +96,30 @@ fn parent_key_exists(
     Err(Error::SchemaChanged { table: parent })
 }
 
+/// Checks a single outgoing foreign key `fk` of `def` for a pre-extracted non-null tuple `vals`
+/// (matching `fk.columns` in order), registering the parent lookup for commit-time coordination.
+pub fn check_fk_tuple(
+    txn: &mut Txn<'_>,
+    def: &TableDef,
+    fk: &ForeignKeyConstraint,
+    vals: &[Value],
+) -> Result<()> {
+    if !parent_key_exists(txn, fk.parent_table, &fk.parent_columns, vals)? {
+        return Err(Error::foreign_key_violation(
+            def.name.display_sql(),
+            display_name(def, fk),
+        ));
+    }
+    Ok(())
+}
+
 /// Checks the outgoing foreign keys of `row` of `def`.
 pub fn check_row(txn: &mut Txn<'_>, def: &TableDef, row: &Row) -> Result<()> {
     for fk in &def.constraints.foreign_keys {
         let Some(vals) = tuple(def, row, &fk.columns) else {
             continue;
         };
-        if !parent_key_exists(txn, fk.parent_table, &fk.parent_columns, &vals)? {
-            return Err(Error::foreign_key_violation(
-                def.name.display_sql(),
-                display_name(def, fk),
-            ));
-        }
+        check_fk_tuple(txn, def, fk, &vals)?;
     }
     Ok(())
 }

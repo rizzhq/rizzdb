@@ -147,10 +147,13 @@ Columns carry permanent `ColumnId`s indexing an append-only slot list in `TableD
   `MutationOp::Patch` WAL records log only changed slots.
 - **Constraints, rewrites & transactional DDL:** `ALTER TABLE` edits defaults, constraints, and
   column renames/adds/drops inside `StagedCatalog` atomically with interleaved DML
-  ([ADR-0060](../adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md)). `ALTER COLUMN TYPE`
-  and `SET NOT NULL` perform atomic transactional table rewrites while preserving immutable
-  `ColumnId`s. `ADD COLUMN ... NOT NULL` without a default succeeds on empty tables (FCW-validated
-  against concurrent inserts) and fails with `Error::NullViolation` (`23502`) otherwise.
+  ([ADR-0060](../adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md)). `ALTER COLUMN TYPE`,
+  `SET`/`DROP NOT NULL`, `ADD`/`DROP PRIMARY KEY`, and backfilled `ADD COLUMN` stream rows through
+  a `MemoryGuard`-bounded `RowSpillBuffer` (`Txn::rewrite_table_streaming`) with per-row
+  cooperative cancellation while preserving immutable `ColumnId`s. Nullable or default-less
+  `ADD COLUMN` checks table emptiness in `O(1)` without scanning or materializing rows:
+  `ADD COLUMN ... NOT NULL` without a default succeeds on empty tables (FCW-validated against
+  concurrent inserts) and fails with `Error::NullViolation` (`23502`) otherwise.
 - **Concurrent write conflict & dependency checks:** A read-write transaction whose snapshot predates
   `ADD COLUMN` or `DROP COLUMN` on a table it puts rows into fails at commit with
   `Error::SchemaChanged` (renames and deletes do not trip it). Primary-key columns cannot be dropped.

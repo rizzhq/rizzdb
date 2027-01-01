@@ -23,7 +23,9 @@ mod dml;
 mod explain;
 pub mod expr;
 mod fk;
-pub use fk::{check_row as check_row_foreign_keys, display_name as fk_display_name};
+pub use fk::{
+    check_fk_tuple, check_row as check_row_foreign_keys, display_name as fk_display_name,
+};
 mod fts;
 pub use rizzdb_funcs as funcs;
 mod join;

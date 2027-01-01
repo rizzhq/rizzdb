@@ -272,8 +272,11 @@ via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-
     `Error::DependentObjectsStillExist` / `2BP01`).
   - **v12–v14:** `validated: bool` constraints + migration-grade `ALTER TABLE` (`RenameTable`,
     `SetColumnDefault`, `Add/DropCheck`, `Add/DropForeignKey`, `RenameConstraint`,
-    `ValidateConstraint`, `RenameIndex`; physical type/nullability/PK changes execute as atomic
-    fresh-`TableId` table rewrites preserving historical snapshots, `v12`); enums (`Create/Alter/DropEnum`,
+    `ValidateConstraint`, `RenameIndex`; physical type/nullability/PK/backfilled `ADD COLUMN`
+    changes stream rows through a `MemoryGuard`-metered `RowSpillBuffer` in
+    `Txn::rewrite_table_streaming` with per-row cooperative cancellation and atomic fresh-`TableId`
+    swap preserving historical snapshots, while `ADD/VALIDATE FOREIGN KEY` streams projected FK
+    tuples through `RowSpillBuffer`, `v12`); enums (`Create/Alter/DropEnum`,
     `ViewDep::Enum`, `v13`); partial/expression ordered indexes (tag `6`, `v14`).
   - **v15 (`FORMAT_VERSION = 9`):** `ForeignKeyAction::SetDefault` (tag `4`),
     `CatalogChange::SetComment` (tag `36`, 8 `CommentTarget` variants for

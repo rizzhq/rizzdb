@@ -4,9 +4,11 @@
 
 use std::sync::Arc;
 
-use rizzdb_core::Value;
-use rizzdb_log::SimVfs;
-use rizzdb_query::{SessionGucs, SqlResult, SqlSession, Statement, execute_sql, prepare_sql};
+use rizzdb_core::{Error, MemoryClass, Value};
+use rizzdb_log::{SimVfs, Vfs};
+use rizzdb_query::{
+    SessionGucs, SqlResult, SqlSession, Statement, execute_sql, execute_sql_with, prepare_sql,
+};
 use rizzdb_txn::{Engine, EngineConfig, VerifyOptions};
 
 use super::query_rows;
@@ -360,6 +362,205 @@ fn alter_table_ctas_savepoint_rollback_and_read_only_both_layouts() {
             sess.commit_explicit().unwrap();
 
             assert_verify_clean(&engine, &format!("{storage}/savepoint-ro"));
+        });
+    }
+}
+
+fn assert_no_spill_leaks(engine: &Engine, sim: &SimVfs, label: &str) {
+    let leftover: Vec<String> = sim
+        .list()
+        .expect("list vfs files")
+        .into_iter()
+        .filter(|name| name.starts_with("txn-spill-"))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "{label}: leaked txn-spill temp files: {leftover:?}"
+    );
+    assert_eq!(
+        engine.memory_manager().used(MemoryClass::TxnSpill),
+        0,
+        "{label}: leaked TxnSpill bytes"
+    );
+}
+
+#[test]
+fn alter_table_streaming_spill_and_cancel_both_layouts() {
+    for storage in ["row", "column"] {
+        run_for_storage(storage, |storage| {
+            let sim = Arc::new(SimVfs::new(0x56A0_0099));
+            let vfs: Arc<dyn Vfs> = Arc::clone(&sim) as Arc<dyn Vfs>;
+            let cfg = EngineConfig {
+                write_set_spill_bytes: 64 * 1024,
+                ..Default::default()
+            };
+            let engine = Engine::create(vfs, cfg).unwrap();
+
+            execute_sql(
+                &engine,
+                &with_storage("CREATE TABLE parents (pkey TEXT PRIMARY KEY)", storage),
+            )
+            .unwrap();
+            let pkey_base = "p".repeat(120);
+            for p in 0..8 {
+                execute_sql(
+                    &engine,
+                    &format!("INSERT INTO parents VALUES ('{pkey_base}-{p:02}')"),
+                )
+                .unwrap();
+            }
+
+            execute_sql(
+                &engine,
+                &with_storage(
+                    "CREATE TABLE big (id INT, pkey TEXT, payload TEXT, tag INT)",
+                    storage,
+                ),
+            )
+            .unwrap();
+            execute_sql(&engine, "CREATE INDEX big_tag_idx ON big (tag)").unwrap();
+
+            // 1,200 rows x ~260 bytes ≈ 310 KiB > 64 KiB RowSpillBuffer threshold.
+            let pad = "x".repeat(120);
+            let mut tx = engine.begin();
+            for batch in 0..12 {
+                let mut sql = String::from("INSERT INTO big VALUES ");
+                for j in 0..100 {
+                    let i = batch * 100 + j + 1;
+                    if j > 0 {
+                        sql.push_str(", ");
+                    }
+                    let p = i % 8;
+                    sql.push_str(&format!("({i}, '{pkey_base}-{p:02}', '{pad}-{i:04}', {i})"));
+                }
+                rizzdb_query::execute_sql_in_txn(&mut tx, &sql).unwrap();
+            }
+            tx.commit().unwrap();
+            assert_no_spill_leaks(&engine, &sim, &format!("{storage}/after-seed"));
+
+            // 1. Metadata-only ADD COLUMN (nullable, no default) must NOT spill or materialize.
+            let spill_before = sim.appended_bytes("txn-spill-");
+            execute_sql(&engine, "ALTER TABLE big ADD COLUMN note TEXT").unwrap();
+            assert_eq!(
+                sim.appended_bytes("txn-spill-"),
+                spill_before,
+                "{storage}: nullable default-less ADD COLUMN must stay metadata-only"
+            );
+            // NOT NULL without default fails fast in O(1) with 23502 and zero spill.
+            let nn_err = execute_sql(&engine, "ALTER TABLE big ADD COLUMN req TEXT NOT NULL")
+                .expect_err("NOT NULL without default on non-empty table must fail");
+            assert_eq!(nn_err.sqlstate(), "23502");
+            assert_eq!(sim.appended_bytes("txn-spill-"), spill_before);
+            assert_no_spill_leaks(&engine, &sim, &format!("{storage}/metadata-add-col"));
+
+            // 2. Backfilled ADD COLUMN with DEFAULT streams through RowSpillBuffer (spills to VFS).
+            let spill_before = sim.appended_bytes("txn-spill-");
+            execute_sql(&engine, "ALTER TABLE big ADD COLUMN extra INT DEFAULT 7").unwrap();
+            assert!(
+                sim.appended_bytes("txn-spill-") > spill_before,
+                "{storage}: backfilled ADD COLUMN must spill through RowSpillBuffer"
+            );
+            assert_no_spill_leaks(&engine, &sim, &format!("{storage}/add-col-default"));
+
+            // 3. SET NOT NULL, ADD PRIMARY KEY, ALTER COLUMN TYPE, and DROP PRIMARY KEY all spill.
+            for (label, sql) in [
+                (
+                    "set-not-null",
+                    "ALTER TABLE big ALTER COLUMN tag SET NOT NULL",
+                ),
+                (
+                    "add-pk",
+                    "ALTER TABLE big ADD CONSTRAINT big_pk PRIMARY KEY (id)",
+                ),
+                (
+                    "alter-type",
+                    "ALTER TABLE big ALTER COLUMN tag TYPE BIGINT USING (tag * 2)",
+                ),
+                ("drop-pk", "ALTER TABLE big DROP CONSTRAINT big_pk"),
+            ] {
+                let before = sim.appended_bytes("txn-spill-");
+                execute_sql(&engine, sql).unwrap();
+                assert!(
+                    sim.appended_bytes("txn-spill-") > before,
+                    "{storage}/{label}: expected RowSpillBuffer spill"
+                );
+                assert_no_spill_leaks(&engine, &sim, &format!("{storage}/{label}"));
+            }
+
+            // 4. Streaming FK validation spills projected FK tuples (> 64 KiB for 1,200 x 123B keys).
+            let before = sim.appended_bytes("txn-spill-");
+            execute_sql(
+                &engine,
+                "ALTER TABLE big ADD CONSTRAINT big_fk FOREIGN KEY (pkey) REFERENCES parents (pkey)",
+            )
+            .unwrap();
+            assert!(
+                sim.appended_bytes("txn-spill-") > before,
+                "{storage}/add-fk: expected FK tuple RowSpillBuffer spill"
+            );
+            assert_no_spill_leaks(&engine, &sim, &format!("{storage}/add-fk"));
+
+            execute_sql(
+                &engine,
+                "ALTER TABLE big ADD CONSTRAINT big_fk2 FOREIGN KEY (pkey) REFERENCES parents (pkey) NOT VALID",
+            )
+            .unwrap();
+            let before = sim.appended_bytes("txn-spill-");
+            execute_sql(&engine, "ALTER TABLE big VALIDATE CONSTRAINT big_fk2").unwrap();
+            assert!(
+                sim.appended_bytes("txn-spill-") > before,
+                "{storage}/validate-fk: expected FK tuple RowSpillBuffer spill"
+            );
+            assert_no_spill_leaks(&engine, &sim, &format!("{storage}/validate-fk"));
+
+            let expected_sum: i64 = (1..=1200_i64).map(|i| i * 2).sum();
+            assert_eq!(
+                query_rows(&engine, "SELECT count(*), sum(tag), sum(extra) FROM big"),
+                vec![vec![
+                    Value::Int64(1200),
+                    Value::Int64(expected_sum),
+                    Value::Int64(1200 * 7),
+                ]]
+            );
+
+            // 5. Cooperative cancellation in scan stage (k=200) and re-insert stage (k=1600) of
+            // spilled table rewrite leaves the table untouched with zero temp file or memory leaks.
+            for (stage, cancel_k) in [("scan-stage", 200_u64), ("reinsert-stage", 1600_u64)] {
+                let st = Arc::new(Statement::new().with_cancel_on_index(cancel_k));
+                let err = execute_sql_with(
+                    &engine,
+                    "ALTER TABLE big ALTER COLUMN tag TYPE BIGINT USING (tag + 1)",
+                    &st,
+                )
+                .expect_err("cancelled rewrite must fail with QueryCancelled");
+                assert!(
+                    matches!(err, Error::QueryCancelled { .. }),
+                    "{storage}/{stage}: expected QueryCancelled, got {err:?}"
+                );
+                assert_no_spill_leaks(&engine, &sim, &format!("{storage}/cancel-{stage}"));
+                assert_eq!(
+                    query_rows(&engine, "SELECT count(*), sum(tag) FROM big"),
+                    vec![vec![Value::Int64(1200), Value::Int64(expected_sum)]]
+                );
+            }
+
+            // 6. Cooperative cancellation during streaming FK validation (scan & verify phases).
+            for (phase, cancel_k) in [("fk-scan", 200_u64), ("fk-verify", 1600_u64)] {
+                let st = Arc::new(Statement::new().with_cancel_on_index(cancel_k));
+                let err = execute_sql_with(
+                    &engine,
+                    "ALTER TABLE big ADD CONSTRAINT big_fk_cancel FOREIGN KEY (pkey) REFERENCES parents (pkey)",
+                    &st,
+                )
+                .expect_err("cancelled FK validation must fail with QueryCancelled");
+                assert!(
+                    matches!(err, Error::QueryCancelled { .. }),
+                    "{storage}/{phase}: expected QueryCancelled, got {err:?}"
+                );
+                assert_no_spill_leaks(&engine, &sim, &format!("{storage}/cancel-{phase}"));
+            }
+
+            assert_verify_clean(&engine, &format!("{storage}/streaming-alter"));
         });
     }
 }

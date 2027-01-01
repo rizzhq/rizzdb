@@ -949,66 +949,85 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
-    /// Atomically rewrites `table` onto a fresh [`TableId`] with updated live columns, primary key,
-    /// constraints, and converted row images (`ALTER COLUMN TYPE`, `SET`/`DROP NOT NULL`,
-    /// `ADD`/`DROP PRIMARY KEY`; `docs/internals/mvcc-and-transactions.md` amendment).
+    /// Atomically replaces `table` with a compacted schema (`new_columns`, `new_primary_key`,
+    /// `new_constraints`) by streaming live rows through `transform_row` into a `MemoryGuard`-
+    /// bounded [`crate::txn::spill::RowSpillBuffer`], swapping catalog state, and streaming rows
+    /// back into the replacement table inside a savepoint (`docs/internals/mvcc-and-transactions.md`).
     ///
     /// Preserves the `columns_extend` (`ADR-0020`) and `Column` storage `G2` nullability
     /// invariants by dropping the old `TableId`, creating the replacement table with rebuilt
-    /// primary and secondary indexes, inserting `new_rows`, and remapping incoming foreign keys,
-    /// view dependencies, and owned sequences atomically inside a savepoint.
+    /// primary and secondary indexes, re-inserting converted rows with per-row cooperative
+    /// cancellation, and remapping incoming foreign keys, view dependencies, and owned sequences
+    /// atomically inside a savepoint.
     #[allow(clippy::too_many_arguments)]
-    pub fn rewrite_table(
+    pub fn rewrite_table_streaming(
         &mut self,
         table: TableId,
         new_columns: Vec<ColumnDef>,
         new_primary_key: Vec<ColumnId>,
         new_constraints: TableConstraints,
-        new_rows: Vec<Row>,
         slot_map: &rizzdb_core::FxMap<ColumnId, ColumnId>,
         pk_index_name: Option<String>,
+        transform_row: impl FnMut(&Row) -> Result<Vec<Value>>,
     ) -> Result<TableId> {
         let empty = rizzdb_core::FxMap::new();
-        self.rewrite_table_with_recompiled_indexes(
+        self.rewrite_table_streaming_with_recompiled_indexes(
             table,
             new_columns,
             new_primary_key,
             new_constraints,
-            new_rows,
             slot_map,
             pk_index_name,
             &empty,
+            transform_row,
         )
     }
 
-    /// Rewrites `table` like [`Self::rewrite_table`], substituting any re-compiled
+    /// Rewrites `table` like [`Self::rewrite_table_streaming`], substituting any re-compiled
     /// `IndexKind`s in `recompiled_indexes` (used by `ALTER COLUMN TYPE` when an expression or
     /// partial index references the altered column; `docs/internals/indexes-and-segments.md`).
     #[allow(clippy::too_many_arguments)]
-    pub fn rewrite_table_with_recompiled_indexes(
+    pub fn rewrite_table_streaming_with_recompiled_indexes(
         &mut self,
         table: TableId,
         new_columns: Vec<ColumnDef>,
         new_primary_key: Vec<ColumnId>,
         new_constraints: TableConstraints,
-        new_rows: Vec<Row>,
         slot_map: &rizzdb_core::FxMap<ColumnId, ColumnId>,
         pk_index_name: Option<String>,
         recompiled_indexes: &rizzdb_core::FxMap<IndexId, IndexKind>,
+        mut transform_row: impl FnMut(&Row) -> Result<Vec<Value>>,
     ) -> Result<TableId> {
         self.writable()?;
         self.enter()?;
         self.prepare_for_staged_ddl()?;
+        // Scan stage: stream live rows through `transform_row` into a `MemoryGuard`-metered
+        // `RowSpillBuffer` before mutating catalog state so validation/cast/cancel errors fail
+        // fast without DDL undo work and large tables spill cleanly to VFS instead of
+        // materializing unbounded `Vec<Row>` copies in memory.
+        let stmt = self.statement();
+        let res = stmt.get();
+        let mut staged = self.row_spill_buffer();
+        self.scan_chunks(table, |chunk| {
+            for (_, row) in chunk {
+                res.check_cancel()?;
+                let vals = transform_row(&row)?;
+                staged.push(vals)?;
+            }
+            Ok(true)
+        })?;
+
         let sp = self.savepoint();
         match self.rewrite_table_inner(
             table,
             new_columns,
             new_primary_key,
             new_constraints,
-            new_rows,
+            staged,
             slot_map,
             pk_index_name,
             recompiled_indexes,
+            res,
         ) {
             Ok(new_tid) => {
                 self.release_savepoint(sp);
@@ -1028,10 +1047,11 @@ impl<'e> Txn<'e> {
         new_columns: Vec<ColumnDef>,
         new_primary_key: Vec<ColumnId>,
         mut new_constraints: TableConstraints,
-        new_rows: Vec<Row>,
+        staged: crate::txn::spill::RowSpillBuffer,
         slot_map: &rizzdb_core::FxMap<ColumnId, ColumnId>,
         pk_index_name: Option<String>,
         recompiled_indexes: &rizzdb_core::FxMap<IndexId, IndexKind>,
+        res: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<TableId> {
         let (
             old_def,
@@ -1451,10 +1471,13 @@ impl<'e> Txn<'e> {
         }
         self.remap_comments_for_table(old_tid, new_table_id, slot_map, &index_map)?;
 
-        // Re-insert all converted rows into the new table (enforces PK/UNIQUE and populates indexes).
-        for row in new_rows {
-            let _ = self.insert(new_table_id, row)?;
-        }
+        // Re-insert all converted rows from the bounded spill buffer into the new table
+        // (enforces PK/UNIQUE and populates indexes), obeying cooperative cancellation.
+        staged.for_each_row(|vals| {
+            res.check_cancel()?;
+            let _ = self.insert(new_table_id, Row::new(vals))?;
+            Ok(())
+        })?;
 
         Ok(new_table_id)
     }
