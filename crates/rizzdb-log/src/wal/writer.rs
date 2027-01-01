@@ -6,7 +6,8 @@ use std::time::Duration;
 use rizzdb_core::{Error, Result, Timestamp, TxnId};
 
 use crate::codec::{
-    encode_catalog_and_commit, encode_record, encode_txn_abort, encode_txn_chunk, encode_txn_commit,
+    encode_catalog_and_commit, encode_catalog_and_txn_commit, encode_record, encode_txn_abort,
+    encode_txn_chunk, encode_txn_commit,
 };
 #[cfg(feature = "testing")]
 use crate::probe::{Phase, PhaseProbe, mark};
@@ -610,6 +611,42 @@ impl WalWriter {
                 self.shared.fail();
                 Error::CommitOutcomeUnknown
             })?;
+        let took = self
+            .shared
+            .sync(self.handle.as_ref(), self.appended_through)?;
+        self.last.sync += took;
+        Ok(())
+    }
+
+    /// Appends an atomic `(CatalogRecord, TxnCommitRecord)` pair in a single CRC32C-protected WAL
+    /// frame (`KIND_CATALOG_AND_COMMIT` v2, `ADR-0060`, `ADR-0081`), pins the transaction's
+    /// preceding chunk segments to `commit.commit_ts`, and syncs the frame durably.
+    ///
+    /// # Errors
+    ///
+    /// As [`WalWriter::append`].
+    pub fn append_pair_chunked(
+        &mut self,
+        cat: &CatalogRecord,
+        commit: &TxnCommitRecord,
+    ) -> Result<()> {
+        if self.shared.failed() {
+            return Err(Error::Poisoned);
+        }
+        let payload = encode_catalog_and_txn_commit(cat, commit);
+        if payload.len() > MAX_RECORD {
+            return Err(Error::TransactionTooLarge {
+                size: payload.len(),
+            });
+        }
+        self.write(&payload, cat.commit_ts, commit.commit_ts)
+            .map_err(|_| {
+                self.shared.fail();
+                Error::CommitOutcomeUnknown
+            })?;
+        self.shared
+            .segments
+            .note_chunk_committed(commit.txn_id, commit.commit_ts);
         let took = self
             .shared
             .sync(self.handle.as_ref(), self.appended_through)?;

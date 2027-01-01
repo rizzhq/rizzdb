@@ -38,8 +38,12 @@ enum TableWriteIterInner<'a> {
 }
 
 impl<'a> TableWriteIter<'a> {
-    fn from_mem(table: TableId, writes: &'a BTreeMap<(TableId, RowId), WriteOp>) -> Self {
-        let mut iter = writes.range((table, RowId::new(0))..);
+    fn from_mem_from(
+        table: TableId,
+        start_row: RowId,
+        writes: &'a BTreeMap<(TableId, RowId), WriteOp>,
+    ) -> Self {
+        let mut iter = writes.range((table, start_row)..);
         let next = Self::pull_mem(table, &mut iter);
         Self {
             inner: TableWriteIterInner::Mem { table, iter, next },
@@ -200,12 +204,30 @@ impl WriteOverlay {
     /// Streaming peekable iterator over all active (non-`Cancelled`) writes for `table`, in
     /// strict ascending `RowId` order (`docs/internals/mvcc-and-transactions.md`).
     pub(crate) fn table_iter(&self, table: TableId) -> Result<TableWriteIter<'_>> {
+        self.table_iter_from(table, RowId::new(0))
+    }
+
+    /// Streaming peekable iterator over all active (non-`Cancelled`) writes for `table` with
+    /// `row_id >= start_row`, in strict ascending `RowId` order.
+    pub(crate) fn table_iter_from(
+        &self,
+        table: TableId,
+        start_row: RowId,
+    ) -> Result<TableWriteIter<'_>> {
         if let Some(spilled) = &self.spilled
             && spilled.has_table(table)
         {
-            return TableWriteIter::from_merged(spilled.table_merged_iter(table, &self.writes)?);
+            return TableWriteIter::from_merged(spilled.table_merged_iter_from(
+                table,
+                start_row,
+                &self.writes,
+            )?);
         }
-        Ok(TableWriteIter::from_mem(table, &self.writes))
+        Ok(TableWriteIter::from_mem_from(
+            table,
+            start_row,
+            &self.writes,
+        ))
     }
 
     /// Looks up `(table, key)` across spilled primary-key runs (newest first).
@@ -307,19 +329,6 @@ impl WriteOverlay {
         spilled.spill_above(&mut self.writes, own_keys, min_write_merge, min_key_merge)
     }
 
-    pub(super) fn materialize_into_mem(
-        &mut self,
-        own_keys: &mut FxMap<TableId, FxMap<Key, (u32, RowId)>>,
-        max_bytes: usize,
-    ) -> Result<Option<usize>> {
-        let Some(spilled) = self.spilled.as_ref() else {
-            return Ok(None);
-        };
-        let bytes = spilled.materialize_into(&mut self.writes, own_keys, max_bytes)?;
-        self.spilled = None;
-        Ok(Some(bytes))
-    }
-
     pub(super) fn merged_all_iter(&self) -> Result<Option<MergedWriteIter<'_>>> {
         let Some(spilled) = &self.spilled else {
             return Ok(None);
@@ -342,18 +351,17 @@ impl WriteOverlay {
         &self.writes
     }
 
-    /// Remaps staged [`TableId`] keys in `self.writes` to dense committed IDs at the start of
-    /// `commit_with_ddl` (caller has proved `!is_spilled()`).
-    pub(super) fn remap_unspilled_staged_tables(&mut self, base_table_count: u32) -> Option<()> {
-        debug_assert!(
-            self.spilled.is_none(),
-            "remap_unspilled_staged_tables called while spilled runs exist"
-        );
+    /// Remaps staged [`TableId`] keys in both in-memory `self.writes` and any spilled write runs
+    /// to dense committed IDs at the start of `commit_with_ddl`.
+    pub(super) fn remap_staged_tables(&mut self, base_table_count: u32) -> Option<()> {
         let mut remapped = BTreeMap::new();
         for ((t, id), op) in std::mem::take(&mut self.writes) {
             remapped.insert((t.remap_staged(base_table_count)?, id), op);
         }
         self.writes = remapped;
+        if let Some(spilled) = self.spilled.as_mut() {
+            spilled.remap_staged_tables(base_table_count)?;
+        }
         Some(())
     }
 }

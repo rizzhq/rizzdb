@@ -37,6 +37,7 @@ use super::{CommitTrace, Txn, UndoEntry, WriteOp, prune_then_check_liveness};
 mod alter;
 mod comment;
 mod commit;
+mod commit_chunked;
 mod enums;
 mod objects;
 mod table;
@@ -308,10 +309,10 @@ impl<'e> Txn<'e> {
             }
         }
 
-        // 2. Remap `TxnMutableState` DML & blob structures.
+        // 2. Remap `TxnMutableState` DML & blob structures (in-memory and spilled).
         self.state
             .overlay
-            .remap_unspilled_staged_tables(base_t)
+            .remap_staged_tables(base_t)
             .ok_or_else(overflow)?;
 
         let mut new_preimages = BTreeMap::new();
@@ -380,75 +381,51 @@ impl<'e> Txn<'e> {
             .copied()
     }
 
-    /// Ensures any spilled DML writes are either materialized back into `self.state.writes`/`self.state.own_keys`
-    /// (when no savepoints are active and the total size fits in `MAX_RECORD`) or rejected with
-    /// `Error::TransactionTooLarge` before inspecting `self.state.writes` or staging DDL (`ADR-0060`,
-    /// `ADR-0081`). Never silently drops spilled rows.
-    pub(super) fn prepare_for_staged_ddl(&mut self) -> Result<()> {
-        if !self.state.overlay.is_spilled() {
+    /// Discards all uncommitted writes (in-memory and spilled), `own_keys`, and `indexes`
+    /// buffered for `table` in bounded batches via undo-logged removals so `ROLLBACK TO
+    /// SAVEPOINT` restores them cleanly (`ADR-0060`, `ADR-0081`).
+    pub(super) fn discard_uncommitted_table_writes(&mut self, table: TableId) -> Result<()> {
+        if !self.state.overlay.has_table(table) {
             return Ok(());
         }
-        let max_bytes = rizzdb_log::wal::MAX_RECORD;
-        if !self.state.savepoints.is_empty() || self.state.total_write_bytes > max_bytes as u64 {
-            return Err(Error::TransactionTooLarge {
-                size: usize::try_from(self.state.total_write_bytes).unwrap_or(usize::MAX),
-            });
-        }
-        if self.state.spill_consumer.is_none() {
-            self.state.spill_consumer = Some(
-                self.engine
-                    .lsm_env
-                    .memory
-                    .register_consumer(rizzdb_core::MemoryClass::TxnSpill),
-            );
-        }
-        let prev_guard = self.state.write_mem_guard.bytes();
-        let aux_bytes = (self.state.key_refs.len().saturating_mul(64))
-            .saturating_add(self.state.indexes.approx_bytes()) as u64;
-        let target = prev_guard.max(self.state.total_write_bytes.saturating_add(aux_bytes));
-        if !self.state.write_mem_guard.try_resize(target) {
-            let delta = target.saturating_sub(self.state.write_mem_guard.bytes());
-            return Err(self.state.write_mem_guard.budget_exceeded_error(delta));
-        }
-        match self
-            .state
-            .overlay
-            .materialize_into_mem(&mut self.state.own_keys, max_bytes)
-        {
-            Ok(Some(materialized_bytes)) => {
-                self.state.writes_bytes = materialized_bytes;
-                self.state.total_write_bytes = materialized_bytes as u64;
-                let actual = (materialized_bytes as u64).saturating_add(aux_bytes);
-                if !self.state.write_mem_guard.try_resize(actual) {
-                    // Spill files have already been merged and removed; account any small residual
-                    // overhead delta without leaving the transaction half-materialized.
-                    // mem-mandatory: post-materialize staged DDL accounting delta after spill files removed
-                    self.state.write_mem_guard.resize_mandatory(actual);
+        const BATCH: usize = 1024;
+        let def = self.def_of(table)?.clone();
+        let record_undo = !self.state.savepoints.is_empty();
+        let mut cursor = RowId::new(0);
+        loop {
+            let mut batch: Vec<(RowId, Option<Key>)> = Vec::with_capacity(BATCH.min(64));
+            {
+                let mut iter = self.state.overlay.table_iter_from(table, cursor)?;
+                while batch.len() < BATCH {
+                    let Some((rid, op)) = iter.next_entry()? else {
+                        break;
+                    };
+                    let key = match op.as_ref() {
+                        WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
+                            def.key_of(r)
+                        }
+                        WriteOp::Delete(..) | WriteOp::Cancelled => None,
+                    };
+                    batch.push((rid, key));
                 }
             }
-            Ok(None) => {
-                self.state.write_mem_guard.shrink(
-                    self.state
-                        .write_mem_guard
-                        .bytes()
-                        .saturating_sub(prev_guard),
-                );
+            if batch.is_empty() {
+                break;
             }
-            Err(e) => {
-                self.state.write_mem_guard.shrink(
-                    self.state
-                        .write_mem_guard
-                        .bytes()
-                        .saturating_sub(prev_guard),
-                );
-                return Err(e);
+            let last_rid = batch.last().expect("non-empty batch").0;
+            for (rid, key) in batch {
+                self.remove_write_and_own_key(table, rid, key.as_ref())?;
+                self.state.indexes.forget_with_undo(table, rid, record_undo);
+            }
+            match last_rid.sequence.checked_add(1) {
+                Some(next_seq) => cursor = RowId::new(next_seq),
+                None => break,
             }
         }
         Ok(())
     }
 
     pub(super) fn ensure_staged_ddl(&mut self) -> Result<&mut StagedCatalog> {
-        self.prepare_for_staged_ddl()?;
         if self.state.staged_ddl.is_none() {
             let base_version = self.snapshot.catalog_version;
             let mut overlay = (*self.catalog).clone();

@@ -104,6 +104,42 @@ impl CommitFence {
         }
     }
 
+    /// Appends and syncs an atomic chunked transactional DDL + DML pair in a single CRC32C WAL
+    /// frame (`KIND_CATALOG_AND_COMMIT` v2, `ADR-0060`, `ADR-0081`), advancing durable watermarks
+    /// on success and poisoning the engine on `CommitOutcomeUnknown` or `Poisoned` (`ADR-0003`).
+    pub(crate) fn durable_commit_pair_chunked(
+        engine: &EngineInner,
+        section: &mut CommitGuard<'_>,
+        cat_rec: &CatalogRecord,
+        commit_rec: &rizzdb_log::TxnCommitRecord,
+        max_seqs: &[(TableId, u64)],
+    ) -> Result<()> {
+        engine.close.check()?;
+        match section
+            .durable
+            .commit_pair_chunked(cat_rec, commit_rec, max_seqs)
+        {
+            Ok(()) => {
+                engine.note_durable_append(section, commit_rec.commit_ts);
+                Ok(())
+            }
+            Err(e @ Error::TransactionTooLarge { .. }) => Err(e),
+            Err(Error::CommitOutcomeUnknown) => {
+                engine.poison();
+                Err(Error::CommitOutcomeUnknown)
+            }
+            Err(Error::Poisoned) => {
+                engine.poison();
+                Err(Error::Poisoned)
+            }
+            Err(e) => {
+                panic!(
+                    "engine bug: durable layer rejected validated chunked transactional DDL: {e}"
+                )
+            }
+        }
+    }
+
     /// Acquires `bulk_gate` exclusively (rank 4), drains all in-flight commits, and verifies
     /// liveness (`!poisoned`, `!durable.poisoned()`, `!closed`) so a direct manifest install and
     /// subsequent watermark publication cannot interleave with concurrent commits (`docs/internals/storage-and-wal.md`).

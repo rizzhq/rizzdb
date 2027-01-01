@@ -25,9 +25,44 @@ pub(super) struct SpillRun {
     pub(super) tables: std::collections::BTreeSet<TableId>,
     /// Total file size in bytes.
     pub(super) bytes: u64,
+    /// When `Some(base)`, decoded staged `TableId`s (`STAGED_ID_BIT | k`) are remapped on the fly
+    /// to committed IDs (`base + k`). Because `STAGED_ID_BIT` sorts strictly after every committed
+    /// `TableId` and `base + k` is strictly monotone in `k`, remapping preserves block & entry
+    /// sort order without rewriting the spill file on disk.
+    staged_table_base: Option<u32>,
 }
 
 impl SpillRun {
+    #[inline]
+    fn remap_tid(&self, t: TableId) -> TableId {
+        match self.staged_table_base {
+            Some(base) => t
+                .remap_staged(base)
+                .expect("validated committed table id range"),
+            None => t,
+        }
+    }
+
+    pub(super) fn remap_staged_tables(&mut self, base_table_count: u32) -> Option<()> {
+        debug_assert!(
+            self.staged_table_base.is_none(),
+            "SpillRun::remap_staged_tables called more than once"
+        );
+        for ((t, _), _, _) in &mut self.blocks {
+            *t = t.remap_staged(base_table_count)?;
+        }
+        if let Some((t, _)) = &mut self.last_key {
+            *t = t.remap_staged(base_table_count)?;
+        }
+        let mut remapped_tables = std::collections::BTreeSet::new();
+        for t in std::mem::take(&mut self.tables) {
+            remapped_tables.insert(t.remap_staged(base_table_count)?);
+        }
+        self.tables = remapped_tables;
+        self.staged_table_base = Some(base_table_count);
+        Some(())
+    }
+
     pub(super) fn write_from_iter<O: std::borrow::Borrow<WriteOp>>(
         vfs: &dyn Vfs,
         file: String,
@@ -77,6 +112,7 @@ impl SpillRun {
                 last_key,
                 tables,
                 bytes: w.written,
+                staged_table_base: None,
             })
         })();
         drop(w);
@@ -105,8 +141,9 @@ impl SpillRun {
         let bytes = read_crc_block_exact(rf.as_ref(), &self.file, offset, len)?;
         let mut r = Reader::new(&bytes);
         while r.remaining() > 0 {
-            let (et, eid, op) =
+            let (raw_t, eid, op) =
                 decode_write_entry(&mut r).map_err(|e| spill_corrupt(&self.file, offset, e))?;
+            let et = self.remap_tid(raw_t);
             if (et, eid) == target {
                 return Ok(Some(op));
             }
@@ -124,15 +161,26 @@ impl SpillRun {
             next_block: 0,
             magic_checked: false,
             stop_table: None,
+            start_row: None,
             buf: Vec::new(),
             pos: 0,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn cursor_for_table<'a>(
         &'a self,
         pool: &'a FilePool,
         table: TableId,
+    ) -> SpillRunCursor<'a> {
+        self.cursor_for_table_from(pool, table, RowId::new(0))
+    }
+
+    pub(super) fn cursor_for_table_from<'a>(
+        &'a self,
+        pool: &'a FilePool,
+        table: TableId,
+        start_row: RowId,
     ) -> SpillRunCursor<'a> {
         if self.blocks.is_empty() || !self.tables.contains(&table) {
             return SpillRunCursor {
@@ -141,11 +189,12 @@ impl SpillRun {
                 next_block: self.blocks.len(),
                 magic_checked: false,
                 stop_table: Some(table),
+                start_row: Some(start_row),
                 buf: Vec::new(),
                 pos: 0,
             };
         }
-        let target = (table, RowId::new(0));
+        let target = (table, start_row);
         let start_block = match self.blocks.binary_search_by_key(&target, |b| b.0) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
@@ -156,6 +205,7 @@ impl SpillRun {
             next_block: start_block,
             magic_checked: false,
             stop_table: Some(table),
+            start_row: Some(start_row),
             buf: Vec::new(),
             pos: 0,
         }
@@ -168,6 +218,7 @@ pub(super) struct SpillRunCursor<'a> {
     pub(super) next_block: usize,
     magic_checked: bool,
     stop_table: Option<TableId>,
+    start_row: Option<RowId>,
     buf: Vec<u8>,
     pos: usize,
 }
@@ -178,8 +229,9 @@ impl SpillRunCursor<'_> {
             if self.pos < self.buf.len() {
                 let slice = &self.buf[self.pos..];
                 let mut r = Reader::new(slice);
-                let item = decode_write_entry(&mut r)
+                let mut item = decode_write_entry(&mut r)
                     .map_err(|e| spill_corrupt(&self.run.file, self.pos as u64, e))?;
+                item.0 = self.run.remap_tid(item.0);
                 let consumed = slice.len() - r.remaining();
                 self.pos += consumed;
                 if let Some(want) = self.stop_table {
@@ -191,6 +243,11 @@ impl SpillRunCursor<'_> {
                         self.next_block = self.run.blocks.len();
                         return Ok(None);
                     }
+                }
+                if let Some(min_row) = self.start_row
+                    && item.1 < min_row
+                {
+                    continue;
                 }
                 return Ok(Some(item));
             }
@@ -454,16 +511,17 @@ impl<'a> MergedWriteIter<'a> {
         })
     }
 
-    pub(super) fn for_table(
+    pub(super) fn for_table_from(
         pool: &'a FilePool,
         runs: &'a [SpillRun],
         mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
         table: TableId,
+        start_row: RowId,
     ) -> Result<Self> {
         let mut cursors = Vec::with_capacity(runs.len());
         let mut heap = BinaryHeap::with_capacity(runs.len() + 1);
         for (idx, run) in runs.iter().enumerate() {
-            let mut c = run.cursor_for_table(pool, table);
+            let mut c = run.cursor_for_table_from(pool, table, start_row);
             if let Some((wt, row_id, op)) = c.next_item()? {
                 heap.push(WriteMergeItem {
                     table: wt,
@@ -474,7 +532,7 @@ impl<'a> MergedWriteIter<'a> {
             }
             cursors.push(c);
         }
-        let mut mem_iter = mem.range((table, RowId::new(0))..);
+        let mut mem_iter = mem.range((table, start_row)..);
         if let Some((&(wt, row_id), op)) = mem_iter.next()
             && wt == table
         {

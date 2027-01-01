@@ -248,8 +248,17 @@ via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-
   separate.
 - **Commit atomicity & shared definitions:** Staged DDL checks `latest_catalog_version ==
   base_version` inside a drained `CommitSection` (else `40001`). Pure DDL writes one
-  `Record::Catalog` (`CatalogChange::Batch` v7); mixed DDL+DML writes one `KIND_CATALOG_AND_COMMIT`
-  frame (`T` catalog + `T + 1` DML), advancing `visible_ts` atomically from `T - 1` to `T + 1`.
+  `Record::Catalog` (`CatalogChange::Batch` v7); unspilled mixed DDL+DML writes one
+  `KIND_CATALOG_AND_COMMIT` v1 frame (`T` catalog + `T + 1` DML), advancing `visible_ts` atomically
+  from `T - 1` to `T + 1`. Spilled or large (`> MAX_RECORD / 2`) staged-DDL transactions — such as
+  large-table streaming `ALTER TABLE` rewrites — remap staged `TableId`s order-preservingly across
+  `SpilledWriteSet` runs without rewriting spill files, stream `KIND_TXN_CHUNK` frames outside the
+  commit lock under a `WalHold`, commit atomically via `KIND_CATALOG_AND_COMMIT` v2 (`CatalogRecord`
+  at `T` + `TxnCommitRecord` at `T + 1`), register newly created derived indexes `Building(T + 1)`
+  inside the first `CommitSection` so concurrent ordinary commits capture post-DDL deltas, keep `visible_ts` at `T - 1` under `chunked_publish`
+  while streaming bounded-memory `ChunkedL0Builder` runs and existing-index deltas (skipping newly
+  registered/dropped derived indexes) outside `CommitSection`, and advance `visible_ts` atomically
+  from `T - 1` to `T + 1` inside `publish_chunked_ddl_unlocked`.
   `CatalogEntry::def` stores `Arc<TableDef>`, shared zero-copy across catalog, txns, plans, and
   scans ([ADR-0062](../adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md),
   [ADR-0079](../adr/0079-one-logical-plan-algebra-staged-optimizer-and.md)). `DEFAULT`/`CHECK`

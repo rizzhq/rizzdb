@@ -2113,6 +2113,154 @@ mod unit_tests {
         ));
     }
 
+    #[test]
+    fn pair_chunked_wal_roundtrip_torn_tail_and_crc_checks() {
+        let vfs = SimVfs::new(8119);
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w.append(&rec(1, 10)).unwrap();
+        w.sync_point().unwrap().sync().unwrap();
+
+        let (crc0, _) = w
+            .append_chunk(&crate::record::TxnChunkRecord {
+                txn_id: TxnId::new(42),
+                chunk_no: 0,
+                mutations: vec![RowMutation {
+                    table: TableId::new(1),
+                    row_id: RowId::new(0),
+                    op: MutationOp::Put(Row::new(vec![Value::Int64(100)])),
+                }],
+            })
+            .unwrap();
+        let (crc1, _) = w
+            .append_chunk(&crate::record::TxnChunkRecord {
+                txn_id: TxnId::new(42),
+                chunk_no: 1,
+                mutations: vec![RowMutation {
+                    table: TableId::new(1),
+                    row_id: RowId::new(1),
+                    op: MutationOp::Put(Row::new(vec![Value::Int64(200)])),
+                }],
+            })
+            .unwrap();
+        let mut chunks_crc = 0u32;
+        chunks_crc = crate::codec::accumulate_chunks_crc(chunks_crc, crc0);
+        chunks_crc = crate::codec::accumulate_chunks_crc(chunks_crc, crc1);
+
+        let cat = crate::record::CatalogRecord {
+            commit_ts: Timestamp::new(2),
+            catalog_version: CatalogVersion::new(1),
+            change: crate::record::CatalogChange::DropTable {
+                table: TableId::new(0),
+            },
+        };
+        let tc = crate::record::TxnCommitRecord {
+            commit_ts: Timestamp::new(3),
+            txn_id: TxnId::new(42),
+            catalog_version: CatalogVersion::new(1),
+            chunk_count: 2,
+            chunks_crc,
+            mutations: Vec::new(),
+        };
+        w.append_pair_chunked(&cat, &tc).unwrap();
+        drop(w);
+
+        // 1. Clean read yields Single(1), Catalog(2), Commit(3) with both chunks in order.
+        let mut reader = WalReader::new(&vfs, Timestamp::ZERO).unwrap();
+        let e1 = reader.next_entry().unwrap().unwrap();
+        assert_eq!(e1.record.commit_ts(), Timestamp::new(1));
+        assert!(e1.chunks.is_empty());
+        let e2 = reader.next_entry().unwrap().unwrap();
+        assert_eq!(e2.record, Record::Catalog(cat.clone()));
+        assert!(e2.chunks.is_empty());
+        let e3 = reader.next_entry().unwrap().unwrap();
+        assert_eq!(e3.record.commit_ts(), Timestamp::new(3));
+        assert_eq!(e3.chunks.len(), 2);
+        let c0 = read_chunk(&vfs, &e3.chunks[0]).unwrap();
+        let c1 = read_chunk(&vfs, &e3.chunks[1]).unwrap();
+        assert_eq!(c0.chunk_no, 0);
+        assert_eq!(c1.chunk_no, 1);
+        assert!(reader.next_entry().unwrap().is_none());
+        assert_eq!(reader.max_seen_txn_id(), Some(TxnId::new(42)));
+
+        // 2. Covered-segment prescan (`after == 3`) skips cleanly and drops txn 42's chunks.
+        let mut reader_covered = WalReader::new(&vfs, Timestamp::new(3)).unwrap();
+        assert!(reader_covered.next_entry().unwrap().is_none());
+
+        // 3. Corrupting the `chunks_crc` in a `PairChunked` frame yields `WalCorrupted`.
+        let vfs_bad = SimVfs::new(8120);
+        let mut w_bad =
+            WalWriter::create(Arc::new(vfs_bad.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w_bad.append(&rec(1, 10)).unwrap();
+        w_bad.sync_point().unwrap().sync().unwrap();
+        w_bad
+            .append_chunk(&crate::record::TxnChunkRecord {
+                txn_id: TxnId::new(43),
+                chunk_no: 0,
+                mutations: vec![RowMutation {
+                    table: TableId::new(1),
+                    row_id: RowId::new(0),
+                    op: MutationOp::Put(Row::new(vec![Value::Int64(1)])),
+                }],
+            })
+            .unwrap();
+        let bad_tc = crate::record::TxnCommitRecord {
+            commit_ts: Timestamp::new(3),
+            txn_id: TxnId::new(43),
+            catalog_version: CatalogVersion::new(1),
+            chunk_count: 1,
+            chunks_crc: 0xDEAD_BEEF,
+            mutations: Vec::new(),
+        };
+        w_bad.append_pair_chunked(&cat, &bad_tc).unwrap();
+        drop(w_bad);
+        assert!(matches!(
+            read_wal(&vfs_bad, Timestamp::ZERO),
+            Err(Error::WalCorrupted(_))
+        ));
+
+        // 4. Torn `PairChunked` after valid `TxnChunk`s recovers strictly to pre-DDL ts=1.
+        let vfs_torn = SimVfs::new(8121);
+        let mut w_torn =
+            WalWriter::create(Arc::new(vfs_torn.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w_torn.append(&rec(1, 10)).unwrap();
+        w_torn.sync_point().unwrap().sync().unwrap();
+        let (tcrc, _) = w_torn
+            .append_chunk(&crate::record::TxnChunkRecord {
+                txn_id: TxnId::new(44),
+                chunk_no: 0,
+                mutations: vec![RowMutation {
+                    table: TableId::new(1),
+                    row_id: RowId::new(0),
+                    op: MutationOp::Put(Row::new(vec![Value::Int64(7)])),
+                }],
+            })
+            .unwrap();
+        drop(w_torn);
+        let (name_t, mut data_t) = last_segment(&vfs_torn);
+        let h_t = SegmentHeader::parse(&data_t).unwrap();
+        let mut torn_pair = h_t.frame(
+            &crate::codec::encode_catalog_and_txn_commit(
+                &cat,
+                &crate::record::TxnCommitRecord {
+                    commit_ts: Timestamp::new(3),
+                    txn_id: TxnId::new(44),
+                    catalog_version: CatalogVersion::new(1),
+                    chunk_count: 1,
+                    chunks_crc: crate::codec::accumulate_chunks_crc(0, tcrc),
+                    mutations: Vec::new(),
+                },
+            ),
+            Timestamp::new(1),
+        );
+        let last_b = torn_pair.len() - 1;
+        torn_pair[last_b] ^= 0xff;
+        data_t.extend_from_slice(&torn_pair);
+        vfs_torn.overwrite(&name_t, data_t);
+        let scan_t = read_wal(&vfs_torn, Timestamp::ZERO).unwrap();
+        assert_eq!(timestamps(&scan_t), vec![1]);
+        assert!(scan_t.torn_tail);
+    }
+
     /// An `Error::Io` from `Vfs::open_read` while scanning a covered WAL segment for cross-segment
     /// `TxnChunk` frames must propagate as `Error::Io`, never silently skip the segment and later
     /// report false `Error::WalCorrupted` on missing chunks — while a covered segment legitimately

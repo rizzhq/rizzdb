@@ -408,9 +408,9 @@ impl<'e> Txn<'e> {
             return Ok(());
         }
 
-        if self.state.overlay.mem_is_empty() || self.has_staged_ddl() {
-            // Nothing in memory to spill (or staged DDL forbids spilling): try exact growth and
-            // fail cleanly with `MemoryBudgetExceeded` if the class or global budget is exhausted.
+        if self.state.overlay.mem_is_empty() {
+            // Nothing in memory to spill: try exact growth and fail cleanly with
+            // `MemoryBudgetExceeded` if the class or global budget is exhausted.
             if self
                 .state
                 .write_mem_guard

@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
-use rizzdb_core::{Error, FxMap, Key, Result, RowId, TableId, TxnId};
+use rizzdb_core::{FxMap, Key, Result, RowId, TableId, TxnId};
 use rizzdb_log::FilePool;
 
 use super::super::WriteOp;
@@ -320,67 +320,18 @@ impl SpilledWriteSet {
         Ok(None)
     }
 
-    /// Materializes all live spilled writes and `own_keys` back into `writes` and `own_keys`
-    /// (filtering out `WriteOp::Cancelled` and count-0 key tombstones) and returns the recomputed
-    /// `writes_bytes` estimate. If the materialized size exceeds `max_bytes`, returns
-    /// `Error::TransactionTooLarge` without mutating `writes` or `own_keys`.
-    pub(crate) fn materialize_into(
-        &self,
-        writes: &mut BTreeMap<(TableId, RowId), WriteOp>,
-        own_keys: &mut FxMap<TableId, FxMap<Key, (u32, RowId)>>,
-        max_bytes: usize,
-    ) -> Result<usize> {
-        let mut merged_writes = BTreeMap::new();
-        let mut writes_bytes: usize = 31;
-        {
-            let mut iter = self.merged_iter(writes)?;
-            while let Some((t, id, op)) = iter.next_entry()? {
-                if !matches!(op, WriteOp::Cancelled) {
-                    writes_bytes = writes_bytes
-                        .saturating_add(super::super::write::estimate_write_op_bytes(&op));
-                    if writes_bytes > max_bytes {
-                        return Err(Error::TransactionTooLarge { size: writes_bytes });
-                    }
-                    merged_writes.insert((t, id), op);
-                }
-            }
+    /// Remaps staged `TableId`s (`STAGED_ID_BIT | k`) to dense committed IDs (`base_table_count + k`)
+    /// across all write runs and table metadata in O(runs + blocks) without rewriting spill files.
+    pub(crate) fn remap_staged_tables(&mut self, base_table_count: u32) -> Option<()> {
+        for run in &mut self.runs {
+            run.remap_staged_tables(base_table_count)?;
         }
-        let mut merged_keys: FxMap<TableId, FxMap<Key, (u32, RowId)>> = FxMap::new();
-        for run in &self.key_runs {
-            let mut cursor = run.cursor(&self.pool);
-            while let Some((t, key, cnt, rid)) = cursor.next_item()? {
-                if cnt == 0 {
-                    if let Some(map) = merged_keys.get_mut(&t) {
-                        map.remove(&key);
-                        if map.is_empty() {
-                            merged_keys.remove(&t);
-                        }
-                    }
-                } else {
-                    merged_keys.entry(t).or_default().insert(key, (cnt, rid));
-                }
-            }
+        let mut remapped = std::collections::BTreeSet::new();
+        for t in std::mem::take(&mut self.tables) {
+            remapped.insert(t.remap_staged(base_table_count)?);
         }
-        for (t, map) in own_keys.iter() {
-            for (key, &(cnt, rid)) in map {
-                if cnt == 0 {
-                    if let Some(m) = merged_keys.get_mut(t) {
-                        m.remove(key);
-                        if m.is_empty() {
-                            merged_keys.remove(t);
-                        }
-                    }
-                } else {
-                    merged_keys
-                        .entry(*t)
-                        .or_default()
-                        .insert(key.clone(), (cnt, rid));
-                }
-            }
-        }
-        *writes = merged_writes;
-        *own_keys = merged_keys;
-        Ok(writes_bytes)
+        self.tables = remapped;
+        Some(())
     }
 
     /// Returns a streaming merged iterator over `mem` and all spilled runs in strict ascending
@@ -393,12 +344,13 @@ impl SpilledWriteSet {
     }
 
     /// Returns a streaming merged iterator scoped to table `table` in strict ascending `RowId`
-    /// order, seeking directly to `table`'s blocks in each spill run (`docs/internals/mvcc-and-transactions.md`).
-    pub(crate) fn table_merged_iter<'a>(
+    /// order starting at `start_row`, seeking directly to `(table, start_row)` in each spill run.
+    pub(crate) fn table_merged_iter_from<'a>(
         &'a self,
         table: TableId,
+        start_row: RowId,
         mem: &'a BTreeMap<(TableId, RowId), WriteOp>,
     ) -> Result<MergedWriteIter<'a>> {
-        MergedWriteIter::for_table(&self.pool, &self.runs, mem, table)
+        MergedWriteIter::for_table_from(&self.pool, &self.runs, mem, table, start_row)
     }
 }

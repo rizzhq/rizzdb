@@ -1283,8 +1283,8 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
     );
     drop(rtx);
 
-    // Case B: Spilled writes WITH an active savepoint -> staging DDL rejects with
-    // TransactionTooLarge, leaving all spilled writes intact to commit normally.
+    // Case B: Spilled writes WITH an active savepoint + staged DDL -> succeeds atomically via
+    // chunked WAL (`KIND_CATALOG_AND_COMMIT` v2), and savepoint rollback unwinds both cleanly.
     let mut tx_b = e.begin();
     let sp = tx_b.savepoint();
     for i in 100..180i64 {
@@ -1298,16 +1298,24 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
         )
         .unwrap();
     }
-    assert!(matches!(
-        tx_b.create_table_with_unique_indexes(
-            kv_table("rejected_sp"),
-            None,
-            Default::default(),
-            Vec::new(),
-            false,
-        ),
-        Err(Error::TransactionTooLarge { .. })
-    ));
+    let sp_inner = tx_b.savepoint();
+    tx_b.create_table_with_unique_indexes(
+        kv_table("rolled_back_sp"),
+        None,
+        Default::default(),
+        Vec::new(),
+        false,
+    )
+    .unwrap();
+    tx_b.rollback_to(sp_inner);
+    tx_b.create_table_with_unique_indexes(
+        kv_table("committed_sp"),
+        None,
+        Default::default(),
+        Vec::new(),
+        false,
+    )
+    .unwrap();
     tx_b.release_savepoint(sp);
     tx_b.commit().unwrap().unwrap();
     assert_eq!(e.begin_read_only().scan(tid).unwrap().len(), 160);
@@ -1320,14 +1328,18 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
         .unwrap();
     assert_eq!(rtx2.scan(tid2).unwrap().len(), 160);
     assert!(
-        rtx2.table(&rizzdb_core::ObjectName::in_public("rejected_sp"))
+        rtx2.table(&rizzdb_core::ObjectName::in_public("rolled_back_sp"))
             .is_err()
+    );
+    assert!(
+        rtx2.table(&rizzdb_core::ObjectName::in_public("committed_sp"))
+            .is_ok()
     );
     drop(rtx2);
     e2.close().unwrap();
 
-    // Case C: Spilled writes > MAX_RECORD (16 MiB) without savepoints -> staging DDL rejects
-    // with TransactionTooLarge, leaving all spilled writes intact to commit via chunked path.
+    // Case C: Spilled writes > MAX_RECORD (16 MiB) + staged DDL -> commits atomically via
+    // chunked WAL (`KIND_CATALOG_AND_COMMIT` v2) and survives reopen cleanly.
     let vfs_c = Arc::new(SimVfs::new(8306));
     let mut cfg_c = spill_config(512 * 1024, 1024 * 1024, 4 * 1024 * 1024);
     cfg_c.inline_value_threshold = 64 * 1024;
@@ -1342,16 +1354,21 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
         )
         .unwrap();
     }
-    assert!(matches!(
-        tx_c.create_table_with_unique_indexes(
-            kv_table("rejected_big"),
+    let staged_big_extra = tx_c
+        .create_table_with_unique_indexes(
+            kv_table("committed_big"),
             None,
             Default::default(),
             Vec::new(),
             false,
-        ),
-        Err(Error::TransactionTooLarge { .. })
-    ));
+        )
+        .unwrap()
+        .unwrap();
+    tx_c.insert(
+        staged_big_extra,
+        Row::new(vec![Value::Int64(1), Value::text("from-big-ddl")]),
+    )
+    .unwrap();
     tx_c.commit().unwrap().unwrap();
     ec.close().unwrap();
 
@@ -1361,11 +1378,10 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
         .table(&rizzdb_core::ObjectName::in_public("big_tbl"))
         .unwrap();
     assert_eq!(rtx_c.scan(tid_c2).unwrap().len(), 400);
-    assert!(
-        rtx_c
-            .table(&rizzdb_core::ObjectName::in_public("rejected_big"))
-            .is_err()
-    );
+    let committed_big = rtx_c
+        .table(&rizzdb_core::ObjectName::in_public("committed_big"))
+        .unwrap();
+    assert_eq!(rtx_c.scan(committed_big).unwrap().len(), 1);
     drop(rtx_c);
 
     // Case D: `add_column` as the VERY FIRST DDL operation directly after spilling writes
@@ -2286,5 +2302,147 @@ fn ordered_index_chunk_columns_meters_own_write_blobs_and_preserves_index_order(
 
         tx.commit().unwrap();
         e.close().unwrap();
+    }
+}
+
+#[test]
+fn chunked_staged_ddl_reference_pk_deltas_and_cancelled_key_refs() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(0x9911 + storage as u64));
+        let cfg = EngineConfig {
+            row_storage: storage,
+            write_set_spill_bytes: 256,
+            lsm: rizzdb_txn::LsmConfig::tiny(),
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(vfs.clone(), cfg.clone()).unwrap();
+        let (parent, _) = e
+            .create_table(TableDefInput {
+                name: rizzdb_core::ObjectName::in_public("p_ref"),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "tag".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let (bmp_ix, _) = e
+            .create_index("p_ref_tag_bmp", parent, ColumnId::new(1))
+            .unwrap();
+
+        let mut seed_rids = Vec::new();
+        {
+            let mut tx = e.begin();
+            for i in 1..=10i64 {
+                let rid = tx
+                    .insert(
+                        parent,
+                        Row::new(vec![Value::Int64(i), Value::text(&format!("seed-{i}"))]),
+                    )
+                    .unwrap();
+                seed_rids.push((i, rid));
+            }
+            tx.commit().unwrap();
+        }
+
+        // Case 1: Spilled staged-DDL txn performing INSERT + UPDATE on keyed existing table AND
+        // dropping its existing bitmap index must NOT emit duplicate/spurious PK IndexDeltas
+        // (checked strictly by RefAuthority::check_index_deltas on RowStorage::Reference) and must
+        // skip dropped derived indexes during publish_chunked_ddl_unlocked.
+        {
+            let mut tx = e.begin();
+            let pad = "v".repeat(200);
+            for &(i, rid) in &seed_rids {
+                tx.update(
+                    parent,
+                    rid,
+                    Row::new(vec![
+                        Value::Int64(i),
+                        Value::text(&format!("upd-{i}-{pad}")),
+                    ]),
+                )
+                .unwrap();
+            }
+            for i in 11..=20i64 {
+                tx.insert(
+                    parent,
+                    Row::new(vec![
+                        Value::Int64(i),
+                        Value::text(&format!("ins-{i}-{pad}")),
+                    ]),
+                )
+                .unwrap();
+            }
+            tx.drop_index(bmp_ix).unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Case 2: Spilled writes with `key_refs` (via `assert_pk_exists`) that are subsequently all
+        // cancelled (`had_dml == false`, `is_spilled() == true`, `has_key_refs() == true`) +
+        // staged DDL must record `conflict_summary` via `record_chunked` without panicking in
+        // `unspilled_writes()`.
+        {
+            let mut tx = e.begin();
+            let st = tx
+                .create_table_with_unique_indexes(
+                    TableDefInput {
+                        name: rizzdb_core::ObjectName::in_public("tmp_cancel"),
+                        columns: vec![
+                            ColumnDef {
+                                name: "id".to_owned(),
+                                data_type: DataType::Int64,
+                                nullable: false,
+                            },
+                            ColumnDef {
+                                name: "body".to_owned(),
+                                data_type: DataType::Text,
+                                nullable: false,
+                            },
+                        ],
+                        primary_key: vec![ColumnId::ZERO],
+                    },
+                    None,
+                    rizzdb_core::TableConstraints::default(),
+                    vec![],
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+            let pad = "z".repeat(200);
+            for i in 1..=10i64 {
+                assert!(tx.assert_pk_exists(parent, &[Value::Int64(i)]).unwrap());
+                tx.insert(
+                    st,
+                    Row::new(vec![Value::Int64(i), Value::text(&format!("{pad}-{i}"))]),
+                )
+                .unwrap();
+            }
+            // Dropping `tmp_cancel` cancels all spilled writes -> `had_dml == false`,
+            // `is_spilled() == true`, `has_key_refs() == true`.
+            tx.drop_table(st).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let ro = e.begin_read_only();
+        assert_eq!(ro.scan(parent).unwrap().len(), 20);
+        assert!(ro.index("public", "p_ref_tag_bmp").is_none());
+        drop(ro);
+        e.close().unwrap();
+
+        let reopened = Engine::open(vfs, cfg).unwrap();
+        let ro2 = reopened.begin_read_only();
+        assert_eq!(ro2.scan(parent).unwrap().len(), 20);
+        assert!(ro2.index("public", "p_ref_tag_bmp").is_none());
+        drop(ro2);
+        reopened.close().unwrap();
     }
 }

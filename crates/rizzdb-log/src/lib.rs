@@ -304,6 +304,44 @@ impl Durable {
         Ok(())
     }
 
+    /// Validates a `(CatalogRecord, TxnCommitRecord)` pair sequentially against the meta state,
+    /// appends BOTH inside a single CRC32C-protected WAL frame (`KIND_CATALOG_AND_COMMIT` v2,
+    /// `ADR-0060`, `ADR-0081`), syncs the frame durably, and applies both to the meta state.
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` after an earlier I/O failure, `InvalidRecord` naming the violated meta rule
+    /// (nothing written), `TransactionTooLarge` (nothing written), or `CommitOutcomeUnknown` if
+    /// the write or sync failed.
+    pub fn commit_pair_chunked(
+        &mut self,
+        cat: &record::CatalogRecord,
+        commit: &record::TxnCommitRecord,
+        max_seqs: &[(rizzdb_core::TableId, u64)],
+    ) -> Result<()> {
+        if self.lock_wal().poisoned() {
+            return Err(Error::Poisoned);
+        }
+        let cat_rec = Record::Catalog(cat.clone());
+        let mut scratch = self.meta.clone();
+        scratch
+            .validate(&cat_rec)
+            .map_err(|reason| Error::InvalidRecord {
+                reason: reason.to_string(),
+            })?;
+        scratch.apply(&cat_rec);
+        scratch
+            .validate_chunked_header(commit.commit_ts, commit.txn_id, commit.catalog_version)
+            .map_err(|reason| Error::InvalidRecord {
+                reason: reason.to_string(),
+            })?;
+        self.lock_wal().append_pair_chunked(cat, commit)?;
+        self.meta.apply(&cat_rec);
+        self.meta
+            .finish_chunked_commit(commit.commit_ts, commit.txn_id, max_seqs);
+        Ok(())
+    }
+
     /// Advances the WAL and durable metadata past a direct-run bulk load installed in the
     /// manifest at `load_ts` (no WAL frame is written for the bulk rows; a fresh WAL segment
     /// starts at `load_ts + 1`).

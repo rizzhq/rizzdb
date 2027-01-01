@@ -720,6 +720,15 @@ impl<'a> WalReader<'a> {
                         }
                         Ok(CoveredFrame::Skip { frame_len })
                     }
+                    Some(crate::codec::KIND_CATALOG_AND_COMMIT) => {
+                        if let Ok(WalFrame::PairChunked(_, tc)) = decode_wal_frame(payload) {
+                            return Ok(CoveredFrame::CommitDone {
+                                txn_id: tc.txn_id,
+                                frame_len,
+                            });
+                        }
+                        Ok(CoveredFrame::Skip { frame_len })
+                    }
                     _ => Ok(CoveredFrame::Skip { frame_len }),
                 }
             })?;
@@ -983,6 +992,54 @@ impl<'a> WalReader<'a> {
                             return Ok(FrameStep::Entry(commit_entry));
                         }
                     }
+                    WalFrame::PairChunked(cat, tc) => {
+                        Self::record_txn_id(&mut self.max_seen_txn_id, tc.txn_id);
+                        let cat_ts = cat.commit_ts;
+                        let commit_ts = tc.commit_ts;
+                        if cat_ts != seg.seg_next {
+                            return Err(corrupted_at(
+                                &name,
+                                pos,
+                                format!("record {cat_ts}, expected {}", seg.seg_next),
+                            ));
+                        }
+                        let next_commit_ts = commit_ts.checked_next().ok_or_else(|| {
+                            corrupted_at(
+                                &name,
+                                pos,
+                                format!("mixed v2 frame commit ts {commit_ts} overflows u64::MAX"),
+                            )
+                        })?;
+                        seg.seg_next = next_commit_ts;
+                        seg.pos = pos + frame_len;
+                        let indexed = self.chunk_index.remove(&tc.txn_id).unwrap_or_default();
+                        if commit_ts > after {
+                            let chunks = verify_txn_chunks(&name, pos, commit_ts, &tc, indexed)?;
+                            let commit_entry = Box::new(WalEntry {
+                                record: Record::Commit(CommitRecord {
+                                    commit_ts: tc.commit_ts,
+                                    txn_id: tc.txn_id,
+                                    catalog_version: tc.catalog_version,
+                                    mutations: tc.mutations,
+                                }),
+                                file: name.clone(),
+                                offset: pos,
+                                chunks,
+                            });
+                            if cat_ts > after {
+                                self.expected = commit_ts;
+                                self.pending = Some(commit_entry);
+                                return Ok(FrameStep::Entry(Box::new(WalEntry {
+                                    record: Record::Catalog(cat),
+                                    file: name,
+                                    offset: pos,
+                                    chunks: Vec::new(),
+                                })));
+                            }
+                            self.expected = next_commit_ts;
+                            return Ok(FrameStep::Entry(commit_entry));
+                        }
+                    }
                     WalFrame::TxnChunk(chunk) => {
                         // Outside the dense-timestamp rule (ADR-0081): index by `(txn_id, chunk_no)`
                         // and advance file position without advancing `seg.seg_next`.
@@ -1022,46 +1079,7 @@ impl<'a> WalReader<'a> {
                         seg.pos = pos + frame_len;
                         let indexed = self.chunk_index.remove(&tc.txn_id).unwrap_or_default();
                         if ts > after {
-                            // Verify exact chunk count `0..chunk_count` and running CRC (ADR-0081).
-                            if indexed.len() != tc.chunk_count as usize {
-                                return Err(corrupted_at(
-                                    &name,
-                                    pos,
-                                    format!(
-                                        "chunked commit {} (txn {}) expected {} chunks, found {}",
-                                        ts,
-                                        tc.txn_id,
-                                        tc.chunk_count,
-                                        indexed.len()
-                                    ),
-                                ));
-                            }
-                            let mut chunks = Vec::with_capacity(tc.chunk_count as usize);
-                            let mut running_crc = 0u32;
-                            for expected_no in 0..tc.chunk_count {
-                                let Some(loc) = indexed.get(&expected_no) else {
-                                    return Err(corrupted_at(
-                                        &name,
-                                        pos,
-                                        format!(
-                                            "chunked commit {} (txn {}) missing chunk {}",
-                                            ts, tc.txn_id, expected_no
-                                        ),
-                                    ));
-                                };
-                                running_crc = accumulate_chunks_crc(running_crc, loc.payload_crc);
-                                chunks.push(loc.clone());
-                            }
-                            if running_crc != tc.chunks_crc {
-                                return Err(corrupted_at(
-                                    &name,
-                                    pos,
-                                    format!(
-                                        "chunked commit {} (txn {}) chunks CRC mismatch: got {running_crc:#x}, expected {:#x}",
-                                        ts, tc.txn_id, tc.chunks_crc
-                                    ),
-                                ));
-                            }
+                            let chunks = verify_txn_chunks(&name, pos, ts, &tc, indexed)?;
                             self.expected = next_ts;
                             return Ok(FrameStep::Entry(Box::new(WalEntry {
                                 record: Record::Commit(CommitRecord {
@@ -1147,6 +1165,57 @@ impl<'a> WalReader<'a> {
         }
         Ok((count, last))
     }
+}
+
+/// Verifies that all chunks `0..tc.chunk_count` were seen for `tc.txn_id` and that their running
+/// CRC32C matches `tc.chunks_crc`, returning the ordered `ChunkLoc` list (`ADR-0081`).
+fn verify_txn_chunks(
+    name: &str,
+    pos: u64,
+    ts: Timestamp,
+    tc: &crate::record::TxnCommitRecord,
+    indexed: std::collections::BTreeMap<u32, ChunkLoc>,
+) -> Result<Vec<ChunkLoc>> {
+    if indexed.len() != tc.chunk_count as usize {
+        return Err(corrupted_at(
+            name,
+            pos,
+            format!(
+                "chunked commit {} (txn {}) expected {} chunks, found {}",
+                ts,
+                tc.txn_id,
+                tc.chunk_count,
+                indexed.len()
+            ),
+        ));
+    }
+    let mut chunks = Vec::with_capacity(tc.chunk_count as usize);
+    let mut running_crc = 0u32;
+    for expected_no in 0..tc.chunk_count {
+        let Some(loc) = indexed.get(&expected_no) else {
+            return Err(corrupted_at(
+                name,
+                pos,
+                format!(
+                    "chunked commit {} (txn {}) missing chunk {}",
+                    ts, tc.txn_id, expected_no
+                ),
+            ));
+        };
+        running_crc = accumulate_chunks_crc(running_crc, loc.payload_crc);
+        chunks.push(loc.clone());
+    }
+    if running_crc != tc.chunks_crc {
+        return Err(corrupted_at(
+            name,
+            pos,
+            format!(
+                "chunked commit {} (txn {}) chunks CRC mismatch: got {running_crc:#x}, expected {:#x}",
+                ts, tc.txn_id, tc.chunks_crc
+            ),
+        ));
+    }
+    Ok(chunks)
 }
 
 /// The record count, last record timestamp (if timestamped), and total length of a CRC-valid frame

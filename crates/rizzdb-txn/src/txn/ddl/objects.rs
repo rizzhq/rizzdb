@@ -655,7 +655,6 @@ impl<'e> Txn<'e> {
     ) -> Result<Vec<(TableId, TableId)>> {
         self.writable()?;
         self.enter()?;
-        self.prepare_for_staged_ddl()?;
         let sp = self.savepoint();
         match self.truncate_tables_inner(targets, cascade) {
             Ok(pairs) => {
@@ -1010,33 +1009,7 @@ impl<'e> Txn<'e> {
 
         // Discard any uncommitted writes / own_keys / indexes buffered for each truncated table.
         for plan in &plans {
-            let old_tid = plan.old_table;
-            let table_rows: Vec<(RowId, Option<Key>)> = {
-                let def = self.def_of(old_tid)?.clone();
-                self.state
-                    .overlay
-                    .unspilled_writes()
-                    .range((old_tid, RowId::new(0))..)
-                    .take_while(|((wt, _), _)| *wt == old_tid)
-                    .map(|((_, rid), op)| {
-                        let key = match op {
-                            WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
-                                def.key_of(r)
-                            }
-                            WriteOp::Delete(..) | WriteOp::Cancelled => None,
-                        };
-                        (*rid, key)
-                    })
-                    .collect()
-            };
-            for (rid, key) in table_rows {
-                self.remove_write_and_own_key(old_tid, rid, key.as_ref())?;
-                self.state.indexes.forget_with_undo(
-                    old_tid,
-                    rid,
-                    !self.state.savepoints.is_empty(),
-                );
-            }
+            self.discard_uncommitted_table_writes(plan.old_table)?;
         }
 
         // Build ephemeral tables before staging catalog ops.

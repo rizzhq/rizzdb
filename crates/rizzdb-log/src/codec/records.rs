@@ -25,7 +25,7 @@ use super::{
     CATALOG_KIND_VERSION_13, CATALOG_KIND_VERSION_14, CATALOG_KIND_VERSION_15, CodecError,
     DecodeResult, FORMAT_VERSION, KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT,
     KIND_TXN_ABORT, KIND_TXN_CHUNK, KIND_TXN_COMMIT, KIND_VERSION, MIXED_KIND_VERSION_1,
-    is_known_kind_version,
+    MIXED_KIND_VERSION_2, is_known_kind_version,
 };
 
 #[inline]
@@ -702,6 +702,10 @@ pub enum WalFrame {
     /// `cat` at `commit_ts = T`, followed by `commit` at `commit_ts = T + 1` with
     /// `commit.catalog_version == cat.catalog_version`.
     Pair(CatalogRecord, CommitRecord),
+    /// An atomic mixed transactional DDL + chunked-DML pair committed in one CRC32C WAL frame
+    /// (`KIND_CATALOG_AND_COMMIT` v2): `cat` at `commit_ts = T`, followed by chunked
+    /// `TxnCommitRecord` at `commit_ts = T + 1` referencing preceding `KIND_TXN_CHUNK` frames.
+    PairChunked(CatalogRecord, TxnCommitRecord),
     /// One mutation chunk of a multi-record transaction (`KIND_TXN_CHUNK`, ADR-0081).
     TxnChunk(TxnChunkRecord),
     /// Final timestamped commit frame of a chunked transaction (`KIND_TXN_COMMIT`, ADR-0081).
@@ -715,18 +719,19 @@ impl WalFrame {
     pub fn first_ts(&self) -> Option<Timestamp> {
         match self {
             WalFrame::Single(r) => Some(r.commit_ts()),
-            WalFrame::Pair(cat, _) => Some(cat.commit_ts),
+            WalFrame::Pair(cat, _) | WalFrame::PairChunked(cat, _) => Some(cat.commit_ts),
             WalFrame::TxnCommit(tc) => Some(tc.commit_ts),
             WalFrame::TxnChunk(_) | WalFrame::TxnAbort(_) => None,
         }
     }
 
-    /// Last commit timestamp carried by this frame (`commit.commit_ts` for [`WalFrame::Pair`],
-    /// `None` for non-timestamped chunk/abort frames).
+    /// Last commit timestamp carried by this frame (`commit.commit_ts` for [`WalFrame::Pair`] /
+    /// [`WalFrame::PairChunked`], `None` for non-timestamped chunk/abort frames).
     pub fn last_ts(&self) -> Option<Timestamp> {
         match self {
             WalFrame::Single(r) => Some(r.commit_ts()),
             WalFrame::Pair(_, commit) => Some(commit.commit_ts),
+            WalFrame::PairChunked(_, tc) => Some(tc.commit_ts),
             WalFrame::TxnCommit(tc) => Some(tc.commit_ts),
             WalFrame::TxnChunk(_) | WalFrame::TxnAbort(_) => None,
         }
@@ -734,7 +739,7 @@ impl WalFrame {
 }
 
 /// Encodes a `(CatalogRecord, CommitRecord)` pair into a single atomic WAL frame payload
-/// (`KIND_CATALOG_AND_COMMIT`, `ADR-0060`).
+/// (`KIND_CATALOG_AND_COMMIT` v1, `ADR-0060`).
 pub fn encode_catalog_and_commit(cat: &CatalogRecord, commit: &CommitRecord) -> Vec<u8> {
     let cat_bytes = encode_record(&Record::Catalog(cat.clone()));
     let commit_bytes = encode_record(&Record::Commit(commit.clone()));
@@ -742,6 +747,23 @@ pub fn encode_catalog_and_commit(cat: &CatalogRecord, commit: &CommitRecord) -> 
     w.u8(FORMAT_VERSION);
     w.u8(KIND_CATALOG_AND_COMMIT);
     w.u8(MIXED_KIND_VERSION_1);
+    w.u64(cat.commit_ts.get());
+    w.len(cat_bytes.len());
+    w.raw(&cat_bytes);
+    w.len(commit_bytes.len());
+    w.raw(&commit_bytes);
+    w.into_bytes()
+}
+
+/// Encodes an atomic `(CatalogRecord, TxnCommitRecord)` pair into a single WAL frame payload
+/// (`KIND_CATALOG_AND_COMMIT` v2, `ADR-0060`, `ADR-0081`).
+pub fn encode_catalog_and_txn_commit(cat: &CatalogRecord, commit: &TxnCommitRecord) -> Vec<u8> {
+    let cat_bytes = encode_record(&Record::Catalog(cat.clone()));
+    let commit_bytes = encode_txn_commit(commit);
+    let mut w = Writer::default();
+    w.u8(FORMAT_VERSION);
+    w.u8(KIND_CATALOG_AND_COMMIT);
+    w.u8(MIXED_KIND_VERSION_2);
     w.u64(cat.commit_ts.get());
     w.len(cat_bytes.len());
     w.raw(&cat_bytes);
@@ -851,7 +873,7 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
         _ => return decode_record(data).map(WalFrame::Single),
     }
     let mut r = Reader::new(data);
-    let _ = check_frame_header(&mut r)?;
+    let (_, kind_version) = check_frame_header(&mut r)?;
     let header_ts = Timestamp::new(r.u64()?);
     let cat_len = r.u32()? as usize;
     let cat_slice = r.bytes(cat_len)?;
@@ -861,11 +883,6 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
     let Record::Catalog(cat) = decode_record(cat_slice)? else {
         return Err(CodecError::Corrupt(
             "mixed frame first payload must be a catalog record",
-        ));
-    };
-    let Record::Commit(commit) = decode_record(commit_slice)? else {
-        return Err(CodecError::Corrupt(
-            "mixed frame second payload must be a commit record",
         ));
     };
     if cat.commit_ts != header_ts {
@@ -878,15 +895,43 @@ pub fn decode_wal_frame(data: &[u8]) -> DecodeResult<WalFrame> {
             "mixed frame catalog ts overflows u64::MAX",
         ));
     };
-    if commit.commit_ts != expected_commit_ts {
-        return Err(CodecError::Corrupt(
-            "mixed frame commit ts does not follow catalog ts",
-        ));
+    match kind_version {
+        MIXED_KIND_VERSION_1 => {
+            let Record::Commit(commit) = decode_record(commit_slice)? else {
+                return Err(CodecError::Corrupt(
+                    "mixed frame second payload must be a commit record",
+                ));
+            };
+            if commit.commit_ts != expected_commit_ts {
+                return Err(CodecError::Corrupt(
+                    "mixed frame commit ts does not follow catalog ts",
+                ));
+            }
+            if commit.catalog_version != cat.catalog_version {
+                return Err(CodecError::Corrupt(
+                    "mixed frame commit catalog_version differs from catalog",
+                ));
+            }
+            Ok(WalFrame::Pair(cat, commit))
+        }
+        MIXED_KIND_VERSION_2 => {
+            let WalFrame::TxnCommit(tc) = decode_wal_frame(commit_slice)? else {
+                return Err(CodecError::Corrupt(
+                    "mixed v2 frame second payload must be a chunked commit record",
+                ));
+            };
+            if tc.commit_ts != expected_commit_ts {
+                return Err(CodecError::Corrupt(
+                    "mixed v2 frame commit ts does not follow catalog ts",
+                ));
+            }
+            if tc.catalog_version != cat.catalog_version {
+                return Err(CodecError::Corrupt(
+                    "mixed v2 frame commit catalog_version differs from catalog",
+                ));
+            }
+            Ok(WalFrame::PairChunked(cat, tc))
+        }
+        _ => Err(CodecError::Corrupt("unknown mixed frame kind version")),
     }
-    if commit.catalog_version != cat.catalog_version {
-        return Err(CodecError::Corrupt(
-            "mixed frame commit catalog_version differs from catalog",
-        ));
-    }
-    Ok(WalFrame::Pair(cat, commit))
 }

@@ -241,6 +241,16 @@ pub struct OldEntry {
 }
 
 impl OldEntry {
+    /// Approximate heap bytes retained by this old-entry record.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.entry.as_ref().map_or(32, |(e, p, _)| {
+            64usize
+                .saturating_add(e.as_bytes().len())
+                .saturating_add(p.as_bytes().len())
+        })
+    }
+
     /// The entry key if the committed version produced an entry.
     fn key(&self) -> Option<&Key> {
         self.entry.as_ref().map(|(e, _, _)| e)

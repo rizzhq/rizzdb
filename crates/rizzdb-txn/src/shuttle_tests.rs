@@ -1745,3 +1745,140 @@ fn shuttle_four_mode_row_locks_and_skip_locked_upgrade_rollback() {
         40,
     );
 }
+
+/// Exercises `commit_with_ddl_chunked` + `publish_chunked_ddl_unlocked` racing concurrent
+/// ordinary DML commits on an unrelated table AND concurrent read-only snapshot readers.
+/// Verifies zero deadlocks, atomic catalog+data visibility (readers never observe the new
+/// table without its full row set), and exact crash-recovery parity.
+#[test]
+fn shuttle_chunked_ddl_publish_interleaved_with_ordinary_commits_and_readers() {
+    use rizzdb_core::{IndexKind, ObjectName, TableConstraints};
+
+    check_pct(
+        "shuttle_chunked_ddl_publish_interleaved_with_ordinary_commits_and_readers",
+        2,
+        24,
+        || {
+            let vfs = SimVfs::new(0x47C4_D110);
+            let mut cfg = lsm_config(LsmConfig {
+                memory_budget: 2 << 20,
+                ..LsmConfig::standard()
+            });
+            // Small spill threshold so the staged-DDL transaction spills and commits via
+            // `KIND_TXN_CHUNK` + `KIND_CATALOG_AND_COMMIT` v2 (`publish_chunked_ddl_unlocked`).
+            cfg.write_set_spill_bytes = 256;
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+            let (t_other, _) = engine.create_table(kv_table("other_kv")).unwrap();
+
+            // Thread 1: stages CREATE TABLE + secondary index + 40 spilled inserts AND stages a
+            // new BITMAP index on existing table `t_other` (which Thread 2 is concurrently
+            // inserting into during `publish_chunked_ddl_unlocked`).
+            let e_ddl = Arc::clone(&engine);
+            let h_ddl = thread::spawn(move || {
+                let mut tx = e_ddl.begin();
+                let st = tx
+                    .create_table_with_unique_indexes(
+                        kv_table("chunked_ddl_tbl"),
+                        None,
+                        TableConstraints::default(),
+                        vec![],
+                        false,
+                    )
+                    .unwrap()
+                    .unwrap();
+                tx.create_index_def(
+                    "chunked_ddl_tbl_v_idx",
+                    st,
+                    IndexKind::ordered_plain(vec![ColumnId::new(1)], vec![false], false),
+                    false,
+                )
+                .unwrap();
+                tx.create_index_def(
+                    "other_kv_v_bmp",
+                    t_other,
+                    IndexKind::Bitmap {
+                        columns: vec![rizzdb_core::BitmapColumn {
+                            column: ColumnId::new(1),
+                            bands: None,
+                        }],
+                    },
+                    false,
+                )
+                .unwrap();
+                for k in 0..40_i64 {
+                    tx.insert(st, kv_row(k, k * 10)).unwrap();
+                }
+                tx.commit().unwrap();
+            });
+
+            // Thread 2: concurrent ordinary DML commits on `t_other` (racing `other_kv_v_bmp`).
+            let e_ord = Arc::clone(&engine);
+            let h_ord = thread::spawn(move || {
+                for k in 100..104_i64 {
+                    let mut tx = e_ord.begin();
+                    tx.insert(t_other, kv_row(k, 777)).unwrap();
+                    tx.commit().unwrap();
+                }
+            });
+
+            // Thread 3: concurrent snapshot readers checking atomic visibility of catalog + data.
+            let e_read = Arc::clone(&engine);
+            let h_read = thread::spawn(move || {
+                let mut prev_other = 0usize;
+                for _ in 0..8 {
+                    let ro = e_read.begin_read_only();
+                    let other_rows = scan_tx(&ro, t_other);
+                    assert!(
+                        other_rows.len() >= prev_other,
+                        "other_kv snapshot regressed"
+                    );
+                    prev_other = other_rows.len();
+                    if let Ok(tid) = ro.table(&ObjectName::in_public("chunked_ddl_tbl")) {
+                        let rows = scan_tx(&ro, tid);
+                        assert_eq!(
+                            rows.len(),
+                            40,
+                            "torn visibility: reader saw chunked_ddl_tbl with {} rows instead of 40",
+                            rows.len()
+                        );
+                        for k in 0..40_i64 {
+                            assert_eq!(rows.get(&k), Some(&(k * 10)));
+                        }
+                    }
+                    drop(ro);
+                    shuttle::thread::yield_now();
+                }
+            });
+
+            h_ddl.join().unwrap();
+            h_ord.join().unwrap();
+            h_read.join().unwrap();
+
+            assert!(!engine.poisoned());
+            let ro = engine.begin_read_only();
+            let ddl_tid = ro.table(&ObjectName::in_public("chunked_ddl_tbl")).unwrap();
+            let bmp_id = ro.index("public", "other_kv_v_bmp").unwrap();
+            let bmp_hits = ro.index_lookup(bmp_id, &Value::Int64(777)).unwrap();
+            drop(ro);
+            let live_ddl = scan_kv(&engine.inner, ddl_tid);
+            let live_other = scan_kv(&engine.inner, t_other);
+            assert_eq!(live_ddl.len(), 40);
+            assert_eq!(live_other.len(), 4);
+            assert_eq!(
+                bmp_hits.len(),
+                4,
+                "other_kv_v_bmp missed concurrent ordinary inserts during chunked DDL publish"
+            );
+
+            // Crash and reopen: WAL v2 replay must match live state identically.
+            let crashed = vfs.crash(0xD110);
+            let recovered = Engine::open(shared(&crashed), cfg).unwrap();
+            let rec_tid = recovered
+                .begin_read_only()
+                .table(&ObjectName::in_public("chunked_ddl_tbl"))
+                .unwrap();
+            assert_eq!(scan_kv(&recovered, rec_tid), live_ddl);
+            assert_eq!(scan_kv(&recovered, t_other), live_other);
+        },
+    );
+}

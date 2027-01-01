@@ -85,10 +85,12 @@ RizzDB logs only logical post-validation commits and DDL ([ADR-0002](../adr/0002
   `KIND_CATALOG = 2` (additive `CATALOG_KIND_VERSION_1..16`; see
   [mvcc-and-transactions.md](mvcc-and-transactions.md#8-transactional-ddl-and-catalog-durability)),
   `KIND_CATALOG_AND_COMMIT = 3` (`MIXED_KIND_VERSION_1 = 1`: atomic transactional DDL at `T` + DML
-  at `T + 1`; [ADR-0060](../adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md)),
+  at `T + 1`; `MIXED_KIND_VERSION_2 = 2`: atomic transactional DDL at `T` + chunked
+  `TxnCommitRecord` at `T + 1` referencing preceding `KIND_TXN_CHUNK` frames for spilled/`> 16 MiB`
+  staged-DDL rewrites; [ADR-0060](../adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md)),
   `KIND_TXN_CHUNK = 4` (untimestamped `<= 4 MiB` mutation chunk;
   [ADR-0081](../adr/0081-large-transactions-are-wal-chunks-with-a-commit.md)),
-  `KIND_TXN_COMMIT = 5` (timestamped chunked commit with chunk count, aggregate CRC, optional DDL),
+  `KIND_TXN_COMMIT = 5` (timestamped chunked commit with chunk count, aggregate CRC),
   and `KIND_TXN_ABORT = 6` (optional early chunk discard).
 - **Row mutations & partial-column updates:** Mutations encode stable `ColumnId` slots
   ([ADR-0020](../adr/0020-stable-column-ids-and-schema-evolution.md)) as `Put` (full after-image),
@@ -112,7 +114,8 @@ RizzDB logs only logical post-validation commits and DDL ([ADR-0002](../adr/0002
      while rejecting `ts < torn` or duplicate/regressing timestamps as `WalCorrupted`). Covered
      chunk scanning (`WalReader::scan_covered_segment_for_chunks`) propagates non-`ENOENT`
      `Vfs::open_read` errors directly as `Error::Io`. Uncommitted `KIND_TXN_CHUNK`s at EOF are
-     discarded; a `KIND_TXN_COMMIT` missing/mismatching chunks is `WalCorrupted`.
+     discarded; a `KIND_TXN_COMMIT` or `KIND_CATALOG_AND_COMMIT` v2 missing/mismatching chunks is
+     `WalCorrupted`.
      `InvalidRecordPolicy::StopBefore` (default `Fail`) moves violating suffixes to `lost-*.wal`
      + `lost-*.report` after re-persisting.
   4. Re-persist replayed components into a new manifest and start a fresh WAL segment (never

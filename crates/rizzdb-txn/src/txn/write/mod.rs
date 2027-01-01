@@ -142,8 +142,7 @@ pub(super) fn estimate_write_op_bytes(op: &WriteOp) -> usize {
 }
 
 impl<'e> Txn<'e> {
-    /// Checks single-mutation chunk bound, optional `max_transaction_bytes`, and (when staged DDL
-    /// or savepoints are active) the single-record `MAX_RECORD` cap (`ADR-0081`).
+    /// Checks single-mutation chunk bound and optional `max_transaction_bytes` (`ADR-0081`).
     fn check_write_budget(&self, new_op: usize, old_op: usize) -> Result<(usize, u64)> {
         if new_op.saturating_add(31) > rizzdb_log::wal::MAX_CHUNK {
             return Err(Error::TransactionTooLarge {
@@ -160,9 +159,6 @@ impl<'e> Txn<'e> {
             .total_write_bytes
             .saturating_sub(old_op as u64)
             .saturating_add(new_op as u64);
-        if self.has_staged_ddl() && next_mem > rizzdb_log::wal::MAX_RECORD {
-            return Err(Error::TransactionTooLarge { size: next_mem });
-        }
         if let Some(cap) = self.engine.config.max_transaction_bytes {
             let total_with_blobs = next_total.saturating_add(self.staged_blob_bytes());
             if total_with_blobs > cap {
@@ -219,14 +215,26 @@ impl<'e> Txn<'e> {
         let in_spilled = self.state.overlay.spilled_has_active_checked(t, id)?;
         let Some(existing) = self.state.overlay.mem_get(t, id) else {
             if in_spilled {
-                self.state.overlay.insert_mem(t, id, WriteOp::Cancelled);
+                const CANCELLED_OVERHEAD: usize = 96;
+                self.maybe_spill_before(CANCELLED_OVERHEAD)?;
                 if !self.state.savepoints.is_empty() {
+                    let undo_entry = std::mem::size_of::<UndoEntry>();
+                    if self.state.undo_bytes.saturating_add(undo_entry) > MAX_UNDO_BYTES {
+                        self.compact_top_undo();
+                        let next_undo = self.state.undo_bytes.saturating_add(undo_entry);
+                        if next_undo > MAX_UNDO_BYTES {
+                            return Err(Error::TransactionTooLarge { size: next_undo });
+                        }
+                    }
+                    self.reserve_undo_growth(undo_entry)?;
+                    self.state.undo_bytes = self.state.undo_bytes.saturating_add(undo_entry);
                     self.state.undo.push(UndoEntry::Write {
                         table: t,
                         id,
                         prev: None,
                     });
                 }
+                self.state.overlay.insert_mem(t, id, WriteOp::Cancelled);
                 return Ok(true);
             }
             return Ok(false);

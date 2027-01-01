@@ -157,10 +157,10 @@ fn concurrent_txns_share_txn_spill_budget_and_enforce_staged_ddl_brake() {
     assert_eq!(mm.active_consumers(rizzdb_core::MemoryClass::TxnSpill), 0);
     assert_eq!(mm.used(rizzdb_core::MemoryClass::TxnSpill), 0);
 
-    // Staged DDL forbids spilling: growing past TxnSpill share fails cleanly with
-    // MemoryBudgetExceeded without poisoning the engine.
+    // Staged DDL spills cleanly within the TxnSpill share and commits atomically via chunked
+    // `KIND_CATALOG_AND_COMMIT` v2 WAL frames without exceeding `share`.
     let mut ddl_tx = e.begin();
-    ddl_tx
+    let staged_tid = ddl_tx
         .create_table_with_unique_indexes(
             TableDefInput {
                 name: rizzdb_core::ObjectName::in_public("staged_t"),
@@ -183,32 +183,37 @@ fn concurrent_txns_share_txn_spill_budget_and_enforce_staged_ddl_brake() {
             Vec::new(),
             false,
         )
+        .unwrap()
         .unwrap();
-    let mut hit_oom = false;
     // Keep payload below `DEFAULT_INLINE_VALUE_THRESHOLD` (4 KiB) so rows stay inline in the
-    // in-memory write set rather than externalizing to `.blb` files.
+    // write set and force `SpilledWriteSet` spilling under the 256 KiB `TxnSpill` share.
     let big = "d".repeat(3 * 1024);
     for k in 0..128i64 {
-        match ddl_tx.insert(
-            tid,
-            Row::new(vec![Value::Int64(50_000 + k), Value::text(&big)]),
-        ) {
-            Ok(_) => {}
-            Err(Error::MemoryBudgetExceeded { .. }) => {
-                hit_oom = true;
-                break;
-            }
-            Err(other) => panic!("unexpected error under staged DDL brake: {other:?}"),
-        }
+        ddl_tx
+            .insert(
+                staged_tid,
+                Row::new(vec![Value::Int64(50_000 + k), Value::text(&big)]),
+            )
+            .unwrap();
+        assert!(
+            mm.used(rizzdb_core::MemoryClass::TxnSpill) <= share,
+            "staged DDL TxnSpill usage {} exceeded share {share}",
+            mm.used(rizzdb_core::MemoryClass::TxnSpill)
+        );
     }
     assert!(
-        hit_oom,
-        "staged DDL writes exceeding TxnSpill share must fail with MemoryBudgetExceeded"
+        ddl_tx.state.overlay.is_spilled(),
+        "staged DDL writes exceeding TxnSpill share must spill to disk"
     );
-    assert!(mm.used(rizzdb_core::MemoryClass::TxnSpill) <= share);
-    drop(ddl_tx);
+    ddl_tx.commit().unwrap().unwrap();
     assert_eq!(mm.active_consumers(rizzdb_core::MemoryClass::TxnSpill), 0);
     assert_eq!(mm.used(rizzdb_core::MemoryClass::TxnSpill), 0);
+    let ro_after = e.begin_read_only();
+    let committed_staged = ro_after
+        .table(&rizzdb_core::ObjectName::in_public("staged_t"))
+        .unwrap();
+    assert_eq!(ro_after.scan(committed_staged).unwrap().len(), 128);
+    let _ = tid;
 }
 
 #[test]

@@ -114,8 +114,11 @@ pub const KIND_TXN_CHUNK: u8 = 4;
 pub const KIND_TXN_COMMIT: u8 = 5;
 /// Record kind tag of a chunked transaction abort marker (ADR-0081).
 pub const KIND_TXN_ABORT: u8 = 6;
-/// Version 1 of [`KIND_CATALOG_AND_COMMIT`].
+/// Version 1 of [`KIND_CATALOG_AND_COMMIT`]: `(CatalogRecord, CommitRecord)` pair.
 pub const MIXED_KIND_VERSION_1: u8 = 1;
+/// Version 2 of [`KIND_CATALOG_AND_COMMIT`]: atomic `(CatalogRecord, TxnCommitRecord)` pair
+/// referencing preceding [`KIND_TXN_CHUNK`] frames for large/spilled staged-DDL transactions.
+pub const MIXED_KIND_VERSION_2: u8 = 2;
 
 /// Whether `(kind, kind_version)` is a known WAL record kind and version.
 pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
@@ -141,7 +144,8 @@ pub const fn is_known_kind_version(kind: u8, kind_version: u8) -> bool {
                     | CATALOG_KIND_VERSION_14
                     | CATALOG_KIND_VERSION_15
             ))
-        || (kind == KIND_CATALOG_AND_COMMIT && kind_version == MIXED_KIND_VERSION_1)
+        || (kind == KIND_CATALOG_AND_COMMIT
+            && matches!(kind_version, MIXED_KIND_VERSION_1 | MIXED_KIND_VERSION_2))
 }
 
 /// Folds one chunk's payload CRC into the running checksum carried by [`TxnCommitRecord::chunks_crc`]

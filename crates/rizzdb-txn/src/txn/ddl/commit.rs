@@ -14,19 +14,16 @@ impl<'e> Txn<'e> {
         if let Err(e) = self.enter() {
             return (Err(e), None);
         }
-        if self.state.overlay.is_spilled() {
-            return (
-                Err(Error::TransactionTooLarge {
-                    size: usize::try_from(self.state.total_write_bytes).unwrap_or(usize::MAX),
-                }),
-                None,
-            );
-        }
         if let Err(e) = self.finish_staged_blobs() {
             return (Err(e), None);
         }
         if let Err(e) = self.remap_staged_ids_to_committed() {
             return (Err(e), None);
+        }
+        if self.state.overlay.is_spilled()
+            || self.state.writes_bytes > rizzdb_log::wal::MAX_RECORD / 2
+        {
+            return self.commit_with_ddl_chunked();
         }
         let staged = self
             .state
@@ -64,6 +61,9 @@ impl<'e> Txn<'e> {
         } else {
             match self.prepare_dml_payload() {
                 Ok(p) => Some(p),
+                Err(Error::MemoryBudgetExceeded { .. }) => {
+                    return self.commit_with_ddl_chunked();
+                }
                 Err(e) => return (Err(e), None),
             }
         };

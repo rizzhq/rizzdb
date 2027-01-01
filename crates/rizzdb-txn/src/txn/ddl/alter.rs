@@ -26,7 +26,6 @@ impl<'e> Txn<'e> {
     ) -> Result<ColumnId> {
         self.writable()?;
         self.enter()?;
-        self.prepare_for_staged_ddl()?;
         let sp = self.savepoint();
         match self.add_column_inner(table, column, default, type_bound) {
             Ok(cid) => {
@@ -90,6 +89,9 @@ impl<'e> Txn<'e> {
         };
         let def = self.stage_alter_table(table, change)?;
         let new_cid = ColumnId::new(u16::try_from(def.columns.len() - 1).expect("col fits u16"));
+        if !self.state.overlay.has_table(table) {
+            return Ok(new_cid);
+        }
         let normalized_default = def.default_of(new_cid).clone();
         let default_is_blob = crate::blobs::blob_payload(
             &normalized_default,
@@ -101,115 +103,137 @@ impl<'e> Txn<'e> {
         } else {
             Vec::new()
         };
-        let raw_rows: Vec<(RowId, WriteOp)> = self
-            .state
-            .overlay
-            .unspilled_writes()
-            .range((table, RowId::new(0))..)
-            .take_while(|((wt, _), _)| *wt == table)
-            .filter_map(|((_, rid), op)| match op {
-                WriteOp::Insert(_) | WriteOp::Update(..) | WriteOp::Patch(..) => {
-                    Some((*rid, op.clone()))
-                }
-                WriteOp::Delete(..) | WriteOp::Cancelled => None,
-            })
-            .collect();
-        let mut patch_to_update: Vec<(RowId, Vec<IndexId>, rizzdb_index::ordered::IndexWrite)> =
-            Vec::new();
-        let mut rows: Vec<(RowId, WriteOp)> = Vec::with_capacity(raw_rows.len());
-        for (rid, op) in raw_rows {
-            let next_op = match op {
-                WriteOp::Insert(row) => {
-                    let mut vals = row.values().to_vec();
-                    vals.push(normalized_default.clone());
-                    let next_row = Row::with_blobs(vals, row.blobs().to_vec());
-                    let (next_row, _) = self.externalize_row(&def, next_row)?;
-                    WriteOp::Insert(next_row)
-                }
-                WriteOp::Update(row, prev_len) => {
-                    let mut vals = row.values().to_vec();
-                    vals.push(normalized_default.clone());
-                    let next_row = Row::with_blobs(vals, row.blobs().to_vec());
-                    let (next_row, _) = self.externalize_row(&def, next_row)?;
-                    WriteOp::Update(next_row, prev_len)
-                }
-                WriteOp::Patch(row, changed, prev_len, base_ts) => {
-                    let mut vals = row.values().to_vec();
-                    vals.push(normalized_default.clone());
-                    let next_row = Row::with_blobs(vals, row.blobs().to_vec());
-                    let (next_row, ext_slots) = self.externalize_row(&def, next_row)?;
-                    if !ext_slots.is_empty() {
-                        let missing_old_ixs: Vec<OrderedIx> = ordered_ixs
-                            .iter()
-                            .filter(|ix| !self.state.indexes.has_old_for(table, rid, ix.id))
-                            .cloned()
-                            .collect();
-                        let missing_unique_ixs: Vec<OrderedIx> = ordered_ixs
-                            .iter()
-                            .filter(|ix| {
-                                ix.unique && !self.state.indexes.has_tuple_for(table, rid, ix.id)
-                            })
-                            .cloned()
-                            .collect();
-                        if !missing_old_ixs.is_empty() || !missing_unique_ixs.is_empty() {
-                            let ix_cols: Vec<ColumnId> = missing_old_ixs
-                                .iter()
-                                .chain(&missing_unique_ixs)
-                                .flat_map(|ix| ix.referenced_columns().iter().copied())
-                                .collect();
-                            // blob-budget: DDL index rebuild runs outside query ReadBudget
-                            let resolved = crate::blobs::resolve_row_slots(
-                                &next_row,
-                                &ix_cols,
-                                self.engine.blob_reader.as_ref(),
-                            )?;
-                            let old = if missing_old_ixs.is_empty() {
-                                None
-                            } else {
-                                Some(rizzdb_index::ordered::old_entries(
-                                    &missing_old_ixs,
-                                    &def,
-                                    &resolved,
-                                    rid,
-                                )?)
-                            };
-                            let mut tuples = Vec::new();
-                            for ix in &missing_unique_ixs {
-                                if let Some((prefix, null)) = ix.eval_prefix(&def, &resolved)?
-                                    && !null
-                                {
-                                    tuples.push((ix.id, prefix));
-                                }
-                            }
-                            let touched_ids: Vec<IndexId> =
-                                missing_unique_ixs.iter().map(|ix| ix.id).collect();
-                            patch_to_update.push((
-                                rid,
-                                touched_ids,
-                                rizzdb_index::ordered::IndexWrite {
-                                    old,
-                                    tuples,
-                                    probes: Vec::new(),
-                                },
-                            ));
+        const BATCH: usize = 1024;
+        let record_undo = !self.state.savepoints.is_empty();
+        let mut cursor = RowId::new(0);
+        loop {
+            let mut raw_rows: Vec<(RowId, WriteOp)> = Vec::new();
+            let mut last_rid: Option<RowId> = None;
+            {
+                let mut iter = self.state.overlay.table_iter_from(table, cursor)?;
+                while raw_rows.len() < BATCH {
+                    let Some((rid, op)) = iter.next_entry()? else {
+                        break;
+                    };
+                    last_rid = Some(rid);
+                    match op.as_ref() {
+                        WriteOp::Insert(_) | WriteOp::Update(..) | WriteOp::Patch(..) => {
+                            raw_rows.push((rid, op.into_owned()));
                         }
-                        WriteOp::Update(next_row, prev_len)
-                    } else {
-                        WriteOp::Patch(next_row, changed, prev_len, base_ts)
+                        WriteOp::Delete(..) | WriteOp::Cancelled => {}
                     }
                 }
-                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
+            }
+            let Some(last_rid) = last_rid else {
+                break;
             };
-            rows.push((rid, next_op));
-        }
-        let record_undo = !self.state.savepoints.is_empty();
-        for (rid, missing_ids, w) in patch_to_update {
-            self.state
-                .indexes
-                .record_subset_with_undo(table, rid, &missing_ids, w, record_undo);
-        }
-        for (rid, next_op) in rows {
-            self.insert_write(table, rid, next_op)?;
+            let mut patch_to_update: Vec<(RowId, Vec<IndexId>, rizzdb_index::ordered::IndexWrite)> =
+                Vec::new();
+            let mut rows: Vec<(RowId, WriteOp)> = Vec::with_capacity(raw_rows.len());
+            for (rid, op) in raw_rows {
+                let next_op = match op {
+                    WriteOp::Insert(row) => {
+                        let mut vals = row.values().to_vec();
+                        vals.push(normalized_default.clone());
+                        let next_row = Row::with_blobs(vals, row.blobs().to_vec());
+                        let (next_row, _) = self.externalize_row(&def, next_row)?;
+                        WriteOp::Insert(next_row)
+                    }
+                    WriteOp::Update(row, prev_len) => {
+                        let mut vals = row.values().to_vec();
+                        vals.push(normalized_default.clone());
+                        let next_row = Row::with_blobs(vals, row.blobs().to_vec());
+                        let (next_row, _) = self.externalize_row(&def, next_row)?;
+                        WriteOp::Update(next_row, prev_len)
+                    }
+                    WriteOp::Patch(row, changed, prev_len, base_ts) => {
+                        let mut vals = row.values().to_vec();
+                        vals.push(normalized_default.clone());
+                        let next_row = Row::with_blobs(vals, row.blobs().to_vec());
+                        let (next_row, ext_slots) = self.externalize_row(&def, next_row)?;
+                        if !ext_slots.is_empty() {
+                            let missing_old_ixs: Vec<OrderedIx> = ordered_ixs
+                                .iter()
+                                .filter(|ix| !self.state.indexes.has_old_for(table, rid, ix.id))
+                                .cloned()
+                                .collect();
+                            let missing_unique_ixs: Vec<OrderedIx> = ordered_ixs
+                                .iter()
+                                .filter(|ix| {
+                                    ix.unique
+                                        && !self.state.indexes.has_tuple_for(table, rid, ix.id)
+                                })
+                                .cloned()
+                                .collect();
+                            if !missing_old_ixs.is_empty() || !missing_unique_ixs.is_empty() {
+                                let ix_cols: Vec<ColumnId> = missing_old_ixs
+                                    .iter()
+                                    .chain(&missing_unique_ixs)
+                                    .flat_map(|ix| ix.referenced_columns().iter().copied())
+                                    .collect();
+                                // blob-budget: DDL index rebuild runs outside query ReadBudget
+                                let resolved = crate::blobs::resolve_row_slots(
+                                    &next_row,
+                                    &ix_cols,
+                                    self.engine.blob_reader.as_ref(),
+                                )?;
+                                let old = if missing_old_ixs.is_empty() {
+                                    None
+                                } else {
+                                    Some(rizzdb_index::ordered::old_entries(
+                                        &missing_old_ixs,
+                                        &def,
+                                        &resolved,
+                                        rid,
+                                    )?)
+                                };
+                                let mut tuples = Vec::new();
+                                for ix in &missing_unique_ixs {
+                                    if let Some((prefix, null)) = ix.eval_prefix(&def, &resolved)?
+                                        && !null
+                                    {
+                                        tuples.push((ix.id, prefix));
+                                    }
+                                }
+                                let touched_ids: Vec<IndexId> =
+                                    missing_unique_ixs.iter().map(|ix| ix.id).collect();
+                                patch_to_update.push((
+                                    rid,
+                                    touched_ids,
+                                    rizzdb_index::ordered::IndexWrite {
+                                        old,
+                                        tuples,
+                                        probes: Vec::new(),
+                                    },
+                                ));
+                            }
+                            WriteOp::Update(next_row, prev_len)
+                        } else {
+                            WriteOp::Patch(next_row, changed, prev_len, base_ts)
+                        }
+                    }
+                    WriteOp::Delete(..) | WriteOp::Cancelled => continue,
+                };
+                rows.push((rid, next_op));
+            }
+            for (rid, missing_ids, w) in patch_to_update {
+                self.state.indexes.record_subset_with_undo(
+                    table,
+                    rid,
+                    &missing_ids,
+                    w,
+                    record_undo,
+                );
+            }
+            for (rid, next_op) in rows {
+                let est = super::super::write::estimate_write_op_bytes(&next_op);
+                self.maybe_spill_before(est)?;
+                self.insert_write(table, rid, next_op)?;
+            }
+            match last_rid.sequence.checked_add(1) {
+                Some(next_seq) => cursor = RowId::new(next_seq),
+                None => break,
+            }
         }
         Ok(new_cid)
     }
@@ -307,7 +331,6 @@ impl<'e> Txn<'e> {
     ) -> Result<()> {
         self.writable()?;
         self.enter()?;
-        self.prepare_for_staged_ddl()?;
         let sp = self.savepoint();
         match self.drop_column_inner(table, column, cascade) {
             Ok(()) => {
@@ -401,8 +424,6 @@ impl<'e> Txn<'e> {
         self.clear_column_comment(table, column)?;
         let table_def = self.table_def_unguarded(table)?;
         let ordered_ixs = self.ordered_of(table)?;
-        let mut patch_to_update: Vec<(RowId, Vec<IndexId>, rizzdb_index::ordered::IndexWrite)> =
-            Vec::new();
         let drop_slot = u16::try_from(column.index()).expect("column fits u16");
         let strip_dropped = |row: &Row, vals: Vec<Value>| -> Row {
             if !row.has_blobs() {
@@ -416,112 +437,146 @@ impl<'e> Txn<'e> {
                 .collect();
             Row::with_blobs(vals, kept)
         };
-        let mut rows: Vec<(RowId, WriteOp)> = Vec::new();
-        for ((_, rid), op) in self
-            .state
-            .overlay
-            .unspilled_writes()
-            .range((table, RowId::new(0))..)
-            .take_while(|((wt, _), _)| *wt == table)
-        {
-            let next_op = match op {
-                WriteOp::Insert(row) => {
-                    let mut vals = row.values().to_vec();
-                    if let Some(slot) = vals.get_mut(column.index()) {
-                        *slot = Value::Null;
-                    }
-                    WriteOp::Insert(strip_dropped(row, vals))
-                }
-                WriteOp::Update(row, prev_len) => {
-                    let mut vals = row.values().to_vec();
-                    if let Some(slot) = vals.get_mut(column.index()) {
-                        *slot = Value::Null;
-                    }
-                    WriteOp::Update(strip_dropped(row, vals), *prev_len)
-                }
-                WriteOp::Patch(row, changed, prev_len, base_ts) => {
-                    let mut vals = row.values().to_vec();
-                    if let Some(slot) = vals.get_mut(column.index()) {
-                        *slot = Value::Null;
-                    }
-                    let next_row = strip_dropped(row, vals);
-                    let next_changed: Vec<ColumnId> =
-                        changed.iter().copied().filter(|c| *c != column).collect();
-                    if next_changed.is_empty() {
-                        let missing_old_ixs: Vec<OrderedIx> = ordered_ixs
-                            .iter()
-                            .filter(|ix| !self.state.indexes.has_old_for(table, *rid, ix.id))
-                            .cloned()
-                            .collect();
-                        let missing_unique_ixs: Vec<OrderedIx> = ordered_ixs
-                            .iter()
-                            .filter(|ix| {
-                                ix.unique && !self.state.indexes.has_tuple_for(table, *rid, ix.id)
-                            })
-                            .cloned()
-                            .collect();
-                        if !missing_old_ixs.is_empty() || !missing_unique_ixs.is_empty() {
-                            // None of `missing_old_ixs`'s columns were modified by the `Patch`, so
-                            // `next_row` holds their exact committed values.
-                            let ix_cols: Vec<ColumnId> = missing_old_ixs
-                                .iter()
-                                .chain(&missing_unique_ixs)
-                                .flat_map(|ix| ix.referenced_columns().iter().copied())
-                                .collect();
-                            // blob-budget: DDL index rebuild runs outside query ReadBudget
-                            let resolved = crate::blobs::resolve_row_slots(
-                                &next_row,
-                                &ix_cols,
-                                self.engine.blob_reader.as_ref(),
-                            )?;
-                            let old = if missing_old_ixs.is_empty() {
-                                None
-                            } else {
-                                Some(rizzdb_index::ordered::old_entries(
-                                    &missing_old_ixs,
-                                    &table_def,
-                                    &resolved,
-                                    *rid,
-                                )?)
-                            };
-                            let mut tuples = Vec::new();
-                            for ix in &missing_unique_ixs {
-                                if let Some((prefix, null)) =
-                                    ix.eval_prefix(&table_def, &resolved)?
-                                    && !null
-                                {
-                                    tuples.push((ix.id, prefix));
-                                }
-                            }
-                            let touched_ids: Vec<IndexId> =
-                                missing_unique_ixs.iter().map(|ix| ix.id).collect();
-                            patch_to_update.push((
-                                *rid,
-                                touched_ids,
-                                rizzdb_index::ordered::IndexWrite {
-                                    old,
-                                    tuples,
-                                    probes: Vec::new(),
-                                },
-                            ));
-                        }
-                        WriteOp::Update(next_row, *prev_len)
-                    } else {
-                        WriteOp::Patch(next_row, next_changed, *prev_len, *base_ts)
-                    }
-                }
-                WriteOp::Delete(..) | WriteOp::Cancelled => continue,
-            };
-            rows.push((*rid, next_op));
+        if !self.state.overlay.has_table(table) {
+            return Ok(());
         }
+        const BATCH: usize = 1024;
         let record_undo = !self.state.savepoints.is_empty();
-        for (rid, missing_ids, w) in patch_to_update {
-            self.state
-                .indexes
-                .record_subset_with_undo(table, rid, &missing_ids, w, record_undo);
-        }
-        for (rid, next_op) in rows {
-            self.insert_write(table, rid, next_op)?;
+        let mut cursor = RowId::new(0);
+        loop {
+            let mut raw_rows: Vec<(RowId, WriteOp)> = Vec::new();
+            let mut last_rid: Option<RowId> = None;
+            {
+                let mut iter = self.state.overlay.table_iter_from(table, cursor)?;
+                while raw_rows.len() < BATCH {
+                    let Some((rid, op)) = iter.next_entry()? else {
+                        break;
+                    };
+                    last_rid = Some(rid);
+                    match op.as_ref() {
+                        WriteOp::Insert(_) | WriteOp::Update(..) | WriteOp::Patch(..) => {
+                            raw_rows.push((rid, op.into_owned()));
+                        }
+                        WriteOp::Delete(..) | WriteOp::Cancelled => {}
+                    }
+                }
+            }
+            let Some(last_rid) = last_rid else {
+                break;
+            };
+            let mut patch_to_update: Vec<(RowId, Vec<IndexId>, rizzdb_index::ordered::IndexWrite)> =
+                Vec::new();
+            let mut rows: Vec<(RowId, WriteOp)> = Vec::with_capacity(raw_rows.len());
+            for (rid, op) in raw_rows {
+                let next_op = match op {
+                    WriteOp::Insert(row) => {
+                        let mut vals = row.values().to_vec();
+                        if let Some(slot) = vals.get_mut(column.index()) {
+                            *slot = Value::Null;
+                        }
+                        WriteOp::Insert(strip_dropped(&row, vals))
+                    }
+                    WriteOp::Update(row, prev_len) => {
+                        let mut vals = row.values().to_vec();
+                        if let Some(slot) = vals.get_mut(column.index()) {
+                            *slot = Value::Null;
+                        }
+                        WriteOp::Update(strip_dropped(&row, vals), prev_len)
+                    }
+                    WriteOp::Patch(row, changed, prev_len, base_ts) => {
+                        let mut vals = row.values().to_vec();
+                        if let Some(slot) = vals.get_mut(column.index()) {
+                            *slot = Value::Null;
+                        }
+                        let next_row = strip_dropped(&row, vals);
+                        let next_changed: Vec<ColumnId> =
+                            changed.iter().copied().filter(|c| *c != column).collect();
+                        if next_changed.is_empty() {
+                            let missing_old_ixs: Vec<OrderedIx> = ordered_ixs
+                                .iter()
+                                .filter(|ix| !self.state.indexes.has_old_for(table, rid, ix.id))
+                                .cloned()
+                                .collect();
+                            let missing_unique_ixs: Vec<OrderedIx> = ordered_ixs
+                                .iter()
+                                .filter(|ix| {
+                                    ix.unique
+                                        && !self.state.indexes.has_tuple_for(table, rid, ix.id)
+                                })
+                                .cloned()
+                                .collect();
+                            if !missing_old_ixs.is_empty() || !missing_unique_ixs.is_empty() {
+                                // None of `missing_old_ixs`'s columns were modified by the `Patch`, so
+                                // `next_row` holds their exact committed values.
+                                let ix_cols: Vec<ColumnId> = missing_old_ixs
+                                    .iter()
+                                    .chain(&missing_unique_ixs)
+                                    .flat_map(|ix| ix.referenced_columns().iter().copied())
+                                    .collect();
+                                // blob-budget: DDL index rebuild runs outside query ReadBudget
+                                let resolved = crate::blobs::resolve_row_slots(
+                                    &next_row,
+                                    &ix_cols,
+                                    self.engine.blob_reader.as_ref(),
+                                )?;
+                                let old = if missing_old_ixs.is_empty() {
+                                    None
+                                } else {
+                                    Some(rizzdb_index::ordered::old_entries(
+                                        &missing_old_ixs,
+                                        &table_def,
+                                        &resolved,
+                                        rid,
+                                    )?)
+                                };
+                                let mut tuples = Vec::new();
+                                for ix in &missing_unique_ixs {
+                                    if let Some((prefix, null)) =
+                                        ix.eval_prefix(&table_def, &resolved)?
+                                        && !null
+                                    {
+                                        tuples.push((ix.id, prefix));
+                                    }
+                                }
+                                let touched_ids: Vec<IndexId> =
+                                    missing_unique_ixs.iter().map(|ix| ix.id).collect();
+                                patch_to_update.push((
+                                    rid,
+                                    touched_ids,
+                                    rizzdb_index::ordered::IndexWrite {
+                                        old,
+                                        tuples,
+                                        probes: Vec::new(),
+                                    },
+                                ));
+                            }
+                            WriteOp::Update(next_row, prev_len)
+                        } else {
+                            WriteOp::Patch(next_row, next_changed, prev_len, base_ts)
+                        }
+                    }
+                    WriteOp::Delete(..) | WriteOp::Cancelled => continue,
+                };
+                rows.push((rid, next_op));
+            }
+            for (rid, missing_ids, w) in patch_to_update {
+                self.state.indexes.record_subset_with_undo(
+                    table,
+                    rid,
+                    &missing_ids,
+                    w,
+                    record_undo,
+                );
+            }
+            for (rid, next_op) in rows {
+                let est = super::super::write::estimate_write_op_bytes(&next_op);
+                self.maybe_spill_before(est)?;
+                self.insert_write(table, rid, next_op)?;
+            }
+            match last_rid.sequence.checked_add(1) {
+                Some(next_seq) => cursor = RowId::new(next_seq),
+                None => break,
+            }
         }
         Ok(())
     }
@@ -1000,7 +1055,6 @@ impl<'e> Txn<'e> {
     ) -> Result<TableId> {
         self.writable()?;
         self.enter()?;
-        self.prepare_for_staged_ddl()?;
         // Scan stage: stream live rows through `transform_row` into a `MemoryGuard`-metered
         // `RowSpillBuffer` before mutating catalog state so validation/cast/cancel errors fail
         // fast without DDL undo work and large tables spill cleanly to VFS instead of
@@ -1054,7 +1108,7 @@ impl<'e> Txn<'e> {
         res: &dyn rizzdb_core::ctx::Resources,
     ) -> Result<TableId> {
         let (
-            old_def,
+            _old_def,
             old_idx_defs,
             new_def,
             new_indexes,
@@ -1272,29 +1326,7 @@ impl<'e> Txn<'e> {
         };
 
         // Discard any uncommitted writes / own_keys / indexes buffered for `old_tid`.
-        let table_rows: Vec<(RowId, Option<Key>)> = {
-            self.state
-                .overlay
-                .unspilled_writes()
-                .range((old_tid, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == old_tid)
-                .map(|((_, rid), op)| {
-                    let key = match op {
-                        WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
-                            old_def.key_of(r)
-                        }
-                        WriteOp::Delete(..) | WriteOp::Cancelled => None,
-                    };
-                    (*rid, key)
-                })
-                .collect()
-        };
-        for (rid, key) in table_rows {
-            self.remove_write_and_own_key(old_tid, rid, key.as_ref())?;
-            self.state
-                .indexes
-                .forget_with_undo(old_tid, rid, !self.state.savepoints.is_empty());
-        }
+        self.discard_uncommitted_table_writes(old_tid)?;
 
         // Build ephemeral replacement table with all ordered indexes ready before staging DDL.
         let new_table_id = new_def.id;

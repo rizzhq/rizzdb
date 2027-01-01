@@ -362,7 +362,6 @@ impl<'e> Txn<'e> {
     ) -> Result<Option<IndexId>> {
         self.writable()?;
         self.enter()?;
-        self.prepare_for_staged_ddl()?;
         let (table_def, idx_def, is_created_in_txn) = {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
@@ -497,12 +496,7 @@ impl<'e> Txn<'e> {
                             if (j & 0xFF) == 0 {
                                 self.check_cancel()?;
                             }
-                            if self
-                                .state
-                                .overlay
-                                .unspilled_writes()
-                                .contains_key(&(table, rid))
-                            {
+                            if self.state.overlay.contains(table, rid)? {
                                 continue;
                             }
                             for (pos, &col_id) in ref_cols.iter().enumerate() {
@@ -547,18 +541,14 @@ impl<'e> Txn<'e> {
                     }
                 }
 
-                for (idx, ((_, _), op)) in self
-                    .state
-                    .overlay
-                    .unspilled_writes()
-                    .range((table, RowId::new(0))..)
-                    .take_while(|((wt, _), _)| *wt == table)
-                    .enumerate()
-                {
+                let mut own_iter = self.state.overlay.table_iter(table)?;
+                let mut idx = 0usize;
+                while let Some((_, op)) = own_iter.next_entry()? {
                     if (idx & 0xFF) == 0 {
                         self.check_cancel()?;
                     }
-                    let row = match op {
+                    idx += 1;
+                    let row = match op.as_ref() {
                         WriteOp::Insert(row)
                         | WriteOp::Update(row, _)
                         | WriteOp::Patch(row, ..) => row,
@@ -605,31 +595,36 @@ impl<'e> Txn<'e> {
             }
         }
 
-        // Collect own-write rows and committed pre-images for any rows already buffered on `table`
-        // so `self.state.indexes` tracks their unique tuples and `OldEntry` tombstones across future
-        // writes, savepoints, and commit (`ADR-0060`). Resolve out-of-row blobs across *all* unique
-        // ordered indexes on `table` (existing + new) because `record_with_undo` below replaces the
-        // full per-row tuple list for every unique index on `table`.
-        let own_rows_for_index: Vec<(RowId, Row)> = if idx_def.is_ordered() && idx_def.is_unique() {
-            let mut resolve_cols: Vec<ColumnId> = OrderedIx::new(&idx_def, &table_def)
-                .referenced_columns()
-                .to_vec();
-            for existing in self.ordered_of(table)?.iter().filter(|ix| ix.unique) {
-                for &col in existing.referenced_columns() {
+        // Collect compact unique-index tuples and committed pre-images for any rows already
+        // buffered on `table` so `self.state.indexes` tracks them across future writes,
+        // savepoints, and commit (`ADR-0060`) without retaining full rows/blobs or bypassing
+        // `MemoryClass::TxnSpill`.
+        let mut backfill_guard = rizzdb_core::MemoryGuard::empty(
+            Arc::clone(&self.engine.lsm_env.memory),
+            rizzdb_core::MemoryClass::TxnSpill,
+        );
+        let own_writes_for_index: Vec<(RowId, rizzdb_index::ordered::IndexWrite)> = if idx_def
+            .is_ordered()
+            && idx_def.is_unique()
+        {
+            let mut unique_ixs: Vec<OrderedIx> = self
+                .ordered_of(table)?
+                .into_iter()
+                .filter(|ix| ix.unique)
+                .collect();
+            unique_ixs.push(OrderedIx::new(&idx_def, &table_def));
+            let mut resolve_cols: Vec<ColumnId> = Vec::new();
+            for ix in &unique_ixs {
+                for &col in ix.referenced_columns() {
                     if !resolve_cols.contains(&col) {
                         resolve_cols.push(col);
                     }
                 }
             }
             let mut out = Vec::new();
-            for ((_, rid), op) in self
-                .state
-                .overlay
-                .unspilled_writes()
-                .range((table, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == table)
-            {
-                let row = match op {
+            let mut own_iter = self.state.overlay.table_iter(table)?;
+            while let Some((rid, op)) = own_iter.next_entry()? {
+                let row = match op.as_ref() {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => row,
                     WriteOp::Delete(..) | WriteOp::Cancelled => continue,
                 };
@@ -639,53 +634,75 @@ impl<'e> Txn<'e> {
                     &resolve_cols,
                     self.engine.blob_reader.as_ref(),
                 )?;
-                out.push((*rid, resolved.into_owned()));
+                let mut w = rizzdb_index::ordered::IndexWrite::default();
+                let mut entry_bytes: usize = 64;
+                for ix in &unique_ixs {
+                    if let Some((prefix, null)) = ix.eval_prefix(&table_def, &resolved)?
+                        && !null
+                    {
+                        entry_bytes = entry_bytes.saturating_add(prefix.as_bytes().len() + 32);
+                        w.tuples.push((ix.id, prefix));
+                        if let Some(flag) = self.state.indexes.probe_flag(table, rid, ix.id) {
+                            w.probes.push((ix.id, flag));
+                        } else if is_created_in_txn {
+                            w.probes.push((ix.id, true));
+                        }
+                    }
+                }
+                if !backfill_guard.try_grow(entry_bytes as u64) {
+                    return Err(backfill_guard.budget_exceeded_error(entry_bytes as u64));
+                }
+                out.push((rid, w));
             }
             out
         } else {
             Vec::new()
         };
-        let committed_old_for_index: Vec<(RowId, Vec<rizzdb_index::ordered::OldEntry>)> =
-            if idx_def.is_ordered() && !is_created_in_txn {
-                let ix = OrderedIx::new(&idx_def, &table_def);
-                let ix_cols: Vec<ColumnId> = ix.referenced_columns().to_vec();
-                let authority = self.catalog_view().table(table).clone();
-                let mut entries = Vec::new();
-                for ((_, rid), op) in self
-                    .state
-                    .overlay
-                    .unspilled_writes()
-                    .range((table, RowId::new(0))..)
-                    .take_while(|((wt, _), _)| *wt == table)
+        let committed_old_for_index: Vec<(RowId, Vec<rizzdb_index::ordered::OldEntry>)> = if idx_def
+            .is_ordered()
+            && !is_created_in_txn
+        {
+            let ix = OrderedIx::new(&idx_def, &table_def);
+            let ix_cols: Vec<ColumnId> = ix.referenced_columns().to_vec();
+            let authority = self.catalog_view().table(table).clone();
+            let mut entries = Vec::new();
+            let mut own_iter = self.state.overlay.table_iter(table)?;
+            while let Some((rid, op)) = own_iter.next_entry()? {
+                if matches!(op.as_ref(), WriteOp::Insert(_))
+                    || self.state.indexes.has_old_for(table, rid, ix.id)
                 {
-                    if matches!(op, WriteOp::Insert(_))
-                        || self.state.indexes.has_old_for(table, *rid, ix.id)
-                    {
-                        continue;
-                    }
-                    if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, *rid)? {
-                        let conformed = table_def.conform(&base_row);
-                        // blob-budget: DDL index backfill runs outside query ReadBudget
-                        let resolved = crate::blobs::resolve_row_slots(
-                            &conformed,
-                            &ix_cols,
-                            self.engine.blob_reader.as_ref(),
-                        )?;
-                        let old = rizzdb_index::ordered::old_entries(
-                            std::slice::from_ref(&ix),
-                            &table_def,
-                            &resolved,
-                            *rid,
-                        )?;
-                        if !old.is_empty() {
-                            entries.push((*rid, old));
+                    continue;
+                }
+                if let Some(base_row) = authority.reader.get(self.snapshot.read_ts, rid)? {
+                    let conformed = table_def.conform(&base_row);
+                    // blob-budget: DDL index backfill runs outside query ReadBudget
+                    let resolved = crate::blobs::resolve_row_slots(
+                        &conformed,
+                        &ix_cols,
+                        self.engine.blob_reader.as_ref(),
+                    )?;
+                    let old = rizzdb_index::ordered::old_entries(
+                        std::slice::from_ref(&ix),
+                        &table_def,
+                        &resolved,
+                        rid,
+                    )?;
+                    if !old.is_empty() {
+                        let entry_bytes: usize = old
+                            .iter()
+                            .map(rizzdb_index::ordered::OldEntry::approx_bytes)
+                            .fold(48usize, usize::saturating_add);
+                        if !backfill_guard.try_grow(entry_bytes as u64) {
+                            return Err(backfill_guard.budget_exceeded_error(entry_bytes as u64));
                         }
+                        entries.push((rid, old));
                     }
                 }
-                entries
-            } else {
-                Vec::new()
-            };
+            }
+            entries
+        } else {
+            Vec::new()
+        };
 
         let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
@@ -760,31 +777,12 @@ impl<'e> Txn<'e> {
             self.state.undo.push(UndoEntry::Ddl(mark.expect("some")));
         }
 
-        // Refresh `self.state.indexes` for any uncommitted rows already in `self.state.writes` on `table` so
+        // Refresh `self.state.indexes` for any uncommitted rows already buffered on `table` so
         // uniqueness checks for subsequent writes in this transaction see them.
-        if !own_rows_for_index.is_empty() && idx_def.is_unique() {
-            let ixs = self.ordered_of(table)?;
-            for (rid, row) in own_rows_for_index {
-                let mut w = rizzdb_index::ordered::IndexWrite::default();
-                for ix in ixs.iter().filter(|ix| ix.unique) {
-                    if let Some((prefix, null)) = ix.eval_prefix(&table_def, &row)?
-                        && !null
-                    {
-                        w.tuples.push((ix.id, prefix));
-                        if let Some(flag) = self.state.indexes.probe_flag(table, rid, ix.id) {
-                            w.probes.push((ix.id, flag));
-                        } else if is_created_in_txn {
-                            w.probes.push((ix.id, true));
-                        }
-                    }
-                }
-                self.state.indexes.record_with_undo(
-                    table,
-                    rid,
-                    w,
-                    !self.state.savepoints.is_empty(),
-                );
-            }
+        for (rid, w) in own_writes_for_index {
+            self.state
+                .indexes
+                .record_with_undo(table, rid, w, record_undo);
         }
         // Record committed pre-images for all buffered updates/patches/deletes on `table` so
         // `TxnIndexes::deltas` emits tombstones and `tuples.freed` for the newly created index.
@@ -793,6 +791,7 @@ impl<'e> Txn<'e> {
                 .indexes
                 .merge_old_entries_with_undo(table, rid, old, record_undo);
         }
+        drop(backfill_guard);
         Ok(Some(idx_def.id))
     }
 
@@ -988,7 +987,6 @@ impl<'e> Txn<'e> {
     pub fn drop_table_with_options(&mut self, table: TableId, cascade: bool) -> Result<()> {
         self.writable()?;
         self.enter()?;
-        self.prepare_for_staged_ddl()?;
         let sp = self.savepoint();
         match self.drop_table_inner(table, cascade) {
             Ok(()) => {
@@ -1124,30 +1122,7 @@ impl<'e> Txn<'e> {
 
         // Discard any uncommitted writes / own_keys / indexes for the dropped table via
         // undo-logged removals so `ROLLBACK TO SAVEPOINT` restores them cleanly.
-        let table_rows: Vec<(RowId, Option<Key>)> = {
-            let def = self.def_of(table)?.clone();
-            self.state
-                .overlay
-                .unspilled_writes()
-                .range((table, RowId::new(0))..)
-                .take_while(|((wt, _), _)| *wt == table)
-                .map(|((_, rid), op)| {
-                    let key = match op {
-                        WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..) => {
-                            def.key_of(r)
-                        }
-                        WriteOp::Delete(..) | WriteOp::Cancelled => None,
-                    };
-                    (*rid, key)
-                })
-                .collect()
-        };
-        for (rid, key) in table_rows {
-            self.remove_write_and_own_key(table, rid, key.as_ref())?;
-            self.state
-                .indexes
-                .forget_with_undo(table, rid, !self.state.savepoints.is_empty());
-        }
+        self.discard_uncommitted_table_writes(table)?;
         self.clear_table_comments(table, &live_indexes)?;
 
         let record_undo = !self.state.savepoints.is_empty();

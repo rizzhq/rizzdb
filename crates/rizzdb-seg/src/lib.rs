@@ -595,6 +595,12 @@ impl<F: SegmentFamily> LiveSegmentIndex<F> {
         wake
     }
 
+    /// Whether this index has been marked dropped in-place (awaiting post-commit removal).
+    #[must_use]
+    pub fn is_dropped(&self) -> bool {
+        self.state.lock().dropped
+    }
+
     /// Waits for initial build to complete (returns `None` if dropped, closed, or parked in
     /// `PendingRetry`), routing wait slices through `clock.before_wait` and `clock.on_advance`.
     pub fn wait_ready(
@@ -926,7 +932,8 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             .is_some_and(|v| !v.is_empty())
     }
 
-    /// Returns `true` if any index on `written` tables was created after `prepared` was built.
+    /// Returns `true` if any non-dropped index on `written` tables was created after `prepared`
+    /// was built.
     #[must_use]
     pub fn has_unprepared_indexes(
         &self,
@@ -937,7 +944,9 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         for table in written {
             if let Some(ids) = reg.by_table.get(table) {
                 for id in ids {
-                    if !prepared.prepared_indexes.contains(id) {
+                    if !prepared.prepared_indexes.contains(id)
+                        && reg.by_id.get(id).is_some_and(|live| !live.is_dropped())
+                    {
                         return true;
                     }
                 }
@@ -1250,6 +1259,31 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
         FDef: Fn(TableId) -> Result<Arc<TableDef>>,
         FReader: Fn(TableId) -> Result<Arc<dyn TableReader>>,
     {
+        self.prepare_for_writes_excluding(
+            writes,
+            read_ts,
+            &BTreeSet::new(),
+            table_def,
+            table_reader,
+        )
+    }
+
+    /// Like [`Self::prepare_for_writes`], skipping any index in `skip_indexes` (e.g., indexes
+    /// newly registered at this commit's timestamp whose initial backfill will scan `commit_ts`)
+    /// and any index already marked dropped in-place, while recording them in `prepared_indexes` so
+    /// `has_unprepared_indexes` does not spuriously retry.
+    pub fn prepare_for_writes_excluding<'a, FDef, FReader>(
+        &self,
+        writes: impl IntoIterator<Item = (TableId, RowId, SegWriteOp<'a>)>,
+        read_ts: Timestamp,
+        skip_indexes: &BTreeSet<IndexId>,
+        table_def: FDef,
+        table_reader: FReader,
+    ) -> Result<PreparedSegCommit<F>>
+    where
+        FDef: Fn(TableId) -> Result<Arc<TableDef>>,
+        FReader: Fn(TableId) -> Result<Arc<dyn TableReader>>,
+    {
         let mut by_table: BTreeMap<TableId, Vec<(RowId, SegWriteOp<'a>)>> = BTreeMap::new();
         for (t, id, op) in writes {
             if matches!(op, SegWriteOp::Cancelled) {
@@ -1258,13 +1292,25 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             by_table.entry(t).or_default().push((id, op));
         }
         if by_table.is_empty() {
-            return Ok(PreparedSegCommit::default());
+            let mut prepared = PreparedSegCommit::default();
+            prepared
+                .prepared_indexes
+                .extend(skip_indexes.iter().copied());
+            return Ok(prepared);
         }
 
         let mut prepared = PreparedSegCommit::default();
         let mem = self.cache.memory();
         for (table_id, ops) in by_table {
-            let indexes = self.indexes_of_table(table_id);
+            let mut indexes = self.indexes_of_table(table_id);
+            indexes.retain(|live| {
+                if skip_indexes.contains(&live.def.id) || live.is_dropped() {
+                    prepared.prepared_indexes.insert(live.def.id);
+                    false
+                } else {
+                    true
+                }
+            });
             if indexes.is_empty() {
                 continue;
             }

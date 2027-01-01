@@ -564,3 +564,262 @@ fn alter_table_streaming_spill_and_cancel_both_layouts() {
         });
     }
 }
+
+fn run_alter_table_exceeds_max_record_chunked_wal(storage: &str) {
+    // ALTER TABLE rewrite exceeding MAX_RECORD (16 MiB) of inline row bytes commits atomically
+    // via KIND_TXN_CHUNK + KIND_CATALOG_AND_COMMIT v2, survives reopen, and leaves zero spill
+    // temp files or TxnSpill bytes behind.
+    let sim = Arc::new(SimVfs::new(0x56A0_00AA));
+    let vfs: Arc<dyn Vfs> = Arc::clone(&sim) as Arc<dyn Vfs>;
+    let mut cfg = EngineConfig {
+        write_set_spill_bytes: 2 << 20,
+        inline_value_threshold: 512 * 1024,
+        ..Default::default()
+    };
+    cfg.durable.segment_size = 8 << 20;
+    {
+        let engine = Engine::create(Arc::clone(&vfs), cfg.clone()).expect("create engine");
+        execute_sql(
+            &engine,
+            &with_storage(
+                "CREATE TABLE big_chunked (id INT PRIMARY KEY, payload TEXT NOT NULL, tag INT NOT NULL)",
+                storage,
+            ),
+        )
+        .expect("create big_chunked");
+        execute_sql(
+            &engine,
+            "CREATE INDEX big_chunked_tag_idx ON big_chunked (tag)",
+        )
+        .expect("create index");
+
+        // 36 rows x ~480 KiB inline text ≈ 17.3 MiB > 16 MiB MAX_RECORD.
+        let pad = "a".repeat(480 * 1024);
+        let mut seed = engine.begin();
+        let tid = seed
+            .table(&rizzdb_core::ObjectName::in_public("big_chunked"))
+            .expect("resolve table");
+        for i in 1..=36_i32 {
+            seed.insert(
+                tid,
+                rizzdb_core::Row::new(vec![
+                    Value::Int32(i),
+                    Value::Text(format!("{pad}-{i:04}").into()),
+                    Value::Int32(i),
+                ]),
+            )
+            .expect("seed insert");
+        }
+        seed.commit().expect("seed commit");
+        assert_no_spill_leaks(&engine, &sim, &format!("{storage}/chunked-seed"));
+
+        let spill_before = sim.appended_bytes("txn-spill-");
+        execute_sql(
+            &engine,
+            "ALTER TABLE big_chunked ALTER COLUMN tag TYPE BIGINT USING (tag * 3), ADD COLUMN note TEXT",
+        )
+        .expect(">16 MiB ALTER TABLE must succeed via chunked WAL");
+        assert!(
+            sim.appended_bytes("txn-spill-") > spill_before,
+            "{storage}: >16 MiB ALTER TABLE must spill write set and commit via chunked WAL"
+        );
+        assert_no_spill_leaks(&engine, &sim, &format!("{storage}/chunked-alter"));
+
+        let expected_sum: i64 = (1..=36_i64).map(|i| i * 3).sum();
+        assert_eq!(
+            query_rows(
+                &engine,
+                "SELECT count(*), sum(tag), count(note) FROM big_chunked"
+            ),
+            vec![vec![
+                Value::Int64(36),
+                Value::Int64(expected_sum),
+                Value::Int64(0),
+            ]]
+        );
+        assert_eq!(
+            query_rows(&engine, "SELECT id FROM big_chunked WHERE tag = 60"),
+            vec![vec![Value::Int32(20)]]
+        );
+        assert_verify_clean(&engine, &format!("{storage}/chunked-alter-live"));
+        engine.close().expect("close engine");
+    }
+
+    // Reopen from the same SimVfs and confirm WAL v2 replay matches identically.
+    {
+        let reopened = Engine::open(Arc::clone(&vfs), cfg).expect("reopen engine");
+        let expected_sum: i64 = (1..=36_i64).map(|i| i * 3).sum();
+        assert_eq!(
+            query_rows(
+                &reopened,
+                "SELECT count(*), sum(tag), count(note) FROM big_chunked"
+            ),
+            vec![vec![
+                Value::Int64(36),
+                Value::Int64(expected_sum),
+                Value::Int64(0),
+            ]]
+        );
+        assert_eq!(
+            query_rows(&reopened, "SELECT id FROM big_chunked WHERE tag = 90"),
+            vec![vec![Value::Int32(30)]]
+        );
+        assert_verify_clean(&reopened, &format!("{storage}/chunked-alter-reopen"));
+        reopened.close().expect("close reopened");
+    }
+}
+
+#[test]
+fn slow_alter_table_exceeds_max_record_chunked_wal_both_layouts() {
+    for storage in ["row", "column"] {
+        run_alter_table_exceeds_max_record_chunked_wal(storage);
+    }
+}
+
+#[test]
+fn alter_table_chunked_wal_torn_crash_atomicity_both_layouts() {
+    for storage in ["row", "column"] {
+        run_for_storage(storage, |storage| {
+            // Multi-chunk torn-WAL crash atomicity across KIND_TXN_CHUNK frames and the final
+            // KIND_CATALOG_AND_COMMIT v2 frame. Every partial cut MUST recover the exact
+            // pre-ALTER state; the full frame MUST recover the exact post-ALTER state.
+            let crash_sim = Arc::new(SimVfs::new(0x56A0_00BB));
+            let crash_vfs: Arc<dyn Vfs> = Arc::clone(&crash_sim) as Arc<dyn Vfs>;
+            let mut crash_cfg = EngineConfig {
+                write_set_spill_bytes: 32 * 1024,
+                inline_value_threshold: 8 * 1024,
+                ..Default::default()
+            };
+            crash_cfg.durable.segment_size = 2 << 20;
+            let engine = Engine::create(Arc::clone(&crash_vfs), crash_cfg.clone()).unwrap();
+            execute_sql(
+                &engine,
+                &with_storage(
+                    "CREATE TABLE crash_tbl (id INT PRIMARY KEY, body TEXT NOT NULL, tag INT NOT NULL)",
+                    storage,
+                ),
+            )
+            .unwrap();
+            execute_sql(&engine, "CREATE INDEX crash_tbl_tag_idx ON crash_tbl (tag)").unwrap();
+
+            let body_pad = "b".repeat(1500);
+            let mut seed = engine.begin();
+            let tid = seed
+                .table(&rizzdb_core::ObjectName::in_public("crash_tbl"))
+                .unwrap();
+            for i in 1..=120_i32 {
+                seed.insert(
+                    tid,
+                    rizzdb_core::Row::new(vec![
+                        Value::Int32(i),
+                        Value::Text(format!("{body_pad}-{i:03}").into()),
+                        Value::Int32(i),
+                    ]),
+                )
+                .unwrap();
+            }
+            seed.commit().unwrap();
+
+            let before_wal: Vec<(String, u64)> = crash_sim
+                .list()
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.starts_with("wal-"))
+                .map(|n| {
+                    let len = crash_sim.open_read(&n).unwrap().len().unwrap();
+                    (n, len)
+                })
+                .collect();
+
+            execute_sql(
+                &engine,
+                "ALTER TABLE crash_tbl ALTER COLUMN tag TYPE BIGINT USING (tag * 5), ADD COLUMN extra INT DEFAULT 11",
+            )
+            .unwrap();
+
+            // Snapshot live VFS bytes BEFORE drop(engine) (simulating sudden power loss).
+            let live_files: Vec<(String, Vec<u8>)> = crash_sim
+                .list()
+                .unwrap()
+                .into_iter()
+                .map(|n| {
+                    let f = crash_sim.open_read(&n).unwrap();
+                    let len = f.len().unwrap() as usize;
+                    let buf = f.read_at(0, len).unwrap();
+                    (n, buf)
+                })
+                .collect();
+            drop(engine);
+
+            let (target_seg, before_len, full_seg) = live_files
+                .iter()
+                .filter(|(n, _)| n.starts_with("wal-"))
+                .find_map(|(name, bytes)| {
+                    let before = before_wal
+                        .iter()
+                        .find(|(bn, _)| bn == name)
+                        .map_or(0, |(_, l)| *l);
+                    let after = bytes.len() as u64;
+                    (after > before).then(|| (name.clone(), before, bytes.clone()))
+                })
+                .expect("chunked ALTER TABLE must append to WAL");
+            let after_len = full_seg.len();
+            let added = after_len - before_len as usize;
+            assert!(
+                added > 100 * 1024,
+                "{storage}: expected multi-chunk WAL growth > 100 KiB, got {added}"
+            );
+
+            let pre_sum: i64 = (1..=120_i64).sum();
+            let post_sum: i64 = pre_sum * 5;
+            let cuts = [
+                before_len as usize + 16,
+                before_len as usize + added / 2,
+                after_len - 32,
+                after_len - 1,
+                after_len,
+            ];
+            for cut in cuts {
+                let torn = Arc::new(SimVfs::new(cut as u64));
+                for (name, buf) in &live_files {
+                    let mut out = torn.create(name).unwrap();
+                    if name == &target_seg {
+                        out.append(&full_seg[..cut]).unwrap();
+                    } else {
+                        out.append(buf).unwrap();
+                    }
+                    out.sync_data().unwrap();
+                }
+                let reopened = Engine::open(torn, crash_cfg.clone()).unwrap();
+                if cut < after_len {
+                    // Partial chunks or torn v2 commit frame -> exact pre-ALTER state.
+                    assert!(
+                        execute_sql(&reopened, "SELECT extra FROM crash_tbl LIMIT 1").is_err(),
+                        "{storage} cut={cut}/{after_len}: torn chunked ALTER must not expose new column"
+                    );
+                    assert_eq!(
+                        query_rows(&reopened, "SELECT count(*), sum(tag) FROM crash_tbl"),
+                        vec![vec![Value::Int64(120), Value::Int64(pre_sum)]],
+                        "{storage} cut={cut}/{after_len}: torn chunked ALTER must preserve pre-ALTER rows"
+                    );
+                } else {
+                    // Full v2 commit frame -> exact post-ALTER state.
+                    assert_eq!(
+                        query_rows(
+                            &reopened,
+                            "SELECT count(*), sum(tag), sum(extra) FROM crash_tbl"
+                        ),
+                        vec![vec![
+                            Value::Int64(120),
+                            Value::Int64(post_sum),
+                            Value::Int64(120 * 11),
+                        ]],
+                        "{storage}: complete chunked ALTER frame must recover post-ALTER rows"
+                    );
+                }
+                assert_verify_clean(&reopened, &format!("{storage}/torn-cut-{cut}"));
+                reopened.close().unwrap();
+            }
+        });
+    }
+}

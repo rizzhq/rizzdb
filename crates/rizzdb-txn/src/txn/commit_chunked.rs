@@ -763,7 +763,7 @@ impl<'e> Txn<'e> {
 
 /// Validates encoded primary-key and secondary ordered-index key lengths for one write operation
 /// before appending a chunked WAL frame (docs/internals/storage-and-wal.md, `ADR-0081`).
-fn check_write_encoded_key_lens(
+pub(super) fn check_write_encoded_key_lens(
     t: TableId,
     id: RowId,
     op: &WriteOp,
@@ -873,7 +873,8 @@ pub(crate) fn build_chunk_mutation(
     let prev = op.prev_len().map(|len| {
         let key = match &op {
             WriteOp::Delete(key, _) => key.clone(),
-            _ => None,
+            WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => def.key_of(row),
+            WriteOp::Insert(_) | WriteOp::Cancelled => None,
         };
         OwnedPrev {
             len,
