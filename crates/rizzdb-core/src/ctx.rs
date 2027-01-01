@@ -147,38 +147,33 @@ pub trait Resources {
     /// (`now()`, `CURRENT_TIMESTAMP`).
     fn statement_micros(&self) -> i64;
 
-    /// The session's active PostgreSQL `TimeZone` (`docs/internals/sql-and-types.md`), defaulting to UTC for
-    /// non-session resources.
-    fn time_zone(&self) -> &crate::TimeZone {
-        &crate::TimeZone::UTC
-    }
+    /// The session's active PostgreSQL `TimeZone` (`docs/internals/sql-and-types.md`).
+    fn time_zone(&self) -> &crate::TimeZone;
 
     /// Whether the active transaction/session is in PostgreSQL `READ ONLY` mode (`25006` on
     /// write or sequence mutation).
-    fn is_read_only(&self) -> bool {
-        false
-    }
+    fn is_read_only(&self) -> bool;
 
-    /// Looks up a user-defined enum definition by its stable [`crate::EnumTypeId`] (`docs/internals/sql-and-types.md`).
-    /// Defaults to `None` for non-session / standalone resources.
-    fn enum_def(&self, _id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
-        None
-    }
+    /// Looks up a user-defined enum definition by its stable [`crate::EnumTypeId`]
+    /// (`docs/internals/sql-and-types.md`).
+    fn enum_def(&self, id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>>;
 
     /// Generates a pseudo-random `u64` for SQL functions such as `gen_random_uuid()`.
     ///
     /// Production statements wire this to `Vfs::random_u64` (`StdVfs` OS entropy or `SimVfs`
     /// seeded stream; `ADR-0011`). Standalone resources without a VFS fall back to
     /// [`default_random_u64`].
-    fn random_u64(&self) -> u64 {
-        default_random_u64()
-    }
+    fn random_u64(&self) -> u64;
 
     /// Returns the 128-bit per-statement hash seed used by keyed query hash tables (`ADR-0011`,
     /// `ADR-0105`). Production statements derive this deterministically from the engine's
     /// `Vfs::random_u64()` seed and a monotonic statement nonce.
-    fn hash_seed(&self) -> (u64, u64) {
-        (0, 0)
+    fn hash_seed(&self) -> (u64, u64);
+
+    /// Whether this [`Resources`] handle represents an active statement context (rather than
+    /// a transaction-level overlay such as a catalog-enum wrapper over an empty statement slot).
+    fn is_active_statement(&self) -> bool {
+        true
     }
 
     /// Enters a speculative execution scope where hitting the memory budget returns
@@ -341,10 +336,15 @@ impl SharedResources {
         Self(Some(res))
     }
 
-    /// Whether there are resources (a statement is running).
+    /// Whether there are active statement resources (a statement is running).
+    ///
+    /// Returns `false` for empty handles and for transaction-level overlays wrapping an empty
+    /// statement slot.
     #[must_use]
     pub fn is_some(&self) -> bool {
-        self.0.is_some()
+        self.0
+            .as_deref()
+            .is_some_and(Resources::is_active_statement)
     }
 
     /// The resources, unmetered and never cancelled when there are none.
@@ -432,6 +432,21 @@ impl Resources for Unmetered {
     }
     fn statement_micros(&self) -> i64 {
         self.micros
+    }
+    fn time_zone(&self) -> &crate::TimeZone {
+        &crate::TimeZone::UTC
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    fn enum_def(&self, _id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+        None
+    }
+    fn random_u64(&self) -> u64 {
+        default_random_u64()
+    }
+    fn hash_seed(&self) -> (u64, u64) {
+        (0, 0)
     }
 }
 
@@ -745,6 +760,10 @@ impl Resources for OnIndexCancelResources {
         self.inner.as_ref().map_or((0, 0), |i| i.hash_seed())
     }
 
+    fn is_active_statement(&self) -> bool {
+        self.inner.as_ref().is_none_or(|i| i.is_active_statement())
+    }
+
     fn enter_speculative_raw(&self) {
         if let Some(inner) = &self.inner {
             inner.enter_speculative_raw();
@@ -789,6 +808,21 @@ mod tests {
         }
         fn statement_micros(&self) -> i64 {
             0
+        }
+        fn time_zone(&self) -> &crate::TimeZone {
+            &crate::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(&self, _id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
         }
     }
 

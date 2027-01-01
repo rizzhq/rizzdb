@@ -498,7 +498,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     Value::Text(s) => Ok(Value::Text(s)),
                     other => Ok(Value::text(
                         &other
-                            .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                            .try_format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
                             .unwrap_or_default(),
                     )),
                 }
@@ -537,7 +537,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     }
                     other => {
                         let txt = other
-                            .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                            .try_format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
                             .unwrap_or_default();
                         if !rizzdb_core::sql_ident_needs_quoting(&txt) {
                             Ok(Value::text(&txt))
@@ -686,7 +686,9 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                                 }
                                 other => {
                                     if let Some(s) = other
-                                        .pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                                        .try_pg_text_with_enums(rc.time_zone(), &|id| {
+                                            rc.enum_def(id)
+                                        })?
                                     {
                                         push_piece(&s)?;
                                     }
@@ -713,7 +715,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     other => {
                         return Ok(Value::text(
                             &other
-                                .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                                .try_format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
                                 .unwrap_or_default(),
                         ));
                     }

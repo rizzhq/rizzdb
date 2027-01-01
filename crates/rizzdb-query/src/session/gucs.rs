@@ -89,6 +89,16 @@ enum GucKey {
     StatementTimeout,
 }
 
+/// Declarative PostgreSQL GUC metadata (`guc.h` / `guc_parameters.dat`).
+#[derive(Clone, Copy, Debug)]
+struct GucMeta {
+    report_name: Option<&'static str>,
+    /// Matches PostgreSQL `GUC_NO_RESET`: `RESET <param>` and `SET <param> = DEFAULT` fail with `0A000`.
+    no_reset: bool,
+    /// Matches PostgreSQL `GUC_NO_RESET_ALL`: `RESET ALL` / `DISCARD ALL` skip this parameter.
+    no_reset_all: bool,
+}
+
 impl GucKey {
     const ALL: [Self; 13] = [
         Self::ApplicationName,
@@ -106,22 +116,54 @@ impl GucKey {
         Self::StatementTimeout,
     ];
 
-    fn report_name(self) -> Option<&'static str> {
+    const fn meta(self) -> GucMeta {
         match self {
-            Self::ApplicationName => Some("application_name"),
-            Self::ClientEncoding => Some("client_encoding"),
-            Self::DateStyle => Some("DateStyle"),
-            Self::IntervalStyle => Some("IntervalStyle"),
-            Self::TimeZone => Some("TimeZone"),
+            Self::ApplicationName => GucMeta {
+                report_name: Some("application_name"),
+                no_reset: false,
+                no_reset_all: false,
+            },
+            Self::ClientEncoding => GucMeta {
+                report_name: Some("client_encoding"),
+                no_reset: false,
+                no_reset_all: false,
+            },
+            Self::DateStyle => GucMeta {
+                report_name: Some("DateStyle"),
+                no_reset: false,
+                no_reset_all: false,
+            },
+            Self::IntervalStyle => GucMeta {
+                report_name: Some("IntervalStyle"),
+                no_reset: false,
+                no_reset_all: false,
+            },
+            Self::TimeZone => GucMeta {
+                report_name: Some("TimeZone"),
+                no_reset: false,
+                no_reset_all: false,
+            },
+            Self::TransactionReadOnly => GucMeta {
+                report_name: None,
+                no_reset: true,
+                no_reset_all: true,
+            },
             Self::SearchPath
             | Self::ExtraFloatDigits
             | Self::ClientMinMessages
             | Self::ByteaOutput
             | Self::DefaultTransactionReadOnly
-            | Self::TransactionReadOnly
             | Self::LockTimeout
-            | Self::StatementTimeout => None,
+            | Self::StatementTimeout => GucMeta {
+                report_name: None,
+                no_reset: false,
+                no_reset_all: false,
+            },
         }
+    }
+
+    const fn report_name(self) -> Option<&'static str> {
+        self.meta().report_name
     }
 }
 
@@ -884,9 +926,17 @@ impl SessionGucs {
             }
             "transaction_read_only" => {
                 let next = match value {
-                    None => self.default_transaction_read_only(),
+                    None => {
+                        return Err(Error::Unsupported {
+                            message: "parameter \"transaction_read_only\" cannot be reset"
+                                .to_owned(),
+                        });
+                    }
                     Some(v) if v.trim().trim_matches('\'').eq_ignore_ascii_case("default") => {
-                        self.default_transaction_read_only()
+                        return Err(Error::Unsupported {
+                            message: "parameter \"transaction_read_only\" cannot be reset"
+                                .to_owned(),
+                        });
                     }
                     Some(v) => Self::parse_bool_guc("transaction_read_only", v)?,
                 };
@@ -904,6 +954,12 @@ impl SessionGucs {
                 });
             }
         };
+
+        if value.is_none() && guc_key.meta().no_reset {
+            return Err(Error::Unsupported {
+                message: format!("parameter \"{raw_param}\" cannot be reset"),
+            });
+        }
 
         self.push_old_value(guc_key, action);
         let report_str = match &new_val {
@@ -943,11 +999,15 @@ impl SessionGucs {
         }
     }
 
-    /// Transactionally resets all GUCs to their startup defaults (`RESET ALL`) and returns
-    /// `GUC_REPORT` updates for parameters whose effective value changed.
+    /// Transactionally resets all resettable GUCs to their startup defaults (`RESET ALL`),
+    /// skipping parameters marked `GUC_NO_RESET_ALL` (such as `transaction_read_only`), and
+    /// returns `GUC_REPORT` updates for parameters whose effective value changed.
     pub fn reset_all(&mut self) -> Vec<(&'static str, String)> {
         let mut updates = Vec::new();
         for key in GucKey::ALL {
+            if key.meta().no_reset_all {
+                continue;
+            }
             self.push_old_value(key, GucAction::Set);
             let def_val = self.default_val(key);
             if let Some(upd) = self.apply_val(key, def_val) {

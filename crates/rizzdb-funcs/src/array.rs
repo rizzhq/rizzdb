@@ -358,9 +358,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         let elem_opt = match &elem_val {
                             Value::Null => None,
                             Value::Text(s) => Some(s.to_string()),
-                            other => {
-                                other.pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
-                            }
+                            other => other
+                                .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?,
                         };
                         let est = raw
                             .len()
@@ -456,9 +455,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         let elem_opt = match &elem_val {
                             Value::Null => None,
                             Value::Text(s) => Some(s.to_string()),
-                            other => {
-                                other.pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
-                            }
+                            other => other
+                                .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?,
                         };
                         let est = raw
                             .len()

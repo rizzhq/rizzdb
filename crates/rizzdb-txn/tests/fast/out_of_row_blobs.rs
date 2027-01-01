@@ -1124,6 +1124,24 @@ fn committed_projected_blob_reads_enforce_pre_io_budget_and_cancel_across_storag
         fn statement_micros(&self) -> i64 {
             0
         }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
+        }
     }
 
     for (label, storage) in [("row", RowStorage::Lsm), ("column", RowStorage::Column)] {
@@ -1410,6 +1428,24 @@ fn cumulative_txn_multi_row_blob_reads_enforce_budget() {
         fn statement_micros(&self) -> i64 {
             0
         }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
+        }
     }
 
     for (label, storage) in [("row", RowStorage::Lsm), ("column", RowStorage::Column)] {
@@ -1603,6 +1639,24 @@ fn index_range_chunk_columns_caps_blob_chunks_to_remaining_headroom() {
 
         fn exit_speculative_raw(&self) {
             self.speculative.fetch_sub(1, Ordering::SeqCst);
+        }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
         }
     }
 

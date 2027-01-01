@@ -207,6 +207,24 @@ impl Value {
     }
 
     /// Formats `self` in PostgreSQL v3 text wire format in `tz`, resolving [`Value::Enum`] and
+    /// enum-array labels via `enums` (`docs/internals/sql-and-types.md`), failing closed with
+    /// [`Error::InvalidValue`] if an enum label cannot be resolved.
+    pub fn try_pg_text_with_enums(
+        &self,
+        tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Result<Option<String>> {
+        match self {
+            Value::Enum(ev) => enums(ev.type_id)
+                .and_then(|def| def.label_of(ev.sort_order).map(str::to_owned))
+                .map(Some)
+                .ok_or_else(|| crate::value::missing_enum_error(*ev)),
+            Value::Array(a) => a.try_format_pg_text_with_enums(tz, enums).map(Some),
+            _ => Ok(self.pg_text_in_tz(tz)),
+        }
+    }
+
+    /// Formats `self` in PostgreSQL v3 text wire format in `tz`, resolving [`Value::Enum`] and
     /// enum-array labels via `enums` (`docs/internals/sql-and-types.md`).
     pub fn pg_text_with_enums(
         &self,
@@ -453,6 +471,34 @@ impl Value {
     }
 
     /// Appends `self` in PostgreSQL v3 text wire format in `tz` with enum catalog lookup
+    /// (`docs/internals/sql-and-types.md`), returning `Ok(false)` for SQL `NULL` and failing
+    /// closed with [`Error::InvalidValue`] if an enum definition or label is missing.
+    pub fn try_write_pg_text_with_enums(
+        &self,
+        tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        match self {
+            Value::Null => Ok(false),
+            Value::Enum(ev) => {
+                let def = enums(ev.type_id).ok_or_else(|| crate::value::missing_enum_error(*ev))?;
+                let lbl = def
+                    .label_of(ev.sort_order)
+                    .ok_or_else(|| crate::value::missing_enum_error(*ev))?;
+                out.extend_from_slice(lbl.as_bytes());
+                Ok(true)
+            }
+            Value::Array(a) => {
+                let formatted = a.try_format_pg_text_with_enums(tz, enums)?;
+                out.extend_from_slice(formatted.as_bytes());
+                Ok(true)
+            }
+            _ => Ok(self.write_pg_text_in_tz(tz, out)),
+        }
+    }
+
+    /// Appends `self` in PostgreSQL v3 text wire format in `tz` with enum catalog lookup
     /// (`docs/internals/sql-and-types.md`), returning `false` for SQL `NULL`.
     pub fn write_pg_text_with_enums(
         &self,
@@ -479,6 +525,38 @@ impl Value {
                 true
             }
             _ => self.write_pg_text_in_tz(tz, out),
+        }
+    }
+
+    /// Appends `self` in PostgreSQL v3 binary wire format with enum catalog lookup (`docs/internals/sql-and-types.md`),
+    /// returning `Ok(false)` for SQL `NULL` and failing closed with [`Error::InvalidValue`] if an
+    /// enum definition or label is missing.
+    pub fn try_write_pg_binary_with_enums(
+        &self,
+        enums: crate::ctx::EnumLookup<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        match self {
+            Value::Null => Ok(false),
+            Value::Enum(ev) => {
+                let def = enums(ev.type_id).ok_or_else(|| crate::value::missing_enum_error(*ev))?;
+                let lbl = def
+                    .label_of(ev.sort_order)
+                    .ok_or_else(|| crate::value::missing_enum_error(*ev))?;
+                out.extend_from_slice(lbl.as_bytes());
+                Ok(true)
+            }
+            Value::Array(a) => {
+                let start = out.len();
+                if let Err(e) =
+                    a.encode_pg_binary_with_enums(a.elem_type().to_data_type(), enums, out)
+                {
+                    out.truncate(start);
+                    return Err(e);
+                }
+                Ok(true)
+            }
+            _ => Ok(self.write_pg_binary(out)),
         }
     }
 
@@ -728,15 +806,6 @@ impl Value {
             }
             buf.push('\'');
         };
-        let format_enum_type_sql = |def: &crate::EnumDef| -> String {
-            let schema = def.schema_name();
-            let local = def.local_name();
-            if schema.eq_ignore_ascii_case("public") {
-                crate::sql_ident::quote_sql_ident_if_needed(local)
-            } else {
-                crate::sql_ident::quote_qualified_ident_if_needed(schema, local)
-            }
-        };
         match self {
             Value::Null => out.push_str("NULL"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -816,7 +885,7 @@ impl Value {
                 {
                     push_quoted(label, out);
                     out.push_str("::");
-                    out.push_str(&format_enum_type_sql(&def));
+                    out.push_str(&def.qualified_sql_name());
                 } else {
                     let _ = write!(out, "/*enum({}:{})*/NULL", e.type_id.get(), e.sort_order);
                 }
@@ -830,7 +899,7 @@ impl Value {
                         out,
                     );
                     out.push_str("::");
-                    out.push_str(&format_enum_type_sql(&def));
+                    out.push_str(&def.qualified_sql_name());
                     out.push_str("[]");
                 } else if matches!(a.elem_type(), super::ArrayElemType::Decimal { .. }) {
                     // ArrayElemType::Decimal uses sentinel (38, 0) for unbounded numeric arrays;

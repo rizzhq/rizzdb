@@ -1365,6 +1365,24 @@ mod tests {
             fn statement_micros(&self) -> i64 {
                 0
             }
+            fn time_zone(&self) -> &rizzdb_core::TimeZone {
+                &rizzdb_core::TimeZone::UTC
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn enum_def(
+                &self,
+                _id: rizzdb_core::EnumTypeId,
+            ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+                None
+            }
+            fn random_u64(&self) -> u64 {
+                rizzdb_core::ctx::default_random_u64()
+            }
+            fn hash_seed(&self) -> (u64, u64) {
+                (0, 0)
+            }
         }
         let res = pg_regex_match(&Cancelled, &"a".repeat(10_000), "a*b", false);
         assert!(matches!(res, Err(Error::QueryCancelled { .. })));
@@ -1512,6 +1530,24 @@ mod tests {
             }
             fn statement_micros(&self) -> i64 {
                 0
+            }
+            fn time_zone(&self) -> &rizzdb_core::TimeZone {
+                &rizzdb_core::TimeZone::UTC
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn enum_def(
+                &self,
+                _id: rizzdb_core::EnumTypeId,
+            ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+                None
+            }
+            fn random_u64(&self) -> u64 {
+                rizzdb_core::ctx::default_random_u64()
+            }
+            fn hash_seed(&self) -> (u64, u64) {
+                (0, 0)
             }
         }
         let non_ascii = "É".repeat(64);

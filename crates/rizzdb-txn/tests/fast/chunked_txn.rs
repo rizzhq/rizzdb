@@ -2045,6 +2045,24 @@ fn ordered_index_chunk_columns_meters_own_write_blobs_and_preserves_index_order(
         fn statement_micros(&self) -> i64 {
             0
         }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
+        }
     }
 
     for (label, column_primary) in [("row", false), ("column", true)] {

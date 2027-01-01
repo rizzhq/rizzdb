@@ -208,11 +208,11 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
     `ApplySink`, `Gc`, `ReplayTarget`, `CatalogView`, `Storage`, `Reader`, `HistoryTarget`), failing
     CI if any production or shared test-infra `impl` is missing from its conformance registry, is
     stale, or lacks a referencing conformance test file.
-  - `FORWARDING_WRAPPERS` verifies 12 delegating wrappers (`CheckedVfs`, `CheckedFile`,
+  - `FORWARDING_WRAPPERS` verifies 13 delegating wrappers (`CheckedVfs`, `CheckedFile`,
     `CheckedReadFile`, `BudgetedBlobReader`, `SoftResources`, `OnIndexCancelResources`,
-    `EnumOverlayResources`, `FaultyTable` for `TableReader`/`ApplySink`/`Gc`, `CatalogStorage`,
-    `CatalogReader`) forward every trait method—including defaulted methods—unless explicitly
-    exempted.
+    `EnumOverlayResources`, `TxnSpillResources`, `FaultyTable` for `TableReader`/`ApplySink`/`Gc`,
+    `CatalogStorage`, `CatalogReader`) forward every trait method—including defaulted methods—unless
+    explicitly exempted.
 - **Offline `cargo-kani` CBMC formal verification ([ADR-0118](../adr/0118-offline-cargo-kani-formal-verification-scope-and.md)):**
   Pinned `kani-verifier 0.69.0` runs nightly (`scripts/check-kani.py`, process-group timeout
   cleanup) over `#[cfg(kani)] mod verify_kani;` embedded directly in 8 production crates

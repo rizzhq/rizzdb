@@ -906,6 +906,10 @@ impl Resources for Statement {
         self.read_only
     }
 
+    fn enum_def(&self, _id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
+        None
+    }
+
     fn random_u64(&self) -> u64 {
         if let Some(rng) = self.rng.get() {
             rng()
@@ -939,7 +943,7 @@ pub(crate) fn system_utc_micros() -> i64 {
 
 /// The statement entered on `txn`, or a new engine-metered one entered until the guard drops.
 pub(crate) fn ensure(txn: &rizzdb_txn::Txn<'_>) -> Option<rizzdb_txn::StatementGuard> {
-    (!txn.statement().is_some()).then(|| {
+    (!txn.has_statement()).then(|| {
         let pool = QueryMemoryPool::from_manager(txn.memory_manager());
         let st = pool.statement();
         let _ = st.rng.set(txn.random_u64_source());
@@ -1130,6 +1134,26 @@ impl Resources for QueryMemoryPool {
 
     fn statement_micros(&self) -> i64 {
         0
+    }
+
+    fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        &rizzdb_core::TimeZone::UTC
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn enum_def(&self, _id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
+        None
+    }
+
+    fn random_u64(&self) -> u64 {
+        rizzdb_core::ctx::default_random_u64()
+    }
+
+    fn hash_seed(&self) -> (u64, u64) {
+        (0, 0)
     }
 }
 

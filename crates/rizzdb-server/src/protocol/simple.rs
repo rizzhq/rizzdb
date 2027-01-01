@@ -67,7 +67,7 @@ pub(super) fn flush_param_statuses(
     stream: &mut ClientStream,
     state: &mut SessionState,
 ) -> io::Result<()> {
-    for (k, v) in state.sql.gucs_mut().take_param_statuses() {
+    for (k, v) in state.sql.take_param_statuses() {
         write_param_status(stream, k, &v)?;
     }
     Ok(())

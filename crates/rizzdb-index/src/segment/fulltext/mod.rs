@@ -2091,6 +2091,24 @@ mod tests {
             fn statement_micros(&self) -> i64 {
                 0
             }
+            fn time_zone(&self) -> &rizzdb_core::TimeZone {
+                &rizzdb_core::TimeZone::UTC
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn enum_def(
+                &self,
+                _id: rizzdb_core::EnumTypeId,
+            ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+                None
+            }
+            fn random_u64(&self) -> u64 {
+                rizzdb_core::ctx::default_random_u64()
+            }
+            fn hash_seed(&self) -> (u64, u64) {
+                (0, 0)
+            }
         }
 
         // 1. `decode_doc_len_block` rejects count > DOC_LEN_BLOCK_DOCS (dense and sparse) and
@@ -2274,6 +2292,24 @@ mod tests {
             }
             fn statement_micros(&self) -> i64 {
                 0
+            }
+            fn time_zone(&self) -> &rizzdb_core::TimeZone {
+                &rizzdb_core::TimeZone::UTC
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn enum_def(
+                &self,
+                _id: rizzdb_core::EnumTypeId,
+            ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+                None
+            }
+            fn random_u64(&self) -> u64 {
+                rizzdb_core::ctx::default_random_u64()
+            }
+            fn hash_seed(&self) -> (u64, u64) {
+                (0, 0)
             }
         }
 

@@ -54,6 +54,24 @@ fn left_right_utf8_and_array_funcs_pre_reserve_and_cancel() {
         fn statement_micros(&self) -> i64 {
             0
         }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
+        }
     }
 
     let rc = Unmetered { micros: 0 };
@@ -258,6 +276,24 @@ fn jsonb_cancellable_ops_and_build_depth_limit() {
         fn statement_micros(&self) -> i64 {
             0
         }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
+        }
     }
 
     let nested_obj = |d: usize| {
@@ -403,6 +439,24 @@ impl Resources for TrackedResInner {
     fn statement_micros(&self) -> i64 {
         0
     }
+    fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        &rizzdb_core::TimeZone::UTC
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    fn enum_def(
+        &self,
+        _id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        None
+    }
+    fn random_u64(&self) -> u64 {
+        rizzdb_core::ctx::default_random_u64()
+    }
+    fn hash_seed(&self) -> (u64, u64) {
+        (0, 0)
+    }
 }
 
 struct TrackedRes(std::sync::Arc<TrackedResInner>);
@@ -439,6 +493,24 @@ impl Resources for TrackedRes {
     fn statement(&self) -> rizzdb_core::ctx::SharedResources {
         let arc: std::sync::Arc<TrackedResInner> = std::sync::Arc::clone(&self.0);
         rizzdb_core::ctx::SharedResources::new(arc)
+    }
+    fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        &rizzdb_core::TimeZone::UTC
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    fn enum_def(
+        &self,
+        _id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        None
+    }
+    fn random_u64(&self) -> u64 {
+        rizzdb_core::ctx::default_random_u64()
+    }
+    fn hash_seed(&self) -> (u64, u64) {
+        (0, 0)
     }
 }
 
@@ -634,6 +706,24 @@ fn array_contains_parity_hash_fast_path_and_cancellation() {
         }
         fn statement_micros(&self) -> i64 {
             0
+        }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
         }
     }
 
@@ -1129,6 +1219,24 @@ fn review_regressions_json_escape_odd_cancel_and_decimal_float_parity() {
         fn statement_micros(&self) -> i64 {
             0
         }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
+        }
     }
 
     let d = Value::from_date(Date::from_ymd(2026, 12, 30).unwrap());
@@ -1200,6 +1308,24 @@ fn quote_ident_and_format_i_delegate_and_meter_before_alloc() {
         }
         fn statement_micros(&self) -> i64 {
             0
+        }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
         }
     }
 
@@ -1285,6 +1411,24 @@ fn to_char_decimal_scaling_avoids_pow_overflow_and_saturation() {
         }
         fn statement_micros(&self) -> i64 {
             0
+        }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
         }
     }
 
@@ -1405,6 +1549,24 @@ fn non_ascii_lower_upper_reserves_3x_expansion() {
         fn statement_micros(&self) -> i64 {
             0
         }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
+        }
     }
 
     // "İ" is 2 UTF-8 bytes and lowercases to 3 bytes; "ß" is 2 bytes and uppercases to "SS" (2 bytes,
@@ -1457,6 +1619,21 @@ fn between_json_rejection_and_non_utc_tz_comparisons() {
         }
         fn time_zone(&self) -> &TimeZone {
             &self.0
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
         }
     }
 

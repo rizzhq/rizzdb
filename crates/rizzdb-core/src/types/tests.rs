@@ -1937,3 +1937,106 @@ fn pg_text_param_and_coerce_for_param_preserve_pg_inputs_and_numeric_scale() {
         assert_eq!(err.sqlstate(), "42804");
     }
 }
+
+#[test]
+fn enum_formatting_fails_closed_without_catalog_lookup_and_qualifies_sql_names() {
+    use crate::array_val::ArrayVal;
+    use crate::json::value_to_json_with_enums;
+    use crate::schema::EnumDef;
+    use crate::semantics::CastRegistry;
+    use crate::types::ArrayElemType;
+    use crate::{EnumTypeId, TimeZone};
+    use alloc::sync::Arc;
+
+    let id = EnumTypeId::new(11);
+    let def = Arc::new(EnumDef::new(id, "mood".to_owned(), &["sad", "happy"]).unwrap());
+    let happy = def.parse_value("happy").unwrap();
+    let arr = Value::Array(
+        ArrayVal::from_1d(ArrayElemType::Enum(id), core::slice::from_ref(&happy)).unwrap(),
+    );
+    let no_enums = |_id: EnumTypeId| None;
+    let with_enums = |eid: EnumTypeId| (eid == id).then(|| Arc::clone(&def));
+
+    // Without catalog lookup, all SQL/JSON/wire/param-bind formatters fail closed instead of
+    // fabricating `"enum(id:ord)"`.
+    assert!(matches!(
+        happy.try_format_text_with_enums(&TimeZone::UTC, &no_enums),
+        Err(Error::InvalidValue { .. })
+    ));
+    assert!(matches!(
+        arr.try_format_text_with_enums(&TimeZone::UTC, &no_enums),
+        Err(Error::InvalidValue { .. })
+    ));
+    assert!(matches!(
+        CastRegistry::cast_scalar_with_enums(happy.clone(), DataType::Text, &TimeZone::UTC, None),
+        Err(Error::InvalidValue { .. })
+    ));
+    assert!(matches!(
+        value_to_json_with_enums(&happy, &TimeZone::UTC, &no_enums),
+        Err(Error::InvalidValue { .. })
+    ));
+    assert!(matches!(
+        DataType::Text.bind_param_value(happy.clone()),
+        Err(Error::InvalidValue { .. })
+    ));
+    let mut bin = Vec::new();
+    assert!(matches!(
+        DataType::Enum(id).write_pg_binary_value(&happy, &mut bin),
+        Err(Error::InvalidValue { .. })
+    ));
+    let mut txt = Vec::new();
+    assert!(matches!(
+        DataType::Enum(id).write_pg_text_value_with_enums(
+            &happy,
+            &TimeZone::UTC,
+            &no_enums,
+            &mut txt
+        ),
+        Err(Error::InvalidValue { .. })
+    ));
+    assert!(
+        DataType::Enum(id)
+            .write_pg_text_value_with_enums(&happy, &TimeZone::UTC, &with_enums, &mut txt)
+            .unwrap()
+    );
+    assert_eq!(txt, b"happy");
+
+    // With catalog lookup, all paths resolve the real label.
+    assert_eq!(
+        happy
+            .try_format_text_with_enums(&TimeZone::UTC, &with_enums)
+            .unwrap()
+            .as_deref(),
+        Some("happy")
+    );
+    assert_eq!(
+        arr.try_format_text_with_enums(&TimeZone::UTC, &with_enums)
+            .unwrap()
+            .as_deref(),
+        Some("{happy}")
+    );
+    assert_eq!(
+        DataType::Text
+            .bind_param_value_with_ctx(happy.clone(), &TimeZone::UTC, &with_enums)
+            .unwrap(),
+        Value::text("happy")
+    );
+    assert_eq!(
+        value_to_json_with_enums(&happy, &TimeZone::UTC, &with_enums)
+            .unwrap()
+            .as_str(),
+        "\"happy\""
+    );
+
+    // Unconditional schema qualification (including `public.mood`) for internal SQL deparsing.
+    assert_eq!(def.qualified_sql_name(), "public.mood");
+    let mut ty_sql = String::new();
+    DataType::Enum(id).write_sql_type_with_enums(&with_enums, &mut ty_sql);
+    assert_eq!(ty_sql, "public.mood");
+    let mut lit_sql = String::new();
+    happy.write_sql_literal_with_enums(&mut lit_sql, &with_enums);
+    assert_eq!(lit_sql, "'happy'::public.mood");
+    let mut arr_lit_sql = String::new();
+    arr.write_sql_literal_with_enums(&mut arr_lit_sql, &with_enums);
+    assert_eq!(arr_lit_sql, "'{happy}'::public.mood[]");
+}

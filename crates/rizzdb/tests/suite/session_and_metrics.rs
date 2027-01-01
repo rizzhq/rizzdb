@@ -717,3 +717,123 @@ fn embedded_facade_gucs_search_path_cancel_and_resource_bounds_parity() -> rizzd
 
     Ok(())
 }
+
+#[test]
+fn bulk_load_and_embedded_session_enforce_enum_checks_and_read_only_gucs() -> rizzdb::Result<()> {
+    use rizzdb::Value;
+
+    let db = Database::in_memory()?;
+    db.execute("CREATE TYPE mood AS ENUM ('sad', 'happy')")?;
+    db.execute(
+        "CREATE TABLE bulk_enum (id INT PRIMARY KEY, m mood NOT NULL, CHECK (m::text = 'happy'))",
+    )?;
+    db.execute("CREATE TABLE bulk_parent (id INT PRIMARY KEY)")?;
+    db.execute("INSERT INTO bulk_parent VALUES (1)")?;
+    db.execute(
+        "CREATE TABLE bulk_enum_fk ( \
+             id INT PRIMARY KEY, \
+             pid INT NOT NULL REFERENCES bulk_parent(id), \
+             m mood NOT NULL, \
+             CHECK (m::text = 'happy') \
+         )",
+    )?;
+    db.execute("CREATE SEQUENCE emb_seq START 1")?;
+
+    let mood_def = db
+        .engine_arc()
+        .begin_read_only()
+        .resolve_enum("mood", &["public".to_owned()])
+        .expect("mood enum");
+    let happy = mood_def.parse_value("happy")?;
+    let sad = mood_def.parse_value("sad")?;
+
+    // 1. Direct bulk_load path enforces CHECK (m::text = 'happy') with live enum labels.
+    let rep = db.bulk_load("bulk_enum", vec![vec![Value::Int32(1), happy.clone()]])?;
+    assert_eq!(rep, 1);
+    let err = db
+        .bulk_load("bulk_enum", vec![vec![Value::Int32(2), sad.clone()]])
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::CheckViolation { .. }),
+        "expected CheckViolation on direct bulk_load, got {err:?}"
+    );
+
+    // 2. FK-constrained single-txn bulk_load path also enforces CHECK (m::text = 'happy').
+    let rep = db.bulk_load(
+        "bulk_enum_fk",
+        vec![vec![Value::Int32(10), Value::Int32(1), happy]],
+    )?;
+    assert_eq!(rep, 1);
+    let err = db
+        .bulk_load(
+            "bulk_enum_fk",
+            vec![vec![Value::Int32(11), Value::Int32(1), sad]],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::CheckViolation { .. }),
+        "expected CheckViolation on constrained bulk_load, got {err:?}"
+    );
+
+    // 3. Embedded Connection: RESET transaction_read_only -> Unsupported (0A000),
+    //    RESET ALL inside BEGIN READ ONLY keeps transaction_read_only = on and blocks writes/nextval.
+    let mut conn = db.connect();
+    conn.execute("BEGIN READ ONLY")?;
+    assert!(matches!(
+        conn.execute("RESET transaction_read_only"),
+        Err(Error::Unsupported { .. })
+    ));
+    assert!(matches!(
+        conn.execute("SET transaction_read_only = DEFAULT"),
+        Err(Error::Unsupported { .. })
+    ));
+    conn.execute("RESET ALL")?;
+    assert_eq!(conn.show_guc("transaction_read_only")?, "on");
+    assert!(matches!(
+        conn.execute("INSERT INTO bulk_parent VALUES (99)"),
+        Err(Error::ReadOnlyTransaction)
+    ));
+    assert!(matches!(
+        conn.execute("SELECT nextval('emb_seq')"),
+        Err(Error::ReadOnlyTransaction)
+    ));
+    conn.execute("ROLLBACK")?;
+
+    // 4. Embedded PreparedStatement WriteMemo invalidates on `SET TimeZone`.
+    conn.execute("CREATE TABLE emb_tz (id INT PRIMARY KEY, ts TIMESTAMPTZ NOT NULL)")?;
+    let ins = db.prepare("INSERT INTO emb_tz VALUES ($1, TIMESTAMPTZ '2026-01-01 12:00:00')")?;
+    conn.execute("SET TimeZone = 'UTC'")?;
+    conn.execute_prepared(&ins, &[Value::Int32(1)])?;
+    conn.execute("SET TimeZone = 'Asia/Tokyo'")?;
+    conn.execute_prepared(&ins, &[Value::Int32(2)])?;
+    conn.execute("SET TimeZone = 'UTC'")?;
+    let rows = conn
+        .query("SELECT id, ts::text FROM emb_tz ORDER BY id")?
+        .into_raw();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int32(1), Value::text("2026-01-01 12:00:00+00")],
+            vec![Value::Int32(2), Value::text("2026-01-01 03:00:00+00")],
+        ]
+    );
+
+    // 5. Unentered read-only Txn on an engine with live ENUMs must still report
+    //    `!has_statement()` / `!statement().is_some()` and evaluate `now()` from the wall clock
+    //    rather than Unix epoch 0 (`1970-01-01`).
+    let engine = db.engine_arc();
+    let ro = engine.begin_read_only();
+    assert!(!ro.has_statement());
+    assert!(!ro.statement().is_some());
+    let rs = rizzdb_query::execute_sql_query(&ro, "SELECT now()")?;
+    let now_val = rs.to_rows()[0][0].clone();
+    match now_val {
+        Value::Timestamptz(ts) => assert!(
+            ts.micros() > 1_000_000_000_000_000,
+            "expected wall-clock now(), got epoch-adjacent {}",
+            ts.micros()
+        ),
+        other => panic!("expected Timestamptz from now(), got {other:?}"),
+    }
+    Ok(())
+}

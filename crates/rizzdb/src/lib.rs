@@ -567,8 +567,10 @@ impl Database {
         }
 
         let ro = self.engine.begin_read_only();
-        let compiled = rizzdb_query::CompiledTableConstraints::compile_for_txn(&ro, &def)?;
         let statement = self.statement();
+        let _entered = statement.enter_in_txn(&ro);
+        let compiled = rizzdb_query::CompiledTableConstraints::compile_for_txn(&ro, &def)?;
+        let eval_resources = ro.eval_resources();
         statement.check_now()?;
         let has_checks = !def.constraints.checks.is_empty();
         let has_bounds = !def.constraints.type_bounds.is_empty();
@@ -601,7 +603,7 @@ impl Database {
                 let row = rizzdb_core::Row::new(full);
                 def.check_row(&row)?;
                 if has_checks {
-                    compiled.check_row(&def, &row, statement.as_ref())?;
+                    compiled.check_row(&def, &row, &eval_resources)?;
                 }
                 Ok(row)
             };
@@ -620,12 +622,14 @@ impl Database {
         table_id: rizzdb_core::TableId,
         def: &rizzdb_core::TableDef,
         rows: I,
-        statement: &rizzdb_query::Statement,
+        statement: &Arc<rizzdb_query::Statement>,
     ) -> Result<usize>
     where
         I: IntoIterator<Item = Vec<Value>>,
     {
+        let _entered = statement.enter_in_txn(tx);
         let compiled = rizzdb_query::CompiledTableConstraints::compile_for_txn(tx, def)?;
+        let eval_resources = tx.eval_resources();
         let has_checks = !def.constraints.checks.is_empty();
         let has_fks = !def.constraints.foreign_keys.is_empty();
         let has_self_ref_fk = def
@@ -649,7 +653,7 @@ impl Database {
             let row = rizzdb_core::Row::new(full);
             def.check_row(&row)?;
             if has_checks {
-                compiled.check_row(def, &row, statement)?;
+                compiled.check_row(def, &row, &eval_resources)?;
             }
             if has_fks && !has_self_ref_fk {
                 rizzdb_query::check_row_foreign_keys(tx, def, &row)?;
@@ -741,7 +745,7 @@ impl Database {
             }
             total
         } else {
-            self.insert_constrained_rows(&mut tx, table_id, &def, rows, statement.as_ref())?
+            self.insert_constrained_rows(&mut tx, table_id, &def, rows, &statement)?
         };
         if count > 0 {
             tx.commit()?;
@@ -1048,23 +1052,7 @@ impl Connection {
             let _ = scratch.set_param_with_action(param, value, action)?;
             return Ok(());
         }
-        if param.eq_ignore_ascii_case("transaction_read_only") {
-            let ro = match value {
-                None => self.sql.gucs().default_transaction_read_only(),
-                Some(v) if v.trim().trim_matches('\'').eq_ignore_ascii_case("default") => {
-                    self.sql.gucs().default_transaction_read_only()
-                }
-                Some(v) => rizzdb_query::SessionGucs::parse_bool_guc("transaction_read_only", v)?,
-            };
-            if self.sql.in_transaction() {
-                self.sql.set_transaction_read_only(ro)?;
-            }
-            return Ok(());
-        }
-        let _ = self
-            .sql
-            .gucs_mut()
-            .set_param_with_action(param, value, action)?;
+        let _ = self.sql.set_guc(param, value, action)?;
         Ok(())
     }
 
@@ -1072,10 +1060,13 @@ impl Connection {
     pub fn reset_guc(&mut self, param: Option<&str>) -> Result<()> {
         match param {
             None => {
-                let _ = self.sql.gucs_mut().reset_all();
+                let _ = self.sql.reset_all_gucs();
                 Ok(())
             }
-            Some(p) => self.set_guc(p, None, false),
+            Some(p) => {
+                let _ = self.sql.reset_guc(p)?;
+                Ok(())
+            }
         }
     }
 
@@ -1342,7 +1333,7 @@ impl Connection {
                             message: "DISCARD ALL cannot run inside a transaction block".to_owned(),
                         });
                     }
-                    let _ = self.sql.gucs_mut().reset_all();
+                    let _ = self.sql.reset_all_gucs();
                     self.sql.reset_seq_state();
                     Ok(SqlResult::Ddl)
                 }

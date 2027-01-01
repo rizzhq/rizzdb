@@ -578,7 +578,10 @@ impl<R: Reader> CatalogReader<'_, R> {
                         let expr_sql = if let Some(sql) = def.constraints.default_exprs.get(&cid) {
                             Some(sql.clone())
                         } else {
-                            def.insert_default_fallback(cid).format_text()
+                            def.insert_default_fallback(cid)
+                                .try_format_text_with_enums(stmt.get().time_zone(), &|id| {
+                                    self.inner.enum_def(id)
+                                })?
                         };
                         if let Some(sql) = expr_sql {
                             rows.push(vec![
@@ -766,7 +769,9 @@ impl<R: Reader> CatalogReader<'_, R> {
                             Value::text(sql)
                         } else {
                             def.insert_default_fallback(cid)
-                                .format_text()
+                                .try_format_text_with_enums(stmt.get().time_zone(), &|id| {
+                                    self.inner.enum_def(id)
+                                })?
                                 .map_or(Value::Null, |s| Value::text(&s))
                         };
                         let bound = def.constraints.type_bounds.get(&cid).copied();

@@ -6,12 +6,43 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rizzdb_core::hash::SipMap;
-use rizzdb_core::{CatalogVersion, DataType};
+use rizzdb_core::{CatalogVersion, DataType, TimeZone};
 
 use crate::Prepared;
 
 /// Maximum SQL statement length eligible for [`PlanCache`] storage (64 KiB).
 pub const MAX_PLAN_CACHE_SQL_BYTES: usize = 64 * 1024;
+
+/// Unified binding environment key shared across all SQL caches (`PlanCache`, `Memo`,
+/// `WriteMemo`, `WriteShapeCache`, and pgwire `cached_desc`).
+///
+/// Any DDL commit, `SET TimeZone`, or `SET search_path` produces a distinct key so cached plans,
+/// folded `TIMESTAMPTZ` literals, and schema-resolved targets never bleed across session GUC
+/// changes or DDL boundaries.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BindEnvKey {
+    /// Committed catalog version the statement was bound against.
+    pub catalog_version: CatalogVersion,
+    /// Session PostgreSQL `TimeZone` governing `TIMESTAMPTZ` folding and casts.
+    pub time_zone: TimeZone,
+    /// Parsed `search_path` schema resolution order.
+    pub search_path: Arc<[String]>,
+}
+
+impl BindEnvKey {
+    /// Approximate heap bytes retained by this key (for session memory metering).
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let sp_bytes: usize = self
+            .search_path
+            .iter()
+            .map(|s| s.len().saturating_add(std::mem::size_of::<String>()))
+            .sum();
+        std::mem::size_of::<Self>()
+            .saturating_add(self.time_zone.name().len())
+            .saturating_add(sp_bytes)
+    }
+}
 
 /// What a plan is cached under.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -20,8 +51,8 @@ pub struct PlanKey {
     pub text: Arc<str>,
     /// The parameter types it was bound with.
     pub params: Vec<DataType>,
-    /// The catalog version it was planned at.
-    pub version: CatalogVersion,
+    /// The binding environment (catalog version, time zone, search path) it was planned under.
+    pub env: BindEnvKey,
 }
 
 /// A cached outcome: the plan, or `None` for a statement the engine does not cover.
@@ -102,7 +133,11 @@ mod tests {
         PlanKey {
             text: Arc::from(text),
             params: vec![DataType::Int64],
-            version: CatalogVersion::new(version),
+            env: BindEnvKey {
+                catalog_version: CatalogVersion::new(version),
+                time_zone: TimeZone::UTC,
+                search_path: Arc::from(["public".to_owned()]),
+            },
         }
     }
 
@@ -112,11 +147,17 @@ mod tests {
         assert!(c.get(&key("a", 1)).is_none());
         c.insert(key("a", 1), None);
         assert_eq!(c.get(&key("a", 1)).map(|p| p.is_none()), Some(true));
-        // Another catalog version or parameter type is another plan.
+        // Another catalog version, parameter type, time zone, or search path is another plan.
         assert!(c.get(&key("a", 2)).is_none());
         let mut other = key("a", 1);
         other.params = vec![DataType::Text];
         assert!(c.get(&other).is_none());
+        let mut other_tz = key("a", 1);
+        other_tz.env.time_zone = TimeZone::parse("Asia/Tokyo").unwrap();
+        assert!(c.get(&other_tz).is_none());
+        let mut other_sp = key("a", 1);
+        other_sp.env.search_path = Arc::from(["app".to_owned(), "public".to_owned()]);
+        assert!(c.get(&other_sp).is_none());
         c.insert(key("b", 1), None);
         c.insert(key("c", 1), None);
         assert_eq!(c.len(), 2);

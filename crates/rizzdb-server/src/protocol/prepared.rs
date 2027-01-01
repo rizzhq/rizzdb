@@ -465,7 +465,6 @@ pub(super) fn describe_statement_with_params(
     stmt_name: &str,
 ) -> Result<(StatementDesc, Vec<Option<DataType>>)> {
     let staged_ddl = state.sql.txn().is_some_and(|tx| tx.has_staged_ddl());
-    let cat_ver = state.current_catalog_version();
     if let Some(stmt) = state.statements.get(stmt_name) {
         match &stmt.kind {
             StatementKind::Empty => return Ok(((Vec::new(), None), Vec::new())),
@@ -522,9 +521,9 @@ pub(super) fn describe_statement_with_params(
             }
             StatementKind::Control(_) => return Ok(((Vec::new(), None), Vec::new())),
             StatementKind::Sql {
-                cached_desc: Some((v, sp, param_types, desc)),
+                cached_desc: Some((env, param_types, desc)),
                 ..
-            } if !staged_ddl && *v == cat_ver && sp == state.sql.gucs().search_path() => {
+            } if !staged_ddl && *env == state.current_bind_env() => {
                 return Ok((desc.clone(), param_types.clone()));
             }
             StatementKind::Sql { .. } => {}
@@ -562,14 +561,19 @@ pub(super) fn describe_statement_with_params(
     let deadline = crate::clock::opt_deadline(state.effective_statement_timeout());
     check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
     let stmt_ctx = session_statement(state, deadline);
-    let desc: PreparedDescription = if let Some(tx) = state.sql.txn() {
-        stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?
-    } else {
-        let ro = state.engine.begin_read_only();
-        stmt_ctx.run(&ro, || {
-            prepared.describe_with_param_hints(&ro, &param_hints)
-        })?
-    };
+    let (desc, described_cat_ver): (PreparedDescription, rizzdb_core::CatalogVersion) =
+        if let Some(tx) = state.sql.txn() {
+            let ver = tx.snapshot().catalog_version;
+            let d = stmt_ctx.run(tx, || prepared.describe_with_param_hints(tx, &param_hints))?;
+            (d, ver)
+        } else {
+            let ro = state.engine.begin_read_only();
+            let ver = ro.snapshot().catalog_version;
+            let d = stmt_ctx.run(&ro, || {
+                prepared.describe_with_param_hints(&ro, &param_hints)
+            })?;
+            (d, ver)
+        };
     check_frame_cancel_or_timeout(&state.cancel_flag, deadline, 0)?;
     let n = desc.param_types.len().max(declared_param_oids.len());
     let mut oids = Vec::with_capacity(n);
@@ -609,7 +613,7 @@ pub(super) fn describe_statement_with_params(
             None => *result_shape = Some(shape),
         }
     }
-    let cur_search_path = state.sql.gucs().search_path().to_owned();
+    let cur_env = state.bind_env_at(described_cat_ver);
     let col_bytes: usize = result.1.as_ref().map_or(0, |cols| {
         cols.iter()
             .map(|(name, _)| {
@@ -628,7 +632,7 @@ pub(super) fn describe_statement_with_params(
                 .saturating_mul(std::mem::size_of::<Option<DataType>>()),
         )
         .saturating_add(col_bytes)
-        .saturating_add(cur_search_path.len());
+        .saturating_add(cur_env.approx_bytes());
     let _post_desc_mem = match &state.query_pool {
         Some(pool) if desc_bytes > pre_desc_bytes => {
             Some(pool.reserve(desc_bytes - pre_desc_bytes)?)
@@ -660,12 +664,7 @@ pub(super) fn describe_statement_with_params(
                         .as_mut()
                         .is_none_or(|mem| mem.resize(new_stmt_bytes).is_ok());
                 if can_cache {
-                    *cached_desc = Some((
-                        cat_ver,
-                        cur_search_path,
-                        desc.param_types.clone(),
-                        result.clone(),
-                    ));
+                    *cached_desc = Some((cur_env, desc.param_types.clone(), result.clone()));
                     stmt.approx_bytes = new_stmt_bytes;
                     stmt.cached_desc_bytes = desc_bytes;
                     state.statements_bytes = next_total;

@@ -401,7 +401,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         }
                         other => {
                             k_owned = other
-                                .format_text_with_enums(tz, &|id| rc.enum_def(id))
+                                .try_format_text_with_enums(tz, &|id| rc.enum_def(id))?
                                 .unwrap_or_default();
                             &k_owned
                         }

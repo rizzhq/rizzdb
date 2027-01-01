@@ -228,7 +228,7 @@ impl JsonbObjectAggState {
                 });
             }
             other => other
-                .format_text_with_enums(mem.time_zone(), &|id| mem.enum_def(id))
+                .try_format_text_with_enums(mem.time_zone(), &|id| mem.enum_def(id))?
                 .unwrap_or_default(),
         };
         if mem.metered() {

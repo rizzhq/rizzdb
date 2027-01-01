@@ -570,7 +570,7 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
             b's' => match val {
                 Value::Null => String::new(),
                 other => other
-                    .pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                    .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
                     .unwrap_or_default(),
             },
             b'I' => match val {
@@ -582,7 +582,7 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
                 }
                 other => {
                     let s = other
-                        .pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                        .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
                         .unwrap_or_default();
                     if !rizzdb_core::sql_ident_needs_quoting(&s) {
                         s
@@ -598,7 +598,7 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
                 Value::Null => "NULL".to_owned(),
                 other => quote_literal_pg(
                     &other
-                        .pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                        .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
                         .unwrap_or_default(),
                 ),
             },

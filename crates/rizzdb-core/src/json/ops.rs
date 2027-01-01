@@ -1438,12 +1438,7 @@ fn write_value_as_json_opt_enums(
                 reserve_json_out(out.len(), est, scratch, max_out)?;
                 write_json_str(out, &s);
             }
-            None => {
-                let fallback = format!("enum({}:{})", ev.type_id.get(), ev.sort_order);
-                let est = json_escaped_len(&fallback).saturating_add(2);
-                reserve_json_out(out.len(), est, scratch, max_out)?;
-                write_json_str(out, &fallback);
-            }
+            None => return Err(crate::value::missing_enum_error(*ev)),
         }
         return Ok(());
     }
@@ -1714,6 +1709,21 @@ mod tests {
         }
         fn statement_micros(&self) -> i64 {
             0
+        }
+        fn time_zone(&self) -> &crate::TimeZone {
+            &crate::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(&self, _id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            crate::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
         }
     }
 
@@ -2022,6 +2032,21 @@ mod tests {
         fn statement_micros(&self) -> i64 {
             0
         }
+        fn time_zone(&self) -> &crate::TimeZone {
+            &crate::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(&self, _id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            crate::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
+        }
     }
 
     struct TrackedRes(alloc::sync::Arc<TrackedResInner>);
@@ -2054,6 +2079,21 @@ mod tests {
         }
         fn statement_micros(&self) -> i64 {
             0
+        }
+        fn time_zone(&self) -> &crate::TimeZone {
+            self.0.time_zone()
+        }
+        fn is_read_only(&self) -> bool {
+            self.0.is_read_only()
+        }
+        fn enum_def(&self, id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+            self.0.enum_def(id)
+        }
+        fn random_u64(&self) -> u64 {
+            self.0.random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            self.0.hash_seed()
         }
         fn statement(&self) -> crate::ctx::SharedResources {
             let arc: alloc::sync::Arc<TrackedResInner> = alloc::sync::Arc::clone(&self.0);

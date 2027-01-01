@@ -536,7 +536,7 @@ pub(super) fn execute_control(
         ControlCommand::Commit => {
             state.portals.clear();
             let outcome = state.sql.commit_explicit()?;
-            let param_statuses = state.sql.gucs_mut().take_param_statuses();
+            let param_statuses = state.sql.take_param_statuses();
             let tag = match outcome {
                 CommitOutcome::RolledBackAborted => "ROLLBACK",
                 CommitOutcome::Committed(_) | CommitOutcome::NoActiveTransaction => "COMMIT",
@@ -549,7 +549,7 @@ pub(super) fn execute_control(
         ControlCommand::Rollback => {
             state.portals.clear();
             state.sql.rollback_explicit();
-            let param_statuses = state.sql.gucs_mut().take_param_statuses();
+            let param_statuses = state.sql.take_param_statuses();
             Ok(PortalResult::Command {
                 tag: "ROLLBACK".to_owned(),
                 param_statuses,
@@ -561,7 +561,7 @@ pub(super) fn execute_control(
         }
         ControlCommand::ReleaseSavepoint(name) => {
             state.sql.release_savepoint(name)?;
-            let param_statuses = state.sql.gucs_mut().take_param_statuses();
+            let param_statuses = state.sql.take_param_statuses();
             Ok(PortalResult::Command {
                 tag: "RELEASE".to_owned(),
                 param_statuses,
@@ -570,7 +570,7 @@ pub(super) fn execute_control(
         ControlCommand::RollbackToSavepoint(name) => {
             state.sql.rollback_to_savepoint(name)?;
             state.portals.clear();
-            let param_statuses = state.sql.gucs_mut().take_param_statuses();
+            let param_statuses = state.sql.take_param_statuses();
             Ok(PortalResult::Command {
                 tag: "ROLLBACK".to_owned(),
                 param_statuses,
@@ -589,32 +589,12 @@ pub(super) fn execute_control(
                 });
             }
             state.sql.ensure_implicit(implicit_eligible)?;
-            if param.eq_ignore_ascii_case("transaction_read_only") {
-                let ro = match value.as_deref() {
-                    None => state.sql.gucs().default_transaction_read_only(),
-                    Some(v) if v.trim().trim_matches('\'').eq_ignore_ascii_case("default") => {
-                        state.sql.gucs().default_transaction_read_only()
-                    }
-                    Some(v) => {
-                        rizzdb_query::SessionGucs::parse_bool_guc("transaction_read_only", v)?
-                    }
-                };
-                state.sql.set_transaction_read_only(ro)?;
-                return Ok(PortalResult::Command {
-                    tag: "SET".to_owned(),
-                    param_statuses: Vec::new(),
-                });
-            }
             let action = if *local {
                 GucAction::Local
             } else {
                 GucAction::Set
             };
-            let status =
-                state
-                    .sql
-                    .gucs_mut()
-                    .set_param_with_action(param, value.as_deref(), action)?;
+            let status = state.sql.set_guc(param, value.as_deref(), action)?;
             Ok(PortalResult::Command {
                 tag: "SET".to_owned(),
                 param_statuses: status.into_iter().collect(),
@@ -623,13 +603,8 @@ pub(super) fn execute_control(
         ControlCommand::Reset(param) => {
             state.sql.ensure_implicit(implicit_eligible)?;
             let param_statuses = match param {
-                None => state.sql.gucs_mut().reset_all(),
-                Some(name) => state
-                    .sql
-                    .gucs_mut()
-                    .set_param(name, None)?
-                    .into_iter()
-                    .collect(),
+                None => state.sql.reset_all_gucs(),
+                Some(name) => state.sql.reset_guc(name)?.into_iter().collect(),
             };
             Ok(PortalResult::Command {
                 tag: "RESET".to_owned(),
@@ -714,7 +689,7 @@ pub(super) fn execute_control(
                 state.clear_statements();
                 state.portals.clear();
                 state.sql.reset_seq_state();
-                let param_statuses = state.sql.gucs_mut().reset_all();
+                let param_statuses = state.sql.reset_all_gucs();
                 Ok(PortalResult::Command {
                     tag: "DISCARD ALL".to_owned(),
                     param_statuses,

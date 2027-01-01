@@ -172,15 +172,57 @@ impl SqlSession {
         &mut self.txn
     }
 
-    /// Session GUCs.
+    /// Session GUCs (read-only view).
     #[must_use]
     pub fn gucs(&self) -> &SessionGucs {
         &self.gucs
     }
 
-    /// Mutable session GUCs.
-    pub fn gucs_mut(&mut self) -> &mut SessionGucs {
-        &mut self.gucs
+    /// Sets or resets a single session/local GUC parameter through the single session authority,
+    /// enforcing `GUC_NO_RESET` (`0A000`), `transaction_read_only` transition rules (`25001`),
+    /// and read-only principal restrictions (`42501`).
+    pub fn set_guc(
+        &mut self,
+        param: &str,
+        value: Option<&str>,
+        action: GucAction,
+    ) -> Result<Option<(&'static str, String)>> {
+        if param.eq_ignore_ascii_case("transaction_read_only") {
+            let ro = match value {
+                None => {
+                    return Err(Error::Unsupported {
+                        message: "parameter \"transaction_read_only\" cannot be reset".to_owned(),
+                    });
+                }
+                Some(v) if v.trim().trim_matches('\'').eq_ignore_ascii_case("default") => {
+                    return Err(Error::Unsupported {
+                        message: "parameter \"transaction_read_only\" cannot be reset".to_owned(),
+                    });
+                }
+                Some(v) => SessionGucs::parse_bool_guc("transaction_read_only", v)?,
+            };
+            self.set_transaction_read_only(ro)?;
+            return Ok(None);
+        }
+        self.gucs.set_param_with_action(param, value, action)
+    }
+
+    /// Resets a single GUC parameter (`RESET <param>`), failing with `0A000` for parameters marked
+    /// `GUC_NO_RESET` (such as `transaction_read_only`).
+    pub fn reset_guc(&mut self, param: &str) -> Result<Option<(&'static str, String)>> {
+        self.set_guc(param, None, GucAction::Set)
+    }
+
+    /// Resets all resettable GUCs (`RESET ALL` / `DISCARD ALL`), skipping `GUC_NO_RESET_ALL`
+    /// parameters (such as `transaction_read_only`).
+    pub fn reset_all_gucs(&mut self) -> Vec<(&'static str, String)> {
+        self.gucs.reset_all()
+    }
+
+    /// Drains pending PostgreSQL `ParameterStatus` updates queued by `COMMIT` / `ROLLBACK` /
+    /// savepoint transitions.
+    pub fn take_param_statuses(&mut self) -> Vec<(&'static str, String)> {
+        self.gucs.take_param_statuses()
     }
 
     /// Shared per-session `currval`/`lastval` state.
@@ -254,7 +296,9 @@ impl SqlSession {
         let engine = self.engine()?;
         let ro = self.gucs.is_principal_read_only() || self.gucs.default_transaction_read_only();
         self.txn = Some(if ro {
-            engine.session().begin_read_only()?
+            let mut tx = engine.session().begin_read_only()?;
+            tx.mark_explicit_read_only();
+            tx
         } else {
             engine.session().begin()?
         });
@@ -304,7 +348,9 @@ impl SqlSession {
                 let ro = self.gucs.is_principal_read_only()
                     || read_only.unwrap_or(self.gucs.default_transaction_read_only());
                 self.txn = Some(if ro {
-                    engine.session().begin_read_only()?
+                    let mut tx = engine.session().begin_read_only()?;
+                    tx.mark_explicit_read_only();
+                    tx
                 } else {
                     engine.session().begin()?
                 });
@@ -339,7 +385,9 @@ impl SqlSession {
         let ro = self.gucs.is_principal_read_only()
             || read_only.unwrap_or(self.gucs.default_transaction_read_only());
         self.txn = Some(if ro {
-            engine.session().begin_read_only()?
+            let mut tx = engine.session().begin_read_only()?;
+            tx.mark_explicit_read_only();
+            tx
         } else {
             engine.session().begin()?
         });
@@ -398,7 +446,9 @@ impl SqlSession {
         {
             let engine = self.engine()?;
             self.txn = None;
-            self.txn = Some(engine.session().begin_read_only()?);
+            let mut ro_tx = engine.session().begin_read_only()?;
+            ro_tx.mark_explicit_read_only();
+            self.txn = Some(ro_tx);
         }
         let _ = self.gucs.set_param_with_action(
             "transaction_read_only",
@@ -934,16 +984,13 @@ mod tests {
         let mut s = SqlSession::new(Arc::downgrade(&engine), SessionGucs::default());
 
         // 1. SET inside txn + ROLLBACK restores pre-txn value and queues GUC_REPORT update.
-        s.gucs_mut()
-            .set_param("application_name", Some("base"))
+        s.set_guc("application_name", Some("base"), GucAction::Set)
             .unwrap();
-        let _ = s.gucs_mut().take_param_statuses();
+        let _ = s.take_param_statuses();
         s.begin_explicit().unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("in_txn"), GucAction::Set)
+        s.set_guc("application_name", Some("in_txn"), GucAction::Set)
             .unwrap();
-        s.gucs_mut()
-            .set_param_with_action("search_path", Some("s1, public"), GucAction::Set)
+        s.set_guc("search_path", Some("s1, public"), GucAction::Set)
             .unwrap();
         assert_eq!(s.gucs().cur().application_name, "in_txn");
         assert_eq!(s.gucs().cur().search_path, "s1, public");
@@ -951,67 +998,59 @@ mod tests {
         assert_eq!(s.gucs().cur().application_name, "base");
         assert_eq!(s.gucs().cur().search_path, "\"$user\", public");
         assert_eq!(
-            s.gucs_mut().take_param_statuses(),
+            s.take_param_statuses(),
             vec![("application_name", "base".to_owned())]
         );
 
         // 2. SET followed by SET LOCAL at same level (SetLocal + masked):
         //    COMMIT restores masked SET value; ROLLBACK restores pre-txn value.
         s.begin_explicit().unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("outer_set"), GucAction::Set)
+        s.set_guc("application_name", Some("outer_set"), GucAction::Set)
             .unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("inner_local"), GucAction::Local)
+        s.set_guc("application_name", Some("inner_local"), GucAction::Local)
             .unwrap();
         assert_eq!(s.gucs().cur().application_name, "inner_local");
         s.commit_explicit().unwrap();
         assert_eq!(s.gucs().cur().application_name, "outer_set");
         assert_eq!(
-            s.gucs_mut().take_param_statuses(),
+            s.take_param_statuses(),
             vec![("application_name", "outer_set".to_owned())]
         );
 
         // Repeat SET -> SET LOCAL -> ROLLBACK: restores "outer_set" (pre-txn).
         s.begin_explicit().unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("set2"), GucAction::Set)
+        s.set_guc("application_name", Some("set2"), GucAction::Set)
             .unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("local2"), GucAction::Local)
+        s.set_guc("application_name", Some("local2"), GucAction::Local)
             .unwrap();
         s.rollback_explicit();
         assert_eq!(s.gucs().cur().application_name, "outer_set");
         assert_eq!(
-            s.gucs_mut().take_param_statuses(),
+            s.take_param_statuses(),
             vec![("application_name", "outer_set".to_owned())]
         );
 
         // 3. Savepoints: ROLLBACK TO SAVEPOINT reverts child SET/SET LOCAL and keeps sp active;
         //    RELEASE SAVEPOINT merges child SET (survives COMMIT) and child LOCAL (reverts on COMMIT).
         s.begin_explicit().unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("lvl1"), GucAction::Set)
+        s.set_guc("application_name", Some("lvl1"), GucAction::Set)
             .unwrap();
         s.savepoint("sp1").unwrap();
         assert_eq!(s.gucs().nest_level(), 2);
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("sp1_set"), GucAction::Set)
+        s.set_guc("application_name", Some("sp1_set"), GucAction::Set)
             .unwrap();
         s.rollback_to_savepoint("sp1").unwrap();
         assert_eq!(s.gucs().nest_level(), 2);
         assert_eq!(s.gucs().cur().application_name, "lvl1");
         assert_eq!(
-            s.gucs_mut().take_param_statuses(),
+            s.take_param_statuses(),
             vec![("application_name", "lvl1".to_owned())]
         );
 
         // Now SET LOCAL inside sp1, RELEASE sp1 -> merges into lvl1 as SetLocal (masked = lvl1).
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("sp1_local"), GucAction::Local)
+        s.set_guc("application_name", Some("sp1_local"), GucAction::Local)
             .unwrap();
-        s.gucs_mut()
-            .set_param_with_action("search_path", Some("sp1_sp"), GucAction::Set)
+        s.set_guc("search_path", Some("sp1_sp"), GucAction::Set)
             .unwrap();
         s.release_savepoint("sp1").unwrap();
         assert_eq!(s.gucs().nest_level(), 1);
@@ -1021,19 +1060,18 @@ mod tests {
         assert_eq!(s.gucs().cur().application_name, "lvl1");
         assert_eq!(s.gucs().cur().search_path, "sp1_sp");
         assert_eq!(
-            s.gucs_mut().take_param_statuses(),
+            s.take_param_statuses(),
             vec![("application_name", "lvl1".to_owned())]
         );
 
         // 4. Error abort (mark_error with no savepoints) restores GUC immediately.
         s.begin_explicit().unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("will_abort"), GucAction::Set)
+        s.set_guc("application_name", Some("will_abort"), GucAction::Set)
             .unwrap();
         s.mark_error();
         assert_eq!(s.gucs().cur().application_name, "lvl1");
         assert_eq!(
-            s.gucs_mut().take_param_statuses(),
+            s.take_param_statuses(),
             vec![("application_name", "lvl1".to_owned())]
         );
         s.rollback_explicit();
@@ -1041,18 +1079,16 @@ mod tests {
         // 5. COMMIT with 1 unreleased savepoint must revert SET LOCAL and emit ParameterStatus.
         s.begin_explicit().unwrap();
         s.savepoint("u1").unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("u1_local"), GucAction::Local)
+        s.set_guc("application_name", Some("u1_local"), GucAction::Local)
             .unwrap();
-        s.gucs_mut()
-            .set_param_with_action("statement_timeout", Some("100ms"), GucAction::Local)
+        s.set_guc("statement_timeout", Some("100ms"), GucAction::Local)
             .unwrap();
         s.commit_explicit().unwrap();
         assert_eq!(s.gucs().nest_level(), 0);
         assert_eq!(s.gucs().cur().application_name, "lvl1");
         assert_eq!(s.gucs().statement_timeout(), None);
         assert_eq!(
-            s.gucs_mut().take_param_statuses(),
+            s.take_param_statuses(),
             vec![("application_name", "lvl1".to_owned())]
         );
 
@@ -1060,15 +1096,13 @@ mod tests {
         s.begin_explicit().unwrap();
         s.savepoint("d1").unwrap();
         s.savepoint("d2").unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("deep_set"), GucAction::Set)
+        s.set_guc("application_name", Some("deep_set"), GucAction::Set)
             .unwrap();
         s.commit_explicit().unwrap();
         assert_eq!(s.gucs().nest_level(), 0);
         assert_eq!(s.gucs().cur().application_name, "deep_set");
         s.begin_explicit().unwrap();
-        s.gucs_mut()
-            .set_param_with_action("application_name", Some("next_txn"), GucAction::Set)
+        s.set_guc("application_name", Some("next_txn"), GucAction::Set)
             .unwrap();
         s.commit_explicit().unwrap();
         assert_eq!(s.gucs().cur().application_name, "next_txn");

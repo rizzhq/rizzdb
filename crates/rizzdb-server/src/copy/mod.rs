@@ -94,8 +94,9 @@ pub(super) struct ResolvedCopyTarget {
     pub(super) default_ctx: Option<rizzdb_query::CatalogDefaultContext>,
     pub(super) compiled: rizzdb_query::CompiledTableConstraints,
     pub(super) enums: crate::wire::EnumSnapshot,
-    /// The `COPY` statement: its time for `DEFAULT` and `CHECK` expressions (ADR-0080).
-    pub(super) statement: Arc<rizzdb_query::Statement>,
+    /// Snapshot-bound `COPY` resources (statement time, time zone, cancellation, budget, and
+    /// live catalog `ENUM` definitions) for `DEFAULT` and `CHECK` evaluation.
+    pub(super) eval_resources: rizzdb_txn::SnapshotEvalResources,
 }
 
 pub(super) fn resolve_copy_table_id(
@@ -142,14 +143,14 @@ pub(super) fn resolve_copy_target(
             message: "COPY FROM STDIN requires a target table".to_owned(),
         });
     };
-    let (table_id, catalog_version, def, default_ctx, enums, compiled, eval_res) =
+    let (table_id, catalog_version, def, default_ctx, enums, compiled, eval_resources) =
         if let Some(tx) = txn {
             let tid = resolve_copy_table_id(tx, table, statement.search_path(), false)?;
             let def = tx.table_def(tid)?;
             let ctx = rizzdb_query::CatalogDefaultContext::from_txn(tx);
             let enums = crate::wire::EnumSnapshot::from_txn(tx);
             let compiled = rizzdb_query::CompiledTableConstraints::compile_for_txn(tx, &def)?;
-            let eval_res = tx.statement();
+            let eval_resources = tx.eval_resources();
             (
                 tid,
                 tx.snapshot().catalog_version,
@@ -157,7 +158,7 @@ pub(super) fn resolve_copy_target(
                 ctx,
                 enums,
                 compiled,
-                eval_res,
+                eval_resources,
             )
         } else {
             let ro = engine.begin_read_only();
@@ -167,7 +168,7 @@ pub(super) fn resolve_copy_target(
             let ctx = rizzdb_query::CatalogDefaultContext::from_txn(&ro);
             let enums = crate::wire::EnumSnapshot::from_txn(&ro);
             let compiled = rizzdb_query::CompiledTableConstraints::compile_for_txn(&ro, &def)?;
-            let eval_res = ro.statement();
+            let eval_resources = ro.eval_resources();
             drop(entered);
             (
                 tid,
@@ -176,7 +177,7 @@ pub(super) fn resolve_copy_target(
                 ctx,
                 enums,
                 compiled,
-                eval_res,
+                eval_resources,
             )
         };
 
@@ -218,7 +219,7 @@ pub(super) fn resolve_copy_target(
                 volatile_default_cols.push(cid);
                 vals.push(Value::Null);
             } else {
-                vals.push(compiled.eval_default(&def, cid, eval_res.get())?);
+                vals.push(compiled.eval_default(&def, cid, &eval_resources)?);
             }
         }
         vals
@@ -234,7 +235,7 @@ pub(super) fn resolve_copy_target(
         volatile_default_cols,
         compiled,
         enums,
-        statement: Arc::clone(statement),
+        eval_resources,
     })
 }
 

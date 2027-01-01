@@ -5301,3 +5301,202 @@ fn extended_query_parse_rejects_multi_statement_strings() {
     c.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn reset_transaction_read_only_rejected_and_bind_env_key_invalidates_all_caches() {
+    fn assert_single_cell(c: &mut ExtClient, sql: &str, expected: &str) {
+        let (msgs, _) = c.simple_query(sql);
+        assert!(
+            msgs.iter().all(|m| m.tag != b'E'),
+            "unexpected error for {sql}: {msgs:?}"
+        );
+        let row = msgs
+            .iter()
+            .find(|m| m.tag == b'D')
+            .map(|m| parse_data_row(&m.body))
+            .unwrap_or_else(|| panic!("expected DataRow for {sql}, got {msgs:?}"));
+        assert_eq!(row, vec![Some(expected.as_bytes().to_vec())], "for {sql}");
+    }
+
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "rizz", None).expect("connect");
+
+    let (msgs, _) = c.simple_query(
+        "CREATE TABLE ro_t (id INT PRIMARY KEY); \
+         CREATE SEQUENCE ro_seq START 1; \
+         CREATE TABLE tz_cache (id INT PRIMARY KEY, ts TIMESTAMPTZ NOT NULL);",
+    );
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+
+    // 1. `BEGIN READ ONLY`: `RESET transaction_read_only` and `SET transaction_read_only = DEFAULT`
+    //    both fail with 0A000 (`GUC_NO_RESET`); `RESET ALL` skips `transaction_read_only`
+    //    (`GUC_NO_RESET_ALL`), keeping writes and sequences blocked with 25006.
+    for cmd in [
+        "RESET transaction_read_only",
+        "SET transaction_read_only = DEFAULT",
+    ] {
+        let (msgs, status) = c.simple_query("BEGIN READ ONLY");
+        assert_eq!(status, b'T');
+        assert!(msgs.iter().all(|m| m.tag != b'E'));
+        let (msgs, status) = c.simple_query(cmd);
+        assert_eq!(status, b'E');
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .unwrap_or_else(|| panic!("expected 0A000 for {cmd}"));
+        assert!(
+            err.starts_with("0A000:"),
+            "expected 0A000 for {cmd}, got {err}"
+        );
+        let (_, status) = c.simple_query("ROLLBACK");
+        assert_eq!(status, b'I');
+    }
+
+    let (_, status) = c.simple_query("BEGIN READ ONLY");
+    assert_eq!(status, b'T');
+    let (msgs, status) = c.simple_query("RESET ALL");
+    assert_eq!(status, b'T');
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    assert_single_cell(&mut c, "SHOW transaction_read_only", "on");
+    for blocked in [
+        "INSERT INTO ro_t VALUES (1)",
+        "SELECT nextval('ro_seq')",
+        "SELECT setval('ro_seq', 42)",
+    ] {
+        let (msgs, status) = c.simple_query(blocked);
+        assert_eq!(status, b'E');
+        let err = msgs
+            .iter()
+            .find(|m| m.tag == b'E')
+            .map(|m| parse_error_code_and_msg(&m.body))
+            .unwrap_or_else(|| panic!("expected 25006 for {blocked}"));
+        assert!(
+            err.starts_with("25006:"),
+            "expected 25006 for {blocked}, got {err}"
+        );
+        let (_, status) = c.simple_query("ROLLBACK");
+        assert_eq!(status, b'I');
+        let (_, status) = c.simple_query("BEGIN READ ONLY");
+        assert_eq!(status, b'T');
+        let (_, status) = c.simple_query("RESET ALL");
+        assert_eq!(status, b'T');
+    }
+    let (_, status) = c.simple_query("ROLLBACK");
+    assert_eq!(status, b'I');
+
+    // 2. `BEGIN READ WRITE; SELECT 1; SET TRANSACTION READ ONLY; RESET ALL` must NOT reopen writes.
+    let (_, status) = c.simple_query("BEGIN READ WRITE");
+    assert_eq!(status, b'T');
+    assert_single_cell(&mut c, "SELECT 1::TEXT", "1");
+    let (msgs, status) = c.simple_query("SET TRANSACTION READ ONLY");
+    assert_eq!(status, b'T');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    let (msgs, status) = c.simple_query("RESET ALL");
+    assert_eq!(status, b'T');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    assert_single_cell(&mut c, "SHOW transaction_read_only", "on");
+    let (msgs, status) = c.simple_query("INSERT INTO ro_t VALUES (9)");
+    assert_eq!(status, b'E');
+    let err = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .map(|m| parse_error_code_and_msg(&m.body))
+        .expect("expected 25006");
+    assert!(err.starts_with("25006:"), "got {err}");
+    let (_, status) = c.simple_query("ROLLBACK");
+    assert_eq!(status, b'I');
+
+    // 2b. `BEGIN READ WRITE; SELECT 1; SET TRANSACTION READ ONLY` must also reject
+    //     `COPY (SELECT * FROM ro_t FOR UPDATE) TO STDOUT` with 25006.
+    let (msgs, _) = c.simple_query("INSERT INTO ro_t VALUES (1)");
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    let (_, status) = c.simple_query("BEGIN READ WRITE");
+    assert_eq!(status, b'T');
+    assert_single_cell(&mut c, "SELECT 1::TEXT", "1");
+    let (msgs, status) = c.simple_query("SET TRANSACTION READ ONLY");
+    assert_eq!(status, b'T');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    let (msgs, status) = c.simple_query("COPY (SELECT * FROM ro_t FOR UPDATE) TO STDOUT");
+    assert_eq!(status, b'E');
+    let err = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .map(|m| parse_error_code_and_msg(&m.body))
+        .expect("expected 25006 on COPY FOR UPDATE");
+    assert!(err.starts_with("25006:"), "got {err}");
+    let (_, status) = c.simple_query("ROLLBACK");
+    assert_eq!(status, b'I');
+
+    // 2c. Casting an enum value via `::regtype` / `::regclass` must resolve the real label,
+    //     never fabricating `"enum(id:ord)"`.
+    let (msgs, _) = c.simple_query("CREATE TYPE reg_mood AS ENUM ('happy')");
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    assert_single_cell(&mut c, "SELECT ('happy'::reg_mood)::regtype", "happy");
+    assert_single_cell(&mut c, "SELECT ('happy'::reg_mood)::regclass", "happy");
+
+    // 3. `SET TimeZone` must invalidate `WriteMemo`, `Memo`, `PlanCache`, `WriteShapeCache`, and
+    //    Extended Query `cached_desc`.
+    let (msgs, _) = c.simple_query(
+        "SET TimeZone = 'UTC'; \
+         PREPARE ins_tz(INT) AS INSERT INTO tz_cache VALUES ($1, TIMESTAMPTZ '2026-01-01 12:00:00'); \
+         EXECUTE ins_tz(1); \
+         SET TimeZone = 'Asia/Tokyo'; \
+         EXECUTE ins_tz(2);",
+    );
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+
+    // Unprepared UPDATE (`WriteShapeCache`) under UTC vs Asia/Tokyo.
+    let (msgs, _) = c.simple_query(
+        "INSERT INTO tz_cache VALUES (3, '2020-01-01 00:00:00+00'), (4, '2020-01-01 00:00:00+00'); \
+         SET TimeZone = 'UTC'; \
+         UPDATE tz_cache SET ts = TIMESTAMPTZ '2026-06-01 12:00:00' WHERE id = 3; \
+         SET TimeZone = 'Asia/Tokyo'; \
+         UPDATE tz_cache SET ts = TIMESTAMPTZ '2026-06-01 12:00:00' WHERE id = 4;",
+    );
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+
+    let (msgs, _) = c.simple_query("SET TimeZone = 'UTC'");
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    assert_single_cell(
+        &mut c,
+        "SELECT ts::text FROM tz_cache WHERE id = 1",
+        "2026-01-01 12:00:00+00",
+    );
+    assert_single_cell(
+        &mut c,
+        "SELECT ts::text FROM tz_cache WHERE id = 2",
+        "2026-01-01 03:00:00+00",
+    );
+    assert_single_cell(
+        &mut c,
+        "SELECT ts::text FROM tz_cache WHERE id = 3",
+        "2026-06-01 12:00:00+00",
+    );
+    assert_single_cell(
+        &mut c,
+        "SELECT ts::text FROM tz_cache WHERE id = 4",
+        "2026-06-01 03:00:00+00",
+    );
+
+    // Prepared SELECT (`Memo` + `PlanCache`) under UTC vs Asia/Tokyo.
+    let (msgs, _) = c.simple_query(
+        "PREPARE sel_tz(INT) AS SELECT id::text FROM tz_cache WHERE ts = TIMESTAMPTZ '2026-01-01 12:00:00' AND id = $1;",
+    );
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+    assert_single_cell(&mut c, "EXECUTE sel_tz(1)", "1");
+    let (msgs, _) = c.simple_query("SET TimeZone = 'Asia/Tokyo'");
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+    assert_single_cell(&mut c, "EXECUTE sel_tz(2)", "2");
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}

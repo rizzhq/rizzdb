@@ -4,8 +4,8 @@
 use std::sync::{Arc, Mutex};
 
 use rizzdb_core::result::ResultSet;
-use rizzdb_core::{CatalogVersion, DataType, Error, Result, Value};
-use rizzdb_exec::cache::{Cached, PlanCache, PlanKey};
+use rizzdb_core::{DataType, Error, Result, Value};
+use rizzdb_exec::cache::{BindEnvKey, Cached, PlanCache, PlanKey};
 
 use super::{SqlResult, pg_catalog};
 use crate::reader::{Reader, ReaderCatalog};
@@ -41,7 +41,7 @@ pub(super) struct Memo(Arc<Mutex<Option<Memoized>>>);
 
 struct Memoized {
     engine_id: u64,
-    version: CatalogVersion,
+    env: BindEnvKey,
     params: Vec<DataType>,
     plan: Cached,
 }
@@ -53,12 +53,12 @@ impl std::fmt::Debug for Memo {
 }
 
 impl Memo {
-    /// `f` over the memoized plan when it is the plan of `engine_id`, `version`, and `params`'
+    /// `f` over the memoized plan when it is the plan of `engine_id`, `env`, and `params`'
     /// effective types.
     fn with<R>(
         &self,
         engine_id: u64,
-        version: CatalogVersion,
+        env: &BindEnvKey,
         params: &[Value],
         declared: &[Option<DataType>],
         f: impl FnOnce(&Cached) -> R,
@@ -66,14 +66,14 @@ impl Memo {
         let memo = self.0.try_lock().ok()?;
         let m = memo.as_ref()?;
         let keys = effective_key_types(params, declared);
-        (m.engine_id == engine_id && m.version == version && m.params == keys).then(|| f(&m.plan))
+        (m.engine_id == engine_id && m.env == *env && m.params == keys).then(|| f(&m.plan))
     }
 
-    fn set(&self, engine_id: u64, version: CatalogVersion, params: Vec<DataType>, plan: Cached) {
+    fn set(&self, engine_id: u64, env: BindEnvKey, params: Vec<DataType>, plan: Cached) {
         if let Ok(mut memo) = self.0.try_lock() {
             *memo = Some(Memoized {
                 engine_id,
-                version,
+                env,
                 params,
                 plan,
             });
@@ -153,24 +153,20 @@ pub(super) fn txn_of(reader: &impl Reader) -> Result<&rizzdb_txn::Txn<'_>> {
     })
 }
 
-/// The catalog version plans of `txn` are kept under; `None` while it holds uncommitted DDL
-/// or when a non-default `search_path` / multi-schema environment is active, when a plan is
-/// made for the one run (`docs/internals/query-execution.md`).
-fn version_of(txn: &rizzdb_txn::Txn<'_>) -> Option<CatalogVersion> {
-    let ver = rizzdb_exec::storage::Storage::plan_catalog_version(txn)?;
-    if !txn.live_schemas().is_empty() {
-        return None;
-    }
+/// The binding environment key plans of `txn` are cached under (`catalog_version`, `time_zone`,
+/// `search_path`), or `None` while `txn` holds uncommitted DDL (`docs/internals/query-execution.md`).
+fn bind_env_of(txn: &rizzdb_txn::Txn<'_>) -> Option<BindEnvKey> {
+    let catalog_version = rizzdb_exec::storage::Storage::plan_catalog_version(txn)?;
     let shared = txn.statement();
-    if let Some(stmt) = crate::Statement::of(&shared) {
-        let sp = stmt.search_path();
-        let is_default_sp = matches!(sp, [s] if s == "public")
-            || matches!(sp, [u, p] if u == "$user" && p == "public");
-        if !is_default_sp {
-            return None;
-        }
-    }
-    Some(ver)
+    let time_zone = shared.get().time_zone().clone();
+    let search_path: Arc<[String]> = crate::Statement::of(&shared)
+        .map(|stmt| Arc::from(stmt.search_path()))
+        .unwrap_or_else(|| Arc::from(["public".to_owned()]));
+    Some(BindEnvKey {
+        catalog_version,
+        time_zone,
+        search_path,
+    })
 }
 
 /// Runs the `SELECT` `stmt` (of text `text`) with `params`. `memo` keeps the plan of a
@@ -185,18 +181,19 @@ pub(super) fn select(
 ) -> Result<ResultSet> {
     let txn = txn_of(reader)?;
     let engine_id = txn.engine_id();
-    let version = version_of(txn);
+    let env = bind_env_of(txn);
     // The memoized plan runs under the memo's lock: no reference count per execution.
     let run = |plan: &Cached| match plan.as_deref() {
         Some(p) => execute(reader, txn, p, params),
         None => Err(not_covered()),
     };
-    if let Some(out) =
-        version.and_then(|v| memo.and_then(|m| m.with(engine_id, v, params, declared, run)))
+    if let Some(out) = env
+        .as_ref()
+        .and_then(|e| memo.and_then(|m| m.with(engine_id, e, params, declared, run)))
     {
         return out;
     }
-    let plan = plan_of(reader, txn, memo, text, stmt, params, declared, version)?;
+    let plan = plan_of(reader, txn, memo, text, stmt, params, declared, env)?;
     run(&plan)
 }
 
@@ -210,20 +207,20 @@ fn plan_of(
     stmt: &Parsed,
     params: &[Value],
     declared: &[Option<DataType>],
-    version: Option<CatalogVersion>,
+    env: Option<BindEnvKey>,
 ) -> Result<Cached> {
-    let Some(version) = version else {
+    let Some(env) = env else {
         return rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
             prepare(reader, stmt, params, declared)
         });
     };
     let plan = rizzdb_core::profile::timed(rizzdb_core::profile::Phase::Plan, || {
-        lookup(reader, txn, text, stmt, params, declared, version)
+        lookup(reader, txn, text, stmt, params, declared, env.clone())
     })?;
     if let Some(m) = memo {
         m.set(
             txn.engine_id(),
-            version,
+            env,
             effective_key_types(params, declared),
             plan.clone(),
         );
@@ -244,16 +241,17 @@ pub(super) fn stream(
 ) -> Result<usize> {
     let txn = txn_of(reader)?;
     let engine_id = txn.engine_id();
-    let version = version_of(txn);
-    let plan = match version
-        .and_then(|v| memo.and_then(|m| m.with(engine_id, v, params, declared, Clone::clone)))
+    let env = bind_env_of(txn);
+    let plan = match env
+        .as_ref()
+        .and_then(|e| memo.and_then(|m| m.with(engine_id, e, params, declared, Clone::clone)))
     {
         Some(plan) => plan,
-        None => plan_of(reader, txn, memo, text, stmt, params, declared, version)?,
+        None => plan_of(reader, txn, memo, text, stmt, params, declared, env)?,
     };
     let plan = plan.ok_or_else(not_covered)?;
-    let params = plan.bind_params(params)?;
     with_ctx(reader, txn, &plan, |ctx, storage| {
+        let params = plan.bind_params_with_ctx(params, ctx)?;
         sink(super::StreamItem::Columns(plan.columns()))?;
         let mut total = 0;
         for batch in plan.execute(&params, ctx, storage)? {
@@ -317,8 +315,8 @@ pub(super) fn explain(
     let parsed = stmt.with_param_count(hints.len());
     let bound = rizzdb_sql::bind(&parsed, &ReaderCatalog(&cat), &hints)?;
     let plan = rizzdb_exec::prepare(&bound)?.ok_or_else(not_covered)?;
-    let params = plan.bind_params(params)?;
     with_ctx(reader, txn, &plan, |ctx, storage| {
+        let params = plan.bind_params_with_ctx(params, ctx)?;
         plan.explain(params.values(), ctx, storage)
             .map(|(text, _)| text)
     })
@@ -332,7 +330,7 @@ fn lookup(
     stmt: &Parsed,
     params: &[Value],
     declared: &[Option<DataType>],
-    version: CatalogVersion,
+    env: BindEnvKey,
 ) -> Result<Cached> {
     if text.len() > rizzdb_exec::cache::MAX_PLAN_CACHE_SQL_BYTES {
         return prepare(reader, stmt, params, declared);
@@ -340,7 +338,7 @@ fn lookup(
     let key = PlanKey {
         text: text.clone(),
         params: effective_key_types(params, declared),
-        version,
+        env,
     };
     let caches = caches_of(txn);
     if let Some(plan) = caches.and_then(|c| c.plans.get(&key)) {
@@ -367,14 +365,14 @@ fn prepare(
     Ok(rizzdb_exec::prepare(&bound)?.map(Arc::new))
 }
 
-/// A prepared write's last plan (`None`: not covered) with the engine, catalog version, and
+/// A prepared write's last plan (`None`: not covered) with the engine, binding environment, and
 /// parameter types it was planned under.
 #[derive(Clone, Default)]
 pub(super) struct WriteMemo(Arc<Mutex<Option<WriteMemoized>>>);
 
 struct WriteMemoized {
     engine_id: u64,
-    version: CatalogVersion,
+    env: BindEnvKey,
     params: Vec<DataType>,
     plan: Option<Arc<rizzdb_exec::PreparedWrite>>,
 }
@@ -395,7 +393,7 @@ pub(super) fn write(
     memo: Option<&WriteMemo>,
 ) -> Result<SqlResult> {
     let engine_id = txn.engine_id();
-    let Some(version) = version_of(txn) else {
+    let Some(env) = bind_env_of(txn) else {
         let plan = plan_write(txn, stmt, params, declared)?.ok_or_else(not_covered)?;
         return run_write(&plan, params, txn);
     };
@@ -403,15 +401,12 @@ pub(super) fn write(
     let cached = memo.as_ref().and_then(|m| {
         let m = m.0.try_lock().ok()?;
         let m = m.as_ref()?;
-        (m.engine_id == engine_id && m.version == version && m.params == key)
-            .then(|| m.plan.clone())
+        (m.engine_id == engine_id && m.env == env && m.params == key).then(|| m.plan.clone())
     });
     if memo.is_none()
         && declared.is_empty()
-        && let Some((plan, all)) = caches_of(txn).and_then(|c| {
-            c.write_shapes
-                .plan(txn, stmt, params, version, hint, admitted)
-        })
+        && let Some((plan, all)) = caches_of(txn)
+            .and_then(|c| c.write_shapes.plan(txn, stmt, params, &env, hint, admitted))
     {
         return run_write(&plan, &all, txn);
     }
@@ -427,7 +422,7 @@ pub(super) fn write(
             {
                 *m = Some(WriteMemoized {
                     engine_id,
-                    version,
+                    env,
                     params: key,
                     plan: plan.clone(),
                 });

@@ -475,22 +475,23 @@ impl DataType {
     }
 
     /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`] in `tz` with enum
-    /// catalog lookup (`docs/internals/sql-and-types.md`), returning `false` for `Value::Null`.
+    /// catalog lookup (`docs/internals/sql-and-types.md`), returning `Ok(false)` for `Value::Null`
+    /// and failing closed with [`Error::InvalidValue`] if an enum definition or label is missing.
     pub fn write_pg_text_value_with_enums(
         self,
         val: &Value,
         tz: &super::TimeZone,
         enums: crate::ctx::EnumLookup<'_>,
         out: &mut Vec<u8>,
-    ) -> bool {
+    ) -> Result<bool> {
         if *val == Value::Null {
-            return false;
+            return Ok(false);
         }
         if let (Self::Timestamptz, Value::Timestamp(ts)) = (self, val) {
             out.extend_from_slice(ts.format_pg_tz_in(tz).as_bytes());
-            return true;
+            return Ok(true);
         }
-        val.write_pg_text_with_enums(tz, enums, out)
+        val.try_write_pg_text_with_enums(tz, enums, out)
     }
 
     /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`] in `tz`, returning
@@ -501,7 +502,14 @@ impl DataType {
         tz: &super::TimeZone,
         out: &mut Vec<u8>,
     ) -> bool {
-        self.write_pg_text_value_with_enums(val, tz, &|_| None, out)
+        if *val == Value::Null {
+            return false;
+        }
+        if let (Self::Timestamptz, Value::Timestamp(ts)) = (self, val) {
+            out.extend_from_slice(ts.format_pg_tz_in(tz).as_bytes());
+            return true;
+        }
+        val.write_pg_text_in_tz(tz, out)
     }
 
     /// Writes `val` in PostgreSQL v3 text wire format for this [`DataType`], returning `false`
@@ -534,7 +542,7 @@ impl DataType {
             }
             return Ok(true);
         }
-        Ok(val.write_pg_binary_with_enums(enums, out))
+        val.try_write_pg_binary_with_enums(enums, out)
     }
 
     /// Writes `val` in PostgreSQL v3 binary wire format for this [`DataType`], returning
@@ -961,6 +969,17 @@ impl DataType {
     /// `10.56` or overflow narrow column precisions; DML assignment funnels still round and
     /// range-check on write.
     pub fn bind_param_value(self, v: Value) -> Result<Value> {
+        self.bind_param_value_with_ctx(v, &super::TimeZone::UTC, &|_| None)
+    }
+
+    /// Context-aware variant of [`Self::bind_param_value`] that threads session `tz` and catalog
+    /// `enums` so enum-to-text and timestamptz parameter casts resolve live labels and time zones.
+    pub fn bind_param_value_with_ctx(
+        self,
+        v: Value,
+        tz: &super::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Result<Value> {
         if v == Value::Null {
             return Ok(Value::Null);
         }
@@ -970,7 +989,7 @@ impl DataType {
         if self.admits(&v) {
             return Ok(v);
         }
-        crate::semantics::CastRegistry::cast_scalar(v, self)
+        crate::semantics::CastRegistry::cast_scalar_with_enums(v, self, tz, Some(enums))
     }
 
     /// Human-readable SQL type name used in `EXPLAIN` output (`docs/internals/sql-and-types.md`).
@@ -1024,15 +1043,7 @@ impl DataType {
             DataType::Uuid => out.push_str("UUID"),
             DataType::Enum(id) => {
                 if let Some(def) = enums(id) {
-                    let schema = def.schema_name();
-                    let local = def.local_name();
-                    if schema.eq_ignore_ascii_case("public") {
-                        out.push_str(&crate::sql_ident::quote_sql_ident_if_needed(local));
-                    } else {
-                        out.push_str(&crate::sql_ident::quote_qualified_ident_if_needed(
-                            schema, local,
-                        ));
-                    }
+                    out.push_str(&def.qualified_sql_name());
                 } else {
                     let _ = write!(out, "ENUM#{}", id.get());
                 }

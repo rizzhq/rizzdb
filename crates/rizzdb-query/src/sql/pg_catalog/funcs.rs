@@ -191,6 +191,8 @@ pub(in crate::sql) struct CatalogFnSnapshot {
     view_defs: FxMap<i64, String>,
     /// Live user-defined enum types: `(schema_lower, local_name, base_oid, array_oid)`.
     enums: Vec<(String, String, i64, i64)>,
+    /// Live user-defined enum definitions keyed by stable `EnumTypeId`.
+    enum_defs: FxMap<rizzdb_core::EnumTypeId, std::sync::Arc<rizzdb_core::EnumDef>>,
     /// OID -> `(schema_lower, bare_name)` for tables, views, sequences, and indexes (exact bare case).
     rel_schemas: FxMap<i64, (String, String)>,
     /// Live user schemas (excluding implicit `public`).
@@ -219,6 +221,7 @@ impl Default for CatalogFnSnapshot {
             index_cols: FxMap::new(),
             view_defs: FxMap::new(),
             enums: Vec::new(),
+            enum_defs: FxMap::new(),
             rel_schemas: FxMap::new(),
             schemas: Vec::new(),
             search_path: vec!["public".to_owned()],
@@ -249,7 +252,10 @@ impl CatalogFnSnapshot {
             ..CatalogFnSnapshot::default()
         };
         let shared = reader.statement();
-        snap.read_only = shared.get().is_read_only();
+        snap.read_only = shared.get().is_read_only()
+            || reader
+                .as_txn()
+                .is_some_and(rizzdb_txn::Txn::is_sequence_read_only);
         if let Some(stmt) = crate::Statement::of(&shared) {
             snap.search_path = stmt.search_path().to_vec();
             snap.seq_state = std::sync::Arc::clone(stmt.seq_state());
@@ -330,6 +336,7 @@ impl CatalogFnSnapshot {
                 base_oid,
                 arr_oid,
             ));
+            snap.enum_defs.insert(edef.id, edef);
         }
         for seq in &sequences {
             let oid = sequence_oid(&seq.name);
@@ -362,6 +369,13 @@ impl CatalogFnSnapshot {
 
     pub(in crate::sql) fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub(in crate::sql) fn enum_def(
+        &self,
+        id: rizzdb_core::EnumTypeId,
+    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+        self.enum_defs.get(&id).cloned()
     }
 
     pub(in crate::sql) fn constraintdef(&self, oid: i64) -> Option<String> {

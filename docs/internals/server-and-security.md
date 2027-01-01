@@ -77,7 +77,7 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
   - Stray `CopyData`/`CopyDone`/`CopyFail` frames outside `COPY` are silently ignored; unknown
     frontend tags set `skip_until_sync = true` without emitting a premature `ReadyForQuery` and
     format tags safely without raw bytes.
-  - `StatementKind::Sql::cached_desc` is keyed by `(CatalogVersion, search_path)`.
+  - `StatementKind::Sql::cached_desc` is keyed by `BindEnvKey { catalog_version, time_zone, search_path }`.
   - `COPY FROM STDIN` wire desynchronization uses typed `CopyError::{Engine(Error), Desync(Box<Error>)}`
     ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-single.md)). `COPY TO STDOUT`
     (`copy/copy_to.rs`) stages output in metered `TrackedBuf` buffers. `COPY ... WITH (NULL ...)`
@@ -138,14 +138,19 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
   `PrincipalMode::{ReadWrite, ReadOnly}`. Unknown usernames receive a deterministic
   `mock_salt = SHA256(username || mock_nonce)[..16]` with `doomed = true` and complete the full
   SCRAM round-trip before failing with `28P01`, preventing timing or salt enumeration oracles.
-- **Engine-enforced read-only latch:** `PrincipalMode::ReadOnly` sets an immutable
-  `principal_read_only` latch on `SessionGucs` (`transaction_read_only = on`,
-  `default_transaction_read_only = on`, `allow_maintenance = false`). Attempts to disable
+- **Engine-enforced read-only latch & declarative `GucMeta`:** `PrincipalMode::ReadOnly` sets an
+  immutable `principal_read_only` latch on `SessionGucs` (`transaction_read_only = on`,
+  `default_transaction_read_only = on`, `allow_maintenance = false`). All GUC mutations route
+  through `SqlSession::{set_guc, reset_guc, reset_all_gucs}` (no raw `gucs_mut()` escape hatch)
+  backed by declarative `GucMeta` where `TransactionReadOnly` carries `no_reset: true,
+  no_reset_all: true` (`RESET transaction_read_only` / `SET transaction_read_only = DEFAULT` fail
+  with `0A000`; `RESET ALL` / `DISCARD ALL` skip `transaction_read_only`). Attempts to disable
   `[default_]transaction_read_only` or execute `BEGIN READ WRITE` / `SET TRANSACTION READ WRITE`
-  fail with `Error::PermissionDenied` (`42501`); `RESET ALL` and `DISCARD ALL` preserve the latch.
-  Sequence mutations (`nextval`/`setval`) under read-only or historical (`read_at`) transactions and
-  maintenance commands (`CHECKPOINT`, `COMPACT`, `BACKUP`, `VERIFY`) under
-  `effective_transaction_read_only()` fail with `Error::ReadOnlyTransaction` (`25006`).
+  fail with `Error::PermissionDenied` (`42501`) for read-only principals (and `25001` once a
+  snapshot is active in a read-only transaction). Sequence mutations (`nextval`/`setval`) under
+  read-only or historical (`read_at`) transactions and maintenance commands (`CHECKPOINT`,
+  `COMPACT`, `BACKUP`, `VERIFY`) under `effective_transaction_read_only()` fail with
+  `Error::ReadOnlyTransaction` (`25006`).
 - **TLS & `SCRAM-SHA-256-PLUS`:** Behind the default-on `tls` feature (`rustls` + `ring`),
   `TlsConfig::build_rustls` caches the RFC 5929 `tls-server-end-point` leaf certificate hash
   (`scram::tls_server_end_point_hash`; X.509 DER parsing stays compiled without `feature = "tls"` so

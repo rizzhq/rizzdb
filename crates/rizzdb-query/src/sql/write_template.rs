@@ -7,8 +7,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use rizzdb_core::{CatalogVersion, DataType, Result, Value};
+use rizzdb_core::{DataType, Result, Value};
 use rizzdb_exec::PreparedWrite;
+use rizzdb_exec::cache::BindEnvKey;
 use rizzdb_sql::Parsed;
 
 use super::pg_catalog;
@@ -18,7 +19,7 @@ use crate::reader::ReaderCatalog;
 const ENTRIES: usize = 256;
 
 struct Entry {
-    version: CatalogVersion,
+    env: BindEnvKey,
     shape: Parsed,
     types: Vec<DataType>,
     /// `None`: the shape binds a parameter to another type than its literal's.
@@ -47,7 +48,7 @@ impl WriteShapeCache {
         txn: &rizzdb_txn::Txn<'_>,
         stmt: &Parsed,
         params: &[Value],
-        version: CatalogVersion,
+        env: &BindEnvKey,
         hint: impl Fn(&Value) -> Option<DataType>,
         admit: impl Fn(&PreparedWrite) -> bool,
     ) -> Option<Shaped> {
@@ -61,7 +62,7 @@ impl WriteShapeCache {
             let shapes = self.shapes.lock().ok()?;
             shapes
                 .iter()
-                .find(|e| e.version == version && e.types == types && e.shape == shape)
+                .find(|e| e.env == *env && e.types == types && e.shape == shape)
                 .map(|e| e.plan.clone())
         };
         let plan = match found {
@@ -77,7 +78,7 @@ impl WriteShapeCache {
                         shapes.remove(0);
                     }
                     shapes.push(Entry {
-                        version,
+                        env: env.clone(),
                         shape,
                         types,
                         plan: plan.clone(),

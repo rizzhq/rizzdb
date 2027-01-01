@@ -438,9 +438,9 @@ impl CompiledTableConstraints {
         &self,
         def: &TableDef,
         cid: ColumnId,
-        res: &dyn rizzdb_core::ctx::Resources,
+        res: &rizzdb_txn::SnapshotEvalResources,
     ) -> Result<Value> {
-        self.eval_default_with(def, cid, res, None)
+        self.eval_default_with(def, cid, res.as_resources(), None)
     }
 
     /// Evaluates the default value for column `cid` using `ctx` so sequence defaults
@@ -449,10 +449,10 @@ impl CompiledTableConstraints {
         &self,
         def: &TableDef,
         cid: ColumnId,
-        res: &dyn rizzdb_core::ctx::Resources,
+        res: &rizzdb_txn::SnapshotEvalResources,
         ctx: Option<&CatalogDefaultContext>,
     ) -> Result<Value> {
-        self.eval_default_with(def, cid, res, ctx.map(|c| c.funcs.as_ref()))
+        self.eval_default_with(def, cid, res.as_resources(), ctx.map(|c| c.funcs.as_ref()))
     }
 
     fn eval_default_with(
@@ -498,13 +498,14 @@ impl CompiledTableConstraints {
         &self,
         def: &TableDef,
         row: &Row,
-        res: &dyn rizzdb_core::ctx::Resources,
+        res: &rizzdb_txn::SnapshotEvalResources,
     ) -> Result<()> {
         if self.checks.is_empty() {
             return Ok(());
         }
+        let rc = res.as_resources();
         for (name, expr) in &self.checks {
-            let val = expr.eval_row(res, def, row, None)?;
+            let val = expr.eval_row(rc, def, row, None)?;
             match val {
                 Value::Bool(true) | Value::Null => {}
                 Value::Bool(false) => {
@@ -535,7 +536,7 @@ impl CompiledTableConstraints {
         &self,
         def: &TableDef,
         mut values: Vec<Value>,
-        res: &dyn rizzdb_core::ctx::Resources,
+        res: &rizzdb_txn::SnapshotEvalResources,
     ) -> Result<Row> {
         def.apply_type_bounds(&mut values)?;
         let row = Row::new(values);

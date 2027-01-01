@@ -254,14 +254,14 @@ impl CopyRecordParser {
                 full[cid.index()] = target.compiled.eval_default_with_context(
                     &target.def,
                     cid,
-                    &*target.statement,
+                    &target.eval_resources,
                     target.default_ctx.as_ref(),
                 )?;
             }
             return Ok(Some(target.compiled.finalize_insert_row(
                 &target.def,
                 full,
-                &*target.statement,
+                &target.eval_resources,
             )?));
         }
     }
@@ -537,13 +537,13 @@ impl CopyRecordParser {
             full[cid.index()] = target.compiled.eval_default_with_context(
                 &target.def,
                 cid,
-                &*target.statement,
+                &target.eval_resources,
                 target.default_ctx.as_ref(),
             )?;
         }
         target
             .compiled
-            .finalize_insert_row(&target.def, full, &*target.statement)
+            .finalize_insert_row(&target.def, full, &target.eval_resources)
     }
 }
 

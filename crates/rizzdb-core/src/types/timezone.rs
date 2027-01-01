@@ -46,6 +46,12 @@ impl PartialEq for TimeZone {
 
 impl Eq for TimeZone {}
 
+impl core::hash::Hash for TimeZone {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.name().hash(state);
+    }
+}
+
 /// Pre-parsed RFC 8536 TZif v2/v3 transition table plus optional POSIX TZ footer rule.
 #[derive(Debug)]
 pub struct TzifZone {

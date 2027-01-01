@@ -569,6 +569,33 @@ impl ArrayVal {
     }
 
     /// Formats this array as canonical PostgreSQL array text in `tz`, resolving enum labels via
+    /// `enums` (`docs/internals/sql-and-types.md`), failing closed with [`Error::InvalidValue`] if
+    /// an enum label cannot be resolved.
+    pub fn try_format_pg_text_with_enums(
+        &self,
+        tz: &crate::TimeZone,
+        enums: crate::ctx::EnumLookup<'_>,
+    ) -> Result<String> {
+        let ndim = self.ndims();
+        if ndim == 0 {
+            return Ok("{}".to_owned());
+        }
+        let dims = self.dims();
+        let lbounds = self.lbounds();
+        let mut out = String::new();
+        if lbounds.iter().any(|&lb| lb != 1) {
+            for (&d, &lb) in dims.iter().zip(&lbounds) {
+                let ub = i64::from(lb) + (d as i64) - 1;
+                out.push_str(&format!("[{lb}:{ub}]"));
+            }
+            out.push('=');
+        }
+        let mut it = self.iter();
+        try_format_dim_iter(&dims, 0, &mut it, tz, enums, &mut out)?;
+        Ok(out)
+    }
+
+    /// Formats this array as canonical PostgreSQL array text in `tz`, resolving enum labels via
     /// `enums` (`docs/internals/sql-and-types.md`).
     #[must_use]
     pub fn format_pg_text_with_enums(
@@ -692,6 +719,36 @@ impl ArrayVal {
     pub fn encode_pg_binary(&self, elem_dt: DataType, out: &mut Vec<u8>) -> Result<()> {
         self.encode_pg_binary_with_enums(elem_dt, &|_| None, out)
     }
+}
+
+fn try_format_dim_iter(
+    dims: &[usize],
+    depth: usize,
+    it: &mut ArrayIter<'_>,
+    tz: &crate::TimeZone,
+    enums: crate::ctx::EnumLookup<'_>,
+    out: &mut String,
+) -> Result<()> {
+    out.push('{');
+    let len = dims[depth];
+    for i in 0..len {
+        if i > 0 {
+            out.push(',');
+        }
+        if depth + 1 == dims.len() {
+            match it.next() {
+                None => out.push_str("NULL"),
+                Some(v) => match v.try_pg_text_with_enums(tz, enums)? {
+                    None => out.push_str("NULL"),
+                    Some(s) => out.push_str(&format_pg_array_element(Some(&s))),
+                },
+            }
+        } else {
+            try_format_dim_iter(dims, depth + 1, it, tz, enums, out)?;
+        }
+    }
+    out.push('}');
+    Ok(())
 }
 
 fn format_dim_iter(

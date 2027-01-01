@@ -493,11 +493,8 @@ impl CastRegistry {
             DataType::Text => match v {
                 Value::Text(s) => Ok(Value::Text(s)),
                 other => {
-                    let formatted = match enums {
-                        Some(lookup) => other.format_text_with_enums(tz, lookup),
-                        None => other.format_text_in_tz(tz),
-                    };
-                    match formatted {
+                    let lookup = enums.unwrap_or(&|_| None);
+                    match other.try_format_text_with_enums(tz, lookup)? {
                         Some(s) => Ok(Value::text(&s)),
                         None => Err(invalid_cast(&other, "Text")),
                     }

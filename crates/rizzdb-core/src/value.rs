@@ -549,19 +549,21 @@ impl Value {
 
     /// Formats a non-NULL, non-Bytes value as its canonical SQL text representation in `tz`,
     /// resolving [`Value::Enum`] and enum-array labels via `enums` (`docs/internals/sql-and-types.md`).
-    pub fn format_text_with_enums(
+    ///
+    /// Fails closed with [`crate::Error::InvalidValue`] if an enum type or label is missing from `enums`
+    /// rather than fabricating an internal `"enum(id:ord)"` string.
+    pub fn try_format_text_with_enums(
         &self,
         tz: &crate::TimeZone,
         enums: crate::ctx::EnumLookup<'_>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>> {
         match self {
-            Self::Enum(ev) => Some(
-                enums(ev.type_id)
-                    .and_then(|def| def.label_of(ev.sort_order).map(str::to_owned))
-                    .unwrap_or_else(|| format!("enum({}:{})", ev.type_id.get(), ev.sort_order)),
-            ),
-            Self::Array(a) => Some(a.format_pg_text_with_enums(tz, enums)),
-            _ => self.format_text_in_tz(tz),
+            Self::Enum(ev) => enums(ev.type_id)
+                .and_then(|def| def.label_of(ev.sort_order).map(str::to_owned))
+                .map(Some)
+                .ok_or_else(|| missing_enum_error(*ev)),
+            Self::Array(a) => a.try_format_pg_text_with_enums(tz, enums).map(Some),
+            _ => Ok(self.format_text_in_tz(tz)),
         }
     }
 
@@ -570,7 +572,21 @@ impl Value {
     pub fn format_text(&self) -> Option<String> {
         self.format_text_in_tz(&crate::TimeZone::UTC)
     }
+}
 
+/// Fail-closed error returned when SQL, JSON, or wire formatting encounters a [`Value::Enum`]
+/// whose [`crate::EnumDef`] or label is absent from the active catalog lookup.
+pub(crate) fn missing_enum_error(ev: crate::EnumVal) -> crate::Error {
+    crate::Error::InvalidValue {
+        message: format!(
+            "enum type #{} label (sort_order={}) is missing from catalog lookup",
+            ev.type_id.get(),
+            ev.sort_order
+        ),
+    }
+}
+
+impl Value {
     /// Appends the PostgreSQL `to_jsonb` / `to_json` encoding of any non-recursive scalar `Value`
     /// to `out`, returning `true` when handled (`false` for `Json`, `Array`, and `Enum` which
     /// requires catalog label lookup).

@@ -857,7 +857,7 @@ impl Kind {
         let s = match val {
             Value::Text(t) => t.to_string(),
             other => other
-                .format_text_with_enums(mem.time_zone(), &|id| mem.enum_def(id))
+                .try_format_text_with_enums(mem.time_zone(), &|id| mem.enum_def(id))?
                 .ok_or_else(|| {
                     invalid(format!(
                         "STRING_AGG cannot convert {:?} to Text",
@@ -870,7 +870,7 @@ impl Kind {
             Value::Text(t) => Some(t.to_string()),
             other => Some(
                 other
-                    .format_text_with_enums(mem.time_zone(), &|id| mem.enum_def(id))
+                    .try_format_text_with_enums(mem.time_zone(), &|id| mem.enum_def(id))?
                     .ok_or_else(|| {
                         invalid(format!(
                             "STRING_AGG delimiter cannot convert {:?} to Text",

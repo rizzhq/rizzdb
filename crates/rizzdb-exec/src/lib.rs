@@ -260,7 +260,7 @@ impl PreparedWrite {
         writer: &mut dyn Writer,
         capture: bool,
     ) -> Result<WriteResult> {
-        let params = bind_param_values(&self.params, params)?;
+        let params = bind_param_values(&self.params, params, ctx)?;
         let scans = scan_cells(self.scans);
         let env = Env {
             params: expr::EnvRef::Borrowed(&params),
@@ -294,10 +294,12 @@ impl Params {
     }
 }
 
-/// `params` as values of the parameter types `types`.
+/// `params` as values of the parameter types `types`, using `rc`'s time zone and catalog enum
+/// definitions when casting parameter values.
 fn bind_param_values<'a>(
     types: &[DataType],
     params: &'a [Value],
+    rc: &dyn rizzdb_core::ctx::Resources,
 ) -> Result<std::borrow::Cow<'a, [Value]>> {
     if params.len() < types.len() {
         return Err(Error::InvalidQuery {
@@ -312,11 +314,15 @@ fn bind_param_values<'a>(
     if params.iter().zip(types).all(|(v, dt)| dt.admits_param(v)) {
         return Ok(std::borrow::Cow::Borrowed(params));
     }
+    let tz = rc.time_zone();
+    let enum_lookup = |id: rizzdb_core::EnumTypeId| rc.enum_def(id);
     params
         .iter()
         .zip(types.iter().map(Some).chain(std::iter::repeat(None)))
         .map(|(v, dt)| match dt {
-            Some(dt) if *v != Value::Null => dt.bind_param_value(v.clone()),
+            Some(dt) if *v != Value::Null => {
+                dt.bind_param_value_with_ctx(v.clone(), tz, &enum_lookup)
+            }
             _ => Ok(v.clone()),
         })
         .collect::<Result<Vec<_>>>()
@@ -362,14 +368,28 @@ impl Prepared {
         self.plan.tables()
     }
 
-    /// The parameter values as values of the parameter types.
+    /// The parameter values as values of the parameter types (UTC, no catalog enums).
     ///
     /// # Errors
     ///
     /// Too few values, or a value that does not cast to its parameter's type.
     pub fn bind_params(&self, params: &[Value]) -> Result<Params> {
+        self.bind_params_with_ctx(params, &rizzdb_core::ctx::Unmetered { micros: 0 })
+    }
+
+    /// The parameter values as values of the parameter types using `rc`'s session time zone and
+    /// catalog enum lookup.
+    ///
+    /// # Errors
+    ///
+    /// Too few values, or a value that does not cast to its parameter's type.
+    pub fn bind_params_with_ctx(
+        &self,
+        params: &[Value],
+        rc: &dyn rizzdb_core::ctx::Resources,
+    ) -> Result<Params> {
         Ok(Params {
-            values: bind_param_values(&self.params, params)?.into_owned(),
+            values: bind_param_values(&self.params, params, rc)?.into_owned(),
             scans: scan_cells(self.scans),
         })
     }
@@ -390,7 +410,7 @@ impl Prepared {
         let bound = if params.is_empty() && !self.params.is_empty() {
             std::borrow::Cow::Borrowed(params)
         } else {
-            bind_param_values(&self.params, params)?
+            bind_param_values(&self.params, params, ctx)?
         };
         let env = Env {
             params: expr::EnvRef::Borrowed(&bound),
@@ -439,7 +459,7 @@ impl Prepared {
         ctx: &QueryCtx,
         storage: &dyn Storage,
     ) -> Result<ResultSet> {
-        let params = self.bind_params(params)?;
+        let params = self.bind_params_with_ctx(params, ctx)?;
         let mut held = rizzdb_core::ctx::Reservation::new(ctx);
         let mut batches = Vec::new();
         for batch in self.execute(&params, ctx, storage)? {

@@ -1008,6 +1008,21 @@ mod tests {
             fn statement_micros(&self) -> i64 {
                 0
             }
+            fn time_zone(&self) -> &crate::TimeZone {
+                &crate::TimeZone::UTC
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn enum_def(&self, _id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+                None
+            }
+            fn random_u64(&self) -> u64 {
+                crate::ctx::default_random_u64()
+            }
+            fn hash_seed(&self) -> (u64, u64) {
+                (0, 0)
+            }
         }
         struct Tracked(alloc::sync::Arc<Inner>);
         impl Resources for Tracked {
@@ -1026,6 +1041,21 @@ mod tests {
             }
             fn statement_micros(&self) -> i64 {
                 0
+            }
+            fn time_zone(&self) -> &crate::TimeZone {
+                self.0.time_zone()
+            }
+            fn is_read_only(&self) -> bool {
+                self.0.is_read_only()
+            }
+            fn enum_def(&self, id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+                self.0.enum_def(id)
+            }
+            fn random_u64(&self) -> u64 {
+                self.0.random_u64()
+            }
+            fn hash_seed(&self) -> (u64, u64) {
+                self.0.hash_seed()
             }
         }
 

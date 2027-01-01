@@ -1244,6 +1244,14 @@ impl EnumDef {
             .map(|l| l.sort_order)
     }
 
+    /// Unconditionally schema-qualified SQL type name (e.g. `public.mood`, `app."My Mood"`),
+    /// matching PostgreSQL's `FORMAT_TYPE_FORCE_QUALIFY` so deparsed SQL re-binds cleanly
+    /// regardless of session `search_path`.
+    #[must_use]
+    pub fn qualified_sql_name(&self) -> String {
+        crate::sql_ident::quote_qualified_ident_if_needed(self.schema_name(), self.local_name())
+    }
+
     /// Parses a label text literal into [`Value::Enum`], returning `22P02` (`InvalidValue`) if
     /// the label is not defined on this enum.
     pub fn parse_value(&self, label: &str) -> Result<Value> {

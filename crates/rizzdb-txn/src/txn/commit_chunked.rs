@@ -164,6 +164,40 @@ impl rizzdb_core::ctx::Resources for TxnSpillResources {
         Some(usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX))
     }
 
+    fn try_reserve(&self, bytes: usize) -> Result<bool> {
+        self.check_cancel()?;
+        if bytes == 0 {
+            return Ok(true);
+        }
+        #[cfg(feature = "testing")]
+        let trips_before = self.memory.oom_failpoint_trips();
+        if self.try_claim_atomic(bytes) {
+            return Ok(true);
+        }
+        #[cfg(feature = "testing")]
+        let failpoint_tripped = self.memory.oom_failpoint_trips() > trips_before;
+        #[cfg(not(feature = "testing"))]
+        let failpoint_tripped = false;
+        Ok(!failpoint_tripped
+            && self.try_reclaim_and_retry(bytes, &mut || self.try_claim_atomic(bytes)))
+    }
+
+    fn metered(&self) -> bool {
+        true
+    }
+
+    fn observe_scan_batch(&self, bytes: usize) {
+        self.inner.get().observe_scan_batch(bytes);
+    }
+
+    fn scan_batch_headroom(&self) -> usize {
+        self.inner.get().scan_batch_headroom()
+    }
+
+    fn is_active_statement(&self) -> bool {
+        true
+    }
+
     fn statement(&self) -> rizzdb_core::ctx::SharedResources {
         self.tracked_resources()
     }
@@ -177,12 +211,40 @@ impl rizzdb_core::ctx::Resources for TxnSpillResources {
         }
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.inner.get().as_any()
+    }
+
     fn statement_micros(&self) -> i64 {
         self.inner.get().statement_micros()
     }
 
+    fn time_zone(&self) -> &rizzdb_core::TimeZone {
+        self.inner.get().time_zone()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.get().is_read_only()
+    }
+
+    fn enum_def(&self, id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
+        self.inner.get().enum_def(id)
+    }
+
+    fn random_u64(&self) -> u64 {
+        self.inner.get().random_u64()
+    }
+
     fn hash_seed(&self) -> (u64, u64) {
         self.inner.get().hash_seed()
+    }
+
+    fn enter_speculative_raw(&self) {
+        self.inner.get().enter_speculative_raw();
+    }
+
+    fn exit_speculative_raw(&self) {
+        self.inner.get().exit_speculative_raw();
     }
 }
 

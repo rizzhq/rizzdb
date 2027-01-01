@@ -158,7 +158,14 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                         }
                     })
                 }
-                other => Ok(Value::text(&other.format_text().unwrap_or_default())),
+                other => {
+                    let formatted = other
+                        .try_format_text_with_enums(&rizzdb_core::TimeZone::UTC, &|id| {
+                            snap.and_then(|s| s.enum_def(id))
+                        })?
+                        .unwrap_or_default();
+                    Ok(Value::text(&formatted))
+                }
             }
         }
         "PG_REGTYPE" => {
@@ -190,7 +197,14 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                         )
                     })
                 }
-                other => Ok(Value::text(&other.format_text().unwrap_or_default())),
+                other => {
+                    let formatted = other
+                        .try_format_text_with_enums(&rizzdb_core::TimeZone::UTC, &|id| {
+                            snap.and_then(|s| s.enum_def(id))
+                        })?
+                        .unwrap_or_default();
+                    Ok(Value::text(&formatted))
+                }
             }
         }
         "TO_REGCLASS" => {

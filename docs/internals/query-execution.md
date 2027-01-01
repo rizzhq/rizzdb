@@ -163,8 +163,12 @@ and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-exp
   `release`, lock-free `try_claim_lock_free` / `release_lock_free` for `BoundedAlloc`
   ([ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md)),
   `try_reclaim_and_retry` ([ADR-0121](../adr/0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)),
-  `observe_scan_batch` / `scan_batch_headroom`, `statement_micros`, `time_zone`, `enum_def`,
-  `is_read_only`, and `random_u64`.
+  `observe_scan_batch` / `scan_batch_headroom`, and non-defaulted semantic accessors
+  `statement_micros`, `time_zone`, `enum_def`, `is_read_only`, `random_u64`, and `hash_seed` (so
+  every delegating wrapper—including `EnumOverlayResources` and `TxnSpillResources`—must forward
+  them explicitly). `Txn::eval_resources()` mints a `SnapshotEvalResources` proof token required by
+  `CompiledTableConstraints` so `COPY FROM STDIN` and `Database::bulk_load` cannot evaluate
+  `DEFAULT`/`CHECK` expressions against a bare `Statement` lacking catalog enums.
 - **`Statement` & `QueryCtx`:** `rizzdb_query::Statement` (`Send + Sync`, in `Arc`) owns the
   statement's `QueryMemoryPool` account (backed by the engine-wide `MemoryManager` under
   `MemoryClass::Query`, [ADR-0088](../adr/0088-unified-memorymanager-for-engine-query-txn-spill.md)),
@@ -233,20 +237,22 @@ Plan and write-template caches are owned per engine instance inside `EngineInner
 [ADR-0041](../adr/0041-foundation-crate-and-index-crate.md)), with zero process-global statics:
 
 - **`PlanCache` (`rizzdb-exec/src/cache.rs`):** Keyed by `PlanKey { text: Arc<str>, params:
-  Vec<DataType>, version: CatalogVersion }` inside a CSPRNG-seeded SipHash-1-3 `SipMap`
-  ([ADR-0105](../adr/0105-security-invariants-trust-boundaries-pre-auth.md)) with FIFO/LRU eviction.
-  SQL texts above `MAX_PLAN_CACHE_SQL_BYTES = 64 KiB` bypass caching. Because access paths and join
-  orders resolve at execution from live estimates and parameter values, cached plans adapt
-  automatically to data growth and parameter selectivity without replanning.
+  Vec<DataType>, env: BindEnvKey }` inside a CSPRNG-seeded SipHash-1-3 `SipMap`
+  ([ADR-0105](../adr/0105-security-invariants-trust-boundaries-pre-auth.md)) with FIFO/LRU eviction,
+  where `BindEnvKey { catalog_version, time_zone, search_path }` is shared across `PlanCache`,
+  `Memo`, `WriteMemo`, `WriteShapeCache`, and pgwire `cached_desc`. SQL texts above
+  `MAX_PLAN_CACHE_SQL_BYTES = 64 KiB` bypass caching. Because access paths and join orders resolve
+  at execution from live estimates and parameter values, cached plans adapt automatically to data
+  growth and parameter selectivity without replanning.
 - **`WriteShapeCache` (`rizzdb-query/src/sql/write_template.rs`):** Caches up to `256` shapes per
-  engine for unprepared `UPDATE`/`DELETE` statements via `Parsed::literals_as_params()`, lifting
-  `WHERE` and assignment literals to trailing parameters whenever binding types each lifted
-  parameter identically to its literal.
+  engine (keyed by `BindEnvKey`) for unprepared `UPDATE`/`DELETE` statements via
+  `Parsed::literals_as_params()`, lifting `WHERE` and assignment literals to trailing parameters
+  whenever binding types each lifted parameter identically to its literal.
 - **Isolation & bypass invariants:** Each `EngineInner` assigns a process-unique monotonic
   `engine_id: u64` checked by prepared `Memo` / `WriteMemo` handles so independent or recreated
-  databases never collide. Caching is bypassed unconditionally whenever `txn.live_schemas().len() > 1`,
-  uncommitted staged DDL is active (`plan_catalog_version() == None`), or the session uses a
-  non-default `search_path`.
+  databases never collide. Any DDL commit, `SET TimeZone`, or `SET search_path` yields a distinct
+  `BindEnvKey`, and caching is bypassed while uncommitted staged DDL is active
+  (`plan_catalog_version() == None`).
 
 ## 8. `EXPLAIN` & `EXPLAIN ANALYZE` Output Format
 

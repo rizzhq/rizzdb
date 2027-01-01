@@ -934,6 +934,13 @@ pub(super) const FORWARDING_WRAPPERS: &[WrapperForwardingSpec] = &[
         allowed_omissions: &[],
     },
     WrapperForwardingSpec {
+        trait_file: "crates/rizzdb-core/src/ctx.rs",
+        trait_name: "Resources",
+        wrapper_file: "crates/rizzdb-txn/src/txn/commit_chunked.rs",
+        wrapper_type: "TxnSpillResources",
+        allowed_omissions: &[],
+    },
+    WrapperForwardingSpec {
         trait_file: "crates/rizzdb-store/src/table.rs",
         trait_name: "TableReader",
         wrapper_file: "crates/rizzdb-txn/src/testing.rs",

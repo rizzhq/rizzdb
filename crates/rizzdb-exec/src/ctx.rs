@@ -515,6 +515,10 @@ impl Resources for SoftResources<'_> {
         self.0.hash_seed()
     }
 
+    fn is_active_statement(&self) -> bool {
+        self.0.is_active_statement()
+    }
+
     fn enter_speculative_raw(&self) {
         self.0.enter_speculative_raw();
     }

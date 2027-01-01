@@ -35,8 +35,10 @@ pub(crate) fn handle_copy_from_stdin(
     cancel_flag: &AtomicBool,
     statement: &Arc<rizzdb_query::Statement>,
 ) -> std::result::Result<(), super::CopyError> {
-    if let Some(tx) = txn.as_ref()
-        && tx.kind() == rizzdb_txn::TxnKind::ReadOnly
+    if statement.is_read_only()
+        || txn.as_ref().is_some_and(|tx| {
+            tx.kind() == rizzdb_txn::TxnKind::ReadOnly || tx.is_sequence_read_only()
+        })
     {
         return Err(Error::ReadOnlyTransaction.into());
     }
@@ -330,7 +332,7 @@ impl<'a> CopyWireIter<'a> {
             parser: CopyRecordParser::new(
                 spec,
                 query_pool,
-                target.statement.time_zone().clone(),
+                target.eval_resources.as_resources().time_zone().clone(),
                 target.enums.clone(),
             ),
             target,

@@ -527,6 +527,26 @@ impl Resources for SpeculativeResources {
         0
     }
 
+    fn time_zone(&self) -> &crate::TimeZone {
+        &crate::TimeZone::UTC
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn enum_def(&self, _id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
+        None
+    }
+
+    fn random_u64(&self) -> u64 {
+        crate::ctx::default_random_u64()
+    }
+
+    fn hash_seed(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     fn enter_speculative_raw(&self) {
         self.speculative_depth.fetch_add(1, AtomicOrdering::AcqRel);
     }

@@ -493,7 +493,25 @@ impl<'e> Txn<'e> {
     /// on this transaction handle.
     #[must_use]
     pub fn is_sequence_read_only(&self) -> bool {
-        self.explicit_read_only || self.statement().get().is_read_only()
+        self.explicit_read_only
+            || self.statement.get().is_some_and(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get()
+                    .is_read_only()
+            })
+    }
+
+    /// Whether a statement has been entered on this transaction via [`Txn::enter_statement`].
+    ///
+    /// Unlike `self.statement().is_some()`, this avoids synthesizing an enum overlay wrapper.
+    #[must_use]
+    pub fn has_statement(&self) -> bool {
+        self.statement.get().is_some_and(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+        })
     }
 
     /// The catalog snapshot visible to this transaction: its staged DDL overlay when present,
@@ -546,13 +564,14 @@ impl<'e> Txn<'e> {
         self.kind
     }
 
-    /// `Error::ReadOnlyTransaction` for a read-only transaction: checked before anything else
-    /// by every write, which then buffers nothing.
+    /// `Error::ReadOnlyTransaction` for a read-only transaction (including explicit
+    /// `SET TRANSACTION READ ONLY` and read-only statements): checked before anything else by
+    /// every write and row/table lock acquisition, which then buffers nothing.
     fn writable(&self) -> Result<()> {
-        match self.kind {
-            TxnKind::ReadWrite => Ok(()),
-            TxnKind::ReadOnly => Err(Error::ReadOnlyTransaction),
+        if self.kind == TxnKind::ReadOnly || self.is_sequence_read_only() {
+            return Err(Error::ReadOnlyTransaction);
         }
+        Ok(())
     }
 
     /// The transaction's id.
@@ -671,6 +690,16 @@ impl<'e> Txn<'e> {
         }))
     }
 
+    /// Captures a [`SnapshotEvalResources`] handle bound to this transaction's live catalog
+    /// `ENUM` definitions and currently entered statement context (time zone, budget,
+    /// cancellation, read-only latch, RNG, and hash seed).
+    #[must_use]
+    pub fn eval_resources(&self) -> SnapshotEvalResources {
+        SnapshotEvalResources {
+            resources: self.statement(),
+        }
+    }
+
     /// The owning engine's unified [`rizzdb_core::MemoryManager`].
     #[must_use]
     pub fn memory_manager(&self) -> std::sync::Arc<rizzdb_core::MemoryManager> {
@@ -762,6 +791,33 @@ impl<'e> Txn<'e> {
                 self.snapshot.read_ts
             ),
         ))
+    }
+}
+
+/// Proof that an evaluation [`rizzdb_core::ctx::Resources`] handle carries a transaction's live
+/// catalog `ENUM` snapshot alongside its active statement context (time zone, budget,
+/// cancellation, read-only latch, RNG, and hash seed).
+///
+/// Constructible only via [`Txn::eval_resources`], ensuring constraint and default evaluators
+/// cannot accidentally run against a bare `Statement` lacking catalog enum definitions.
+#[derive(Clone)]
+pub struct SnapshotEvalResources {
+    resources: rizzdb_core::ctx::SharedResources,
+}
+
+impl SnapshotEvalResources {
+    /// Returns the underlying snapshot-bound [`rizzdb_core::ctx::Resources`] handle.
+    #[inline]
+    #[must_use]
+    pub fn as_resources(&self) -> &dyn rizzdb_core::ctx::Resources {
+        self.resources.get()
+    }
+
+    /// Returns the underlying [`rizzdb_core::ctx::SharedResources`].
+    #[inline]
+    #[must_use]
+    pub fn as_shared(&self) -> &rizzdb_core::ctx::SharedResources {
+        &self.resources
     }
 }
 
@@ -866,6 +922,10 @@ impl rizzdb_core::ctx::Resources for EnumOverlayResources {
 
     fn hash_seed(&self) -> (u64, u64) {
         self.inner.get().hash_seed()
+    }
+
+    fn is_active_statement(&self) -> bool {
+        self.inner.is_some()
     }
 
     fn enter_speculative_raw(&self) {

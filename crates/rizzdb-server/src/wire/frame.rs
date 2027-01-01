@@ -1068,6 +1068,7 @@ pub(crate) fn write_row_view(
         let present = if fmt == 0 {
             row.column_type(idx)
                 .write_pg_text_value_with_enums(&val, tz, enums, scratch)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
         } else {
             row.column_type(idx)
                 .write_pg_binary_value_with_enums(&val, enums, scratch)

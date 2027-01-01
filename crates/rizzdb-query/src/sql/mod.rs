@@ -283,6 +283,14 @@ impl PreparedSql {
                 message: "PreparedSql::stream_query accepts SELECT statements only".to_owned(),
             });
         }
+        if self.is_locking_select()
+            && (reader.statement().get().is_read_only()
+                || reader.as_txn().is_some_and(|tx| {
+                    tx.kind() == rizzdb_txn::TxnKind::ReadOnly || tx.is_sequence_read_only()
+                }))
+        {
+            return Err(Error::ReadOnlyTransaction);
+        }
         #[cfg(feature = "testing")]
         {
             let declared =

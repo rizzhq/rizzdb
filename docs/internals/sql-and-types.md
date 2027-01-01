@@ -95,11 +95,19 @@ wildcard-free `value_bytes` and `columns_bytes` estimators ([ADR-0113](../adr/01
   (`1 << 40`); `ALTER TYPE ... ADD VALUE` appends (`+ STEP`), prepends (`- STEP`), or bisects
   `lo + (hi - lo) / 2` (40 bisections/gap; fails with `InvalidValue` if `hi - lo <= 1`). `ADD VALUE`
   and `RENAME VALUE` are $O(1)$ metadata-only updates (zero table/index rewrites). `ENUM_OID_BASE =
-  200_000` maps scalar `id` to `200_000 + id * 2` and array to `+ 1`. `Resources::enum_def`
-  (`EnumOverlayResources` on active `Txn::statement()`, `EnumSnapshot` for portals/`COPY`) threads
-  transaction-visible label lookup into formatting, `CastRegistry::cast_scalar_with_enums`, and wire
-  codecs without globals. `DROP TYPE RESTRICT` rejects live column (`Array(Enum)` included) or view
-  (`ViewDep::Enum`) refs; `CASCADE` atomically drops dependent indexes, `CHECK`s, FKs, columns, views.
+  `200_000` maps scalar `id` to `200_000 + id * 2` and array to `+ 1`. `Resources::enum_def`
+  (`EnumOverlayResources` on active `Txn::statement()`, `SnapshotEvalResources` required by
+  `CompiledTableConstraints` across `COPY FROM STDIN` and `Database::bulk_load`, and `EnumSnapshot`
+  for portals/`COPY`) threads transaction-visible label lookup into fail-closed formatting
+  (`try_format_text_with_enums`, `try_format_pg_text_with_enums`, `value_to_json_with_enums`),
+  `CastRegistry::cast_scalar_with_enums`, `DataType::bind_param_value_with_ctx`, `TRUNCATE`, and
+  wire codecs without globals (failing closed with `Error::InvalidValue` rather than fabricating
+  `"enum(id:ord)"`). Internal SQL deparsing (`DataType::write_sql_type_with_enums`,
+  `Value::write_sql_literal_with_enums`, `pg_get_indexdef`, `TRUNCATE`) unconditionally qualifies
+  user-defined enums via `EnumDef::qualified_sql_name()` (including `public.<name>`) so re-binding
+  is independent of `search_path`. `DROP TYPE RESTRICT` rejects live column (`Array(Enum)` included)
+  or view (`ViewDep::Enum`) refs; `CASCADE` atomically drops dependent indexes, `CHECK`s, FKs,
+  columns, views.
 
 ## 3. Session `TimeZone` & Embedded IANA TZDB
 

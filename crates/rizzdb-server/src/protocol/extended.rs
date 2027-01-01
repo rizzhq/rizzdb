@@ -368,8 +368,7 @@ pub(super) fn handle_bind(
     // that differs from its first description fails the Bind.
     {
         let staged_ddl = state.sql.txn().is_some_and(|tx| tx.has_staged_ddl());
-        let cat_ver = state.current_catalog_version();
-        let cur_search_path = state.sql.gucs().search_path();
+        let cur_env = state.current_bind_env();
         let stale = matches!(
             state.statements.get(&stmt_name),
             Some(StoredStatement {
@@ -380,7 +379,7 @@ pub(super) fn handle_bind(
                 },
                 ..
             }) if staged_ddl
-                || !matches!(cached_desc, Some((v, sp, _, _)) if *v == cat_ver && sp == cur_search_path)
+                || !matches!(cached_desc, Some((env, _, _)) if *env == cur_env)
         );
         if stale
             && let Err(Error::Unsupported { message }) =
@@ -435,15 +434,14 @@ pub(super) fn handle_bind(
     let mut decoded_params_bytes = 0usize;
     if !raw_params.is_empty() {
         let staged_ddl = state.sql.txn().is_some_and(|tx| tx.has_staged_ddl());
-        let cat_ver = state.current_catalog_version();
-        let cur_search_path = state.sql.gucs().search_path();
+        let cur_env = state.current_bind_env();
         let need_describe = staged_ddl
             || matches!(
                 state.statements.get(&stmt_name),
                 Some(StoredStatement {
                     kind: StatementKind::Sql { cached_desc, .. },
                     ..
-                }) if !matches!(cached_desc, Some((v, sp, _, _)) if *v == cat_ver && sp == cur_search_path)
+                }) if !matches!(cached_desc, Some((env, _, _)) if *env == cur_env)
             );
         let fresh_inferred: Option<Vec<Option<DataType>>> = if need_describe {
             match describe_statement_with_params(state, &stmt_name) {
@@ -459,14 +457,14 @@ pub(super) fn handle_bind(
         } else {
             None
         };
-        let cur_search_path = state.sql.gucs().search_path();
+        let cur_env = state.current_bind_env();
         let (declared_oids, inferred_types): (&[i32], &[Option<DataType>]) =
             match &state.statements[&stmt_name].kind {
                 StatementKind::Sql {
                     declared_param_oids,
-                    cached_desc: Some((v, sp, param_types, _)),
+                    cached_desc: Some((env, param_types, _)),
                     ..
-                } if !staged_ddl && *v == cat_ver && sp == cur_search_path => {
+                } if !staged_ddl && *env == cur_env => {
                     (declared_param_oids.as_slice(), param_types.as_slice())
                 }
                 StatementKind::Sql {

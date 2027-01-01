@@ -420,7 +420,9 @@ impl<'a> SortedAggIter<'a> {
                             Value::Text(_) => val.clone(),
                             other => {
                                 let text = other
-                                    .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                                    .try_format_text_with_enums(rc.time_zone(), &|id| {
+                                        rc.enum_def(id)
+                                    })?
                                     .ok_or_else(|| rizzdb_core::Error::InvalidQuery {
                                         kind: rizzdb_core::QueryErrorKind::Syntax,
                                         message: format!(
@@ -605,9 +607,10 @@ impl<'a> SortedAggIter<'a> {
                             let s = match &val {
                                 Value::Text(t) => t.to_string(),
                                 other => other
-                                    .format_text_with_enums(held.resources().time_zone(), &|id| {
-                                        held.resources().enum_def(id)
-                                    })
+                                    .try_format_text_with_enums(
+                                        held.resources().time_zone(),
+                                        &|id| held.resources().enum_def(id),
+                                    )?
                                     .unwrap_or_default(),
                             };
                             if last_str.as_deref() == Some(s.as_str()) {

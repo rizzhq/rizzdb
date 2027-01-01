@@ -1068,8 +1068,7 @@ fn session_timezone_timestamptz_index_and_on_conflict() {
         let mut sess = SqlSession::new(Arc::downgrade(&engine), SessionGucs::default());
 
         // Asia/Tokyo (UTC+9): `2026-01-01 12:00:00` folds to `2026-01-01 03:00:00+00`.
-        sess.gucs_mut()
-            .set_param("TimeZone", Some("Asia/Tokyo"))
+        sess.set_guc("TimeZone", Some("Asia/Tokyo"), rizzdb_query::GucAction::Set)
             .unwrap();
         exec_session(
             &mut sess,
@@ -1159,9 +1158,12 @@ fn session_timezone_timestamptz_index_and_on_conflict() {
         ));
 
         // Pacific/Kiritimati (+14:00): `2026-01-01 00:00:00` (= 2025-12-31 10:00+00) does NOT imply > 2026-01-01 00:00+00 -> 42P10.
-        sess.gucs_mut()
-            .set_param("TimeZone", Some("Pacific/Kiritimati"))
-            .unwrap();
+        sess.set_guc(
+            "TimeZone",
+            Some("Pacific/Kiritimati"),
+            rizzdb_query::GucAction::Set,
+        )
+        .unwrap();
         exec_session(
             &mut sess,
             &format!(
@@ -1188,9 +1190,12 @@ fn session_timezone_timestamptz_index_and_on_conflict() {
         ));
 
         // America/New_York (UTC-5): `2026-01-01 00:00:00` -> `2026-01-01 05:00:00+00`.
-        sess.gucs_mut()
-            .set_param("TimeZone", Some("America/New_York"))
-            .unwrap();
+        sess.set_guc(
+            "TimeZone",
+            Some("America/New_York"),
+            rizzdb_query::GucAction::Set,
+        )
+        .unwrap();
         exec_session(
             &mut sess,
             &format!(

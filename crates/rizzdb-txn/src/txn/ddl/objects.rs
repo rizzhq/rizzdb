@@ -794,9 +794,13 @@ impl<'e> Txn<'e> {
                         && !old_def.constraints.dropped_defaults.contains(&old_cid)
                         && let Some(&new_cid) = slot_map.get(&old_cid)
                     {
-                        new_default_exprs
-                            .entry(new_cid)
-                            .or_insert_with(|| default_val.to_sql_literal());
+                        new_default_exprs.entry(new_cid).or_insert_with(|| {
+                            let mut lit = String::new();
+                            default_val.write_sql_literal_with_enums(&mut lit, &|id| {
+                                store.catalog.enum_def(ver, id).cloned()
+                            });
+                            lit
+                        });
                     }
                 }
                 let new_foreign_keys = old_def

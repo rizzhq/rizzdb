@@ -587,3 +587,109 @@ fn enum_restart_recovery_lsm_and_column() {
         }
     }
 }
+
+#[test]
+fn copy_from_stdin_evaluates_enum_defaults_checks_and_qualified_indexdef_under_search_path() {
+    let db = Database::in_memory().unwrap();
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+    let mut c = WireClient::connect(handle.local_addr());
+
+    // 1. COPY FROM STDIN (text & CSV, autocommit & explicit txn) must evaluate ENUM DEFAULTs
+    //    (including volatile expressions) and CHECK constraints using live enum labels, never
+    //    fabricating `"enum(id:ord)"`.
+    let (_, errs) = c.simple_query(
+        "CREATE TYPE mood AS ENUM ('sad', 'happy'); \
+         CREATE TABLE t_copy ( \
+             id INT PRIMARY KEY, \
+             m mood NOT NULL DEFAULT 'happy', \
+             tag TEXT NOT NULL DEFAULT (CASE WHEN gen_random_uuid() IS NOT NULL THEN ('happy'::mood)::text ELSE 'sad' END), \
+             CHECK (m::text IN ('happy', 'sad')), \
+             CHECK (m::text = 'happy' AND to_jsonb(m) = '\"happy\"'::jsonb) \
+         );",
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+
+    // Autocommit text COPY omitting `m` and `tag` exercises non-volatile + volatile DEFAULTs and CHECKs.
+    let copy_errs = c.copy_from_stdin("COPY t_copy (id) FROM STDIN", b"1\n2\n");
+    assert!(copy_errs.is_empty(), "{copy_errs:?}");
+
+    // Explicit-txn CSV COPY supplying `m = 'happy'` succeeds; `m = 'sad'` fails CHECK (23514).
+    let (_, errs) = c.simple_query("BEGIN");
+    assert!(errs.is_empty(), "{errs:?}");
+    let copy_errs = c.copy_from_stdin(
+        "COPY t_copy (id, m) FROM STDIN WITH (FORMAT csv)",
+        b"3,happy\n",
+    );
+    assert!(copy_errs.is_empty(), "{copy_errs:?}");
+    let (_, errs) = c.simple_query("COMMIT");
+    assert!(errs.is_empty(), "{errs:?}");
+
+    let bad_errs = c.copy_from_stdin(
+        "COPY t_copy (id, m) FROM STDIN WITH (FORMAT csv)",
+        b"4,sad\n",
+    );
+    assert_eq!(
+        bad_errs.len(),
+        1,
+        "expected CHECK violation, got {bad_errs:?}"
+    );
+    assert_eq!(bad_errs[0].0, "23514", "expected 23514, got {bad_errs:?}");
+
+    let (rows, errs) = c.simple_query("SELECT id, m, tag FROM t_copy ORDER BY id");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1".into()), Some("happy".into()), Some("happy".into())],
+            vec![Some("2".into()), Some("happy".into()), Some("happy".into())],
+            vec![Some("3".into()), Some("happy".into()), Some("happy".into())],
+        ]
+    );
+
+    // 2. Qualified `public.mood` deparsing in `pg_get_indexdef` and `TRUNCATE` survives
+    //    `SET search_path = alt` (excluding `public`).
+    let (_, errs) = c.simple_query(
+        "CREATE SCHEMA alt; \
+         CREATE TABLE t_qual (id INT PRIMARY KEY, m mood NOT NULL DEFAULT 'happy'); \
+         CREATE INDEX idx_qual ON t_qual (id) WHERE m = 'happy'::mood; \
+         ALTER TABLE t_qual ADD COLUMN m2 mood NOT NULL DEFAULT 'sad'; \
+         TRUNCATE TABLE t_qual; \
+         SET search_path = alt;",
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+
+    let (idxdef, errs) = c.simple_query(
+        "SELECT pg_get_indexdef(c.oid) FROM pg_catalog.pg_class c WHERE c.relname = 'idx_qual'",
+    );
+    assert!(errs.is_empty(), "{errs:?}");
+    let def_str = idxdef[0][0].as_deref().unwrap();
+    assert!(
+        def_str.contains("public.mood"),
+        "expected schema-qualified public.mood in indexdef: {def_str}"
+    );
+
+    // Insert into `public.t_qual` omitting `m2` under `search_path = alt` (excludes `public`):
+    // TRUNCATE preserved `m2`'s default as `'sad'::public.mood`, so re-binding succeeds.
+    let (_, errs) = c.simple_query("INSERT INTO public.t_qual (id) VALUES (10)");
+    assert!(errs.is_empty(), "{errs:?}");
+    let (rows, errs) = c.simple_query("SELECT id, m, m2 FROM public.t_qual");
+    assert!(errs.is_empty(), "{errs:?}");
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("10".into()),
+            Some("happy".into()),
+            Some("sad".into())
+        ]]
+    );
+
+    c.terminate();
+    handle.shutdown().unwrap();
+}

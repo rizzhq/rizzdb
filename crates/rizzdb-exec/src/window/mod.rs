@@ -347,6 +347,21 @@ mod tests {
             self.seed_calls.fetch_add(1, Ordering::Relaxed);
             self.seed
         }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(
+            &self,
+            _id: rizzdb_core::EnumTypeId,
+        ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
     }
 
     fn distinct_call(frame: WindowFrame, ordered: bool) -> WindowCall {

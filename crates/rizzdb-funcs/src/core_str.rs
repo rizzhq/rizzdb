@@ -752,7 +752,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     )));
                 }
                 let sa = a
-                    .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                    .try_format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
                     .ok_or_else(|| {
                         invalid(format!(
                             "operator || cannot convert {:?} to Text",
@@ -760,7 +760,7 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                         ))
                     })?;
                 let sb = b
-                    .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+                    .try_format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
                     .ok_or_else(|| {
                         invalid(format!(
                             "operator || cannot convert {:?} to Text",

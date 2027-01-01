@@ -151,6 +151,14 @@ pub(crate) fn handle_copy_to_stdout(
             message: "COPY (query) TO STDOUT requires a SELECT query".to_owned(),
         });
     }
+    if prepared.is_locking_select()
+        && (statement.is_read_only()
+            || txn.as_ref().is_some_and(|tx| {
+                tx.kind() == rizzdb_txn::TxnKind::ReadOnly || tx.is_sequence_read_only()
+            }))
+    {
+        return Err(Error::ReadOnlyTransaction);
+    }
 
     let tracked_res = rizzdb_core::ctx::SharedResources::new(
         Arc::clone(statement) as Arc<dyn rizzdb_core::ctx::Resources + Send + Sync>
@@ -254,7 +262,7 @@ pub(crate) fn handle_copy_to_stdout(
                                             statement.time_zone(),
                                             &|id| enums.get(id),
                                             &mut scalar_scratch,
-                                        );
+                                        )?;
                                         let cap = scalar_scratch.capacity();
                                         if cap > scalar_res.bytes() {
                                             scalar_res.grow(cap - scalar_res.bytes())?;

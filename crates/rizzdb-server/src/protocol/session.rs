@@ -82,9 +82,14 @@ pub(super) enum StatementKind {
     Sql {
         prepared: Arc<PreparedSql>,
         declared_param_oids: Vec<i32>,
-        /// Cached `(catalog_version, search_path, param_types, desc)` to avoid re-binding on every
-        /// Bind/Describe while invalidating on DDL or `SET search_path` (`docs/internals/server-and-security.md`).
-        cached_desc: Option<(CatalogVersion, String, Vec<Option<DataType>>, StatementDesc)>,
+        /// Cached `(bind_env, param_types, desc)` to avoid re-binding on every Bind/Describe
+        /// while invalidating on DDL, `SET TimeZone`, or `SET search_path`
+        /// (`docs/internals/server-and-security.md`).
+        cached_desc: Option<(
+            rizzdb_query::BindEnvKey,
+            Vec<Option<DataType>>,
+            StatementDesc,
+        )>,
         /// The result column types of the statement's first description: a later description
         /// that differs (DDL changed the result) fails instead of sending rows a client
         /// decodes with the description it already has, as in PostgreSQL.
@@ -238,6 +243,24 @@ pub(super) struct SessionState {
 }
 
 impl SessionState {
+    /// Binding environment key at a specific `catalog_version`, combined with the session's
+    /// active `TimeZone` and parsed `search_path`.
+    pub(super) fn bind_env_at(&self, catalog_version: CatalogVersion) -> rizzdb_query::BindEnvKey {
+        rizzdb_query::BindEnvKey {
+            catalog_version,
+            time_zone: self.sql.gucs().time_zone().clone(),
+            search_path: Arc::from(rizzdb_query::parse_search_path(
+                self.sql.gucs().search_path(),
+            )),
+        }
+    }
+
+    /// Current binding environment key (`catalog_version`, `time_zone`, parsed `search_path`)
+    /// governing prepared-statement description cache validity.
+    pub(super) fn current_bind_env(&self) -> rizzdb_query::BindEnvKey {
+        self.bind_env_at(self.current_catalog_version())
+    }
+
     /// Total retained session bytes held by this connection across prepared statements, portal
     /// parameters/detached ASTs, and suspended portal results.
     pub(super) fn total_session_bytes(&self) -> usize {

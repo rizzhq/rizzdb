@@ -358,7 +358,7 @@ pub(super) fn format_pg_concat_arg(v: &Value, rc: &dyn Resources) -> Result<Stri
     match v {
         Value::Bool(b) => Ok(if *b { "t" } else { "f" }.to_owned()),
         other => other
-            .format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))
+            .try_format_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
             .ok_or_else(|| {
                 invalid(format!(
                     "CONCAT cannot convert {:?} to Text",
