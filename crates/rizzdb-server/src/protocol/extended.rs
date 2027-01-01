@@ -526,10 +526,15 @@ pub(super) fn handle_bind(
         StatementKind::Sql { result_shape, .. } => result_shape.clone(),
         _ => None,
     };
+    let described_bytes = described.as_ref().map_or(0, |d| {
+        d.len().saturating_mul(std::mem::size_of::<DataType>())
+    });
     let params_bytes: usize = if is_unnamed_bypass_portal {
         0
     } else {
-        decoded_params_bytes.saturating_add(fixed_portal_overhead)
+        decoded_params_bytes
+            .saturating_add(fixed_portal_overhead)
+            .saturating_add(described_bytes)
     };
     if !is_unnamed_bypass_portal {
         let total_params_bytes = existing_params_bytes.saturating_add(params_bytes);
@@ -565,6 +570,7 @@ pub(super) fn handle_bind(
     state.portals.insert(
         portal_name,
         StoredPortal {
+            stmt_name,
             bound_stmt,
             params: Arc::from(params),
             params_bytes,
@@ -590,67 +596,157 @@ pub(super) fn handle_describe(
     let mut off = 1;
     let name = read_cstr(body, &mut off)?;
     match kind {
-        b'S' => {
-            if state.sql.is_aborted() {
-                let allowed_end = state
-                    .statements
-                    .get(&name)
-                    .is_some_and(|s| s.kind.is_txn_end());
-                check_not_aborted(state, allowed_end)?;
-            }
-            let (param_oids, columns) = describe_statement_cached(state, &name)?;
-            write_param_description(stream, &param_oids)
-                .map_err(|e| crate::io_err("pgwire_write", e))?;
-            match columns {
-                Some(cols) => {
-                    let text_fmts = vec![0i16; cols.len()];
-                    write_row_description(stream, &cols, &text_fmts)
-                        .map_err(|e| crate::io_err("pgwire_write", e))?;
-                }
-                None => write_no_data(stream).map_err(|e| crate::io_err("pgwire_write", e))?,
-            }
-            Ok(())
-        }
-        b'P' => {
-            let (bound_stmt, result_formats) = state
-                .portals
-                .get(&name)
-                .map(|p| (p.bound_stmt.clone(), p.result_formats.clone()))
-                .ok_or_else(|| {
-                    if state.sql.is_aborted() {
-                        Error::InvalidQuery {
-                            kind: rizzdb_core::QueryErrorKind::InFailedSqlTransaction,
-                            message: "current transaction is aborted, commands ignored until end of transaction block".to_owned(),
-                        }
-                    } else {
-                        Error::InvalidQuery { kind: rizzdb_core::QueryErrorKind::Syntax, message: format!("portal {name:?} does not exist"),
-                        }
-                    }
-                })?;
-            if state.sql.is_aborted() {
-                check_not_aborted(state, bound_stmt.is_txn_end())?;
-            }
-            let columns = describe_bound_statement(state, &bound_stmt)?;
-            if let Some(p) = state.portals.get_mut(&name) {
-                p.described = columns
-                    .as_ref()
-                    .map(|cols| cols.iter().map(|(_, t)| *t).collect());
-            }
-            match columns {
-                Some(cols) => {
-                    let fmts = resolve_result_formats(&cols, &result_formats);
-                    write_row_description(stream, &cols, &fmts)
-                        .map_err(|e| crate::io_err("pgwire_write", e))?;
-                }
-                None => write_no_data(stream).map_err(|e| crate::io_err("pgwire_write", e))?,
-            }
-            Ok(())
-        }
+        b'S' => describe_statement_wire(stream, state, &name),
+        b'P' => describe_portal_wire(stream, state, &name),
         other => Err(Error::InvalidQuery {
             kind: rizzdb_core::QueryErrorKind::Syntax,
             message: format!("invalid Describe target {}", format_wire_tag(other)),
         }),
     }
+}
+
+fn describe_statement_wire(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    name: &str,
+) -> Result<()> {
+    if state.sql.is_aborted() {
+        let allowed_end = state
+            .statements
+            .get(name)
+            .is_some_and(|s| s.kind.is_txn_end());
+        check_not_aborted(state, allowed_end)?;
+    }
+    let (param_oids, columns) = describe_statement_cached(state, name)?;
+    write_param_description(stream, &param_oids).map_err(|e| crate::io_err("pgwire_write", e))?;
+    match columns {
+        Some(cols) => {
+            let text_fmts = vec![0i16; cols.len()];
+            write_row_description(stream, &cols, &text_fmts)
+                .map_err(|e| crate::io_err("pgwire_write", e))?;
+        }
+        None => write_no_data(stream).map_err(|e| crate::io_err("pgwire_write", e))?,
+    }
+    Ok(())
+}
+
+fn describe_portal_wire(
+    stream: &mut ClientStream,
+    state: &mut SessionState,
+    name: &str,
+) -> Result<()> {
+    let (stmt_name, bound_stmt, result_formats, prev_described) = state
+        .portals
+        .get(name)
+        .map(|p| {
+            (
+                p.stmt_name.clone(),
+                p.bound_stmt.clone(),
+                p.result_formats.clone(),
+                p.described.clone(),
+            )
+        })
+        .ok_or_else(|| {
+            if state.sql.is_aborted() {
+                Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::InFailedSqlTransaction,
+                    message: "current transaction is aborted, commands ignored until end of transaction block"
+                        .to_owned(),
+                }
+            } else {
+                Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
+                    message: format!("portal {name:?} does not exist"),
+                }
+            }
+        })?;
+    if state.sql.is_aborted() {
+        check_not_aborted(state, bound_stmt.is_txn_end())?;
+    }
+    let columns = describe_bound_statement(state, &bound_stmt)?;
+    let new_shape: Vec<DataType> = columns.iter().flatten().map(|(_, t)| *t).collect();
+    if let Some(first) = prev_described.as_ref()
+        && !first
+            .iter()
+            .copied()
+            .map(DataType::pg_oid)
+            .eq(new_shape.iter().copied().map(DataType::pg_oid))
+    {
+        return Err(Error::Unsupported {
+            message: RESULT_SHAPE_CHANGED.to_owned(),
+        });
+    }
+    if let BoundStatement::Sql { prepared, .. } = &bound_stmt {
+        super::prepared::record_statement_result_shape(
+            state,
+            &stmt_name,
+            Some(prepared),
+            new_shape.clone(),
+        )?;
+    }
+    update_portal_described_shape(state, name, columns.as_ref().map(|_| new_shape))?;
+    match columns {
+        Some(cols) => {
+            let fmts = resolve_result_formats(&cols, &result_formats);
+            write_row_description(stream, &cols, &fmts)
+                .map_err(|e| crate::io_err("pgwire_write", e))?;
+        }
+        None => write_no_data(stream).map_err(|e| crate::io_err("pgwire_write", e))?,
+    }
+    Ok(())
+}
+
+fn update_portal_described_shape(
+    state: &mut SessionState,
+    name: &str,
+    new_described: Option<Vec<DataType>>,
+) -> Result<()> {
+    let max_portal_params = state.session_pool.max_portal_params_bytes_per_conn();
+    let per_conn_cap = state.session_pool.per_conn_limit();
+    let existing_params_bytes: usize = state
+        .portals
+        .iter()
+        .filter(|(k, _)| k.as_str() != name)
+        .map(|(_, p)| p.params_bytes)
+        .sum();
+    let cur_total_conn = state.total_session_bytes();
+    let Some(p) = state.portals.get_mut(name) else {
+        return Ok(());
+    };
+    let old_desc_bytes = p.described.as_ref().map_or(0, |d| {
+        d.len().saturating_mul(std::mem::size_of::<DataType>())
+    });
+    let new_desc_bytes = new_described.as_ref().map_or(0, |d| {
+        d.len().saturating_mul(std::mem::size_of::<DataType>())
+    });
+    if p._param_mem.is_some() && new_desc_bytes != old_desc_bytes {
+        let next_params_bytes = p
+            .params_bytes
+            .saturating_sub(old_desc_bytes)
+            .saturating_add(new_desc_bytes);
+        let next_total_params = existing_params_bytes.saturating_add(next_params_bytes);
+        if next_total_params > max_portal_params {
+            return Err(Error::MemoryBudgetExceeded {
+                used: next_total_params,
+                budget: max_portal_params,
+            });
+        }
+        let next_conn_total = cur_total_conn
+            .saturating_sub(p.params_bytes)
+            .saturating_add(next_params_bytes);
+        if next_conn_total > per_conn_cap {
+            return Err(Error::MemoryBudgetExceeded {
+                used: next_conn_total,
+                budget: per_conn_cap,
+            });
+        }
+        if let Some(mem) = p._param_mem.as_mut() {
+            mem.resize(next_params_bytes)?;
+        }
+        p.params_bytes = next_params_bytes;
+    }
+    p.described = new_described;
+    Ok(())
 }
 
 fn try_start_streaming_portal(
@@ -1078,9 +1174,9 @@ mod tests {
             query_pool: None,
             session_pool,
             pressure,
-            statements: rizzdb_core::FxMap::new(),
+            statements: rizzdb_core::FoldMap::with_seed((0x1234, 0x5678)),
             statements_bytes: 0,
-            portals: rizzdb_core::FxMap::new(),
+            portals: rizzdb_core::FoldMap::with_seed((0x1234, 0x5678)),
             row_scratch: Vec::new(),
             skip_until_sync: false,
             cancel_flag,
@@ -1125,5 +1221,44 @@ mod tests {
                 "param_len={param_len}: got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn describe_portal_and_statement_charge_result_shape_and_described_in_session_pool() {
+        let (mut state, _mgr) = test_session_state();
+        let sql = "SELECT 1, 2, 3, 4";
+        let prepared =
+            rizzdb_query::prepare_sql_with(sql, &session_statement(&state, None)).expect("prepare");
+        super::super::prepared::reserve_and_store_statement(
+            &mut state,
+            "s1".to_owned(),
+            StatementKind::Sql {
+                prepared: Arc::new(prepared),
+                declared_param_oids: Vec::new(),
+                cached_desc: None,
+                result_shape: None,
+            },
+            512,
+            false,
+        )
+        .expect("store stmt");
+        let after_parse_total = state.total_session_bytes();
+        let after_parse_pool = state.session_pool.used();
+        assert_eq!(after_parse_total, 512);
+        assert_eq!(after_parse_pool, 512);
+
+        // Recording 4-column result_shape charges 4 * size_of::<DataType>() against SessionMemoryPool.
+        let shape = vec![DataType::Int32; 4];
+        let shape_bytes = 4 * std::mem::size_of::<DataType>();
+        super::super::prepared::record_statement_result_shape(&mut state, "s1", None, shape)
+            .expect("record shape");
+        assert_eq!(state.total_session_bytes(), 512 + shape_bytes);
+        assert_eq!(state.session_pool.used(), 512 + shape_bytes);
+
+        // Dropping the statement releases every charged byte back to 0.
+        state.statements.clear();
+        state.statements_bytes = 0;
+        assert_eq!(state.total_session_bytes(), 0);
+        assert_eq!(state.session_pool.used(), 0);
     }
 }

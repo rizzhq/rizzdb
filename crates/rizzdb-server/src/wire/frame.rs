@@ -37,7 +37,7 @@ pub(crate) mod decode {
     use std::mem::size_of;
 
     use rizzdb_core::{DataType, Error, Result, Value};
-    use zerocopy::byteorder::big_endian::{I16 as BeI16, I32 as BeI32, I64 as BeI64, U32 as BeU32};
+    use zerocopy::byteorder::big_endian::{I16 as BeI16, I32 as BeI32, U32 as BeU32};
     use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
     use super::{
@@ -53,16 +53,6 @@ pub(crate) mod decode {
         secret_key: BeU32,
     }
     const _: () = assert!(size_of::<PgCancelBodyWire>() == 12);
-
-    /// Exact 16-byte PostgreSQL binary `interval` payload (`micros | days | months`).
-    #[derive(Clone, Copy, Debug, FromBytes, KnownLayout, Immutable, Unaligned)]
-    #[repr(C, packed)]
-    struct PgBinaryIntervalWire {
-        micros: BeI64,
-        days: BeI32,
-        months: BeI32,
-    }
-    const _: () = assert!(size_of::<PgBinaryIntervalWire>() == 16);
 
     /// Classifies fixed-format PostgreSQL pre-auth control frames (`SSLRequest`, `GSSENCRequest`,
     /// `CancelRequest`, truncated `<4B`, or unsupported protocol code). Returns `None` when `rest`
@@ -246,29 +236,6 @@ pub(crate) mod decode {
         inferred_ty: Option<DataType>,
         enums: rizzdb_core::ctx::EnumLookup<'_>,
     ) -> Result<Value> {
-        if declared_oid == 1186 {
-            let iv =
-                PgBinaryIntervalWire::ref_from_bytes(bytes).map_err(|_| Error::InvalidValue {
-                    message: format!("invalid binary interval length {}", bytes.len()),
-                })?;
-            let micros = iv.micros.get();
-            let days = iv.days.get();
-            let months = iv.months.get();
-            if months != 0 {
-                return Err(Error::InvalidValue {
-                    message: "month-based interval parameters are not supported".to_owned(),
-                });
-            }
-            let secs = micros.wrapping_div(1_000_000);
-            let rem_us = micros.wrapping_rem(1_000_000).unsigned_abs();
-            let text = if rem_us == 0 {
-                format!("{days} days {secs} seconds")
-            } else {
-                let sign = if micros < 0 && secs == 0 { "-" } else { "" };
-                format!("{days} days {sign}{secs}.{rem_us:06} seconds")
-            };
-            return Ok(Value::text(&text));
-        }
         if let Some(res) = DataType::decode_pg_binary_oid_with_enums(declared_oid, bytes, enums) {
             return res;
         }

@@ -5500,3 +5500,155 @@ fn reset_transaction_read_only_rejected_and_bind_env_key_invalidates_all_caches(
     c.terminate();
     handle.shutdown().expect("shutdown");
 }
+
+#[test]
+fn binary_interval_oid_1186_with_months_decodes_as_native_interval() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "rizz", None).expect("connect");
+
+    // 16-byte PostgreSQL binary interval: micros (8B BE) | days (4B BE) | months (4B BE).
+    // 1 year 2 months (14 mons), 3 days, 04:05:06.123456 (14_706_123_456 us).
+    let micros: i64 = (4 * 3600 + 5 * 60 + 6) * 1_000_000 + 123_456;
+    let days: i32 = 3;
+    let months: i32 = 14;
+    let mut iv_bin = Vec::with_capacity(16);
+    iv_bin.extend_from_slice(&micros.to_be_bytes());
+    iv_bin.extend_from_slice(&days.to_be_bytes());
+    iv_bin.extend_from_slice(&months.to_be_bytes());
+
+    c.send_parse("iv_q", "SELECT $1, pg_typeof($1)::text", &[1186]);
+    c.send_bind("", "iv_q", &[1], &[Some(iv_bin.as_slice())], &[0, 0]);
+    c.send_execute("", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(
+        msgs.iter().all(|m| m.tag != b'E'),
+        "unexpected error on binary INTERVAL with months: {msgs:?}"
+    );
+    let rows: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.tag == b'D')
+        .map(|m| parse_data_row(&m.body))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0][0].as_deref().map(|b| String::from_utf8_lossy(b)),
+        Some(std::borrow::Cow::Borrowed(
+            "1 year 2 mons 3 days 04:05:06.123456"
+        ))
+    );
+    assert_eq!(
+        rows[0][1].as_deref().map(|b| String::from_utf8_lossy(b)),
+        Some(std::borrow::Cow::Borrowed("interval"))
+    );
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn describe_portal_without_describe_statement_records_result_shape_and_rejects_ddl_drift() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "rizz", None).expect("connect");
+
+    let (msgs, status) = c.simple_query("CREATE TABLE dp_t (id INT PRIMARY KEY, v INT)");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'));
+
+    // Parse -> Bind -> Describe('P') (NO Describe('S')!) -> Execute.
+    c.send_parse("dp_s", "SELECT id, v FROM dp_t", &[]);
+    c.send_bind("dp_p", "dp_s", &[], &[], &[0, 0]);
+    c.send_describe(b'P', "dp_p");
+    c.send_execute("dp_p", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    assert!(
+        msgs.iter().any(|m| m.tag == b'T'),
+        "expected RowDescription"
+    );
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+
+    // Alter column type so result shape changes from (int4, int4) to (int4, text).
+    let (msgs, status) = c.simple_query("ALTER TABLE dp_t ALTER COLUMN v TYPE TEXT");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+
+    // Re-binding the statement must detect the shape change recorded by Describe('P').
+    c.send_bind("dp_p2", "dp_s", &[], &[], &[0, 0]);
+    c.send_execute("dp_p2", 0);
+    c.send_sync();
+    let (msgs, status) = c.read_until_ready();
+    assert_eq!(status, b'I');
+    let err = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .expect("expected cached plan result type error after DDL drift");
+    let err_str = String::from_utf8_lossy(&err.body);
+    assert!(
+        err_str.contains("cached plan must not change result type"),
+        "unexpected error: {err_str}"
+    );
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}
+
+#[test]
+fn failed_begin_read_write_in_implicit_ro_txn_does_not_strand_session_in_aborted_state() {
+    let db = Database::in_memory().expect("db");
+    let handle = Server::start(
+        db,
+        ServerConfig {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("server");
+    let mut c = ExtClient::connect_plain(handle.local_addr(), "rizz", None).expect("connect");
+
+    let (msgs, status) = c.simple_query("SET default_transaction_read_only = on");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+
+    // In a multi-statement Simple Query, `SELECT 1` opens an implicit read-only transaction and
+    // marks its snapshot used; `BEGIN READ WRITE` must fail with 25001 BEFORE promoting the
+    // session to Explicit, so the implicit transaction cleans up and returns ReadyForQuery('I')
+    // rather than stranding the session in 'E'.
+    let (msgs, status) = c.simple_query("SELECT 1; BEGIN READ WRITE;");
+    let err = msgs
+        .iter()
+        .find(|m| m.tag == b'E')
+        .expect("expected 25001 error for BEGIN READ WRITE after implicit RO query");
+    let err_str = String::from_utf8_lossy(&err.body);
+    assert!(err_str.contains("25001"), "expected 25001, got {err_str}");
+    assert_eq!(
+        status, b'I',
+        "failed BEGIN READ WRITE in implicit txn must return to Idle ('I'), not stranded in 'E'"
+    );
+
+    // Follow-up query must execute normally without needing ROLLBACK.
+    let (msgs, status) = c.simple_query("SELECT 42");
+    assert_eq!(status, b'I');
+    assert!(msgs.iter().all(|m| m.tag != b'E'), "{msgs:?}");
+
+    c.terminate();
+    handle.shutdown().expect("shutdown");
+}

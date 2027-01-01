@@ -333,14 +333,18 @@ impl SqlSession {
         match self.state {
             TxnBlockState::Explicit => Ok(BeginOutcome::AlreadyInTransaction),
             TxnBlockState::Implicit => {
+                // Validate and apply any explicit read-only mode BEFORE promoting to `Explicit`
+                // so a failed `BEGIN READ WRITE` (e.g. after a read-only implicit statement)
+                // leaves the session in `Implicit` for clean implicit teardown instead of
+                // stranding it in `'E'`.
+                if let Some(ro) = read_only {
+                    self.set_transaction_read_only(ro)?;
+                }
                 // Promote an active implicit transaction to an explicit transaction block without
                 // warning, matching PostgreSQL's TBLOCK_IMPLICIT_INPROGRESS transition.
                 self.state = TxnBlockState::Explicit;
                 self.savepoints.clear();
                 self.gucs.at_start_txn();
-                if let Some(ro) = read_only {
-                    self.set_transaction_read_only(ro)?;
-                }
                 Ok(BeginOutcome::Promoted)
             }
             TxnBlockState::Idle => {

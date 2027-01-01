@@ -194,13 +194,11 @@ pub(super) fn execute_prepare(
         declared_param_oids.push(dt.map_or(0, DataType::pg_oid));
     }
     let prepared = prepared.with_declared_param_types(final_types);
-    let result_shape = Some(
-        desc.columns
-            .iter()
-            .flatten()
-            .map(|(_, t)| *t)
-            .collect::<Vec<DataType>>(),
-    );
+    let result_shape_vec: Vec<DataType> = desc.columns.iter().flatten().map(|(_, t)| *t).collect();
+    let result_shape_bytes = result_shape_vec
+        .len()
+        .saturating_mul(std::mem::size_of::<DataType>());
+    let result_shape = Some(result_shape_vec);
 
     let param_bytes = total_params
         .saturating_mul(std::mem::size_of::<Option<DataType>>() + std::mem::size_of::<u32>());
@@ -211,7 +209,8 @@ pub(super) fn execute_prepare(
         .saturating_add(declared_param_oids.len().saturating_mul(4))
         .saturating_add(256)
         .max(prepared.estimated_ast_bytes())
-        .saturating_add(param_bytes);
+        .saturating_add(param_bytes)
+        .saturating_add(result_shape_bytes);
 
     drop(pre_stmt_mem);
     reserve_and_store_statement(
@@ -591,28 +590,8 @@ pub(super) fn describe_statement_with_params(
         oids.push(oid);
     }
     let result: StatementDesc = (oids, desc.columns);
-    if let Some(StoredStatement {
-        kind: StatementKind::Sql { result_shape, .. },
-        ..
-    }) = state.statements.get_mut(stmt_name)
-    {
-        let shape: Vec<DataType> = result.1.iter().flatten().map(|(_, t)| *t).collect();
-        match result_shape {
-            Some(first)
-                if !first
-                    .iter()
-                    .copied()
-                    .map(DataType::pg_oid)
-                    .eq(shape.iter().copied().map(DataType::pg_oid)) =>
-            {
-                return Err(Error::Unsupported {
-                    message: RESULT_SHAPE_CHANGED.to_owned(),
-                });
-            }
-            Some(_) => {}
-            None => *result_shape = Some(shape),
-        }
-    }
+    let shape: Vec<DataType> = result.1.iter().flatten().map(|(_, t)| *t).collect();
+    record_statement_result_shape(state, stmt_name, None, shape)?;
     let cur_env = state.bind_env_at(described_cat_ver);
     let col_bytes: usize = result.1.as_ref().map_or(0, |cols| {
         cols.iter()
@@ -683,4 +662,77 @@ pub(super) fn describe_statement_with_params(
         }
     }
     Ok((result, desc.param_types))
+}
+
+/// Validates or records `shape` as the first described result shape of `stmt_name`, charging its
+/// retained `Vec<DataType>` bytes against `SessionMemoryPool` when first populated.
+///
+/// When `expected_prepared` is `Some(p)`, the update is skipped if `stmt_name` was replaced or
+/// closed since the portal was bound (preserving detached portal semantics).
+pub(super) fn record_statement_result_shape(
+    state: &mut SessionState,
+    stmt_name: &str,
+    expected_prepared: Option<&Arc<PreparedSql>>,
+    shape: Vec<DataType>,
+) -> Result<()> {
+    let max_prepared = state.session_pool.max_prepared_bytes_per_conn();
+    let per_conn_cap = state.session_pool.per_conn_limit();
+    let cur_total_conn = state.total_session_bytes();
+    let Some(stmt) = state.statements.get_mut(stmt_name) else {
+        return Ok(());
+    };
+    let StatementKind::Sql {
+        prepared,
+        result_shape,
+        ..
+    } = &mut stmt.kind
+    else {
+        return Ok(());
+    };
+    if let Some(expected) = expected_prepared
+        && !Arc::ptr_eq(prepared, expected)
+    {
+        return Ok(());
+    }
+    match result_shape {
+        Some(first)
+            if !first
+                .iter()
+                .copied()
+                .map(DataType::pg_oid)
+                .eq(shape.iter().copied().map(DataType::pg_oid)) =>
+        {
+            Err(Error::Unsupported {
+                message: RESULT_SHAPE_CHANGED.to_owned(),
+            })
+        }
+        Some(_) => Ok(()),
+        None => {
+            let shape_bytes = shape.len().saturating_mul(std::mem::size_of::<DataType>());
+            if shape_bytes > 0 && stmt.stmt_mem.is_some() {
+                let next_stmt_bytes = stmt.approx_bytes.saturating_add(shape_bytes);
+                let next_stmts_total = state.statements_bytes.saturating_add(shape_bytes);
+                if next_stmts_total > max_prepared {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: next_stmts_total,
+                        budget: max_prepared,
+                    });
+                }
+                let next_conn_total = cur_total_conn.saturating_add(shape_bytes);
+                if next_conn_total > per_conn_cap {
+                    return Err(Error::MemoryBudgetExceeded {
+                        used: next_conn_total,
+                        budget: per_conn_cap,
+                    });
+                }
+                if let Some(mem) = stmt.stmt_mem.as_mut() {
+                    mem.resize(next_stmt_bytes)?;
+                }
+                stmt.approx_bytes = next_stmt_bytes;
+                state.statements_bytes = next_stmts_total;
+            }
+            *result_shape = Some(shape);
+            Ok(())
+        }
+    }
 }

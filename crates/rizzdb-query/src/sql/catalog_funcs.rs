@@ -54,6 +54,18 @@ fn parse_int32_arg(v: &Value, fn_name: &str) -> Result<Option<i64>> {
     }
 }
 
+fn parse_bool_arg(v: &Value, fn_name: &str) -> Result<Option<bool>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(*b)),
+        Value::Text(s) => rizzdb_core::DataType::parse_pg_bool(s).map(Some),
+        other => Err(rizzdb_core::Error::query_error(
+            rizzdb_core::QueryErrorKind::UndefinedFunction,
+            format!("{fn_name} requires boolean argument, found {other:?}"),
+        )),
+    }
+}
+
 fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) -> Result<Value> {
     let regclass_oid = |name: &str| snap.and_then(|s| s.regclass_oid(name));
     let eval = |v: &Value| -> Result<Value> { Ok(v.clone()) };
@@ -63,10 +75,11 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                 return Err(invalid("PG_GET_CONSTRAINTDEF requires 1 or 2 arguments"));
             }
             let oid = parse_oid_arg(&eval(&args[0])?, "PG_GET_CONSTRAINTDEF")?;
-            if let Some(a1) = args.get(1) {
-                let _ = eval(a1)?;
-            }
-            let Some(oid) = oid else {
+            let pretty = match args.get(1) {
+                Some(a1) => parse_bool_arg(&eval(a1)?, "PG_GET_CONSTRAINTDEF")?,
+                None => Some(false),
+            };
+            let (Some(oid), Some(_)) = (oid, pretty) else {
                 return Ok(Value::Null);
             };
             Ok(snap
@@ -82,10 +95,11 @@ fn catalog_func(name: &str, args: &[Value], snap: Option<&CatalogFnSnapshot>) ->
                 Some(a) => parse_int32_arg(&eval(a)?, "PG_GET_INDEXDEF")?,
                 None => Some(0),
             };
-            if let Some(a2) = args.get(2) {
-                let _ = eval(a2)?;
-            }
-            let (Some(oid), Some(col_no)) = (oid, col_no) else {
+            let pretty = match args.get(2) {
+                Some(a2) => parse_bool_arg(&eval(a2)?, "PG_GET_INDEXDEF")?,
+                None => Some(false),
+            };
+            let (Some(oid), Some(col_no), Some(_)) = (oid, col_no, pretty) else {
                 return Ok(Value::Null);
             };
             if col_no > 0 {

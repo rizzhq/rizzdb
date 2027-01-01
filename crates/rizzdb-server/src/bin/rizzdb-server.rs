@@ -45,6 +45,50 @@ fn parse_u64_flag(flag: &str, val: Option<String>) -> u64 {
     }
 }
 
+fn parse_timeout_secs(flag: &str, val: Option<&str>) -> Result<Option<Duration>, String> {
+    match val.and_then(|s| s.parse::<u64>().ok()) {
+        Some(0) => Ok(None),
+        Some(n) => Ok(Some(Duration::from_secs(n))),
+        None => Err(format!(
+            "invalid {flag} value: {val:?} (expected non-negative integer; 0 disables)"
+        )),
+    }
+}
+
+fn parse_timeout_secs_flag(flag: &str, val: Option<String>) -> Option<Duration> {
+    match parse_timeout_secs(flag, val.as_deref()) {
+        Ok(d) => d,
+        Err(msg) => {
+            eprintln!("{msg}");
+            process::exit(2);
+        }
+    }
+}
+
+/// Resolves the effective soft memory limit when `--soft-memory-limit-*` is omitted:
+/// if `--memory-budget-mb` was explicitly set, derives a matching pressure watchdog ceiling
+/// (`4/3 × memory_budget`, matching the 60%/80% auto-sizing ratio, clamped to detected container
+/// memory when known) so the pressure controller stays active; otherwise uses the auto-sized
+/// default.
+fn resolve_soft_memory_limit(
+    explicit_soft: Option<u64>,
+    explicit_memory_budget: Option<u64>,
+    effective_memory_bytes: Option<u64>,
+    auto_soft: Option<u64>,
+) -> Option<u64> {
+    if explicit_soft.is_some() {
+        return explicit_soft;
+    }
+    if let Some(budget) = explicit_memory_budget {
+        let scaled = budget.saturating_mul(4) / 3;
+        return Some(match effective_memory_bytes {
+            Some(eff) if eff > 0 => scaled.min(eff).max(budget),
+            _ => scaled.max(budget),
+        });
+    }
+    auto_soft
+}
+
 /// Lower bound for `--write-set-spill-bytes` (1 KiB).
 const MIN_WRITE_SET_SPILL_BYTES: usize = 1024;
 /// Upper bound for `--write-set-spill-bytes` (1 GiB).
@@ -364,16 +408,16 @@ fn main() {
                 scrub.bytes_per_sec = n;
             }
             "--connection-timeout-secs" => {
-                let n = parse_u64_flag("--connection-timeout-secs", args.next());
-                server_cfg.connection_timeout = (n > 0).then(|| Duration::from_secs(n));
+                server_cfg.connection_timeout =
+                    parse_timeout_secs_flag("--connection-timeout-secs", args.next());
             }
             "--idle-in-txn-timeout-secs" => {
-                let n = parse_u64_flag("--idle-in-txn-timeout-secs", args.next());
-                server_cfg.idle_in_transaction_timeout = (n > 0).then(|| Duration::from_secs(n));
+                server_cfg.idle_in_transaction_timeout =
+                    parse_timeout_secs_flag("--idle-in-txn-timeout-secs", args.next());
             }
             "--statement-timeout-secs" => {
-                let n = parse_u64_flag("--statement-timeout-secs", args.next());
-                server_cfg.statement_timeout = (n > 0).then(|| Duration::from_secs(n));
+                server_cfg.statement_timeout =
+                    parse_timeout_secs_flag("--statement-timeout-secs", args.next());
             }
             "--max-connections" => {
                 let n = parse_u64_flag("--max-connections", args.next());
@@ -611,13 +655,16 @@ fn main() {
 
     let limits = ResourceLimits::detect();
     let auto = limits.auto_sized_defaults();
-    let explicit_memory_budget = memory_budget.is_some();
+    let explicit_memory_budget = memory_budget;
     if memory_budget.is_none() {
         memory_budget = auto.memory_budget_bytes;
     }
-    if !explicit_memory_budget && server_cfg.soft_memory_limit_bytes.is_none() {
-        server_cfg.soft_memory_limit_bytes = auto.soft_memory_limit_bytes;
-    }
+    server_cfg.soft_memory_limit_bytes = resolve_soft_memory_limit(
+        server_cfg.soft_memory_limit_bytes,
+        explicit_memory_budget,
+        limits.effective_memory_bytes,
+        auto.soft_memory_limit_bytes,
+    );
     let workers = explicit_workers.unwrap_or(auto.workers);
     if memory_budget.is_some() && !explicit_query_limit {
         server_cfg.query_memory_limit = None;
@@ -799,5 +846,58 @@ mod tests {
                 .is_err()
         );
         assert!(parse_write_set_spill_bytes(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn timeout_secs_flag_accepts_zero_as_disabled_and_rejects_invalid() {
+        assert_eq!(
+            parse_timeout_secs("--statement-timeout-secs", Some("0")),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_timeout_secs("--connection-timeout-secs", Some("0")),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_timeout_secs("--idle-in-txn-timeout-secs", Some("0")),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_timeout_secs("--statement-timeout-secs", Some("45")),
+            Ok(Some(Duration::from_secs(45)))
+        );
+        assert!(parse_timeout_secs("--statement-timeout-secs", None).is_err());
+        assert!(parse_timeout_secs("--statement-timeout-secs", Some("-1")).is_err());
+        assert!(parse_timeout_secs("--statement-timeout-secs", Some("abc")).is_err());
+    }
+
+    #[test]
+    fn resolve_soft_memory_limit_auto_enables_watchdog_for_explicit_budget() {
+        let mb = 1024 * 1024;
+        // Explicit --memory-budget-mb without --soft-memory-limit-* auto-derives 4/3 * budget.
+        assert_eq!(
+            resolve_soft_memory_limit(None, Some(120 * mb), Some(1024 * mb), Some(800 * mb)),
+            Some(160 * mb)
+        );
+        // Clamped to container effective memory when 4/3 * budget exceeds it, but never below budget.
+        assert_eq!(
+            resolve_soft_memory_limit(None, Some(220 * mb), Some(256 * mb), Some(204 * mb)),
+            Some(256 * mb)
+        );
+        // Explicit --soft-memory-limit-* always wins.
+        assert_eq!(
+            resolve_soft_memory_limit(
+                Some(90 * mb),
+                Some(120 * mb),
+                Some(1024 * mb),
+                Some(800 * mb)
+            ),
+            Some(90 * mb)
+        );
+        // Neither explicit -> falls back to auto_soft.
+        assert_eq!(
+            resolve_soft_memory_limit(None, None, Some(1024 * mb), Some(800 * mb)),
+            Some(800 * mb)
+        );
     }
 }

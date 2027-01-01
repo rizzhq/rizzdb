@@ -1201,8 +1201,8 @@ pub(crate) fn handle_metrics_http(
             "application/json; charset=utf-8",
             runtime.render_json(),
         ),
-        ("GET", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned()),
-        ("GET", "/readyz") => {
+        ("GET" | "HEAD", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned()),
+        ("GET" | "HEAD", "/readyz") => {
             if runtime.phase() == ShutdownPhase::Running {
                 ("200 OK", "text/plain; charset=utf-8", "ready\n".to_owned())
             } else {
@@ -1219,8 +1219,9 @@ pub(crate) fn handle_metrics_http(
             "not found\n".to_owned(),
         ),
     };
+    let resp_body = if method == "HEAD" { "" } else { body.as_str() };
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
         body.len()
     );
     let mut rem = resp.as_bytes();

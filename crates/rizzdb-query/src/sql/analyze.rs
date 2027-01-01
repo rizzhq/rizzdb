@@ -52,15 +52,14 @@ pub(super) fn exec_analyze_in_txn(
     for (table_id, requested_cols) in plan_targets {
         rc.check_cancel()?;
         let def = txn.table_def(table_id)?;
-        // Validate any explicitly named columns (matching PostgreSQL `42703` on missing column).
+        // Validate any explicitly named live columns (matching PostgreSQL `42703` on missing or
+        // dropped columns).
         let mut requested_ids: Vec<ColumnId> = Vec::new();
         for name in &requested_cols {
             let found = def
-                .columns
-                .iter()
-                .enumerate()
+                .live_columns()
                 .find(|(_, c)| c.name.eq_ignore_ascii_case(name))
-                .map(|(i, _)| ColumnId::new(u16::try_from(i).unwrap_or(u16::MAX)));
+                .map(|(cid, _)| cid);
             match found {
                 Some(cid) => {
                     if !requested_ids.contains(&cid) {
@@ -74,14 +73,11 @@ pub(super) fn exec_analyze_in_txn(
         }
 
         let json_cols: Vec<ColumnId> = def
-            .columns
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| {
+            .live_columns()
+            .filter_map(|(cid, c)| {
                 if c.data_type != DataType::Json {
                     return None;
                 }
-                let cid = ColumnId::new(u16::try_from(i).unwrap_or(u16::MAX));
                 if requested_ids.is_empty() || requested_ids.contains(&cid) {
                     Some(cid)
                 } else {

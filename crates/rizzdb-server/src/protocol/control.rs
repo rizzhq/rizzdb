@@ -493,7 +493,23 @@ fn parse_backup_dest(stmt: &str) -> Result<String> {
     }
     let path_tok = tail[2..].trim();
     if path_tok.len() >= 2 && path_tok.starts_with('\'') && path_tok.ends_with('\'') {
-        let inner = path_tok[1..path_tok.len() - 1].replace("''", "'");
+        let mut inner = String::with_capacity(path_tok.len() - 2);
+        let mut chars = path_tok[1..path_tok.len() - 1].chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.next() == Some('\'') {
+                    inner.push('\'');
+                } else {
+                    return Err(Error::InvalidQuery {
+                        kind: rizzdb_core::QueryErrorKind::Syntax,
+                        message: "BACKUP destination must be a single-quoted path literal"
+                            .to_owned(),
+                    });
+                }
+            } else {
+                inner.push(ch);
+            }
+        }
         if inner.is_empty() {
             return Err(Error::InvalidQuery {
                 kind: rizzdb_core::QueryErrorKind::Syntax,
@@ -893,4 +909,24 @@ fn enter_maintenance_control_query(
         Ok(())
     });
     (active_query, check_cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_backup_dest;
+
+    #[test]
+    fn parse_backup_dest_rejects_unescaped_interior_quotes() {
+        assert_eq!(
+            parse_backup_dest("BACKUP TO '/tmp/bkp'").unwrap(),
+            "/tmp/bkp"
+        );
+        assert_eq!(
+            parse_backup_dest("BACKUP DATABASE TO '/tmp/it''s-ok'").unwrap(),
+            "/tmp/it's-ok"
+        );
+        assert!(parse_backup_dest("BACKUP TO 'a' 'b'").is_err());
+        assert!(parse_backup_dest("BACKUP TO 'a'b'").is_err());
+        assert!(parse_backup_dest("BACKUP TO ''").is_err());
+    }
 }

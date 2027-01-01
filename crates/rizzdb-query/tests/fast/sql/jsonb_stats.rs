@@ -283,3 +283,128 @@ fn analyze_jsonb_untracked_bound_and_ddl_invalidation() {
         );
     }
 }
+
+#[test]
+fn analyze_rejects_dropped_column_with_42703_and_skips_in_whole_table_scan() {
+    let engine =
+        Engine::create(Arc::new(SimVfs::new(0xA4A1_4270)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_drop (id INT PRIMARY KEY, dead_doc JSONB, live_doc JSONB)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "INSERT INTO t_drop VALUES (1, '{\"a\":1}', '{\"b\":2}')",
+    )
+    .unwrap();
+    execute_sql(&engine, "ALTER TABLE t_drop DROP COLUMN dead_doc").unwrap();
+
+    // Explicitly naming the dropped column must fail with SQLSTATE 42703 (UnknownColumnName).
+    let err = execute_sql(&engine, "ANALYZE t_drop (dead_doc)").unwrap_err();
+    assert_eq!(err.sqlstate(), "42703", "unexpected error: {err:?}");
+
+    // Whole-table ANALYZE succeeds and collects stats only for live_doc.
+    execute_sql(&engine, "ANALYZE t_drop").unwrap();
+    execute_sql(&engine, "ANALYZE t_drop (live_doc)").unwrap();
+}
+
+#[test]
+fn catalog_func_bool_validation_and_regtype_temporal_typmods() {
+    let engine =
+        Engine::create(Arc::new(SimVfs::new(0xCA7A_1061)), EngineConfig::default()).unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE cf_t (id INT PRIMARY KEY, v INT CHECK (v > 0))",
+    )
+    .unwrap();
+    execute_sql(&engine, "CREATE INDEX cf_idx ON cf_t (v)").unwrap();
+
+    // Optional boolean `pretty` arguments on pg_get_constraintdef / pg_get_indexdef:
+    // STRICT NULL returns NULL; invalid text returns 22P02; wrong type returns 42883.
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "SELECT pg_get_constraintdef(oid, NULL), pg_get_constraintdef(oid, true) \
+         FROM pg_constraint WHERE conrelid = 'cf_t'::regclass LIMIT 1",
+    )
+    .unwrap() else {
+        panic!("expected rows");
+    };
+    let rows = rs.to_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], rizzdb_core::Value::Null);
+    assert!(matches!(rows[0][1], rizzdb_core::Value::Text(_)));
+
+    let err = execute_sql(
+        &engine,
+        "SELECT pg_get_constraintdef(oid, 'not_a_bool') FROM pg_constraint LIMIT 1",
+    )
+    .unwrap_err();
+    assert_eq!(err.sqlstate(), "22P02", "got {err:?}");
+    let err = execute_sql(
+        &engine,
+        "SELECT pg_get_constraintdef(oid, 123) FROM pg_constraint LIMIT 1",
+    )
+    .unwrap_err();
+    assert_eq!(err.sqlstate(), "42883", "got {err:?}");
+
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "SELECT pg_get_indexdef(indexrelid, 0, NULL), pg_get_indexdef(indexrelid, 0, false) \
+         FROM pg_index WHERE indrelid = 'cf_t'::regclass LIMIT 1",
+    )
+    .unwrap() else {
+        panic!("expected rows");
+    };
+    let rows = rs.to_rows();
+    assert_eq!(rows[0][0], rizzdb_core::Value::Null);
+    assert!(matches!(rows[0][1], rizzdb_core::Value::Text(_)));
+    let err = execute_sql(
+        &engine,
+        "SELECT pg_get_indexdef(indexrelid, 0, 'bogus') FROM pg_index LIMIT 1",
+    )
+    .unwrap_err();
+    assert_eq!(err.sqlstate(), "22P02", "got {err:?}");
+    let err = execute_sql(
+        &engine,
+        "SELECT pg_get_indexdef(indexrelid, 0, 99) FROM pg_index LIMIT 1",
+    )
+    .unwrap_err();
+    assert_eq!(err.sqlstate(), "42883", "got {err:?}");
+
+    // Temporal typmod placement + arity/range validation in ::regtype.
+    let SqlResult::Query(rs) = execute_sql(
+        &engine,
+        "SELECT 'timestamp(6) with time zone'::regtype::int, \
+                'timestamp(3) without time zone'::regtype::int, \
+                'time(0) without time zone'::regtype::int, \
+                'numeric(10, 2)'::regtype::int, \
+                'varchar(64)'::regtype::int",
+    )
+    .unwrap() else {
+        panic!("expected rows");
+    };
+    let rows = rs.to_rows();
+    let row = &rows[0];
+    assert_eq!(row[0], rizzdb_core::Value::Int32(1184));
+    assert_eq!(row[1], rizzdb_core::Value::Int32(1114));
+    assert_eq!(row[2], rizzdb_core::Value::Int32(1083));
+    assert_eq!(row[3], rizzdb_core::Value::Int32(1700));
+    assert_eq!(row[4], rizzdb_core::Value::Int32(1043));
+
+    for bad in [
+        "SELECT 'timestamp with time zone(6)'::regtype",
+        "SELECT 'timestamp(7) with time zone'::regtype",
+        "SELECT 'timestamp(7)'::regtype",
+        "SELECT 'varchar(0)'::regtype",
+        "SELECT 'varchar(1, 2)'::regtype",
+        "SELECT 'int4(5)'::regtype",
+    ] {
+        let err = execute_sql(&engine, bad).unwrap_err();
+        assert_eq!(
+            err.sqlstate(),
+            "42704",
+            "expected 42704 for {bad}, got {err:?}"
+        );
+    }
+}

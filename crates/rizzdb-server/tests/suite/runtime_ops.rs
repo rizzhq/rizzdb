@@ -223,9 +223,43 @@ fn two_phase_graceful_drain_readyz_57p01_idle_close_and_active_txn_completion() 
     let addr = handle.local_addr();
     let maddr = handle.metrics_addr().unwrap();
 
-    // 1. Probes are healthy and ready before drain.
+    let http_head = |addr: SocketAddr, path: &str| -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(format!("HEAD {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let (head, body) = buf.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, head.to_owned(), body.to_owned())
+    };
+
+    // 1. Probes are healthy and ready before drain (both GET and HEAD).
     assert_eq!(http_get(maddr, "/healthz").0, 200);
     assert_eq!(http_get(maddr, "/readyz").0, 200);
+    let (code, head, body) = http_head(maddr, "/healthz");
+    assert_eq!(code, 200);
+    assert!(
+        head.contains("Content-Length: 3"),
+        "unexpected head: {head}"
+    );
+    assert!(body.is_empty(), "HEAD /healthz must return empty body");
+    let (code, head, body) = http_head(maddr, "/readyz");
+    assert_eq!(code, 200);
+    assert!(
+        head.contains("Content-Length: 6"),
+        "unexpected head: {head}"
+    );
+    assert!(body.is_empty(), "HEAD /readyz must return empty body");
 
     // 2. Create table, connect idle client A and in-transaction client B.
     let (mut idle_c, _, _) = connect_pg(addr);
@@ -250,6 +284,18 @@ fn two_phase_graceful_drain_readyz_57p01_idle_close_and_active_txn_completion() 
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(http_get(maddr, "/healthz").0, 200);
+    let (code, _, body) = http_head(maddr, "/readyz");
+    assert_eq!(code, 503);
+    assert!(
+        body.is_empty(),
+        "HEAD /readyz draining must return empty body"
+    );
+    let (code, _, body) = http_head(maddr, "/healthz");
+    assert_eq!(code, 200);
+    assert!(
+        body.is_empty(),
+        "HEAD /healthz draining must return empty body"
+    );
 
     // 4. New logins during drain must be rejected with 57P01.
     {

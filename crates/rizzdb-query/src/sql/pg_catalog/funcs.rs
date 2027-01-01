@@ -661,45 +661,71 @@ impl CatalogFnSnapshot {
     }
 }
 
-/// Strips a trailing parenthesized type modifier (e.g., `(10)` or `(10, 2)`) from built-in
-/// type names that accept typmods in PostgreSQL (`varchar`, `numeric`, `char`, `timestamp`, etc.).
-fn strip_builtin_typmod(bare_lower: &str) -> &str {
+/// Normalizes a built-in PostgreSQL type name with an optional parenthesized typmod (e.g.,
+/// `varchar(10)`, `numeric(10, 2)`, `timestamp(6) with time zone`, `time(3) without time zone`)
+/// into its canonical typmod-free lowercase type name, validating typmod placement, arity, and
+/// PostgreSQL bounds (`42704` when malformed or out of range).
+fn normalize_builtin_typmod(bare_lower: &str) -> Option<std::borrow::Cow<'_, str>> {
     let Some(open) = bare_lower.find('(') else {
-        return bare_lower;
+        return Some(std::borrow::Cow::Borrowed(bare_lower));
     };
-    if !bare_lower.ends_with(')') {
-        return bare_lower;
+    let close = bare_lower[open + 1..].find(')').map(|i| open + 1 + i)?;
+    let prefix = bare_lower[..open].trim_end();
+    let inside = bare_lower[open + 1..close].trim();
+    let suffix = bare_lower[close + 1..].trim();
+    if suffix.contains('(') || suffix.contains(')') {
+        return None;
     }
-    let inside = bare_lower[open + 1..bare_lower.len() - 1].trim();
-    if inside.is_empty()
-        || !inside.bytes().any(|b| b.is_ascii_digit())
-        || !inside
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b',' || b.is_ascii_whitespace())
-    {
-        return bare_lower;
+
+    // Parse 1 or 2 integer typmod arguments (comma-separated, optional leading sign on scale).
+    let mut args = Vec::with_capacity(2);
+    for raw in inside.split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        let val = tok.parse::<i64>().ok()?;
+        args.push(val);
+        if args.len() > 2 {
+            return None;
+        }
     }
-    let base = bare_lower[..open].trim_end();
-    if matches!(
-        base,
-        "varchar"
-            | "character varying"
-            | "char"
-            | "character"
-            | "bpchar"
-            | "numeric"
-            | "decimal"
-            | "time"
-            | "time without time zone"
-            | "timestamp"
-            | "timestamp without time zone"
-            | "timestamptz"
-            | "timestamp with time zone"
-            | "interval"
-    ) {
-        base
-    } else {
-        bare_lower
+
+    // Temporal types with trailing `with[out] time zone` place `(p)` directly after `timestamp`
+    // or `time` (e.g. `timestamp(6) with time zone`), never after `time zone`.
+    if !suffix.is_empty() {
+        let norm_suffix: String = suffix.split_whitespace().collect::<Vec<_>>().join(" ");
+        let canonical = match (prefix, norm_suffix.as_str()) {
+            ("timestamp", "with time zone") => "timestamp with time zone",
+            ("timestamp", "without time zone") => "timestamp without time zone",
+            ("time", "without time zone") => "time without time zone",
+            _ => return None,
+        };
+        return match args.as_slice() {
+            [p] if (0..=6).contains(p) => Some(std::borrow::Cow::Borrowed(canonical)),
+            _ => None,
+        };
+    }
+
+    match prefix {
+        "varchar" | "character varying" | "char" | "character" | "bpchar" => {
+            match args.as_slice() {
+                [len] if (1..=10_485_760).contains(len) => Some(std::borrow::Cow::Borrowed(prefix)),
+                _ => None,
+            }
+        }
+        "numeric" | "decimal" => match args.as_slice() {
+            [p] if (1..=1000).contains(p) => Some(std::borrow::Cow::Borrowed(prefix)),
+            [p, s] if (1..=1000).contains(p) && (-1000..=1000).contains(s) => {
+                Some(std::borrow::Cow::Borrowed(prefix))
+            }
+            _ => None,
+        },
+        "time" | "timestamp" | "timestamptz" | "interval" => match args.as_slice() {
+            [p] if (0..=6).contains(p) => Some(std::borrow::Cow::Borrowed(prefix)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -723,7 +749,8 @@ pub(in crate::sql) fn builtin_regtype_oid(raw: &str) -> Option<i64> {
 /// Resolves a parsed built-in PostgreSQL type `(bare, want_array)` to its OID.
 fn builtin_regtype_oid_parts(bare: &str, want_array: bool) -> Option<i64> {
     let lower_owned = bare.trim().to_ascii_lowercase();
-    let lower = strip_builtin_typmod(&lower_owned);
+    let lower = normalize_builtin_typmod(&lower_owned)?;
+    let lower = lower.as_ref();
     if want_array {
         return match lower {
             "bool" | "boolean" => Some(1000),

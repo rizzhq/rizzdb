@@ -1,6 +1,6 @@
 //! Per-connection session state, prepared statements, and portals (`ADR-0110`).
 
-use rizzdb_core::FxMap;
+use rizzdb_core::FoldMap;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -197,6 +197,7 @@ impl BoundStatement {
 }
 
 pub(super) struct StoredPortal {
+    pub(super) stmt_name: String,
     pub(super) bound_stmt: BoundStatement,
     pub(super) params: Arc<[Value]>,
     pub(super) params_bytes: usize,
@@ -206,7 +207,8 @@ pub(super) struct StoredPortal {
     pub(super) executed: Option<PortalResult>,
     /// The column types a `Describe` of the portal sent; its rows must have them.
     pub(super) described: Option<Vec<DataType>>,
-    /// Session memory reservation held for decoded `params` and detached AST from `Bind` until drop.
+    /// Session memory reservation held for decoded `params`, detached AST, and `described` shape
+    /// from `Bind`/`Describe` until drop.
     pub(super) _param_mem: Option<SessionReservation>,
 }
 
@@ -218,9 +220,9 @@ pub(super) struct SessionState {
     pub(super) session_pool: Arc<SessionMemoryPool>,
     pub(super) pressure: Arc<MemoryPressureController>,
     pub(super) sql: SqlSession,
-    pub(super) statements: FxMap<String, StoredStatement>,
+    pub(super) statements: FoldMap<String, StoredStatement>,
     pub(super) statements_bytes: usize,
-    pub(super) portals: FxMap<String, StoredPortal>,
+    pub(super) portals: FoldMap<String, StoredPortal>,
     /// Reusable per-row wire encoding buffer.
     pub(super) row_scratch: Vec<u8>,
     /// Inside an Extended Query pipeline: ignore messages until `Sync` after an error.
