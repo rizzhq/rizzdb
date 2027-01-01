@@ -7,7 +7,7 @@
 //! 2. Local relative markdown links in living docs (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`,
 //!    `CHANGELOG.md`, `docs/**/*.md`) must point to existing paths inside the repository.
 
-use super::{Source, has_word};
+use super::{Res, Source, WorkspaceSymbols, has_word};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -259,16 +259,23 @@ fn heading_anchors(text: &str) -> BTreeSet<String> {
     anchors
 }
 
-fn check_md_anchor(
+fn check_target_anchor(
     target_path: &Path,
     frag: &str,
     cache: &mut std::collections::HashMap<std::path::PathBuf, BTreeSet<String>>,
-) -> bool {
+    syms: &mut WorkspaceSymbols,
+) -> Res<bool> {
     if is_github_line_anchor(frag) {
-        return true;
+        return Ok(true);
     }
-    if target_path.extension().is_none_or(|e| e != "md") {
-        return true;
+    let Some(ext) = target_path.extension().and_then(|e| e.to_str()) else {
+        return Ok(true);
+    };
+    if ext == "rs" {
+        return syms.check_rs_anchor(target_path, frag);
+    }
+    if ext != "md" {
+        return Ok(true);
     }
     let key = target_path
         .canonicalize()
@@ -278,18 +285,21 @@ fn check_md_anchor(
             .map(|t| heading_anchors(&t))
             .unwrap_or_default()
     });
-    anchors.contains(&frag.to_lowercase())
+    Ok(anchors.contains(&frag.to_lowercase()))
 }
 
 const SELF_REPO_URL_PREFIX: &str = "https://github.com/rizzhq/rizzdb/";
 
 /// Reports broken, escaping, or anchor-mismatched markdown links in `path`.
+/// Validates Markdown heading anchors (`*.md#heading`) and Rust symbol anchors
+/// (`*.rs#Symbol` / `*.rs#Type::member`) against the target file's AST.
 pub(crate) fn broken_links(
     root: &Path,
     path: &Path,
     src: &Source,
     anchor_cache: &mut std::collections::HashMap<std::path::PathBuf, BTreeSet<String>>,
-) -> Vec<String> {
+    syms: &mut WorkspaceSymbols,
+) -> Res<Vec<String>> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut bad = Vec::new();
@@ -339,7 +349,7 @@ pub(crate) fn broken_links(
                 ));
             } else if let Some(frag) = frag
                 && !frag.is_empty()
-                && !check_md_anchor(&resolved, frag, anchor_cache)
+                && !check_target_anchor(&resolved, frag, anchor_cache, syms)?
             {
                 bad.push(format!(
                     "{}:{}: broken anchor `#{frag}` in `{target}`",
@@ -359,7 +369,7 @@ pub(crate) fn broken_links(
         if path_part.is_empty() {
             if let Some(frag) = frag
                 && !frag.is_empty()
-                && !check_md_anchor(path, frag, anchor_cache)
+                && !check_target_anchor(path, frag, anchor_cache, syms)?
             {
                 bad.push(format!(
                     "{}:{}: broken same-file anchor `#{frag}`",
@@ -384,7 +394,7 @@ pub(crate) fn broken_links(
         }
         if let Some(frag) = frag
             && !frag.is_empty()
-            && !check_md_anchor(&resolved, frag, anchor_cache)
+            && !check_target_anchor(&resolved, frag, anchor_cache, syms)?
         {
             bad.push(format!(
                 "{}:{}: broken anchor `#{frag}` in `{target}`",
@@ -392,7 +402,7 @@ pub(crate) fn broken_links(
             ));
         }
     }
-    bad
+    Ok(bad)
 }
 
 /// Reports bare or standalone backticked `ADR-NNNN` references in markdown documentation that
@@ -609,9 +619,15 @@ Inline `[ignore](missing.md)` code span.
         let tmp = std::env::temp_dir().join(format!("xtask_doc_links_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("docs")).unwrap();
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
         std::fs::write(
             tmp.join("docs/guide.md"),
             "# Guide\n\n## Setup & Options\n\n## Setup & Options\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("src/reactor.rs"),
+            "pub struct Reactor;\nimpl Reactor { pub fn poll() {} }\n",
         )
         .unwrap();
         let readme = tmp.join("README.md");
@@ -621,10 +637,13 @@ Inline `[ignore](missing.md)` code span.
 [dup-ok](docs/guide.md#setup--options-1)
 [self-ok](#home)
 [line-ok](docs/guide.md#L3-L5)
+[rs-sym-ok](src/reactor.rs#Reactor)
+[rs-method-ok](src/reactor.rs#Reactor::poll)
 [gh-ok](https://github.com/rizzhq/rizzdb/blob/main/docs/guide.md#setup--options)
 [gh-tree-ok](https://github.com/rizzhq/rizzdb/tree/main/docs)
 [bad-path](docs/missing.md)
 [bad-anchor](docs/guide.md#nope)
+[bad-rs-sym](src/reactor.rs#MissingSym)
 [bad-self](#nope)
 [bad-file](file:///tmp/x.md)
 [bad-gh-blob](https://github.com/rizzhq/rizzdb/blob/main/docs)
@@ -633,11 +652,16 @@ Inline `[ignore](missing.md)` code span.
         std::fs::write(&readme, text).unwrap();
         let src = Source::from_text("README.md", text);
         let mut cache = std::collections::HashMap::new();
-        let errs = broken_links(&tmp, &readme, &src, &mut cache);
+        let mut syms = WorkspaceSymbols::default();
+        let errs = broken_links(&tmp, &readme, &src, &mut cache, &mut syms).unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
-        assert_eq!(errs.len(), 6, "unexpected errs: {errs:#?}");
+        assert_eq!(errs.len(), 7, "unexpected errs: {errs:#?}");
         assert!(errs.iter().any(|e| e.contains("docs/missing.md")));
         assert!(errs.iter().any(|e| e.contains("broken anchor `#nope`")));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("broken anchor `#MissingSym`"))
+        );
         assert!(
             errs.iter()
                 .any(|e| e.contains("broken same-file anchor `#nope`"))

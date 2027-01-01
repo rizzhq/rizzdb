@@ -74,7 +74,10 @@ details and current specifications live in [`docs/internals/`](../internals/READ
 - concise length budgets (`<= 80` lines for new ADRs, `<= 100` lines for historical ADRs, and
   `<= 450` lines per living specification under `docs/internals/`);
 - clickable relative links for every source, script, config, and workflow path cited in
-  `docs/internals/` (verified to exist on every push);
+  `docs/internals/` (verified to exist on every push, including optional `file.rs#Symbol` /
+  `file.rs#Type::member` anchors);
+- AST verification of qualified Rust symbol references (`Type::member`, `Type::{a, b}`,
+  `mod::item`) in `docs/internals/` against the workspace `syn` symbol table;
 - bidirectional graph symmetry (`Supersedes` ↔ `Superseded by`, `Amends` ↔ `Amended by`);
 - cross-ADR-only `## Amendments` headings (`### YYYY-MM-DD — [ADR-NNNN](...)`, `<= 5` non-empty
   lines per entry) matching `Amended by` / `Superseded by` headers;

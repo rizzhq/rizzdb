@@ -19,7 +19,7 @@ and consistency verification. See [architecture.md](architecture.md) for the cra
 - **LSM trees per table:** Every table owns `Tree::Rows` (tag `1`: `RowId -> row image`) plus one
   `Tree::Index(IndexId)` (tag `3`: `encoded_tuple || RowId -> RowId`) per ordered index. Keyed
   tables enforce primary keys via a catalog-owned ordered unique index
-  (`Tree::Index(primary_key_index)`); `Tree::Keys` (tag `2`) is retired
+  (`Tree::Index(primary_key_index)`); the old `Keys` tree variant (tag `2`) is retired
   ([ADR-0090](../adr/0090-consolidate-primary-key-onto-ordered-unique.md)). Keyless tables have
   zero primary-key columns.
 - **Crate layering:** `rizzdb-wire` (Tier-1 `#![no_std]`, zero `alloc`, panic-free `zerocopy` wire
@@ -55,7 +55,7 @@ referenced in the manifest by `FileRef { id: FileId, len: u64, footer_crc: u32 }
 | WAL loss report | `lost-*.{wal,report,done}` | `RZLOST\0\x01` | Report body + 4 B CRC-32C (`InvalidRecordPolicy::StopBefore`) |
 | Temp spill files | Query / txn / index spills | `RZSPLQ\0\x01` / `RZSPLT\0\x01` / `RZSPLI\0\x01` | Length/count-covered CRC-32C frames; poisoned on write error |
 
-- **Format refusal & bootstrap:** `ManifestV2::decode_outcome` and `wal::classify` refuse older or
+- **Format refusal & bootstrap:** `ManifestV2::decode_outcome` and [`segment::classify`](../../crates/rizzdb-log/src/wal/segment.rs#classify) refuse older or
   newer format bytes (including legacy `NXMAN\0\0` and `NXWAL\0\0`) with
   `Error::UnsupportedFormat { file, kind, found, expected }`. Legacy manifest format bytes `1..9`
   are never skipped as torn fallbacks or deleted by bootstrap (`create` returns `DatabaseExists`);
@@ -218,7 +218,7 @@ RizzDB logs only logical post-validation commits and DDL ([ADR-0002](../adr/0002
 
 ## 6. Out-of-Row Blob Storage (`.blb`)
 
-Non-PK `Text`/`Json`/`Bytes`/`Array` values above `LsmConfig::inline_value_threshold`
+Non-PK `Text`/`Json`/`Bytes`/`Array` values above `EngineConfig::inline_value_threshold`
 (`DEFAULT_INLINE_VALUE_THRESHOLD = 4 KiB`, up to `MAX_VALUE_BYTES = 1 GiB`) live in immutable
 `<id:020>.blb` files ([ADR-0089](../adr/0089-out-of-row-blob-storage-for-large-values.md)):
 

@@ -156,7 +156,7 @@ land below an already-used GC horizon ([ADR-0017](../adr/0017-conflict-table-and
 | `1..3` | `CHECKPOINT_RUN`, `GC`, `MAINTENANCE` | Checkpoint serializer, GC pass, representation/index-build maintenance |
 | `4..5` | `BULK_GATE`, `COMMIT` | Shared by commits / exclusive for direct `bulk_load`; commit sequencer mutex |
 | `6..8` | `STORAGE_MAINT`, `SEG_IO`, `MANIFEST` | LSM flush/compaction serializers (never inside `COMMIT`), keyed `.seg` I/O (`IndexId`), manifest mutex |
-| `9..11` | `AUTHORITY`, `LSM`, `ROOT` | Table authority lock, `LsmAuthority::install`, published root cells |
+| `9..11` | `AUTHORITY`, `LSM`, `ROOT` | Table authority lock, `LsmAuthority::publisher` install mutex, published root cells |
 | `12..14` | `SEG_REGISTRY`, `SEG_STATE`, `SEG_PUBLISHED` | `SegmentedIndexStore` registry, live segment state, published segment cell |
 | `15..17` | `TABLE_LOCK_SHARD`, `ROW_LOCK_SHARD`, `WAIT_GRAPH` | `RowLockTable` table shards (asc), row shards (asc), deadlock graph (under 1 shard) |
 | `18..19` | `LSM_INDEX_STATES`, `LEAF` | `LsmAuthority::index_states`; leaf locks (`Registry`, `Subscription`, `Durability`, etc.) |

@@ -18,6 +18,7 @@ mod query_rules;
 mod recursion_rules;
 mod runner;
 mod safety_rules;
+mod symbol_rules;
 #[cfg(test)]
 mod tests;
 mod trait_rules;
@@ -40,6 +41,7 @@ pub(crate) use safety_rules::{
     bare_cargo_bin_exe, index_gates, loom_names, model_uses, raw_parts_uses, std_locks,
     test_feature_cfgs, testing_gates, tree_features, unranked_sync_locks, unsafe_words,
 };
+pub(crate) use symbol_rules::{WorkspaceSymbols, unverified_symbol_refs};
 #[cfg(test)]
 pub(crate) use trait_rules::{
     check_trait_impls_in_source, check_wrapper_forwarding_in_source, disallowed_allow_attrs,

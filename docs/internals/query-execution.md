@@ -25,7 +25,7 @@ Operators and storage exchange immutable columnar batches ([`rizzdb-core/src/bat
   equality is logical across `Text` and `Dict`.
 - **Byte-capped batching & wide-row protection ([ADR-0080](../adr/0080-explicit-query-context-one-memory-reservation.md)):**
   - Execution batches cap at `8,192` rows or `256 KiB` of value bytes (`OUT_BATCH_BYTES`,
-    `ORDERED_BATCH_BYTES`, `RowCursor::BATCH_BYTES`), whichever comes first, with an attached RAII
+    `ORDERED_BATCH_BYTES`, [`row_cursor::BATCH_BYTES`](../../crates/rizzdb-txn/src/row_cursor.rs#BATCH_BYTES)), whichever comes first, with an attached RAII
     `Reservation` living as long as the batch. A single oversized value produces a 1-row batch.
   - Initial batches stay small before row width is observed: `FIRST_BATCH_ROWS = 4` in `RowCursor`
     and `64` in `BatchStream` (preventing wide-row first-batch spikes while keeping point/top-N

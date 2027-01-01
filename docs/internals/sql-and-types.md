@@ -46,11 +46,11 @@ radix integer literals (`0x`/`0o`/`0b`), `_` digit separators, trailing-junk rej
 `rizzdb-core` separates logical SQL types (`DataType: Copy`) from physical storage/kernel types
 (`PhysicalType`) and parameterless kinds (`TypeKind`). `Value` is compile-time asserted to
 `size_of::<Value>() == 24` ([`crates/rizzdb-core/src/value.rs`](../../crates/rizzdb-core/src/value.rs)). All type-specific dispatch lives
-solely in `rizzdb-core::types`: `DataType::physical()`, `admits(&Value)`, `decimal(p, s)`,
+solely in `rizzdb_core::types`: `DataType::physical()`, `admits(&Value)`, `decimal(p, s)`,
 `Value::physical()`, `from_physical`, capability predicates (`is_key_type`, `is_index_type`,
 `is_bandable`, `is_ordered_index_type`, `is_orderable`), aggregate typing/finishers (`sum_type`,
 `avg_type`, `sum_finish`, `avg_finish`), and PG OID/name helpers (`pg_oid`, `pg_type_name`,
-`from_pg_oid`). `Value::data_type()` does not exist (callers use `admits` or `Value::kind()`).
+`from_pg_oid`). `Value` intentionally has no `data_type()` method (callers use `DataType::admits` or `Value::kind()`).
 Other crates dispatch on `PhysicalType` or delegate here; `cargo xtask` enforces exhaustive
 wildcard-free `value_bytes` and `columns_bytes` estimators ([ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md)).
 
@@ -190,7 +190,7 @@ The parser AST is `pub(crate)` inside `rizzdb-sql` — no downstream crate can n
 exposes only `kind() -> StatementKind`, `returns_rows()`, `param_count()`, `explained()`,
 `is_locking_select()`, `utility()`, `estimated_bytes()`, and `literals_as_params()`.
 
-- **Integer `SlotId` IR ([`rizzdb-sql/src/ir/`](../../crates/rizzdb-sql/src/ir/)):** `SqlBinder::bind` resolves every column reference
+- **Integer `SlotId` IR ([`rizzdb-sql/src/ir/`](../../crates/rizzdb-sql/src/ir/)):** `bound::bind` / `SqlBinder::bind_select` resolves every column reference
   to `ColumnBinding { scope: ScopeId, slot: SlotId, depth: u16, data_type }` (`depth == 0` local;
   `depth > 0` enclosing outer scope, collected in `BoundSelect::outer_refs`) and produces
   `BoundStatement` (`Query`, `Insert`, `Update`, `Delete`, `Other`). Every `TypedExpr` carries

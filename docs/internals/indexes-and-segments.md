@@ -15,16 +15,16 @@ See also: [Architecture](architecture.md), [Storage & WAL](storage-and-wal.md),
 | `IndexKind` | Storage Authority | Read Contract | Uniqueness | Maintainer |
 | --- | --- | --- | --- | --- |
 | Primary key (`Ordered`, `unique: true`) | `Tree::Index(pk_id)` in table LSM | Exact snapshot, zero recheck | FCW at write + commit | `rizzdb-store` (`LsmAuthority`) |
-| `Ordered` (plain, partial, expression) | `Tree::Index(id)` in table LSM | Exact snapshot, zero recheck | Optional FCW (`NULL` distinct) | `rizzdb-index::ordered`, `rizzdb-store` |
-| `Bitmap` (1–16 `NOT NULL` cols + `Bands`) | `.seg` (`IndexSegmentFamily::Bitmap`) | Candidate superset + dirty recheck | No | `rizzdb-index::segment`, `rizzdb-seg` |
-| `JsonBitmap` (single `Json` col) | `.seg` (`IndexSegmentFamily::JsonBitmap`) | Candidate superset + dirty recheck | No | `rizzdb-index::segment::json_bitmap`, `rizzdb-seg` |
-| `Fulltext` (1–16 `Text`/`Json` cols) | `.seg` (`IndexSegmentFamily::Fulltext`) | Exact MVCC multi-layer overlay | No | `rizzdb-index::segment::fulltext`, `rizzdb-seg` |
+| `Ordered` (plain, partial, expression) | `Tree::Index(id)` in table LSM | Exact snapshot, zero recheck | Optional FCW (`NULL` distinct) | `rizzdb_index::ordered`, `rizzdb-store` |
+| `Bitmap` (1–16 `NOT NULL` cols + `Bands`) | `.seg` (`IndexSegmentFamily::Bitmap`) | Candidate superset + dirty recheck | No | `rizzdb_index::segment`, `rizzdb-seg` |
+| `JsonBitmap` (single `Json` col) | `.seg` (`IndexSegmentFamily::JsonBitmap`) | Candidate superset + dirty recheck | No | `rizzdb_index::segment::json_bitmap`, `rizzdb-seg` |
+| `Fulltext` (1–16 `Text`/`Json` cols) | `.seg` (`IndexSegmentFamily::Fulltext`) | Exact MVCC multi-layer overlay | No | `rizzdb_index::segment::fulltext`, `rizzdb-seg` |
 
 Crate ownership ([ADR-0041](../adr/0041-foundation-crate-and-index-crate.md)): `rizzdb-core` owns schemas
 (`IndexDef`, `IndexKind`, `IndexKey`, `IndexExpr`, `Bands`), order-preserving keys ([`key.rs`](../../crates/rizzdb-core/src/key.rs)), and JSON
 shredding; `rizzdb-wire` owns `#![no_std]` zero-copy `.seg` parsers
 ([ADR-0116](../adr/0116-zerocopy-binary-layouts-and-panic-free-trust.md),
-[ADR-0117](../adr/0117-two-tier-no-std-crate-boundary-for-wire-kernels.md)); `rizzdb-funcs::index_eval`
+[ADR-0117](../adr/0117-two-tier-no-std-crate-boundary-for-wire-kernels.md)); `rizzdb_funcs::index_eval`
 evaluates pure index expressions; `rizzdb-index` owns ordered-index bookkeeping, facet algebra, `.seg`
 codecs, and family evaluators; `rizzdb-seg` owns generic `SegmentedIndexStore<F>` orchestration;
 `rizzdb-store` maintains `Tree::Index` inside `LsmAuthority`.
@@ -123,8 +123,8 @@ at every snapshot `ts` — **no row recheck is needed**. Corrupt index runs fail
   `STABLE`/`VOLATILE` functions, session-timezone casts/comparisons/array coercions, and `EnumDef`-label
   casts (including implicit text formatting inside `QUOTE_IDENT` and `||`) with
   `SchemaErrorKind::InvalidObjectDefinition`
-  ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-single.md)). `rizzdb-funcs::index_eval` and
-  `rizzdb-exec::expr` share one generic tree evaluator (`rizzdb-funcs::expr_eval::eval_scalar_tree`)
+  ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-single.md)). `rizzdb_funcs::index_eval` and
+  `rizzdb_exec::expr` share one generic tree evaluator (`rizzdb_funcs::expr_eval::eval_scalar_tree`)
   over `&dyn Resources` (fixed-UTC catalog-free `PURE_RC` for indexes, carrying static table column
   types for `ARRAY[null_array_col]` `2202E` parity).
 - **Predicate-first maintenance & WAL codec:** `predicate` runs before key expressions; `FALSE`/`NULL` skips
@@ -275,7 +275,7 @@ object-safe `DerivedIndexStore` (`REGULATED_TRAITS`,
 - **JSON path bitmaps (`IndexKind::JsonBitmap`):** `CREATE INDEX … USING BITMAP (json_col)` stores
   `JsonKey(path, typed_scalar) -> Candidates` in `.seg` files ([`segment/json_bitmap/`](../../crates/rizzdb-index/src/segment/json_bitmap/)) with `type_mask`,
   `overflow_any_{add,del}`, and `dirty_by_ts`. `JsonBitmapSnapshot` enforces `&dyn Resources` budgeting and
-  cancellation and feeds `JsonBitmapScan` and disjunctive `FacetPath::Bitmap`.
+  cancellation and feeds `JsonBitmapScan` and `JsonBitmapFacetAggregate` ([`BitmapGroupTarget::Json`](../../crates/rizzdb-exec/src/access/bitmap.rs#BitmapGroupTarget::Json)).
 
 ## 8. Persistent Full-Text Search & Block-Max WAND
 

@@ -14,15 +14,15 @@ use super::trait_rules::{
     verify_regulated_traits,
 };
 use super::{
-    CODEC_FNS, FallibleRule, Lint, Res, Rule, Source, bare_cargo_bin_exe, broken_links,
-    byte_estimator_wildcards, canonical_semantics, crate_srcs, dispatch_uses, edge_lines,
-    edge_violates, error_classifier_wildcards, error_string_matching, files, has_word,
+    CODEC_FNS, FallibleRule, Lint, Res, Rule, Source, WorkspaceSymbols, bare_cargo_bin_exe,
+    broken_links, byte_estimator_wildcards, canonical_semantics, crate_srcs, dispatch_uses,
+    edge_lines, edge_violates, error_classifier_wildcards, error_string_matching, files, has_word,
     hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
     memory_method_bans, model_uses, raw_parts_uses, result_string_errors, scope_rules, slot_reads,
     std_locks, test_feature_cfgs, testing_gates, thread_locals, tree_features,
     unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads, unlinked_adr_refs,
     unlinked_source_refs, unmetered_decode_calls, unranked_sync_locks, unsafe_words,
-    user_doc_leaks, whole_reads,
+    unverified_symbol_refs, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -866,11 +866,13 @@ impl Lint<'_> {
             p.extension().is_some_and(|e| e == "md")
         })?;
         const MAX_LIVING_SPEC_LINES: usize = 450;
+        let mut ws_syms = WorkspaceSymbols::build(self.root)?;
         let mut anchor_cache = HashMap::new();
         let mut control = Vec::new();
         let mut broken = Vec::new();
         let mut unlinked = Vec::new();
         let mut unlinked_sources = Vec::new();
+        let mut unverified_symbols = Vec::new();
         let mut oversized_specs = Vec::new();
         for path in &link_paths {
             let src = Source::text(self.root, path)?;
@@ -883,6 +885,7 @@ impl Lint<'_> {
                     ));
                 }
                 unlinked_sources.extend(unlinked_source_refs(&src));
+                unverified_symbols.extend(unverified_symbol_refs(&src, &ws_syms));
             }
             for (idx, line) in src.lines.iter().enumerate() {
                 if let Some(b) = line
@@ -896,7 +899,13 @@ impl Lint<'_> {
                     ));
                 }
             }
-            broken.extend(broken_links(self.root, path, &src, &mut anchor_cache));
+            broken.extend(broken_links(
+                self.root,
+                path,
+                &src,
+                &mut anchor_cache,
+                &mut ws_syms,
+            )?);
             if src.rel != "docs/adr/template.md" && !src.rel.starts_with("tests/fixtures/") {
                 let self_adr = src
                     .rel
@@ -932,6 +941,12 @@ impl Lint<'_> {
             return Err(format!(
                 "unlinked source/config path(s) in docs/internals/ (link every path so existence is verified):\n{}",
                 unlinked_sources.join("\n")
+            ));
+        }
+        if !unverified_symbols.is_empty() {
+            return Err(format!(
+                "unverified Rust symbol reference(s) in docs/internals/ (update stale symbol names to match current code):\n{}",
+                unverified_symbols.join("\n")
             ));
         }
         if !oversized_specs.is_empty() {
