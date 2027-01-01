@@ -17,7 +17,6 @@ Everything you need to evaluate, build on, and operate RizzDB.
 | **[Data Modeling](guides/data-modeling.md)** | Choosing `row` vs. `column` storage, ordered/partial/expression indexes, bitmap facets, BM25 full-text search, and `JSONB`. |
 | **[Operating `rizzdb-server`](guides/operating.md)** | Authentication, TLS, `--readonly-user`, health probes, graceful shutdown, containers/`deploy/`, backups, and integrity verification. |
 | **[Embedded Rust API](guides/embedded-rust.md)** | Running `rizzdb` in-process for integration tests and single-binary Rust services. |
-| **[Demo E-Shop Deployment](guides/demo-shop.md)** | Seeding datasets and running or deploying the 1M-product demo application. |
 
 ## Reference
 
@@ -29,4 +28,5 @@ Everything you need to evaluate, build on, and operate RizzDB.
 
 ---
 
+Want to see a full-stack showcase app? See the [Demo E-Shop](../../demo/README.md).
 Looking for engine internals or contributor docs? See [Engine Internals](../internals/README.md).

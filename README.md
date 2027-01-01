@@ -10,7 +10,7 @@ faceted bitmaps — no Elasticsearch, no ClickHouse, no CDC sync lag.
 > still ahead of v1.0.
 >
 > **Live demo:** [demo.rizzdb.com](https://demo.rizzdb.com) — 1M-product e-shop with faceted
-> search, analytics, and live monitoring.
+> search, analytics, and live monitoring ([run locally](demo/README.md)).
 
 ## Why RizzDB
 

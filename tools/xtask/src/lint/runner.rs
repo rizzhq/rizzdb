@@ -838,6 +838,7 @@ impl Lint<'_> {
             "CONTRIBUTING.md",
             "SECURITY.md",
             "CHANGELOG.md",
+            "demo/README.md",
         ] {
             let p = self.root.join(top);
             if p.is_file() {

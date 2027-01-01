@@ -78,7 +78,7 @@ fn has_internal_ext(line: &str) -> bool {
 
 /// Lines in a user-facing markdown file that leak internal IDs, crate names, or engine jargon.
 pub(crate) fn user_doc_leaks(src: &Source) -> BTreeSet<usize> {
-    let allow_demo_crate = src.rel.ends_with("demo-shop.md");
+    let allow_demo_crate = src.rel == "demo/README.md";
     let mut bad = BTreeSet::new();
     for (idx, line) in src.lines.iter().enumerate() {
         let hit = !crate::refs::refs(line).is_empty()
