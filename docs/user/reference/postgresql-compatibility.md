@@ -24,7 +24,8 @@ complete supported SQL dialect and RizzDB extensions, and
 | Authentication & TLS (`SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS`) | Supported | Optional `--require-tls`; see [Operating rizzdb-server](../guides/operating.md) |
 | Bulk `COPY FROM STDIN` / `COPY TO STDOUT` (`text` & `csv`) | Supported | `COPY BINARY`, `COPY ... PROGRAM`, and server-side file paths are Unsupported (`0A000`) |
 | SQL prepared statements (`PREPARE`, `EXECUTE`, `DEALLOCATE [ALL]`) | Supported | Shares per-connection namespace and memory budget with Extended Query (`26000` / `42P05`) |
-| Pooler & session parameters (`SET`, `SHOW`, `RESET [ALL]`, `DISCARD ALL`) | Supported | Supports `TimeZone`, `search_path`, `application_name`, `statement_timeout`, `lock_timeout`, `default_transaction_read_only`, `transaction_read_only`, `default_table_access_method` (read-only `'heap'` via `SHOW`/`current_setting`/`pg_settings`), `client_encoding` (`UTF8`), `DateStyle`, `IntervalStyle`, `extra_float_digits`, `client_min_messages`, `bytea_output`, `standard_conforming_strings` (`on`); unsupported `SET` fails with `0A000`, unknown `SHOW` with `42704` |
+| Pooler reset commands (`RESET [ALL]`, `DISCARD ALL`) | Supported | Clean session reset for connection poolers (`psycopg_pool`, `pg.Pool`, `pgxpool`, `sqlx::PgPool`) |
+| Session parameters (`SET`, `SHOW`) | Supported | Allowlist: `TimeZone`, `search_path`, `application_name`, `statement_timeout`, `lock_timeout`, `default_transaction_read_only`, `transaction_read_only`, `default_table_access_method` (read-only `'heap'`), `client_encoding` (`UTF8`), `DateStyle`, `IntervalStyle`, `extra_float_digits`, `client_min_messages`, `bytea_output`, `standard_conforming_strings` (`on`); unsupported `SET` fails with `0A000`, unknown `SHOW` with `42704` |
 | Async pub/sub (`LISTEN` / `NOTIFY` / `UNLISTEN`) | Unsupported | Rejected with `0A000` |
 | Wire replication & two-phase commit (`PREPARE TRANSACTION`) | Unsupported | Rejected with `0A000` |
 

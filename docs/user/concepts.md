@@ -45,13 +45,12 @@ included in the repository under `scripts/bench/`.
 
 ## Current Status & Boundaries (Alpha)
 
-RizzDB is **pre-1.0 Alpha**:
+RizzDB is **pre-1.0 Alpha**. Follow the [public roadmap](https://github.com/rizzhq/rizzdb/issues/views/MDQ6VmlldzQ3NDkw)
+for current priorities.
 
-- **Ready today:** ACID Snapshot Isolation with `SELECT ... FOR UPDATE`, row and column storage,
-  ordered/bitmap/full-text/JSON indexes, PostgreSQL v3.0 wire protocol, verified ORMs, TLS +
-  `SCRAM-SHA-256-PLUS`, Kubernetes health probes, graceful `SIGTERM` drain, online backup, and
-  offline/background checksum verification.
-- **Still ahead of v1.0:** Frozen versioned on-disk format with in-place upgrades, multi-core
-  parallel analytical query execution, primary-follower replication / HA, and continuous WAL
-  archiving (PITR). Follow the [public roadmap](https://github.com/rizzhq/rizzdb/issues/views/MDQ6VmlldzQ3NDkw) for
-  current priorities.
+| Area | Ready Today | Ahead of v1.0 |
+| --- | --- | --- |
+| Storage & format | Row and column tables, LSM compaction, crash-safe WAL, offline & background checksum verification | Frozen versioned on-disk format with in-place upgrades |
+| Transactions & SQL | ACID Snapshot Isolation, `SELECT ... FOR UPDATE`, transactional DDL, ordered/partial/expression/bitmap/full-text/JSON indexes | Multi-core parallel analytical query execution |
+| Ecosystem & security | PostgreSQL v3.0 wire protocol, verified drivers/ORMs, TLS + `SCRAM-SHA-256-PLUS`, `--readonly-user` | Unified single-binary CLI & prebuilt release packages |
+| Operations & HA | Kubernetes probes, graceful `SIGTERM` drain, cgroup auto-sizing, Prometheus metrics, online snapshot backups | Primary-follower replication / HA and continuous WAL archiving (PITR) |

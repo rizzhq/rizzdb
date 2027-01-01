@@ -4,8 +4,18 @@ RizzDB implements a coherent SQL dialect following PostgreSQL conventions (`$1` 
 casts, `->`/`->>`, `ILIKE`, `ON CONFLICT`, `RETURNING`, `COPY`) with non-conflicting extensions
 for per-table storage layouts, faceted bitmap indexes, and full-text search.
 
-For wire protocol compatibility and differences from PostgreSQL, see
+For wire protocol compatibility, PostgreSQL deltas, `pg_catalog`, and `SQLSTATE` codes, see
 [PostgreSQL Compatibility](postgresql-compatibility.md).
+
+**Quick navigation:** [Data Types](#data-types) ·
+[Operators & Functions](#operators--functions) ·
+[DDL & Schema Objects](#ddl--schema-objects) ·
+[Queries & Windows](#queries--windows) ·
+[DML & `COPY`](#dml--copy) ·
+[Transactions & Locking](#transactions--locking) ·
+[RizzDB Extensions](#rizzdb-extensions)
+
+---
 
 ## Data Types
 
@@ -19,100 +29,127 @@ For wire protocol compatibility and differences from PostgreSQL, see
 | Date & time | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` | Microsecond precision; `TIMESTAMPTZ` respects session `TimeZone` (IANA names, fixed offsets, `AT TIME ZONE`) |
 | Identifiers | `UUID` | Native 16-byte RFC 4122; `gen_random_uuid()` |
 | Semi-structured | `JSON`, `JSONB` | Canonical normalized storage; supports `=`, `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-` |
-| Enums | User-defined `ENUM` (`CREATE TYPE ... AS ENUM`) | Definition-ordered labels; supports `ALTER TYPE` (`ADD VALUE [BEFORE\|AFTER]`, `RENAME VALUE`, `RENAME TO`), `DROP TYPE`, and `my_enum[]` arrays |
-| Arrays | `T[]` (native 1D and multi-dimensional arrays over scalar and enum types) | `ARRAY[...]`, `ARRAY(SELECT ...)`, `ANY`/`ALL`, `@>`, `<@`, `unnest` |
+| Enums | `CREATE TYPE ... AS ENUM` | Definition-ordered labels; `ALTER TYPE` (`ADD VALUE [BEFORE\|AFTER]`, `RENAME VALUE`, `RENAME TO`), `DROP TYPE`, `my_enum[]` |
+| Arrays | `T[]` (1D and multi-dimensional over scalar and enum types) | `ARRAY[...]`, `ARRAY(SELECT ...)`, `ANY`/`ALL`, `@>`, `<@`, `unnest` |
 
-## Expressions & Built-in Functions
+---
 
-- **Literals & casts:** `::type`, `CAST(expr AS type)`, typed literals (`DATE '...'`, `TIME '...'`,
-  `INTERVAL '...'`, `UUID '...'`, etc.), dollar-quoted strings (`$$...$$`, `$tag$...$tag$`),
-  `E'...'` escapes, radix integer literals (`0x`, `0o`, `0b`), and `_` digit separators.
-- **Comparison & logic:** `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `BETWEEN [SYMMETRIC | ASYMMETRIC]`,
-  `IN`, row constructors (`ROW(...)` and `(a, b)`) with tuple comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`,
-  `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, and multi-column `IN` / `NOT IN` lists and subqueries),
-  `LIKE` / `ILIKE` (with `ESCAPE`), POSIX regex (`~`, `!~`, `~*`, `!~*`), `CASE`,
-  `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`.
-- **String, regex & encoding:** `||`, `TRIM`, `SUBSTRING(... FROM ... FOR ...)`, `CHARACTER_LENGTH`,
-  `OCTET_LENGTH`, `STRPOS`, `LEFT`, `RIGHT`, `REVERSE`, `REPLACE`, `REPEAT`, `CONCAT`, `CONCAT_WS`,
-  `LOWER`, `UPPER`, `SPLIT_PART`, `LPAD`, `RPAD`, `INITCAP`, `TRANSLATE`, `ASCII`, `CHR`, `FORMAT`,
-  `MD5`, `ENCODE` / `DECODE` (`hex`, `base64`, `base64url`, `escape`), `REGEXP_REPLACE`,
-  `REGEXP_MATCH`, and set-returning `REGEXP_MATCHES`.
-- **Math & bitwise:** `+`, `-`, `*`, `/`, `%`, bitwise `&`, `|`, `#`, `~`, `<<`, `>>` on
-  `SMALLINT`/`INTEGER`/`BIGINT`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `SQRT`, `POWER`, `EXP`, `LN`,
-  and `TO_CHAR` numeric templates.
-- **Date & time:** `NOW()`, `CURRENT_DATE`, `EXTRACT(...)`, `DATE_TRUNC(...)`, `DATE_BIN(...)`,
-  `MAKE_DATE(...)`, `AT TIME ZONE`, `SET TIME ZONE` / `SHOW TIME ZONE`, `TO_CHAR`, `TO_DATE`,
-  `TO_TIMESTAMP`.
-- **JSON / JSONB:** `->`, `->>`, `#>`, `#>>` (including negative array indexes), `@>`, `<@`,
-  `?`, `?|`, `?&`, `||`, `-`, `#-`, `json_extract`, `jsonb_extract_path` / `jsonb_extract_path_text`,
-  `jsonb_typeof`, `jsonb_array_length`, `jsonb_set`, `jsonb_strip_nulls`, `jsonb_build_object` /
-  `jsonb_build_array`, `to_jsonb` / `to_json` / `row_to_json`, `jsonb_agg` / `jsonb_object_agg`
-  (with `ORDER BY` and `FILTER`), `jsonb_array_elements` / `jsonb_array_elements_text`,
-  `jsonb_object_keys`, `jsonb_each` / `jsonb_each_text` (and `json_*` aliases), plus dot-path
-  expressions (`col.key`).
-- **Aggregates, arrays & set-returning functions:** `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_AND`,
-  `BOOL_OR`, `STDDEV` / `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE` / `VAR_SAMP`, `VAR_POP`,
-  `PERCENTILE_CONT` / `PERCENTILE_DISC` (`WITHIN GROUP (ORDER BY ...)` with scalar or array
-  fractions), `array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)`, `@>`, `<@`,
-  `array_length`, `array_ndims`, `array_lower`, `array_upper`, `cardinality`, `array_position`,
-  `array_append`/`array_prepend`/`array_cat`, `array_to_string`, `string_to_array`, standalone
-  `unnest(...)`, `generate_subscripts(...)`, `generate_series(...)`, and `regexp_matches(...)`
-  (including `WITH ORDINALITY`).
-- **Introspection:** For `pg_catalog`, `information_schema`, and PostgreSQL catalog/session/sequence
-  functions, see [System Tables & Introspection](postgresql-compatibility.md#system-tables--introspection).
+## Operators & Functions
 
-## DDL & Constraints
+### Literals, Casts & Logic
 
-- **Tables:** `CREATE TABLE [IF NOT EXISTS]`, `CREATE TABLE [IF NOT EXISTS] ... AS SELECT ... [WITH [NO] DATA]`,
-  `DROP TABLE [IF EXISTS]`, `ALTER TABLE [IF EXISTS]` (`ADD`/`DROP`/`RENAME COLUMN`, `RENAME TO`,
-  `ALTER COLUMN SET/DROP NOT NULL`, `SET/DROP DEFAULT`, `[SET DATA] TYPE ... [USING ...]`,
-  `ADD`/`DROP`/`RENAME`/`VALIDATE CONSTRAINT` including `NOT VALID`, and `ADD COLUMN ... SERIAL/IDENTITY`),
-  `TRUNCATE [TABLE] [ONLY] t1, t2 ... [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`. Tables
-  with or without a `PRIMARY KEY` (single or composite, up to 16 columns) are supported.
-- **Constraints:** `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `FOREIGN KEY`
-  (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL`, `SET DEFAULT` on `DELETE`/`UPDATE`).
-- **Comments:** `COMMENT ON {TABLE | COLUMN | INDEX | VIEW | SCHEMA | TYPE | CONSTRAINT name ON table}
-  IS {'text' | NULL}` persisted transactionally and queryable via `pg_description`,
-  `obj_description`, and `col_description`.
-- **Schemas, views & sequences:** `CREATE` / `DROP SCHEMA [RESTRICT | CASCADE]` with
-  `SET search_path`, `CREATE [OR REPLACE] VIEW` / `DROP VIEW`, `CREATE` / `ALTER` / `DROP SEQUENCE`,
-  `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`
-  (`OVERRIDING {SYSTEM | USER} VALUE`), `nextval`/`currval`/`lastval`/`setval`.
+| Group | Syntax / Functions |
+| --- | --- |
+| Casts & typed literals | `::type`, `CAST(expr AS type)`, `DATE '...'`, `TIME '...'`, `INTERVAL '...'`, `UUID '...'` |
+| String & numeric literals | Dollar-quoted (`$$...$$`, `$tag$...$tag$`), `E'...'` escapes, radix integers (`0x`, `0o`, `0b`), `_` digit separators |
+| Predicates & logic | `IS [NOT] TRUE`/`FALSE`/`UNKNOWN`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `BETWEEN [SYMMETRIC \| ASYMMETRIC]`, `IN` |
+| Row / tuple constructors | `ROW(...)`, `(a, b)` with `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, multi-column `IN`/`NOT IN` |
+| Pattern matching | `LIKE`, `ILIKE` (with `ESCAPE`), POSIX regex (`~`, `!~`, `~*`, `!~*`) |
+| Conditionals | `CASE ... WHEN ... THEN ... ELSE ... END`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` |
 
-## Queries, DML & `COPY`
+### String, Regex & Encoding
 
-- **Queries:** `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`NATURAL` joins (`ON`/`USING`),
-  `LATERAL` derived tables and correlated set-returning functions (`INNER`/`CROSS`/`LEFT`),
-  `GROUP BY`, `HAVING`, `FILTER (WHERE ...)`, `ORDER BY` (`ASC`/`DESC`, `NULLS FIRST`/`LAST`),
-  `DISTINCT`, `DISTINCT ON (...)`, `LIMIT`/`OFFSET`, `FETCH FIRST`/`NEXT [n] ROW[S] {ONLY | WITH TIES}`,
-  `WITH [RECURSIVE]` CTEs, `UNION`/`INTERSECT`/`EXCEPT` (`[ALL]`),
-  derived tables, scalar/`IN`/`EXISTS`/`ANY`/`ALL` correlated and `(VALUES ...)` subqueries,
-  `FROM (VALUES ...)`, and window functions (`OVER`, `PARTITION BY`, `ORDER BY`,
-  `ROWS`/`RANGE`/`GROUPS` frames, named `WINDOW`, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`,
-  `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`).
-- **Prepared statements:** `PREPARE name [(type, ...)] AS <stmt>`, `EXECUTE name [(arg, ...)]`,
-  and `DEALLOCATE [PREPARE] {name | ALL}` over PostgreSQL wire sessions (sharing the per-connection
-  prepared-statement namespace with the Extended Query protocol).
-- **DML:** `INSERT ... VALUES` / `DEFAULT VALUES` / `SELECT`, `INSERT ... ON CONFLICT [(keys...) [WHERE ...]] DO NOTHING |
-  DO UPDATE`, `UPDATE [ONLY] tbl [AS alias] SET ... [FROM ...]` (including multi-column
-  `SET (c1, c2) = [ROW](...)` and `SET (c1, c2) = (SELECT ...)`), `DELETE FROM [ONLY] tbl [AS alias]
-  [USING ...]`, leading `WITH [RECURSIVE] ... UPDATE/DELETE`, and `RETURNING` on
-  `INSERT`/`UPDATE`/`DELETE`.
-- **Bulk transfer:** `COPY table [(cols)] FROM STDIN [WITH (FORMAT text|csv, HEADER ...)]` and
-  `COPY table | (SELECT ...) TO STDOUT [WITH (FORMAT text|csv, HEADER ...)]`.
-- **Query plans & statistics:** `EXPLAIN`, `EXPLAIN ANALYZE`, and
-  `ANALYZE [VERBOSE] [table [(col, ...)]]` (collects `JSONB` path-level selectivity statistics).
+| Group | Syntax / Functions |
+| --- | --- |
+| Concatenation & trimming | `\|\|`, `CONCAT`, `CONCAT_WS`, `TRIM`, `LPAD`, `RPAD`, `REPEAT` |
+| Substring & search | `SUBSTRING(... FROM ... FOR ...)`, `LEFT`, `RIGHT`, `STRPOS`, `SPLIT_PART`, `CHARACTER_LENGTH`, `OCTET_LENGTH` |
+| Transformation & casing | `LOWER`, `UPPER`, `INITCAP`, `REVERSE`, `REPLACE`, `TRANSLATE`, `ASCII`, `CHR`, `FORMAT` |
+| Regular expressions | `REGEXP_REPLACE`, `REGEXP_MATCH`, `REGEXP_MATCHES` (set-returning) |
+| Hashing & encoding | `MD5`, `ENCODE` / `DECODE` (`hex`, `base64`, `base64url`, `escape`) |
+
+### Math, Bitwise & Date/Time
+
+| Group | Syntax / Functions |
+| --- | --- |
+| Arithmetic & math | `+`, `-`, `*`, `/`, `%`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `SQRT`, `POWER`, `EXP`, `LN`, `TO_CHAR` numeric templates |
+| Bitwise (`INT2`/`INT4`/`INT8`) | `&`, `\|`, `#`, `~`, `<<`, `>>` |
+| Current time & extraction | `NOW()`, `CURRENT_DATE`, `EXTRACT(...)`, `DATE_TRUNC(...)` |
+| Bucketing & construction | `DATE_BIN(...)`, `MAKE_DATE(...)` |
+| Time zones & formatting | `AT TIME ZONE`, `SET TIME ZONE` / `SHOW TIME ZONE`, `TO_CHAR`, `TO_DATE`, `TO_TIMESTAMP` |
+
+### JSON & JSONB
+
+| Group | Syntax / Functions |
+| --- | --- |
+| Access & path operators | `->`, `->>`, `#>`, `#>>` (including negative array indexes), dot-path (`col.key`), `json_extract`, `jsonb_extract_path`, `jsonb_extract_path_text` |
+| Containment & existence | `@>`, `<@`, `?`, `?\|`, `?&` |
+| Mutation & construction | `\|\|`, `-`, `#-`, `jsonb_set`, `jsonb_strip_nulls`, `jsonb_build_object`, `jsonb_build_array`, `to_jsonb`, `to_json`, `row_to_json` |
+| Inspection | `jsonb_typeof`, `jsonb_array_length` |
+| Aggregates & set-returning | `jsonb_agg`, `jsonb_object_agg` (with `ORDER BY` and `FILTER`), `jsonb_array_elements[_text]`, `jsonb_object_keys`, `jsonb_each[_text]` (and `json_*` aliases) |
+
+### Arrays, Aggregates & Set-Returning Functions
+
+| Group | Syntax / Functions |
+| --- | --- |
+| Standard aggregates | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_AND`, `BOOL_OR` (with `FILTER (WHERE ...)`) |
+| Statistical & ordered-set | `STDDEV[_SAMP\|_POP]`, `VARIANCE` / `VAR_SAMP` / `VAR_POP`, `PERCENTILE_CONT` / `PERCENTILE_DISC` (`WITHIN GROUP (ORDER BY ...)`, scalar or array fractions) |
+| Collection aggregates | `array_agg(... ORDER BY ...)`, `string_agg(... ORDER BY ...)` |
+| Array operators & functions | `@>`, `<@`, `array_length`, `array_ndims`, `array_lower`, `array_upper`, `cardinality`, `array_position`, `array_append`, `array_prepend`, `array_cat`, `array_to_string`, `string_to_array` |
+| Set-returning functions | `unnest(...)`, `generate_subscripts(...)`, `generate_series(...)`, `regexp_matches(...)` (all support `WITH ORDINALITY`) |
+
+For `pg_catalog`, `information_schema`, and catalog/session/sequence functions, see
+[System Tables & Introspection](postgresql-compatibility.md#system-tables--introspection).
+
+---
+
+## DDL & Schema Objects
+
+| Object | Statements | Details |
+| --- | --- | --- |
+| Tables | `CREATE TABLE [IF NOT EXISTS]`, `CREATE TABLE ... AS SELECT [WITH [NO] DATA]`, `DROP TABLE [IF EXISTS]` | Keyless or single/composite `PRIMARY KEY` (up to 16 columns) |
+| Table evolution | `ALTER TABLE [IF EXISTS]` | `ADD`/`DROP`/`RENAME COLUMN`, `RENAME TO`, `ALTER COLUMN` `SET/DROP NOT NULL`/`DEFAULT`/`[SET DATA] TYPE [USING]`, `ADD`/`DROP`/`RENAME`/`VALIDATE CONSTRAINT` (`NOT VALID`), `ADD COLUMN ... SERIAL/IDENTITY` |
+| Truncation | `TRUNCATE [TABLE] [ONLY] t1, t2 ...` | Supports `RESTART \| CONTINUE IDENTITY` and `CASCADE \| RESTRICT` |
+| Constraints | `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `FOREIGN KEY` | Named constraints; FK actions `RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL`, `SET DEFAULT` on `DELETE`/`UPDATE` |
+| Schemas & views | `CREATE` / `DROP SCHEMA [RESTRICT \| CASCADE]`, `SET search_path`, `CREATE [OR REPLACE] VIEW`, `DROP VIEW` | Schema-qualified object resolution via `search_path` |
+| Sequences & identity | `CREATE` / `ALTER` / `DROP SEQUENCE`, `SERIAL` / `BIGSERIAL` / `SMALLSERIAL`, `GENERATED {ALWAYS \| BY DEFAULT} AS IDENTITY` | `OVERRIDING {SYSTEM \| USER} VALUE`; `nextval`, `currval`, `lastval`, `setval` |
+| Comments | `COMMENT ON {TABLE \| COLUMN \| INDEX \| VIEW \| SCHEMA \| TYPE \| CONSTRAINT name ON table} IS {'text' \| NULL}` | Transactional; queryable via `pg_description`, `obj_description`, and `col_description` |
+
+---
+
+## Queries & Windows
+
+| Feature | Syntax / Clauses | Notes |
+| --- | --- | --- |
+| Joins | `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL` (`ON` / `USING`) | Hash, index nested-loop, and sort/merge plans |
+| `LATERAL` | `INNER` / `CROSS` / `LEFT JOIN LATERAL (...)` | Supports derived tables and correlated set-returning functions |
+| Grouping & dedup | `GROUP BY`, `HAVING`, `FILTER (WHERE ...)`, `DISTINCT`, `DISTINCT ON (...)` | Enforces `ORDER BY` prefix rule on `DISTINCT ON` |
+| Ordering & paging | `ORDER BY ... [ASC\|DESC] [NULLS FIRST\|LAST]`, `LIMIT`/`OFFSET`, `FETCH FIRST\|NEXT [n] ROW[S] {ONLY \| WITH TIES}` | Top-N optimization over ordered indexes |
+| CTEs & set ops | `WITH [RECURSIVE]`, `UNION`, `INTERSECT`, `EXCEPT` (`[ALL]`) | Strict type compatibility across branches |
+| Subqueries & `VALUES` | Derived tables, `FROM (VALUES ...)`, scalar / `IN` / `EXISTS` / `ANY` / `ALL` | Correlated and uncorrelated |
+| Window functions | `OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE`/`GROUPS` frames, named `WINDOW` | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, plus aggregate windows |
+| Prepared statements | `PREPARE name [(type, ...)] AS <stmt>`, `EXECUTE name [(arg, ...)]`, `DEALLOCATE [PREPARE] {name \| ALL}` | Shares per-connection namespace with Extended Query |
+| Plans & statistics | `EXPLAIN`, `EXPLAIN ANALYZE`, `ANALYZE [VERBOSE] [table [(col, ...)]]` | `ANALYZE` collects `JSONB` path-level selectivity stats |
+
+---
+
+## DML & `COPY`
+
+| Operation | Syntax | Notes |
+| --- | --- | --- |
+| Insert | `INSERT INTO tbl ... VALUES` / `DEFAULT VALUES` / `SELECT` | Strict write assignment casts |
+| Upsert | `INSERT ... ON CONFLICT [(keys...) [WHERE ...]] DO NOTHING \| DO UPDATE` | Works with PK, `UNIQUE`, and partial/expression unique indexes |
+| Update | `UPDATE [ONLY] tbl [AS alias] SET ... [FROM ...]` | Supports multi-column `SET (c1, c2) = [ROW](...)` and `SET (c1, c2) = (SELECT ...)` |
+| Delete | `DELETE FROM [ONLY] tbl [AS alias] [USING ...]` | Respects `FOREIGN KEY` actions |
+| CTE-driven DML | Leading `WITH [RECURSIVE] ... UPDATE` / `DELETE` | Combine with `RETURNING` |
+| Returning | `RETURNING expr, ...` | Supported on `INSERT`, `UPDATE`, and `DELETE` |
+| Bulk import | `COPY table [(cols)] FROM STDIN [WITH (FORMAT text\|csv, HEADER ...)]` | Atomic client-streamed load; evaluates defaults and sequences |
+| Bulk export | `COPY table \| (SELECT ...) TO STDOUT [WITH (FORMAT text\|csv, HEADER ...)]` | Streaming export with bounded memory |
+
+---
 
 ## Transactions & Locking
 
-- `BEGIN [READ ONLY | READ WRITE]`, `START TRANSACTION`, `SET TRANSACTION [READ ONLY | READ WRITE]`,
-  `SET default_transaction_read_only`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`,
-  `ROLLBACK TO SAVEPOINT`.
-- Transactional DDL (including interleaved DDL and DML inside `BEGIN ... COMMIT`).
-- Row locking: `SELECT ... FOR UPDATE | FOR NO KEY UPDATE | FOR SHARE | FOR KEY SHARE [NOWAIT |
-  SKIP LOCKED]`.
+| Feature | Syntax | Notes |
+| --- | --- | --- |
+| Transaction control | `BEGIN [READ ONLY \| READ WRITE]`, `START TRANSACTION`, `COMMIT`, `ROLLBACK` | Snapshot Isolation (`repeatable read`) default |
+| Session read-only | `SET TRANSACTION [READ ONLY \| READ WRITE]`, `SET default_transaction_read_only` | Read-only mode rejects writes and sequence mutations |
+| Savepoints | `SAVEPOINT name`, `RELEASE SAVEPOINT name`, `ROLLBACK TO SAVEPOINT name` | Nested savepoints supported |
+| Transactional DDL | DDL inside `BEGIN ... COMMIT` / `ROLLBACK` | Interleaved DDL and DML roll back atomically |
+| Row locking | `SELECT ... FOR UPDATE \| FOR NO KEY UPDATE \| FOR SHARE \| FOR KEY SHARE [NOWAIT \| SKIP LOCKED]` | Deadlock detection enabled |
 
-## RizzDB-Native Extensions
+---
+
+## RizzDB Extensions
 
 | Feature | Syntax | Purpose |
 | --- | --- | --- |
