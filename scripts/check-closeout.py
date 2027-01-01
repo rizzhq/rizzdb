@@ -86,7 +86,9 @@ DIFFERENTIALS_ARCHIVE = "target/differentials-tests.tar.zst"
 PRE_NIGHTLY_ARCHIVE = "target/pre-nightly-tests.tar.zst"
 
 
-LOOM_CRATES = tuple(_cmd("rizzdb-core rizzdb-log rizzdb-store rizzdb-txn rizzdb-lsm rizzdb-index"))
+LOOM_CRATES = tuple(
+    _cmd("rizzdb-core rizzdb-log rizzdb-sync rizzdb-store rizzdb-txn rizzdb-lsm rizzdb-index")
+)
 NO_STD_CRATES = tuple(_cmd("rizzdb-wire rizzdb-core rizzdb-sql"))
 KANI_CRATES = tuple(
     _cmd(
@@ -196,7 +198,9 @@ def cfg_check_steps(*, no_run: bool = False) -> list[Step]:
         *(a for p in LOOM_CRATES for a in ("-p", p)),
         *_cmd("--lib --profile test"),
     ]
-    shuttle = _cmd("cargo test -p rizzdb-txn --lib shuttle_") + (["--no-run"] if no_run else [])
+    shuttle = _cmd("cargo test -p rizzdb-sync -p rizzdb-txn --lib shuttle_") + (
+        ["--no-run"] if no_run else []
+    )
     loom_env = {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"}
     shuttle_env = {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"}
     shuttle_label = "cargo test (shuttle --no-run)" if no_run else "cargo test (shuttle)"
@@ -476,7 +480,7 @@ def steps(
             ("loom tests", loom_cmd, loom_env),
             (
                 "shuttle tests",
-                _cmd("cargo test -p rizzdb-txn --release --lib shuttle_"),
+                _cmd("cargo test -p rizzdb-sync -p rizzdb-txn --release --lib shuttle_"),
                 shuttle_env,
             ),
             ("check-bench-plain", [sys.executable, "scripts/check-bench-plain.py"], {}),

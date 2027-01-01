@@ -87,20 +87,24 @@ impl Subscription {
         if self.disconnected() {
             return false; // cancelled by its consumer
         }
-        let mut queue = self.queue();
-        if self.disconnected() {
-            return false; // cancelled concurrently before we locked the queue
-        }
-        if queue.len() >= self.capacity {
-            self.disconnected.store(true, Ordering::Release);
-            queue.clear();
-            self.mutations.store(0, Ordering::Relaxed);
-            return false;
-        }
-        self.mutations
-            .fetch_add(mutations_of(&record), Ordering::Relaxed);
-        queue.push_back(record);
-        true
+        let dropped = {
+            let mut queue = self.queue();
+            if self.disconnected() {
+                return false; // cancelled concurrently before we locked the queue
+            }
+            if queue.len() >= self.capacity {
+                self.disconnected.store(true, Ordering::Release);
+                self.mutations.store(0, Ordering::Relaxed);
+                Some(std::mem::take(&mut **queue))
+            } else {
+                self.mutations
+                    .fetch_add(mutations_of(&record), Ordering::Relaxed);
+                queue.push_back(record);
+                return true;
+            }
+        };
+        drop(dropped);
+        false
     }
 
     /// Takes up to `max` queued records, oldest first.
@@ -125,9 +129,12 @@ impl Subscription {
     #[doc(hidden)]
     pub fn cancel(&self) {
         self.disconnected.store(true, Ordering::Release);
-        let mut queue = self.queue();
-        queue.clear();
-        self.mutations.store(0, Ordering::Relaxed);
+        let dropped = {
+            let mut queue = self.queue();
+            self.mutations.store(0, Ordering::Relaxed);
+            std::mem::take(&mut **queue)
+        };
+        drop(dropped);
     }
 
     /// Whether the subscription fell behind and was dropped, or was cancelled.

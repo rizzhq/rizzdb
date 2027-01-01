@@ -154,14 +154,14 @@ jobs:
           RUSTFLAGS: -D warnings
           CARGO_TARGET_DIR: target/no_std
       - name: cargo check (loom)
-        run: cargo check -p rizzdb-core -p rizzdb-log -p rizzdb-store -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --lib --profile test
+        run: cargo check -p rizzdb-core -p rizzdb-log -p rizzdb-sync -p rizzdb-store -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --lib --profile test
         env:
           RUSTFLAGS: --cfg loom -D warnings
           CARGO_TARGET_DIR: target/loom
       - name: cargo check (kani)
         run: python3 scripts/check-kani.py --compile-only
       - name: cargo test (shuttle)
-        run: cargo test -p rizzdb-txn --lib shuttle_
+        run: cargo test -p rizzdb-sync -p rizzdb-txn --lib shuttle_
         env:
           RUSTFLAGS: --cfg shuttle -D warnings
           CARGO_TARGET_DIR: target/shuttle

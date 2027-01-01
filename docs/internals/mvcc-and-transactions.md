@@ -143,9 +143,11 @@ land below an already-used GC horizon ([ADR-0017](../adr/0017-conflict-table-and
   `LockStats`, asserted in CI; `in_commit_section` exempts bounded commit-section work).
 - **Typed ranked locks ([`crates/rizzdb-sync/src/locks.rs`](../../crates/rizzdb-sync/src/locks.rs)):** Production locks use
   `RankedMutex<T, RANK>`, `RankedEngineMutex<T, RANK>`, `RankedRwLock<T, RANK>`,
-  `KeyedRankedMutex<T, RANK>`, and `KeyedRankedEngineMutex<T, RANK>`. Debug and `--cfg shuttle`
-  check acquisition order on a thread-local `(rank, Option<key>)` stack (zero-sized no-op in
-  release/`loom`); `try_*` checks rank only on acquisition. Equal-rank nesting is allowed *only* at
+  `KeyedRankedMutex<T, RANK>`, and `KeyedRankedEngineMutex<T, RANK>`. Debug, `--cfg shuttle`, and
+  `--cfg loom` check acquisition order on a thread-local `(rank, Option<key>)` stack (zero-sized
+  no-op in release non-model-checker builds); `try_*` checks rank only on acquisition, and
+  `RankedGuard::wait`/`wait_timeout` + `Timed::wait` assert no higher/conflicting rank is held
+  across condvar release/re-acquire. Equal-rank nesting is allowed *only* at
   `GATE`, `AUTHORITY`, or keyed locks in strictly ascending key order (never arbitrary `LEAF`
   nesting). `cargo xtask check-disallowed` enforces `std_locks` and `unranked_sync_locks` across
   all production crates ([ADR-0119](../adr/0119-automated-trait-conformance-registry-wrapper.md)).

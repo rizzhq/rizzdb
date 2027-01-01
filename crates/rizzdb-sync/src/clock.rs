@@ -4,8 +4,9 @@
 //! `disallowed-methods`), so nothing that decides anything bypasses this seam.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use crate::sync::{AtomicU64, Mutex, Ordering, lock};
 
 /// Monotonic time in nanoseconds since the clock's origin. Never decreases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -83,10 +84,18 @@ impl Clock for SystemClock {
 
 /// A deterministic clock for tests: starts at 0 and moves only through [`SimClock::advance`]
 /// and [`SimClock::set`], each of which then calls the registered wake hooks.
-#[derive(Default)]
 pub struct SimClock {
     now: AtomicU64,
-    wakes: std::sync::Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
+    wakes: Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
+}
+
+impl Default for SimClock {
+    fn default() -> Self {
+        Self {
+            now: AtomicU64::new(0),
+            wakes: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl std::fmt::Debug for SimClock {
@@ -103,14 +112,24 @@ impl SimClock {
         Arc::new(Self::default())
     }
 
+    fn update_now(&self, mut f: impl FnMut(u64) -> u64) {
+        let mut cur = self.now.load(Ordering::Acquire);
+        loop {
+            let next = f(cur);
+            match self
+                .now
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Moves the clock forward by `d` (saturating at `u64::MAX` ns).
     pub fn advance(&self, d: Duration) {
         let delta = nanos(d);
-        let _ = self
-            .now
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_add(delta))
-            });
+        self.update_now(|cur| cur.saturating_add(delta));
         self.wake();
     }
 
@@ -124,21 +143,14 @@ impl SimClock {
     /// anomaly so callers can verify zero underflows, lost commits, or wedged timers/GC.
     pub fn jump_backward(&self, d: Duration) {
         let delta = nanos(d);
-        let _ = self
-            .now
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(delta))
-            });
+        self.update_now(|cur| cur.saturating_sub(delta));
         self.wake();
     }
 
     /// Calls every live wake hook (outside the hook list's lock).
     fn wake(&self) {
         let live: Vec<_> = {
-            let mut wakes = self
-                .wakes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut wakes = lock(&self.wakes);
             wakes.retain(|w| w.strong_count() > 0);
             wakes.iter().filter_map(std::sync::Weak::upgrade).collect()
         };
@@ -153,11 +165,23 @@ impl SimClock {
     ///
     /// If `t` is below the current time (the clock is monotonic).
     pub fn set(&self, t: MonoTime) {
-        let previous = self.now.fetch_max(t.0, Ordering::AcqRel);
-        assert!(
-            previous <= t.0,
-            "SimClock::set({t:?}) below the current time {previous} ns"
-        );
+        let mut cur = self.now.load(Ordering::Acquire);
+        loop {
+            assert!(
+                cur <= t.0,
+                "SimClock::set({t:?}) below the current time {cur} ns"
+            );
+            if cur == t.0 {
+                break;
+            }
+            match self
+                .now
+                .compare_exchange_weak(cur, t.0, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         self.wake();
     }
 }
@@ -168,10 +192,9 @@ impl Clock for SimClock {
     }
 
     fn on_advance(&self, wake: std::sync::Weak<dyn Fn() + Send + Sync>) {
-        self.wakes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(wake);
+        let mut wakes = lock(&self.wakes);
+        wakes.retain(|w| w.strong_count() > 0);
+        wakes.push(wake);
     }
 }
 
@@ -215,6 +238,20 @@ mod tests {
     }
 
     #[test]
+    fn sim_clock_on_advance_prunes_dead_weak_hooks() {
+        let c = SimClock::new();
+        for _ in 0..64 {
+            let ephemeral: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            c.on_advance(Arc::downgrade(&ephemeral));
+            drop(ephemeral);
+        }
+        let live: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        c.on_advance(Arc::downgrade(&live));
+        assert_eq!(lock(&c.wakes).len(), 1);
+        drop(live);
+    }
+
+    #[test]
     #[should_panic(expected = "below the current time")]
     fn sim_clock_never_goes_back() {
         let c = SimClock::new();
@@ -227,5 +264,89 @@ mod tests {
         let c = SystemClock::new();
         let a = c.now();
         assert!(c.now() >= a);
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+
+    #[test]
+    fn loom_sim_clock_advance_and_wake_visibility() {
+        crate::sync::check_model("sim_clock_advance_and_wake_visibility", 4, || {
+            let clock = SimClock::new();
+            let woke = Arc::new(AtomicU64::new(0));
+            let woke_c = Arc::clone(&woke);
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                woke_c.fetch_add(1, Ordering::Release);
+            });
+
+            let c1 = Arc::clone(&clock);
+            let h1 = Arc::downgrade(&hook);
+            let t1 = loom::thread::spawn(move || {
+                c1.on_advance(h1);
+                c1.now()
+            });
+
+            let c2 = Arc::clone(&clock);
+            let t2 = loom::thread::spawn(move || {
+                c2.advance(Duration::from_nanos(10));
+            });
+
+            let observed = t1.join().expect("register thread");
+            t2.join().expect("advance thread");
+            assert_eq!(clock.now(), MonoTime(10));
+            // Either t1 registered before advance (hook fired), or t1 observed the advanced time.
+            assert!(
+                woke.load(Ordering::Acquire) >= 1 || observed >= MonoTime(10),
+                "lost wake: observed={observed:?}, woke={}",
+                woke.load(Ordering::Acquire)
+            );
+            drop(hook);
+        });
+    }
+}
+
+#[cfg(all(test, shuttle, not(loom)))]
+mod shuttle_tests {
+    use super::*;
+
+    #[test]
+    fn shuttle_sim_clock_concurrent_advance_and_hook_pruning() {
+        crate::sync::check_pct(
+            "sim_clock_concurrent_advance_and_hook_pruning",
+            3,
+            64,
+            || {
+                let clock = SimClock::new();
+                let woke = Arc::new(AtomicU64::new(0));
+                let woke_c = Arc::clone(&woke);
+                let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    woke_c.fetch_add(1, Ordering::Release);
+                });
+
+                let c1 = Arc::clone(&clock);
+                let h1 = Arc::downgrade(&hook);
+                let t1 = shuttle::thread::spawn(move || {
+                    let dead: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+                    c1.on_advance(Arc::downgrade(&dead));
+                    drop(dead);
+                    c1.on_advance(h1);
+                    c1.now()
+                });
+
+                let c2 = Arc::clone(&clock);
+                let t2 = shuttle::thread::spawn(move || {
+                    c2.advance(Duration::from_nanos(7));
+                    c2.advance(Duration::from_nanos(5));
+                });
+
+                let observed = t1.join().expect("register thread");
+                t2.join().expect("advance thread");
+                assert_eq!(clock.now(), MonoTime(12));
+                assert!(woke.load(Ordering::Acquire) >= 1 || observed >= MonoTime(12));
+                drop(hook);
+            },
+        );
     }
 }

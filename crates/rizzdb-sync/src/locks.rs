@@ -65,9 +65,13 @@ pub enum Rollover {
     Armed,
 }
 
-#[cfg(not(all(shuttle, not(loom))))]
+#[cfg(not(any(loom, shuttle)))]
 std::thread_local! {
     static ROLLOVER: std::cell::Cell<Rollover> = const { std::cell::Cell::new(Rollover::Idle) };
+}
+#[cfg(loom)]
+loom::thread_local! {
+    static ROLLOVER: std::cell::Cell<Rollover> = std::cell::Cell::new(Rollover::Idle);
 }
 #[cfg(all(shuttle, not(loom)))]
 shuttle::thread_local! {
@@ -88,7 +92,6 @@ pub fn set_rollover(state: Rollover) {
 
 /// Forgets any rollover state (at commit-section entry and exit: a WAL operation of an
 /// earlier section never allows a directory sync of a later one).
-#[cfg(not(loom))]
 fn reset_rollover() {
     ROLLOVER.with(|c| c.set(Rollover::Idle));
 }
@@ -105,14 +108,12 @@ impl Drop for SectionGuard {
     #[inline]
     fn drop(&mut self) {
         SECTION.with(|s| s.set(self.previous));
-        #[cfg(not(loom))]
         reset_rollover();
     }
 }
 
 #[inline]
 fn enter(section: Section) -> SectionGuard {
-    #[cfg(not(loom))]
     reset_rollover();
     SectionGuard {
         previous: SECTION.with(|s| s.replace(section)),
@@ -154,9 +155,9 @@ fn reports_work() -> bool {
 /// - keyed locks (`KeyedRankedMutex` / `KeyedRankedEngineMutex`), which allow equal-rank nesting
 ///   **only** in strictly ascending `key` order (e.g. `IndexId` or shard index).
 ///
-/// Arbitrary equal-rank [`rank::LEAF`] nesting is rejected. Debug and `shuttle` builds check the
-/// order with a thread-local stack of held `(rank, Option<key>)` entries, pushed by typed ranked
-/// locks and timed helpers before locking and popped after the underlying lock guard drops.
+/// Arbitrary equal-rank [`rank::LEAF`] nesting is rejected. Debug, `shuttle`, and `loom` builds
+/// check the order with a thread-local stack of held `(rank, Option<key>)` entries, pushed by typed
+/// ranked locks and timed helpers before locking and popped after the underlying lock guard drops.
 pub mod rank {
     /// The storage gate's shared side (docs/internals/mvcc-and-transactions.md): taken only at an outermost entry
     /// point, so with no engine lock held (`crate::close`).
@@ -230,27 +231,66 @@ std::thread_local! {
     static HELD: std::cell::RefCell<Vec<(u8, Option<u64>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
+#[cfg(loom)]
+loom::thread_local! {
+    static HELD: std::cell::RefCell<Vec<(u8, Option<u64>)>> =
+        std::cell::RefCell::new(Vec::new());
+}
 #[cfg(all(shuttle, not(loom)))]
 shuttle::thread_local! {
     static HELD: std::cell::RefCell<Vec<(u8, Option<u64>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A held rank (and optional ascending instance key) on this thread's stack (debug and shuttle
-/// builds; zero-sized no-op in release non-shuttle builds and under loom). Dropped after the lock
-/// it stands for is released.
+/// A held rank (and optional ascending instance key) on this thread's stack (debug, shuttle, and
+/// loom builds; zero-sized no-op in release non-model-checker builds). Dropped after the lock it
+/// stands for is released.
 #[derive(Debug)]
 #[must_use]
 pub struct RankGuard {
-    #[cfg(all(any(debug_assertions, shuttle), not(loom)))]
+    #[cfg(any(debug_assertions, shuttle, loom))]
     rank: u8,
-    #[cfg(all(any(debug_assertions, shuttle), not(loom)))]
+    #[cfg(any(debug_assertions, shuttle, loom))]
     key: Option<u64>,
+}
+
+impl RankGuard {
+    /// Asserts that releasing and re-acquiring this lock across a condition-variable wait does not
+    /// violate lock rank order against any other lock currently held by this thread.
+    #[inline]
+    fn assert_condvar_wait_safe(&self) {
+        #[cfg(any(debug_assertions, shuttle, loom))]
+        {
+            let target = (self.rank, self.key);
+            HELD.with(|held| {
+                let held = held.borrow();
+                let idx = held.iter().rposition(|&h| h == target).unwrap_or_else(|| {
+                    panic!(
+                        "engine bug: condvar wait on lock of rank {} (key={:?}) missing from HELD stack ({held:?})",
+                        self.rank, self.key
+                    )
+                });
+                for (i, &(rk, prev_key)) in held.iter().enumerate() {
+                    if i == idx {
+                        continue;
+                    }
+                    let ok = rk < self.rank
+                        || (rk == self.rank
+                            && matches!((self.key, prev_key), (Some(k), Some(pk)) if k > pk));
+                    assert!(
+                        ok,
+                        "engine bug: condvar wait on lock of rank {} (key={:?}) while holding higher/conflicting rank {rk} (key={prev_key:?}) (held: {held:?})",
+                        self.rank, self.key
+                    );
+                }
+            });
+        }
+    }
 }
 
 #[inline]
 fn push_rank(r: u8, key: Option<u64>) -> RankGuard {
-    #[cfg(all(any(debug_assertions, shuttle), not(loom)))]
+    #[cfg(any(debug_assertions, shuttle, loom))]
     {
         HELD.with(|held| {
             let mut held = held.borrow_mut();
@@ -282,14 +322,14 @@ fn push_rank(r: u8, key: Option<u64>) -> RankGuard {
         });
         RankGuard { rank: r, key }
     }
-    #[cfg(not(all(any(debug_assertions, shuttle), not(loom))))]
+    #[cfg(not(any(debug_assertions, shuttle, loom)))]
     {
         let _ = (r, key);
         RankGuard {}
     }
 }
 
-/// Records that this thread takes a lock of rank `r`; panics (debug/shuttle builds) if that
+/// Records that this thread takes a lock of rank `r`; panics (debug/shuttle/loom builds) if that
 /// breaks the rank order: a rank below the highest held one, or an equal one other than
 /// [`rank::GATE`] and [`rank::AUTHORITY`]. Equal-rank [`rank::LEAF`] nesting is rejected.
 #[inline]
@@ -299,21 +339,21 @@ pub fn ranked(r: u8) -> RankGuard {
 
 /// Records that this thread takes a keyed lock of rank `r` with instance key `key`; allows
 /// equal-rank nesting strictly in ascending `key` order (`prev_key < key`), rejecting both
-/// out-of-order and duplicate-key acquisitions (debug/shuttle builds).
+/// out-of-order and duplicate-key acquisitions (debug/shuttle/loom builds).
 #[inline]
 pub fn ranked_keyed(r: u8, key: u64) -> RankGuard {
     push_rank(r, Some(key))
 }
 
-#[cfg(all(any(debug_assertions, shuttle), not(loom)))]
+#[cfg(any(debug_assertions, shuttle, loom))]
 fn held_ranks() -> Vec<u8> {
     HELD.with(|held| held.borrow().iter().map(|&(r, _)| r).collect())
 }
 
-/// Asserts (debug/shuttle builds) that this thread holds no lock of a rank in `ranks` (the
+/// Asserts (debug/shuttle/loom builds) that this thread holds no lock of a rank in `ranks` (the
 /// manifest mutex is taken with no commit, store or authority lock held).
 pub fn assert_not_held(ranks: &[u8], what: &str) {
-    #[cfg(all(any(debug_assertions, shuttle), not(loom)))]
+    #[cfg(any(debug_assertions, shuttle, loom))]
     {
         let held = held_ranks();
         assert!(
@@ -321,13 +361,13 @@ pub fn assert_not_held(ranks: &[u8], what: &str) {
             "engine bug: {what} while holding ranks {held:?}"
         );
     }
-    #[cfg(not(all(any(debug_assertions, shuttle), not(loom))))]
+    #[cfg(not(any(debug_assertions, shuttle, loom)))]
     let _ = (ranks, what);
 }
 
-/// Asserts (debug/shuttle builds) that this thread currently holds a lock of `rank` (`ADR-0019`).
+/// Asserts (debug/shuttle/loom builds) that this thread currently holds a lock of `rank` (`ADR-0019`).
 pub fn assert_held(rank: u8, what: &str) {
-    #[cfg(all(any(debug_assertions, shuttle), not(loom)))]
+    #[cfg(any(debug_assertions, shuttle, loom))]
     {
         let held = held_ranks();
         assert!(
@@ -335,7 +375,7 @@ pub fn assert_held(rank: u8, what: &str) {
             "engine bug: {what} without holding rank {rank} (held: {held:?})"
         );
     }
-    #[cfg(not(all(any(debug_assertions, shuttle), not(loom))))]
+    #[cfg(not(any(debug_assertions, shuttle, loom)))]
     let _ = (rank, what);
 }
 
@@ -347,6 +387,16 @@ impl Drop for RankGuard {
             let target = (self.rank, self.key);
             // `try_with`: a guard dropped during thread teardown records nothing.
             let _ = HELD.try_with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some(i) = held.iter().rposition(|&h| h == target) {
+                    held.remove(i);
+                }
+            });
+        }
+        #[cfg(loom)]
+        {
+            let target = (self.rank, self.key);
+            HELD.with(|held| {
                 let mut held = held.borrow_mut();
                 if let Some(i) = held.iter().rposition(|&h| h == target) {
                     held.remove(i);
@@ -436,9 +486,11 @@ fn guard_try<G, const RANK: u8>(
 }
 
 impl<'a, T, const RANK: u8> RankedGuard<crate::sync::EngineMutexGuard<'a, T>, RANK> {
-    /// Blocks on `cv` until notified, preserving the held rank across the condition-variable wait.
+    /// Blocks on `cv` until notified, asserting no higher-ranked lock is held across the
+    /// condvar release/re-acquire boundary.
     #[inline]
     pub fn wait(self, cv: &crate::sync::EngineCondvar) -> Self {
+        self._rank.assert_condvar_wait_safe();
         let Self { guard, _rank } = self;
         Self {
             guard: unwrap_poison(cv.wait(guard)),
@@ -446,13 +498,15 @@ impl<'a, T, const RANK: u8> RankedGuard<crate::sync::EngineMutexGuard<'a, T>, RA
         }
     }
 
-    /// Blocks on `cv` for up to `dur`, preserving the held rank across the wait.
+    /// Blocks on `cv` for up to `dur`, asserting no higher-ranked lock is held across the
+    /// condvar release/re-acquire boundary.
     #[inline]
     pub fn wait_timeout(
         self,
         cv: &crate::sync::EngineCondvar,
         dur: Duration,
     ) -> (Self, crate::sync::WaitTimeoutResult) {
+        self._rank.assert_condvar_wait_safe();
         let Self { guard, _rank } = self;
         let (guard, res) = unwrap_poison(cv.wait_timeout(guard, dur));
         (Self { guard, _rank }, res)
@@ -461,9 +515,11 @@ impl<'a, T, const RANK: u8> RankedGuard<crate::sync::EngineMutexGuard<'a, T>, RA
 
 #[cfg(loom)]
 impl<'a, T, const RANK: u8> RankedGuard<MutexGuard<'a, T>, RANK> {
-    /// Blocks on `cv` until notified, preserving the held rank across the condition-variable wait.
+    /// Blocks on `cv` until notified, asserting no higher-ranked lock is held across the
+    /// condvar release/re-acquire boundary.
     #[inline]
     pub fn wait(self, cv: &crate::sync::Condvar) -> Self {
+        self._rank.assert_condvar_wait_safe();
         let Self { guard, _rank } = self;
         Self {
             guard: unwrap_poison(cv.wait(guard)),
@@ -471,13 +527,15 @@ impl<'a, T, const RANK: u8> RankedGuard<MutexGuard<'a, T>, RANK> {
         }
     }
 
-    /// Blocks on `cv` for up to `dur`, preserving the held rank across the wait.
+    /// Blocks on `cv` for up to `dur`, asserting no higher-ranked lock is held across the
+    /// condvar release/re-acquire boundary.
     #[inline]
     pub fn wait_timeout(
         self,
         cv: &crate::sync::Condvar,
         dur: Duration,
     ) -> (Self, loom::sync::WaitTimeoutResult) {
+        self._rank.assert_condvar_wait_safe();
         let Self { guard, _rank } = self;
         let (guard, res) = unwrap_poison(cv.wait_timeout(guard, dur));
         (Self { guard, _rank }, res)
@@ -592,7 +650,7 @@ pub type RankedEngineMutex<T, const RANK: u8> = RankedMutexInner<crate::sync::En
 #[derive(Debug)]
 pub struct KeyedRankedMutexInner<M, const RANK: u8> {
     inner: M,
-    #[cfg(all(any(debug_assertions, shuttle), not(loom)))]
+    #[cfg(any(debug_assertions, shuttle, loom))]
     key: u64,
 }
 
@@ -600,22 +658,22 @@ impl<M: RawMutex, const RANK: u8> KeyedRankedMutexInner<M, RANK> {
     /// Creates a new keyed ranked mutex at rank `RANK` with ascending ordering key `key`.
     #[inline]
     pub fn new(key: u64, val: M::Target) -> Self {
-        #[cfg(not(all(any(debug_assertions, shuttle), not(loom))))]
+        #[cfg(not(any(debug_assertions, shuttle, loom)))]
         let _ = key;
         Self {
             inner: M::new_raw(val),
-            #[cfg(all(any(debug_assertions, shuttle), not(loom)))]
+            #[cfg(any(debug_assertions, shuttle, loom))]
             key,
         }
     }
 
     #[inline]
     fn key_opt(&self) -> Option<u64> {
-        #[cfg(all(any(debug_assertions, shuttle), not(loom)))]
+        #[cfg(any(debug_assertions, shuttle, loom))]
         {
             Some(self.key)
         }
-        #[cfg(not(all(any(debug_assertions, shuttle), not(loom))))]
+        #[cfg(not(any(debug_assertions, shuttle, loom)))]
         {
             Some(0)
         }
@@ -1123,6 +1181,9 @@ impl<'a, T> Timed<'a, MutexGuard<'a, T>> {
     /// rank stays on this thread's stack (nothing else is taken while waiting).
     #[allow(clippy::disallowed_methods)] // clock seam (ADR-0017): measurement only
     pub fn wait(mut self, condvar: &Condvar) -> Self {
+        if let Some(ref r) = self._rank {
+            r.assert_condvar_wait_safe();
+        }
         let guard = self.guard.take().expect("held until dropped");
         let stats = self.stats.take();
         let rank = self._rank.take();
@@ -1423,5 +1484,158 @@ mod tests {
         let run: RankedEngineMutex<(), { rank::CHECKPOINT_RUN }> = RankedEngineMutex::new(());
         let _m = manifest.lock();
         let _r = run.try_lock();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "condvar wait on lock of rank 5")]
+    fn ranked_guard_wait_timeout_while_holding_higher_rank_panics() {
+        let commit: RankedEngineMutex<(), { rank::COMMIT }> = RankedEngineMutex::new(());
+        let leaf: RankedEngineMutex<(), { rank::LEAF }> = RankedEngineMutex::new(());
+        let cv = crate::sync::EngineCondvar::new();
+        let g_commit = commit.lock();
+        let _g_leaf = leaf.lock();
+        let _ = g_commit.wait_timeout(&cv, Duration::from_millis(1));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "condvar wait on lock of rank 16")]
+    fn keyed_ranked_guard_wait_while_holding_higher_key_panics() {
+        let s1: KeyedRankedEngineMutex<(), { rank::ROW_LOCK_SHARD }> =
+            KeyedRankedEngineMutex::new(1, ());
+        let s2: KeyedRankedEngineMutex<(), { rank::ROW_LOCK_SHARD }> =
+            KeyedRankedEngineMutex::new(2, ());
+        let cv = crate::sync::EngineCondvar::new();
+        let g1 = s1.lock();
+        let _g2 = s2.lock();
+        let _ = g1.wait_timeout(&cv, Duration::from_millis(1));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "condvar wait on lock of rank 5")]
+    fn timed_wait_while_holding_higher_rank_panics() {
+        let m = Mutex::new(());
+        let cv = Condvar::new();
+        let stats = LockStats::default();
+        let g_commit = stats.lock(&m, LockClass::Commit);
+        let _leaf = ranked(rank::LEAF);
+        let _ = g_commit.wait(&cv);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "condvar wait on lock of rank 9")]
+    fn duplicate_unkeyed_authority_condvar_wait_panics() {
+        let a1: RankedEngineMutex<(), { rank::AUTHORITY }> = RankedEngineMutex::new(());
+        let a2: RankedEngineMutex<(), { rank::AUTHORITY }> = RankedEngineMutex::new(());
+        let cv = crate::sync::EngineCondvar::new();
+        let g1 = a1.lock();
+        let _g2 = a2.lock();
+        let _ = g1.wait_timeout(&cv, Duration::from_millis(1));
+    }
+
+    #[test]
+    fn ranked_guard_wait_timeout_while_holding_only_lower_rank_succeeds() {
+        let commit: RankedEngineMutex<(), { rank::COMMIT }> = RankedEngineMutex::new(());
+        let leaf: RankedEngineMutex<(), { rank::LEAF }> = RankedEngineMutex::new(());
+        let cv = crate::sync::EngineCondvar::new();
+        let _g_commit = commit.lock();
+        let g_leaf = leaf.lock();
+        let (_g_leaf, res) = g_leaf.wait_timeout(&cv, Duration::from_millis(1));
+        assert!(res.timed_out());
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+
+    #[test]
+    fn loom_rank_order_and_rollover_reset_across_iterations() {
+        crate::sync::check_model("rank_order_and_rollover_reset", 2, || {
+            // Every iteration starts with clean ROLLOVER and empty HELD stack.
+            assert_eq!(rollover(), Rollover::Idle);
+            assert_not_held(&[rank::COMMIT, rank::LEAF], "fresh loom iteration");
+
+            let m_commit = loom::sync::Arc::new(RankedMutex::<u32, { rank::COMMIT }>::new(0));
+            let m_leaf = loom::sync::Arc::new(RankedMutex::<u32, { rank::LEAF }>::new(0));
+
+            let mc = loom::sync::Arc::clone(&m_commit);
+            let ml = loom::sync::Arc::clone(&m_leaf);
+            let t1 = loom::thread::spawn(move || {
+                let _sec = enter_commit_section();
+                set_rollover(Rollover::Armed);
+                assert_eq!(rollover(), Rollover::Armed);
+                let mut gc = mc.lock();
+                let mut gl = ml.lock();
+                assert_held(rank::COMMIT, "loom worker");
+                *gc += 1;
+                *gl += 1;
+            });
+
+            {
+                let _sec = enter_commit_section();
+                assert_eq!(rollover(), Rollover::Idle);
+                let mut gc = m_commit.lock();
+                let mut gl = m_leaf.lock();
+                *gc += 1;
+                *gl += 1;
+            }
+            assert_eq!(rollover(), Rollover::Idle);
+
+            t1.join().expect("worker");
+            assert_eq!(*m_commit.lock(), 2);
+            assert_eq!(*m_leaf.lock(), 2);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "lock of rank 2 taken while holding rank 5")]
+    fn loom_rank_inversion_panics() {
+        loom::model(|| {
+            let _commit = ranked(rank::COMMIT);
+            let _gc = ranked(rank::GC);
+        });
+    }
+}
+
+#[cfg(all(test, shuttle, not(loom)))]
+mod shuttle_tests {
+    use super::*;
+
+    #[test]
+    fn shuttle_rank_and_rollover_isolation() {
+        crate::sync::check_pct("rank_and_rollover_isolation", 3, 32, || {
+            assert_eq!(rollover(), Rollover::Idle);
+            let m_commit = shuttle::sync::Arc::new(RankedMutex::<u32, { rank::COMMIT }>::new(0));
+            let m_leaf = shuttle::sync::Arc::new(RankedMutex::<u32, { rank::LEAF }>::new(0));
+
+            let mc = shuttle::sync::Arc::clone(&m_commit);
+            let ml = shuttle::sync::Arc::clone(&m_leaf);
+            let t1 = shuttle::thread::spawn(move || {
+                let _sec = enter_commit_section();
+                set_rollover(Rollover::Armed);
+                let mut gc = mc.lock();
+                let mut gl = ml.lock();
+                assert_held(rank::COMMIT, "shuttle worker");
+                *gc += 1;
+                *gl += 1;
+            });
+
+            {
+                let _sec = enter_commit_section();
+                assert_eq!(rollover(), Rollover::Idle);
+                let mut gc = m_commit.lock();
+                let mut gl = m_leaf.lock();
+                *gc += 1;
+                *gl += 1;
+            }
+            assert_eq!(rollover(), Rollover::Idle);
+            t1.join().expect("worker");
+            assert_eq!(*m_commit.lock(), 2);
+            assert_eq!(*m_leaf.lock(), 2);
+        });
     }
 }

@@ -606,6 +606,7 @@ impl ArbitratorAccounting {
 
     /// Updates hysteresis high-water state for observed `actual_non_cache` at `now_nanos`.
     pub fn observe_non_cache(&mut self, actual_non_cache: u64, now_nanos: u64) {
+        let now_nanos = now_nanos.max(self.last_increase_nanos);
         let mut hs = HysteresisState {
             high_water: self.non_cache_high_water,
             last_increase_nanos: self.last_increase_nanos,
@@ -1070,8 +1071,12 @@ impl Drop for FreeSlabPool {
 
 #[cfg(all(feature = "std", not(loom)))]
 type StateMutex = std::sync::Mutex<ArbitratorAccounting>;
+#[cfg(all(feature = "std", not(loom)))]
+type StateGuard<'a> = std::sync::MutexGuard<'a, ArbitratorAccounting>;
 #[cfg(all(feature = "std", loom))]
 type StateMutex = loom::sync::Mutex<ArbitratorAccounting>;
+#[cfg(all(feature = "std", loom))]
+type StateGuard<'a> = loom::sync::MutexGuard<'a, ArbitratorAccounting>;
 
 /// Physical slab memory arbitrator executing every accounting transition directly on the
 /// Kani-verified [`ArbitratorAccounting`] kernel and one shared `SharedMemoryLedger`
@@ -1209,18 +1214,19 @@ impl MemoryArbitrator {
         self.hysteresis_pending.store(pending, Ordering::Release);
     }
 
-    /// Samples `now`, `pressure`, and `ext` under `self.state`, advances hysteresis, and publishes
-    /// the updated high-water atomics so stale snapshots outside the lock can never corrupt
-    /// `non_cache_high_water`.
+    /// Samples `now` outside `self.state` (so external clock hooks / `SimClock` never run under
+    /// the arbitrator mutex), locks `self.state`, advances hysteresis, and publishes updated
+    /// high-water atomics.
     #[inline]
-    fn observe_locked(&self, st: &mut ArbitratorAccounting) -> (ExternalUsage, u64, u64) {
+    fn lock_and_observe(&self) -> (StateGuard<'_>, ExternalUsage, u64) {
         let now = self.now_nanos();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let pressure = self.pending_pressure_bytes();
         let ext = self.ledger.external_usage();
         let observed = st.combined_non_cache_bytes(ext);
         st.observe_non_cache(observed, now);
-        self.publish_hw_locked(st, ext);
-        (ext, pressure, now)
+        self.publish_hw_locked(&st, ext);
+        (st, ext, pressure)
     }
 
     /// Registers an optional monotonic clock hook (e.g., `Clock` / `SimClock`; `ADR-0011`,
@@ -1256,8 +1262,7 @@ impl MemoryArbitrator {
     /// non-cache slabs in this arbitrator's single hysteresis state machine, returning the
     /// smoothed high-water mark (`max(non_cache_high_water, combined_non_cache_bytes)`).
     pub(crate) fn observe_combined_non_cache_high_water(&self) -> u64 {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (ext, _, _) = self.observe_locked(&mut st);
+        let (st, ext, _) = self.lock_and_observe();
         st.non_cache_high_water
             .max(st.combined_non_cache_bytes(ext))
     }
@@ -1360,8 +1365,7 @@ impl MemoryArbitrator {
                 return self.total_budget_bytes.saturating_sub(reserved);
             }
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (ext, pressure, _) = self.observe_locked(&mut st);
+        let (st, ext, pressure) = self.lock_and_observe();
         st.cache_target_with_ext(pressure, ext)
     }
 
@@ -1458,8 +1462,7 @@ impl MemoryArbitrator {
     pub fn try_claim_cache_slab(&self) -> Result<Slab, OutOfMemory> {
         let sz = self.slab_bytes as u64;
         let (after_cache, after_total) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (ext, pressure, _) = self.observe_locked(&mut st);
+            let (mut st, ext, pressure) = self.lock_and_observe();
             st.try_claim_cache_slab_with_ext(pressure, ext)?;
             match self.ledger.preclaim_arb_cache(sz) {
                 Ok(pair) => pair,
@@ -1504,8 +1507,7 @@ impl MemoryArbitrator {
             return Ok(());
         }
         let (after_cache, after_total) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (ext, pressure, _) = self.observe_locked(&mut st);
+            let (mut st, ext, pressure) = self.lock_and_observe();
             st.try_charge_cache_meta_with_ext(delta, pressure, ext)?;
             match self.ledger.preclaim_arb_cache(delta) {
                 Ok(pair) => pair,
@@ -1535,8 +1537,7 @@ impl MemoryArbitrator {
             return Ok(());
         }
         let (after_cache, after_total) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (ext, pressure, _) = self.observe_locked(&mut st);
+            let (mut st, ext, pressure) = self.lock_and_observe();
             st.try_claim_cache_large_with_ext(bytes, pressure, ext)?;
             match self.ledger.preclaim_arb_cache(bytes) {
                 Ok(pair) => pair,
@@ -1668,10 +1669,7 @@ impl MemoryArbitrator {
         }
         match self.pop_or_alloc_slab() {
             Ok(slab) => {
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = self.observe_locked(&mut st);
-                }
+                drop(self.lock_and_observe());
                 self.ledger
                     .commit_arb_non_cache_claim(after_nc, after_total);
                 Ok(WorkSlab {
@@ -1723,9 +1721,9 @@ impl MemoryArbitrator {
         );
         assert_eq!(slab.len(), self.slab_bytes, "slab size mismatch");
         let sz = self.slab_bytes as u64;
+        let now = self.now_nanos();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let now = self.now_nanos();
             let ext = self.ledger.external_usage();
             let res = st.transfer_slab_with_ext(SlabOwner::CacheSlab, target, 0, ext, now);
             assert!(res.is_ok(), "live cache slab transfer must succeed");
@@ -1753,8 +1751,7 @@ impl MemoryArbitrator {
     #[must_use]
     pub fn snapshot(&self) -> ArbitratorSnapshot {
         let (acct, target, ledger_total) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (ext, pressure, _) = self.observe_locked(&mut st);
+            let (st, ext, pressure) = self.lock_and_observe();
             let target = st.cache_target_with_ext(pressure, ext);
             (*st, target, self.ledger.total_used())
         };
@@ -1843,8 +1840,8 @@ impl WorkSlab {
         if self.owner == target {
             return;
         }
-        let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.arb.now_nanos();
+        let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
         let ext = self.arb.ledger.external_usage();
         let res = st.transfer_slab_with_ext(self.owner, target, 0, ext, now);
         assert!(res.is_ok(), "work-to-work transfer must succeed");
@@ -1857,9 +1854,9 @@ impl WorkSlab {
     /// state untouched (`ADR-0121`).
     pub fn into_cache_slab(mut self) -> Result<Slab, Self> {
         let sz = self.arb.slab_bytes as u64;
+        let now = self.arb.now_nanos();
         let transferred = {
             let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
-            let now = self.arb.now_nanos();
             let pressure = self.arb.pending_pressure_bytes();
             let ext = self.arb.ledger.external_usage();
             let ok = st
@@ -1896,9 +1893,9 @@ impl Drop for WorkSlab {
         if let Some(slab) = self.slab.take() {
             let sz = slab.len() as u64;
             self.arb.push_free_slab(slab);
+            let now = self.arb.now_nanos();
             let mut st = self.arb.state.lock().unwrap_or_else(|e| e.into_inner());
             self.arb.ledger.release_arb_non_cache(sz);
-            let now = self.arb.now_nanos();
             let ext = self.arb.ledger.external_usage();
             st.return_work_slab_with_ext(self.owner, ext, now);
             self.arb.publish_hw_locked(&st, ext);
