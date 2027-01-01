@@ -62,16 +62,20 @@ details and current specifications live in [`docs/internals/`](../internals/READ
 - **Partial change by a new ADR (`Amends` / `Amended by`):** only when a new foundational ADR
   directly overrides part of an older ADR while the rest still stands. Add `- **Amends:**` on the
   new ADR, `- **Amended by:**` on the older ADR, and a brief `### YYYY-MM-DD — [ADR-YYYY](...)`
-  entry under `## Amendments` on the older ADR pointing to the replacement. Avoid accumulating
-  in-place `## Amendments` changelogs; put evolving details in `docs/internals/`.
+  pointer (`<= 5` non-empty lines) under `## Amendments` on the older ADR. Evolving subsystem
+  details belong in [`docs/internals/`](../internals/README.md).
 
 ## Static enforcement
 
-`cargo xtask check-disallowed` (`tools/xtask`) validates every file in `docs/adr/`:
+`cargo xtask check-disallowed` (`tools/xtask`) validates every file in `docs/adr/` and
+`docs/internals/`:
 
 - canonical header keys, ordering, statuses, dates, and ascending relative link lists;
+- concise length budgets (`<= 80` lines for new ADRs, `<= 100` lines for historical ADRs, and
+  `<= 450` lines per living specification under `docs/internals/`);
 - bidirectional graph symmetry (`Supersedes` ↔ `Superseded by`, `Amends` ↔ `Amended by`);
-- consistency between `## Amendments` citations and `Amended by` / `Superseded by` headers;
+- cross-ADR-only `## Amendments` headings (`### YYYY-MM-DD — [ADR-NNNN](...)`, `<= 5` non-empty
+  lines per entry) matching `Amended by` / `Superseded by` headers;
 - zero dangling or `superseded` `ADR-NNNN` citations across code, tests, demo, scripts, and living
   documentation outside `docs/adr/`;
 - zero milestone/phase/planning markers or raw ASCII control bytes.

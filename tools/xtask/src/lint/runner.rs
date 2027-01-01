@@ -864,12 +864,21 @@ impl Lint<'_> {
         let link_paths = files(&[self.root.to_path_buf()], &|p| {
             p.extension().is_some_and(|e| e == "md")
         })?;
+        const MAX_LIVING_SPEC_LINES: usize = 450;
         let mut anchor_cache = HashMap::new();
         let mut control = Vec::new();
         let mut broken = Vec::new();
         let mut unlinked = Vec::new();
+        let mut oversized_specs = Vec::new();
         for path in &link_paths {
             let src = Source::text(self.root, path)?;
+            if src.rel.starts_with("docs/internals/") && src.lines.len() > MAX_LIVING_SPEC_LINES {
+                oversized_specs.push(format!(
+                    "{}: {} lines exceeds living-spec cap of {MAX_LIVING_SPEC_LINES} lines (condense in place or split into focused subsystem specs)",
+                    src.rel,
+                    src.lines.len()
+                ));
+            }
             for (idx, line) in src.lines.iter().enumerate() {
                 if let Some(b) = line
                     .bytes()
@@ -912,6 +921,12 @@ impl Lint<'_> {
             return Err(format!(
                 "unlinked ADR-NNNN reference(s) in markdown:\n{}",
                 unlinked.join("\n")
+            ));
+        }
+        if !oversized_specs.is_empty() {
+            return Err(format!(
+                "oversized living specification(s) under docs/internals/:\n{}",
+                oversized_specs.join("\n")
             ));
         }
         println!(

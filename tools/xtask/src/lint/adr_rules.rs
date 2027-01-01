@@ -17,6 +17,15 @@ const HEADER_KEYS: &[&str] = &[
     "Related",
 ];
 
+/// Hard line-count cap for new ADRs (`ADR-0137+`) so each file stays a concise single decision
+/// while evolving mechanics live in `docs/internals/`.
+const MAX_NEW_ADR_LINES: usize = 80;
+/// Hard line-count cap for existing ADRs (`<= ADR-0136`).
+const MAX_LEGACY_ADR_LINES: usize = 100;
+const LEGACY_ADR_CUTOFF: &str = "0136";
+/// Maximum non-empty prose lines under each `### YYYY-MM-DD — [ADR-NNNN](...)` pointer.
+const MAX_AMENDMENT_ENTRY_LINES: usize = 5;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AdrLink {
     pub(crate) num: String,
@@ -364,6 +373,17 @@ pub(crate) fn parse_adr(
     }
 
     let lines: Vec<&str> = text.lines().collect();
+    let max_lines = if num.as_str() <= LEGACY_ADR_CUTOFF {
+        MAX_LEGACY_ADR_LINES
+    } else {
+        MAX_NEW_ADR_LINES
+    };
+    if lines.len() > max_lines {
+        errors.push(format!(
+            "{rel}: {} lines exceeds ADR cap of {max_lines} lines (keep ADRs concise and move evolving subsystem mechanics to docs/internals/)",
+            lines.len()
+        ));
+    }
     let first = lines.first().copied().unwrap_or("");
     let expected_h1 = format!("# ADR-{num} — ");
     let Some(title) = first.strip_prefix(&expected_h1) else {
@@ -620,38 +640,61 @@ pub(crate) fn parse_adr(
     if let Some(am_idx) = amendments_start {
         let mut in_am_fence = false;
         let mut h3_count = 0usize;
+        let mut cur_entry_heading: Option<&str> = None;
+        let mut cur_entry_lines = 0usize;
+        let flush_entry = |heading: Option<&str>, count: usize, errs: &mut Vec<String>| {
+            if let Some(h) = heading
+                && count > MAX_AMENDMENT_ENTRY_LINES
+            {
+                errs.push(format!(
+                    "{rel}: amendment entry `### {h}` has {count} non-empty lines (max {MAX_AMENDMENT_ENTRY_LINES}; keep `## Amendments` as a brief cross-ADR pointer and put evolving details in `docs/internals/`)"
+                ));
+            }
+        };
         for &line in &lines[am_idx + 1..] {
             let trimmed = line.trim_start();
             if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
                 in_am_fence = !in_am_fence;
+                if cur_entry_heading.is_some() {
+                    cur_entry_lines += 1;
+                }
                 continue;
             }
             if in_am_fence {
+                if cur_entry_heading.is_some() && !line.trim().is_empty() {
+                    cur_entry_lines += 1;
+                }
                 continue;
             }
             collect_adr_mentions(line, &mut amendment_adr_mentions);
             if let Some(h3) = line.strip_prefix("### ") {
+                flush_entry(cur_entry_heading, cur_entry_lines, errors);
                 h3_count += 1;
                 let h3_trimmed = h3.trim();
+                cur_entry_heading = Some(h3_trimmed);
+                cur_entry_lines = 0;
                 if let Some((date_part, links_part)) = h3_trimmed.split_once(" — ") {
                     if !is_iso_date(date_part.trim()) {
                         errors.push(format!(
-                            "{rel}: invalid date in amendment heading `### {h3_trimmed}` (expected `### YYYY-MM-DD` or `### YYYY-MM-DD — [ADR-NNNN](...)`)"
+                            "{rel}: invalid date in amendment heading `### {h3_trimmed}` (expected `### YYYY-MM-DD — [ADR-NNNN](NNNN-<slug>.md)`)"
                         ));
                     }
                     let links =
                         parse_adr_link_list(rel, "### Amendments entry", &num, links_part, errors);
                     amendment_heading_links.extend(links);
-                } else if !is_iso_date(h3_trimmed) {
+                } else {
                     errors.push(format!(
-                        "{rel}: invalid amendment heading `### {h3_trimmed}` (expected `### YYYY-MM-DD` or `### YYYY-MM-DD — [ADR-NNNN](...)`)"
+                        "{rel}: amendment heading `### {h3_trimmed}` must link an amending ADR (`### YYYY-MM-DD — [ADR-NNNN](NNNN-<slug>.md)`); record routine evolution in `docs/internals/` instead"
                     ));
                 }
+            } else if cur_entry_heading.is_some() && !line.trim().is_empty() {
+                cur_entry_lines += 1;
             }
         }
+        flush_entry(cur_entry_heading, cur_entry_lines, errors);
         if h3_count == 0 {
             errors.push(format!(
-                "{rel}: `## Amendments` section has no dated `### YYYY-MM-DD` entry"
+                "{rel}: `## Amendments` section has no `### YYYY-MM-DD — [ADR-NNNN](...)` entry"
             ));
         }
     }
@@ -861,9 +904,7 @@ mod tests {
                  ## Decision\n\nTweak.\n\n\
                  ## Amendments\n\n\
                  ### 2026-10-03 — [ADR-0003](0003-replacement.md)\n\n\
-                 Adjusted by [ADR-0003](0003-replacement.md).\n\n\
-                 ### 2026-10-04\n\n\
-                 In-place bound refinement.\n",
+                 Adjusted by [ADR-0003](0003-replacement.md).\n",
             ),
             (
                 "0003-replacement.md",
@@ -1036,5 +1077,80 @@ mod tests {
                 "expected `{needle}` in {errs:?}"
             );
         }
+    }
+
+    #[test]
+    fn enforces_adr_line_caps_and_cross_adr_amendments() {
+        // 1. Bare dated in-place amendment heading is rejected.
+        let errs = check_docs(&[(
+            "0002-tweak.md",
+            "# ADR-0002 — Tweak\n\n\
+             - **Status:** accepted\n\
+             - **Created:** 2026-10-02\n\n\
+             ## Decision\n\nText.\n\n\
+             ## Amendments\n\n\
+             ### 2026-10-04\n\n\
+             In-place tweak.\n",
+        )]);
+        assert!(
+            errs.iter().any(|e| e.contains("must link an amending ADR")),
+            "{errs:?}"
+        );
+
+        // 2. Oversized amendment entry (> 5 non-empty lines) is rejected.
+        let errs = check_docs(&[
+            (
+                "0002-tweak.md",
+                "# ADR-0002 — Tweak\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-02\n\
+                 - **Amended by:** [ADR-0003](0003-next.md)\n\n\
+                 ## Decision\n\nText.\n\n\
+                 ## Amendments\n\n\
+                 ### 2026-10-03 — [ADR-0003](0003-next.md)\n\n\
+                 Line 1.\nLine 2.\nLine 3.\nLine 4.\nLine 5.\nLine 6.\n",
+            ),
+            (
+                "0003-next.md",
+                "# ADR-0003 — Next\n\n\
+                 - **Status:** accepted\n\
+                 - **Created:** 2026-10-03\n\
+                 - **Amends:** [ADR-0002](0002-tweak.md)\n\n\
+                 ## Decision\n\nNext.\n",
+            ),
+        ]);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("has 6 non-empty lines (max 5")),
+            "{errs:?}"
+        );
+
+        // 3. New ADR (>= 0137) exceeding 80 lines is rejected, while <= 80 passes.
+        let mut long_new = String::from(
+            "# ADR-0137 — New choice\n\n- **Status:** accepted\n- **Created:** 2027-01-01\n\n## Decision\n\n",
+        );
+        for i in 0..80 {
+            long_new.push_str(&format!("Detail line {i}.\n"));
+        }
+        let errs = check_docs(&[("0137-new-choice.md", &long_new)]);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("exceeds ADR cap of 80 lines")),
+            "{errs:?}"
+        );
+
+        // 4. Legacy ADR (<= 0136) exceeding 100 lines is rejected.
+        let mut long_legacy = String::from(
+            "# ADR-0010 — Legacy choice\n\n- **Status:** accepted\n- **Created:** 2026-10-01\n\n## Decision\n\n",
+        );
+        for i in 0..100 {
+            long_legacy.push_str(&format!("Detail line {i}.\n"));
+        }
+        let errs = check_docs(&[("0010-legacy-choice.md", &long_legacy)]);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("exceeds ADR cap of 100 lines")),
+            "{errs:?}"
+        );
     }
 }
