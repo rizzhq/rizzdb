@@ -18,7 +18,9 @@ mod write_set;
 
 #[cfg(feature = "testing")]
 pub(crate) use fuzz::{fuzz_spill_bytes_inner, seed_corpus_spill_inner};
-pub use query_buffers::{IdSpillBuffer, OwnedSpillReader, RowSpillBuffer, SpillFile, SpillReader};
+pub use query_buffers::{
+    IdSpillBuffer, OwnedSpillReader, RowSpillBuffer, SpillFile, SpillReader, SpillSegment,
+};
 pub(crate) use runs::MergedWriteIter;
 pub(crate) use write_set::SpilledWriteSet;
 

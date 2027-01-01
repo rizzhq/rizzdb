@@ -176,7 +176,7 @@ impl TableSource {
 
     /// The filters a table scan applies under `env`: with the parameter ranges where `env`
     /// holds the statement's parameters.
-    pub(super) fn scan_filters<'a>(&'a self, env: &Env<'a>) -> &'a crate::storage::ScanFilters {
+    pub(super) fn scan_filters<'a>(&'a self, env: &'a Env<'_>) -> &'a crate::storage::ScanFilters {
         match self.scan_number.and_then(|i| env.scans.get(i)) {
             Some(cell) => cell.get_or_init(|| {
                 let mut scan = crate::access::with_param_ranges(&self.scan, &self.params, env);

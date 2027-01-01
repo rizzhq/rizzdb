@@ -171,7 +171,9 @@ pub use table::{
     ApplySink, ChunkedRead, DurableComponent, EstimateRequest, Fetched, Gc, Projection, ReadCache,
     ReadChunk, RowIdRange, ScanDir, ScanRequest, TableProbe, TableReader, TableReaderExt,
 };
-pub use txn::spill::{IdSpillBuffer, OwnedSpillReader, RowSpillBuffer, SpillFile, SpillReader};
+pub use txn::spill::{
+    IdSpillBuffer, OwnedSpillReader, RowSpillBuffer, SpillFile, SpillReader, SpillSegment,
+};
 pub use txn::{
     CommitTrace, OwnedTxn, ProjectedRow, ReadTxn, ResolvedCatalogObject, SequenceAccessor,
     SnapshotEvalResources, StatementGuard, Txn, TxnKind, TxnSavepoint,

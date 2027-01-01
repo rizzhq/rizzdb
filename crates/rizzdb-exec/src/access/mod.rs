@@ -203,7 +203,7 @@ pub(super) fn eval_const_expr(e: &TypedExpr) -> Option<Value> {
         params: crate::expr::EnvRef::Borrowed(&[]),
         rc: &ctx,
         catalog_funcs: None,
-        scans: &[],
+        scans: crate::expr::EnvRef::Borrowed(&[]),
         cte_tables: None,
         init_plans: None,
     };

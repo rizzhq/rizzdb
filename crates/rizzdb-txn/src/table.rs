@@ -711,7 +711,7 @@ impl TableReader for EphemeralTable {
     fn scan<'a>(
         &'a self,
         _ts: Timestamp,
-        req: ScanRequest<'a>,
+        req: ScanRequest<'a, '_>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         rizzdb_store::chunked::check_read(req.projection, req.filter)?;
         if !req.text_filters.is_empty()

@@ -875,7 +875,7 @@ impl TableReader for RefAuthority {
     fn scan<'a>(
         &'a self,
         ts: Timestamp,
-        req: ScanRequest<'a>,
+        req: ScanRequest<'a, '_>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         chunked::scan_request(self, ts, req)
     }

@@ -20,6 +20,23 @@ use super::eval::eval_partition_in_mem;
 use super::frame::keys_equal;
 use super::spilled::eval_partition_spilled;
 
+/// Scales the per-chunk flush threshold on a single-file multi-segment window spool so that
+/// `1 + n_calls` concurrent metered [`SpillReader`]s stay within tight query memory pools
+/// (`<= 4 KiB` per chunk whenever `n_calls > 4`, and further bounded by `remaining`).
+fn window_spill_chunk_bytes(n_calls: usize, remaining: Option<usize>) -> usize {
+    let readers = n_calls.saturating_add(1);
+    let mut chunk = if n_calls > 4 {
+        (16 * 1024 / readers).clamp(1024, 4096)
+    } else {
+        16 * 1024
+    };
+    if let Some(rem) = remaining {
+        let budget_cap = (rem / 16) / readers;
+        chunk = chunk.min(budget_cap).max(256);
+    }
+    chunk
+}
+
 fn call_is_volatile(c: &WindowCall) -> bool {
     c.args.iter().any(rizzdb_sql::TypedExpr::is_volatile)
         || c.filter
@@ -58,6 +75,7 @@ impl<'a> PartitionSpool<'a> {
         base_row: Vec<Value>,
         o_key: Vec<Value>,
         storage: &'a dyn Storage,
+        chunk_bytes: usize,
     ) -> Result<()> {
         match self {
             Self::Spilled { file } => {
@@ -80,6 +98,7 @@ impl<'a> PartitionSpool<'a> {
                     return Ok(());
                 }
                 if let Some(mut sf) = storage.create_spill_file() {
+                    sf.set_buffer_limit(chunk_bytes);
                     let prev_rows = std::mem::take(rows);
                     let prev_keys = std::mem::take(o_keys);
                     for (mut r, k) in prev_rows.into_iter().zip(prev_keys) {
@@ -104,7 +123,18 @@ impl<'a> PartitionSpool<'a> {
 }
 
 /// Active output stream for one evaluated partition, holding either its in-memory [`Reservation`]
-/// or its temporary [`SpillFile`] handles until the partition finishes or is dropped.
+/// or its single shared multi-segment [`SpillFile`] until the partition finishes or is dropped.
+struct SpilledPartitionOut<'a> {
+    _file: SpillFile,
+    base_reader: SpillReader,
+    col_readers: Vec<SpillReader>,
+    reader_held: Reservation<'a>,
+    base_width: usize,
+    chunk_bytes: usize,
+    max_row_bytes: usize,
+    peeked: Option<Vec<Value>>,
+}
+
 enum PartitionOut<'a> {
     InMem {
         rows: Vec<Vec<Value>>,
@@ -112,14 +142,7 @@ enum PartitionOut<'a> {
         pos: usize,
         _held: Reservation<'a>,
     },
-    Spilled {
-        _base_file: SpillFile,
-        base_reader: SpillReader,
-        _col_files: Vec<SpillFile>,
-        col_readers: Vec<SpillReader>,
-        base_width: usize,
-        peeked: Option<Vec<Value>>,
-    },
+    Spilled(Box<SpilledPartitionOut<'a>>),
 }
 
 impl PartitionOut<'_> {
@@ -184,16 +207,21 @@ impl PartitionOut<'_> {
                 }
                 Ok(builder.finish())
             }
-            Self::Spilled {
-                base_reader,
-                col_readers,
-                base_width,
-                peeked,
-                ..
-            } => {
+            Self::Spilled(sp) => {
+                let SpilledPartitionOut {
+                    base_reader,
+                    col_readers,
+                    reader_held,
+                    base_width,
+                    chunk_bytes,
+                    max_row_bytes,
+                    peeked,
+                    ..
+                } = sp.as_mut();
                 let mut builder = crate::spill::MeteredBatchBuilder::new(out_types, rc);
                 if let Some(row) = peeked.take() {
                     rc.check_cancel()?;
+                    *max_row_bytes = (*max_row_bytes).max(row_bytes(&row));
                     let ok = builder.try_push_row(&row)?;
                     debug_assert!(
                         ok,
@@ -203,18 +231,35 @@ impl PartitionOut<'_> {
                 let mut full_row = Vec::with_capacity(out_types.len());
                 while !builder.is_full() {
                     rc.check_cancel()?;
-                    let Some(rec) = base_reader.next_row()? else {
+                    if builder.len() > 0 {
+                        let refills = usize::from(base_reader.needs_refill())
+                            + col_readers.iter().filter(|cr| cr.needs_refill()).count();
+                        if refills > 0 {
+                            // Flush the accumulated output batch first if refilling the empty
+                            // SpillReader(s) could exceed remaining query memory (each chunk
+                            // reserves payload_len + row_count * size_of::<Vec<Value>> <= 7x).
+                            let per_reader = chunk_bytes
+                                .saturating_mul(7)
+                                .max(max_row_bytes.saturating_mul(2));
+                            let need = refills.saturating_mul(per_reader);
+                            if rc.remaining_bytes().is_some_and(|rem| rem < need) {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(rec) = base_reader.next_row_metered(reader_held)? else {
                         break;
                     };
                     full_row.clear();
                     full_row.extend(rec.into_iter().take(*base_width));
                     for cr in col_readers.iter_mut() {
                         let v = cr
-                            .next_row()?
+                            .next_row_metered(reader_held)?
                             .and_then(|mut r| r.pop())
                             .unwrap_or(Value::Null);
                         full_row.push(v);
                     }
+                    *max_row_bytes = (*max_row_bytes).max(row_bytes(&full_row));
                     if !builder.try_push_row(&full_row)? {
                         *peeked = Some(std::mem::take(&mut full_row));
                         break;
@@ -318,12 +363,14 @@ impl<'a> WindowSpecStream<'a> {
         let o_start = self.base_width + self.p_len;
         let part_key: Vec<Value> = first[p_start..o_start].to_vec();
 
+        let chunk_bytes = window_spill_chunk_bytes(self.calls.len(), self.env.rc.remaining_bytes());
         let has_volatile_call = self.calls.iter().any(call_is_volatile);
         let route_spilled_upfront = self.env.rc.metered()
             && has_volatile_call
             && self.calls.iter().all(super::spilled::supports_spilled_eval);
         let mut spool =
-            if route_spilled_upfront && let Some(file) = self.storage.create_spill_file() {
+            if route_spilled_upfront && let Some(mut file) = self.storage.create_spill_file() {
+                file.set_buffer_limit(chunk_bytes);
                 PartitionSpool::Spilled { file }
             } else {
                 PartitionSpool::new(self.env.rc)
@@ -331,7 +378,7 @@ impl<'a> WindowSpecStream<'a> {
         let push_sorted_row = |spool: &mut PartitionSpool<'a>, mut row: Vec<Value>| -> Result<()> {
             let o_key = row.split_off(o_start);
             row.truncate(p_start);
-            spool.push(row, o_key, self.storage)
+            spool.push(row, o_key, self.storage, chunk_bytes)
         };
         push_sorted_row(&mut spool, first)?;
 
@@ -378,35 +425,13 @@ impl<'a> WindowSpecStream<'a> {
                     let Some(mut sf) = self.storage.create_spill_file() else {
                         return Err(budget_err);
                     };
+                    sf.set_buffer_limit(chunk_bytes);
                     for (mut r, k) in rows.into_iter().zip(o_keys) {
                         self.env.rc.check_cancel()?;
                         r.extend(k);
                         sf.append_row(&r)?;
                     }
-                    sf.finish_write()?;
-                    let mut col_files = Vec::with_capacity(self.calls.len());
-                    for call in &self.calls {
-                        col_files.push(eval_partition_spilled(
-                            call,
-                            &sf,
-                            self.base_width,
-                            &self.env,
-                            self.storage,
-                        )?);
-                    }
-                    let base_reader = sf.reader()?;
-                    let mut col_readers = Vec::with_capacity(col_files.len());
-                    for cf in &col_files {
-                        col_readers.push(cf.reader()?);
-                    }
-                    PartitionOut::Spilled {
-                        _base_file: sf,
-                        base_reader,
-                        _col_files: col_files,
-                        col_readers,
-                        base_width: self.base_width,
-                        peeked: None,
-                    }
+                    self.eval_spilled_partition(sf, chunk_bytes)?
                 } else {
                     PartitionOut::InMem {
                         rows,
@@ -416,35 +441,45 @@ impl<'a> WindowSpecStream<'a> {
                     }
                 }
             }
-            PartitionSpool::Spilled { mut file } => {
-                file.finish_write()?;
-                let mut col_files = Vec::with_capacity(self.calls.len());
-                for call in &self.calls {
-                    col_files.push(eval_partition_spilled(
-                        call,
-                        &file,
-                        self.base_width,
-                        &self.env,
-                        self.storage,
-                    )?);
-                }
-                let base_reader = file.reader()?;
-                let mut col_readers = Vec::with_capacity(col_files.len());
-                for cf in &col_files {
-                    col_readers.push(cf.reader()?);
-                }
-                PartitionOut::Spilled {
-                    _base_file: file,
-                    base_reader,
-                    _col_files: col_files,
-                    col_readers,
-                    base_width: self.base_width,
-                    peeked: None,
-                }
-            }
+            PartitionSpool::Spilled { file } => self.eval_spilled_partition(file, chunk_bytes)?,
         };
         self.current = Some(out);
         Ok(true)
+    }
+
+    fn eval_spilled_partition(
+        &self,
+        mut sf: SpillFile,
+        chunk_bytes: usize,
+    ) -> Result<PartitionOut<'a>> {
+        let part_seg = sf.finish_segment()?;
+        sf.set_buffer_limit(chunk_bytes);
+        let mut col_segs = Vec::with_capacity(self.calls.len());
+        for call in &self.calls {
+            col_segs.push(eval_partition_spilled(
+                call,
+                &part_seg,
+                self.base_width,
+                &self.env,
+                &mut sf,
+            )?);
+        }
+        sf.finish_write()?;
+        let base_reader = part_seg.reader()?;
+        let mut col_readers = Vec::with_capacity(col_segs.len());
+        for seg in &col_segs {
+            col_readers.push(seg.reader()?);
+        }
+        Ok(PartitionOut::Spilled(Box::new(SpilledPartitionOut {
+            _file: sf,
+            base_reader,
+            col_readers,
+            reader_held: Reservation::new(self.env.rc),
+            base_width: self.base_width,
+            chunk_bytes,
+            max_row_bytes: 0,
+            peeked: None,
+        })))
     }
 }
 

@@ -106,7 +106,7 @@ pub trait Storage {
         &'a self,
         t: TableId,
         columns: &'a [ColumnId],
-        filters: &'a ScanFilters,
+        filters: &ScanFilters,
     ) -> Result<Batches<'a>>;
 
     /// Whether [`Storage::scan`] of `t` keeps only the rows that pass its filters.
@@ -499,7 +499,7 @@ impl Storage for Txn<'_> {
         &'a self,
         t: TableId,
         columns: &'a [ColumnId],
-        filters: &'a ScanFilters,
+        filters: &ScanFilters,
     ) -> Result<Batches<'a>> {
         let read = profile::timed(Phase::Scan, || {
             if filters.json.is_empty() && filters.projs.is_empty() {

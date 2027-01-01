@@ -509,8 +509,81 @@ pub struct SpillFile {
     write_buf_limit: usize,
     total_rows: u64,
     total_bytes: u64,
+    seg_start: u64,
+    seg_rows: u64,
     file_created: bool,
     poisoned: bool,
+}
+
+/// Logical byte range `[start, end)` of one sequential segment inside a shared [`SpillFile`].
+///
+/// Multiple segments share a single physical VFS file and a single [`FilePool`] slot (`ADR-0106`),
+/// allowing multi-column operators such as `WindowSpecStream` to multiplex `1 + K` cursors over
+/// `<= 1` OS read descriptor. The owning [`SpillFile`] must outlive any [`SpillReader`] opened
+/// from this segment.
+#[derive(Clone)]
+pub struct SpillSegment {
+    pool: Option<Arc<FilePool>>,
+    file_name: String,
+    start: u64,
+    end: u64,
+    rows: u64,
+}
+
+impl std::fmt::Debug for SpillSegment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpillSegment")
+            .field("file_name", &self.file_name)
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
+impl SpillSegment {
+    /// Number of rows stored in this segment.
+    #[must_use]
+    pub fn row_count(&self) -> u64 {
+        self.rows
+    }
+
+    /// Whether this segment contains zero rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows == 0
+    }
+
+    /// Byte range `[start, end)` within the owning [`SpillFile`].
+    #[must_use]
+    pub fn byte_range(&self) -> (u64, u64) {
+        (self.start, self.end)
+    }
+
+    /// Opens a streaming [`SpillReader`] scoped strictly to this segment's `[start, end)` byte
+    /// range through the shared [`FilePool`] (`ADR-0106`).
+    ///
+    /// # Errors
+    ///
+    /// VFS I/O errors or `StorageCorrupted` if the backing file's magic header is invalid.
+    pub fn reader(&self) -> Result<SpillReader> {
+        let Some(pool) = &self.pool else {
+            return Ok(SpillReader::empty(self.file_name.clone()));
+        };
+        if self.rows == 0 || self.start >= self.end {
+            return Ok(SpillReader::empty(self.file_name.clone()));
+        }
+        let rf = pool.get_named(&self.file_name)?;
+        check_spill_magic(rf.as_ref(), &self.file_name, &QUERY_SPILL_MAGIC)?;
+        Ok(SpillReader {
+            pool: Some(Arc::clone(pool)),
+            file_name: self.file_name.clone(),
+            offset: self.start,
+            total: self.end,
+            chunk_rows: std::collections::VecDeque::new(),
+            chunk_held: 0,
+        })
+    }
 }
 
 impl std::fmt::Debug for SpillFile {
@@ -545,6 +618,8 @@ impl SpillFile {
             write_buf_limit: QUERY_SPILL_BUF_BYTES,
             total_rows: 0,
             total_bytes: 0,
+            seg_start: SPILL_MAGIC_LEN as u64,
+            seg_rows: 0,
             file_created: false,
             poisoned: false,
         }
@@ -567,11 +642,16 @@ impl SpillFile {
         Self::with_pool(Arc::new(FilePool::new(vfs, 16)), id, seq)
     }
 
-    /// Sets the write-buffer flush threshold (clamped to at least 1 KiB).
+    /// Sets the write-buffer flush threshold (clamped to at least 256 bytes).
     #[must_use]
     pub fn with_buffer_limit(mut self, bytes: usize) -> Self {
-        self.write_buf_limit = bytes.max(1024);
+        self.write_buf_limit = bytes.max(256);
         self
+    }
+
+    /// Adjusts the write-buffer flush threshold in place (clamped to at least 256 bytes).
+    pub fn set_buffer_limit(&mut self, bytes: usize) {
+        self.write_buf_limit = bytes.max(256);
     }
 
     /// The VFS file name (useful for diagnostics and tests).
@@ -615,10 +695,42 @@ impl SpillFile {
         }
         self.buf_rows += 1;
         self.total_rows += 1;
+        self.seg_rows += 1;
         if self.buf.as_bytes().len() >= self.write_buf_limit {
             self.flush_chunk()?;
         }
         Ok(())
+    }
+
+    /// Flushes any buffered rows of the current logical segment and returns a [`SpillSegment`]
+    /// covering `[seg_start, total_bytes)` while keeping the write handle open for subsequent
+    /// segments in the same physical VFS file.
+    ///
+    /// # Errors
+    ///
+    /// VFS I/O errors when flushing to disk.
+    pub fn finish_segment(&mut self) -> Result<SpillSegment> {
+        self.check_poisoned()?;
+        self.flush_chunk()?;
+        if self.seg_rows == 0 {
+            return Ok(SpillSegment {
+                pool: None,
+                file_name: self.file_name.clone(),
+                start: self.total_bytes,
+                end: self.total_bytes,
+                rows: 0,
+            });
+        }
+        let seg = SpillSegment {
+            pool: Some(Arc::clone(&self.pool)),
+            file_name: self.file_name.clone(),
+            start: self.seg_start,
+            end: self.total_bytes,
+            rows: self.seg_rows,
+        };
+        self.seg_start = self.total_bytes;
+        self.seg_rows = 0;
+        Ok(seg)
     }
 
     fn flush_chunk(&mut self) -> Result<()> {
@@ -694,13 +806,7 @@ impl SpillFile {
             "finish_write must be called before reader()"
         );
         if self.total_bytes == 0 {
-            return Ok(SpillReader {
-                pool: None,
-                file_name: self.file_name.clone(),
-                offset: 0,
-                total: 0,
-                chunk_rows: std::collections::VecDeque::new(),
-            });
+            return Ok(SpillReader::empty(self.file_name.clone()));
         }
         // Validate availability and magic header through the shared `FilePool` without pinning an
         // owned FD across chunk reads (`ADR-0106`, `docs/internals/storage-and-wal.md`).
@@ -712,6 +818,7 @@ impl SpillFile {
             offset: SPILL_MAGIC_LEN as u64,
             total: self.total_bytes,
             chunk_rows: std::collections::VecDeque::new(),
+            chunk_held: 0,
         })
     }
 
@@ -731,14 +838,15 @@ impl SpillFile {
     }
 }
 
-/// Streaming reader over a finalized [`SpillFile`], decoding one CRC-32C-checked chunk at a time
-/// through the shared [`FilePool`] (`ADR-0106`).
+/// Streaming reader over a finalized [`SpillFile`] or [`SpillSegment`], decoding one
+/// CRC-32C-checked chunk at a time through the shared [`FilePool`] (`ADR-0106`).
 pub struct SpillReader {
     pub(super) pool: Option<Arc<FilePool>>,
     pub(super) file_name: String,
     pub(super) offset: u64,
     pub(super) total: u64,
     pub(super) chunk_rows: std::collections::VecDeque<Vec<rizzdb_core::Value>>,
+    pub(super) chunk_held: usize,
 }
 
 impl std::fmt::Debug for SpillReader {
@@ -752,14 +860,66 @@ impl std::fmt::Debug for SpillReader {
 }
 
 impl SpillReader {
+    fn empty(file_name: String) -> Self {
+        Self {
+            pool: None,
+            file_name,
+            offset: 0,
+            total: 0,
+            chunk_rows: std::collections::VecDeque::new(),
+            chunk_held: 0,
+        }
+    }
+
     /// Reads the next row from the spill file, or `Ok(None)` at EOF.
     ///
     /// # Errors
     ///
     /// `StorageCorrupted` on CRC mismatch or truncated chunk, or `Io` on read error.
     pub fn next_row(&mut self) -> Result<Option<Vec<rizzdb_core::Value>>> {
+        self.next_row_inner(None)
+    }
+
+    /// Returns `true` when the next [`Self::next_row_metered`] call will decode a new chunk from
+    /// disk (requiring a fresh chunk reservation) rather than popping a buffered row.
+    #[must_use]
+    pub fn needs_refill(&self) -> bool {
+        self.chunk_rows.is_empty() && self.offset < self.total && self.pool.is_some()
+    }
+
+    /// Reads the next row while metering this reader's buffered chunk against `guard`.
+    ///
+    /// Reserves chunk bytes before reading/decoding each chunk and releases the chunk's
+    /// reservation as soon as its rows are drained.
+    ///
+    /// # Errors
+    ///
+    /// `MemoryBudgetExceeded`, `StorageCorrupted`, or `Io`.
+    pub fn next_row_metered(
+        &mut self,
+        guard: &mut rizzdb_core::ctx::Reservation<'_>,
+    ) -> Result<Option<Vec<rizzdb_core::Value>>> {
+        self.next_row_inner(Some(guard))
+    }
+
+    fn next_row_inner(
+        &mut self,
+        mut guard: Option<&mut rizzdb_core::ctx::Reservation<'_>>,
+    ) -> Result<Option<Vec<rizzdb_core::Value>>> {
         if let Some(row) = self.chunk_rows.pop_front() {
+            if self.chunk_rows.is_empty() && self.chunk_held > 0 {
+                if let Some(g) = guard.as_deref_mut() {
+                    g.shrink(self.chunk_held);
+                }
+                self.chunk_held = 0;
+            }
             return Ok(Some(row));
+        }
+        if self.chunk_held > 0 {
+            if let Some(g) = guard.as_deref_mut() {
+                g.shrink(self.chunk_held);
+            }
+            self.chunk_held = 0;
         }
         if self.offset >= self.total {
             return Ok(None);
@@ -775,7 +935,7 @@ impl SpillReader {
                 "truncated spill chunk header",
             ));
         }
-        let (payload, payload_off, payload_len, row_count) = {
+        let (payload, payload_off, payload_len, row_count, reserved) = {
             let file = pool.get_named(&self.file_name)?;
             let hdr = file.read_at(hdr_off, QUERY_SPILL_CHUNK_HDR)?;
             if hdr.len() != QUERY_SPILL_CHUNK_HDR {
@@ -798,8 +958,42 @@ impl SpillReader {
                     "spill chunk payload exceeds file length",
                 ));
             }
-            let payload = file.read_at(payload_off, payload_len)?;
+            // Each encoded row begins with a 4-byte column count, so `row_count` cannot exceed
+            // `payload_len / 4`; check before reserving to prevent OOM on corrupted headers.
+            if row_count > payload_len / 4 {
+                return Err(spill_corrupt(
+                    &self.file_name,
+                    payload_off,
+                    "spill chunk row_count exceeds payload capacity",
+                ));
+            }
+            let mut reserved = 0usize;
+            if let Some(g) = guard.as_deref_mut()
+                && g.resources().metered()
+            {
+                let est = payload_len.saturating_add(
+                    row_count.saturating_mul(std::mem::size_of::<Vec<rizzdb_core::Value>>()),
+                );
+                g.grow(est)?;
+                reserved = est;
+            }
+            let payload = match file.read_at(payload_off, payload_len) {
+                Ok(p) => p,
+                Err(e) => {
+                    if reserved > 0
+                        && let Some(g) = guard.as_deref_mut()
+                    {
+                        g.shrink(reserved);
+                    }
+                    return Err(e);
+                }
+            };
             if payload.len() != payload_len {
+                if reserved > 0
+                    && let Some(g) = guard.as_deref_mut()
+                {
+                    g.shrink(reserved);
+                }
                 return Err(spill_corrupt(
                     &self.file_name,
                     payload_off,
@@ -807,47 +1001,77 @@ impl SpillReader {
                 ));
             }
             if query_spill_chunk_crc(payload_len_u32, row_count_u32, &payload) != expected_crc {
+                if reserved > 0
+                    && let Some(g) = guard.as_deref_mut()
+                {
+                    g.shrink(reserved);
+                }
                 return Err(spill_corrupt(
                     &self.file_name,
                     payload_off,
                     "spill chunk CRC mismatch",
                 ));
             }
-            (payload, payload_off, payload_len, row_count)
+            (payload, payload_off, payload_len, row_count, reserved)
         };
         self.offset = payload_off + payload_len as u64;
         let mut r = Reader::new(&payload);
-        // Each encoded row begins with a 4-byte column count, so `row_count` cannot exceed
-        // `payload.len() / 4`; check before reserving to prevent OOM on corrupted headers.
-        if row_count > payload.len() / 4 {
-            return Err(spill_corrupt(
-                &self.file_name,
-                payload_off,
-                "spill chunk row_count exceeds payload capacity",
-            ));
-        }
         self.chunk_rows.reserve(row_count.min(payload.len() / 4));
         for _ in 0..row_count {
-            let ncols = r
-                .count(1)
-                .map_err(|reason| spill_corrupt(&self.file_name, payload_off, reason))?;
+            let ncols = match r.count(1) {
+                Ok(n) => n,
+                Err(reason) => {
+                    self.chunk_rows.clear();
+                    if reserved > 0
+                        && let Some(g) = guard.as_deref_mut()
+                    {
+                        g.shrink(reserved);
+                    }
+                    return Err(spill_corrupt(&self.file_name, payload_off, reason));
+                }
+            };
             let mut row = Vec::with_capacity(ncols.min(4096));
             for _ in 0..ncols {
-                row.push(
-                    rizzdb_log::codec::get_value(&mut r)
-                        .map_err(|reason| spill_corrupt(&self.file_name, payload_off, reason))?,
-                );
+                match rizzdb_log::codec::get_value(&mut r) {
+                    Ok(v) => row.push(v),
+                    Err(reason) => {
+                        self.chunk_rows.clear();
+                        if reserved > 0
+                            && let Some(g) = guard.as_deref_mut()
+                        {
+                            g.shrink(reserved);
+                        }
+                        return Err(spill_corrupt(&self.file_name, payload_off, reason));
+                    }
+                }
             }
             self.chunk_rows.push_back(row);
         }
         if r.remaining() != 0 {
+            self.chunk_rows.clear();
+            if reserved > 0
+                && let Some(g) = guard.as_deref_mut()
+            {
+                g.shrink(reserved);
+            }
             return Err(spill_corrupt(
                 &self.file_name,
                 payload_off,
                 "trailing bytes in spill chunk",
             ));
         }
-        Ok(self.chunk_rows.pop_front())
+        let first = self.chunk_rows.pop_front();
+        if self.chunk_rows.is_empty() {
+            if reserved > 0
+                && let Some(g) = guard
+            {
+                g.shrink(reserved);
+            }
+            self.chunk_held = 0;
+        } else {
+            self.chunk_held = reserved;
+        }
+        Ok(first)
     }
 }
 

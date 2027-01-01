@@ -340,7 +340,13 @@ impl<'q> Aggregator<'q> {
     pub(super) fn finish_sparse_columns(&mut self) -> Result<(Vec<Column>, usize)> {
         let q = self.q;
         let kernel = match self.kernel.take() {
-            Some(kernel) => kernel.totals(),
+            Some(kernel) => {
+                let totals = kernel.totals();
+                let charged = kernel.charged_bytes();
+                drop(kernel);
+                self.mem.release(charged);
+                totals
+            }
             None => Vec::new(),
         };
         let sparse = std::mem::take(&mut self.sparse);

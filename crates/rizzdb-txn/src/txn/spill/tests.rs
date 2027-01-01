@@ -477,3 +477,122 @@ fn spill_run_and_key_run_validate_magic_on_nonzero_start_block_and_header_crc() 
     let _ = vfs.remove(&run.file);
     let _ = vfs.remove(&krun.file);
 }
+
+#[test]
+fn spill_segment_multi_segment_and_metered_reader_budget() {
+    use rizzdb_core::ctx::{Reservation, Resources};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TightRes {
+        budget: usize,
+        used: AtomicUsize,
+    }
+    impl Resources for TightRes {
+        fn check_cancel(&self) -> rizzdb_core::Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, bytes: usize) -> rizzdb_core::Result<()> {
+            let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+            if prev.saturating_add(bytes) > self.budget {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(Error::MemoryBudgetExceeded {
+                    used: prev.saturating_add(bytes),
+                    budget: self.budget,
+                });
+            }
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        fn metered(&self) -> bool {
+            true
+        }
+        fn statement_micros(&self) -> i64 {
+            0
+        }
+        fn time_zone(&self) -> &rizzdb_core::TimeZone {
+            &rizzdb_core::TimeZone::UTC
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn enum_def(&self, _id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
+            None
+        }
+        fn random_u64(&self) -> u64 {
+            rizzdb_core::ctx::default_random_u64()
+        }
+        fn hash_seed(&self) -> (u64, u64) {
+            (0, 0)
+        }
+    }
+
+    let vfs = Arc::new(SimVfs::new(4999));
+    let pool = Arc::new(FilePool::new(vfs.clone(), 2));
+    let mut sf = SpillFile::with_pool(pool, 0xABCD_0001, 1).with_buffer_limit(256);
+
+    // Segment 0: 12 rows.
+    for i in 0..12_i64 {
+        sf.append_row(&[Value::Int64(i), Value::text(&format!("base-{i}"))])
+            .unwrap();
+    }
+    let seg0 = sf.finish_segment().unwrap();
+    assert_eq!(seg0.row_count(), 12);
+
+    // Segment 1: empty segment.
+    let seg1 = sf.finish_segment().unwrap();
+    assert!(seg1.is_empty());
+    assert!(seg1.reader().unwrap().next_row().unwrap().is_none());
+
+    // Stream seg0 WHILE appending seg2 into the exact same SpillFile.
+    let mut r0 = seg0.reader().unwrap();
+    let mut seen0 = Vec::new();
+    while let Some(row) = r0.next_row().unwrap() {
+        let idx = row[0].as_i64().unwrap();
+        seen0.push(idx);
+        sf.append_row(&[Value::Int64(idx * 10)]).unwrap();
+    }
+    assert_eq!(seen0, (0..12_i64).collect::<Vec<_>>());
+    let seg2 = sf.finish_segment().unwrap();
+    assert_eq!(seg2.row_count(), 12);
+
+    // Switch chunk cap and verify metered reader respects budget & releases cleanly on drain.
+    sf.set_buffer_limit(512);
+    for i in 0..8_i64 {
+        sf.append_row(&[Value::text(&"z".repeat(120)), Value::Int64(i)])
+            .unwrap();
+    }
+    let seg3 = sf.finish_segment().unwrap();
+    sf.finish_write().unwrap();
+
+    // Tight budget below one chunk fails with MemoryBudgetExceeded and leaks 0 bytes.
+    let tiny = TightRes {
+        budget: 64,
+        used: AtomicUsize::new(0),
+    };
+    {
+        let mut guard = Reservation::new(&tiny);
+        let mut r3 = seg3.reader().unwrap();
+        let err = r3.next_row_metered(&mut guard).unwrap_err();
+        assert!(matches!(err, Error::MemoryBudgetExceeded { .. }), "{err:?}");
+    }
+    assert_eq!(tiny.used.load(Ordering::Relaxed), 0);
+
+    // Adequate budget reads all segments cleanly and releases chunk reservations on drain.
+    let ample = TightRes {
+        budget: 64 * 1024,
+        used: AtomicUsize::new(0),
+    };
+    {
+        let mut guard = Reservation::new(&ample);
+        let mut r2 = seg2.reader().unwrap();
+        let mut vals2 = Vec::new();
+        while let Some(row) = r2.next_row_metered(&mut guard).unwrap() {
+            vals2.push(row[0].as_i64().unwrap());
+        }
+        assert_eq!(vals2, (0..12_i64).map(|i| i * 10).collect::<Vec<_>>());
+        assert_eq!(guard.bytes(), 0);
+    }
+    assert_eq!(ample.used.load(Ordering::Relaxed), 0);
+}

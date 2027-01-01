@@ -454,7 +454,7 @@ fn shape_with_json(
 pub(crate) fn scan_request<'a, S: ChunkSource + ?Sized>(
     src: &'a S,
     ts: Timestamp,
-    req: crate::table::ScanRequest<'a>,
+    req: crate::table::ScanRequest<'a, '_>,
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
     check_read(req.projection, req.filter)?;
     if !req.text_filters.is_empty() || !req.json_filters.is_empty() || !req.json_projs.is_empty() {
@@ -473,10 +473,10 @@ pub(crate) fn scan_request<'a, S: ChunkSource + ?Sized>(
         ts,
         range: req.range,
         projection: req.projection,
-        filter: req.filter,
-        text_filters: req.text_filters,
-        json_filters: req.json_filters,
-        json_projs: req.json_projs,
+        filter: req.filter.to_vec(),
+        text_filters: req.text_filters.to_vec(),
+        json_filters: req.json_filters.to_vec(),
+        json_projs: req.json_projs.to_vec(),
         res: req.resources,
         done: false,
     }))
@@ -489,10 +489,10 @@ struct ScanCursor<'a, S: ?Sized> {
     /// `after` advances with every chunk.
     range: RowIdRange,
     projection: Projection<'a>,
-    filter: &'a [ValueRange],
-    text_filters: &'a [rizzdb_core::TextFilter],
-    json_filters: &'a [rizzdb_core::JsonPathFilter],
-    json_projs: &'a [rizzdb_core::JsonPathProj],
+    filter: Vec<ValueRange>,
+    text_filters: Vec<rizzdb_core::TextFilter>,
+    json_filters: Vec<rizzdb_core::JsonPathFilter>,
+    json_projs: Vec<rizzdb_core::JsonPathProj>,
     res: Option<rizzdb_core::ctx::SharedResources>,
     done: bool,
 }
@@ -509,7 +509,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
                     &[],
                     &[],
                     &[],
-                    self.json_projs,
+                    &self.json_projs,
                     None,
                     None,
                 )?,
@@ -527,10 +527,10 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
             fetched: shape_with_json(
                 chunk.rows,
                 self.projection,
-                self.filter,
-                self.text_filters,
-                self.json_filters,
-                self.json_projs,
+                &self.filter,
+                &self.text_filters,
+                &self.json_filters,
+                &self.json_projs,
                 self.src.blob_reader().as_deref(),
                 self.res.as_ref(),
             )?,

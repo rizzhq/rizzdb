@@ -652,7 +652,7 @@ impl TableReader for LsmAuthority {
     fn scan<'a>(
         &'a self,
         ts: Timestamp,
-        req: crate::table::ScanRequest<'a>,
+        req: crate::table::ScanRequest<'a, '_>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         assert_outside_commit_section();
         let has_extra = !req.text_filters.is_empty()

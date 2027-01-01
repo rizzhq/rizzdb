@@ -1017,12 +1017,13 @@ impl Update {
                     returned.push(live);
                 }
                 let new = Row::new(values);
-                held.grow(
-                    new.values()
-                        .iter()
-                        .map(rizzdb_core::query_memory::value_bytes)
-                        .sum(),
-                )?;
+                let row_pair_bytes = old
+                    .values()
+                    .iter()
+                    .chain(new.values().iter())
+                    .map(rizzdb_core::query_memory::value_bytes)
+                    .fold(0usize, usize::saturating_add);
+                held.grow(row_pair_bytes)?;
                 pending.push((*id, old, new));
             }
             let pre_returning = if returning_has_sub {
@@ -1036,6 +1037,7 @@ impl Update {
             let mut changed_rows = Vec::new();
             let mut affected = 0usize;
             for (rid, old, new) in pending {
+                env.rc.check_cancel()?;
                 writer.update_row(self.table, rid, new.clone())?;
                 if self.parent_keys {
                     changed_rows.push((old, new));

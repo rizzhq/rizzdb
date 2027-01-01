@@ -1388,6 +1388,26 @@ fn quote_ident_and_format_i_delegate_and_meter_before_alloc() {
         Err(Error::MemoryBudgetExceeded { .. })
     ));
     assert_eq!(tight.used.load(Ordering::Relaxed), 0);
+
+    // FORMAT('%L') parity (NULL, single quotes, backslashes) and pre-reserve metering.
+    assert_eq!(
+        eval_scalar("FORMAT", &[Value::text("%L"), Value::Null], &rc).unwrap(),
+        Value::text("NULL")
+    );
+    assert_eq!(
+        eval_scalar("FORMAT", &[Value::text("%L"), Value::text("o'hare")], &rc).unwrap(),
+        Value::text("'o''hare'")
+    );
+    assert_eq!(
+        eval_scalar("FORMAT", &[Value::text("%L"), Value::text("a\\b'c")], &rc).unwrap(),
+        Value::text("E'a\\\\b''c'")
+    );
+    let sq_heavy = Value::text(&"'".repeat(500));
+    assert!(matches!(
+        eval_scalar("FORMAT", &[Value::text("%L"), sq_heavy], &tight),
+        Err(Error::MemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(tight.used.load(Ordering::Relaxed), 0);
 }
 
 #[test]

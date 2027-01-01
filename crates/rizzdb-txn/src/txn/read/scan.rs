@@ -361,8 +361,8 @@ impl<'e> Txn<'e> {
         &'t self,
         t: TableId,
         columns: &'t [ColumnId],
-        filter: &'t [ValueRange],
-        text_filters: &'t [rizzdb_core::TextFilter],
+        filter: &[ValueRange],
+        text_filters: &[rizzdb_core::TextFilter],
     ) -> Result<crate::BatchStream<'t>> {
         self.guarded(Some(t), || {
             crate::BatchStream::open_filtered(self, t, Some(columns), false, filter, text_filters)
@@ -379,10 +379,10 @@ impl<'e> Txn<'e> {
         &'t self,
         t: TableId,
         columns: &'t [ColumnId],
-        filter: &'t [ValueRange],
-        text_filters: &'t [rizzdb_core::TextFilter],
-        json_filters: &'t [rizzdb_core::JsonPathFilter],
-        json_projs: &'t [rizzdb_core::JsonPathProj],
+        filter: &[ValueRange],
+        text_filters: &[rizzdb_core::TextFilter],
+        json_filters: &[rizzdb_core::JsonPathFilter],
+        json_projs: &[rizzdb_core::JsonPathProj],
     ) -> Result<crate::BatchStream<'t>> {
         self.guarded(Some(t), || {
             crate::BatchStream::open_with_json(

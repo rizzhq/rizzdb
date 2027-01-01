@@ -799,9 +799,15 @@ fn scan_agg_depths(
                 *further = true;
             }
         }
+        TypedExpr::InSubquery { expr, .. } => {
+            scan_agg_depths(expr, target_depth, closer, hits_target, further);
+        }
+        TypedExpr::RowInSubquery { exprs, .. } => {
+            for e in exprs {
+                scan_agg_depths(e, target_depth, closer, hits_target, further);
+            }
+        }
         TypedExpr::Exists { .. }
-        | TypedExpr::InSubquery { .. }
-        | TypedExpr::RowInSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
         | TypedExpr::ArraySubquery { .. } => {}
         _ => {

@@ -41,6 +41,12 @@ pub fn check_outer_aggregates(b: &BoundSelect) -> Result<()> {
         match e {
             TypedExpr::Column(c) if c.depth == 0 => *local = true,
             TypedExpr::Column(_) => *outer = true,
+            TypedExpr::InSubquery { expr, .. } => reads(expr, local, outer),
+            TypedExpr::RowInSubquery { exprs, .. } => {
+                for ex in exprs {
+                    reads(ex, local, outer);
+                }
+            }
             _ if subquery_of(e).is_some() => {}
             _ => e.for_each_child(|c| reads(c, local, outer)),
         }

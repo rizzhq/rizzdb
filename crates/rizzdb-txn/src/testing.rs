@@ -714,7 +714,7 @@ mod faulty {
         fn scan<'a>(
             &'a self,
             ts: Timestamp,
-            req: ScanRequest<'a>,
+            req: ScanRequest<'a, '_>,
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
             self.faults.check_op(ReadOp::Scan)?;
             let inner = self.reader.scan(ts, req)?;

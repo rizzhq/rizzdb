@@ -788,7 +788,7 @@ impl<'a> RunSorter<'a> {
                 rows: rizzdb_core::TrackedVec::new_query(self.rc.tracked_resources()),
                 pos: 0,
                 rc: self.rc,
-                _held: self.held,
+                held: self.held,
             });
         }
         if let Some(mut top) = self.top_n.take() {
@@ -799,7 +799,7 @@ impl<'a> RunSorter<'a> {
                 entries: top.heap,
                 pos: 0,
                 rc: self.rc,
-                _held: self.held,
+                held: self.held,
             });
         }
         if self.runs.is_empty() {
@@ -808,13 +808,19 @@ impl<'a> RunSorter<'a> {
             if let Some(k) = self.bound
                 && self.mem.len() > k
             {
+                let dropped_bytes: usize = self.mem[k..]
+                    .iter()
+                    .flat_map(|r| r.iter())
+                    .map(value_bytes)
+                    .fold(0usize, usize::saturating_add);
                 self.mem.truncate(k);
+                self.held.shrink(dropped_bytes);
             }
             return Ok(SortedRowIter::InMemory {
                 rows: self.mem,
                 pos: 0,
                 rc: self.rc,
-                _held: self.held,
+                held: self.held,
             });
         }
         self.flush_run()?;
@@ -873,13 +879,13 @@ pub(crate) enum SortedRowIter<'a> {
         rows: rizzdb_core::TrackedVec<Vec<Value>>,
         pos: usize,
         rc: &'a dyn Resources,
-        _held: Reservation<'a>,
+        held: Reservation<'a>,
     },
     TopN {
         entries: rizzdb_core::TrackedVec<TopNEntry>,
         pos: usize,
         rc: &'a dyn Resources,
-        _held: Reservation<'a>,
+        held: Reservation<'a>,
     },
     Merged {
         merge: Box<KWayMerge<'a>>,
@@ -892,7 +898,12 @@ impl Iterator for SortedRowIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::InMemory { rows, pos, rc, .. } => {
+            Self::InMemory {
+                rows,
+                pos,
+                rc,
+                held,
+            } => {
                 if *pos >= rows.len() {
                     return None;
                 }
@@ -903,11 +914,19 @@ impl Iterator for SortedRowIter<'_> {
                     return Some(Err(e));
                 }
                 let row = std::mem::take(&mut rows[*pos]);
+                let payload_bytes: usize = row
+                    .iter()
+                    .map(value_bytes)
+                    .fold(0usize, usize::saturating_add);
+                held.shrink(payload_bytes);
                 *pos += 1;
                 Some(Ok(row))
             }
             Self::TopN {
-                entries, pos, rc, ..
+                entries,
+                pos,
+                rc,
+                held,
             } => {
                 if *pos >= entries.len() {
                     return None;
@@ -918,7 +937,10 @@ impl Iterator for SortedRowIter<'_> {
                     *pos = entries.len();
                     return Some(Err(e));
                 }
+                let entry_bytes = entries[*pos].bytes;
+                entries[*pos].bytes = 0;
                 let row = std::mem::take(&mut entries[*pos].row);
+                held.shrink(entry_bytes);
                 *pos += 1;
                 Some(Ok(row))
             }

@@ -7,11 +7,10 @@ use rizzdb_core::ast::AggFunc;
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::{Error, Result, Value};
 use rizzdb_sql::{TypedExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunc};
-use rizzdb_txn::SpillFile;
+use rizzdb_txn::{SpillFile, SpillSegment};
 
 use crate::agg::AggState;
 use crate::expr::{self, Env};
-use crate::storage::Storage;
 
 use super::WindowCall;
 use super::eval::{eval_agg_arg, eval_ntile_row};
@@ -65,24 +64,18 @@ pub(super) fn supports_spilled_eval(call: &WindowCall) -> bool {
     }
 }
 
-/// Evaluates `call` over a spilled partition [`SpillFile`] (each record is
-/// `[base_cols..., o_keys...]`), writing one `[result_val]` record per row into a returned
-/// [`SpillFile`] in bounded memory.
+/// Evaluates `call` over a spilled partition [`SpillSegment`] (each record is
+/// `[base_cols..., o_keys...]`), appending one `[result_val]` record per row into the shared
+/// `out_file` and returning the finished [`SpillSegment`] in bounded memory.
 pub(crate) fn eval_partition_spilled(
     call: &WindowCall,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     env: &Env<'_>,
-    storage: &dyn Storage,
-) -> Result<SpillFile> {
+    out_file: &mut SpillFile,
+) -> Result<SpillSegment> {
     let m = part_file.row_count() as usize;
     let has_order = !call.over.order_by.is_empty();
-    let mut out_file = storage
-        .create_spill_file()
-        .ok_or_else(|| Error::InvalidQuery {
-            kind: rizzdb_core::QueryErrorKind::Syntax,
-            message: "spill storage unavailable for window partition".to_owned(),
-        })?;
 
     match call.func {
         WindowFunc::RowNumber
@@ -91,54 +84,30 @@ pub(crate) fn eval_partition_spilled(
         | WindowFunc::PercentRank
         | WindowFunc::CumeDist
         | WindowFunc::Ntile => {
-            eval_spilled_ranking(
-                call,
-                part_file,
-                base_width,
-                m,
-                has_order,
-                env,
-                &mut out_file,
-            )?;
+            eval_spilled_ranking(call, part_file, base_width, m, has_order, env, out_file)?;
         }
         WindowFunc::Lag | WindowFunc::Lead => {
-            eval_spilled_lag_lead(call, part_file, base_width, m, env, &mut out_file)?;
+            eval_spilled_lag_lead(call, part_file, base_width, m, env, out_file)?;
         }
         WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
             let def = default_frame(has_order);
             let frame = call.over.frame.as_ref().unwrap_or(&def);
-            eval_spilled_value_nav(
-                call,
-                frame,
-                part_file,
-                base_width,
-                has_order,
-                env,
-                &mut out_file,
-            )?;
+            eval_spilled_value_nav(call, frame, part_file, base_width, has_order, env, out_file)?;
         }
         WindowFunc::Agg(agg_func) => {
             let def = default_frame(has_order);
             let frame = call.over.frame.as_ref().unwrap_or(&def);
             eval_spilled_agg(
-                call,
-                agg_func,
-                frame,
-                part_file,
-                base_width,
-                has_order,
-                env,
-                &mut out_file,
+                call, agg_func, frame, part_file, base_width, has_order, env, out_file,
             )?;
         }
     }
-    out_file.finish_write()?;
-    Ok(out_file)
+    out_file.finish_segment()
 }
 
 fn eval_spilled_ranking(
     call: &WindowCall,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     m: usize,
     has_order: bool,
@@ -221,7 +190,7 @@ fn eval_spilled_ranking(
 
 fn eval_spilled_lag_lead(
     call: &WindowCall,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     m: usize,
     env: &Env<'_>,
@@ -253,7 +222,7 @@ fn eval_spilled_lag_lead(
 
 fn eval_spilled_expr_stream(
     expr_arg: &TypedExpr,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     env: &Env<'_>,
     out: &mut SpillFile,
@@ -273,7 +242,7 @@ fn eval_spilled_expr_stream(
 
 fn eval_spilled_default_stream(
     def_expr: Option<&TypedExpr>,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     env: &Env<'_>,
     out: &mut SpillFile,
@@ -286,7 +255,7 @@ fn eval_spilled_default_stream(
 
 fn eval_spilled_lag_stream(
     call: &WindowCall,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     off: usize,
     env: &Env<'_>,
@@ -320,7 +289,7 @@ fn eval_spilled_lag_stream(
 
 fn eval_spilled_lead_stream(
     call: &WindowCall,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     off: usize,
     env: &Env<'_>,
@@ -359,7 +328,7 @@ fn eval_spilled_lead_stream(
 fn eval_spilled_value_nav(
     call: &WindowCall,
     frame: &WindowFrame,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     has_order: bool,
     env: &Env<'_>,
@@ -789,7 +758,7 @@ fn eval_spilled_agg(
     call: &WindowCall,
     agg_func: AggFunc,
     frame: &WindowFrame,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     has_order: bool,
     env: &Env<'_>,
@@ -880,7 +849,7 @@ fn eval_spilled_agg_whole(
     agg_func: AggFunc,
     input_ty: Option<rizzdb_core::DataType>,
     is_star: bool,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     m: usize,
     env: &Env<'_>,
@@ -916,7 +885,7 @@ fn eval_spilled_agg_running(
     input_ty: Option<rizzdb_core::DataType>,
     is_star: bool,
     units: WindowFrameUnits,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     has_order: bool,
     env: &Env<'_>,
@@ -978,7 +947,7 @@ fn eval_spilled_sliding_rows_ring(
     agg_func: AggFunc,
     is_star: bool,
     input_ty: Option<rizzdb_core::DataType>,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     m: usize,
     n_pre: usize,
@@ -1029,7 +998,7 @@ fn eval_spilled_sliding_rows_ring(
 fn eval_spilled_sliding_rows_inv(
     call: &WindowCall,
     mut inv: InvertibleAgg,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     m: usize,
     n_pre: usize,
@@ -1077,7 +1046,7 @@ fn eval_spilled_sliding_rows_inv(
 fn eval_spilled_sliding_rows_ext(
     call: &WindowCall,
     is_max: bool,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     m: usize,
     n_pre: usize,

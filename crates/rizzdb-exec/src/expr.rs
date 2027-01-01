@@ -59,7 +59,7 @@ pub struct Env<'a> {
     pub catalog_funcs: Option<&'a CatalogFuncs>,
     /// The table scans' filters with their parameter ranges, by scan number, each made from
     /// `params` at the scan's first read; empty where `params` are not the statement's.
-    pub scans: &'a [std::cell::OnceCell<crate::storage::ScanFilters>],
+    pub scans: EnvRef<'a, [std::cell::OnceCell<crate::storage::ScanFilters>]>,
     /// Materialized and recursive CTE spools keyed by CTE name.
     pub cte_tables:
         Option<EnvRef<'a, rizzdb_core::FxMap<String, std::sync::Arc<crate::subquery::CteSpool>>>>,
@@ -80,7 +80,7 @@ impl<'a> Env<'a> {
             params: EnvRef::Borrowed(params),
             rc,
             catalog_funcs,
-            scans: &[],
+            scans: EnvRef::Borrowed(&[]),
             cte_tables: None,
             init_plans: None,
         }

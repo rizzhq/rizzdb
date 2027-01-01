@@ -368,9 +368,29 @@ fn eval_chr(args: &[Value]) -> Result<Value> {
     Ok(Value::text(ch.encode_utf8(&mut buf)))
 }
 
-fn quote_literal_pg(s: &str) -> String {
-    let has_bs = s.contains('\\');
-    let mut out = String::new();
+fn quoted_literal_len_pg(rc: &dyn Resources, s: &str) -> Result<(bool, usize)> {
+    let mut has_bs = false;
+    let mut extra = 2usize; // opening and closing '\''
+    for (idx, b) in s.bytes().enumerate() {
+        if (idx & 0xfff) == 0 {
+            rc.check_cancel()?;
+        }
+        if b == b'\'' {
+            extra = extra.saturating_add(1);
+        } else if b == b'\\' {
+            has_bs = true;
+            extra = extra.saturating_add(1);
+        }
+    }
+    if has_bs {
+        extra = extra.saturating_add(1); // leading 'E'
+    }
+    Ok((has_bs, s.len().saturating_add(extra)))
+}
+
+fn quote_literal_pg_with_len(s: &str, has_bs: bool, out_len: usize) -> String {
+    // alloc-bounded: caller pre-reserved `out_len` via `reserve_scalar_bytes`
+    let mut out = String::with_capacity(out_len);
     if has_bs {
         out.push('E');
     }
@@ -568,10 +588,13 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
         let mut q_guard: Option<Reservation<'_>> = None;
         let rendered = match conv {
             b's' => match val {
-                Value::Null => String::new(),
-                other => other
-                    .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
-                    .unwrap_or_default(),
+                Value::Null => std::borrow::Cow::Borrowed(""),
+                Value::Text(t) => std::borrow::Cow::Borrowed(t.as_ref()),
+                other => std::borrow::Cow::Owned(
+                    other
+                        .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
+                        .unwrap_or_default(),
+                ),
             },
             b'I' => match val {
                 Value::Null => {
@@ -581,26 +604,39 @@ fn eval_format(args: &[Value], rc: &dyn Resources) -> Result<Value> {
                     ));
                 }
                 other => {
-                    let s = other
-                        .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
-                        .unwrap_or_default();
+                    let s: std::borrow::Cow<'_, str> = match other {
+                        Value::Text(t) => std::borrow::Cow::Borrowed(t.as_ref()),
+                        _ => std::borrow::Cow::Owned(
+                            other
+                                .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
+                                .unwrap_or_default(),
+                        ),
+                    };
                     if !rizzdb_core::sql_ident_needs_quoting(&s) {
                         s
                     } else {
                         let out_len = rizzdb_core::quoted_sql_ident_len(&s);
                         q_guard = Some(reserve_scalar_bytes(rc, out_len)?);
                         // alloc-bounded: pre-reserved via reserve_scalar_bytes
-                        rizzdb_core::quote_sql_ident(&s)
+                        std::borrow::Cow::Owned(rizzdb_core::quote_sql_ident(&s))
                     }
                 }
             },
             b'L' => match val {
-                Value::Null => "NULL".to_owned(),
-                other => quote_literal_pg(
-                    &other
-                        .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
-                        .unwrap_or_default(),
-                ),
+                Value::Null => std::borrow::Cow::Borrowed("NULL"),
+                other => {
+                    let s: std::borrow::Cow<'_, str> = match other {
+                        Value::Text(t) => std::borrow::Cow::Borrowed(t.as_ref()),
+                        _ => std::borrow::Cow::Owned(
+                            other
+                                .try_pg_text_with_enums(rc.time_zone(), &|id| rc.enum_def(id))?
+                                .unwrap_or_default(),
+                        ),
+                    };
+                    let (has_bs, out_len) = quoted_literal_len_pg(rc, &s)?;
+                    q_guard = Some(reserve_scalar_bytes(rc, out_len)?);
+                    std::borrow::Cow::Owned(quote_literal_pg_with_len(&s, has_bs, out_len))
+                }
             },
             _ => {
                 return Err(param_err(format!(

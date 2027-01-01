@@ -68,6 +68,7 @@ pub(crate) fn fuzz_spill_bytes_inner(data: &[u8]) {
             offset: SPILL_MAGIC_LEN as u64,
             total: bytes.len() as u64,
             chunk_rows: std::collections::VecDeque::new(),
+            chunk_held: 0,
         };
         for _ in 0..4096 {
             match reader.next_row() {

@@ -93,7 +93,7 @@ impl<R: Reader> Storage for CatalogStorage<'_, R> {
         &'b self,
         t: TableId,
         columns: &'b [ColumnId],
-        filters: &'b rizzdb_exec::storage::ScanFilters,
+        filters: &rizzdb_exec::storage::ScanFilters,
     ) -> Result<Batches<'b>> {
         if let Some(view) = CatalogView::from_table_id(t) {
             // The scan's JSON-path reads come after the columns, read from their JSON columns.

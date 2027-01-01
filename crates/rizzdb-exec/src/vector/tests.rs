@@ -28,7 +28,7 @@ fn in_int_lits_covers_int16_int32_int64_and_preserves_nulls() {
         params: crate::expr::EnvRef::Borrowed(&[]),
         rc: &ctx,
         catalog_funcs: None,
-        scans: &[],
+        scans: crate::expr::EnvRef::Borrowed(&[]),
         cte_tables: None,
         init_plans: None,
     };
@@ -97,7 +97,7 @@ fn vectorized_int16_int32_float32_arith_neg_cmp_and_errors() {
         params: crate::expr::EnvRef::Borrowed(&[]),
         rc: &ctx,
         catalog_funcs: None,
-        scans: &[],
+        scans: crate::expr::EnvRef::Borrowed(&[]),
         cte_tables: None,
         init_plans: None,
     };
@@ -209,7 +209,7 @@ fn depth_10_000_eval_and_compiled_drop_never_overflow_stack() {
         params: crate::expr::EnvRef::Borrowed(&[]),
         rc: &ctx,
         catalog_funcs: None,
-        scans: &[],
+        scans: crate::expr::EnvRef::Borrowed(&[]),
         cte_tables: None,
         init_plans: None,
     };

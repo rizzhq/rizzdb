@@ -81,24 +81,24 @@ pub enum EstimateRequest<'a> {
 
 /// Parameters for [`TableReader::scan`].
 #[derive(Clone, Debug)]
-pub struct ScanRequest<'a> {
+pub struct ScanRequest<'a, 'f> {
     /// `RowId` range to scan.
     pub range: RowIdRange,
     /// Output shape and optional definition for filtering/conforming.
     pub projection: Projection<'a>,
     /// Scalar column range filters pushed into storage.
-    pub filter: &'a [ValueRange],
+    pub filter: &'f [ValueRange],
     /// `LIKE` / `NOT LIKE` text filters pushed into storage.
-    pub text_filters: &'a [TextFilter],
+    pub text_filters: &'f [TextFilter],
     /// Typed JSON path filters pushed into columnar storage (docs/internals/indexes-and-segments.md).
-    pub json_filters: &'a [JsonPathFilter],
+    pub json_filters: &'f [JsonPathFilter],
     /// Typed JSON path projections pushed into columnar storage (docs/internals/indexes-and-segments.md).
-    pub json_projs: &'a [JsonPathProj],
+    pub json_projs: &'f [JsonPathProj],
     /// Optional statement resources for pre-I/O `.blb` budgeting and cancellation (`ADR-0089`).
     pub resources: Option<rizzdb_core::ctx::SharedResources>,
 }
 
-impl<'a> ScanRequest<'a> {
+impl<'a, 'f> ScanRequest<'a, 'f> {
     /// Unfiltered whole-row scan over `range`.
     pub const fn rows(range: RowIdRange) -> Self {
         Self {
@@ -113,7 +113,7 @@ impl<'a> ScanRequest<'a> {
     }
 
     /// Filtered whole-row scan over the entire table using `def`.
-    pub const fn filtered_rows(def: &'a TableDef, filter: &'a [ValueRange]) -> Self {
+    pub const fn filtered_rows(def: &'a TableDef, filter: &'f [ValueRange]) -> Self {
         Self {
             range: RowIdRange {
                 after: None,
@@ -133,7 +133,7 @@ impl<'a> ScanRequest<'a> {
         range: RowIdRange,
         def: &'a TableDef,
         columns: &'a [ColumnId],
-        filter: &'a [ValueRange],
+        filter: &'f [ValueRange],
     ) -> Self {
         Self {
             range,
@@ -322,8 +322,11 @@ pub trait TableReader: Send + Sync {
     /// # Errors
     ///
     /// `UnknownColumnName`, `TypeMismatch`, `Unsupported` at open; read errors from `next_chunk`.
-    fn scan<'a>(&'a self, ts: Timestamp, req: ScanRequest<'a>)
-    -> Result<Box<dyn ChunkedRead + 'a>>;
+    fn scan<'a>(
+        &'a self,
+        ts: Timestamp,
+        req: ScanRequest<'a, '_>,
+    ) -> Result<Box<dyn ChunkedRead + 'a>>;
 
     /// Whole-table column scan without borrowing `self` or `def` (used by background index
     /// backfills across steps).

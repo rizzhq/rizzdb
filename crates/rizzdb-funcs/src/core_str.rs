@@ -120,7 +120,8 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
                     }
                 };
                 let mut ascii_mask = 0u128;
-                let mut non_ascii: rizzdb_core::FxSet<char> = rizzdb_core::FxSet::new();
+                let mut non_ascii: rizzdb_core::FoldSet<char> =
+                    rizzdb_core::FoldSet::with_seed(rc.hash_seed());
                 let mut set_guard = Reservation::new(rc);
                 for (idx, ch) in set_str.chars().enumerate() {
                     if (idx & 0x3ff) == 0 {

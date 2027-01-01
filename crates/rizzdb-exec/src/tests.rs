@@ -254,7 +254,7 @@ impl Storage for Spy<'_> {
         &'b self,
         t: TableId,
         columns: &'b [ColumnId],
-        filters: &'b storage::ScanFilters,
+        filters: &storage::ScanFilters,
     ) -> Result<storage::Batches<'b>> {
         let mut read = match filters.ranges.len() {
             0 => "scan".to_owned(),
@@ -397,6 +397,9 @@ impl Storage for Spy<'_> {
             .borrow_mut()
             .push(format!("ranked {query:?} {limit} ties={ties}"));
         Storage::fts_ranked(self.txn, index, query, within, limit, ties)
+    }
+    fn create_spill_file(&self) -> Option<rizzdb_txn::SpillFile> {
+        Storage::create_spill_file(self.txn)
     }
 }
 
@@ -1873,4 +1876,179 @@ fn lateral_flatten_derived_guard_and_plan_routing() {
     )
     .unwrap();
     assert_eq!(lim_rows.len(), 3);
+}
+
+#[test]
+fn lateral_open_iter_propagates_scan_filters() {
+    let e = engine();
+    let txn = e.begin_read_only();
+    let sql = "SELECT a.k, s.k2, s.name \
+               FROM t a \
+               CROSS JOIN LATERAL ( \
+                   SELECT b.k AS k2, b.v AS name \
+                   FROM t b \
+                   WHERE b.n >= a.k AND b.v LIKE 'v%' \
+               ) s \
+               ORDER BY a.k, s.k2";
+    let parsed = rizzdb_sql::parse(sql).unwrap();
+    let bound = rizzdb_sql::bind(&parsed, &Cat(&txn), &[]).unwrap();
+    let prepared = prepare(&bound).unwrap().expect("plan lateral query");
+    let params = prepared.bind_params(&[]).unwrap();
+    let ctx = QueryCtx::new(usize::MAX, 0);
+    let spy = Spy {
+        txn: &txn,
+        reads: std::cell::RefCell::new(Vec::new()),
+    };
+    // Use `Prepared::execute` (streaming `LateralJoin::run` -> `LateralRight::open_iter`).
+    let mut rows = Vec::new();
+    for batch in prepared.execute(&params, &ctx, &spy).unwrap() {
+        let batch = batch.unwrap();
+        rows.extend(batch.rows().map(|r| r.to_vec()));
+    }
+    // Non-null `b.n` values are {1, 3, 5, 7, 9}; for a.k in 0..10: 5+5+4+4+3+3+2+2+1+1 = 30 rows.
+    assert_eq!(rows.len(), 30);
+    let reads = spy.reads.borrow();
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.contains("ranges") && r.contains("like")),
+        "streaming LateralRight::open_iter must propagate ScanFilters (ranges + like), got reads={reads:?}"
+    );
+}
+
+#[test]
+fn window_spec_stream_multi_call_spill_shares_single_fd() {
+    // Build a table with one wide partition (1200 rows × 512 B text) and 16 window calls in one
+    // OVER spec; under a tight query budget, WindowSpecStream must spill the partition and all
+    // 16 output columns into ONE shared SpillFile (instead of 1 + 16 separate OS FDs).
+    let vfs = std::sync::Arc::new(rizzdb_log::SimVfs::new(0x5711_0008));
+    let mut cfg = rizzdb_txn::EngineConfig::default();
+    cfg.lsm.max_open_runs = 4;
+    cfg.stream_batch_rows = 64;
+    let e = Engine::create(vfs, cfg).unwrap();
+    let (tbl, _) = e
+        .create_table(TableDefInput {
+            name: rizzdb_core::ObjectName::in_public("w"),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "v".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "pad".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .unwrap();
+    let mut w = e.begin();
+    let filler = "p".repeat(512);
+    for i in 1..=1200_i64 {
+        w.insert(
+            tbl,
+            Row::new(vec![
+                Value::Int64(i),
+                Value::Int64(i * 3),
+                Value::text(&format!("{filler}-{i:04}")),
+            ]),
+        )
+        .unwrap();
+    }
+    w.commit().unwrap();
+
+    let sql = "SELECT id, pad, \
+               ROW_NUMBER() OVER (ORDER BY id), \
+               RANK() OVER (ORDER BY id), \
+               DENSE_RANK() OVER (ORDER BY id), \
+               PERCENT_RANK() OVER (ORDER BY id), \
+               CUME_DIST() OVER (ORDER BY id), \
+               NTILE(4) OVER (ORDER BY id), \
+               SUM(v) OVER (ORDER BY id), \
+               COUNT(*) OVER (ORDER BY id), \
+               MIN(v) OVER (ORDER BY id), \
+               MAX(v) OVER (ORDER BY id), \
+               AVG(v) OVER (ORDER BY id), \
+               LAG(v, 1) OVER (ORDER BY id), \
+               LEAD(v, 1) OVER (ORDER BY id), \
+               FIRST_VALUE(v) OVER (ORDER BY id), \
+               LAST_VALUE(v) OVER (ORDER BY id), \
+               NTH_VALUE(v, 2) OVER (ORDER BY id) \
+               FROM w";
+
+    // In-memory reference result.
+    let expected = run(&e, sql, &[]).unwrap();
+    assert_eq!(expected.len(), 1200);
+
+    // Measure 1-call spilled baseline vs 16-call spilled query on the exact same partition:
+    // sharing one multi-segment SpillFile means 16 calls must create the SAME number of
+    // partition SpillFiles (zero additional files beyond the 1-call baseline; old per-call
+    // implementation created +15 extra SpillFiles).
+    let sql_one = "SELECT id, pad, ROW_NUMBER() OVER (ORDER BY id) FROM w";
+    let txn = e.begin_read_only();
+    let run_spilled = |q: &str, budget: usize| -> (Vec<Vec<Value>>, u64, u64) {
+        let parsed = rizzdb_sql::parse(q).unwrap();
+        let bound = rizzdb_sql::bind(&parsed, &Cat(&txn), &[]).unwrap();
+        let prepared = prepare(&bound).unwrap().expect("plan window");
+        let params = prepared.bind_params(&[]).unwrap();
+        let mut out = Vec::new();
+        let ctx = QueryCtx::new(budget, 0);
+        let (res, prof) = rizzdb_core::profile::capture(|| -> Result<()> {
+            for batch in prepared.execute(&params, &ctx, &txn)? {
+                let batch = batch?;
+                out.extend(batch.rows().map(|r| r.to_vec()));
+            }
+            Ok(())
+        });
+        res.unwrap();
+        assert_eq!(ctx.used(), 0, "spilled window leaked query memory for {q}");
+        (
+            out,
+            prof.counter(rizzdb_core::profile::Counter::SpillFiles),
+            prof.counter(rizzdb_core::profile::Counter::SpillBytes),
+        )
+    };
+
+    let (_, one_call_files, one_call_bytes) = run_spilled(sql_one, 384 * 1024);
+    let (actual, sixteen_call_files, sixteen_call_bytes) = run_spilled(sql, 384 * 1024);
+    assert_eq!(actual, expected);
+    assert!(one_call_bytes > 0 && sixteen_call_bytes > one_call_bytes);
+    // 16 window calls sharing one OVER spec must not open additional SpillFiles beyond the
+    // 1-call baseline (at most +1 if slightly different memory timing changes a sort run).
+    assert!(
+        sixteen_call_files <= one_call_files + 1,
+        "16 window calls opened extra SpillFiles (1-call={one_call_files}, 16-call={sixteen_call_files})"
+    );
+
+    // Tight 160 KiB budget verifies metered multi-reader chunk refills flush partial output
+    // batches cleanly instead of exceeding the pool.
+    let (tight_actual, _, _) = run_spilled(sql, 160 * 1024);
+    assert_eq!(tight_actual, expected);
+}
+
+#[test]
+fn correlated_inner_agg_with_local_col_only_on_in_subquery_lhs() {
+    let e = engine();
+    // The inner COUNT references outer `a.k` AND local `b.k` only on the LHS of `IN (SELECT ...)`.
+    // `scan_agg_depths` and `rules::reads` must recognize `b.k` as a local reference instead of
+    // rejecting the aggregate as outer-only.
+    let sql = "SELECT a.k, \
+               (SELECT COUNT(CASE WHEN b.k IN (SELECT 1 UNION ALL SELECT 2) THEN a.k END) FROM t b) \
+               FROM t a WHERE a.k < 3 ORDER BY a.k";
+    let rows = run(&e, sql, &[]).unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int64(0), Value::Int64(2)],
+            vec![Value::Int64(1), Value::Int64(2)],
+            vec![Value::Int64(2), Value::Int64(2)],
+        ]
+    );
 }

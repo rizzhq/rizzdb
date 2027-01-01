@@ -60,13 +60,13 @@ pub struct BatchStream<'t> {
     /// The output columns (table columns of the snapshot's definition).
     columns: Vec<ColumnId>,
     /// The filter of own rows (committed rows are filtered by the cursor).
-    filter: &'t [ValueRange],
+    filter: Vec<ValueRange>,
     /// Text predicates (`LIKE` / `NOT LIKE`) of own rows.
-    text_filters: &'t [rizzdb_core::TextFilter],
+    text_filters: Vec<rizzdb_core::TextFilter>,
     /// Typed JSON path predicates of own rows.
-    json_filters: &'t [rizzdb_core::JsonPathFilter],
+    json_filters: Vec<rizzdb_core::JsonPathFilter>,
     /// Projected JSON subcolumns appended after `columns`.
-    json_projs: &'t [rizzdb_core::JsonPathProj],
+    json_projs: Vec<rizzdb_core::JsonPathProj>,
     cursor: Box<dyn ChunkedRead + 't>,
     /// The table's active (non-`Cancelled`) entries across in-memory and spilled writes, ascending.
     own: crate::txn::TableWriteIter<'t>,
@@ -113,7 +113,7 @@ impl<'t> BatchStream<'t> {
         t: TableId,
         columns: Option<&'t [ColumnId]>,
         row_path: bool,
-        filter: &'t [ValueRange],
+        filter: &[ValueRange],
     ) -> Result<Self> {
         Self::open_filtered(txn, t, columns, row_path, filter, &[])
     }
@@ -125,8 +125,8 @@ impl<'t> BatchStream<'t> {
         t: TableId,
         columns: Option<&'t [ColumnId]>,
         row_path: bool,
-        filter: &'t [ValueRange],
-        text_filters: &'t [rizzdb_core::TextFilter],
+        filter: &[ValueRange],
+        text_filters: &[rizzdb_core::TextFilter],
     ) -> Result<Self> {
         Self::open_with_json(txn, t, columns, row_path, filter, text_filters, &[], &[])
     }
@@ -139,10 +139,10 @@ impl<'t> BatchStream<'t> {
         t: TableId,
         columns: Option<&'t [ColumnId]>,
         row_path: bool,
-        filter: &'t [ValueRange],
-        text_filters: &'t [rizzdb_core::TextFilter],
-        json_filters: &'t [rizzdb_core::JsonPathFilter],
-        json_projs: &'t [rizzdb_core::JsonPathProj],
+        filter: &[ValueRange],
+        text_filters: &[rizzdb_core::TextFilter],
+        json_filters: &[rizzdb_core::JsonPathFilter],
+        json_projs: &[rizzdb_core::JsonPathProj],
     ) -> Result<Self> {
         let store = txn.catalog_view();
         let def = store
@@ -214,10 +214,10 @@ impl<'t> BatchStream<'t> {
         t: TableId,
         def: &'t TableDef,
         columns: Vec<ColumnId>,
-        filter: &'t [ValueRange],
-        text_filters: &'t [rizzdb_core::TextFilter],
-        json_filters: &'t [rizzdb_core::JsonPathFilter],
-        json_projs: &'t [rizzdb_core::JsonPathProj],
+        filter: &[ValueRange],
+        text_filters: &[rizzdb_core::TextFilter],
+        json_filters: &[rizzdb_core::JsonPathFilter],
+        json_projs: &[rizzdb_core::JsonPathProj],
         cursor: Box<dyn ChunkedRead + 't>,
     ) -> Result<Self> {
         let own = txn.state.overlay.table_iter(t)?;
@@ -227,10 +227,10 @@ impl<'t> BatchStream<'t> {
             table: t,
             def,
             columns,
-            filter,
-            text_filters,
-            json_filters,
-            json_projs,
+            filter: filter.to_vec(),
+            text_filters: text_filters.to_vec(),
+            json_filters: json_filters.to_vec(),
+            json_projs: json_projs.to_vec(),
             cursor,
             own,
             ready: VecDeque::new(),
@@ -342,7 +342,7 @@ impl<'t> BatchStream<'t> {
 
     /// Moves `current`, however few rows it holds, to `ready`.
     fn hand_over(&mut self) {
-        let next = empty_batch(self.def, &self.columns, self.json_projs);
+        let next = empty_batch(self.def, &self.columns, &self.json_projs);
         self.ready
             .push_back(std::mem::replace(&mut self.current, next));
         self.current_bytes = 0;
@@ -369,7 +369,7 @@ impl<'t> BatchStream<'t> {
                 continue;
             };
             let mut pass = true;
-            for f in self.filter {
+            for f in &self.filter {
                 let v = self.txn.resolve_slot(row, self.def, f.column)?;
                 if !f.matches(&v) {
                     pass = false;
@@ -379,7 +379,7 @@ impl<'t> BatchStream<'t> {
             if !pass {
                 continue;
             }
-            for f in self.text_filters {
+            for f in &self.text_filters {
                 let v = self.txn.resolve_slot(row, self.def, f.column)?;
                 if !f.matches(&v) {
                     pass = false;
@@ -389,7 +389,7 @@ impl<'t> BatchStream<'t> {
             if !pass {
                 continue;
             }
-            for f in self.json_filters {
+            for f in &self.json_filters {
                 let v = self.txn.resolve_slot(row, self.def, f.column)?;
                 if !f.matches(&v) {
                     pass = false;
@@ -462,7 +462,7 @@ impl<'t> BatchStream<'t> {
         }
         for from in (0..n).step_by(step) {
             let to = (from + step).min(n);
-            let mut part = empty_batch(self.def, &self.columns, self.json_projs);
+            let mut part = empty_batch(self.def, &self.columns, &self.json_projs);
             part.row_ids.extend_from_slice(&batch.row_ids[from..to]);
             for (col, src) in part.columns.iter_mut().zip(&batch.columns) {
                 col.append(src, from..to);
@@ -649,7 +649,7 @@ impl Iterator for BatchStream<'_> {
                 }
                 std::mem::replace(
                     &mut self.current,
-                    empty_batch(self.def, &self.columns, self.json_projs),
+                    empty_batch(self.def, &self.columns, &self.json_projs),
                 )
             }
         };
@@ -668,7 +668,7 @@ impl Iterator for BatchStream<'_> {
 ///
 /// The first batch's error.
 pub(crate) fn collect(mut stream: BatchStream<'_>) -> Result<Batch> {
-    let mut out = empty_batch(stream.def, &stream.columns, stream.json_projs);
+    let mut out = empty_batch(stream.def, &stream.columns, &stream.json_projs);
     for batch in stream.by_ref() {
         let batch = batch?;
         let n = batch.row_ids.len();

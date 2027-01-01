@@ -70,7 +70,7 @@ pub(super) struct LsmFilteredRowScan<'a> {
     ts: Timestamp,
     table_id: rizzdb_core::TableId,
     slots: Vec<usize>,
-    checks: Vec<(usize, &'a ValueRange, &'a Value)>,
+    checks: Vec<(usize, ValueRange, &'a Value)>,
     vals_buf: Vec<Option<Value>>,
     key_buf: Vec<u8>,
     done: bool,
@@ -81,7 +81,7 @@ impl<'a> LsmFilteredRowScan<'a> {
         table: &LsmAuthority,
         ts: Timestamp,
         def: &'a TableDef,
-        filter: &'a [ValueRange],
+        filter: &[ValueRange],
         res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         crate::chunked::check_read(Projection::FilteredRows { def }, filter)?;
@@ -102,7 +102,7 @@ impl<'a> LsmFilteredRowScan<'a> {
                     p
                 }
             };
-            checks.push((pos, range, def.default_of(range.column)));
+            checks.push((pos, range.clone(), def.default_of(range.column)));
         }
         let root = table.load();
         let cursor = MergeCursor::new_lazy(&root.row_mems(), root.version.rows())?;
@@ -173,8 +173,8 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
                             })
                         })?;
                     let matched = is_put
-                        && checks.iter().all(|&(pos, range, default)| {
-                            let v = vals_buf[pos].as_ref().unwrap_or(default);
+                        && checks.iter().all(|(pos, range, default)| {
+                            let v = vals_buf[*pos].as_ref().unwrap_or(default);
                             range.matches(v)
                         });
                     // Release temporary filter-evaluation blob values immediately so rejected
@@ -233,7 +233,7 @@ pub(super) struct LsmRowScan<'a> {
     ts: Timestamp,
     until: Option<RowId>,
     projection: Projection<'a>,
-    filter: &'a [ValueRange],
+    filter: Vec<ValueRange>,
     done: bool,
 }
 
@@ -243,7 +243,7 @@ impl<'a> LsmRowScan<'a> {
         ts: Timestamp,
         range: RowIdRange,
         projection: Projection<'a>,
-        filter: &'a [ValueRange],
+        filter: &[ValueRange],
         res: Option<&rizzdb_core::ctx::SharedResources>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         crate::chunked::check_read(projection, filter)?;
@@ -262,7 +262,7 @@ impl<'a> LsmRowScan<'a> {
             ts,
             until: range.until,
             projection,
-            filter,
+            filter: filter.to_vec(),
             done: false,
         }))
     }
@@ -294,7 +294,7 @@ impl ChunkedRead for LsmRowScan<'_> {
             fetched: crate::chunked::shape_with_blobs(
                 chunk.rows,
                 self.projection,
-                self.filter,
+                &self.filter,
                 Some(self.blob_reader.as_ref()),
                 self.res.as_ref(),
             )?,

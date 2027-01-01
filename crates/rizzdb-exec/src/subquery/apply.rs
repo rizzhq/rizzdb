@@ -517,7 +517,7 @@ pub(super) fn explain_steps(
             let scans = crate::scan_cells(c.sub_scans);
             let inner_env = Env {
                 params: crate::expr::EnvRef::Borrowed(&params),
-                scans: &scans,
+                scans: crate::expr::EnvRef::Borrowed(&scans),
                 ..env.clone()
             };
             out.nest(|o| c.sub.plan.explain(&inner_env, storage, None, o))?;
@@ -769,7 +769,7 @@ impl Correlated {
         let scans = crate::scan_cells(self.sub_scans);
         let inner = Env {
             params: crate::expr::EnvRef::Borrowed(&params),
-            scans: &scans,
+            scans: crate::expr::EnvRef::Borrowed(&scans),
             ..env.clone()
         };
         let (sub_val, sub_res) = self.sub.value(inner, storage)?;
@@ -1486,7 +1486,7 @@ impl CorrelatedMultiSub {
         let scans = crate::scan_cells(self.sub_scans);
         let inner = Env {
             params: crate::expr::EnvRef::Borrowed(&params),
-            scans: &scans,
+            scans: crate::expr::EnvRef::Borrowed(&scans),
             ..env
         };
         let mut out: Option<Vec<Value>> = None;

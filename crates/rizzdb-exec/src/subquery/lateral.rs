@@ -469,7 +469,7 @@ impl LateralRight {
                 let scans = crate::scan_cells(*sub_scans);
                 let inner_env = Env {
                     params: EnvRef::Borrowed(&params),
-                    scans: &scans,
+                    scans: EnvRef::Borrowed(&scans),
                     ..env.clone()
                 };
                 plan.for_each(inner_env, storage, on_batch)
@@ -500,12 +500,13 @@ impl LateralRight {
                 plan,
                 outer,
                 own_params,
-                ..
+                sub_scans,
             } => {
                 let params = build_inner_params(&env.params, *own_params, outer, left_row);
+                let scans = crate::scan_cells(*sub_scans);
                 let inner_env = Env {
                     params: EnvRef::Shared(std::rc::Rc::from(params)),
-                    scans: &[],
+                    scans: EnvRef::Shared(std::rc::Rc::from(scans)),
                     ..env.clone()
                 };
                 plan.run(inner_env, storage)
@@ -648,7 +649,7 @@ impl LateralJoin {
                     let scans = crate::scan_cells(*sub_scans);
                     let inner_env = Env {
                         params: EnvRef::Borrowed(&params),
-                        scans: &scans,
+                        scans: EnvRef::Borrowed(&scans),
                         ..env.clone()
                     };
                     plan.explain(&inner_env, storage, None, o)?;

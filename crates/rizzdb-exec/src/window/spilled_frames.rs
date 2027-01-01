@@ -16,7 +16,7 @@ use rizzdb_core::ast::AggFunc;
 use rizzdb_core::ctx::Reservation;
 use rizzdb_core::{Error, Result, Value};
 use rizzdb_sql::{WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunc};
-use rizzdb_txn::{SpillFile, SpillReader};
+use rizzdb_txn::{SpillFile, SpillReader, SpillSegment};
 
 use crate::agg::AggState;
 use crate::expr::{self, Env};
@@ -97,7 +97,7 @@ struct PeerCursor {
 }
 
 impl PeerCursor {
-    fn new(part_file: &SpillFile, base_width: usize, has_order: bool) -> Result<Self> {
+    fn new(part_file: &SpillSegment, base_width: usize, has_order: bool) -> Result<Self> {
         let mut reader = part_file.reader()?;
         let next_rec = reader.next_row()?.map(Vec::into_boxed_slice);
         Ok(Self {
@@ -165,7 +165,7 @@ struct RangeKeyCursor {
 
 impl RangeKeyCursor {
     fn new(
-        part_file: &SpillFile,
+        part_file: &SpillSegment,
         base_width: usize,
         non_null_lo: usize,
         non_null_hi: usize,
@@ -266,7 +266,7 @@ enum FrameBoundsStream {
 impl FrameBoundsStream {
     fn try_new(
         frame: &WindowFrame,
-        part_file: &SpillFile,
+        part_file: &SpillSegment,
         base_width: usize,
         has_order: bool,
         is_desc: bool,
@@ -526,7 +526,7 @@ impl FrameBoundsStream {
 }
 
 fn scan_non_null_range(
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     env: &Env<'_>,
 ) -> Result<(usize, usize)> {
@@ -558,7 +558,7 @@ struct MonotonicRowReader {
 }
 
 impl MonotonicRowReader {
-    fn new(part_file: &SpillFile) -> Result<Self> {
+    fn new(part_file: &SpillSegment) -> Result<Self> {
         Ok(Self {
             reader: part_file.reader()?,
             next_idx: 0,
@@ -597,7 +597,7 @@ impl MonotonicRowReader {
 pub(super) fn try_eval_spilled_value_nav_general(
     call: &WindowCall,
     frame: &WindowFrame,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     has_order: bool,
     env: &Env<'_>,
@@ -684,7 +684,7 @@ pub(super) fn try_eval_spilled_agg_general(
     input_ty: Option<rizzdb_core::DataType>,
     is_star: bool,
     frame: &WindowFrame,
-    part_file: &SpillFile,
+    part_file: &SpillSegment,
     base_width: usize,
     has_order: bool,
     env: &Env<'_>,

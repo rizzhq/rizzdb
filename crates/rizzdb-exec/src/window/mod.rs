@@ -402,7 +402,7 @@ mod tests {
             params: crate::expr::EnvRef::Borrowed(&[]),
             rc: &spy,
             catalog_funcs: None,
-            scans: &[],
+            scans: crate::expr::EnvRef::Borrowed(&[]),
             cte_tables: None,
             init_plans: None,
         };
@@ -479,13 +479,15 @@ mod tests {
         )
         .unwrap();
         let txn = engine.begin_read_only();
-        let mut part = txn.create_spill_file();
+        let mut part_file = txn.create_spill_file();
         for row in &rows {
-            part.append_row(&[row[0].clone(), row[0].clone()]).unwrap();
+            part_file
+                .append_row(&[row[0].clone(), row[0].clone()])
+                .unwrap();
         }
-        part.finish_write().unwrap();
-        let read_all = |sf: &mut rizzdb_txn::SpillFile| {
-            let mut reader = sf.reader().unwrap();
+        let part = part_file.finish_segment().unwrap();
+        let read_seg = |seg: &rizzdb_txn::SpillSegment| {
+            let mut reader = seg.reader().unwrap();
             let mut got = Vec::new();
             while let Some(r) = reader.next_row().unwrap() {
                 got.push(r[0].clone());
@@ -534,15 +536,15 @@ mod tests {
         for (frame, ordered, expected) in spilled_cases {
             let before = spy.seed_calls.load(Ordering::Relaxed);
             let call = distinct_call(frame, ordered);
-            let mut out_sf = spilled::eval_partition_spilled(&call, &part, 1, &env, &txn).unwrap();
-            assert_eq!(read_all(&mut out_sf), expected);
+            let out_seg =
+                spilled::eval_partition_spilled(&call, &part, 1, &env, &mut part_file).unwrap();
+            assert_eq!(read_seg(&out_seg), expected);
             assert!(
                 spy.seed_calls.load(Ordering::Relaxed) > before,
                 "spilled window DISTINCT aggregate must read env.rc.hash_seed()"
             );
         }
 
-        let mut out_file = txn.create_spill_file();
         let spilled_frame = WindowFrame {
             units: WindowFrameUnits::Groups,
             start: WindowFrameBound::Preceding(int_lit(5)),
@@ -560,15 +562,15 @@ mod tests {
             1,
             true,
             &env,
-            &mut out_file,
+            &mut part_file,
         )
         .unwrap();
         assert!(handled);
-        out_file.finish_write().unwrap();
+        let out_seg = part_file.finish_segment().unwrap();
         // 4 rows across 3 peer groups: 3 empty frames (rows 0, 1, 2) and 1 non-empty (row 3).
         assert_eq!(spy.seed_calls.load(Ordering::Relaxed) - before, 4);
         assert_eq!(
-            read_all(&mut out_file),
+            read_seg(&out_seg),
             vec![
                 Value::Int64(0),
                 Value::Int64(0),

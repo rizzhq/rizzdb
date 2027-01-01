@@ -8,6 +8,7 @@
 
 mod access;
 pub mod agg;
+mod agg_collect;
 mod agg_json;
 mod agg_stats;
 mod aggregate;
@@ -268,7 +269,7 @@ impl PreparedWrite {
             params: expr::EnvRef::Borrowed(&params),
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
-            scans: &scans,
+            scans: expr::EnvRef::Borrowed(&scans),
             cte_tables: None,
             init_plans: None,
         };
@@ -419,7 +420,7 @@ impl Prepared {
             params: expr::EnvRef::Borrowed(&bound),
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
-            scans: &[],
+            scans: expr::EnvRef::Borrowed(&[]),
             cte_tables: None,
             init_plans: None,
         };
@@ -445,7 +446,7 @@ impl Prepared {
             params: expr::EnvRef::Borrowed(&params.values),
             rc: ctx,
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
-            scans: &params.scans,
+            scans: expr::EnvRef::Borrowed(&params.scans),
             cte_tables: None,
             init_plans: None,
         };
