@@ -270,24 +270,40 @@ fn deterministic_fail_at_kth_alloc_and_retry_after_reclaiming_zero_leak() {
     // D. Verify thread-scoping: arming `set_fail_after(Some(0))` on this thread must not abort
     //    infallible heap allocations running concurrently on another thread, while still failing
     //    the very next allocation on the arming thread.
-    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let bg_iters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bg_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let b_bg = Arc::clone(&barrier);
+    let bg_iters_bg = Arc::clone(&bg_iters);
+    let bg_exited_bg = Arc::clone(&bg_exited);
     let done_bg = Arc::clone(&done);
     let bg = std::thread::spawn(move || {
-        b_bg.wait();
+        struct ExitGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for ExitGuard {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = ExitGuard(bg_exited_bg);
         let mut total = 0usize;
-        while !done_bg.load(std::sync::atomic::Ordering::Acquire) {
+        while !done_bg.load(std::sync::atomic::Ordering::Acquire) || total == 0 {
             let v = vec![0xA5u8; 512];
             total = total.wrapping_add(v.len());
+            bg_iters_bg.fetch_add(1, std::sync::atomic::Ordering::Release);
             std::thread::yield_now();
         }
         total
     });
-    barrier.wait();
     for _ in 0..8 {
         let mut tv: TrackedVec<u64> = TrackedVec::new(Arc::clone(&mgr), MemoryClass::Query);
+        let before = bg_iters.load(std::sync::atomic::Ordering::Acquire);
         ALLOC.set_fail_after(Some(0));
+        // Wait for at least one concurrent infallible allocation on `bg` while
+        // `fail_after(Some(0))` is armed on this thread (using zero-alloc atomics + yield).
+        while bg_iters.load(std::sync::atomic::Ordering::Acquire) == before
+            && !bg_exited.load(std::sync::atomic::Ordering::Acquire)
+        {
+            std::thread::yield_now();
+        }
         let err = tv.try_push(42);
         ALLOC.clear_fail_after();
         assert!(
@@ -298,7 +314,7 @@ fn deterministic_fail_at_kth_alloc_and_retry_after_reclaiming_zero_leak() {
         assert_eq!(mgr.used(MemoryClass::Query), 0);
     }
     done.store(true, std::sync::atomic::Ordering::Release);
-    assert!(bg.join().unwrap() > 0);
+    assert!(bg.join().unwrap() >= 8 * 512);
 }
 
 /// 2. Lock-free `MemoryDriftTracker` contract under real `CountingAlloc::live()` attached to

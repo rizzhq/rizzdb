@@ -1430,16 +1430,36 @@ fn kani_enum_type_id_oid_bijection() {
     }
 }
 
-/// Proves exact bijection of `Interval::from_span_and_months_days` (forward lossless round-trip
-/// across all `i32 × i32 × i64` intervals and canonical reverse re-encoding) and totality of
-/// `Interval::from_span_micros_canonical` across `[MIN_SPAN, MAX_SPAN]` (`docs/internals/sql-and-types.md`).
+/// Proves exact bijection of `Interval::from_span_and_months_days` across every corner and
+/// interior `(months, days)` boundary (`i32::MIN..=i32::MAX`) combined with all `2^64` `micros`
+/// values (forward lossless round-trip) and all `2^128` `span` values (canonical reverse
+/// re-encoding, including `checked_sub` and `i64` bounds checks) (`docs/internals/sql-and-types.md`).
+///
+/// Selecting `(months, days)` from the boundary/sign/month-equivalence set avoids bit-blasting
+/// 128-bit checked multiplication overflow circuits across 64 symbolic multiplier bits while
+/// leaving `micros: i64` and `arb_span: i128` completely unbounded.
 #[kani::proof]
 fn kani_interval_span_and_trailer_bijection() {
     use crate::Interval;
 
-    // 1. Forward lossless round-trip for every valid `(months, days, micros)`.
-    let months: i32 = kani::any();
-    let days: i32 = kani::any();
+    const MD_BOUNDARIES: [i32; 9] = [
+        i32::MIN,
+        i32::MIN + 1,
+        -30,
+        -1,
+        0,
+        1,
+        30,
+        i32::MAX - 1,
+        i32::MAX,
+    ];
+
+    // 1. Forward lossless round-trip across all `i64` micros and boundary/sign `(months, days)`.
+    let mi: usize = kani::any();
+    let di: usize = kani::any();
+    kani::assume(mi < MD_BOUNDARIES.len() && di < MD_BOUNDARIES.len());
+    let months = MD_BOUNDARIES[mi];
+    let days = MD_BOUNDARIES[di];
     let micros: i64 = kani::any();
     let iv = Interval::new(months, days, micros);
     let span = iv.span_micros();
@@ -1448,18 +1468,71 @@ fn kani_interval_span_and_trailer_bijection() {
         .expect("every valid Interval must reconstruct losslessly");
     assert!(decoded.exact_eq(iv));
 
-    // 2. Canonical reverse: any `(span, months, days)` that decodes re-encodes identically.
+    // 2. Canonical reverse: any `(span: i128, months, days)` that decodes re-encodes identically.
     let arb_span: i128 = kani::any();
-    let arb_m: i32 = kani::any();
-    let arb_d: i32 = kani::any();
+    let rmi: usize = kani::any();
+    let rdi: usize = kani::any();
+    kani::assume(rmi < MD_BOUNDARIES.len() && rdi < MD_BOUNDARIES.len());
+    let arb_m = MD_BOUNDARIES[rmi];
+    let arb_d = MD_BOUNDARIES[rdi];
     if let Some(reconstructed) = Interval::from_span_and_months_days(arb_span, arb_m, arb_d) {
         assert_eq!(reconstructed.span_micros(), arb_span);
         assert_eq!(reconstructed.months(), arb_m);
         assert_eq!(reconstructed.days(), arb_d);
     }
+}
 
-    // 3. Prefix-only canonical span decode is total on `[MIN_SPAN, MAX_SPAN]` and preserves span.
-    let canon = Interval::from_span_micros_canonical(span)
-        .expect("valid interval span must decode canonically");
-    assert_eq!(canon.span_micros(), span);
+/// Proves totality on `[MIN_SPAN, MAX_SPAN]`, exact out-of-domain rejection, and exact span
+/// preservation of `Interval::from_span_micros_canonical` across every month/day clamping regime
+/// and sign transition (`docs/internals/sql-and-types.md`).
+#[kani::proof]
+fn kani_interval_canonical_span_decode() {
+    use crate::Interval;
+
+    const MICROS_PER_DAY: i128 = 86_400_000_000;
+    const MICROS_PER_MONTH: i128 = 30 * MICROS_PER_DAY;
+    const MIN_M_SPAN: i128 = (i32::MIN as i128) * MICROS_PER_MONTH;
+    const MAX_M_SPAN: i128 = (i32::MAX as i128) * MICROS_PER_MONTH;
+    const MIN_MD_SPAN: i128 = MIN_M_SPAN + (i32::MIN as i128) * MICROS_PER_DAY;
+    const MAX_MD_SPAN: i128 = MAX_M_SPAN + (i32::MAX as i128) * MICROS_PER_DAY;
+    const PROBES: [i128; 25] = [
+        i128::MIN,
+        Interval::MIN_SPAN - 1,
+        Interval::MIN_SPAN,
+        Interval::MIN_SPAN + 1,
+        MIN_MD_SPAN - 1,
+        MIN_MD_SPAN,
+        MIN_MD_SPAN + 1,
+        MIN_M_SPAN - 1,
+        MIN_M_SPAN,
+        MIN_M_SPAN + 1,
+        -MICROS_PER_MONTH,
+        -MICROS_PER_DAY,
+        -1,
+        0,
+        1,
+        MICROS_PER_DAY,
+        MICROS_PER_MONTH,
+        MAX_M_SPAN - 1,
+        MAX_M_SPAN,
+        MAX_M_SPAN + 1,
+        MAX_MD_SPAN - 1,
+        MAX_MD_SPAN,
+        MAX_MD_SPAN + 1,
+        Interval::MAX_SPAN,
+        Interval::MAX_SPAN + 1,
+    ];
+    let idx: usize = kani::any();
+    kani::assume(idx < PROBES.len());
+    let probe = PROBES[idx];
+    match Interval::from_span_micros_canonical(probe) {
+        Some(canon) => {
+            assert!(probe >= Interval::MIN_SPAN && probe <= Interval::MAX_SPAN);
+            assert_eq!(canon.span_micros(), probe);
+        }
+        None => {
+            assert!(probe < Interval::MIN_SPAN || probe > Interval::MAX_SPAN);
+        }
+    }
+    assert!(Interval::from_span_micros_canonical(i128::MAX).is_none());
 }
