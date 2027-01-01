@@ -51,10 +51,10 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 | --- | --- | --- |
 | `--max-connections <n>` | `128` | Maximum concurrent authenticated sessions. |
 | `--max-pre-auth-connections <n>` | `32` | Maximum concurrent unauthenticated handshakes. |
-| `--connection-timeout-secs <n>` | `3600` | Idle/maximum connection timeout. |
-| `--idle-in-txn-timeout-secs <n>` | `300` | Abort idle open transactions so MVCC snapshots are released. |
-| `--statement-timeout-secs <n>` | `30` | Per-statement execution deadline (`57014` on timeout). |
-| `--shutdown-drain-secs <n>` | `30` | Maximum grace period to drain active transactions on `SIGTERM`/`SIGINT`. |
+| `--connection-timeout-secs <n>` | `3600` | Idle/maximum connection timeout (`0` disables). |
+| `--idle-in-txn-timeout-secs <n>` | `300` | Abort idle open transactions so MVCC snapshots are released (`0` disables). |
+| `--statement-timeout-secs <n>` | `30` | Per-statement execution deadline (`57014` on timeout; `0` disables). |
+| `--shutdown-drain-secs <n>` | `30` | Maximum grace period to drain active transactions on `SIGTERM` (`SIGINT` triggers immediate fast shutdown; a second `SIGTERM` or `SIGINT` during drain escalates immediately). |
 
 ### Memory & Concurrency
 
@@ -62,7 +62,7 @@ rizzdb-server verify --data <dir> [--json]     # Offline read-only integrity che
 | --- | --- | --- |
 | `--memory-budget-mb <n>` | *(`60%` of effective RAM)* | Engine memory budget in MiB (auto-sized from cgroup/host RAM; falls back to `256` MiB if unreadable). |
 | `--query-memory-limit-mb <n>` | *(`12.5%` of budget)* | Shared memory cap across active query operators. |
-| `--soft-memory-limit-mb <n>` | *(`80%` of effective RAM)* | Soft process memory ceiling driving the memory-pressure watchdog (evict at `80%`, reject at `90%`, cancel heaviest query with `53200` at `100%`; auto-sized when `--memory-budget-mb` and `--soft-memory-limit-*` are omitted). |
+| `--soft-memory-limit-mb <n>` | *(`80%` of effective RAM)* | Soft process memory ceiling driving the memory-pressure watchdog (evict at `80%`, reject at `90%`, cancel heaviest query with `53200` at `100%`; defaults to `80%` of effective RAM when both `--memory-budget-mb` and `--soft-memory-limit-*` are omitted, or auto-derives to `4/3 × memory_budget` capped at effective RAM when `--memory-budget-mb` is set). |
 | `--soft-memory-limit-bytes <n>` | *(auto-sized)* | Soft process memory ceiling in bytes (alternative to `--soft-memory-limit-mb`). |
 | `--workers <n>` | *(`1..=4` by CPU quota)* | Background maintenance worker threads (`0..=64`; auto-sized from cgroup/host CPU limit). |
 | `--write-set-spill-bytes <n>` | *(default)* | Per-transaction write-buffer spill threshold in bytes. |

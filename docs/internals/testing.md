@@ -8,8 +8,8 @@ Database bugs — silent data loss after crashes, compaction corruption, isolati
 flowchart TB
     t1["Push Gate (~minutes, dev profile)\nfmt · clippy · xtask lints · fast/suite/SLT · shuttle_ · loom/kani compile · PG 19 & ORM smoke"]
     t2["Pre-Nightly & Differentials (release-checked)\nslow · diff · column & lsm-tiny · drift_oracle · oom_drift_oracle · resource-cap"]
-    t3["Daily Deep (nightly.yml)\n1M-op sim · LazyFS SIGKILL · cargo-kani CBMC · loom_ · ASan/TSan/Miri · fuzz-smoke · full PG 19 & ORMs"]
-    t4["Weekly & On-Demand\n>=10M-op sim + 300-run crash-campaign · deep sharded cargo-fuzz · macOS smoke · llvm-cov / cargo-mutants"]
+    t3["Daily Deep (nightly.yml + macos-smoke.yml)\n1M-op sim · LazyFS SIGKILL · cargo-kani CBMC · loom_ · ASan/TSan/Miri · fuzz-smoke · full PG 19 & ORMs · macOS smoke"]
+    t4["Weekly & On-Demand\n>=10M-op sim + 300-run crash-campaign · deep sharded cargo-fuzz · llvm-cov / cargo-mutants"]
     t1 --> t2 --> t3 --> t4
 ```
 
@@ -29,8 +29,8 @@ flowchart TB
 | **Local fast** | `cargo nextest run -p <crate> --profile ci` | `dev`, `5 s` timeout | Unit tests (`src/`), `crates/<crate>/tests/fast/`, `crates/<crate>/tests/suite/`, `clippy`, `xtask` |
 | **Push gate** | Every push ([`ci.yml`](../../.github/workflows/ci.yml), [`scripts.yml`](../../.github/workflows/scripts.yml); local: `check-closeout.py --pre-push`) | `dev`, `PROPTEST_CASES=32`, `RIZZDB_SEED_CAP=1`, `5 s` timeout (`> 1 s` solo warning) | `fmt`, `clippy`, `xtask check-disallowed`, `xtask health --check`, `cargo doc`, fast/suite/SLT, calibration & `alloc_telemetry`, `slab_cache_bench`, `oom_drift_oracle`, fast `drift_oracle` smoke, `shuttle_`, `--cfg loom` & `--cfg kani` compile checks ([`check-kani.py`](../../scripts/check-kani.py)), live PG 19 + ORM smoke ([`compat-smoke.py`](../../scripts/compat-smoke.py)) |
 | **Pre-nightly & diffs** | Local (`--pre-nightly`, `--differentials`) & daily [`nightly.yml`](../../.github/workflows/nightly.yml) | `release-checked` & `[profile.differentials]`, uncapped seeds | `crates/<crate>/tests/slow/`, `crates/<crate>/tests/diff/`, `RIZZDB_STORAGE=column`, `RIZZDB_LSM_TINY=1`, `drift_oracle`, `oom_drift_oracle`, `resource-cap` hostile SQL oracle |
-| **Daily deep** | Scheduled daily ([`nightly.yml`](../../.github/workflows/nightly.yml)) | `release` / `release-checked`, uncapped seeds | Full matrix, `loom_`, `shuttle_`, `cargo-kani` CBMC proofs, `ltm-oracle`, [`fuzz-smoke.py`](../../scripts/fuzz-smoke.py), 1M-op `sim`, [`real-fs-crash.py`](../../scripts/real-fs-crash.py) (`SIGKILL` + `LazyFS`), `ASan`/`LSan`, `TSan`, `Miri`, full PG 19 ([`verify-pg-compat.py`](../../scripts/verify-pg-compat.py)), [`verify-blackbox.py`](../../scripts/verify-blackbox.py), drivers & ORMs |
-| **Weekly & on-demand** | Weekly ([`sim-weekly.yml`](../../.github/workflows/sim-weekly.yml), [`fuzz-weekly.yml`](../../.github/workflows/fuzz-weekly.yml), [`macos-smoke.yml`](../../.github/workflows/macos-smoke.yml)); manual ([`test-strength-weekly.yml`](../../.github/workflows/test-strength-weekly.yml)) | Rotating non-overlapping seed windows | `>= 10M`-op `sim` + 300-run `crash-campaign`, sharded deep `cargo-fuzz`, macOS/BSD POSIX smoke; on-demand `llvm-cov --branch` & `cargo-mutants` |
+| **Daily deep** | Scheduled daily ([`nightly.yml`](../../.github/workflows/nightly.yml), [`macos-smoke.yml`](../../.github/workflows/macos-smoke.yml)) | `release` / `release-checked`, uncapped seeds | Full matrix, `loom_`, `shuttle_`, `cargo-kani` CBMC proofs, `ltm-oracle`, [`fuzz-smoke.py`](../../scripts/fuzz-smoke.py), 1M-op `sim`, [`real-fs-crash.py`](../../scripts/real-fs-crash.py) (`SIGKILL` + `LazyFS`), `ASan`/`LSan`, `TSan`, `Miri`, full PG 19 ([`verify-pg-compat.py`](../../scripts/verify-pg-compat.py)), [`verify-blackbox.py`](../../scripts/verify-blackbox.py), drivers & ORMs, macOS/BSD POSIX smoke |
+| **Weekly & on-demand** | Weekly ([`sim-weekly.yml`](../../.github/workflows/sim-weekly.yml), [`fuzz-weekly.yml`](../../.github/workflows/fuzz-weekly.yml)); manual ([`test-strength-weekly.yml`](../../.github/workflows/test-strength-weekly.yml)) | Rotating non-overlapping seed windows | `>= 10M`-op `sim` + 300-run `crash-campaign`, sharded deep `cargo-fuzz`; on-demand `llvm-cov --branch` & `cargo-mutants` |
 
 ---
 

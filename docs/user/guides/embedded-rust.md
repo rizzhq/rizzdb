@@ -7,7 +7,7 @@ single-binary Rust services.
 ## Basic Usage
 
 ```rust
-use rizzdb::{Database, DatabaseConfig};
+use rizzdb::{Database, DatabaseConfig, VerifyOptions};
 
 fn main() -> rizzdb::Result<()> {
     // Use Database::in_memory()? for ephemeral tests, or open_or_create() for disk persistence.
@@ -26,6 +26,9 @@ fn main() -> rizzdb::Result<()> {
         let row = rows.row(i);
         println!("{:?}: {:?}", row.get_i64("id")?, row.get_str("name")?);
     }
+
+    let report = db.verify(VerifyOptions::default())?;
+    assert!(report.is_ok());
 
     db.close()?;
     Ok(())
@@ -61,5 +64,5 @@ For high-throughput ingestion of large batches, use `db.bulk_load(...)`.
 | `statement_timeout` | Cooperative per-statement execution deadline. |
 | `scrub` | Optional `ScrubConfig` for rate-limited background checksum verification. |
 
-Call `db.verify()` for an online whole-database integrity check, or `db.close()` on shutdown to
-flush and release directory locks cleanly.
+Call `db.verify(rizzdb::VerifyOptions::default())` for an online whole-database integrity check, or
+`db.close()` on shutdown to flush and release directory locks cleanly.

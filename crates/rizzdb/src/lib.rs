@@ -4,7 +4,7 @@
 //! behind an ergonomic SQL + session API:
 //!
 //! ```
-//! use rizzdb::{Database, SqlResult};
+//! use rizzdb::{Database, SqlResult, VerifyOptions};
 //!
 //! # fn main() -> rizzdb::Result<()> {
 //! let db = Database::in_memory()?;
@@ -15,6 +15,7 @@
 //! assert_eq!(rows.len(), 2);
 //! assert_eq!(rows.row(0).get_i64("id")?, Some(1));
 //! assert_eq!(rows.row(0).get_str("name")?, Some("Alice"));
+//! assert!(db.verify(VerifyOptions::default())?.is_ok());
 //! db.close()?;
 //! # Ok(())
 //! # }

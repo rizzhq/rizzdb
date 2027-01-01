@@ -54,23 +54,28 @@ and automatically sizes its defaults unless overridden on the command line:
 
 - **Engine memory budget (`--memory-budget-mb`):** defaults to `60%` of effective RAM.
 - **Soft heap admission ceiling (`--soft-memory-limit-mb`):** defaults to `80%` of effective RAM
-  when both `--memory-budget-mb` and `--soft-memory-limit-*` are omitted, reclaiming caches and
-  rejecting runaway allocations cleanly before the OS OOM killer intervenes.
+  when both `--memory-budget-mb` and `--soft-memory-limit-*` are omitted, or auto-derives to
+  `4/3 × memory_budget` (capped at effective RAM when detected, and at least `memory_budget`) when
+  `--memory-budget-mb` is set without `--soft-memory-limit-*`, reclaiming caches and rejecting
+  runaway allocations cleanly before the OS OOM killer intervenes.
 - **Background maintenance workers (`--workers`):** defaults to `1..=4` threads based on effective
   CPU quota.
 
 Resolved ceilings are logged at startup (`event=resource_limits`) and exported on `/metrics`
 (`rizzdb_runtime_*`).
 
-## Graceful `SIGTERM` Shutdown
+## Graceful `SIGTERM` Shutdown & `SIGINT` Fast Shutdown
 
-On `SIGTERM` or `SIGINT`, `rizzdb-server` performs a two-phase drain:
+On `SIGTERM`, `rizzdb-server` performs a two-phase drain:
 
 1. Flips `/readyz` to `503` and rejects new connections while keeping `CancelRequest` active.
 2. Closes idle connections and gives in-flight transactions up to `--shutdown-drain-secs` (default
    `30` s) to finish.
-3. Escalates on deadline or a second signal, cancels remaining queries, seals the WAL, and closes
-   the database cleanly.
+3. Escalates on deadline or on a second `SIGTERM` or `SIGINT`, cancels remaining queries, seals the
+   WAL, and closes the database cleanly.
+
+On `SIGINT` (for example `Ctrl-C`), `rizzdb-server` skips the drain window and triggers immediate
+fast shutdown (`shutdown_fast`), cancelling active queries, sealing the WAL, and closing cleanly.
 
 ## Container Image & Deployment Templates
 

@@ -64,7 +64,7 @@ For wire protocol compatibility, PostgreSQL deltas, `pg_catalog`, and `SQLSTATE`
 | Arithmetic & math | `+`, `-`, `*`, `/`, `%`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `SQRT`, `POWER`, `EXP`, `LN`, `TO_CHAR` numeric templates |
 | Bitwise (`INT2`/`INT4`/`INT8`) | `&`, `\|`, `#`, `~`, `<<`, `>>` |
 | Current time & extraction | `NOW()`, `CURRENT_DATE`, `EXTRACT(...)`, `DATE_TRUNC(...)` |
-| Bucketing & construction | `DATE_BIN(...)`, `MAKE_DATE(...)` |
+| Bucketing & construction | `DATE_BIN(...)`, `MAKE_DATE(...)`, `MAKE_TIME(...)`, `MAKE_INTERVAL(...)`, `JUSTIFY_DAYS(...)`, `JUSTIFY_HOURS(...)`, `JUSTIFY_INTERVAL(...)` |
 | Time zones & formatting | `AT TIME ZONE`, `SET TIME ZONE` / `SHOW TIME ZONE`, `TO_CHAR`, `TO_DATE`, `TO_TIMESTAMP` |
 
 ### JSON & JSONB

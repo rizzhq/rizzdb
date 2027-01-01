@@ -95,6 +95,7 @@ or **Unsupported** (rejected with a parse error or `0A000`) in RizzDB:
 | Default isolation | `READ COMMITTED` | **Snapshot Isolation** (`repeatable read`) with First-Committer-Wins (`40001` on concurrent write conflict) |
 | Unsupported isolation levels | `READ COMMITTED`, `SERIALIZABLE` supported | Rejected with `0A000` |
 | Read-write transaction age | Unbounded | Default 15-minute pin limit; older read-write transactions may fail with `40001` |
+| `ROLLBACK TO SAVEPOINT` row locks | Releases row locks acquired after the savepoint | Retains transaction row locks until `COMMIT` or full `ROLLBACK` |
 
 **Porting tips:**
 - Lock hot rows with `SELECT ... FOR UPDATE` or add a retry loop on `SQLSTATE 40001`:
