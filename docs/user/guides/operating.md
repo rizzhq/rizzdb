@@ -31,6 +31,10 @@ RIZZDB_PASSWORD=change-me rizzdb-server \
   `SCRAM-SHA-256-PLUS` (`tls-server-end-point` channel binding) and rejects downgrade attempts.
 - Enable `--require-tls` on any non-loopback listener so cleartext startup packets are rejected
   before authentication.
+- Configure an optional dedicated read-only principal with `--readonly-user <name>` and
+  `--readonly-password-file` / `RIZZDB_READONLY_PASSWORD` for analytics, BI tools, or untrusted
+  read-only query endpoints; connections authenticated as that user are engine-enforced
+  `READ ONLY` and cannot run maintenance commands.
 
 ## Health, Readiness & Metrics
 
@@ -41,6 +45,7 @@ When `--metrics-listen <addr>` is configured, `rizzdb-server` serves HTTP/1.1:
 | `GET /healthz` | Liveness probe | `200 OK` while the process is alive |
 | `GET /readyz` | Readiness probe | `200 OK` after WAL recovery; `503` while draining or shutting down |
 | `GET /metrics` | Prometheus scrape | Storage, WAL, MVCC, memory pool, connection, process, runtime limit, disk footprint, and scrub counters |
+| `GET /metrics.json` | JSON snapshot | Structured JSON view of the same server and engine telemetry |
 
 ## Container-Aware Resource Sizing
 
@@ -67,7 +72,7 @@ On `SIGTERM` or `SIGINT`, `rizzdb-server` performs a two-phase drain:
 3. Escalates on deadline or a second signal, cancels remaining queries, seals the WAL, and closes
    the database cleanly.
 
-## Container Image
+## Container Image & Deployment Templates
 
 Build the non-root container image from the repository root:
 
@@ -77,7 +82,10 @@ docker build -f crates/rizzdb-server/Dockerfile -t rizzdb-server:latest .
 
 The image runs as `UID 10001` (`rizzdb`), uses `STOPSIGNAL SIGTERM`, exposes ports `5432` and
 `9100`, and supports Kubernetes `readOnlyRootFilesystem: true` with `/data` and `/backups` mounted
-as writable volumes.
+as writable volumes. Ready-to-adapt deployment templates live in
+[`deploy/compose/`](../../../deploy/compose/README.md) (Docker Compose) and
+[`deploy/k8s/`](../../../deploy/k8s/README.md) (Kubernetes StatefulSet, probes, PDB, and backup
+CronJob).
 
 ## Maintenance, Backups & Integrity Verification
 

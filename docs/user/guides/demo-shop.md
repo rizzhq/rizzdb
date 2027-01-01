@@ -12,7 +12,7 @@ Seed a local data directory, start `rizzdb-server`, and point the stateless web 
 `DATABASE_URL` (or use Docker Compose in [`deploy/compose/`](../../../deploy/compose/docker-compose.yml)):
 
 ```bash
-# 1. Seed a dataset (small | medium | large | xl)
+# 1. Seed a dataset (tiny=100, small=1k, medium=10k, large=50k, xl/1m=1M, xxl/2.5m=2.5M, 10m=10M products)
 cargo run --release -p rizzdb-demo-shop -- \
   --seed-only --dir /tmp/rizzdb-demo-db --scale medium
 

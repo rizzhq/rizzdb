@@ -38,10 +38,12 @@ For multi-statement transactions and parameterized statements, open a `Connectio
 `db.connect()`:
 
 ```rust
+use rizzdb::Value;
+
 let mut conn = db.connect();
 conn.begin()?;
 let stmt = conn.prepare("INSERT INTO users (name) VALUES ($1) RETURNING id")?;
-let inserted = conn.query_prepared(&stmt, &[/* params */])?;
+let inserted = conn.query_prepared(&stmt, &[Value::text("Carol")])?;
 conn.commit()?;
 ```
 

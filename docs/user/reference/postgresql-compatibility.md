@@ -2,12 +2,12 @@
 
 RizzDB implements the PostgreSQL v3.0 wire protocol (`server_version = "19.0 (RizzDB)"`) for cloud
 applications, ORMs, schema migrations, and mixed OLTP, analytics, and search workloads — rather than
-replicating PostgreSQL's heap and buffer-pool internals. See the [SQL Reference](sql.md) for full
-SQL syntax and RizzDB extensions, and [PostgreSQL Clients & ORMs](../guides/postgresql-clients.md)
-for connection examples.
+replicating PostgreSQL's heap and buffer-pool internals. See the [SQL Reference](sql.md) for the
+complete supported SQL dialect and RizzDB extensions, and
+[Connecting to RizzDB](../guides/connecting.md) for connection strings and driver examples.
 
 **Quick navigation:** [Ecosystem & Clients](#ecosystem--clients) ·
-[Core SQL Compatibility](#core-sql-compatibility) ·
+[Unsupported & Partial PostgreSQL Features](#unsupported--partial-postgresql-features) ·
 [Behavioral Differences & Porting Guide](#behavioral-differences--porting-guide) ·
 [System Tables & Introspection](#system-tables--introspection) ·
 [SQLSTATE Error Codes](#sqlstate-error-codes)
@@ -48,7 +48,7 @@ engine on one MVCC snapshot:
 
 | PostgreSQL Extension Use Case | RizzDB Built-in Equivalent | Notes |
 | --- | --- | --- |
-| Full-text search (`pg_trgm`, BM25 extensions) | `CREATE INDEX ... USING FULLTEXT (...)`, `fts_match()`, `bm25()` | Transactional BM25 ranking, phrases, and typo fallback; see [Search, Facets & JSON](../guides/search-and-facets.md) |
+| Full-text search (`pg_trgm`, BM25 extensions) | `CREATE INDEX ... USING FULLTEXT (...)`, `fts_match()`, `bm25()` | Transactional BM25 ranking, phrases, and typo fallback; see [Data Modeling](../guides/data-modeling.md) |
 | Faceted / multi-attribute filtering (`roaringbitmap`, `GIN` multi-filter) | `CREATE INDEX ... USING BITMAP (col, num BANDS (...))` & `USING BITMAP (json_col)` | MVCC-consistent facet counts and disjunctive filters |
 | Columnar analytics (`pg_duckdb`, columnar extensions) | `CREATE TABLE ... WITH (storage = 'column')` | Per-table columnar storage on the same snapshot with zero CDC sync lag; see [Concepts & Fit](../concepts.md) |
 | UUID & basic hashing (`uuid-ossp`, `pgcrypto` basics) | Native `UUID` + `gen_random_uuid()`, `md5()`, `encode()`/`decode()` | Built-in functions; no extension install required |
@@ -56,77 +56,32 @@ engine on one MVCC snapshot:
 
 ---
 
-## Core SQL Compatibility
+## Unsupported & Partial PostgreSQL Features
 
-Status legend: **Supported** (matches PostgreSQL semantics, subject to documented behavioral
-differences below) · **Partial** (core subset supported; limitations noted) · **Unsupported**
-(rejected with parse or `0A000` error).
+For the complete inventory of supported SQL types, functions, queries, DML, DDL, and transactions,
+see the [SQL Reference](sql.md). The table below lists PostgreSQL constructs that are **Partial**
+or **Unsupported** (rejected with a parse error or `0A000`) in RizzDB:
 
-### Data Types
-
-| Feature | Status | Notes / Alternative |
-| --- | --- | --- |
-| Integers (`SMALLINT`/`INT2`, `INTEGER`/`INT4`, `BIGINT`/`INT8`) | Supported | Checked arithmetic (`22003` on overflow), bitwise `&`, `\|`, `#`, `~`, `<<`, `>>`, radix (`0x`/`0o`/`0b`) and `_` literals |
-| Floating point (`REAL`/`FLOAT4`, `DOUBLE PRECISION`/`FLOAT8`) | Supported | IEEE 754; `-0.0` normalized to `0.0` |
-| Exact decimals (`NUMERIC(p, s)` / `DECIMAL(p, s)`) | Partial | Exact 128-bit up to 38 digits (`22003` beyond); no `NaN`/`Infinity` (`22P02`); static division scale `max(s1, s2, 16)` |
-| Text & binary (`TEXT`, `VARCHAR(n)`, `CHAR(n)`, `BYTEA`) | Partial | `CHAR(n)` treats trailing spaces as significant; `CHAR(n)` and `VARCHAR(n)` report `text` wire OID (`25`) |
-| `BOOLEAN` & `UUID` | Supported | Native 16-byte `UUID` with `gen_random_uuid()` |
-| Temporal (`DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL`) | Supported | Full IANA `TimeZone` (DST-aware `TIMESTAMPTZ + INTERVAL`), `AT TIME ZONE`, `date_bin`, `make_date`, `generate_series` |
-| `JSON` & `JSONB` | Supported | Canonical binary JSON representation; full operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-`) and `jsonb_*` functions, aggregates, and SRFs |
-| User-defined `ENUM` (`CREATE`/`ALTER`/`DROP TYPE ... AS ENUM`) | Supported | `ADD VALUE [BEFORE\|AFTER]`, `RENAME VALUE/TO`, definition-order sorting, `enum[]`, `enum_first`/`enum_last`/`enum_range` |
-| Native arrays (`T[]`, 1D and multi-dimensional) | Supported | Indexing, slices, `@>`/`<@`, `unnest`, `array_agg`, `generate_subscripts`, including `enum[]` |
-| Composite, domain, range, `TIMETZ`, geometric, network, `TSVECTOR` | Unsupported | Use `JSONB`, `CHECK` constraints, `TIMESTAMPTZ`, or `USING FULLTEXT` |
-
-### Queries, Joins & Expressions
-
-| Feature | Status | Notes / Alternative |
-| --- | --- | --- |
-| Joins (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `NATURAL`, `ON`, `USING`) | Supported | Hash, index nested-loop, and merge/sort-backed plans |
-| `LATERAL` derived tables & correlated SRFs (`WITH ORDINALITY`) | Supported | `INNER`/`CROSS`/`LEFT` (`RIGHT`/`FULL` lateral refs rejected `42P10`; `LATERAL <base_table>` rejected `42601`) |
-| Row constructors (`ROW(...)`, `(a, b)`) & tuple comparisons | Partial | `=`, `<>`, `<`/`<=`/`>`/`>=` (NULL short-circuiting), `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, multi-col `IN`/`NOT IN`; standalone `SELECT ROW(1, 2)` and nested `ROW(ROW(...))` Unsupported (`0A000`) |
-| `DISTINCT` & `DISTINCT ON (...)` | Supported | Enforces PostgreSQL `ORDER BY` prefix rule (`42P10`) |
-| `LIMIT`/`OFFSET` & `FETCH FIRST`/`NEXT [n] ROW[S] {ONLY \| WITH TIES}` | Supported | Requires integer `LIMIT` (`42804`); `WITH TIES` requires `ORDER BY` (`42601`) |
-| `WITH [RECURSIVE]` CTEs | Partial | Supported on `SELECT`, `UPDATE`, and `DELETE`; writable CTEs (`WITH ... INSERT/UPDATE/DELETE` inside CTE) Unsupported |
-| Subqueries & `(VALUES ...)` | Supported | Correlated & uncorrelated scalar, `EXISTS`, `IN`/`NOT IN`, `= ANY`/`<> ALL`, derived tables |
-| Set operations (`UNION`, `INTERSECT`, `EXCEPT` `[ALL]`) | Supported | Strict type compatibility (`42804`) |
-| Aggregates & window functions | Partial | `FILTER (WHERE ...)`, `OVER`/`WINDOW` (`ROWS`/`RANGE`/`GROUPS`), `array_agg`/`string_agg`/`jsonb_agg`/`jsonb_object_agg`, `stddev*`/`var*`, `percentile_cont`/`percentile_disc` `WITHIN GROUP`; `GROUPING SETS`/`ROLLUP`/`CUBE` Unsupported |
-| Operators & built-in functions | Supported | `$1` params, `::`/`CAST`, `$$...$$`, `E'...'`, `LIKE`/`ILIKE`, POSIX regex (`~`, `~*`, `regexp_replace`, `regexp_match[es]`), `split_part`, `lpad`/`rpad`, `initcap`, `translate`, `ascii`/`chr`, `format`, `md5`, `encode`/`decode`, `to_char`, `to_date`, `to_timestamp` |
-| SQL/JSON (`JSON_TABLE`, `JSON_QUERY`, `json_populate_record`) | Unsupported | Use `jsonb_array_elements` / `jsonb_each` with `LATERAL` |
-
-### DML (Writes & Upserts)
-
-| Feature | Status | Notes / Alternative |
-| --- | --- | --- |
-| `INSERT` (single, multi-row, `INSERT ... SELECT`, `DEFAULT VALUES`) | Supported | Strict write assignment casts (`42804`) |
-| `INSERT ... ON CONFLICT DO NOTHING \| DO UPDATE` | Supported | Supports PK, `UNIQUE`, and partial/expression unique index arbiters (`WHERE` predicate); duplicate row in one command fails with `21000` |
-| `UPDATE` (`FROM`, table aliases, multi-column `SET (a, b) = (...)`) | Partial | PostgreSQL first-match-wins join update semantics; mutating `PRIMARY KEY` columns is Unsupported (`0A000`) |
-| `DELETE` (table aliases, `DELETE ... USING`) | Supported | Respects `FOREIGN KEY` actions |
-| `RETURNING` | Supported | Works on `INSERT`, `UPDATE`, and `DELETE` (including multi-table `FROM`/`USING`) |
-| `MERGE` | Unsupported | Use `INSERT ... ON CONFLICT DO UPDATE` or transactional `UPDATE`/`DELETE`/`INSERT` |
-| Auto-updatable views | Unsupported | Write directly to underlying base tables |
-
-### DDL, Constraints & Indexes
-
-| Feature | Status | Notes / Alternative |
-| --- | --- | --- |
-| `CREATE TABLE`, `CREATE TABLE ... AS SELECT [WITH [NO] DATA]`, `DROP TABLE` | Supported | Single/composite `PRIMARY KEY` or keyless tables; optional `WITH (storage = 'column')` |
-| `ALTER TABLE` | Supported | `ADD`/`DROP`/`RENAME COLUMN`, `RENAME TO`, `ALTER COLUMN` `SET/DROP NOT NULL`/`DEFAULT`/`TYPE [USING]`, `ADD`/`DROP`/`RENAME`/`VALIDATE CONSTRAINT` (`NOT VALID`), `ADD COLUMN ... SERIAL/IDENTITY` |
-| `TRUNCATE` | Supported | Multi-table `TRUNCATE [TABLE] [ONLY] t1, t2 ... [RESTART\|CONTINUE IDENTITY] [CASCADE\|RESTRICT]` (`RESTRICT` on referenced table returns `0A000`) |
-| Constraints (`PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, `FOREIGN KEY`) | Partial | Named constraints and all five FK actions (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL`, `SET DEFAULT`); `DEFERRABLE` and `EXCLUDE` Unsupported |
-| Ordered, partial & expression indexes | Partial | `CREATE [UNIQUE] INDEX ... (col \| (expr) [ASC\|DESC]) [WHERE pred]`, `DROP INDEX [IF EXISTS] [schema.]name`; immutability enforced (`42P17`); covering `INCLUDE (...)` Unsupported |
-| Schemas, views, sequences & identity columns | Supported | `CREATE`/`DROP SCHEMA`, `search_path`, `CREATE [OR REPLACE] VIEW`, `SEQUENCE`, `SERIAL`, `GENERATED {ALWAYS \| BY DEFAULT} AS IDENTITY` |
-| `COMMENT ON` | Supported | Transactional comments on `TABLE`, `COLUMN` (tables & views), `INDEX`, `VIEW`, `SCHEMA`, `TYPE`, `CONSTRAINT` |
-| `CREATE TEMP TABLE`, `INHERITS`, `PARTITION BY`, `MATERIALIZED VIEW` | Unsupported | Use regular tables/views or application-scoped schemas |
-| `EXPLAIN [ANALYZE]` & `ANALYZE [table [(col, ...)]]` | Partial | `EXPLAIN` emits RizzDB's native plan format; `EXPLAIN` for DML is Unsupported |
-
-### Transactions, Concurrency & Server Features
-
-| Feature | Status | Notes / Alternative |
-| --- | --- | --- |
-| `BEGIN`/`COMMIT`/`ROLLBACK`, `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`, transactional DDL | Supported | Full MVCC atomicity including DDL rollback |
-| Isolation levels & `READ ONLY` transactions | Partial | Snapshot Isolation (`repeatable read`) default; `BEGIN READ ONLY` / `SET TRANSACTION READ ONLY` (`25006` on writes & sequence mutations); `READ COMMITTED` and `SERIALIZABLE` fail with `0A000` |
-| Row locks (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`) | Supported | Supports `NOWAIT` (`55P03`) and `SKIP LOCKED`; deadlock detection emits `40P01` |
-| `PL/pgSQL`, triggers, rules, SQL cursors, advisory locks, `LOCK TABLE`, `VACUUM` | Unsupported | Implement procedural logic in application code; storage compaction is automatic |
+| Area | PostgreSQL Feature | Status | Limitation / Alternative |
+| --- | --- | --- | --- |
+| Data types | `NUMERIC(p, s)` / `DECIMAL(p, s)` | Partial | Exact 128-bit up to 38 digits (`22003` beyond); no `NaN`/`Infinity` (`22P02`); static division scale `max(s1, s2, 16)` |
+| Data types | `CHAR(n)` & `VARCHAR(n)` | Partial | `CHAR(n)` treats trailing spaces as significant; both report `text` wire OID (`25`) |
+| Data types | Composite, domain, range, `TIMETZ`, geometric, network, `TSVECTOR` | Unsupported | Use `JSONB`, `CHECK` constraints, `TIMESTAMPTZ`, or `USING FULLTEXT` |
+| Queries | `LATERAL` edge forms | Partial | `INNER`/`CROSS`/`LEFT` derived tables and correlated SRFs supported; `RIGHT`/`FULL` lateral refs rejected (`42P10`); `LATERAL <base_table>` rejected (`42601`) |
+| Queries | Row constructors (`ROW(...)`, `(a, b)`) | Partial | Supported in comparisons, `BETWEEN`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, and multi-col `IN`/`NOT IN`; standalone `SELECT ROW(1, 2)` and nested `ROW(ROW(...))` Unsupported (`0A000`) |
+| Queries | Writable CTEs (`WITH ... INSERT/UPDATE/DELETE`) | Unsupported | Leading `WITH [RECURSIVE]` on `SELECT`/`UPDATE`/`DELETE` is supported; split data-modifying CTEs into statements within one transaction |
+| Queries | `GROUPING SETS`, `ROLLUP`, `CUBE` | Unsupported | Combine grouped queries with `UNION ALL` |
+| Queries | SQL/JSON (`JSON_TABLE`, `JSON_QUERY`, `json_populate_record`) | Unsupported | Use `jsonb_array_elements` / `jsonb_each` with `LATERAL` |
+| DML | `UPDATE` on `PRIMARY KEY` columns | Unsupported | Returns `0A000`; delete and re-insert inside one transaction |
+| DML | `MERGE` | Unsupported | Use `INSERT ... ON CONFLICT DO UPDATE` or transactional `UPDATE`/`DELETE`/`INSERT` |
+| DML | Auto-updatable views | Unsupported | Write directly to underlying base tables |
+| DDL & Indexes | `DEFERRABLE` and `EXCLUDE` constraints | Unsupported | Standard `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, and all five `FOREIGN KEY` actions are supported |
+| DDL & Indexes | Covering indexes (`INCLUDE (...)`) | Unsupported | Ordered, partial, and expression indexes are supported (immutability enforced with `42P17`) |
+| DDL & Indexes | `TRUNCATE ... RESTRICT` on referenced table | Partial | Multi-table `TRUNCATE` and `CASCADE` supported; `RESTRICT` on a referenced table returns `0A000` |
+| DDL & Indexes | `CREATE TEMP TABLE`, `INHERITS`, `PARTITION BY`, `MATERIALIZED VIEW` | Unsupported | Use regular tables/views or application-scoped schemas |
+| Plans | `EXPLAIN` format & DML `EXPLAIN` | Partial | `EXPLAIN [ANALYZE]` emits RizzDB's native plan format; `EXPLAIN` for DML is Unsupported |
+| Transactions | `READ COMMITTED` and `SERIALIZABLE` isolation | Unsupported | Snapshot Isolation (`repeatable read`) and `READ ONLY` (`25006` on writes/sequences) are supported; requesting other levels returns `0A000` |
+| Server / Procedural | `PL/pgSQL`, triggers, rules, SQL cursors, advisory locks, `LOCK TABLE`, `VACUUM` | Unsupported | Implement procedural logic in application code; storage compaction is automatic |
 
 ---
 
@@ -201,15 +156,8 @@ INSERT INTO items (id, label) VALUES (2, 'moved');
 COMMIT;
 ```
 
-- **Alembic migrations:** configure `version_table_pk=False` in `env.py` so Alembic's `alembic_version`
-  table is keyless and updates `version_num` without mutating a primary key:
-
-```python
-context.configure(connection=connection, target_metadata=target_metadata, version_table_pk=False)
-```
-
-- **Go `pgx/v5` bulk load:** use `conn.PgConn().CopyFrom(ctx, reader, "COPY tbl FROM STDIN WITH (FORMAT csv)")`
-  instead of `conn.CopyFrom(...)` (which sends PostgreSQL binary `COPY` format).
+- **Driver & migration configuration:** see [Connecting to RizzDB](../guides/connecting.md) for
+  Alembic (`version_table_pk=False`) and Go `pgx/v5` (`PgConn().CopyFrom` for text/CSV `COPY`).
 
 ---
 

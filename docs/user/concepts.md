@@ -23,8 +23,8 @@ RizzDB collapses that stack into one engine built around three properties:
 ## Deployment Model
 
 - **Hosted server (`rizzdb-server`) is the primary production target.** Applications connect over
-  the PostgreSQL v3.0 wire protocol (`psql`, `psycopg`, `pg`, `sqlx`, SQLAlchemy, Drizzle) with
-  SCRAM-SHA-256 authentication, TLS, Prometheus metrics, and online backups.
+  the PostgreSQL v3.0 wire protocol (`psql`, `psycopg`, `pg`, `pgx`, `sqlx`, SQLAlchemy, Alembic,
+  Drizzle) with SCRAM-SHA-256 authentication, TLS, Prometheus metrics, and online backups.
 - **In-process embedding (`rizzdb` Rust crate)** is ideal for fast, container-free integration
   tests and optional single-binary Rust services.
 - **Explicit non-goals:** RizzDB is not a SQLite replacement (no single-file portable archives,

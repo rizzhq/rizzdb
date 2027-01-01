@@ -89,11 +89,16 @@ SELECT brand, COUNT(*) AS items, AVG(price_cents) AS avg_price
 FROM products
 WHERE specs->>'ram_gb' IS NOT NULL
 GROUP BY brand;
+
+-- Transactional OLTP write on the row-stored orders table
+BEGIN;
+INSERT INTO orders (total) VALUES (1299.00) RETURNING id, customer_id, created_at;
+COMMIT;
 ```
 
 ## Next steps
 
-- Connect your application driver or ORM: [PostgreSQL Clients & ORMs](guides/postgresql-clients.md)
-- Learn about storage layouts, facets, and JSON: [Search, Facets & JSON](guides/search-and-facets.md)
+- Connect your application driver or ORM: [Connecting to RizzDB](guides/connecting.md)
+- Model tables, indexes, facets, search, and JSON: [Data Modeling](guides/data-modeling.md)
 - Run in production with TLS, probes, and backups: [Operating `rizzdb-server`](guides/operating.md)
 - Embed RizzDB in Rust tests or services: [Embedded Rust API](guides/embedded-rust.md)

@@ -40,8 +40,9 @@ For wire protocol compatibility and differences from PostgreSQL, see
 - **Math & bitwise:** `+`, `-`, `*`, `/`, `%`, bitwise `&`, `|`, `#`, `~`, `<<`, `>>` on
   `SMALLINT`/`INTEGER`/`BIGINT`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `SQRT`, `POWER`, `EXP`, `LN`,
   and `TO_CHAR` numeric templates.
-- **Date & time:** `NOW()`, `CURRENT_DATE`, `EXTRACT(...)`, `DATE_TRUNC(...)`, `AT TIME ZONE`,
-  `SET TIME ZONE` / `SHOW TIME ZONE`, `TO_CHAR`, `TO_DATE`, `TO_TIMESTAMP`.
+- **Date & time:** `NOW()`, `CURRENT_DATE`, `EXTRACT(...)`, `DATE_TRUNC(...)`, `DATE_BIN(...)`,
+  `MAKE_DATE(...)`, `AT TIME ZONE`, `SET TIME ZONE` / `SHOW TIME ZONE`, `TO_CHAR`, `TO_DATE`,
+  `TO_TIMESTAMP`.
 - **JSON / JSONB:** `->`, `->>`, `#>`, `#>>` (including negative array indexes), `@>`, `<@`,
   `?`, `?|`, `?&`, `||`, `-`, `#-`, `json_extract`, `jsonb_extract_path` / `jsonb_extract_path_text`,
   `jsonb_typeof`, `jsonb_array_length`, `jsonb_set`, `jsonb_strip_nulls`, `jsonb_build_object` /
@@ -57,10 +58,8 @@ For wire protocol compatibility and differences from PostgreSQL, see
   `array_append`/`array_prepend`/`array_cat`, `array_to_string`, `string_to_array`, standalone
   `unnest(...)`, `generate_subscripts(...)`, `generate_series(...)`, and `regexp_matches(...)`
   (including `WITH ORDINALITY`).
-- **Introspection:** `pg_typeof`, `format_type`, `enum_first`, `enum_last`, `enum_range`,
-  `current_schema`, `current_schemas`, `to_regclass`, `to_regtype`, `pg_table_is_visible`,
-  `pg_get_serial_sequence`, `obj_description`, `col_description`, plus `pg_catalog` (including
-  `pg_enum` and `pg_description`) and `information_schema`.
+- **Introspection:** For `pg_catalog`, `information_schema`, and PostgreSQL catalog/session/sequence
+  functions, see [System Tables & Introspection](postgresql-compatibility.md#system-tables--introspection).
 
 ## DDL & Constraints
 
@@ -83,13 +82,14 @@ For wire protocol compatibility and differences from PostgreSQL, see
 ## Queries, DML & `COPY`
 
 - **Queries:** `SELECT`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`/`NATURAL` joins (`ON`/`USING`),
+  `LATERAL` derived tables and correlated set-returning functions (`INNER`/`CROSS`/`LEFT`),
   `GROUP BY`, `HAVING`, `FILTER (WHERE ...)`, `ORDER BY` (`ASC`/`DESC`, `NULLS FIRST`/`LAST`),
   `DISTINCT`, `DISTINCT ON (...)`, `LIMIT`/`OFFSET`, `FETCH FIRST`/`NEXT [n] ROW[S] {ONLY | WITH TIES}`,
   `WITH [RECURSIVE]` CTEs, `UNION`/`INTERSECT`/`EXCEPT` (`[ALL]`),
   derived tables, scalar/`IN`/`EXISTS`/`ANY`/`ALL` correlated and `(VALUES ...)` subqueries,
-  `FROM (VALUES ...)`, and window functions (`OVER`, `PARTITION BY`, `ORDER BY`, `ROWS`/`RANGE`
-  frames, named `WINDOW`, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`,
-  `LAST_VALUE`, `NTH_VALUE`).
+  `FROM (VALUES ...)`, and window functions (`OVER`, `PARTITION BY`, `ORDER BY`,
+  `ROWS`/`RANGE`/`GROUPS` frames, named `WINDOW`, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`,
+  `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`).
 - **Prepared statements:** `PREPARE name [(type, ...)] AS <stmt>`, `EXECUTE name [(arg, ...)]`,
   and `DEALLOCATE [PREPARE] {name | ALL}` over PostgreSQL wire sessions (sharing the per-connection
   prepared-statement namespace with the Extended Query protocol).

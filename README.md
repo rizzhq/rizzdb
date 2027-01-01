@@ -23,7 +23,7 @@ for analytics, and CDC pipelines just to keep them in sync.
 - **One copy of your data:** Pick `row` or `column` storage per table at `CREATE TABLE` with no
   duplicated sidecar stores and no `VACUUM` bloat cliffs.
 - **Keep your PostgreSQL tools:** Connect over the PostgreSQL v3.0 wire protocol (`psql`,
-  `psycopg`, `pg`, `sqlx`, SQLAlchemy, Drizzle), or embed `rizzdb` in-process in Rust.
+  `psycopg`, `pg`, `pgx`, `sqlx`, SQLAlchemy, Alembic, Drizzle), or embed `rizzdb` in-process in Rust.
 
 ## Quick Start
 
@@ -64,12 +64,12 @@ LIMIT 20;
 Browse the [User Documentation index](docs/user/README.md) or jump directly to a guide:
 
 - [Quickstart](docs/user/quickstart.md) — build, start `rizzdb-server`, and run your first queries.
-- [Concepts](docs/user/concepts.md) — row vs. column storage, MVCC snapshots, and current alpha scope.
-- [PostgreSQL Clients](docs/user/guides/postgresql-clients.md) — connecting with `psql`, `psycopg`, `pg`, `sqlx`, SQLAlchemy, and Drizzle.
-- [Search & Facets](docs/user/guides/search-and-facets.md) — BM25 full-text search and bitmap facet indexes.
-- [Operating](docs/user/guides/operating.md) — configuration, backups, metrics, and offline verification.
-- [Embedded Rust](docs/user/guides/embedded-rust.md) — running RizzDB in-process from Rust.
-- [SQL Reference](docs/user/reference/sql.md) & [PostgreSQL Compatibility](docs/user/reference/postgresql-compatibility.md) — supported syntax, types, and compatibility matrix.
+- [Concepts & Fit](docs/user/concepts.md) — row vs. column storage, MVCC snapshots, and current alpha scope.
+- [Connecting to RizzDB](docs/user/guides/connecting.md) — connecting with `psql`, `psycopg`, `pg`, `pgx`, `sqlx`, SQLAlchemy, Alembic, and Drizzle.
+- [Data Modeling](docs/user/guides/data-modeling.md) — storage layouts, ordered/partial/expression/bitmap indexes, BM25 full-text search, and `JSONB`.
+- [Operating `rizzdb-server`](docs/user/guides/operating.md) — configuration, TLS, backups, metrics, and offline verification.
+- [Embedded Rust API](docs/user/guides/embedded-rust.md) — running RizzDB in-process from Rust.
+- [SQL Reference](docs/user/reference/sql.md), [PostgreSQL Compatibility](docs/user/reference/postgresql-compatibility.md), and [Server CLI & Metrics](docs/user/reference/server-cli.md) — syntax, compatibility delta, and CLI flags.
 
 ### Engine Internals & Roadmap
 
