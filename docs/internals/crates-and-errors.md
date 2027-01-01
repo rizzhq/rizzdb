@@ -130,7 +130,7 @@ with explicit endian types (`LeU32`/`LeU64` for storage; `BeI16`/`BeI32`/`BeI64`
   `SegHeaderWire` (8 B), `SegFooterWire` (48 B), `SegBlockTrailerWire` (4 B) in `rizzdb-wire`.
 - **WAL ([ADR-0002](../adr/0002-logical-only-wal.md)):** `WalSegmentHeaderWire` (28 B),
   `WalFrameHeaderWire` (16 B) in `rizzdb-wire`.
-- **Panic-free lint barrier:** `rizzdb-wire` (crate-wide), `rizzdb_server::wire::frame::decode`, and
+- **Panic-free lint barrier ([ADR-0136](../adr/0136-panic-free-clippy-denials-on-untrusted-boundaries.md)):** `rizzdb-wire` (crate-wide), `rizzdb_server::wire::frame::decode`, and
   `rizzdb_sql::{lexer, parser}` cursor methods enforce `#[deny(clippy::indexing_slicing,
   clippy::expect_used, clippy::panic, clippy::unreachable, clippy::arithmetic_side_effects)]`,
   guaranteeing untrusted inputs always return structured errors and never panic.
@@ -188,7 +188,7 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
 
 ## 6. Static Governance, Trait Conformance & Offline Formal Verification
 
-- **Fail-closed AST linting & escape-hatch governance ([ADR-0119](../adr/0119-automated-trait-conformance-registry-wrapper.md)):**
+- **Fail-closed AST linting & escape-hatch governance ([ADR-0134](../adr/0134-fail-closed-ast-lints-and-allowlisted-escape-hatches.md)):**
   Every `syn`-based lint in `tools/xtask/src/lint/` fails closed on parse errors. `clippy.toml`
   disallows ambient OS/FS/sleep/process APIs (`Path::{exists, try_exists, is_file, is_dir, metadata,
   symlink_metadata, canonicalize, read_dir}`, `File::{options, create_new}`, `std::fs::{hard_link,
@@ -201,7 +201,7 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
   `undocumented_unsafe_blocks`. Memory/query AST gates cover `untracked_struct_collections` (structs
   and enum variants), `byte_estimator_wildcards` (including catch-all ident arms), crate-wide
   opt-out `budgeted_blob_reads`, `unmetered_decode_calls`, and `query_limits` (incl. `MAX_WINDOWS`).
-- **Automated trait conformance & wrapper forwarding (`tools/xtask/src/lint/trait_rules.rs`):**
+- **Automated trait conformance & wrapper forwarding (`tools/xtask/src/lint/trait_rules.rs`; [ADR-0119](../adr/0119-automated-trait-conformance-registry-wrapper.md)):**
   - `REGULATED_TRAITS` governs 22 core contract traits (`Vfs`, `Clock`, `Executor`, `EventSink`,
     `BlobReader`, `Resources`, `Charge`, `LockModeOps`, `SegmentDelta`, `SegmentReader`,
     `SegmentCache`, `SegmentFamily`, `DerivedIndexStore`, `DocLenVisitor`, `TableReader`,

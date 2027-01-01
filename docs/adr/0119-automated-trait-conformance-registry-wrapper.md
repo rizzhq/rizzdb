@@ -1,72 +1,44 @@
-# ADR-0119 — Automated trait conformance registry, wrapper-forwarding enforcement, and fail-closed static protocol gates
+# ADR-0119 — Automated trait conformance registry and wrapper-forwarding enforcement
 
 - **Status:** accepted
 - **Created:** 2026-12-28
-- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0126](0126-compact-32-byte-error-layout-enum-generated.md)
+- **Related:** [ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md), [ADR-0134](0134-fail-closed-ast-lints-and-allowlisted-escape-hatches.md)
 
 ## Context
 
-RizzDB relies on trait seams (`Vfs`, `VfsFile`, `VfsReadFile`, `Clock`, `Executor`, `SegmentDelta`,
-`SegmentReader`, `SegmentCache`, `SegmentFamily`, `DerivedIndexStore`, `DocLenVisitor`,
-`TableReader`, `ApplySink`, `Gc`, `BlobReader`, `ReplayTarget`, `CatalogView`, `Storage`, `Reader`,
-`Resources`, `Charge`, `LockModeOps`, `HistoryTarget`) and static `cargo xtask check-disallowed`
-rules ([ADR-0011](0011-deterministic-io-and-simulation.md), [ADR-0019](0019-lock-hold-invariant.md), [SQL & Type System](../internals/sql-and-types.md), [Query Execution](../internals/query-execution.md), [ADR-0089](0089-out-of-row-blob-storage-for-large-values.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)) to keep determinism,
-memory bounds, and storage invariants intact. Prior to this decision:
-
-1. New trait implementations and delegating wrappers could ship without joining their trait's
-   parameterized contract suite or without forwarding defaulted methods (e.g. `CheckedReadFile`
-   silently inheriting `VfsReadFile::will_need`'s no-op default).
-2. `syn`-based rules in `tools/xtask/src/lint/memory_rules.rs` returned an empty violation set on
-   parse errors (fail-open), skipped enum variants, missed catch-all ident arms (`other => 0`),
-   omitted several production crates across `slot`/`whole_range_reads`/`std_locks`/`memory_accounting`,
-   and checked `budgeted_blob_reads` via a manual opt-in file list.
-3. Escape hatches (`#[allow(clippy::disallowed_methods)]` / `disallowed_types`) and several OS
-   filesystem entry points (`Path::exists`, `File::options`, `std::fs::canonicalize`) had no static
-   allowlist or ban.
+RizzDB depends on narrow trait seams (`Vfs`, `Clock`, `Executor`, `TableReader`, `ApplySink`,
+`SegmentFamily`, `BlobReader`, `Resources`, etc.) for determinism, memory accounting, and
+multi-storage parity. Without mechanical checks, new trait implementations can ship without
+joining their parameterized contract suite, and delegating wrappers can silently inherit no-op
+defaulted methods instead of forwarding them (e.g., `CheckedReadFile` omitting `will_need`).
 
 ## Decision
 
-1. **Fail-closed AST parsing:** Every `syn`-based lint in `tools/xtask/src/lint/` fails closed
-   (`Err` with file path and parse error) on `syn::parse_file` failure rather than silently
-   returning zero violations.
-2. **Trait conformance registry (`tools/xtask/src/lint/trait_rules.rs`):** Maintain a declarative
-   registry of regulated contract traits (`REGULATED_TRAITS`) enforced by `cargo xtask
-   check-disallowed`:
-   - Fail-closed `syn` AST discovery finds every production and shared test-infra
-     `impl <Trait> for <Type>` across `crates/*/src/` (and `tests/model/src/`).
-   - CI fails if any discovered `(file, Type)` is missing from the trait's enrolled conformance list
-     (or explicit documented exemption), if any enrolled entry is stale (no live `impl`), or if the
-     named conformance test file does not exist or does not reference the enrolled type.
-3. **Wrapper-forwarding completeness (`FORWARDING_WRAPPERS`):** For designated delegating wrappers
-   (e.g., `CheckedVfs`, `CheckedFile`, `CheckedReadFile`, `BudgetedBlobReader`, `SoftResources`),
-   `xtask` parses the trait's full method list (including defaulted methods) and fails CI if the
+Enforce trait contract enrollment and delegating-wrapper completeness statically in
+`cargo xtask check-disallowed` (`tools/xtask/src/lint/trait_rules.rs`):
+
+1. **Trait conformance registry (`REGULATED_TRAITS`):** AST discovery finds every production and
+   shared test-infra `impl <Trait> for <Type>`. CI fails if a discovered type is missing from the
+   trait's enrolled conformance suite (or explicit exemption), if an enrolled entry is stale, or if
+   the named conformance test file does not reference the enrolled type.
+2. **Wrapper-forwarding completeness (`FORWARDING_WRAPPERS`):** For designated delegating
+   wrappers (`CheckedVfs`, `CheckedReadFile`, `BudgetedBlobReader`, `SoftResources`, etc.),
+   `xtask` inspects the trait's full method list (including defaulted methods) and fails CI if the
    wrapper omits any method not explicitly listed as intentionally unforwarded.
-4. **Zero-blind-spot crate coverage & escape-hatch governance:**
-   - Extend `untracked_struct_collections` to `enum` variants (`visit_item_enum`), extend
-     `byte_estimator_wildcards` to catch-all ident arms (`other => 0`) across all production crates,
-     add `MAX_WINDOWS` to `query_limits`, cover all relevant production crates in `slot`,
-     `whole_range_reads`, `std_locks`, and `memory_accounting`, and switch `budgeted_blob_reads`
-     to crate-wide opt-out with a minimal allowlist.
-   - Add `std::path::Path::exists`, `std::fs::File::options`, and `std::fs::canonicalize` to
-     `clippy.toml`, and govern production `#[allow(clippy::disallowed_methods | disallowed_types)]`
-     through an explicit per-file allowlist in `xtask` (matching `Lint::unsafe_code`).
 
 ## Alternatives considered
 
-- **Runtime-only trait registration (inventory/linkme):** Adds proc-macro / linker dependencies
-  ([ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)) and cannot check wrapper method forwarding or test-file enrollment at lint time.
-- **Manual code-review checklists for new trait impls:** Already failed in practice (e.g.
-  `CheckedReadFile::will_need`, `ReadOnlyOverlayVfs`, `LoomVfs`, `FtsDelta`).
+- **Runtime registration via `inventory` / `linkme`:** Adds proc-macro or linker dependencies
+  (conflicting with [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md)) and cannot
+  verify defaulted-method forwarding or test enrollment at lint time.
+- **Manual code-review checklists:** Already missed defaulted methods and newly added VFS/index
+  implementations in practice.
 
 ## Consequences
 
-- **Easier:** Adding a new storage, VFS, clock, executor, segment family, or wrapper implementation
-  automatically surfaces missing contract tests and dropped defaulted methods on the first local
-  `cargo xtask check-disallowed` run.
-- **Harder:** Adding a new production `impl` of a regulated trait or a new production
-  `#[allow(clippy::disallowed_methods)]` requires updating the corresponding conformance suite /
-  registry entry in the same commit.
-- **Revisit:** Whenever a new core trait family or delegating wrapper is introduced (enroll it in
-  `tools/xtask/src/lint/trait_rules.rs`).
+- Adding a new implementation of a core seam or a new defaulted method on a wrapped trait
+  immediately surfaces missing contract tests or unforwarded methods on the first local `xtask` run.
+- New core trait families and delegating wrappers must be enrolled in `trait_rules.rs` in the same
+  commit.
 
 *Current specification:* [Crates, Errors & Static Gates](../internals/crates-and-errors.md).

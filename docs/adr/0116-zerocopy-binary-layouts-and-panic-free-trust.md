@@ -1,54 +1,40 @@
-# ADR-0116 — Zerocopy binary layouts and panic-free trust boundaries
+# ADR-0116 — `zerocopy` packed binary layouts for storage and wire headers
 
 - **Status:** accepted
 - **Created:** 2026-12-27
-- **Related:** [ADR-0014](0014-lsm-row-store.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0105](0105-security-invariants-trust-boundaries-pre-auth.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)
+- **Related:** [ADR-0014](0014-lsm-row-store.md), [ADR-0041](0041-foundation-crate-and-index-crate.md), [ADR-0050](0050-minimal-runtime-dependency-surface-and-optional.md), [ADR-0083](0083-derived-indexes-are-manifest-registered-segments.md), [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md), [ADR-0136](0136-panic-free-clippy-denials-on-untrusted-boundaries.md)
 
 ## Context
 
-On-disk storage headers/footers (`.run`, `.seg`, WAL segments and frames), Bloom filter blocks,
-PostgreSQL wire frames (`pgwire`), and SQL lexer/parser cursors all process untrusted bytes from
-disk or network sockets. Manual byte slicing (`buf[40..44]`, `.try_into().expect("4 bytes")`) and
-unchecked integer arithmetic make panic-freedom depend on code review rather than the compiler,
-and decoding Bloom filter blocks into heap `Box<[u64]>` allocates per cache miss.
+On-disk headers and footers (`.run`, `.seg`, WAL segments and frames), Bloom filter blocks, and
+`pgwire` frames parse fixed-width binary records from untrusted disk or socket buffers. Manual byte
+slicing duplicates offset arithmetic across formats, risks silent layout drift, and forces
+per-cache-miss heap allocations when decoding Bloom blocks into `Box<[u64]>`.
 
 ## Decision
 
-1. **Zero-copy wire structs (`zerocopy` 0.8, `default-features = false, features = ["derive"]`):**
-   Fixed-size binary headers and footers on untrusted boundaries are declared as `#[repr(C, packed)]`
-   structs deriving `FromBytes, KnownLayout, Immutable, Unaligned` with explicit endian integer types
-   (`LeU32`/`LeU64` for storage, `BeI16`/`BeI32`/`BeI64`/`BeU32` for `pgwire`) and compile-time
-   `const _: () = assert!(size_of::<T>() == EXPECTED_LEN);` checks:
-   - `.run`: `RunHeaderWire` (32 B) and `RunFooterWire` (64 B) in `rizzdb_lsm::run::wire`.
-   - Bloom filters: `BloomHeaderWire` (9 B) and zero-allocation `BloomView<'a>` (`&'a [LeU64]`)
-     with deterministic fixed-point `probes(bits_per_key)` in `rizzdb_lsm::bloom`.
-   - `.seg`: `SegHeaderWire` (8 B), `SegFooterWire` (48 B), and `SegBlockTrailerWire` (4 B) in
-     `rizzdb_index::segment::wire`.
-   - WAL: `WalSegmentHeaderWire` (28 B) and `WalFrameHeaderWire` (16 B) in `rizzdb_log::wal::wire`.
-2. **Module-level panic-free trust-boundary lints:**
-   All untrusted binary decoder modules (`run::wire`, `bloom::wire`, `segment::wire`, `wal::wire`,
-   `rizzdb_server::wire::frame::decode`) and the SQL lexer/parser cursor boundary
-   (`rizzdb_sql::lexer`, `rizzdb_sql::parser` cursor methods) enforce:
-   `#[deny(clippy::indexing_slicing, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::arithmetic_side_effects)]`.
-   All decoding must return structured errors (or `Option`/`SegmentClass::Invalid`) and never panic.
-3. **Verification:**
-   Every zero-copy decoder is fuzz-tested across 100k+ randomized/truncated buffers, and
-   `BloomView::view` + `may_contain` is gated at `0 B` heap allocation under `QueryAllocScope`.
+Declare fixed-size binary headers, footers, and zero-copy views as `#[repr(C, packed)]` structs
+using `zerocopy` (`default-features = false, features = ["derive"]`) with explicit endian integer
+types (`LeU32`/`LeU64` for storage, `BeI16`/`BeI32`/`BeI64`/`BeU32` for `pgwire`):
+
+- Derive `FromBytes`, `KnownLayout`, `Immutable`, and `Unaligned` so parsing borrows directly from
+  arbitrary byte slices with zero `unsafe` and zero heap allocation.
+- Guard every wire struct with a compile-time `const _: () = assert!(size_of::<T>() == EXPECTED_LEN);`
+  check (`.run`, `.seg`, WAL, and `BloomHeaderWire` / `BloomView<'a>`).
 
 ## Alternatives considered
 
-- **Hand-written slice helpers (`u32_at`, `try_into().expect(...)`):** Duplicates offset math across
-  formats, risks silent layout drift, and allows panics to creep back in under refactoring.
-- **`unsafe` pointer casts / `bytemuck`:** Violates `unsafe_code = "deny"` ([Memory & I/O](../internals/memory-and-io.md)) or lacks
-  unaligned packed endian integer wrappers (`LeU32`/`LeU64`/`BeI32`) needed for zero-copy views
-  over arbitrary byte buffers.
+- **Hand-written slice helpers (`u32_at`, `try_into().expect(...)`):** Duplicates byte offsets,
+  hides size mismatches until runtime, and relies on code review for bounds safety.
+- **`unsafe` pointer casts or `bytemuck`:** Pointer casts conflict with `#![deny(unsafe_code)]`,
+  and `bytemuck` lacks unaligned packed endian integer wrappers for arbitrary byte offsets.
 
 ## Consequences
 
-- Format layout mismatches fail at compile time via `const assert!(size_of::<T>() == ...)`.
-- Adding a panicking index, `.expect(...)`, or unchecked arithmetic inside any guarded trust
-  boundary fails `cargo clippy -- -D warnings`.
-- Zero-copy `no_std`-compatible wire layouts directly enable Tier 1 `#![no_std]` isolation and
-  `cargo-kani` formal verification of binary decoders in follow-up work.
+- Header/footer size mismatches fail at compile time, and Bloom probes (`BloomView::view` +
+  `may_contain`) allocate `0 B` on the heap.
+- Pure `#![no_std]` `zerocopy` wire types move cleanly into Tier-1 `rizzdb-wire`
+  ([ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md)) for `cargo-kani` formal
+  verification ([ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md)).
 
 *Current specification:* [Crates, Errors & Static Gates](../internals/crates-and-errors.md).

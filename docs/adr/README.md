@@ -12,18 +12,21 @@ was chosen over rejected alternatives:
 - SQL compilation, execution pipeline, error taxonomy, and security trust boundaries;
 - workspace crate layering, `#![no_std]` tiers, dependency surface, and formal/static gates.
 
-**Do NOT create an ADR for current subsystem specifications or incremental evolution.** Ongoing
-format versions (e.g., WAL v15 catalog tags), new SQL types/clauses/built-ins, routine planner or
-index additions, parameter tuning, demos, web UI, benchmarks, and internal tooling belong in the
-living subsystem specifications under [`docs/internals/`](../internals/README.md) — never as ADR
-churn or long `## Amendments` chains.
+## Where documentation lives
 
-Numbers are permanent and never reused or renumbered when an older ADR is retired (gaps in the
-numbering sequence are expected). Write ADRs as timeless architectural records: state technical
-constraints, invariants, and tradeoffs directly, and never frame titles, filenames, or prose around
-project milestones (`P0`, `M1`, "first milestone"), planning phases, roadmaps, epics, tasks, or
-decision logs. Every cross-reference to another ADR in Markdown documentation uses a clickable
-relative link (`[ADR-NNNN](NNNN-<slug>.md)`).
+- **Foundational architectural decisions (*why*)** live here in `docs/adr/`: concise (~30–60 lines),
+  immutable records of hard-to-reverse choices and the rejected alternatives behind them.
+- **Current subsystem specifications (*how it works today*)** live in the living documents under
+  [`docs/internals/`](../internals/README.md): on-disk and WAL format versions, SQL types, clauses,
+  and built-ins, planner and index rules, memory/I/O mechanics, bounds, and parameter defaults.
+- **User guides, demos, benchmarks, and internal tooling** live in
+  [`docs/user/`](../user/README.md) or their respective directories (`demo/`, `scripts/`).
+
+Numbers are permanent and remain stable when older ADRs are retired (gaps in the numbering sequence
+are expected). Write ADRs as timeless architectural records stating technical constraints,
+invariants, and tradeoffs directly, independent of project schedules or planning artifacts. Every
+cross-reference to another ADR in Markdown documentation uses a clickable relative link
+(`[ADR-NNNN](NNNN-<slug>.md)`).
 
 ## Metadata header
 

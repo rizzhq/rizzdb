@@ -1,65 +1,50 @@
-# ADR-0058 — Layered SQL dialect, PostgreSQL compatibility boundary, and multi-protocol server
+# ADR-0058 — Three-layer SQL dialect and PostgreSQL compatibility boundary
 
 - **Status:** accepted
 - **Created:** 2026-12-11
-- **Related:** [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md), [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md)
+- **Related:** [ADR-0060](0060-transactional-ddl-via-staged-catalog-overlay-and.md), [ADR-0082](0082-row-locks-in-a-lock-table-of-the-transaction.md), [ADR-0125](0125-typed-queryerrorkind-cancelkind-and-single.md), [ADR-0135](0135-pgwire-default-and-multi-protocol-server.md)
 
 ## Context
 
-RizzDB provides drop-in PostgreSQL v3.0 wire compatibility, `COPY FROM STDIN`, pooler session
-commands, virtual `pg_catalog`/`information_schema` introspection ([SQL & Type System](../internals/sql-and-types.md)), and verified ORM
-support (SQLAlchemy, Drizzle, `sqlx`, `psql`, `psycopg`). Strong PostgreSQL compatibility removes
-adoption friction by unlocking existing drivers, ORMs, and BI tools — yet promising 100% PostgreSQL
-cloning would constrain RizzDB's single-node HTAP + Search architecture (LSM/column storage without
-`VACUUM`, explicit primary keys, built-in full-text/facet indexes, and future columnar or search
-transports).
-
-We need an explicit architectural boundary now so PostgreSQL compatibility accelerates adoption
-without leaking into the storage engine or causing SQL syntax conflicts with RizzDB-native features.
+Drop-in PostgreSQL client, driver, and ORM compatibility removes adoption friction, yet cloning
+PostgreSQL internals would constrain RizzDB's single-node HTAP + Search architecture (LSM/column
+storage without `VACUUM`, built-in bitmap/full-text indexes, Snapshot Isolation with
+first-committer-wins). We need an explicit boundary so PostgreSQL compatibility accelerates
+adoption without leaking into the storage engine or creating competing SQL dialect modes.
 
 ## Decision
 
-1. **Strict three-layer separation (PostgreSQL never enters the core):**
-   - **Layer 0 — Engine core (`rizzdb-core`, `rizzdb-log`, `rizzdb-lsm`, `rizzdb-index`,
-     `rizzdb-txn`, `rizzdb`):** Completely PostgreSQL-agnostic MVCC, LSM/column storage, and index
-     engine. No PostgreSQL OIDs, catalog tables, wire framing, or PG-specific isolation semantics
-     may leak below `rizzdb-sql` / `rizzdb-query` (type-to-OID metadata stays a pure formatting
-     method in `rizzdb-core` per [SQL & Type System](../internals/sql-and-types.md)).
-   - **Layer 1 — RizzDB SQL (`rizzdb-sql`, `rizzdb-query`):** A single coherent SQL dialect rooted
-     in standard SQL with PostgreSQL conventions (`$1`, `::`, `->`/`->>`, `ILIKE`, `ON CONFLICT`,
-     `RETURNING`, `COPY`) plus **syntactically non-conflicting** RizzDB-native extensions
-     (`WITH (storage = 'column')`, `USING BITMAP (... BANDS ...)`, `USING FULLTEXT`, `fts_match()`,
-     `bm25()`). We do **not** split the SQL parser into competing dialect flags; new RizzDB SQL
-     syntax must never collide with standard SQL/PG grammar (e.g., 3-part `a.b.c` belongs to
-     `schema.table.column`, preferring PG `->`/`->>` for JSON paths).
-   - **Layer 2 — PostgreSQL compatibility adapter (`rizzdb-server` + `pg_catalog.rs` overlay):**
-     Sits on top of Layer 1 to provide the default client wire protocol (`pgwire` v3.0), virtual
-     `pg_catalog` / `information_schema` views ([SQL & Type System](../internals/sql-and-types.md)), PG catalog helper functions
-     (`to_regtype`, `::regclass`, `pg_get_expr`, etc.), and pooler session GUC handling.
-2. **PostgreSQL-compatible, not a PostgreSQL clone:**
-   - RizzDB explicitly rejects features that conflict with its core architecture with clear errors
-     (`SQLSTATE 0A000` / schema errors) rather than faking them: tables without `PRIMARY KEY`,
-     physical `ctid` / `VACUUM` semantics, `PL/pgSQL` stored procedures/triggers, PostgreSQL `.so`
-     C extensions, and row-level locking (`SELECT FOR UPDATE`) or `SERIALIZABLE` SSI guarantees
-     when the engine provides Snapshot Isolation with first-committer-wins.
-   - Where soft ORM/pooler emulation exists (ignored no-op `SET` GUCs, non-transactional DDL inside
-     `BEGIN ... COMMIT`), it remains confined to Layer 2 and may expose a server-level strictness
-     switch (`pg` vs. `strict`) without splitting Layer 1 SQL grammar.
-   - The living feature-by-feature compatibility matrix is maintained in
-     [docs/postgresql-compatibility.md](../user/reference/postgresql-compatibility.md).
-3. **Default client protocol = `pgwire`, multi-protocol server architecture:**
-   - `pgwire` v3.0 is the default client protocol of `rizzdb-server`.
-   - Because Layer 2 is decoupled from Layer 0/1, `rizzdb-server` remains free to expose additional
-     protocols alongside `pgwire` over the same `Engine` when workloads outgrow row-oriented wire
-     framing (e.g., an internal binary protocol for WAL replication, Arrow Flight SQL
-     for high-throughput columnar analytics, or a single-round-trip HTTP/JSON Search+Facets API).
+Enforce a strict three-layer separation — **PostgreSQL-compatible, not a PostgreSQL clone**:
+
+1. **Layer 0 — Engine core (`rizzdb-core` through `rizzdb-txn`):** Completely PostgreSQL-agnostic
+   MVCC, LSM/column storage, and index engine. No PostgreSQL OIDs, catalog tables, wire framing, or
+   PG-specific storage semantics enter below `rizzdb-sql` / `rizzdb-query` (OID mapping stays a
+   pure formatting helper).
+2. **Layer 1 — Single coherent RizzDB SQL (`rizzdb-sql`, `rizzdb-query`):** Standard SQL with
+   PostgreSQL conventions (`$1`, `::`, `->`/`->>`, `ILIKE`, `ON CONFLICT`, `RETURNING`, `COPY`)
+   plus syntactically non-conflicting RizzDB-native extensions (`WITH (storage = 'column')`,
+   `USING BITMAP`, `USING FULLTEXT`, `fts_match()`, `bm25()`). The parser never splits into
+   competing dialect flags.
+3. **Layer 2 — PostgreSQL compatibility adapter (`rizzdb-server`, `pg_catalog`):** Sits above Layer
+   1 to provide `pgwire` v3.0, virtual `pg_catalog`/`information_schema` views, and pooler GUC
+   compatibility. Features incompatible with the core architecture (physical `ctid`/`VACUUM`,
+   `PL/pgSQL`, `.so` C extensions) fail explicitly with clear `SQLSTATE` errors rather than silent
+   emulation.
+
+## Alternatives considered
+
+- **Full PostgreSQL behavioral clone:** Forces heap/VACUUM and extension semantics onto an
+  LSM/column HTAP engine.
+- **Separate SQL dialect modes (`--dialect=pg` vs. `--dialect=rizzdb`):** Fractures the parser,
+  doubling test surface and preventing applications from mixing ORMs with native HTAP/search
+  queries on one connection.
 
 ## Consequences
 
-- Applications can mix mainstream PostgreSQL ORMs and RizzDB-native HTAP/Search features on the same
-  database and connection with zero mode switching.
-- Future SQL features must check grammar compatibility against standard SQL /
-  PostgreSQL and update [docs/postgresql-compatibility.md](../user/reference/postgresql-compatibility.md) as items
-  move from planned to supported.
-- Non-goals are documented up front so users never confuse ORM-adapter convenience with PostgreSQL
-  internals.
+- Applications mix PostgreSQL ORMs and RizzDB-native HTAP/search clauses on the same connection
+  without mode switching.
+- New SQL syntax must remain grammar-compatible with standard SQL / PostgreSQL, and intentional
+  compatibility boundaries are tracked in
+  [PostgreSQL Compatibility](../user/reference/postgresql-compatibility.md).
+
+*Current specification:* [SQL & Type System](../internals/sql-and-types.md).

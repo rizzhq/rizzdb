@@ -1,4 +1,4 @@
-# ADR-0041 — A foundation crate below the engine, and indexes in their own crate
+# ADR-0041 — Acyclic workspace crate layering enforced statically
 
 - **Status:** accepted
 - **Created:** 2026-11-26
@@ -6,147 +6,41 @@
 
 ## Context
 
-`rizzdb-txn` holds the engine and, inside it, everything about secondary indexes: about 6 400
-of its production lines. Architecture reviews recommended extracting indexes and facets
-into `rizzdb-index` as a **full** extraction: everything about
-indexes and facets except engine glue.
-
-The index code cannot simply move. Its writer, its published roots and the synchronous-apply
-machinery use the engine's concurrency foundation on every operation: the loom switch
-(`sync.rs`), the lock classes, statistics, rank checks and the commit-section flag
-(`locks.rs`), the clock seam (`clock.rs`), the published-root cell (`RootCell`) and the commit
-stream (`Subscription`, `Published`). The catalog, the LSM publication and every engine lock
-use the same items. A crate that holds indexes must therefore sit above a layer that holds
-this foundation, and the engine must sit above both.
-
-A design study of the code (2026-11-26) found no mutual dependency that needs a new trait
-object on the commit path: the publish step keeps calling `SyncReps::apply` directly, and the
-index code reads rows through a generic parameter.
+Growing the engine inside a single transaction crate coupled storage, concurrency primitives,
+secondary indexes, and query callers together, making subsystem tests slow and allowing internal
+invariants (commit-section locking, publication protocols, low-level wire decoders) to leak upward.
+Splitting the workspace into focused crates requires a mechanical boundary so layering does not
+erode over time.
 
 ## Decision
 
-1. **A foundation crate, `rizzdb-base`,** below the engine and the indexes. It depends on
-   `rizzdb-core` and `rizzdb-log` (a published commit carries a `Record`), and on `loom` under
-   `cfg(loom)`. It holds, and nothing else:
-   - `sync`: the loom switch;
-   - `locks`: `LockClass`, `LockStats`, the rank checks, `WORK_BOUND`, the wait histogram, the
-     commit-section flag (`SECTION`, `SectionGuard`, `enter_commit_section`,
-     `enter_cross_check`, `in_commit_section`) and the WAL-rollover state that the section
-     guard resets (`Rollover`, read and set through two functions);
-   - `clock`: `Clock`, `MonoTime`, `SystemClock`, `SimClock`;
-   - `cell`: `RootCell`;
-   - `stream`: `Subscription`, `Published`, `publish_to`.
-2. **Dependency direction:** `rizzdb-core ← rizzdb-log ← rizzdb-base ← rizzdb-index ← rizzdb-txn`,
-   with `rizzdb-lsm` beside them under `rizzdb-txn`. `rizzdb-index` names no engine type and does
-   not depend on `rizzdb-lsm`; it depends directly on `rizzdb-core`, `rizzdb-log` (the recovery
-   plan, the manifest's derived entries, the `Vfs`, the codec), `rizzdb-base`, `roaring`,
-   `crc32c`, and `loom` under `cfg(loom)`. **Enforced by a lint:** only `rizzdb-txn` depends on
-   `rizzdb-index`, and only `rizzdb-index` and `rizzdb-txn` depend on `rizzdb-base`
-   (`cargo tree`, in `check-disallowed.sh`).
-3. **`rizzdb-index` holds everything about indexes that is not engine glue:** the persistent
-   structures (`PMap`, `PBitmap`); the representation contract (`RepId`, `Root`, `LiveRoot`,
-   `Lifecycle`, `RepControl`, `RepShared`); the synchronous-apply machinery (`SyncWriter`,
-   `SyncReps`, `try_attach`, `catch_up`); the bitmap index (roots, value codes, the writer and
-   its prune install, keep sets); the index file format and its persistence decisions; the
-   loading of representations at recovery; the facet request types and their set algebra; the
-   ordered-index key encoding and deltas.
-4. **Engine glue stays in `rizzdb-txn`, and is a closed list,** not "whatever sits in an
-   engine `impl`": the prune *pass* (`maintain_index`, `prune_indexes`, `prune_index`,
-   `prune_position`'s loop: root load, batch selection, the hook, the retained-values read,
-   taking the maintenance section); the handover state machine (`handover_step`,
-   `handover_attempt`, its retries and restarts, `SyncBuild`); a transaction's bitmap, facet
-   and ordered read methods (catalog validation, the coverage wait, the write-set overlay,
-   fetch and merge); the online ordered-index build (`build.rs`); `request_rebuild`, the
-   index state accessors and `IndexBuild`; and **call sites that contain no index logic:**
-   DDL, recovery, the checkpoint capture, the commit path's ordered-index writes, statistics
-   and coverage accessors, the `RowSource` adapter and gated test support.
-   These take the commit and maintenance sections, subscribe to the commit stream and hold
-   the engine's guards; moving them needs host traits that restructure how those guards are
-   held, a redesign with its own loom models, not part of this decision. **What needs none of
-   that moves even though it sits in such a block today:** the prune *install step* (the epoch
-   check, the install, the publication, the `catch_unwind` with its disconnect and retire)
-   needs only the synchronous set, the lock statistics and counters, as `try_attach` does,
-   and becomes a function of the index crate that the engine's pass and the loom models both
-   call, keeping only minimal engine glue in `rizzdb-txn`.
-5. **Rows are read through a generic `RowSource`** defined in `rizzdb-index` and implemented in
-   `rizzdb-txn` for the table reader. It is a type parameter with an associated cursor type, so
-   no call gains dynamic dispatch or an allocation, and every read happens at the same point
-   and under the same locks as before.
-6. **The section guard's reset of the rollover state keeps its order.** The state moves down
-   beside the flag it is reset with; `enter` and the guard's `drop` keep their statements, in
-   their order, with their `cfg`s. `CheckedVfs`, which reads and sets the state, stays in the
-   engine.
-7. **Invariants that crate privacy enforced are enforced by the dependency lint.** The
-   single-writer rule of the synchronous set ([MVCC & Transactions](../internals/mvcc-and-transactions.md)), the rule that only the commit path
-   sets the section flag ([ADR-0019](0019-lock-hold-invariant.md)) and the publication protocol's entry points
-   (`SyncReps`' mutators, `RootCell::swap`, `RepShared`'s attach, disconnect and reset, the
-   prune install) were `pub(crate)` in one crate; they are now `pub` between three. Decision
-   2's lint (direct normal, dev and build edges from `cargo metadata`, a crate's dev edge to
-   itself excepted) keeps every caller that names these crates inside `rizzdb-index` and
-   `rizzdb-txn`. **A residual remains:** types that `rizzdb-txn` re-exports (`Subscription`,
-   `Published`, `LockStats`, `SyncStats`, `Lifecycle`) carry their now-public methods to the
-   crates above. Those methods are `#[doc(hidden)]`, and a second lint rule forbids
-   `rizzdb-query` and `rizzdb-bench` to call them.
-8. **`rizzdb-txn`'s public API does not change.** It re-exports the index and foundation types
-   that `rizzdb-query` and `rizzdb-bench` name through it; its `locks` module re-exports an
-   explicit list, so the commit-section functions that become `pub` in the foundation are not
-   reachable through the engine's API. They are `#[doc(hidden)]`: any crate that depends on
-   the foundation can mark a thread as inside the commit section, which is acceptable while
-   the workspace is unpublished and is revisited when a public facade crate is introduced.
-9. **Tests.** Tests that need an engine stay in `rizzdb-txn` and reach index internals
-   through a `rizzdb-index/testing` feature. Tests and loom models that need only index or
-   foundation types move with their code; the index file's decode-rule tests are first made
-   independent of an engine so that they move with the reader.
+Organize production code as a strict, acyclic crate DAG enforced statically by `cargo xtask
+check-disallowed` against `WORKSPACE_DAG`:
+
+- **Layered separation:** Pure wire decoders (`rizzdb-wire`), data model and memory primitives
+  (`rizzdb-core`), durability/VFS (`rizzdb-log`), concurrency/lock-rank foundation (`rizzdb-sync`),
+  LSM and derived-index engines (`rizzdb-lsm`, `rizzdb-store`, `rizzdb-index`, `rizzdb-seg`),
+  transactions (`rizzdb-txn`), SQL frontend/functions/execution (`rizzdb-sql`, `rizzdb-funcs`,
+  `rizzdb-exec`, `rizzdb-query`), and embedded/server entrypoints (`rizzdb`, `rizzdb-server`) each
+  own a narrow dependency set.
+- **Static boundary gates:** `cargo xtask check-disallowed` validates every direct normal, dev, and
+  build edge from `cargo metadata` against `WORKSPACE_DAG`, restricts `#[doc(hidden)]`
+  cross-crate internals and `rizzdb_txn::locks` re-exports from leaking to higher layers, and keeps
+  test-only features out of production dependency trees.
 
 ## Alternatives considered
 
-- **Foundation items inside `rizzdb-index`:** the wrong owner. Every engine lock, the catalog
-  cell and the LSM publication would import their primitives from the index crate.
-- **Foundation in `rizzdb-core`:** core is the data model, used by the query crate and the
-  reference model; it would gain a loom `cfg` and an enumeration of engine lock classes.
-- **Foundation in `rizzdb-log` or `rizzdb-lsm`:** the first is the durability crate and has no
-  loom build; the second would make the index crate depend on the LSM for nothing else, and
-  the LSM deliberately takes a function pointer instead of naming engine locks.
-- **A generic `Subscription<T>` in a foundation that does not depend on `rizzdb-log`:** the
-  stream type needs `Record` only for one helper, so this is possible; but then `Published`,
-  the commit stream's record that the checkpoint capture and the shadow validator also
-  consume, has to live in the index crate (the wrong owner) or be defined twice. One
-  dependency edge with no cycle is the smaller cost.
-- **A dependency-free foundation without the commit stream:** then `SyncReps`, `try_attach`
-  and their loom models stay in the engine and the index crate holds only the `SyncWriter`
-  trait; about 335 more lines stay, a narrowing of the user's decision.
-- **A registered callback for the rollover reset:** a process global and an indirect call on
-  every commit; an unregistered callback silently never resets.
-- **A wrapper guard in the engine that resets the rollover state:** it would keep the WAL
-  concept out of the foundation (the two thread-local stores have nothing between them, so
-  their order is immaterial), but any caller of the foundation's own enter functions would
-  skip the reset; keeping the reset inside the one guard makes that impossible.
-- **A thin extraction** (only leaf structures, file format, and algebra — 29 % of the index
-  code): lower immediate risk, but leaves most index maintenance coupled to `rizzdb-txn`.
-- **Moving the glue too, through host traits:** see decision 4.
+- **Monolithic engine crate:** Keeps `pub(crate)` privacy simple, but prevents independent unit and
+  `loom` verification of wire, storage, sync, index, and SQL crates and slows incremental builds.
+- **Convention-only crate boundaries without static checks:** Inevitably drifts as new features
+  pull convenience edges across layers or expose internal synchronization helpers upward.
 
 ## Consequences
 
-- The workspace gains two crates. The index code can be read, tested and later extended
-  (other index kinds) without the engine; its unit tests and four loom models build without
-  it.
-- About 5 200 production lines move (about 770 to the foundation, about 4 450 to the index
-  crate) and about 700 are added (the `RowSource` adapter, facet glue, the install step's
-  signature, re-exports, the two crates' roots), trading ~700 lines of explicit trait/adapter
-  boundaries for decoupling ~5 200 lines from `rizzdb-txn`.
-- The foundation is not concept-free: `LockClass` names the engine's lock classes and
-  `Rollover` the WAL's segment states. They are there because the checks that use them must
-  sit below the index crate.
-- The index crate's `SyncStats` keeps the commit pipeline's wait counters it holds today.
-- Small non-generic functions on hot paths (`ranked`, `in_commit_section`, the section guard,
-  `MonoTime`, `PBitmap::contains`) become cross-crate calls and get `#[inline]`, with
-  commit latency verified before and after.
-- Several preparatory changes are not pure moves (the facet algebra's separation from the
-  transaction, the prune hook's storage, keep sets computed from a batch); each is pinned by
-  dedicated unit tests before any file moves.
-- The engine's two-crate loom switch (`rizzdb-base` and the LSM's own) select the same `loom`
-  types; unifying them is left for later.
-- Revisit decision 4 when a second index kind or standalone server needs the prune or handover
-  loops outside the engine, and decision 8's `#[doc(hidden)]` with the facade crate.
+- Each core layer builds and tests in isolation (including `#![no_std]` tiers per
+  [ADR-0117](0117-two-tier-no-std-crate-boundary-for-wire-kernels.md) and `loom` models in
+  `rizzdb-sync` / `rizzdb-index`).
+- Adding an intentional crate edge requires an explicit `WORKSPACE_DAG` update reviewed alongside
+  the code change.
 
 *Current specification:* [Crates, Errors & Static Gates](../internals/crates-and-errors.md).

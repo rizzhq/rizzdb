@@ -32,7 +32,7 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
   frame via `poll([tcp_fd, wake_rx], exact_deadline)` rather than periodic `SO_RCVTIMEO` ticks.
   Disconnect checks use `rustix::net::recv` with `MSG_PEEK | MSG_DONTWAIT`, never toggling shared
   `O_NONBLOCK` socket flags.
-- **Two-phase `SIGTERM` drain (`ShutdownPhase`):** Server lifecycle transitions through `Running`,
+- **Two-phase `SIGTERM` drain (`ShutdownPhase`; [ADR-0133](../adr/0133-two-phase-sigterm-drain-and-readiness-probe.md)):** Server lifecycle transitions through `Running`,
   `Draining`, and `ShuttingDown`:
   1. First `SIGTERM` (or `ServerHandle::shutdown()`) enters `Draining`: `/readyz` flips to
      `503 Service Unavailable`, new logins fail with SQLSTATE `57P01`, idle sessions wake and close
@@ -87,7 +87,7 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
   `strip_leading_sql_comments`, `peek_leading_sql_keyword`, `strip_sql_comments`, and
   `scan_parenthesized_sql` handle `'...'`, `E'...'`, `"..."`, `$tag$...$tag$` dollar quotes, `--`,
   and nested `/* ... */` comments as the sole SQL scanner shared by `rizzdb-sql`, `rizzdb-query`,
-  and `rizzdb-server` ([ADR-0058](../adr/0058-layered-sql-dialect-postgresql-compatibility.md)).
+  and `rizzdb-server` ([ADR-0058](../adr/0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0135](../adr/0135-pgwire-default-and-multi-protocol-server.md)).
 
 ## 3. Pull-Based Resumable Portals & Embedded Facade Parity
 
