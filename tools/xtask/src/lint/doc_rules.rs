@@ -790,7 +790,7 @@ pub(crate) fn markdown_syntax_errors(src: &Source) -> Vec<String> {
                 {
                     let candidate = inner.strip_prefix('/').unwrap_or(inner);
                     let tag = candidate
-                        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                        .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
                         .next()
                         .unwrap_or("");
                     if !tag.is_empty()
@@ -810,6 +810,41 @@ pub(crate) fn markdown_syntax_errors(src: &Source) -> Vec<String> {
     }
     flush_text(&mut pending_text, &mut bad);
     bad
+}
+
+/// Counts prose/reference lines in a living specification under `docs/internals/`,
+/// excluding blank lines and fenced `mermaid` diagram blocks so readable spacing
+/// and visual diagrams are never penalized by the length cap.
+pub(crate) fn living_spec_content_lines(lines: &[String]) -> usize {
+    let mut count = 0usize;
+    let mut mermaid_fence: Option<(u8, usize)> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if let Some((ch, len)) = mermaid_fence {
+            let close_len = trimmed.bytes().take_while(|&b| b == ch).count();
+            if close_len >= len && trimmed[close_len..].trim().is_empty() {
+                mermaid_fence = None;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed.as_bytes().first().copied()
+            && (first == b'`' || first == b'~')
+        {
+            let fence_len = trimmed.bytes().take_while(|&b| b == first).count();
+            if fence_len >= 3 {
+                let info = trimmed[fence_len..].trim();
+                let lang = info.split_whitespace().next().unwrap_or("");
+                if lang.eq_ignore_ascii_case("mermaid") {
+                    mermaid_fence = Some((first, fence_len));
+                    continue;
+                }
+            }
+        }
+        if !trimmed.is_empty() {
+            count += 1;
+        }
+    }
+    count
 }
 
 fn has_unescaped_char(raw: &str, needle: u8) -> bool {
@@ -1032,6 +1067,13 @@ and brace shorthand `crates/rizzdb-log/src/vfs/{batch.rs,io_uring.rs}` must fail
             "\
 - **Valid `multi\n  line` span** and ``nested `tick` `` and `<ok>` and <br> and <https://example.com>.
 
+<details>
+<summary>Details</summary>
+
+Body text.
+
+</details>
+
 | A | B |
 | --- | --- |
 | 1 | 2 | 3 |
@@ -1056,5 +1098,30 @@ unclosed fence
             errs.iter()
                 .any(|e| e.contains("unclosed fenced code block"))
         );
+    }
+
+    #[test]
+    fn living_spec_content_lines_excludes_blank_and_mermaid_blocks() {
+        let src = Source::from_text(
+            "docs/internals/sample.md",
+            "\
+# Title
+
+Intro paragraph.
+
+```mermaid
+flowchart LR
+    a --> b
+```
+
+```rust
+let x = 1;
+```
+
+Tail line.
+",
+        );
+        // Counted: "# Title", "Intro paragraph.", "```rust", "let x = 1;", "```", "Tail line."
+        assert_eq!(living_spec_content_lines(&src.lines), 6);
     }
 }

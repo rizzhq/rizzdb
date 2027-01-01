@@ -17,12 +17,13 @@ use super::{
     CODEC_FNS, FallibleRule, Lint, Res, Rule, Source, WorkspaceSymbols, bare_cargo_bin_exe,
     broken_links, byte_estimator_wildcards, canonical_semantics, crate_srcs, dispatch_uses,
     edge_lines, edge_violates, error_classifier_wildcards, error_string_matching, files, has_word,
-    hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
-    markdown_syntax_errors, memory_method_bans, model_uses, raw_parts_uses, result_string_errors,
-    scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates, thread_locals,
-    tree_features, unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads,
-    unlinked_adr_refs, unlinked_source_refs, unmetered_decode_calls, unranked_sync_locks,
-    unsafe_words, unverified_symbol_refs, user_doc_leaks, whole_reads,
+    hidden_calls, index_gates, is_production_name, is_rust, limit_uses, living_spec_content_lines,
+    lock_reexports, loom_names, markdown_syntax_errors, memory_method_bans, model_uses,
+    raw_parts_uses, result_string_errors, scope_rules, slot_reads, std_locks, test_feature_cfgs,
+    testing_gates, thread_locals, tree_features, unbounded_dynamic_allocations,
+    unbounded_recursion, unbudgeted_blob_reads, unlinked_adr_refs, unlinked_source_refs,
+    unmetered_decode_calls, unranked_sync_locks, unsafe_words, unverified_symbol_refs,
+    user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -882,11 +883,12 @@ impl Lint<'_> {
                 md_syntax.extend(markdown_syntax_errors(&src));
             }
             if src.rel.starts_with("docs/internals/") {
-                if src.lines.len() > MAX_LIVING_SPEC_LINES {
+                let content_lines = living_spec_content_lines(&src.lines);
+                if content_lines > MAX_LIVING_SPEC_LINES {
                     oversized_specs.push(format!(
-                        "{}: {} lines exceeds living-spec cap of {MAX_LIVING_SPEC_LINES} lines (condense in place or split into focused subsystem specs)",
+                        "{}: {} content lines exceeds living-spec cap of {MAX_LIVING_SPEC_LINES} lines (excluding blank lines and mermaid blocks; condense in place or split into focused subsystem specs)",
                         src.rel,
-                        src.lines.len()
+                        content_lines
                     ));
                 }
                 unlinked_sources.extend(unlinked_source_refs(&src));
