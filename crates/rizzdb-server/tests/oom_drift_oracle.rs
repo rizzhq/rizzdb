@@ -266,6 +266,39 @@ fn deterministic_fail_at_kth_alloc_and_retry_after_reclaiming_zero_leak() {
     drop(reused);
     let _ = arb.trim_free_list();
     assert_eq!(arb.snapshot().total_used_bytes, 0);
+
+    // D. Verify thread-scoping: arming `set_fail_after(Some(0))` on this thread must not abort
+    //    infallible heap allocations running concurrently on another thread, while still failing
+    //    the very next allocation on the arming thread.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b_bg = Arc::clone(&barrier);
+    let done_bg = Arc::clone(&done);
+    let bg = std::thread::spawn(move || {
+        b_bg.wait();
+        let mut total = 0usize;
+        while !done_bg.load(std::sync::atomic::Ordering::Acquire) {
+            let v = vec![0xA5u8; 512];
+            total = total.wrapping_add(v.len());
+            std::thread::yield_now();
+        }
+        total
+    });
+    barrier.wait();
+    for _ in 0..8 {
+        let mut tv: TrackedVec<u64> = TrackedVec::new(Arc::clone(&mgr), MemoryClass::Query);
+        ALLOC.set_fail_after(Some(0));
+        let err = tv.try_push(42);
+        ALLOC.clear_fail_after();
+        assert!(
+            err.is_err(),
+            "arming thread must deterministically observe injected OOM even with concurrent allocator activity"
+        );
+        drop(tv);
+        assert_eq!(mgr.used(MemoryClass::Query), 0);
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    assert!(bg.join().unwrap() > 0);
 }
 
 /// 2. Lock-free `MemoryDriftTracker` contract under real `CountingAlloc::live()` attached to

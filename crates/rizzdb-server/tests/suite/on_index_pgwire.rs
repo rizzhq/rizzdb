@@ -116,11 +116,16 @@ fn send_copy_fail(stream: &mut TcpStream, msg: &str) {
 }
 
 fn assert_transient_zero(mgr: &rizzdb_core::MemoryManager, ctx: &str) {
-    for class in [
+    let classes = [
         MemoryClass::Query,
         MemoryClass::TxnSpill,
         MemoryClass::MaintenanceRecovery,
-    ] {
+    ];
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while classes.iter().any(|&c| mgr.used(c) != 0) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for class in classes {
         assert_eq!(
             mgr.used(class),
             0,

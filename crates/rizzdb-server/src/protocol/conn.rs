@@ -623,6 +623,7 @@ fn dispatch_message(
 ) -> io::Result<bool> {
     let tag = frame.tag;
     if state.skip_until_sync {
+        drop(frame);
         if tag == b'S' {
             state.skip_until_sync = false;
             state.cancel_slot.reset();
@@ -638,6 +639,7 @@ fn dispatch_message(
     }
 
     if let Some(err) = frame.oom.take() {
+        drop(frame);
         if tag == b'Q' {
             state.mark_error();
             write_error(stream, sqlstate(&err), &err.to_string())?;
@@ -655,7 +657,7 @@ fn dispatch_message(
     }
 
     match tag {
-        b'Q' => dispatch_simple_query(stream, state, runtime, &frame.body)?,
+        b'Q' => dispatch_simple_query(stream, state, runtime, frame)?,
         b'P' => match handle_parse(state, frame.body, frame.session_slot) {
             Ok(()) => write_parse_complete(stream)?,
             Err(err) => send_extended_error(stream, state, &err)?,
@@ -704,28 +706,35 @@ fn dispatch_message(
             Ok(()) => write_close_complete(stream)?,
             Err(err) => send_extended_error(stream, state, &err)?,
         },
-        b'H' => stream.flush()?,
-        b'S' => match state.finish_implicit_txn() {
-            Ok(()) => {
-                state.cancel_slot.reset();
-                flush_param_statuses(stream, state)?;
-                write_ready(stream, state.ready_status())?;
-                stream.flush()?;
+        b'H' => {
+            drop(frame);
+            stream.flush()?;
+        }
+        b'S' => {
+            drop(frame);
+            match state.finish_implicit_txn() {
+                Ok(()) => {
+                    state.cancel_slot.reset();
+                    flush_param_statuses(stream, state)?;
+                    write_ready(stream, state.ready_status())?;
+                    stream.flush()?;
+                }
+                Err(err) => {
+                    let code = aborted_sqlstate(state, &err);
+                    let msg = format_session_error(state, &err);
+                    state.cancel_slot.reset();
+                    write_error(stream, code, &msg)?;
+                    flush_param_statuses(stream, state)?;
+                    write_ready(stream, state.ready_status())?;
+                    stream.flush()?;
+                }
             }
-            Err(err) => {
-                let code = aborted_sqlstate(state, &err);
-                let msg = format_session_error(state, &err);
-                state.cancel_slot.reset();
-                write_error(stream, code, &msg)?;
-                flush_param_statuses(stream, state)?;
-                write_ready(stream, state.ready_status())?;
-                stream.flush()?;
-            }
-        },
+        }
         // Stray COPY sub-protocol messages outside an active COPY are silently ignored,
         // matching PostgreSQL (`PostgresMain` in `postgres.c`).
         b'd' | b'c' | b'f' => {}
         other => {
+            drop(frame);
             state.mark_error();
             state.skip_until_sync = true;
             write_error(
@@ -747,10 +756,11 @@ fn dispatch_simple_query(
     stream: &mut ClientStream,
     state: &mut SessionState,
     runtime: &ServerRuntime,
-    body: &[u8],
+    frame: crate::wire::WireFrame,
 ) -> io::Result<()> {
-    let raw_sql = body.strip_suffix(b"\0").unwrap_or(body);
+    let raw_sql = frame.body.strip_suffix(b"\0").unwrap_or(&frame.body);
     if raw_sql.contains(&0) {
+        drop(frame);
         state.mark_error();
         state.cancel_slot.reset();
         write_error(
@@ -766,19 +776,18 @@ fn dispatch_simple_query(
     match std::str::from_utf8(raw_sql) {
         Ok(sql) => {
             handle_simple_query(stream, state, runtime, sql)?;
+            drop(frame);
             state.cancel_slot.reset();
             flush_param_statuses(stream, state)?;
             write_ready(stream, state.ready_status())?;
             stream.flush()?;
         }
         Err(e) => {
+            let msg = format!("invalid byte sequence for encoding \"UTF8\": {e}");
+            drop(frame);
             state.mark_error();
             state.cancel_slot.reset();
-            write_error(
-                stream,
-                "22021",
-                &format!("invalid byte sequence for encoding \"UTF8\": {e}"),
-            )?;
+            write_error(stream, "22021", &msg)?;
             flush_param_statuses(stream, state)?;
             write_ready(stream, state.ready_status())?;
             stream.flush()?;

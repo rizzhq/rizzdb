@@ -711,11 +711,10 @@ fn fts_segments_enospc_crash_and_recovery_tight_headroom_fast() {
         },
         ..EngineConfig::default()
     };
-    let engine = Engine::create(
-        Arc::clone(&shared_vfs),
-        base_cfg(Maintenance::Background { workers: 2 }),
-    )
-    .unwrap();
+    // Use `Maintenance::Manual` with deterministic periodic maintenance during the fill phase so
+    // background worker progress cannot race `ENOSPC` under CI load and exceed the 1 MiB recovery
+    // budget; the second recovery pass below still verifies `Maintenance::Background { workers: 2 }`.
+    let engine = Engine::create(Arc::clone(&shared_vfs), base_cfg(Maintenance::Manual)).unwrap();
     let (t, _) = engine
         .create_table(TableDefInput {
             name: "big_fast".into(),
@@ -759,7 +758,13 @@ fn fts_segments_enospc_crash_and_recovery_tight_headroom_fast() {
         }
         let res = res.and_then(|()| tx.commit().map(|_| ()));
         match res {
-            Ok(()) => acked.extend(batch_ids),
+            Ok(()) => {
+                acked.extend(batch_ids);
+                if batch > 0 && batch % 16 == 0 {
+                    let _ = engine.maintain();
+                    let _ = engine.maintain_storage();
+                }
+            }
             Err(_) => {
                 first_err.get_or_insert(batch);
                 if batch > first_err.unwrap() + 2 {

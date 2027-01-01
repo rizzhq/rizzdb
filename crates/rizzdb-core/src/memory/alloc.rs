@@ -52,10 +52,9 @@ mod std_alloc {
         /// Encoded live byte ceiling: `0` means uncapped; `n > 0` means cap is `n - 1` bytes so
         /// `set_cap(Some(0))` enforces a real 0-byte ceiling.
         cap_plus_one: AtomicUsize,
-        /// Encoded deterministic one-shot fail-at-*k*-th-alloc countdown: `0` means disabled;
-        /// `k + 1` lets the next `k` allocations succeed and fails the `(k + 1)`-th allocation
-        /// before atomically disarming to `0` so error handling/reporting can still allocate.
-        fail_after_plus_one: AtomicU64,
+        /// Count of threads with an armed [`CountingAlloc::set_fail_after`] countdown. When `0`,
+        /// [`CountingAlloc::hit_fail_after`] skips TLS access on a single atomic load.
+        fail_after_active: AtomicUsize,
         /// Cumulative number of allocations rejected by `set_cap` or `set_fail_after`.
         injected_failures: AtomicU64,
     }
@@ -84,7 +83,7 @@ mod std_alloc {
                 peak: AtomicUsize::new(0),
                 alloc_count: AtomicU64::new(0),
                 cap_plus_one: AtomicUsize::new(0),
-                fail_after_plus_one: AtomicU64::new(0),
+                fail_after_active: AtomicUsize::new(0),
                 injected_failures: AtomicU64::new(0),
             }
         }
@@ -100,23 +99,31 @@ mod std_alloc {
             self.cap_plus_one.store(encoded, StdOrdering::Release);
         }
 
-        /// Arms deterministic one-shot fail-at-*k*-th-alloc fault injection: `Some(k)` allows the
-        /// next `k` allocations (`alloc` / `alloc_zeroed` / growing `realloc`) to succeed and makes
-        /// the `(k + 1)`-th return null, atomically disarming to `None` so error handling can still
-        /// allocate. `Some(0)` fails the very next allocation; `None` disarms immediately.
+        /// Arms deterministic one-shot fail-at-*k*-th-alloc fault injection **scoped to the calling
+        /// thread**: `Some(k)` allows the next `k` allocations (`alloc` / `alloc_zeroed` / growing
+        /// `realloc`) on this thread to succeed and makes the `(k + 1)`-th return null, disarming
+        /// to `None` so error handling can still allocate. Concurrent threads (such as a test
+        /// harness) are unaffected. `Some(0)` fails the very next allocation; `None` disarms
+        /// immediately.
         pub fn set_fail_after(&self, after: Option<u64>) {
             let encoded = match after {
                 None => 0,
                 Some(k) => k.saturating_add(1),
             };
-            self.fail_after_plus_one
-                .store(encoded, StdOrdering::Release);
+            let _ = FAIL_AFTER_PLUS_ONE.try_with(|cell| {
+                let prev = cell.replace(encoded);
+                if prev == 0 && encoded != 0 {
+                    self.fail_after_active.fetch_add(1, StdOrdering::Release);
+                } else if prev != 0 && encoded == 0 {
+                    self.fail_after_active.fetch_sub(1, StdOrdering::Release);
+                }
+            });
         }
 
-        /// Disarms any pending [`CountingAlloc::set_fail_after`] countdown.
+        /// Disarms any pending [`CountingAlloc::set_fail_after`] countdown on the calling thread.
         #[inline]
         pub fn clear_fail_after(&self) {
-            self.fail_after_plus_one.store(0, StdOrdering::Release);
+            self.set_fail_after(None);
         }
 
         /// Cumulative count of allocations rejected by `set_cap` or `set_fail_after`.
@@ -160,29 +167,28 @@ mod std_alloc {
             }
         }
 
-        /// Lock-free one-shot countdown for [`CountingAlloc::set_fail_after`].
+        /// Thread-scoped one-shot countdown for [`CountingAlloc::set_fail_after`].
         #[inline]
         fn hit_fail_after(&self) -> bool {
-            let mut cur = self.fail_after_plus_one.load(StdOrdering::Acquire);
-            while cur > 0 {
-                let next = cur - 1;
-                match self.fail_after_plus_one.compare_exchange_weak(
-                    cur,
-                    next,
-                    StdOrdering::AcqRel,
-                    StdOrdering::Acquire,
-                ) {
-                    Ok(_) => {
-                        if cur == 1 {
-                            self.injected_failures.fetch_add(1, StdOrdering::Relaxed);
-                            return true;
-                        }
+            if self.fail_after_active.load(StdOrdering::Acquire) == 0 {
+                return false;
+            }
+            FAIL_AFTER_PLUS_ONE
+                .try_with(|cell| {
+                    let cur = cell.get();
+                    if cur == 0 {
                         return false;
                     }
-                    Err(observed) => cur = observed,
-                }
-            }
-            false
+                    let next = cur - 1;
+                    cell.set(next);
+                    if cur == 1 {
+                        self.fail_after_active.fetch_sub(1, StdOrdering::Release);
+                        self.injected_failures.fetch_add(1, StdOrdering::Relaxed);
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false)
         }
 
         #[inline]
@@ -395,10 +401,11 @@ mod std_alloc {
         }
     }
 
-    // thread-local: per-thread CountingAlloc query telemetry observer; holds no SQL or transaction state and is RAII-cleared on drop (ADR-0080, ADR-0113)
+    // thread-local: per-thread CountingAlloc query telemetry observer and thread-scoped fail-at-k countdown; holds no SQL or transaction state and is cleared on drop/trip (ADR-0080, ADR-0113)
     thread_local! {
         static QUERY_ALLOC_REENTRANT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static QUERY_ALLOC_SLOT: core::cell::UnsafeCell<QueryAllocTls> = const { core::cell::UnsafeCell::new(QueryAllocTls::new()) };
+        static FAIL_AFTER_PLUS_ONE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
     }
 
     struct QueryAllocReentrantReset;

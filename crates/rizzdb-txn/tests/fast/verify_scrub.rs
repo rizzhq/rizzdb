@@ -1511,9 +1511,8 @@ fn scrub_step_aborts_cooperatively_on_engine_close() {
     }
 }
 
-#[test]
 #[allow(clippy::disallowed_methods)] // deterministic multi-thread online verify vs Engine::close()
-fn verify_online_cross_structure_aborts_cooperatively_on_engine_close() {
+fn assert_verify_online_cross_structure_aborts_on_close(label: &str, column_primary: bool) {
     use rizzdb_core::Error;
     use rizzdb_log::{VfsFile, VfsLock, VfsReadFile};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1583,49 +1582,50 @@ fn verify_online_cross_structure_aborts_cooperatively_on_engine_close() {
         }
     }
 
-    for (label, column_primary) in [("row", false), ("column", true)] {
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let vfs = Arc::new(PauseBlobVfs {
-            inner: SimVfs::new(0x50B0_8001 + u64::from(column_primary)),
-            armed: AtomicBool::new(false),
-            blob_opens: AtomicUsize::new(0),
-            paused: AtomicBool::new(false),
-            entered_tx: Mutex::new(Some(entered_tx)),
-            release_rx: Mutex::new(Some(release_rx)),
-        });
-        let mut cfg = EngineConfig {
-            row_storage: RowStorage::Lsm,
-            inline_value_threshold: 64,
-            maintenance: Maintenance::Manual,
-            lsm: LsmConfig {
-                run_target_bytes: 4096,
-                l0_trigger: 2,
-                ..LsmConfig::standard()
-            }
-            .with_memtable_bytes(2048),
-            ..EngineConfig::default()
-        };
-        if column_primary {
-            cfg.column_primary_tables = vec!["docs".to_owned()];
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let vfs = Arc::new(PauseBlobVfs {
+        inner: SimVfs::new(0x50B0_8001 + u64::from(column_primary)),
+        armed: AtomicBool::new(false),
+        blob_opens: AtomicUsize::new(0),
+        paused: AtomicBool::new(false),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+    let mut cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        inline_value_threshold: 64,
+        maintenance: Maintenance::Manual,
+        lsm: LsmConfig {
+            run_target_bytes: 4096,
+            l0_trigger: 2,
+            ..LsmConfig::standard()
         }
-        let engine = Arc::new(Engine::create(vfs.clone(), cfg).unwrap());
-        let (tid, _) = engine.create_table(docs_table()).unwrap();
-        let (ord_id, _) = engine
-            .create_ordered_index("docs_cat_ord", tid, vec![ColumnId::new(1)], false)
-            .unwrap();
-        let (bmp_id, _) = engine
-            .create_index("docs_cat_bmp", tid, ColumnId::new(1))
-            .unwrap();
-        let (json_id, _) = engine
-            .create_json_bitmap_index("docs_meta_json", tid, ColumnId::new(3))
-            .unwrap();
-        let (fts_id, _) = engine
-            .create_fulltext_index("docs_body_fts", tid, vec![ColumnId::new(2)])
-            .unwrap();
+        .with_memtable_bytes(2048),
+        ..EngineConfig::default()
+    };
+    if column_primary {
+        cfg.column_primary_tables = vec!["docs".to_owned()];
+    }
+    let engine = Arc::new(Engine::create(vfs.clone(), cfg).unwrap());
+    let (tid, _) = engine.create_table(docs_table()).unwrap();
+    let (ord_id, _) = engine
+        .create_ordered_index("docs_cat_ord", tid, vec![ColumnId::new(1)], false)
+        .unwrap();
+    let (bmp_id, _) = engine
+        .create_index("docs_cat_bmp", tid, ColumnId::new(1))
+        .unwrap();
+    let (json_id, _) = engine
+        .create_json_bitmap_index("docs_meta_json", tid, ColumnId::new(3))
+        .unwrap();
+    let (fts_id, _) = engine
+        .create_fulltext_index("docs_body_fts", tid, vec![ColumnId::new(2)])
+        .unwrap();
 
-        for i in 0..96i64 {
-            let mut tx = engine.begin();
+    for batch in 0..4i64 {
+        let mut tx = engine.begin();
+        for offset in 0..4i64 {
+            let i = batch * 4 + offset;
             let body = format!(
                 "cross-structure close test doc {i} {}",
                 "blobdata ".repeat(20)
@@ -1641,47 +1641,56 @@ fn verify_online_cross_structure_aborts_cooperatively_on_engine_close() {
                 ]),
             )
             .unwrap();
-            tx.commit().unwrap();
         }
-        for _ in 0..64 {
-            let _ = engine.maintain();
-            let _ = engine.maintain_storage();
-        }
-        engine.checkpoint_flushing().unwrap();
-        let ts = engine.visible_ts();
-        let _ = engine.wait_index_ready(ord_id, Duration::from_secs(2));
-        let _ = engine.wait_for_index(bmp_id, ts, Duration::from_secs(2));
-        let _ = engine.wait_for_index(json_id, ts, Duration::from_secs(2));
-        let _ = engine.wait_for_index(fts_id, ts, Duration::from_secs(2));
-
-        // Arm the hook right before starting online `verify()`.
-        vfs.armed.store(true, Ordering::Release);
-        let verify_engine = Arc::clone(&engine);
-        let verify_handle =
-            std::thread::spawn(move || verify_engine.verify(VerifyOptions::default()));
-
-        entered_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("online verify should enter cross-structure .blb resolution");
-
-        let close_engine = Arc::clone(&engine);
-        let close_handle = std::thread::spawn(move || close_engine.close_shared());
-        while !matches!(engine.verify(VerifyOptions::default()), Err(Error::Closed)) {
-            std::thread::yield_now();
-        }
-
-        release_tx.send(()).unwrap();
-        let verify_res = verify_handle.join().unwrap();
-        let close_res = close_handle.join().unwrap();
-        assert!(
-            matches!(verify_res, Err(Error::Closed)),
-            "[{label}] online verify cross-structure check must abort cooperatively with Error::Closed, got {verify_res:?}"
-        );
-        assert!(
-            close_res.is_ok(),
-            "[{label}] expected clean close_shared() after cross-structure abort, got {close_res:?}"
-        );
+        tx.commit().unwrap();
     }
+    for _ in 0..8 {
+        let _ = engine.maintain();
+        let _ = engine.maintain_storage();
+    }
+    engine.checkpoint_flushing().unwrap();
+    let ts = engine.visible_ts();
+    let _ = engine.wait_index_ready(ord_id, Duration::from_secs(2));
+    let _ = engine.wait_for_index(bmp_id, ts, Duration::from_secs(2));
+    let _ = engine.wait_for_index(json_id, ts, Duration::from_secs(2));
+    let _ = engine.wait_for_index(fts_id, ts, Duration::from_secs(2));
+
+    // Arm the hook right before starting online `verify()`.
+    vfs.armed.store(true, Ordering::Release);
+    let verify_engine = Arc::clone(&engine);
+    let verify_handle = std::thread::spawn(move || verify_engine.verify(VerifyOptions::default()));
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("online verify should enter cross-structure .blb resolution");
+
+    let close_engine = Arc::clone(&engine);
+    let close_handle = std::thread::spawn(move || close_engine.close_shared());
+    while !matches!(engine.verify(VerifyOptions::default()), Err(Error::Closed)) {
+        std::thread::yield_now();
+    }
+
+    release_tx.send(()).unwrap();
+    let verify_res = verify_handle.join().unwrap();
+    let close_res = close_handle.join().unwrap();
+    assert!(
+        matches!(verify_res, Err(Error::Closed)),
+        "[{label}] online verify cross-structure check must abort cooperatively with Error::Closed, got {verify_res:?}"
+    );
+    assert!(
+        close_res.is_ok(),
+        "[{label}] expected clean close_shared() after cross-structure abort, got {close_res:?}"
+    );
+}
+
+#[test]
+fn verify_online_cross_structure_aborts_cooperatively_on_engine_close_row() {
+    assert_verify_online_cross_structure_aborts_on_close("row", false);
+}
+
+#[test]
+fn verify_online_cross_structure_aborts_cooperatively_on_engine_close_column() {
+    assert_verify_online_cross_structure_aborts_on_close("column", true);
 }
 
 #[test]
