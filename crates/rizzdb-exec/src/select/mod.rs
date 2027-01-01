@@ -402,8 +402,9 @@ pub(crate) fn plan_rows(s: &BoundSelect, columns: &[(String, DataType)]) -> Opti
                 collect_slots(e, &mut read);
             }
             // Outputs that read no column (a count) need no read once the read answers the
-            // filter.
-            let outputs_read = !read.is_empty();
+            // filter, unless an output references a lazy InitPlan that must fire on live rows.
+            let outputs_read =
+                !read.is_empty() || outputs.iter().any(crate::subquery::has_init_plan);
             if let Some(e) = &filter {
                 collect_slots(e, &mut read);
             }

@@ -205,6 +205,7 @@ pub(super) fn eval_const_expr(e: &TypedExpr) -> Option<Value> {
         catalog_funcs: None,
         scans: &[],
         cte_tables: None,
+        init_plans: None,
     };
     eval_row(e, &[], &[], &env).ok()
 }

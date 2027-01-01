@@ -629,6 +629,9 @@ fn has_subquery_or_volatile_or_fts(e: &TypedExpr) -> bool {
         | TypedExpr::Exists { .. }
         | TypedExpr::InSubquery { .. }
         | TypedExpr::RowInSubquery { .. }
+        | TypedExpr::InitPlan { .. }
+        | TypedExpr::InitIn { .. }
+        | TypedExpr::InitRowIn { .. }
         | TypedExpr::Window { .. } => bad = true,
         TypedExpr::Func { name, .. }
             if crate::fts::is_fts(name) || rizzdb_sql::is_volatile_func(name) =>

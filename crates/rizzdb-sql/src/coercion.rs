@@ -223,10 +223,14 @@ impl TypeCoercer {
                     }
                 }
             }
-            TypedExpr::RowInSet { exprs, .. } => {
+            TypedExpr::RowInSet { exprs, .. } | TypedExpr::InitRowIn { exprs, .. } => {
                 for ex in exprs.iter_mut() {
                     Self::coerce_in_place::<RECURSE>(ex);
                 }
+            }
+            TypedExpr::InitPlan { .. } => {}
+            TypedExpr::InitIn { expr, .. } => {
+                Self::coerce_in_place::<RECURSE>(expr);
             }
             TypedExpr::And(a, b) | TypedExpr::Or(a, b) => {
                 Self::coerce_in_place::<RECURSE>(a);

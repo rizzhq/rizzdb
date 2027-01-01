@@ -43,7 +43,7 @@ into `rizzdb-exec`: inputs are finalized `BoundStatement` / `BoundSelect` / `Typ
 integer `SlotId`s and explicit `Param` nodes ([ADR-0062](../adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md)).
 
 **Algebra nodes (`rizzdb-exec/src/{subquery,select,dml}/`):**
-- **`Statement`:** `Plan(SelectPlan)`, `WithSubqueries` (uncorrelated subqueries), `Apply`,
+- **`Statement`:** `Plan(SelectPlan)`, `WithInitPlans` (lazy uncorrelated subqueries), `Apply`,
   `CorrelatedLeftJoin`, `LateralJoin`, `TableFunc`, `CteScan`, `WithCtes`.
 - **`Source`:** `OneRow`, `Table(TableSource)`, `Aggregate`, `Window`, `ProjectSet` (target-list
   SRFs), `Join(JoinPlan)`, `Derived(Statement)`, `Union` (`UNION`/`INTERSECT`/`EXCEPT [ALL]`).
@@ -195,14 +195,23 @@ and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-exp
 ## 6. Correlated Subqueries, Bounded CTE DAG & Spilling Operators
 
 **Subqueries & CTE DAG (`rizzdb-exec/src/subquery/`):**
-- **Uncorrelated subqueries (`WithSubqueries`):** Evaluated once per execution before the outer
-  statement; scalar/truth/`IN`-set/array results are folded into the outer plan so access paths see
-  them as constants.
-- **Correlated subqueries:** `WHERE` `[NOT] EXISTS` / `IN` conjuncts decorrelate into semi/anti
-  joins (`decorrelate.rs`). General correlated shapes run via `Apply` / `CorrelatedLeftJoin` /
-  `LateralJoin` with outer slots passed as trailing parameters, per-distinct-outer-key memoization
-  guarded by exhaustive recursive `is_volatile()`, short-circuit reachability guards for `CASE`/
-  `AND`/`OR` (never executing unreachable erroring branches), and aggregate-argument pull-down.
+- **Uncorrelated subqueries (`WithInitPlans` & `InitPlanArena`):** Non-volatile uncorrelated
+  scalar, `EXISTS`, `ARRAY`, `IN`, and row-`IN` subqueries lower inline to
+  `TypedExpr::{InitPlan, InitIn, InitRowIn}` slots evaluated lazily on the first live row that
+  actually reaches the expression (honoring empty inputs, `LEFT`/`RIGHT`/`FULL`/`ANTI` joins,
+  `LIMIT 0` short-circuiting, `HAVING`, `CASE`, `COALESCE`, `AND`, and `OR` without eager
+  execution or empty-probe heuristics). `InitPlanArena` captures the defining query level's
+  `Env` (`params`, `cte_tables`, `scans`, `rc`, and parent `InitPlanLookup`), caches results once
+  with RAII `Reservation`s, and streams `WithInitPlans` output directly without spooling. Top-level
+  uncorrelated `WHERE ... IN` / row-`IN` conjuncts pull batch 1 under `SpeculativeGuard` and fall
+  back cleanly to a pre-planned spillable `JoinKind::Semi` (`semi_fallback`) if set
+  materialization exceeds `QueryMemoryPool`.
+- **Correlated & volatile subqueries:** `WHERE` `[NOT] EXISTS` / `IN` conjuncts decorrelate into
+  semi/anti joins (`decorrelate.rs`). General correlated and volatile uncorrelated shapes run via
+  `Apply` / `CorrelatedLeftJoin` / `LateralJoin` with outer slots passed as trailing parameters,
+  per-distinct-outer-key memoization guarded by exhaustive recursive `is_volatile()`, short-circuit
+  reachability guards for `CASE`/`AND`/`OR` (never executing unreachable erroring branches), and
+  aggregate-argument pull-down.
 - **Bounded CTE DAG & `CteSpool`:** Non-recursive CTEs inline by move only when
   `ref_count == 1 && !recursive && !volatile` (or under `NOT MATERIALIZED` when non-volatile and
   cumulative expanded nodes stay within `MAX_CTE_INLINE_NODES = 2_048`). Volatile, recursive,
@@ -210,8 +219,7 @@ and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-exp
   into a shared spillable `Arc<CteSpool>` (`InMem` or VFS `SpillFile` with independent
   `SpillReader`s per `CteScan` and proactive `scan_batch_headroom` spilling). `WITH RECURSIVE`
   executes a semi-naive fixpoint loop over `CteSpool` with `SqlSetKey` deduplication for `UNION`.
-  `WithCtes` and `WithSubqueries` return strict RAII `SpillableBatchIter` holding their
-  `Reservation` or `OwnedSpillReader` until iterator drop.
+  `WithCtes` streams via `HoldIter` keeping CTE `Reservation`s alive until iterator drop.
 
 **VFS-backed disk spilling (`rizzdb-exec/src/spill.rs`):**
 - On `Reservation::try_grow` refusal, blocking operators allocate private

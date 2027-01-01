@@ -202,7 +202,40 @@ pub enum TypedExpr {
         /// `true` for `NOT IN`.
         negated: bool,
     },
+    /// Reference to a lazily evaluated uncorrelated subquery (`Scalar`, `EXISTS`, `ARRAY`)
+    /// cached in the enclosing `WithInitPlans` arena.
+    InitPlan {
+        /// Slot index in the enclosing `WithInitPlans` arena.
+        id: InitPlanId,
+        /// Static expression type.
+        ty: ExprType,
+    },
+    /// Lazily evaluated uncorrelated `expr [NOT] IN (SELECT ...)` backed by an `InitPlan` slot.
+    InitIn {
+        /// Slot index in the enclosing `WithInitPlans` arena.
+        id: InitPlanId,
+        /// Bound left-hand expression.
+        expr: Box<TypedExpr>,
+        /// Subquery output column type.
+        rhs_type: DataType,
+        /// `true` for `NOT IN`.
+        negated: bool,
+    },
+    /// Lazily evaluated uncorrelated `(e0, e1, ...) [NOT] IN (SELECT ...)` backed by an
+    /// `InitPlan` slot.
+    InitRowIn {
+        /// Slot index in the enclosing `WithInitPlans` arena.
+        id: InitPlanId,
+        /// Bound left-hand tuple elements.
+        exprs: Vec<TypedExpr>,
+        /// `true` for `NOT IN`.
+        negated: bool,
+    },
 }
+
+/// Slot identifier for a lazily evaluated uncorrelated subquery inside `WithInitPlans`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InitPlanId(pub usize);
 
 /// Window function kind in [`TypedExpr::Window`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,13 +437,15 @@ impl TypedExpr {
             | Self::Param { .. }
             | Self::Exists { .. }
             | Self::ScalarSubquery { .. }
-            | Self::ArraySubquery { .. } => {}
+            | Self::ArraySubquery { .. }
+            | Self::InitPlan { .. } => {}
             Self::Cast { expr: a, .. }
             | Self::Neg { expr: a, .. }
             | Self::Not(a)
             | Self::IsNull(a)
             | Self::InSet { expr: a, .. }
-            | Self::InSubquery { expr: a, .. } => f(a),
+            | Self::InSubquery { expr: a, .. }
+            | Self::InitIn { expr: a, .. } => f(a),
             Self::BinOp { lhs, rhs, .. } | Self::Cmp { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
@@ -483,7 +518,9 @@ impl TypedExpr {
                     row.iter_mut().for_each(&mut f);
                 }
             }
-            Self::RowInSubquery { exprs, .. } | Self::RowInSet { exprs, .. } => {
+            Self::RowInSubquery { exprs, .. }
+            | Self::RowInSet { exprs, .. }
+            | Self::InitRowIn { exprs, .. } => {
                 exprs.iter_mut().for_each(f);
             }
         }
@@ -498,13 +535,15 @@ impl TypedExpr {
             | Self::Param { .. }
             | Self::Exists { .. }
             | Self::ScalarSubquery { .. }
-            | Self::ArraySubquery { .. } => {}
+            | Self::ArraySubquery { .. }
+            | Self::InitPlan { .. } => {}
             Self::Cast { expr: a, .. }
             | Self::Neg { expr: a, .. }
             | Self::Not(a)
             | Self::IsNull(a)
             | Self::InSet { expr: a, .. }
-            | Self::InSubquery { expr: a, .. } => f(a),
+            | Self::InSubquery { expr: a, .. }
+            | Self::InitIn { expr: a, .. } => f(a),
             Self::BinOp { lhs, rhs, .. } | Self::Cmp { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
@@ -577,7 +616,9 @@ impl TypedExpr {
                     row.iter().for_each(&mut f);
                 }
             }
-            Self::RowInSubquery { exprs, .. } | Self::RowInSet { exprs, .. } => {
+            Self::RowInSubquery { exprs, .. }
+            | Self::RowInSet { exprs, .. }
+            | Self::InitRowIn { exprs, .. } => {
                 exprs.iter().for_each(f);
             }
         }
@@ -596,7 +637,8 @@ impl TypedExpr {
             | Self::Case { ty, .. }
             | Self::Func { ty, .. }
             | Self::Window { ty, .. }
-            | Self::ScalarSubquery { ty, .. } => *ty,
+            | Self::ScalarSubquery { ty, .. }
+            | Self::InitPlan { ty, .. } => *ty,
             Self::Cast { target, .. } => ExprType::Known(target.output_data_type()),
             Self::Agg { ty, .. } | Self::ArraySubquery { ty, .. } => ExprType::Known(*ty),
             Self::Cmp { .. }
@@ -611,7 +653,9 @@ impl TypedExpr {
             | Self::RowCompare { .. }
             | Self::RowInList { .. }
             | Self::RowInSubquery { .. }
-            | Self::RowInSet { .. } => ExprType::Known(DataType::Bool),
+            | Self::RowInSet { .. }
+            | Self::InitIn { .. }
+            | Self::InitRowIn { .. } => ExprType::Known(DataType::Bool),
         }
     }
 

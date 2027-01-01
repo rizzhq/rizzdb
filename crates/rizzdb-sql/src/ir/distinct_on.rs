@@ -457,6 +457,35 @@ fn expr_eq_compound(a: &TypedExpr, b: &TypedExpr, scope_map: &mut Vec<(ScopeId, 
                 negated: n2,
             },
         ) => n1 == n2 && v1 == v2 && expr_slice_eq(e1, e2, scope_map),
+        (TypedExpr::InitPlan { id: id1, ty: t1 }, TypedExpr::InitPlan { id: id2, ty: t2 }) => {
+            id1 == id2 && t1 == t2
+        }
+        (
+            TypedExpr::InitIn {
+                id: id1,
+                expr: e1,
+                rhs_type: r1,
+                negated: n1,
+            },
+            TypedExpr::InitIn {
+                id: id2,
+                expr: e2,
+                rhs_type: r2,
+                negated: n2,
+            },
+        ) => id1 == id2 && r1 == r2 && n1 == n2 && expr_eq_inner(e1, e2, scope_map),
+        (
+            TypedExpr::InitRowIn {
+                id: id1,
+                exprs: e1,
+                negated: n1,
+            },
+            TypedExpr::InitRowIn {
+                id: id2,
+                exprs: e2,
+                negated: n2,
+            },
+        ) => id1 == id2 && n1 == n2 && expr_slice_eq(e1, e2, scope_map),
         _ => false,
     }
 }

@@ -150,6 +150,14 @@ pub enum CompiledExpr {
     },
     /// `CAST(expr AS DOUBLE PRECISION)` of an `Int64` expression.
     IntToFloat(Box<CompiledExpr>),
+    /// Lazily evaluated uncorrelated subquery slot (`Scalar`, `EXISTS`, `ARRAY`) read from
+    /// `Env`'s `InitPlanArena` on non-empty batches only (`may_error() == true`).
+    InitPlan {
+        /// Slot index in the active `InitPlanArena`.
+        id: rizzdb_sql::InitPlanId,
+        /// Static expression data type.
+        dt: DataType,
+    },
     /// A bound expression no vector kernel covers, evaluated row by row inside the batch
     /// (`eval_typed_expr`) and collected into a column of its static type.
     Row {
@@ -177,6 +185,7 @@ impl CompiledExpr {
             | Self::Neg { dt, .. }
             | Self::CaseCond { dt, .. }
             | Self::CaseSimple { dt, .. }
+            | Self::InitPlan { dt, .. }
             | Self::Row { dt, .. } => *dt,
             Self::CaseTextToIntLut { .. } | Self::CaseIntBands { .. } => DataType::Int64,
             Self::IntToFloat(_) => DataType::Float64,
@@ -192,12 +201,16 @@ impl CompiledExpr {
     }
 
     /// Returns `true` if evaluating this expression on a row can produce a runtime error
-    /// (arithmetic overflow or division by zero) and therefore must be short-circuited in `CASE`.
+    /// (arithmetic overflow, division by zero, or lazy `InitPlan` evaluation) and therefore must
+    /// be short-circuited in `CASE`.
     pub(super) fn may_error(&self) -> bool {
         let mut stack = vec![self];
         while let Some(cur) = stack.pop() {
             match cur {
-                Self::BinOp { .. } | Self::Neg { .. } | Self::Row { .. } => return true,
+                Self::BinOp { .. }
+                | Self::Neg { .. }
+                | Self::InitPlan { .. }
+                | Self::Row { .. } => return true,
                 Self::Col { .. }
                 | Self::Lit { .. }
                 | Self::InTextLits { .. }
@@ -267,6 +280,7 @@ impl Drop for CompiledExpr {
                 | CompiledExpr::InIntLits { .. }
                 | CompiledExpr::CaseTextToIntLut { .. }
                 | CompiledExpr::CaseIntBands { .. }
+                | CompiledExpr::InitPlan { .. }
                 | CompiledExpr::Row { .. } => {}
                 CompiledExpr::BinOp { lhs, rhs, .. }
                 | CompiledExpr::Cmp { lhs, rhs, .. }
@@ -469,11 +483,13 @@ pub(super) fn row_evaluable(expr: &rizzdb_sql::TypedExpr) -> bool {
             | TypedExpr::RowInSubquery { .. }
             | TypedExpr::ScalarSubquery { .. }
             | TypedExpr::ArraySubquery { .. } => return false,
+            TypedExpr::InitPlan { .. } => {}
             TypedExpr::Cast { expr, .. }
             | TypedExpr::Neg { expr, .. }
             | TypedExpr::Not(expr)
             | TypedExpr::IsNull(expr)
-            | TypedExpr::InSet { expr, .. } => stack.push((expr, next)),
+            | TypedExpr::InSet { expr, .. }
+            | TypedExpr::InitIn { expr, .. } => stack.push((expr, next)),
             TypedExpr::BinOp { lhs, rhs, .. }
             | TypedExpr::Cmp { lhs, rhs, .. }
             | TypedExpr::Like {
@@ -505,7 +521,9 @@ pub(super) fn row_evaluable(expr: &rizzdb_sql::TypedExpr) -> bool {
                     stack.push((el, next));
                 }
             }
-            TypedExpr::Func { args, .. } | TypedExpr::RowInSet { exprs: args, .. } => {
+            TypedExpr::Func { args, .. }
+            | TypedExpr::RowInSet { exprs: args, .. }
+            | TypedExpr::InitRowIn { exprs: args, .. } => {
                 for a in args {
                     stack.push((a, next));
                 }
@@ -792,6 +810,13 @@ pub(super) fn compile_typed_expr_hint(
             null_hint,
             budget,
         ),
+        TypedExpr::InitPlan { id, ty } => {
+            let dt = ty
+                .as_data_type()
+                .or(null_hint)
+                .ok_or(CompileSkip::NeedsNullHint)?;
+            Ok(CompiledExpr::InitPlan { id: *id, dt })
+        }
         TypedExpr::Column(_)
         | TypedExpr::UnresolvedColumn(_)
         | TypedExpr::Func { .. }
@@ -805,6 +830,8 @@ pub(super) fn compile_typed_expr_hint(
         | TypedExpr::RowInList { .. }
         | TypedExpr::RowInSubquery { .. }
         | TypedExpr::RowInSet { .. }
+        | TypedExpr::InitIn { .. }
+        | TypedExpr::InitRowIn { .. }
         | TypedExpr::Exists { .. }
         | TypedExpr::ScalarSubquery { .. }
         | TypedExpr::ArraySubquery { .. } => Err(CompileSkip::Unsupported),

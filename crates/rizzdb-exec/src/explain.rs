@@ -278,6 +278,20 @@ pub(crate) fn expr(e: &TypedExpr, name: &dyn Fn(usize) -> String) -> String {
         }
         TypedExpr::ScalarSubquery { .. } => "(subquery)".to_owned(),
         TypedExpr::ArraySubquery { .. } => "ARRAY(subquery)".to_owned(),
+        TypedExpr::InitPlan { id, .. } => format!("$init_{}", id.0),
+        TypedExpr::InitIn {
+            id, expr, negated, ..
+        } => {
+            let op = if *negated { "NOT IN" } else { "IN" };
+            format!("({} {op} ($init_{}))", x(expr), id.0)
+        }
+        TypedExpr::InitRowIn {
+            id, exprs, negated, ..
+        } => {
+            let op = if *negated { "NOT IN" } else { "IN" };
+            let l: Vec<String> = exprs.iter().map(x).collect();
+            format!("(ROW({}) {op} ($init_{}))", l.join(", "), id.0)
+        }
     }
 }
 

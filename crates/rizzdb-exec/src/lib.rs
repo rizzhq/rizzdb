@@ -268,6 +268,7 @@ impl PreparedWrite {
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
             scans: &scans,
             cte_tables: None,
+            init_plans: None,
         };
         self.plan.run(env, writer, capture)
     }
@@ -418,6 +419,7 @@ impl Prepared {
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
             scans: &[],
             cte_tables: None,
+            init_plans: None,
         };
         let names: Vec<String> = self.columns.iter().map(|(n, _)| n.clone()).collect();
         let mut out = explain::Lines::default();
@@ -443,6 +445,7 @@ impl Prepared {
             catalog_funcs: ctx.catalog_funcs().map(|f| f as &expr::CatalogFuncs),
             scans: &params.scans,
             cte_tables: None,
+            init_plans: None,
         };
         self.plan.run(env, storage)
     }

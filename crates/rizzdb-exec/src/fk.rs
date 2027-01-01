@@ -272,6 +272,7 @@ fn eval_fk_default_value(
                 catalog_funcs,
                 scans: &[],
                 cte_tables: None,
+                init_plans: None,
             };
             let raw = crate::expr::eval_row(&bound.expr, &[], &[], &env)?;
             raw.coerce_for_assignment_with_enums(dt, rc.time_zone(), &|id| txn.enum_def(id))?
@@ -296,6 +297,7 @@ fn checked_child(
         catalog_funcs,
         scans: &[],
         cte_tables: None,
+        init_plans: None,
     };
     let (child_schema, _) = rizzdb_core::split_schema_name(&def.name);
     let cat = TxnEnumCatalog { txn, child_schema };

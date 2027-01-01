@@ -126,6 +126,9 @@ impl SelectPlan {
             Some(c) => self.count(c, &env, "LIMIT")?,
             None => None,
         };
+        if limit == Some(0) {
+            return Ok(Box::new(std::iter::empty()));
+        }
         let has_distinct_on = !self.distinct_on.is_empty();
         let keep = limit.map(|n| n.saturating_add(offset));
         let pushdown_keep = if has_distinct_on || self.fetch_with_ties {
@@ -206,6 +209,9 @@ impl SelectPlan {
                     .into(),
             });
         };
+        if limit == Some(0) {
+            return Ok(Box::new(std::iter::empty()));
+        }
         let lock = self
             .locking
             .iter()

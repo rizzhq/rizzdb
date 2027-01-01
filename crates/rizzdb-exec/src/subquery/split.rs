@@ -105,7 +105,7 @@ fn outside_aggregates(e: &TypedExpr, in_guard: bool) -> bool {
         return true;
     }
     if let Some(q) = subquery_of(e) {
-        if q.outer_refs.is_empty() && (in_guard || q.is_volatile()) {
+        if q.outer_refs.is_empty() && q.is_volatile() {
             return true;
         }
         return match e {
@@ -955,21 +955,9 @@ pub(crate) fn select_is_pure_infallible(q: &BoundSelect) -> bool {
         })
 }
 
-fn uncorrelated_needs_lazy_in_guard(e: &TypedExpr, q: &BoundSelect) -> bool {
-    match e {
-        TypedExpr::ScalarSubquery { .. } | TypedExpr::ArraySubquery { .. } => true,
-        TypedExpr::Exists { .. }
-        | TypedExpr::InSubquery { .. }
-        | TypedExpr::RowInSubquery { .. } => !select_is_pure_infallible(q),
-        _ => true,
-    }
-}
-
 fn expr_has_lazy_uncorrelated(e: &TypedExpr, in_guard: bool) -> bool {
     if let Some(q) = subquery_of(e) {
-        if q.outer_refs.is_empty()
-            && (q.is_volatile() || (in_guard && uncorrelated_needs_lazy_in_guard(e, q)))
-        {
+        if q.outer_refs.is_empty() && q.is_volatile() {
             return true;
         }
         return match e {
@@ -989,14 +977,10 @@ fn expr_has_lazy_uncorrelated(e: &TypedExpr, in_guard: bool) -> bool {
     found
 }
 
-/// Whether `e` is a correlated subquery OR a volatile/guarded subquery that must be evaluated
-/// lazily via `Apply`.
-pub(crate) fn is_apply_subquery(e: &TypedExpr, guarded: bool) -> bool {
-    subquery_of(e).is_some_and(|q| {
-        !q.outer_refs.is_empty()
-            || q.is_volatile()
-            || (guarded && uncorrelated_needs_lazy_in_guard(e, q))
-    })
+/// Whether `e` is a correlated subquery OR a volatile uncorrelated subquery that must be
+/// evaluated per row via `Apply`.
+pub(crate) fn is_apply_subquery(e: &TypedExpr, _guarded: bool) -> bool {
+    subquery_of(e).is_some_and(|q| !q.outer_refs.is_empty() || q.is_volatile())
 }
 
 /// Configuration for guarded subquery extraction (`pull_correlated`, `pull_correlated_guarded`,

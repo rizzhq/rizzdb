@@ -199,12 +199,14 @@ impl TypedExpr {
             Self::Column(_)
             | Self::UnresolvedColumn(_)
             | Self::Literal(_, _)
-            | Self::Param { .. } => false,
+            | Self::Param { .. }
+            | Self::InitPlan { .. } => false,
             Self::Cast { expr, .. }
             | Self::Neg { expr, .. }
             | Self::Not(expr)
             | Self::IsNull(expr)
-            | Self::InSet { expr, .. } => expr.is_volatile(),
+            | Self::InSet { expr, .. }
+            | Self::InitIn { expr, .. } => expr.is_volatile(),
             Self::BinOp { lhs, rhs, .. }
             | Self::Cmp { lhs, rhs, .. }
             | Self::And(lhs, rhs)
@@ -262,7 +264,9 @@ impl TypedExpr {
                 lhs.iter().any(Self::is_volatile)
                     || rows.iter().any(|r| r.iter().any(Self::is_volatile))
             }
-            Self::RowInSet { exprs, .. } => exprs.iter().any(Self::is_volatile),
+            Self::RowInSet { exprs, .. } | Self::InitRowIn { exprs, .. } => {
+                exprs.iter().any(Self::is_volatile)
+            }
             Self::RowInSubquery {
                 exprs, subquery, ..
             } => exprs.iter().any(Self::is_volatile) || subquery.is_volatile(),

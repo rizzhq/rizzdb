@@ -30,6 +30,7 @@ fn in_int_lits_covers_int16_int32_int64_and_preserves_nulls() {
         catalog_funcs: None,
         scans: &[],
         cte_tables: None,
+        init_plans: None,
     };
     // >16 literals exercise the sorted binary-search branch; duplicates and out-of-range
     // i64 values are handled cleanly without narrowing overflow.
@@ -98,6 +99,7 @@ fn vectorized_int16_int32_float32_arith_neg_cmp_and_errors() {
         catalog_funcs: None,
         scans: &[],
         cte_tables: None,
+        init_plans: None,
     };
     let col_expr = |slot: usize, dt: DataType| {
         TypedExpr::Column(ColumnBinding {
@@ -209,6 +211,7 @@ fn depth_10_000_eval_and_compiled_drop_never_overflow_stack() {
         catalog_funcs: None,
         scans: &[],
         cte_tables: None,
+        init_plans: None,
     };
 
     // Row evaluator hits DepthBudget cleanly.

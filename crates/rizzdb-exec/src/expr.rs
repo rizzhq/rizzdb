@@ -60,6 +60,68 @@ pub struct Env<'a> {
     /// Materialized and recursive CTE spools keyed by CTE name.
     pub cte_tables:
         Option<EnvRef<'a, rizzdb_core::FxMap<String, std::sync::Arc<crate::subquery::CteSpool>>>>,
+    /// Lazily evaluated uncorrelated subquery arena for the active `WithInitPlans` scope.
+    pub(crate) init_plans: Option<std::rc::Rc<dyn crate::subquery::InitPlanLookup + 'a>>,
+}
+
+impl<'a> Env<'a> {
+    /// Builds a standalone expression evaluation environment (no active scans, CTEs, or
+    /// `InitPlan` arena).
+    #[must_use]
+    pub fn new(
+        params: &'a [Value],
+        rc: &'a dyn Resources,
+        catalog_funcs: Option<&'a CatalogFuncs>,
+    ) -> Self {
+        Self {
+            params: EnvRef::Borrowed(params),
+            rc,
+            catalog_funcs,
+            scans: &[],
+            cte_tables: None,
+            init_plans: None,
+        }
+    }
+
+    pub(crate) fn eval_init_scalar(&self, id: rizzdb_sql::InitPlanId) -> Result<Value> {
+        let arena = self.init_plans.as_deref().ok_or_else(|| {
+            invalid(format!(
+                "InitPlan slot #{} evaluated without active InitPlanArena",
+                id.0
+            ))
+        })?;
+        arena.eval_scalar(id)
+    }
+
+    pub(crate) fn eval_init_in(
+        &self,
+        id: rizzdb_sql::InitPlanId,
+        lhs: &Value,
+        negated: bool,
+    ) -> Result<Value> {
+        let arena = self.init_plans.as_deref().ok_or_else(|| {
+            invalid(format!(
+                "InitIn slot #{} evaluated without active InitPlanArena",
+                id.0
+            ))
+        })?;
+        arena.eval_in(id, lhs, negated)
+    }
+
+    pub(crate) fn eval_init_row_in(
+        &self,
+        id: rizzdb_sql::InitPlanId,
+        lhs: &[Value],
+        negated: bool,
+    ) -> Result<Value> {
+        let arena = self.init_plans.as_deref().ok_or_else(|| {
+            invalid(format!(
+                "InitRowIn slot #{} evaluated without active InitPlanArena",
+                id.0
+            ))
+        })?;
+        arena.eval_row_in(id, lhs, negated)
+    }
 }
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -472,6 +534,22 @@ pub fn eval_row_with_budget(
                 vals.push(eval_row_with_budget(ex, row, outer_rows, env, budget)?);
             }
             values.eval_in_tz(&vals, *negated, env.rc.time_zone())
+        }
+        TypedExpr::InitPlan { id, .. } => env.eval_init_scalar(*id),
+        TypedExpr::InitIn {
+            id, expr, negated, ..
+        } => {
+            let lv = eval_row_with_budget(expr, row, outer_rows, env, budget)?;
+            env.eval_init_in(*id, &lv, *negated)
+        }
+        TypedExpr::InitRowIn {
+            id, exprs, negated, ..
+        } => {
+            let mut vals = Vec::with_capacity(exprs.len());
+            for ex in exprs {
+                vals.push(eval_row_with_budget(ex, row, outer_rows, env, budget)?);
+            }
+            env.eval_init_row_in(*id, &vals, *negated)
         }
     }
 }

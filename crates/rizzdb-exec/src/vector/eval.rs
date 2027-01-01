@@ -94,6 +94,13 @@ pub fn eval_column_with_budget(
             env,
             budget,
         ),
+        CompiledExpr::InitPlan { id, dt } => {
+            if n == 0 {
+                return Ok(null_column(*dt, 0));
+            }
+            let val = env.eval_init_scalar(*id)?;
+            Ok(lit_column(&val, *dt, n))
+        }
         CompiledExpr::Row { expr, dt } => eval_row_column(expr, *dt, batch, env),
     }
 }

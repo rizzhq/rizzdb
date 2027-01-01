@@ -8,7 +8,7 @@ use rizzdb_core::ast::Order;
 use rizzdb_core::ctx::{Reservation, Resources};
 use rizzdb_core::query_memory::{columns_bytes, value_bytes};
 use rizzdb_core::{Column, DataType, Result, ResultBatch, SqlSetKey, Value};
-use rizzdb_txn::{OwnedSpillReader, SpillFile, SpillReader};
+use rizzdb_txn::{SpillFile, SpillReader};
 
 use crate::expr::Env;
 use crate::spill::RunSorter;
@@ -162,56 +162,8 @@ fn read_metered_spill_batch(
     Ok(builder.finish())
 }
 
-/// Strict RAII batch iterator that keeps its [`Reservation`] (or [`OwnedSpillReader`]) alive
-/// until every batch is consumed or the iterator is dropped.
-pub(crate) enum SpillableBatchIter<'a> {
-    InMem {
-        iter: std::vec::IntoIter<ResultBatch>,
-        _held: Reservation<'a>,
-    },
-    Spilled {
-        reader: OwnedSpillReader,
-        peeked: Option<Vec<Value>>,
-        types: Vec<DataType>,
-        rc: &'a dyn Resources,
-        done: bool,
-    },
-}
-
-impl Iterator for SpillableBatchIter<'_> {
-    type Item = Result<ResultBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::InMem { iter, .. } => iter.next().map(Ok),
-            Self::Spilled {
-                reader,
-                peeked,
-                types,
-                rc,
-                done,
-            } => {
-                if *done {
-                    return None;
-                }
-                match read_metered_spill_batch(|| reader.next_row(), peeked, types, *rc) {
-                    Ok(Some(b)) => Some(Ok(b)),
-                    Ok(None) => {
-                        *done = true;
-                        None
-                    }
-                    Err(e) => {
-                        *done = true;
-                        Some(Err(e))
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Coalesces small batches into a [`CteSpool`] or [`SpillableBatchIter`], automatically spilling
-/// to a VFS [`SpillFile`] when `Reservation::try_grow` refuses.
+/// Coalesces small batches into a [`CteSpool`], automatically spilling to a VFS [`SpillFile`]
+/// when `Reservation::try_grow` refuses.
 pub(crate) struct CteSpoolBuilder<'a> {
     state: BuilderState,
     held: Reservation<'a>,
@@ -410,35 +362,6 @@ impl<'a> CteSpoolBuilder<'a> {
         };
         #[allow(clippy::arc_with_non_send_sync)]
         Ok((Arc::new(CteSpool { inner }), self.held))
-    }
-
-    /// Finishes into a strict RAII [`SpillableBatchIter`] owning the [`Reservation`] or
-    /// [`OwnedSpillReader`].
-    pub(crate) fn finish_iter(self, rc: &'a dyn Resources) -> Result<SpillableBatchIter<'a>> {
-        match self.state {
-            BuilderState::InMem {
-                mut batches,
-                pending,
-                pending_len,
-            } => {
-                if let Some(cols) = pending
-                    && pending_len > 0
-                {
-                    batches.push(ResultBatch::new(cols));
-                }
-                Ok(SpillableBatchIter::InMem {
-                    iter: batches.into_iter(),
-                    _held: self.held,
-                })
-            }
-            BuilderState::Spilled { file } => Ok(SpillableBatchIter::Spilled {
-                reader: file.into_reader()?,
-                peeked: None,
-                types: self.types,
-                rc,
-                done: false,
-            }),
-        }
     }
 }
 

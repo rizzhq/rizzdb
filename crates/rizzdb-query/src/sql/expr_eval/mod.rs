@@ -42,13 +42,7 @@ pub(super) fn eval_typed_expr_with_catalog(
     outer_rows: &[&[Value]],
     catalog_funcs: &rizzdb_exec::ctx::CatalogFuncs,
 ) -> Result<Value> {
-    let env = rizzdb_exec::expr::Env {
-        params: rizzdb_exec::expr::EnvRef::Borrowed(&[]),
-        rc: res,
-        catalog_funcs: Some(catalog_funcs),
-        scans: &[],
-        cte_tables: None,
-    };
+    let env = rizzdb_exec::expr::Env::new(&[], res, Some(catalog_funcs));
     rizzdb_exec::expr::eval_row(expr, row, outer_rows, &env)
 }
 

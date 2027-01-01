@@ -16,7 +16,11 @@ fn exec_under_pool(
     pool: &Arc<QueryMemoryPool>,
     sql: &str,
 ) -> rizzdb_core::Result<Vec<Vec<Value>>> {
-    let stmt = Arc::new(Statement::new().metered(Some(pool)));
+    let stmt = Arc::new(
+        Statement::new()
+            .metered(Some(pool))
+            .without_free_allowance(),
+    );
     let prep = prepare_sql(sql)?;
     match prep.execute_with(engine, &[], &stmt)? {
         SqlResult::Query(rs) => Ok(rs.to_rows()),
@@ -478,14 +482,15 @@ fn exec_subq_r6_correlated_filter_guards_apply_order_empty_where_and_spilled_win
         ),
         vec![vec![Value::Int32(99)]]
     );
-    // Unsupported guarded subquery in RIGHT JOIN ON must NOT silently fall through to eager eval.
-    assert!(
-        execute_sql(
+    // Guarded uncorrelated subquery in RIGHT JOIN ON short-circuits cleanly behind `false AND ...`
+    // via lazy InitPlan evaluation, emitting the unmatched right row with NULL left columns.
+    assert_eq!(
+        query_rows(
             &engine,
             "SELECT o.id FROM t_out o RIGHT JOIN t_ok ok \
              ON (o.k = ok.k AND false AND (SELECT 1 / 0) = 1)"
-        )
-        .is_err()
+        ),
+        vec![vec![Value::Null]]
     );
 
     // 3. P1 #3: Apply::run must evaluate multi-step volatile expressions row-major (row 0 step 0,
@@ -1058,4 +1063,198 @@ fn exec_subq_r9_invariants_window_outer_join_decorrelate_and_lazy_nav_oracle() {
         ),
         vec![vec![Value::Int64(1), Value::Int64(2)]]
     );
+}
+
+#[test]
+fn lazy_init_plan_outer_join_limit_zero_agg_and_streaming_oracle() {
+    use rizzdb_query::StreamItem;
+
+    let cfg = EngineConfig {
+        stream_batch_rows: 16,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(SimVfs::new(0x5099)), cfg).unwrap();
+    execute_sql(&engine, "CREATE TABLE empty_a (id BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(&engine, "CREATE TABLE empty_b (id BIGINT PRIMARY KEY)").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE live_a (id BIGINT PRIMARY KEY, x BIGINT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE live_b (id BIGINT PRIMARY KEY, y BIGINT)",
+    )
+    .unwrap();
+    execute_sql(&engine, "INSERT INTO live_a VALUES (1, 10), (2, 20)").unwrap();
+    execute_sql(&engine, "INSERT INTO live_b VALUES (1, 100), (3, 300)").unwrap();
+
+    let assert_div_zero = |sql: &str| {
+        let err =
+            execute_sql(&engine, sql).expect_err(&format!("expected division-by-zero for `{sql}`"));
+        assert!(
+            matches!(err, Error::DivisionByZero),
+            "expected DivisionByZero for `{sql}`, got {err:?}"
+        );
+    };
+
+    // 1. Outer/anti joins where output is non-empty MUST evaluate failing WHERE InitPlans
+    //    (fixes non-monotonic probe_is_empty error suppression).
+    assert_div_zero(
+        "SELECT b.id FROM empty_a a RIGHT JOIN live_b b ON a.id = b.id WHERE (SELECT 1 / 0) = 1",
+    );
+    assert_div_zero(
+        "SELECT b.id FROM empty_a a FULL JOIN live_b b ON a.id = b.id WHERE (SELECT 1 / 0) = 1",
+    );
+    assert_div_zero(
+        "SELECT a.id FROM live_a a \
+         WHERE NOT EXISTS (SELECT 1 FROM empty_b b WHERE b.id = a.id) \
+           AND (SELECT 1 / 0) = 1",
+    );
+
+    // 2. Empty outer / empty join inputs MUST NOT evaluate WHERE or ON InitPlans.
+    for empty_ok in [
+        "SELECT a.id FROM empty_a a LEFT JOIN live_b b ON a.id = b.id WHERE (SELECT 1 / 0) = 1",
+        "SELECT a.id FROM empty_a a LEFT JOIN live_b b ON b.id = (SELECT 1 / 0)",
+        "SELECT a.id FROM empty_a a LEFT JOIN live_b b ON a.id = b.id + (SELECT 1 / 0)",
+        "SELECT b.id FROM live_a a RIGHT JOIN empty_b b ON a.id = b.id AND (SELECT 1 / 0) = 1",
+        "SELECT a.id FROM live_a a INNER JOIN empty_b b ON a.id = b.id AND (SELECT 1 / 0) = 1",
+        "SELECT a.id FROM empty_a a WHERE a.id IN (SELECT 1 / 0)",
+    ] {
+        assert_eq!(
+            query_rows(&engine, empty_ok),
+            Vec::<Vec<Value>>::new(),
+            "expected 0 rows without error for `{empty_ok}`"
+        );
+    }
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT a.id, b.id FROM live_a a LEFT JOIN empty_b b \
+             ON a.id = b.id AND (SELECT 1 / 0) = 1 ORDER BY a.id"
+        ),
+        vec![
+            vec![Value::Int64(1), Value::Null],
+            vec![Value::Int64(2), Value::Null],
+        ]
+    );
+
+    // 3. Aggregates, HAVING, GROUP BY, LIMIT 0, and NULL IN (SELECT 1/0).
+    assert_div_zero("SELECT COUNT(*), (SELECT 1 / 0) FROM empty_a");
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT COUNT(*), (SELECT 1 / 0) FROM empty_a HAVING COUNT(*) > 0"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT SUM((SELECT 1 / 0)) FROM empty_a"),
+        vec![vec![Value::Null]]
+    );
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id, (SELECT 1 / 0) FROM empty_a GROUP BY id"
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT (SELECT 1 / 0) FROM live_a LIMIT 0"),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows(&engine, "SELECT (SELECT 1 / 0) LIMIT 0"),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_div_zero("SELECT id FROM live_a LIMIT (SELECT 1 / 0)");
+    assert_div_zero("SELECT NULL IN (SELECT 1 / 0)");
+
+    // 4. Nested LATERAL parameter rebinding must not clobber outer InitPlanArena $1 bindings.
+    let prep_lat = prepare_sql(
+        "SELECT a.id, l.v FROM live_a a \
+         CROSS JOIN LATERAL (SELECT $1 + a.id AS v) l \
+         WHERE l.v = (SELECT $1 + 1) ORDER BY a.id",
+    )
+    .unwrap();
+    let SqlResult::Query(rs) = prep_lat.execute(&engine, &[Value::Int64(100)]).unwrap() else {
+        panic!("expected query result");
+    };
+    assert_eq!(rs.to_rows(), vec![vec![Value::Int64(1), Value::Int64(101)]]);
+
+    // 5. Streaming + soft_in semi-join fallback under tight QueryMemoryPool (without_free_allowance).
+    execute_sql(
+        &engine,
+        "CREATE TABLE stream_t (id BIGINT PRIMARY KEY, pad TEXT)",
+    )
+    .unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE rhs_big (id BIGINT PRIMARY KEY, k TEXT)",
+    )
+    .unwrap();
+    let pad = "x".repeat(400);
+    let mut ins_stream = String::from("INSERT INTO stream_t VALUES ");
+    let mut ins_rhs = String::from("INSERT INTO rhs_big VALUES ");
+    for i in 1..=200_i64 {
+        if i > 1 {
+            ins_stream.push(',');
+            ins_rhs.push(',');
+        }
+        ins_stream.push_str(&format!("({i}, '{pad}_{i:04}')"));
+        ins_rhs.push_str(&format!("({i}, '{pad}_{i:04}')"));
+    }
+    execute_sql(&engine, &ins_stream).unwrap();
+    execute_sql(&engine, &ins_rhs).unwrap();
+
+    // 5a. Streaming WithInitPlans must not materialize the whole 80+ KiB output into a spool.
+    let stream_pool = QueryMemoryPool::new(24 * 1024);
+    let st = Arc::new(
+        Statement::new()
+            .metered(Some(&stream_pool))
+            .without_free_allowance(),
+    );
+    let prep_stream = prepare_sql("SELECT id, pad, (SELECT 42) FROM stream_t").unwrap();
+    let ro = engine.begin_read_only();
+    let mut count = 0usize;
+    st.run(&ro, || {
+        prep_stream.stream_query(&ro, &[], |item| {
+            if let StreamItem::Batch(b) = item {
+                count += b.len();
+            }
+            Ok(())
+        })
+    })
+    .expect("WithInitPlans must stream without eager full-output spooling");
+    drop(ro);
+    assert_eq!(count, 200);
+    assert_eq!(stream_pool.used(), 0);
+
+    // 5b. Top-level WHERE IN spills cleanly via semi_fallback under a tight pool (24 KiB < ~95 KiB set).
+    let semi_pool = QueryMemoryPool::new(24 * 1024);
+    let st_semi = Arc::new(
+        Statement::new()
+            .metered(Some(&semi_pool))
+            .without_free_allowance(),
+    );
+    let prep_semi =
+        prepare_sql("SELECT id FROM stream_t WHERE pad IN (SELECT k FROM rhs_big) ORDER BY id")
+            .unwrap();
+    let ro = engine.begin_read_only();
+    let mut got_ids = Vec::new();
+    st_semi
+        .run(&ro, || {
+            prep_semi.stream_query(&ro, &[], |item| {
+                if let StreamItem::Batch(b) = item {
+                    for r in 0..b.len() {
+                        got_ids.push(b.columns()[0].get(r));
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("soft_in semi_fallback must succeed under tight pool");
+    drop(ro);
+    assert_eq!(got_ids.len(), 200);
+    assert_eq!(semi_pool.used(), 0);
 }

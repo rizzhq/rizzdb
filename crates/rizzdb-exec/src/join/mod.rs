@@ -217,7 +217,12 @@ pub(super) fn equi_join_pair<'a>(
     else {
         return None;
     };
-    if !equi_key_types_compat(lhs, rhs) || lhs.is_volatile() || rhs.is_volatile() {
+    if !equi_key_types_compat(lhs, rhs)
+        || lhs.is_volatile()
+        || rhs.is_volatile()
+        || crate::subquery::has_init_plan(lhs)
+        || crate::subquery::has_init_plan(rhs)
+    {
         return None;
     }
     let (mut ls, mut rs) = (Vec::new(), Vec::new());

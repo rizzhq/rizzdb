@@ -258,7 +258,10 @@ fn lower_typed_inner(
         | TypedExpr::InSubquery { .. }
         | TypedExpr::RowInSubquery { .. }
         | TypedExpr::ScalarSubquery { .. }
-        | TypedExpr::ArraySubquery { .. } => {
+        | TypedExpr::ArraySubquery { .. }
+        | TypedExpr::InitPlan { .. }
+        | TypedExpr::InitIn { .. }
+        | TypedExpr::InitRowIn { .. } => {
             Err(invalid_obj(format!("cannot use subquery in {place}")))
         }
         TypedExpr::RowCompare { .. } | TypedExpr::RowInList { .. } | TypedExpr::RowInSet { .. } => {
@@ -821,6 +824,9 @@ pub fn try_lower_query_expr(expr: &TypedExpr, slot_to_col: &[ColumnId]) -> Optio
         | TypedExpr::RowInList { .. }
         | TypedExpr::RowInSet { .. }
         | TypedExpr::ScalarSubquery { .. }
-        | TypedExpr::ArraySubquery { .. } => None,
+        | TypedExpr::ArraySubquery { .. }
+        | TypedExpr::InitPlan { .. }
+        | TypedExpr::InitIn { .. }
+        | TypedExpr::InitRowIn { .. } => None,
     }
 }

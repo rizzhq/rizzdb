@@ -300,7 +300,6 @@ pub(crate) fn correlated_of(e: &TypedExpr) -> Option<Correlated> {
             plan: Box::new(sub_plan),
             column: sub_column,
             row_columns,
-            empty_skip: super::EmptySkip::Never,
         },
         sub_scans,
         outer,

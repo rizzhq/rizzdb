@@ -3,14 +3,16 @@
 //! - CTEs are lowered by [`cte::inline_ctes`] into a bounded DAG: single-use non-volatile
 //!   default CTEs are inlined by move; multi-use, `MATERIALIZED`, volatile, recursive, or
 //!   node-cap-exceeding CTEs are evaluated once into a shared spillable [`CteSpool`].
-//! - Uncorrelated expression subqueries run once per execution before the outer statement, with
-//!   strict RAII [`SpillableBatchIter`] memory reservations.
-//! - Correlated subqueries are split and executed via [`Apply`] / [`CorrelatedLeftJoin`] with
-//!   volatility-guarded memoization.
+//! - Non-volatile uncorrelated expression subqueries lower to lazy [`WithInitPlans`] slots
+//!   evaluated on first live-row read into [`InitPlanArena`] (with spillable `JoinKind::Semi`
+//!   fallback when an `IN` / row-`IN` set exceeds `QueryMemoryPool`).
+//! - Correlated and volatile uncorrelated subqueries are split and executed via [`Apply`] /
+//!   [`CorrelatedLeftJoin`] with volatility-guarded memoization.
 
 mod apply;
 mod cte;
 mod cte_spool;
+mod init_plan;
 mod lateral;
 mod row_in;
 mod row_subs;
@@ -27,6 +29,7 @@ use crate::storage::Storage;
 pub(crate) use apply::{Apply, CorrelatedLeftJoin, CorrelatedMultiSub};
 pub(crate) use cte::{flatten_derived, for_each_expr_mut, inline_ctes};
 pub use cte_spool::CteSpool;
+pub(crate) use init_plan::{InitPlanLookup, WithInitPlans, has_init_plan};
 pub(crate) use lateral::LateralJoin;
 pub(crate) use row_subs::{RowExprMemos, RowExprPlan};
 pub(crate) use split::{expr_is_pure_infallible, from_is_pure_infallible};
@@ -37,7 +40,8 @@ pub(crate) use table_func::{
 
 use apply::{apply_of, apply_shaped, left_join_apply_of, left_join_apply_shaped};
 use cte::{arms_derived, for_each_expr, subquery_of};
-use cte_spool::{CteSpoolBuilder, eval_ctes};
+use cte_spool::eval_ctes;
+use init_plan::{lower_uncorrelated_to_init_plans, try_rewrite_uncorrelated_in_to_semi};
 use lateral::{has_lateral_join, lateral_join_of, lateral_join_shaped, split_lateral_join};
 use split::{correlated_in, has_lazy_uncorrelated, split_correlated};
 
@@ -62,128 +66,6 @@ pub(crate) fn plain(s: &BoundSelect) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EmptySkip {
-    Never,
-    OnEmptyFrom,
-    OnEmptyFiltered,
-}
-
-fn for_each_uncorrelated_with_scope(
-    s: &mut BoundSelect,
-    f: &mut dyn FnMut(&mut TypedExpr, EmptySkip) -> Result<()>,
-) -> Result<()> {
-    let ungrouped_agg = s.group_by.is_empty() && crate::aggregate::aggregates(s);
-    if let Some(BoundFrom::TableFunc { args, .. }) = &mut s.from {
-        for a in args {
-            uncorrelated_in(a, EmptySkip::Never, false, f)?;
-        }
-    }
-    for j in &mut s.joins {
-        if let BoundFrom::TableFunc { args, .. } = &mut j.right {
-            for a in args {
-                uncorrelated_in(a, EmptySkip::Never, false, f)?;
-            }
-        }
-        if let Some(on) = &mut j.on {
-            uncorrelated_in(on, EmptySkip::OnEmptyFrom, false, f)?;
-        }
-    }
-    if let Some(fl) = &mut s.filter {
-        uncorrelated_in(fl, EmptySkip::OnEmptyFrom, false, f)?;
-    }
-    for g in &mut s.group_by {
-        uncorrelated_in(g, EmptySkip::OnEmptyFiltered, false, f)?;
-    }
-    let post_filter = if ungrouped_agg {
-        EmptySkip::Never
-    } else {
-        EmptySkip::OnEmptyFiltered
-    };
-    if let Some(h) = &mut s.having {
-        uncorrelated_in(h, post_filter, ungrouped_agg, f)?;
-    }
-    for p in &mut s.projections {
-        uncorrelated_in(&mut p.expr, post_filter, ungrouped_agg, f)?;
-    }
-    for t in &mut s.distinct_on {
-        if let rizzdb_sql::BoundOrderTarget::Expr(e) = t {
-            uncorrelated_in(e, post_filter, ungrouped_agg, f)?;
-        }
-    }
-    for o in &mut s.order_by {
-        if let rizzdb_sql::BoundOrderTarget::Expr(e) = &mut o.target {
-            uncorrelated_in(e, post_filter, ungrouped_agg, f)?;
-        }
-    }
-    if let Some(l) = &mut s.limit_expr {
-        uncorrelated_in(l, EmptySkip::Never, false, f)?;
-    }
-    if let Some(o) = &mut s.offset_expr {
-        uncorrelated_in(o, EmptySkip::Never, false, f)?;
-    }
-    Ok(())
-}
-
-fn for_each_uncorrelated(
-    s: &mut BoundSelect,
-    f: &mut dyn FnMut(&mut TypedExpr) -> Result<()>,
-) -> Result<()> {
-    for_each_uncorrelated_with_scope(s, &mut |e, _| f(e))
-}
-
-fn uncorrelated_in(
-    e: &mut TypedExpr,
-    empty_skip: EmptySkip,
-    skip_inside_agg: bool,
-    f: &mut dyn FnMut(&mut TypedExpr, EmptySkip) -> Result<()>,
-) -> Result<()> {
-    if let TypedExpr::InSubquery { expr, subquery, .. } = e
-        && subquery.outer_refs.is_empty()
-    {
-        uncorrelated_in(expr, empty_skip, skip_inside_agg, f)?;
-        return f(e, empty_skip);
-    }
-    if let TypedExpr::RowInSubquery {
-        exprs, subquery, ..
-    } = e
-        && subquery.outer_refs.is_empty()
-    {
-        for ex in exprs.iter_mut() {
-            uncorrelated_in(ex, empty_skip, skip_inside_agg, f)?;
-        }
-        return f(e, empty_skip);
-    }
-    if let Some(sub) = subquery_of(e) {
-        if sub.outer_refs.is_empty() {
-            return f(e, empty_skip);
-        }
-        return Ok(());
-    }
-    let child_skip = if skip_inside_agg
-        && match e {
-            TypedExpr::Agg { .. } => true,
-            TypedExpr::Func { name, .. } => rizzdb_sql::grouping::is_agg_func(name),
-            _ => false,
-        } {
-        EmptySkip::OnEmptyFiltered
-    } else {
-        empty_skip
-    };
-    let mut err: Option<Error> = None;
-    e.for_each_child_mut(|c| {
-        if err.is_none()
-            && let Err(e) = uncorrelated_in(c, child_skip, skip_inside_agg, f)
-        {
-            err = Some(e);
-        }
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
 pub(crate) enum Kind {
     Scalar(ExprType),
     Exists(bool),
@@ -205,7 +87,6 @@ pub(crate) struct Sub {
     pub(crate) plan: Box<Statement>,
     pub(crate) column: DataType,
     pub(crate) row_columns: Vec<DataType>,
-    pub(crate) empty_skip: EmptySkip,
 }
 
 /// A materialized or recursive CTE planned for execution inside [`Statement::WithCtes`].
@@ -222,17 +103,12 @@ pub(crate) enum PlannedCte {
     },
 }
 
-/// A planned query: a select plan, a `WITH` CTE DAG, a statement with uncorrelated subqueries,
+/// A planned query: a select plan, a `WITH` CTE DAG, a statement with lazy `InitPlan`s,
 /// or a correlated `Apply` / `CorrelatedLeftJoin`.
 #[derive(Clone, Debug)]
 pub(crate) enum Statement {
     Plan(Box<SelectPlan>),
-    WithSubqueries {
-        select: Box<BoundSelect>,
-        columns: Vec<(String, DataType)>,
-        subs: Vec<Sub>,
-        probe: Box<SelectPlan>,
-    },
+    WithInitPlans(Box<WithInitPlans>),
     Apply(Box<Apply>),
     CorrelatedLeftJoin(Box<CorrelatedLeftJoin>),
     LateralJoin(Box<LateralJoin>),
@@ -366,149 +242,25 @@ pub(crate) fn plan(s: &BoundSelect, columns: &[(String, DataType)]) -> Option<St
         }
         return None;
     }
-    let mut select = s.clone();
-    let mut subs = Vec::new();
-    let mut ok = true;
-    let _ = for_each_uncorrelated_with_scope(&mut select, &mut |e, empty_skip| {
-        match sub_of(e, empty_skip) {
-            Some(sub) => subs.push(sub),
-            None => ok = false,
-        }
-        Ok(())
-    });
-    if !ok {
-        return None;
-    }
-    if subs.is_empty() {
+    let mut lowered = s.clone();
+    let inits = lower_uncorrelated_to_init_plans(&mut lowered)?;
+    if inits.is_empty() {
         return select::plan(s, columns).map(|p| Statement::Plan(Box::new(p)));
     }
-    let mut dummy_vals: Vec<SubVal> = subs
+    let body = select::plan(&lowered, columns)?;
+    let has_soft_in = inits
         .iter()
-        .map(|s| match s.kind {
-            Kind::In(_) => SubVal::Set(Vec::new()),
-            Kind::RowIn(_) => SubVal::RowSet(std::sync::Arc::new(rizzdb_sql::RowInValueSet::new(
-                s.row_columns.iter().copied().map(Some).collect(),
-            ))),
-            _ => SubVal::Value(Value::Null),
-        })
-        .collect();
-    let probe = select::plan(
-        &substitute(&select, &subs, &mut dummy_vals, (0, 0)).ok()?,
-        columns,
-    )?;
-    Some(Statement::WithSubqueries {
-        select: Box::new(select),
-        columns: columns.to_vec(),
-        subs,
-        probe: Box::new(probe),
-    })
-}
-
-fn sub_of(e: &TypedExpr, empty_skip: EmptySkip) -> Option<Sub> {
-    let (kind, q) = match e {
-        TypedExpr::ScalarSubquery { subquery, ty } => (Kind::Scalar(*ty), subquery),
-        TypedExpr::Exists { subquery, negated } => (Kind::Exists(*negated), subquery),
-        TypedExpr::InSubquery {
-            subquery, negated, ..
-        } => (Kind::In(*negated), subquery),
-        TypedExpr::RowInSubquery {
-            subquery, negated, ..
-        } => (Kind::RowIn(*negated), subquery),
-        TypedExpr::ArraySubquery { subquery, .. } => (Kind::Array, subquery),
-        _ => return None,
+        .any(|sub| matches!(sub.kind, Kind::In(false) | Kind::RowIn(false)));
+    let semi_fallback = if has_soft_in {
+        try_rewrite_uncorrelated_in_to_semi(s, columns).map(Box::new)
+    } else {
+        None
     };
-    let columns: Vec<(String, DataType)> = q
-        .projections
-        .iter()
-        .map(|p| (p.name.clone(), p.data_type))
-        .collect();
-    let column = columns.first().map_or(DataType::Int64, |c| c.1);
-    let row_columns: Vec<DataType> = columns.iter().map(|c| c.1).collect();
-    Some(Sub {
-        kind,
-        plan: Box::new(plan(q, &columns)?),
-        column,
-        row_columns,
-        empty_skip,
-    })
-}
-
-fn replace_sub_expr(e: &mut TypedExpr, sub: &Sub, val: SubVal, hash_seed: (u64, u64)) {
-    let replacement = match (sub.kind, val) {
-        (Kind::Scalar(ty), SubVal::Value(v)) => TypedExpr::Literal(v, ty),
-        (Kind::Exists(_), SubVal::Value(v)) => {
-            TypedExpr::Literal(v, ExprType::Known(DataType::Bool))
-        }
-        (Kind::Array, SubVal::Value(v)) => {
-            let elem = rizzdb_core::ArrayElemType::from_data_type(sub.column)
-                .unwrap_or(rizzdb_core::ArrayElemType::Text);
-            TypedExpr::Literal(v, ExprType::Known(DataType::Array(elem)))
-        }
-        (Kind::In(negated), SubVal::Set(set)) => {
-            let TypedExpr::InSubquery { expr, .. } = e else {
-                unreachable!("Kind::In came from InSubquery");
-            };
-            let lhs = std::mem::replace(
-                expr.as_mut(),
-                TypedExpr::Literal(Value::Null, ExprType::Null),
-            );
-            TypedExpr::in_values_with_seed(lhs, set, sub.column, negated, hash_seed)
-        }
-        (Kind::RowIn(negated), SubVal::RowSet(values)) => {
-            let TypedExpr::RowInSubquery { exprs, .. } = e else {
-                unreachable!("Kind::RowIn came from RowInSubquery");
-            };
-            let lhs = std::mem::take(exprs);
-            TypedExpr::RowInSet {
-                exprs: lhs,
-                values,
-                negated,
-            }
-        }
-        (Kind::In(negated), SubVal::Value(_)) => {
-            let TypedExpr::InSubquery { expr, .. } = e else {
-                unreachable!("Kind::In came from InSubquery");
-            };
-            let lhs = std::mem::replace(
-                expr.as_mut(),
-                TypedExpr::Literal(Value::Null, ExprType::Null),
-            );
-            TypedExpr::in_values_with_seed(lhs, Vec::new(), sub.column, negated, hash_seed)
-        }
-        (Kind::RowIn(negated), SubVal::Value(_)) => {
-            let TypedExpr::RowInSubquery { exprs, .. } = e else {
-                unreachable!("Kind::RowIn came from RowInSubquery");
-            };
-            let lhs = std::mem::take(exprs);
-            TypedExpr::RowInSet {
-                exprs: lhs,
-                values: std::sync::Arc::new(rizzdb_sql::RowInValueSet::new_with_seed(
-                    sub.row_columns.iter().copied().map(Some).collect(),
-                    hash_seed,
-                )),
-                negated,
-            }
-        }
-        _ => unreachable!("Sub::kind matched SubVal variant"),
-    };
-    *e = replacement;
-}
-
-fn substitute(
-    select: &BoundSelect,
-    subs: &[Sub],
-    values: &mut [SubVal],
-    hash_seed: (u64, u64),
-) -> Result<BoundSelect> {
-    let mut out = select.clone();
-    let mut k = 0;
-    for_each_uncorrelated(&mut out, &mut |e| {
-        let val = std::mem::replace(&mut values[k], SubVal::Value(Value::Null));
-        replace_sub_expr(e, &subs[k], val, hash_seed);
-        k += 1;
-        Ok(())
-    })?;
-    Ok(out)
+    Some(Statement::WithInitPlans(Box::new(WithInitPlans {
+        inits,
+        body: Box::new(Statement::Plan(Box::new(body))),
+        semi_fallback,
+    })))
 }
 
 pub(super) enum SubEval<'a> {
@@ -534,7 +286,7 @@ impl Sub {
         }
     }
 
-    fn value_inner<'a>(
+    pub(super) fn value_inner<'a>(
         &self,
         env: Env<'a>,
         storage: &dyn Storage,
@@ -676,9 +428,7 @@ impl Statement {
     pub(crate) fn calls(&self, names: &[&str]) -> bool {
         match self {
             Self::Plan(p) => p.calls(names),
-            Self::WithSubqueries { subs, probe, .. } => {
-                probe.calls(names) || subs.iter().any(|s| s.plan.calls(names))
-            }
+            Self::WithInitPlans(w) => w.calls(names),
             Self::Apply(a) => a.calls(names),
             Self::CorrelatedLeftJoin(j) => j.calls(names),
             Self::LateralJoin(j) => j.calls(names),
@@ -702,12 +452,7 @@ impl Statement {
     pub(crate) fn number_scans(&mut self, next: &mut usize) {
         match self {
             Self::Plan(p) => p.number_scans(next),
-            Self::WithSubqueries { subs, probe, .. } => {
-                probe.number_scans(next);
-                for s in subs {
-                    s.plan.number_scans(next);
-                }
-            }
+            Self::WithInitPlans(w) => w.number_scans(next),
             Self::Apply(a) => a.number_scans(next),
             Self::CorrelatedLeftJoin(j) => j.number_scans(next),
             Self::LateralJoin(j) => j.number_scans(next),
@@ -730,7 +475,7 @@ impl Statement {
     pub(crate) fn limit_without_order(&self) -> bool {
         match self {
             Self::Plan(p) => p.limit_without_order(),
-            Self::WithSubqueries { probe, .. } => probe.limit_without_order(),
+            Self::WithInitPlans(w) => w.limit_without_order(),
             Self::Apply(a) => a.limit_without_order(),
             Self::CorrelatedLeftJoin(j) => j.limit_without_order(),
             Self::LateralJoin(j) => j.limit_without_order(),
@@ -742,11 +487,7 @@ impl Statement {
     pub(crate) fn tables(&self) -> Box<dyn Iterator<Item = TableId> + '_> {
         match self {
             Self::Plan(p) => p.tables(),
-            Self::WithSubqueries { subs, probe, .. } => Box::new(
-                probe
-                    .tables()
-                    .chain(subs.iter().flat_map(|s| s.plan.tables())),
-            ),
+            Self::WithInitPlans(w) => w.tables(),
             Self::Apply(a) => a.tables(),
             Self::CorrelatedLeftJoin(j) => j.tables(),
             Self::LateralJoin(j) => j.tables(),
@@ -778,6 +519,7 @@ impl Statement {
                 }
                 Ok(())
             }
+            Self::WithInitPlans(w) => w.for_each(env, storage, emit),
             Self::LateralJoin(j) => j.for_each(env, storage, emit),
             Self::WithCtes { ctes, body } => {
                 let (tables, _cte_held) = eval_ctes(ctes, env.clone(), storage)?;
@@ -786,16 +528,6 @@ impl Statement {
                     ..env
                 };
                 body.for_each(body_env, storage, emit)
-            }
-            Self::WithSubqueries {
-                select,
-                columns,
-                subs,
-                ..
-            } => {
-                let (stmt, _sub_held) =
-                    eval_with_subqueries(select, columns, subs, env.clone(), storage)?;
-                for_each_with_fresh_scans(stmt, env, storage, emit)
             }
             _ => {
                 for b in self.run(env, storage)? {
@@ -817,6 +549,7 @@ impl Statement {
     ) -> Result<()> {
         match self {
             Self::Plan(p) => p.explain(env, storage, names, out),
+            Self::WithInitPlans(w) => w.explain(env, storage, names, out),
             Self::Apply(a) => a.explain(env, storage, out),
             Self::CorrelatedLeftJoin(j) => j.explain(env, storage, out),
             Self::LateralJoin(j) => j.explain(env, storage, out),
@@ -852,22 +585,6 @@ impl Statement {
                 }
                 body.explain(env, storage, names, out)
             }
-            Self::WithSubqueries { subs, probe, .. } => {
-                probe.explain(env, storage, names, out)?;
-                for (i, sub) in subs.iter().enumerate() {
-                    let kind = match sub.kind {
-                        Kind::Scalar(_) => "InitPlan Scalar",
-                        Kind::Exists(false) => "InitPlan Exists",
-                        Kind::Exists(true) => "InitPlan NotExists",
-                        Kind::In(false) | Kind::RowIn(false) => "InitPlan In",
-                        Kind::In(true) | Kind::RowIn(true) => "InitPlan NotIn",
-                        Kind::Array => "InitPlan Array",
-                    };
-                    out.push(format!("{kind} #{i}"));
-                    out.nest(|o| sub.plan.explain(env, storage, None, o))?;
-                }
-                Ok(())
-            }
         }
     }
 
@@ -878,6 +595,7 @@ impl Statement {
     ) -> Result<Box<dyn Iterator<Item = Result<ResultBatch>> + 'a>> {
         match self {
             Self::Plan(p) => p.run(env, storage),
+            Self::WithInitPlans(w) => w.run(env, storage),
             Self::Apply(a) => a.run(env, storage),
             Self::CorrelatedLeftJoin(j) => j.run(env, storage),
             Self::LateralJoin(j) => j.run(env, storage),
@@ -901,22 +619,6 @@ impl Statement {
                     _held: cte_held,
                 }))
             }
-            Self::WithSubqueries {
-                select,
-                columns,
-                subs,
-                ..
-            } => {
-                let (stmt, _sub_held) =
-                    eval_with_subqueries(select, columns, subs, env.clone(), storage)?;
-                let mut builder = CteSpoolBuilder::new(env.rc, storage);
-                for_each_with_fresh_scans(stmt, env.clone(), storage, &mut |b| {
-                    env.rc.check_cancel()?;
-                    builder.push(&b)?;
-                    Ok(true)
-                })?;
-                Ok(Box::new(builder.finish_iter(env.rc)?))
-            }
         }
     }
 }
@@ -932,299 +634,4 @@ impl<H> Iterator for HoldIter<'_, H> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next()
     }
-}
-
-/// Numbers scans on a dynamically planned `Statement` and runs it with matching fresh per-scan
-/// filter cells so parameter range pushdown and `TextFilter` cancellation (`ADR-0080`) stay wired.
-fn for_each_with_fresh_scans(
-    mut stmt: Statement,
-    env: Env<'_>,
-    storage: &dyn Storage,
-    emit: &mut dyn FnMut(ResultBatch) -> Result<bool>,
-) -> Result<()> {
-    let mut n_scans = 0;
-    stmt.number_scans(&mut n_scans);
-    let scans = crate::scan_cells(n_scans);
-    let fresh_env = Env {
-        scans: &scans,
-        ..env
-    };
-    stmt.for_each(fresh_env, storage, emit)
-}
-
-fn keep_pure_conjuncts(expr: TypedExpr) -> Option<TypedExpr> {
-    let mut parts = Vec::new();
-    crate::decorrelate::conjuncts(expr, &mut parts);
-    let pure: Vec<TypedExpr> = parts
-        .into_iter()
-        .filter(|c| !crate::decorrelate::has_subquery(c) && !c.is_volatile())
-        .collect();
-    rizzdb_sql::combine_typed_conjuncts(pure)
-}
-
-/// Returns `true` iff `select`'s `FROM` + `JOIN`s (plus pure and already-evaluated `WHERE`
-/// conjuncts when `keep_filter` is true) produce 0 rows.
-///
-/// Plans the probe directly via [`select::plan`] after ensuring the top-level probe has no
-/// remaining subqueries so probing can never recurse back into [`resolve`].
-fn probe_is_empty(
-    select: &BoundSelect,
-    keep_filter: bool,
-    subs: &[Sub],
-    values: &[SubVal],
-    env: Env<'_>,
-    storage: &dyn Storage,
-) -> Result<bool> {
-    if select.from.is_none() {
-        return Ok(false);
-    }
-    let mut probe = select.clone();
-    if !values.is_empty() {
-        let mut k = 0;
-        let _ = for_each_uncorrelated_with_scope(&mut probe, &mut |e, _| {
-            if k < values.len() {
-                replace_sub_expr(e, &subs[k], values[k].clone(), env.rc.hash_seed());
-            }
-            k += 1;
-            Ok(())
-        });
-    }
-    for j in &mut probe.joins {
-        if let Some(on) = j.on.take() {
-            j.on = keep_pure_conjuncts(on).or_else(|| {
-                (j.kind != rizzdb_sql::JoinKind::Inner).then_some(TypedExpr::Literal(
-                    Value::Bool(true),
-                    ExprType::Known(DataType::Bool),
-                ))
-            });
-        }
-    }
-    probe.filter = if keep_filter {
-        probe.filter.take().and_then(keep_pure_conjuncts)
-    } else {
-        None
-    };
-    probe.group_by.clear();
-    probe.having = None;
-    probe.order_by.clear();
-    probe.distinct = false;
-    probe.distinct_on.clear();
-    probe.wildcard = false;
-    probe.unions.clear();
-    probe.limit = Some(1);
-    probe.offset = None;
-    probe.limit_expr = None;
-    probe.offset_expr = None;
-    probe.fetch_with_ties = false;
-    probe.projections = vec![rizzdb_sql::BoundProjection {
-        name: "one".into(),
-        expr: TypedExpr::Literal(Value::Int64(1), ExprType::Known(DataType::Int64)),
-        data_type: DataType::Int64,
-    }];
-    probe.output_schema = vec![("one".into(), DataType::Int64)];
-    let mut probe_has_top_subquery = false;
-    for_each_expr(&probe, &mut |e| {
-        probe_has_top_subquery |= crate::decorrelate::has_subquery(e);
-    });
-    if probe_has_top_subquery {
-        return Ok(false);
-    }
-    let Some(plan) = select::plan(&probe, &probe.output_schema) else {
-        return Ok(false);
-    };
-    let stmt = Statement::Plan(Box::new(plan));
-    let mut any = false;
-    for_each_with_fresh_scans(stmt, env, storage, &mut |b| {
-        if !b.is_empty() {
-            any = true;
-            return Ok(false);
-        }
-        Ok(true)
-    })?;
-    Ok(!any)
-}
-
-/// Rewrites top-level uncorrelated `WHERE expr IN (SELECT ...)` conjuncts into spillable
-/// `JoinKind::Semi` joins when `InValueSet` / `RowInValueSet` materialization exceeds
-/// `QueryMemoryPool`.
-fn try_rewrite_uncorrelated_in_to_semi(
-    select: &BoundSelect,
-    columns: &[(String, DataType)],
-) -> Option<Statement> {
-    let filter = select.filter.as_ref()?;
-    // `JoinKind::Semi` does not append columns to the output slot table, so every rewritten
-    // semi-join addresses its right-hand side at the same `rhs_slot`.
-    let rhs_slot = crate::decorrelate::slot_types(select)?.len();
-    let mut parts = Vec::new();
-    crate::decorrelate::conjuncts(filter.clone(), &mut parts);
-    let single_conjunct = parts.len() == 1;
-    let mut out = select.clone();
-    let mut kept = Vec::new();
-    let mut prior_infallible = true;
-    let mut rewrote = false;
-    for (idx, part) in parts.into_iter().enumerate() {
-        let mut rewritten_join = None;
-        if prior_infallible {
-            match &part {
-                TypedExpr::InSubquery {
-                    expr,
-                    subquery,
-                    negated: false,
-                } if subquery.outer_refs.is_empty()
-                    && !subquery.is_volatile()
-                    && subquery.locking.is_empty()
-                    && subquery.output_schema.len() == 1
-                    && !expr.is_volatile()
-                    && self::split::select_is_pure_infallible(subquery)
-                    && !crate::decorrelate::has_subquery(expr)
-                    && !crate::decorrelate::escapes(expr, 0) =>
-                {
-                    let col_dt = subquery.output_schema[0].1;
-                    let rhs_col = TypedExpr::Column(rizzdb_sql::ColumnBinding {
-                        scope: rizzdb_sql::ScopeId(0),
-                        slot: rizzdb_sql::SlotId(rhs_slot),
-                        depth: 0,
-                        data_type: col_dt,
-                    });
-                    let on = rizzdb_sql::TypeCoercer::coerce_expr(TypedExpr::Cmp {
-                        op: rizzdb_core::ast::CmpOp::Eq,
-                        lhs: expr.clone(),
-                        rhs: Box::new(rhs_col),
-                    });
-                    if single_conjunct || self::split::expr_is_pure_infallible(&on) {
-                        rewritten_join = Some(rizzdb_sql::BoundJoin {
-                            kind: rizzdb_sql::JoinKind::Semi,
-                            natural: false,
-                            using: Vec::new(),
-                            right: BoundFrom::Subquery {
-                                query: subquery.clone(),
-                                qualifier: format!("\u{0}insemi{idx}"),
-                                columns: subquery.output_schema.clone(),
-                            },
-                            on: Some(on),
-                            lateral: false,
-                        });
-                    }
-                }
-                TypedExpr::RowInSubquery {
-                    exprs,
-                    subquery,
-                    negated: false,
-                } => {
-                    rewritten_join = row_in::rewrite_row_in_to_semi(
-                        exprs,
-                        subquery,
-                        rhs_slot,
-                        idx,
-                        single_conjunct,
-                    );
-                }
-                _ => {}
-            }
-        }
-        if let Some(join) = rewritten_join {
-            out.joins.push(join);
-            rewrote = true;
-        } else {
-            prior_infallible &= self::split::expr_is_pure_infallible(&part);
-            kept.push(part);
-        }
-    }
-    if !rewrote {
-        return None;
-    }
-    out.filter = rizzdb_sql::combine_typed_conjuncts(kept);
-    plan(&out, columns)
-}
-
-fn eval_with_subqueries<'a>(
-    select: &BoundSelect,
-    columns: &[(String, DataType)],
-    subs: &[Sub],
-    env: Env<'a>,
-    storage: &'a dyn Storage,
-) -> Result<(Statement, Vec<rizzdb_core::ctx::Reservation<'a>>)> {
-    let mut values = Vec::with_capacity(subs.len());
-    let mut sub_held = Vec::with_capacity(subs.len());
-    let mut empty_from_cache: Option<bool> = None;
-    let mut empty_filtered_cache: Option<bool> = None;
-    for sub in subs {
-        env.rc.check_cancel()?;
-        let soft_in = matches!(sub.kind, Kind::In(false) | Kind::RowIn(false))
-            && select.from.is_some()
-            && storage.create_spill_file().is_some();
-        let eval_res = {
-            let _spec = soft_in.then(|| rizzdb_core::ctx::SpeculativeGuard::new(env.rc));
-            sub.value_inner(env.clone(), storage, soft_in)
-        };
-        match eval_res {
-            Ok(SubEval::Done(val, res)) => {
-                values.push(val);
-                sub_held.push(res);
-            }
-            Ok(SubEval::SpillIn { held, oom }) => {
-                if let Some(semi_stmt) = try_rewrite_uncorrelated_in_to_semi(select, columns) {
-                    drop(held);
-                    drop(sub_held);
-                    return Ok((semi_stmt, Vec::new()));
-                }
-                if let Some(err) = oom {
-                    return Err(err);
-                }
-                drop(held);
-                let (val, res) = sub.value(env.clone(), storage)?;
-                values.push(val);
-                sub_held.push(res);
-            }
-            Err(e @ Error::MemoryBudgetExceeded { .. }) if soft_in => {
-                if let Some(semi_stmt) = try_rewrite_uncorrelated_in_to_semi(select, columns) {
-                    drop(sub_held);
-                    return Ok((semi_stmt, Vec::new()));
-                }
-                return Err(e);
-            }
-            Err(e)
-                if !matches!(
-                    e,
-                    Error::QueryCancelled { .. } | Error::MemoryBudgetExceeded { .. }
-                ) && sub.empty_skip != EmptySkip::Never
-                    && select.from.is_some() =>
-            {
-                let empty = match sub.empty_skip {
-                    EmptySkip::OnEmptyFrom => match empty_from_cache {
-                        Some(v) => v,
-                        None => {
-                            let v =
-                                probe_is_empty(select, false, subs, &values, env.clone(), storage)?;
-                            empty_from_cache = Some(v);
-                            v
-                        }
-                    },
-                    EmptySkip::OnEmptyFiltered => match empty_filtered_cache {
-                        Some(v) => v,
-                        None => {
-                            let v =
-                                probe_is_empty(select, true, subs, &values, env.clone(), storage)?;
-                            empty_filtered_cache = Some(v);
-                            v
-                        }
-                    },
-                    EmptySkip::Never => false,
-                };
-                if empty {
-                    values.push(SubVal::Value(Value::Null));
-                    sub_held.push(rizzdb_core::ctx::Reservation::new(env.rc));
-                } else {
-                    return Err(e);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    let bound = substitute(select, subs, &mut values, env.rc.hash_seed())?;
-    let plan = select::plan(&bound, columns).ok_or_else(|| Error::InvalidQuery {
-        kind: rizzdb_core::QueryErrorKind::Syntax,
-        message: "a statement with its subqueries' values did not plan".into(),
-    })?;
-    Ok((Statement::Plan(Box::new(plan)), sub_held))
 }

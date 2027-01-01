@@ -404,6 +404,7 @@ mod tests {
             catalog_funcs: None,
             scans: &[],
             cte_tables: None,
+            init_plans: None,
         };
         let rows = vec![
             vec![Value::Int64(10)],

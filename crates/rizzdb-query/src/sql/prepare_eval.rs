@@ -43,13 +43,7 @@ pub fn eval_execute_params(
     let catalog_funcs = snapshot_funcs(snap);
     let ctx = rizzdb_exec::ctx::QueryCtx::over(txn.statement())
         .with_clock(crate::budget::system_utc_micros);
-    let env = rizzdb_exec::expr::Env {
-        params: rizzdb_exec::expr::EnvRef::Borrowed(&[]),
-        rc: &ctx,
-        catalog_funcs: Some(catalog_funcs.as_ref()),
-        scans: &[],
-        cte_tables: None,
-    };
+    let env = rizzdb_exec::expr::Env::new(&[], &ctx, Some(catalog_funcs.as_ref()));
     let mut out = Vec::with_capacity(args.len());
     for (arg, &target) in args.iter().zip(expected_types.iter()) {
         if arg.is_null_literal() {

@@ -624,7 +624,8 @@ fn compiled_has_volatile(c: &Compiled) -> bool {
             | CompiledExpr::InTextLits { .. }
             | CompiledExpr::InIntLits { .. }
             | CompiledExpr::CaseTextToIntLut { .. }
-            | CompiledExpr::CaseIntBands { .. } => {}
+            | CompiledExpr::CaseIntBands { .. }
+            | CompiledExpr::InitPlan { .. } => {}
             CompiledExpr::BinOp { lhs, rhs, .. }
             | CompiledExpr::Cmp { lhs, rhs, .. }
             | CompiledExpr::And(lhs, rhs)
@@ -676,7 +677,7 @@ pub(super) fn compiled_may_amplify(c: &Compiled) -> bool {
     let mut stack: Vec<&CompiledExpr> = c.outputs.iter().map(Arc::as_ref).collect();
     while let Some(cur) = stack.pop() {
         match cur {
-            CompiledExpr::Row { .. } => return true,
+            CompiledExpr::Row { .. } | CompiledExpr::InitPlan { .. } => return true,
             CompiledExpr::Lit { val, .. } if value_bytes(val) >= 512 => return true,
             CompiledExpr::Col { .. }
             | CompiledExpr::Lit { .. }

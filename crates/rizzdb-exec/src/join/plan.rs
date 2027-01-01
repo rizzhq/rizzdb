@@ -114,7 +114,7 @@ impl JoinPlan {
         }
         for c in parts {
             let c = map_slots(&c, &|x| stmt[x]);
-            if c.is_volatile() {
+            if c.is_volatile() || crate::subquery::has_init_plan(&c) {
                 if let Some(last_join) = joins.last_mut() {
                     last_join.after.push(c);
                 }
@@ -150,15 +150,18 @@ impl JoinPlan {
                 }
             }
         }
-        // `ON`: a non-volatile conjunct on the joined table alone runs in its plan unless this
-        // join preserves unmatched right rows (`RIGHT`/`FULL`).
+        // `ON`: a non-volatile, InitPlan-free conjunct on the joined table alone runs in its plan
+        // unless this join preserves unmatched right rows (`RIGHT`/`FULL`).
         for (j, join) in joins.iter_mut().enumerate() {
             if matches!(join.kind, JoinKind::Right | JoinKind::Full) {
                 continue;
             }
             let mut kept = Vec::new();
             for c in std::mem::take(&mut join.on) {
-                if !c.is_volatile() && leaf_set(&c).as_slice() == [j + 1] {
+                if !c.is_volatile()
+                    && !crate::subquery::has_init_plan(&c)
+                    && leaf_set(&c).as_slice() == [j + 1]
+                {
                     let c = local(j + 1, &c);
                     leaves[j + 1].pushed.push(c);
                 } else {
@@ -217,7 +220,10 @@ impl JoinPlan {
             || joins
                 .iter()
                 .flat_map(|j| j.on.iter().chain(&j.after))
-                .any(|e| crate::select::calls_expr(e, rizzdb_sql::VOLATILE_FUNC_NAMES));
+                .any(|e| {
+                    crate::select::calls_expr(e, rizzdb_sql::VOLATILE_FUNC_NAMES)
+                        || crate::subquery::has_init_plan(e)
+                });
         let free = !any_volatile && joins.iter().all(|j| j.kind == JoinKind::Inner);
         Some(Self {
             leaves,
