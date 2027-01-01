@@ -18,11 +18,11 @@ use super::{
     broken_links, byte_estimator_wildcards, canonical_semantics, crate_srcs, dispatch_uses,
     edge_lines, edge_violates, error_classifier_wildcards, error_string_matching, files, has_word,
     hidden_calls, index_gates, is_production_name, is_rust, limit_uses, lock_reexports, loom_names,
-    memory_method_bans, model_uses, raw_parts_uses, result_string_errors, scope_rules, slot_reads,
-    std_locks, test_feature_cfgs, testing_gates, thread_locals, tree_features,
-    unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads, unlinked_adr_refs,
-    unlinked_source_refs, unmetered_decode_calls, unranked_sync_locks, unsafe_words,
-    unverified_symbol_refs, user_doc_leaks, whole_reads,
+    markdown_syntax_errors, memory_method_bans, model_uses, raw_parts_uses, result_string_errors,
+    scope_rules, slot_reads, std_locks, test_feature_cfgs, testing_gates, thread_locals,
+    tree_features, unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads,
+    unlinked_adr_refs, unlinked_source_refs, unmetered_decode_calls, unranked_sync_locks,
+    unsafe_words, unverified_symbol_refs, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -869,6 +869,7 @@ impl Lint<'_> {
         let mut ws_syms = WorkspaceSymbols::build(self.root)?;
         let mut anchor_cache = HashMap::new();
         let mut control = Vec::new();
+        let mut md_syntax = Vec::new();
         let mut broken = Vec::new();
         let mut unlinked = Vec::new();
         let mut unlinked_sources = Vec::new();
@@ -876,6 +877,9 @@ impl Lint<'_> {
         let mut oversized_specs = Vec::new();
         for path in &link_paths {
             let src = Source::text(self.root, path)?;
+            if !src.rel.starts_with("tests/fixtures/") {
+                md_syntax.extend(markdown_syntax_errors(&src));
+            }
             if src.rel.starts_with("docs/internals/") {
                 if src.lines.len() > MAX_LIVING_SPEC_LINES {
                     oversized_specs.push(format!(
@@ -923,6 +927,12 @@ impl Lint<'_> {
             return Err(format!(
                 "raw ASCII control byte(s) in markdown (breaks GitHub Markdown rendering):\n{}",
                 control.join("\n")
+            ));
+        }
+        if !md_syntax.is_empty() {
+            return Err(format!(
+                "markdown syntax error(s) (pulldown-cmark GFM validation):\n{}",
+                md_syntax.join("\n")
             ));
         }
         if !broken.is_empty() {

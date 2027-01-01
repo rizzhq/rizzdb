@@ -94,8 +94,8 @@ wildcard-free `value_bytes` and `columns_bytes` estimators ([ADR-0113](../adr/01
   (`CatalogLifecycle::enum_dropped`). Initial labels `0..k` get `(i + 1) * ENUM_SORT_STEP`
   (`1 << 40`); `ALTER TYPE ... ADD VALUE` appends (`+ STEP`), prepends (`- STEP`), or bisects
   `lo + (hi - lo) / 2` (40 bisections/gap; fails with `InvalidValue` if `hi - lo <= 1`). `ADD VALUE`
-  and `RENAME VALUE` are $O(1)$ metadata-only updates (zero table/index rewrites). `ENUM_OID_BASE =
-  `200_000` maps scalar `id` to `200_000 + id * 2` and array to `+ 1`. `Resources::enum_def`
+  and `RENAME VALUE` are $O(1)$ metadata-only updates (zero table/index rewrites).
+  `ENUM_OID_BASE = 200_000` maps scalar `id` to `200_000 + id * 2` and array to `+ 1`. `Resources::enum_def`
   (`EnumOverlayResources` on active `Txn::statement()`, `SnapshotEvalResources` required by
   `CompiledTableConstraints` across `COPY FROM STDIN` and `Database::bulk_load`, and `EnumSnapshot`
   for portals/`COPY`) threads transaction-visible label lookup into fail-closed formatting

@@ -66,13 +66,13 @@ differences below) · **Partial** (core subset supported; limitations noted) · 
 
 | Feature | Status | Notes / Alternative |
 | --- | --- | --- |
-| Integers (`SMALLINT`/`INT2`, `INTEGER`/`INT4`, `BIGINT`/`INT8`) | Supported | Checked arithmetic (`22003` on overflow), bitwise `&`, `|`, `#`, `~`, `<<`, `>>`, radix (`0x`/`0o`/`0b`) and `_` literals |
+| Integers (`SMALLINT`/`INT2`, `INTEGER`/`INT4`, `BIGINT`/`INT8`) | Supported | Checked arithmetic (`22003` on overflow), bitwise `&`, `\|`, `#`, `~`, `<<`, `>>`, radix (`0x`/`0o`/`0b`) and `_` literals |
 | Floating point (`REAL`/`FLOAT4`, `DOUBLE PRECISION`/`FLOAT8`) | Supported | IEEE 754; `-0.0` normalized to `0.0` |
 | Exact decimals (`NUMERIC(p, s)` / `DECIMAL(p, s)`) | Partial | Exact 128-bit up to 38 digits (`22003` beyond); no `NaN`/`Infinity` (`22P02`); static division scale `max(s1, s2, 16)` |
 | Text & binary (`TEXT`, `VARCHAR(n)`, `CHAR(n)`, `BYTEA`) | Partial | `CHAR(n)` treats trailing spaces as significant; `CHAR(n)` and `VARCHAR(n)` report `text` wire OID (`25`) |
 | `BOOLEAN` & `UUID` | Supported | Native 16-byte `UUID` with `gen_random_uuid()` |
 | Temporal (`DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL`) | Supported | Full IANA `TimeZone` (DST-aware `TIMESTAMPTZ + INTERVAL`), `AT TIME ZONE`, `date_bin`, `make_date`, `generate_series` |
-| `JSON` & `JSONB` | Supported | Canonical binary JSON representation; full operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-`) and `jsonb_*` functions, aggregates, and SRFs |
+| `JSON` & `JSONB` | Supported | Canonical binary JSON representation; full operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-`) and `jsonb_*` functions, aggregates, and SRFs |
 | User-defined `ENUM` (`CREATE`/`ALTER`/`DROP TYPE ... AS ENUM`) | Supported | `ADD VALUE [BEFORE\|AFTER]`, `RENAME VALUE/TO`, definition-order sorting, `enum[]`, `enum_first`/`enum_last`/`enum_range` |
 | Native arrays (`T[]`, 1D and multi-dimensional) | Supported | Indexing, slices, `@>`/`<@`, `unnest`, `array_agg`, `generate_subscripts`, including `enum[]` |
 | Composite, domain, range, `TIMETZ`, geometric, network, `TSVECTOR` | Unsupported | Use `JSONB`, `CHECK` constraints, `TIMESTAMPTZ`, or `USING FULLTEXT` |

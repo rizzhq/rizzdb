@@ -8,6 +8,7 @@
 //!    `CHANGELOG.md`, `docs/**/*.md`) must point to existing paths inside the repository.
 
 use super::{Res, Source, WorkspaceSymbols, has_word};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -92,22 +93,85 @@ pub(crate) fn user_doc_leaks(src: &Source) -> BTreeSet<usize> {
     bad
 }
 
-/// Extracts markdown links `(line_1based, label, raw_target)` from `src`, skipping
-/// fenced code blocks and inline code spans. Handles both inline `[label](target)` links
-/// and reference definitions `[id]: target` (empty label).
+fn gfm_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+fn line_of_offset(starts: &[usize], offset: usize) -> usize {
+    starts.partition_point(|&s| s <= offset)
+}
+
+/// Extracts markdown links `(line_1based, label, raw_target)` from `src` using `pulldown-cmark`
+/// (skipping fenced code blocks and single/multi-backtick inline code spans), plus standalone
+/// `[id]: target` reference link definitions.
 fn markdown_links(src: &Source) -> Vec<(usize, String, String)> {
+    let text = src.lines.join("\n");
+    let starts = line_starts(&text);
     let mut out = Vec::new();
-    let mut in_fence = false;
+    let mut in_link: Option<(usize, String, String)> = None;
+    let mut code_block_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+
+    for (event, range) in Parser::new_ext(&text, gfm_options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                code_block_ranges.push(range);
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                if !matches!(link_type, LinkType::Autolink | LinkType::Email)
+                    && !dest_url.is_empty()
+                {
+                    in_link = Some((
+                        line_of_offset(&starts, range.start),
+                        String::new(),
+                        dest_url.into_string(),
+                    ));
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((line, label, target)) = in_link.take() {
+                    out.push((line, label.trim().to_owned(), target));
+                }
+            }
+            Event::Code(c) => {
+                if let Some((_, ref mut label, _)) = in_link {
+                    label.push('`');
+                    label.push_str(&c);
+                    label.push('`');
+                }
+            }
+            Event::Text(t) => {
+                if let Some((_, ref mut label, _)) = in_link {
+                    label.push_str(&t);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Also validate standalone `[id]: target` reference definitions that may not be cited inline.
     for (idx, line) in src.lines.iter().enumerate() {
+        let off = starts[idx];
+        if code_block_ranges.iter().any(|r| r.contains(&off)) {
+            continue;
+        }
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        // Reference-style link definition: `[id]: target`
         if let Some(rest) = trimmed.strip_prefix('[')
             && let Some((_, after)) = rest.split_once("]:")
         {
@@ -119,60 +183,9 @@ fn markdown_links(src: &Source) -> Vec<(usize, String, String)> {
             if !target.is_empty() {
                 out.push((idx + 1, String::new(), target.to_owned()));
             }
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        let mut in_code = false;
-        let mut open_bracket: Option<usize> = None;
-        while i < bytes.len() {
-            if bytes[i] == b'`' {
-                in_code = !in_code;
-                i += 1;
-                continue;
-            }
-            if !in_code && bytes[i] == b'[' {
-                open_bracket = Some(i);
-                i += 1;
-                continue;
-            }
-            if !in_code && bytes[i] == b']' {
-                if bytes.get(i + 1) == Some(&b'(') {
-                    let start = i + 2;
-                    let mut depth = 1usize;
-                    let mut j = start;
-                    while j < bytes.len() && depth > 0 {
-                        match bytes[j] {
-                            b'(' => depth += 1,
-                            b')' => depth -= 1,
-                            _ => {}
-                        }
-                        if depth > 0 {
-                            j += 1;
-                        }
-                    }
-                    if depth == 0 {
-                        let label = open_bracket
-                            .map(|o| line[o + 1..i].trim().to_owned())
-                            .unwrap_or_default();
-                        let raw = line[start..j].trim();
-                        let target = raw
-                            .strip_prefix('<')
-                            .and_then(|s| s.split_once('>').map(|(a, _)| a))
-                            .unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
-                        if !target.is_empty() {
-                            out.push((idx + 1, label, target.to_owned()));
-                        }
-                        open_bracket = None;
-                        i = j + 1;
-                        continue;
-                    }
-                }
-                open_bracket = None;
-            }
-            i += 1;
         }
     }
+    out.sort_by_key(|(line, _, _)| *line);
     out
 }
 
@@ -629,6 +642,231 @@ pub(crate) fn unlinked_source_refs(src: &Source) -> Vec<String> {
     bad
 }
 
+const ALLOWED_HTML_TAGS: &[&str] = &[
+    "a",
+    "br",
+    "hr",
+    "details",
+    "summary",
+    "img",
+    "sup",
+    "sub",
+    "kbd",
+    "code",
+    "pre",
+    "table",
+    "thead",
+    "tbody",
+    "tr",
+    "th",
+    "td",
+    "p",
+    "div",
+    "span",
+    "em",
+    "strong",
+    "ul",
+    "ol",
+    "li",
+    "blockquote",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "picture",
+    "source",
+];
+
+/// Validates general CommonMark/GFM syntax using `pulldown-cmark`:
+/// 1. Unmatched inline backtick spans (`Event::Text` containing an unescaped `` ` `` outside
+///    code blocks, which catches inverted code spans like `` `ENUM_OID_BASE =\n `200_000` ``).
+/// 2. Unmatched `**` bold delimiters (`Event::Text` containing an unescaped `**`).
+/// 3. Unescaped raw `<placeholder>` tags (`Event::InlineHtml` / `Event::Html` outside standard
+///    HTML tags and comments, which GitHub Markdown silently strips).
+/// 4. Unclosed fenced code blocks reaching EOF.
+/// 5. Mismatched GFM table column counts across rows.
+pub(crate) fn markdown_syntax_errors(src: &Source) -> Vec<String> {
+    let text = src.lines.join("\n");
+    let starts = line_starts(&text);
+    let mut bad = Vec::new();
+    let mut in_code_block = false;
+    let mut open_fence: Option<(usize, u8, usize)> = None;
+    let mut pending_text: Option<(usize, usize)> = None;
+
+    let flush_text = |pending: &mut Option<(usize, usize)>, bad: &mut Vec<String>| {
+        let Some((start, end)) = pending.take() else {
+            return;
+        };
+        let raw = &text[start..end];
+        if has_unescaped_char(raw, b'`') {
+            let ln = line_of_offset(&starts, start);
+            bad.push(format!(
+                "{}:{ln}: unmatched inline backtick span (check missing/extra `` ` ``)",
+                src.rel
+            ));
+        }
+        if has_unescaped_str(raw, "**") {
+            let ln = line_of_offset(&starts, start);
+            bad.push(format!("{}:{ln}: unmatched `**` bold delimiter", src.rel));
+        }
+    };
+
+    for (event, range) in Parser::new_ext(&text, gfm_options()).into_offset_iter() {
+        if !matches!(event, Event::Text(_)) {
+            flush_text(&mut pending_text, &mut bad);
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) => {
+                in_code_block = true;
+                if matches!(kind, CodeBlockKind::Fenced(_)) {
+                    let first_line = text[range.start..]
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim_start();
+                    if let Some(&ch) = first_line.as_bytes().first()
+                        && (ch == b'`' || ch == b'~')
+                    {
+                        let len = first_line.bytes().take_while(|&b| b == ch).count();
+                        if len >= 3 {
+                            open_fence = Some((line_of_offset(&starts, range.start), ch, len));
+                        }
+                    }
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+                if let Some((start_line, ch, len)) = open_fence.take() {
+                    let slice = text[range.start..range.end].trim_end_matches(['\r', '\n']);
+                    let last_line = slice.rsplit('\n').next().unwrap_or("").trim_start();
+                    let close_len = last_line.bytes().take_while(|&b| b == ch).count();
+                    let properly_closed = slice.contains('\n')
+                        && close_len >= len
+                        && last_line[close_len..].trim().is_empty();
+                    if !properly_closed {
+                        bad.push(format!(
+                            "{}:{start_line}: unclosed fenced code block",
+                            src.rel
+                        ));
+                    }
+                }
+            }
+            Event::Start(Tag::Table(alignments)) => {
+                let expected = alignments.len();
+                let start_line = line_of_offset(&starts, range.start);
+                for (offset_ln, row_line) in text[range.start..range.end].lines().enumerate() {
+                    let trimmed = row_line.trim();
+                    if trimmed.contains('|') {
+                        let cols = count_gfm_table_cols(trimmed);
+                        if cols != expected {
+                            bad.push(format!(
+                                "{}:{}: markdown table row has {cols} columns (expected {expected})",
+                                src.rel,
+                                start_line + offset_ln
+                            ));
+                        }
+                    }
+                }
+            }
+            Event::Text(_) if !in_code_block => {
+                if let Some((_, ref mut end)) = pending_text
+                    && *end == range.start
+                {
+                    *end = range.end;
+                } else {
+                    flush_text(&mut pending_text, &mut bad);
+                    pending_text = Some((range.start, range.end));
+                }
+            }
+            Event::InlineHtml(html) | Event::Html(html) if !in_code_block => {
+                let trimmed = html.trim();
+                if trimmed.starts_with("<!--") {
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix('<')
+                    && let Some(inner) = rest.strip_suffix('>')
+                {
+                    let candidate = inner.strip_prefix('/').unwrap_or(inner);
+                    let tag = candidate
+                        .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                        .next()
+                        .unwrap_or("");
+                    if !tag.is_empty()
+                        && tag.as_bytes()[0].is_ascii_alphabetic()
+                        && !ALLOWED_HTML_TAGS.contains(&tag.to_ascii_lowercase().as_str())
+                    {
+                        let ln = line_of_offset(&starts, range.start);
+                        bad.push(format!(
+                            "{}:{ln}: unescaped raw `<{inner}>` outside backticks (GitHub Markdown strips unknown HTML tags; wrap in backticks)",
+                            src.rel
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_text(&mut pending_text, &mut bad);
+    bad
+}
+
+fn has_unescaped_char(raw: &str, needle: u8) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 2;
+            continue;
+        }
+        if b[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_unescaped_str(raw: &str, needle: &str) -> bool {
+    let b = raw.as_bytes();
+    let nb = needle.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 2;
+            continue;
+        }
+        if b[i..].starts_with(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn count_gfm_table_cols(row: &str) -> usize {
+    let trimmed = row
+        .strip_prefix('|')
+        .unwrap_or(row)
+        .strip_suffix('|')
+        .unwrap_or(row);
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut pipes = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            pipes += 1;
+        }
+        i += 1;
+    }
+    pipes + 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,5 +1023,38 @@ and brace shorthand `crates/rizzdb-log/src/vfs/{batch.rs,io_uring.rs}` must fail
         assert!(errs[3].contains("`ci.yml`"));
         assert!(errs[4].contains("`clippy.toml`"));
         assert!(errs[5].contains("`crates/rizzdb-log/src/vfs/{batch.rs,io_uring.rs}`"));
+    }
+
+    #[test]
+    fn markdown_syntax_errors_catches_backticks_fences_bold_tags_and_tables() {
+        let src = Source::from_text(
+            "docs/internals/sample.md",
+            "\
+- **Valid `multi\n  line` span** and ``nested `tick` `` and `<ok>` and <br> and <https://example.com>.
+
+| A | B |
+| --- | --- |
+| 1 | 2 | 3 |
+
+Broken `ENUM_OID_BASE =\n  `200_000` leaves trailing `CHECK`s unmatched.
+
+Unmatched **bold text here.
+
+Unescaped <name> placeholder outside backticks.
+
+```rust
+unclosed fence
+",
+        );
+        let errs = markdown_syntax_errors(&src);
+        assert_eq!(errs.len(), 5, "unexpected errs: {errs:#?}");
+        assert!(errs.iter().any(|e| e.contains("table row has 3 columns")));
+        assert!(errs.iter().any(|e| e.contains("unmatched inline backtick")));
+        assert!(errs.iter().any(|e| e.contains("unmatched `**` bold")));
+        assert!(errs.iter().any(|e| e.contains("unescaped raw `<name>`")));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("unclosed fenced code block"))
+        );
     }
 }

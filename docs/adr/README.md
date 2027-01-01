@@ -83,4 +83,7 @@ details and current specifications live in [`docs/internals/`](../internals/READ
   lines per entry) matching `Amended by` / `Superseded by` headers;
 - zero dangling or `superseded` `ADR-NNNN` citations across code, tests, demo, scripts, and living
   documentation outside `docs/adr/`;
+- CommonMark/GFM syntax validation (`pulldown-cmark`) across all repository Markdown files
+  (unmatched backticks, unclosed fenced code blocks, unmatched `**`, unescaped raw `<tag>`
+  placeholders, and GFM table column counts);
 - zero milestone/phase/planning markers or raw ASCII control bytes.

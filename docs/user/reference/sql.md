@@ -18,7 +18,7 @@ For wire protocol compatibility and differences from PostgreSQL, see
 | Text & binary | `TEXT`, `VARCHAR(n)`, `CHAR(n)`, `BYTEA` | UTF-8 text; values up to 1 GiB |
 | Date & time | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` | Microsecond precision; `TIMESTAMPTZ` respects session `TimeZone` (IANA names, fixed offsets, `AT TIME ZONE`) |
 | Identifiers | `UUID` | Native 16-byte RFC 4122; `gen_random_uuid()` |
-| Semi-structured | `JSON`, `JSONB` | Canonical normalized storage; supports `=`, `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-` |
+| Semi-structured | `JSON`, `JSONB` | Canonical normalized storage; supports `=`, `->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?\|`, `?&`, `\|\|`, `-`, `#-` |
 | Enums | User-defined `ENUM` (`CREATE TYPE ... AS ENUM`) | Definition-ordered labels; supports `ALTER TYPE` (`ADD VALUE [BEFORE\|AFTER]`, `RENAME VALUE`, `RENAME TO`), `DROP TYPE`, and `my_enum[]` arrays |
 | Arrays | `T[]` (native 1D and multi-dimensional arrays over scalar and enum types) | `ARRAY[...]`, `ARRAY(SELECT ...)`, `ANY`/`ALL`, `@>`, `<@`, `unnest` |
 
