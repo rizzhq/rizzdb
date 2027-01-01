@@ -184,3 +184,98 @@ fn joined_dml_keyless_duplicates_both_layouts() {
         );
     }
 }
+
+#[test]
+fn update_multi_subquery_union_values_coercion_and_params() {
+    for layout in ["row", "column"] {
+        let engine = open_mem_engine();
+        let with_clause = if layout == "column" {
+            " WITH (storage = 'column')"
+        } else {
+            ""
+        };
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE t_upd (id INT PRIMARY KEY, a INT, d DATE){with_clause}"),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO t_upd VALUES (1, 10, DATE '2024-01-01')",
+        )
+        .unwrap();
+
+        // Non-leading UNION ALL branch with incompatible typed expression MUST fail at bind time
+        // even when `WHERE false` skips execution.
+        let err = execute_sql(
+            &engine,
+            "UPDATE t_upd SET (a, d) = \
+             (SELECT NULL, NULL WHERE false UNION ALL SELECT 'bad_int'::TEXT, 'bad_date'::TEXT) \
+             WHERE false",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::TypeMismatch { .. }),
+            "layout={layout}: expected TypeMismatch for UNION ALL TEXT->INT, got {err:?}"
+        );
+
+        let err = execute_sql(
+            &engine,
+            "UPDATE t_upd SET (a, d) = \
+             (SELECT NULL, NULL UNION ALL SELECT '{\"k\":1}'::jsonb, DATE '2024-01-01') \
+             WHERE false",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, rizzdb_core::Error::TypeMismatch { .. }),
+            "layout={layout}: expected TypeMismatch for UNION ALL JSONB->INT, got {err:?}"
+        );
+
+        // Multi-row VALUES with untyped DATE literals across all branches coerces uniformly.
+        execute_sql(
+            &engine,
+            "UPDATE t_upd SET (d, a) = \
+             (VALUES ('2024-05-06', 1), ('2024-07-08', 2) OFFSET 1 LIMIT 1) WHERE id = 1",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT a, d::text FROM t_upd WHERE id = 1"),
+            vec![vec![Value::Int32(2), Value::text("2024-07-08")]],
+            "layout={layout}"
+        );
+
+        // Leading NULL branch + trailing untyped DATE literal branch coerces uniformly.
+        execute_sql(
+            &engine,
+            "UPDATE t_upd SET (d, a) = \
+             (SELECT NULL, 1 WHERE false UNION ALL SELECT '2024-09-10', 3) WHERE id = 1",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(&engine, "SELECT a, d::text FROM t_upd WHERE id = 1"),
+            vec![vec![Value::Int32(3), Value::text("2024-09-10")]],
+            "layout={layout}"
+        );
+
+        // Target column types propagate to `$n` params across all UNION ALL branches before
+        // defaulting unresolved params to Text.
+        let prepared = rizzdb_query::prepare_sql(
+            "UPDATE t_upd SET (d, a) = \
+             (SELECT $1, $2 UNION ALL SELECT $3, $4 OFFSET 1 LIMIT 1) WHERE id = 1",
+        )
+        .unwrap();
+        let tx = engine.begin_read_only();
+        let desc = prepared.describe(&tx).unwrap();
+        assert_eq!(
+            desc.param_types,
+            vec![
+                Some(rizzdb_core::DataType::Date),
+                Some(rizzdb_core::DataType::Int32),
+                Some(rizzdb_core::DataType::Date),
+                Some(rizzdb_core::DataType::Int32),
+            ],
+            "layout={layout}: expected inferred (Date, Int32, Date, Int32) param types"
+        );
+        drop(tx);
+    }
+}

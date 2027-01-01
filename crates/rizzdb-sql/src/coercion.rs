@@ -507,6 +507,20 @@ impl TypeCoercer {
                 }
             }
         }
+        // `quote_ident(text)`: wrap non-Text typed arguments in an explicit `CAST(... AS TEXT)` so
+        // expression-index immutability (`is_immutable_index_cast`) and runtime formatting treat
+        // `quote_ident(enum_col)` / `quote_ident(tz_col)` identically to an explicit text cast.
+        if name == "QUOTE_IDENT"
+            && args.len() == 1
+            && let Some(dt) = args[0].describe_data_type()
+            && dt != DataType::Text
+        {
+            let inner = core::mem::replace(
+                &mut args[0],
+                TypedExpr::Literal(Value::Null, ExprType::Null),
+            );
+            args[0] = wrap_with_cast(inner, DataType::Text);
+        }
         // `pg_typeof(expr)`: resolve static PostgreSQL type name from the coerced expression while
         // keeping `expr` in `args[0]` so runtime evaluation still triggers side effects like `1/0`.
         // For user-defined enums, pass the stable wire OID (`Int64`) so runtime resolves the live

@@ -423,36 +423,122 @@ impl DataType {
         )
     }
 
-    /// Whether casting `self` to `target` is `IMMUTABLE` under PostgreSQL 19 (`docs/internals/indexes-and-segments.md`).
+    /// Whether casting `self` to `target` is `IMMUTABLE` under PostgreSQL 19
+    /// (`docs/internals/indexes-and-segments.md`).
+    ///
+    /// Exhaustively classifies every [`DataType`] variant without a `_ => true` wildcard so adding
+    /// a new type requires an explicit compile-time immutability decision.
     #[must_use]
     pub fn is_immutable_cast_to(self, target: DataType) -> bool {
         if self == target {
             return true;
         }
-        match (self, target) {
-            (DataType::Array(a), DataType::Array(b)) => {
+        #[derive(Clone, Copy)]
+        enum CastClass {
+            Pure,
+            Text,
+            DateOrTimestampOrInterval,
+            Time,
+            Timestamptz,
+            Enum,
+            Array(ArrayElemType),
+        }
+        let classify = |dt: DataType| match dt {
+            DataType::Bool
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal { .. }
+            | DataType::Bytes
+            | DataType::Uuid
+            | DataType::Json => CastClass::Pure,
+            DataType::Text => CastClass::Text,
+            DataType::Date | DataType::Timestamp | DataType::Interval => {
+                CastClass::DateOrTimestampOrInterval
+            }
+            DataType::Time => CastClass::Time,
+            DataType::Timestamptz => CastClass::Timestamptz,
+            DataType::Enum(_) => CastClass::Enum,
+            DataType::Array(elem) => CastClass::Array(elem),
+        };
+        match (classify(self), classify(target)) {
+            (CastClass::Array(a), CastClass::Array(b)) => {
                 a.to_data_type().is_immutable_cast_to(b.to_data_type())
             }
-            (DataType::Array(_), DataType::Text)
-            | (DataType::Text, DataType::Array(_))
-            | (DataType::Enum(_), _)
-            | (_, DataType::Enum(_))
-            | (DataType::Array(ArrayElemType::Enum(_)), _)
-            | (_, DataType::Array(ArrayElemType::Enum(_)))
-            | (
-                DataType::Timestamptz,
-                DataType::Date | DataType::Timestamp | DataType::Time | DataType::Text,
+            // Enum casts depend on mutable EnumDef labels.
+            (
+                CastClass::Enum,
+                CastClass::Pure
+                | CastClass::Text
+                | CastClass::DateOrTimestampOrInterval
+                | CastClass::Time
+                | CastClass::Timestamptz
+                | CastClass::Enum
+                | CastClass::Array(_),
             )
             | (
-                DataType::Date | DataType::Timestamp | DataType::Time | DataType::Text,
-                DataType::Timestamptz,
-            )
-            | (DataType::Date | DataType::Timestamp | DataType::Interval, DataType::Text)
-            | (
-                DataType::Text,
-                DataType::Date | DataType::Timestamp | DataType::Time | DataType::Interval,
+                CastClass::Pure
+                | CastClass::Text
+                | CastClass::DateOrTimestampOrInterval
+                | CastClass::Time
+                | CastClass::Timestamptz
+                | CastClass::Array(_),
+                CastClass::Enum,
             ) => false,
-            _ => true,
+            // Array <-> non-Array casts (including Array <-> Text) depend on element I/O.
+            (
+                CastClass::Array(_),
+                CastClass::Pure
+                | CastClass::Text
+                | CastClass::DateOrTimestampOrInterval
+                | CastClass::Time
+                | CastClass::Timestamptz,
+            )
+            | (
+                CastClass::Pure
+                | CastClass::Text
+                | CastClass::DateOrTimestampOrInterval
+                | CastClass::Time
+                | CastClass::Timestamptz,
+                CastClass::Array(_),
+            ) => false,
+            // Timestamptz <-> Date/Timestamp/Time/Text depends on session TimeZone.
+            (
+                CastClass::Timestamptz,
+                CastClass::DateOrTimestampOrInterval | CastClass::Time | CastClass::Text,
+            )
+            | (
+                CastClass::DateOrTimestampOrInterval | CastClass::Time | CastClass::Text,
+                CastClass::Timestamptz,
+            ) => false,
+            // Date/Timestamp/Interval -> Text and Text -> Date/Timestamp/Time/Interval depend on
+            // DateStyle / IntervalStyle / TimeZone.
+            (CastClass::DateOrTimestampOrInterval, CastClass::Text)
+            | (CastClass::Text, CastClass::DateOrTimestampOrInterval | CastClass::Time) => false,
+            // Timezone- and style-invariant scalar casts.
+            (
+                CastClass::Pure,
+                CastClass::Pure
+                | CastClass::Text
+                | CastClass::DateOrTimestampOrInterval
+                | CastClass::Time
+                | CastClass::Timestamptz,
+            )
+            | (CastClass::Text, CastClass::Pure | CastClass::Text)
+            | (
+                CastClass::DateOrTimestampOrInterval,
+                CastClass::Pure | CastClass::DateOrTimestampOrInterval | CastClass::Time,
+            )
+            | (
+                CastClass::Time,
+                CastClass::Pure
+                | CastClass::Text
+                | CastClass::DateOrTimestampOrInterval
+                | CastClass::Time,
+            )
+            | (CastClass::Timestamptz, CastClass::Pure | CastClass::Timestamptz) => true,
         }
     }
 

@@ -141,6 +141,7 @@ pub mod profile;
 pub mod query_memory;
 pub mod range;
 pub mod result;
+pub mod scalar_op;
 pub mod schema;
 pub mod semantics;
 pub mod sql_ident;
@@ -206,16 +207,19 @@ pub use memory::{
 };
 pub use query_memory::ReadBudget;
 pub use range::{IndexKeyRange, KeyRange};
+pub use scalar_op::{
+    ArgType, BuiltinScalarOp, ScalarVolatility, VOLATILE_FUNC_NAMES, is_immutable_index_arith,
+    is_immutable_index_cast, is_immutable_index_cmp, is_immutable_index_func, is_volatile_func,
+};
 pub use schema::{
     BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, CommentTarget, ENUM_SORT_STEP,
     EnumDef, EnumLabel, EnumPlacement, Evolution, ForeignKeyAction, ForeignKeyConstraint,
-    IMMUTABLE_INDEX_FUNCS, IdentityKind, IndexArithOp, IndexDef, IndexExpr, IndexKey, IndexKind,
-    MAX_BITMAP_COLUMNS, MAX_CHAR_LEN, MAX_COMMENT_BYTES, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS,
-    MAX_INDEX_COLUMNS, MAX_INDEX_EXPR_DEPTH, MAX_INDEX_EXPR_NODES, MAX_KEY_COLUMNS,
-    MAX_VARCHAR_LEN, Row, SchemaChange, SchemaConflictContract, SequenceDef, TableConstraints,
-    TableDef, TableDefInput, TableStorage, ViewDef, ViewDep, is_immutable_index_arith,
-    is_immutable_index_cast, is_immutable_index_cmp, is_immutable_index_func, make_schema_key,
-    parse_qualified_ident, split_schema_name, validate_comment_text,
+    IdentityKind, IndexArithOp, IndexDef, IndexExpr, IndexKey, IndexKind, MAX_BITMAP_COLUMNS,
+    MAX_CHAR_LEN, MAX_COMMENT_BYTES, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS, MAX_INDEX_COLUMNS,
+    MAX_INDEX_EXPR_DEPTH, MAX_INDEX_EXPR_NODES, MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, Row,
+    SchemaChange, SchemaConflictContract, SequenceDef, TableConstraints, TableDef, TableDefInput,
+    TableStorage, ViewDef, ViewDep, make_schema_key, parse_qualified_ident, split_schema_name,
+    validate_comment_text,
 };
 pub use semantics::{
     BinaryTypeCoercer, CastContext, CastRegistry, CastTarget, DEFAULT_MAX_CAST_STRING_BYTES,

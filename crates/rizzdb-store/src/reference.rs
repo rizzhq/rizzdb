@@ -78,17 +78,25 @@ struct RefIndex {
 
 impl RefIndex {
     fn eval_tuple(&self, row: &Row) -> Result<Option<Vec<Value>>> {
+        let col_types: Vec<rizzdb_core::DataType> =
+            self.def.columns.iter().map(|c| c.data_type).collect();
         let values = row.values();
         if values.len() == self.def.columns.len() {
-            rizzdb_funcs::index_eval::eval_index_tuple(&self.keys, self.predicate.as_ref(), values)
+            rizzdb_funcs::index_eval::eval_index_tuple_with_types(
+                &self.keys,
+                self.predicate.as_ref(),
+                values,
+                &col_types,
+            )
         } else {
             let conformed: Vec<Value> = (0..self.def.columns.len())
                 .map(|i| row.slot(&self.def, ColumnId::new(i as u16)).clone())
                 .collect();
-            rizzdb_funcs::index_eval::eval_index_tuple(
+            rizzdb_funcs::index_eval::eval_index_tuple_with_types(
                 &self.keys,
                 self.predicate.as_ref(),
                 &conformed,
+                &col_types,
             )
         }
     }

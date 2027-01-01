@@ -204,9 +204,14 @@ exposes only `kind() -> StatementKind`, `returns_rows()`, `param_count()`, `expl
   `TableRef::qualifier`. Statement `Describe` (`describe.rs`) binds through `SqlBinder` +
   `TypeCoercer` and returns `BoundSelect::output_schema`, guaranteeing identical column names and
   types across `Describe`, `EXPLAIN`, and execution.
-- **DML binding (`RowBinder`, `row_bind.rs`):** Binds `DEFAULT`, `VALUES`, `CHECK`, `UPDATE SET`,
-  `ON CONFLICT` (with `EXCLUDED` as a `NATURAL` right side reachable only qualified), and `RETURNING`
-  once against the target table's live columns (`SqlBinder::bind_expr_lent` avoids scope copies).
+- **DML binding (`RowBinder`, `row_bind.rs`, `bound/dml.rs`):** Binds `DEFAULT`, `VALUES`, `CHECK`,
+  `UPDATE SET`, `ON CONFLICT` (with `EXCLUDED` as a `NATURAL` right side reachable only qualified), and
+  `RETURNING` once against the target table's live columns (`SqlBinder::bind_expr_lent` avoids scope
+  copies). `INSERT ... SELECT` and `UPDATE ... SET (c1, c2, ...) = (SELECT ...)` share one target-column
+  query pipeline (`bind_query_for_target_columns` + `coerce_bound_query_to_target_columns`) that hints
+  `$n` parameters across all `UNION`/`VALUES` arms before defaulting to `Text`, coerces all-branch
+  untyped string/`NULL` literals uniformly, and enforces `CoercionContext::Assignment` against the
+  unified `output_schema` across every branch.
 - **Bound aggregate plan (`AggregatePlan` / `PlanAgg`, `grouping.rs`):** Applies `GROUP BY` /
   `HAVING` output-alias rules, rejects ungrouped column reads outside aggregates, deduplicates
   aggregate calls (with optional boolean `FILTER (WHERE ...)` and intra-aggregate `ORDER BY`), and

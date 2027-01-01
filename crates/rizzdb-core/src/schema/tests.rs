@@ -531,7 +531,7 @@ fn ordered_index_rules() {
                 IndexKey::Column(ColumnId::ZERO),
                 IndexKey::Expr {
                     expr: IndexExpr::Func {
-                        name: "LOWER".to_owned(),
+                        op: crate::BuiltinScalarOp::Lower,
                         args: vec![IndexExpr::Column(ColumnId::new(3))],
                         result_type: Some(DataType::Text),
                     },

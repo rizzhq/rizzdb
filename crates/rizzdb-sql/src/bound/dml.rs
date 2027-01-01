@@ -492,9 +492,13 @@ pub(super) fn bind_update(
         }
         bound = bind_all(&mut params)?;
     }
-    let (mut target, target_slot_base, (assignments, multi_assignments, checks, returning)) = bound;
+    let (mut target, target_slot_base, (assignments, mut multi_assignments, checks, returning)) =
+        bound;
     finalize_select(&mut target);
     check_final_types(&target)?;
+    for ma in &mut multi_assignments {
+        coerce_bound_query_to_target_columns(&mut ma.query, &ma.columns, &def, catalog)?;
+    }
     let params = params
         .into_iter()
         .map(|p| p.unwrap_or(DataType::Text))
@@ -541,33 +545,30 @@ fn bind_multi_subquery<C: CatalogLookup>(
     query: &crate::parser::SelectStmt,
     params: &mut [Option<DataType>],
 ) -> Result<BoundMultiAssign> {
-    let mut binder = crate::ir::SqlBinder::new(catalog, BindMode::Strict);
-    binder.install_outer_ctes(outer_ctes);
-    let mut bound_q = binder.bind_subselect_lent(query, scope, params)?;
-    if bound_q.projections.len() != col_ids.len() {
-        return Err(Error::InvalidQuery {
-            kind: rizzdb_core::QueryErrorKind::Syntax,
-            message: format!(
-                "number of columns ({}) does not match number of values ({})",
-                col_ids.len(),
-                bound_q.projections.len()
-            ),
-        });
-    }
-    attach_outer_ctes_to_select(&mut bound_q, outer_ctes);
-    finalize_select(&mut bound_q);
-    for (idx, &cid) in col_ids.iter().enumerate() {
-        let target_ty = def.columns[cid.index()].data_type;
-        let proj = &mut bound_q.projections[idx];
-        check_assign_expr(cid, target_ty, &mut proj.expr, catalog)?;
-        if let Some(dt) = proj.expr.data_type() {
-            proj.data_type = dt;
-            if let Some(out) = bound_q.output_schema.get_mut(idx) {
-                out.1 = dt;
+    let bound_q = bind_query_for_target_columns(
+        def,
+        &col_ids,
+        query,
+        params,
+        |sel, params| {
+            let mut binder = crate::ir::SqlBinder::new(catalog, BindMode::Strict);
+            binder.install_outer_ctes(outer_ctes);
+            let mut bound = binder.bind_subselect_lent(sel, scope, params)?;
+            attach_outer_ctes_to_select(&mut bound, outer_ctes);
+            Ok(bound)
+        },
+        |got_cols, expected| {
+            if got_cols != expected {
+                return Err(Error::InvalidQuery {
+                    kind: rizzdb_core::QueryErrorKind::Syntax,
+                    message: format!(
+                        "number of columns ({expected}) does not match number of values ({got_cols})"
+                    ),
+                });
             }
-        }
-    }
-    check_final_types(&bound_q)?;
+            Ok(())
+        },
+    )?;
     Ok(BoundMultiAssign {
         columns: col_ids,
         query: Box::new(bound_q),
@@ -1041,33 +1042,32 @@ pub(super) fn bind_insert(
                 BoundInsertSource::Values(out)
             }
             InsertSource::Select(sel) => {
-                let target_types: Vec<DataType> = slots
-                    .iter()
-                    .map(|cid| def.columns[cid.index()].data_type)
-                    .collect();
-                crate::describe::hint_select_ast_params(sel, &target_types, params);
-                let mut bound = bind_and_coerce_select(catalog, sel, BindMode::Strict, params)?;
-                let got_cols = bound.output_schema.len();
-                if got_cols > slots.len() {
-                    return Err(Error::InvalidQuery {
-                        kind: rizzdb_core::QueryErrorKind::Syntax,
-                        message: format!(
-                            "INSERT has more expressions than target columns (expected {}, got {got_cols})",
-                            slots.len()
-                        ),
-                    });
-                }
-                if columns.is_some() && got_cols < slots.len() {
-                    return Err(Error::InvalidQuery {
-                        kind: rizzdb_core::QueryErrorKind::Syntax,
-                        message: format!(
-                            "INSERT has more target columns than expressions (expected {}, got {got_cols})",
-                            slots.len()
-                        ),
-                    });
-                }
-                hint_select_insert_params(&mut bound, &slots, &def, params);
-                finalize_select(&mut bound);
+                let bound = bind_query_for_target_columns(
+                    &def,
+                    &slots,
+                    sel,
+                    params,
+                    |s, p| bind_and_coerce_select(catalog, s, BindMode::Strict, p),
+                    |got_cols, expected| {
+                        if got_cols > expected {
+                            return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::Syntax,
+                                message: format!(
+                                    "INSERT has more expressions than target columns (expected {expected}, got {got_cols})"
+                                ),
+                            });
+                        }
+                        if columns.is_some() && got_cols < expected {
+                            return Err(Error::InvalidQuery {
+                                kind: rizzdb_core::QueryErrorKind::Syntax,
+                                message: format!(
+                                    "INSERT has more target columns than expressions (expected {expected}, got {got_cols})"
+                                ),
+                            });
+                        }
+                        Ok(())
+                    },
+                )?;
                 BoundInsertSource::Select(Box::new(bound))
             }
         };
@@ -1097,24 +1097,7 @@ pub(super) fn bind_insert(
     }
     let (mut source, on_conflict, returning) = bound;
     if let BoundInsertSource::Select(sel) = &mut source {
-        if sel.output_schema.len() <= slots.len() {
-            for (i, &col_id) in slots.iter().take(sel.output_schema.len()).enumerate() {
-                let target_ty = def.columns[col_id.index()].data_type;
-                if all_branches_untyped_insert_literal(sel, i) {
-                    coerce_insert_select_col(sel, i, target_ty, catalog)?;
-                    continue;
-                }
-                let src_ty = sel.output_schema[i].1;
-                if !DataType::can_coerce(
-                    src_ty,
-                    target_ty,
-                    rizzdb_core::CoercionContext::Assignment,
-                ) {
-                    return Err(Error::TypeMismatch { column: col_id });
-                }
-            }
-        }
-        check_final_types(sel)?;
+        coerce_bound_query_to_target_columns(sel, &slots, &def, catalog)?;
     }
     let defaults = def
         .constraints
@@ -1294,8 +1277,62 @@ fn bind_on_conflict(
     })
 }
 
+/// Shared target-column query binder for `INSERT ... SELECT` and
+/// `UPDATE ... SET (c1, c2, ...) = (SELECT ...)`: propagates target column types into `$n`
+/// parameters across all `UNION`/`VALUES` branches before binding, runs `bind_fn`, validates
+/// output arity, and propagates remaining untyped projection parameter slots across all branches.
+fn bind_query_for_target_columns<F, V>(
+    def: &rizzdb_core::TableDef,
+    target_cols: &[rizzdb_core::ColumnId],
+    query: &crate::parser::SelectStmt,
+    params: &mut [Option<DataType>],
+    bind_fn: F,
+    validate_arity: V,
+) -> Result<BoundSelect>
+where
+    F: FnOnce(&crate::parser::SelectStmt, &mut [Option<DataType>]) -> Result<BoundSelect>,
+    V: FnOnce(usize, usize) -> Result<()>,
+{
+    let target_types: Vec<DataType> = target_cols
+        .iter()
+        .map(|cid| def.columns[cid.index()].data_type)
+        .collect();
+    crate::describe::hint_select_ast_params(query, &target_types, params);
+    let mut bound = bind_fn(query, params)?;
+    validate_arity(bound.output_schema.len(), target_cols.len())?;
+    hint_target_select_params(&mut bound, target_cols, def, params);
+    Ok(bound)
+}
+
+/// Shared post-parameter-resolution coercion and assignment type validation for both
+/// `INSERT ... SELECT` and `UPDATE ... SET (c1, c2, ...) = (SELECT ...)`: finalizes every branch,
+/// coerces all-branch untyped string/`NULL` literals to each target column's [`DataType`], and
+/// enforces `DataType::can_coerce(output_schema[i], target_ty, Assignment)` across all branches.
+fn coerce_bound_query_to_target_columns(
+    sel: &mut BoundSelect,
+    target_cols: &[rizzdb_core::ColumnId],
+    def: &rizzdb_core::TableDef,
+    catalog: &impl CatalogLookup,
+) -> Result<()> {
+    finalize_select(sel);
+    if sel.output_schema.len() <= target_cols.len() {
+        for (i, &col_id) in target_cols.iter().take(sel.output_schema.len()).enumerate() {
+            let target_ty = def.columns[col_id.index()].data_type;
+            if all_branches_untyped_target_literal(sel, i) {
+                coerce_target_select_col(sel, i, target_ty, catalog)?;
+                continue;
+            }
+            let src_ty = sel.output_schema[i].1;
+            if !DataType::can_coerce(src_ty, target_ty, rizzdb_core::CoercionContext::Assignment) {
+                return Err(Error::TypeMismatch { column: col_id });
+            }
+        }
+    }
+    check_final_types(sel)
+}
+
 // recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
-fn hint_select_insert_params(
+fn hint_target_select_params(
     bs: &mut BoundSelect,
     slots: &[rizzdb_core::ColumnId],
     def: &rizzdb_core::TableDef,
@@ -1320,12 +1357,12 @@ fn hint_select_insert_params(
         }
     }
     for ub in &mut bs.unions {
-        hint_select_insert_params(&mut ub.select, slots, def, params);
+        hint_target_select_params(&mut ub.select, slots, def, params);
     }
 }
 
 // recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
-fn all_branches_untyped_insert_literal(bs: &BoundSelect, col_idx: usize) -> bool {
+fn all_branches_untyped_target_literal(bs: &BoundSelect, col_idx: usize) -> bool {
     let here = bs
         .projections
         .get(col_idx)
@@ -1333,11 +1370,11 @@ fn all_branches_untyped_insert_literal(bs: &BoundSelect, col_idx: usize) -> bool
     here && bs
         .unions
         .iter()
-        .all(|ub| all_branches_untyped_insert_literal(&ub.select, col_idx))
+        .all(|ub| all_branches_untyped_target_literal(&ub.select, col_idx))
 }
 
 // recursion-bounded: bound query nesting is bounded by parser Limit::ExprDepth / binder DepthBudget
-fn coerce_insert_select_col(
+fn coerce_target_select_col(
     bs: &mut BoundSelect,
     col_idx: usize,
     target_ty: DataType,
@@ -1370,7 +1407,7 @@ fn coerce_insert_select_col(
         *dt = target_ty;
     }
     for ub in &mut bs.unions {
-        coerce_insert_select_col(&mut ub.select, col_idx, target_ty, catalog)?;
+        coerce_target_select_col(&mut ub.select, col_idx, target_ty, catalog)?;
     }
     Ok(())
 }

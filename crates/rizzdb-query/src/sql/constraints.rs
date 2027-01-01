@@ -812,15 +812,7 @@ pub(super) fn build_table_constraints<C: rizzdb_sql::CatalogLookup>(
 }
 
 fn expr_is_volatile_default(expr: &rizzdb_sql::TypedExpr) -> bool {
-    const VOLATILE_DEFAULTS: [&str; 6] = [
-        "NEXTVAL",
-        "CURRVAL",
-        "SETVAL",
-        "LASTVAL",
-        "GEN_RANDOM_UUID",
-        "RANDOM",
-    ];
-    rizzdb_exec::expr_calls_any(expr, &VOLATILE_DEFAULTS)
+    rizzdb_exec::expr_calls_any(expr, rizzdb_sql::VOLATILE_FUNC_NAMES)
         || rizzdb_exec::expr_calls_any(expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS)
 }
 

@@ -2439,3 +2439,80 @@ fn deparse_text_literal_casts_nonfinite_float_row() {
 fn deparse_text_literal_casts_nonfinite_float_column() {
     run_text_literal_cast_roundtrip_cases("column", 9721, NONFINITE_FLOAT_LIT_CASES);
 }
+
+#[test]
+fn builtin_scalar_op_immutability_and_multidim_array_parity() {
+    let vfs = Arc::new(SimVfs::new(9730));
+    let engine = Arc::new(Engine::create(vfs, EngineConfig::default()).unwrap());
+    execute_sql(&engine, "CREATE TYPE mood_imm AS ENUM ('sad', 'happy')").unwrap();
+    execute_sql(
+        &engine,
+        "CREATE TABLE imm_t (\
+            id INT PRIMARY KEY, \
+            m mood_imm, \
+            tz TIMESTAMPTZ, \
+            ts TIMESTAMP, \
+            txt TEXT, \
+            tz_arr TIMESTAMPTZ[], \
+            ts_arr TIMESTAMP[], \
+            int_arr INT[]\
+        )",
+    )
+    .unwrap();
+
+    // Every non-immutable scalar/array expression must be rejected with 42P17 (InvalidObjectDefinition).
+    for sql in [
+        "CREATE INDEX idx_qi_enum ON imm_t (quote_ident(m))",
+        "CREATE INDEX idx_qi_tz ON imm_t (quote_ident(tz))",
+        "CREATE INDEX idx_aa_tz_ts ON imm_t (array_append(tz_arr, ts))",
+        "CREATE INDEX idx_ap_ts_tz ON imm_t (array_prepend(ts, tz_arr))",
+        "CREATE INDEX idx_ac_tz_ts ON imm_t (array_cat(tz_arr, ts_arr))",
+        "CREATE INDEX idx_arr_tz_ts ON imm_t ((ARRAY[tz, ts]::timestamptz[]))",
+    ] {
+        let err = execute_sql(&engine, sql).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::InvalidSchema {
+                    kind: SchemaErrorKind::InvalidObjectDefinition,
+                    ..
+                }
+            ),
+            "expected InvalidObjectDefinition (42P17) for {sql:?}, got {err:?}"
+        );
+    }
+
+    // Immutable `quote_ident(txt)` is allowed and matches index scan exactly.
+    execute_sql(
+        &engine,
+        "CREATE INDEX idx_qi_txt ON imm_t (quote_ident(txt))",
+    )
+    .unwrap();
+    wait_ordered_indexes_ready(&engine, "imm_t");
+    execute_sql(
+        &engine,
+        "INSERT INTO imm_t VALUES (1, 'happy', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00', 'select', NULL, NULL, ARRAY[1, 2])",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(
+            &engine,
+            "SELECT id FROM imm_t WHERE quote_ident(txt) = '\"select\"'"
+        ),
+        vec![vec![Value::Int32(1)]]
+    );
+
+    // Multidimensional `ARRAY[int_arr]` in an expression index rejects NULL `int_arr` identically
+    // to `SELECT ARRAY[int_arr]`.
+    execute_sql(&engine, "CREATE INDEX idx_md ON imm_t ((ARRAY[int_arr]))").unwrap();
+    wait_ordered_indexes_ready(&engine, "imm_t");
+    let err = execute_sql(
+        &engine,
+        "INSERT INTO imm_t VALUES (2, 'sad', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00', 'ok', NULL, NULL, NULL)",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidQuery { ref message, .. } if message.contains("multidimensional arrays")),
+        "expected multidimensional array error for NULL array column in index, got {err:?}"
+    );
+}

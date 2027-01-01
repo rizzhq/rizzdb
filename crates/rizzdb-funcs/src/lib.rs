@@ -7,6 +7,7 @@ mod bitwise;
 mod core_str;
 mod datetime_fmt;
 mod enums;
+pub mod expr_eval;
 mod helpers;
 pub mod index_eval;
 mod json;
@@ -19,13 +20,16 @@ mod str_ext;
 mod tests;
 
 use rizzdb_core::ctx::{Reservation, Resources};
-use rizzdb_core::{DataType, Error, Result, TimeZone, Value};
+use rizzdb_core::{ArgType, BuiltinScalarOp, DataType, Error, Result, TimeZone, Value};
 
 pub use self::array::format_pg_array_values;
 #[doc(hidden)]
 pub use self::array::{
     build_multidim_array, build_pg_array_values, eval_array_position, eval_array_subscript_text,
     infer_array_elem_type,
+};
+pub use self::expr_eval::{
+    ScalarExprView, ScalarNode, cast_value, eval_scalar_tree, expect_bool_condition,
 };
 pub use self::helpers::format_pg_array_element;
 #[doc(hidden)]
@@ -51,241 +55,25 @@ pub(crate) fn safe_sql_cmp(a: &Value, b: &Value, tz: &TimeZone) -> Result<Option
     a.sql_cmp_mixed_in_tz(b, tz)
 }
 
-/// The scalar functions [`eval_scalar`] implements, sorted (`COALESCE`, which evaluates its
-/// arguments lazily, is the evaluator's).
-pub const SCALAR_FUNCTIONS: [&str; 174] = [
-    "ABS",
-    "ARRAY_APPEND",
-    "ARRAY_CAT",
-    "ARRAY_CONTAINED",
-    "ARRAY_CONTAINS",
-    "ARRAY_LENGTH",
-    "ARRAY_LOWER",
-    "ARRAY_NDIMS",
-    "ARRAY_POSITION",
-    "ARRAY_PREPEND",
-    "ARRAY_TO_STRING",
-    "ARRAY_UPPER",
-    "ASCII",
-    "BIT_AND",
-    "BIT_NOT",
-    "BIT_OR",
-    "BIT_SHL",
-    "BIT_SHR",
-    "BIT_XOR",
-    "BTRIM",
-    "CARDINALITY",
-    "CEIL",
-    "CEILING",
-    "CHARACTER_LENGTH",
-    "CHAR_LENGTH",
-    "CHR",
-    "COL_DESCRIPTION",
-    "CONCAT",
-    "CONCAT_OP",
-    "CONCAT_WS",
-    "CURRENT_DATABASE",
-    "CURRENT_DATE",
-    "CURRENT_SCHEMA",
-    "CURRENT_SCHEMAS",
-    "CURRENT_SETTING",
-    "CURRENT_TIMESTAMP",
-    "CURRENT_USER",
-    "DATE_BIN",
-    "DATE_PART",
-    "DATE_TRUNC",
-    "DECODE",
-    "ENCODE",
-    "ENUM_FIRST",
-    "ENUM_LAST",
-    "ENUM_RANGE",
-    "ENUM_RANGE_ALL",
-    "EXP",
-    "EXTRACT",
-    "FLOOR",
-    "FORMAT",
-    "FORMAT_TYPE",
-    "GEN_RANDOM_UUID",
-    "GREATEST",
-    "INITCAP",
-    "IS_DISTINCT_FROM",
-    "IS_NOT_DISTINCT_FROM",
-    "JSONB_ARRAY_LENGTH",
-    "JSONB_BUILD_ARRAY",
-    "JSONB_BUILD_OBJECT",
-    "JSONB_CONCAT",
-    "JSONB_CONTAINED",
-    "JSONB_CONTAINS",
-    "JSONB_DELETE",
-    "JSONB_DELETE_ARRAY",
-    "JSONB_DELETE_IDX",
-    "JSONB_DELETE_PATH",
-    "JSONB_EXISTS",
-    "JSONB_EXISTS_ALL",
-    "JSONB_EXISTS_ANY",
-    "JSONB_EXTRACT_PATH",
-    "JSONB_EXTRACT_PATH_TEXT",
-    "JSONB_PATH_EXTRACT",
-    "JSONB_PATH_EXTRACT_TEXT",
-    "JSONB_SET",
-    "JSONB_STRIP_NULLS",
-    "JSONB_TYPEOF",
-    "JSON_ARRAY_LENGTH",
-    "JSON_BOOL",
-    "JSON_BUILD_ARRAY",
-    "JSON_BUILD_OBJECT",
-    "JSON_EXTRACT",
-    "JSON_EXTRACT_PATH",
-    "JSON_EXTRACT_PATH_TEXT",
-    "JSON_FIELD",
-    "JSON_FIELD_TEXT",
-    "JSON_FLOAT",
-    "JSON_INT",
-    "JSON_STRIP_NULLS",
-    "JSON_TEXT",
-    "JSON_TYPEOF",
-    "JUSTIFY_DAYS",
-    "JUSTIFY_HOURS",
-    "JUSTIFY_INTERVAL",
-    "LEAST",
-    "LEFT",
-    "LENGTH",
-    "LN",
-    "LOWER",
-    "LPAD",
-    "LTRIM",
-    "MAKE_DATE",
-    "MAKE_INTERVAL",
-    "MAKE_TIME",
-    "MD5",
-    "MOD",
-    "NOW",
-    "NULLIF",
-    "OBJ_DESCRIPTION",
-    "OCTET_LENGTH",
-    "PG_ANY_EQ",
-    "PG_ARRAY",
-    "PG_ARRAY_INDEX",
-    "PG_ARRAY_SUBQUERY",
-    "PG_AT_TIME_ZONE",
-    "PG_BACKEND_PID",
-    "PG_BETWEEN",
-    "PG_BETWEEN_SYMMETRIC",
-    "PG_CMP_ALL_ARRAY",
-    "PG_CMP_ALL_LIST",
-    "PG_CMP_ANY_ARRAY",
-    "PG_CMP_ANY_LIST",
-    "PG_COLLATION_IS_VISIBLE",
-    "PG_ENCODING_TO_CHAR",
-    "PG_GET_EXPR",
-    "PG_GET_SERIAL_SEQUENCE",
-    "PG_GET_STATISTICSOBJDEF_COLUMNS",
-    "PG_GET_TRIGGERDEF",
-    "PG_GET_USERBYID",
-    "PG_ILIKE_ESCAPE",
-    "PG_IN_LIST",
-    "PG_IS_FALSE",
-    "PG_IS_NOT_FALSE",
-    "PG_IS_NOT_TRUE",
-    "PG_IS_NOT_UNKNOWN",
-    "PG_IS_TRUE",
-    "PG_IS_UNKNOWN",
-    "PG_LIKE_ESCAPE",
-    "PG_PARTITION_ROOT",
-    "PG_REGEX_IMATCH",
-    "PG_REGEX_MATCH",
-    "PG_RELATION_IS_PUBLISHABLE",
-    "PG_TABLE_IS_VISIBLE",
-    "PG_TYPEOF",
-    "PG_TYPE_IS_VISIBLE",
-    "POSITION",
-    "POW",
-    "POWER",
-    "QUOTE_IDENT",
-    "REGEXP_MATCH",
-    "REGEXP_REPLACE",
-    "REPEAT",
-    "REPLACE",
-    "REVERSE",
-    "RIGHT",
-    "ROUND",
-    "ROW_TO_JSON",
-    "RPAD",
-    "RTRIM",
-    "SESSION_USER",
-    "SPLIT_PART",
-    "SQRT",
-    "STRING_TO_ARRAY",
-    "STRPOS",
-    "SUBSTR",
-    "SUBSTRING",
-    "TO_CHAR",
-    "TO_DATE",
-    "TO_JSON",
-    "TO_JSONB",
-    "TO_TIMESTAMP",
-    "TRANSLATE",
-    "TRIM",
-    "UPPER",
-    "VERSION",
-];
-
-/// Whether [`eval_scalar`] implements `name`.
+/// Whether [`eval_scalar`] implements `name` (backed by single-authority [`BuiltinScalarOp`]).
 #[must_use]
 pub fn is_scalar(name: &str) -> bool {
-    SCALAR_FUNCTIONS.binary_search(&name).is_ok()
+    BuiltinScalarOp::from_name(name).is_some_and(BuiltinScalarOp::is_eval_scalar)
 }
-
-/// Scalar functions that are pure (deterministic, side-effect free) and infallible under the
-/// exact arity/type preconditions enforced by [`is_pure_infallible_call`].
-///
-/// Maintained directly beside [`SCALAR_FUNCTIONS`] so query rewrites (short-circuit guards and
-/// uncorrelated `IN`-to-semi rewrites) share a single authority rather than maintaining separate
-/// whitelists that can drift from [`eval_scalar`].
-pub const PURE_INFALLIBLE_SCALARS: [&str; 14] = [
-    "CHARACTER_LENGTH",
-    "CHAR_LENGTH",
-    "COALESCE",
-    "IS_DISTINCT_FROM",
-    "IS_NOT_DISTINCT_FROM",
-    "LENGTH",
-    "NULLIF",
-    "OCTET_LENGTH",
-    "PG_IS_FALSE",
-    "PG_IS_NOT_FALSE",
-    "PG_IS_NOT_TRUE",
-    "PG_IS_NOT_UNKNOWN",
-    "PG_IS_TRUE",
-    "PG_IS_UNKNOWN",
-];
 
 /// Returns `true` iff scalar function `name` with statically known argument types `arg_types`
 /// is guaranteed pure and infallible (assuming all argument subexpressions are themselves pure
 /// and infallible).
 #[must_use]
 pub fn is_pure_infallible_call(name: &str, arg_types: &[Option<DataType>]) -> bool {
-    let upper = name.to_ascii_uppercase();
-    match upper.as_str() {
-        "COALESCE" => !arg_types.is_empty(),
-        "NULLIF" | "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM" => {
-            matches!(
-                arg_types,
-                [Some(a), Some(b)]
-                    if a == b && !matches!(a, DataType::Json | DataType::Array(_))
-            )
-        }
-        "LENGTH" | "OCTET_LENGTH" => {
-            matches!(arg_types, [Some(DataType::Text | DataType::Bytes)])
-        }
-        "CHAR_LENGTH" | "CHARACTER_LENGTH" => {
-            matches!(arg_types, [Some(DataType::Text)])
-        }
-        "PG_IS_TRUE" | "PG_IS_NOT_TRUE" | "PG_IS_FALSE" | "PG_IS_NOT_FALSE" | "PG_IS_UNKNOWN"
-        | "PG_IS_NOT_UNKNOWN" => {
-            matches!(arg_types, [Some(DataType::Bool)])
-        }
-        _ => false,
-    }
+    let Some(op) = BuiltinScalarOp::from_name(name) else {
+        return false;
+    };
+    let typed: Vec<ArgType> = arg_types
+        .iter()
+        .map(|t| ArgType::from_opt_conservative(*t))
+        .collect();
+    op.is_pure_infallible(&typed)
 }
 
 /// The functions that read the system catalog: the old engine evaluates them itself, and the

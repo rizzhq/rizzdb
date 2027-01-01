@@ -15,6 +15,7 @@ use core::fmt::Write as _;
 use crate::ast::CmpOp;
 use crate::error::{Error, Result, SchemaErrorKind};
 use crate::ids::ColumnId;
+use crate::scalar_op::BuiltinScalarOp;
 use crate::semantics::CastTarget;
 use crate::sql_ident::quote_sql_ident_if_needed;
 use crate::types::{DataType, NumericOp};
@@ -166,10 +167,10 @@ pub enum IndexExpr {
         /// Optional `ELSE` expression.
         else_expr: Option<Box<IndexExpr>>,
     },
-    /// Call to an `IMMUTABLE` scalar function (`COALESCE` or entry in [`IMMUTABLE_INDEX_FUNCS`]).
+    /// Call to an `IMMUTABLE` scalar function ([`BuiltinScalarOp`]).
     Func {
-        /// Uppercase canonical scalar function name.
-        name: String,
+        /// Typed built-in scalar operation.
+        op: BuiltinScalarOp,
         /// Argument expressions.
         args: Vec<IndexExpr>,
         /// Optional resolved result type (used for array constructors/subscripts).
@@ -514,7 +515,7 @@ impl IndexExpr {
                 })
             }
             Self::Func {
-                name,
+                op,
                 args,
                 result_type,
             } => {
@@ -523,7 +524,7 @@ impl IndexExpr {
                     new_args.push(a.remap_columns(map)?);
                 }
                 Some(Self::Func {
-                    name: name.clone(),
+                    op: *op,
                     args: new_args,
                     result_type: *result_type,
                 })
@@ -531,11 +532,48 @@ impl IndexExpr {
         }
     }
 
+    /// Best-effort static [`DataType`] of `self` given table column types indexed by
+    /// `ColumnId::index()` (used by scalar array evaluation for static `has_array_arg` parity).
+    #[must_use]
+    pub fn static_data_type(&self, col_types: &[DataType]) -> Option<DataType> {
+        match self {
+            Self::Column(c) => col_types.get(c.index()).copied(),
+            Self::Literal(v) => DataType::of_literal(v),
+            Self::Cast { target, .. } => match target {
+                CastTarget::UnboundedNumeric => None,
+                other => Some(other.output_data_type()),
+            },
+            Self::Neg(inner) => inner.static_data_type(col_types),
+            Self::BinOp { result_type, .. } => *result_type,
+            Self::Cmp { .. }
+            | Self::And(_, _)
+            | Self::Or(_, _)
+            | Self::Not(_)
+            | Self::IsNull(_)
+            | Self::Like { .. }
+            | Self::InList { .. } => Some(DataType::Bool),
+            Self::Case {
+                branches,
+                else_expr,
+                ..
+            } => branches
+                .iter()
+                .find_map(|(_, t)| t.static_data_type(col_types))
+                .or_else(|| {
+                    else_expr
+                        .as_deref()
+                        .and_then(|e| e.static_data_type(col_types))
+                }),
+            Self::Func { result_type, .. } => *result_type,
+        }
+    }
+
     /// Validates depth, node count, and that every referenced column exists and is live in `table`.
     ///
     /// # Errors
     ///
-    /// `InvalidSchema` if depth/node limits are exceeded or a column is out of range or dropped.
+    /// `InvalidSchema` if depth/node limits are exceeded, a function is volatile, or a column is
+    /// out of range or dropped.
     pub fn validate(&self, table: &TableDef) -> Result<()> {
         let mut nodes = 0usize;
         let mut stack = vec![(self, 1usize)];
@@ -605,7 +643,16 @@ impl IndexExpr {
                         stack.push((op, depth + 1));
                     }
                 }
-                Self::Func { args, .. } => {
+                Self::Func { op, args, .. } => {
+                    if op.is_volatile() {
+                        return Err(Error::InvalidSchema {
+                            kind: SchemaErrorKind::InvalidObjectDefinition,
+                            message: format!(
+                                "volatile function {} is not allowed in index expression",
+                                op.as_str()
+                            ),
+                        });
+                    }
                     for a in args.iter().rev() {
                         stack.push((a, depth + 1));
                     }
@@ -619,11 +666,11 @@ impl IndexExpr {
     /// `pg_get_indexdef` emits without an extra surrounding pair of parentheses.
     #[must_use]
     pub fn is_bare_func_call(&self) -> bool {
-        let Self::Func { name, .. } = self else {
+        let Self::Func { op, .. } = self else {
             return false;
         };
         !matches!(
-            name.as_str(),
+            op.as_str(),
             "CONCAT_OP"
                 | "IS_DISTINCT_FROM"
                 | "IS_NOT_DISTINCT_FROM"
@@ -689,7 +736,7 @@ impl IndexExpr {
             | Self::IsNull(_)
             | Self::Like { .. }
             | Self::InList { .. } => true,
-            Self::Func { name, args, .. } => match (name.as_str(), args.as_slice()) {
+            Self::Func { op, args, .. } => match (op.as_str(), args.as_slice()) {
                 (
                     "CONCAT_OP"
                     | "IS_DISTINCT_FROM"
@@ -886,7 +933,7 @@ impl IndexExpr {
                 }
                 out.push_str(" END");
             }
-            Self::Func { name, args, .. } => write_func_sql(name, args, table, enums, out),
+            Self::Func { op, args, .. } => write_func_sql(op.as_str(), args, table, enums, out),
         }
     }
 }
@@ -1076,7 +1123,13 @@ fn write_func_sql(
         }
         ("PG_ARRAY_INDEX", [arr, idx]) => {
             let needs_parens = !matches!(arr, IndexExpr::Column(_))
-                && !matches!(arr, IndexExpr::Func { name, .. } if name == "PG_ARRAY_INDEX")
+                && !matches!(
+                    arr,
+                    IndexExpr::Func {
+                        op: BuiltinScalarOp::PgArrayIndex,
+                        ..
+                    }
+                )
                 && !arr.has_outer_parens();
             if needs_parens {
                 out.push('(');
@@ -1241,206 +1294,5 @@ fn write_cast_target_sql_with_enums(
             write_cast_target_sql_with_enums(inner, enums, out);
             out.push_str("[]");
         }
-    }
-}
-
-/// Sorted list of unconditionally `IMMUTABLE` scalar functions permitted in index expressions
-/// and partial predicates (`docs/internals/indexes-and-segments.md`, matching PostgreSQL 19 `pg_proc.dat`).
-///
-/// Conditionally immutable temporal functions (`DATE_BIN`, `DATE_TRUNC`, `DATE_PART`, `EXTRACT`,
-/// `PG_AT_TIME_ZONE`, `TO_TIMESTAMP`) are checked with their argument types by
-/// [`is_immutable_index_func`].
-pub const IMMUTABLE_INDEX_FUNCS: [&str; 124] = [
-    "ABS",
-    "ARRAY_APPEND",
-    "ARRAY_CAT",
-    "ARRAY_CONTAINED",
-    "ARRAY_CONTAINS",
-    "ARRAY_LENGTH",
-    "ARRAY_LOWER",
-    "ARRAY_NDIMS",
-    "ARRAY_POSITION",
-    "ARRAY_PREPEND",
-    "ARRAY_UPPER",
-    "ASCII",
-    "BIT_AND",
-    "BIT_NOT",
-    "BIT_OR",
-    "BIT_SHL",
-    "BIT_SHR",
-    "BIT_XOR",
-    "BTRIM",
-    "CARDINALITY",
-    "CEIL",
-    "CEILING",
-    "CHARACTER_LENGTH",
-    "CHAR_LENGTH",
-    "CHR",
-    "COALESCE",
-    "CONCAT_OP",
-    "DECODE",
-    "ENCODE",
-    "EXP",
-    "FLOOR",
-    "GREATEST",
-    "INITCAP",
-    "IS_DISTINCT_FROM",
-    "IS_NOT_DISTINCT_FROM",
-    "JSONB_ARRAY_LENGTH",
-    "JSONB_CONCAT",
-    "JSONB_CONTAINED",
-    "JSONB_CONTAINS",
-    "JSONB_DELETE",
-    "JSONB_DELETE_ARRAY",
-    "JSONB_DELETE_IDX",
-    "JSONB_DELETE_PATH",
-    "JSONB_EXISTS",
-    "JSONB_EXISTS_ALL",
-    "JSONB_EXISTS_ANY",
-    "JSONB_EXTRACT_PATH",
-    "JSONB_EXTRACT_PATH_TEXT",
-    "JSONB_PATH_EXTRACT",
-    "JSONB_PATH_EXTRACT_TEXT",
-    "JSONB_SET",
-    "JSONB_STRIP_NULLS",
-    "JSONB_TYPEOF",
-    "JSON_ARRAY_LENGTH",
-    "JSON_BOOL",
-    "JSON_EXTRACT",
-    "JSON_EXTRACT_PATH",
-    "JSON_EXTRACT_PATH_TEXT",
-    "JSON_FIELD",
-    "JSON_FIELD_TEXT",
-    "JSON_FLOAT",
-    "JSON_INT",
-    "JSON_STRIP_NULLS",
-    "JSON_TEXT",
-    "JSON_TYPEOF",
-    "JUSTIFY_DAYS",
-    "JUSTIFY_HOURS",
-    "JUSTIFY_INTERVAL",
-    "LEAST",
-    "LEFT",
-    "LENGTH",
-    "LN",
-    "LOWER",
-    "LPAD",
-    "LTRIM",
-    "MAKE_DATE",
-    "MAKE_INTERVAL",
-    "MAKE_TIME",
-    "MD5",
-    "MOD",
-    "NULLIF",
-    "OCTET_LENGTH",
-    "PG_ANY_EQ",
-    "PG_ARRAY",
-    "PG_ARRAY_INDEX",
-    "PG_BETWEEN",
-    "PG_BETWEEN_SYMMETRIC",
-    "PG_CMP_ALL_ARRAY",
-    "PG_CMP_ALL_LIST",
-    "PG_CMP_ANY_ARRAY",
-    "PG_CMP_ANY_LIST",
-    "PG_ILIKE_ESCAPE",
-    "PG_IN_LIST",
-    "PG_IS_FALSE",
-    "PG_IS_NOT_FALSE",
-    "PG_IS_NOT_TRUE",
-    "PG_IS_NOT_UNKNOWN",
-    "PG_IS_TRUE",
-    "PG_IS_UNKNOWN",
-    "PG_LIKE_ESCAPE",
-    "PG_REGEX_IMATCH",
-    "PG_REGEX_MATCH",
-    "POSITION",
-    "POW",
-    "POWER",
-    "QUOTE_IDENT",
-    "REGEXP_MATCH",
-    "REGEXP_REPLACE",
-    "REPEAT",
-    "REPLACE",
-    "REVERSE",
-    "RIGHT",
-    "ROUND",
-    "RPAD",
-    "RTRIM",
-    "SPLIT_PART",
-    "SQRT",
-    "STRING_TO_ARRAY",
-    "STRPOS",
-    "SUBSTR",
-    "SUBSTRING",
-    "TRANSLATE",
-    "TRIM",
-    "UPPER",
-];
-
-/// Single-authority PostgreSQL 19 `IMMUTABLE` check for scalar functions inside index expressions
-/// and partial predicates (`docs/internals/indexes-and-segments.md`).
-#[must_use]
-pub fn is_immutable_index_func(name: &str, arg_types: &[Option<DataType>]) -> bool {
-    let upper = name.to_ascii_uppercase();
-    match upper.as_str() {
-        "DATE_BIN" => matches!(
-            arg_types,
-            [_, Some(src), Some(origin)] if src.is_immutable_date_bin_pair(*origin)
-        ),
-        "DATE_TRUNC" => match arg_types {
-            [_, Some(dt)] => dt.is_immutable_date_trunc_arg(),
-            [_, Some(DataType::Timestamptz), _] => true,
-            _ => false,
-        },
-        "DATE_PART" | "EXTRACT" => matches!(
-            arg_types,
-            [_, Some(dt)] if dt.is_immutable_extract_arg()
-        ),
-        "PG_AT_TIME_ZONE" => matches!(
-            arg_types,
-            [Some(dt), _] if dt.is_immutable_at_time_zone_arg()
-        ),
-        "TO_TIMESTAMP" => matches!(
-            arg_types,
-            [Some(dt)] if dt.is_numeric()
-        ),
-        _ => IMMUTABLE_INDEX_FUNCS.binary_search(&upper.as_str()).is_ok(),
-    }
-}
-
-/// Single-authority PostgreSQL 19 `IMMUTABLE` check for `CAST` inside index expressions and
-/// partial predicates (`docs/internals/indexes-and-segments.md`).
-///
-/// Rejects casts that depend on session `TimeZone` (converting to/from `TIMESTAMPTZ`), `DateStyle`
-/// (temporal <-> `TEXT`), or mutable `EnumDef` labels (`ENUM` <-> `TEXT`).
-#[must_use]
-pub fn is_immutable_index_cast(from: Option<DataType>, target: &CastTarget) -> bool {
-    if matches!(target, CastTarget::UnboundedNumeric) {
-        return from.is_none_or(DataType::is_immutable_numeric_cast_source);
-    }
-    let target_dt = target.output_data_type();
-    let Some(src) = from else {
-        return !matches!(target_dt, DataType::Enum(_));
-    };
-    src.is_immutable_cast_to(target_dt)
-}
-
-/// Single-authority PostgreSQL 19 `IMMUTABLE` check for binary comparisons inside index
-/// expressions and partial predicates (`docs/internals/indexes-and-segments.md`).
-#[must_use]
-pub const fn is_immutable_index_cmp(lhs: Option<DataType>, rhs: Option<DataType>) -> bool {
-    match (lhs, rhs) {
-        (Some(a), Some(b)) => !a.is_tz_dependent_cmp_with(b),
-        _ => true,
-    }
-}
-
-/// Single-authority PostgreSQL 19 `IMMUTABLE` check for binary arithmetic inside index
-/// expressions and partial predicates (`docs/internals/indexes-and-segments.md`).
-#[must_use]
-pub const fn is_immutable_index_arith(lhs: Option<DataType>, rhs: Option<DataType>) -> bool {
-    match (lhs, rhs) {
-        (Some(a), Some(b)) => !a.is_tz_dependent_arith_with(b),
-        _ => true,
     }
 }

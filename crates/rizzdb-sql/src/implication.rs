@@ -143,17 +143,17 @@ pub fn index_expr_eq(a: &IndexExpr, b: &IndexExpr) -> bool {
         }
         (
             IndexExpr::Func {
-                name: n1,
+                op: op1,
                 args: a1,
                 result_type: rt1,
             },
             IndexExpr::Func {
-                name: n2,
+                op: op2,
                 args: a2,
                 result_type: rt2,
             },
         ) => {
-            n1 == n2
+            op1 == op2
                 && rt1 == rt2
                 && a1.len() == a2.len()
                 && a1.iter().zip(a2).all(|(x, y)| index_expr_eq(x, y))
@@ -387,12 +387,16 @@ fn as_bool_eq(e: &IndexExpr) -> Option<(&IndexExpr, bool)> {
             | (IndexExpr::Literal(Value::Bool(b)), other) => Some((other, *b)),
             _ => None,
         },
-        IndexExpr::Func { name, args, .. } if name == "PG_IS_TRUE" && args.len() == 1 => {
-            Some((&args[0], true))
-        }
-        IndexExpr::Func { name, args, .. } if name == "PG_IS_FALSE" && args.len() == 1 => {
-            Some((&args[0], false))
-        }
+        IndexExpr::Func {
+            op: rizzdb_core::BuiltinScalarOp::PgIsTrue,
+            args,
+            ..
+        } if args.len() == 1 => Some((&args[0], true)),
+        IndexExpr::Func {
+            op: rizzdb_core::BuiltinScalarOp::PgIsFalse,
+            args,
+            ..
+        } if args.len() == 1 => Some((&args[0], false)),
         IndexExpr::Not(inner) => {
             let inner = strip_double_not(inner);
             // Do not treat `NOT (x IS NULL)` or `NOT (a = b)` as bare bool shorthand.
@@ -457,10 +461,11 @@ fn atom_implies(qa: &IndexExpr, target: &IndexExpr) -> bool {
         {
             return true;
         }
-        if let IndexExpr::Func { name, args, .. } = target
+        if let IndexExpr::Func { op, args, .. } = target
             && args.len() == 1
             && index_expr_eq(q_subj, &args[0])
-            && ((q_val && name == "PG_IS_NOT_FALSE") || (!q_val && name == "PG_IS_NOT_TRUE"))
+            && ((q_val && *op == rizzdb_core::BuiltinScalarOp::PgIsNotFalse)
+                || (!q_val && *op == rizzdb_core::BuiltinScalarOp::PgIsNotTrue))
         {
             return true;
         }
@@ -511,7 +516,7 @@ fn atom_implies(qa: &IndexExpr, target: &IndexExpr) -> bool {
         }
         // `e = c1` => `e IS DISTINCT FROM c2` (when c1 != c2 or c2 IS NULL) or `e IS NOT DISTINCT FROM c1`.
         if q_op == CmpOp::Eq
-            && let IndexExpr::Func { name, args, .. } = target
+            && let IndexExpr::Func { op, args, .. } = target
             && args.len() == 2
         {
             let matched = match (&args[0], &args[1]) {
@@ -523,12 +528,12 @@ fn atom_implies(qa: &IndexExpr, target: &IndexExpr) -> bool {
                 _ => None,
             };
             if let Some(t_lit) = matched {
-                if name == "IS_NOT_DISTINCT_FROM"
+                if *op == rizzdb_core::BuiltinScalarOp::IsNotDistinctFrom
                     && safe_cmp_literals(q_lit, t_lit) == Some(Ordering::Equal)
                 {
                     return true;
                 }
-                if name == "IS_DISTINCT_FROM"
+                if *op == rizzdb_core::BuiltinScalarOp::IsDistinctFrom
                     && (matches!(t_lit, Value::Null)
                         || matches!(
                             safe_cmp_literals(q_lit, t_lit),
@@ -565,8 +570,11 @@ fn atom_implies(qa: &IndexExpr, target: &IndexExpr) -> bool {
     }
 
     // 7. `e BETWEEN lo AND hi` (constant non-NULL lo, hi): equivalent to `e >= lo AND e <= hi`.
-    if let IndexExpr::Func { name, args, .. } = qa
-        && name == "PG_BETWEEN"
+    if let IndexExpr::Func {
+        op: rizzdb_core::BuiltinScalarOp::PgBetween,
+        args,
+        ..
+    } = qa
         && args.len() == 3
     {
         let ge = IndexExpr::Cmp {
@@ -602,26 +610,28 @@ fn implies_not_null(qa: &IndexExpr, subj: &IndexExpr) -> bool {
             values,
             negated: true,
         } => !values.is_empty() && index_expr_eq(expr, subj),
-        IndexExpr::Func { name, args, .. }
-            if matches!(
-                name.as_str(),
-                "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC" | "PG_IN_LIST"
-            ) && args.len() >= 2 =>
-        {
-            index_expr_eq(&args[0], subj)
-        }
-        IndexExpr::Func { name, args, .. }
-            if matches!(name.as_str(), "PG_IS_TRUE" | "PG_IS_FALSE") && args.len() == 1 =>
-        {
-            index_expr_eq(&args[0], subj)
-        }
-        IndexExpr::Func { name, args, .. }
-            if name == "IS_DISTINCT_FROM"
-                && args.len() == 2
-                && ((matches!(args[1], IndexExpr::Literal(Value::Null))
-                    && index_expr_eq(&args[0], subj))
-                    || (matches!(args[0], IndexExpr::Literal(Value::Null))
-                        && index_expr_eq(&args[1], subj))) =>
+        IndexExpr::Func {
+            op:
+                rizzdb_core::BuiltinScalarOp::PgBetween
+                | rizzdb_core::BuiltinScalarOp::PgBetweenSymmetric
+                | rizzdb_core::BuiltinScalarOp::PgInList,
+            args,
+            ..
+        } if args.len() >= 2 => index_expr_eq(&args[0], subj),
+        IndexExpr::Func {
+            op: rizzdb_core::BuiltinScalarOp::PgIsTrue | rizzdb_core::BuiltinScalarOp::PgIsFalse,
+            args,
+            ..
+        } if args.len() == 1 => index_expr_eq(&args[0], subj),
+        IndexExpr::Func {
+            op: rizzdb_core::BuiltinScalarOp::IsDistinctFrom,
+            args,
+            ..
+        } if args.len() == 2
+            && ((matches!(args[1], IndexExpr::Literal(Value::Null))
+                && index_expr_eq(&args[0], subj))
+                || (matches!(args[0], IndexExpr::Literal(Value::Null))
+                    && index_expr_eq(&args[1], subj))) =>
         {
             true
         }
@@ -763,7 +773,7 @@ mod tests {
         ));
         assert!(!predicate_implies(
             &IndexExpr::Func {
-                name: "IS_DISTINCT_FROM".to_owned(),
+                op: rizzdb_core::BuiltinScalarOp::IsDistinctFrom,
                 args: vec![a.clone(), IndexExpr::Literal(Value::Int64(5))],
                 result_type: Some(rizzdb_core::DataType::Bool),
             },
@@ -818,12 +828,12 @@ mod tests {
         let dec_2_00 = IndexExpr::Literal(Value::decimal(200, 2).unwrap());
         assert!(!index_expr_eq(&dec_2_0, &dec_2_00));
         let cat_1_0 = IndexExpr::Func {
-            name: "CONCAT_OP".to_owned(),
+            op: rizzdb_core::BuiltinScalarOp::ConcatOp,
             args: vec![col(1), IndexExpr::Literal(Value::decimal(10, 1).unwrap())],
             result_type: Some(DataType::Text),
         };
         let cat_1_00 = IndexExpr::Func {
-            name: "CONCAT_OP".to_owned(),
+            op: rizzdb_core::BuiltinScalarOp::ConcatOp,
             args: vec![col(1), IndexExpr::Literal(Value::decimal(100, 2).unwrap())],
             result_type: Some(DataType::Text),
         };
@@ -844,12 +854,12 @@ mod tests {
 
         // Func result_type mismatch MUST NOT match.
         let f_i32 = IndexExpr::Func {
-            name: "COALESCE".to_owned(),
+            op: rizzdb_core::BuiltinScalarOp::Coalesce,
             args: vec![a.clone()],
             result_type: Some(DataType::Int32),
         };
         let f_i64 = IndexExpr::Func {
-            name: "COALESCE".to_owned(),
+            op: rizzdb_core::BuiltinScalarOp::Coalesce,
             args: vec![a.clone()],
             result_type: Some(DataType::Int64),
         };
@@ -867,7 +877,7 @@ mod tests {
         assert!(!predicate_implies(
             &cmp(a.clone(), CmpOp::Eq, IndexExpr::Literal(Value::Int64(5))),
             &IndexExpr::Func {
-                name: "IS_DISTINCT_FROM".to_owned(),
+                op: rizzdb_core::BuiltinScalarOp::IsDistinctFrom,
                 args: vec![a.clone(), IndexExpr::Literal(Value::text("hello"))],
                 result_type: Some(DataType::Bool),
             },

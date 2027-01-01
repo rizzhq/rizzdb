@@ -111,15 +111,22 @@ at every snapshot `ts` — **no row recheck is needed**. Corrupt index runs fail
 `Expr { expr: IndexExpr, data_type: DataType }` (`crates/rizzdb-core/src/schema/index_expr.rs`):
 
 - **Typed `#![no_std]` IR & `IMMUTABLE` purity (`42P17`):** `IndexExpr` binds stable `ColumnId`s (never SQL
-  text), preserving `RENAME`/`DROP COLUMN`, `TRUNCATE`, and `ALTER TABLE` slot remapping
-  ([ADR-0020](../adr/0020-stable-column-ids-and-schema-evolution.md),
+  text) and typed `BuiltinScalarOp` variants (`crates/rizzdb-core/src/scalar_op.rs`), preserving
+  `RENAME`/`DROP COLUMN`, `TRUNCATE`, and `ALTER TABLE` slot remapping while encoding identically on the
+  wire as canonical uppercase names (`CATALOG_KIND_VERSION_14`;
+  [ADR-0020](../adr/0020-stable-column-ids-and-schema-evolution.md),
   [ADR-0058](../adr/0058-layered-sql-dialect-postgresql-compatibility.md)). Bounds:
   `MAX_INDEX_EXPR_DEPTH = 64`, `MAX_INDEX_EXPR_NODES = 256`; bare `(col)` normalizes to `IndexKey::Column`;
-  expression keys encode as nullable `IndexColumn`s. One allowlist in `rizzdb-core::schema::index_expr`
-  rejects subqueries, aggregates, windows, parameters, `STABLE`/`VOLATILE` functions, session-timezone casts,
-  and `EnumDef`-label casts with `SchemaErrorKind::InvalidObjectDefinition`
-  ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-single.md)). `rizzdb-funcs::index_eval` runs
-  in a pure fixed-UTC, catalog-free context.
+  expression keys encode as nullable `IndexColumn`s. One exhaustive `#![no_std]` volatility classifier
+  (`BuiltinScalarOp::volatility` + exhaustive `DataType::is_immutable_cast_to` over `ArgType::{Known, Null, Unknown}`,
+  with zero `_ =>` wildcard arms) rejects subqueries, aggregates, windows, parameters, `ArgType::Unknown`,
+  `STABLE`/`VOLATILE` functions, session-timezone casts/comparisons/array coercions, and `EnumDef`-label
+  casts (including implicit text formatting inside `QUOTE_IDENT` and `||`) with
+  `SchemaErrorKind::InvalidObjectDefinition`
+  ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-single.md)). `rizzdb-funcs::index_eval` and
+  `rizzdb-exec::expr` share one generic tree evaluator (`rizzdb-funcs::expr_eval::eval_scalar_tree`)
+  over `&dyn Resources` (fixed-UTC catalog-free `PURE_RC` for indexes, carrying static table column
+  types for `ARRAY[null_array_col]` `2202E` parity).
 - **Predicate-first maintenance & WAL codec:** `predicate` runs before key expressions; `FALSE`/`NULL` skips
   key evaluation, length checks, and uniqueness claims (releasing claims on `TRUE -> FALSE/NULL`).
   `IndexDef::referenced_columns()` drives `Patch` tracking, blob resolution

@@ -6,9 +6,9 @@
 use crate::alloc_prelude::*;
 
 use rizzdb_core::{
-    ColumnId, DataType, Error, IndexArithOp, IndexExpr, IndexKey, QueryErrorKind, Result,
-    SchemaErrorKind, TableDef, Value, is_immutable_index_arith, is_immutable_index_cast,
-    is_immutable_index_cmp, is_immutable_index_func,
+    ArgType, BuiltinScalarOp, ColumnId, DataType, Error, IndexArithOp, IndexExpr, IndexKey,
+    QueryErrorKind, Result, SchemaErrorKind, TableDef, Value, is_immutable_index_arith,
+    is_immutable_index_cast, is_immutable_index_cmp, is_immutable_index_func,
 };
 
 use crate::CatalogLookup;
@@ -122,6 +122,24 @@ fn check_raw_index_expr_allowed(expr: &SqlExpr, place: &str) -> Result<()> {
     Ok(())
 }
 
+fn arg_type_of(expr: &TypedExpr) -> ArgType {
+    if let Some(dt) = expr.describe_data_type() {
+        ArgType::Known(dt)
+    } else if matches!(expr.expr_type(), crate::ir::ExprType::Null) {
+        ArgType::Null
+    } else {
+        ArgType::Unknown
+    }
+}
+
+fn value_arg_type(v: &Value) -> ArgType {
+    match DataType::of_literal(v) {
+        Some(dt) => ArgType::Known(dt),
+        None if *v == Value::Null => ArgType::Null,
+        None => ArgType::Unknown,
+    }
+}
+
 fn is_immutable_case_expr(
     operand: Option<&TypedExpr>,
     branches: &[(TypedExpr, TypedExpr)],
@@ -129,82 +147,17 @@ fn is_immutable_case_expr(
     let Some(op) = operand else {
         return true;
     };
-    let op_ty = op.describe_data_type();
+    let op_ty = arg_type_of(op);
     branches
         .iter()
-        .all(|(w, _)| is_immutable_index_cmp(op_ty, w.describe_data_type()))
+        .all(|(w, _)| is_immutable_index_cmp(op_ty, arg_type_of(w)))
 }
 
 fn is_immutable_inset_expr(subj: &TypedExpr, values: &[Value]) -> bool {
-    let subj_ty = subj.describe_data_type();
+    let subj_ty = arg_type_of(subj);
     values
         .iter()
-        .all(|v| is_immutable_index_cmp(subj_ty, DataType::of_literal(v)))
-}
-
-fn unwrap_array_elem_dt(dt: Option<DataType>) -> Option<DataType> {
-    match dt {
-        Some(DataType::Array(elem)) => Some(elem.to_data_type()),
-        other => other,
-    }
-}
-
-/// Single-authority immutability validation for scalar function/operator calls shared by both
-/// DDL binding (`lower_typed_inner`) and planner query lowering (`try_lower_query_expr`;
-/// `docs/internals/indexes-and-segments.md`).
-fn is_immutable_func_call(name: &str, arg_types: &[Option<DataType>]) -> bool {
-    if !is_immutable_index_func(name, arg_types) {
-        return false;
-    }
-    match name {
-        // Reject implicit non-immutable temporal/enum string formatting inside `||` (`CONCAT_OP`).
-        "CONCAT_OP" => !arg_types
-            .iter()
-            .any(|t| t.is_some_and(DataType::is_non_immutable_text_format)),
-        "IS_DISTINCT_FROM" | "IS_NOT_DISTINCT_FROM" | "NULLIF" => match arg_types {
-            [a, b] => is_immutable_index_cmp(*a, *b),
-            _ => true,
-        },
-        "LEAST" | "GREATEST" => {
-            for (i, a) in arg_types.iter().enumerate() {
-                for b in &arg_types[i + 1..] {
-                    if !is_immutable_index_cmp(*a, *b) {
-                        return false;
-                    }
-                }
-            }
-            true
-        }
-        "PG_IN_LIST" | "PG_BETWEEN" | "PG_BETWEEN_SYMMETRIC" => match arg_types.split_first() {
-            Some((lhs, rest)) => rest.iter().all(|r| is_immutable_index_cmp(*lhs, *r)),
-            None => true,
-        },
-        "PG_ANY_EQ" => match arg_types {
-            [lhs, rhs] => is_immutable_index_cmp(*lhs, unwrap_array_elem_dt(*rhs)),
-            _ => true,
-        },
-        "PG_CMP_ANY_ARRAY" | "PG_CMP_ALL_ARRAY" => match arg_types {
-            [_, lhs, rhs] => is_immutable_index_cmp(*lhs, unwrap_array_elem_dt(*rhs)),
-            _ => true,
-        },
-        "PG_CMP_ANY_LIST" | "PG_CMP_ALL_LIST" => match arg_types {
-            [_, lhs, rest @ ..] => rest.iter().all(|r| is_immutable_index_cmp(*lhs, *r)),
-            _ => true,
-        },
-        "ARRAY_CONTAINS" | "ARRAY_CONTAINED" | "ARRAY_CAT" => match arg_types {
-            [a, b] => is_immutable_index_cmp(*a, *b),
-            _ => true,
-        },
-        "ARRAY_POSITION" | "ARRAY_APPEND" => match arg_types {
-            [arr, needle, ..] => is_immutable_index_cmp(unwrap_array_elem_dt(*arr), *needle),
-            _ => true,
-        },
-        "ARRAY_PREPEND" => match arg_types {
-            [elem, arr] => is_immutable_index_cmp(*elem, unwrap_array_elem_dt(*arr)),
-            _ => true,
-        },
-        _ => true,
-    }
+        .all(|v| is_immutable_index_cmp(subj_ty, value_arg_type(v)))
 }
 
 /// Lowers a bound, coerced [`BoundRowExpr`] to a `ColumnId`-bound [`IndexExpr`], enforcing the
@@ -319,7 +272,7 @@ fn lower_typed_inner(
                 return rizzdb_core::CastRegistry::cast(val.clone(), target, &mut ctx)
                     .map(IndexExpr::Literal);
             }
-            if !is_immutable_index_cast(inner.describe_data_type(), target) {
+            if !is_immutable_index_cast(arg_type_of(inner), target) {
                 return Err(invalid_obj(format!(
                     "functions in {place} must be marked IMMUTABLE (cast to {} is not immutable)",
                     target.display_sql()
@@ -334,7 +287,7 @@ fn lower_typed_inner(
             inner, inputs, place, tz,
         )?))),
         TypedExpr::BinOp { op, lhs, rhs, ty } => {
-            if !is_immutable_index_arith(lhs.describe_data_type(), rhs.describe_data_type()) {
+            if !is_immutable_index_arith(arg_type_of(lhs), arg_type_of(rhs)) {
                 return Err(invalid_obj(format!(
                     "functions in {place} must be marked IMMUTABLE"
                 )));
@@ -347,7 +300,7 @@ fn lower_typed_inner(
             })
         }
         TypedExpr::Cmp { op, lhs, rhs } => {
-            if !is_immutable_index_cmp(lhs.describe_data_type(), rhs.describe_data_type()) {
+            if !is_immutable_index_cmp(arg_type_of(lhs), arg_type_of(rhs)) {
                 return Err(invalid_obj(format!(
                     "functions in {place} must be marked IMMUTABLE"
                 )));
@@ -438,9 +391,15 @@ fn lower_typed_inner(
             })
         }
         TypedExpr::Func { name, args, ty } => {
-            let arg_types: Vec<Option<DataType>> =
-                args.iter().map(TypedExpr::describe_data_type).collect();
-            if !is_immutable_func_call(name, &arg_types) {
+            let arg_types: Vec<ArgType> = args.iter().map(arg_type_of).collect();
+            let result_type = ty.as_data_type();
+            let Some(op) = BuiltinScalarOp::from_name(name) else {
+                return Err(invalid_obj(format!(
+                    "functions in {place} must be marked IMMUTABLE (function {} is not immutable)",
+                    name.to_ascii_lowercase()
+                )));
+            };
+            if !is_immutable_index_func(op, &arg_types, result_type) {
                 return Err(invalid_obj(format!(
                     "functions in {place} must be marked IMMUTABLE (function {} is not immutable)",
                     name.to_ascii_lowercase()
@@ -451,7 +410,7 @@ fn lower_typed_inner(
                 lowered_args.push(lower_typed_inner(a, inputs, place, tz)?);
             }
             // Canonicalize constant-list `PG_IN_LIST(subj, lit1, lit2, ...)` into `IndexExpr::InList`.
-            if name == "PG_IN_LIST" && lowered_args.len() >= 2 {
+            if op == BuiltinScalarOp::PgInList && lowered_args.len() >= 2 {
                 let all_lits = lowered_args[1..]
                     .iter()
                     .all(|a| matches!(a, IndexExpr::Literal(_)));
@@ -472,9 +431,9 @@ fn lower_typed_inner(
                 }
             }
             Ok(IndexExpr::Func {
-                name: name.clone(),
+                op,
                 args: lowered_args,
-                result_type: ty.as_data_type(),
+                result_type,
             })
         }
     }
@@ -668,7 +627,7 @@ pub fn try_lower_query_expr(expr: &TypedExpr, slot_to_col: &[ColumnId]) -> Optio
                     .ok()
                     .map(IndexExpr::Literal);
             }
-            if !is_immutable_index_cast(inner.describe_data_type(), target) {
+            if !is_immutable_index_cast(arg_type_of(inner), target) {
                 return None;
             }
             Some(IndexExpr::Cast {
@@ -681,7 +640,7 @@ pub fn try_lower_query_expr(expr: &TypedExpr, slot_to_col: &[ColumnId]) -> Optio
             slot_to_col,
         )?))),
         TypedExpr::BinOp { op, lhs, rhs, ty } => {
-            if !is_immutable_index_arith(lhs.describe_data_type(), rhs.describe_data_type()) {
+            if !is_immutable_index_arith(arg_type_of(lhs), arg_type_of(rhs)) {
                 return None;
             }
             Some(IndexExpr::BinOp {
@@ -692,7 +651,7 @@ pub fn try_lower_query_expr(expr: &TypedExpr, slot_to_col: &[ColumnId]) -> Optio
             })
         }
         TypedExpr::Cmp { op, lhs, rhs } => {
-            if !is_immutable_index_cmp(lhs.describe_data_type(), rhs.describe_data_type()) {
+            if !is_immutable_index_cmp(arg_type_of(lhs), arg_type_of(rhs)) {
                 return None;
             }
             Some(IndexExpr::Cmp {
@@ -778,16 +737,17 @@ pub fn try_lower_query_expr(expr: &TypedExpr, slot_to_col: &[ColumnId]) -> Optio
             })
         }
         TypedExpr::Func { name, args, ty } => {
-            let arg_types: Vec<Option<DataType>> =
-                args.iter().map(TypedExpr::describe_data_type).collect();
-            if !is_immutable_func_call(name, &arg_types) {
+            let arg_types: Vec<ArgType> = args.iter().map(arg_type_of).collect();
+            let result_type = ty.as_data_type();
+            let op = BuiltinScalarOp::from_name(name)?;
+            if !is_immutable_index_func(op, &arg_types, result_type) {
                 return None;
             }
             let mut lowered_args = Vec::with_capacity(args.len());
             for a in args {
                 lowered_args.push(try_lower_query_expr(a, slot_to_col)?);
             }
-            if name == "PG_IN_LIST" && lowered_args.len() >= 2 {
+            if op == BuiltinScalarOp::PgInList && lowered_args.len() >= 2 {
                 let all_lits = lowered_args[1..]
                     .iter()
                     .all(|a| matches!(a, IndexExpr::Literal(_)));
@@ -808,9 +768,9 @@ pub fn try_lower_query_expr(expr: &TypedExpr, slot_to_col: &[ColumnId]) -> Optio
                 }
             }
             Some(IndexExpr::Func {
-                name: name.clone(),
+                op,
                 args: lowered_args,
-                result_type: ty.as_data_type(),
+                result_type,
             })
         }
         TypedExpr::UnresolvedColumn(_)

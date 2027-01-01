@@ -5,8 +5,16 @@ use rizzdb_core::ctx::Unmetered;
 #[test]
 fn the_function_list_is_what_the_dispatch_knows() {
     let rc = Unmetered { micros: 0 };
-    assert!(SCALAR_FUNCTIONS.windows(2).all(|w| w[0] < w[1]));
-    for name in SCALAR_FUNCTIONS {
+    assert!(
+        BuiltinScalarOp::ALL
+            .windows(2)
+            .all(|w| w[0].as_str() < w[1].as_str())
+    );
+    for &op in BuiltinScalarOp::ALL {
+        if !op.is_eval_scalar() {
+            continue;
+        }
+        let name = op.as_str();
         if let Err(Error::InvalidQuery { message, .. }) = eval_scalar(name, &[], &rc) {
             assert!(!message.starts_with("unknown scalar function"), "{name}");
         }
@@ -157,15 +165,19 @@ fn left_right_utf8_and_array_funcs_pre_reserve_and_cancel() {
 #[test]
 fn pure_infallible_scalars_match_registry_and_never_error_on_typed_inputs() {
     let rc = Unmetered { micros: 0 };
-    assert!(
-        PURE_INFALLIBLE_SCALARS.windows(2).all(|w| w[0] < w[1]),
-        "PURE_INFALLIBLE_SCALARS must stay sorted"
-    );
-    for &name in &PURE_INFALLIBLE_SCALARS {
-        assert!(
-            name == "COALESCE" || is_scalar(name),
-            "{name} in PURE_INFALLIBLE_SCALARS is missing from SCALAR_FUNCTIONS"
-        );
+    for &op in BuiltinScalarOp::ALL {
+        if op.is_pure_infallible(&[ArgType::Known(DataType::Text)])
+            || op.is_pure_infallible(&[ArgType::Known(DataType::Bool)])
+            || op.is_pure_infallible(&[
+                ArgType::Known(DataType::Int64),
+                ArgType::Known(DataType::Int64),
+            ])
+        {
+            assert!(
+                op == BuiltinScalarOp::Coalesce || is_scalar(op.as_str()),
+                "{op:?} marked pure infallible is missing from eval_scalar"
+            );
+        }
     }
 
     // Verify each classified signature returns Ok on edge-case typed values (including NULL),

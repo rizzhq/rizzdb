@@ -25,6 +25,7 @@ pub struct OrderedIx {
     referenced_columns: Vec<ColumnId>,
     plain_full_columns: Option<Vec<ColumnId>>,
     cols: Vec<IndexColumn>,
+    table_col_types: Vec<rizzdb_core::DataType>,
 }
 
 impl OrderedIx {
@@ -45,6 +46,7 @@ impl OrderedIx {
         };
         let referenced_columns = def.referenced_columns();
         let plain_full_columns = def.plain_full_ordered_columns();
+        let table_col_types = table.columns.iter().map(|c| c.data_type).collect();
         Self {
             id: def.id,
             unique: *unique,
@@ -53,6 +55,7 @@ impl OrderedIx {
             referenced_columns,
             plain_full_columns,
             cols: def.ordered_index_columns(table),
+            table_col_types,
         }
     }
 
@@ -97,7 +100,12 @@ impl OrderedIx {
     /// indexed by `ColumnId::index()` (`docs/internals/indexes-and-segments.md`). Returns `Ok(None)` when excluded by a partial
     /// predicate.
     pub fn eval_slice(&self, row: &[Value]) -> Result<Option<Vec<Value>>> {
-        rizzdb_funcs::index_eval::eval_index_tuple(&self.keys, self.predicate.as_ref(), row)
+        rizzdb_funcs::index_eval::eval_index_tuple_with_types(
+            &self.keys,
+            self.predicate.as_ref(),
+            row,
+            &self.table_col_types,
+        )
     }
 
     /// Evaluates the index's partial predicate (first) and key tuple for `row` (`docs/internals/indexes-and-segments.md`).

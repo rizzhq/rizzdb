@@ -218,12 +218,12 @@ fn put_compound_index_expr(w: &mut Writer, expr: &IndexExpr) {
             else_expr,
         } => put_case_expr(w, operand.as_deref(), branches, else_expr.as_deref()),
         IndexExpr::Func {
-            name,
+            op,
             args,
             result_type,
         } => {
             w.u8(13);
-            w.str(name);
+            w.str(op.as_str());
             w.len(args.len());
             for a in args {
                 put_index_expr(w, a);
@@ -385,6 +385,14 @@ fn get_case_expr(r: &mut Reader<'_>, depth: usize, nodes: &mut usize) -> DecodeR
 
 fn get_func_expr(r: &mut Reader<'_>, depth: usize, nodes: &mut usize) -> DecodeResult<IndexExpr> {
     let name = r.str()?;
+    let op = rizzdb_core::BuiltinScalarOp::from_name(&name).ok_or(CodecError::Corrupt(
+        "unknown scalar function in index expression",
+    ))?;
+    if op.is_volatile() {
+        return Err(CodecError::Corrupt(
+            "volatile scalar function in index expression",
+        ));
+    }
     let n = r.count(1)?;
     let mut args = Vec::with_capacity(n);
     for _ in 0..n {
@@ -392,7 +400,7 @@ fn get_func_expr(r: &mut Reader<'_>, depth: usize, nodes: &mut usize) -> DecodeR
     }
     let result_type = get_opt_data_type(r)?;
     Ok(IndexExpr::Func {
-        name,
+        op,
         args,
         result_type,
     })

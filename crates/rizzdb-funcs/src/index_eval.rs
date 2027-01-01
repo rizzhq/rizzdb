@@ -1,27 +1,139 @@
 //! Deterministic, pure row-expression evaluator for partial and expression ordered indexes
 //! (`docs/internals/indexes-and-segments.md`).
 //!
-//! Used by `rizzdb-index`, `rizzdb-txn`, and `rizzdb-store` so live writes, MVCC overlays, online
-//! background backfills, WAL crash recovery, and offline `VERIFY` compute identical index keys
-//! and partial predicates without depending on `rizzdb-sql` or session state (`ADR-0058`).
+//! Delegates all scalar expression algebra to [`crate::expr_eval::eval_scalar_tree`] over the
+//! fixed-UTC, catalog-free `PURE_RC` context so live writes, MVCC overlays, online background
+//! backfills, WAL crash recovery, offline `VERIFY`, and SQL query execution share one evaluator
+//! without depending on `rizzdb-sql` or session state (`ADR-0058`).
 
-use std::cmp::Ordering;
-
-use rizzdb_core::ast::CmpOp;
-use rizzdb_core::ctx::Unmetered;
+use rizzdb_core::ctx::{Resources, Unmetered};
 use rizzdb_core::{
-    CastContext, CastRegistry, CastTarget, DataType, DepthBudget, Error, IndexExpr, IndexKey,
-    MAX_INDEX_EXPR_DEPTH, QueryErrorKind, Result, Value,
+    CastTarget, DataType, DepthBudget, IndexExpr, IndexKey, MAX_INDEX_EXPR_DEPTH, Result, Value,
 };
 
-use crate::{
-    MAX_SCALAR_STRING_BYTES, build_multidim_array, build_pg_array_values, eval_array_position,
-    eval_array_subscript_text, eval_scalar, infer_array_elem_type, invalid, value_data_type,
+use crate::expr_eval::{
+    ScalarExprView, ScalarNode, cast_value, eval_scalar_tree, expect_bool_condition,
 };
+use crate::{invalid, value_data_type};
 
-/// Fixed UTC, catalog-free, deterministic [`rizzdb_core::ctx::Resources`] context for `IMMUTABLE`
-/// index expression evaluation (`docs/internals/indexes-and-segments.md`).
+/// Fixed UTC, catalog-free, deterministic [`Resources`] context for `IMMUTABLE` index expression
+/// evaluation (`docs/internals/indexes-and-segments.md`).
 const PURE_RC: Unmetered = Unmetered { micros: 0 };
+
+/// Evaluation context for [`IndexExpr`]: conformed row values plus optional static table column
+/// types (for static `has_array_arg` parity on `ARRAY[null_array_col]`).
+pub struct IndexEvalCtx<'a> {
+    row: &'a [Value],
+    col_types: &'a [DataType],
+}
+
+impl ScalarExprView<IndexExpr> for IndexEvalCtx<'_> {
+    fn resources(&self) -> &dyn Resources {
+        &PURE_RC
+    }
+
+    fn depth_label(&self) -> &'static str {
+        "index expression evaluation"
+    }
+
+    fn view<'a>(
+        &self,
+        expr: &'a IndexExpr,
+        _budget: DepthBudget,
+    ) -> Result<ScalarNode<'a, IndexExpr>> {
+        Ok(match expr {
+            IndexExpr::Column(c) => {
+                let v = self.row.get(c.index()).cloned().ok_or_else(|| {
+                    invalid(format!(
+                        "index column slot {} out of bounds (row len {})",
+                        c.index(),
+                        self.row.len()
+                    ))
+                })?;
+                ScalarNode::Value(v)
+            }
+            IndexExpr::Literal(v) => ScalarNode::Value(v.clone()),
+            IndexExpr::Cast { expr, target } => ScalarNode::Cast {
+                expr,
+                target,
+                is_tz_to_text: false,
+            },
+            IndexExpr::Neg(inner) => ScalarNode::Neg(inner),
+            IndexExpr::BinOp {
+                op,
+                lhs,
+                rhs,
+                result_type,
+            } => ScalarNode::BinOp {
+                op: op.numeric_op(),
+                lhs,
+                rhs,
+                result_type: *result_type,
+            },
+            IndexExpr::Cmp { op, lhs, rhs } => ScalarNode::Cmp { op: *op, lhs, rhs },
+            IndexExpr::And(a, b) => ScalarNode::And(a, b),
+            IndexExpr::Or(a, b) => ScalarNode::Or(a, b),
+            IndexExpr::Not(a) => ScalarNode::Not(a),
+            IndexExpr::IsNull(a) => ScalarNode::IsNull(a),
+            IndexExpr::Like {
+                expr,
+                pattern,
+                negated,
+            } => ScalarNode::Like {
+                expr,
+                pattern,
+                negated: *negated,
+            },
+            IndexExpr::InList {
+                expr,
+                values,
+                negated,
+            } => ScalarNode::InList {
+                expr,
+                values,
+                negated: *negated,
+            },
+            IndexExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => ScalarNode::Case {
+                operand: operand.as_deref(),
+                branches,
+                else_expr: else_expr.as_deref(),
+            },
+            IndexExpr::Func {
+                op,
+                args,
+                result_type,
+            } => {
+                let has_array_arg = *op == rizzdb_core::BuiltinScalarOp::PgArray
+                    && args.iter().any(|a| {
+                        a.static_data_type(self.col_types)
+                            .is_some_and(DataType::is_array)
+                    });
+                let first_arg_array_elem = if matches!(
+                    op,
+                    rizzdb_core::BuiltinScalarOp::PgArrayIndex
+                        | rizzdb_core::BuiltinScalarOp::ArrayPosition
+                ) {
+                    args.first()
+                        .and_then(|a| a.static_data_type(self.col_types))
+                        .and_then(DataType::array_elem)
+                } else {
+                    None
+                };
+                ScalarNode::Func {
+                    name: op.as_str(),
+                    args,
+                    result_type: *result_type,
+                    has_array_arg,
+                    first_arg_array_elem,
+                }
+            }
+        })
+    }
+}
 
 /// Evaluates an [`IndexExpr`] over a single table `row` (indexed by `ColumnId::index()`).
 ///
@@ -30,36 +142,54 @@ const PURE_RC: Unmetered = Unmetered { micros: 0 };
 /// Returns SQL runtime errors (such as division by zero, numeric overflow, invalid cast, or
 /// invalid regex) or depth exhaustion.
 pub fn eval_index_expr(expr: &IndexExpr, row: &[Value]) -> Result<Value> {
-    eval_with_budget(expr, row, DepthBudget::new(MAX_INDEX_EXPR_DEPTH + 4))
+    eval_index_expr_with_types(expr, row, &[])
+}
+
+/// Evaluates an [`IndexExpr`] over `row` with static table column types `col_types`.
+///
+/// # Errors
+///
+/// Returns SQL runtime errors or depth exhaustion.
+pub fn eval_index_expr_with_types(
+    expr: &IndexExpr,
+    row: &[Value],
+    col_types: &[DataType],
+) -> Result<Value> {
+    let ctx = IndexEvalCtx { row, col_types };
+    eval_scalar_tree(&ctx, expr, DepthBudget::new(MAX_INDEX_EXPR_DEPTH + 4))
 }
 
 /// Evaluates a partial-index `WHERE` predicate over `row`.
 ///
 /// Returns `Ok(true)` iff the predicate evaluates to `Value::Bool(true)`, `Ok(false)` for
-/// `Value::Bool(false)` or `Value::Null`, and an error for any non-boolean value (`docs/internals/indexes-and-segments.md`).
+/// `Value::Bool(false)` or `Value::Null`, and an error for any non-boolean value
+/// (`docs/internals/indexes-and-segments.md`).
 ///
 /// # Errors
 ///
 /// Propagates evaluation errors or `DatatypeMismatch` if the predicate yields a non-boolean.
 pub fn eval_index_predicate(predicate: &IndexExpr, row: &[Value]) -> Result<bool> {
-    match eval_index_expr(predicate, row)? {
-        Value::Bool(true) => Ok(true),
-        Value::Bool(false) | Value::Null => Ok(false),
-        other => Err(Error::query_error(
-            QueryErrorKind::DatatypeMismatch,
-            format!(
-                "index predicate must be boolean, found {:?}",
-                value_data_type(&other)
-            ),
-        )),
-    }
+    eval_index_predicate_with_types(predicate, row, &[])
 }
 
-/// Evaluates a partial/expression ordered index's key tuple for `row` (`docs/internals/indexes-and-segments.md`).
+/// Evaluates a partial-index `WHERE` predicate over `row` with static table column types.
 ///
-/// Evaluates `predicate` **before** any key expression: when `predicate` evaluates to `FALSE` or
-/// `NULL`, returns `Ok(None)` immediately without evaluating key expressions (preventing
-/// division-by-zero or domain errors on excluded rows, matching PostgreSQL `ExecInsertIndexTuples`).
+/// # Errors
+///
+/// Propagates evaluation errors or `DatatypeMismatch` if the predicate yields a non-boolean.
+pub fn eval_index_predicate_with_types(
+    predicate: &IndexExpr,
+    row: &[Value],
+    col_types: &[DataType],
+) -> Result<bool> {
+    expect_bool_condition(
+        eval_index_expr_with_types(predicate, row, col_types)?,
+        "index predicate",
+    )
+}
+
+/// Evaluates a partial/expression ordered index's key tuple for `row`
+/// (`docs/internals/indexes-and-segments.md`).
 ///
 /// # Errors
 ///
@@ -69,8 +199,27 @@ pub fn eval_index_tuple(
     predicate: Option<&IndexExpr>,
     row: &[Value],
 ) -> Result<Option<Vec<Value>>> {
+    eval_index_tuple_with_types(keys, predicate, row, &[])
+}
+
+/// Evaluates a partial/expression ordered index's key tuple for `row` with static table column
+/// types `col_types` (`docs/internals/indexes-and-segments.md`).
+///
+/// Evaluates `predicate` **before** any key expression: when `predicate` evaluates to `FALSE` or
+/// `NULL`, returns `Ok(None)` immediately without evaluating key expressions (preventing
+/// division-by-zero or domain errors on excluded rows, matching PostgreSQL `ExecInsertIndexTuples`).
+///
+/// # Errors
+///
+/// Propagates predicate or key expression evaluation errors.
+pub fn eval_index_tuple_with_types(
+    keys: &[IndexKey],
+    predicate: Option<&IndexExpr>,
+    row: &[Value],
+    col_types: &[DataType],
+) -> Result<Option<Vec<Value>>> {
     if let Some(pred) = predicate
-        && !eval_index_predicate(pred, row)?
+        && !eval_index_predicate_with_types(pred, row, col_types)?
     {
         return Ok(None);
     }
@@ -88,9 +237,9 @@ pub fn eval_index_tuple(
                 tuple.push(v);
             }
             IndexKey::Expr { expr, data_type } => {
-                let mut v = eval_index_expr(expr, row)?;
+                let mut v = eval_index_expr_with_types(expr, row, col_types)?;
                 if v != Value::Null && value_data_type(&v) != Some(*data_type) {
-                    v = pure_cast(v, &CastTarget::scalar(*data_type))?;
+                    v = cast_value(v, &CastTarget::scalar(*data_type), &PURE_RC)?;
                 }
                 tuple.push(v);
             }
@@ -99,316 +248,25 @@ pub fn eval_index_tuple(
     Ok(Some(tuple))
 }
 
-fn pure_cast(v: Value, target: &CastTarget) -> Result<Value> {
-    let mut cancel = || Ok(());
-    let mut check_bytes = |bytes: usize| {
-        if bytes > MAX_SCALAR_STRING_BYTES {
-            return Err(Error::MemoryBudgetExceeded {
-                used: bytes,
-                budget: MAX_SCALAR_STRING_BYTES,
-            });
-        }
-        Ok(())
-    };
-    let mut ctx = CastContext::with_hooks(MAX_SCALAR_STRING_BYTES, &mut cancel, &mut check_bytes);
-    CastRegistry::cast(v, target, &mut ctx)
-}
-
-fn eval_with_budget(expr: &IndexExpr, row: &[Value], budget: DepthBudget) -> Result<Value> {
-    let budget = budget.enter("depth", || "index expression evaluation".to_owned())?;
-    match expr {
-        IndexExpr::Column(c) => row.get(c.index()).cloned().ok_or_else(|| {
-            invalid(format!(
-                "index column slot {} out of bounds (row len {})",
-                c.index(),
-                row.len()
-            ))
-        }),
-        IndexExpr::Literal(v) => Ok(v.clone()),
-        IndexExpr::Cast { expr, target } => {
-            let v = eval_with_budget(expr, row, budget)?;
-            pure_cast(v, target)
-        }
-        IndexExpr::Neg(inner) => match eval_with_budget(inner, row, budget)? {
-            Value::Null => Ok(Value::Null),
-            Value::Int16(x) => x
-                .checked_neg()
-                .map(Value::Int16)
-                .ok_or(Error::NumericOverflow),
-            Value::Int32(x) => x
-                .checked_neg()
-                .map(Value::Int32)
-                .ok_or(Error::NumericOverflow),
-            Value::Int64(x) => x
-                .checked_neg()
-                .map(Value::Int64)
-                .ok_or(Error::NumericOverflow),
-            Value::Float32(f) => Ok(Value::float32(-f.get())),
-            Value::Float64(f) => Ok(Value::float(-f.get())),
-            other => {
-                if let Some(res) = other.try_neg_decimal() {
-                    return res;
-                }
-                Err(invalid(format!(
-                    "unary '-' requires numeric operand, found {:?}",
-                    value_data_type(&other)
-                )))
-            }
-        },
-        IndexExpr::BinOp {
-            op,
-            lhs,
-            rhs,
-            result_type,
-        } => {
-            let lv = eval_with_budget(lhs, row, budget)?;
-            let rv = eval_with_budget(rhs, row, budget)?;
-            Value::eval_numeric_arith_to(op.numeric_op(), lv, rv, *result_type)
-        }
-        IndexExpr::Cmp { op, lhs, rhs } => {
-            let lv = eval_with_budget(lhs, row, budget)?;
-            let rv = eval_with_budget(rhs, row, budget)?;
-            if (matches!(lv, Value::Json(_)) || matches!(rv, Value::Json(_)))
-                && !matches!(op, CmpOp::Eq | CmpOp::Ne)
-            {
-                return Err(invalid("Json supports only = and <>"));
-            }
-            Ok(match lv.sql_cmp_mixed(&rv)? {
-                None => Value::Null,
-                Some(ord) => Value::Bool(op.holds(ord)),
-            })
-        }
-        IndexExpr::And(a, b) => {
-            let lv = eval_with_budget(a, row, budget)?;
-            if lv == Value::Bool(false) {
-                return Ok(Value::Bool(false));
-            }
-            if !matches!(lv, Value::Bool(true) | Value::Null) {
-                return Err(invalid("AND needs boolean operands"));
-            }
-            let rv = eval_with_budget(b, row, budget)?;
-            Ok(match (lv, rv) {
-                (_, Value::Bool(false)) => Value::Bool(false),
-                (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
-                (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
-                _ => return Err(invalid("AND needs boolean operands")),
-            })
-        }
-        IndexExpr::Or(a, b) => {
-            let lv = eval_with_budget(a, row, budget)?;
-            if lv == Value::Bool(true) {
-                return Ok(Value::Bool(true));
-            }
-            if !matches!(lv, Value::Bool(false) | Value::Null) {
-                return Err(invalid("OR needs boolean operands"));
-            }
-            let rv = eval_with_budget(b, row, budget)?;
-            Ok(match (lv, rv) {
-                (_, Value::Bool(true)) => Value::Bool(true),
-                (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
-                (Value::Bool(_) | Value::Null, Value::Bool(_) | Value::Null) => Value::Null,
-                _ => return Err(invalid("OR needs boolean operands")),
-            })
-        }
-        IndexExpr::Not(a) => match eval_with_budget(a, row, budget)? {
-            Value::Bool(b) => Ok(Value::Bool(!b)),
-            Value::Null => Ok(Value::Null),
-            _ => Err(invalid("NOT needs a boolean operand")),
-        },
-        IndexExpr::IsNull(a) => Ok(Value::Bool(
-            eval_with_budget(a, row, budget)? == Value::Null,
-        )),
-        IndexExpr::Like {
-            expr,
-            pattern,
-            negated,
-        } => {
-            let s = eval_with_budget(expr, row, budget)?;
-            let p = eval_with_budget(pattern, row, budget)?;
-            for (side, val) in [("LIKE subject", &s), ("LIKE pattern", &p)] {
-                if let Some(dt) = value_data_type(val)
-                    && dt != DataType::Text
-                {
-                    return Err(invalid(format!("{side} requires Text, found {dt:?}")));
-                }
-            }
-            match (&s, &p) {
-                (Value::Text(s), Value::Text(p)) => {
-                    let pat = rizzdb_core::LikePattern::new(p);
-                    Ok(Value::Bool(pat.matches(s) ^ *negated))
-                }
-                _ => Ok(Value::Null),
-            }
-        }
-        IndexExpr::InList {
-            expr,
-            values,
-            negated,
-        } => {
-            let lv = eval_with_budget(expr, row, budget)?;
-            if values.is_empty() {
-                return Ok(Value::Bool(*negated));
-            }
-            if lv == Value::Null {
-                return Ok(Value::Null);
-            }
-            let mut saw_null = false;
-            for item in values {
-                match lv.sql_cmp_mixed(item)? {
-                    None => saw_null = true,
-                    Some(Ordering::Equal) => return Ok(Value::Bool(!*negated)),
-                    Some(_) => {}
-                }
-            }
-            if saw_null {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Bool(*negated))
-            }
-        }
-        IndexExpr::Case {
-            operand,
-            branches,
-            else_expr,
-        } => {
-            if let Some(op_expr) = operand {
-                let ov = eval_with_budget(op_expr, row, budget)?;
-                if ov != Value::Null {
-                    for (when_expr, then_expr) in branches {
-                        let wv = eval_with_budget(when_expr, row, budget)?;
-                        if ov.sql_cmp_mixed(&wv)? == Some(Ordering::Equal) {
-                            return eval_with_budget(then_expr, row, budget);
-                        }
-                    }
-                }
-            } else {
-                for (when_expr, then_expr) in branches {
-                    let cond = eval_with_budget(when_expr, row, budget)?;
-                    match cond {
-                        Value::Bool(true) => return eval_with_budget(then_expr, row, budget),
-                        Value::Bool(false) | Value::Null => {}
-                        other => {
-                            return Err(Error::query_error(
-                                QueryErrorKind::DatatypeMismatch,
-                                format!(
-                                    "CASE WHEN condition must be boolean, found {:?}",
-                                    value_data_type(&other)
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            match else_expr {
-                Some(el) => eval_with_budget(el, row, budget),
-                None => Ok(Value::Null),
-            }
-        }
-        IndexExpr::Func {
-            name,
-            args,
-            result_type,
-        } => eval_index_func(name, args, *result_type, row, budget),
-    }
-}
-
-fn eval_index_func(
-    name: &str,
-    args: &[IndexExpr],
-    result_type: Option<DataType>,
-    row: &[Value],
-    budget: DepthBudget,
-) -> Result<Value> {
-    if name == "COALESCE" {
-        if args.is_empty() {
-            return Err(invalid("COALESCE requires at least 1 argument"));
-        }
-        for a in args {
-            let v = eval_with_budget(a, row, budget)?;
-            if v != Value::Null {
-                return Ok(v);
-            }
-        }
-        return Ok(Value::Null);
-    }
-    let mut vals = Vec::with_capacity(args.len());
-    for a in args {
-        vals.push(eval_with_budget(a, row, budget)?);
-    }
-    if name == "PG_ARRAY" {
-        let has_nested = vals.iter().any(|v| matches!(v, Value::Array(_)));
-        let elem = match result_type {
-            Some(DataType::Array(e)) => e,
-            _ => {
-                if has_nested {
-                    vals.iter()
-                        .find_map(|v| match v {
-                            Value::Array(a) => Some(a.elem_type()),
-                            _ => None,
-                        })
-                        .unwrap_or(rizzdb_core::ArrayElemType::Text)
-                } else {
-                    infer_array_elem_type(&vals)
-                }
-            }
-        };
-        return if has_nested {
-            build_multidim_array(&PURE_RC, elem, &vals)
-        } else {
-            build_pg_array_values(&PURE_RC, elem, &vals)
-        };
-    }
-    if name == "PG_ARRAY_INDEX" {
-        if vals.len() != 2 {
-            return Err(invalid("array subscript requires 2 operands"));
-        }
-        let Some(i) = vals[1].as_i64() else {
-            return Ok(Value::Null);
-        };
-        let Ok(idx) = i32::try_from(i) else {
-            return Ok(Value::Null);
-        };
-        return match &vals[0] {
-            Value::Array(a) => a.subscript(&[idx]),
-            Value::Text(raw) => {
-                let elem_dt = result_type.unwrap_or(DataType::Text);
-                eval_array_subscript_text(&PURE_RC, raw, elem_dt, idx)
-            }
-            _ => Ok(Value::Null),
-        };
-    }
-    if name == "ARRAY_POSITION" {
-        let elem_dt = vals.first().and_then(|v| match v {
-            Value::Array(a) => Some(a.elem_type().to_data_type()),
-            _ => None,
-        });
-        return eval_array_position(&vals, elem_dt, &PURE_RC);
-    }
-    eval_scalar(name, &vals, &PURE_RC)
-}
-
 #[cfg(test)]
 mod tests {
-    use rizzdb_core::{ColumnId, IMMUTABLE_INDEX_FUNCS, IndexArithOp, IndexExpr, IndexKey};
+    use rizzdb_core::ast::CmpOp;
+    use rizzdb_core::{
+        ArrayElemType, BuiltinScalarOp, ColumnId, IndexArithOp, IndexExpr, IndexKey,
+    };
 
     use super::*;
     use crate::is_scalar;
 
     #[test]
-    fn every_immutable_index_func_is_sorted_and_implemented() {
-        for pair in IMMUTABLE_INDEX_FUNCS.windows(2) {
-            assert!(
-                pair[0] < pair[1],
-                "IMMUTABLE_INDEX_FUNCS must be strictly sorted: {:?} >= {:?}",
-                pair[0],
-                pair[1]
-            );
-        }
-        for &name in &IMMUTABLE_INDEX_FUNCS {
-            assert!(
-                name == "COALESCE" || is_scalar(name),
-                "IMMUTABLE_INDEX_FUNCS entry {name:?} is not implemented by eval_scalar"
-            );
+    fn every_builtin_scalar_op_matches_dispatch() {
+        for &op in BuiltinScalarOp::ALL {
+            if op.is_eval_scalar() {
+                assert!(
+                    is_scalar(op.as_str()),
+                    "BuiltinScalarOp::{op:?} is_eval_scalar() must agree with is_scalar"
+                );
+            }
         }
     }
 
@@ -428,7 +286,6 @@ mod tests {
             },
             data_type: DataType::Int64,
         }];
-        // Excluded rows (x = 0 or x = NULL) must skip key evaluation completely.
         assert_eq!(
             eval_index_tuple(&keys, Some(&pred), &[Value::Int64(0)]).unwrap(),
             None
@@ -437,7 +294,6 @@ mod tests {
             eval_index_tuple(&keys, Some(&pred), &[Value::Null]).unwrap(),
             None
         );
-        // Included row evaluates 100 / 4 = 25.
         assert_eq!(
             eval_index_tuple(&keys, Some(&pred), &[Value::Int64(4)]).unwrap(),
             Some(vec![Value::Int64(25)])
@@ -445,9 +301,9 @@ mod tests {
     }
 
     #[test]
-    fn eval_expr_lower_and_in_list_and_coalesce() {
+    fn pure_functions_inlist_and_static_multidim_null_array_parity() {
         let lower_expr = IndexExpr::Func {
-            name: "LOWER".to_owned(),
+            op: BuiltinScalarOp::Lower,
             args: vec![IndexExpr::Column(ColumnId::ZERO)],
             result_type: Some(DataType::Text),
         };
@@ -457,22 +313,39 @@ mod tests {
         );
         let in_pred = IndexExpr::InList {
             expr: Box::new(IndexExpr::Column(ColumnId::ZERO)),
-            values: vec![Value::text("open"), Value::Null],
-            negated: true,
+            values: vec![Value::text("open"), Value::text("pending")],
+            negated: false,
         };
-        // 'closed' NOT IN ('open', NULL) is NULL -> predicate false.
+        assert!(eval_index_predicate(&in_pred, &[Value::text("open")]).unwrap());
         assert!(!eval_index_predicate(&in_pred, &[Value::text("closed")]).unwrap());
         let coalesce = IndexExpr::Func {
-            name: "COALESCE".to_owned(),
+            op: BuiltinScalarOp::Coalesce,
             args: vec![
                 IndexExpr::Column(ColumnId::ZERO),
-                IndexExpr::Literal(Value::text("fallback")),
+                IndexExpr::Literal(Value::Int64(7)),
             ],
-            result_type: Some(DataType::Text),
+            result_type: Some(DataType::Int64),
         };
         assert_eq!(
             eval_index_expr(&coalesce, &[Value::Null]).unwrap(),
-            Value::text("fallback")
+            Value::Int64(7)
         );
+        // `ARRAY[null_int_arr_col]` with static column type `INT[]` rejects NULL subarray (`2202E`).
+        let multidim_null = IndexExpr::Func {
+            op: BuiltinScalarOp::PgArray,
+            args: vec![IndexExpr::Column(ColumnId::ZERO)],
+            result_type: Some(DataType::Array(ArrayElemType::Int32)),
+        };
+        let err = eval_index_expr_with_types(
+            &multidim_null,
+            &[Value::Null],
+            &[DataType::Array(ArrayElemType::Int32)],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            rizzdb_core::Error::InvalidQuery { ref message, .. }
+                if message.contains("multidimensional arrays")
+        ));
     }
 }

@@ -22,9 +22,7 @@ use crate::value::Value;
 pub use crate::types::DataType;
 pub use comment::{CommentTarget, MAX_COMMENT_BYTES, validate_comment_text};
 pub use index_expr::{
-    IMMUTABLE_INDEX_FUNCS, IndexArithOp, IndexExpr, IndexKey, MAX_INDEX_EXPR_DEPTH,
-    MAX_INDEX_EXPR_NODES, is_immutable_index_arith, is_immutable_index_cast,
-    is_immutable_index_cmp, is_immutable_index_func,
+    IndexArithOp, IndexExpr, IndexKey, MAX_INDEX_EXPR_DEPTH, MAX_INDEX_EXPR_NODES,
 };
 pub use objects::{
     BitmapColumn, ENUM_SORT_STEP, EnumDef, EnumLabel, EnumPlacement, IdentityKind, IndexDef,

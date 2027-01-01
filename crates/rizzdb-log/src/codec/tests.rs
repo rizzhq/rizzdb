@@ -2423,7 +2423,7 @@ mod unit_tests {
         );
         let expr_key = IndexKey::Expr {
             expr: IndexExpr::Func {
-                name: "LOWER".to_owned(),
+                op: rizzdb_core::BuiltinScalarOp::Lower,
                 args: vec![IndexExpr::Cast {
                     expr: Box::new(IndexExpr::Column(ColumnId::new(1))),
                     target: CastTarget::scalar(DataType::Text),
