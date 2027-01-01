@@ -1244,7 +1244,19 @@ impl MemoryManager {
         }
         let class_used = self.used(class).saturating_add(requested);
         let class_cap = if class == MemoryClass::Cache {
-            self.dynamic_cache_ceiling()
+            #[cfg(feature = "std")]
+            {
+                self.arbitrator.lock_free_cache_target_bytes()
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                let ceiling = self.dynamic_cache_ceiling();
+                if ceiling == u64::MAX {
+                    u64::MAX
+                } else {
+                    ceiling.saturating_sub(self.pending_pressure_bytes())
+                }
+            }
         } else {
             self.share(class)
         };
@@ -1406,6 +1418,59 @@ impl MemoryManager {
             return Ok(guard);
         }
         Err(self.budget_exceeded_error(class, bytes))
+    }
+
+    /// Reserves `bytes` for a transient raw VFS I/O buffer (`ADR-0113`): prefers
+    /// [`MemoryClass::Cache`] when caching is enabled (reclaiming cold cache blocks so 32 KiB+
+    /// raw reads do not starve tight decoded `Query`/`MaintenanceRecovery` shares), and falls
+    /// back to `fallback` when `share(Cache) == 0` or `Cache` is temporarily throttled by
+    /// post-spike hysteresis. Never swallows injected OOM failpoints (`ADR-0011`).
+    ///
+    /// # Errors
+    ///
+    /// `MemoryBudgetExceeded` when neither `Cache` nor `fallback` can admit `bytes`, or when
+    /// simulated OOM / `OnIndex(k)` failpoints fire.
+    pub fn reserve_transient_io(
+        self: &Arc<Self>,
+        fallback: MemoryClass,
+        bytes: u64,
+    ) -> Result<MemoryGuard> {
+        if bytes == 0 {
+            return Ok(self.reserve_mandatory(fallback, 0));
+        }
+        if self.ledger.fail_allocations.load(Ordering::Acquire) {
+            return Err(self.budget_exceeded_error(fallback, bytes));
+        }
+        if fallback != MemoryClass::Cache && self.share(MemoryClass::Cache) > 0 {
+            #[cfg(feature = "testing")]
+            let trips_before = self.oom_failpoint_trips();
+            match self.try_claim_bounded_outcome(MemoryClass::Cache, bytes) {
+                ClaimOutcome::Claimed => {
+                    return Ok(MemoryGuard {
+                        manager: Arc::clone(self),
+                        class: MemoryClass::Cache,
+                        bytes,
+                    });
+                }
+                ClaimOutcome::InjectedFailure => {
+                    return Err(self.budget_exceeded_error(MemoryClass::Cache, bytes));
+                }
+                ClaimOutcome::BudgetExhausted => {
+                    if self.reclaim_and_try_claim(MemoryClass::Cache, bytes) {
+                        return Ok(MemoryGuard {
+                            manager: Arc::clone(self),
+                            class: MemoryClass::Cache,
+                            bytes,
+                        });
+                    }
+                    #[cfg(feature = "testing")]
+                    if self.oom_failpoint_trips() > trips_before {
+                        return Err(self.budget_exceeded_error(MemoryClass::Cache, bytes));
+                    }
+                }
+            }
+        }
+        self.reserve_hard(fallback, bytes)
     }
 
     /// Atomically and lock-freely claims `bytes` in `class` iff
@@ -2442,6 +2507,38 @@ mod tests {
         assert_eq!(mgr.total_used(), 0);
         assert_eq!(mgr.slab_non_cache_used(), 0);
         assert_eq!(arb.snapshot().total_used_bytes, 0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn reserve_transient_io_falls_back_during_post_spike_cache_hysteresis() {
+        let budget = 4 * 1024 * 1024;
+        let mgr = MemoryManager::new(budget);
+        // Pin the entire budget in Query and trigger arbitrator observation so the 50 ms
+        // hysteresis high-water mark latches at `budget`, driving `lock_free_cache_target_bytes()`
+        // to 0 even right after the pin drops.
+        let pin = mgr.reserve_mandatory(MemoryClass::Query, budget);
+        let _ = mgr.arbitrator().observe_combined_non_cache_high_water();
+        drop(pin);
+
+        // Hard Cache reservation during hysteresis reports the effective 0-byte target cap rather
+        // than the full 4 MiB total_budget.
+        let cache_err = mgr
+            .reserve_hard(MemoryClass::Cache, 16_384)
+            .expect_err("Cache must stay throttled during hysteresis window");
+        assert!(
+            matches!(cache_err, Error::MemoryBudgetExceeded { budget: 0, .. }),
+            "expected effective Cache cap 0, got {cache_err:?}"
+        );
+
+        // Transient I/O reservation falls back cleanly to Query during hysteresis and refunds to 0.
+        let g = mgr
+            .reserve_transient_io(MemoryClass::Query, 16_384)
+            .expect("reserve_transient_io must fall back to Query during Cache hysteresis");
+        assert_eq!(g.class(), MemoryClass::Query);
+        assert_eq!(mgr.used(MemoryClass::Query), 16_384);
+        drop(g);
+        assert_eq!(mgr.total_used(), 0);
     }
 }
 

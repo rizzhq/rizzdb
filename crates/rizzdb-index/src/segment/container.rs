@@ -442,12 +442,7 @@ pub(crate) fn read_crc_block(
     len: u32,
     memory: &std::sync::Arc<MemoryManager>,
 ) -> Result<super::cache::MeteredBuf> {
-    let class = if memory.share(MemoryClass::Cache) > 0 {
-        MemoryClass::Cache
-    } else {
-        MemoryClass::Query
-    };
-    read_crc_block_in(file, file_name, offset, len, memory, class)
+    read_crc_block_in(file, file_name, offset, len, memory, MemoryClass::Query)
 }
 
 /// Like [`read_crc_block`], charging the raw block read buffer explicitly to `class`.

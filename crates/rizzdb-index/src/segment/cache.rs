@@ -101,22 +101,14 @@ impl SegmentFile {
         }
     }
 
-    /// Reserves `len` bytes for a transient raw VFS read buffer: prefers `MemoryClass::Cache`
-    /// when caching is enabled (reclaiming cold cache blocks so 32 KiB+ raw reads do not starve
-    /// tight decoded `Query`/`MaintenanceRecovery` shares), and falls back to `fallback` when
-    /// `share(Cache) == 0` or `Cache` is temporarily throttled by post-spike hysteresis.
+    /// Reserves `len` bytes for a transient raw VFS read buffer via
+    /// [`MemoryManager::reserve_transient_io`].
     pub(crate) fn reserve_raw_io(
         mem: &Arc<MemoryManager>,
         fallback: MemoryClass,
         len: u64,
     ) -> Result<rizzdb_core::MemoryGuard> {
-        if fallback != MemoryClass::Cache
-            && mem.share(MemoryClass::Cache) > 0
-            && let Some(guard) = mem.try_reserve(MemoryClass::Cache, len)
-        {
-            return Ok(guard);
-        }
-        mem.reserve_hard(fallback, len)
+        mem.reserve_transient_io(fallback, len)
     }
 
     /// Reserves `len` bytes in `mem` before reading from VFS, returning a [`MeteredBuf`] that
@@ -205,12 +197,11 @@ impl SegmentFile {
             .max()
             .unwrap_or(0);
         let _fallback_guard = if fallback_peak > 0 {
-            let class = if mem.share(MemoryClass::Cache) > 0 {
-                MemoryClass::Cache
-            } else {
-                MemoryClass::Query
-            };
-            Some(mem.reserve_hard(class, fallback_peak as u64)?)
+            Some(Self::reserve_raw_io(
+                mem,
+                MemoryClass::Query,
+                fallback_peak as u64,
+            )?)
         } else {
             None
         };

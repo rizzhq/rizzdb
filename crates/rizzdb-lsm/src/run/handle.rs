@@ -967,12 +967,10 @@ impl RunHandle {
         if fallback_peak == 0 {
             return Ok(None);
         }
-        let class = if mem.share(rizzdb_core::MemoryClass::Cache) > 0 {
-            rizzdb_core::MemoryClass::Cache
-        } else {
-            rizzdb_core::MemoryClass::Query
-        };
-        Ok(Some(mem.reserve_hard(class, fallback_peak as u64)?))
+        Ok(Some(mem.reserve_transient_io(
+            rizzdb_core::MemoryClass::Query,
+            fallback_peak as u64,
+        )?))
     }
 
     /// Dispatches `(file, offset, len)` batch reads through closure-scoped `IoBatch` over up to 4
