@@ -23,7 +23,6 @@ import argparse
 import concurrent.futures
 import contextlib
 import os
-import platform
 import shutil
 import signal
 import subprocess
@@ -31,7 +30,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
@@ -39,9 +38,15 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import closeout_scope
+from closeout_scope import (
+    LINUX_X86_RUSTFLAGS_VAR,
+    detect_fast_linker_env,
+    detect_shm_tmpdir,
+    warn_slow_fast_tier_tests,
+)
 
+SHM_MIN_FREE_BYTES = closeout_scope.SHM_MIN_FREE_BYTES
 ROOT = Path(__file__).resolve().parents[1]
-LINUX_X86_RUSTFLAGS_VAR = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
 XTASK_BIN = "target/debug/xtask.exe" if os.name == "nt" else "target/debug/xtask"
 
 Step = tuple[str, list[str], dict[str, str]]
@@ -83,6 +88,12 @@ PRE_NIGHTLY_ARCHIVE = "target/pre-nightly-tests.tar.zst"
 
 LOOM_CRATES = tuple(_cmd("rizzdb-core rizzdb-log rizzdb-store rizzdb-txn rizzdb-lsm rizzdb-index"))
 NO_STD_CRATES = tuple(_cmd("rizzdb-wire rizzdb-core rizzdb-sql"))
+KANI_CRATES = tuple(
+    _cmd(
+        "rizzdb-wire rizzdb-core rizzdb-log rizzdb-lsm rizzdb-exec "
+        "rizzdb-index rizzdb-query rizzdb-server"
+    )
+)
 PER_CRATE_CHECKS = tuple(
     _cmd(
         "rizzdb-sync rizzdb-index rizzdb-log rizzdb-lsm rizzdb-store rizzdb-seg rizzdb-txn "
@@ -98,7 +109,7 @@ CI_NEXTEST_TARGETS = tuple(
         "slab_cache_bench oom_drift_oracle adversarial_oom_oracle"
     )
 )
-BENCH_CI_EXTRA_TARGETS = ("resource",)
+BENCH_CI_EXTRA_TARGETS = ("resource", "drift_oracle")
 CI_NEXTEST_DEFAULTS: dict[str, str] = {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1"}
 
 # Consecutive steps safe to run concurrently without Cargo lock contention or `[profile.ci]`
@@ -111,6 +122,7 @@ PARALLEL_GROUPS: tuple[tuple[frozenset[str], int | None], ...] = (
             {
                 "cargo check (no_std)",
                 "cargo check (loom)",
+                "cargo check (kani)",
                 "cargo test (shuttle --no-run)",
             }
         ),
@@ -212,6 +224,21 @@ def bench_resource_smoke_cmd() -> list[str]:
     )
 
 
+def bench_drift_smoke_cmd() -> list[str]:
+    """Return the fast `N` vs `4N` extended-SQL heap drift-oracle smoke check."""
+    return _bench_ci_cmd(
+        "--test",
+        "drift_oracle",
+        "-E",
+        "package(rizzdb-bench) & test(=extended_sql_operators_n_vs_4n_drift_oracle)",
+    )
+
+
+def kani_compile_check_step() -> Step:
+    """Return the push-CI `--cfg kani` stub compile check across all Kani-verified crates."""
+    return ("cargo check (kani)", [sys.executable, "scripts/check-kani.py", "--compile-only"], {})
+
+
 def runtime_bins_build_step() -> Step:
     """Build `bench-smoke` and `compat-smoke` binaries in one no-dev Cargo pass (avoids
     recompiling workspace crates twice under mismatched `rustix` features)."""
@@ -290,56 +317,6 @@ def ci_nextest_env(base_env: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in CI_NEXTEST_DEFAULTS.items() if k not in base_env}
 
 
-def detect_fast_linker_env(
-    base_env: Mapping[str, str],
-    extra_env: Mapping[str, str],
-    *,
-    sys_platform: str | None = None,
-    machine: str | None = None,
-    which: Callable[[str], str | None] = shutil.which,
-) -> tuple[dict[str, str], str | None]:
-    """Return `(env_additions, linker_name)` to enable `mold` or `lld` on Linux `x86_64`."""
-    plat = sys.platform if sys_platform is None else sys_platform
-    arch = platform.machine() if machine is None else machine
-    if plat != "linux" or arch != "x86_64":
-        return {}, None
-    blocked = (LINUX_X86_RUSTFLAGS_VAR, "RUSTFLAGS")
-    if any(k in base_env or k in extra_env for k in blocked):
-        return {}, None
-    for linker in ("mold", "lld"):
-        if which(linker) is not None:
-            return {LINUX_X86_RUSTFLAGS_VAR: f"-C link-arg=-fuse-ld={linker}"}, linker
-    return {}, None
-
-
-SHM_MIN_FREE_BYTES = 512 * 1024 * 1024
-
-
-def detect_shm_tmpdir(
-    base_env: Mapping[str, str],
-    *,
-    sys_platform: str | None = None,
-    shm_root: Path = Path("/dev/shm"),
-    free_bytes: Callable[[Path], int] | None = None,
-) -> Path | None:
-    """Return `shm_root` when Linux `/dev/shm` can back `TMPDIR` without virtualized `fsync` stalls."""
-    plat = sys.platform if sys_platform is None else sys_platform
-    if (
-        plat != "linux"
-        or "TMPDIR" in base_env
-        or base_env.get("CHECK_CLOSEOUT_NO_SHM_TMPDIR") in ("1", "true", "yes")
-    ):
-        return None
-    if not shm_root.is_dir() or not os.access(shm_root, os.W_OK | os.X_OK):
-        return None
-    try:
-        st = None if free_bytes is not None else os.statvfs(shm_root)
-        avail = free_bytes(shm_root) if free_bytes is not None else st.f_bavail * st.f_frsize  # type: ignore[union-attr]
-    except OSError:
-        return None
-    return shm_root if avail >= SHM_MIN_FREE_BYTES else None
-
-
 def pre_push_steps(
     base_env: Mapping[str, str],
     *,
@@ -380,6 +357,7 @@ def pre_push_steps(
             {"RUSTFLAGS": "-D warnings", "CARGO_TARGET_DIR": "target/no_std"},
         ),
         loom_check,
+        kani_compile_check_step(),
         shuttle_build,
     ]
     spill_col_cmd = [
@@ -404,6 +382,7 @@ def pre_push_steps(
             {**sampling, "RIZZDB_STORAGE": "column"},
         ),
         ("nextest (rizzdb-bench WideRows smoke)", bench_resource_smoke_cmd(), {}),
+        ("nextest (rizzdb-bench drift smoke)", bench_drift_smoke_cmd(), {}),
     ]
     runtime_smokes: list[Step] = [shuttle_run, bench_run, ("compat smoke", compat_cmd, {})]
     if build_only:
@@ -464,6 +443,7 @@ def steps(
         "nextest (rizzdb-bench fast)",
         "nextest (rizzdb-bench sim column smoke)",
         "nextest (rizzdb-bench WideRows smoke)",
+        "nextest (rizzdb-bench drift smoke)",
     }
     plan = [s for s in pre_push_steps(caller_env, uncached_xtask=True) if s[0] not in superseded]
     full_profile = cargo_profile or STORAGE_PROFILE
@@ -596,6 +576,8 @@ def run_step(
         print(f"FAILED [{i}/{total}] {label} (exit {res.returncode}, {dt:.1f}s)", file=sys.stderr)
         return res.returncode
     print(f"OK [{i}/{total}] {label} ({dt:.1f}s)", flush=True)
+    if label == "nextest (ci)":
+        warn_slow_fast_tier_tests(ROOT / "target/nextest/ci/junit.xml")
     return 0
 
 
@@ -728,7 +710,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.changed or args.since is not None:
         full_count = len(plan)
         plan, scope, ref_err = closeout_scope.scope_pre_push_plan(
-            plan, root=ROOT, loom_crates=LOOM_CRATES, no_std_crates=NO_STD_CRATES, since=args.since
+            plan,
+            root=ROOT,
+            loom_crates=LOOM_CRATES,
+            no_std_crates=NO_STD_CRATES,
+            kani_crates=KANI_CRATES,
+            since=args.since,
         )
         if ref_err is not None:
             parser.error(ref_err)

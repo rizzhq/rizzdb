@@ -61,12 +61,14 @@ class CheckCloseoutTests(unittest.TestCase):
                 "cargo check (release demo-shop)",
                 "cargo check (no_std)",
                 "cargo check (loom)",
+                "cargo check (kani)",
                 "cargo test (shuttle --no-run)",
                 "nextest (ci)",
                 "nextest (sql::spill column)",
                 "nextest (rizzdb-bench fast)",
                 "nextest (rizzdb-bench sim column smoke)",
                 "nextest (rizzdb-bench WideRows smoke)",
+                "nextest (rizzdb-bench drift smoke)",
                 "build runtime bins",
                 "cargo test (shuttle)",
                 "bench-smoke (quick)",
@@ -80,6 +82,7 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertIn("--workspace", cmd)
         self.assertNotIn("--exclude", cmd)
         self.assertIn("resource", cmd)
+        self.assertIn("drift_oracle", cmd)
         spill_cmd, spill_env = by_label["nextest (sql::spill column)"]
         self.assertEqual(
             spill_env, {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1", "RIZZDB_STORAGE": "column"}
@@ -97,6 +100,8 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(env["RUSTFLAGS"], "--cfg loom -D warnings")
         for pkg in mod.LOOM_CRATES:
             self.assertIn(pkg, cmd)
+        kani_cmd, _ = by_label["cargo check (kani)"]
+        self.assertEqual(kani_cmd[1:], ["scripts/check-kani.py", "--compile-only"])
         self.assertEqual(
             by_label["cargo test (shuttle)"][1]["RUSTFLAGS"], "--cfg shuttle -D warnings"
         )
@@ -109,6 +114,10 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(wide_smoke, mod.bench_resource_smoke_cmd())
         self.assertIn("--workspace", wide_smoke)
         self.assertIn("pinned_wide_rows_smoke", " ".join(wide_smoke))
+        drift_smoke = by_label["nextest (rizzdb-bench drift smoke)"][0]
+        self.assertEqual(drift_smoke, mod.bench_drift_smoke_cmd())
+        self.assertIn("--workspace", drift_smoke)
+        self.assertIn("extended_sql_operators_n_vs_4n_drift_oracle", " ".join(drift_smoke))
         runtime_build = by_label["build runtime bins"][0]
         for bin_name in ("rizzdb-experiment", "rizzdb-sqlbench", "rizzdb-server"):
             self.assertIn(bin_name, runtime_build)
@@ -130,6 +139,7 @@ class CheckCloseoutTests(unittest.TestCase):
             [
                 "cargo check (no_std)",
                 "cargo check (loom)",
+                "cargo check (kani)",
                 "cargo test (shuttle --no-run)",
             ],
             wave_sets,
@@ -204,6 +214,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "cargo check (release demo-shop)",
                 "cargo check (no_std)",
                 "cargo check (loom)",
+                "cargo check (kani)",
                 "cargo test (shuttle --no-run)",
                 "nextest (ci --no-run)",
                 "build runtime bins",
@@ -224,6 +235,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 "nextest (rizzdb-bench fast)",
                 "nextest (rizzdb-bench sim column smoke)",
                 "nextest (rizzdb-bench WideRows smoke)",
+                "nextest (rizzdb-bench drift smoke)",
                 "cargo test (shuttle)",
                 "bench-smoke (quick)",
                 "compat smoke",
@@ -786,6 +798,7 @@ class CheckCloseoutTests(unittest.TestCase):
                 root=ROOT,
                 loom_crates=mod.LOOM_CRATES,
                 no_std_crates=mod.NO_STD_CRATES,
+                kani_crates=mod.KANI_CRATES,
                 changed_files=files,
                 graph=graph,
             )
@@ -845,6 +858,8 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(scope.test_affected, frozenset({"rizzdb-server", "rizzdb-demo-shop"}))
         self.assertIn("compat smoke", labels)
         self.assertIn("build runtime bins", labels)
+        self.assertIn("cargo check (kani)", labels)
+        self.assertEqual(by_label["cargo check (kani)"][-2:], ["--crates", "rizzdb-server"])
         for skipped in (
             "cargo check (release demo-shop)",
             "cargo check (no_std)",
@@ -853,6 +868,7 @@ class CheckCloseoutTests(unittest.TestCase):
             "cargo test (shuttle)",
             "nextest (sql::spill column)",
             "nextest (rizzdb-bench fast)",
+            "nextest (rizzdb-bench drift smoke)",
             "bench-smoke (quick)",
         ):
             self.assertNotIn(skipped, labels)
@@ -881,6 +897,7 @@ class CheckCloseoutTests(unittest.TestCase):
             "rustdoc (all features)",
             "cargo check (release demo-shop)",
             "cargo check (loom)",
+            "cargo check (kani)",
             "cargo test (shuttle)",
             "build runtime bins",
             "bench-smoke (quick)",
@@ -888,13 +905,14 @@ class CheckCloseoutTests(unittest.TestCase):
         ):
             self.assertNotIn(skipped, labels)
 
-        # 7. Bench-only edit: skips nextest (ci) and compat smoke, runs bench fast + bench-smoke.
+        # 7. Bench-only edit: skips nextest (ci) and compat smoke, runs bench fast + smokes.
         plan, _ = scoped_for(["crates/rizzdb-bench/src/main.rs"])
         labels = [lbl for lbl, _, _ in plan]
         self.assertNotIn("nextest (ci)", labels)
         self.assertNotIn("compat smoke", labels)
         self.assertIn("nextest (rizzdb-bench fast)", labels)
         self.assertIn("nextest (rizzdb-bench WideRows smoke)", labels)
+        self.assertIn("nextest (rizzdb-bench drift smoke)", labels)
         self.assertIn("bench-smoke (quick)", labels)
 
         # 8. SQL lib edit: scopes no_std to rizzdb-sql, skips loom/shuttle.
@@ -934,6 +952,36 @@ class CheckCloseoutTests(unittest.TestCase):
             plan, scope = scoped_for([root_cfg])
             self.assertIsNotNone(scope.fallback_reason, root_cfg)
             self.assertEqual(plan, full_plan, root_cfg)
+
+    def test_kani_crates_stay_aligned_and_slow_fast_tier_warning(self) -> None:
+        import tempfile
+
+        kani_spec = importlib.util.spec_from_file_location(
+            "check_kani_align", ROOT / "scripts/check-kani.py"
+        )
+        assert kani_spec is not None and kani_spec.loader is not None
+        kani_mod = importlib.util.module_from_spec(kani_spec)
+        kani_spec.loader.exec_module(kani_mod)
+        self.assertEqual(mod.KANI_CRATES, tuple(name for name, _ in kani_mod.SUITES))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            junit = Path(tmp) / "junit.xml"
+            junit.write_text(
+                "<testsuites><testsuite>"
+                '<testcase classname="rizzdb-txn::fast" name="quick_test" time="0.25"/>'
+                '<testcase classname="rizzdb-txn::fast" name="slow_unrelaxed" time="1.45"/>'
+                '<testcase classname="rizzdb-txn::fast" name="real_fs_durability::ok" time="2.20"/>'
+                '<testcase classname="rizzdb-server::suite" name="pgwire_ok" time="3.10"/>'
+                "</testsuite></testsuites>",
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                slow = mod.warn_slow_fast_tier_tests(junit, threshold_s=1.0)
+            self.assertEqual(slow, [(1.45, "rizzdb-txn::fast", "slow_unrelaxed")])
+            self.assertIn("slow_unrelaxed", err.getvalue())
+            self.assertNotIn("real_fs_durability", err.getvalue())
+            self.assertNotIn("pgwire_ok", err.getvalue())
 
 
 if __name__ == "__main__":

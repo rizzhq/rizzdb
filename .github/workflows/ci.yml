@@ -25,6 +25,7 @@ on:
       - "scripts/verify-orm-compat.py"
       - "scripts/pg_regress_runner.py"
       - "scripts/pg_rulings.py"
+      - "scripts/check-kani.py"
   workflow_dispatch:
 
 concurrency:
@@ -90,8 +91,8 @@ jobs:
       # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
       # per-test slow-timeout guardrail (`.config/nextest.toml`). Keeping `--workspace` across all
       # push-CI nextest steps unifies Cargo's feature graph once (including `rizzdb-bench`'s
-      # executed `--bins`/`fast`/`resource` targets) so subsequent filtered runs compile zero crates;
-      # `clippy --workspace --all-targets` already type-checks skipped targets (`diff`/`slow`/etc.).
+      # executed `--bins`/`fast`/`resource`/`drift_oracle` targets) so subsequent filtered runs
+      # compile zero crates; `clippy --workspace --all-targets` already type-checks skipped targets.
       # `PROPTEST_CASES` / `RIZZDB_SEED_CAP` bound randomized repetitions while `nightly.yml` runs
       # uncapped (`docs/internals/testing.md`).
       - run: >-
@@ -100,7 +101,7 @@ jobs:
           --test chunked_memory_bound --test pgwire_decoupled
           --test roaring_calibration --test tls_calibration --test alloc_telemetry --test bloom_zero_alloc
           --test copy_drift_oracle --test slab_cache_bench --test oom_drift_oracle
-          --test adversarial_oom_oracle --test resource
+          --test adversarial_oom_oracle --test resource --test drift_oracle
           --profile ci
         env:
           PROPTEST_CASES: "32"
@@ -127,6 +128,8 @@ jobs:
           RIZZDB_STORAGE: "column"
       # Fast pinned WideRows resource-oracle smoke (Lsm + Column under hard CountingAlloc cap).
       - run: cargo nextest run --workspace --test resource -E 'package(rizzdb-bench) & test(=pinned_wide_rows_smoke)' --profile ci --ignore-default-filter
+      # Fast extended SQL N-vs-4N memory-drift smoke (catches unmetered operator regressions on push).
+      - run: cargo nextest run --workspace --test drift_oracle -E 'package(rizzdb-bench) & test(=extended_sql_operators_n_vs_4n_drift_oracle)' --profile ci --ignore-default-filter
       # Quick-scale A/A bench-smoke self-test against the real binaries (`--ignore-timing`):
       # verifies JSON parsing, `EXPLAIN ANALYZE` plan extraction, and row-digest parity on push.
       - run: >-
@@ -135,8 +138,8 @@ jobs:
           --bin-dir target/debug --baseline-bin-dir target/debug
           --work target/bench-smoke-ci
 
-  # Type checks of the `--cfg loom` and `--cfg shuttle` builds whose tests `nightly.yml` runs, in
-  # their own target directories (as `scripts/check-closeout.py --pre-push` does).
+  # Type checks of the `--cfg loom`, `--cfg shuttle`, and `--cfg kani` builds whose suites
+  # `nightly.yml` runs, in their own target directories (as `scripts/check-closeout.py --pre-push` does).
   cfg-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -155,6 +158,8 @@ jobs:
         env:
           RUSTFLAGS: --cfg loom -D warnings
           CARGO_TARGET_DIR: target/loom
+      - name: cargo check (kani)
+        run: python3 scripts/check-kani.py --compile-only
       - name: cargo test (shuttle)
         run: cargo test -p rizzdb-txn --lib shuttle_
         env:

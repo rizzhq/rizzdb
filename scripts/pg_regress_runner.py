@@ -10,6 +10,7 @@ Supported comment directives inside `.sql` files:
   - `-- @unordered`      (next SELECT compares rows as an unordered multiset)
   - `-- @tie-keys=c1,c2` (next SELECT compares contiguous equal-key groups as multisets)
   - `-- @sqlstate`       (next statement enforces exact SQLSTATE match on error)
+  - `-- @expect-error`   (next statement is expected to error on both PG and RizzDB)
   - `-- @row_only`       (file-level: pure scalar tests without CREATE TABLE; run once)
   - `-- @tx` / `-- @end_tx` (execute statements inside block on one session connection)
   - `-- @copy_stdin` / `-- |<line>` / `-- @end_copy` (inline COPY FROM STDIN payload)
@@ -18,6 +19,7 @@ Supported comment directives inside `.sql` files:
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +29,7 @@ SKIP_TAG_RE = re.compile(r"^--\s*@skip\[(non-goal:[a-z0-9-]+|planned:[a-z0-9-]+)
 TIE_KEYS_RE = re.compile(r"^--\s*@tie-keys\s*=\s*(.+)$")
 TIE_KEY_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 CREATE_TABLE_RE = re.compile(r"^\s*CREATE\s+TABLE\b", re.IGNORECASE)
+DDL_STMT_RE = re.compile(r"^\s*(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
 HAS_WITH_STORAGE_RE = re.compile(r"\bWITH\s*\([^)]*\bstorage\s*=", re.IGNORECASE)
 
 
@@ -44,6 +47,7 @@ class RegressStep:
     line: int
     unordered: bool = False
     check_sqlstate: bool = False
+    expect_error: bool = False
     in_tx: bool = False
     copy_lines: list[str] | None = None
     tie_keys: tuple[int | str, ...] | None = None
@@ -65,6 +69,7 @@ class FileOutcome:
     passed: int = 0
     skipped: int = 0
     failed: int = 0
+    unexpected_dual_errors: int = 0
     skip_tags: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -316,13 +321,19 @@ def parse_pg_regress_text(
     pending_unordered = False
     pending_tie_keys: tuple[int | str, ...] | None = None
     pending_sqlstate = False
+    pending_expect_error = False
     in_tx = False
     in_copy = False
     copy_lines: list[str] = []
     sql_chunk_lines: list[tuple[int, str]] = []
 
     def flush_chunk() -> None:
-        nonlocal pending_unordered, pending_tie_keys, pending_sqlstate, sql_chunk_lines
+        nonlocal \
+            pending_unordered, \
+            pending_tie_keys, \
+            pending_sqlstate, \
+            pending_expect_error, \
+            sql_chunk_lines
         if not sql_chunk_lines:
             return
         min_line = sql_chunk_lines[0][0]
@@ -333,12 +344,14 @@ def parse_pg_regress_text(
             use_unordered = pending_unordered if idx == 0 else False
             use_tie_keys = pending_tie_keys if idx == 0 else None
             use_sqlstate = pending_sqlstate if idx == 0 else False
+            use_expect_error = pending_expect_error if idx == 0 else False
             steps.append(
                 RegressStep(
                     sql=stmt,
                     line=abs_line,
                     unordered=use_unordered,
                     check_sqlstate=use_sqlstate,
+                    expect_error=use_expect_error,
                     in_tx=in_tx,
                     tie_keys=use_tie_keys,
                 )
@@ -347,6 +360,7 @@ def parse_pg_regress_text(
                 pending_unordered = False
                 pending_tie_keys = None
                 pending_sqlstate = False
+                pending_expect_error = False
         sql_chunk_lines = []
 
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -435,6 +449,10 @@ def parse_pg_regress_text(
             flush_chunk()
             pending_sqlstate = True
             continue
+        if stripped == "-- @expect-error":
+            flush_chunk()
+            pending_expect_error = True
+            continue
         if stripped == "-- @tx":
             flush_chunk()
             if pending_tie_keys is not None:
@@ -474,6 +492,10 @@ def parse_pg_regress_text(
     flush_chunk()
     if pending_tie_keys is not None:
         raise ValueError(f"{filename}: dangling @tie-keys directive with no following statement")
+    if pending_expect_error:
+        raise ValueError(
+            f"{filename}: dangling @expect-error directive with no following statement"
+        )
 
     has_create_table = any(CREATE_TABLE_RE.match(s.sql) for s in steps)
     return RegressFile(
@@ -544,6 +566,38 @@ def _exec_step_on_conn(
         return (("ERR", (exc.sqlstate or "", str(exc).splitlines()[0])), None)
 
 
+def check_step_error_expectation(
+    step: RegressStep,
+    pg_out: tuple[Any, ...],
+    rz_out: tuple[Any, ...],
+) -> tuple[str | None, str | None]:
+    """Validate `-- @expect-error` and detect unexpected dual-error DDL steps.
+
+    Returns `(hard_error_message, warning_message)`.
+    """
+    both_ok = pg_out[0] == "OK" and rz_out[0] == "OK"
+    both_err = pg_out[0] == "ERR" and rz_out[0] == "ERR"
+    if step.expect_error and both_ok:
+        return ("expected error per -- @expect-error, but both PG and RizzDB succeeded", None)
+    if (
+        both_err
+        and not step.expect_error
+        and not step.check_sqlstate
+        and DDL_STMT_RE.match(step.sql)
+    ):
+        pg_code = pg_out[1][0] if len(pg_out) > 1 and pg_out[1] else ""
+        rz_code = rz_out[1][0] if len(rz_out) > 1 and rz_out[1] else ""
+        preview = " ".join(step.sql.split())[:100]
+        return (
+            None,
+            (
+                f"DDL errored on both PG ({pg_code}) and RizzDB ({rz_code}) without "
+                f"-- @expect-error / -- @sqlstate: {preview}"
+            ),
+        )
+    return (None, None)
+
+
 def run_pg_regress_suite(
     regress_dir: Path,
     psycopg_mod: Any,
@@ -607,6 +661,16 @@ def run_pg_regress_suite(
                         kwargs["tie_keys"] = step.tie_keys
                         kwargs["col_names"] = pg_cols
                     diff = compare_fn(pg_out, rz_out, **kwargs)
+                    hard_err, warn_msg = check_step_error_expectation(step, pg_out, rz_out)
+                    if diff is None and hard_err is not None:
+                        diff = hard_err
+                    if warn_msg is not None:
+                        fo.unexpected_dual_errors += 1
+                        print(
+                            f"pg_regress WARNING: {rf.path.name}:{step.line}/{layout}: {warn_msg}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                     if diff is None:
                         suite_result.ok()
                         fo.passed += 1

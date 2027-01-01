@@ -717,6 +717,67 @@ class Sqlsmith4WayTest(unittest.TestCase):
         self.assertIn("sm_users_unopt", rewritten)
         self.assertIn("sm_empty_unopt", rewritten)
 
+    def test_build_env_with_fast_linker_uses_shared_detector(self) -> None:
+        mod = _MOD
+        with (
+            mock.patch.dict(mod.os.environ, {"PATH": "/usr/bin"}, clear=True),
+            mock.patch.object(
+                mod.closeout_scope,
+                "detect_fast_linker_env",
+                return_value=(
+                    {
+                        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-fuse-ld=mold"
+                    },
+                    "mold",
+                ),
+            ),
+        ):
+            env = mod._build_env_with_fast_linker()
+        self.assertEqual(
+            env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"],
+            "-C link-arg=-fuse-ld=mold",
+        )
+
+    def test_pg_regress_expect_error_and_dual_error_ddl_warning(self) -> None:
+        pgr = _MOD.pg_regress_runner
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sample.sql"
+            p.write_text(
+                "-- @expect-error\nCREATE TABLE bad (x int);\nCREATE TABLE oops (x int);\n",
+                encoding="utf-8",
+            )
+            rf = pgr.parse_pg_regress_file(p)
+        self.assertEqual(len(rf.steps), 2)
+        self.assertTrue(rf.steps[0].expect_error)
+        self.assertFalse(rf.steps[1].expect_error)
+
+        # @expect-error fails if both PG and RizzDB succeed, passes cleanly if both error.
+        hard, warn = pgr.check_step_error_expectation(rf.steps[0], ("OK", None), ("OK", None))
+        self.assertIsNotNone(hard)
+        self.assertIsNone(warn)
+        self.assertEqual(
+            pgr.check_step_error_expectation(
+                rf.steps[0], ("ERR", ("42601", "bad")), ("ERR", ("42601", "bad"))
+            ),
+            (None, None),
+        )
+
+        # Unannotated DDL dual-error emits a warning; annotated @sqlstate does not.
+        hard2, warn2 = pgr.check_step_error_expectation(
+            rf.steps[1], ("ERR", ("42P07", "dup")), ("ERR", ("42P07", "dup"))
+        )
+        self.assertIsNone(hard2)
+        self.assertIsNotNone(warn2)
+        self.assertIn("DDL errored on both PG", warn2 or "")
+
+        rf.steps[1].check_sqlstate = True
+        self.assertEqual(
+            pgr.check_step_error_expectation(
+                rf.steps[1], ("ERR", ("42P07", "dup")), ("ERR", ("42P07", "dup"))
+            ),
+            (None, None),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

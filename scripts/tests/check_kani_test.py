@@ -81,6 +81,41 @@ class CheckKaniTest(unittest.TestCase):
             mod.main(["--crates", "rizzdb-core", "--exact"])
         self.assertNotEqual(ctx3.exception.code, 0)
 
+        with self.assertRaises(SystemExit) as ctx4:
+            mod.main(
+                ["--crates", "rizzdb-core", "--harness", "kani_key_roundtrip", "--compile-only"]
+            )
+        self.assertNotEqual(ctx4.exception.code, 0)
+
+    def test_compile_only_groups_and_dispatch(self) -> None:
+        mod = load_module()
+        groups = mod.compile_only_groups(mod.SUITES)
+        labels = [label for label, _, _ in groups]
+        self.assertIn("rizzdb-core (--no-default-features)", labels)
+        self.assertIn("rizzdb-server (--no-default-features)", labels)
+        default_group = [g for g in groups if "--no-default-features" not in g[0]]
+        self.assertEqual(len(default_group), 1)
+        for pkg in (
+            "rizzdb-wire",
+            "rizzdb-log",
+            "rizzdb-lsm",
+            "rizzdb-exec",
+            "rizzdb-index",
+            "rizzdb-query",
+        ):
+            self.assertIn(pkg, default_group[0][1])
+
+        seen: list[list[str]] = []
+
+        def fake_compile(selected: list[tuple[str, list[str]]]) -> int:
+            seen.append([name for name, _ in selected])
+            return 0
+
+        with mock.patch.object(mod, "run_compile_only", side_effect=fake_compile):
+            rc = mod.main(["--compile-only", "--crates", "rizzdb-core,rizzdb-log"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [["rizzdb-core", "rizzdb-log"]])
+
 
 if __name__ == "__main__":
     unittest.main()

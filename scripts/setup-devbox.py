@@ -68,12 +68,20 @@ def missing_items(
     return missing
 
 
+DEFAULT_GIT_DEPTH = 200
+WEB_DIR = ROOT / "demo" / "web"
+
+
 def build_install_plan(
     *,
     pg_bin_dir: Path = PG_BIN_DIR,
     with_lints: bool = False,
     with_cache: bool = False,
     with_kani: bool = False,
+    with_web: bool = False,
+    git_depth: int | None = DEFAULT_GIT_DEPTH,
+    unshallow: bool = False,
+    repo_root: Path = ROOT,
     use_sudo: bool | None = None,
     find_spec: Callable[[str], object] = importlib.util.find_spec,
     which: Callable[[str], str | None] = shutil.which,
@@ -89,6 +97,19 @@ def build_install_plan(
     )
     prefix = ["sudo"] if sudo else []
     plan: list[tuple[str, list[str]]] = []
+
+    if (repo_root / ".git" / "shallow").is_file():
+        if unshallow:
+            plan.append(
+                ("unshallow git history", ["git", "-C", str(repo_root), "fetch", "--unshallow"])
+            )
+        elif git_depth is not None and git_depth > 0:
+            plan.append(
+                (
+                    f"deepen git history (--depth={git_depth})",
+                    ["git", "-C", str(repo_root), "fetch", f"--depth={git_depth}"],
+                )
+            )
 
     need_pg = any(not (pg_bin_dir / b).is_file() for b in ("initdb", "postgres", "psql"))
     need_zstd = with_cache and which("zstd") is None
@@ -165,6 +186,13 @@ def build_install_plan(
         if not (kani_root / f"kani-{KANI_VERSION}" / "toolchain" / "bin" / "rustc").is_file():
             plan.append(("setup kani-verifier", ["cargo", "kani", "setup"]))
 
+    if with_web:
+        web_dir = repo_root / "demo" / "web"
+        if (web_dir / "package-lock.json").is_file():
+            plan.append(
+                ("install demo/web npm dependencies", ["npm", "--prefix", str(web_dir), "ci"])
+            )
+
     return plan
 
 
@@ -195,6 +223,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=f"Also install and set up kani-verifier {KANI_VERSION} for local CBMC proofs.",
     )
+    p.add_argument(
+        "--with-web",
+        action="store_true",
+        help="Also run `npm ci` in `demo/web` to provision frontend check/build dependencies.",
+    )
+    p.add_argument(
+        "--git-depth",
+        type=int,
+        default=DEFAULT_GIT_DEPTH,
+        help=(
+            f"When the repo is a shallow clone, fetch `--depth=N` commits (default: {DEFAULT_GIT_DEPTH}; "
+            "0 disables deepening)."
+        ),
+    )
+    p.add_argument(
+        "--unshallow",
+        action="store_true",
+        help="When the repo is a shallow clone, fetch full history via `git fetch --unshallow`.",
+    )
     return p.parse_args(argv)
 
 
@@ -209,7 +256,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     plan = build_install_plan(
-        with_lints=args.with_lints, with_cache=args.with_cache, with_kani=args.with_kani
+        with_lints=args.with_lints,
+        with_cache=args.with_cache,
+        with_kani=args.with_kani,
+        with_web=args.with_web,
+        git_depth=args.git_depth,
+        unshallow=args.unshallow,
     )
     if not plan:
         print(

@@ -9,12 +9,18 @@ Cargo's unified `--workspace` feature graph for `clippy` and `nextest`.
 from __future__ import annotations
 
 import json
+import os
+import platform
+import shutil
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence
+import sys
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 Step = tuple[str, list[str], dict[str, str]]
+LINUX_X86_RUSTFLAGS_VAR = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
 
 # Root configuration files that affect compilation, linting, or test filtering workspace-wide.
 FULL_FALLBACK_FILES: frozenset[str] = frozenset(
@@ -59,8 +65,10 @@ BENCH_SMOKE_FILES: frozenset[str] = frozenset({"scripts/bench-smoke.py"})
 CLOSEOUT_META_FILES: frozenset[str] = frozenset(
     {
         "scripts/check-closeout.py",
+        "scripts/check-kani.py",
         "scripts/closeout_scope.py",
         "scripts/tests/check_closeout_test.py",
+        "scripts/tests/check_kani_test.py",
     }
 )
 CLOSEOUT_META_PREFIXES: tuple[str, ...] = (".github/workflows/",)
@@ -68,6 +76,121 @@ XTASK_INPUT_FILES: frozenset[str] = frozenset(
     {"README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md"}
 )
 XTASK_INPUT_PREFIXES: tuple[str, ...] = ("docs/", "tools/xtask/")
+
+# Binaries with explicit relaxed slow-timeout overrides in `.config/nextest.toml`.
+RELAXED_CI_BINARIES: tuple[str, ...] = (
+    "rizzdb::suite",
+    "rizzdb-demo-shop::suite",
+    "rizzdb-demo-shop::pgwire_decoupled",
+    "rizzdb-txn::chunked_memory_bound",
+    "rizzdb-bench::",
+    "rizzdb-server::suite",
+    "rizzdb-server::alloc_telemetry",
+    "rizzdb-server::oom_drift_oracle",
+    "rizzdb-server::adversarial_oom_oracle",
+)
+
+
+def detect_fast_linker_env(
+    base_env: Mapping[str, str],
+    extra_env: Mapping[str, str],
+    *,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> tuple[dict[str, str], str | None]:
+    """Return `(env_additions, linker_name)` to enable `mold` or `lld` on Linux `x86_64`."""
+    plat = sys.platform if sys_platform is None else sys_platform
+    arch = platform.machine() if machine is None else machine
+    if plat != "linux" or arch != "x86_64":
+        return {}, None
+    blocked = (LINUX_X86_RUSTFLAGS_VAR, "RUSTFLAGS")
+    if any(k in base_env or k in extra_env for k in blocked):
+        return {}, None
+    for linker in ("mold", "lld"):
+        if which(linker) is not None:
+            return {LINUX_X86_RUSTFLAGS_VAR: f"-C link-arg=-fuse-ld={linker}"}, linker
+    return {}, None
+
+
+SHM_MIN_FREE_BYTES = 512 * 1024 * 1024
+
+
+def detect_shm_tmpdir(
+    base_env: Mapping[str, str],
+    *,
+    sys_platform: str | None = None,
+    shm_root: Path = Path("/dev/shm"),
+    free_bytes: Callable[[Path], int] | None = None,
+) -> Path | None:
+    """Return `shm_root` when Linux `/dev/shm` can back `TMPDIR` without virtualized `fsync` stalls."""
+    plat = sys.platform if sys_platform is None else sys_platform
+    if (
+        plat != "linux"
+        or "TMPDIR" in base_env
+        or base_env.get("CHECK_CLOSEOUT_NO_SHM_TMPDIR") in ("1", "true", "yes")
+    ):
+        return None
+    if not shm_root.is_dir() or not os.access(shm_root, os.W_OK | os.X_OK):
+        return None
+    try:
+        st = None if free_bytes is not None else os.statvfs(shm_root)
+        avail = free_bytes(shm_root) if free_bytes is not None else st.f_bavail * st.f_frsize  # type: ignore[union-attr]
+    except OSError:
+        return None
+    return shm_root if avail >= SHM_MIN_FREE_BYTES else None
+
+
+def find_slow_fast_tier_tests(
+    junit_path: Path, *, threshold_s: float = 1.0
+) -> list[tuple[float, str, str]]:
+    """Return `[(seconds, classname, name), ...]` for fast-tier tests exceeding `threshold_s`."""
+    if not junit_path.is_file():
+        return []
+    try:
+        root = ET.parse(junit_path).getroot()
+    except (ET.ParseError, OSError):
+        return []
+    slow: list[tuple[float, str, str]] = []
+    for tc in root.iter("testcase"):
+        raw_time = tc.attrib.get("time")
+        if raw_time is None:
+            continue
+        try:
+            secs = float(raw_time)
+        except ValueError:
+            continue
+        if secs <= threshold_s:
+            continue
+        cls = tc.attrib.get("classname", "")
+        name = tc.attrib.get("name", "")
+        if any(cls.startswith(prefix) for prefix in RELAXED_CI_BINARIES):
+            continue
+        if cls == "rizzdb-txn::fast" and name.startswith("real_fs_durability::"):
+            continue
+        slow.append((secs, cls, name))
+    slow.sort(key=lambda item: (-item[0], item[1], item[2]))
+    return slow
+
+
+def warn_slow_fast_tier_tests(
+    junit_path: Path, *, threshold_s: float = 1.0, limit: int = 10
+) -> list[tuple[float, str, str]]:
+    """Print a local warning if any fast-tier test exceeded `threshold_s` solo."""
+    slow = find_slow_fast_tier_tests(junit_path, threshold_s=threshold_s)
+    if not slow:
+        return []
+    print(
+        f"WARNING: {len(slow)} fast-tier test(s) exceeded {threshold_s:.1f}s solo "
+        "(risk of hitting 5s CI cap under parallel load):",
+        file=sys.stderr,
+        flush=True,
+    )
+    for secs, cls, name in slow[:limit]:
+        print(f"  {secs:6.2f}s  {cls} {name}", file=sys.stderr, flush=True)
+    if len(slow) > limit:
+        print(f"  ... and {len(slow) - limit} more", file=sys.stderr, flush=True)
+    return slow
 
 
 @dataclass(frozen=True)
@@ -394,6 +517,7 @@ def scope_pre_push_steps(
     *,
     loom_crates: Sequence[str],
     no_std_crates: Sequence[str],
+    kani_crates: Sequence[str] = (),
 ) -> list[Step]:
     """Filter and scope a `--pre-push` step list according to `scope`."""
     if scope.fallback_reason is not None:
@@ -403,6 +527,8 @@ def scope_pre_push_steps(
     ci_pkgs = sorted(scope.test_affected - {"rizzdb-bench"})
     loom_pkgs = [p for p in loom_crates if p in scope.lib_or_dev_affected]
     no_std_pkgs = [p for p in no_std_crates if p in scope.lib_affected]
+    kani_pkgs = [p for p in kani_crates if p in scope.lib_affected]
+    kani_script_changed = "scripts/check-kani.py" in scope.changed_files
     doc_pkgs = sorted(scope.lib_affected)
 
     scoped: list[Step] = []
@@ -444,6 +570,14 @@ def scope_pre_push_steps(
         elif label == "cargo check (loom)":
             if loom_pkgs:
                 scoped.append((label, _rewrite_package_flags(cmd, loom_pkgs), env))
+        elif label == "cargo check (kani)":
+            if kani_script_changed:
+                scoped.append((label, cmd, env))
+            elif kani_pkgs:
+                if len(kani_pkgs) == len(kani_crates):
+                    scoped.append((label, cmd, env))
+                else:
+                    scoped.append((label, [*cmd, "--crates", ",".join(kani_pkgs)], env))
         elif label in ("cargo test (shuttle --no-run)", "cargo test (shuttle)"):
             if "rizzdb-txn" in scope.lib_or_dev_affected:
                 scoped.append((label, cmd, env))
@@ -464,6 +598,7 @@ def scope_pre_push_steps(
             "nextest (rizzdb-bench fast)",
             "nextest (rizzdb-bench sim column smoke)",
             "nextest (rizzdb-bench WideRows smoke)",
+            "nextest (rizzdb-bench drift smoke)",
         ):
             if "rizzdb-bench" in scope.test_affected:
                 scoped.append((label, cmd, env))
@@ -488,6 +623,7 @@ def scope_pre_push_plan(
     root: Path,
     loom_crates: Sequence[str],
     no_std_crates: Sequence[str],
+    kani_crates: Sequence[str] = (),
     since: str | None = None,
     changed_files: list[str] | None = None,
     graph: WorkspaceGraph | None = None,
@@ -502,6 +638,11 @@ def scope_pre_push_plan(
             return plan, analyze_changes(None, ws_graph, error_reason=err), err
     scope = analyze_changes(files, ws_graph, base_ref=base_ref, error_reason=err)
     scoped = scope_pre_push_steps(
-        plan, scope, ws_graph, loom_crates=loom_crates, no_std_crates=no_std_crates
+        plan,
+        scope,
+        ws_graph,
+        loom_crates=loom_crates,
+        no_std_crates=no_std_crates,
+        kani_crates=kani_crates,
     )
     return scoped, scope, None

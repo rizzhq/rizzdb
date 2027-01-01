@@ -43,6 +43,7 @@ class SetupDevboxTests(unittest.TestCase):
             plan = mod.build_install_plan(
                 pg_bin_dir=pg_bin,
                 with_lints=True,
+                repo_root=Path(tmp),
                 use_sudo=True,
                 find_spec=lambda _: None,
                 pgdg_script=Path(tmp) / "missing-pgdg.sh",
@@ -81,6 +82,7 @@ class SetupDevboxTests(unittest.TestCase):
             plan = mod.build_install_plan(
                 pg_bin_dir=pg_bin,
                 with_lints=False,
+                repo_root=Path(tmp),
                 use_sudo=False,
                 find_spec=lambda _: object(),
             )
@@ -95,6 +97,7 @@ class SetupDevboxTests(unittest.TestCase):
             plan = mod.build_install_plan(
                 pg_bin_dir=pg_bin,
                 with_cache=True,
+                repo_root=Path(tmp),
                 use_sudo=True,
                 find_spec=lambda _: object(),
                 which=lambda tool: None if tool == "zstd" else f"/usr/bin/{tool}",
@@ -113,6 +116,7 @@ class SetupDevboxTests(unittest.TestCase):
             plan_with_zstd = mod.build_install_plan(
                 pg_bin_dir=pg_bin,
                 with_cache=True,
+                repo_root=Path(tmp),
                 use_sudo=True,
                 find_spec=lambda _: object(),
                 which=lambda tool: f"/usr/bin/{tool}",
@@ -135,6 +139,7 @@ class SetupDevboxTests(unittest.TestCase):
             plan = mod.build_install_plan(
                 pg_bin_dir=pg_bin,
                 with_kani=True,
+                repo_root=Path(tmp),
                 use_sudo=False,
                 find_spec=lambda _: object(),
                 which=lambda tool: None if tool == "cargo-kani" else f"/usr/bin/{tool}",
@@ -156,12 +161,78 @@ class SetupDevboxTests(unittest.TestCase):
             plan_ready = mod.build_install_plan(
                 pg_bin_dir=pg_bin,
                 with_kani=True,
+                repo_root=Path(tmp),
                 use_sudo=False,
                 find_spec=lambda _: object(),
                 which=lambda tool: f"/usr/bin/{tool}",
                 kani_home=kani_home,
             )
             self.assertEqual(plan_ready, [])
+
+    def test_shallow_git_deepen_unshallow_and_with_web(self) -> None:
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pg_bin = root / "pg"
+            pg_bin.mkdir()
+            for name in ("initdb", "postgres", "psql"):
+                (pg_bin / name).write_text("", encoding="utf-8")
+            (root / ".git").mkdir()
+            (root / "demo" / "web").mkdir(parents=True)
+            (root / "demo" / "web" / "package-lock.json").write_text("{}", encoding="utf-8")
+
+            # Full clone (no `.git/shallow`): no git fetch even with default git_depth.
+            full_plan = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                repo_root=root,
+                use_sudo=False,
+                find_spec=lambda _: object(),
+            )
+            self.assertEqual(full_plan, [])
+
+            # Shallow clone deepens by default to `--depth=200`.
+            (root / ".git" / "shallow").write_text("abc\n", encoding="utf-8")
+            shallow_plan = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                repo_root=root,
+                use_sudo=False,
+                find_spec=lambda _: object(),
+            )
+            self.assertEqual(
+                shallow_plan,
+                [
+                    (
+                        f"deepen git history (--depth={mod.DEFAULT_GIT_DEPTH})",
+                        ["git", "-C", str(root), "fetch", f"--depth={mod.DEFAULT_GIT_DEPTH}"],
+                    )
+                ],
+            )
+
+            # `--unshallow` + `--with-web` emits unshallow + `npm --prefix demo/web ci`.
+            web_plan = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                repo_root=root,
+                unshallow=True,
+                with_web=True,
+                use_sudo=False,
+                find_spec=lambda _: object(),
+            )
+            self.assertEqual(
+                [label for label, _ in web_plan],
+                ["unshallow git history", "install demo/web npm dependencies"],
+            )
+            self.assertEqual(web_plan[0][1], ["git", "-C", str(root), "fetch", "--unshallow"])
+            self.assertEqual(web_plan[1][1], ["npm", "--prefix", str(root / "demo" / "web"), "ci"])
+
+            # `--git-depth 0` disables deepening.
+            disabled_plan = mod.build_install_plan(
+                pg_bin_dir=pg_bin,
+                repo_root=root,
+                git_depth=0,
+                use_sudo=False,
+                find_spec=lambda _: object(),
+            )
+            self.assertEqual(disabled_plan, [])
 
 
 if __name__ == "__main__":

@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::poll_io::{PollOutcome, WakeLatch, poll_socket};
-use rizzdb_core::Error;
 #[cfg(feature = "tls")]
-use rizzdb_core::MemoryManager;
+use rizzdb_core::{Error, MemoryManager};
 #[cfg(feature = "tls")]
 use rustls::ServerConfig as RustlsServerConfig;
 

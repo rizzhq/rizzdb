@@ -65,10 +65,10 @@ threads-required = 2
 test-group = "server-suite"
 slow-timeout = { period = "5s", terminate-after = 6 }
 
-# Randomized whole-engine sim smoke can take >10s in unoptimized debug mode under
-# `RIZZDB_STORAGE=column` on loaded CI runners when a seed triggers heavy compaction/verify ops.
+# Randomized whole-engine sim smoke and extended SQL drift oracle can take >5s in unoptimized debug
+# mode on loaded CI runners when seeds trigger heavy compaction/verify or 4N query passes.
 [[profile.ci.overrides]]
-filter = "binary_id(rizzdb-bench::fast) & test(=whole_engine_sim_smoke)"
+filter = "(binary_id(rizzdb-bench::fast) & test(=whole_engine_sim_smoke)) | binary_id(rizzdb-bench::drift_oracle)"
 threads-required = 2
 slow-timeout = { period = "5s", terminate-after = 6 }
 

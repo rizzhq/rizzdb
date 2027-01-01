@@ -30,6 +30,7 @@ import decimal
 import itertools
 import json
 import math
+import os
 import random
 import shutil
 import signal
@@ -48,6 +49,7 @@ ALL_SUITES = ("pg-regress", "tlp-4way", "isolation", "pgwire", "sqlsmith", "nega
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import closeout_scope
 import hermitage_elle
 import pg_isolation_runner
 import pg_regress_runner
@@ -1868,10 +1870,18 @@ def type_oracle_build_cmd() -> list[str]:
     ]
 
 
+def _build_env_with_fast_linker() -> dict[str, str]:
+    linker_env, _ = closeout_scope.detect_fast_linker_env(os.environ, {})
+    return {**os.environ, **linker_env}
+
+
 def build_type_oracle_server() -> Path | None:
     cmd = type_oracle_build_cmd()
     print("verify-pg-compat: " + " ".join(cmd), file=sys.stderr, flush=True)
-    if subprocess.run(cmd, cwd=ROOT, check=False).returncode != 0:
+    if (
+        subprocess.run(cmd, cwd=ROOT, env=_build_env_with_fast_linker(), check=False).returncode
+        != 0
+    ):
         print("verify-pg-compat: the type-oracle server build failed", file=sys.stderr)
         return None
     return TYPE_ORACLE_TARGET / "release" / "rizzdb-server"
@@ -1881,7 +1891,7 @@ def build_debug_server() -> Path | None:
     """Build the debug `rizzdb-server` binary so local runs never use a stale build."""
     cmd = ["cargo", "build", "-p", "rizzdb-server", "--bin", "rizzdb-server"]
     print(f"verify-pg-compat: building rizzdb-server: {' '.join(cmd)}", file=sys.stderr)
-    res = subprocess.run(cmd, cwd=ROOT, check=False)
+    res = subprocess.run(cmd, cwd=ROOT, env=_build_env_with_fast_linker(), check=False)
     if res.returncode != 0:
         print("verify-pg-compat: rizzdb-server build failed", file=sys.stderr)
         return None
